@@ -8719,10 +8719,18 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   columns a pass"): llama.cpp's Q8_0 prompt on x86 is tinyBLAS's 4 × 2 tile, not a repack; ours
   now takes two columns × four rows a pass, bit-identical, with the row block sized by bytes and
   the outputs written in place — Llama-3.2-1B Q8_0 pp512 at 4 threads 108.8-111.7 → 116.6-121.5
-  tok/s against llama.cpp's 147. What is left: (a) the ~20% to llama.cpp on Q8_0, first read ONE
-  call against ggml's perf case (`qmatmul_bench --llama-shapes` vs `test-backend-ops perf -b CPU
-  -o MUL_MAT`) before another kernel is guessed; (b) Q4_K / Q6_K, where llama.cpp's x86 repack
-  (`ggml_gemm_q4_K_8x8_q8_K`) applies and ours is level only at 8 threads on the 3B (README).
+  tok/s against llama.cpp's 147. **ONE call read 2026-11-29** (`~/swarmllm-gate/deep/fr/cmpllama_1129.sh`,
+  4096 × 512 × 14336, 8 threads, two rounds): Q8_0 ggml (tinyBLAS) 131.8-136.5 ms, ours 143.3-145.9
+  (one column 155.9-157.9) → the kernel is 6-10% behind, not 20%; at 4 threads ours is 238.9-240.3 ms,
+  and our 1B pp512 profile spends 95% in the matmuls at a flat ~235 GFLOPS on every shape. ggml's
+  perf case cannot be held to 4 threads (`N_THREADS/2`), so where the rest of the 4-thread gap lies
+  is open. ⚠ Its Q4_K (132.0-133.5 ms, ours 86.4-98.3) is NOT what llama-bench runs: the test's
+  plain buffer skips the repack (`repack.cpp:5006`, AVX2 and rows % 8 → `q4_K_8x8_q8_K`, 8 columns
+  × 16 rows a tile, int32 → f32 per 64 values, so not bit-identical to `vec_dot_q4_K_q8_K`).
+  What is left: (a) the 4-thread Q8_0 gap — build `test-backend-ops` with `N_THREADS` at 8 (or time
+  `llama-bench -t 4` against ours by op) before another kernel is guessed; (b) Q4_K / Q6_K against
+  the repack, with a llama-bench model, not the perf case; ours is level only at 8 threads on the
+  3B (README).
 - **#470 — Keep a saved prompt on disk when memory needs its room (a third tier)** (2026-11-17, from llm-d 1.0's
   announcement, asked about on Discord). A saved prompt (`PrefixCache`) lives on the card or in host RAM and is dropped
   when room is wanted; reading a 20-50k-token agent prompt again takes minutes on a processor or a split. llm-d tiers

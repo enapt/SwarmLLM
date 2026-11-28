@@ -351,7 +351,11 @@ to 116.6-121.5 (+8-10%). A/B `SWARMLLM_QMATMUL_COLS=1` (one column a pass, also 
 product at 4 threads where the instructions need ~2) is not the load count;
 `qmatmul_bench --llama-shapes` reads one call against ggml's own perf case
 (`test-backend-ops perf -b CPU -o MUL_MAT`, 4096 × 512 × 14336) before another
-kernel is guessed.
+kernel is guessed. Read 2026-11-29 at 8 threads (ggml's perf mode uses half the
+hardware threads): Q8_0 ggml 131.8-136.5 ms against ours 143.3-145.9 (one column
+155.9-157.9), so the kernel is 6-10% behind; the 4-thread gap is not yet placed.
+That test's Q4_K is ggml's plain `vec_dot` (its buffer skips the repack), so it
+says nothing about the Q4_K llama-bench runs.
 
 ### Q2_K and Q3_K have several-row kernels too, and every one is priced in one binary (2026-10-11)
 
