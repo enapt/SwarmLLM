@@ -1377,20 +1377,22 @@ pub(super) struct FlowLines {
 }
 
 impl FlowRows {
-    /// This flow on `device` (`SsmState::follow`, #514): every state and row
-    /// input it keeps copied there. Not the scratch pair: it is lent between
-    /// the conversation's layers and written, never read — the next forward
-    /// borrows or makes one where it computes (`stage_level`, or two memsets
-    /// uncaptured).
-    pub(super) fn to_device(&self, device: &Device) -> CandleResult<Self> {
+    /// This flow where `once` copies to (`SsmState::follow`, #514): every
+    /// state and row input it keeps, through the move's one copier
+    /// (`super::MoveOnce`), so a state several of its holders share — and the
+    /// rollback copy shares — is copied once. Not the scratch pair: it is lent
+    /// between the conversation's layers and written, never read — the next
+    /// forward borrows or makes one where it computes (`stage_level`, or two
+    /// memsets uncaptured).
+    pub(super) fn moved(&self, once: &mut super::MoveOnce<'_>) -> CandleResult<Self> {
         let mut moved = self.clone();
         for (_, state) in &mut moved.starts {
-            *state = state.to_device(device)?;
+            *state = state.moved(once)?;
         }
-        moved.anchor = self.anchor.to_device(device)?;
-        moved.before_anchor = self.before_anchor.to_device(device)?;
+        moved.anchor = self.anchor.moved(once)?;
+        moved.before_anchor = self.before_anchor.moved(once)?;
         for kind in moved.store.kinds.iter_mut().flatten() {
-            *kind = kind.to_device(device)?;
+            *kind = once.tensor(kind)?;
         }
         moved.scratch = None;
         Ok(moved)
@@ -4181,6 +4183,42 @@ fn softplus(x: &Tensor) -> CandleResult<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flow's start, anchor and the state before the anchor are one state
+    /// (`FlowRows::new`), and a move keeps them one: copied once, the same
+    /// copy for each holder, and the rollback copy of the flow shares it too.
+    /// Copied per holder, one state became up to nine on the new device.
+    #[test]
+    fn a_moved_flow_keeps_one_copy_of_a_state_its_holders_share() {
+        let cpu = Device::Cpu;
+        let slot = crate::inference::layers::SsmSlot {
+            conv_state: Tensor::zeros((1, 4, 3), DType::F32, &cpu).unwrap(),
+            recurrent_state: Tensor::zeros((1, 2, 4, 4), DType::F32, &cpu).unwrap(),
+        };
+        let flow = FlowRows::new(5, slot);
+        let begun = flow.clone();
+        let mut copies = 0usize;
+        let mut once = crate::inference::layers::MoveOnce::new(|t: &Tensor| {
+            copies += 1;
+            // A copy is a NEW tensor, as a move to another device makes.
+            t.affine(1.0, 0.0)
+        });
+        let moved = flow.moved(&mut once).unwrap();
+        let moved_begun = begun.moved(&mut once).unwrap();
+        drop(once);
+        let id = |s: &crate::inference::layers::SsmSlot| s.recurrent_state.id();
+        let one = id(&moved.anchor);
+        assert_ne!(one, id(&flow.anchor), "the state was copied");
+        for (what, s) in [
+            ("the state before the anchor", &moved.before_anchor),
+            ("the start", &moved.starts[0].1),
+            ("the rollback copy's anchor", &moved_begun.anchor),
+            ("the rollback copy's start", &moved_begun.starts[0].1),
+        ] {
+            assert_eq!(id(s), one, "{what} got a copy of its own");
+        }
+        assert_eq!(copies, 2, "one state is two tensors, each copied once");
+    }
 
     fn weights(device: &Device) -> DeltaNetWeights {
         weights_of(device, false)

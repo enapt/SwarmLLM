@@ -3213,14 +3213,14 @@ impl SsmRows {
         [&self.mixed, &self.qk, &self.v, &self.g, &self.beta]
     }
 
-    /// These rows on `device` ([`SsmState::follow`]).
-    fn to_device(&self, device: &Device) -> CandleResult<Self> {
+    /// These rows where `once` copies to ([`SsmState::follow`]).
+    fn moved(&self, once: &mut MoveOnce<'_>) -> CandleResult<Self> {
         Ok(Self {
-            mixed: self.mixed.to_device(device)?,
-            qk: self.qk.to_device(device)?,
-            v: self.v.to_device(device)?,
-            g: self.g.to_device(device)?,
-            beta: self.beta.to_device(device)?,
+            mixed: once.tensor(&self.mixed)?,
+            qk: once.tensor(&self.qk)?,
+            v: once.tensor(&self.v)?,
+            g: once.tensor(&self.g)?,
+            beta: once.tensor(&self.beta)?,
         })
     }
 
@@ -3259,12 +3259,56 @@ pub(crate) struct SsmSlot {
 }
 
 impl SsmSlot {
-    /// This state on `device` ([`SsmState::follow`]).
-    pub(crate) fn to_device(&self, device: &Device) -> CandleResult<Self> {
+    /// This state where `once` copies to ([`SsmState::follow`]).
+    pub(crate) fn moved(&self, once: &mut MoveOnce<'_>) -> CandleResult<Self> {
         Ok(Self {
-            conv_state: self.conv_state.to_device(device)?,
-            recurrent_state: self.recurrent_state.to_device(device)?,
+            conv_state: once.tensor(&self.conv_state)?,
+            recurrent_state: once.tensor(&self.recurrent_state)?,
         })
+    }
+}
+
+/// Copies each DISTINCT tensor once and hands the same copy to every holder
+/// of it (2026-11-29). A flowing state's holders share their tensors — its
+/// start, anchor and the state before the anchor are clones of one state,
+/// and the rollback copy shares what it did not replace ([`SsmState::tensors`]
+/// says why it charges each once) — so a move that copied per holder put up
+/// to nine copies of one state on the new device, against a budget sized for
+/// one (114 MB a state on the 27B's far card, 441 MB budget). Keyed by
+/// `Tensor::id`, which a clone keeps; a view over the same storage under
+/// another id is copied separately, as before. Prior art: PyTorch's
+/// `Module.to()` keeps tied parameters tied, and `copy.deepcopy` keeps a memo
+/// keyed by `id()` — each distinct object copied once.
+pub(crate) struct MoveOnce<'a> {
+    copy: Copier<'a>,
+    moved: std::collections::HashMap<candle_core::TensorId, Tensor>,
+}
+
+/// How [`MoveOnce`] copies one tensor (to a device, or in a test, anywhere new).
+type Copier<'a> = Box<dyn FnMut(&Tensor) -> CandleResult<Tensor> + 'a>;
+
+impl<'a> MoveOnce<'a> {
+    /// Copies by `copy`, once a tensor.
+    pub(crate) fn new(copy: impl FnMut(&Tensor) -> CandleResult<Tensor> + 'a) -> Self {
+        Self {
+            copy: Box::new(copy),
+            moved: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Copies to `device`, once a tensor.
+    pub(crate) fn to(device: &'a Device) -> Self {
+        Self::new(move |t: &Tensor| t.to_device(device))
+    }
+
+    /// `t`'s copy: made now, or the one an earlier holder of `t` got.
+    pub(crate) fn tensor(&mut self, t: &Tensor) -> CandleResult<Tensor> {
+        if let Some(done) = self.moved.get(&t.id()) {
+            return Ok(done.clone());
+        }
+        let done = (self.copy)(t)?;
+        self.moved.insert(t.id(), done.clone());
+        Ok(done)
     }
 }
 
@@ -3332,33 +3376,26 @@ impl SsmState {
             )
         }
         // Everything is copied before anything is replaced: a failed copy
-        // leaves the state as it was. The rollback copy of a flowing forward
-        // no longer shares the flow's row store afterwards — it keeps the rows
-        // as they stood, which is what a put-back reads, and the next flowing
-        // forward begins a new one.
-        let current = self.current.to_device(device)?;
+        // leaves the state as it was. ONE copier for every holder
+        // ([`MoveOnce`]): what the holders shared before the move — a flow's
+        // start, anchor and the state before it, the rollback copy and the
+        // flow's row store — they share after it, copied once.
+        let mut once = MoveOnce::to(device);
+        let current = self.current.moved(&mut once)?;
         let previous = self
             .previous
             .as_ref()
-            .map(|s| s.to_device(device))
+            .map(|s| s.moved(&mut once))
             .transpose()?;
-        let rows = self
-            .rows
-            .as_ref()
-            .map(|r| r.to_device(device))
-            .transpose()?;
-        let flow = self
-            .flow
-            .as_ref()
-            .map(|f| f.to_device(device))
-            .transpose()?;
+        let rows = self.rows.as_ref().map(|r| r.moved(&mut once)).transpose()?;
+        let flow = self.flow.as_ref().map(|f| f.moved(&mut once)).transpose()?;
         let flow_begun = match &self.flow_begun {
             Some(begun) => Some(FlowBegun {
                 at: begun.at,
                 flow: begun
                     .flow
                     .as_ref()
-                    .map(|f| f.to_device(device).map(Box::new))
+                    .map(|f| f.moved(&mut once).map(Box::new))
                     .transpose()?,
             }),
             None => None,

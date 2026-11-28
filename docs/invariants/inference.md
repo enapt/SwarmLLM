@@ -5571,7 +5571,14 @@ Prior art: vLLM's swap preemption moves a request's blocks back to the card rath
 recomputing; llama.cpp pins a K/V write to the cache's own backend. **What a change must keep:**
 never a second write path that skips `conform_to`, and never the device taken from anywhere but
 the rows written — the layer's placement as it is NOW. A recurrent state (`SsmState`) is not a
-`LayerKv`; whether it needs the same is #514.
+`LayerKv`; it follows the same way (`SsmState::follow`, #514). **Its holders share tensors, and a move
+keeps them shared** (release review, 2026-11-29): a flow's start, anchor and the state before the anchor
+are clones of one state and the rollback copy shares what it did not replace, so copying per holder put
+up to nine copies of one state on the new device (114 MB a state on the 27B's far card against a 441 MB
+budget). `layers::MoveOnce` is the move's one copier, keyed by `Tensor::id` — PyTorch's `Module.to()`
+keeps tied parameters tied, `copy.deepcopy` keeps an `id()` memo; test
+`a_moved_flow_keeps_one_copy_of_a_state_its_holders_share`. **What a change must keep:** every tensor a
+move copies goes through the one `MoveOnce`.
 
 ## A decode step's graph is recorded in groups, launched as it is recorded (2026-09-30)
 
