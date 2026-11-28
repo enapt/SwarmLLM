@@ -2,6 +2,10 @@ use cudaforge::{KernelBuilder, Result};
 use std::env;
 use std::path::PathBuf;
 
+/// The generation whose machine code MMQ carries beside a lower floor (RTX 30
+/// and 40 cards; see where the MMQ library is built).
+const MMQ_ALSO_FOR_CONSUMER_AMPERE: usize = 86;
+
 fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=build.rs");
     // SwarmLLM patch: every header under src/ is WATCHED by the kernel cache
@@ -105,6 +109,24 @@ fn main() -> Result<()> {
     // then run the floor's PTX under the Blackwell host configuration: wrong
     // tiles, no error. On PTX alone both sides read 80 and agree; the cost is
     // the driver compiling MMQ once (7-9 s a weight type).
+    //
+    // SwarmLLM patch (#147, 2026-11-29): except 8.6, where the floor is below
+    // it. ptxas gives llama.cpp's Q4_K tile kernel (`mul_mat_q<Q4_K, 128>`) 255
+    // registers and an 80-byte stack for sm_80, and 221 with no stack for sm_86
+    // or sm_89 (CUDA 13.0 here; the release's 12.8 sm_80 code spills the same),
+    // and an 8.x card runs the HIGHEST machine code at or below it: every
+    // RTX 30 and 40 card ran the spilling sm_80 code. Release .318 on an RTX
+    // 3070 Laptop: that kernel 2.10 ms a launch against 1.61, and a 1,812-token
+    // prompt's first token 0.92-0.93 s against 0.78-0.79 for a local build of
+    // the same code (MMQ was the whole kernel-time difference). One generation
+    // covers 8.6-8.9; the host side then reads 860 where it read 800, and no
+    // MMQ decision sits between them (both take the Ampere tables). llama.cpp's
+    // own CUDA builds carry 86-real beside 80, as `release.yml` builds its
+    // backend. `examples/check_card_machine_code.sh` fails a release without it.
+    if compute_cap < MMQ_ALSO_FOR_CONSUMER_AMPERE {
+        let cap = MMQ_ALSO_FOR_CONSUMER_AMPERE;
+        mmq_builder = mmq_builder.arg(&format!("-gencode=arch=compute_{cap},code=sm_{cap}"));
+    }
     for include in &mmq_includes {
         mmq_builder = mmq_builder.arg(include);
     }

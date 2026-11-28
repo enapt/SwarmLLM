@@ -3015,6 +3015,13 @@ submission COUNT, not bandwidth".
    of a step but not the kernels' durations: compare kernel sums, never traced step times. First
    reading (2026-10-19, FUTURE_WORK #309): TinyLlama 3501 µs of kernels a step against 2912, of which
    decode attention 778 against 173 — the matvecs were faster than llama.cpp's.
+3e'. **The RELEASE is slower than a local build of the same code?** (2026-11-29, #147) Run three binaries in one
+   sitting — the published one, a local build of its commit (an old one in `~/swarmllm-gate/deep/*/` will do: check
+   `--version` and the commit times), the current one — so code and build separate (`deep/fr/ttft3_1129.sh`). Then
+   both under nsys with the same asks and sum kernel time BY NAME (`deep/fr/kprof_1129.sh`; group launches by grid
+   and `registersPerThread` from the sqlite's `CUPTI_ACTIVITY_KIND_KERNEL`), and read the slow kernel's
+   `cuobjdump -res-usage` in each binary (REG / STACK by `arch = sm_NN`; the release builds at the 80 floor). To ask
+   ptxas directly, compile the one vendored `.cu` per arch with the build script's flags (~23 s each).
 3f. **Is a forward HOST- or CARD-bound?** Time the card's busy span inside each forward and set it
    beside the forward's untraced wall time — never reason from "what the weights' read leaves over"
    (the drafter's call was blamed on graph recording that way, and was card-bound, 2026-11-01). Rig:

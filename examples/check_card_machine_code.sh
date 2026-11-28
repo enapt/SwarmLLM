@@ -39,6 +39,10 @@ for lib in "${libs[@]}"; do
       # for Blackwell while a 12.1 card runs the floor's PTX (candle-kernels/build.rs).
       case " $elf " in *" sm_$floor "*) ;; *) echo "  MISSING machine code for sm_$floor"; failed=1 ;; esac
       case " $elf " in *" sm_12"*) echo "  carries 12.x machine code — unsafe for MMQ, see candle-kernels/build.rs"; failed=1 ;; esac
+      # And 8.6's below an 8.6 floor: sm_80's tile kernels spill, and RTX 30/40 cards ran them (#147).
+      if [ "$floor" -lt 86 ]; then
+        case " $elf " in *" sm_86 "*) ;; *) echo "  MISSING machine code for sm_86 (RTX 30/40 cards run sm_80's spilling tiles)"; failed=1 ;; esac
+      fi
       ;;
     *)
       for cap in $floor $(echo "$also" | tr ',;' '  '); do

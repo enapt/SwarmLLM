@@ -90,6 +90,10 @@ Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows — fewer where
 
 → `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ", § "A few rows: the line per type and size, inside a capture too", § "2-8 rows of a Q8_0 weight: one tensor-core kernel", § "4-24 rows of a large Q4_K weight", § "Q5_K on the same kernel", § "Q6_K: aligned windows over 210-byte blocks", § "17-24 rows: two stages, the next issued early"
 
+**MMQ's library carries 8.6 machine code beside a lower floor** (#147, 2026-11-29; `MMQ_ALSO_FOR_CONSUMER_AMPERE`, candle-kernels `build.rs`): sm_80's tile kernels spill (Q4_K 128-wide: 255 registers + 80-byte stack vs 221, none, at sm_86/89), and RTX 30/40 cards ran them — the release read prompts ~15% slower than a local build. Never drop it; never add 12.x (above). `check_card_machine_code.sh` fails a release without it. A slower RELEASE than local build of the same code: nsys kernel sums by name, then `cuobjdump -res-usage` by arch.
+
+→ `docs/invariants/inference.md` § "MMQ carries 8.6 machine code beside a lower floor"
+
 ## A prompt pass on the card multiplies quantized weights on the tensor cores (2026-09-29)
 
 Where MMQ does not run: ≥ 64 rows go to `mul_mat_via_f16_cublas`; decode never reaches it. `prefill_pacer::CARD_CHUNK_TOKENS` (512) via `prompt_chunk_ceiling`, the ONE answer. A/B `SWARMLLM_QMATMUL_CUBLAS=0`. Accumulates in f16 (#147) except weights llama.cpp marks `GGML_PREC_F32`: **`ModelArch::accumulates_outputs_in_f32`** (GLM-4's attention output + FFN down), marked ONCE after load by `layers::accumulate_output_projections_in_f32`; a new arch's marks are read off llama.cpp. `SWARMLLM_QMATMUL_CUBLAS_ACC=32` = all f32; `SWARMLLM_F32_MARKS=0` = no marks. Judge replies against llama.cpp, never byte-equality.

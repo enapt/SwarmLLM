@@ -4545,6 +4545,24 @@ reads (D4 / DS4 / D2S6). Below 8 rows llama.cpp keeps its vector kernel (MMVQ) f
   floor's PTX under the Blackwell tile configuration. On PTX alone both sides read 80. CI fails a
   build whose libraries lack the code, or whose MMQ carries 12.x code
   (`examples/check_card_machine_code.sh`; guard `extra_machine_code_is_built_the_same_way_everywhere`).
+- **MMQ carries 8.6 machine code beside a lower floor** (2026-11-29, #147;
+  `MMQ_ALSO_FOR_CONSUMER_AMPERE` in candle-kernels' `build.rs`): ptxas gives
+  `mul_mat_q<Q4_K, 128>` 255 registers and an 80-byte stack for sm_80, and 221
+  with no stack for sm_86 or sm_89 (one type file compiled per arch, nvcc 13.0,
+  23 s each; the released .318's 12.8 sm_80 code reads 255/80 too, `cuobjdump
+  -res-usage`). An 8.x card runs the HIGHEST machine code at or below it, so
+  every RTX 30/40 card ran the spilling code. Found from the README's card
+  reading (1,670-1,780 tok/s through the API against llama.cpp's 2,220): the
+  published .318 read a 1,812-token prompt to its first token in 0.92-0.93 s,
+  a LOCAL build of the same code (8.6 floor) in 0.78-0.79, three rounds,
+  `~/swarmllm-gate/deep/fr/ttft3_1129.sh`; nsys kernel sums by name
+  (`kprof_1129.sh`) put the whole 294 ms of extra card time over two asks in
+  MMQ — the grid-592 Q4_K launch 2.10 ms against 1.61, the grid-112 one 0.77
+  against 0.60; flash attention spills alike at both targets and MoE not at
+  all, so they keep the floor. The host side then reads 860 where it read 800
+  and no MMQ decision lies between them (Ampere tables either way, also for a
+  newer card on the floor's PTX). `check_card_machine_code.sh` fails a release
+  whose MMQ lacks it.
 - ⛔ **The library carries its floor's PTX** (`build.rs` `ptx_beside`, beside the MoE library):
   cudaforge's `build_lib` compiles `code=sm_NN` alone, machine code runs only within its major
   version, and a release is built at 80 — so a Hopper or Blackwell card, which

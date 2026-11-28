@@ -696,6 +696,32 @@ fn extra_machine_code_is_built_the_same_way_everywhere() {
         !kernels.contains("mmq_builder = mmq_builder.arg(&gencode)") && !kernels.contains("mmq_builder = mmq_builder.arg(gencode)"),
         "candle-kernels/build.rs hands MMQ the extra machine code — unsafe until its host check is patched (#326)"
     );
+    // ...but 8.6's beside a lower floor, never 12.x's: sm_80's tile kernels spill, and RTX 30/40
+    // cards ran them (#147, 2026-11-29). `check_card_machine_code.sh` checks the built library.
+    let pin = "const MMQ_ALSO_FOR_CONSUMER_AMPERE: usize = ";
+    let cap: usize = kernels
+        .split(pin)
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| {
+            panic!("candle-kernels/build.rs: no `{pin}…;` — MMQ lost its 8.6 machine code (#147)")
+        });
+    assert!(
+        (86..100).contains(&cap),
+        "MMQ_ALSO_FOR_CONSUMER_AMPERE = {cap}: 8.6-8.9 only (12.x is unsafe for MMQ, #326)"
+    );
+    let gate = "if compute_cap < MMQ_ALSO_FOR_CONSUMER_AMPERE {";
+    let handed = kernels.find(gate).and_then(|at| {
+        let open = at + gate.len() - 1;
+        let close = closing_brace(kernels.as_bytes(), open)?;
+        Some(kernels[open..close].contains("mmq_builder = mmq_builder.arg("))
+    });
+    assert_eq!(
+        handed,
+        Some(true),
+        "candle-kernels/build.rs no longer hands MMQ the 8.6 machine code under `{gate}` (#147)"
+    );
 }
 
 #[test]
