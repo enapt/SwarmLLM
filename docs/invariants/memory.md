@@ -5720,7 +5720,11 @@ polled after every reply): its 14B re-placed whole with 5 of 48 layers on the ca
 went, 7,572 MB of the card stood free, and for ten minutes the copy served a split's far half at 2.0-2.7 s an answer
 against 32-56 ms, every reply ~2 tokens a second, until a later load happened to place it again (25, then 40 layers).
 Now `moves_for_a_card_split` also moves a split where the respawn's own split of the asked range puts at least half
-the layers on the card AND at least twice the card layers it runs now (`PromotionInputs::card_layers_now`):
+the layers on the card AND at least twice the card layers it runs now (`PromotionInputs::card_layers_now`, read
+by `WorkerHandle::split_card_layers` over EVERY range it holds, as `layers_on_card` counts them — the release review
+of 2026-11-29 found it read off the spawn's split alone, so a worker grown later, 13 of 28 at spawn plus 6 card layers
+grown, could be retired for a split of 26 that only looked like a doubling; the test
+`a_workers_card_layers_count_every_range_as_it_was_placed` pins both counts):
 doubling, so a reload is never paid for a few layers — the reason the rule above kept splits whole. The worker's own
 card share is counted as given back (`promotion_weighed` adds `own_card_mb` to the room `partial_gpu_layers` is asked
 with, since `split_against` takes every committed megabyte off, the worker's included — 0 for one wholly on the

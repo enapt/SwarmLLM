@@ -2704,6 +2704,23 @@ impl WorkerHandle {
             .unwrap_or(0)
     }
 
+    /// For a worker running a card/processor split: its card layers
+    /// ([`Self::layers_on_card`]) and the layers it holds, every range counted
+    /// alike — what promotion weighs a split against (#461 (3)); `None` for a
+    /// worker with no split. Read off the spawn's split alone, a range grown
+    /// later went uncounted and a split could be retired for a few layers
+    /// (release review, 2026-11-29).
+    fn split_card_layers(&self) -> Option<(usize, usize)> {
+        self.card_split
+            .filter(|_| self.placed_on_cpu_because.is_none())?;
+        let width: u32 = self
+            .charged_segments
+            .lock()
+            .map(|v| v.iter().map(|c| c.range.1.saturating_sub(c.range.0)).sum())
+            .unwrap_or(0);
+        Some((self.layers_on_card() as usize, width as usize))
+    }
+
     /// **The single answer to "is this worker in use?"** — a response in flight,
     /// OR a request's conversation cache it holds between two forwards.
     ///
@@ -8192,14 +8209,8 @@ impl ModelProcessPool {
             reclaimable_mb: 0,
             split_by_the_load: handle.split_by_the_load,
             wholly_on_the_processor: handle.placed_on_cpu_because.is_some(),
-            card_layers_now: handle
-                .card_split
-                .filter(|_| handle.placed_on_cpu_because.is_none())
-                .map_or(0, |split| split.card_share().0),
-            card_layers_of: handle
-                .card_split
-                .filter(|_| handle.placed_on_cpu_because.is_none())
-                .map_or(0, |split| split.card_share().1),
+            card_layers_now: handle.split_card_layers().map_or(0, |(now, _)| now),
+            card_layers_of: handle.split_card_layers().map_or(0, |(_, of)| of),
             splits_move_for_splits: split_moves_for_a_split(),
             split_would_place: None,
             promotion_missed: handle.promotion_missed,
@@ -12574,10 +12585,7 @@ impl ModelProcessPool {
             }
             Some(handle) => {
                 handle.note_handed_out();
-                card_layers_retired = handle
-                    .card_split
-                    .filter(|_| handle.placed_on_cpu_because.is_none())
-                    .map(|split| split.card_share().0);
+                card_layers_retired = handle.split_card_layers().map(|(now, _)| now);
                 if guest || !self.worker_should_return_to_gpu(model_id, &handle, segment, requester)
                 {
                     // Another task spawned it while this one waited. Hand it
@@ -22045,6 +22053,10 @@ mod tests {
             }),
         );
         assert_eq!(h.layers_on_card(), 13 + 4 + 2);
+        // And promotion weighs the same count (release review 2026-11-29):
+        // the spawn's split alone said 13 of 28, so a fresh split of 26 card
+        // layers "doubled" it and the worker was retired for 7 more.
+        assert_eq!(h.split_card_layers(), Some((19, 40)));
         p.workers.insert(m.clone(), h);
         assert_eq!(
             p.card_share_for_planning(&m, Requester::Swarm),
