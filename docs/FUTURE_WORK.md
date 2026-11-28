@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #515**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #520**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3172,6 +3172,26 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #519 — Flash attention for 256-wide heads may spill in the release's 8.0 image on RTX 30 and 40 cards
+`P2` · speed / card · **OPEN** — 2026-11-29 · history: none (a machine-code audit of the published v0.3.318)
+
+The release builds the card kernels for compute 8.0 plus its PTX, and an RTX 30/40 card (8.6/8.9) runs the 8.0 image.
+#147 found MMQ spilling there and built it for 8.6 too. A `cuobjdump -res-usage` audit of the published v0.3.318
+against a local 8.6 build (2026-11-29; table in the night's scratchpad, method in the commit below) found one more
+gap on the hot path: candle's `flash_fwd_kernel` for head dim 256 — Gemma 2/3, Gemma 4's windowed layers, Qwen 3.5's
+attention layers (`docs/invariants/inference.md` § "A windowed layer is charged as its window") — at 255 registers
+with 416 / 328 / 320 bytes of stack in the 8.0 image against 152 / 120 / 120 at 8.6 (the 128x64 and 64x64 tiles), and
+three `flash_attn_ext_vec` variants (head 64) with 48-80 bytes against none. The 512-wide heads spill alike at both.
+⚠ This conflicts with #147's note that "flash attention spills alike at both targets" (`docs/invariants/inference.md`,
+the MMQ section), read off the 9B Qwen 3.5 whose nsys sums put ALL the extra card time in MMQ — one attention layer in
+four there. Next: re-read both images' `-res-usage` (the local build's flags may differ), then time a prompt read on a
+model whose every layer is 256-wide (Gemma 2 2B, a reference model) with the published binary against a local 8.6
+build, `kprof_1129.sh`'s nsys sums by kernel name. Only if flash time moves: the one-line `if compute_cap < 86` in
+`vendor/candle-flash-attn/build.rs` beside `machine_code_also()`, as `candle-kernels/build.rs` does for MMQ, plus
+`check_card_machine_code.sh` — weighed against the cold flash cell's ~56 min in the release build (`release.yml`).
+Prior art: llama.cpp's default CUDA architectures (`ggml/src/ggml-cuda/CMakeLists.txt`) are `75-virtual 80-virtual 86-real`, plus `89-real` from CUDA 11.8: real machine code for the consumer cards, PTX for the rest.
+
 
 Local GPU decode runs at ~97% of llama.cpp (`docs/plans/local_decode_submissions.md`); what
 is left is prompt reading, the processor half of a hybrid, and MoE placement —
@@ -8057,6 +8077,16 @@ chunk, without breaking the OpenAI/Anthropic wire shapes.
 
 ### Dashboard and first-hour experience
 
+#### #517 — A new computer's first two parts come from ONE peer at 1.25 MB/s, so it cannot use the swarm for minutes
+`P2` · first-hour · **OPEN** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)
+
+A computer has others run its requests only once it shares `PARTS_TO_USE_THE_SWARM` (2) parts (`swarm_use`), 512 MB each. First-run setup's test-model download is an opt-in checkbox, UNCHECKED by default (`index.html` `setup-reference-model`, `setup.js` ~473), so for most new users those parts come from the auto pass — which takes a part from a peer whenever any holds it (`auto_manage/download.rs` ~281, `has_peer_holders`), and a peer in the default `ContributionMode::Minimal` serves at 10 Mbps for the whole node (`config/node.rs::shard_upload_mbps`). One part is then ~7 min, both ~7-14 (arithmetic, UNMEASURED); from the origin, about a minute. #515 removed the 0-5 min wait before that pass; this is the larger wait after it. The owner's own dashboard download already goes straight to the origin (night log 11-28 15:4xZ), so only the newcomer who picks nothing pays it. Next: MEASURE on a node with disk room (Proxmox; this machine sits under the 10% reserve and fetches nothing, gotcha #1143) — install to two parts held, peer-first as built — then: below the gate, take a part from the origin where `can_fetch_shard_from_origin` says the origin's upload is the canonical one, or race the two. Prior art: Windows Delivery Optimization downloads from the HTTP source and peers in parallel and trims the HTTP share only once peers reach a target speed measured every few minutes — by default with no delay before HTTP, and HTTP closed once peers clear 20 MB/s ("Minimum background QoS"; Delivery Optimization reference); BitTorrent web seeds (BEP 19) are a permanently unchoked HTTP seed, asked one large range at a time, never per piece. HuggingFace allows 3,000 `/resolve/` requests per 5 min per anonymous IP (hub docs, "Rate limits") — one range a part keeps a newcomer far under it. Not: lifting the 10 Mbps default — that is the serving owner's connection. **Measured once (2026-11-29, #518's rig, a fresh install on this machine against the real swarm):** both parts came from ONE peer (`99aafc41`, a computer holding 506 parts, not the live node beside it), 594 MB each in 60-63 s side by side, ~10 MB/s — so on today's swarm the wait was about a minute, not 7-14; a newcomer that meets only `Minimal` peers still pays the arithmetic, which this one run did not test.
+
+#### #516 — A split's first peer, and every peer of a coordinator with no tokenizer, loads only when its forward arrives
+`P2` · first-hour / speed · **OPEN** — 2026-11-29 · history: none (code map, the night's first-hour track)
+
+A worker unloads after 5 idle minutes whoever it served (`prune::idle_secs_of`), and the swarm's traffic is sparse, so a request often meets cold workers (a load: 5.5-7.1 s for an 8B whole, `lifecycle.rs`). #263's up-front ask (`PromptAdmissionAsk`, bit 25) already overlaps the LATER hops' loads (`dispatch/prompt_admission.rs` loads after answering; Qwen3-30B over 3 peers went from 73 s of loads end to end to overlapped). Three paths it does not cover, from the code only (UNMEASURED): (1) the peer running the pass's FIRST segment is never asked (`prompt_admission::peers_to_ask` — "the forward answers just as early", true for admission, not for a load: the first forward leaves only after the asks are answered, so that peer's load starts after the ask round trip); (2) a coordinator with no tokenizer for the model (`prompt_chunks::tokenize_prompt` → `None`, likely on a computer holding none of the model's parts) skips the whole ask, so every hop loads when its forward arrives — in series; (3) the whole-model hand-off (`remote_generate`) sends no ask. Next: MEASURE first — one request to a cold 2-hop chain from a computer with and without the model's header, the peers' `node.log` load lines against the request's timeline — then (1) is one line, (2) needs an ask that carries no token count (a gated variant; check `weigh_peer_prompt` with 0 tokens first). Prior art: Petals keeps servers' blocks resident (no cold path at all); Ollama and LM Studio load at the first request. Not: keeping workers warm for the swarm — the memory is the owner's.
+
 #### #62 — The Network map is blank on a node that has not served across regions
 `P3` · ux · **PARTIAL** — 2026-09-13 · history: archive row #62 and § "The Network map is blank on a node that has not served across regions"
 
@@ -8991,6 +9021,10 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-11-29** (#518, #515)
+- #518 — `P1` — **A new computer could not get the parts it needs to use the swarm.** Other computers run a computer's requests only once it shares `PARTS_TO_USE_THE_SWARM` (2) parts, and the rules that choose a fetch — the replica target, the download ring, the use rule that gives back a model nobody runs — were written for computers that already share. On the real swarm a fresh install fetched NO part in 400 s, twice (2026-11-29: 140 parts off its ring place, 69 parts of models nobody runs that prune would give back, 29 at their target); a code map found no path that gives it the two, and the refusal's hint promised Auto-Download would. Fixed: a computer short of the gate fetches exactly its shortfall in one cycle past those rules (`SharedState::parts_short_of_using_the_swarm`, `ShardCandidate::to_use_the_swarm`), and prune never takes a computer under it (`KEPT_TO_USE_THE_SWARM`, counting down within a pass; not at urgent disk pressure). Prior art: BitTorrent's optimistic unchoke (Cohen 2003 § 3.4 — a newcomer is handed its first pieces so it can reciprocate), Bitswap's zero starting debt. Measured on the real swarm (2026-11-29, fresh data dir, the dev binary): refused at +69 s, two parts chosen at +190 s and landed at +257 s, the live node allowed it at +261 s and its own count followed at the next health round (+289 s); nine prune passes gave back nothing. A review of the change added: no fetch past prune's question at urgent pressure, a pending part kept for the shortfall, withheld copies not counted, and the room check stopping at the gate. Evidence: `docs/invariants/memory.md` § "A computer short of the parts it needs to use the swarm".
+- #515 — `P2` — **A new computer waited out a per-computer delay of up to five minutes before it fetched its first model parts.** The auto-manage loop's first pass waits a phase offset (BLAKE3(node id) % interval, 0-299 s, 150 s on average) so a fleet restarting after an update does not fetch at once; a new install holds no parts, so it cannot use the swarm (`PARTS_TO_USE_THE_SWARM`) until that pass runs, and the catch-up wake-up inside the offset ran repairs only. Fixed: no offset below `PARTS_TO_USE_THE_SWARM` parts on DISK (`manager::phase_offset_secs`, `auto_manage::parts_on_disk`, read once at the loop's start); a computer sharing parts keeps its offset. A/B `SWARMLLM_NEWCOMER_OFFSET=1`. Prior art: jitter spreads synchronized periodic work (AWS "Exponential Backoff And Jitter", Kubernetes resync), never a new member's first sync (BitTorrent asks at the first handshake). Evidence: `docs/invariants/memory.md` § "A computer that cannot use the swarm yet runs its first download pass at once".
 
 **Closed 2026-11-28** (#510, #513, #514)
 - #510 — `P2` — **A split's far card computed every row of a guess tree, the ones the walk had already left too.** Built for v0.3.317 (the far gets the rows' tokens and the walk's anchor, compacts the live rows, sentinel draws for the dead, feature bit 49), the parted-walk fix in v0.3.318. Measured on the real link with .318 at both ends (2026-11-28, the 14B flowing to AU's 3060): prose 24.4 against 19.1 tok/s, code 55.1 against 42.2 (+28% / +31%), the far's own time an answer 32-56 ms against 79-147. History: archive § "#510".

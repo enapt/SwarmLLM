@@ -165,6 +165,13 @@ impl AutoShardManager {
 
         // Build consistent hash ring ONCE for the entire evaluation cycle.
         let hash_ring = self.download_ring(local_node_id, pool_size);
+        // A computer sharing too few parts to use the swarm is offered parts
+        // the replica target and the ring would skip (#518): those rules spread
+        // the copies of a swarm whose members already share, and left a new
+        // install with nothing it was allowed to fetch — none of its first 400 s
+        // on the real swarm (2026-11-29). `select_within_budget` takes only as
+        // many as it is short.
+        let short_of_the_swarm = self.shared_state.parts_short_of_using_the_swarm();
 
         for manifest in registry.models() {
             // Never acquire a backup-copy model (`<model>.FULLBACKUP`). Even if a
@@ -531,6 +538,7 @@ impl AutoShardManager {
                     );
                     continue;
                 }
+                let mut only_to_use_the_swarm = false;
                 if holder_count >= target_replicas
                     && !in_configured_range
                     && !carried_part
@@ -539,14 +547,17 @@ impl AutoShardManager {
                     && !card_run_part
                     && !drafter_part
                 {
-                    tracing::debug!(
-                        model = %manifest.id,
-                        shard = shard.index,
-                        holders = holder_count,
-                        target = target_replicas,
-                        "Skipping shard — replica target met"
-                    );
-                    continue;
+                    if short_of_the_swarm == 0 {
+                        tracing::debug!(
+                            model = %manifest.id,
+                            shard = shard.index,
+                            holders = holder_count,
+                            target = target_replicas,
+                            "Skipping shard — replica target met"
+                        );
+                        continue;
+                    }
+                    only_to_use_the_swarm = true;
                 }
 
                 // Consistent hash ring deduplication: use the pre-built ring to
@@ -587,13 +598,16 @@ impl AutoShardManager {
                             .unwrap_or(false)
                     });
                     if !i_am_assigned {
-                        tracing::debug!(
-                            model = %manifest.id,
-                            shard = shard.index,
-                            replicas_needed,
-                            "Skipping shard — not assigned on consistent hash ring"
-                        );
-                        continue;
+                        if short_of_the_swarm == 0 {
+                            tracing::debug!(
+                                model = %manifest.id,
+                                shard = shard.index,
+                                replicas_needed,
+                                "Skipping shard — not assigned on consistent hash ring"
+                            );
+                            continue;
+                        }
+                        only_to_use_the_swarm = true;
                     }
                 }
 
@@ -839,6 +853,7 @@ impl AutoShardManager {
                     holder_count,
                     score,
                     asks_room,
+                    to_use_the_swarm: only_to_use_the_swarm,
                 });
             }
         }
@@ -907,7 +922,12 @@ impl AutoShardManager {
         // Moderate: 1-2 based on peer count (original behavior)
         // Maximum: 2-4 for aggressive seeding
         let peers = self.shared_state.peer_registry.len();
-        let per_cycle_cap = match self.shared_state.contribution() {
+        // The parts this computer still needs to use the swarm (#518): taken
+        // first in this cycle whatever the replica target, the ring or the use
+        // rule say (prune keeps them, `shares_only_what_it_needs_to_use_the_swarm`),
+        // all in one cycle, and never more of them.
+        let mut short_of_the_swarm = self.shared_state.parts_short_of_using_the_swarm();
+        let per_cycle_cap = short_of_the_swarm.max(match self.shared_state.contribution() {
             swarmllm_types::ContributionMode::Minimal => 1,
             swarmllm_types::ContributionMode::Moderate => {
                 if peers < 5 {
@@ -923,7 +943,7 @@ impl AutoShardManager {
                     4
                 }
             }
-        };
+        });
 
         // Track which specific shards are currently downloading so we don't
         // start a duplicate. We check per-shard progress, NOT per-model -- otherwise
@@ -1030,6 +1050,9 @@ impl AutoShardManager {
                             );
                             continue;
                         }
+                        if candidate.to_use_the_swarm && short_of_the_swarm == 0 {
+                            continue;
+                        }
                         if reason == Some(RoomFor::Hole)
                             && candidate.shard_size_bytes > budget_bytes
                             && could_ever_hold(candidate.shard_size_bytes, report)
@@ -1041,7 +1064,17 @@ impl AutoShardManager {
                                 .reading
                                 .with_added(chosen_bytes.saturating_add(candidate.shard_size_bytes))
                                 .pressure();
-                            if self.would_shed_once_fetched(candidate, pressure_after, &shard_pins)
+                            // Past prune's question only where its keep rule
+                            // holds (not at urgent pressure): a part prune
+                            // could still shed would be fetched again (#795).
+                            let for_the_swarm = short_of_the_swarm > 0
+                                && pressure_after <= super::prune::PRESSURE_URGENT;
+                            if !for_the_swarm
+                                && self.would_shed_once_fetched(
+                                    candidate,
+                                    pressure_after,
+                                    &shard_pins,
+                                )
                             {
                                 tracing::debug!(
                                     model = %candidate.model_id,
@@ -1051,6 +1084,17 @@ impl AutoShardManager {
                                     "Not fetching a part prune would delete again once it landed"
                                 );
                                 continue;
+                            }
+                            if short_of_the_swarm > 0 {
+                                short_of_the_swarm -= 1;
+                                tracing::info!(
+                                    model = %candidate.model_id,
+                                    shard = candidate.shard_index,
+                                    holders = candidate.holder_count,
+                                    still_short = short_of_the_swarm,
+                                    "AutoShardManager: fetching a part so this computer shares \
+                                     enough to use the swarm"
+                                );
                             }
                             budget_bytes -= candidate.shard_size_bytes;
                             chosen_bytes = chosen_bytes.saturating_add(candidate.shard_size_bytes);
@@ -1600,7 +1644,8 @@ mod fetch_what_prune_keeps {
     use std::sync::Arc;
 
     use super::super::test_support::{
-        make_test_manager_with_config, register_manifest_with_sized_shards, write_sparse_shards,
+        make_test_manager_with_config, newcomer_with_config, register_manifest_with_sized_shards,
+        write_sparse_shards,
     };
     use super::super::{DiskSpace, StorageReading};
     use super::{AutoShardManager, BudgetReport};
@@ -2465,6 +2510,164 @@ mod fetch_what_prune_keeps {
     /// re-checks the replica count, which kept any part three computers or
     /// fewer held (pre-release review, 2026-10-15). A model asked for keeps
     /// its only copy here.
+    /// A new install of [`model_nobody_runs`]'s model: this node holds none of
+    /// it and has announced nothing, the model is trusted for the download
+    /// pass, and every rule that spreads copies turns each of its parts down —
+    /// parts 1 and 2 are at the replica target or off this node's place on the
+    /// ring, and nobody runs the model, so prune would give any part back.
+    fn newcomer_beside_a_model_nobody_runs() -> (Arc<SharedState>, AutoShardManager, ModelId) {
+        let (state, manager) = newcomer_with_config(Config::default());
+        state.models.auto_manage_default_model_cap.store(0, Relaxed);
+        let mid = model_nobody_runs(&state, &manager, "old-coder-q4", 15);
+        let local = state.identity.node_id().clone();
+        let part0 = ShardId {
+            model_id: mid.clone(),
+            index: 0,
+        };
+        state.model_registry.remove_shard_holder(&part0, &local);
+        std::fs::remove_file(
+            crate::model::shard::model_dir(&state.config.node.data_dir, &mid.0)
+                .join(crate::model::shard::shard_filename(0)),
+        )
+        .unwrap();
+        let mut trust = crate::types::ModelTrustInfo::new_discovered();
+        trust.trust_level = crate::types::ModelTrustLevel::DemandVerified;
+        state.models.model_trust.insert(mid.clone(), trust);
+        (state, manager, mid)
+    }
+
+    /// **A new install fetches the parts it needs to use the swarm** (#518).
+    /// Other computers run a computer's requests only once it shares
+    /// `PARTS_TO_USE_THE_SWARM` parts, and the rules that spread copies — the
+    /// replica target, the ring, the use rule — were written for computers
+    /// that already share: on the real swarm a new install fetched nothing in
+    /// its first 400 s (2026-11-29). It takes exactly the parts it is short,
+    /// all in one cycle though the cycle takes one part (`Minimal`), and none
+    /// once it has them; a computer that shares more takes none of these.
+    #[test]
+    fn a_new_install_fetches_the_parts_it_needs_to_use_the_swarm() {
+        use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
+        let (state, manager, mid) = newcomer_beside_a_model_nobody_runs();
+        // No origin to check, so no upload to settle first
+        // (`canonical_allows_acquisition`): its parts come from the peers.
+        state.models.hf_sources.remove(&mid);
+        assert_eq!(
+            state.parts_short_of_using_the_swarm(),
+            PARTS_TO_USE_THE_SWARM
+        );
+        let chosen = fetched(&manager, &state, 0);
+        assert_eq!(
+            chosen.len(),
+            PARTS_TO_USE_THE_SWARM,
+            "every part it is short, in one cycle: {chosen:?}"
+        );
+        assert!(chosen.iter().all(|(m, _)| *m == mid), "{chosen:?}");
+
+        state.announces_parts_for_the_swarm_use_gate(PARTS_TO_USE_THE_SWARM + 1);
+        assert!(
+            fetched(&manager, &state, 0).is_empty(),
+            "control: a computer that shares more is turned down by those rules"
+        );
+        state.models.own_shard_announce.store(None);
+
+        let local = state.identity.node_id().clone();
+        for (_, index) in &chosen {
+            state.model_registry.record_shard_holder(
+                ShardId {
+                    model_id: mid.clone(),
+                    index: *index,
+                },
+                local.clone(),
+            );
+        }
+        write_sparse_shards(&state, &mid, chosen.iter().map(|(_, i)| *i), PART);
+        assert_eq!(state.parts_short_of_using_the_swarm(), 0);
+        assert!(
+            fetched(&manager, &state, 1_000).is_empty(),
+            "landed, not yet announced: nothing fetched twice"
+        );
+        // A copy withheld as another upload is credited nothing by the peers,
+        // so it does not count here either (review, 2026-11-29).
+        state.model_registry.set_model_withheld(&mid, true);
+        assert_eq!(
+            state.parts_short_of_using_the_swarm(),
+            PARTS_TO_USE_THE_SWARM
+        );
+    }
+
+    /// **And keeps them** (#518): prune asks the same predicate, so a part a
+    /// new install fetched to use the swarm is never given back while it shares
+    /// no more than it needs — the use rule, which gives back a model nobody
+    /// runs however few hold it, included — but is at urgent disk pressure (the
+    /// disk is the owner's), and once it shares more.
+    #[test]
+    fn the_parts_a_computer_needs_to_use_the_swarm_are_kept() {
+        use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
+        let (state, manager, mid) = newcomer_beside_a_model_nobody_runs();
+        let local = state.identity.node_id().clone();
+        let part = |index| ShardId {
+            model_id: mid.clone(),
+            index,
+        };
+        let shed = |pressure| {
+            manager.would_shed_copy(&part(0), std::slice::from_ref(&local), pressure, &[])
+        };
+        state
+            .model_registry
+            .record_shard_holder(part(0), local.clone());
+        assert!(!shed(0.0), "its one part is all it shares");
+        assert!(
+            shed(0.99),
+            "at urgent disk pressure the disk is the owner's"
+        );
+        state
+            .model_registry
+            .record_shard_holder(part(1), local.clone());
+        assert!(
+            !shed(0.0),
+            "{PARTS_TO_USE_THE_SWARM} parts: still all it needs"
+        );
+        state
+            .model_registry
+            .record_shard_holder(part(2), local.clone());
+        assert!(shed(0.0), "sharing more, the use rule gives the model back");
+    }
+
+    /// **A pass that gives back many parts stops at the parts the computer
+    /// needs to use the swarm** (#518), counting down as it goes: the
+    /// announcement the count reads moves only at the next health round.
+    #[tokio::test]
+    async fn prune_never_takes_a_computer_below_the_parts_it_needs_to_use_the_swarm() {
+        use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
+        let (state, manager, mid) = newcomer_beside_a_model_nobody_runs();
+        let local = state.identity.node_id().clone();
+        let indices: Vec<u32> = (0..3).collect();
+        for &index in &indices {
+            state.model_registry.record_shard_holder(
+                ShardId {
+                    model_id: mid.clone(),
+                    index,
+                },
+                local.clone(),
+            );
+        }
+        write_sparse_shards(&state, &mid, indices.iter().copied(), PART);
+        state.announces_parts_for_the_swarm_use_gate(indices.len());
+        manager.evaluate_and_prune().await;
+        let left = indices
+            .iter()
+            .filter(|&&index| {
+                crate::model::shard::model_dir(&state.config.node.data_dir, &mid.0)
+                    .join(crate::model::shard::shard_filename(index))
+                    .exists()
+            })
+            .count();
+        assert_eq!(
+            left, PARTS_TO_USE_THE_SWARM,
+            "three parts of a model nobody runs: one given back, the rest kept"
+        );
+    }
+
     #[tokio::test]
     async fn prune_gives_back_a_model_nobody_runs_however_few_hold_it() {
         let (state, manager) = manager_with(Config::default());
@@ -3151,6 +3354,7 @@ mod holes_first {
             holder_count: usize::from(!fills_a_hole),
             score: 1.0,
             asks_room: fills_a_hole.then_some(super::super::manager::RoomFor::Hole),
+            to_use_the_swarm: false,
         };
         let reading = StorageReading {
             max_storage_mb: 1_000,
@@ -3213,6 +3417,7 @@ mod holes_first {
         let scarce = ShardCandidate {
             holder_count: 1,
             asks_room: Some(RoomFor::Scarce),
+            to_use_the_swarm: false,
             ..candidate(&hole, 500 * MIB, false)
         };
         let chosen = manager.select_within_budget(vec![scarce, copy.clone()], &report);
@@ -3254,6 +3459,7 @@ mod holes_first {
             holder_count: 1,
             score: 1.0,
             asks_room: why,
+            to_use_the_swarm: false,
         };
         let hole = part("large", 500, Some(RoomFor::Hole));
         let held_once = part("small", 100, Some(RoomFor::Scarce));

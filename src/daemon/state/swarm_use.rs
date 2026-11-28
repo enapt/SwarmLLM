@@ -657,6 +657,57 @@ impl SharedState {
         }
     }
 
+    /// The parts this node counts toward [`PARTS_TO_USE_THE_SWARM`] for its own
+    /// downloads and prune (#518): the larger of what its peers credit it (its
+    /// last announcement) and what the registry says it holds of the
+    /// models it does not withhold ([`Self::parts_the_next_announcement_lists`]),
+    /// so a part that landed before the next announcement counts at once. Prune
+    /// counts down from this as it gives parts back in a pass, since the
+    /// announcement lags until the next health round; a second pass within that
+    /// round can read the old announcement and give back one more, which the
+    /// next download pass fetches again (review, 2026-11-29).
+    pub fn parts_toward_using_the_swarm(&self) -> usize {
+        // The announcement itself, not `parts_shared_here`: before the first
+        // one that falls back to the registry's whole credit, withheld copies
+        // included.
+        let announced = self
+            .models
+            .own_shard_announce
+            .load()
+            .as_ref()
+            .map_or(0, |announce| announce.shards.len());
+        announced.max(self.parts_the_next_announcement_lists())
+    }
+
+    /// What the registry credits this node with, on its own word, outside the
+    /// models it withholds as another upload — which its announcement leaves
+    /// out, so peers credit them nothing (`note_canonical_holding`). Counted,
+    /// a node holding one good part and one withheld copy fetched nothing and
+    /// stayed refused until the copy was replaced (review, 2026-11-29).
+    fn parts_the_next_announcement_lists(&self) -> usize {
+        let me = self.identity.node_id();
+        self.model_registry
+            .shards_for_node(me)
+            .into_iter()
+            .filter(|part| {
+                self.model_registry.holder_on_its_word(part, me)
+                    && !self.model_registry.model_is_withheld(&part.model_id)
+            })
+            .count()
+    }
+
+    /// How many more parts this node must share before other computers run its
+    /// requests — what the download pass fetches past the replica target, the
+    /// ring and the use rule, and prune never gives back (#518). A part being
+    /// written now counts as held, so a second pass does not fetch another in
+    /// its place.
+    pub fn parts_short_of_using_the_swarm(&self) -> usize {
+        PARTS_TO_USE_THE_SWARM.saturating_sub(
+            self.parts_toward_using_the_swarm()
+                .saturating_add(self.models.shard_download_claims.len()),
+        )
+    }
+
     /// This node's verdict as the dashboard shows it, in BOTH stats payloads
     /// (`GET /api/admin/stats` and the WebSocket tick): why chats cannot use
     /// other computers, and what lifts it.
@@ -733,11 +784,19 @@ impl SharedState {
     /// plan its work onto peers; the gate has tests of its own.
     #[cfg(test)]
     pub(crate) fn shares_enough_to_use_the_swarm(&self) {
+        self.announces_parts_for_the_swarm_use_gate(PARTS_TO_USE_THE_SWARM);
+    }
+
+    /// Test fixture: this node announced `parts` parts of a model nothing else
+    /// in the test knows — what the peers credit it, and so what its own
+    /// downloads and prune count toward the gate (#518).
+    #[cfg(test)]
+    pub(crate) fn announces_parts_for_the_swarm_use_gate(&self, parts: usize) {
         let model = crate::types::ModelId("shared-for-the-swarm-use-gate".into());
         let announce = crate::model::manifest::shard_announce(
             &self.model_registry,
             self.identity.node_id().clone(),
-            (0..PARTS_TO_USE_THE_SWARM as u32)
+            (0..parts as u32)
                 .map(|index| crate::types::ShardId {
                     model_id: model.clone(),
                     index,

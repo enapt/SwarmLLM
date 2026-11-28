@@ -43,7 +43,7 @@ fn recently_acquired_from(modified: std::io::Result<std::time::SystemTime>) -> b
 /// Relaxed: add a spare replica. Normal: no change. Eager: shed 1. Urgent: shed 2.
 const PRESSURE_RELAXED: f64 = 0.5;
 pub(super) const PRESSURE_NORMAL: f64 = 0.8;
-const PRESSURE_URGENT: f64 = 0.95;
+pub(super) const PRESSURE_URGENT: f64 = 0.95;
 
 /// Saturation factor for `contribution_auto`. When `holder_count >=
 /// SATURATION_FACTOR_AUTO * target_replicas`, the shard is over-replicated
@@ -257,6 +257,13 @@ const KEPT_NO_ORIGIN: &str =
 /// keeps a copy of each part until nobody has run it for the week.
 const KEPT_AS_THE_FIRST_COOLED_COPY: &str =
     "nobody ran its model lately, and this is the copy of the part the swarm keeps for the week";
+/// A part of a computer sharing no more than it needs to use the swarm
+/// (`SharedState::shares_only_what_it_needs_to_use_the_swarm`, #518): given
+/// back, it would cost the owner every model the swarm runs for them — and the
+/// download pass fetched it for that, past the replica target, the ring and
+/// the use rule. Not at urgent disk pressure: the disk is the owner's.
+const KEPT_TO_USE_THE_SWARM: &str =
+    "this computer shares no more parts than it needs for other computers to run its requests";
 
 /// How often prune says why it gave nothing back while a part asks for room,
 /// and the download pass repeats which part asks (`due_when_changed_or_every`).
@@ -1140,10 +1147,20 @@ impl AutoShardManager {
         // On a disk under its reserve, what goes pays that shortfall first
         // (`StorageBudget::room_a_give_back_makes`, #511).
         let (storage_budget, _, _) = super::storage_budget_now(&self.shared_state);
+        // And stops where the parts this computer needs to use the swarm begin
+        // (#518), as the loop below does, or a room was half made.
+        let may_give_back = if pressure_urgent {
+            usize::MAX
+        } else {
+            self.shared_state
+                .parts_toward_using_the_swarm()
+                .saturating_sub(crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM)
+        };
         let room_could_make = storage_budget.room_a_give_back_makes(room_this_pass_could_make(
             &prune_candidates,
             max_per_model,
             floor_for_room,
+            may_give_back,
         ));
         let room_completes = room_could_make >= room_bytes;
         if !room_completes && prune_candidates.iter().any(|c| c.to_make_room) {
@@ -1157,6 +1174,7 @@ impl AutoShardManager {
             );
         }
 
+        let mut shared_toward_the_swarm = self.shared_state.parts_toward_using_the_swarm();
         for candidate in &prune_candidates {
             let count = pruned_per_model
                 .get(&candidate.model_id)
@@ -1290,6 +1308,22 @@ impl AutoShardManager {
                 );
                 continue;
             }
+            // Asked again as each part goes (#518), counting down the parts
+            // given back above (the announcement the count reads moves only at
+            // the next health round), so a pass that sheds many never takes
+            // this computer below the parts it needs to use the swarm, whichever
+            // rule chose them — a model nobody runs included.
+            if fresh_pressure <= PRESSURE_URGENT
+                && shared_toward_the_swarm
+                    <= crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM
+            {
+                tracing::debug!(
+                    model = %candidate.model_id,
+                    shard = candidate.shard_index,
+                    "Skipping prune — {KEPT_TO_USE_THE_SWARM}"
+                );
+                continue;
+            }
 
             // Actually delete the shard file (`shard_path` names mmproj.gguf
             // for the image reader's sentinel index).
@@ -1321,6 +1355,7 @@ impl AutoShardManager {
                 index: candidate.shard_index,
             };
             registry.remove_shard_holder(&shard_id, &local_node_id);
+            shared_toward_the_swarm = shared_toward_the_swarm.saturating_sub(1);
             // S5: Stop providing this shard via DHT
             let _ = self
                 .network_tx
@@ -2127,6 +2162,22 @@ impl AutoShardManager {
                 return Some("the configured --shards range");
             }
         }
+        // The parts that let this computer use the swarm (#518), before the use
+        // rule below, which gives back a model nobody runs however few hold it:
+        // those are what a new install's tickets mostly are. A part not held
+        // here (the download pass asking) is not one — that pass takes its
+        // tickets on `parts_short_of_using_the_swarm` itself.
+        if pressure <= PRESSURE_URGENT
+            && self.shared_state.parts_toward_using_the_swarm()
+                <= crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM
+            && self
+                .shared_state
+                .model_registry
+                .shard_holders(shard_id)
+                .contains(local_node_id)
+        {
+            return Some(KEPT_TO_USE_THE_SWARM);
+        }
         // A model nobody runs is given back (#389 (d), #452,
         // `unused::unused_verdict`): not run here for the window it was
         // watched, served for another computer by no holder in the swarm in
@@ -2837,10 +2888,15 @@ pub(super) fn room_this_pass_could_make(
     candidates: &[PruneCandidate],
     max_per_model: u32,
     floor_for_room: usize,
+    may_give_back: usize,
 ) -> u64 {
     let mut per_model: std::collections::HashMap<&ModelId, u32> = std::collections::HashMap::new();
     let mut room = 0u64;
+    let mut given_back = 0usize;
     for candidate in candidates {
+        if given_back >= may_give_back {
+            break;
+        }
         let count = per_model.entry(&candidate.model_id).or_insert(0);
         if *count >= max_per_model && !candidate.nobody_runs && candidate.cooled.is_none() {
             continue;
@@ -2856,6 +2912,7 @@ pub(super) fn room_this_pass_could_make(
         };
         if goes {
             *count += 1;
+            given_back += 1;
             room = room.saturating_add(candidate.shard_size_bytes);
         }
     }
@@ -3620,23 +3677,23 @@ mod room_all_or_nothing_tests {
             copy("llama-70b", 63, 518, 3),
             copy("llama-70b", 70, 518, 3),
         ];
-        let made = room_this_pass_could_make(&seventy_b, 1, 2);
+        let made = room_this_pass_could_make(&seventy_b, 1, 2, usize::MAX);
         assert_eq!(made, 518 * MB, "one part of a model a pass");
         assert!(made < 1_539 * MB);
         assert_eq!(
-            room_this_pass_could_make(&seventy_b, 2, 2),
+            room_this_pass_could_make(&seventy_b, 2, 2, usize::MAX),
             1_036 * MB,
             "two under urgent pressure"
         );
         let mut spread = seventy_b.to_vec();
         spread.push(copy("qwen-14b", 3, 600, 4));
         assert_eq!(
-            room_this_pass_could_make(&spread, 1, 2),
+            room_this_pass_could_make(&spread, 1, 2, usize::MAX),
             1_118 * MB,
             "one from each model"
         );
         assert_eq!(
-            room_this_pass_could_make(&[copy("llama-70b", 72, 518, 2)], 1, 2),
+            room_this_pass_could_make(&[copy("llama-70b", 72, 518, 2)], 1, 2, usize::MAX),
             0,
             "at the room's floor of holders: it may not go"
         );
@@ -3655,7 +3712,10 @@ mod room_all_or_nothing_tests {
                 ..copy("old-coder", i, 400, 1)
             })
             .collect();
-        assert_eq!(room_this_pass_could_make(&unused, 1, 2), 1_200 * MB);
+        assert_eq!(
+            room_this_pass_could_make(&unused, 1, 2, usize::MAX),
+            1_200 * MB
+        );
         unused.push(PruneCandidate {
             to_make_room: false,
             ..copy("over-target", 0, 300, 5)
@@ -3665,7 +3725,10 @@ mod room_all_or_nothing_tests {
             shard_index: crate::types::MMPROJ_SHARD_INDEX,
             ..copy("vision", 0, 600, 5)
         });
-        assert_eq!(room_this_pass_could_make(&unused, 1, 2), 1_500 * MB);
+        assert_eq!(
+            room_this_pass_could_make(&unused, 1, 2, usize::MAX),
+            1_500 * MB
+        );
     }
 
     /// A cooled model's copies count toward the room with no floor and no
@@ -3695,9 +3758,16 @@ mod room_all_or_nothing_tests {
             kept("lately", 1, 900),
         ];
         assert_eq!(
-            room_this_pass_could_make(&candidates, 1, 2),
+            room_this_pass_could_make(&candidates, 1, 2, usize::MAX),
             (500 + 4 * 400 + 200) * MB,
             "every cooled copy, past the per-model limit and the room's floor"
+        );
+        // A computer that may give back only one more part before it shares
+        // too few to use the swarm makes the room of that one (#518, review).
+        assert_eq!(
+            room_this_pass_could_make(&candidates, 1, 2, 1),
+            500 * MB,
+            "the pass stops where the parts this computer needs begin"
         );
         assert_eq!(
             room_this_pass_could_make(
@@ -3706,7 +3776,8 @@ mod room_all_or_nothing_tests {
                     ..kept("lately", 0, 900)
                 }],
                 1,
-                2
+                2,
+                usize::MAX
             ),
             0,
             "a copy a part keeps goes for a room ask only"

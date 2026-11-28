@@ -2020,6 +2020,112 @@ carries it as `kept`, and `DIAG: a part asks for room and prune gave none back` 
 while a room note stands and the pass freed nothing) prints it beside the room asked. Tests:
 `kept_by_tests` (the summary's order and counts, the rate limit).
 
+## A computer that cannot use the swarm yet runs its first download pass at once (2026-11-29, #515)
+
+**What it replaced.** The auto-manage loop skips its first tick and then waits a per-node phase offset — the first
+two bytes of BLAKE3(node id) modulo the interval, 0-299 s at the default five minutes, 150 s on average — before its
+first catalogue pass (`evaluate`), so a fleet that restarts together (an automatic update reaches every node within
+minutes) does not scan and fetch in the same minute. #216 let REPAIR run during the offset; everything else waited it
+out, the catch-up wake-up a new connection sends (#445) included: inside the offset a wake-up runs only the repair
+calls, and the next pass came at the end of the offset with a new wake-up, or at the interval's first tick (300 s).
+
+**Why that is wrong for a new install.** Since v0.3.271 a computer has others run its requests only if it shares at
+least `PARTS_TO_USE_THE_SWARM` (2) parts (`swarm_use`). A new install holds none, so until this pass fetches parts
+its owner's chats cannot use the swarm at all — the offset sat between the first word from a peer and the first
+fetch, on every new install, for a reason (a synchronized fleet) that does not apply to it. Found by a code map of a
+new user's start to first reply (2026-11-29, the night's first-hour track).
+
+**The rule.** `manager::phase_offset_secs(node, interval, parts_here)` is 0 where `parts_here <
+PARTS_TO_USE_THE_SWARM`; `parts_here` is `auto_manage::parts_on_disk` — a disk count of `shard_NNN.bin` files, read
+once as the loop starts, so it does not depend on the startup pass having registered anything (a restarting node
+holding parts would otherwise read 0 for its first seconds and lose its offset — the herd the offset exists for).
+A computer that already shares parts keeps its offset exactly as before. A/B `SWARMLLM_NEWCOMER_OFFSET=1`.
+
+**Measured, and what it is worth** (2026-11-29, `~/swarmllm-gate/deep/fr/newcomer_1129.sh`: the dev binary, a fresh
+data dir, the real swarm, 400 s an arm). With the rule the first pass ran 15 s after start (the notify settle after
+the first peer's word); with `SWARMLLM_NEWCOMER_OFFSET=1` it waited its offset (92 s on the first run). But a new
+install has NOTHING it may fetch before a model's upload is settled here (`canonical_allows_acquisition`), and only
+its own copy check settles one — at most four models a pass, 120 s apart, the first ~160 s after start
+(`auto_manage::canonical`). So the offset cost a new install time only where it ran past that, about 30 s on average
+and at most ~140 s; the gain is that, not the five minutes. And in both arms the node fetched NO part in 400 s: every
+candidate was off its place on the ring, at its replica target, or a part of a model nobody runs that prune would give
+back again (FUTURE_WORK #518).
+
+**Prior art.** Jitter spreads SYNCHRONIZED periodic work — AWS's "Exponential Backoff And Jitter", Kubernetes'
+jittered resync periods — never a new member's first sync: BitTorrent asks for pieces at the first handshake,
+Kademlia bootstraps at once. A new install's first fetches go to peers before any origin, which is the load the
+offset protected.
+
+**What a change must keep.** The count is the DISK, read before anything registers; never the registry or the
+announced parts list at startup. Tests `a_computer_that_cannot_use_the_swarm_yet_waits_no_offset`,
+`parts_on_disk_counts_the_parts_of_every_model_and_nothing_else`.
+
+## A computer short of the parts it needs to use the swarm fetches them, and prune never takes it under (2026-11-29, #518)
+
+**What happened.** The first-hour rig for #515 (above) started the dev binary on a fresh data dir against the real
+swarm (8 peers, a 13 GB budget, 133 GB free) and the node fetched NO part in 400 s, twice. Once the first models'
+uploads had settled, the download pass turned down every part: 140 "not assigned on consistent hash ring", 69 "prune
+would delete again once it landed" — 0-1-holder parts of gpt-oss-20b, Gemma 4 26B, a 122B, a 9B: models nobody runs,
+which the use rule (#452) gives back however few hold them — and 29 "replica target met". Each rule is right for a
+computer that already shares: it spreads copies across the swarm and keeps no copy nobody runs. None of them asked what
+it left a computer that shares nothing, and since v0.3.271 such a computer cannot use the swarm at all
+(`swarm_use`, `PARTS_TO_USE_THE_SWARM` = 2). A code map (2026-11-29) found no path that gives it those parts: the ring
+gives a newcomer a part of a model people use with chance ~1/pool size per needed copy, only while the swarm is short
+of copies; an owner's request raises a model's target only for that model and only by demand. The refusal's hint told
+the owner "Turn on Auto-Download Models … once this computer holds 2 model parts, other computers will run your
+requests" — with Auto-Download on, in a swarm like this one, it would not. The design note that set the gate said "parts keep flowing to a
+computer that shares too few — fetching is how it starts to share" (`docs/invariants/network.md` § "A computer that
+shares nothing may look at the swarm, not use it"): true of the gate, which never blocks a fetch, and not of the
+rules that choose the fetch.
+
+**Prior art.** BitTorrent's choking algorithm (Cohen 2003, "Incentives Build Robustness in BitTorrent" § 3.4): tit
+for tat would starve a peer with nothing to trade, so one upload slot rotates as the optimistic unchoke, and "new
+connections are three times as likely to start as the current optimistic unchoke as anywhere else in the rotation" —
+a newcomer is handed its first pieces so it CAN reciprocate. IPFS Bitswap starts a peer with no history at a debt
+ratio of 0. A contribution rule and the way a newcomer first meets it are one design. Here the newcomer fetches its own
+parts (origin or peers), so the "unchoke" is a fetch-and-keep rule on its own side.
+
+**The rule.** `SharedState::parts_short_of_using_the_swarm` = `PARTS_TO_USE_THE_SWARM` − the larger of the parts the
+peers credit (`parts_shared_here`, the last announcement) and the registry's (a part that landed before the next
+announcement) − the parts being written now (`shard_download_claims`). Counted high so nothing is fetched twice.
+`gather_candidates` offers, while that is above 0, the parts the replica target or the ring would skip
+(`ShardCandidate::to_use_the_swarm`); `select_within_budget` takes exactly that many first — past the would-shed check —
+in ONE cycle (its cap is at least the shortfall: `Minimal` takes one part a cycle) and no `to_use_the_swarm` part after
+it. The tiers still order them: a part the swarm is short of before a further copy. A part of a model people run is
+NOT preferred over one of a model nobody runs: the first pass, ~150 s in, chooses among the four to eight models whose
+uploads have settled (`auto_manage::canonical`), and on the night's swarm those were all models nobody ran; once the
+computer shares more, the use rule gives such parts back down to the gate. Prune keeps a held part while the
+computer counts (`parts_toward_using_the_swarm`) no more than `PARTS_TO_USE_THE_SWARM` (`KEPT_TO_USE_THE_SWARM`, in
+`copy_kept_because` after the owner's and operator's rules, before the use rule), and its execution loop counts down
+from that count as it gives parts back, because the announcement moves only at the next health round. Neither applies
+at urgent disk pressure (`PRESSURE_URGENT`): the disk is the owner's — the download pass takes a part past prune's
+question only where the part leaves the disk below it. The registry's count leaves out a model withheld as another
+upload (`parts_the_next_announcement_lists`): its announcement does, so peers credit it nothing. A part the shortfall
+chose whose peer transfer failed stays pending past prune's question too (`complete_pending_shard_fetches`), and
+prune's all-or-nothing room check stops where the count would fall under the gate (`room_this_pass_could_make`'s
+`may_give_back`), as its loop does. One residual is accepted: a second prune pass inside the same health round reads
+the old announcement and can give back one part more; the next download pass fetches it again, and no loop follows
+(review, 2026-11-29).
+
+**Measured (2026-11-29, `ticket_1129.sh`: the dev binary on a fresh data dir against the real swarm, 8 peers, the live
+node watching).** Asked at +69 s, the chat was refused ("shares 0"). At +190 s the first download pass chose exactly two
+parts (Gemma 4 26B parts 4 and 9, one holder each; "fetching a part so this computer shares enough to use the swarm",
+still_short 1 then 0), both from one peer at ~10 MB/s; they landed at +254 s and +257 s and the live node credited 2
+parts at +261 s. The computer's own count (its announcement) followed at the next health round, +289 s; a chat asked
+by hand was served. Nine prune passes after the parts landed gave back nothing. The existing rules then filled a
+contiguous run of that model (card ranges, #506): six parts at +630 s. Before the fix the same rig fetched no part in
+400 s, twice.
+
+**What a change must keep.** Every part the download pass takes on the shortfall is one prune keeps (gotcha #795's
+loop): the pass counts high, prune counts down, so a part fetched to reach the gate is never surplus at it. A new rule
+that spreads or sheds copies is asked what it leaves a computer sharing fewer than the gate. Tests
+`a_new_install_fetches_the_parts_it_needs_to_use_the_swarm`, `the_parts_a_computer_needs_to_use_the_swarm_are_kept`,
+`prune_never_takes_a_computer_below_the_parts_it_needs_to_use_the_swarm` (each red with its half of the rule off),
+`a_pending_fetch_a_new_install_needs_to_use_the_swarm_stays_pending`, and the stop in
+`a_cooled_model_gives_its_room_least_recently_used_first`. The
+auto-manage test fixture (`make_test_manager_with_config`) announces three parts, as the computers those tests model
+share; `newcomer_with_config` announces none.
+
 ## `model::auto_manage::prune::effective_idle_secs` — residency is a hard UPPER BOUND on "idle since", and the worker's own `last_used` is the signal that moves
 
 (2026-09-02, gotcha #437). The idle unload used to trust

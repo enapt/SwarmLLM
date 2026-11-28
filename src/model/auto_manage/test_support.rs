@@ -53,9 +53,24 @@ pub(super) fn make_test_manager_with_config(
     config.node.data_dir = temp;
     let executor = Arc::new(Mutex::new(ModelExecutor::new()));
     let (state, _, _) = SharedState::new(config, identity, db, executor, None);
+    // A computer that shares more than it needs to use the swarm, as the
+    // computers these tests model do: one sharing fewer fetches and keeps
+    // parts the replica target, the ring and the use rule would not (#518) —
+    // `newcomer_with_config` builds one.
+    state.announces_parts_for_the_swarm_use_gate(
+        crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM + 1,
+    );
     let (net_tx, _net_rx) = mpsc::channel(16);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let manager = AutoShardManager::new(state.clone(), net_tx, shutdown_rx);
+    (state, manager)
+}
+
+/// [`make_test_manager_with_config`] for a new install: this computer has
+/// announced no parts, so it is short of the parts it needs to use the swarm.
+pub(super) fn newcomer_with_config(config: Config) -> (Arc<SharedState>, AutoShardManager) {
+    let (state, manager) = make_test_manager_with_config(config);
+    state.models.own_shard_announce.store(None);
     (state, manager)
 }
 

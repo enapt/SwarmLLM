@@ -335,6 +335,11 @@ pub(super) struct ShardCandidate {
     /// a part no computer holds or is fetching, of a model somebody asked
     /// for that the swarm already holds some of (`scoring::fills_a_hole`).
     pub asks_room: Option<RoomFor>,
+    /// A part offered ONLY because this computer shares too few to use the
+    /// swarm (#518): the replica target or the ring would have skipped it.
+    /// `select_within_budget` takes one only while the computer is still short
+    /// (`SharedState::parts_short_of_using_the_swarm`), never past that.
+    pub to_use_the_swarm: bool,
 }
 
 /// A candidate shard identified for auto-pruning.
@@ -480,6 +485,8 @@ impl AutoShardManager {
     /// Run the auto-manage loop. Checks periodically based on config interval,
     /// and also wakes immediately when new HF sources or manifests arrive from peers.
     /// Always runs (even when disabled) so it can respond to runtime config changes.
+    /// Its first catalogue pass waits a per-node offset ([`phase_offset_secs`]),
+    /// except on a computer that shares too few parts to use the swarm.
     pub async fn run(mut self) {
         let config = &self.shared_state.config.auto_manage;
         if !config.enabled {
@@ -502,13 +509,24 @@ impl AutoShardManager {
         // of BLAKE3(node_id) modulo the interval. Stable per-node, no clock
         // synchronization assumptions, no randomness needed.
         interval.tick().await;
-        let phase_offset_secs = {
-            let nid = self.shared_state.identity.node_id();
-            let h = blake3::hash(&nid.0);
-            let bytes = h.as_bytes();
-            let raw = u16::from_le_bytes([bytes[0], bytes[1]]) as u64;
-            raw % interval_secs.max(1)
-        };
+        let data_dir = self.shared_state.config.node.data_dir.clone();
+        let parts_here = tokio::task::spawn_blocking(move || super::parts_on_disk(&data_dir))
+            .await
+            .unwrap_or(crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM);
+        let phase_offset_secs = phase_offset_secs(
+            self.shared_state.identity.node_id(),
+            interval_secs,
+            parts_counted_for_the_offset(parts_here),
+        );
+        if phase_offset_secs == 0
+            && parts_here < crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM
+        {
+            tracing::info!(
+                parts_here,
+                "AutoShardManager: this computer shares too few model parts to use the swarm yet, \
+                 so its first pass runs at the first word from a peer, not after a per-node offset"
+            );
+        }
         if phase_offset_secs > 0 {
             tracing::debug!(
                 phase_offset_secs,
@@ -953,6 +971,10 @@ impl AutoShardManager {
         }
         let store = self.shared_state.shard_store();
         let shard_pins = read_shard_pins(&self.shared_state);
+        // A part this computer needs to use the swarm (#518) is kept pending
+        // past prune's question, as the download pass took it: dropped, the
+        // pass chose it again and tried the same peers, never the origin.
+        let mut short_of_the_swarm = self.shared_state.parts_short_of_using_the_swarm();
         for sid in pending {
             // Already on disk — nothing to fetch. A completed download leaves
             // `shard_p2p_failed` from either source (the peer-transfer success
@@ -1009,6 +1031,7 @@ impl AutoShardManager {
                 // `trigger_download` does not rank, it fetches.
                 score: 0.0,
                 asks_room: None,
+                to_use_the_swarm: false,
             };
             // Prune's own question, asked as the download pass asks it
             // (`select_within_budget`, gotcha #795): a part this node would
@@ -1021,7 +1044,9 @@ impl AutoShardManager {
             let pressure_after = super::StorageReading::now(&self.shared_state)
                 .with_added(candidate.shard_size_bytes)
                 .pressure();
-            if self.would_shed_once_fetched(&candidate, pressure_after, &shard_pins) {
+            if short_of_the_swarm > 0 && pressure_after <= super::prune::PRESSURE_URGENT {
+                short_of_the_swarm -= 1;
+            } else if self.would_shed_once_fetched(&candidate, pressure_after, &shard_pins) {
                 tracing::info!(
                     model = %sid.model_id,
                     shard = sid.index,
@@ -1617,6 +1642,76 @@ impl AutoShardManager {
     }
 }
 
+/// The per-node phase offset (seconds) the auto-manage loop's first catalogue
+/// pass waits: the first two bytes of BLAKE3(node id) modulo the interval —
+/// stable per node, no clock or randomness — so a fleet that restarts
+/// together (an automatic update reaches every node within minutes) does not
+/// scan and fetch in the same minute. Repairs run during it (#216).
+///
+/// **None for a computer that shares too few parts to use the swarm**
+/// (`parts_here` < [`PARTS_TO_USE_THE_SWARM`], 2026-11-29). A new install
+/// holds none: until this pass fetches parts its owner's chats cannot use the
+/// swarm at all, and the offset (0-299 s, 150 s on average) sat between the
+/// first word from a peer and the first fetch — the wake-up the catch-up
+/// sends (#445) ran only the repair calls inside it. A newcomer is not part
+/// of a synchronized fleet, and its first fetches go to peers before any
+/// origin. Prior art: jitter spreads synchronized periodic work (AWS's
+/// "Exponential Backoff And Jitter"; Kubernetes jitters resync periods, never
+/// the first sync); a new member's first sync is not jittered (BitTorrent
+/// asks for pieces at the first handshake). A/B
+/// `SWARMLLM_NEWCOMER_OFFSET=1` ([`parts_counted_for_the_offset`]).
+///
+/// [`PARTS_TO_USE_THE_SWARM`]: crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM
+fn phase_offset_secs(node_id: &crate::types::NodeId, interval_secs: u64, parts_here: usize) -> u64 {
+    if parts_here < crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM {
+        return 0;
+    }
+    let h = blake3::hash(&node_id.0);
+    let bytes = h.as_bytes();
+    let raw = u16::from_le_bytes([bytes[0], bytes[1]]) as u64;
+    raw % interval_secs.max(1)
+}
+
+/// The parts [`phase_offset_secs`] counts: those on disk, or as many as a
+/// sharing computer holds under `SWARMLLM_NEWCOMER_OFFSET=1` (the A/B: a new
+/// install waits its offset, as before 2026-11-29).
+fn parts_counted_for_the_offset(parts_here: usize) -> usize {
+    if std::env::var("SWARMLLM_NEWCOMER_OFFSET").is_ok_and(|v| v == "1") {
+        parts_here.max(crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM)
+    } else {
+        parts_here
+    }
+}
+
+#[cfg(test)]
+mod phase_offset_tests {
+    use super::phase_offset_secs;
+    use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
+    use crate::types::NodeId;
+
+    /// A computer sharing too few parts to use the swarm starts at once; one
+    /// sharing enough keeps the same per-node offset it always had.
+    #[test]
+    fn a_computer_that_cannot_use_the_swarm_yet_waits_no_offset() {
+        // A node whose offset is not 0, so the newcomer's 0 means something.
+        let node = (0u8..=255)
+            .map(|b| NodeId([b; 32]))
+            .find(|n| phase_offset_secs(n, 300, PARTS_TO_USE_THE_SWARM) > 0)
+            .expect("some node has an offset");
+        for held in 0..PARTS_TO_USE_THE_SWARM {
+            assert_eq!(phase_offset_secs(&node, 300, held), 0, "{held} parts held");
+        }
+        let h = blake3::hash(&node.0);
+        let expected = u16::from_le_bytes([h.as_bytes()[0], h.as_bytes()[1]]) as u64 % 300;
+        assert_eq!(
+            phase_offset_secs(&node, 300, PARTS_TO_USE_THE_SWARM),
+            expected
+        );
+        assert_eq!(phase_offset_secs(&node, 300, 40), expected);
+        assert!(expected < 300);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1636,6 +1731,7 @@ mod tests {
             holder_count: 0,
             score: 10.0 * 10.0, // popular + zero holders
             asks_room: None,
+            to_use_the_swarm: false,
         };
         let c2 = ShardCandidate {
             model_id: ModelId("m2".into()),
@@ -1645,6 +1741,7 @@ mod tests {
             holder_count: 5,
             score: 10.0 * 1.0, // popular but well-replicated
             asks_room: None,
+            to_use_the_swarm: false,
         };
         assert!(c1.score > c2.score);
     }
@@ -2022,6 +2119,37 @@ mod pending_fetches_follow_prune {
             state.models.shard_p2p_failed.contains(&part(&mid, 0)),
             "control: a part prune would keep, from a model with an origin, stays pending"
         );
+    }
+
+    /// **A new install's pending part stays pending** (#518, review): the same
+    /// shape on a computer sharing nothing — its two parts are the ones it
+    /// needs to use the swarm, so neither is dropped, or the download pass
+    /// chose the dropped one again and asked the same peers, never the origin.
+    #[tokio::test]
+    async fn a_pending_fetch_a_new_install_needs_to_use_the_swarm_stays_pending() {
+        let (state, manager) =
+            super::super::test_support::newcomer_with_config(crate::config::Config::default());
+        let mid =
+            register_manifest_with_sized_shards(&state, "qwen3-like", 16, &[(0, 8), (8, 16)], PART);
+        let a = close_peer(&state, 7);
+        let b = close_peer(&state, 8);
+        state
+            .model_registry
+            .record_shard_holder(part(&mid, 0), a.clone());
+        state.model_registry.record_shard_holder(part(&mid, 1), a);
+        state.model_registry.record_shard_holder(part(&mid, 1), b);
+        state.models.shard_p2p_failed.insert(part(&mid, 0));
+        state.models.shard_p2p_failed.insert(part(&mid, 1));
+        with_origin(&state, &mid);
+        assert_eq!(state.parts_short_of_using_the_swarm(), 2);
+
+        manager.complete_pending_shard_fetches().await;
+
+        assert!(
+            state.models.shard_p2p_failed.contains(&part(&mid, 1)),
+            "the part prune would otherwise shed is one this computer needs"
+        );
+        assert!(state.models.shard_p2p_failed.contains(&part(&mid, 0)));
     }
 
     /// The model's origin, named so that its upload is still to be validated:

@@ -454,6 +454,29 @@ pub fn held_disk_bytes(data_dir: &std::path::Path) -> u64 {
     total
 }
 
+/// How many model parts (`shard_NNN.bin`) sit under the models directory: a
+/// disk reading, there before the startup pass has registered anything. Read
+/// once, as the auto-manage loop starts, to tell a computer that cannot use
+/// the swarm yet from one restarting beside what it shares
+/// (`manager::phase_offset_secs`, 2026-11-29). A partial download
+/// (`shard_NNN.bin.tmp`) is no part; a directory that cannot be read holds
+/// none, as [`held_disk_bytes`] reads it.
+pub fn parts_on_disk(data_dir: &std::path::Path) -> usize {
+    let Ok(models) = std::fs::read_dir(models_root(data_dir)) else {
+        return 0;
+    };
+    models
+        .flatten()
+        .filter_map(|model| std::fs::read_dir(model.path()).ok())
+        .flat_map(|files| files.flatten())
+        .filter(|file| {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("shard_") && name.ends_with(".bin")
+        })
+        .count()
+}
+
 /// The storage budget for THIS node, right now: live config, live
 /// contribution level, the disk it is actually on, and what it holds.
 ///
@@ -819,6 +842,27 @@ mod held_disk_bytes_tests {
 
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(held_disk_bytes(empty.path()), 0, "no models directory yet");
+    }
+
+    /// Parts are the `shard_NNN.bin` files of every model; a header, a
+    /// manifest and a partial download are not parts, and a new install
+    /// (no models directory) holds none.
+    #[test]
+    fn parts_on_disk_counts_the_parts_of_every_model_and_nothing_else() {
+        use super::parts_on_disk;
+        let data_dir = tempfile::tempdir().unwrap();
+        assert_eq!(parts_on_disk(data_dir.path()), 0, "a new install");
+        let a = data_dir.path().join("models").join("a");
+        let b = data_dir.path().join("models").join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("shard_000.bin"), b"x").unwrap();
+        std::fs::write(a.join("gguf_header.bin"), b"x").unwrap();
+        std::fs::write(a.join("manifest.json"), b"x").unwrap();
+        std::fs::write(a.join("shard_001.bin.tmp"), b"x").unwrap();
+        assert_eq!(parts_on_disk(data_dir.path()), 1);
+        std::fs::write(b.join("shard_007.bin"), b"x").unwrap();
+        assert_eq!(parts_on_disk(data_dir.path()), 2);
     }
 }
 

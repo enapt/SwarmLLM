@@ -6921,7 +6921,9 @@ none; and a computer two releases behind should not be served either.
   already keeps. Counted in PUBLISHED releases since the same day (§ below): an unpublished
   number (.263, .267) no longer counts.
 - **The parts gate withholds only USE.** Parts keep flowing to a computer that shares too few —
-  fetching is how it starts to share — and it hears the swarm. The VERSION half was widened the
+  fetching is how it starts to share (and since #518, 2026-11-29, the download pass fetches its shortfall past the rules that
+  spread copies, which had left a new install nothing to fetch: `docs/invariants/memory.md` § "A computer short of
+  the parts it needs to use the swarm") — and it hears the swarm. The VERSION half was widened the
   same day to cost a computer its connections too (§ "A computer two releases behind loses
   contact", below).
 - **The refusal reaches an older coordinator correctly**: `ServiceUnavailable`-worded, which
