@@ -18004,6 +18004,8 @@ mod tests {
         )
         .await;
         Arc::get_mut(&mut h).expect("one owner").gpu_estimate_mb = 10_700;
+        // Recorded as a spawn records its range (`split_card_layers` counts them).
+        h.record_segment_placed_as_spawned(slice);
         let own_mb = 1_500;
         h.charged_mb.store(own_mb, Ordering::Release);
         pool.vram_reserved_mb.insert(m.clone(), own_mb);
@@ -18375,6 +18377,9 @@ mod tests {
             only.gpu_estimate_mb = 5_005;
             only.charged_mb.store(1_400, Ordering::Release);
         }
+        // The range it spawned for, recorded as a spawn records it: promotion
+        // counts the card layers of every range held (`split_card_layers`).
+        h.record_segment_placed_as_spawned((0, 32));
         assert!(
             !pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
             "Ollama still holds the card: stay split"
