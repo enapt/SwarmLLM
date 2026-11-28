@@ -3646,8 +3646,10 @@ into pinned memory 14.8-15.0; at 1,153 MB 570-600 / 168-172 / 164-168 ms. Two 32
 (f) proposed, then `memcpy` into a fresh buffer: 79-81 ms (840-898 at 1,153 MB) — slower than today, because the
 `memcpy` takes the same page faults on one thread; into a touched buffer 23-24 (195-208). Host → card (the restore)
 15.0-15.9 pageable against 14.4-14.6 pinned. So the cost is first touch of fresh host pages (3.3-3.5x), not
-pageable memory: (e) removes most of it, since only a turn's new positions land in fresh pages, and recycling a
-dropped snapshot's host buffer would remove the rest. Never stage through pinned memory for this copy.
+pageable memory. Making room before the copy (2026-10-30, above) already hands the save what the replaced entry let
+go of, yet the node's own copies on 11-28 still ran at the fresh-page rate — UNVERIFIED why; a growing turn's larger
+tensors may not fit the blocks the smaller entry freed. (e) answers it either way: the earlier positions stay where
+they are and only a turn's new ones are copied. Never stage through pinned memory for this copy.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
