@@ -4558,8 +4558,11 @@ reads (D4 / DS4 / D2S6). Below 8 rows llama.cpp keeps its vector kernel (MMVQ) f
   `~/swarmllm-gate/deep/fr/ttft3_1129.sh`; nsys kernel sums by name
   (`kprof_1129.sh`) put the whole 294 ms of extra card time over two asks in
   MMQ — the grid-592 Q4_K launch 2.10 ms against 1.61, the grid-112 one 0.77
-  against 0.60; flash attention spills alike at both targets and MoE not at
-  all, so they keep the floor. The host side then reads 860 where it read 800
+  against 0.60; MoE does not spill, and flash attention costs the same at both
+  targets — its 256-wide kernels spill more in the 8.0 image (416 bytes of
+  stack against 152), yet timed on Gemma 2 2B, every layer 256-wide, flash took
+  53.8 ms published, 55.6 with MMQ for 8.6 and 55.1 in a local 8.6 build
+  (#519, `kprof_gemma_1129.sh`) — so they keep the floor. The host side then reads 860 where it read 800
   and no MMQ decision lies between them (Ampere tables either way, also for a
   newer card on the floor's PTX). `check_card_machine_code.sh` fails a release
   whose MMQ lacks it.

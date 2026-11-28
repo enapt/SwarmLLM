@@ -3173,30 +3173,6 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
-#### #519 — Flash attention for 256-wide heads may spill in the release's 8.0 image on RTX 30 and 40 cards
-`P2` · speed / card · **OPEN** — 2026-11-29 · history: none (a machine-code audit of the published v0.3.318)
-
-The release builds the card kernels for compute 8.0 plus its PTX, and an RTX 30/40 card (8.6/8.9) runs the 8.0 image.
-#147 found MMQ spilling there and built it for 8.6 too. A `cuobjdump -res-usage` audit of the published v0.3.318
-against a local 8.6 build (2026-11-29; table in the night's scratchpad, method in the commit below) found one more
-gap on the hot path: candle's `flash_fwd_kernel` for head dim 256 — Gemma 2/3, Gemma 4's windowed layers, Qwen 3.5's
-attention layers (`docs/invariants/inference.md` § "A windowed layer is charged as its window") — at 255 registers
-with 416 / 328 / 320 bytes of stack in the 8.0 image against 152 / 120 / 120 at 8.6 (the 128x64 and 64x64 tiles), and
-three `flash_attn_ext_vec` variants (head 64) with 48-80 bytes against none. The 512-wide heads spill alike at both.
-⚠ This conflicts with #147's note that "flash attention spills alike at both targets" (`docs/invariants/inference.md`,
-the MMQ section), read off the 9B Qwen 3.5 whose nsys sums put ALL the extra card time in MMQ — one attention layer in
-four there. Next: re-read both images' `-res-usage` (the local build's flags may differ), then time a prompt read on a
-model whose every layer is 256-wide (Gemma 2 2B, a reference model) with the published binary against a local 8.6
-build, `kprof_1129.sh`'s nsys sums by kernel name. Only if flash time moves: the one-line `if compute_cap < 86` in
-`vendor/candle-flash-attn/build.rs` beside `machine_code_also()`, as `candle-kernels/build.rs` does for MMQ, plus
-`check_card_machine_code.sh` — weighed against the cold flash cell's ~56 min in the release build (`release.yml`).
-Prior art: llama.cpp's default CUDA architectures (`ggml/src/ggml-cuda/CMakeLists.txt`) are `75-virtual 80-virtual 86-real`, plus `89-real` from CUDA 11.8: real machine code for the consumer cards, PTX for the rest.
-
-
-Local GPU decode runs at ~97% of llama.cpp (`docs/plans/local_decode_submissions.md`); what
-is left is prompt reading, the processor half of a hybrid, and MoE placement —
-`docs/plans/faster_than_local.md` § 3 and § 4 carry the order.
-
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)
 
@@ -9022,7 +8998,8 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-11-29** (#518, #515)
+**Closed 2026-11-29** (#519, #518, #515)
+- #519 — `P2` — **Flash attention for 256-wide heads in the release's 8.0 image: measured, no time to win.** A `cuobjdump -res-usage` audit of the published v0.3.318 found candle's `flash_fwd_kernel` for head dim 256 at 416 / 328 / 320 bytes of stack in the 8.0 image (the one RTX 30/40 cards run) against 152 / 120 / 120 built for 8.6. Timed on Gemma 2 2B, where every layer is 256-wide (`~/swarmllm-gate/deep/fr/kprof_gemma_1129.sh`: nsys kernel sums by name over the same two asks, a 1,812-token document then one token): flash attention 53.8 ms in the published binary, 55.6 in main's floor-8.0 build with #147's MMQ for 8.6, 55.1 in a local 8.6 build — the same. All card kernels 1,006.4 / 882.8 / 878.3 ms, MMQ 597.7 / 467.8 / 465.3: #147 takes the whole gap on this model too, 12% of its card time. Not built: the flash cell stays at the floor (its cold build is ~56 min of the release). Prior art: llama.cpp's default CUDA architectures (`ggml/src/ggml-cuda/CMakeLists.txt`) are `75-virtual 80-virtual 86-real`, plus `89-real` from CUDA 11.8.
 - #518 — `P1` — **A new computer could not get the parts it needs to use the swarm.** Other computers run a computer's requests only once it shares `PARTS_TO_USE_THE_SWARM` (2) parts, and the rules that choose a fetch — the replica target, the download ring, the use rule that gives back a model nobody runs — were written for computers that already share. On the real swarm a fresh install fetched NO part in 400 s, twice (2026-11-29: 140 parts off its ring place, 69 parts of models nobody runs that prune would give back, 29 at their target); a code map found no path that gives it the two, and the refusal's hint promised Auto-Download would. Fixed: a computer short of the gate fetches exactly its shortfall in one cycle past those rules (`SharedState::parts_short_of_using_the_swarm`, `ShardCandidate::to_use_the_swarm`), and prune never takes a computer under it (`KEPT_TO_USE_THE_SWARM`, counting down within a pass; not at urgent disk pressure). Prior art: BitTorrent's optimistic unchoke (Cohen 2003 § 3.4 — a newcomer is handed its first pieces so it can reciprocate), Bitswap's zero starting debt. Measured on the real swarm (2026-11-29, fresh data dir, the dev binary): refused at +69 s, two parts chosen at +190 s and landed at +257 s, the live node allowed it at +261 s and its own count followed at the next health round (+289 s); nine prune passes gave back nothing. A review of the change added: no fetch past prune's question at urgent pressure, a pending part kept for the shortfall, withheld copies not counted, and the room check stopping at the gate. Evidence: `docs/invariants/memory.md` § "A computer short of the parts it needs to use the swarm".
 - #515 — `P2` — **A new computer waited out a per-computer delay of up to five minutes before it fetched its first model parts.** The auto-manage loop's first pass waits a phase offset (BLAKE3(node id) % interval, 0-299 s, 150 s on average) so a fleet restarting after an update does not fetch at once; a new install holds no parts, so it cannot use the swarm (`PARTS_TO_USE_THE_SWARM`) until that pass runs, and the catch-up wake-up inside the offset ran repairs only. Fixed: no offset below `PARTS_TO_USE_THE_SWARM` parts on DISK (`manager::phase_offset_secs`, `auto_manage::parts_on_disk`, read once at the loop's start); a computer sharing parts keeps its offset. A/B `SWARMLLM_NEWCOMER_OFFSET=1`. Prior art: jitter spreads synchronized periodic work (AWS "Exponential Backoff And Jitter", Kubernetes resync), never a new member's first sync (BitTorrent asks at the first handshake). Evidence: `docs/invariants/memory.md` § "A computer that cannot use the swarm yet runs its first download pass at once".
 
