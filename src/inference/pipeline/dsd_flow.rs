@@ -122,9 +122,11 @@ fn levels_a_call(with_the_walk: bool) -> u32 {
 /// 42.6 / 43.0 / 48.6 tok/s at two / three / four, four with the depth floor
 /// at 0.5 23.2 / 42.1. Prose has no lever in depth, so a gate on the
 /// drafter's own confidence at each level (llama.cpp's `p_min`, SVIP) was
-/// not built; four's code lead is one prompt's (+14%; the others −1% and
-/// +4%) and waits for a second sitting. On the 9B with its drafter's
-/// levels captured a level costs ~8.5 ms of drafting and ~2.5 of this node's
+/// not built; four's code lead was one prompt's (+14%; the others −1% and
+/// +4%), and a second sitting of code alone (`real_link_t1129lev2`, ABBAAB,
+/// nine replies an arm) read three / four 55.7 / 57.6, 45.0 / 45.1 and
+/// 37.1 / 37.1 tok/s by prompt — noise, so code keeps three too. On the 9B
+/// with its drafter's levels captured a level costs ~8.5 ms of drafting and ~2.5 of this node's
 /// layers in a ~48 ms forward, so two levels pay: prose 14.65 / 15.19 and code
 /// 25.88 / 24.90 tok/s against three's 14.38 / 13.94 and 23.60 / 23.13, four's
 /// 13.93 / 14.00 and 22.04 / 22.12 (TH↔AU, `real_link_rf9b11_1123/`,
