@@ -636,40 +636,32 @@ impl SharedState {
     /// the scheduler's up-front refusal, and shown on the dashboard.
     pub fn swarm_use_here(&self) -> SwarmUse {
         verdict(
-            self.parts_shared_here(),
+            self.parts_toward_using_the_swarm(),
             env!("CARGO_PKG_VERSION"),
             &self.releases_known(),
         )
     }
 
-    /// The parts this node shares as its PEERS count them: its last parts
-    /// announcement (`own_shard_announce`), which is what they credit it —
-    /// withheld copies and parts that fail their checks are not in it. The
-    /// registry's own credit counted those too, so the dashboard could say
-    /// "allowed" while every peer refused (security review, 2026-11-04). The
-    /// registry only before the health round's first announcement.
-    fn parts_shared_here(&self) -> usize {
-        match self.models.own_shard_announce.load().as_ref() {
-            Some(announce) => announce.shards.len(),
-            None => self
-                .model_registry
-                .parts_credited_to(self.identity.node_id()),
-        }
-    }
-
-    /// The parts this node counts toward [`PARTS_TO_USE_THE_SWARM`] for its own
-    /// downloads and prune (#518): the larger of what its peers credit it (its
-    /// last announcement) and what the registry says it holds of the
-    /// models it does not withhold ([`Self::parts_the_next_announcement_lists`]),
-    /// so a part that landed before the next announcement counts at once. Prune
+    /// The parts this node shares as its PEERS count them, for its own gate,
+    /// its downloads and prune (#518): the larger of its last announcement
+    /// and what the registry says it holds of the models it does not
+    /// withhold ([`Self::parts_the_next_announcement_lists`]). A part counts
+    /// the moment its check passes, because that is when its peers credit it:
+    /// the download's `Complete` goes out on gossip and each peer records the
+    /// holder on receipt (`dispatch`, `progress_claims_the_peer_holds_it`) —
+    /// BitTorrent's HAVE (BEP 3). The gate read the announcement alone and so
+    /// refused this node's chats for up to a health round after its second
+    /// part landed, while its peers would already have run them (~30 s on
+    /// the real swarm, 2026-11-29). Withheld copies count nothing, as in the
+    /// announcement: counted, the dashboard said "allowed" while every peer
+    /// refused (security review, 2026-11-04). Prune
     /// counts down from this as it gives parts back in a pass, since the
     /// announcement lags until the next health round; a second pass within that
     /// round can read the old announcement and give back one more, which the
     /// next download pass fetches again (review, 2026-11-29).
     pub fn parts_toward_using_the_swarm(&self) -> usize {
-        // The announcement itself, not `parts_shared_here`: before the first
-        // one that falls back to the registry's whole credit, withheld copies
-        // included.
+        // The announcement itself, never the registry's whole credit, which
+        // counts withheld copies.
         let announced = self
             .models
             .own_shard_announce
@@ -712,7 +704,7 @@ impl SharedState {
     /// (`GET /api/admin/stats` and the WebSocket tick): why chats cannot use
     /// other computers, and what lifts it.
     pub fn swarm_use_json(&self) -> serde_json::Value {
-        let held = self.parts_shared_here();
+        let held = self.parts_toward_using_the_swarm();
         let running = env!("CARGO_PKG_VERSION");
         let releases = self.releases_known();
         let verdict = verdict(held, running, &releases);
@@ -1140,6 +1132,34 @@ mod tests {
             }
         );
         assert!(verdict(40, "0.3.269-alpha", &known("0.3.270-alpha")).is_allowed());
+    }
+
+    #[test]
+    fn a_part_counts_toward_the_gate_the_moment_it_lands_unless_withheld() {
+        let state = state();
+        state.announces_parts_for_the_swarm_use_gate(1);
+        assert_eq!(state.swarm_use_here(), SwarmUse::TooFewParts { held: 1 });
+        // Two parts land and pass their checks before the next announcement:
+        // the peers credit them from the downloads' `Complete`, so does this
+        // node's own gate (it waited out a health round, 2026-11-29).
+        let landed = crate::types::ModelId("landed-before-the-announcement".into());
+        let me = state.identity.node_id().clone();
+        for index in 0..2 {
+            state.model_registry.record_shard_holder(
+                crate::types::ShardId {
+                    model_id: landed.clone(),
+                    index,
+                },
+                me.clone(),
+            );
+        }
+        assert!(state.swarm_use_here().is_allowed());
+        assert_eq!(state.swarm_use_json()["parts_held"], 2);
+        // A copy withheld as another upload is in no announcement, and no
+        // peer credits it.
+        state.model_registry.set_model_withheld(&landed, true);
+        assert_eq!(state.swarm_use_here(), SwarmUse::TooFewParts { held: 1 });
+        assert_eq!(state.swarm_use_json()["parts_held"], 1);
     }
 
     #[test]

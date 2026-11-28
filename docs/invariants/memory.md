@@ -2086,8 +2086,8 @@ ratio of 0. A contribution rule and the way a newcomer first meets it are one de
 parts (origin or peers), so the "unchoke" is a fetch-and-keep rule on its own side.
 
 **The rule.** `SharedState::parts_short_of_using_the_swarm` = `PARTS_TO_USE_THE_SWARM` − the larger of the parts the
-peers credit (`parts_shared_here`, the last announcement) and the registry's (a part that landed before the next
-announcement) − the parts being written now (`shard_download_claims`). Counted high so nothing is fetched twice.
+parts the last announcement lists and the registry's (a part that landed before the next announcement, which the
+peers credit from its gossiped `Complete`) − the parts being written now (`shard_download_claims`). Counted high so nothing is fetched twice.
 `gather_candidates` offers, while that is above 0, the parts the replica target or the ring would skip
 (`ShardCandidate::to_use_the_swarm`); `select_within_budget` takes exactly that many first — past the would-shed check —
 in ONE cycle (its cap is at least the shortfall: `Minimal` takes one part a cycle) and no `to_use_the_swarm` part after

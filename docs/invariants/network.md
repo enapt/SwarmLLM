@@ -6981,6 +6981,15 @@ none; and a computer two releases behind should not be served either.
 4. *This node's own count disagreed with its peers'.* It counted the registry's credit, which
    includes withheld copies and parts failing their checks; peers count what it ANNOUNCES. Now
    `swarm_use_here` reads `own_shard_announce` (the registry only before the first announcement).
+   **Narrowed 2026-11-29**: that made the gate wait up to a health round (~30 s on the real swarm)
+   after a new install's second part landed, while its peers already credited it — a download's
+   `Complete` goes out on gossip and each peer records the holder on receipt
+   (`progress_claims_the_peer_holds_it`). The gate now counts
+   `parts_toward_using_the_swarm`, the one count the downloads and prune use (#518): the larger of
+   the announcement and the registry's first-hand parts outside withheld models — so withheld
+   copies still count nothing. Test
+   `a_part_counts_toward_the_gate_the_moment_it_lands_unless_withheld`. Prior art: BitTorrent's
+   HAVE (BEP 3), sent and counted the moment a piece's hash passes.
    Left: a host for which no update asset is published (#246's missing baseline) records no
    update, so it believes itself level while updated peers refuse it — their refusal tells its
    owner to update.
