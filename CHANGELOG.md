@@ -1,5 +1,62 @@
 # Changelog
 
+## [0.3.319-alpha] — 2026-11-29
+
+**A new computer gets the two model parts it needs before other computers will answer its chats.** Other
+computers answer a computer's chats only once it shares at least two model parts. The automatic downloads that should
+give a new install those parts were written for computers that already share. They spread copies across the swarm and
+give back models nobody runs, so a new install was allowed to fetch nothing. On the real swarm a fresh install fetched
+no part in its first 400 seconds, in both runs. The message it showed said turning on Auto-Download would fix this, and
+with Auto-Download on it did not. Now a computer sharing fewer than two parts fetches exactly the parts it is missing, in
+one download pass, and automatic clean-up never takes it below two parts, except when its disk is nearly full.
+On the real swarm a fresh install's chat was refused at first, and its two parts landed four and a half minutes after it started. Other computers would run its chats four seconds later, but its own count waited another half minute for its next announcement. It now counts a part as soon as the part passes its check, as the other computers do (docs/FUTURE_WORK.md #518). Its
+first download pass also no longer waits out a random delay of up to five minutes (it ran 15 s after start, against 92 s
+on the test run). That delay is meant for a whole swarm restarting at once (#515; `SWARMLLM_NEWCOMER_OFFSET=1` restores it).
+
+**Reading a prompt is about 15% faster on RTX 30- and 40-series graphics cards.** Release builds carried the card
+code that multiplies a quantized model's weights by the prompt in one form only, compiled for the oldest card
+generation SwarmLLM supports. RTX 30 and 40 cards ran that form, and in it the busiest of those kernels ran out of
+registers and kept spilling to memory. Local builds never showed this, because they are compiled for the card they
+run on. On an RTX 3070 Laptop, the published v0.3.318 took 0.92-0.93 s to start answering a 1,812-token document
+with Qwen2.5-Coder-7B, against 0.78-0.79 s for a local build of the same code. That kernel took 2.10 ms a call
+against 1.61. Releases now also carry that code compiled for these cards. Built the way a release is built, this
+version starts answering the same document in 0.79-0.80 s and that kernel takes 1.65 ms a call, and the
+release build fails if the card code is missing. With Gemma 2 2B the card's work on the same document fell 12%, from 1,006 ms to 883 over two asks; its attention step costs the same either way, so it is left as it was (docs/FUTURE_WORK.md #147, #519).
+
+**Reading a prompt on the processor is about 25-30% faster for Q8_0 models.** Most of a prompt's time on the processor is
+spent multiplying the model's weights by the prompt. That step now keeps the prompt's pieces it is working on
+in the processor's fast cache and writes its results straight into place, without an extra zeroed buffer and a
+reshuffle. It also handles two of the weight matrix's columns in each pass, as llama.cpp does, so each piece of the
+prompt is loaded once for both, and it converts each block's scale factors once for both columns instead of once for
+each, as llamafile does. The results are the same to the last bit. Llama 3.2 1B (Q8_0) on four processor threads of
+the test laptop now reads a 512-token prompt at 138-144 tokens a second, against 109-112 before; llama.cpp reads it at
+147. The scale change alone was 17-21% of that, measured against the previous form in the same sitting
+(`SWARMLLM_QMATMUL_SCALES=permute` restores it; docs/FUTURE_WORK.md #210).
+
+**A model split between the graphics card and the processor moves more of itself onto the card once the card
+frees up.** A model too large for the free graphics memory is split, with some layers on the card and the rest on
+the processor. Until now such a split was moved again only if the whole model then fit on the card, so a split
+placed while the card was busy kept its few card layers long after the card had emptied. On the Thailand-Australia
+test link, Australia's 14B ran 5 of its 48 layers on the card for ten minutes with 7.5 GB of the card free, answering
+its part of a split in 2.0-2.7 s instead of 32-56 ms. Now an idle split also moves when a fresh placement would put at
+least half its layers on the card and at least twice as many as now. Measured with Mistral 7B on an 8 GB laptop card
+whose memory freed mid-run: it moved from 5 to 21 of 32 layers on the card, and a 48-token reply went from 6.6-7.3 s
+to 1.7 s. `SWARMLLM_SPLIT_PROMOTION=whole` restores the old rule (docs/FUTURE_WORK.md #461).
+
+**A split no longer fails a reply when the far computer's copy of the model moves between its card and its
+processor mid-conversation.** A computer serving part of a split keeps each conversation's memory of the text so far
+beside the layers that write it. When another computer's request made it load the model differently, with some layers
+moving from the card to the processor or back, a conversation already under way kept that memory where it was, and
+its next step failed with a "device mismatch" (seen once on the Thailand-Australia link on the last release). Now the
+memory follows its layers, copied across once the first time they need it. The same fix covers the recurrent layers
+of Qwen 3.5 models (docs/FUTURE_WORK.md #513, #514).
+
+**A split's log says where a far computer's answers wait.** A reply that sends its guesses ahead to a far computer now
+logs how long each answer waits before this computer reads it, beside the reply's other timings. On the
+Thailand-Australia link answers waited 17-19 ms on average behind the drafter's current step. Two changes measured
+against it were not kept: a second row of guesses beside the best path (`SWARMLLM_FLOW_SIDE_ROWS`, off) and a fourth
+level of guesses a step (prose speed did not move). Nothing a reply does by default changes.
+
 ## [0.3.318-alpha] — 2026-11-28
 
 **A long-distance split no longer drops to half speed part-way through a reply.** Since the last release the far
