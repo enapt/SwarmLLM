@@ -3639,6 +3639,15 @@ only from pinned memory). NVIDIA's WSL guide says only that pinned system memory
 `cuMemHostAlloc` chunks agree. Pinned D2H runs ~2-4x pageable on PCIe (PyTorch's pinned-memory devlog; 24 against
 6 GB/s on a PCIe 4 x16 desktop); no WSL2 figure was found, so measure (f) here. llama.cpp falls back to an ordinary
 buffer where `cudaMallocHost` fails (`ggml_cuda_host_malloc`) — keep that fallback.
+**(f) measured 2026-11-29 — pinning buys nothing here; drop it.** A CUDA probe on this laptop's card under WSL2
+(`~/swarmllm-gate/deep/pinbw_1129/`, live node stopped, two rounds of 7, min): card → host 104 MB into FRESH pageable
+memory (today's `Vec`) 51.9-53.6 ms (2 GB/s, the node's 47-70), into pageable memory already touched 15.0-15.4,
+into pinned memory 14.8-15.0; at 1,153 MB 570-600 / 168-172 / 164-168 ms. Two 32 MB pinned chunks with events, as
+(f) proposed, then `memcpy` into a fresh buffer: 79-81 ms (840-898 at 1,153 MB) — slower than today, because the
+`memcpy` takes the same page faults on one thread; into a touched buffer 23-24 (195-208). Host → card (the restore)
+15.0-15.9 pageable against 14.4-14.6 pinned. So the cost is first touch of fresh host pages (3.3-3.5x), not
+pageable memory: (e) removes most of it, since only a turn's new positions land in fresh pages, and recycling a
+dropped snapshot's host buffer would remove the rest. Never stage through pinned memory for this copy.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
