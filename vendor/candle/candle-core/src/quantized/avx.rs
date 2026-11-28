@@ -515,8 +515,17 @@ rows_of_a_32_value_format!(vec_dot_rows_q5_1_q8_1, dot_q5_1_q8_1_rows, vec_dot_q
 /// keeps its own accumulator and sees the one-column pass's operations in its
 /// order — the same scale lanes, the same signs, the same fused add — so the
 /// bits cannot change (`examples/qmatmul_bench` asserts it).
+///
+/// The scales (2026-11-29): the rows' four are converted ONCE a block for both
+/// columns, duplicated in each 128-bit half ([`row_scales_twice`]), times each
+/// column's broadcast; a product's lane is then picked with an in-lane
+/// `shufps` ([`half_lane`]) — llamafile's way (`sgemm.cpp`, the deltas loaded
+/// once a step and `shuffle_ps` per product). Each lane is still f32(x) ×
+/// f32(y), one IEEE product, so the bits are those of [`block_scale_products`]
+/// with [`row_lane`], which converted the rows once per COLUMN and crossed
+/// lanes per product. A/B: `SWARMLLM_QMATMUL_SCALES=permute` (that path).
 #[inline(always)]
-unsafe fn dot_q8_0_q8_0_rows2<const R: usize>(
+unsafe fn dot_q8_0_q8_0_rows2<const R: usize, const SHUFFLED: bool>(
     xs0: &[BlockQ8_0],
     xs1: &[BlockQ8_0],
     ys: &[BlockQ8_0],
@@ -527,24 +536,76 @@ unsafe fn dot_q8_0_q8_0_rows2<const R: usize>(
     let mut acc0 = [_mm256_setzero_ps(); R];
     let mut acc1 = [_mm256_setzero_ps(); R];
     for (bi, (x0, x1)) in xs0.iter().zip(xs1).enumerate() {
-        let d_all0 = block_scale_products::<R>(x0.d, |r| ys[r * kb + bi].d);
-        let d_all1 = block_scale_products::<R>(x1.d, |r| ys[r * kb + bi].d);
+        let (d_all0, d_all1) = if SHUFFLED {
+            let rows = row_scales_twice::<R>(|r| ys[r * kb + bi].d);
+            let halves = x0.d.to_bits() as u32 | (x1.d.to_bits() as u32) << 16;
+            let cols = _mm_cvtph_ps(_mm_cvtsi32_si128(halves as i32));
+            (
+                _mm256_mul_ps(_mm256_broadcastss_ps(cols), rows),
+                _mm256_mul_ps(_mm256_broadcastss_ps(_mm_movehdup_ps(cols)), rows),
+            )
+        } else {
+            (
+                block_scale_products::<R>(x0.d, |r| ys[r * kb + bi].d),
+                block_scale_products::<R>(x1.d, |r| ys[r * kb + bi].d),
+            )
+        };
         let bx0 = q8_0_bytes(x0);
         let ax0 = _mm256_sign_epi8(bx0, bx0);
         let bx1 = q8_0_bytes(x1);
         let ax1 = _mm256_sign_epi8(bx1, bx1);
         for r in 0..R {
+            let (d0, d1) = if SHUFFLED {
+                (half_lane(d_all0, r), half_lane(d_all1, r))
+            } else {
+                (row_lane(d_all0, r), row_lane(d_all1, r))
+            };
             let by = _mm256_loadu_si256(ys[r * kb + bi].qs.as_ptr() as *const __m256i);
             let q0 = mul_sum_us8_pairs_float(ax0, _mm256_sign_epi8(by, bx0));
-            acc0[r] = _mm256_fmadd_ps(row_lane(d_all0, r), q0, acc0[r]);
+            acc0[r] = _mm256_fmadd_ps(d0, q0, acc0[r]);
             let q1 = mul_sum_us8_pairs_float(ax1, _mm256_sign_epi8(by, bx1));
-            acc1[r] = _mm256_fmadd_ps(row_lane(d_all1, r), q1, acc1[r]);
+            acc1[r] = _mm256_fmadd_ps(d1, q1, acc1[r]);
         }
     }
     for r in 0..R {
         out0[r] = hsum_float_8(acc0[r]);
         out1[r] = hsum_float_8(acc1[r]);
     }
+}
+
+/// SwarmLLM patch (2026-11-29): one block's `R ≤ 4` row scales as f32, lane
+/// `r` and lane `4 + r` both `y_of(r)` (the rest 0) — one conversion, the
+/// halves alike so [`half_lane`] can broadcast without crossing them. The
+/// pack is a 64-bit broadcast (`vmovq` + `vpbroadcastq`), which writes the
+/// whole register: no merge into an accumulator (see [`scale_product`]).
+#[inline(always)]
+unsafe fn row_scales_twice<const R: usize>(y_of: impl Fn(usize) -> f16) -> __m256 {
+    const { assert!(R <= 4, "four lanes a half") };
+    let mut packed = 0u64;
+    for r in 0..R {
+        packed |= (y_of(r).to_bits() as u64) << (16 * r);
+    }
+    _mm256_cvtph_ps(_mm_set1_epi64x(packed as i64))
+}
+
+/// Lane `r < 4` of each 128-bit half, broadcast to the eight lanes — an
+/// in-lane `shufps` where [`row_lane`] crosses lanes (`vpermps`).
+#[inline(always)]
+unsafe fn half_lane(v: __m256, r: usize) -> __m256 {
+    match r {
+        0 => _mm256_shuffle_ps::<0x00>(v, v),
+        1 => _mm256_shuffle_ps::<0x55>(v, v),
+        2 => _mm256_shuffle_ps::<0xAA>(v, v),
+        _ => _mm256_shuffle_ps::<0xFF>(v, v),
+    }
+}
+
+/// `SWARMLLM_QMATMUL_SCALES=permute`: the two-column Q8_0 pass converts its
+/// scales per column and picks lanes across halves, as before 2026-11-29 —
+/// the A/B for [`dot_q8_0_q8_0_rows2`]'s scale path. Read once.
+fn scales_permuted() -> bool {
+    static PERMUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PERMUTE.get_or_init(|| std::env::var("SWARMLLM_QMATMUL_SCALES").is_ok_and(|v| v == "permute"))
 }
 
 /// Two Q8_0 columns against `rows` activation rows — [`vec_dot_rows_q8_0_q8_0`]
@@ -566,10 +627,18 @@ pub(crate) fn vec_dot_rows2_q8_0_q8_0(
     debug_assert_eq!(ys.len(), rows * kb, "vec_dot_rows2_q8_0_q8_0: rows × blocks");
     debug_assert!(out0.len() >= rows && out1.len() >= rows);
     const R: usize = 4;
+    let permuted = scales_permuted();
     let mut r0 = 0;
     while r0 + R <= rows {
         let ys = &ys[r0 * kb..(r0 + R) * kb];
-        unsafe { dot_q8_0_q8_0_rows2::<R>(xs0, xs1, ys, kb, &mut out0[r0..r0 + R], &mut out1[r0..r0 + R]) };
+        let (o0, o1) = (&mut out0[r0..r0 + R], &mut out1[r0..r0 + R]);
+        unsafe {
+            if permuted {
+                dot_q8_0_q8_0_rows2::<R, false>(xs0, xs1, ys, kb, o0, o1)
+            } else {
+                dot_q8_0_q8_0_rows2::<R, true>(xs0, xs1, ys, kb, o0, o1)
+            }
+        };
         r0 += R;
     }
     let left = rows - r0;
@@ -577,10 +646,11 @@ pub(crate) fn vec_dot_rows2_q8_0_q8_0(
         let ys = &ys[r0 * kb..rows * kb];
         let (out0, out1) = (&mut out0[r0..rows], &mut out1[r0..rows]);
         unsafe {
-            if left == 3 {
-                dot_q8_0_q8_0_rows2::<3>(xs0, xs1, ys, kb, out0, out1)
-            } else {
-                dot_q8_0_q8_0_rows2::<2>(xs0, xs1, ys, kb, out0, out1)
+            match (left == 3, permuted) {
+                (true, true) => dot_q8_0_q8_0_rows2::<3, false>(xs0, xs1, ys, kb, out0, out1),
+                (true, false) => dot_q8_0_q8_0_rows2::<3, true>(xs0, xs1, ys, kb, out0, out1),
+                (false, true) => dot_q8_0_q8_0_rows2::<2, false>(xs0, xs1, ys, kb, out0, out1),
+                (false, false) => dot_q8_0_q8_0_rows2::<2, true>(xs0, xs1, ys, kb, out0, out1),
             }
         }
         return;

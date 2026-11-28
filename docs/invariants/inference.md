@@ -357,6 +357,23 @@ hardware threads): Q8_0 ggml 131.8-136.5 ms against ours 143.3-145.9 (one column
 That test's Q4_K is ggml's plain `vec_dot` (its buffer skips the repack), so it
 says nothing about the Q4_K llama-bench runs.
 
+**And its scales are converted once a block for both columns (2026-11-29).** The
+two-column pass converted the four rows' f16 scales once per COLUMN and picked each
+product's lane across the register's halves (`vpermps`, `row_lane`). It now converts
+them once a block, duplicated in each 128-bit half (`avx::row_scales_twice`, a 64-bit
+broadcast that writes the whole register), and picks the lane in-lane (`half_lane`,
+`shufps`) — llamafile's way (`sgemm.cpp`: the deltas loaded once a step,
+`shuffle_ps` per product). Each lane is still one IEEE product f32(x) × f32(y), so
+the outputs are bit-identical (`qmatmul_bench --rows-only`, both arms, every shape).
+**Measured** (`deep/fr/cpumm3_1129`, one binary, live node stopped, the arms
+alternated): ggml's perf case (4096 × 512 × 14336) 194.3-198.5 ms at 4 threads
+against 241.4-246.2 the old way, 123.3-123.9 at 8 against 150.3-156.9 (ggml's own
+tinyBLAS read 131.8-136.5 there in an earlier sitting); 1B Q8_0 pp512 at 4 threads
+137.7-143.5 tok/s against 116.2-118.6, in all three pairs (+17-21%), against
+llama.cpp's 147. Pinning the 4 threads one a core (0,2,4,6) or two cores' siblings
+(0-3) read 195.6-201.3 ms — placement is not the 4-thread gap. A/B
+`SWARMLLM_QMATMUL_SCALES=permute` (the per-column path).
+
 ### Q2_K and Q3_K have several-row kernels too, and every one is priced in one binary (2026-10-11)
 
 A Q2_K mixture-of-experts file keeps each expert's gate and up in Q2_K and its down

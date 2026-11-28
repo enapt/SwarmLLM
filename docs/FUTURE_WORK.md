@@ -8739,7 +8739,12 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   tok/s against llama.cpp's 147. **ONE call read 2026-11-29** (`~/swarmllm-gate/deep/fr/cmpllama_1129.sh`,
   4096 × 512 × 14336, 8 threads, two rounds): Q8_0 ggml (tinyBLAS) 131.8-136.5 ms, ours 143.3-145.9
   (one column 155.9-157.9) → the kernel is 6-10% behind, not 20%; at 4 threads ours is 238.9-240.3 ms,
-  and our 1B pp512 profile spends 95% in the matmuls at a flat ~235 GFLOPS on every shape. ggml's
+  and our 1B pp512 profile spends 95% in the matmuls at a flat ~235 GFLOPS on every shape.
+  **Narrowed again 2026-11-29**: the two-column pass converts its scales once a block and picks
+  lanes in-lane (llamafile's way), bit-identical — that call 123.3-123.9 ms at 8 threads (194.3-198.5
+  at 4) against 150.3-156.9 (241.4-246.2) the old way, and 1B Q8_0 pp512 at 4 threads 137.7-143.5
+  tok/s against 116.2-118.6 (llama.cpp 147; `docs/invariants/inference.md` § "And its scales are
+  converted once a block"). ggml's
   perf case cannot be held to 4 threads (`N_THREADS/2`), so where the rest of the 4-thread gap lies
   is open. ⚠ Its Q4_K (132.0-133.5 ms, ours 86.4-98.3) is NOT what llama-bench runs: the test's
   plain buffer skips the repack (`repack.cpp:5006`, AVX2 and rows % 8 → `q4_K_8x8_q8_K`, 8 columns
