@@ -1148,14 +1148,14 @@ impl AutoShardManager {
         // (`StorageBudget::room_a_give_back_makes`, #511).
         let (storage_budget, _, _) = super::storage_budget_now(&self.shared_state);
         // And stops where the parts this computer needs to use the swarm begin
-        // (#518), as the loop below does, or a room was half made.
-        let may_give_back = if pressure_urgent {
-            usize::MAX
-        } else {
-            self.shared_state
-                .parts_toward_using_the_swarm()
-                .saturating_sub(crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM)
-        };
+        // (#518), as the loop below does, or a room was half made — at urgent
+        // pressure too: the loop re-reads the pressure as parts go, so a pass
+        // that starts urgent can keep the floor after its first deletions
+        // (review, 2026-11-29). Counting it here only ever promises less.
+        let may_give_back = self
+            .shared_state
+            .parts_toward_using_the_swarm()
+            .saturating_sub(crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM);
         let room_could_make = storage_budget.room_a_give_back_makes(room_this_pass_could_make(
             &prune_candidates,
             max_per_model,
