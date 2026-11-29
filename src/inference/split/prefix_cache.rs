@@ -1536,16 +1536,23 @@ impl PrefixCache {
 
     /// Puts back an entry a save took out to extend, when its copy failed
     /// (#367 (e)): the conversation keeps the opening it had, unless an entry
-    /// holding it raced in meanwhile.
+    /// holding it raced in meanwhile. A split's entry is judged by its block
+    /// chain: it holds no tokens, and an empty token list is "covered" by every
+    /// entry answering from 0, so asking by tokens dropped it beside any other
+    /// entry of the model.
     fn put_back(&self, model_key: &str, entry: Entry) {
         let Ok(mut inner) = self.inner.write() else {
             return;
         };
         let bucket = inner.per_model.entry(model_key.to_string()).or_default();
-        if bucket
-            .iter()
-            .any(|e| e.covers_tokens(&entry.tokens, entry.tokens.len()))
-        {
+        let held_already = |e: &Entry| {
+            if entry.chain.is_empty() {
+                e.covers_tokens(&entry.tokens, entry.tokens.len())
+            } else {
+                e.covers_chain(&entry.chain, entry.chain_block, entry.snapshot.token_count)
+            }
+        };
+        if bucket.iter().any(held_already) {
             return;
         }
         bucket.push(entry);
@@ -5902,6 +5909,66 @@ mod tests {
             .lookup("m", &turn_2)
             .expect("turn 1's opening is still held");
         assert_eq!(kept.token_count, 8);
+    }
+
+    /// The same for a split's conversation, whose entry is keyed by its block
+    /// chain and holds no tokens: beside any other entry of the model (here a
+    /// token-keyed one, answering from 0), the failed save still puts back the
+    /// entry it was extending. Judged by its tokens, an empty list every entry
+    /// "covers", it was dropped instead.
+    #[test]
+    fn a_failed_split_copy_keeps_the_entry_it_would_have_replaced() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let keys: Vec<[u8; 32]> = (0..3u8).map(|i| [i; 32]).collect();
+        make_fake_kv(&kv_store, "m", "other", 2, 8);
+        let other: Vec<u32> = (100..108).collect();
+        pc.insert_from_kv(
+            "m",
+            "other",
+            &kv_store,
+            &other,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
+        make_fake_kv(&kv_store, "m", "turn-1", 2, 16);
+        let stored = pc.insert_chain_from_kv(
+            "m",
+            "turn-1",
+            &kv_store,
+            8,
+            &keys[..2],
+            ANYWHERE,
+            Segmenting::Delta,
+        );
+        assert_eq!(stored, 2, "turn 1 stored");
+        // Turn 2's second layer holds only turn 1's 16 positions: the copy of
+        // the block past them fails, after the save took turn 1's entry out.
+        {
+            let mut entry = kv_store.get_or_create("m", "turn-2", 2);
+            for (slot, seq_len) in entry.layers.iter_mut().zip([24usize, 16]) {
+                let k = Tensor::zeros((1usize, 1, seq_len, 4), DType::F32, &Device::Cpu).unwrap();
+                let mut kv = LayerKv::with_capacity(2, 4096, 4096);
+                kv.append(&k, &k).unwrap();
+                *slot = Some(kv);
+            }
+        }
+        let stored = pc.insert_chain_from_kv(
+            "m",
+            "turn-2",
+            &kv_store,
+            8,
+            &keys,
+            ANYWHERE,
+            Segmenting::Delta,
+        );
+        assert_eq!(stored, 0, "the copy failed");
+        let kept = pc
+            .lookup_chain("m", 8, &keys[..2], 16)
+            .expect("turn 1's opening is still held");
+        assert_eq!(kept.token_count, 16);
+        assert_eq!(pc.entry_count("m"), 2);
     }
 
     /// #367 (e): a replaced entry is kept as a save's opening only where its
