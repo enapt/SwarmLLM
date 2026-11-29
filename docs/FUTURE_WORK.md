@@ -101,7 +101,10 @@ the top track (`docs/plans/large_model_splits.md`).
    read since stage B, and from a WSL2 node since stage D (2026-11-18). Next: macOS (C, needs a Mac);
    a container on Docker Desktop still sees no processor sensor.
 3. **#1** — every Mac runs on the processor; no GPU backend is compiled for Apple Silicon (needs a
-   Mac to verify on).
+   Mac to verify on). That processor path gained one SDOT per 16 int8 products (it had been emulated)
+   and Q4_K/Q6_K row kernels on 2026-11-29 (`docs/ARCHITECTURE.md` § "An Apple Silicon processor
+   multiplies int8 with one instruction"); next there: a Q8_0 row kernel, i8mm `SMMLA` (M2 on, runtime
+   check), and the Mac peer's served speed after that release as the measurement.
 4. **#220** — WATCH: a worker's card faulted once (illegal memory access, 2026-10-04) and the driver
    took 14 minutes to reset; the kernel is still unknown. Every planned run is done (memcheck clean
    over ~27 min on two boots, FECS shown with no SwarmLLM code at 48 h, the drafter-in-one-process

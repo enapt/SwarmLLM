@@ -69,7 +69,7 @@ swarmllm/
 ├── docs/plans/    (design notes for work in progress; benchmarks/ = April-May 2026 rounds, archive/ = finished plans)
 ├── docs/book/     (mdBook documentation site)
 ├── vendor/        (patched upstream crates, all workspace-`exclude`d; every patch marked `SwarmLLM patch:`)
-│   ├── candle/                (k_quants::matmul tiled + row-blocked + `vec_dot_rows` multi-row AVX2 Q4_K/Q6_K/Q2_K/Q3_K kernels (`SWARMLLM_QMATMUL_ROWS=per-row` = the per-row loop), bit-identical, exactness-asserted by qmatmul_bench; cudarc dynamic-linking hardcode removed;
+│   ├── candle/                (k_quants::matmul tiled + row-blocked + `vec_dot_rows` multi-row AVX2 Q4_K/Q6_K/Q2_K/Q3_K and NEON Q4_K/Q6_K kernels, NEON `vdotq_s32` = one SDOT (`SWARMLLM_QMATMUL_ROWS=per-row` = the per-row loop), bit-identical, exactness-asserted by qmatmul_bench; cudarc dynamic-linking hardcode removed;
 │   │                          QTensor::gather_rows — read rows out of a quantized tensor
 │   │                          without dequantizing it whole, CPU slice + CUDA index_select
 │   │                          over a byte view; the embedding table is the caller;
@@ -3211,6 +3211,33 @@ routes on the card and runs each projection for every chosen pair in one
 `candle_nn::moe::moe_gemm_gguf` launch (`MoeFfn::experts_stacked`); the prompt
 kernel needs the vendored candle-kernels barrier. A decode step on the same
 model, 26 layers on an 8 GB laptop card: 74-89 → 40-55 ms.
+
+### An Apple Silicon processor multiplies int8 with one instruction (2026-11-29)
+
+`vendor/candle/candle-core/src/quantized/neon.rs::vdotq_s32` — the int8 dot every ARM quantized
+kernel is built on — was upstream's emulation on every chip: two widening multiplies, two pairwise
+widening adds and an add per 16 products (`// TODO: dotprod`). With `dotprod`, which every Apple
+Silicon chip has and the `aarch64-apple-darwin` target turns on, it is now the one `SDOT` instruction,
+as llama.cpp's `ggml_vdotq_s32` is under `__ARM_FEATURE_DOTPROD`. Written as `asm!`: the intrinsic is
+stable only from Rust 1.98, past the project's minimum. Only the macOS build ships for ARM, so this is
+the Mac's processor path; a target without `dotprod` keeps the emulation.
+
+**Bit-identical for the k-quants** (Q2_K-Q6_K, Q8_K): SDOT and the emulation put the products in
+different lanes but every k-quant kernel sums the four lanes to one integer before a scale touches them
+(`sdot_sums_its_lanes_as_the_emulation_does`, run with candle-core's tests on an ARM machine). Q4_0 and
+Q8_0 keep the lanes apart as floats across blocks, so theirs may move in the last bits, as llama.cpp's
+do between chips. `every_processor_quantized_product_matches_its_dequantized_weight` runs every type on
+CI's macOS (Apple Silicon) job.
+
+**Several rows share one pass over a Q4_K or Q6_K column on ARM too** (`neon::vec_dot_rows_q4k_q8k`,
+`neon::vec_dot_rows_q6k_q8k`): a Mac read every prompt and checked every draft through the one-row loop,
+unpacking each weight column again for every row; the AVX2 kernels' shape (four rows a pass, a 2-3 row
+tail in one pass) now runs there, the column's scales, mins and values unpacked once a block and NEON's
+32 registers holding all sixteen of its value vectors. Each row keeps the one-row kernel's operations in
+its order, so `multi_row_kernels_are_bit_identical_to_the_per_row_ordering` holds them to the same
+bits; `SWARMLLM_QMATMUL_ROWS=per-row` is the A/B. Both changes were run before landing as an aarch64
+test binary (`dotprod` on) under QEMU's `max` CPU — correctness only; no ARM machine here, so a Mac
+peer's served speed after the release is the measurement.
 
 ### MXFP4 is read, on the processor and on a card (2026-11-02)
 

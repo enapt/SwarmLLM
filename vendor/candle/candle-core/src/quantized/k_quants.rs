@@ -2159,11 +2159,15 @@ impl GgmlType for BlockQ4K {
         Self::vec_dot_unopt(n, xs, ys)
     }
 
-    // SwarmLLM patch: AVX2 multi-row kernel (see `avx::vec_dot_rows_q4k_q8k`).
+    // SwarmLLM patch: AVX2 and NEON multi-row kernels (see
+    // `avx::vec_dot_rows_q4k_q8k`, `neon::vec_dot_rows_q4k_q8k`).
     #[allow(unreachable_code)]
     fn vec_dot_rows(n: usize, xs: &[Self], ys: &[Self::VecDotType], rows: usize, out: &mut [f32]) {
         #[cfg(target_feature = "avx2")]
         return super::avx::vec_dot_rows_q4k_q8k(n, xs, ys, rows, out);
+
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_rows_q4k_q8k(n, xs, ys, rows, out);
 
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
     }
@@ -2726,11 +2730,15 @@ impl GgmlType for BlockQ6K {
         Self::vec_dot_unopt(n, xs, ys)
     }
 
-    // SwarmLLM patch: AVX2 multi-row kernel (see `avx::vec_dot_rows_q6k_q8k`).
+    // SwarmLLM patch: AVX2 and NEON multi-row kernels (see
+    // `avx::vec_dot_rows_q6k_q8k`, `neon::vec_dot_rows_q6k_q8k`).
     #[allow(unreachable_code)]
     fn vec_dot_rows(n: usize, xs: &[Self], ys: &[Self::VecDotType], rows: usize, out: &mut [f32]) {
         #[cfg(target_feature = "avx2")]
         return super::avx::vec_dot_rows_q6k_q8k(n, xs, ys, rows, out);
+
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_rows_q6k_q8k(n, xs, ys, rows, out);
 
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
     }

@@ -1553,6 +1553,70 @@ mod narrow_tp_tests {
     }
 }
 
+#[cfg(test)]
+mod processor_product_tests {
+    use super::*;
+    use candle_core::quantized::{GgmlDType, QMatMul as Q};
+
+    /// Every weight type a processor multiplies with its own kernel gives the
+    /// product of the dequantized weight, up to the activation's own 8-bit
+    /// rounding (the weight's rounding is in both sides, so it cancels). On an
+    /// Apple Silicon build the kernels take one `SDOT` per 16 products
+    /// (`vendor/candle/candle-core/src/quantized/neon.rs`, 2026-11-29), which
+    /// CI's macOS job runs; a miswired instruction misses by ~100%, not ~1%.
+    #[test]
+    fn every_processor_quantized_product_matches_its_dequantized_weight() {
+        let dev = Device::Cpu;
+        let (n, k, rows) = (64usize, 512usize, 3usize);
+        let w = Tensor::randn(0f32, 1.0, (n, k), &dev).unwrap();
+        let x = Tensor::randn(0f32, 1.0, (rows, k), &dev).unwrap();
+        for dtype in [
+            GgmlDType::Q4_0,
+            GgmlDType::Q8_0,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            let q = std::sync::Arc::new(QTensor::quantize(&w, dtype).unwrap());
+            let reference = x
+                .matmul(&q.dequantize(&dev).unwrap().t().unwrap())
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap();
+            for one_row in [false, true] {
+                let input = if one_row {
+                    x.narrow(0, 0, 1).unwrap()
+                } else {
+                    x.clone()
+                };
+                let got = candle_core::Module::forward(&Q::QTensor(q.clone()), &input)
+                    .unwrap()
+                    .to_vec2::<f32>()
+                    .unwrap();
+                let want = &reference[..got.len()];
+                let rms = (want.iter().flatten().map(|v| v * v).sum::<f32>()
+                    / (want.len() * n) as f32)
+                    .sqrt();
+                let worst = got
+                    .iter()
+                    .flatten()
+                    .zip(want.iter().flatten())
+                    .map(|(g, r)| (g - r).abs())
+                    .fold(0f32, f32::max);
+                // The activation's rounding puts a 512-term dot ~0.7% of a
+                // typical output off (σ); 5% is ~7σ for the worst of 192.
+                assert!(
+                    worst <= 0.05 * rms,
+                    "{dtype:?}, {} row(s): off by {worst} against a typical {rms}",
+                    got.len()
+                );
+            }
+        }
+    }
+}
+
 #[cfg(all(test, feature = "candle-cuda"))]
 mod copies_beside_tests {
     use super::*;

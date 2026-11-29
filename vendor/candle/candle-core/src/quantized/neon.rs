@@ -11,12 +11,54 @@ use core::arch::arm::*;
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::*;
 
+/// Sixteen int8 products, summed four to a lane.
+///
+/// SwarmLLM patch (2026-11-29): with `dotprod` this is ONE `SDOT` instruction
+/// where upstream emulated it with five (two widening multiplies, two pairwise
+/// widening adds and an add) on every chip. Every Apple Silicon chip has it and
+/// the `aarch64-apple-darwin` target turns it on, so the macOS build takes it;
+/// a target without it keeps the emulation below.
+///
+/// Prior art: llama.cpp's `ggml_vdotq_s32` (`ggml-cpu-impl.h`) is the
+/// `vdotq_s32` intrinsic under `__ARM_FEATURE_DOTPROD` and this same emulation
+/// otherwise. Written as `asm!` because the intrinsic is stable only from Rust
+/// 1.98, past this project's minimum.
+///
+/// The two put a product in different LANES — SDOT sums bytes 4i..4i+3 into
+/// lane i, the emulation bytes 2i, 2i+1, 8+2i and 9+2i — so they agree on the
+/// SUM of the four lanes, not on each one. Every k-quant kernel below sums the
+/// lanes to one integer (`vaddvq_s32`) before a scale touches them, so its
+/// result is the same bits either way (`sdot_sums_its_lanes_as_the_emulation_does`).
+/// `vec_dot_q4_0_q8_0` and `vec_dot_q8_0_q8_0` turn each lane to f32 and
+/// accumulate the lanes apart, so theirs may differ in the last bits, as
+/// llama.cpp's do between a chip with SDOT and one without.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
 unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    // TODO: dotprod
+    let mut acc = vdupq_n_s32(0);
+    core::arch::asm!(
+        "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+        acc = inout(vreg) acc,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    acc
+}
+
+/// [`vdotq_s32`] on a chip without `dotprod`: upstream's emulation.
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "dotprod"))))]
+#[inline(always)]
+unsafe fn vdotq_s32_emulated(a: int8x16_t, b: int8x16_t) -> int32x4_t {
     let p0 = vmull_s8(vget_low_s8(a), vget_low_s8(b));
     let p1 = vmull_s8(vget_high_s8(a), vget_high_s8(b));
     vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1))
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
+#[inline(always)]
+unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    vdotq_s32_emulated(a, b)
 }
 
 #[inline(always)]
@@ -228,6 +270,126 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
     sum
 }
 
+/// SwarmLLM patch (2026-11-29): `rows` activation rows against one Q6_K
+/// column, the column's 256 six-bit values assembled ONCE a block and shared —
+/// [`vec_dot_rows_q4k_q8k`]'s shape and contract for Q6_K (a Q4_K_M file's V
+/// in half its layers, many FFN downs, the output head). Kept in lock-step
+/// with [`vec_dot_q6k_q8k`]: change one, change both.
+#[inline(always)]
+pub(crate) fn vec_dot_rows_q6k_q8k(
+    n: usize,
+    xs: &[BlockQ6K],
+    ys: &[BlockQ8K],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let kb = xs.len();
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_rows_q6k_q8k: {n} is not divisible by {QK_K}"
+    );
+    debug_assert_eq!(ys.len(), rows * kb, "vec_dot_rows_q6k_q8k: rows × blocks");
+    debug_assert!(out.len() >= rows);
+    const R: usize = 4;
+    let mut r0 = 0;
+    while r0 + R <= rows {
+        unsafe { dot_q6k_q8k_rows::<R>(xs, &ys[r0 * kb..(r0 + R) * kb], kb, &mut out[r0..r0 + R]) };
+        r0 += R;
+    }
+    let (ys, out) = (&ys[r0 * kb..rows * kb], &mut out[r0..rows]);
+    match rows - r0 {
+        3 => unsafe { dot_q6k_q8k_rows::<3>(xs, ys, kb, out) },
+        2 => unsafe { dot_q6k_q8k_rows::<2>(xs, ys, kb, out) },
+        1 => out[0] = vec_dot_q6k_q8k(n, xs, ys),
+        _ => {}
+    }
+}
+
+/// `R` rows of [`vec_dot_q6k_q8k`] sharing one pass over the column.
+#[inline(always)]
+unsafe fn dot_q6k_q8k_rows<const R: usize>(
+    xs: &[BlockQ6K],
+    ys: &[BlockQ8K],
+    kb: usize,
+    out: &mut [f32],
+) {
+    let m4b = vdupq_n_u8(0xF);
+    let mone = vdupq_n_u8(3);
+    // A value's two high bits, `shift` down in `qh`, moved up past its nibble.
+    let high = |qh: uint8x16_t, shift: i32| -> uint8x16_t {
+        let bits = match shift {
+            0 => qh,
+            2 => vshrq_n_u8(qh, 2),
+            4 => vshrq_n_u8(qh, 4),
+            _ => vshrq_n_u8(qh, 6),
+        };
+        vshlq_n_u8(vandq_u8(mone, bits), 4)
+    };
+    let mut sum = [0f32; R];
+    for (i, x) in xs.iter().enumerate() {
+        let d_all = x.d.to_f32();
+        let scales = vld1q_s8(x.scales.as_ptr());
+        let q6scales = int16x8x2_t(
+            vmovl_s8(vget_low_s8(scales)),
+            vmovl_s8(vget_high_s8(scales)),
+        );
+        // The column's 256 values as sixteen int8 vectors, in the order the
+        // one-row kernel dots them: each 64 activations' group `g` reads
+        // `vals[4g..4g + 4]` with scales `4g..4g + 4`.
+        let mut vals = [vdupq_n_s8(0); 16];
+        let (mut q6, mut qh) = (x.ql.as_ptr(), x.qh.as_ptr());
+        for half in vals.chunks_exact_mut(8) {
+            let qhbits = vld1q_u8_x2(qh);
+            qh = qh.add(32);
+            let q6bits = vld1q_u8_x4(q6);
+            q6 = q6.add(64);
+            let low =
+                |b: uint8x16_t, h: uint8x16_t| vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b, m4b), h));
+            let upper =
+                |b: uint8x16_t, h: uint8x16_t| vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b, 4), h));
+            half[0] = low(q6bits.0, high(qhbits.0, 0));
+            half[1] = low(q6bits.1, high(qhbits.1, 0));
+            half[2] = low(q6bits.2, high(qhbits.0, 2));
+            half[3] = low(q6bits.3, high(qhbits.1, 2));
+            half[4] = upper(q6bits.0, high(qhbits.0, 4));
+            half[5] = upper(q6bits.1, high(qhbits.1, 4));
+            half[6] = upper(q6bits.2, high(qhbits.0, 6));
+            half[7] = upper(q6bits.3, high(qhbits.1, 6));
+        }
+        // Each row's side, in the one-row kernel's order.
+        for (r, sum) in sum.iter_mut().enumerate() {
+            let y = &ys[r * kb + i];
+            let q8sums = vld1q_s16_x2(y.bsums.as_ptr());
+            let prod = vaddq_s32(
+                vaddq_s32(
+                    vmull_s16(vget_low_s16(q8sums.0), vget_low_s16(q6scales.0)),
+                    vmull_s16(vget_high_s16(q8sums.0), vget_high_s16(q6scales.0)),
+                ),
+                vaddq_s32(
+                    vmull_s16(vget_low_s16(q8sums.1), vget_low_s16(q6scales.1)),
+                    vmull_s16(vget_high_s16(q8sums.1), vget_high_s16(q6scales.1)),
+                ),
+            );
+            let isum_mins = vaddvq_s32(prod);
+            let mut isum = 0i32;
+            let mut q8 = y.qs.as_ptr();
+            for (g, v) in vals.chunks_exact(4).enumerate() {
+                let q8bytes = vld1q_s8_x4(q8);
+                q8 = q8.add(64);
+                let s = &x.scales[4 * g..4 * g + 4];
+                let p0 = vdotq_s32(v[0], q8bytes.0);
+                let p1 = vdotq_s32(v[1], q8bytes.1);
+                isum += vaddvq_s32(p0) * s[0] as i32 + vaddvq_s32(p1) * s[1] as i32;
+                let p2 = vdotq_s32(v[2], q8bytes.2);
+                let p3 = vdotq_s32(v[3], q8bytes.3);
+                isum += vaddvq_s32(p2) * s[2] as i32 + vaddvq_s32(p3) * s[3] as i32;
+            }
+            *sum += d_all * y.d * ((isum - 32 * isum_mins) as f32);
+        }
+    }
+    out[..R].copy_from_slice(&sum);
+}
+
 #[inline(always)]
 pub(crate) fn vec_dot_q5k_q8k(n: usize, xs: &[BlockQ5K], ys: &[BlockQ8K]) -> f32 {
     debug_assert!(
@@ -392,6 +554,128 @@ pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32
         }
     }
     sumf
+}
+
+/// SwarmLLM patch (2026-11-29): `rows` activation rows against one Q4_K
+/// column — [`vec_dot_q4k_q8k`] for each, with the column's scales, mins and
+/// nibbles unpacked ONCE a block and shared, as `avx::vec_dot_rows_q4k_q8k`
+/// does on x86 (where the unpack was the larger half of the one-row kernel at
+/// prompt sizes). A Mac read every prompt and checked every draft through the
+/// one-row loop. Four rows a pass, a tail of two or three in one pass, a lone
+/// row through the one-row kernel. Every row keeps its own accumulators and
+/// sees the one-row kernel's operations in its order, so each output is the
+/// same bits (`multi_row_kernels_are_bit_identical_to_the_per_row_ordering`,
+/// run on CI's Apple Silicon job; `SWARMLLM_QMATMUL_ROWS=per-row` is the A/B).
+/// Kept in lock-step with [`vec_dot_q4k_q8k`]: change one, change both.
+#[inline(always)]
+pub(crate) fn vec_dot_rows_q4k_q8k(
+    n: usize,
+    xs: &[BlockQ4K],
+    ys: &[BlockQ8K],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let kb = xs.len();
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_rows_q4k_q8k: {n} is not divisible by {QK_K}"
+    );
+    debug_assert_eq!(ys.len(), rows * kb, "vec_dot_rows_q4k_q8k: rows × blocks");
+    debug_assert!(out.len() >= rows);
+    const R: usize = 4;
+    let mut r0 = 0;
+    while r0 + R <= rows {
+        unsafe { dot_q4k_q8k_rows::<R>(xs, &ys[r0 * kb..(r0 + R) * kb], kb, &mut out[r0..r0 + R]) };
+        r0 += R;
+    }
+    let (ys, out) = (&ys[r0 * kb..rows * kb], &mut out[r0..rows]);
+    match rows - r0 {
+        3 => unsafe { dot_q4k_q8k_rows::<3>(xs, ys, kb, out) },
+        2 => unsafe { dot_q4k_q8k_rows::<2>(xs, ys, kb, out) },
+        1 => out[0] = vec_dot_q4k_q8k(n, xs, ys),
+        _ => {}
+    }
+}
+
+/// `R` rows of [`vec_dot_q4k_q8k`] sharing one pass over the column.
+#[inline(always)]
+unsafe fn dot_q4k_q8k_rows<const R: usize>(
+    xs: &[BlockQ4K],
+    ys: &[BlockQ8K],
+    kb: usize,
+    out: &mut [f32],
+) {
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+    let mut utmp = [0u32; 4];
+    let mut scales = [0u8; 16];
+    let m4b = vdupq_n_u8(0xF);
+    let mut sumf = [0f32; R];
+    for (i, x) in xs.iter().enumerate() {
+        // The column's side, once: its mins, its scales and its 256 values as
+        // sixteen int8 vectors (each 64-value group's low nibbles, then high).
+        LittleEndian::read_u32_into(&x.scales, &mut utmp[0..3]);
+        let mins8 = vld1_u32(
+            [
+                utmp[1] & KMASK1,
+                ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4),
+            ]
+            .as_ptr(),
+        );
+        utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+        utmp[0] &= KMASK1;
+        let mins = vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u32(mins8)));
+        LittleEndian::write_u32_into(&utmp, &mut scales);
+        let mut low = [[vdupq_n_s8(0); 2]; QK_K / 64];
+        let mut high = [[vdupq_n_s8(0); 2]; QK_K / 64];
+        let mut q4 = x.qs.as_ptr();
+        for j in 0..QK_K / 64 {
+            let q4bits = vld1q_u8_x2(q4);
+            q4 = q4.add(32);
+            low[j] = [
+                vreinterpretq_s8_u8(vandq_u8(q4bits.0, m4b)),
+                vreinterpretq_s8_u8(vandq_u8(q4bits.1, m4b)),
+            ];
+            high[j] = [
+                vreinterpretq_s8_u8(vshrq_n_u8(q4bits.0, 4)),
+                vreinterpretq_s8_u8(vshrq_n_u8(q4bits.1, 4)),
+            ];
+        }
+        let (x_d, x_dmin) = (x.d.to_f32(), x.dmin.to_f32());
+        // Each row's side, in the one-row kernel's order.
+        for (r, sumf) in sumf.iter_mut().enumerate() {
+            let y = &ys[r * kb + i];
+            let d = y.d * x_d;
+            let dmin = y.d * x_dmin;
+            let q8sums = vpaddq_s16(
+                vld1q_s16(y.bsums.as_ptr()),
+                vld1q_s16(y.bsums.as_ptr().add(8)),
+            );
+            let prod = vaddq_s32(
+                vmull_s16(vget_low_s16(q8sums), vget_low_s16(mins)),
+                vmull_s16(vget_high_s16(q8sums), vget_high_s16(mins)),
+            );
+            *sumf -= dmin * vaddvq_s32(prod) as f32;
+            let mut q8 = y.qs.as_ptr();
+            let mut sumi1 = 0i32;
+            let mut sumi2 = 0i32;
+            for j in 0..QK_K / 64 {
+                let q8bytes = vld1q_s8_x2(q8);
+                q8 = q8.add(32);
+                let p0 = vdotq_s32(low[j][0], q8bytes.0);
+                let p1 = vdotq_s32(low[j][1], q8bytes.1);
+                sumi1 += vaddvq_s32(vaddq_s32(p0, p1)) * scales[2 * j] as i32;
+                let q8bytes = vld1q_s8_x2(q8);
+                q8 = q8.add(32);
+                let p2 = vdotq_s32(high[j][0], q8bytes.0);
+                let p3 = vdotq_s32(high[j][1], q8bytes.1);
+                sumi2 += vaddvq_s32(vaddq_s32(p2, p3)) * scales[2 * j + 1] as i32;
+            }
+            *sumf += d * (sumi1 + sumi2) as f32;
+        }
+    }
+    out[..R].copy_from_slice(&sumf);
 }
 
 #[inline(always)]
@@ -612,4 +896,50 @@ unsafe fn multiply_accum_with_scale(
     let p1 = vdotq_s32(q2bytes.0, q8bytes.0);
     let p2 = vdotq_s32(q2bytes.1, q8bytes.1);
     vaddvq_s32(p1) * aux[is + index] as i32 + vaddvq_s32(p2) * aux[is + 1 + index] as i32
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "dotprod"))]
+mod tests {
+    use super::*;
+
+    /// The property every k-quant kernel here leans on: SDOT and the emulation
+    /// put the products in different lanes but sum to the same integer — and
+    /// each SDOT lane is its own four bytes, so the instruction is the one meant.
+    #[test]
+    fn sdot_sums_its_lanes_as_the_emulation_does() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut byte = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8 as i8
+        };
+        for case in 0..10_000 {
+            let (mut a, mut b) = ([0i8; 16], [0i8; 16]);
+            for i in 0..16 {
+                (a[i], b[i]) = match case {
+                    0 => (-128, -128),
+                    1 => (127, -128),
+                    2 => (127, 127),
+                    _ => (byte(), byte()),
+                };
+            }
+            let product = |j: usize| a[j] as i32 * b[j] as i32;
+            unsafe {
+                let (va, vb) = (vld1q_s8(a.as_ptr()), vld1q_s8(b.as_ptr()));
+                let want: i32 = (0..16).map(product).sum();
+                assert_eq!(vaddvq_s32(vdotq_s32(va, vb)), want, "case {case}");
+                assert_eq!(vaddvq_s32(vdotq_s32_emulated(va, vb)), want, "case {case}");
+                let mut lanes = [0i32; 4];
+                vst1q_s32(lanes.as_mut_ptr(), vdotq_s32(va, vb));
+                for (i, lane) in lanes.iter().enumerate() {
+                    assert_eq!(
+                        *lane,
+                        (4 * i..4 * i + 4).map(product).sum::<i32>(),
+                        "case {case} lane {i}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -301,6 +301,13 @@ forward had streamed ~3 MB from L3 per column, which is why a per-row cost measu
 at m=128 never carried to large m. The `examples/prefill_bench` single-forward
 number is only representative of the production 128-token chunks because of this.
 
+**ARM has Q4_K and Q6_K row kernels too (2026-11-29)** — `neon::vec_dot_rows_q4k_q8k` /
+`vec_dot_rows_q6k_q8k`, the same contract (each row the one-row kernel's operations in its order), four
+rows a pass with 32 NEON registers holding the column's sixteen value vectors; before them a Mac took
+every several-row product through the per-row loop. Run under QEMU (`-cpu max`, aarch64 musl test
+binary) before landing; never timed on an ARM machine here. → `docs/ARCHITECTURE.md` § "An Apple
+Silicon processor multiplies int8 with one instruction".
+
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a
 2,048-wide projection (in a 512 KB L2), but 1.1 MB at an 8,192-wide FFN down, so
