@@ -4910,8 +4910,20 @@ processor, and then no tree flows at all** (`dsd_tree::trees_wanted` needs the d
 to the processor at budgets of 2,695 and 3,120 MB (`not_enough_vram`), so that rig never flowed; **(b) the planner prices a
 led chain at one pass a token** (`parallax.rs` `forward_passes`, `chain_tokens_per_round` None for a led chain) while a
 driven chain carries its speculation yield, so where the asker holds part of the model a led alternative is
-under-priced. Open: price a led chain with its flow's yield; leave the head room for its drafter. At 100 ms neither
-arm flows (`FLOW_LEAST_ROUND_TRIP_MS` 110). The full logs: `~/swarmllm-gate/deep/fr/ledflow_1129/`.
+under-priced. At 100 ms neither arm flows (`FLOW_LEAST_ROUND_TRIP_MS` 110). The full logs:
+`~/swarmllm-gate/deep/fr/ledflow_1129/`. **How to price it (decided 2026-11-29, from a code map)**: the asker cannot know
+whether a head will guess — `engine_drafter::chosen` reads only the asker's own complete models and headers, and where a
+head's drafter lands (`DrafterPlace`) depends on its free card room, which no gossiped field carries; a led chain also
+flows only if EVERY ring member runs on a card (`trees_wanted`), advertises `DRAFT_TREES|DRAFT_TREE_FLOW`, and the head's
+farthest hop is ≥ 110 ms, a path-max the route search cannot enforce. A wrong credit is a regression (the 7B rig, drafter
+on the processor: led 9.4-10.2 tok/s warm against driven 13.1-20.4). So: **phase 1, measured** — the asker times each
+delegated split's decode on its own clock (never the head's report: a peer's own timing is a floor, never a discount),
+keeps it as a led yield per model (`split_rounds`, a new `SplitTail::Led`; today `note_split_rounds` records nothing for
+a delegated split, `remote_generate.rs` `whole_model` false), and prices a led chain (`vertex_cost_as` passes, `led_hop_ms`,
+`sink_cost`, `chain_tokens_per_round`) by it only once measured, with `YieldPrior::Explore` letting a led chain run where
+it would win at a better yield; **phase 2, only if phase 1 shows heads that guess** — an additive `#[serde(default)]`
+capability fact from the head (a drafter it runs on its card for the model) to price unmeasured led chains. Separately:
+a head whose card its slice fills should still find its drafter room (the 7B rig's failure).
 **Steps 2-3, 2026-11-22 (plan § 11)**: the 0.5B's ranks against the 14B, dumped offline on the rigs' own saved replies,
 read prose m(8, deep) 0.221 (kill line 0.25) and code 0.08. Replayed through the schedule model with nothing fitted, they
 match every arm's misses (14B pair prose 18.5 against 18-21, one-card loops 5.8-8 against 5-12). Speed comes within
