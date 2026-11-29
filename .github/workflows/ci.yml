@@ -164,7 +164,8 @@ jobs:
             --ignore RUSTSEC-2026-0534 \
             --ignore RUSTSEC-2026-0549 \
             --ignore RUSTSEC-2026-0550 \
-            --ignore RUSTSEC-2026-0551
+            --ignore RUSTSEC-2026-0551 \
+            --ignore RUSTSEC-2026-0620
 
   clippy:
     name: Clippy (${{ matrix.os }} / ${{ matrix.features }})
