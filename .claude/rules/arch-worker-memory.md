@@ -207,7 +207,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 ## A save copies only what the entry it replaces lacks (2026-11-29, #367 (e))
 
-**`prefix_cache::Segmenting`** is REQUIRED at `insert_from_kv`, chosen only by `Segmenting::for_model` (whole where a cache slides or recurs). A replaced entry's runs are kept only where `base_extends` says, never past `MOST_SEGMENTS`; a failed copy puts it back. A/B `SWARMLLM_PREFIX_SEGMENTS=whole`.
+**`prefix_cache::Segmenting`** is REQUIRED at `insert_from_kv` and `finish_chain_insert` (a split's base cut to its proven blocks), chosen only by `Segmenting::for_model` (whole where a cache slides or recurs). A replaced entry's runs are kept only where `base_extends` says, never past `MOST_SEGMENTS`; a failed copy puts it back. A/B `SWARMLLM_PREFIX_SEGMENTS=whole`.
 
 → `docs/invariants/memory.md` § "A save copies only what the entry it replaces lacks"
 

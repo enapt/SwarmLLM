@@ -3661,8 +3661,10 @@ save that extends the entry it replaces keeps that entry's runs and copies only 
 `base_extends`, `MOST_SEGMENTS` 16; a failed copy puts the base back; A/B `SWARMLLM_PREFIX_SEGMENTS=whole`). Measured on
 the 7B on this card: each later save copied ~200 positions in 7-31 ms against the whole 2-3K in 37-108 ms; first token
 of turns 3-8 152.8 ms mean against 181.4 (`docs/invariants/memory.md` § "A save copies only what the entry it replaces
-lacks"). **Open**: a split's stored prompt (`finish_chain_insert`) still copies whole — its chain covers only complete
-blocks, so a kept base must first be cut to `chain.len() * chain_block`.
+lacks"). **Step 5 landed 2026-11-29**: a split's stored prompt saves the same way — `finish_chain_insert` takes the
+REQUIRED `Segmenting`, keeps the longest split entry it replaces cut to the blocks its chain proves equal
+(`chain.len() * chain_block`), and puts it back on a failed copy (`a_split_conversations_save_copies_only_the_blocks_past_its_last_one`).
+(e) is DONE; its split rig number is still to be taken on a real two-computer conversation.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)

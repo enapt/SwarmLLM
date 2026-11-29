@@ -3696,11 +3696,15 @@ async fn handle_forward(
                 )
             },
         );
+        // A save extending this split's last one copies only its own new
+        // positions where the model allows (#367 (e)).
+        let segmenting =
+            Segmenting::for_model(model.any_cache_slides(), model.carries_recurrent_state());
         if split_prompt_saved_after_the_answer() {
             result.prompt_blocks_stored = Some(plan.blocks());
-            prompt_store = Some(plan);
+            prompt_store = Some((plan, segmenting));
         } else {
-            let blocks = prefix_cache.finish_chain_insert(kv_store, plan);
+            let blocks = prefix_cache.finish_chain_insert(kv_store, plan, segmenting);
             reserve_beside_live(kv_store, prefix_cache);
             result.prompt_blocks_stored = Some(blocks);
         }
@@ -3767,8 +3771,8 @@ async fn handle_forward(
     // forward waits for it here, but the coordinator's other segments, its
     // own layers and the link run meanwhile. A failed copy stores nothing,
     // and the next turn's resume misses and is read from 0.
-    if let Some(plan) = prompt_store {
-        let stored = prefix_cache.finish_chain_insert(kv_store, plan);
+    if let Some((plan, segmenting)) = prompt_store {
+        let stored = prefix_cache.finish_chain_insert(kv_store, plan, segmenting);
         reserve_beside_live(kv_store, prefix_cache);
         if stored == 0 {
             tracing::debug!(%request_id, "a split's prompt promised to the coordinator was not stored");
@@ -16470,7 +16474,7 @@ mod up_front_admission_tests {
         };
         let keys = vec![[7u8; 32]; positions / 8];
         assert_eq!(
-            pc.insert_chain_from_kv("m", "earlier", kv, 8, &keys, room) as usize,
+            pc.insert_chain_from_kv("m", "earlier", kv, 8, &keys, room, Segmenting::Whole) as usize,
             positions / 8
         );
         kv.cleanup_request_id("earlier");

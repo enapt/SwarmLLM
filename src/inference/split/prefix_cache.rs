@@ -1640,7 +1640,10 @@ impl PrefixCache {
     /// next turn's `lookup_chain`: [`Self::plan_chain_insert`] and, at once,
     /// [`Self::finish_chain_insert`]. Answers how many blocks it stored — what
     /// the coordinator may resume from here next turn; 0 stores nothing.
-    pub fn insert_chain_from_kv(
+    /// Tests only: a worker plans before its answer and copies after (#433).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_chain_from_kv(
         &self,
         model_key: &str,
         request_id: &str,
@@ -1648,10 +1651,11 @@ impl PrefixCache {
         block_tokens: u32,
         keys: &[[u8; 32]],
         room: impl RoomPlan,
+        segmenting: Segmenting,
     ) -> u32 {
         let plan =
             self.plan_chain_insert(model_key, request_id, kv_store, block_tokens, keys, room);
-        self.finish_chain_insert(kv_store, plan)
+        self.finish_chain_insert(kv_store, plan, segmenting)
     }
 
     /// Decide a split prompt's store without copying anything: as many WHOLE
@@ -1755,7 +1759,19 @@ impl PrefixCache {
     /// Make the copy [`Self::plan_chain_insert`] decided. Answers the blocks
     /// stored: the plan's, or 0 where the copy failed or the cache no longer
     /// holds the positions — the next turn then misses and is read from 0.
-    pub fn finish_chain_insert(&self, kv_store: &KvCacheStore, plan: ChainInsert) -> u32 {
+    ///
+    /// With `segmenting` [`Segmenting::Delta`] a save extending the split
+    /// entry it replaces keeps that entry's runs — cut to the blocks its chain
+    /// proves equal, since its last run can hold a partial block no hash
+    /// covers — and copies only the positions past them, as the token path
+    /// does (#367 (e)); a failed copy puts the entry back.
+    pub fn finish_chain_insert(
+        &self,
+        kv_store: &KvCacheStore,
+        plan: ChainInsert,
+        // REQUIRED, as at `insert_from_kv`: `Segmenting::for_model`.
+        segmenting: Segmenting,
+    ) -> u32 {
         let PlannedCopy {
             key,
             model_key,
@@ -1782,17 +1798,53 @@ impl PrefixCache {
         };
         // Room first (#367): the entry of this split that ours extends — the
         // `retain` below — then the caps, then the plan's own eviction.
-        let (room_made, replaced) = self.make_room(
+        let (room_made, mut replaced) = self.make_room(
             model_key,
             |e| e.replaced_by_chain(chain, block_tokens, serves),
             bytes,
             room,
         );
+        // #367 (e): the longest entry this save replaces, kept as its opening
+        // where `base_extends` allows — cut first to the blocks its chain
+        // proves equal to ours (`replaced_by_chain` compares hashes of whole
+        // blocks only; positions past them are another turn's). The room was
+        // planned with that entry as let go and the whole copy as coming; its
+        // runs move into the new entry instead, so the peak is what was planned.
+        let longest = replaced
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, e)| e.chain.len())
+            .map(|(i, _)| i)
+            .filter(|_| segmenting == Segmenting::Delta);
+        let base = longest.and_then(|i| {
+            let candidate = &replaced[i];
+            let proven = (candidate.chain.len() * candidate.chain_block as usize)
+                .min(candidate.snapshot.token_count);
+            let verdict = narrow_snapshot(&candidate.snapshot, proven)
+                .map_err(|_| "its proven blocks cannot be cut out of it")
+                .and_then(|cut| {
+                    base_extends(&cut, &entry.layers, &[], positions, dim, room.home).map(|()| cut)
+                });
+            match verdict {
+                Ok(cut) => Some((replaced.swap_remove(i), cut)),
+                Err(why) => {
+                    tracing::debug!(
+                        model_key,
+                        why,
+                        "prefix-cache: copying a split's whole prompt — the entry it replaces \
+                         is not kept as its opening"
+                    );
+                    None
+                }
+            }
+        });
+        // What it replaces and does not keep goes before the copy (#367).
         drop(replaced);
+        let kept_positions = base.as_ref().map_or(0, |(_, cut)| cut.token_count);
         let (snap, parts) = match snapshot_at(
             &entry.layers,
             &[],
-            None,
+            base.as_ref().map(|(_, cut)| cut),
             positions,
             dim,
             max_seq_len,
@@ -1800,13 +1852,23 @@ impl PrefixCache {
         ) {
             Ok((s, parts)) => (Arc::new(s), parts),
             Err(e) => {
+                // The entry it was extending is put back: the copy took
+                // nothing from it.
+                let base_kept = base.is_some();
+                if let Some((replaced, _)) = base {
+                    drop(entry);
+                    self.put_back(model_key, replaced);
+                }
                 tracing::warn!(model_key, positions, replaced = room_made.replaced,
-                    evicted = room_made.evicted, error = %e,
+                    evicted = room_made.evicted, base_kept, error = %e,
                     "prefix-cache: storing a split prompt failed — the next turn reads it again");
                 return 0;
             }
         };
         drop(entry);
+        // Its runs live on in the new entry.
+        drop(base);
+        let runs = snap.segments.len();
         let Ok(mut inner) = self.inner.write() else {
             return 0;
         };
@@ -1845,6 +1907,9 @@ impl PrefixCache {
             card_ms = parts.card_ms,
             host_ms = parts.host_ms,
             minor_faults = ?parts.minor_faults,
+            copied_positions = positions - kept_positions,
+            kept_positions,
+            runs,
             "DIAG: prefix-cache stored a split's prompt"
         );
         if kept {
@@ -3442,7 +3507,15 @@ mod tests {
         // Six keys of 8 positions; the cache holds 40 positions: five blocks.
         let keys: Vec<[u8; 32]> = (0..6u8).map(|i| [i; 32]).collect();
         assert_eq!(
-            pc.insert_chain_from_kv("seg", "turn-1", &kv_store, 8, &keys, ANYWHERE),
+            pc.insert_chain_from_kv(
+                "seg",
+                "turn-1",
+                &kv_store,
+                8,
+                &keys,
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             5
         );
         assert_eq!(
@@ -3482,12 +3555,28 @@ mod tests {
         // The room beside the live cache bounds what is kept, in whole blocks.
         make_fake_kv(&kv_store, "seg", "turn-2", 2, 40);
         assert_eq!(
-            pc.insert_chain_from_kv("seg", "turn-2", &kv_store, 8, &other, beside(20)),
+            pc.insert_chain_from_kv(
+                "seg",
+                "turn-2",
+                &kv_store,
+                8,
+                &other,
+                beside(20),
+                Segmenting::Whole
+            ),
             2
         );
         // A request with no cache keeps nothing.
         assert_eq!(
-            pc.insert_chain_from_kv("seg", "none", &kv_store, 8, &keys, ANYWHERE),
+            pc.insert_chain_from_kv(
+                "seg",
+                "none",
+                &kv_store,
+                8,
+                &keys,
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             0
         );
     }
@@ -3505,7 +3594,10 @@ mod tests {
         assert_eq!(plan.blocks(), 5, "the answer promises five blocks");
         assert_eq!(pc.entry_count("seg"), 0, "and the plan copied nothing");
         assert!(pc.lookup_chain("seg", 8, &keys, 40).is_none());
-        assert_eq!(pc.finish_chain_insert(&kv_store, plan), 5);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, plan, Segmenting::Whole),
+            5
+        );
         assert_eq!(
             pc.lookup_chain("seg", 8, &keys, 40)
                 .expect("stored once finished")
@@ -3515,7 +3607,10 @@ mod tests {
         // Planned again: already held, nothing to copy, the same promise.
         let again = pc.plan_chain_insert("seg", "turn-1", &kv_store, 8, &keys, ANYWHERE);
         assert_eq!(again.blocks(), 5);
-        assert_eq!(pc.finish_chain_insert(&kv_store, again), 5);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, again, Segmenting::Whole),
+            5
+        );
         assert_eq!(pc.entry_count("seg"), 1);
         // The cache released between the plan and the copy: nothing stored.
         make_fake_kv(&kv_store, "seg", "turn-2", 2, 48);
@@ -3523,7 +3618,10 @@ mod tests {
         let plan = pc.plan_chain_insert("seg", "turn-2", &kv_store, 8, &grown, ANYWHERE);
         assert_eq!(plan.blocks(), 6);
         kv_store.clear_request("seg", "turn-2");
-        assert_eq!(pc.finish_chain_insert(&kv_store, plan), 0);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, plan, Segmenting::Whole),
+            0
+        );
         assert!(pc.lookup_chain("seg", 8, &grown, 8).is_none());
     }
 
@@ -3538,7 +3636,7 @@ mod tests {
         make_fake_kv(&kv_store, "m", "seg", 2, 16);
         let keys = vec![[1u8; 32], [2u8; 32]];
         assert_eq!(
-            pc.insert_chain_from_kv("m", "seg", &kv_store, 8, &keys, ANYWHERE),
+            pc.insert_chain_from_kv("m", "seg", &kv_store, 8, &keys, ANYWHERE, Segmenting::Whole),
             2
         );
         make_fake_kv(&kv_store, "m", "tok", 2, 10);
@@ -3568,7 +3666,15 @@ mod tests {
         make_fake_kv(&kv_store, "m", "seg-2", 2, 24);
         let grown = vec![[1u8; 32], [2u8; 32], [3u8; 32]];
         assert_eq!(
-            pc.insert_chain_from_kv("m", "seg-2", &kv_store, 8, &grown, ANYWHERE),
+            pc.insert_chain_from_kv(
+                "m",
+                "seg-2",
+                &kv_store,
+                8,
+                &grown,
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             3
         );
         assert_eq!(
@@ -3948,7 +4054,15 @@ mod tests {
         make_fake_kv(&kv_store, "seg", "turn-1", 2, 16);
         let keys = vec![[3u8; 32]; 2];
         assert_eq!(
-            pc.insert_chain_from_kv("seg", "turn-1", &kv_store, 8, &keys, ANYWHERE),
+            pc.insert_chain_from_kv(
+                "seg",
+                "turn-1",
+                &kv_store,
+                8,
+                &keys,
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             2
         );
         make_fake_kv(&kv_store, "seg", "turn-1b", 2, 16);
@@ -3959,7 +4073,8 @@ mod tests {
                 &kv_store,
                 8,
                 &keys,
-                |_: LetGo| -> SnapshotRoom { panic!("a covered chain planned room") }
+                |_: LetGo| -> SnapshotRoom { panic!("a covered chain planned room") },
+                Segmenting::Whole,
             ),
             2
         );
@@ -4074,16 +4189,40 @@ mod tests {
         let keys: Vec<[u8; 32]> = (0..4u8).map(|i| [i; 32]).collect();
         make_fake_kv(&kv_store, "seg", "turn-1", 2, 8);
         assert_eq!(
-            pc.insert_chain_from_kv("seg", "turn-1", &kv_store, 8, &keys, ANYWHERE),
+            pc.insert_chain_from_kv(
+                "seg",
+                "turn-1",
+                &kv_store,
+                8,
+                &keys,
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             1
         );
         assert_eq!(
-            pc.insert_chain_from_kv("seg", "turn-1", &kv_store, 4, &keys, ANYWHERE),
+            pc.insert_chain_from_kv(
+                "seg",
+                "turn-1",
+                &kv_store,
+                4,
+                &keys,
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             2
         );
         make_kv_that_fails_the_copy(&kv_store, "seg", "turn-2");
         assert_eq!(
-            pc.insert_chain_from_kv("seg", "turn-2", &kv_store, 8, &keys, ANYWHERE),
+            pc.insert_chain_from_kv(
+                "seg",
+                "turn-2",
+                &kv_store,
+                8,
+                &keys,
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             0,
             "the copy failed"
         );
@@ -5652,6 +5791,67 @@ mod tests {
         assert_eq!(delta_pc.entry_count("m"), 1, "one entry a conversation");
     }
 
+    /// #367 (e) on a split's segment: each turn's stored prompt keeps the last
+    /// turn's runs by `Arc` and copies only the whole blocks past them, as the
+    /// token path does — and what a restore makes, and what the cache is
+    /// charged, are exactly the whole copy's.
+    #[test]
+    fn a_split_conversations_save_copies_only_the_blocks_past_its_last_one() {
+        let turns = [16usize, 24, 40];
+        let keys: Vec<[u8; 32]> = (0..5u8).map(|i| [i; 32]).collect();
+        let hold = |segmenting| {
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let mut saved = Vec::new();
+            for (t, &len) in turns.iter().enumerate() {
+                let id = format!("turn-{t}");
+                {
+                    let mut entry = kv_store.get_or_create("m", &id, 2);
+                    for (l, slot) in entry.layers.iter_mut().enumerate() {
+                        let (k, v) = conversation_rows(0, len, l);
+                        slot.get_or_insert_with(|| LayerKv::with_capacity(2, 4096, 4096))
+                            .append(&k, &v)
+                            .unwrap();
+                    }
+                }
+                let chain = &keys[..len / 8];
+                let stored =
+                    pc.insert_chain_from_kv("m", &id, &kv_store, 8, chain, ANYWHERE, segmenting);
+                assert_eq!(stored as usize, chain.len(), "turn {t} stored whole");
+                saved.push(
+                    pc.lookup_chain("m", 8, chain, len)
+                        .expect("the turn was saved"),
+                );
+            }
+            (pc, saved)
+        };
+        let (delta_pc, delta) = hold(Segmenting::Delta);
+        let (whole_pc, whole) = hold(Segmenting::Whole);
+
+        for (t, snap) in delta.iter().enumerate() {
+            let ends: Vec<usize> = snap.segments.iter().map(|run| run.end).collect();
+            assert_eq!(ends, turns[..=t], "turn {t}'s runs");
+            if t > 0 {
+                assert!(
+                    Arc::ptr_eq(&snap.segments[t - 1], &delta[t - 1].segments[t - 1]),
+                    "turn {t} kept turn {}'s run, not a copy of it",
+                    t - 1
+                );
+            }
+        }
+        assert!(whole.iter().all(|snap| snap.segments.len() == 1));
+        assert_eq!(
+            restored_rows(Arc::clone(&delta[2])),
+            restored_rows(Arc::clone(&whole[2]))
+        );
+        assert_eq!(delta[2].bytes(), whole[2].bytes());
+        assert_eq!(
+            delta_pc.bytes_in(SnapshotHome::BesideLive),
+            whole_pc.bytes_in(SnapshotHome::BesideLive)
+        );
+        assert_eq!(delta_pc.entry_count("m"), 1, "one entry a conversation");
+    }
+
     /// A restore sends each run to its card on its own, so a conversation
     /// held in the most runs is copied whole again on its next save.
     #[test]
@@ -5902,12 +6102,20 @@ mod tests {
         make_windowed_kv(&kv_store, "r", 400);
         let keys: Vec<[u8; 32]> = (0..7u8).map(|i| [i; 32]).collect();
         assert_eq!(
-            pc.insert_chain_from_kv("m", "r", &kv_store, 64, &keys[..2], ANYWHERE),
+            pc.insert_chain_from_kv(
+                "m",
+                "r",
+                &kv_store,
+                64,
+                &keys[..2],
+                ANYWHERE,
+                Segmenting::Whole
+            ),
             0,
             "128 positions are short of where the window answers"
         );
         assert_eq!(
-            pc.insert_chain_from_kv("m", "r", &kv_store, 64, &keys, ANYWHERE),
+            pc.insert_chain_from_kv("m", "r", &kv_store, 64, &keys, ANYWHERE, Segmenting::Whole),
             6
         );
         assert!(pc.lookup_chain("m", 64, &keys, 128).is_none());

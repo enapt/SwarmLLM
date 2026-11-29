@@ -6157,8 +6157,16 @@ level. The whole copy grows with the conversation and the delta does not.
 computes or copies only the blocks a request lacks; llama.cpp's server copies a slot's whole
 state into its host prompt cache (`server_prompt_cache`), no delta.
 
-**Open.** A split's stored prompt (`finish_chain_insert`) still copies whole: its chain hashes
-cover only complete blocks, so a kept base must first be cut to `chain.len() * chain_block`.
+**A split's segment saves the same way** (step 5, 2026-11-29). `finish_chain_insert` takes the
+same REQUIRED `Segmenting` (the worker passes `Segmenting::for_model`) and keeps the longest
+split entry it replaces as its opening, cut first to `chain.len() * chain_block` (a chain's
+hashes prove only whole blocks equal; `narrow_snapshot` shares the earlier runs and cuts the
+last), where `base_extends` allows; a failed copy puts the uncut entry back. The copy runs
+after the answer is sent, before any decode message, so the cache holds prompt rows only — a
+far end's dead tree rows (`live_rows`, #510) are a decode matter and never reach it. The
+node's line `DIAG: prefix-cache stored a split's prompt` carries `copied_positions`,
+`kept_positions` and `runs`. Test `a_split_conversations_save_copies_only_the_blocks_past_its_last_one`
+(runs kept by `Arc`, restore and bytes equal to the whole copy's).
 
 ## A split's stored prompt lives in the worker's prefix cache, under its one budget (2026-10-09, FUTURE_WORK #10)
 
