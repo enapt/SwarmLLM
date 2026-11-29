@@ -4900,6 +4900,18 @@ today's computers.** It needs a card that holds no slice. Beside the head's laye
 measured loss (two processes time-slice one card, gotcha #759). On this computer's processor the 0.5B drafts ~3×
 slower than the head's forward. The far card runs only releases and holds a slice. No third card sits near the tail.
 Its predicted gain on this pair was code only, under +10%.
+**The asker off the ring, 2026-11-29 (a design panel's first item): already built as the delegated split (#143), and
+its tree FLOWS.** `split_rig.sh remote` (`REMOTE_NODES=2 C_MEETS_B=1 DRAFTER_ALSO_B=1 RIG_PROMPT_FILE`, netns 150 ms,
+every node on this card), Qwen2.5-3B + the 0.5B, six different prose prompts, ABBA: B leading with its own drafter
+(A only asks) **17.96 tok/s median end to end (13.8-20.5)** against A driving the same chain (`SWARMLLM_DELEGATE_SPLIT=0`)
+**7.75 (6.5-9.4)**; B logged a flowed tree on 12 of 12 led replies, A none (a driver holding no slice has no stream
+shape, `dsd_stream::shape_of`). Two things stand in the way: **(a) a head whose card its own slice fills drafts on its
+processor, and then no tree flows at all** (`dsd_tree::trees_wanted` needs the drafter on a card) — the 7B's 0.5B went
+to the processor at budgets of 2,695 and 3,120 MB (`not_enough_vram`), so that rig never flowed; **(b) the planner prices a
+led chain at one pass a token** (`parallax.rs` `forward_passes`, `chain_tokens_per_round` None for a led chain) while a
+driven chain carries its speculation yield, so where the asker holds part of the model a led alternative is
+under-priced. Open: price a led chain with its flow's yield; leave the head room for its drafter. At 100 ms neither
+arm flows (`FLOW_LEAST_ROUND_TRIP_MS` 110). The full logs: `~/swarmllm-gate/deep/fr/ledflow_1129/`.
 **Steps 2-3, 2026-11-22 (plan § 11)**: the 0.5B's ranks against the 14B, dumped offline on the rigs' own saved replies,
 read prose m(8, deep) 0.221 (kill line 0.25) and code 0.08. Replayed through the schedule model with nothing fitted, they
 match every arm's misses (14B pair prose 18.5 against 18-21, one-card loops 5.8-8 against 5-12). Speed comes within

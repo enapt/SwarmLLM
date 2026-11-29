@@ -86,6 +86,7 @@
 #          `speculative_decoding` and `decentralized_spec_decoding` on; A picks it
 #          itself (or name it with `draft_model`). MODEL must share its vocabulary,
 #          e.g. MODEL=qwen2.5-coder-7b-instruct-q4-k-m DRAFTER=qwen2.5-0.5b-instruct-fp16.
+#          DRAFTER_ALSO_B=1 gives B the same drafter whole (`remote`: the head that leads).
 #   (any mode) BLOCK_DRAFTER=<path to block_drafter.gguf> puts a DFlash block drafter
 #          beside A's parts of MODEL (#428 stage 3) — A must hold part 0 and the part
 #          with the output head (`SHARDS_A=0,1,9` on Qwen3.5-9B). A's first segment
@@ -265,7 +266,8 @@
 #          default, or 3) other nodes hold it between them in contiguous parts
 #          — B the first, then C (and D) — the shape a user who stores nothing
 #          meets for every split model (FUTURE_WORK #143). REPEAT (default 3)
-#          greedy runs of the long prompt through A, timed. DELAY_A=ms holds
+#          greedy runs of the long prompt through A, timed (RIG_PROMPT_FILE: its
+#          i-th line for ask i instead, no reply copying the last). DELAY_A=ms holds
 #          every tensor A sends that long (`SWARMLLM_TEST_TENSOR_DELAY_MS` on A
 #          only): A far from holders that are close to each other.
 #          C_MEETS_B=1 has C dial B too: without it B may never meet C here
@@ -940,6 +942,13 @@ if [ -n "${DRAFTER:-}" ]; then
   [ -f "$DSRC/manifest.json" ] || { echo "no manifest for drafter $DRAFTER in $MODELS_DIR"; exit 2; }
   mkdir -p "$BASE/A/models/$DRAFTER"
   for f in "$DSRC"/*; do ln "$f" "$BASE/A/models/$DRAFTER/" || { echo "cannot link $f"; exit 2; }; done
+  # DRAFTER_ALSO_B=1: B holds it whole too — in `remote`, B is the head that
+  # LEADS a delegated split (#143), and only a drafter it holds can make that
+  # split's tree flow (the asker off the ring; standing_ring.md, 2026-11-29).
+  if [ -n "${DRAFTER_ALSO_B:-}" ]; then
+    mkdir -p "$BASE/B/models/$DRAFTER"
+    for f in "$DSRC"/*; do ln "$f" "$BASE/B/models/$DRAFTER/" || { echo "cannot link $f"; exit 2; }; done
+  fi
 fi
 if [ -n "${BLOCK_DRAFTER:-}" ]; then
   [ -f "$BLOCK_DRAFTER" ] || { echo "no block drafter at $BLOCK_DRAFTER"; exit 2; }
@@ -2689,8 +2698,13 @@ sys.exit(0 if len(seg) >= 2 else 1)' "$2"
   : > "$OUT/remote.jsonl"
   : > "$OUT/remote_times.txt"
   for i in $(seq 1 "${REPEAT:-3}"); do
+    # RIG_PROMPT_FILE: ask its i-th line instead, so no reply finds an earlier
+    # one's text to copy or its prompt cached (a repeated prompt favours
+    # whichever node keeps them).
+    P="$PROMPT"
+    [ -n "${RIG_PROMPT_FILE:-}" ] && P=$(sed -n "${i}p" "$RIG_PROMPT_FILE")
     t0=$(date +%s.%N)
-    ask "$PROMPT" 120 "remote$i" | tee -a "$OUT/remote.jsonl" | cut -c1-160
+    ask "$P" 120 "remote$i" | tee -a "$OUT/remote.jsonl" | cut -c1-160
     echo "remote$i $(echo "$(date +%s.%N) - $t0" | bc)" >> "$OUT/remote_times.txt"
   done
   handed=$(grep -c 'delegated split: this node holds none of the plan' "$BASE/A/node.log")
