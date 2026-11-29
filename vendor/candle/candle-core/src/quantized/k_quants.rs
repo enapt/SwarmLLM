@@ -274,10 +274,11 @@ pub(crate) fn q8k_scale() -> f32 {
 }
 
 /// SwarmLLM patch: `SWARMLLM_QDOT_32=scalar` sends Q5_0, Q4_1 and Q5_1 — one
-/// row and several — back through the scalar loop upstream ran on x86, the A/B
-/// that prices their AVX2 kernels inside one binary. The two answers differ by
-/// summation order only. Read once.
-#[cfg(target_feature = "avx2")]
+/// row and several — back through the scalar loop upstream ran on x86 and ARM,
+/// the A/B that prices their AVX2 kernels (and, since 2026-11-30, their NEON
+/// ones) inside one binary. The two answers differ by summation order only.
+/// Read once.
+#[cfg(any(target_feature = "avx2", target_feature = "neon"))]
 #[inline(always)]
 fn simd_32_value_dots() -> bool {
     static SCALAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -524,6 +525,9 @@ impl GgmlType for BlockQ4_0 {
     fn vec_dot_rows(n: usize, xs: &[Self], ys: &[Self::VecDotType], rows: usize, out: &mut [f32]) {
         #[cfg(target_feature = "avx2")]
         return super::avx::vec_dot_rows_q4_0_q8_0(n, xs, ys, rows, out);
+
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_rows_q4_0_q8_0(n, xs, ys, rows, out);
 
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
     }
@@ -982,6 +986,10 @@ impl GgmlType for BlockQ4_1 {
         if simd_32_value_dots() {
             return super::avx::vec_dot_q4_1_q8_1(n, xs, ys);
         }
+        #[cfg(target_feature = "neon")]
+        if simd_32_value_dots() {
+            return super::neon::vec_dot_q4_1_q8_1(n, xs, ys);
+        }
 
         Self::vec_dot_unopt(n, xs, ys)
     }
@@ -991,6 +999,10 @@ impl GgmlType for BlockQ4_1 {
         #[cfg(target_feature = "avx2")]
         if simd_32_value_dots() {
             return super::avx::vec_dot_rows_q4_1_q8_1(n, xs, ys, rows, out);
+        }
+        #[cfg(target_feature = "neon")]
+        if simd_32_value_dots() {
+            return super::neon::vec_dot_rows_q4_1_q8_1(n, xs, ys, rows, out);
         }
 
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
@@ -1105,6 +1117,10 @@ impl GgmlType for BlockQ5_0 {
         if simd_32_value_dots() {
             return super::avx::vec_dot_q5_0_q8_0(n, xs, ys);
         }
+        #[cfg(target_feature = "neon")]
+        if simd_32_value_dots() {
+            return super::neon::vec_dot_q5_0_q8_0(n, xs, ys);
+        }
 
         Self::vec_dot_unopt(n, xs, ys)
     }
@@ -1114,6 +1130,10 @@ impl GgmlType for BlockQ5_0 {
         #[cfg(target_feature = "avx2")]
         if simd_32_value_dots() {
             return super::avx::vec_dot_rows_q5_0_q8_0(n, xs, ys, rows, out);
+        }
+        #[cfg(target_feature = "neon")]
+        if simd_32_value_dots() {
+            return super::neon::vec_dot_rows_q5_0_q8_0(n, xs, ys, rows, out);
         }
 
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
@@ -1217,6 +1237,10 @@ impl GgmlType for BlockQ5_1 {
         if simd_32_value_dots() {
             return super::avx::vec_dot_q5_1_q8_1(n, xs, ys);
         }
+        #[cfg(target_feature = "neon")]
+        if simd_32_value_dots() {
+            return super::neon::vec_dot_q5_1_q8_1(n, xs, ys);
+        }
 
         Self::vec_dot_unopt(n, xs, ys)
     }
@@ -1226,6 +1250,10 @@ impl GgmlType for BlockQ5_1 {
         #[cfg(target_feature = "avx2")]
         if simd_32_value_dots() {
             return super::avx::vec_dot_rows_q5_1_q8_1(n, xs, ys, rows, out);
+        }
+        #[cfg(target_feature = "neon")]
+        if simd_32_value_dots() {
+            return super::neon::vec_dot_rows_q5_1_q8_1(n, xs, ys, rows, out);
         }
 
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)

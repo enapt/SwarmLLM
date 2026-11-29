@@ -1,5 +1,6 @@
 use super::k_quants::{
-    BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, QK8_0, QK_K,
+    BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1, BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K,
+    BlockQ8K, BlockQ8_0, BlockQ8_1, QK8_0, QK_K,
 };
 use byteorder::{ByteOrder, LittleEndian};
 
@@ -61,46 +62,303 @@ unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
     vdotq_s32_emulated(a, b)
 }
 
+/// SwarmLLM patch (2026-11-30): Q4_0, Q5_0, Q4_1 and Q5_1 — the formats of 32
+/// values a block — through ONE NEON pass ([`dot_32_value_rows`]), one row and
+/// several. Q5_0, Q4_1 and Q5_1 had no ARM kernel at all: a Mac multiplied
+/// them in candle's scalar loop, and llama.cpp writes them wherever a row is
+/// too narrow for a k-quant (a length not a multiple of 256: Q4_K → Q5_0, Q5_K
+/// → Q5_1), so a Q4_K_M 0.5B drafter is 44% Q5_0 by bytes. Q4_0 had a one-row
+/// kernel and no several-row one; its one-row answer is the pass at one row,
+/// the same operations in the same order as before, so the same bits.
+///
+/// Prior art: llama.cpp's `ggml_vec_dot_q5_0_q8_0` / `_q4_1_q8_1` /
+/// `_q5_1_q8_1` (`ggml-cpu/arch/arm/quants.c`): nibbles split with a mask and
+/// a shift, the fifth bit added, two `vdotq_s32` a block, the sum scaled by
+/// d·d, and `m · s` summed apart for a format with a minimum. Theirs takes the
+/// fifth bits from a 256-entry table of eight bytes; here they come from
+/// `vtstq_u8` against each lane's bit ([`fifth_bits`]), with no table to keep
+/// in cache. Theirs runs two blocks in two accumulators; here a row keeps one,
+/// so several rows are each the one-row kernel's operations in its order.
+trait Block32 {
+    /// The activation block it is multiplied by.
+    type Act: Act32;
+    /// Whether the format has a minimum (`m`), whose `m · s` a block adds.
+    const HAS_MIN: bool;
+    /// The 32 values as signed bytes: the first 16, then the last 16.
+    ///
+    /// # Safety
+    /// NEON must be present (it is on every aarch64 target).
+    unsafe fn values(&self) -> (int8x16_t, int8x16_t);
+    /// The block's scale `d`.
+    fn scale(&self) -> f32;
+    /// `m · s` for a format with a minimum; never read for one without.
+    fn min_times_sum(&self, _y: &Self::Act) -> f32 {
+        0.0
+    }
+}
+
+/// An activation block of 32 int8 values and its scale.
+trait Act32 {
+    fn values(&self) -> &[i8; 32];
+    fn scale(&self) -> f32;
+}
+
+impl Act32 for BlockQ8_0 {
+    #[inline(always)]
+    fn values(&self) -> &[i8; 32] {
+        &self.qs
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+}
+
+impl Act32 for BlockQ8_1 {
+    #[inline(always)]
+    fn values(&self) -> &[i8; 32] {
+        &self.qs
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+}
+
+/// A block's 16 bytes of nibbles as its first 16 values (low nibbles) and its
+/// last 16 (high nibbles), unsigned.
+#[inline(always)]
+unsafe fn nibbles(qs: &[u8; 16]) -> (uint8x16_t, uint8x16_t) {
+    let v = vld1q_u8(qs.as_ptr());
+    (vandq_u8(v, vdupq_n_u8(0x0F)), vshrq_n_u8(v, 4))
+}
+
+/// The fifth bit of each value as 16 (or 0): value j < 16 takes bit j of the
+/// little-endian `qh`, value 16 + j takes bit 16 + j — the scalar loop's
+/// `xh_0` and `xh_1`.
+#[inline(always)]
+unsafe fn fifth_bits(qh: &[u8; 4]) -> (uint8x16_t, uint8x16_t) {
+    const LANE_BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let bit = vld1q_u8(LANE_BIT.as_ptr());
+    let sixteen = vdupq_n_u8(0x10);
+    let first = vcombine_u8(vdup_n_u8(qh[0]), vdup_n_u8(qh[1]));
+    let last = vcombine_u8(vdup_n_u8(qh[2]), vdup_n_u8(qh[3]));
+    (
+        vandq_u8(vtstq_u8(first, bit), sixteen),
+        vandq_u8(vtstq_u8(last, bit), sixteen),
+    )
+}
+
+impl Block32 for BlockQ4_0 {
+    type Act = BlockQ8_0;
+    const HAS_MIN: bool = false;
+    #[inline(always)]
+    unsafe fn values(&self) -> (int8x16_t, int8x16_t) {
+        let (l, h) = nibbles(&self.qs);
+        let eight = vdupq_n_s8(8);
+        (
+            vsubq_s8(vreinterpretq_s8_u8(l), eight),
+            vsubq_s8(vreinterpretq_s8_u8(h), eight),
+        )
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+}
+
+impl Block32 for BlockQ5_0 {
+    type Act = BlockQ8_0;
+    const HAS_MIN: bool = false;
+    #[inline(always)]
+    unsafe fn values(&self) -> (int8x16_t, int8x16_t) {
+        let (l, h) = nibbles(&self.qs);
+        let (bl, bh) = fifth_bits(&self.qh);
+        let sixteen = vdupq_n_s8(16);
+        (
+            vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(l, bl)), sixteen),
+            vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(h, bh)), sixteen),
+        )
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+}
+
+impl Block32 for BlockQ4_1 {
+    type Act = BlockQ8_1;
+    const HAS_MIN: bool = true;
+    #[inline(always)]
+    unsafe fn values(&self) -> (int8x16_t, int8x16_t) {
+        let (l, h) = nibbles(&self.qs);
+        (vreinterpretq_s8_u8(l), vreinterpretq_s8_u8(h))
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+    #[inline(always)]
+    fn min_times_sum(&self, y: &BlockQ8_1) -> f32 {
+        self.m.to_f32() * y.s.to_f32()
+    }
+}
+
+impl Block32 for BlockQ5_1 {
+    type Act = BlockQ8_1;
+    const HAS_MIN: bool = true;
+    #[inline(always)]
+    unsafe fn values(&self) -> (int8x16_t, int8x16_t) {
+        let (l, h) = nibbles(&self.qs);
+        let (bl, bh) = fifth_bits(&self.qh);
+        (
+            vreinterpretq_s8_u8(vorrq_u8(l, bl)),
+            vreinterpretq_s8_u8(vorrq_u8(h, bh)),
+        )
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+    #[inline(always)]
+    fn min_times_sum(&self, y: &BlockQ8_1) -> f32 {
+        self.m.to_f32() * y.s.to_f32()
+    }
+}
+
+/// `R` activation rows against one column of 32-value blocks, the column's
+/// values unpacked once a block. Each row keeps its own accumulator (and its
+/// own `m · s` sum), and at `R` = 1 this IS the one-row kernel, so a row's
+/// answer is the same bits in a pass of any width.
+#[inline(always)]
+unsafe fn dot_32_value_rows<B: Block32, const R: usize>(
+    xs: &[B],
+    ys: &[B::Act],
+    kb: usize,
+    out: &mut [f32],
+) {
+    let mut sumv = [vdupq_n_f32(0.0f32); R];
+    let mut summs = [0.0f32; R];
+    for (i, x) in xs.iter().enumerate() {
+        let (x_l, x_h) = x.values();
+        let x_d = x.scale();
+        for (r, (sum, ms)) in sumv.iter_mut().zip(summs.iter_mut()).enumerate() {
+            let y = &ys[r * kb + i];
+            let q = y.values().as_ptr();
+            let p_l = vdotq_s32(x_l, vld1q_s8(q));
+            let p_h = vdotq_s32(x_h, vld1q_s8(q.add(16)));
+            *sum = vmlaq_n_f32(*sum, vcvtq_f32_s32(vaddq_s32(p_l, p_h)), x_d * y.scale());
+            if B::HAS_MIN {
+                *ms += x.min_times_sum(y);
+            }
+        }
+    }
+    for ((o, sum), ms) in out.iter_mut().zip(sumv).zip(summs) {
+        *o = if B::HAS_MIN {
+            vaddvq_f32(sum) + ms
+        } else {
+            vaddvq_f32(sum)
+        };
+    }
+}
+
+/// One row of a 32-value format: [`dot_32_value_rows`] at one row.
+#[inline(always)]
+fn one_row_of_32_values<B: Block32>(n: usize, xs: &[B], ys: &[B::Act]) -> f32 {
+    debug_assert!(n.is_multiple_of(QK8_0), "{n} is not divisible by {QK8_0}");
+    let nb = n / QK8_0;
+    let mut out = [0.0f32];
+    unsafe { dot_32_value_rows::<B, 1>(&xs[..nb], &ys[..nb], nb, &mut out) };
+    out[0]
+}
+
+/// `rows` rows of a 32-value format: four a pass, a tail of two or three in
+/// one pass, a lone row through the one-row kernel.
+#[inline(always)]
+fn rows_of_32_values<B: Block32>(n: usize, xs: &[B], ys: &[B::Act], rows: usize, out: &mut [f32]) {
+    let kb = xs.len();
+    debug_assert!(n.is_multiple_of(QK8_0), "{n} is not divisible by {QK8_0}");
+    debug_assert_eq!(kb, n / QK8_0, "blocks of a row");
+    debug_assert_eq!(ys.len(), rows * kb, "rows × blocks");
+    debug_assert!(out.len() >= rows);
+    const R: usize = 4;
+    let mut r0 = 0;
+    while r0 + R <= rows {
+        let (ys, out) = (&ys[r0 * kb..(r0 + R) * kb], &mut out[r0..r0 + R]);
+        unsafe { dot_32_value_rows::<B, R>(xs, ys, kb, out) };
+        r0 += R;
+    }
+    let (ys, out) = (&ys[r0 * kb..rows * kb], &mut out[r0..rows]);
+    match rows - r0 {
+        3 => unsafe { dot_32_value_rows::<B, 3>(xs, ys, kb, out) },
+        2 => unsafe { dot_32_value_rows::<B, 2>(xs, ys, kb, out) },
+        1 => out[0] = one_row_of_32_values(n, xs, ys),
+        _ => {}
+    }
+}
+
 #[inline(always)]
 pub(crate) fn vec_dot_q4_0_q8_0(n: usize, xs: &[BlockQ4_0], ys: &[BlockQ8_0]) -> f32 {
-    debug_assert!(
-        n.is_multiple_of(QK8_0),
-        "vec_dot_q4_0_q8_0: {n} is not divisible by {QK8_0}"
-    );
-    let nb = n / QK8_0;
-    unsafe {
-        let mut sumv0 = vdupq_n_f32(0.0f32);
-        for i in 0..nb {
-            let x0 = &xs[i];
-            let y0 = &ys[i];
+    one_row_of_32_values(n, xs, ys)
+}
 
-            let m4b = vdupq_n_u8(0x0F);
-            let s8b = vdupq_n_s8(0x8);
+#[inline(always)]
+pub(crate) fn vec_dot_rows_q4_0_q8_0(
+    n: usize,
+    xs: &[BlockQ4_0],
+    ys: &[BlockQ8_0],
+    rows: usize,
+    out: &mut [f32],
+) {
+    rows_of_32_values(n, xs, ys, rows, out)
+}
 
-            let v0_0 = vld1q_u8(x0.qs.as_ptr());
+#[inline(always)]
+pub(crate) fn vec_dot_q5_0_q8_0(n: usize, xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
+    one_row_of_32_values(n, xs, ys)
+}
 
-            // 4-bit -> 8-bit
-            let v0_0l = vreinterpretq_s8_u8(vandq_u8(v0_0, m4b));
-            let v0_0h = vreinterpretq_s8_u8(vshrq_n_u8(v0_0, 4));
+#[inline(always)]
+pub(crate) fn vec_dot_rows_q5_0_q8_0(
+    n: usize,
+    xs: &[BlockQ5_0],
+    ys: &[BlockQ8_0],
+    rows: usize,
+    out: &mut [f32],
+) {
+    rows_of_32_values(n, xs, ys, rows, out)
+}
 
-            // sub 8
-            let v0_0ls = vsubq_s8(v0_0l, s8b);
-            let v0_0hs = vsubq_s8(v0_0h, s8b);
+#[inline(always)]
+pub(crate) fn vec_dot_q4_1_q8_1(n: usize, xs: &[BlockQ4_1], ys: &[BlockQ8_1]) -> f32 {
+    one_row_of_32_values(n, xs, ys)
+}
 
-            // load y
-            let v1_0l = vld1q_s8(y0.qs.as_ptr());
-            let v1_0h = vld1q_s8(y0.qs.as_ptr().add(16));
+#[inline(always)]
+pub(crate) fn vec_dot_rows_q4_1_q8_1(
+    n: usize,
+    xs: &[BlockQ4_1],
+    ys: &[BlockQ8_1],
+    rows: usize,
+    out: &mut [f32],
+) {
+    rows_of_32_values(n, xs, ys, rows, out)
+}
 
-            let pl0 = vdotq_s32(v0_0ls, v1_0l);
-            let ph0 = vdotq_s32(v0_0hs, v1_0h);
-            sumv0 = vmlaq_n_f32(
-                sumv0,
-                vcvtq_f32_s32(vaddq_s32(pl0, ph0)),
-                x0.d.to_f32() * y0.d.to_f32(),
-            );
-        }
-        vaddvq_f32(sumv0)
-    }
+#[inline(always)]
+pub(crate) fn vec_dot_q5_1_q8_1(n: usize, xs: &[BlockQ5_1], ys: &[BlockQ8_1]) -> f32 {
+    one_row_of_32_values(n, xs, ys)
+}
+
+#[inline(always)]
+pub(crate) fn vec_dot_rows_q5_1_q8_1(
+    n: usize,
+    xs: &[BlockQ5_1],
+    ys: &[BlockQ8_1],
+    rows: usize,
+    out: &mut [f32],
+) {
+    rows_of_32_values(n, xs, ys, rows, out)
 }
 
 #[inline(always)]

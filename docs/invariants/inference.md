@@ -311,7 +311,16 @@ Silicon processor multiplies int8 with one instruction". **Q8_0 joined them (202
 of the swarm's 45 listed models were Q8_0 that night); the x86 analogue had taken a 2-row Q8_0 product of a
 0.5B from 37.3 to 18.9 ms (§ "The 32-value formats", that figure also carrying a scale fix). QEMU: bit for
 bit at 1-130 rows on `-cpu max` and `cortex-a53` (no dotprod), and red at m=2 with its sum scaled by
-1.000001. Q4_0 / Q5_0 / Q4_1 / Q5_1 still take the per-row loop on ARM.
+1.000001. **And the other four 32-value formats (2026-11-30)**: Q5_0, Q4_1 and Q5_1 had NO ARM kernel — a Mac
+multiplied them in candle's scalar loop, one row and several, though llama.cpp writes them wherever a row is
+not a multiple of 256 (a Q4_K_M 0.5B is 44% Q5_0 by bytes) — and Q4_0 had one row only.
+`neon::dot_32_value_rows` is one pass for all four over R rows (the block's values unpacked once, its fifth
+bits by `vtstq_u8` against each lane's bit instead of llama.cpp's 256-entry table, `m · s` summed apart);
+the one-row kernel is the pass at R = 1, so rows are bit-identical by construction and Q4_0's one row kept
+its bits (checksum over 200 products equal to the previous source's, with and without dotprod). QEMU: the
+exactness tests pass on `-cpu max` and `cortex-a53`; a swapped fifth-bit half fails the scalar-agreement
+test (Q5_0 −12.9 against −2.5) and a pass reading row 0's `s` for every row fails the rows test (Q4_1 m=2).
+`.text` SDOTs 426 → 470. `SWARMLLM_QDOT_32=scalar` now prices them on ARM too. Not timed on a Mac.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a
