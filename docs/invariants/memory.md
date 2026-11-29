@@ -6095,6 +6095,71 @@ From the rules file (moved 2026-11-29):
 **`prefix_cache::SnapshotHome::for_device`** is the one answer to where a snapshot is kept: host RAM for a card reached through WSL2 (`cuda_pool::card_is_reached_through_wsl`), beside the live cache elsewhere. `model_worker::snapshot_room` is REQUIRED by both inserts; host RAM is bounded by `kv_budget::host_snapshot_budget`; a card's copy that does not fit whole goes to host RAM (`room_off_the_card_if_more`, #321); the card's budget and `release` see only `BesideLive`. Judge a change by `pool_reserved_mb` rises, not tok/s on a fresh boot (gotcha #834). A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
 
 
+## A save copies only what the entry it replaces lacks (2026-11-29, FUTURE_WORK #367 (e))
+
+**Why.** A growing conversation's every turn saved its whole prompt again: the turns before
+it were already in the entry the save replaces, and were copied a second time. On this
+laptop's card under WSL2 a 7B's 1,812-position save (99 MB) copied in 47-70 ms, and a
+back-to-back ask waited for it — the first token of the second to fourth asks came 45-67 ms
+later than the first's (2026-11-28). At 20K positions it is ~1.1 GB a turn. The cost is the
+first touch of fresh host pages, not pageable memory: pinning was measured and bought
+nothing (#367 (f), `~/swarmllm-gate/deep/pinbw_1129/`).
+
+**What it does.** A saved prompt is held as runs of positions (`KvSnapshot::segments`,
+`SnapshotSegment`, each shared by `Arc`). A save that replaces an entry whose tokens are a
+prefix of its own keeps that entry's runs and copies only the positions past them, as one
+more run (`snapshot_at`'s `base`). Restore appends run by run into a cache sized once for
+the whole length (`SeqCache::append` writes each where the last ended, so the buffer equals
+one append of their concatenation; every storage — f32, f32 + f16 mirror, f16 — converts
+element by element). Narrowing shares the runs before its cut; the wire format joins them
+(`KvSnapshot::joined_layer`) and is unchanged.
+
+**When it does not.** `Segmenting` is a REQUIRED argument of `insert_from_kv`, chosen only by
+`Segmenting::for_model`: whole for a model whose cache can slide (a slid layer's copy no
+longer starts at the opening) or that carries a recurrent state (restored whole or not at
+all, #228). A replaced entry is kept only where `base_extends` says its bytes are what a
+whole copy would make — every layer present in both or neither, from position 0, the same
+type and shape, kept where this save keeps it — and never past `MOST_SEGMENTS` (16) runs: a
+restore sends each run to the card on its own, so the 17th save copies the whole prompt
+again as one run. A prompt carrying a picture is never a key (§ "An image sits at its
+marker", `inference.md`), so equal tokens give equal keys and values.
+
+**Accounting needs nothing new.** The room is still planned with the replaced entry's bytes
+as let go and the whole new snapshot as coming; the kept runs move into the new entry
+instead of being freed, so what is held at the peak — what stays, the base, the new run — is
+what the plan sized. No two entries share a run after a save, so every byte sum stays a
+plain sum. (Sharing between branches of one conversation would need per-run accounting:
+memory `issue367e_plan_1129.md` § 2 names its three traps.)
+
+**A failed copy keeps what it had.** A whole copy that fails keeps neither the old entry nor
+the new (`a_restored_snapshot_is_freed_by_the_save_that_replaces_it`); a delta copy puts its
+base back (`PrefixCache::put_back`), since the copy took nothing from it.
+
+**Tests** (each red with its part of the change switched off, 2026-11-29):
+`a_growing_conversations_save_copies_only_the_positions_past_the_entry_it_replaces` (runs
+kept by `Arc`, only each turn's positions copied, restore and bytes equal to the whole
+copy's), `a_conversation_held_in_the_most_runs_is_copied_whole_again`,
+`a_failed_delta_copy_keeps_the_entry_it_would_have_replaced`,
+`a_base_is_kept_only_where_its_bytes_are_what_a_whole_copy_makes`,
+`a_snapshot_in_runs_restores_narrows_and_sends_as_one_copy`.
+
+**Measured** (2026-11-29, `~/swarmllm-gate/deep/fr/conv_ab_1129.sh`: Qwen2.5-Coder-7B on this
+laptop's card under WSL2, one CUDA release binary, `SWARMLLM_PREFIX_SEGMENTS=whole` the off arm,
+arms ABBA on a fresh node each, live node stopped, safety kit, 0 driver events; an 8-turn
+conversation from the 1,812-token speed prompt, ~200 tokens a turn, asked back to back). The
+node's own save lines: each save from the second on copied only its turn's 175-206 positions in
+7-31 ms with 2-14 minor faults, keeping 2-8 runs; the whole arm copied 2,010-3,163 positions in
+37-108 ms with 306-3,130 faults. First token, turns 3-8, min of the two arms of each kind:
+**143-164 ms against 167-207 ms** (mean 152.8 against 181.4), lower on every turn; turns 1-2
+level. The whole copy grows with the conversation and the delta does not.
+
+**Prior art.** vLLM's prefix caching shares reference-counted KV blocks between requests and
+computes or copies only the blocks a request lacks; llama.cpp's server copies a slot's whole
+state into its host prompt cache (`server_prompt_cache`), no delta.
+
+**Open.** A split's stored prompt (`finish_chain_insert`) still copies whole: its chain hashes
+cover only complete blocks, so a kept base must first be cut to `chain.len() * chain_block`.
+
 ## A split's stored prompt lives in the worker's prefix cache, under its one budget (2026-10-09, FUTURE_WORK #10)
 
 A segment keeps its part of a split's prompt between turns

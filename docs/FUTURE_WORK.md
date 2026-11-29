@@ -3656,7 +3656,13 @@ meets (`PrefixCache::lookup`/`insert_from_kv`, `prefix_cache::carries_a_picture`
 tested function (`split_prompt_cache::may_keep_the_prompt`); evidence `docs/invariants/inference.md` § "An image
 sits at its marker". (e) itself: build order in memory `issue367e_plan_1129.md` § 7. **Steps 1-2 landed 2026-11-29**:
 a saved prompt is `KvSnapshot::segments` (runs of positions, `SnapshotSegment`, shared by `Arc`); restore, narrow, wire and
-accounting read every run (`a_snapshot_in_runs_restores_narrows_and_sends_as_one_copy`); every save still copies one run.
+accounting read every run (`a_snapshot_in_runs_restores_narrows_and_sends_as_one_copy`). **Steps 3-4 landed 2026-11-29**: a
+save that extends the entry it replaces keeps that entry's runs and copies only the new positions (`Segmenting`,
+`base_extends`, `MOST_SEGMENTS` 16; a failed copy puts the base back; A/B `SWARMLLM_PREFIX_SEGMENTS=whole`). Measured on
+the 7B on this card: each later save copied ~200 positions in 7-31 ms against the whole 2-3K in 37-108 ms; first token
+of turns 3-8 152.8 ms mean against 181.4 (`docs/invariants/memory.md` § "A save copies only what the entry it replaces
+lacks"). **Open**: a split's stored prompt (`finish_chain_insert`) still copies whole — its chain covers only complete
+blocks, so a kept base must first be cut to `chain.len() * chain_block`.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)

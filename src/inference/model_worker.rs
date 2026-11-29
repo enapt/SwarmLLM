@@ -56,7 +56,8 @@ use crate::inference::slot_table::{Slot, SlotTable};
 use crate::inference::split::kv_budget::KvGrowth;
 use crate::inference::split::kv_cache::KvHome;
 use crate::inference::split::{
-    self, BatchItem, KvCacheStore, LetGo, PrefixCache, SnapshotHome, SnapshotRoom, SplitModel,
+    self, BatchItem, KvCacheStore, LetGo, PrefixCache, Segmenting, SnapshotHome, SnapshotRoom,
+    SplitModel,
 };
 use crate::inference::swift::{SwiftCalibrator, SwiftConfig};
 use crate::inference::worker_ipc::*;
@@ -8777,6 +8778,7 @@ fn save_prompt_opening(
         tokens,
         |let_go| snapshot_room(model, kv_store, prefix_cache, tokens.len(), reply, let_go),
         keep,
+        Segmenting::for_model(model.any_cache_slides(), model.carries_recurrent_state()),
     );
     // A snapshot kept beside the live cache is device memory the head-room
     // guard must see.

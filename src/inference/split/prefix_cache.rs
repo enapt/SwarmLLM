@@ -229,6 +229,121 @@ impl SnapshotSegment {
     }
 }
 
+/// How a save copies a prompt that extends the entry it replaces (#367 (e)) —
+/// REQUIRED at [`PrefixCache::insert_from_kv`], chosen by
+/// [`Segmenting::for_model`].
+///
+/// A growing conversation's every turn copied its whole prompt again: at a
+/// 7B's 1,812 positions 47-70 ms a turn, and the next ask waited for it
+/// (2026-11-28). The turns before this one are already in the entry the save
+/// replaces, and equal tokens give equal keys and values, so `Delta` keeps
+/// that entry's runs and copies only the positions past them.
+/// Prior art: vLLM's prefix caching shares reference-counted KV blocks and
+/// copies only the blocks a request lacks; llama.cpp's server copies a slot's
+/// whole state into its host prompt cache (`server_prompt_cache`), no delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Segmenting {
+    /// Keep the replaced entry's runs where [`base_extends`] allows, and copy
+    /// only the positions past them.
+    Delta,
+    /// Copy every position as one run, as every save did before.
+    Whole,
+}
+
+impl Segmenting {
+    /// The one answer for a model: `Whole` where a cache can slide (a slid
+    /// layer's copy no longer starts at the prompt's opening) or a layer
+    /// carries a recurrent state (restored whole or not at all, #228), and
+    /// under `SWARMLLM_PREFIX_SEGMENTS=whole` (the A/B switch, read once);
+    /// `Delta` otherwise.
+    pub fn for_model(any_cache_slides: bool, recurrent: bool) -> Self {
+        static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let switched_off = *WHOLE
+            .get_or_init(|| std::env::var("SWARMLLM_PREFIX_SEGMENTS").as_deref() == Ok("whole"));
+        if any_cache_slides || recurrent || switched_off {
+            Segmenting::Whole
+        } else {
+            Segmenting::Delta
+        }
+    }
+}
+
+/// The most runs a saved prompt is kept in. A restore sends each run to its
+/// card on its own, so a save extending an entry held in this many copies the
+/// whole prompt again, as one run.
+pub const MOST_SEGMENTS: usize = 16;
+
+/// May a save of `pos` positions of these live caches keep `base`'s runs as
+/// its opening and copy only the positions past them (#367 (e))? `Err` says
+/// why not, and the save copies the whole prompt. The tokens are the caller's
+/// check (`Entry::replaced_by_tokens`); this one checks that the bytes kept
+/// are what a whole copy would have made: every layer present in both or in
+/// neither, from position 0, of the same type and shape, kept where this
+/// save would keep it (`home`).
+fn base_extends(
+    base: &KvSnapshot,
+    layers: &[Option<LayerKv>],
+    ssm_states: &[Option<SsmState>],
+    pos: usize,
+    dim: usize,
+    home: SnapshotHome,
+) -> Result<(), &'static str> {
+    if base.token_count >= pos {
+        return Err("it already holds every position the save would");
+    }
+    if base.segments.len() >= MOST_SEGMENTS {
+        return Err("it is held in the most runs a saved prompt keeps");
+    }
+    if !base.holds_every_position()
+        || base.serves_from != 0
+        || base.carries_recurrent_state()
+        || ssm_states.iter().any(Option::is_some)
+    {
+        return Err("a layer slid or carries a recurrent state");
+    }
+    if base.dim != dim || base.layer_count() != layers.len() {
+        return Err("its layers are not this cache's");
+    }
+    for (i, live) in layers.iter().enumerate() {
+        let kept = base
+            .segments
+            .last()
+            .and_then(|s| s.layers.get(i))
+            .and_then(Option::as_ref);
+        let (kv, (k, _)) = match (live, kept) {
+            (None, None) => continue,
+            (Some(kv), Some(kept)) => (kv, kept),
+            _ => return Err("a layer holds a cache in one and not the other"),
+        };
+        if kv.held_from() != 0 {
+            return Err("a live layer no longer holds the prompt's opening");
+        }
+        let Ok(Some(live_k)) = kv.k() else {
+            return Err("a live layer holds no keys");
+        };
+        let same_shape = live_k.rank() == k.rank()
+            && live_k
+                .dims()
+                .iter()
+                .zip(k.dims())
+                .enumerate()
+                .all(|(d, (a, b))| d == dim || a == b);
+        if live_k.dtype() != k.dtype() || !same_shape {
+            return Err("a layer's keys changed type or shape");
+        }
+        let card = live_k.device();
+        let goes_to_host = home == SnapshotHome::HostRam && !card.is_cpu();
+        let kept_where_this_save_keeps = match base.restore_to.get(i).and_then(Option::as_ref) {
+            Some(back_to) => goes_to_host && back_to.same_device(card),
+            None => !goes_to_host && k.device().same_device(card),
+        };
+        if !kept_where_this_save_keeps {
+            return Err("a layer's copy is kept elsewhere than this save keeps it");
+        }
+    }
+    Ok(())
+}
+
 /// Per-layer KV snapshot at a specific token position.
 pub struct KvSnapshot {
     /// Number of tokens covered by this snapshot (== K/V seq dim).
@@ -936,6 +1051,7 @@ impl PrefixCache {
     ///
     /// `prompt_tokens` is the token sequence that produced the KV state —
     /// its length must equal the current KV cache seq_len for this request.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_from_kv(
         &self,
         model_key: &str,
@@ -950,6 +1066,9 @@ impl PrefixCache {
         // The request's own instruction (#251 (2b)) — required, so neither
         // insert site can save a kept request's cache as one to share.
         keep: KeepAsked,
+        // Whether the save may keep the entry it replaces as its opening and
+        // copy only past it (#367 (e)) — required: `Segmenting::for_model`.
+        segmenting: Segmenting,
     ) -> Vec<PrefixBlockEntry> {
         // Each bail-out below says why. They were silent, and that made a
         // cross-node prefix-KV measurement undiagnosable: the producing node
@@ -1103,16 +1222,58 @@ impl PrefixCache {
             );
             return Vec::new();
         };
-        let room_made = self.make_room(
+        let (room_made, mut replaced) = self.make_room(
             model_key,
             |e| e.replaced_by_tokens(snap_tokens, serves_once_saved),
             held.cost.bytes_at(available),
             room,
         );
+        // #367 (e): the longest entry this save replaces, kept as its opening
+        // where `base_extends` allows. The room was planned with that entry's
+        // bytes as let go and the whole new snapshot as coming; its runs move
+        // into the new entry instead of being freed, so what is held at the
+        // peak — what stays, the base, the new run — is what was planned.
+        let longest = replaced
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, e)| e.snapshot.token_count)
+            .map(|(i, _)| i)
+            .filter(|_| segmenting == Segmenting::Delta);
+        let base = longest.and_then(|i| {
+            let candidate = &replaced[i];
+            let verdict = if candidate.tokens.len() != candidate.snapshot.token_count {
+                Err("its tokens and its positions disagree")
+            } else {
+                base_extends(
+                    &candidate.snapshot,
+                    &entry.layers,
+                    &entry.ssm_states,
+                    available,
+                    held.dim,
+                    room.home,
+                )
+            };
+            match verdict {
+                Ok(()) => Some(replaced.swap_remove(i)),
+                Err(why) => {
+                    tracing::debug!(
+                        model_key,
+                        why,
+                        "prefix-cache: copying the whole prompt — the entry it replaces is not \
+                         kept as its opening"
+                    );
+                    None
+                }
+            }
+        });
+        // What it replaces and does not keep goes before the copy (#367).
+        drop(replaced);
+        let kept_positions = base.as_ref().map_or(0, |b| b.snapshot.token_count);
         let copy_started = Instant::now();
         let (snap, parts) = match snapshot_at(
             &entry.layers,
             &entry.ssm_states,
+            base.as_ref().map(|b| &*b.snapshot),
             available,
             held.dim,
             held.max_seq_len,
@@ -1123,12 +1284,19 @@ impl PrefixCache {
                 // Most likely an allocation failure on a memory-starved
                 // device (observed on a 6 GB card, 2026-08-02). The cache is
                 // an optimisation — degrade to "not cached", never fail the
-                // request.
+                // request. An entry it was extending is put back: the copy
+                // took nothing from it.
+                let base_kept = base.is_some();
+                if let Some(base) = base {
+                    drop(entry);
+                    self.put_back(model_key, base);
+                }
                 tracing::warn!(
                     model_key,
                     tokens = available,
                     replaced = room_made.replaced,
                     evicted = room_made.evicted,
+                    base_kept,
                     error = %e,
                     "prefix-cache: snapshot failed — request continues uncached"
                 );
@@ -1137,8 +1305,18 @@ impl PrefixCache {
         };
         debug_assert_eq!(snap.serves_from, serves_once_saved);
         drop(entry);
+        // Its runs live on in the new entry.
+        drop(base);
         let copy_ms = copy_started.elapsed().as_millis() as u64;
         let (snap_bytes, snap_home) = (snap.bytes(), snap.home());
+        let copied_bytes = snap.segments.last().map_or(0, |run| {
+            run.layers
+                .iter()
+                .flatten()
+                .map(|(k, v)| pair_bytes(k, v))
+                .sum::<usize>()
+        });
+        let runs = snap.segments.len();
 
         let Ok(mut inner) = self.inner.write() else {
             return Vec::new();
@@ -1189,6 +1367,10 @@ impl PrefixCache {
             minor_faults = ?parts.minor_faults,
             replaced_before_copy = room_made.replaced,
             evicted_before_copy = room_made.evicted,
+            copied_positions = available - kept_positions,
+            kept_positions,
+            copied_mb = copied_bytes / (1024 * 1024),
+            runs,
             "DIAG: prefix-cache inserted snapshot"
         );
         manifest
@@ -1270,13 +1452,16 @@ impl PrefixCache {
     /// after the copy stays: it catches an entry that raced in meanwhile. The
     /// cost: a copy that then fails keeps neither — it fails on a device with
     /// no memory left, where that room is what it lacked.
+    ///
+    /// Hands back the entries it replaced, for the caller to drop before its
+    /// copy — or to keep one whose runs the copy extends (#367 (e)).
     fn make_room(
         &self,
         model_key: &str,
         superseded: impl Fn(&Entry) -> bool,
         incoming_bytes: usize,
         room: SnapshotRoom,
-    ) -> RoomMade {
+    ) -> (RoomMade, Vec<Entry>) {
         // `SWARMLLM_SNAPSHOT_ROOM=after-copy`: the old order — each insert's
         // own pass after the copy drops the replaced entries and the caps'.
         // The plan's own eviction is made before the copy either way, as it
@@ -1287,7 +1472,7 @@ impl PrefixCache {
         // Dropped once the lock is released: freeing 0.5 GB is not instant.
         let (gone, room_made, over_caps) = {
             let Ok(mut inner) = self.inner.write() else {
-                return RoomMade::default();
+                return (RoomMade::default(), Vec::new());
             };
             let mut gone: Vec<Entry> = Vec::new();
             let mut replaced = 0;
@@ -1343,8 +1528,28 @@ impl PrefixCache {
             "memory planned for the copy",
             &gone[over_caps..],
         );
-        drop(gone);
-        room_made
+        let mut gone = gone;
+        let evicted = gone.split_off(room_made.replaced);
+        drop(evicted);
+        (room_made, gone)
+    }
+
+    /// Puts back an entry a save took out to extend, when its copy failed
+    /// (#367 (e)): the conversation keeps the opening it had, unless an entry
+    /// holding it raced in meanwhile.
+    fn put_back(&self, model_key: &str, entry: Entry) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        let bucket = inner.per_model.entry(model_key.to_string()).or_default();
+        if bucket
+            .iter()
+            .any(|e| e.covers_tokens(&entry.tokens, entry.tokens.len()))
+        {
+            return;
+        }
+        bucket.push(entry);
+        self.evict_over_caps(model_key, bucket);
     }
 
     /// Evict LRU entries of one model until both caps hold.
@@ -1577,22 +1782,30 @@ impl PrefixCache {
         };
         // Room first (#367): the entry of this split that ours extends — the
         // `retain` below — then the caps, then the plan's own eviction.
-        let room_made = self.make_room(
+        let (room_made, replaced) = self.make_room(
             model_key,
             |e| e.replaced_by_chain(chain, block_tokens, serves),
             bytes,
             room,
         );
-        let (snap, parts) =
-            match snapshot_at(&entry.layers, &[], positions, dim, max_seq_len, room.home) {
-                Ok((s, parts)) => (Arc::new(s), parts),
-                Err(e) => {
-                    tracing::warn!(model_key, positions, replaced = room_made.replaced,
+        drop(replaced);
+        let (snap, parts) = match snapshot_at(
+            &entry.layers,
+            &[],
+            None,
+            positions,
+            dim,
+            max_seq_len,
+            room.home,
+        ) {
+            Ok((s, parts)) => (Arc::new(s), parts),
+            Err(e) => {
+                tracing::warn!(model_key, positions, replaced = room_made.replaced,
                     evicted = room_made.evicted, error = %e,
                     "prefix-cache: storing a split prompt failed — the next turn reads it again");
-                    return 0;
-                }
-            };
+                return 0;
+            }
+        };
         drop(entry);
         let Ok(mut inner) = self.inner.write() else {
             return 0;
@@ -2331,15 +2544,23 @@ fn serves_from(layers: &[Option<LayerKv>]) -> usize {
 /// length (`KvSnapshot::serves_from`, #228).
 ///
 /// Answers where the copy's time went ([`CopyParts`]) beside the snapshot.
+///
+/// With a `base` ([`base_extends`] said yes), only the positions past it are
+/// copied, as one more run after the base's own, which are kept by `Arc`
+/// (#367 (e)).
 fn snapshot_at(
     layers: &[Option<LayerKv>],
     ssm_states: &[Option<SsmState>],
+    base: Option<&KvSnapshot>,
     pos: usize,
     dim: usize,
     max_seq_len: usize,
     home: SnapshotHome,
 ) -> Result<(KvSnapshot, CopyParts), SwarmError> {
     let faults_before = minor_faults_so_far();
+    // Where this copy starts: past the base's last run, or each layer's own
+    // first position.
+    let start = base.map_or(0, |b| b.token_count);
     let mut parts = CopyParts::default();
     let mut serves_from = serves_from(layers);
     if pos < serves_from {
@@ -2379,6 +2600,12 @@ fn snapshot_at(
                     state.positions()
                 )));
             }
+            if base.is_some() {
+                return Err(SwarmError::Internal(format!(
+                    "snapshot_at: layer {i}'s recurrent state is never saved as a run past \
+                     another (#228)"
+                )));
+            }
             let slot = state.current();
             let ((conv, card), (rec, _)) = keep(&slot.conv_state)
                 .and_then(|c| Ok((c, keep(&slot.recurrent_state)?)))
@@ -2414,12 +2641,13 @@ fn snapshot_at(
         // a one-key/value-head cache narrowed along its positions is one
         // (`is_contiguous` skips size-1 dims) — Gemma 3 1B's snapshot shared
         // its live cache, and a window's in-place slide rewrote it.
+        let first = start.max(from);
         let k_snap = k_src
-            .narrow(dim, 0, pos - from)
+            .narrow(dim, first - from, pos - first)
             .and_then(|t| t.force_contiguous())
             .map_err(|e| SwarmError::Internal(format!("snapshot k narrow: {e}")))?;
         let v_snap = v_src
-            .narrow(dim, 0, pos - from)
+            .narrow(dim, first - from, pos - first)
             .and_then(|t| t.force_contiguous())
             .map_err(|e| SwarmError::Internal(format!("snapshot v narrow: {e}")))?;
         let card = k_snap.device().clone();
@@ -2445,7 +2673,14 @@ fn snapshot_at(
     Ok((
         KvSnapshot {
             token_count: pos,
-            segments: SnapshotSegment::whole(out, pos),
+            segments: base
+                .map_or_else(Vec::new, |b| b.segments.clone())
+                .into_iter()
+                .chain([Arc::new(SnapshotSegment {
+                    layers: out,
+                    end: pos,
+                })])
+                .collect(),
             dim,
             max_seq_len,
             restore_to,
@@ -2840,7 +3075,15 @@ mod tests {
         for (req, base) in [("req-a", 100u32), ("req-b", 200), ("req-c", 300)] {
             make_fake_kv(&kv_store, "m", req, 2, 10);
             let tokens: Vec<u32> = (base..base + 10).collect();
-            pc.insert_from_kv("m", req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                "m",
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
         let b: Vec<u32> = (200..210).collect();
         assert!(pc.lookup("m", &b).is_some());
@@ -2880,6 +3123,7 @@ mod tests {
             &pictured,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert!(
             announced.is_empty(),
@@ -2898,6 +3142,7 @@ mod tests {
             &plain,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1);
         let mut longer = plain.clone();
@@ -2950,7 +3195,15 @@ mod tests {
         for (req, base) in [("req-a", 100u32), ("req-b", 200)] {
             make_fake_kv(&kv_store, "m", req, 2, 10);
             let tokens: Vec<u32> = (base..base + 10).collect();
-            pc.insert_from_kv("m", req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                "m",
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
         let per_entry = pc.bytes_in(SnapshotHome::BesideLive) / 2;
         assert!(per_entry > 0);
@@ -2992,6 +3245,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         move_off_card(&pc, "m", 100);
 
@@ -3095,7 +3349,8 @@ mod tests {
         let mut kv = LayerKv::with_capacity(2, 64, 64);
         kv.append(&k, &v).unwrap();
         let mut layers = vec![Some(kv)];
-        let (snap, _) = snapshot_at(&layers, &[], 8, 2, 4096, SnapshotHome::BesideLive).unwrap();
+        let (snap, _) =
+            snapshot_at(&layers, &[], None, 8, 2, 4096, SnapshotHome::BesideLive).unwrap();
 
         // The live cache rewinds and writes other positions where the saved
         // ones were.
@@ -3124,7 +3379,7 @@ mod tests {
         let key = KvCacheStore::cache_key("m", "req-a");
         let entry = kv_store.get_entry(&key).unwrap();
         let (snap, parts) =
-            snapshot_at(&entry.layers, &[], 10, 2, 4096, SnapshotHome::HostRam).unwrap();
+            snapshot_at(&entry.layers, &[], None, 10, 2, 4096, SnapshotHome::HostRam).unwrap();
         assert!(snap.restore_to.iter().all(Option::is_none));
         // No layer is on a card, so none of the copy's time is the card's
         // (#367's split of a slow copy); the platform counts its faults.
@@ -3164,6 +3419,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1);
 
@@ -3287,7 +3543,15 @@ mod tests {
         );
         make_fake_kv(&kv_store, "m", "tok", 2, 10);
         let tokens: Vec<u32> = (1..=10).collect();
-        pc.insert_from_kv("m", "tok", &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+        pc.insert_from_kv(
+            "m",
+            "tok",
+            &kv_store,
+            &tokens,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
         assert_eq!(
             pc.entry_count("m"),
             2,
@@ -3337,6 +3601,7 @@ mod tests {
             &tokens_a,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1);
 
@@ -3368,6 +3633,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1);
         // The announce manifest still covers every block boundary.
@@ -3389,6 +3655,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
 
         // req-b holds DIFFERENT KV content (ones) for the same tokens. If the
@@ -3412,6 +3679,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
 
         assert_eq!(pc.entry_count("m"), 1);
@@ -3442,6 +3710,7 @@ mod tests {
             &(1..=8).collect::<Vec<_>>(),
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         make_fake_kv(&kv_store, "m", "req-b", 2, 12);
         pc.insert_from_kv(
@@ -3451,6 +3720,7 @@ mod tests {
             &(1..=12).collect::<Vec<_>>(),
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
 
         assert_eq!(pc.entry_count("m"), 1);
@@ -3490,6 +3760,7 @@ mod tests {
             &turn_1,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         // Another conversation's entry, which turn 2 does not replace.
         make_fake_kv(&kv_store, "m", "other", 2, 8);
@@ -3501,6 +3772,7 @@ mod tests {
             &other,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 2);
 
@@ -3513,6 +3785,7 @@ mod tests {
             &turn_2,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert!(manifest.is_empty(), "the copy failed");
         assert_eq!(
@@ -3542,6 +3815,7 @@ mod tests {
             &turn_1,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         let turn_2: Vec<u32> = (1..=16).collect();
         let hit = pc.lookup("m", &turn_2).expect("turn 1 opens turn 2");
@@ -3563,6 +3837,7 @@ mod tests {
             &turn_2,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert!(manifest.is_empty(), "the copy failed");
         assert!(
@@ -3590,6 +3865,7 @@ mod tests {
             &turn_1,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         let turn_1_bytes = pc.bytes_in(SnapshotHome::BesideLive) as u64;
         // Another conversation, older than turn 1's next.
@@ -3602,6 +3878,7 @@ mod tests {
             &other,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
 
         make_fake_kv(&kv_store, "m", "turn-2", 2, 16);
@@ -3617,6 +3894,7 @@ mod tests {
                 ANYWHERE
             },
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert!(!manifest.is_empty());
         assert_eq!(
@@ -3642,7 +3920,15 @@ mod tests {
         for (req, base) in [("other", 100u32), ("again", 200)] {
             make_fake_kv(&kv_store, "m", req, 2, 8);
             let tokens: Vec<u32> = (base..base + 8).collect();
-            pc.insert_from_kv("m", req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                "m",
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
         make_fake_kv(&kv_store, "m", "again-2", 2, 8);
         let again: Vec<u32> = (200..208).collect();
@@ -3653,6 +3939,7 @@ mod tests {
             &again,
             |_: LetGo| -> SnapshotRoom { panic!("a covered prompt planned room") },
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert!(!manifest.is_empty(), "the covering entry's blocks");
         assert_eq!(pc.entry_count("m"), 2, "nothing given up");
@@ -3693,7 +3980,15 @@ mod tests {
         ] {
             make_fake_kv(&kv_store, model, req, 2, 8);
             let tokens: Vec<u32> = (base..base + 8).collect();
-            pc.insert_from_kv(model, req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                model,
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
         move_off_card(&pc, "n", 100);
         let per_entry = pc.bytes_in(SnapshotHome::HostRam) as u64;
@@ -3708,7 +4003,15 @@ mod tests {
             evict_bytes: per_entry,
         };
         assert!(!pc
-            .insert_from_kv("m", "new", &kv_store, &new, room, KeepAsked::Unasked)
+            .insert_from_kv(
+                "m",
+                "new",
+                &kv_store,
+                &new,
+                room,
+                KeepAsked::Unasked,
+                Segmenting::Whole
+            )
             .is_empty());
         assert!(
             pc.lookup("n", &(200..209).collect::<Vec<u32>>()).is_none(),
@@ -3732,14 +4035,30 @@ mod tests {
         for (req, base) in [("a", 100u32), ("b", 200)] {
             make_fake_kv(&kv_store, "m", req, 2, 8);
             let tokens: Vec<u32> = (base..base + 8).collect();
-            pc.insert_from_kv("m", req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                "m",
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
         // "b" is hit, so "a" is the least recently hit.
         assert!(pc.lookup("m", &(200..209).collect::<Vec<u32>>()).is_some());
         make_kv_that_fails_the_copy(&kv_store, "m", "c");
         let c: Vec<u32> = (300..316).collect();
         assert!(pc
-            .insert_from_kv("m", "c", &kv_store, &c, ANYWHERE, KeepAsked::Unasked)
+            .insert_from_kv(
+                "m",
+                "c",
+                &kv_store,
+                &c,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole
+            )
             .is_empty());
         assert_eq!(pc.entry_count("m"), 1, "the oldest went before the copy");
         assert!(pc.lookup("m", &(100..109).collect::<Vec<u32>>()).is_none());
@@ -3790,6 +4109,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
 
         let snap = pc.lookup("m", &tokens).expect("hit");
@@ -3809,6 +4129,7 @@ mod tests {
             &tokens_a,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
 
         let tokens_b: Vec<u32> = vec![99, 98, 97, 96, 95, 94, 93, 92];
@@ -3828,6 +4149,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         // lookup requires at least one token left to forward, so query with a
         // longer prompt that still has `tokens` as its strict prefix.
@@ -3896,6 +4218,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(manifest.len(), 3);
         // token_count grows by block_size (4) each entry.
@@ -3915,8 +4238,24 @@ mod tests {
         make_fake_kv(&kv_store, "m", "req-b", 2, 8);
         let a: Vec<u32> = vec![1, 2, 3, 4, 50, 51, 52, 53];
         let b: Vec<u32> = vec![1, 2, 3, 4, 60, 61, 62, 63];
-        let _ = pc.insert_from_kv("m", "req-a", &kv_store, &a, ANYWHERE, KeepAsked::Unasked);
-        let _ = pc.insert_from_kv("m", "req-b", &kv_store, &b, ANYWHERE, KeepAsked::Unasked);
+        let _ = pc.insert_from_kv(
+            "m",
+            "req-a",
+            &kv_store,
+            &a,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
+        let _ = pc.insert_from_kv(
+            "m",
+            "req-b",
+            &kv_store,
+            &b,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
         let manifest = pc.enumerate_manifest("m");
         // Block 0 (shared) appears once, plus block 1 from each prompt = 3.
         assert_eq!(manifest.len(), 3);
@@ -3940,6 +4279,7 @@ mod tests {
             &(1..=8).collect::<Vec<_>>(),
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         // block_tokens=0 → enumerate_manifest is empty even though the
         // entry exists (it was inserted via the always-store-tail rule).
@@ -4146,6 +4486,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::OnThisComputer,
+            Segmenting::Whole,
         );
         assert!(
             announced.is_empty(),
@@ -4172,6 +4513,7 @@ mod tests {
             &longer,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert!(
             announced.is_empty(),
@@ -4187,6 +4529,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(announced.len(), 3);
         assert!(open
@@ -4241,6 +4584,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1, "the recurrent cache was not saved");
         assert!(announced.is_empty(), "a recurrent snapshot was announced");
@@ -4276,6 +4620,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(plain.lookup("m", &branch).map(|s| s.token_count), Some(10));
     }
@@ -4296,6 +4641,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         make_recurrent_kv(&kv_store, "shorter", 12, 12);
         pc.insert_from_kv(
@@ -4305,6 +4651,7 @@ mod tests {
             &tokens[..10],
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 0);
         // The control: the same cache saved at its own length is kept.
@@ -4315,6 +4662,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1);
     }
@@ -4336,6 +4684,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         let key = KvCacheStore::cache_key("m", "turn1");
         let saved = recurrent_values(
@@ -4399,6 +4748,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(manifest.len(), 3);
         // Request the middle block. Serving side should produce bytes
@@ -4510,6 +4860,7 @@ mod tests {
             &tokens,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         // Hash derived from a different prompt should miss.
         let other = compute_block_hashes(&[99, 99, 99, 99, 99, 99, 99, 99], 4);
@@ -4551,7 +4902,15 @@ mod tests {
         for (i, req) in ["r1", "r2", "r3"].iter().enumerate() {
             make_fake_kv(&kv_store, "m", req, 2, 10);
             let tokens: Vec<u32> = (i as u32 * 10..i as u32 * 10 + 10).collect();
-            pc.insert_from_kv("m", req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                "m",
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
 
         assert_eq!(pc.entry_count("m"), 2);
@@ -4595,6 +4954,7 @@ mod tests {
                     &first,
                     ANYWHERE,
                     KeepAsked::Unasked,
+                    Segmenting::Whole,
                 );
                 assert_eq!(pc.entry_count("m"), 1, "the first prompt is saved");
                 make_fake_kv(&kv_store, "m", "second", 2, 10);
@@ -4606,6 +4966,7 @@ mod tests {
                     &second,
                     ANYWHERE,
                     KeepAsked::Unasked,
+                    Segmenting::Whole,
                 );
             });
             assert_eq!(pc.entry_count("m"), 1, "the second save let the first go");
@@ -4646,6 +5007,7 @@ mod tests {
                 &(0u32..10).collect::<Vec<_>>(),
                 ANYWHERE,
                 KeepAsked::Unasked,
+                Segmenting::Whole,
             );
             pc.bytes_held("m")
         };
@@ -4655,7 +5017,15 @@ mod tests {
         for (i, req) in ["r1", "r2", "r3", "r4", "r5"].iter().enumerate() {
             make_fake_kv(&kv_store, "m", req, 2, 10);
             let tokens: Vec<u32> = (i as u32 * 10..i as u32 * 10 + 10).collect();
-            pc.insert_from_kv("m", req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                "m",
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
         assert!(
             pc.entry_count("m") < 5,
@@ -4689,6 +5059,7 @@ mod tests {
             &(0u32..10).collect::<Vec<_>>(),
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1);
         assert!(pc.bytes_held("m") <= FAKE_BYTES_PER_POSITION * 5);
@@ -4712,6 +5083,7 @@ mod tests {
             &(0u32..10).collect::<Vec<_>>(),
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 1, "the opening is kept, not refused");
         let later: Vec<u32> = (0u32..10).chain(20..30).collect();
@@ -4732,13 +5104,29 @@ mod tests {
 
         let pc = PrefixCache::new(true, 8, 0, 4, 0, FAKE_BYTES_PER_POSITION * 7);
         make_fake_kv(&kv_store, "m", "r1", 2, 10);
-        pc.insert_from_kv("m", "r1", &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+        pc.insert_from_kv(
+            "m",
+            "r1",
+            &kv_store,
+            &tokens,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
         assert_eq!(pc.lookup("m", &probe).unwrap().token_count, 7);
         assert_eq!(pc.bytes_held("m"), FAKE_BYTES_PER_POSITION * 7);
 
         let unbounded = PrefixCache::new(true, 8, 0, 4, 0, 0);
         make_fake_kv(&kv_store, "m", "r2", 2, 10);
-        unbounded.insert_from_kv("m", "r2", &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+        unbounded.insert_from_kv(
+            "m",
+            "r2",
+            &kv_store,
+            &tokens,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
         assert_eq!(unbounded.lookup("m", &probe).unwrap().token_count, 10);
     }
 
@@ -4751,7 +5139,15 @@ mod tests {
         for (i, req) in ["r1", "r2", "r3", "r4"].iter().enumerate() {
             make_fake_kv(&kv_store, "m", req, 2, 10);
             let tokens: Vec<u32> = (i as u32 * 10..i as u32 * 10 + 10).collect();
-            pc.insert_from_kv("m", req, &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+            pc.insert_from_kv(
+                "m",
+                req,
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole,
+            );
         }
         assert_eq!(pc.entry_count("m"), 4);
     }
@@ -4811,8 +5207,15 @@ mod tests {
         let from = held[0];
         assert!(from > 0, "the windowed layer slid");
         let tokens: Vec<u32> = (0..400).collect();
-        let manifest =
-            pc.insert_from_kv("m", "r", &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked);
+        let manifest = pc.insert_from_kv(
+            "m",
+            "r",
+            &kv_store,
+            &tokens,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
         assert!(manifest.is_empty(), "a slid snapshot is not announced");
         assert!(pc.enumerate_manifest("m").is_empty());
 
@@ -4855,7 +5258,8 @@ mod tests {
                 &kv_store,
                 &tokens,
                 ANYWHERE,
-                KeepAsked::Unasked
+                KeepAsked::Unasked,
+                Segmenting::Whole
             )
             .is_empty());
     }
@@ -4894,8 +5298,16 @@ mod tests {
         NO_SLIDE_IN_TEST.with(|off| off.set(false));
         let tokens: Vec<u32> = (0..positions as u32).collect();
         assert!(
-            !pc.insert_from_kv("m", "r", &kv_store, &tokens, ANYWHERE, KeepAsked::Unasked)
-                .is_empty(),
+            !pc.insert_from_kv(
+                "m",
+                "r",
+                &kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                Segmenting::Whole
+            )
+            .is_empty(),
             "a snapshot that never slid is announced"
         );
         let mut probe = tokens.clone();
@@ -5101,6 +5513,277 @@ mod tests {
         assert!(snapshot_is_finite(&runs));
     }
 
+    /// Position p of layer l in a test conversation: K reads p * 10 + l, V
+    /// that + 0.5 — distinct everywhere, so a run kept or put in the wrong
+    /// place shows.
+    fn conversation_rows(from: usize, to: usize, layer: usize) -> (Tensor, Tensor) {
+        let k = Tensor::arange(from as f32, to as f32, &Device::Cpu)
+            .unwrap()
+            .affine(10.0, layer as f64)
+            .unwrap()
+            .reshape((1, 1, to - from, 1))
+            .unwrap()
+            .broadcast_as((1, 2, to - from, 4))
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        let v = (&k + 0.5).unwrap();
+        (k, v)
+    }
+
+    /// Runs a conversation's turns through the cache as a worker does: each
+    /// turn (tokens `1..=len`) restores the last one's saved prompt, reads its
+    /// own new positions and saves its whole prompt. Answers each turn's
+    /// saved snapshot, looked up whole.
+    fn hold_a_conversation(
+        pc: &PrefixCache,
+        kv_store: &KvCacheStore,
+        turns: &[usize],
+        segmenting: Segmenting,
+    ) -> Vec<Arc<KvSnapshot>> {
+        let mut saved = Vec::new();
+        let mut before = 0;
+        for (t, &len) in turns.iter().enumerate() {
+            let id = format!("turn-{t}");
+            let tokens: Vec<u32> = (1..=len as u32).collect();
+            if t > 0 {
+                let hit = pc
+                    .lookup("m", &tokens)
+                    .expect("the last turn opens this one");
+                assert_eq!(hit.token_count, before);
+                pc.hydrate_request_from_snapshot(kv_store, "m", &id, hit, &[])
+                    .unwrap();
+            }
+            {
+                let mut entry = kv_store.get_or_create("m", &id, 2);
+                for (l, slot) in entry.layers.iter_mut().enumerate() {
+                    let (k, v) = conversation_rows(before, len, l);
+                    slot.get_or_insert_with(|| LayerKv::with_capacity(2, 4096, 4096))
+                        .append(&k, &v)
+                        .unwrap();
+                }
+            }
+            pc.insert_from_kv(
+                "m",
+                &id,
+                kv_store,
+                &tokens,
+                ANYWHERE,
+                KeepAsked::Unasked,
+                segmenting,
+            );
+            let mut longer = tokens.clone();
+            longer.push(7);
+            saved.push(pc.lookup("m", &longer).expect("the turn was saved"));
+            before = len;
+        }
+        saved
+    }
+
+    /// What a restore of `snap` makes, layer by layer: where each cache
+    /// starts, how long it is, and its keys and values.
+    #[allow(clippy::type_complexity)]
+    fn restored_rows(snap: Arc<KvSnapshot>) -> Vec<Option<(usize, usize, Vec<f32>, Vec<f32>)>> {
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        pc.hydrate_request_from_snapshot(&kv_store, "m", "restored", snap, &[])
+            .unwrap();
+        let entry = kv_store
+            .get_entry(&KvCacheStore::cache_key("m", "restored"))
+            .unwrap();
+        let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        entry
+            .layers
+            .iter()
+            .map(|kv| {
+                kv.as_ref().map(|kv| {
+                    (
+                        kv.held_from(),
+                        kv.current_seq_len(),
+                        flat(kv.k().unwrap().unwrap()),
+                        flat(kv.v().unwrap().unwrap()),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// #367 (e): each turn's save keeps the last turn's runs by `Arc` and
+    /// copies only its own new positions — and what a restore makes, and what
+    /// the cache is charged, are exactly the whole copy's.
+    #[test]
+    fn a_growing_conversations_save_copies_only_the_positions_past_the_entry_it_replaces() {
+        let turns = [8, 12, 20];
+        let delta_pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let delta_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let delta = hold_a_conversation(&delta_pc, &delta_store, &turns, Segmenting::Delta);
+        let whole_pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let whole_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let whole = hold_a_conversation(&whole_pc, &whole_store, &turns, Segmenting::Whole);
+
+        for (t, snap) in delta.iter().enumerate() {
+            let ends: Vec<usize> = snap.segments.iter().map(|run| run.end).collect();
+            assert_eq!(ends, turns[..=t], "turn {t}'s runs");
+            if t > 0 {
+                assert!(
+                    Arc::ptr_eq(&snap.segments[t - 1], &delta[t - 1].segments[t - 1]),
+                    "turn {t} kept turn {}'s run, not a copy of it",
+                    t - 1
+                );
+                let copied = snap.segments[t].layers[0].as_ref().unwrap().0.dims()[2];
+                assert_eq!(
+                    copied,
+                    turns[t] - turns[t - 1],
+                    "turn {t} copied only its own"
+                );
+            }
+        }
+        assert!(whole.iter().all(|snap| snap.segments.len() == 1));
+
+        assert_eq!(
+            restored_rows(Arc::clone(&delta[2])),
+            restored_rows(Arc::clone(&whole[2]))
+        );
+        assert_eq!(delta[2].bytes(), whole[2].bytes());
+        assert_eq!(
+            delta_pc.bytes_in(SnapshotHome::BesideLive),
+            whole_pc.bytes_in(SnapshotHome::BesideLive)
+        );
+        assert_eq!(delta_pc.entry_count("m"), 1, "one entry a conversation");
+    }
+
+    /// A restore sends each run to its card on its own, so a conversation
+    /// held in the most runs is copied whole again on its next save.
+    #[test]
+    fn a_conversation_held_in_the_most_runs_is_copied_whole_again() {
+        let turns: Vec<usize> = (0..=MOST_SEGMENTS).map(|t| 8 + t).collect();
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let saved = hold_a_conversation(&pc, &kv_store, &turns, Segmenting::Delta);
+        let runs: Vec<usize> = saved.iter().map(|snap| snap.segments.len()).collect();
+        let mut want: Vec<usize> = (1..=MOST_SEGMENTS).collect();
+        want.push(1);
+        assert_eq!(runs, want);
+    }
+
+    /// #367 (e): a save that took out the entry it extends and then failed to
+    /// copy puts it back — the conversation keeps the opening it had. (A
+    /// whole copy's failure keeps neither, `a_restored_snapshot_is_freed_by_
+    /// the_save_that_replaces_it`.)
+    #[test]
+    fn a_failed_delta_copy_keeps_the_entry_it_would_have_replaced() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        make_fake_kv(&kv_store, "m", "turn-1", 2, 8);
+        let turn_1: Vec<u32> = (1..=8).collect();
+        pc.insert_from_kv(
+            "m",
+            "turn-1",
+            &kv_store,
+            &turn_1,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Delta,
+        );
+        make_kv_that_fails_the_copy(&kv_store, "m", "turn-2");
+        let turn_2: Vec<u32> = (1..=16).collect();
+        let manifest = pc.insert_from_kv(
+            "m",
+            "turn-2",
+            &kv_store,
+            &turn_2,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Delta,
+        );
+        assert!(manifest.is_empty(), "the copy failed");
+        assert_eq!(pc.entry_count("m"), 1);
+        let kept = pc
+            .lookup("m", &turn_2)
+            .expect("turn 1's opening is still held");
+        assert_eq!(kept.token_count, 8);
+    }
+
+    /// #367 (e): a replaced entry is kept as a save's opening only where its
+    /// bytes are what a whole copy would make — every other case copies whole.
+    #[test]
+    fn a_base_is_kept_only_where_its_bytes_are_what_a_whole_copy_makes() {
+        let live = |len: usize, dims: usize, dtype: DType, present: [bool; 2]| {
+            present
+                .iter()
+                .map(|&p| {
+                    p.then(|| {
+                        let k = Tensor::zeros((1usize, 2, len, dims), dtype, &Device::Cpu).unwrap();
+                        let mut kv = LayerKv::with_capacity(2, 4096, 4096);
+                        kv.append(&k, &k).unwrap();
+                        kv
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let base_of = |len: usize| {
+            let layers = live(len, 4, DType::F32, [true, true]);
+            snapshot_at(&layers, &[], None, len, 2, 4096, SnapshotHome::BesideLive)
+                .unwrap()
+                .0
+        };
+        let verdict = |base: &KvSnapshot, layers: &[Option<LayerKv>], pos: usize| {
+            base_extends(base, layers, &[], pos, 2, SnapshotHome::BesideLive)
+        };
+        let now = live(12, 4, DType::F32, [true, true]);
+        assert_eq!(verdict(&base_of(8), &now, 12), Ok(()));
+        assert!(
+            verdict(&base_of(8), &now, 8).is_err(),
+            "nothing past it to copy"
+        );
+        assert!(
+            verdict(&base_of(12), &now, 12).is_err(),
+            "it holds every position"
+        );
+        let gone = live(12, 4, DType::F32, [true, false]);
+        assert!(verdict(&base_of(8), &gone, 12).is_err(), "a layer gone");
+        let wider = live(12, 8, DType::F32, [true, true]);
+        assert!(verdict(&base_of(8), &wider, 12).is_err(), "another shape");
+        let half = live(12, 4, DType::F16, [true, true]);
+        assert!(verdict(&base_of(8), &half, 12).is_err(), "another type");
+        assert!(
+            base_extends(&base_of(8), &now, &[], 12, 3, SnapshotHome::BesideLive).is_err(),
+            "another position dimension"
+        );
+
+        let mut moved = base_of(8);
+        moved.restore_to = vec![Some(Device::Cpu); 2];
+        assert!(
+            verdict(&moved, &now, 12).is_err(),
+            "kept elsewhere than this save keeps it"
+        );
+        let mut slid = base_of(8);
+        slid.held_from = vec![4, 0];
+        assert!(verdict(&slid, &now, 12).is_err(), "a slid layer");
+        let mut recurrent = base_of(8);
+        let state = Tensor::zeros((1usize, 4), DType::F32, &Device::Cpu).unwrap();
+        recurrent.ssm = vec![None, Some((state.clone(), state))];
+        assert!(verdict(&recurrent, &now, 12).is_err(), "a recurrent state");
+
+        let full = in_runs(&base_of(16), &(1..MOST_SEGMENTS).collect::<Vec<_>>());
+        assert_eq!(full.segments.len(), MOST_SEGMENTS);
+        let past = live(20, 4, DType::F32, [true, true]);
+        assert!(verdict(&full, &past, 20).is_err(), "the most runs");
+        let fewer = in_runs(&base_of(16), &(1..MOST_SEGMENTS - 1).collect::<Vec<_>>());
+        assert_eq!(verdict(&fewer, &past, 20), Ok(()));
+    }
+
+    /// The one answer for a model: whole for a cache that can slide or a
+    /// recurrent state, runs otherwise.
+    #[test]
+    fn a_model_whose_cache_slides_or_recurs_is_saved_whole() {
+        assert_eq!(Segmenting::for_model(true, false), Segmenting::Whole);
+        assert_eq!(Segmenting::for_model(false, true), Segmenting::Whole);
+        if std::env::var("SWARMLLM_PREFIX_SEGMENTS").is_err() {
+            assert_eq!(Segmenting::for_model(false, false), Segmenting::Delta);
+        }
+    }
+
     /// A slid layer weighs per position what it weighed before it slid, and
     /// the positions it no longer holds are counted apart: the snapshot
     /// ceiling is bytes over this figure, so a lighter reading would let a
@@ -5144,13 +5827,29 @@ mod tests {
         next_turn.push(9999);
 
         let pc = PrefixCache::new(true, 8, 0, 4, 0, weighs);
-        pc.insert_from_kv("m", "r", &kv_store, &prompt, ANYWHERE, KeepAsked::Unasked);
+        pc.insert_from_kv(
+            "m",
+            "r",
+            &kv_store,
+            &prompt,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
         let hit = pc.lookup("m", &next_turn).expect("kept within its budget");
         assert_eq!(hit.token_count, 400);
 
         // The budget still binds: a byte less keeps a shorter opening.
         let tight = PrefixCache::new(true, 8, 0, 4, 0, weighs - 1);
-        tight.insert_from_kv("m", "r", &kv_store, &prompt, ANYWHERE, KeepAsked::Unasked);
+        tight.insert_from_kv(
+            "m",
+            "r",
+            &kv_store,
+            &prompt,
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Whole,
+        );
         let hit = tight
             .lookup("m", &next_turn)
             .expect("its window answers 399");
@@ -5172,6 +5871,7 @@ mod tests {
             &turn_1,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         make_windowed_kv(&kv_store, "turn-2", 400);
         let turn_2: Vec<u32> = (0..400).collect();
@@ -5182,6 +5882,7 @@ mod tests {
             &turn_2,
             ANYWHERE,
             KeepAsked::Unasked,
+            Segmenting::Whole,
         );
         assert_eq!(pc.entry_count("m"), 2, "turn 1 is not covered by turn 2");
 

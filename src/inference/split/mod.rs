@@ -87,7 +87,7 @@ pub(crate) use self::per_layer::PerLayerInputs;
 pub use self::prefix_cache::{
     compute_block_hashes, deserialize_snapshot, deserialize_snapshot_full,
     serialize_snapshot_with_block_size, snapshot_is_finite, verify_token_hash_chain, KvSnapshot,
-    LetGo, PrefixCache, SnapshotHome, SnapshotRoom, SnapshotSegment, KV_SNAPSHOT_MAGIC,
+    LetGo, PrefixCache, Segmenting, SnapshotHome, SnapshotRoom, SnapshotSegment, KV_SNAPSHOT_MAGIC,
     KV_SNAPSHOT_VERSION,
 };
 pub use self::shard_reader::{resolve_sidecars, SidecarTensor};

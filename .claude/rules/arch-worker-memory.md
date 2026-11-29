@@ -205,6 +205,12 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"
 
+## A save copies only what the entry it replaces lacks (2026-11-29, #367 (e))
+
+**`prefix_cache::Segmenting`** is REQUIRED at `insert_from_kv`, chosen only by `Segmenting::for_model` (whole where a cache slides or recurs). A replaced entry's runs are kept only where `base_extends` says, never past `MOST_SEGMENTS`; a failed copy puts it back. A/B `SWARMLLM_PREFIX_SEGMENTS=whole`.
+
+→ `docs/invariants/memory.md` § "A save copies only what the entry it replaces lacks"
+
 ## The owner is told when fresh card memory has become slow (2026-10-01)
 
 **`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step that waits on other computers is `NotJudged`. A/B `SWARMLLM_CARD_STALL_MS=0`.
