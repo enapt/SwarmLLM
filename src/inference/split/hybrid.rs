@@ -327,8 +327,8 @@ pub(crate) fn processor_run_first() -> bool {
 /// would read rows the skipped run never wrote — `SplitModel::card_guess_skips`
 /// refuses both at run time, so a middle run would buy them nothing and cost
 /// a layer or two of card (the heavier ends of a Q4_K_M file). Read off the
-/// header, so the pool (`process_pool::LayerBytes::card_may_guess`) and the
-/// loader ask the same thing.
+/// header, so the pool (`process_pool::LayerBytes::run_place`, filled by
+/// [`run_place`]) and the loader ask the same thing.
 pub(crate) fn card_may_guess(
     ct: &candle_core::quantized::gguf_file::Content,
     layer_start: usize,

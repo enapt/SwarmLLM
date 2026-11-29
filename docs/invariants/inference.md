@@ -3452,7 +3452,7 @@ holds, and at 23 it fell back to the tail (6.08 tok/s on prose against 7.76 at 2
 ~170 ms plus a ~20 ms guess against a ~144 ms step). Every reader of a split's shape asks `processor_run`: the loader
 (`LayerPlacement::split`'s `processor` range, the card's KV over both card ends, the run's own
 bytes off the card's weight figure — `layers_own_bytes`), the planner (`plan_gpu_layers`, which
-charges the card both ends of the model), and the pool's charge (`LayerBytes::card_may_guess` →
+charges the card both ends of the model), and the pool's charge (`LayerBytes::run_place` →
 `ram_charged_share`, `card_share_of_split_mb` → `vram::estimate_worker_vram_mb_without`). A/B
 `SWARMLLM_PROCESSOR_RUN=tail`.
 
