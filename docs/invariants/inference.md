@@ -371,6 +371,18 @@ a block of 7 rows did as well as 16 or 88, so past fitting in L2 the size is no
 lever. The profile is 95% quantized matmuls (FFN up + gate 53%, down 26%), so the
 gap to llama.cpp's 147 is the kernel's.
 
+**Where an x86 processor stands on Q4_K_M (2026-11-30).** Against llama.cpp master's CPU
+build (`llama-bench -t 4 -ngl 0 -p 512,2,4,8 -n 16`) on the same files, ours through
+`prefill_bench` with gate|up joined, 4 threads, live node stopped, two rounds
+(`deep/merge1129/cpuvsllama_1130.sh`), ours / llama.cpp: Llama 3.2 3B prompt 512
+61.1-63.2 / 57.0-59.5 tok/s, a 2-row check 54.9-57.4 / 65.5-67.1 ms, 4 rows 76.2-77.2 /
+85.2-88.7, 8 rows 135.4-137.5 / 166.7-174.3, decode 19.0-19.1 (at ~520 positions) / 20.1
+(empty); Qwen2.5-Coder-7B prompt 26.7-27.8 / 24.5-25.3, 2 rows 113.1-118.6 / 160.3-160.7,
+8 rows 294.9-309.4 / 383.2-404.8, decode 9.4-9.5 / 7.7-9.3. The Q4_K_M prompt gap of
+2026-09-26 (66.6 against 95.5 tok/s at 16 threads) is closed at 4 threads, and a
+processor node's checks cost less than llama.cpp's: on x86 the matmul kernel is no
+longer the processor's lever.
+
 **Q8_0 takes two weight columns a pass (2026-11-28).** llama.cpp reads a Q8_0 prompt
 on x86 AVX2 through llamafile's tinyBLAS (`sgemm.cpp`, `tinyBLAS_Q0_AVX`,
 `gemm4xN<2>`: 4 weight rows × 2 activation rows, 8 accumulators; its CPU repack takes
