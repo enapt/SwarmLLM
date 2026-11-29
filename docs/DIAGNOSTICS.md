@@ -2025,11 +2025,13 @@ For production testing, use native Linux (dual boot or bare metal). WSL2 is suit
 | Level | What | Fields |
 |-------|------|--------|
 | INFO  | `DIAG: handle_acquire` | `model`, `needed_shards` |
+| INFO  | `DIAG: a part is asked of the holder with the most upload to spare for it, not the nearest` — only when that holder is not the nearest (#517; every caller of `select_best_allowed_peer`). Absent in a run that spread two parts: the holders were not both known with their limits | `model`, `shard`, `chosen`, `chosen_share_kbps`, `nearest`, `nearest_share_kbps`, `nearest_sending_us` |
 
 ### Auto-Manage (auto_manage/)
 
 | Level | What | Fields |
 |-------|------|--------|
+| INFO  | `DIAG: a part this computer needs to use the swarm comes from HuggingFace — no holder can send it faster` — a computer still short of `PARTS_TO_USE_THE_SWARM` parts, a holder's best share under 50 Mbit/s (#517, `download::origin_before_peers`; control arm `SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`) | `model`, `shard`, `most_upload_kbps` (`None`: no holder this node may ask) |
 | INFO  | `DIAG: evaluate_and_prune` | `disk_pressure` (decides every file), `pressure_urgent` (disk) |
 | INFO  | `VRAM soft-unload: other programs took graphics memory` | `model`, `total_shards`, `window_shards`, `committed_mb`, `budget_mb` — fires only when our charged card memory exceeds what the card has room for now (#248) |
 | DEBUG | `VRAM soft-unload: other programs took room, but nothing loaded can give it back now` | `committed_mb`, `budget_mb`, `in_use` — models in use OR used within the last 120 s (`NARROW_ONLY_AFTER_IDLE_SECS`: until a worker's pool trims, the card counts its freed memory as another program's; #3 (j8)) |

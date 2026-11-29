@@ -7580,6 +7580,78 @@ released at 4/8/12 s — 1.25 MB/s together; red with per-request booking, as is
 `shard_transfer::tests::a_busy_holder_is_passed_over_and_the_first_free_one_is_waited_for`; the
 types crate's `only_a_busy_answer_reads_as_busy_and_it_carries_its_wait`.
 
+## A part is asked of the holder with the most upload to spare for it (2026-11-29, FUTURE_WORK #517)
+
+**What it replaced.** `SharedState::select_best_allowed_peer` ranked a part's holders LAN first,
+then latency, then trust (2026-07, before any upload limit existed). Since #335 every part a node
+serves shares ONE upload limit (`UploadPacer`), 10 Mbit/s at the default Minimal level, so two
+parts asked of the nearest holder each came at half of it while a second holder sat idle. A new
+computer needs two parts before it may use the swarm (`PARTS_TO_USE_THE_SWARM`), and the pass
+asks for both at once — both went to the same holder, every time.
+
+**What it does now.**
+- **The holder with the most upload to spare for THIS part is asked first**: its part upload
+  limit (`NodeCapability::part_upload_mbps`, advertised from `ResourceConfig::shard_upload_mbps`
+  so an owner's own `max_bandwidth_mbps` counts; an older node is read at its level's limit,
+  `config::part_upload_mbps_at`, one table with this node's own) divided by one more than the
+  transfers it already sends us (`ModelMgmt::p2p_transfers_by_source`, the slot's `source`, set
+  where every ask goes out — `handle_send_shard_request` — and by the automatic pass when it
+  parks a slot, because it picks the next part's holder before that command is read). A part's
+  own transfer is not counted against its holder, so a retry or a busy answer re-chooses fairly.
+  Nearness (LAN, latency, trust) ranks holders with the same upload to spare.
+- **A holder with no limit keeps every part it is sending**: "no limit" stands for a gigabit
+  (`NO_LIMIT_STANDS_FOR_MBPS`), above any level's default, so half of it still beats a whole
+  limited holder. The limit is the holder's OWN word — nothing else in the ranking is claimed (nearness is measured
+  here) — so a claim above the stand-in is read as no limit: a peer naming `u64::MAX` ties an honest unlimited holder
+  and the nearer is asked. A holder that claims and then stalls costs a part the 30 s stall sweep, and its bytes are
+  hashed like any other.
+  The one real-swarm newcomer run (#518's, 2026-11-29) took both parts from one
+  such holder at ~10 MB/s each — spreading must not move one to a 1.25 MB/s holder.
+- **A computer still short of the parts to use the swarm takes the origin when no holder can beat
+  it** (`download::origin_before_peers`): no permitted holder has `ORIGIN_FIRST_BELOW_MBPS` (50,
+  what a Moderate holder gives a part alone) to spare, the origin may serve it
+  (`can_fetch_shard_from_origin`), and the part has not failed recently
+  (`shard_download_backoff`: a failing origin hands the part back to peers, so an outage cannot
+  hold a newcomer). Every other part still goes to peers first — the swarm seeds itself. The
+  pass's two branches share one download slot: the peer branch runs only while `permit` is
+  unspent (`has_peer_holders && permit.is_some()`); without that, a part the origin took was
+  asked of a peer too and the second `take()` of the slot panicked.
+
+**Prior art.** aria2's mirror choice (`FeedbackURISelector`) first tries a server whose host
+this download is not already using, then the fastest. Windows Delivery Optimization downloads
+from the HTTP source beside peers and trims HTTP only once peers reach a target speed;
+BitTorrent web seeds (BEP 19) are an HTTP source asked beside slow peers. Here both choices are
+made up front from the holders' advertised limits, so no part is fetched twice.
+
+**Measured** (`examples/split_rig.sh spread`, RIG_NETNS, dev build, processor, A and C hold every
+part of llama-3.2-1b-instruct-q8-0 at 80 Mbit/s each, B asks for parts 1 and 2 a second apart):
+C on a network of its own 40 ms farther than A, so "nearest" is A on every ask. Spread arm: A and C,
+both parts held by **58.1 / 56.9 s**; control (`SWARMLLM_SPREAD_PART_SOURCES=0`): both from A,
+**87.3 / 87.8 s** (ABAB 04:47-04:53Z; the DIAG once in each spread arm, never in a control). The
+first round put every node on one loopback: "nearest" was then sub-millisecond jitter and both
+controls spread by chance (51-53 s each) — a control has to fix who is nearest. A first try had B
+connected only to A: C, known through A's gossip, was no holder B could ask, and both parts went
+to A (89 s) — the rig now connects B to both before it asks.
+
+**Measured** (`examples/split_rig.sh newcomer`, host network — it reaches HuggingFace — the live node stopped; B is a
+fresh computer with auto-manage on a 30 s pass and the HuggingFace watcher on, as installed; A holds both parts of
+qwen2.5-0.5b-instruct-q8-0, 670 MB, under the Minimal 10 Mbit/s): the watcher made the model trusted at 24.8 s, the
+pass chose the origin for both parts at 39.2 s (the DIAG twice, `most_upload_kbps=Some(10000)`), and both landed from
+HuggingFace at **54.2 s** — 15 s of transfer, no peer ask, no panic. Control (`SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`): both
+from A over P2P at **610.4 s** (asked at 55.4 s, landed 585.5 / 610.4 s) — eleven times as long. The first try used llama-3.2-1b and B's pass skipped it for trust: a fresh computer
+adopts only a model its watcher has made trusted (`MIN_DOWNLOADS_FOR_TRUST`, 100K; that upload has 7.6K), so the rig
+runs the watcher and a model it trusts.
+
+**What a change must keep.** The holder share leaves out the part's own transfer; "no limit" ranks above every level's
+default; the origin rule reads only parts HELD (`parts_toward_using_the_swarm`, not the claims) and never a part in
+backoff; the peer branch runs only while the slot is unspent. Tests:
+`shard_peer_scope_tests::a_second_part_is_asked_of_a_holder_not_already_sending_us_one`,
+`an_unlimited_holder_keeps_a_second_part_over_a_limited_one`, `a_holders_advertised_limit_outranks_its_level`,
+`the_most_upload_to_spare_counts_what_each_holder_sends_us`,
+`a_limit_claimed_past_no_limit_buys_nothing_over_an_unlimited_holder` (the first three red with
+`SWARMLLM_SPREAD_PART_SOURCES=0`; the fourth reads the origin rule's input, which that switch does not govern);
+`origin_first_tests::a_newcomers_part_comes_from_the_origin_only_when_no_holder_is_faster`.
+
 ## A relayed body's origin is signed (2026-10-17, FUTURE_WORK #298)
 
 **What was wrong.** The application relay (NETWORKING_PLAN Phase 1: a NAT'd node's

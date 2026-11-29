@@ -425,7 +425,7 @@ pub async fn download_shard(
     // have refused; `None` falls through to the HuggingFace path below.
     let holders = shared.model_registry.places_to_ask(&shard_id);
 
-    if let Some(target) = shared.select_best_allowed_peer(&holders) {
+    if let Some(target) = shared.select_best_allowed_peer(&holders, &shard_id) {
         let peer_id_bytes = shared
             .peer_registry
             .get(&target)

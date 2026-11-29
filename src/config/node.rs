@@ -230,6 +230,21 @@ impl Default for NodeConfig {
 /// The share of a resource a contribution level offers. Used to scale the
 /// system-RAM budget; VRAM uses [`vram_reserve_fraction_for`] instead, which
 /// reserves rather than caps — see the note there.
+/// The part upload limit a contribution level means when its owner set none
+/// (`0` = no limit) — [`ResourceConfig::shard_upload_mbps`] for this node, and
+/// the guess for a peer too old to advertise its own (`part_upload_mbps`,
+/// #517). One table, so the two cannot drift.
+pub fn part_upload_mbps_at(level: crate::types::ContributionLevel) -> u64 {
+    match level {
+        // ~1.25 MB/s. Slow for a 500 MB shard, but this is background
+        // seeding on a connection someone else is trying to use.
+        crate::types::ContributionLevel::Minimal => 10,
+        crate::types::ContributionLevel::Moderate => 50,
+        // Offered the machine: take them at their word.
+        crate::types::ContributionLevel::Maximum => 0,
+    }
+}
+
 fn contribution_share_for(contribution: ContributionMode) -> f64 {
     match contribution {
         ContributionMode::Minimal => 0.5,
@@ -394,14 +409,7 @@ impl ResourceConfig {
         if self.max_bandwidth_mbps > 0 {
             return self.max_bandwidth_mbps;
         }
-        match contribution {
-            // ~1.25 MB/s. Slow for a 500 MB shard, but this is background
-            // seeding on a connection someone else is trying to use.
-            ContributionMode::Minimal => 10,
-            ContributionMode::Moderate => 50,
-            // Offered the machine: take them at their word.
-            ContributionMode::Maximum => 0,
-        }
+        part_upload_mbps_at(contribution.into())
     }
 
     /// CPU threads the inference worker may use.

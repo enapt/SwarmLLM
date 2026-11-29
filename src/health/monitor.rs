@@ -1650,6 +1650,15 @@ impl HealthMonitor {
             // willing to do, so a level the user changed an hour ago must not
             // keep being advertised as the one we booted with.
             max_contribution: self.shared_state.contribution().into(),
+            // The limit this node's parts actually go up under, owner's own
+            // setting included, so a downloader choosing where to ask for a
+            // part need not guess it from the level (#517).
+            part_upload_mbps: Some(
+                self.shared_state
+                    .cfg()
+                    .resources
+                    .shard_upload_mbps(self.shared_state.contribution()),
+            ),
             uptime_seconds,
             version: env!("CARGO_PKG_VERSION").to_string(),
             region: self.shared_state.effective_region().await,
@@ -3537,6 +3546,7 @@ pub(crate) mod tests {
             bandwidth_mbps: 0.0,
             hosted_shards: Default::default(),
             max_contribution: crate::types::ContributionLevel::Moderate,
+            part_upload_mbps: None,
             uptime_seconds: 600,
             version: "0.3.233-alpha".into(),
             region: Some("asia".into()),

@@ -245,7 +245,10 @@ impl NetworkManager {
             // The retry is scoped exactly like the first attempt. It used to
             // pick straight out of `shard_holders`, so private mode held until
             // a transfer failed and not afterwards.
-            if let Some(next_target) = self.shared_state.select_best_allowed_peer(&other_holders) {
+            if let Some(next_target) = self
+                .shared_state
+                .select_best_allowed_peer(&other_holders, &shard_id)
+            {
                 if let Some(next_bytes) = self
                     .shared_state
                     .peer_registry
@@ -489,7 +492,7 @@ impl NetworkManager {
         };
         let target = self
             .shared_state
-            .select_best_allowed_peer(&candidates)
+            .select_best_allowed_peer(&candidates, &shard_id)
             .and_then(|n| {
                 self.shared_state
                     .peer_registry
@@ -693,6 +696,14 @@ impl NetworkManager {
                     .and_modify(|t| t.next_offset = chunk_offset)
                     .or_insert_with(|| PartTransfer::starting_at(chunk_offset));
             }
+        }
+        // Every ask goes out through here, so this is where a transfer's slot
+        // learns which holder it is on now — what the next part's choice of
+        // holder counts (#517).
+        if let Some(holder) = self.peer_to_node.get(&peer_id).map(|r| r.clone()) {
+            self.shared_state
+                .models
+                .note_p2p_transfer_source(&shard_id, holder);
         }
 
         // Pre-check: if libp2p has no live connection, send_request would

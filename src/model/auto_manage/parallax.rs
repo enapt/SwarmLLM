@@ -344,6 +344,7 @@ mod tests {
                     bandwidth_mbps: 100.0,
                     hosted_shards: Default::default(),
                     max_contribution: crate::types::ContributionLevel::Moderate,
+                    part_upload_mbps: None,
                     uptime_seconds: 3600,
                     version: "0.1.0".into(),
                     region: None,

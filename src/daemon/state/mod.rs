@@ -5366,21 +5366,34 @@ impl SharedState {
     /// Returning `Option` also removes a latent panic: the old signature
     /// indexed `holders[0]` as its fallback, so an empty slice aborted the
     /// task. Every caller happened to check first.
+    ///
+    /// **Ranked first by the upload each holder has to spare for this part**
+    /// (#517): its advertised part upload limit (`part_upload_mbps`, else the
+    /// level's, `config::part_upload_mbps_at`) divided among the transfers it
+    /// is already sending US (`ModelMgmt::p2p_transfers_by_source`, leaving
+    /// out `part`'s own). Every part a node serves shares its one limit
+    /// (`UploadPacer`), so two parts asked of one 10 Mbit/s holder each came
+    /// at half of it while a second holder sat idle — a newcomer's two parts
+    /// took twice as long as two holders give. A holder with no limit keeps
+    /// every part it is already sending: moving one to a limited holder would
+    /// be slower. Nearness (LAN, latency, trust) ranks holders with the same
+    /// upload to spare. Prior art: aria2's mirror choice
+    /// (`FeedbackURISelector`) first tries a server whose host this download
+    /// is not already using, then the fastest; BitTorrent spreads its
+    /// requests over peers the same way. A/B: `SWARMLLM_SPREAD_PART_SOURCES=0`
+    /// ranks nearest first, as before.
     pub fn select_best_allowed_peer(
         &self,
         holders: &[crate::types::NodeId],
+        part: &crate::types::ShardId,
     ) -> Option<crate::types::NodeId> {
-        let local = self.identity.node_id();
-        let allowed = crate::pool::scope::allowed_node_set(self);
-        let permitted: Vec<&crate::types::NodeId> = holders
-            .iter()
-            .filter(|nid| *nid != local)
-            .filter(|nid| match allowed {
-                Some(ref set) => set.contains(*nid),
-                None => true,
-            })
-            .collect();
-
+        let permitted = self.permitted_part_sources(holders);
+        let spread = spreads_part_sources();
+        let ours_from = if spread {
+            self.models.p2p_transfers_by_source(part)
+        } else {
+            std::collections::HashMap::new()
+        };
         let mut scored: Vec<_> = permitted
             .iter()
             .filter_map(|nid| {
@@ -5388,18 +5401,86 @@ impl SharedState {
                     let is_lan = if p.is_lan_peer { 0u64 } else { 1 };
                     let latency = p.latency_ms.unwrap_or(9999) as u64;
                     let trust = (10000.0 - p.trust_score * 100.0) as u64;
-                    ((*nid).clone(), is_lan * 100_000 + latency * 100 + trust)
+                    let sending_us = ours_from.get(*nid).copied().unwrap_or(0);
+                    let share = if spread {
+                        part_upload_share_kbps(p.capability.as_ref(), sending_us)
+                    } else {
+                        0
+                    };
+                    let nearness = is_lan * 100_000 + latency * 100 + trust;
+                    ((*nid).clone(), share, nearness)
                 })
             })
             .collect();
-        scored.sort_by_key(|(_, score)| *score);
+        scored.sort_by_key(|(_, share, nearness)| (std::cmp::Reverse(*share), *nearness));
+        if let (Some(chosen), Some(nearest)) = (
+            scored.first(),
+            scored.iter().min_by_key(|(_, _, nearness)| *nearness),
+        ) {
+            if chosen.0 != nearest.0 {
+                tracing::info!(
+                    model = %part.model_id,
+                    shard = part.index,
+                    chosen = %chosen.0,
+                    chosen_share_kbps = chosen.1,
+                    nearest = %nearest.0,
+                    nearest_share_kbps = nearest.1,
+                    nearest_sending_us = ours_from.get(&nearest.0).copied().unwrap_or(0),
+                    "DIAG: a part is asked of the holder with the most upload to spare for it, not the nearest"
+                );
+            }
+        }
         scored
             .first()
-            .map(|(nid, _)| nid.clone())
+            .map(|(nid, _, _)| nid.clone())
             // A permitted holder we have never had in the peer registry is
             // still a legitimate target: the caller resolves its PeerId
             // separately and gives up there if it cannot.
             .or_else(|| permitted.first().map(|nid| (*nid).clone()))
+    }
+
+    /// The holders a part may be fetched from: never this node, and only
+    /// pool members in private mode (`pool::scope::allowed_node_set`). Shared
+    /// by `select_best_allowed_peer` and `most_upload_to_spare_kbps`, so the
+    /// choice of holder and the comparison with the origin see one set.
+    fn permitted_part_sources<'a>(
+        &self,
+        holders: &'a [crate::types::NodeId],
+    ) -> Vec<&'a crate::types::NodeId> {
+        let local = self.identity.node_id();
+        let allowed = crate::pool::scope::allowed_node_set(self);
+        holders
+            .iter()
+            .filter(|nid| *nid != local)
+            .filter(|nid| match allowed {
+                Some(ref set) => set.contains(*nid),
+                None => true,
+            })
+            .collect()
+    }
+
+    /// The most upload, in kbit/s, any permitted holder has to spare for
+    /// `part` — its advertised part upload limit shared among the transfers it
+    /// already sends us (the figure `select_best_allowed_peer` ranks by first).
+    /// `None` when no permitted holder remains. Asked by the automatic pass to
+    /// decide whether a newcomer's part comes faster from the origin (#517).
+    pub fn most_upload_to_spare_kbps(
+        &self,
+        holders: &[crate::types::NodeId],
+        part: &crate::types::ShardId,
+    ) -> Option<u64> {
+        let ours_from = self.models.p2p_transfers_by_source(part);
+        self.permitted_part_sources(holders)
+            .into_iter()
+            .map(|nid| {
+                let sending_us = ours_from.get(nid).copied().unwrap_or(0);
+                let peer = self.peer_registry.get(nid);
+                part_upload_share_kbps(
+                    peer.as_ref().and_then(|p| p.capability.as_ref()),
+                    sending_us,
+                )
+            })
+            .max()
     }
 
     /// Schedule deferred removal of a model's `acquisition_progress` entry.
@@ -6134,6 +6215,211 @@ mod shard_peer_scope_tests {
         );
     }
 
+    fn part(index: u32) -> crate::types::ShardId {
+        crate::types::ShardId {
+            model_id: crate::types::ModelId("m".into()),
+            index,
+        }
+    }
+
+    /// Give a registered peer an announcement: its level and, from a node new
+    /// enough to say it, its part upload limit.
+    fn advertise(
+        state: &crate::daemon::SharedState,
+        node: &NodeId,
+        level: crate::types::ContributionLevel,
+        part_upload_mbps: Option<u64>,
+    ) {
+        let mut cap = crate::health::monitor::tests::capability_for_test();
+        cap.node_id = node.clone();
+        cap.max_contribution = level;
+        cap.part_upload_mbps = part_upload_mbps;
+        state.peer_registry.get_mut(node).unwrap().capability = Some(cap);
+    }
+
+    /// This node is fetching `part` from `holder` (a slot parked as the
+    /// automatic pass parks one).
+    fn fetching(state: &crate::daemon::SharedState, part: &crate::types::ShardId, holder: &NodeId) {
+        let claim = state.models.claim_shard_download(part).unwrap();
+        state.models.p2p_download_permits.insert(
+            part.clone(),
+            crate::daemon::state::P2pDownloadSlot {
+                _permit: None,
+                _claim: claim,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                last_progress_at: std::time::Instant::now(),
+                source: Some(holder.clone()),
+            },
+        );
+    }
+
+    /// #517: a newcomer's second part goes to a second holder when both serve
+    /// under the default 10 Mbit/s limit — one holder's one limit would carry
+    /// both at half speed — even though the second holder is farther.
+    #[test]
+    fn a_second_part_is_asked_of_a_holder_not_already_sending_us_one() {
+        let state = test_state();
+        let near = NodeId([1u8; 32]);
+        let far = NodeId([2u8; 32]);
+        register(&state, &near, 20, false);
+        register(&state, &far, 200, false);
+        advertise(
+            &state,
+            &near,
+            crate::types::ContributionLevel::Minimal,
+            Some(10),
+        );
+        advertise(
+            &state,
+            &far,
+            crate::types::ContributionLevel::Minimal,
+            Some(10),
+        );
+        let holders = [near.clone(), far.clone()];
+
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(0)),
+            Some(near.clone())
+        );
+        fetching(&state, &part(0), &near);
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(1)),
+            Some(far),
+            "the near holder's one limit is already carrying part 0"
+        );
+        // A re-choice for part 0 itself (a retry, a busy answer) does not
+        // count part 0 against its own holder.
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(0)),
+            Some(near)
+        );
+    }
+
+    /// The figure a newcomer weighs the origin against (#517) is the best
+    /// holder's share, counting what each already sends us.
+    #[test]
+    fn the_most_upload_to_spare_counts_what_each_holder_sends_us() {
+        let state = test_state();
+        let near = NodeId([1u8; 32]);
+        let far = NodeId([2u8; 32]);
+        register(&state, &near, 20, false);
+        register(&state, &far, 200, false);
+        advertise(
+            &state,
+            &near,
+            crate::types::ContributionLevel::Minimal,
+            Some(10),
+        );
+        advertise(
+            &state,
+            &far,
+            crate::types::ContributionLevel::Minimal,
+            Some(8),
+        );
+        let holders = [near.clone(), far.clone()];
+        assert_eq!(
+            state.most_upload_to_spare_kbps(&holders, &part(1)),
+            Some(10_000)
+        );
+        fetching(&state, &part(0), &near);
+        assert_eq!(
+            state.most_upload_to_spare_kbps(&holders, &part(1)),
+            Some(8_000)
+        );
+        assert_eq!(state.most_upload_to_spare_kbps(&[], &part(1)), None);
+    }
+
+    /// A holder with no upload limit keeps the parts it is sending us: half of
+    /// an unlimited holder is still more than a whole 10 Mbit/s one. The run
+    /// that measured #517 took both parts from one such holder at ~10 MB/s
+    /// each; spreading must not move one to a slow holder.
+    #[test]
+    fn an_unlimited_holder_keeps_a_second_part_over_a_limited_one() {
+        let state = test_state();
+        let open = NodeId([1u8; 32]);
+        let slow = NodeId([2u8; 32]);
+        register(&state, &open, 200, false);
+        register(&state, &slow, 20, false);
+        advertise(
+            &state,
+            &open,
+            crate::types::ContributionLevel::Maximum,
+            Some(0),
+        );
+        advertise(
+            &state,
+            &slow,
+            crate::types::ContributionLevel::Minimal,
+            Some(10),
+        );
+        let holders = [open.clone(), slow];
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(0)),
+            Some(open.clone()),
+            "an unlimited holder is asked before a nearer limited one"
+        );
+        fetching(&state, &part(0), &open);
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(1)),
+            Some(open)
+        );
+    }
+
+    /// The owner's own limit, advertised, is what counts — a Maximum holder
+    /// its owner held to 5 Mbit/s has less to give than a Moderate one. An
+    /// older peer that advertises no limit is read at its level's.
+    #[test]
+    fn a_holders_advertised_limit_outranks_its_level() {
+        let state = test_state();
+        let capped = NodeId([1u8; 32]);
+        let older = NodeId([2u8; 32]);
+        register(&state, &capped, 20, false);
+        register(&state, &older, 200, false);
+        advertise(
+            &state,
+            &capped,
+            crate::types::ContributionLevel::Maximum,
+            Some(5),
+        );
+        advertise(
+            &state,
+            &older,
+            crate::types::ContributionLevel::Moderate,
+            None,
+        );
+        assert_eq!(
+            state.select_best_allowed_peer(&[capped, older.clone()], &part(0)),
+            Some(older)
+        );
+    }
+
+    /// The limit is the peer's own word: one naming more than "no limit" ties
+    /// with an honest unlimited holder, and the nearer of the two is asked.
+    #[test]
+    fn a_limit_claimed_past_no_limit_buys_nothing_over_an_unlimited_holder() {
+        let state = test_state();
+        let honest = NodeId([1u8; 32]);
+        let boastful = NodeId([2u8; 32]);
+        register(&state, &honest, 20, false);
+        register(&state, &boastful, 200, false);
+        advertise(
+            &state,
+            &honest,
+            crate::types::ContributionLevel::Maximum,
+            Some(0),
+        );
+        advertise(
+            &state,
+            &boastful,
+            crate::types::ContributionLevel::Maximum,
+            Some(u64::MAX),
+        );
+        assert_eq!(
+            state.select_best_allowed_peer(&[boastful, honest.clone()], &part(0)),
+            Some(honest)
+        );
+    }
+
     /// Private mode must scope where a shard is fetched FROM, not only where
     /// inference runs. Before this was a single helper, three of the four
     /// peer-selection sites built their list straight from `shard_holders`.
@@ -6145,7 +6431,7 @@ mod shard_peer_scope_tests {
 
         // Private mode off: the stranger is a legitimate source.
         assert_eq!(
-            state.select_best_allowed_peer(std::slice::from_ref(&stranger)),
+            state.select_best_allowed_peer(std::slice::from_ref(&stranger), &part(0)),
             Some(stranger.clone()),
             "with private mode off any holder may serve the shard"
         );
@@ -6155,7 +6441,7 @@ mod shard_peer_scope_tests {
         // through to HuggingFace rather than reach past the pool.
         state.credits.private_mode.store(true, Relaxed);
         assert_eq!(
-            state.select_best_allowed_peer(std::slice::from_ref(&stranger)),
+            state.select_best_allowed_peer(std::slice::from_ref(&stranger), &part(0)),
             None,
             "private mode must not fetch a shard from a non-member"
         );
@@ -6168,8 +6454,8 @@ mod shard_peer_scope_tests {
     fn the_local_node_and_an_empty_list_both_yield_none() {
         let state = test_state();
         let local = state.identity.node_id().clone();
-        assert_eq!(state.select_best_allowed_peer(&[]), None);
-        assert_eq!(state.select_best_allowed_peer(&[local]), None);
+        assert_eq!(state.select_best_allowed_peer(&[], &part(0)), None);
+        assert_eq!(state.select_best_allowed_peer(&[local], &part(0)), None);
     }
 
     /// Ranking is unchanged for the permitted set: LAN first, then latency.
@@ -6181,10 +6467,53 @@ mod shard_peer_scope_tests {
         register(&state, &lan, 900, true);
         register(&state, &wan, 5, false);
         assert_eq!(
-            state.select_best_allowed_peer(&[wan, lan.clone()]),
+            state.select_best_allowed_peer(&[wan, lan.clone()], &part(0)),
             Some(lan)
         );
     }
+}
+
+/// What a holder's upload limit stands for when it has none (`0`): its link
+/// is the limit then, unknown, so a gigabit stands in — above any level's
+/// default, so a holder that set no limit is never traded for one that did.
+const NO_LIMIT_STANDS_FOR_MBPS: u64 = 1000;
+
+/// The upload, in kbit/s, a holder has for one more part from this node: its
+/// part upload limit divided among the `sending_us` transfers it already
+/// sends us and this one (#517). A peer heard from before it advertised a
+/// limit is read at its level's; one with no capability at all at the
+/// default level's. A claim above `NO_LIMIT_STANDS_FOR_MBPS` is read as no
+/// limit: the figure is the peer's own word, and a peer that names a larger
+/// one must not outrank an honest unlimited holder (it ties, and nearness —
+/// measured here, not claimed — decides).
+fn part_upload_share_kbps(
+    capability: Option<&crate::types::NodeCapability>,
+    sending_us: usize,
+) -> u64 {
+    let limit = match capability {
+        Some(c) => c
+            .part_upload_mbps
+            .unwrap_or_else(|| crate::config::part_upload_mbps_at(c.max_contribution.clone())),
+        None => {
+            crate::config::part_upload_mbps_at(crate::types::ContributionMode::default().into())
+        }
+    };
+    let limit = if limit == 0 {
+        NO_LIMIT_STANDS_FOR_MBPS
+    } else {
+        limit.min(NO_LIMIT_STANDS_FOR_MBPS)
+    };
+    limit * 1000 / (sending_us as u64 + 1)
+}
+
+/// `SWARMLLM_SPREAD_PART_SOURCES=0` ranks a part's holders as before #517 —
+/// nearest first, whatever they are already sending us — the control arm of
+/// its A/B.
+fn spreads_part_sources() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_SPREAD_PART_SOURCES").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 #[cfg(test)]

@@ -8088,9 +8088,28 @@ chunk, without breaking the OpenAI/Anthropic wire shapes.
 ### Dashboard and first-hour experience
 
 #### #517 — A new computer's first two parts come from ONE peer at 1.25 MB/s, so it cannot use the swarm for minutes
-`P2` · first-hour · **OPEN** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)
+`P2` · first-hour · **PARTIAL** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)
 
-A computer has others run its requests only once it shares `PARTS_TO_USE_THE_SWARM` (2) parts (`swarm_use`), 512 MB each. First-run setup's test-model download is an opt-in checkbox, UNCHECKED by default (`index.html` `setup-reference-model`, `setup.js` ~473), so for most new users those parts come from the auto pass — which takes a part from a peer whenever any holds it (`auto_manage/download.rs` ~281, `has_peer_holders`), and a peer in the default `ContributionMode::Minimal` serves at 10 Mbps for the whole node (`config/node.rs::shard_upload_mbps`). One part is then ~7 min, both ~7-14 (arithmetic, UNMEASURED); from the origin, about a minute. #515 removed the 0-5 min wait before that pass; this is the larger wait after it. The owner's own dashboard download already goes straight to the origin (night log 11-28 15:4xZ), so only the newcomer who picks nothing pays it. Next: MEASURE on a node with disk room (Proxmox; this machine sits under the 10% reserve and fetches nothing, gotcha #1143) — install to two parts held, peer-first as built — then: below the gate, take a part from the origin where `can_fetch_shard_from_origin` says the origin's upload is the canonical one, or race the two. Prior art: Windows Delivery Optimization downloads from the HTTP source and peers in parallel and trims the HTTP share only once peers reach a target speed measured every few minutes — by default with no delay before HTTP, and HTTP closed once peers clear 20 MB/s ("Minimum background QoS"; Delivery Optimization reference); BitTorrent web seeds (BEP 19) are a permanently unchoked HTTP seed, asked one large range at a time, never per piece. HuggingFace allows 3,000 `/resolve/` requests per 5 min per anonymous IP (hub docs, "Rate limits") — one range a part keeps a newcomer far under it. Not: lifting the 10 Mbps default — that is the serving owner's connection. **Measured once (2026-11-29, #518's rig, a fresh install on this machine against the real swarm):** both parts came from ONE peer (`99aafc41`, a computer holding 506 parts, not the live node beside it), 594 MB each in 60-63 s side by side, ~10 MB/s — so on today's swarm the wait was about a minute, not 7-14; a newcomer that meets only `Minimal` peers still pays the arithmetic, which this one run did not test.
+**BUILT 2026-11-29** (design E, then the origin): a part is asked of the holder with the most upload to spare for IT —
+the holder's advertised part limit (`NodeCapability::part_upload_mbps`, additive, an older peer read at its level's
+default) shared over the parts it already sends us, then nearness (`SharedState::select_best_allowed_peer`, A/B
+`SWARMLLM_SPREAD_PART_SOURCES=0`); and while a computer is short of `PARTS_TO_USE_THE_SWARM` it takes a part from
+HuggingFace when no holder has 50 Mbit/s to spare for it (`download::origin_before_peers`, A/B
+`SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`) — every other part still goes to peers first. Measured: `split_rig.sh spread` (two
+holders at 80 Mbit/s, the farther 40 ms off, ABAB) both parts by 58.1 / 56.9 s against 87.3 / 87.8 s from the nearest
+alone; `split_rig.sh newcomer` (a fresh computer running the HuggingFace watcher as installed, its one holder at the
+Minimal 10 Mbit/s, qwen2.5-0.5b's two parts, 670 MB) both from HuggingFace 54.2 s after the start — 15 s of transfer,
+the rest the watcher's first poll — against 610.4 s from the holder. Evidence: `docs/invariants/network.md` § "A part
+is asked of the holder with the most upload to spare for it". Prior art: aria2's `FeedbackURISelector` (a host this
+download is not using, then the fastest); Windows Delivery Optimization (HTTP beside peers, trimmed once peers reach a
+target); BitTorrent web seeds (BEP 19).
+
+**Residual.** (C) A holder's advertised limit is what it ALLOWS, not what reaches us: a part from a holder measured slow
+mid-transfer is not moved (a switch on a measured low rate; the downloader already resumes by offset, so only the
+trigger is missing). The dashboard's download button chooses its holder before the network manager parks the slot, so
+two clicks within one command's handling can still name one holder. A fresh install against the REAL swarm, with
+Minimal peers in it, is unmeasured (the one run, #518's, took both parts from an unlimited holder in ~1 min — the case
+the rule keeps). Not: lifting the 10 Mbit/s default — that is the serving owner's connection.
 
 #### #516 — A split's first peer, and every peer of a coordinator with no tokenizer, loads only when its forward arrives
 `P2` · first-hour / speed · **PARTIAL** — 2026-11-29 · history: none (code map, the night's first-hour track)

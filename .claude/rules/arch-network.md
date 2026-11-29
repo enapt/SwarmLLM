@@ -352,6 +352,12 @@ Read `SharedState::metered_hold_now`; **`SharedState::relay_forwarding_enabled`*
 
 → `docs/invariants/network.md` § "Every part this node serves shares ONE upload limit"
 
+## A part is asked of the holder with the most upload to spare for it (2026-11-29, #517)
+
+**`SharedState::select_best_allowed_peer`** ranks by `NodeCapability::part_upload_mbps` shared among what each holder already sends us, then nearness; a computer short of the parts to use the swarm takes the origin below 50 Mbit/s (`download::origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`.
+
+→ `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it"
+
 ## Centralised Wire-Format Helpers
 
 Single sources of truth that break silently at the wire if duplicated.

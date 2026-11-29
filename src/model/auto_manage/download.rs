@@ -42,6 +42,48 @@ fn report_refused_model(
     );
 }
 
+/// Below this much upload to spare for a part, a holder is slower than
+/// HuggingFace usually is (a 512 MB part in about a minute, measured 11-28 and
+/// 11-29 on this project's node): what a Moderate holder gives a part on its
+/// own. A holder at the default Minimal limit (10 Mbit/s, ~7 minutes a part)
+/// is under it; one with no limit is over it.
+const ORIGIN_FIRST_BELOW_MBPS: u64 = 50;
+
+/// Whether a part comes from the origin although peers hold it (#517): only
+/// while this computer is still `waiting_on_parts` to use the swarm (one held
+/// part fewer than `PARTS_TO_USE_THE_SWARM`), the origin may serve it
+/// (`can_fetch_shard_from_origin`: online, and the swarm's own upload), the
+/// part has not `failed_recently` (a failed origin must not be asked again
+/// first — peers are), and no permitted holder has `ORIGIN_FIRST_BELOW_MBPS`
+/// of upload to spare for it. Every other part goes to peers first, as the
+/// swarm is meant to seed itself.
+///
+/// Prior art: Windows Delivery Optimization downloads from the HTTP source
+/// beside peers and trims HTTP only once peers reach a target speed; BitTorrent
+/// web seeds (BEP 19) are an HTTP source asked beside slow peers. Here the
+/// choice is made up front from the holders' advertised limits
+/// (`NodeCapability::part_upload_mbps`), so no part is fetched twice.
+fn origin_before_peers(
+    waiting_on_parts: bool,
+    origin_usable: bool,
+    failed_recently: bool,
+    most_upload_kbps: Option<u64>,
+) -> bool {
+    waiting_on_parts
+        && origin_usable
+        && !failed_recently
+        && most_upload_kbps.is_none_or(|kbps| kbps < ORIGIN_FIRST_BELOW_MBPS * 1000)
+}
+
+/// `SWARMLLM_NEWCOMER_ORIGIN_FIRST=0` takes a newcomer's parts from peers
+/// whenever any holds them, as before #517 — the control arm of its A/B.
+fn newcomer_origin_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_NEWCOMER_ORIGIN_FIRST").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 impl AutoShardManager {
     /// Trigger download of a single shard.
     ///
@@ -280,14 +322,51 @@ impl AutoShardManager {
                 .can_fetch_shard_from_origin(&candidate.model_id);
         let has_peer_holders = candidate.holder_count > 0 && !p2p_exhausted && peer_copy_checkable;
 
-        // Download from HuggingFace only if no peers hold the shard
+        // Download from HuggingFace when no peer holds the shard — or, for a
+        // computer still waiting on the parts it needs to use the swarm, when
+        // no holder can send it faster (#517, `origin_before_peers`).
         // In offline mode, skip automatic HF downloads (user must trigger manually)
         let offline_mode = self
             .shared_state
             .credits
             .offline_mode
             .load(std::sync::atomic::Ordering::Relaxed);
-        if !has_peer_holders && !offline_mode {
+        let waiting_on_parts = self.shared_state.parts_toward_using_the_swarm()
+            < crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
+        // The holders are weighed only for a computer still waiting on parts.
+        let origin_first = has_peer_holders
+            && !offline_mode
+            && newcomer_origin_first()
+            && waiting_on_parts
+            && {
+                let most_upload_kbps = self.shared_state.most_upload_to_spare_kbps(
+                    &self
+                        .shared_state
+                        .model_registry
+                        .places_to_ask(&sid_for_failed_check),
+                    &sid_for_failed_check,
+                );
+                let first = origin_before_peers(
+                    waiting_on_parts,
+                    self.shared_state
+                        .can_fetch_shard_from_origin(&candidate.model_id),
+                    self.shared_state
+                        .models
+                        .shard_download_backoff
+                        .contains_key(&sid_for_failed_check),
+                    most_upload_kbps,
+                );
+                if first {
+                    tracing::info!(
+                        model = %candidate.model_id,
+                        shard = candidate.shard_index,
+                        most_upload_kbps = ?most_upload_kbps,
+                        "DIAG: a part this computer needs to use the swarm comes from HuggingFace — no holder can send it faster"
+                    );
+                }
+                first
+            };
+        if (!has_peer_holders || origin_first) && !offline_mode {
             if let Some(hf_source) = self.shared_state.models.hf_sources.get(&candidate.model_id) {
                 // Create progress entry with per-shard tracking for the specific shard
                 let mut shard_progress = std::collections::HashMap::new();
@@ -894,7 +973,11 @@ impl AutoShardManager {
             } // end hf_source check
         } // end !has_peer_holders
 
-        if has_peer_holders {
+        // `permit` is spent by whichever source takes this part: the origin
+        // branch above took it when it ran, which it may now do although peers
+        // hold the part (#517) — asking peers as well would fetch it twice,
+        // and the second `take()` of the slot panics.
+        if has_peer_holders && permit.is_some() {
             // A peer holding a shard says nothing about whether THIS build can
             // run it: a node on an older release may hold parts of a family
             // this one refuses (#116-#118). The HuggingFace branch learns the
@@ -926,7 +1009,7 @@ impl AutoShardManager {
             // `select_best_allowed_peer` now, so this path and the retry that
             // follows a failure cannot disagree about who is in scope.
             let holders = self.shared_state.model_registry.places_to_ask(&sid);
-            let Some(target) = self.shared_state.select_best_allowed_peer(&holders) else {
+            let Some(target) = self.shared_state.select_best_allowed_peer(&holders, &sid) else {
                 tracing::debug!(
                     model = %candidate.model_id,
                     shard = candidate.shard_index,
@@ -1078,6 +1161,10 @@ impl AutoShardManager {
                                 .models
                                 .live_cancel_flag(&candidate.model_id),
                             last_progress_at: std::time::Instant::now(),
+                            // Named here, not only when the network manager
+                            // sends the ask: this pass picks its next part's
+                            // holder before that command is read (#517).
+                            source: Some(target.clone()),
                         },
                     );
                     let cmd = NetworkCommand::SendShardRequest {
@@ -1131,5 +1218,42 @@ impl AutoShardManager {
         check_and_load_model(&self.shared_state, model_id, vram_budget).await;
         self.shared_state
             .signal_dashboard(crate::daemon::state::DashboardSignal::ModelsChanged);
+    }
+}
+
+#[cfg(test)]
+mod origin_first_tests {
+    use super::origin_before_peers;
+
+    /// #517: a computer still short of the parts it needs to use the swarm
+    /// takes a part from the origin when no holder can send it faster — a
+    /// holder at the default 10 Mbit/s took ~7 minutes a part, the origin
+    /// about one.
+    #[test]
+    fn a_newcomers_part_comes_from_the_origin_only_when_no_holder_is_faster() {
+        let minimal_holder = Some(10_000);
+        let unlimited_holder = Some(1_000_000);
+        assert!(origin_before_peers(true, true, false, minimal_holder));
+        assert!(
+            origin_before_peers(true, true, false, None),
+            "no holder this node may ask"
+        );
+        assert!(
+            !origin_before_peers(true, true, false, unlimited_holder),
+            "a holder with no limit is faster than the origin"
+        );
+        assert!(
+            !origin_before_peers(false, true, false, minimal_holder),
+            "a computer that can use the swarm already seeds from peers"
+        );
+        assert!(
+            !origin_before_peers(true, false, false, minimal_holder),
+            "offline, or the origin is not the swarm's upload"
+        );
+        assert!(
+            !origin_before_peers(true, true, true, minimal_holder),
+            "a part that just failed is asked of peers first, so an origin \
+             that fails cannot hold a newcomer back"
+        );
     }
 }

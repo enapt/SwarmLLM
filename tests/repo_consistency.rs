@@ -8810,8 +8810,9 @@ fn every_path_a_request_leaves_by_asks_its_scope() {
                 continue;
             }
             // `SharedState::select_best_allowed_peer` chooses whom to
-            // download a SHARD from; the file also holds the fast path, so
-            // only that one function is exempt, not the file.
+            // download a SHARD from, through `permitted_part_sources` (shared
+            // with `most_upload_to_spare_kbps`, #517); the file also holds the
+            // fast path, so only that one helper is exempt, not the file.
             let enclosing = lines[..line.min(lines.len())].iter().rev().find(|l| {
                 let t = l.trim_start();
                 (t.starts_with("fn ") || t.starts_with("pub") || t.starts_with("async"))
@@ -8819,7 +8820,7 @@ fn every_path_a_request_leaves_by_asks_its_scope() {
                     && !t.starts_with("//")
             });
             if rel.ends_with("src/daemon/state/mod.rs")
-                && enclosing.is_some_and(|l| l.contains("fn select_best_allowed_peer("))
+                && enclosing.is_some_and(|l| l.contains("fn permitted_part_sources<"))
             {
                 continue;
             }

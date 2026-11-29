@@ -527,6 +527,12 @@ pub struct P2pDownloadSlot {
     /// HuggingFace while it was progressing perfectly. The report that began
     /// this round was from a 10-15 Mbit/s connection, squarely inside that.
     pub last_progress_at: std::time::Instant,
+    /// The holder this transfer asked last: set by whoever asks
+    /// (`note_p2p_transfer_source`, called where every part request goes out),
+    /// read by `SharedState::select_best_allowed_peer` so the next part is
+    /// asked of a holder not already sending us one (#517). `None` until the
+    /// first ask leaves.
+    pub source: Option<crate::types::NodeId>,
 }
 
 impl P2pDownloadSlot {
@@ -656,6 +662,40 @@ impl ModelMgmt {
         }
     }
 
+    /// This transfer's next bytes are asked of `holder` (#517). Called at the
+    /// one place a part request goes out (`handle_send_shard_request`) — a
+    /// start, a retry or an ask after a busy answer alike — so the record
+    /// follows the transfer from holder to holder.
+    pub fn note_p2p_transfer_source(
+        &self,
+        shard: &crate::types::ShardId,
+        holder: crate::types::NodeId,
+    ) {
+        if let Some(mut slot) = self.p2p_download_permits.get_mut(shard) {
+            slot.source = Some(holder);
+        }
+    }
+
+    /// How many of this node's part transfers each holder is sending now,
+    /// leaving out `part`'s own (a re-choice for it is not competing with
+    /// itself) — the count `select_best_allowed_peer` divides a holder's
+    /// upload limit by (#517).
+    pub fn p2p_transfers_by_source(
+        &self,
+        part: &crate::types::ShardId,
+    ) -> std::collections::HashMap<crate::types::NodeId, usize> {
+        let mut by_source = std::collections::HashMap::new();
+        for slot in self.p2p_download_permits.iter() {
+            if slot.key() == part {
+                continue;
+            }
+            if let Some(holder) = &slot.source {
+                *by_source.entry(holder.clone()).or_insert(0) += 1;
+            }
+        }
+        by_source
+    }
+
     /// Does a P2P transfer of this shard still own the file it would write?
     ///
     /// Only while its slot is parked in `p2p_download_permits` — the slot holds
@@ -696,6 +736,7 @@ impl ModelMgmt {
                 _claim: claim,
                 cancel: self.live_cancel_flag(&shard.model_id),
                 last_progress_at: std::time::Instant::now(),
+                source: None,
             },
         );
         true
@@ -1993,6 +2034,7 @@ mod shard_download_claim_tests {
                 _claim: claim,
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 last_progress_at: std::time::Instant::now(),
+                source: None,
             },
         );
     }

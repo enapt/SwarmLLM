@@ -1375,6 +1375,7 @@ mod tests {
             bandwidth_mbps: 0.0,
             hosted_shards: Default::default(),
             max_contribution: crate::types::ContributionLevel::Moderate,
+            part_upload_mbps: None,
             uptime_seconds: 0,
             version: env!("CARGO_PKG_VERSION").into(),
             region: None,

@@ -698,6 +698,14 @@ pub struct NodeCapability {
     #[serde(default)]
     pub hosted_shards: PartsNotListed,
     pub max_contribution: ContributionLevel,
+    /// The one limit this node serves model parts under, in Mbit/s, shared by
+    /// every part it sends (its `UploadPacer`); `Some(0)` means no limit set.
+    /// What a downloader reads to choose where to ask for a part (#517). An
+    /// older node sends nothing (`#[serde(default)]`, the additive rule) and
+    /// its limit is guessed from `max_contribution` instead, which misses an
+    /// owner's own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_upload_mbps: Option<u64>,
     pub uptime_seconds: u64,
     pub version: String,
     /// Voluntary ISO 3166-1 alpha-2 country code (e.g. "US", "DE").

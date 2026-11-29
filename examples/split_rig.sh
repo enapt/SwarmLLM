@@ -445,8 +445,30 @@
 #          "warming the route", B "loading the layers a peer's split will send
 #          here" BEFORE the question, and the reply is 200. Control arm:
 #          ENV_A="SWARMLLM_ROUTE_PRELOAD=0 …" (/load answers not_here, no warm-up).
+#   spread FUTURE_WORK #517: A and C hold every part, each serving under
+#          SPREAD_MBPS (default 80) of upload; B holds part 0 and asks for
+#          SPREAD_PARTS (default "1 2") once it knows both holders, a second
+#          apart, as a newcomer's two parts are asked. Prints which holder each
+#          part was asked of, when each landed and the DIAG line saying a part
+#          went to the holder with more upload to spare. PASS (the spread arm)
+#          = every part landed and no holder was asked for two. Control arm:
+#          ENV_B=SWARMLLM_SPREAD_PART_SOURCES=0 (both from the nearest holder).
+#          Needs RIG_NETNS=1: C gets a network of its own, SPREAD_C_RTT_MS
+#          (default 40) farther than A, so "nearest" names A on every ask — on
+#          one loopback the two were a coin toss and the control spread too.
+#   newcomer FUTURE_WORK #517: B is a new computer — no parts, auto-manage on (a
+#          30 s pass), the default first hour — and A holds every part under
+#          NEWCOMER_MBPS (default 10, the Minimal level's limit), and B runs the
+#          HuggingFace watcher that makes the model trusted, as a default install
+#          does (default MODEL qwen2.5-0.5b-instruct-q8-0). Measures how
+#          long B takes to hold the two parts it needs to use the swarm, and
+#          from where. NEEDS HUGGINGFACE: run WITHOUT RIG_NETNS and with the
+#          live node stopped. PASS (default arm) = two parts landed, at least
+#          one from HuggingFace after the DIAG "comes from HuggingFace", no
+#          panic. Control arm: ENV_B=SWARMLLM_NEWCOMER_ORIGIN_FIRST=0 (both
+#          from A over P2P — ~11 min at 10 Mbit/s).
 #
-# usage: split_rig.sh split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|owntiming|holdings|givesway|slices|overlap|typing <binary> [<binary for B>]
+# usage: split_rig.sh split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|owntiming|holdings|givesway|slices|overlap|typing|spread|newcomer <binary> [<binary for B>]
 #   MODEL      model id (default: tinyllama for split, llama-3.2-3b for kill
 #              and failover)
 #   SHARDS_A   shard indices A holds, comma-separated (default 0; kill: 0,LAST;
@@ -528,7 +550,7 @@ rig_addr() {
 MODE="${1:?usage: split_rig.sh split|kill|failover|context|repeat|fetch|cache|remote|mixed|softunload <binary> [<binary for B>]}"
 BIN_A="${2:?binary}"
 BIN_B="${3:-$BIN_A}"
-case "$MODE" in split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|handoffcache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|refusechain|killchain|owntiming|holdings|retract|givesway|slices|overlap|typing) ;; *) echo "mode must be split, reasoning, kill, failover, failover_mid, context, whole, continue, repeat, fetch, cache, handoffcache, splitcache, remote, mixed, disputed, spliced, disconnect, softunload, layerprice, keep, route, latekv, peerkv, backtoback, peerload, refusepiece, refusechain, killchain, owntiming, holdings, retract, givesway, slices, overlap or typing"; exit 2 ;; esac
+case "$MODE" in split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|handoffcache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|refusechain|killchain|owntiming|holdings|retract|givesway|slices|overlap|typing|spread|newcomer) ;; *) echo "mode must be split, reasoning, kill, failover, failover_mid, context, whole, continue, repeat, fetch, cache, handoffcache, splitcache, remote, mixed, disputed, spliced, disconnect, softunload, layerprice, keep, route, latekv, peerkv, backtoback, peerload, refusepiece, refusechain, killchain, owntiming, holdings, retract, givesway, slices, overlap, typing, spread or newcomer"; exit 2 ;; esac
 # refusechain is remote's topology with one fault on C (#305).
 REFUSECHAIN=""; KILLCHAIN=""
 if [ "$MODE" = killchain ]; then
@@ -551,6 +573,14 @@ if [ "$MODE" = reasoning ]; then
   MODEL="${MODEL:-qwen3-1.7b-q8-0}"
 elif [ "$MODE" = split ] || [ "$MODE" = mixed ] || [ "$MODE" = disputed ] || [ "$MODE" = spliced ] || [ "$MODE" = disconnect ] || [ "$MODE" = keep ] || [ "$MODE" = route ] || [ "$MODE" = owntiming ] || [ "$MODE" = holdings ] || [ "$MODE" = retract ] || [ "$MODE" = slices ] || [ "$MODE" = typing ]; then
   MODEL="${MODEL:-tinyllama-1.1b-chat-v1.0.q4-k-m}"
+elif [ "$MODE" = spread ]; then
+  # Three parts of ~430 MB: B fetches two, under a gigabyte per arm.
+  MODEL="${MODEL:-llama-3.2-1b-instruct-q8-0}"
+elif [ "$MODE" = newcomer ]; then
+  # Two parts of ~330 MB from a publisher the HuggingFace watcher trusts, with
+  # the downloads it asks for (546K): a new computer's pass adopts only a model
+  # the watcher has made trusted, and llama-3.2-1b's upload (7.6K) never is.
+  MODEL="${MODEL:-qwen2.5-0.5b-instruct-q8-0}"
 elif [ "$MODE" = cache ] || [ "$MODE" = handoffcache ]; then
   MODEL="${MODEL:-qwen2.5-0.5b-instruct-fp16}"
 elif [ "$MODE" = overlap ]; then
@@ -644,6 +674,26 @@ elif [ "$MODE" = fetch ]; then
     [ -n "${RIG_IN_NETNS:-}" ] || { echo "FETCH_OTHER needs RIG_NETNS=1 (127.0.0.3 must be the rig's own)"; exit 2; }
     [ -n "${FETCH_MBPS:-}" ] || { echo "FETCH_OTHER needs FETCH_MBPS (a limit to share)"; exit 2; }
   fi
+elif [ "$MODE" = spread ]; then
+  for s_ in ${SPREAD_PARTS:-1 2}; do
+    echo "$SHARDS" | grep -qx "$s_" || { echo "spread: $MODEL has no part $s_"; exit 2; }
+  done
+  SHARDS_A=$(echo "$SHARDS" | paste -sd,)
+  SHARDS_B=0
+  SHARDS_C=$SHARDS_A
+  GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"
+  # The same limit on both holders, low enough that a holder's one limit is
+  # what a part's speed is (#335's UploadPacer), not the loopback.
+  EXTRA_TOML="${EXTRA_TOML:-$'[resources]\nmax_bandwidth_mbps = '"${SPREAD_MBPS:-80}"}"
+elif [ "$MODE" = newcomer ]; then
+  [ -z "${RIG_IN_NETNS:-}" ] || { echo "newcomer fetches from HuggingFace: run it without RIG_NETNS (and the live node stopped)"; exit 2; }
+  SHARDS_A=$(echo "$SHARDS" | paste -sd,)
+  SHARDS_B=""
+  GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"
+  EXTRA_TOML="${EXTRA_TOML:-$'[resources]\nmax_bandwidth_mbps = '"${NEWCOMER_MBPS:-10}"}"
+  # No canonical-upload check: no rig node runs the watcher that settles it,
+  # and a pending one holds every automatic fetch (a run fetching nothing).
+  export SWARMLLM_CANONICAL_UPLOADS=0
 elif [ "$MODE" = failover ] || [ "$MODE" = context ]; then
   # B's range must need TWO nodes to cover it, so C stops one shard short.
   [ "$N" -ge 3 ] || { echo "failover needs a model with at least 3 shard files here; $MODEL has $N"; exit 2; }
@@ -761,7 +811,10 @@ rig_share_init "$MODEL" "$MODELS_DIR"
 make_node() { # dir shards bootstrap
   local d="$1" m="$1/models/$MODEL"
   mkdir -p "$m"
-  [ "$(echo "$2" | tr ',' '\n' | command grep -c .)" -lt 2 ] && rig_share "$d"
+  # newcomer: B is a new computer — it holds nothing, of any model.
+  if [ "$MODE" != newcomer ] || [ "$(basename "$d")" != B ]; then
+    [ "$(echo "$2" | tr ',' '\n' | command grep -c .)" -lt 2 ] && rig_share "$d"
+  fi
   # No node runs the HuggingFace watcher: the rig must not fetch anything, and
   # since #389 the watcher registers the models people run. softunload: A runs
   # auto-manage as a default install does, on a short cycle.
@@ -770,6 +823,10 @@ make_node() { # dir shards bootstrap
     && am=$'enabled = true\nprune_enabled = true\ninterval_seconds = 30\nhf_watcher_enabled = false'
   [ -n "${FETCH_DRAFTER:-}" ] && [ "$(basename "$d")" = A ] \
     && am=$'enabled = true\nprune_enabled = false\ninterval_seconds = 30\nhf_watcher_enabled = false\n\n[auto_manage.model_policies."'"$MODEL"$'"]\nenabled = false'
+  # newcomer: B runs the watcher, as every install does — it is what makes the
+  # model trusted for B's first pass (its first poll is 30 s after the start).
+  [ "$MODE" = newcomer ] && [ "$(basename "$d")" = B ] \
+    && am=$'enabled = true\nprune_enabled = false\ninterval_seconds = 30'
   # AM_EXTRA: more [auto_manage] keys for every node, e.g. "idle_unload_secs = 20" (#448's idle-unload check).
   [ -n "${AM_EXTRA:-}" ] && [ -z "${FETCH_DRAFTER:-}" ] && am="$am"$'\n'"$AM_EXTRA"
   # The shard-0 sidecars travel with the header, as on a real node that fetched
@@ -1010,6 +1067,30 @@ if [ "$MODE" = fetch ] && [ -n "${FETCH_OTHER:-}" ]; then
   up "$BASE/C" 8940 || exit 1
   PEERS_EXPECTED=2
 fi
+if [ "$MODE" = spread ]; then
+  # C is a holder FARTHER than A: a network of its own, SPREAD_C_RTT_MS off,
+  # so "nearest first" names A on every ask, as between real holders at
+  # different distances (on one loopback the control arm spread by chance).
+  [ -n "${RIG_IN_NETNS:-}" ] || { echo "spread needs RIG_NETNS=1 (C gets a network of its own)"; exit 2; }
+  unshare -n sleep 100000 & NETNS_C=$!
+  for _ in $(seq 1 50); do
+    [ "$(readlink "/proc/$NETNS_C/ns/net")" != "$(readlink /proc/self/ns/net)" ] && break; sleep 0.1
+  done
+  { ip link add vA type veth peer name vC && ip link set vC netns "$NETNS_C" \
+      && ip addr add 10.77.0.1/24 dev vA && ip link set vA up \
+      && in_c ip link set lo up && in_c ip addr add 10.77.0.2/24 dev vC && in_c ip link set vC up \
+      && tc qdisc add dev vA root netem delay "${SPREAD_C_RTT_MS:-40}ms"; } \
+    || { echo "cannot give C a network of its own (veth, netem)"; exit 2; }
+  echo "rig: C on a network of its own (10.77.0.2): $(in_c ping -c 2 -q 10.77.0.1 | tail -1)"
+  # B must reach BOTH holders, as a newcomer reaches many peers: known only
+  # through A's gossip, C was never one B could ask (the first run, 11-29).
+  ID_B=$(grep -a -m1 -oE "Initializing network peer_id=12D3Koo[A-Za-z0-9]+" "$BASE/B/node.log" | cut -d= -f2)
+  ADDR_B=$(rig_addr 8920 "$ID_B")
+  make_node "$BASE/C" "$SHARDS_C" "\"${ADDR/127.0.0.1/10.77.0.1}\", \"${ADDR_B/127.0.0.1/10.77.0.1}\""
+  PC=$(start "$BASE/C" 8940 "$BIN_A" "${GPU_C:-0}")
+  up "$BASE/C" 8940 || exit 1
+  PEERS_EXPECTED=2
+fi
 if [ "$MODE" = continue ]; then
   make_node "$BASE/C" "$SHARDS_C" "\"$ADDR\""
   PC=$(start "$BASE/C" 8940 "$BIN_A" "${GPU_C:-0}")
@@ -1142,6 +1223,121 @@ try:
 except Exception: c="ERR "+raw[:300]
 print(json.dumps({"status":status,"route":hdr("x-swarm-route"),"segments":hdr("x-swarm-segments"),"content":c}))' "$OUT/$3.hdr" "$OUT/$3.body"
 }
+
+if [ "$MODE" = newcomer ]; then
+  T0=$(date +%s.%N)
+  echo "newcomer: B holds nothing; A serves every part under ${NEWCOMER_MBPS:-10} Mbit/s; waiting up to ${NEWCOMER_WAIT_SECS:-1200} s for two parts"
+  landed() { grep -acE "AutoShardManager: shard downloaded from HF|P2P shard download complete" "$BASE/B/node.log"; }
+  for _ in $(seq 1 "${NEWCOMER_WAIT_SECS:-1200}"); do
+    [ "$(landed)" -ge 2 ] && break
+    grep -aq "panicked" "$BASE/B/node.log" && break
+    sleep 1
+  done
+  python3 - "$BASE/B/node.log" "$T0" "${ENV_B:-}" <<'PY'
+import sys
+from datetime import datetime, timezone
+log = open(sys.argv[1], errors="replace").read().splitlines()
+t0, control = float(sys.argv[2]), "SWARMLLM_NEWCOMER_ORIGIN_FIRST=0" in sys.argv[3]
+def at(l):
+    try:
+        return datetime.strptime(l[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+def times(needle):
+    return [round(at(l) - t0, 1) for l in log if needle in l and at(l)]
+hf, p2p = times("AutoShardManager: shard downloaded from HF"), times("P2P shard download complete")
+diag = times("comes from HuggingFace — no holder can send it faster")
+asked = times("Sending shard transfer request to peer")
+panics = sum("panicked" in l for l in log)
+trusted = times("HfWatcher: promoted to DemandVerified")
+print(f"newcomer: the watcher made the model trusted at {trusted[:1]} s")
+print(f"newcomer: origin chosen {len(diag)}x at {diag} s; peer asks at {asked[:4]} s")
+print(f"newcomer: landed from HuggingFace at {hf} s, from A over P2P at {p2p} s; panics {panics}")
+both = sorted(hf + p2p)[:2]
+print(f"newcomer: two parts held {both[-1]:.1f} s after the rig was ready" if len(both) == 2 else "newcomer: B did NOT get two parts")
+ok = len(both) == 2 and panics == 0 and ((not diag and not hf) if control else bool(diag and hf))
+print(f"newcomer {'PASS' if ok else 'FAIL'} ({'control arm: expected both from A' if control else 'origin arm: expected HuggingFace'})")
+sys.exit(0 if ok else 1)
+PY
+  exit $?
+fi
+
+if [ "$MODE" = spread ]; then
+  KB=$(cat "$BASE/B/api_key")
+  PARTS="${SPREAD_PARTS:-1 2}"
+  # B must know BOTH holders of every part it asks for, or the first choice
+  # has one holder to pick and the rig measures the gossip, not the choice.
+  both_known() {
+    curl -s -m 10 -H "Authorization: Bearer $KB" localhost:8920/api/admin/models | python3 -c 'import sys,json
+want=set(int(x) for x in sys.argv[2].split())
+try:
+  m=[m for m in json.load(sys.stdin) if m.get("id")==sys.argv[1]]
+  s={x["index"]: len(x.get("holder_ids",[])) for x in (m[0].get("shards") or [])} if m else {}
+  print(int(all(s.get(i,0) >= 2 for i in want)))
+except Exception: print(0)' "$MODEL" "$PARTS"
+  }
+  b_peers() {
+    curl -s -m 5 -H "Authorization: Bearer $KB" localhost:8920/api/admin/peers | python3 -c 'import sys,json
+try:
+  d=json.load(sys.stdin); p=d if isinstance(d,list) else d.get("peers",[]); print(len(p))
+except Exception: print(0)'
+  }
+  for _ in $(seq 1 60); do [ "$(both_known)" = 1 ] && [ "$(b_peers)" -ge 2 ] && break; sleep 2; done
+  [ "$(both_known)" = 1 ] || { echo "spread: B never learned that A and C both hold parts $PARTS"; exit 1; }
+  [ "$(b_peers)" -ge 2 ] || { echo "spread: B is connected to $(b_peers) peer(s), not both holders"; exit 1; }
+  sleep 5   # each holder's capability (its part upload limit) reaches B on connect
+  ID_A=$(grep -a -m1 -oE "Initializing network peer_id=12D3Koo[A-Za-z0-9]+" "$BASE/A/node.log" | cut -d= -f2)
+  ID_C=$(grep -a -m1 -oE "Initializing network peer_id=12D3Koo[A-Za-z0-9]+" "$BASE/C/node.log" | cut -d= -f2)
+  T0=$(date +%s.%N)
+  for s in $PARTS; do
+    echo "spread: asking B for part $s: $(curl -s -m 30 -X POST -H "Authorization: Bearer $KB" \
+      "localhost:8920/api/admin/models/$MODEL/shards/$s/download" | cut -c1-120)"
+    sleep 1
+  done
+  want=$(echo $PARTS | wc -w)
+  for _ in $(seq 1 "${SPREAD_WAIT_SECS:-600}"); do
+    [ "$(grep -ac 'P2P shard download complete' "$BASE/B/node.log")" -ge "$want" ] && break
+    sleep 1
+  done
+  python3 - "$BASE/B/node.log" "$T0" "$ID_A" "$ID_C" "$PARTS" "${ENV_B:-}" "${SPREAD_MBPS:-80}" <<'PY'
+import re, sys
+from datetime import datetime, timezone
+log = open(sys.argv[1], errors="replace").read().splitlines()
+t0, ids = float(sys.argv[2]), {sys.argv[3]: "A", sys.argv[4]: "C"}
+parts, control, mbps = [int(x) for x in sys.argv[5].split()], "SWARMLLM_SPREAD_PART_SOURCES=0" in sys.argv[6], int(sys.argv[7])
+def at(l):
+    try:
+        return datetime.strptime(l[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+asked, landed = {}, {}
+for l in log:
+    t = at(l)
+    if t is None or t < t0:
+        continue
+    m = re.search(r"index=(\d+)", l)
+    if "Sending shard transfer request to peer" in l and m and int(m.group(1)) in parts:
+        p = re.search(r"peer_id=(\S+)", l)
+        asked.setdefault(int(m.group(1)), []).append(ids.get(p.group(1) if p else "", "?"))
+    if "P2P shard download complete" in l:
+        s = re.search(r"(?:shard|index)=(\d+)", l)
+        if s and int(s.group(1)) in parts:
+            landed.setdefault(int(s.group(1)), t - t0)
+diag = sum("DIAG: a part is asked of the holder with the most upload to spare" in l and (at(l) or 0) >= t0 for l in log)
+for p in parts:
+    first = asked.get(p, ["?"])[0]
+    print(f"spread: part {p} first asked of {first} (holders asked in turn: {' '.join(asked.get(p, [])) or 'none'}), "
+          f"landed {landed[p]:.1f} s after the first ask" if p in landed else f"spread: part {p} first asked of {first}, NOT landed")
+firsts = [asked.get(p, ["?"])[0] for p in parts]
+print(f"spread: {len(landed)} of {len(parts)} parts landed, all by {max(landed.values()):.1f} s" if landed else "spread: nothing landed")
+print(f"spread: each holder serves under {mbps} Mbit/s ({mbps / 8:.0f} MB/s); B logged the spread DIAG {diag}x")
+spread_out = len(set(firsts)) == len(firsts) and "?" not in firsts
+ok = len(landed) == len(parts) and (not spread_out if control else spread_out)
+print(f"spread {'PASS' if ok else 'FAIL'} ({'control arm: expected one holder for every part' if control else 'spread arm: expected a holder per part'})")
+sys.exit(0 if ok else 1)
+PY
+  exit $?
+fi
 
 if [ "$MODE" = typing ]; then
   Q="What is the capital of France? Answer in one sentence."

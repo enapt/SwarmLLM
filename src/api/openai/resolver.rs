@@ -743,6 +743,7 @@ mod tests {
                     // the capability (#91 (2j)).
                     hosted_shards: Default::default(),
                     max_contribution: crate::types::ContributionLevel::Moderate,
+                    part_upload_mbps: None,
                     uptime_seconds: 0,
                     version: String::new(),
                     region: None,

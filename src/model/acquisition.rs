@@ -638,7 +638,10 @@ impl AcquisitionManager {
                 // helper also drops the local node and, in private mode,
                 // anything outside the pool.
                 let eligible_vec: Vec<NodeId> = eligible.to_vec();
-                let Some(target) = self.shared_state.select_best_allowed_peer(&eligible_vec) else {
+                let Some(target) = self
+                    .shared_state
+                    .select_best_allowed_peer(&eligible_vec, shard_id)
+                else {
                     tracing::warn!(
                         model = %model_id,
                         shard = shard_id.index,
