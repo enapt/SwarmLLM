@@ -8105,6 +8105,15 @@ peer drops `prompt_tokens == 0` unanswered, and its verdict is monotone in the c
 from `prompt_tokens + 512`), so a refusal at 1 holds at any length — a "fits" at 1 is only necessary. (1) gains one
 ask round trip, since the first forward leaves as soon as the asks are answered.
 
+**How long a cold load is** (measured 2026-11-29 from this laptop's `node.log`, 10-31 → 11-29: each `spawning worker`
+paired with its `Model loaded`; NVMe, RTX 3060-class card): 200 loads of a split's SLICE (here mostly one served for
+another computer; the rigs log elsewhere),
+p50 3.4 s, p90 8.0 s, max 13.2 s — the 70B's slices p50 6.4 s, p90 11.6 s (n = 44), the 27B's 4.7 / 6.0 s (n = 48), the
+35B-A3B's 2.2 / 3.7 s (n = 68); 678 whole-model loads p50 1.8 s, p90 4.2 s. So a cold peer costs a request seconds,
+not the "< ~1 s" that would drop the typing preload: it stays first (memory `issue516_preload_design_1129.md`). The
+count of how OFTEN a request meets a cold peer is not in this log (slice loads here fell from 13-26 a day 11-18..21 to
+~1 a day since — fewer requests reached this node, not fewer cold ones). Script: memory `tools/loads516.py`.
+
 #### #62 — The Network map is blank on a node that has not served across regions
 `P3` · ux · **PARTIAL** — 2026-09-13 · history: archive row #62 and § "The Network map is blank on a node that has not served across regions"
 
