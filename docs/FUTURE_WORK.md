@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #520**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #521**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7142,6 +7142,29 @@ against llama.cpp 0.3.16, then flip `is_supported` and re-read `arch_supports_hy
 StarCoder2, inert while refused).
 
 ### Memory and admission
+
+#### #520 — A conversation's history that follows its layer to the card is not charged to the card's room
+`P3` · memory · **OPEN** — 2026-11-29 · history: #513's residual (its fix copies the history; nothing claims room for it)
+
+`LayerKv::conform_to` (#513) copies a standing conversation's held positions to the device its layer now computes on,
+inside the layer's write (`layers::append_to_cache` → `kv_cache.rs` `convert_main`). The forward's room claim
+(`claim_room_for_forward` → `KvCacheStore::claim_room`) counts only the rows the forward ADDS, so the moved history
+lands uncharged — the code says so beside the move's DIAG (`kv_cache.rs:861`). Later claims see it (`occupancy()` reads
+each buffer's device), so the error is one placement change wide, not lasting.
+
+**Size** (per standing conversation, f16, both K and V): Qwen2.5-14B moving 8 layers at 4,096 tokens = 128 MiB; a 7B
+(4 KV heads) moving 4 layers = 32 MiB; linear in length and layers. A Qwen 3.5 recurrent state (#514) is separate and
+larger (114 MB per state on the 27B). It needs ~8 standing 14B conversations at 4K re-placed together to pass ~1 GiB.
+
+**If the card is short**: no `make_room` runs before the copy; a card refusal fails the step, the caches go back to
+where the step began, and `forward_inner_unpaced` lets the saved prompts go and runs the forward once more (it returns
+the error when nothing was freed, `executor.rs:1192`) — a failed step, not a lost conversation. A failed recurrent copy
+keeps the old state. No test moves a history near a full budget (the two move tests set no budget).
+
+**Fix when it is seen**: claim the moved bytes (`held_bytes`, already computed for the DIAG) before `conform_to` copies,
+through the same `claim_room` path. Not scheduled: no field report, and the retry already recovers the common case.
+Prior art: vLLM's swap-in allocates the blocks through the block manager BEFORE `CacheEngine.swap_in` copies, so a swap
+that does not fit is refused, never half-done.
 
 #### #462 — A flowing split drafts, then runs this node's layers, one after the other: overlap them
 `P3` · perf-split · **OPEN** (measured: worth ~2-3 ms a forward on one card, behind #411's balance) — 2026-11-15 · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (*Rows and levels, a third time*), `examples/two_device_overlap_bench.rs`
