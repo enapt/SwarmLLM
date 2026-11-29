@@ -16,6 +16,7 @@
   - [CLI Flags & Environment Variables](./configuration/cli-env.md)
 - [Troubleshooting](./troubleshooting.md)
 - [How SwarmLLM Compares](./comparison.md)
+- [Guessing Ahead](./guessing.md)
 
 ---
 

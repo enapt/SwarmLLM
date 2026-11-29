@@ -176,6 +176,8 @@ layers on the proposal pass. No external draft model needed.
 
 ### DSD — decentralized speculative decoding (`decentralized_spec_decoding`)
 
+[Guessing Ahead](../guessing.md) explains this in plain words.
+
 Multi-segment distributed inference with speculative decoding woven in.
 A γ-token decode on the last-segment worker plus KV truncation primitives
 plus a coordinator loop in `pipeline/dsd.rs`.
