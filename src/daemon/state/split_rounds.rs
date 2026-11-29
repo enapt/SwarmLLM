@@ -109,6 +109,24 @@
 //! and before then join the every-kind figure counted as
 //! [`KIND_PRIOR_TOKENS`]. A kind is not explored apart — the tail is the arm.
 //!
+//! **And a split ANOTHER computer leads is counted apart** (FUTURE_WORK #492,
+//! 2026-11-29): a delegated split (#143) — a plan none of which is held here,
+//! handed to the holder of its first layers to lead — sends no round from here,
+//! and its head guesses with what IT holds, so its yield is known only as an
+//! outcome: the reply's decode on THIS node's clock (never the head's own
+//! report — a peer's timing is a floor, never a discount) against the plan's
+//! own price of one pass ([`SplitRounds::record_led`]). Priced at one pass a
+//! token while it went unmeasured, a led chain whose head's tree flowed ran
+//! 17.96 tok/s where the same chain driven from the asker ran 7.75 (a 3B over
+//! 150 ms, `split_rig.sh remote`), and a led alternative lost to plans that ran
+//! slower. Measured only, no prior: a head's drafter and where it lands are
+//! not known from here, and a wrong credit loses (the 7B rig, the head's
+//! drafter on its processor: led 9.4-10.2 tok/s against driven 13.1-20.4). Not
+//! explored apart: every asker holding none of a model's parts delegates, so
+//! the arm is pulled where it can be. Prior art: vLLM's "mean acceptance
+//! length" and SmartSpec steer by a MEASURED tokens a verification step; an
+//! arm pulled is priced as it paid (UCB, Auer et al. 2002).
+//!
 //! [`BEFORE_TRUSTED`]: super::recent_by_model::BEFORE_TRUSTED
 
 use super::recent_by_model::RecentByModel;
@@ -158,9 +176,19 @@ impl SplitTail {
     /// The key one KIND of reply's figures are kept under (#469); `None` for
     /// [`ReplyKind::Unsure`], which reads the tail's figure of every kind.
     fn kind_key(self, model: &str, kind: ReplyKind) -> Option<String> {
-        kind.word()
-            .map(|word| format!("{}\u{1f}{word}", self.key(model)))
+        kind_key_of(self.key(model), kind)
     }
+}
+
+/// The key a split another computer LEADS is kept under (#492): apart from
+/// both tails of a split driven from here.
+fn led_key(model: &str) -> String {
+    format!("{model}\u{1f}led")
+}
+
+/// The key one KIND of reply's figures are kept under beside `key`'s (#469).
+fn kind_key_of(key: String, kind: ReplyKind) -> Option<String> {
+    kind.word().map(|word| format!("{key}\u{1f}{word}"))
 }
 
 /// What kind of reply a request is likely to get — the kind its split yields
@@ -561,11 +589,50 @@ impl SplitRounds {
         kind: ReplyKind,
         prior: YieldPrior,
     ) -> Option<SplitYield> {
-        let every_kind = self.tokens_per_round_of_every_kind(model, tail, prior)?;
+        self.yield_of(&tail.key(model), tail.kind_key(model, kind), prior)
+    }
+
+    /// A split of `model` ANOTHER computer led (#492) — a delegated split,
+    /// this node only asked — for a request predicted to get a `kind` of
+    /// reply: `tokens` in what the plan's own price counts as `rounds` passes
+    /// (`remote_generate::led_rounds`: its decode on this node's clock over
+    /// the price of one pass, the prompt pass included). Kept apart from both
+    /// tails of a split driven from here, of every kind and of its kind.
+    pub fn record_led(&self, model: &str, kind: ReplyKind, tokens: u32, rounds: u32) {
+        if usable(&(tokens, rounds)) {
+            if let Some(key) = kind_key_of(led_key(model), kind) {
+                self.recent.push(&key, (tokens, rounds));
+            }
+            self.recent.push(&led_key(model), (tokens, rounds));
+        }
+    }
+
+    /// The tokens a pass of `model`'s chains led by their head yielded, as
+    /// [`Self::tokens_per_round`] reads a tail's — but measured only, with no
+    /// prior and no exploration (module doc): `None` until
+    /// [`BEFORE_TRUSTED`](super::recent_by_model::BEFORE_TRUSTED) have
+    /// finished, and a led chain keeps one pass a token.
+    pub fn led_tokens_per_round(&self, model: &str, kind: ReplyKind) -> Option<SplitYield> {
+        self.yield_of(
+            &led_key(model),
+            kind_key_of(led_key(model), kind),
+            YieldPrior::None,
+        )
+    }
+
+    /// [`Self::tokens_per_round`] for the figures kept under `every_kind`
+    /// and, for a request of one kind, `kind_key`.
+    fn yield_of(
+        &self,
+        every_kind: &str,
+        kind_key: Option<String>,
+        prior: YieldPrior,
+    ) -> Option<SplitYield> {
+        let every_kind = self.tokens_per_round_of_every_kind(every_kind, prior)?;
         if prior == YieldPrior::Explore {
             return Some(every_kind);
         }
-        let Some(key) = tail.kind_key(model, kind) else {
+        let Some(key) = kind_key else {
             return Some(every_kind);
         };
         if let Some((tokens, rounds)) = self.recent.with_trusted(&key, sums) {
@@ -587,15 +654,10 @@ impl SplitRounds {
         })
     }
 
-    /// [`Self::tokens_per_round`] over every kind of reply: the tail's own
-    /// splits once trusted, else the prior beside them.
-    fn tokens_per_round_of_every_kind(
-        &self,
-        model: &str,
-        tail: SplitTail,
-        prior: YieldPrior,
-    ) -> Option<SplitYield> {
-        let model = &tail.key(model);
+    /// [`Self::tokens_per_round`] over every kind of reply: the splits kept
+    /// under `key` once trusted, else the prior beside them.
+    fn tokens_per_round_of_every_kind(&self, key: &str, prior: YieldPrior) -> Option<SplitYield> {
+        let model = key;
         if let Some((tokens, rounds)) = self.recent.with_trusted(model, sums) {
             return Some(SplitYield {
                 tokens_per_round: at_least_one(tokens as f64, rounds as f64),
@@ -680,6 +742,46 @@ mod tests {
         rounds.record("m", Here, Unsure, 0, 5);
         rounds.record("m", Here, Unsure, 5, 0);
         assert!((measured(&rounds, "m").unwrap() - each).abs() < 1e-6);
+    }
+
+    /// A split another computer led is kept apart from both tails of one
+    /// driven from here, of every kind and of its own, and priced only once
+    /// measured: no prior stands in for a head this node cannot see (#492).
+    #[test]
+    fn a_led_splits_yield_is_kept_apart_and_priced_only_once_measured() {
+        let rounds = SplitRounds::default();
+        for _ in 0..BEFORE_TRUSTED - 1 {
+            rounds.record_led("m", ReplyKind::Prose, 200, 50);
+        }
+        assert_eq!(
+            rounds.led_tokens_per_round("m", Unsure),
+            None,
+            "too few, and no prior"
+        );
+        rounds.record_led("m", ReplyKind::Prose, 200, 50);
+        let led = rounds.led_tokens_per_round("m", Unsure).expect("trusted");
+        assert!((led.tokens_per_round - 4.0).abs() < 1e-4, "{led:?}");
+        assert_eq!(led.from, YieldFrom::Splits);
+        let prose = rounds
+            .led_tokens_per_round("m", ReplyKind::Prose)
+            .expect("its kind");
+        assert_eq!(prose.from, YieldFrom::KindSplits);
+        for tail in SplitTail::BOTH {
+            assert_eq!(
+                rounds.tokens_per_round("m", tail, Unsure, YieldPrior::None),
+                None,
+                "a led split measures neither tail of a driven one"
+            );
+        }
+        let driven = SplitRounds::default();
+        for _ in 0..BEFORE_TRUSTED {
+            driven.record("m", Far, Unsure, 300, 30);
+        }
+        assert_eq!(driven.led_tokens_per_round("m", Unsure), None);
+        // Nothing to learn from an empty reply or an uncounted one.
+        rounds.record_led("m", Unsure, 0, 5);
+        rounds.record_led("m", Unsure, 5, 0);
+        assert_eq!(rounds.led_tokens_per_round("m", Unsure), Some(led));
     }
 
     /// A plain loop reads exactly one token a round, and a stream whose

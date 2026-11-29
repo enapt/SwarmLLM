@@ -367,4 +367,6 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 **`parallax::chain_is_led_by_its_head` is the single answer to "is this chain priced as led by its head"**; `chain_cost_terms` prices the same way.
 
+**A led chain is credited only the yield such chains were TIMED at here** (2026-11-29, #492): `NodeCandidate::led_passes` (← `SplitRounds::led_tokens_per_round`, measured only, no prior) for its compute and `led_hop_ms`; the asker times each delegated split's decode on ITS clock against `parallax::led_pass_ms` (`remote_generate::note_a_led_split`), never the head's report.
+
 → `docs/invariants/scheduling.md` § "A chain its head will lead is priced as its head leading it"

@@ -259,6 +259,10 @@ struct TraceInner {
     /// #469); `None` where the plan did not ask.
     assumed_reply_kind: Option<&'static str>,
     predicted_terms: Option<PredictedTerms>,
+    /// What one more pass of the plan costs, where it is a chain its head
+    /// leads (`parallax::led_pass_ms`, #492): the figure the delegated
+    /// split's decode, timed here, is measured against. `None` otherwise.
+    led_pass_ms: Option<f32>,
     route: Route,
     segments: Vec<SegmentTrace>,
     /// Every computer any attempt of this request was planned onto or handed
@@ -637,6 +641,18 @@ impl RequestTrace {
     /// of it. Wiring it to the chain alone left the shape the calibration
     /// question is actually about — the boomerang of #447(iii) — recording
     /// nothing at all.
+    /// The price of one more pass of the plan just made, where it is a chain
+    /// its head leads, else `None` (`led_pass_ms`, #492) — written beside
+    /// every prediction, so a retry's plan replaces the one before it.
+    pub fn note_led_pass_price(&self, ms: Option<f32>) {
+        self.lock().led_pass_ms = ms;
+    }
+
+    /// [`Self::note_led_pass_price`]'s figure for the plan the request is on.
+    pub fn led_pass_price(&self) -> Option<f32> {
+        self.lock().led_pass_ms
+    }
+
     pub fn note_predicted_cost(
         &self,
         ms: u32,

@@ -424,8 +424,9 @@ pub(super) fn chain_is_led_by_its_head(
 
 /// The tokens a round the price of this chain assumed
 /// (`NodeCandidate::rounds_entered`), for the completion line: `None` for a
-/// whole model, a chain its head leads, or a split priced at one round a
-/// token (FUTURE_WORK #3 (d)).
+/// whole model, a split priced at one round a token (FUTURE_WORK #3 (d)), or a
+/// chain its head leads that such chains' measured yield did not price
+/// (`NodeCandidate::led_passes`, #492).
 pub(super) fn chain_tokens_per_round(
     segments: &[PipelineSegment],
     candidates: &[NodeCandidate],
@@ -436,7 +437,9 @@ pub(super) fn chain_tokens_per_round(
         return None;
     };
     if chain_is_led_by_its_head(segments, candidates, local) {
-        return None;
+        let c = candidates.iter().find(|c| c.node_id == first.node_id)?;
+        let (passes, led) = (c.forward_passes(), c.led_passes());
+        return (led < passes).then(|| passes / led);
     }
     // The figure the plan's own tail was priced with (#3 (j5)).
     let priced = tail_of_split(segments, local).map(|tail| priced_for_tail(candidates, tail));
@@ -487,7 +490,7 @@ pub(super) fn led_hop_ms(from: &NodeCandidate, to: &NodeCandidate) -> Option<f32
     } else {
         hop_one_way_ms(&from.ring.coord?, &to.ring.coord?)
     };
-    Some(one_way * to.forward_passes() * attempts(to))
+    Some(one_way * to.led_passes() * attempts(to))
 }
 
 /// Compute per-vertex cost for a (candidate, range) pair, as a chain this
@@ -744,10 +747,11 @@ fn vertex_cost_as(
     // against the per-token ones for a short reply.
     // A chain driven from here is entered once a ROUND, which may carry
     // several guessed tokens (`NodeCandidate::rounds_entered`, #3 (d)); a led
-    // chain's head guesses with what it holds, unmeasured here.
+    // chain's head guesses with what it holds, credited only where such
+    // chains were timed here (`NodeCandidate::led_passes`, #492).
     let passes = match role {
         ChainRole::DrivenFromHere => c.rounds_entered(range, num_layers),
-        ChainRole::LeadsTheChain | ChainRole::InLedChain => c.forward_passes(),
+        ChainRole::LeadsTheChain | ChainRole::InLedChain => c.led_passes(),
     };
     let compute_ms = per_layer_ms * layers * passes;
 
@@ -1099,6 +1103,39 @@ pub(super) fn chain_cost_terms(
         });
     terms.network_ms += hops_ms;
     terms
+}
+
+/// What ONE more pass of a chain its head leads costs, by the price it was
+/// chosen at ([`chain_cost_terms`]), before any yield of such chains is
+/// credited — the figure its decode, timed on this node's clock, is measured
+/// against (`SplitRounds::record_led`, #492). The price at two passes less the
+/// price at one: what is paid once a request (the hand-off, the prompt, a
+/// load) cancels, every per-pass term (hops, compute, a later segment's
+/// network) stays. `None` for a chain this node drives or one not led.
+pub(super) fn led_pass_ms(
+    segments: &[PipelineSegment],
+    candidates: &[NodeCandidate],
+    local_node_id: &NodeId,
+    num_layers: u32,
+) -> Option<f32> {
+    if !chain_is_led_by_its_head(segments, candidates, local_node_id) {
+        return None;
+    }
+    let at = |passes: u32| {
+        let held: Vec<NodeCandidate> = candidates
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                c.reply_tokens_at_most = Some(passes);
+                c.reply_tokens_expected = None;
+                c.split_tokens_per_round_led = None;
+                c
+            })
+            .collect();
+        chain_cost_terms(segments, &held, local_node_id, num_layers, None).total()
+    };
+    let pass_ms = at(2) - at(1);
+    (pass_ms.is_finite() && pass_ms > 0.0).then_some(pass_ms)
 }
 
 /// Route layers [0, num_layers) across candidates using shortest-path DP.
@@ -2622,6 +2659,7 @@ mod tests {
             reply_tokens_expected: None,
             split_tokens_per_round: None,
             split_tokens_per_round_far_tail: None,
+            split_tokens_per_round_led: None,
             ring: Default::default(),
             stated_ms_per_layer: None,
             fresh_run_layers: None,
@@ -2725,6 +2763,98 @@ mod tests {
         let mut ours = chain.clone();
         ours[1].node_id = local.clone();
         assert!(!chain_is_led_by_its_head(&ours, &with_local, &local));
+    }
+
+    /// A chain its head leads is priced at one pass a token until such
+    /// chains of the model were TIMED here, then at the passes that yield
+    /// leaves (#492): its hops and compute both, never a chain driven from
+    /// here, and the price of one pass its decode is timed against stays the
+    /// uncredited one.
+    #[test]
+    fn a_led_chain_is_credited_only_the_yield_such_chains_were_measured_at() {
+        let (local, cands) = two_close_peers_far_from_here();
+        let chain = halves(2, 3);
+        let with_yield = |cands: &[NodeCandidate], per_pass: Option<f32>| {
+            cands
+                .iter()
+                .cloned()
+                .map(|mut c| {
+                    c.split_tokens_per_round_led = per_pass;
+                    c
+                })
+                .collect::<Vec<_>>()
+        };
+        let unmeasured = chain_cost_terms(&chain, &cands, &local, 32, None);
+        assert_eq!(unmeasured.network_ms, 400.0 + 64.0 * 40.0);
+        assert_eq!(unmeasured.compute_ms, UNKNOWN_COMPUTE_MS * 32.0 * 64.0);
+        assert_eq!(chain_tokens_per_round(&chain, &cands, &local, 32), None);
+
+        let measured = with_yield(&cands, Some(4.0));
+        let credited = chain_cost_terms(&chain, &measured, &local, 32, None);
+        // The hand-off is paid once either way; every pass is a quarter.
+        assert_eq!(credited.network_ms, 400.0 + 16.0 * 40.0);
+        assert_eq!(credited.compute_ms, UNKNOWN_COMPUTE_MS * 32.0 * 16.0);
+        assert_eq!(
+            chain_tokens_per_round(&chain, &measured, &local, 32),
+            Some(4.0)
+        );
+        // A pass is priced the same whatever was credited: the hops there and
+        // back and both halves' compute, not the hand-off.
+        let pass = 40.0 + UNKNOWN_COMPUTE_MS * 32.0;
+        assert_eq!(led_pass_ms(&chain, &cands, &local, 32), Some(pass));
+        assert_eq!(led_pass_ms(&chain, &measured, &local, 32), Some(pass));
+
+        // A yield of one or less credits nothing.
+        for none in [Some(1.0), Some(0.5)] {
+            let flat = with_yield(&cands, none);
+            assert_eq!(
+                chain_cost_terms(&chain, &flat, &local, 32, None).total(),
+                unmeasured.total()
+            );
+        }
+        // A chain driven from here is neither credited nor timed as led.
+        let mut driven = measured.clone();
+        driven[0].ring.request_may_be_led = false;
+        assert_eq!(
+            chain_cost_terms(&chain, &driven, &local, 32, None).network_ms,
+            64.0 * 2.0 * 400.0
+        );
+        assert_eq!(led_pass_ms(&chain, &driven, &local, 32), None);
+        assert_eq!(chain_tokens_per_round(&chain, &driven, &local, 32), None);
+    }
+
+    /// The route the credit changes: a whole copy handed off beats the led
+    /// halves at one pass a token, and loses to them once such chains were
+    /// timed at four tokens a pass (#492).
+    #[test]
+    fn a_led_chain_wins_over_a_whole_copy_only_once_its_yield_was_measured() {
+        let (local, mut cands) = two_close_peers_far_from_here();
+        // 15 ms a layer whole: 30,720 over 64 passes, plus its hand-off. The
+        // led halves: 51,200 + 400 + 2,560 unmeasured, 12,800 + 400 + 640 at
+        // four a pass.
+        let mut whole = cand(4, vec![(0, 32)], 400, 0.0, true, true, 0.0);
+        whole.observed_delegated_ms_per_layer = Some(15.0);
+        cands.push(whole);
+        let route = |cands: &[NodeCandidate]| {
+            route_shortest_path(
+                32,
+                cands,
+                &local,
+                false,
+                false,
+                CapacityBound::Everyone,
+                None,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.node_id.0[0], s.layer_range))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(route(&cands), vec![(4, (0, 32))]);
+        for c in &mut cands {
+            c.split_tokens_per_round_led = Some(4.0);
+        }
+        assert_eq!(route(&cands), vec![(2, (0, 16)), (3, (16, 32))]);
     }
 
     #[test]
@@ -6545,6 +6675,7 @@ mod transfer_cost_tests {
             reply_tokens_expected: None,
             split_tokens_per_round: None,
             split_tokens_per_round_far_tail: None,
+            split_tokens_per_round_led: None,
             ring: Default::default(),
             stated_ms_per_layer: None,
             fresh_run_layers: None,

@@ -267,7 +267,8 @@
 #          — B the first, then C (and D) — the shape a user who stores nothing
 #          meets for every split model (FUTURE_WORK #143). REPEAT (default 3)
 #          greedy runs of the long prompt through A, timed (RIG_PROMPT_FILE: its
-#          i-th line for ask i instead, no reply copying the last). DELAY_A=ms holds
+#          i-th line for ask i instead, no reply copying the last; REPEAT_GAP=S
+#          waits between asks; A's peer list is saved as A_peers.json). DELAY_A=ms holds
 #          every tensor A sends that long (`SWARMLLM_TEST_TENSOR_DELAY_MS` on A
 #          only): A far from holders that are close to each other.
 #          C_MEETS_B=1 has C dial B too: without it B may never meet C here
@@ -2706,7 +2707,11 @@ sys.exit(0 if len(seg) >= 2 else 1)' "$2"
     t0=$(date +%s.%N)
     ask "$P" 120 "remote$i" | tee -a "$OUT/remote.jsonl" | cut -c1-160
     echo "remote$i $(echo "$(date +%s.%N) - $t0" | bc)" >> "$OUT/remote_times.txt"
+    if [ "$i" -lt "${REPEAT:-3}" ]; then sleep "${REPEAT_GAP:-0}"; fi
   done
+  # What A knew of its peers at the end — their coordinates and features are
+  # what prices a chain as led (`parallax::chain_is_led_by_its_head`).
+  curl -s -m 5 -H "Authorization: Bearer $KA" localhost:8900/api/admin/peers > "$OUT/A_peers.json" || true
   handed=$(grep -c 'delegated split: this node holds none of the plan' "$BASE/A/node.log")
   led=$(grep -c 'handling a delegated split' "$BASE/B/node.log")
   fell_back=$(grep -c 'coordinating the same plan from here instead' "$BASE/A/node.log")

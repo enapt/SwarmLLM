@@ -4916,14 +4916,20 @@ whether a head will guess — `engine_drafter::chosen` reads only the asker's ow
 head's drafter lands (`DrafterPlace`) depends on its free card room, which no gossiped field carries; a led chain also
 flows only if EVERY ring member runs on a card (`trees_wanted`), advertises `DRAFT_TREES|DRAFT_TREE_FLOW`, and the head's
 farthest hop is ≥ 110 ms, a path-max the route search cannot enforce. A wrong credit is a regression (the 7B rig, drafter
-on the processor: led 9.4-10.2 tok/s warm against driven 13.1-20.4). So: **phase 1, measured** — the asker times each
-delegated split's decode on its own clock (never the head's report: a peer's own timing is a floor, never a discount),
-keeps it as a led yield per model (`split_rounds`, a new `SplitTail::Led`; today `note_split_rounds` records nothing for
-a delegated split, `remote_generate.rs` `whole_model` false), and prices a led chain (`vertex_cost_as` passes, `led_hop_ms`,
-`sink_cost`, `chain_tokens_per_round`) by it only once measured, with `YieldPrior::Explore` letting a led chain run where
-it would win at a better yield; **phase 2, only if phase 1 shows heads that guess** — an additive `#[serde(default)]`
-capability fact from the head (a drafter it runs on its card for the model) to price unmeasured led chains. Separately:
-a head whose card its slice fills should still find its drafter room (the 7B rig's failure).
+on the processor: led 9.4-10.2 tok/s warm against driven 13.1-20.4). **Phase 1 BUILT 2026-11-29 (measured only)**: the
+asker times each delegated split's decode after the first token on its own clock against the price of one pass the plan
+was chosen at (`parallax::led_pass_ms`, kept on the trace; `remote_generate::note_a_led_split` → `led_rounds`), keeps it
+apart from both driven tails (`SplitRounds::record_led`, key `{model}\u{1f}led`, per kind), and once trusted prices a led
+chain's compute and hops by it (`NodeCandidate::led_passes`, `chain_tokens_per_round` reports it) — for any request a head
+may lead, since an asker holding nothing has no drafter of its own. Tests red with the credit off; invariants § "A led
+chain is credited only the yield such chains were timed at". Rig (3B, 150 ms, 14 asks): unmeasured led chains predicted
+20.1 s against 5.8-8.6 s taken; once four were timed (2.5-3.9 tokens a pass), 6.1-6.3 s against 5.9-7.8 s. Not a `SplitTail` variant: the tails are iterated as a pair
+of DRIVEN splits everywhere (`BOTH`, `YieldPriors`), and a led split is neither. **Residual**: (1) no exploration — an asker
+that has always held part of a model never runs, so never measures, a led chain (one holding none delegates every
+eligible plan whatever its price); add a led arm to `prior_for_request` only if the field shows such askers; (2) **phase
+2, only if phase 1 shows heads that guess** — an additive `#[serde(default)]` capability fact from the head (a drafter it
+runs on its card for the model) to price unmeasured led chains; (3) a head whose card its slice fills should still find
+its drafter room (the 7B rig's failure).
 **Steps 2-3, 2026-11-22 (plan § 11)**: the 0.5B's ranks against the 14B, dumped offline on the rigs' own saved replies,
 read prose m(8, deep) 0.221 (kill line 0.25) and code 0.08. Replayed through the schedule model with nothing fitted, they
 match every arm's misses (14B pair prose 18.5 against 18-21, one-card loops 5.8-8 against 5-12). Speed comes within

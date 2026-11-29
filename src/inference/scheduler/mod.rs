@@ -349,6 +349,13 @@ struct NodeCandidate {
     /// away (`dsd_tree::FlowDraws::AtTheFarEnd`), measured apart (#3 (j5)).
     /// Read only by `parallax::priced_for_tail`.
     split_tokens_per_round_far_tail: Option<f32>,
+    /// The tokens a pass of this model's chains led by their HEAD yielded,
+    /// timed on this node's clock against the plan's own price of a pass
+    /// (`SplitRounds::led_tokens_per_round`, FUTURE_WORK #492), for a request
+    /// a head may lead; the same on every candidate of a plan. `None` =
+    /// one pass a token, as a led chain was always priced: measured only,
+    /// never a prior. Read only through [`Self::led_passes`].
+    split_tokens_per_round_led: Option<f32>,
     /// For THIS node only: how wide one run of layers a fresh worker would take,
     /// card and processor together, for a model the loader would split across
     /// them (`ModelProcessPool::fresh_run_layers_for_planning`). `None` for every
@@ -892,6 +899,23 @@ impl NodeCandidate {
             .map_or(parallax::ASSUMED_FORWARD_PASSES, |n| n.max(1) as f32);
         self.reply_tokens_at_most
             .map_or(expected, |most| (most.max(1) as f32).min(expected))
+    }
+
+    /// How many passes the per-token costs of a chain its HEAD leads are
+    /// charged for (`parallax::ChainRole::{LeadsTheChain, InLedChain}`,
+    /// `led_hop_ms`): [`Self::forward_passes`], divided by the yield such
+    /// chains of this model were MEASURED at here
+    /// ([`Self::split_tokens_per_round_led`], #492) — at least one pass, the
+    /// prompt's. Unmeasured, one pass a token: the head guesses with what IT
+    /// holds, and a credit this node cannot check is the regression the 7B
+    /// rig ran into (its head's drafter on the processor, led 9.4-10.2 tok/s
+    /// against driven 13.1-20.4).
+    fn led_passes(&self) -> f32 {
+        let passes = self.forward_passes();
+        match self.split_tokens_per_round_led {
+            Some(per_pass) if per_pass > 1.0 => (passes / per_pass).max(1.0),
+            _ => passes,
+        }
     }
 
     /// How many ROUNDS the per-token costs of running `range` are charged
@@ -3918,6 +3942,10 @@ impl PipelineScheduler {
                 cold_load_ms: terms.cold_load_ms as u32,
             },
         );
+        self.shared_state.note_led_pass_price(
+            request_id,
+            parallax::led_pass_ms(segments, candidates, local_node_id, num_layers),
+        );
     }
 
     /// [`Self::assemble_any_pipeline_for`], held to what the model can run as.
@@ -5527,6 +5555,30 @@ impl PipelineScheduler {
             split_yield(crate::daemon::state::split_rounds::SplitTail::Here);
         let split_tokens_per_round_far_tail =
             split_yield(crate::daemon::state::split_rounds::SplitTail::Far);
+        // And for a chain its head leads (#492): measured only, timed on this
+        // node's clock — no prior, no exploration. For any request a head may
+        // lead (`PromptPlan::head_may_lead`), not only one THIS node could
+        // guess for: the head guesses with its own drafter, and an asker
+        // holding nothing of the model has none (`engine_drafter::chosen`).
+        let split_tokens_per_round_led = prompt
+            .head_may_lead
+            .then(|| {
+                self.shared_state
+                    .metrics
+                    .split_rounds
+                    .led_tokens_per_round(&manifest.id.0, prompt.reply_kind)
+            })
+            .flatten()
+            .map(|y| y.tokens_per_round);
+        if let Some(per_pass) = split_tokens_per_round_led {
+            route_info!(purpose,
+                model = %manifest.id,
+                reply_kind = ?prompt.reply_kind,
+                split_tokens_per_round_led = per_pass,
+                "DIAG: a chain its head leads is priced at the tokens a pass such chains of this \
+                 model delivered, timed here (split_rounds::led_tokens_per_round)"
+            );
+        }
         // How many leading layers a flowing split runs here (#504).
         let flow_cap = flow_balance_on()
             .then(|| {
@@ -6685,6 +6737,7 @@ impl PipelineScheduler {
                     reply_tokens_expected,
                     split_tokens_per_round,
                     split_tokens_per_round_far_tail,
+                    split_tokens_per_round_led,
                     fresh_run_layers,
                     flow_cap: if is_local { flow_cap.clone() } else { None },
                     card_layers,

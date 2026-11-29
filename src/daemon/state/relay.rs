@@ -761,6 +761,22 @@ impl super::SharedState {
 
     /// The decode rounds counted for `request_id` so far, every attempt;
     /// `None` without a live trace.
+    /// The price of one more pass of `request_id`'s plan, where a chain its
+    /// head leads (`RequestTrace::note_led_pass_price`, #492). A no-op without
+    /// a live trace.
+    pub fn note_led_pass_price(&self, request_id: uuid::Uuid, ms: Option<f32>) {
+        if let Some(t) = self.active_traces.get(&request_id) {
+            t.note_led_pass_price(ms);
+        }
+    }
+
+    /// [`Self::note_led_pass_price`]'s figure, `None` without a live trace.
+    pub fn led_pass_price_of(&self, request_id: uuid::Uuid) -> Option<f32> {
+        self.active_traces
+            .get(&request_id)
+            .and_then(|t| t.led_pass_price())
+    }
+
     pub fn decode_rounds_of(&self, request_id: uuid::Uuid) -> Option<u32> {
         self.active_traces
             .get(&request_id)

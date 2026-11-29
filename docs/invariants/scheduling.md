@@ -2687,6 +2687,63 @@ From the rules file (moved 2026-11-29):
 
 - **`parallax::chain_is_led_by_its_head` is the single answer to "is this chain priced as led by its head"**: `delegation_eligible`'s shape, for a request the hand-off takes (`PromptPlan::with_head_leading` ← `request_may_be_led_by_its_head`, set once in `distributed_exec`), every peer forwarding (`PIPELINE_CHAIN`) with a usable coordinate (`NodeCandidate::ring`).
 
+### A led chain is credited only the yield such chains were timed at (2026-11-29, FUTURE_WORK #492)
+
+**Rule.** A chain its head leads is charged `NodeCandidate::led_passes` passes —
+`forward_passes` over the tokens a pass such chains of the model were MEASURED
+at here (`split_tokens_per_round_led` ← `SplitRounds::led_tokens_per_round`,
+kept under `"{model}\u{1f}led"` and its kind, apart from both tails of a split
+driven from here), at least one — for its compute (`vertex_cost_as`'s led
+roles) and its hops (`led_hop_ms`). Unmeasured: one pass a token, as before. For
+any request a head may lead (`PromptPlan::head_may_lead`), not only one this
+node could guess for: an asker holding nothing of the model has no drafter of
+its own.
+
+**How it is measured.** At a delegated split's intact completion
+(`remote_generate::note_a_led_split`) the asker takes its decode after the first
+token on ITS OWN clock — what the reader waited; a peer's timing is a floor,
+never a discount — over the price of one pass the plan was chosen at
+(`parallax::led_pass_ms`: the chain's price at two passes less at one, so the
+hand-off and the prompt cancel; kept on the request's trace beside every
+prediction, `RequestTrace::note_led_pass_price`), plus the prompt pass:
+`led_rounds`. A head that guesses nothing at the priced pace reads one pass a
+token; the figure is never below one (`at_least_one`), so a chain slower than
+priced is not penalised beyond the old price. It folds the price's own error in
+with the head's guessing, which is the calibration wanted: it is applied to the
+same price it was measured against.
+
+**Why measured only, no prior.** The asker cannot know whether a head will guess:
+`engine_drafter::chosen` reads only the asker's own models, where a head's drafter
+lands (`DrafterPlace`) depends on card room no gossiped field carries, and a led
+tree flows only if every ring member runs on a card with the farthest hop ≥ 110 ms.
+A wrong credit loses: the 7B rig with its head's drafter on the processor ran led
+9.4-10.2 tok/s against driven 13.1-20.4. Where the head's tree flowed (the 3B over
+150 ms, `split_rig.sh remote`) led ran 17.96 tok/s against driven 7.75, and the
+uncredited price could not see it.
+
+**Not explored apart (residual, #492).** Every asker holding none of a model
+delegates every eligible plan whatever its price, so the arm is pulled there and
+the figure persists for when it later holds parts; an asker that has always held
+part of the model never measures it.
+
+**Measured (rig, 2026-11-29)**: `~/swarmllm-gate/deep/fr/led_price_1129.sh` (`split_rig.sh remote`,
+REMOTE_NODES=2, netns 150 ms, Qwen2.5-3B + the 0.5B on B, REPEAT=14 REPEAT_GAP=40). Asks 1-6 were priced as
+driven from A: B's and C's coordinates were not yet usable (`is_usable`, error < 0.5), so the chain was not
+led-priced — a rig must give coordinates minutes to settle. Asks 7-10 were priced led and unmeasured, 20.1 s
+predicted against 5.8-8.6 s taken, and timed at a 165.8 ms pass (the 150 ms of hops plus 36 layers of
+compute) at 2.5-3.9 tokens a pass. Asks 11-14 were priced at the measured 3.24-3.33, 6.1-6.3 s predicted against
+5.9-7.8 s taken.
+
+Tests: `a_led_chain_is_credited_only_the_yield_such_chains_were_measured_at` and
+`a_led_chain_wins_over_a_whole_copy_only_once_its_yield_was_measured` (both red
+with `led_passes` ignoring the yield), `a_led_splits_yield_is_kept_apart_and_priced_only_once_measured`,
+`a_led_splits_passes_are_its_decode_over_the_price_of_one`.
+
+**Prior art.** vLLM reports speculation as a measured "mean acceptance length" and
+SmartSpec steers by it; Petals rates a server by its measured throughput. An arm
+is priced as it paid once pulled (UCB, Auer et al. 2002); an unpulled arm keeps
+the old price rather than an optimistic one, because the asker cannot bound it.
+
 ## A reply whose machine failed mid-stream is continued
 
 (2026-10-08, FUTURE_WORK #236; design `docs/plans/mid_reply_continuation.md`.) Once a

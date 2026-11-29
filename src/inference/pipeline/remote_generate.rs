@@ -874,6 +874,60 @@ fn note_a_whole_reply(
     state.note_peer_model_resident(&segment.node_id, model_id);
 }
 
+/// What a split another computer LED — a delegated split, delivered intact —
+/// yielded a pass, for the price of the next chain its head leads
+/// (`SplitRounds::record_led`, FUTURE_WORK #492): its decode after the first
+/// token on this node's clock — what the reader waited, never the head's own
+/// report, since a peer's timing is a floor, never a discount — over the price
+/// of one pass the plan was chosen at (`parallax::led_pass_ms`, kept on the
+/// request's trace). Nothing where the plan was not priced as led, or the
+/// reply was a single token.
+fn note_a_led_split(
+    state: &crate::daemon::state::SharedState,
+    request: &crate::types::InferenceRequest,
+    decode: Duration,
+    completion_tokens: u32,
+) {
+    let Some(pass_ms) = state.led_pass_price_of(request.id) else {
+        return;
+    };
+    let Some(rounds) = led_rounds(completion_tokens, decode, pass_ms) else {
+        return;
+    };
+    let kind = super::reply_kind(request);
+    tracing::info!(
+        request_id = %request.id,
+        model = %request.model_id,
+        completion_tokens,
+        decode_ms = decode.as_millis() as u64,
+        pass_ms,
+        rounds,
+        reply_kind = ?kind,
+        tokens_per_pass = completion_tokens as f32 / rounds as f32,
+        "DIAG: a split another computer led, timed here against the price of a pass \
+         (split_rounds::record_led)"
+    );
+    state
+        .metrics
+        .split_rounds
+        .record_led(&request.model_id.0, kind, completion_tokens, rounds);
+}
+
+/// The passes a led split's reply took at `pass_ms` each: the prompt pass,
+/// which yields the first token, and the decode after it over the price of a
+/// pass, at least one. A head that guesses nothing at the priced pace reads
+/// one pass a token. `None` for a reply of one token (no decode was timed) or
+/// a price that is not a price.
+pub(super) fn led_rounds(tokens: u32, decode: Duration, pass_ms: f32) -> Option<u32> {
+    if tokens < 2 || !(pass_ms.is_finite() && pass_ms > 0.0) {
+        return None;
+    }
+    let passes = (decode.as_secs_f64() * 1000.0 / f64::from(pass_ms))
+        .round()
+        .clamp(1.0, f64::from(u32::MAX - 1));
+    Some(1 + passes as u32)
+}
+
 /// How often a wait for a peer's first token looks up whether the peer is
 /// still connected.
 ///
@@ -2026,6 +2080,17 @@ impl PipelineExecutor {
             );
         }
 
+        // ...and kept as what a chain its head leads yields a pass, timed on
+        // THIS clock against the price of a pass it was chosen at (#492).
+        if let Some(first) = first_token_at.filter(|_| !whole_model) {
+            note_a_led_split(
+                &self.shared_state,
+                &self.request,
+                first.elapsed(),
+                completion_tokens,
+            );
+        }
+
         // The peer's worker read this prompt through `Generate`, which keeps
         // it in its prefix cache: its next turn there is priced for what is
         // new (#3 (c)). A delegate leads a split, whose segments keep their
@@ -2202,6 +2267,41 @@ mod how_guessed_words_tests {
 #[cfg(test)]
 mod first_token_budget_tests {
     use super::*;
+
+    /// A led split's reply is counted the passes its decode took at the
+    /// price of one, the prompt's included (#492): a head that guessed
+    /// nothing at the priced pace reads one pass a token, one that went four
+    /// times as fast a quarter of them, and a one-token reply or a price
+    /// that is none tells nothing.
+    #[test]
+    fn a_led_splits_passes_are_its_decode_over_the_price_of_one() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            led_rounds(65, ms(64 * 200), 200.0),
+            Some(65),
+            "the priced pace"
+        );
+        assert_eq!(led_rounds(65, ms(16 * 200), 200.0), Some(17), "four a pass");
+        assert_eq!(
+            led_rounds(65, ms(64 * 400), 200.0),
+            Some(129),
+            "slower than priced"
+        );
+        assert_eq!(
+            led_rounds(2, ms(1), 200.0),
+            Some(2),
+            "at least one pass of decode"
+        );
+        assert_eq!(led_rounds(1, ms(5_000), 200.0), None, "nothing decoded");
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(led_rounds(65, ms(1_000), bad), None, "{bad}");
+        }
+        assert_eq!(
+            led_rounds(65, Duration::from_secs(u64::MAX / 4), 0.001),
+            Some(u32::MAX),
+            "saturates"
+        );
+    }
 
     /// A peer's reports of its prompt read (#430) only ever lengthen the
     /// first-token wait: past the budget to the silence after the last one
