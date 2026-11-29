@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #521**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #522**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7190,6 +7190,24 @@ against llama.cpp 0.3.16, then flip `is_supported` and re-read `arch_supports_hy
 StarCoder2, inert while refused).
 
 ### Memory and admission
+
+#### #521 — A plain 2-8 row check on a card reads attention through flash, not the tree kernel a tree check uses
+`P3` · perf-local · **OPEN** — 2026-11-30 · evidence: `~/swarmllm-gate/deep/merge1129/rowcost_1129.sh` (out `rowcost/`)
+
+A speculative check of 2-8 rows that is not a tree (local n-gram, a chain) reads its attention through the vendored flash
+kernel (`cuda_decode_prefers_standard` is false past one row), one block a head and no split over the cache. A tree check
+of the same rows goes to `decode_attn::gqa_tree_attention_cuda` (split over the cache, `PastOnFlash`). The same widths as a
+heap-shaped tree (`SWARM_BENCH_SPEC_TREE=1`, graphs on, prompt 512, RTX 3070): Qwen2.5-0.5B Q8_0 2 rows 2.8 vs 3.4 ms, 8 rows
+3.6 vs 4.0; Qwen2.5-Coder-7B Q4_K_M 2 rows 16.9-17.5 vs 17.5-17.9 (0.4-0.6 ms, ~3%). So most of the 7B's 1→2 row jump is
+NOT attention; the rest was 2-3 rows of a k-quant on the old vector kernel (fixed 2026-11-30: the row kernel from 2 rows,
+`rows_tc_takes`) and MMQ for its 3,584-row weights.
+**The build**: a chain's visibility (row i sees the context and rows 0..=i) is one constant per device, so a plain check
+could read the tree kernel with no per-forward upload, which captured graphs need. Make an 8-row chain buffer at load (never inside a
+capture: an upload there replays from the host address, gotcha #758), narrow it per width, and route offset-causal
+2..=8-row forwards with no mask, window or sinks to it ahead of flash in `run_attention_windowed`, behind an A/B switch.
+Prior art: flash-decoding splits the cache for few-row queries, and FlashAttention-2 picks its number of splits by a
+heuristic for this shape (`num_splits_heuristic`); our vendored flash runs one split. Why not yet: ~3% on a 7B's
+check, and it changes what a captured check records; worth it for small models and drafters.
 
 #### #520 — A conversation's history that follows its layer to the card is not charged to the card's room
 `P3` · memory · **OPEN** — 2026-11-29 · history: #513's residual (its fix copies the history; nothing claims room for it)

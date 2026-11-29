@@ -10099,12 +10099,12 @@ mod card_quantized_products {
         };
         let mut seed: u64 = 0x1234_5678_9abc_def1;
         // A Qwen2.5-0.5B's feed-forward up (Q8_0: 38 tiles of 128 rows, 4.6 MB)
-        // and a k-quant weight (4.1 MB): both past the size below which a few
+        // and a k-quant weight (2.3 MB): both past the size below which a few
         // rows stay on the vector kernel, and neither the row kernels' (a
         // width not a multiple of 256; fewer weight rows than the Q4_K line).
         for (dtype, n, k) in [
             (GgmlDType::Q8_0, 4864usize, 896usize),
-            (GgmlDType::Q4K, 3584, 2048),
+            (GgmlDType::Q4K, 2040, 2048),
         ] {
             let (fewest, least_bytes) = candle_core::quantized::cuda::mmq_few_rows_line(dtype);
             let w = Tensor::from_vec(values(&mut seed, n * k), (n, k), &card).unwrap();
@@ -10242,15 +10242,15 @@ mod card_quantized_products {
             (GgmlDType::Q8_0, 9, 200, 512),
             (GgmlDType::Q8_0, 8, 200, 896),
             (GgmlDType::Q8_0, 8, 200, 288),
-            (GgmlDType::Q4K, 8, 4095, 512),
-            (GgmlDType::Q4K, 3, 4096, 512),
+            (GgmlDType::Q4K, 8, 2047, 512),
+            (GgmlDType::Q4K, 1, 4096, 512),
             (GgmlDType::Q4K, 25, 4096, 512),
             (GgmlDType::Q4K, 8, 4096, 640),
             (GgmlDType::Q5K, 8, 4095, 512),
-            (GgmlDType::Q5K, 3, 4096, 512),
+            (GgmlDType::Q5K, 1, 4096, 512),
             (GgmlDType::Q5K, 25, 4096, 512),
             (GgmlDType::Q6K, 8, 2047, 512),
-            (GgmlDType::Q6K, 3, 4096, 512),
+            (GgmlDType::Q6K, 1, 4096, 512),
             (GgmlDType::Q6K, 25, 4096, 512),
             (GgmlDType::Q6K, 8, 4096, 640),
             (GgmlDType::Q3K, 8, 4096, 1024),
@@ -10380,11 +10380,11 @@ mod card_quantized_products {
             );
         }
     }
-    /// 4-24 rows of a Q4_K or Q5_K weight of 4,096+ rows, or a Q6_K one of
+    /// 2-24 rows of a Q4_K or Q5_K weight of 4,096+ rows, or a Q6_K one of
     /// 2,048+, on the tensor-core row kernels (vendored candle
     /// `mul_mat_via_rows_tc`, `mul_mat_q{4,5,6}_k_rows_tc_{8,16,24}`):
     /// each row's outputs are that row's alone, bit for bit — the same whichever
-    /// of the three widths carries it (4-8 rows ride the 8-row kernel, 9-16 the
+    /// of the three widths carries it (2-8 rows ride the 8-row kernel, 9-16 the
     /// 16, 17-24 the 24) — a captured product is the uncaptured one's bits, a
     /// group sharing one activation (`QMatMul::forward_shared`) across the row
     /// kernel of TWO types and MMQ (a 1,024-row key) gives each its own
@@ -10417,9 +10417,9 @@ mod card_quantized_products {
         assert!(
             [GgmlDType::Q4K, GgmlDType::Q5K, GgmlDType::Q6K]
                 .iter()
-                .all(|&t| rows_tc_takes(t, 24, 4096, 512) && rows_tc_takes(t, 4, 4096, 512))
+                .all(|&t| rows_tc_takes(t, 24, 4096, 512) && rows_tc_takes(t, 2, 4096, 512))
                 && rows_tc_takes(GgmlDType::Q6K, 8, 2048, 512),
-            "SWARMLLM_QMATMUL_ROWS_TC(_K) is set: nothing below means anything"
+            "SWARMLLM_QMATMUL_ROWS_TC(_K, _K_FROM) is set: nothing below means anything"
         );
         // Row r of a matrix times 3^(r % 5): neighbours' scales differ by 3x.
         let scaled = |mut v: Vec<f32>, width: usize| -> Vec<f32> {
@@ -10485,8 +10485,9 @@ mod card_quantized_products {
                 worst < 0.05,
                 "{dtype:?} {n} x {k}: off by {worst:.4} of an output's own terms"
             );
-            // Each width's rows are the 24-row product's rows, bit for bit.
-            for rows in 4..24 {
+            // Each width's rows are the 24-row product's rows, bit for bit —
+            // from 2 rows, the fewest a k-quant takes (2026-11-30).
+            for rows in 2..24 {
                 let x = Tensor::from_vec(a[..rows * k].to_vec(), (rows, k), &card).unwrap();
                 let before = rows_tc_products();
                 let got = mm.forward(&x).unwrap().to_vec2::<f32>().unwrap();

@@ -1164,13 +1164,25 @@ const ROWS_TC_LAYOUT: i32 = -2;
 /// sum of its 32 floats, which Q6_K does not read).
 const ROWS_TC_K_LAYOUT: i32 = -3;
 
-/// The fewest weight rows a Q4_K or Q5_K product on [`mul_mat_via_rows_tc`]
-/// has. The kernel gives each block 64 of them over the whole of K, so a
-/// 1,024-row key or value is 16 blocks on a card of 40 or more processors and
-/// ran at 25-45 µs where MMQ takes 18-20 (Q5_K 15.7-21.3 against 17.8-20.8:
-/// no gain); from 4,096 rows (64 blocks) both beat MMQ at every width measured
-/// (RTX 3070 Laptop, 2026-11-24, `mul_mat_via_rows_tc`).
+/// The fewest weight rows a Q5_K product on [`mul_mat_via_rows_tc`] has. The
+/// kernel gives each block 64 of them over the whole of K, so a 1,024-row key
+/// or value is 16 blocks on a card of 40 or more processors and ran at
+/// 25-45 µs where MMQ takes 18-20 (Q5_K 15.7-21.3 against 17.8-20.8: no
+/// gain); from 4,096 rows (64 blocks) both beat MMQ at every width measured
+/// (RTX 3070 Laptop, 2026-11-24, `mul_mat_via_rows_tc`). Q5_K between was
+/// never timed; Q4_K's line is [`ROWS_TC_Q4K_LEAST_WEIGHT_ROWS`].
 const ROWS_TC_K_LEAST_WEIGHT_ROWS: usize = 4096;
+
+/// The fewest weight rows a Q4_K product on [`mul_mat_via_rows_tc`] has: 2,048
+/// since 2026-11-30, where 4,096 had sent a 7B's 3,584-row output and down
+/// projections, a 3B's 3,072 and Gemma 2 2B's 2,304 to MMQ from 4 rows. Whole
+/// forwards, one binary, `SWARMLLM_QMATMUL_ROWS_TC_K_LEAST_ROWS=4096` the other
+/// arm, ABBA, graphs on (RTX 3070, ms a forward): Qwen2.5-Coder-7B 4 rows
+/// 15.2-15.3 vs 16.5-16.6, 8 rows 16.1-16.4 vs 17.2-17.6, 16 rows 19.6-20.1 vs
+/// 20.5-20.6; Llama 3.2 3B 4 rows 8.6-8.7 vs 9.3-9.4; Gemma 2 2B 8 rows 8.4-9.0
+/// vs 9.4; 1 and 2 rows and prompts level. A 1,024-row key or value stays
+/// below it.
+const ROWS_TC_Q4K_LEAST_WEIGHT_ROWS: usize = 2048;
 
 /// The same for a Q6_K weight, whose kernel stages two steps with the next
 /// one's copy issued under this one's arithmetic: from 2,048 rows it beat MMQ at
@@ -1195,11 +1207,19 @@ pub fn rows_tc_products() -> usize {
 /// blocks at 16-byte aligned offsets):
 ///
 /// - a Q8_0 weight, 2-8 rows (one row stays on the vector kernel);
-/// - a Q4_K or Q5_K weight of at least [`ROWS_TC_K_LEAST_WEIGHT_ROWS`] rows,
-///   or a Q6_K one of at least [`ROWS_TC_Q6K_LEAST_WEIGHT_ROWS`], 4-24
-///   activation rows — MMQ's own line for a k-quant starts at 4 rows, and past
-///   24 its tiles have caught up (1.02x of ours on a 27B's Q4_K feed-forward
-///   up).
+/// - a Q4_K weight of at least [`ROWS_TC_Q4K_LEAST_WEIGHT_ROWS`] rows, a Q5_K
+///   one of at least [`ROWS_TC_K_LEAST_WEIGHT_ROWS`], or a Q6_K one of at
+///   least [`ROWS_TC_Q6K_LEAST_WEIGHT_ROWS`], 2-24
+///   activation rows — past 24 MMQ's tiles have caught up (1.02x of ours on a
+///   27B's Q4_K feed-forward up). From 2 rows since 2026-11-30: 2-3 rows had
+///   stayed on the vector kernel, a 2024 copy of llama.cpp's `mmvq` that
+///   re-unpacks each block per row; the kernel pads them to 8 as it does 4-7.
+///   `SWARMLLM_QMATMUL_ROWS_TC_K_FROM=4` restores the old line (the A/B);
+///   `SWARMLLM_QMATMUL_ROWS_TC_K_LEAST_ROWS=4096` puts the Q4_K weight line
+///   ([`ROWS_TC_Q4K_LEAST_WEIGHT_ROWS`]) back where it was, another A/B.
+///   Prior art: llama.cpp now keeps 2-8 rows on a rewritten `mmvq`, tuned per
+///   card (`ggml_cuda_should_use_mmvq`); ours is the row kernel already timed
+///   against MMQ.
 ///
 /// `SWARMLLM_QMATMUL_ROWS_TC=0` keeps the kernels before all of them (the
 /// vector kernel, or MMQ from its few-rows line) and `SWARMLLM_QMATMUL_ROWS_TC_K=0`
@@ -1213,8 +1233,9 @@ pub fn rows_tc_products() -> usize {
 /// compiled-in PTX: nothing here touches the driver, so a captured product
 /// takes it as an uncaptured one does.
 pub fn rows_tc_takes(dtype: GgmlDType, rows: usize, n: usize, k: usize) -> bool {
-    static ON: std::sync::OnceLock<(bool, bool, bool, bool)> = std::sync::OnceLock::new();
-    let (on, q4k_on, q5k_on, q6k_on) = *ON.get_or_init(|| {
+    static ON: std::sync::OnceLock<(bool, bool, bool, bool, usize, usize)> =
+        std::sync::OnceLock::new();
+    let (on, q4k_on, q5k_on, q6k_on, k_from, k_least) = *ON.get_or_init(|| {
         let off = |value: Option<&str>| matches!(value, Some("0") | Some("off") | Some("false"));
         let on = !off(std::env::var("SWARMLLM_QMATMUL_ROWS_TC").ok().as_deref())
             && quantized_ptx_target().is_some_and(|sm| sm >= 80);
@@ -1225,15 +1246,27 @@ pub fn rows_tc_takes(dtype: GgmlDType, rows: usize, n: usize, k: usize) -> bool 
             v if off(v) => (false, false, false),
             Some(list) => (list.contains("q4k"), list.contains("q5k"), list.contains("q6k")),
         };
-        (on, on && q4, on && q5, on && q6)
+        // The fewest rows of a k-quant it takes: 2, or what the A/B names.
+        let k_from = std::env::var("SWARMLLM_QMATMUL_ROWS_TC_K_FROM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(2, |from| from.clamp(2, 24));
+        // The fewest weight rows of a Q4_K it takes: the line, or what the A/B
+        // names.
+        let k_least = std::env::var("SWARMLLM_QMATMUL_ROWS_TC_K_LEAST_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(ROWS_TC_Q4K_LEAST_WEIGHT_ROWS);
+        (on, on && q4, on && q5, on && q6, k_from, k_least)
     });
     if !on || k == 0 || k % 256 != 0 {
         return false;
     }
-    let k_quant = |type_on: bool, least: usize| type_on && (4..=24).contains(&rows) && n >= least;
+    let k_quant =
+        |type_on: bool, least: usize| type_on && (k_from..=24).contains(&rows) && n >= least;
     match dtype {
         GgmlDType::Q8_0 => (2..=8).contains(&rows),
-        GgmlDType::Q4K => k_quant(q4k_on, ROWS_TC_K_LEAST_WEIGHT_ROWS),
+        GgmlDType::Q4K => k_quant(q4k_on, k_least),
         GgmlDType::Q5K => k_quant(q5k_on, ROWS_TC_K_LEAST_WEIGHT_ROWS),
         GgmlDType::Q6K => k_quant(q6k_on, ROWS_TC_Q6K_LEAST_WEIGHT_ROWS),
         _ => false,
@@ -1282,7 +1315,7 @@ fn rows_tc_warps(groups: usize, stages: usize) -> usize {
 /// 14.0 → 8.6 (7.2), FFN gate/up 3,584 × 1,024 21.2 → 15.1 (11.7), FFN down
 /// 1,024 × 3,584 19.3 → 13.7 (11.7), the 248,320-row head 817 → 767 (725).
 ///
-/// **A Q4_K weight** (4-24 rows, 4,096+ weight rows): MMQ unpacks each tile's
+/// **A Q4_K weight** (2-24 rows, 2,048+ weight rows): MMQ unpacks each tile's
 /// nibbles and scales into shared memory before its mma and read a Qwen 3.5
 /// 9B's, a 14B's and a 27B's weights at 1.35-2.4x the time of streaming their
 /// bytes once. Here the raw blocks are staged and a nibble mask in registers
@@ -2034,7 +2067,7 @@ impl QCudaStorage {
             [b, _k] => *b,
             _ => usize::MAX,
         };
-        // SwarmLLM patch: 2-8 rows of a Q8_0 weight and 4-24 of a large Q4_K,
+        // SwarmLLM patch: 2-8 rows of a Q8_0 weight and 2-24 of a large Q4_K,
         // Q5_K or Q6_K one go to the tensor-core row kernels ([`rows_tc_takes`]),
         // ahead of both the vector kernel and MMQ. The 16-byte alignment is
         // the kernels' cp.async (Q6_K's windows are aligned off the start).

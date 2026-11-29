@@ -5048,6 +5048,31 @@ speculative checks.
 - Not covered: Q6_K (210-byte blocks: a stage of one superblock is not 16-byte aligned), 25+ rows, and the 1,024-row
   weights.
 
+**From 2 rows, not 4 (2026-11-30).** The line was 4 because the kernel replaced MMQ where MMQ ran, so 2-3 rows of a
+k-quant stayed on the vector kernel (`mul_mat_vec_q4_K_q8_1_cuda2/3`, a 2024 copy of llama.cpp's `mmvq`, which
+re-unpacks each block for every row) and were never timed against it. A 7B's check cost more at 3 rows than at 8. The
+kernel already pads any count to its 8-row width, so 2-3 rows needed only the line moved. Same binary,
+`SWARMLLM_QMATMUL_ROWS_TC_K_FROM=4` the other arm, ABBA, graphs on, RTX 3070, prompt 512, live node stopped
+(`~/swarmllm-gate/deep/merge1129/rowtc2_1130.sh`), ms a forward, new vs old: Qwen2.5-Coder-7B Q4_K_M 2 rows 15.2-15.6
+vs 16.8-17.4, 3 rows 16.3-16.5 vs 20.8; Llama 3.2 3B 2 rows 8.5-8.7 vs 8.8-8.9, 3 rows 8.8 vs 10.2-10.3; Gemma 2 2B
+3 rows 8.6-9.3 vs 10.0. 1, 4 and 8 rows level (the control). Mechanism: at 2 rows the 7B launched
+`mul_mat_q4_k_rows_tc_8` 42 times a forward (gate|up and the joined Q|K|V), as at 4 (`SWARMLLM_COUNT_KERNELS=1`).
+Its smaller weights (3,584 rows, below the 4,096 line) stay on the vector kernel at 2-3 rows and on MMQ from 4. MMQ
+launches from its own library, so its launches are not in that count (98 fewer "launches" at 4 rows than at 2).
+Prior art: llama.cpp keeps 2-8 rows on a rewritten `mmvq` tuned per card (`ggml_cuda_should_use_mmvq`). Test: the
+widths loop now starts at 2.
+
+**Q4_K weights from 2,048 rows, not 4,096 (2026-11-30).** The 4,096 line was drawn between a 1,024-row key (lost) and
+4,096+ rows (won); nothing between was timed, and the output and down projections of most mid-size models sit there
+(a 7B's 3,584 rows, a 3B's 3,072, Gemma 2 2B's 2,304), so from 4 rows they went to MMQ. Same binary,
+`SWARMLLM_QMATMUL_ROWS_TC_K_LEAST_ROWS=4096` the other arm, ABBA, graphs on, prompt 512, RTX 3070
+(`~/swarmllm-gate/deep/merge1129/rowtc3_1130.sh`), ms a forward, new vs old: Qwen2.5-Coder-7B 3 rows 15.2-15.4 vs
+16.3-16.5, 4 rows 15.2-15.3 vs 16.5-16.6, 8 rows 16.1-16.4 vs 17.2-17.6, 16 rows 19.6-20.1 vs 20.5-20.6; Llama 3.2 3B 4
+rows 8.6-8.7 vs 9.3-9.4, 8 rows 9.0-9.1 vs 9.6-9.8, 16 rows 11.3-11.5 vs 12.0; Gemma 2 2B 4 rows 8.4 vs 8.8-9.0, 8 rows
+8.4-9.0 vs 9.4, 16 rows 11.6-11.7 vs 12.1. 1 row, 2 rows (3B 8.6-8.7 vs 8.3-8.6, Gemma 8.5 vs 8.1-8.6: within the
+spread) and prompts (cuBLAS from 64 rows) level. Mechanism: the 7B's 4-row forward launched `mul_mat_q4_k_rows_tc_8` 98
+times against 42. Q5_K keeps 4,096: no Q5_K model was in the rig, and at 1,024 rows it had not gained.
+
 ### Q5_K on the same kernel (2026-11-24)
 
 **Why it matters.** A Q4_K_M file stores a FUSED QKV as Q5_K (llama.cpp's quantizer rule for `attn_qkv`): a Qwen 3.5's
@@ -5194,7 +5219,7 @@ table could keep the 6-9% at 4-16 rows (unbuilt). Next on it: the stall reasons 
 
 From the rules file (moved 2026-11-29):
 
-**2-8 rows of a Q8_0 weight, and 4-24 of a Q4_K or Q5_K weight of ≥ 4,096 rows (`ROWS_TC_K_LEAST_WEIGHT_ROWS`) or a Q6_K one of ≥ 2,048 (`ROWS_TC_Q6K_LEAST_WEIGHT_ROWS`), with K % 256 == 0 go AHEAD of both to `mul_mat_via_rows_tc`** (2026-11-24; `rows_tc_takes(dtype, rows, n, k)` the one rule, pure — a capture asks it too). Q8_0: 16 weight rows a block, ≤ 3 warps splitting K added in warp order (`rows_tc_warps`, from the shape only). Q4_K / Q5_K / Q6_K: 64 rows a block, four warps at the SAME K sharing one staged activation (`quantize_q8_1_rows_k`, llama.cpp's q8_1 "DS4": (d, Σx) — one layout for all three, so they share it), widths 8/16/24 whose rows' bits do not depend on the width; Q4_K / Q5_K one device function (`swarm_k_rows_tc<NT, Q5>`), Q6_K its own (`swarm_q6k_rows_tc<NT>`: 210-byte blocks staged as the 16-byte-aligned 224-byte windows covering them — the last row's reaches ≤ 14 bytes into the buffer's padding, so **a quantized card buffer keeps its `MATRIX_ROW_PADDING`** — two stages, the next issued under this one's arithmetic). Q4_K / Q5_K run three stages at 8-16 rows and, at 17-24, two with the next issued early (three were one block a multiprocessor for Q5_K); no launch asks past 48 KB of shared memory, so none raises a limit (`mul_mat_k_quant_via_rows_tc` refuses a layout past it). No fixup — the same bits every launch. A `forward_shared` group keeps one activation per layout (`SHARED_Q8`). ⛔ Never launched from a PTX below sm_80 (`__trap()` there; `quantized_ptx_target`). A/B `SWARMLLM_QMATMUL_ROWS_TC=0` (all), `SWARMLLM_QMATMUL_ROWS_TC_K=0` (the k-quants), `=q4k` / `=q5k` / `=q6k` or a list (`q4k,q5k`: those alone); `rows_tc_products()` proves it fired.
+**2-8 rows of a Q8_0 weight, and 2-24 (4-24 until 2026-11-30) of a Q4_K weight of ≥ 2,048 rows (`ROWS_TC_Q4K_LEAST_WEIGHT_ROWS`; 4,096 until 2026-11-30), a Q5_K one of ≥ 4,096 (`ROWS_TC_K_LEAST_WEIGHT_ROWS`) or a Q6_K one of ≥ 2,048 (`ROWS_TC_Q6K_LEAST_WEIGHT_ROWS`), with K % 256 == 0 go AHEAD of both to `mul_mat_via_rows_tc`** (2026-11-24; `rows_tc_takes(dtype, rows, n, k)` the one rule, pure — a capture asks it too). Q8_0: 16 weight rows a block, ≤ 3 warps splitting K added in warp order (`rows_tc_warps`, from the shape only). Q4_K / Q5_K / Q6_K: 64 rows a block, four warps at the SAME K sharing one staged activation (`quantize_q8_1_rows_k`, llama.cpp's q8_1 "DS4": (d, Σx) — one layout for all three, so they share it), widths 8/16/24 whose rows' bits do not depend on the width; Q4_K / Q5_K one device function (`swarm_k_rows_tc<NT, Q5>`), Q6_K its own (`swarm_q6k_rows_tc<NT>`: 210-byte blocks staged as the 16-byte-aligned 224-byte windows covering them — the last row's reaches ≤ 14 bytes into the buffer's padding, so **a quantized card buffer keeps its `MATRIX_ROW_PADDING`** — two stages, the next issued under this one's arithmetic). Q4_K / Q5_K run three stages at 8-16 rows and, at 17-24, two with the next issued early (three were one block a multiprocessor for Q5_K); no launch asks past 48 KB of shared memory, so none raises a limit (`mul_mat_k_quant_via_rows_tc` refuses a layout past it). No fixup — the same bits every launch. A `forward_shared` group keeps one activation per layout (`SHARED_Q8`). ⛔ Never launched from a PTX below sm_80 (`__trap()` there; `quantized_ptx_target`). A/B `SWARMLLM_QMATMUL_ROWS_TC=0` (all), `SWARMLLM_QMATMUL_ROWS_TC_K=0` (the k-quants), `=q4k` / `=q5k` / `=q6k` or a list (`q4k,q5k`: those alone), `SWARMLLM_QMATMUL_ROWS_TC_K_FROM=4` (a k-quant's 2-3 rows back on the vector kernel), `SWARMLLM_QMATMUL_ROWS_TC_K_LEAST_ROWS=4096` (the Q4_K weight line where it was); `rows_tc_products()` proves it fired.
 
 **MMQ's library carries 8.6 machine code beside a lower floor** (#147, 2026-11-29; `MMQ_ALSO_FOR_CONSUMER_AMPERE`, candle-kernels `build.rs`): sm_80's tile kernels spill (Q4_K 128-wide: 255 registers + 80-byte stack vs 221, none, at sm_86/89), and RTX 30/40 cards ran them — the release read prompts ~15% slower than a local build. Never drop it; never add 12.x (above). `check_card_machine_code.sh` fails a release without it. A slower RELEASE than local build of the same code: nsys kernel sums by name, then `cuobjdump -res-usage` by arch.
 
