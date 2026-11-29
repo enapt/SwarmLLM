@@ -95,6 +95,39 @@ impl AskBudget {
     }
 }
 
+/// How often the route a question for one model would take is warmed while
+/// its owner types (#516, `pipeline::prompt_admission::warm_the_route_ahead`).
+/// The chat page asks once a model a minute already; this holds the node to the
+/// same however many pages are open, or however often a script asks `/load`,
+/// so each peer is asked once. Under the five idle minutes a worker is kept
+/// (`prune::idle_secs_of`), so an owner still typing finds a peer that gave its
+/// layers back asked again in time.
+pub(crate) const ROUTE_WARMUP_EVERY: Duration = Duration::from_secs(60);
+
+/// When this node last warmed each model's route ([`ROUTE_WARMUP_EVERY`]):
+/// spent only through [`RouteWarmups::try_start`]. Holds only models warmed
+/// within the window, each one this node holds a manifest for.
+#[derive(Default)]
+pub(crate) struct RouteWarmups {
+    started: std::sync::Mutex<HashMap<crate::types::ModelId, Instant>>,
+}
+
+impl RouteWarmups {
+    /// May `model_id`'s route be warmed now? Records the start if so; a model
+    /// last warmed [`ROUTE_WARMUP_EVERY`] ago or longer is forgotten.
+    pub(crate) fn try_start(&self, model_id: &crate::types::ModelId, now: Instant) -> bool {
+        let Ok(mut started) = self.started.lock() else {
+            return false;
+        };
+        started.retain(|_, at| now.saturating_duration_since(*at) < ROUTE_WARMUP_EVERY);
+        if started.contains_key(model_id) {
+            return false;
+        }
+        started.insert(model_id.clone(), now);
+        true
+    }
+}
+
 /// What a peer said fits when it refused a request before the pass:
 /// `layers` of the model, and what kind of count that is (`counted`).
 ///
@@ -269,6 +302,30 @@ mod tests {
             budget.windows.lock().unwrap().by_peer.len(),
             1,
             "the peers whose questions aged out are forgotten"
+        );
+    }
+
+    /// A model's route is warmed once a window however often it is asked;
+    /// another model has its own, and a window later it is warmed again with
+    /// the old start forgotten.
+    #[test]
+    fn a_models_route_is_warmed_once_a_window() {
+        let warmups = RouteWarmups::default();
+        let (a, b) = (
+            crate::types::ModelId("a".into()),
+            crate::types::ModelId("b".into()),
+        );
+        let t = Instant::now();
+        assert!(warmups.try_start(&a, t));
+        assert!(!warmups.try_start(&a, t + Duration::from_secs(1)));
+        assert!(warmups.try_start(&b, t), "another model has its own");
+        let just_inside = ROUTE_WARMUP_EVERY.saturating_sub(Duration::from_millis(1));
+        assert!(!warmups.try_start(&a, t + just_inside));
+        assert!(warmups.try_start(&a, t + ROUTE_WARMUP_EVERY));
+        assert_eq!(
+            warmups.started.lock().unwrap().len(),
+            1,
+            "a start that aged out is forgotten"
         );
     }
 }

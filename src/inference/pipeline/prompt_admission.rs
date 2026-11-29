@@ -46,6 +46,20 @@ pub(super) fn peers_to_ask(
     segments: &[PipelineSegment],
     local: &NodeId,
 ) -> Vec<(NodeId, Vec<(u32, u32)>)> {
+    let mut asks = each_peer_with_its_ranges(segments, local);
+    if let Some(first) = segments.first() {
+        asks.retain(|(node, ranges)| !(node == &first.node_id && ranges.len() == 1));
+    }
+    asks
+}
+
+/// Every peer the plan names, in plan order, each with every range it runs.
+/// A whole hand-off is one peer with the whole model's range — the range its
+/// `RemoteGenerateRequest` names, so a warm-up loads what the hand-off finds.
+fn each_peer_with_its_ranges(
+    segments: &[PipelineSegment],
+    local: &NodeId,
+) -> Vec<(NodeId, Vec<(u32, u32)>)> {
     let mut asks: Vec<(NodeId, Vec<(u32, u32)>)> = Vec::new();
     for segment in segments.iter().filter(|s| &s.node_id != local) {
         match asks.iter_mut().find(|(node, _)| node == &segment.node_id) {
@@ -53,10 +67,174 @@ pub(super) fn peers_to_ask(
             None => asks.push((segment.node_id.clone(), vec![segment.layer_range])),
         }
     }
-    if let Some(first) = segments.first() {
-        asks.retain(|(node, ranges)| !(node == &first.node_id && ranges.len() == 1));
-    }
     asks
+}
+
+/// The prompt a warm-up's question weighs: the least an ask may carry (a peer
+/// drops 0 as malformed). A peer's verdict only grows stricter with the count
+/// (`kv_cache_reservation` rounds up from `prompt_tokens + 512`), so a "no" at
+/// 1 is a "no" for any question — and its "go ahead" loads the layers.
+const WARM_UP_PROMPT_TOKENS: u32 = 1;
+
+/// What warming a question's route started (#516).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RouteWarmed {
+    /// Peers sent a question whose "go ahead" loads their ranges.
+    pub peers_asked: usize,
+    /// This node's own segments of the plan, set loading as the owner's.
+    pub ranges_here: usize,
+}
+
+impl RouteWarmed {
+    pub(crate) fn started_anything(self) -> bool {
+        self.peers_asked > 0 || self.ranges_here > 0
+    }
+}
+
+/// Warm the computers a question for `model_id` would run on, while its owner
+/// types it (#516) — the route that #424's owner load does not cover, because
+/// the model does not run whole here.
+///
+/// The plan is the dashboard's route preview (`Purpose::Preview`, no prompt,
+/// `KeepAsked::Unasked`): the scope and the swarm-use rule a question meets,
+/// no commitment booked on any peer, and no header fetched — a model whose
+/// geometry is unknown has no plan, and nothing is warmed. This node's own
+/// segments load as the owner's, through the question's spawn rules
+/// (`ModelProcessPool::load_ahead_for_the_owner`). Each peer, the pass's FIRST
+/// and a whole hand-off's included, is sent the question #263 asks before a
+/// pass (`PromptAdmissionAsk`, [`WARM_UP_PROMPT_TOKENS`]): a peer that would
+/// take the layers answers "go ahead" and loads them
+/// (`dispatch::prompt_admission::on_ask`), a peer without room refuses and
+/// loads nothing, and the answer, awaited by nobody, is dropped on arrival.
+/// Nothing new crosses the wire, and a peer's own limits hold (`AskBudget`,
+/// its work hold, two ranges at most).
+///
+/// What a wrong guess costs: one load on a peer that the next question does
+/// not use, given back after its five idle minutes — the same a question
+/// that was planned and then cancelled costs. At most once a model a minute
+/// (`RouteWarmups`, under the chat page's own minute).
+///
+/// Prior art: none found for loading on a person's intent to ask — searched
+/// 2026-11-29 for LLM serving that preloads on typing; the nearest are WarmServe
+/// (multi-model serving that prewarms instances from a PREDICTED workload) and Petals
+/// (servers keep their blocks resident, so it has no cold path to hide); on the
+/// web, Chrome's Speculation Rules and instant.page start a navigation on hover,
+/// capped — the shape taken here. Ollama's empty-request preload is #424's.
+/// A/B `SWARMLLM_ROUTE_PRELOAD=0` (a peer's own switch: `SWARMLLM_LOAD_AHEAD=0`).
+pub(crate) fn warm_the_route_ahead(
+    shared_state: &Arc<SharedState>,
+    network_tx: &mpsc::Sender<NetworkCommand>,
+    model_id: &ModelId,
+) -> RouteWarmed {
+    if !warms_the_route() {
+        return RouteWarmed::default();
+    }
+    if !shared_state
+        .route_warmups
+        .try_start(model_id, std::time::Instant::now())
+    {
+        return RouteWarmed::default();
+    }
+    let local = shared_state.identity.node_id().clone();
+    let plan = crate::inference::scheduler::PipelineScheduler::new(shared_state.clone())
+        .assemble_pipeline_for(
+            model_id,
+            &local,
+            uuid::Uuid::new_v4(),
+            crate::inference::scheduler::Purpose::Preview,
+            None,
+            crate::types::KeepAsked::Unasked,
+        );
+    let segments = match plan {
+        Ok(plan) => plan.segments,
+        Err(e) => {
+            tracing::debug!(model_id = %model_id, reason = %e, "No route to warm while the owner types");
+            return RouteWarmed::default();
+        }
+    };
+    let here: Vec<(u32, u32)> = segments
+        .iter()
+        .filter(|s| s.node_id == local)
+        .map(|s| s.layer_range)
+        .collect();
+    if !here.is_empty() {
+        let shared = shared_state.clone();
+        let model_id = model_id.clone();
+        let ranges = here.clone();
+        tokio::spawn(async move {
+            for range in ranges {
+                shared
+                    .model_process_pool
+                    .load_ahead_for_the_owner(&model_id, range)
+                    .await;
+            }
+        });
+    }
+    let peers_asked = ask_peers_to_warm(
+        shared_state,
+        network_tx,
+        model_id,
+        each_peer_with_its_ranges(&segments, &local),
+    );
+    tracing::info!(
+        model_id = %model_id,
+        segments = segments.len(),
+        ranges_here = here.len(),
+        peers_asked,
+        "DIAG: warming the route a question would take, while its owner types"
+    );
+    RouteWarmed {
+        peers_asked,
+        ranges_here: here.len(),
+    }
+}
+
+/// Send each peer that understands it a warm-up question for its ranges, over
+/// a live connection only, without waiting: a full network queue drops the
+/// question, as a dropped answer would. Returns how many were sent.
+fn ask_peers_to_warm(
+    shared_state: &SharedState,
+    network_tx: &mpsc::Sender<NetworkCommand>,
+    model_id: &ModelId,
+    peers: Vec<(NodeId, Vec<(u32, u32)>)>,
+) -> usize {
+    // One id for the warm-up; each question its own (`ask_id`), as `ask_peers`
+    // keys them. Nothing here or there is kept under either.
+    let request_id = uuid::Uuid::new_v4();
+    let mut sent = 0;
+    for (node_id, layer_ranges) in peers {
+        if !shared_state
+            .peer_advertises_feature(&node_id, swarmllm_types::node::features::PROMPT_ADMISSION)
+        {
+            continue;
+        }
+        let Some(target_peer_bytes) = shared_state.resolve_connected_peer_id_bytes(&node_id) else {
+            continue;
+        };
+        let message = SwarmMessage::PromptAdmissionAsk(PromptAdmissionAsk {
+            request_id,
+            ask_id: uuid::Uuid::new_v4(),
+            model_id: model_id.clone(),
+            layer_ranges,
+            prompt_tokens: WARM_UP_PROMPT_TOKENS,
+        });
+        let queued = network_tx.try_send(NetworkCommand::SendDirectMessage {
+            target_peer_bytes,
+            message,
+            delivery_request_id: None,
+        });
+        if queued.is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// `SWARMLLM_ROUTE_PRELOAD=0` warms nothing beyond a model run whole here, as
+/// before 2026-11-29 — the control arm for the measurement.
+fn warms_the_route() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_ROUTE_PRELOAD").map_or(true, |v| v != "0"))
 }
 
 /// How long to wait for the answers: the asked peer's own bound on its worker
@@ -367,6 +545,83 @@ mod tests {
 
         // Ours alone: nobody.
         assert!(peers_to_ask(&[segment(9, (0, 32))], &local).is_empty());
+    }
+
+    /// A warm-up reaches every peer the plan names — the one opening the pass,
+    /// which #263's question skips, and a whole hand-off's peer with the whole
+    /// range its request will name — never this node.
+    #[test]
+    fn a_warm_up_reaches_the_first_peer_and_a_whole_hand_off() {
+        let local = NodeId([9; 32]);
+        let names = |asks: Vec<(NodeId, Vec<(u32, u32)>)>| -> Vec<(u8, Vec<(u32, u32)>)> {
+            asks.into_iter().map(|(n, r)| (n.0[0], r)).collect()
+        };
+        let peer_first = [
+            segment(1, (0, 10)),
+            segment(9, (10, 20)),
+            segment(2, (20, 32)),
+        ];
+        assert_eq!(
+            names(each_peer_with_its_ranges(&peer_first, &local)),
+            vec![(1, vec![(0, 10)]), (2, vec![(20, 32)])]
+        );
+        assert_eq!(
+            names(each_peer_with_its_ranges(&[segment(1, (0, 32))], &local)),
+            vec![(1, vec![(0, 32)])],
+            "a whole hand-off"
+        );
+        assert!(each_peer_with_its_ranges(&[segment(9, (0, 32))], &local).is_empty());
+    }
+
+    /// The warm-up's question goes, without waiting, to each peer that
+    /// understands it over a live connection — every range it runs, the least
+    /// prompt an ask may carry — and to no peer that would not understand it
+    /// or is not connected.
+    #[tokio::test]
+    async fn a_warm_up_asks_each_connected_peer_that_understands_the_question() {
+        use crate::inference::pipeline::tests::{make_test_state, peer_advertising};
+        use swarmllm_types::node::features::PROMPT_ADMISSION;
+        let state = make_test_state();
+        let (b, c, d) = (NodeId([0x0b; 32]), NodeId([0x0c; 32]), NodeId([0x0d; 32]));
+        for (node, features, connected) in [
+            (&b, PROMPT_ADMISSION, true),
+            (&c, 0, true),
+            (&d, PROMPT_ADMISSION, false),
+        ] {
+            state
+                .peer_registry
+                .insert(node.clone(), peer_advertising(node, features));
+            state.peer_id_map.insert(node.clone(), vec![node.0[0]]);
+            if connected {
+                state.connected_node_ids.insert(node.clone());
+            }
+        }
+        let (tx, mut rx) = mpsc::channel::<NetworkCommand>(8);
+        let model = ModelId("m".into());
+        let sent = ask_peers_to_warm(
+            &state,
+            &tx,
+            &model,
+            vec![
+                (b.clone(), vec![(0, 10), (20, 32)]),
+                (c.clone(), vec![(10, 20)]),
+                (d.clone(), vec![(10, 20)]),
+            ],
+        );
+        assert_eq!(sent, 1);
+        let Ok(NetworkCommand::SendDirectMessage {
+            target_peer_bytes,
+            message: SwarmMessage::PromptAdmissionAsk(ask),
+            delivery_request_id: None,
+        }) = rx.try_recv()
+        else {
+            panic!("the warm-up question was not queued for the peer that understands it");
+        };
+        assert_eq!(target_peer_bytes, vec![0x0b]);
+        assert_eq!(ask.model_id, model);
+        assert_eq!(ask.layer_ranges, vec![(0, 10), (20, 32)]);
+        assert_eq!(ask.prompt_tokens, WARM_UP_PROMPT_TOKENS);
+        assert!(rx.try_recv().is_err(), "nobody else was asked");
     }
 
     /// A peer's refusal is repeated without the prefix its error type printed,

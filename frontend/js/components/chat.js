@@ -489,10 +489,11 @@
     // Load the chat's model while the owner types, so the question does not
     // wait for the load (#424): a model never loaded since its download, or
     // unloaded after five idle minutes, took 5.5-7.1 s before its first word
-    // against 0.23-0.30 s loaded. Asked at most once a minute per model and
-    // only for a model held whole here; the node decides whether a question
-    // would run it here, and loads nothing otherwise. Nothing is shown either
-    // way, so its answer is not read.
+    // against 0.23-0.30 s loaded. Asked at most once a minute per model, for
+    // a model held here or on other computers (#516: a cold computer in a
+    // split costs a question 3-12 s); the node decides what a question would
+    // run where, and warms only that. Never for a cloud provider's model.
+    // Nothing is shown either way, so its answer is not read.
     _loadAheadAt: {},
     loadAheadWhileTyping: function() {
       if (!S.inputEl || !S.inputEl.value.trim()) return;
@@ -500,7 +501,7 @@
       var model = (session && session.model) || S.currentModel;
       if (!model) return;
       var item = U.dropdownModel(model);
-      if (!item || item.group !== 'local') return;
+      if (!item || (item.group !== 'local' && item.group !== 'swarm')) return;
       var now = Date.now();
       if (now - (App.chat._loadAheadAt[model] || 0) < 60000) return;
       App.chat._loadAheadAt[model] = now;

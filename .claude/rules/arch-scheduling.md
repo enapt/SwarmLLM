@@ -271,6 +271,12 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers`, `stan
 
 → `docs/invariants/scheduling.md` § "A candidate that must first load the model is charged for it"
 
+## A question's route is warmed while its owner types (2026-11-29, #516)
+
+**`pipeline::prompt_admission::warm_the_route_ahead`** is the one warm-up beyond a model run whole here: the route preview's plan, this node's segments as the owner's, every planned peer through the existing 1-token `PromptAdmissionAsk`. A/B `SWARMLLM_ROUTE_PRELOAD=0`.
+
+→ `docs/invariants/memory.md` § "A split's peers are asked about room before the pass too" (**The same question warms a route**)
+
 ## The units decide whether a forward is a prefill, not the byte count
 
 **`inference::pipeline::local::PipelineExecutor::forward_is_prefill(activation_bytes, units)`** is the single answer to "is this forward doing a prefill?"; `SegmentBudget::is_prefill()` carries it.

@@ -1144,6 +1144,11 @@ pub struct SharedState {
     /// ask's handler; past it a question is answered "go ahead" unweighed.
     pub(crate) prompt_ask_budget: prompt_admission::AskBudget,
 
+    /// When each model's route was last warmed while its owner typed (#516):
+    /// spent only by `pipeline::prompt_admission::warm_the_route_ahead`
+    /// through `RouteWarmups::try_start`.
+    pub(crate) route_warmups: prompt_admission::RouteWarmups,
+
     /// The next-hop dials peers' chained forwards have made this node ask for
     /// lately, per sending peer and in all: spent ONLY by
     /// `dispatch::layer_forward::dial_next_hop` (its own limits). A dial with
@@ -1905,6 +1910,7 @@ impl SharedState {
             peer_prompt_refusals: DashMap::new(),
             pending_prompt_admissions: DashMap::new(),
             prompt_ask_budget: prompt_admission::AskBudget::default(),
+            route_warmups: prompt_admission::RouteWarmups::default(),
             next_hop_dial_budget: prompt_admission::AskBudget::default(),
             requester_guesses: Arc::default(),
             request_peers: dashmap::DashMap::new(),

@@ -435,8 +435,18 @@
 #          for the front, and A's DIAG lines read B's forwards as fast as the
 #          back's. Control arm: ENV_B="SWARMLLM_GROWTH_ACROSS_HELD_RANGE=split"
 #          (B splits the front beside the back it keeps).
+#   typing FUTURE_WORK #516: split's topology on the processor (A part 0, B the
+#          rest; SHARDS_A=none: A the header only, every request handed to B
+#          whole). A is asked `POST /api/admin/models/<id>/load`, as the chat box
+#          asks while its owner types, then TYPING_SECS later (default 25) one
+#          greedy question; its wall time is the cold load the typing hid or did
+#          not. Pair with ENV_A/ENV_B=SWARMLLM_FAULT_LOAD_DELAY_SECS=20 so every
+#          load is long enough to see. PASS (the warm-up arm) = A logged
+#          "warming the route", B "loading the layers a peer's split will send
+#          here" BEFORE the question, and the reply is 200. Control arm:
+#          ENV_A="SWARMLLM_ROUTE_PRELOAD=0 …" (/load answers not_here, no warm-up).
 #
-# usage: split_rig.sh split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|owntiming|holdings|givesway|slices|overlap <binary> [<binary for B>]
+# usage: split_rig.sh split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|owntiming|holdings|givesway|slices|overlap|typing <binary> [<binary for B>]
 #   MODEL      model id (default: tinyllama for split, llama-3.2-3b for kill
 #              and failover)
 #   SHARDS_A   shard indices A holds, comma-separated (default 0; kill: 0,LAST;
@@ -518,7 +528,7 @@ rig_addr() {
 MODE="${1:?usage: split_rig.sh split|kill|failover|context|repeat|fetch|cache|remote|mixed|softunload <binary> [<binary for B>]}"
 BIN_A="${2:?binary}"
 BIN_B="${3:-$BIN_A}"
-case "$MODE" in split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|handoffcache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|refusechain|killchain|owntiming|holdings|retract|givesway|slices|overlap) ;; *) echo "mode must be split, reasoning, kill, failover, failover_mid, context, whole, continue, repeat, fetch, cache, handoffcache, splitcache, remote, mixed, disputed, spliced, disconnect, softunload, layerprice, keep, route, latekv, peerkv, backtoback, peerload, refusepiece, refusechain, killchain, owntiming, holdings, retract, givesway, slices or overlap"; exit 2 ;; esac
+case "$MODE" in split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|handoffcache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|refusechain|killchain|owntiming|holdings|retract|givesway|slices|overlap|typing) ;; *) echo "mode must be split, reasoning, kill, failover, failover_mid, context, whole, continue, repeat, fetch, cache, handoffcache, splitcache, remote, mixed, disputed, spliced, disconnect, softunload, layerprice, keep, route, latekv, peerkv, backtoback, peerload, refusepiece, refusechain, killchain, owntiming, holdings, retract, givesway, slices, overlap or typing"; exit 2 ;; esac
 # refusechain is remote's topology with one fault on C (#305).
 REFUSECHAIN=""; KILLCHAIN=""
 if [ "$MODE" = killchain ]; then
@@ -539,7 +549,7 @@ fi
 [ -x "$BIN_A" ] && [ -x "$BIN_B" ] || { echo "binary not executable"; exit 2; }
 if [ "$MODE" = reasoning ]; then
   MODEL="${MODEL:-qwen3-1.7b-q8-0}"
-elif [ "$MODE" = split ] || [ "$MODE" = mixed ] || [ "$MODE" = disputed ] || [ "$MODE" = spliced ] || [ "$MODE" = disconnect ] || [ "$MODE" = keep ] || [ "$MODE" = route ] || [ "$MODE" = owntiming ] || [ "$MODE" = holdings ] || [ "$MODE" = retract ] || [ "$MODE" = slices ]; then
+elif [ "$MODE" = split ] || [ "$MODE" = mixed ] || [ "$MODE" = disputed ] || [ "$MODE" = spliced ] || [ "$MODE" = disconnect ] || [ "$MODE" = keep ] || [ "$MODE" = route ] || [ "$MODE" = owntiming ] || [ "$MODE" = holdings ] || [ "$MODE" = retract ] || [ "$MODE" = slices ] || [ "$MODE" = typing ]; then
   MODEL="${MODEL:-tinyllama-1.1b-chat-v1.0.q4-k-m}"
 elif [ "$MODE" = cache ] || [ "$MODE" = handoffcache ]; then
   MODEL="${MODEL:-qwen2.5-0.5b-instruct-fp16}"
@@ -569,7 +579,7 @@ if [ "$MODE" = slices ]; then
   SHARDS_B="${SHARDS_B:-$(echo "$SHARDS" | paste -sd,)}"
   GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"
 fi
-if [ "$MODE" = split ] || [ "$MODE" = repeat ] || [ "$MODE" = disconnect ] || [ "$MODE" = keep ] || [ "$MODE" = route ] || [ "$MODE" = owntiming ] || [ "$MODE" = reasoning ] || [ "$MODE" = holdings ] || [ "$MODE" = retract ]; then
+if [ "$MODE" = split ] || [ "$MODE" = repeat ] || [ "$MODE" = disconnect ] || [ "$MODE" = keep ] || [ "$MODE" = route ] || [ "$MODE" = owntiming ] || [ "$MODE" = reasoning ] || [ "$MODE" = holdings ] || [ "$MODE" = retract ] || [ "$MODE" = typing ]; then
   SHARDS_A="${SHARDS_A:-0}"
   SHARDS_B="${SHARDS_B:-$(echo "$SHARDS" | grep -vxF -f <(echo "$SHARDS_A" | tr ',' '\n') | paste -sd,)}"
   # SHARDS_A=none: A holds the header only and B every part, so each request is
@@ -579,6 +589,7 @@ if [ "$MODE" = split ] || [ "$MODE" = repeat ] || [ "$MODE" = disconnect ] || [ 
   [ "$MODE" = repeat ] && { GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"; }
   [ "$MODE" = holdings ] && { GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"; }
   [ "$MODE" = retract ] && { GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"; }
+  [ "$MODE" = typing ] && { GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"; }
   [ "$MODE" = disconnect ] && { GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"; }
   [ "$MODE" = keep ] && { GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"; }
   [ "$MODE" = reasoning ] && { GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"; }
@@ -1131,6 +1142,41 @@ try:
 except Exception: c="ERR "+raw[:300]
 print(json.dumps({"status":status,"route":hdr("x-swarm-route"),"segments":hdr("x-swarm-segments"),"content":c}))' "$OUT/$3.hdr" "$OUT/$3.body"
 }
+
+if [ "$MODE" = typing ]; then
+  Q="What is the capital of France? Answer in one sentence."
+  # As the chat box: the first keystroke asks /load, the question follows.
+  LOADED=$(curl -s -m 10 -X POST -H "Authorization: Bearer $KA" "localhost:8900/api/admin/models/$MODEL/load")
+  echo "typing: /load answered $LOADED"
+  sleep "${TYPING_SECS:-25}"
+  T0=$(date +%s.%N)
+  ask "$Q" 24 typed | tee "$OUT/typing.jsonl" | cut -c1-200
+  T1=$(date +%s.%N)
+  python3 - "$BASE/A/node.log" "$BASE/B/node.log" "$OUT/typing.jsonl" "$T0" "$T1" "${ENV_A:-}" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+a_log, b_log = (open(p, errors="replace").read().splitlines() for p in sys.argv[1:3])
+reply = json.loads(open(sys.argv[3]).read().splitlines()[-1])
+t0, t1 = float(sys.argv[4]), float(sys.argv[5])
+def at(l):
+    try:
+        return datetime.strptime(l[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+def before_ask(log, needle):
+    return sum(needle in l and (at(l) or t0) < t0 for l in log)
+warmed = before_ask(a_log, "DIAG: warming the route a question would take")
+own = before_ask(a_log, "DIAG: loading the model for the owner's next question")
+peer = before_ask(b_log, "DIAG: loading the layers a peer's split will send here")
+print(f"typing: the question took {t1 - t0:.2f} s, {reply['status']}, route {reply['route']}")
+print(f"typing: before the question — A warmed the route {warmed}x, A loaded its own layers {own}x, B loaded ahead {peer}x")
+control = "SWARMLLM_ROUTE_PRELOAD=0" in sys.argv[6]
+ok = " 200" in reply["status"] and ((warmed == 0) if control else (warmed >= 1 and peer >= 1))
+print(f"typing {'PASS' if ok else 'FAIL'} ({'control arm: expected no warm-up' if control else 'warm-up arm'})")
+sys.exit(0 if ok else 1)
+PY
+  exit $?
+fi
 
 if [ "$MODE" = holdings ]; then
   Q="What is the capital of France? Answer in one sentence."

@@ -66,7 +66,7 @@ Models (`state.models.*`):
 Root and other sub-structs:
 - `state.connected_networks` / `peers_own_versions` — written only by the network manager (`note_peers_own_version`, `forget_peers_own_version`), read by `holder_standing` / `cut_off_verdict`; never fed gossiped capability. → `docs/invariants/network.md` § "A full holder list", § "A computer two releases behind loses contact, not only use"
 - `state.local_memory_refusals`, `peer_prompt_refusals`, `planned_past_offered_memory`, `request_peers` — per-request maps; write only their `note_*` methods; released by `release_request_state`.
-- `state.pending_prompt_admissions` — keyed by `ask_id` + peer; inserted only by `ask_peers`, resolved by dispatch's authenticated arm. `prompt_ask_budget` / `next_hop_dial_budget` — `AskBudget`, spent only through `try_spend` / `try_spend_within`.
+- `state.pending_prompt_admissions` — keyed by `ask_id` + peer; inserted only by `ask_peers`, resolved by dispatch's authenticated arm. `prompt_ask_budget` / `next_hop_dial_budget` — `AskBudget`, spent only through `try_spend` / `try_spend_within`. `route_warmups` (#516) — spent only by `warm_the_route_ahead` (`RouteWarmups::try_start`).
 - `state.requester_guesses` (#318) — opened only by `handle_delegated_split`, offered to only by the authenticated `RequesterGuesses` arm; never looked up by the requester's id.
 - `state.request_owners` (#512) — written by `note_forward`, read only by the `CancelInference` arm. → `docs/invariants/network.md` § "A conversation served here is ended only by the computer that owns it"
 - `state.encrypted_pipeline_models` — never read directly; use `encrypted_pipeline_for`, write `set_prompt_privacy_choice`; guard `prompt_privacy_is_never_re_derived_from_the_per_model_map`.

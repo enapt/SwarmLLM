@@ -8839,8 +8839,15 @@ fn every_path_a_request_leaves_by_asks_its_scope() {
 /// field, `/v1/models` and the dashboard describing a model, and a PEER's
 /// request (one its caller kept on their computer never reaches this one), and
 /// the owner's load ahead of a question not yet sent (#424 — it only ever loads
-/// on this computer, and the question brings its own instruction when it comes).
+/// on this computer, and the question brings its own instruction when it comes),
+/// and the route warmed for that question (#516 — asked only by the chat box,
+/// which sends no per-request instruction; the owner's per-model "Keep on this
+/// computer" still holds it here, through `request_scope`).
 const KEEP_UNASKED_IS_THE_ANSWER: &[(&str, &str)] = &[
+    (
+        "src/inference/pipeline/prompt_admission.rs",
+        "warm_the_route_ahead",
+    ),
     ("src/api/keep_here.rs", "*"),
     ("src/api/openai/types.rs", "keep_asked"),
     ("src/api/openai/mod.rs", "another_holder_could_take_part"),

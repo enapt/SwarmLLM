@@ -6446,6 +6446,23 @@ given memory for`.
 
 From the rules file (moved 2026-11-29):
 
+**The same question warms a route while its owner types (2026-11-29, FUTURE_WORK #516).** The chat box's
+`POST /api/admin/models/{id}/load` loaded only a model run whole here (#424); a model split across computers or handed
+to one met every cold worker at the question — a slice's cold load is p50 3.4 s, p90 8 s on this laptop's log (70B
+6.4 / 11.6 s), and #263's per-request ask covers neither the pass's first peer nor a whole hand-off. Now, where the
+model does not run whole here, `pipeline::prompt_admission::warm_the_route_ahead` takes the route preview's plan
+(`Purpose::Preview`, no prompt, `KeepAsked::Unasked` — the question's scope and swarm-use rule, no header fetched, no
+commitment booked), loads this node's segments as the owner's (`load_ahead_for_the_owner`) and sends every planned
+peer, the first and a hand-off's included (`each_peer_with_its_ranges`), this question with 1 token: its "go ahead"
+loads the ranges through the peer's own `may_load_ahead`, its answer is dropped unawaited. Nothing new on the wire,
+and the asked node's bounds are unchanged; once a model a minute (`RouteWarmups`). Measured
+(`split_rig.sh typing`, TinyLlama, `RIG_NETNS=1 RIG_RTT_MS=50`, every load held 20 s on both nodes, a dev build on the
+processor, the question 25 s after `/load`, 2026-11-29 03:48-03:53Z): a split (A part 0, B the rest) answered in
+1.63 / 1.61 s against 23.30 / 23.28 s with `SWARMLLM_ROUTE_PRELOAD=0`; a whole hand-off (A the header only) 1.37 s
+against 23.01 s. Mechanism, read on the logs: A `DIAG: warming the route …` then its own `read a range ahead` and B's
+`loading the layers a peer's split will send here`, both before the question, ONE spawn per node, and the hand-off
+ran on the worker loaded `[0..22)` ahead (no growth). Every reply 200; the control arms logged none of it.
+
 `SwarmMessage::PromptAdmissionAsk` / `PromptAdmissionAnswer`, gated at the SENDER on `features::PROMPT_ADMISSION` (bit 25). The coordinator's wait is keyed `(ask_id, NodeId)` — a fresh id per QUESTION (`pending_prompt_admissions`) — and dispatch resolves only the AUTHENTICATED sender's key (`resolve_connected_peer_id_bytes`). The asked node drops a malformed ask (`ask_is_well_formed`), answers a metered hold with `Refused`, rations weighing (`AskBudget`: 12/min per peer, 60/min in all) and weighs under a FRESH correlation id (`weigh_peer_prompt`): anything keyed or held by a request id is a peer's lever on a live request; the question may NAME it only to leave its own caches out (`IpcAdmitPrompt::weighs_for`, #448). A refusal is ONE class (`ServiceUnavailable`), told the caller in OUR words (`PeerRefusal::in_our_words`, #483 (b) E) — the peer's own (`peer_words`) only to the log; a missing answer is "go ahead". `Refused::counted` (`#[serde(default)]`) says what `layers_that_fit` counts; a NEW `LayersCounted` variant needs a feature bit. Worker side: `arch-worker-memory.md`.
 
 ## A cache is charged to the memory it lives in (2026-10-13, FUTURE_WORK #262)

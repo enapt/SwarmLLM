@@ -277,9 +277,12 @@ pub(crate) enum LoadAhead {
     Loading,
     /// The model's worker already holds what a question would run.
     Held,
-    /// A question would not run it whole here — the router decides where,
-    /// so nothing is loaded on a guess.
+    /// A question would not run it whole here, and no route to warm was
+    /// started: none planned, or one warmed within the last minute.
     NotHere,
+    /// A question would not run it whole here, and the route it would take
+    /// now is warming (#516): this node's segments loading, its peers asked.
+    Route,
 }
 
 impl LoadAhead {
@@ -288,6 +291,7 @@ impl LoadAhead {
             Self::Loading => "loading",
             Self::Held => "held",
             Self::NotHere => "not_here",
+            Self::Route => "warming_route",
         }
     }
 }
@@ -308,8 +312,11 @@ impl LoadAhead {
 /// fast path's own predicate) has its range (`get_split_model_meta`, the range
 /// that path runs) loaded — through the question's spawn rules, as the
 /// owner's (`ModelProcessPool::load_ahead_for_the_owner`). Elsewhere the
-/// router chooses at the question, so nothing is loaded on a guess. Answers
-/// at once; the load runs on its own task, and the idle unload still applies.
+/// route the router would plan now — the dashboard's route preview — is
+/// warmed (#516, `prompt_admission::warm_the_route_ahead`): this node's
+/// segments load as the owner's, and each peer the plan names is asked the
+/// question whose "go ahead" loads its layers. Answers at once; the loads run
+/// on their own, and the idle unload still applies.
 pub async fn load_model(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
@@ -321,10 +328,23 @@ pub async fn load_model(
     if shared.model_registry.get_manifest(&mid).is_none() {
         return Err(ApiError(crate::error::SwarmError::ModelNotAvailable(mid)));
     }
-    let outcome = load_ahead_for_the_owner(shared, &mid);
+    let mut outcome = load_ahead_for_the_owner(shared, &mid);
+    let mut peers_asked = 0;
+    if outcome == LoadAhead::NotHere {
+        if let Some(network_tx) = state.network_tx.as_ref() {
+            let warmed = crate::inference::pipeline::prompt_admission::warm_the_route_ahead(
+                shared, network_tx, &mid,
+            );
+            if warmed.started_anything() {
+                outcome = LoadAhead::Route;
+                peers_asked = warmed.peers_asked;
+            }
+        }
+    }
     Ok(Json(serde_json::json!({
         "status": outcome.as_str(),
         "model_id": resolved,
+        "peers_asked": peers_asked,
     })))
 }
 
