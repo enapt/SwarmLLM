@@ -6286,6 +6286,39 @@ From the rules file (moved 2026-11-29):
 
 - **Qwen 3.5's recurrent layers read a WHOLE tree of ≤ `SsmState::MOST_ROWS_KEPT` rows** (#437): each row's convolution up its own line (`DeltaNetWeights::causal_conv_along`), its delta rule from its PARENT's state (`delta_rule_cpu` / `delta_rule`'s `tree`), parents read once off the visibility (`qwen35::tree_parents_now` ← `RowVisibility::parents`; a pure chain is a step); on a card ONE launch each (`ssm_conv_silu_tree_f32_k4`, bit for bit `causal_conv_along`; `delta_rule_tree_f32_d*`, a row re-walks its line only where its parent is not the row before), parents copied once a step (`qwen35::TreeLines`). The tree's end is no history: `SsmState::mark_branched` refuses every read on until the verdict's take-back into the in-place path (the replay). A tree check that does not flow is never captured. Test `a_tree_checks_rows_are_their_lines_read_alone`. **A tree that FLOWS** across forwards reads from a checkpoint at the coordinator's walk (`qwen35::FlowRows`, the walk REQUIRED in `with_draft_tree`; on a card `delta_rule_flow_f32_d*`, lines past 32); a forward failed part-way is put back where it began (`SsmState::flow_begun`). **Its rows' inputs sit in a STORE a kind, each written once in place** (`FlowRows::put` after `make_room`; a forward's rows go first into the slots no kept row held when it BEGAN — `FlowRows::note_begun` / `new_slots`, never one its own walk left: the rollback copy shares the store — on a card in one launch a kind through the lines' table's tail, `cuda::put_rows`, A/B `SWARMLLM_FLOW_SLOTS=compacted`; past them the kept rows move to a larger store in ONE gather a kind, A/B `SWARMLLM_FLOW_GROWTH=copied`), on a card the convolution and delta rule read each kind's store IN PLACE through the lines' slot table (`qwen35::SlotTable` from `rows_the_lines_read`, every slot checked below the store's rows on the host; `ssm_conv_silu_tree_stored_f32_k4`, `delta_rule_flow_stored_f32_d*`; any other path gathers them, `SlotTable::gather`; test `a_store_read_in_place_is_its_rows_gathered_bit_for_bit`), a forward's row tables uploaded ONCE while their content stands (`qwen35::rows_on`: a pageable copy drains the stream) and the walk's replay in two launches into a pair never zeroed (`qwen35::unwritten_like`: both replays write it whole; A/B `SWARMLLM_SSM_REPLAY_TARGET=zeroed`) — bookkeeping was 54-64% of a forward's launches (2026-11-22); A/B `SWARMLLM_FLOW_STORE=gathered|joined|per-layer`. **A flowing level is CAPTURED** (2026-11-23; A/B `SWARMLLM_FLOW_GRAPH=0`): what it would make outside a kernel — row tables, the walk's replay, ONE scratch pair every layer shares (written, never read), room in a full store — is made BEFORE the capture (`layers::stage_flowing_states` → `SsmState::stage_flowing_level`), its room claimed there too (`SplitModel::claim_room_for_forward`: the claim synchronizes, and a synchronize inside a capture breaks it silently, gotcha #1163), a table missed there refuses the capture (`rows_on`), and a captured level always reads its lines' rows through a table, so every level is one topology (`rows_the_lines_read`), and a staged begin keeps its pre-stage copy through the capture (`SsmState::flow_from`: replaced inside, it freed memory made outside the capture — refused, leaked, gotcha #1165); a walk on the level's own rows or the A/B arms run it the ordinary way. A full store's claim is its GROWTH (`FlowRows::rows_a_forward_may_allocate`). Test `a_captured_flowing_level_reads_as_the_ordinary_one`. On the processor compare a tree row with the tree read WHOLE, never its path as a chain (gotcha #1160). → `docs/plans/recurrent_flow.md`
 
+## A plain check of 2-8 rows reads its attention on the tree kernel (2026-11-30, #521)
+
+A speculative check that is not a tree (the local n-gram's, a chain's) is offset-causal: row `i` reads the context and
+rows `0..=i`. It went to the vendored flash kernel, which runs one block a head and no split over the cache, so a check
+of a few rows left most of the card idle — flash-decoding's case (FlashAttention-2 answers it with
+`num_splits_heuristic`; our vendored flash runs one split). A tree check of the same rows already read the tree kernel
+(`decode_attn::gqa_tree_attention_cuda`: the cache split across blocks, tiled over a half cache, the context on flash in
+runs past `PAST_FLASH_FROM`), and a chain is a tree.
+
+- **The visibility is one constant a device**: `layers::chain_visibility_on` keeps an 8-row table (row `i` sets bits
+  `0..=i` of its first word) per card, made at the first card attention call OUTSIDE a capture — every call asks, so a
+  request's prompt pass or the idle recording of check widths makes it before any check is captured — and narrowed per
+  call. An upload inside a capture would replay from a host address that is gone (gotcha #758); a capture that comes
+  first gets `None` and keeps flash.
+- **What it takes**: an offset-causal call (`k_len > q_len > 1`) of 2-`TREE_KERNEL_MOST_ROWS` rows, batch 1, no window,
+  that reached the flash arm of `run_attention_windowed` — never one `force_standard`, sinks or the decode rule sent to
+  standard. Flash reads no mask there either; the tree kernel's own scope (`card_kernel_covers`, the cache strides)
+  hands anything else back to flash. Soft cap and scale are flash's (`attn_softmax::scale_from_head_dim`).
+- **Measured** (RTX 3070, prompt 512, graphs on, ABBA ×2, min of 4, `~/swarmllm-gate/deep/chain521/chain521_1130.sh`,
+  `prefill_bench`'s width sweep), ms a check at 2/4/8 rows: Qwen2.5-0.5B Q8_0 2.7/3.0/3.5 against 3.3/3.4/3.9 on flash
+  (−18/−12/−10%); Qwen2.5-Coder-7B Q4_K_M 14.8/14.8/15.6 against 14.8/14.9/15.7 (level: its check is bound by the
+  weights, #521's evidence put attention at 0.4-0.6 ms of it). Decode level (one row never reaches the path). The
+  mechanism: the tree kernel's first call is the 20-position recording check in the tree arms, a 36-position tree in
+  the flash arms.
+- **Replies** (the daemon on the card, n-gram speculation on, temperature 0, both arms in one binary,
+  `deep/chain521/replycheck_1130.sh`, scored by `examples/score_against_reference.py`): the 7B rank 1 at every token in
+  both arms (97 and 170 tokens, identical); gemma-2-2b (soft cap) rank 1 everywhere on one prompt, and on the other the
+  tree arm left the flash arm's reply at a 0.055-logit near-tie (token 75) and scored 214/220 rank 1, six rank-2 picks
+  within 0.172 — precision, not a defect: the tree kernel keeps queries in f32 where flash rounds them to half.
+- Test `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally` (card: against standard attention under
+  the causal mask, f32 and half caches, GQA and MHA, a soft cap; counts the calls, red under the switch). A/B
+  `SWARMLLM_CHAIN_ATTN=flash`.
+
 ## A tree level's rows are ranked on the card in two launches (2026-10-22, #134 (b))
 
 **What it replaced.** After each level the drafter ranks its rows — each row's log-sum-exp and its

@@ -7195,24 +7195,6 @@ StarCoder2, inert while refused).
 
 ### Memory and admission
 
-#### #521 — A plain 2-8 row check on a card reads attention through flash, not the tree kernel a tree check uses
-`P3` · perf-local · **OPEN** — 2026-11-30 · evidence: `~/swarmllm-gate/deep/merge1129/rowcost_1129.sh` (out `rowcost/`)
-
-A speculative check of 2-8 rows that is not a tree (local n-gram, a chain) reads its attention through the vendored flash
-kernel (`cuda_decode_prefers_standard` is false past one row), one block a head and no split over the cache. A tree check
-of the same rows goes to `decode_attn::gqa_tree_attention_cuda` (split over the cache, `PastOnFlash`). The same widths as a
-heap-shaped tree (`SWARM_BENCH_SPEC_TREE=1`, graphs on, prompt 512, RTX 3070): Qwen2.5-0.5B Q8_0 2 rows 2.8 vs 3.4 ms, 8 rows
-3.6 vs 4.0; Qwen2.5-Coder-7B Q4_K_M 2 rows 16.9-17.5 vs 17.5-17.9 (0.4-0.6 ms, ~3%). So most of the 7B's 1→2 row jump is
-NOT attention; the rest was 2-3 rows of a k-quant on the old vector kernel (fixed 2026-11-30: the row kernel from 2 rows,
-`rows_tc_takes`) and MMQ for its 3,584-row weights.
-**The build**: a chain's visibility (row i sees the context and rows 0..=i) is one constant per device, so a plain check
-could read the tree kernel with no per-forward upload, which captured graphs need. Make an 8-row chain buffer at load (never inside a
-capture: an upload there replays from the host address, gotcha #758), narrow it per width, and route offset-causal
-2..=8-row forwards with no mask, window or sinks to it ahead of flash in `run_attention_windowed`, behind an A/B switch.
-Prior art: flash-decoding splits the cache for few-row queries, and FlashAttention-2 picks its number of splits by a
-heuristic for this shape (`num_splits_heuristic`); our vendored flash runs one split. Why not yet: ~3% on a 7B's
-check, and it changes what a captured check records; worth it for small models and drafters.
-
 #### #520 — A conversation's history that follows its layer to the card is not charged to the card's room
 `P3` · memory · **OPEN** — 2026-11-29 · history: #513's residual (its fix copies the history; nothing claims room for it)
 
@@ -9155,6 +9137,9 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-11-30** (#521)
+- #521 — `P3` — **A plain 2-8 row check on a card read its attention through flash, one block a head and no split over the cache, where a tree check of the same rows read the tree kernel.** Fixed: a chain is a tree — `layers::chain_visibility_on` keeps one 8-row chain table a card (made outside any capture, gotcha #758; narrowed per call) and `run_attention_windowed` sends an offset-causal 2-8 row call with no window to `decode_attn::gqa_tree_attention_cuda` ahead of flash. RTX 3070, ABBA ×2, min of 4, ms a check at 2/4/8 rows: Qwen2.5-0.5B 2.7/3.0/3.5 against 3.3/3.4/3.9; Qwen2.5-Coder-7B level (14.8/14.8/15.6 against 14.8/14.9/15.7); decode level. Test `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally`; A/B `SWARMLLM_CHAIN_ATTN=flash`. Prior art: flash-decoding's split-KV for few-row queries (FlashAttention-2 `num_splits_heuristic`), FlashInfer's packed custom mask. → `docs/invariants/inference.md` § "A plain check of 2-8 rows reads its attention on the tree kernel".
 
 **Closed 2026-11-29** (#519, #518, #515)
 - #519 — `P2` — **Flash attention for 256-wide heads in the release's 8.0 image: measured, no time to win.** A `cuobjdump -res-usage` audit of the published v0.3.318 found candle's `flash_fwd_kernel` for head dim 256 at 416 / 328 / 320 bytes of stack in the 8.0 image (the one RTX 30/40 cards run) against 152 / 120 / 120 built for 8.6. Timed on Gemma 2 2B, where every layer is 256-wide (`~/swarmllm-gate/deep/fr/kprof_gemma_1129.sh`: nsys kernel sums by name over the same two asks, a 1,812-token document then one token): flash attention 53.8 ms in the published binary, 55.6 in main's floor-8.0 build with #147's MMQ for 8.6, 55.1 in a local 8.6 build — the same. All card kernels 1,006.4 / 882.8 / 878.3 ms, MMQ 597.7 / 467.8 / 465.3: #147 takes the whole gap on this model too, 12% of its card time. Not built: the flash cell stays at the floor (its cold build is ~56 min of the release). Prior art: llama.cpp's default CUDA architectures (`ggml/src/ggml-cuda/CMakeLists.txt`) are `75-virtual 80-virtual 86-real`, plus `89-real` from CUDA 11.8.

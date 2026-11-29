@@ -46,7 +46,7 @@ Each heading is the rule; the text under it is what to do. The evidence is in `d
 
 ## Cross-feature compile checks
 
-Default-feature `cargo check` compiles no `cfg`-gated path: after changing a signature gated code calls, also run `cargo check --features llama` and `--features flash-attn --all-targets`. Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card build's `SplitModel` is `Send` not `Sync`.
+Default-feature `cargo check` compiles no `cfg`-gated path: after changing a signature gated code calls, also run `cargo check --features llama` and `--features flash-attn --all-targets` (with `CANDLE_FLASH_ATTN_CHECK_ONLY=1`, gotcha #1205). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card build's `SplitModel` is `Send` not `Sync`.
 
 ### The CUTLASS kernels live OUTSIDE `target/` (2026-08-17)
 
@@ -130,9 +130,9 @@ A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no cau
 
 ## Attention kernel choice and the query-length cliff (2026-08-23)
 
-Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offset_causal`**, **`layers::cuda_decode_prefers_standard`**, **`layers::grouping_applies`**, **`cpu_pools::DECODE_SHAPED_MAX_TOKENS`**. A GQA call too big for one pass is blocked over query positions, never `repeat_kv`.
+Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offset_causal`**, **`layers::cuda_decode_prefers_standard`**, **`layers::grouping_applies`**, **`cpu_pools::DECODE_SHAPED_MAX_TOKENS`**. A GQA call too big for one pass is blocked over query positions, never `repeat_kv`. A plain 2-8 row card check reads the tree kernel through **`layers::chain_visibility_on`** (A/B `SWARMLLM_CHAIN_ATTN=flash`).
 
-→ `docs/invariants/inference.md` § "Attention kernel choice and the query-length cliff"
+→ `docs/invariants/inference.md` § "Attention kernel choice and the query-length cliff", § "A plain check of 2-8 rows reads its attention on the tree kernel"
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (2026-10-19, #179)
 
