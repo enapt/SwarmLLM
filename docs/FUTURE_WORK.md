@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #522**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #523**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3981,6 +3981,48 @@ card holds most of the model (the 9B's 30.4 against 20.9). The
 per-round rule (`best_gamma_beside_a_step_per_round`) sets the block aside where a processor draft
 costs more than it writes — read its share there.
 
+#### #522 — A card that idled ~2 s reads the next prompt ~20% slower: its clocks drop, in every program
+`P3` · perf-local · **OPEN — measured, not built** — 2026-11-30
+
+**Measured 2026-11-30.** Setup: `~/swarmllm-gate/deep/fr/gap_ab_1130/`, RTX 3070 Laptop, Qwen2.5-Coder-7B Q4_K_M
+whole on the card. Each ask is a 1,792-token document opened with its own nonce, for one token, after one warm-up.
+Gaps alternate 0.3 / 2.5 s (ABBA twice), with `nvidia-smi` read every 100 ms.
+
+**The clock.** The SM clock holds 1,755 MHz for ~1.9 s of idle, then reads 300-390 MHz. An ask arriving after that
+drop runs at 1,290-1,395 MHz and reaches 1,755 only as it ends.
+
+**The cost, ~190 ms, the same in both programs:**
+
+| Gap before the ask | Ours | llama.cpp's server (`-fa on`, no prompt cache) |
+|---|---|---|
+| 0.3 s | 0.79-0.80 s | 0.85-0.86 s (its own prompt timing 722-737 ms) |
+| 2.5 s | 0.96-1.00 s | 1.03-1.08 s (900-957 ms) |
+
+Six traced asks (`deep/fr/kprof_repeat_1130/`, nsys) agree. Every ask ran the same 3,213 kernels with the same MMQ
+launch configurations. MMQ took 571 ms on the second ask and 751-761 ms on the third to sixth, each sent ~2 s after
+the last.
+
+**Who meets it.** An agent's loop does: a tool result comes back 1-5 s after a reply (Claude Code through
+`/v1/messages`). A chat follow-up meets it only if typed fast.
+
+**Lever.** Let a whole-model reply's last step start a `clock_hold::ClockHold` for a few seconds. Today only a
+split's steps start one (`starts_a_hold`, `HOLD_FOR` 1 s); 2 ms pieces at half the time held this card at 1,755 MHz.
+
+**Its costs.**
+- The card's power for those seconds, after every reply: heat on a laptop that has already paced for heat, and
+  battery.
+- Another process sharing the card is time-sliced against the pieces (#489). The hold already pauses while one of
+  ours works.
+
+**Before building:**
+- the same rig, holding 3 s against none, with asks at 0.3, 2.5 and 5 s;
+- the power the card draws while it holds;
+- a rule for battery and heat (`pace::work_ahead_may_run`).
+
+**Prior art** (#487's research, `clock_hold.rs`): NVIDIA's forum answers "first batch after idle is much slower"
+with locked clocks (`nvidia-smi -lgc`), which need administrator rights no node has; the user-space answer is
+filler work. llama.cpp's server pays the same ~190 ms (above).
+
 #### #147 — Prompt reading on the card: the smaller items left after f16 accumulation
 `P3` · perf-local · **PARTIAL — 2026-11-29: the release read prompts ~15% slower than a local build (MMQ at sm_80 spilled; fixed in the build) — at parity with llama.cpp's flash prompt pass on a local build** — 2026-10-09 · history: archive row #147 and § "Prompt reading on the card (#147, 2026-09-29)"
 
@@ -4063,6 +4105,39 @@ bullet "MMQ carries 8.6 machine code beside a lower floor"); checked on a build 
 1.65 ms, `ttft4_1129.sh` / `kprof4_1129.sh`). What this item still owns is the compute against llama.cpp's flash prompt pass, at parity or better on a
 local build (2,380 tok/s through the API vs `llama-bench`'s 2,220-2,443); the README's card-reading row is
 re-measured on the first release that carries the fix.
+
+**Kernel by kernel against llama.cpp, 2026-11-30** (nsys, card time a read). Setup: one read of the 1,812-token
+document, `~/swarmllm-gate/deep/fr/kprof_vsllama_1130/`, the `sum.py` classes.
+
+| Class | Ours | llama.cpp |
+|---|---|---|
+| MMQ | 577 ms | 531 ms |
+| `silu_mul` (llama.cpp's swiglu) | 45.9 | 27.8 |
+| `ucopy_f32` | 13.3 | none |
+| `heads_first` (llama.cpp's rope) | 11.6 | 5.7 |
+| flash | 21.7 | 29.6 |
+| quantize | 14.3 | 26.5 |
+| **Total** | **~715** | **~650** |
+
+The MMQ difference is the card's clock, not the kernel. Ours ran its traced ask 2 s after the previous one, while
+`llama-bench` reads back to back, and #522 measured this card's clock dropping after ~1.9 s of idle.
+
+Nor is it the tile choice. Ours keeps llama.cpp's rule (`swarm_mmq_switch_J`), and every chunk takes `mmq_x` 128: the
+chunks are 512, 512, 512 and 255 positions (`DIAG: KV cache growth during a prompt chunk`).
+
+**Asked the same way, ours answers first.** Through one client and the same nonce asks (#522's rig), ours answers in
+0.79-0.80 s against llama.cpp's server's 0.85-0.86 after a 0.3 s gap, and 0.96-1.00 against 1.03-1.08 after 2.5 s.
+The README's card row is now server against server (`vs_llamacpp.sh`'s `llama_server` arm).
+
+**`silu_mul` was a division, now fixed (2026-11-30).** At full clock our joined gate|up's SiLU took 43.7 ms a read
+against llama.cpp's 27.8: `silu_mul_rows_f32` found each element's row by a 64-bit division. Indexed by its grid it
+runs at a plain copy's speed: 125 against 173 µs a call in a 7B prompt pass, and +1.2% on a 2,048-token read
+(A/B `SWARMLLM_SILU_ROWS=divided`; `docs/invariants/inference.md` § "Q|K|V and gate|up are ONE weight").
+
+**What this item still owns:**
+- the `ucopy_f32` around attention, ~13-16 ms a read. It is the transpose before the cast to f16; a cast that
+  reads the strided view would save the copy's round trip.
+- against it, our cheaper quantize and attention.
 
 #### #258 — One long prompt in about ten pauses ~0.7 s in a single middle chunk on the card
 `P3` · perf-local · **OPEN** — 2026-10-13 · history: none (seen while measuring #257)

@@ -2294,6 +2294,31 @@ it in FFN up + gate) and the commit kept gate|up apart on the processor; the thr
 llama.cpp keeps gate and up apart on every backend; at 4 threads a processor's decode is memory-bound, so the join's
 gain there is the saved quantization and dispatch, ~2-3%.
 
+**The shares' SiLU kernel takes its row from the grid, not a division (2026-11-30).** `silu_mul_rows_f32` first found
+each element's row as `i / width` over `size_t`. A card has no integer divider, so that is dozens of instructions an
+element, and the pass ran well under the card's bandwidth.
+
+- **Traced in a prompt pass** (nsys, the 7B's 512-row chunks): 515 µs a call, 43.7 ms a 1,812-token read at full
+  clock, against llama.cpp's swiglu at 27.8 ms.
+- **Microbench** (`~/swarmllm-gate/deep/silu1130/silubench.cu`, 512 × 18,944 out of a joined `[512, 37,888]` product,
+  min of 30, three rounds): divided 399-467 µs, a 32-bit division 380-437, grid-indexed 325-332. A plain copy of the
+  same bytes takes 326-327, so the grid-indexed kernel is at the floor. Its bits are identical to the divided one's;
+  fast math (`__expf`, `__fdividef`) buys nothing more and changes 4.2 million of 9.7 million values.
+- **The kernel now** runs a grid row per tensor row (striding past 65,535) and 256 columns a block
+  (`fast_math::rows_grid`). It evaluates the same expression, so it stays bit-identical to candle's composed path.
+- **A/B:** `SWARMLLM_SILU_ROWS=divided`. Measured with `~/swarmllm-gate/deep/silu1130/silu_1130.sh`:
+  `prefill_bench`, a 2,048-token prompt read as four 512-row chunks, best of 5, the two kernels alternating
+  (ABBA twice), live node stopped.
+  - **Qwen2.5-Coder-7B:** 2,433-2,458 tok/s against 2,404-2,426 divided, about +1.2%. One further grid-indexed arm
+    read 2,135; its decode was slow too (16.5-17.7 against 14.4-15.9 ms a token), and decode never runs this
+    kernel, so that was the card's state.
+  - **Qwen2.5-0.5B:** inside its noise (27.4-29.4K tok/s both).
+  - **Mechanism** (one trace an arm, the same 588 calls): the kernel's own time is 73.3 ms against 101.8, 125 µs
+    a call against 173.
+- **Test:** `cuda_silu_mul_is_bit_identical_to_the_composed_path`, which gained 70,000 rows to cover the stride.
+- **Prior art:** PyTorch's elementwise kernels never divide in hardware (`IntDivider`, a multiply-high);
+  llama.cpp's `unary_gated_op_kernel` divides in int64 but is built with `-use_fast_math`.
+
 **Tests**: `joining_the_projections_that_read_one_activation_keeps_every_output_bit_for_bit` (processor),
 `a_joined_layer_on_the_card_reads_its_shares_in_place_bit_for_bit` (card: 1, 5 and 24 rows),
 `projections_that_cannot_be_one_weight_are_kept_apart`, `a_joined_groups_whole_product_is_charged_once`,

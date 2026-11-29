@@ -64,7 +64,40 @@ extern "C" __global__ void silu_mul_f32(
 // (`layers::merge_projections_sharing_an_input`); reading them in place saves
 // copying each out (llama.cpp's `ggml_swiglu_split` reads two `ggml_view_2d`s
 // the same way). The same expression as `silu_mul_f32`, so bit-identical to it.
+//
+// The grid's `y` is the row (striding past 65,535) and its `x` the column, so
+// no index is divided. The first version found each element's row as
+// `i / width`; a card has no integer divider, so that 64-bit division was
+// dozens of instructions an element and held this memory-bound pass well under
+// the card's bandwidth: on a 7B's 512-row chunk 399-467 us against 325-332
+// indexed by the grid, a plain copy of the same bytes 326 (2026-11-30,
+// `docs/invariants/inference.md` § "Q|K|V and gate|up are ONE weight"). PyTorch's elementwise kernels
+// never divide in hardware either (`IntDivider`), and llama.cpp's
+// `rms_norm_f32` runs a block a row. Launched by `fast_math::rows_grid`.
 extern "C" __global__ void silu_mul_rows_f32(
+    const size_t rows,
+    const size_t width,
+    const float *gate,
+    const size_t gate_stride,
+    const float *up,
+    const size_t up_stride,
+    float *out
+) {
+    for (size_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const float *gate_row = gate + r * gate_stride;
+        const float *up_row = up + r * up_stride;
+        float *out_row = out + r * width;
+        for (size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x; c < width;
+             c += (size_t)blockDim.x * gridDim.x) {
+            const float g = gate_row[c];
+            out_row[c] = (g / (1.0f + expf(-g))) * up_row[c];
+        }
+    }
+}
+
+// The first `silu_mul_rows_f32`, an element's row found as `i / width`: kept
+// only for its A/B (`SWARMLLM_SILU_ROWS=divided`, `fast_math::silu_rows_divided`).
+extern "C" __global__ void silu_mul_rows_divided_f32(
     const size_t rows,
     const size_t width,
     const float *gate,

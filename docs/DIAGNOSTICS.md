@@ -3206,6 +3206,12 @@ speed after the release.
   noise. Its stdout is flushed in ~1 KB pieces, not per token — time the pieces
   (`~/swarmllm-228/tok_timing.py`: first piece after `Generated:` to the last,
   bytes scaled by ids per byte) or use a daemon's `tpot_ms` on its `DIAG: request complete` line.
+- **An ask sent after ~2 s idle meets a lowered clock, and `llama-bench` never does** (2026-11-30, FUTURE_WORK
+  #522). On this RTX 3070 Laptop the SM clock holds 1,755 MHz for ~1.9 s of idle, then reads 300-390 MHz. A
+  1,800-token read arriving after the drop takes ~190 ms (~20%) longer, in ours and in llama.cpp's server alike
+  (`~/swarmllm-gate/deep/fr/gap_ab_1130.sh`). `llama-bench` reads back to back, so it is comparable only with
+  asks sent back to back. To compare with a server, ask both through one client: `vs_llamacpp.sh`'s
+  `llama_server` arm, `stream_bench.py`.
 - **The box must be idle.** The same unchanged code path measured 0.42 ms and
   0.97 ms here. A run taken while a build or another bench is going is worthless,
   and it will not look wrong — it will look like a result.

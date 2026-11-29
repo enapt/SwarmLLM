@@ -316,6 +316,32 @@ fn fuse_silu_mul_on_cuda() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_FUSE_SILU_MUL").as_deref() != Ok("0"))
 }
 
+/// `SWARMLLM_SILU_ROWS=divided` launches the first `silu_mul_rows` kernel back, the one that
+/// found each element's row by dividing its index, so the grid-indexed one can be A/B'd inside
+/// one binary. The two evaluate one expression and are bit-identical:
+/// `cuda_silu_mul_is_bit_identical_to_the_composed_path` checked the divided one until 2026-11-30
+/// and checks the grid-indexed one since. Read once and cached.
+#[cfg(feature = "candle-cuda")]
+fn silu_rows_divided() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SILU_ROWS").as_deref() == Ok("divided"))
+}
+
+/// The launch of `silu_mul_rows_f32`: a grid row per tensor row (the kernel strides
+/// past the grid's 65,535) and 256 columns a block across, so no index is divided
+/// (`kernels/fused_decode.cu`).
+#[cfg(feature = "candle-cuda")]
+fn rows_grid(rows: usize, width: usize) -> candle_core::cuda_backend::cudarc::driver::LaunchConfig {
+    const BLOCK: u32 = 256;
+    let across = width.div_ceil(BLOCK as usize).clamp(1, u32::MAX as usize) as u32;
+    let down = rows.clamp(1, 65_535) as u32;
+    candle_core::cuda_backend::cudarc::driver::LaunchConfig {
+        grid_dim: (across, down, 1),
+        block_dim: (BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 /// `silu(gate) * up` as one fused pass where possible; the candle composition
 /// (two ops, two temporaries) everywhere else.
 ///
@@ -506,8 +532,13 @@ impl CustomOp2 for SiluMul {
             // output, all three at least that long.
             unsafe { builder.launch(cfg) }.w()?;
         } else {
+            let divided = silu_rows_divided();
             let func = dev.get_or_load_custom_func(
-                "silu_mul_rows_f32",
+                if divided {
+                    "silu_mul_rows_divided_f32"
+                } else {
+                    "silu_mul_rows_f32"
+                },
                 "swarmllm_fused_decode",
                 FUSED_DECODE_PTX,
             )?;
@@ -520,10 +551,11 @@ impl CustomOp2 for SiluMul {
             builder.arg(&u);
             builder.arg(&us);
             builder.arg(&out);
+            let shape = if divided { cfg } else { rows_grid(rows, width) };
             // SAFETY: ffi. Each input slice is its view's `extent`, which is
             // exactly where row `rows - 1`, element `width - 1` lands at its
             // stride; the kernel writes `rows * width` of the output.
-            unsafe { builder.launch(cfg) }.w()?;
+            unsafe { builder.launch(shape) }.w()?;
         }
 
         Ok((
@@ -767,6 +799,8 @@ mod tests {
             (1, 8960, true),
             (5, 1001, true),
             (128, 5632, true),
+            // More rows than a grid has (65,535): the kernel strides past them.
+            (70_000, 3, true),
         ] {
             let (gate, up) = if apart {
                 let both = Tensor::randn(0f32, 3.0, (1, rows, 2 * cols + 7), &dev).unwrap();
