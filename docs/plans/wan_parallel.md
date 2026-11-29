@@ -236,6 +236,12 @@ where a reply decomposes (reasoning with workers, list-shaped answers, agents).
   a stronger judge or task scores. (The judge also ran on a PEER when it did not fit
   beside the generator — gotcha #753.) Wall time was not measured cleanly: a CPU job
   beside it starved the one thread that feeds the card.
+  **Rerun as a kill test 2026-11-29 — DROPPED.** Headings planned by an iq4 0.5B, each body
+  written by the 7B (`sections_kill.py`, 15 prompts, a free and a length-budgeted arm): the
+  reply's length stayed within 0.85-1.15× the plain reply's on 3 of 15 prompts (free) and 1
+  of 15 (budgeted) against a line of 10, and the math prompt was split anyway (0.05× and
+  0.195× its length). A reply written in parallel sections is a different reply, not the
+  same one sooner.
 
 ## 8. Engine prerequisites, in order
 
