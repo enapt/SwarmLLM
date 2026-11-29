@@ -4036,8 +4036,8 @@ copied on the night's): published .318 0.92-0.93 s, a LOCAL build of .318's code
 0.78-0.79, the night's 0.78. nsys kernel sums by name (`kprof_1129.sh`): all 294 ms of extra card time over two
 asks is MMQ — the release's `mul_mat_q<Q4_K, 128>` is sm_80 machine code with 255 registers and an 80-byte stack
 (221, none, at sm_86 — `cuobjdump -res-usage`), 2.10 ms a launch against 1.61. Fixed in the build (`build.rs`
-`MMQ_ALSO_FOR_CONSUMER_AMPERE`; `docs/invariants/inference.md` § "MMQ carries 8.6 machine code beside a lower
-floor"); checked on a build made as a release is — 8.0 floor, MMQ also 8.6: first token 0.79-0.80 s, that launch
+`MMQ_ALSO_FOR_CONSUMER_AMPERE`; `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ", its
+bullet "MMQ carries 8.6 machine code beside a lower floor"); checked on a build made as a release is — 8.0 floor, MMQ also 8.6: first token 0.79-0.80 s, that launch
 1.65 ms, `ttft4_1129.sh` / `kprof4_1129.sh`). What this item still owns is the compute against llama.cpp's flash prompt pass, at parity or better on a
 local build (2,380 tok/s through the API vs `llama-bench`'s 2,220-2,443); the README's card-reading row is
 re-measured on the first release that carries the fix.

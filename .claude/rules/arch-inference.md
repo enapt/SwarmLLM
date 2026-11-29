@@ -92,7 +92,7 @@ Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows — fewer where
 
 **MMQ's library carries 8.6 machine code beside a lower floor** (#147, 2026-11-29; `MMQ_ALSO_FOR_CONSUMER_AMPERE`, candle-kernels `build.rs`): sm_80's tile kernels spill (Q4_K 128-wide: 255 registers + 80-byte stack vs 221, none, at sm_86/89), and RTX 30/40 cards ran them — the release read prompts ~15% slower than a local build. Never drop it; never add 12.x (above). `check_card_machine_code.sh` fails a release without it. A slower RELEASE than local build of the same code: nsys kernel sums by name, then `cuobjdump -res-usage` by arch.
 
-→ `docs/invariants/inference.md` § "MMQ carries 8.6 machine code beside a lower floor"
+→ `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ" (its bullet "MMQ carries 8.6 machine code beside a lower floor")
 
 ## A prompt pass on the card multiplies quantized weights on the tensor cores (2026-09-29)
 

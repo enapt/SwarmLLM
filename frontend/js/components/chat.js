@@ -504,7 +504,7 @@
       var now = Date.now();
       if (now - (App.chat._loadAheadAt[model] || 0) < 60000) return;
       App.chat._loadAheadAt[model] = now;
-      App.authFetch('/api/admin/models/' + encodeURIComponent(model) + '/load', { method: 'POST' })
+      App.authFetch(U.modelApiUrl(model, 'load'), { method: 'POST' })
         .catch(function() {});
     },
 

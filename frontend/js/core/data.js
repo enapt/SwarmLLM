@@ -188,7 +188,7 @@
     if (!modelId) return Promise.resolve(null);
     return dedupe('pipelinePlan:' + modelId, async function() {
       try {
-        var r = await authFetch('/api/admin/models/' + encodeURIComponent(modelId) + '/pipeline-plan');
+        var r = await authFetch(App.utils.modelApiUrl(modelId, 'pipeline-plan'));
         if (r.ok) return await r.json();
       } catch (e) {}
       return null;
