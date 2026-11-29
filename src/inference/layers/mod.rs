@@ -225,14 +225,26 @@ impl QMatMul {
                     candle_core::quantized::QMatMul::Tensor(sliced),
                 )))
             }
-            QMatMulInner::FusedSlice { fused, .. } => {
+            QMatMulInner::FusedSlice {
+                fused,
+                offset: slice_offset,
+                len: slice_len,
+            } => {
                 let weight_dim = if dim == 1 { 0 } else { 1 };
                 let dequant = match fused.as_ref() {
                     candle_core::quantized::QMatMul::QTensor(qt) => qt.dequantize(device)?,
                     candle_core::quantized::QMatMul::Tensor(t)
                     | candle_core::quantized::QMatMul::TensorF16(t) => t.clone(),
                 };
-                let sliced = dequant.narrow(weight_dim, offset, len)?.contiguous()?;
+                // This slice's own rows first: the caller's offset is into
+                // THIS projection, never the fused weight (vLLM's
+                // `QKVParallelLinear` shards each of q, k, v within its own
+                // range the same way). Cut from the fused weight's first rows,
+                // Phi-3's K and V took Q's rows and its up-half the gate's.
+                let sliced = dequant
+                    .narrow(0, *slice_offset, *slice_len)?
+                    .narrow(weight_dim, offset, len)?
+                    .contiguous()?;
                 Ok(Self::wrap(QMatMulInner::Standard(
                     candle_core::quantized::QMatMul::Tensor(sliced),
                 )))
@@ -1395,6 +1407,48 @@ pub(crate) fn sent_to_card(t: &Tensor, card: &Device) -> CandleResult<Tensor> {
         t.to_device_beside(card)
     } else {
         t.to_device(card)
+    }
+}
+
+#[cfg(test)]
+mod narrow_tp_tests {
+    use super::*;
+    use candle_core::quantized::QMatMul as Q;
+
+    fn weight_of(m: &QMatMul) -> Vec<Vec<f32>> {
+        match &m.inner {
+            QMatMulInner::Standard(Q::Tensor(t)) => t.to_vec2::<f32>().unwrap(),
+            other => panic!("a tensor-parallel cut is a plain f32 weight, got {other:?}"),
+        }
+    }
+
+    /// A slice of a fused weight (Phi-3's `attn_qkv`, its gate|up `ffn_up`)
+    /// is cut for tensor parallel from ITS OWN rows, exactly as the same
+    /// projection held alone would be — column-parallel (outputs) and
+    /// row-parallel (inputs) alike.
+    #[test]
+    fn a_fused_slice_is_cut_for_tensor_parallel_from_its_own_rows() {
+        let dev = Device::Cpu;
+        // Q 4 outputs, K 2, V 2, by 3 inputs; every element distinct.
+        let whole = Tensor::arange(0f32, 24.0, &dev)
+            .unwrap()
+            .reshape((8usize, 3))
+            .unwrap();
+        let fused = std::sync::Arc::new(Q::Tensor(whole.clone()));
+        for (slice_offset, slice_len) in [(0, 4), (4, 2), (6, 2)] {
+            let slice =
+                QMatMul::from_fused_slice(std::sync::Arc::clone(&fused), slice_offset, slice_len);
+            let alone = QMatMul::wrap(QMatMulInner::Standard(Q::Tensor(
+                whole.narrow(0, slice_offset, slice_len).unwrap(),
+            )));
+            for (dim, offset, len) in [(1, 1, 1), (1, 0, 2), (0, 1, 2)] {
+                assert_eq!(
+                    weight_of(&slice.narrow_tp(dim, offset, len, &dev).unwrap()),
+                    weight_of(&alone.narrow_tp(dim, offset, len, &dev).unwrap()),
+                    "slice at {slice_offset}, cut dim {dim} at {offset} for {len}"
+                );
+            }
+        }
     }
 }
 
