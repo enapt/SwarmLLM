@@ -1115,9 +1115,11 @@ impl PipelineExecutor {
             }
         }
         if outcome.is_ok() || self.hand_off_emitted > 0 {
-            // It led: whatever it declined before is forgotten.
+            // It led: whatever it declined before is forgotten, and the plan's
+            // peers are its to release (`PipelineExecutor::led_elsewhere`).
             self.shared_state
                 .note_head_led(&head, &self.request.model_id);
+            self.led_elsewhere = true;
         }
         match outcome {
             Err(e) if self.hand_off_emitted == 0 => {

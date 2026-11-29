@@ -2001,6 +2001,14 @@ pub struct PipelineExecutor {
     /// delegated split that failed before delivering any is run here instead
     /// (`try_delegated_split`); one that delivered some failed the request.
     pub(super) hand_off_emitted: usize,
+    /// This attempt's reply was LED by the head it was delegated to
+    /// (`try_delegated_split`: delivered intact, or some of it delivered):
+    /// the plan's peers ran it under the hand-off's own id, never this
+    /// request's, and their release is the head's, the owner of that id. So
+    /// [`Self::execute`] records none of them to be told this request is over
+    /// (#238): told under an id they never saw, each logged a warning and
+    /// freed nothing (one per peer per reply, 2026-11-29).
+    pub(super) led_elsewhere: bool,
     /// While a split's prompt pass keeps the prompt between turns
     /// (`split_prompt_cache`, FUTURE_WORK #10): what every segment's forward of
     /// that pass carries. Set and cleared around the pass by
@@ -2037,6 +2045,7 @@ impl PipelineExecutor {
             prompt_opened: tokio::sync::OnceCell::new(),
             partial_reply: PartialReply::default(),
             hand_off_emitted: 0,
+            led_elsewhere: false,
             prompt_cache_hint: None,
             image_spans: Vec::new(),
             block_rows: None,
@@ -2223,7 +2232,9 @@ impl PipelineExecutor {
     /// Whatever the outcome, the peers this attempt ran segments on — as
     /// planned, and any that took a segment over — are recorded for the end of
     /// the REQUEST, when they are told it is over (#238). Not now: a retry of
-    /// the same request id may still use them (gotcha #749).
+    /// the same request id may still use them (gotcha #749). Not where the
+    /// reply was led by its delegate ([`Self::led_elsewhere`]): this node ran
+    /// nothing on them under the request's id.
     pub async fn execute(
         &mut self,
         token_tx: Option<StreamingTokenTx>,
@@ -2250,8 +2261,10 @@ impl PipelineExecutor {
             self.expect_hop_reports(before, started.elapsed());
         }
         let ended_with = self.assignment.segments.iter().map(|s| s.node_id.clone());
-        self.shared_state
-            .note_request_peers(self.request.id, planned.into_iter().chain(ended_with));
+        if !self.led_elsewhere {
+            self.shared_state
+                .note_request_peers(self.request.id, planned.into_iter().chain(ended_with));
+        }
         outcome
     }
 
