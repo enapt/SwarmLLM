@@ -636,7 +636,20 @@ impl GgmlType for BlockMxfp4 {
         #[cfg(target_feature = "avx2")]
         return super::avx::vec_dot_mxfp4_q8_0(n, xs, ys);
 
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_mxfp4_q8_0(n, xs, ys);
+
         Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    // SwarmLLM patch: NEON's several-row pass (`neon::dot_32_value_rows`,
+    // 2026-11-30); x86 keeps the per-row loop over its one-row kernel.
+    #[allow(unreachable_code)]
+    fn vec_dot_rows(n: usize, xs: &[Self], ys: &[Self::VecDotType], rows: usize, out: &mut [f32]) {
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_rows_mxfp4_q8_0(n, xs, ys, rows, out);
+
+        vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
     }
 
     // llama.cpp `ggml_vec_dot_mxfp4_q8_0_generic` (ggml-cpu/quants.c).
@@ -873,7 +886,20 @@ impl GgmlType for BlockIq4Nl {
         #[cfg(target_feature = "avx2")]
         return super::avx::vec_dot_iq4_nl_q8_0(n, xs, ys);
 
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_iq4_nl_q8_0(n, xs, ys);
+
         Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    // SwarmLLM patch: NEON's several-row pass (`neon::dot_32_value_rows`,
+    // 2026-11-30); x86 keeps the per-row loop over its one-row kernel.
+    #[allow(unreachable_code)]
+    fn vec_dot_rows(n: usize, xs: &[Self], ys: &[Self::VecDotType], rows: usize, out: &mut [f32]) {
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_rows_iq4_nl_q8_0(n, xs, ys, rows, out);
+
+        vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
     }
 
     // llama.cpp `ggml_vec_dot_iq4_nl_q8_0_generic` (ggml-cpu/quants.c).

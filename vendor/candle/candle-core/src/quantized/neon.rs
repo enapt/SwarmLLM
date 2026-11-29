@@ -1,6 +1,7 @@
 use super::k_quants::{
-    BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1, BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K,
-    BlockQ8K, BlockQ8_0, BlockQ8_1, QK8_0, QK_K,
+    e8m0_to_f32_half, BlockIq4Nl, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1,
+    BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8K, BlockQ8_0, BlockQ8_1, IQ4NL_VALUES,
+    MXFP4_VALUES, QK8_0, QK_K,
 };
 use byteorder::{ByteOrder, LittleEndian};
 
@@ -62,19 +63,20 @@ unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
     vdotq_s32_emulated(a, b)
 }
 
-/// SwarmLLM patch (2026-11-30): Q4_0, Q5_0, Q4_1 and Q5_1 — the formats of 32
-/// values a block — through ONE NEON pass ([`dot_32_value_rows`]), one row and
-/// several. Q5_0, Q4_1 and Q5_1 had no ARM kernel at all: a Mac multiplied
-/// them in candle's scalar loop, and llama.cpp writes them wherever a row is
+/// SwarmLLM patch (2026-11-30): Q4_0, Q5_0, Q4_1, Q5_1, IQ4_NL and MXFP4 — the
+/// formats of 32 values a block — through ONE NEON pass ([`dot_32_value_rows`]),
+/// one row and several. Q5_0, Q4_1, Q5_1, IQ4_NL and MXFP4 (gpt-oss's experts)
+/// had no ARM kernel at all: a Mac multiplied them in candle's scalar loop, and llama.cpp writes them wherever a row is
 /// too narrow for a k-quant (a length not a multiple of 256: Q4_K → Q5_0, Q5_K
 /// → Q5_1), so a Q4_K_M 0.5B drafter is 44% Q5_0 by bytes. Q4_0 had a one-row
 /// kernel and no several-row one; its one-row answer is the pass at one row,
 /// the same operations in the same order as before, so the same bits.
 ///
 /// Prior art: llama.cpp's `ggml_vec_dot_q5_0_q8_0` / `_q4_1_q8_1` /
-/// `_q5_1_q8_1` (`ggml-cpu/arch/arm/quants.c`): nibbles split with a mask and
-/// a shift, the fifth bit added, two `vdotq_s32` a block, the sum scaled by
-/// d·d, and `m · s` summed apart for a format with a minimum. Theirs takes the
+/// `_q5_1_q8_1` / `_iq4_nl_q8_0` / `_mxfp4_q8_0` (`ggml-cpu/arch/arm/quants.c`):
+/// nibbles split with a mask and a shift, the fifth bit added or the level
+/// looked up (`vqtbl1q_s8`), two `vdotq_s32` a block, the sum scaled by d·d,
+/// and `m · s` summed apart for a format with a minimum. Theirs takes the
 /// fifth bits from a 256-entry table of eight bytes; here they come from
 /// `vtstq_u8` against each lane's bit ([`fifth_bits`]), with no table to keep
 /// in cache. Theirs runs two blocks in two accumulators; here a row keeps one,
@@ -226,6 +228,43 @@ impl Block32 for BlockQ5_1 {
     }
 }
 
+/// A 4-bit block whose nibbles index a table of 16 levels: each half's levels
+/// looked up in one `vqtbl1q_s8`.
+#[inline(always)]
+unsafe fn levels(qs: &[u8; 16], table: &[i8; 16]) -> (int8x16_t, int8x16_t) {
+    let (l, h) = nibbles(qs);
+    let t = vld1q_s8(table.as_ptr());
+    (vqtbl1q_s8(t, l), vqtbl1q_s8(t, h))
+}
+
+impl Block32 for BlockIq4Nl {
+    type Act = BlockQ8_0;
+    const HAS_MIN: bool = false;
+    #[inline(always)]
+    unsafe fn values(&self) -> (int8x16_t, int8x16_t) {
+        levels(&self.qs, &IQ4NL_VALUES)
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+}
+
+impl Block32 for BlockMxfp4 {
+    type Act = BlockQ8_0;
+    const HAS_MIN: bool = false;
+    /// The doubled E2M1 levels; [`Block32::scale`] is half the block's scale
+    /// to match, as in the scalar loop.
+    #[inline(always)]
+    unsafe fn values(&self) -> (int8x16_t, int8x16_t) {
+        levels(&self.qs, &MXFP4_VALUES)
+    }
+    #[inline(always)]
+    fn scale(&self) -> f32 {
+        e8m0_to_f32_half(self.e)
+    }
+}
+
 /// `R` activation rows against one column of 32-value blocks, the column's
 /// values unpacked once a block. Each row keeps its own accumulator (and its
 /// own `m · s` sum), and at `R` = 1 this IS the one-row kernel, so a row's
@@ -339,6 +378,38 @@ pub(crate) fn vec_dot_rows_q4_1_q8_1(
     n: usize,
     xs: &[BlockQ4_1],
     ys: &[BlockQ8_1],
+    rows: usize,
+    out: &mut [f32],
+) {
+    rows_of_32_values(n, xs, ys, rows, out)
+}
+
+#[inline(always)]
+pub(crate) fn vec_dot_iq4_nl_q8_0(n: usize, xs: &[BlockIq4Nl], ys: &[BlockQ8_0]) -> f32 {
+    one_row_of_32_values(n, xs, ys)
+}
+
+#[inline(always)]
+pub(crate) fn vec_dot_rows_iq4_nl_q8_0(
+    n: usize,
+    xs: &[BlockIq4Nl],
+    ys: &[BlockQ8_0],
+    rows: usize,
+    out: &mut [f32],
+) {
+    rows_of_32_values(n, xs, ys, rows, out)
+}
+
+#[inline(always)]
+pub(crate) fn vec_dot_mxfp4_q8_0(n: usize, xs: &[BlockMxfp4], ys: &[BlockQ8_0]) -> f32 {
+    one_row_of_32_values(n, xs, ys)
+}
+
+#[inline(always)]
+pub(crate) fn vec_dot_rows_mxfp4_q8_0(
+    n: usize,
+    xs: &[BlockMxfp4],
+    ys: &[BlockQ8_0],
     rows: usize,
     out: &mut [f32],
 ) {

@@ -1258,16 +1258,16 @@ mod finalize_reply_text_tests {
     }
 }
 
-/// The vendored multi-row quantized matmul kernels (`GgmlType::vec_dot_rows`,
-/// Q4_K, Q6_K, Q2_K and Q3_K four rows per pass) promise bit-identical results to the
+/// The vendored multi-row quantized matmul kernels (`GgmlType::vec_dot_rows`:
+/// Q4_K, Q6_K, Q2_K, Q3_K and the 32-value formats, four rows a pass) promise bit-identical results to the
 /// per-row upstream ordering — each row keeps its own accumulators and sees
 /// the single-row kernel's operations in the same order. `examples/qmatmul_bench`
 /// asserts the same thing, but an example is not run by CI; this is.
 #[cfg(test)]
 mod qmatmul_exactness_tests {
     use candle_core::quantized::k_quants::{
-        matmul, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ6K,
-        BlockQ8_0, GgmlType,
+        matmul, BlockIq4Nl, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1,
+        BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, GgmlType,
     };
 
     /// The upstream algorithm: batch row outer, one `vec_dot` per element.
@@ -1336,10 +1336,13 @@ mod qmatmul_exactness_tests {
         check::<BlockQ5_0>("Q5_0");
         check::<BlockQ4_1>("Q4_1");
         check::<BlockQ5_1>("Q5_1");
+        check::<BlockIq4Nl>("IQ4_NL");
+        check::<BlockMxfp4>("MXFP4");
     }
 
     /// The 32-value formats' SIMD dot products (Q5_0, Q4_1 and Q5_1 had none
-    /// before 2026-10-20) against the scalar loop over the same blocks. Not
+    /// before 2026-10-20 on x86, nor IQ4_NL and MXFP4 on ARM before 2026-11-30)
+    /// against the scalar loop over the same blocks. Not
     /// bit-identical — eight lanes sum in another order — but a misread fifth
     /// bit or offset misses by whole units of the block scale, not by rounding.
     fn agrees_with_the_scalar_loop<T: GgmlType>(label: &str) {
@@ -1376,6 +1379,8 @@ mod qmatmul_exactness_tests {
         agrees_with_the_scalar_loop::<BlockQ5_0>("Q5_0");
         agrees_with_the_scalar_loop::<BlockQ4_1>("Q4_1");
         agrees_with_the_scalar_loop::<BlockQ5_1>("Q5_1");
+        agrees_with_the_scalar_loop::<BlockIq4Nl>("IQ4_NL");
+        agrees_with_the_scalar_loop::<BlockMxfp4>("MXFP4");
     }
 }
 

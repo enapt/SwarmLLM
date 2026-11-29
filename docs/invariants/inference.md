@@ -321,6 +321,11 @@ its bits (checksum over 200 products equal to the previous source's, with and wi
 exactness tests pass on `-cpu max` and `cortex-a53`; a swapped fifth-bit half fails the scalar-agreement
 test (Q5_0 −12.9 against −2.5) and a pass reading row 0's `s` for every row fails the rows test (Q4_1 m=2).
 `.text` SDOTs 426 → 470. `SWARMLLM_QDOT_32=scalar` now prices them on ARM too. Not timed on a Mac.
+**IQ4_NL and MXFP4 (gpt-oss's experts) joined the same pass** the same night: neither had an ARM kernel (x86 has
+one-row kernels for both, no several-row one); their levels come from one `vqtbl1q_s8` over the 16-entry table
+(`neon::levels`), as in llama.cpp's NEON kernels. Both added to the two exactness tests (so CI's macOS job runs
+them); each red on its own break (MXFP4 read through IQ4_NL's table: 237.2 against −0.54; IQ4_NL's halves
+swapped: −9.0 against −3.1). SDOTs 470 → 518. IQ4_XS (256-value blocks, Q8_K activations) is still scalar on ARM.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a

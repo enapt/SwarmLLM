@@ -3239,11 +3239,11 @@ bits; `SWARMLLM_QMATMUL_ROWS=per-row` is the A/B. Both changes were run before l
 test binary (`dotprod` on) under QEMU's `max` CPU — correctness only; no ARM machine here, so a Mac
 peer's served speed after the release is the measurement.
 
-**Every 32-value format has an ARM kernel, one row and several (2026-11-30).** Q8_0 got the same
+**Every 32-value format has an ARM kernel, one row and several (2026-11-30; IQ4_XS still has none).** Q8_0 got the same
 several-row pass (`neon::vec_dot_rows_q8_0_q8_0`). Q5_0, Q4_1 and Q5_1 had no ARM kernel at all, so a Mac
 multiplied them in candle's scalar loop. llama.cpp writes them wherever a row is not a multiple of 256, so
-a Q4_K_M 0.5B is 44% Q5_0 by bytes. `neon::dot_32_value_rows` now runs Q4_0, Q5_0, Q4_1 and Q5_1 through
-one pass (llama.cpp's `ggml_vec_dot_q5_0_q8_0` shape; the fifth bits come from `vtstq_u8`, not a table).
+a Q4_K_M 0.5B is 44% Q5_0 by bytes; IQ4_NL and MXFP4 (gpt-oss's experts) had none either.
+`neon::dot_32_value_rows` now runs Q4_0, Q5_0, Q4_1, Q5_1, IQ4_NL and MXFP4 through one pass (llama.cpp's `ggml_vec_dot_q5_0_q8_0` shape; the fifth bits come from `vtstq_u8`, not a table).
 The one-row kernel is that pass at one row; Q4_0's one-row answer keeps its bits.
 `SWARMLLM_QDOT_32=scalar` is the A/B, as on x86. → `docs/invariants/inference.md` § "ARM has Q4_K and Q6_K
 row kernels too".
