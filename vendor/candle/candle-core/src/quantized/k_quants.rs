@@ -1404,11 +1404,15 @@ impl GgmlType for BlockQ8_0 {
         Self::vec_dot_unopt(n, xs, ys)
     }
 
-    // SwarmLLM patch: AVX2 multi-row kernel (see `avx::rows_of_a_32_value_format`).
+    // SwarmLLM patch: AVX2 multi-row kernel (see `avx::rows_of_a_32_value_format`),
+    // and NEON's (`neon::vec_dot_rows_q8_0_q8_0`, 2026-11-30).
     #[allow(unreachable_code)]
     fn vec_dot_rows(n: usize, xs: &[Self], ys: &[Self::VecDotType], rows: usize, out: &mut [f32]) {
         #[cfg(target_feature = "avx2")]
         return super::avx::vec_dot_rows_q8_0_q8_0(n, xs, ys, rows, out);
+
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_rows_q8_0_q8_0(n, xs, ys, rows, out);
 
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
     }

@@ -136,6 +136,74 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
     }
 }
 
+/// SwarmLLM patch (2026-11-30): `rows` activation rows against one Q8_0
+/// column — [`vec_dot_q8_0_q8_0`] for each, each weight block's 32 values and
+/// its scale loaded ONCE a block and shared, as `avx::vec_dot_rows_q8_0_q8_0`
+/// does on x86. A Mac multiplied a Q8_0 model's prompts, checks and a drafter's
+/// tree levels through the one-row loop. Four rows a pass, a tail of two or
+/// three in one pass, a lone row through the one-row kernel. Every row keeps
+/// its own accumulator and sees the one-row kernel's operations in its order,
+/// so each output is the same bits
+/// (`multi_row_kernels_are_bit_identical_to_the_per_row_ordering`, run on CI's
+/// Apple Silicon job; `SWARMLLM_QMATMUL_ROWS=per-row` is the A/B). Kept in
+/// lock-step with [`vec_dot_q8_0_q8_0`]: change one, change both.
+#[inline(always)]
+pub(crate) fn vec_dot_rows_q8_0_q8_0(
+    n: usize,
+    xs: &[BlockQ8_0],
+    ys: &[BlockQ8_0],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let kb = xs.len();
+    debug_assert!(
+        n.is_multiple_of(QK8_0),
+        "vec_dot_rows_q8_0_q8_0: {n} is not divisible by {QK8_0}"
+    );
+    debug_assert_eq!(kb, n / QK8_0, "vec_dot_rows_q8_0_q8_0: blocks of a row");
+    debug_assert_eq!(ys.len(), rows * kb, "vec_dot_rows_q8_0_q8_0: rows × blocks");
+    debug_assert!(out.len() >= rows);
+    const R: usize = 4;
+    let mut r0 = 0;
+    while r0 + R <= rows {
+        let (ys, out) = (&ys[r0 * kb..(r0 + R) * kb], &mut out[r0..r0 + R]);
+        unsafe { dot_q8_0_q8_0_rows::<R>(xs, ys, kb, out) };
+        r0 += R;
+    }
+    let (ys, out) = (&ys[r0 * kb..rows * kb], &mut out[r0..rows]);
+    match rows - r0 {
+        3 => unsafe { dot_q8_0_q8_0_rows::<3>(xs, ys, kb, out) },
+        2 => unsafe { dot_q8_0_q8_0_rows::<2>(xs, ys, kb, out) },
+        1 => out[0] = vec_dot_q8_0_q8_0(n, xs, ys),
+        _ => {}
+    }
+}
+
+/// `R` rows of [`vec_dot_q8_0_q8_0`] sharing one pass over the column.
+#[inline(always)]
+unsafe fn dot_q8_0_q8_0_rows<const R: usize>(
+    xs: &[BlockQ8_0],
+    ys: &[BlockQ8_0],
+    kb: usize,
+    out: &mut [f32],
+) {
+    let mut sumv = [vdupq_n_f32(0.0f32); R];
+    for (i, x) in xs.iter().enumerate() {
+        let x_0 = vld1q_s8(x.qs.as_ptr());
+        let x_1 = vld1q_s8(x.qs.as_ptr().add(16));
+        let x_d = x.d.to_f32();
+        for (r, sum) in sumv.iter_mut().enumerate() {
+            let y = &ys[r * kb + i];
+            let p0 = vdotq_s32(x_0, vld1q_s8(y.qs.as_ptr()));
+            let p1 = vdotq_s32(x_1, vld1q_s8(y.qs.as_ptr().add(16)));
+            *sum = vmlaq_n_f32(*sum, vcvtq_f32_s32(vaddq_s32(p0, p1)), x_d * y.d.to_f32());
+        }
+    }
+    for (o, sum) in out.iter_mut().zip(sumv) {
+        *o = vaddvq_f32(sum);
+    }
+}
+
 #[inline(always)]
 pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32 {
     debug_assert!(

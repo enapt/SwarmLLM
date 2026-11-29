@@ -306,7 +306,12 @@ number is only representative of the production 128-token chunks because of this
 rows a pass with 32 NEON registers holding the column's sixteen value vectors; before them a Mac took
 every several-row product through the per-row loop. Run under QEMU (`-cpu max`, aarch64 musl test
 binary) before landing; never timed on an ARM machine here. → `docs/ARCHITECTURE.md` § "An Apple
-Silicon processor multiplies int8 with one instruction".
+Silicon processor multiplies int8 with one instruction". **Q8_0 joined them (2026-11-30)**:
+`neon::vec_dot_rows_q8_0_q8_0` loads each weight block's 32 values and scale once for up to four rows (8
+of the swarm's 45 listed models were Q8_0 that night); the x86 analogue had taken a 2-row Q8_0 product of a
+0.5B from 37.3 to 18.9 ms (§ "The 32-value formats", that figure also carrying a scale fix). QEMU: bit for
+bit at 1-130 rows on `-cpu max` and `cortex-a53` (no dotprod), and red at m=2 with its sum scaled by
+1.000001. Q4_0 / Q5_0 / Q4_1 / Q5_1 still take the per-row loop on ARM.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a
