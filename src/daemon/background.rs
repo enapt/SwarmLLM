@@ -1911,7 +1911,8 @@ fn prune_pool_invitations_older_than(
 mod tests {
     use super::{verify_fetched_snapshot, SnapshotVerdict};
     use crate::inference::split::{
-        compute_block_hashes, serialize_snapshot_with_block_size, KvSnapshot, KV_SNAPSHOT_MAGIC,
+        compute_block_hashes, serialize_snapshot_with_block_size, KvSnapshot, SnapshotSegment,
+        KV_SNAPSHOT_MAGIC,
     };
     use candle_core::{Device, Tensor};
 
@@ -1928,7 +1929,7 @@ mod tests {
         .unwrap();
         KvSnapshot {
             token_count,
-            layers: vec![Some((k, v))],
+            segments: SnapshotSegment::whole(vec![Some((k, v))], token_count),
             dim: 2,
             max_seq_len: 4096,
             restore_to: Vec::new(),
@@ -2002,7 +2003,7 @@ mod tests {
         .unwrap();
         let snap = KvSnapshot {
             token_count: 8,
-            layers: vec![Some((k, v))],
+            segments: SnapshotSegment::whole(vec![Some((k, v))], 8),
             dim: 2,
             max_seq_len: 4096,
             restore_to: Vec::new(),

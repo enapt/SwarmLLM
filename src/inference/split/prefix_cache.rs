@@ -206,15 +206,36 @@ pub fn verify_token_hash_chain(
 /// tokens a hit is the cheaper side of that.
 pub const RECURRENT_SAVE_BEFORE_END: usize = 16;
 
+/// One run of positions of a snapshot's copy, for every layer (#367 (e)):
+/// the rows from where the run before it ended — for the first, from each
+/// layer's `KvSnapshot::held_from` — up to `end`. A snapshot is one or more,
+/// in order; a save that extends the conversation it replaces can keep that
+/// one's runs (by `Arc`) and copy only its own.
+pub struct SnapshotSegment {
+    /// One `(K, V)` per layer in the same order as `KvCacheEntry.layers`.
+    /// `None` for layers that had no cache at capture time (shouldn't happen
+    /// for a completed prefill, but we tolerate it to avoid losing the entire
+    /// cache to one missing layer) — the same layers `None` in every run.
+    pub layers: Vec<Option<(Tensor, Tensor)>>,
+    /// The position after this run's last row.
+    pub end: usize,
+}
+
+impl SnapshotSegment {
+    /// A snapshot's copy as one run, ending at `end` — what every wire
+    /// snapshot and every save that copies the whole prompt is.
+    pub fn whole(layers: Vec<Option<(Tensor, Tensor)>>, end: usize) -> Vec<Arc<SnapshotSegment>> {
+        vec![Arc::new(SnapshotSegment { layers, end })]
+    }
+}
+
 /// Per-layer KV snapshot at a specific token position.
 pub struct KvSnapshot {
     /// Number of tokens covered by this snapshot (== K/V seq dim).
     pub token_count: usize,
-    /// One `(K, V)` per layer in the same order as `KvCacheEntry.layers`.
-    /// `None` for layers that had no cache at capture time (shouldn't happen
-    /// for a completed prefill, but we tolerate it to avoid losing the entire
-    /// cache to one missing layer).
-    pub layers: Vec<Option<(Tensor, Tensor)>>,
+    /// The copy, run by run in position order ([`SnapshotSegment`]); the last
+    /// ends at `token_count`.
+    pub segments: Vec<Arc<SnapshotSegment>>,
     /// KV cache's per-layer seq dim (candle `KvCache::dim()`). Used when
     /// reconstructing a fresh `KvCache`.
     pub dim: usize,
@@ -266,6 +287,56 @@ impl KvSnapshot {
     pub fn holds_every_position(&self) -> bool {
         self.held_from.iter().all(|&from| from == 0)
     }
+
+    /// How many layers the snapshot describes (every run describes them all).
+    pub fn layer_count(&self) -> usize {
+        self.segments.first().map_or(0, |s| s.layers.len())
+    }
+
+    /// Layer `i`'s copy, run by run in position order; `None` for a layer
+    /// with no copy.
+    pub fn layer_parts(&self, i: usize) -> Option<Vec<(&Tensor, &Tensor)>> {
+        self.segments
+            .iter()
+            .map(|s| {
+                s.layers
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .map(|(k, v)| (k, v))
+            })
+            .collect()
+    }
+
+    /// Layer `i`'s copy as one pair of tensors — a host `cat` along the
+    /// positions when it is held in several runs, for a reader that needs one
+    /// tensor a layer (the wire format). `None` for a layer with no copy.
+    pub fn joined_layer(&self, i: usize) -> candle_core::Result<Option<(Tensor, Tensor)>> {
+        let Some(parts) = self.layer_parts(i) else {
+            return Ok(None);
+        };
+        match parts.as_slice() {
+            [] => Ok(None),
+            [(k, v)] => Ok(Some(((*k).clone(), (*v).clone()))),
+            _ => {
+                let ks: Vec<&Tensor> = parts.iter().map(|(k, _)| *k).collect();
+                let vs: Vec<&Tensor> = parts.iter().map(|(_, v)| *v).collect();
+                Ok(Some((
+                    Tensor::cat(&ks, self.dim)?,
+                    Tensor::cat(&vs, self.dim)?,
+                )))
+            }
+        }
+    }
+
+    /// Every pair of tensors the snapshot holds: each run's layers, then the
+    /// recurrent states.
+    fn pairs(&self) -> impl Iterator<Item = &(Tensor, Tensor)> {
+        self.segments
+            .iter()
+            .flat_map(|s| s.layers.iter())
+            .chain(self.ssm.iter())
+            .flatten()
+    }
     /// Bytes this snapshot holds, wherever it holds them.
     ///
     /// The number the retention bound actually needs. An entry's size scales
@@ -273,12 +344,7 @@ impl KvSnapshot {
     /// memory: at the insert ceiling on a 3B model one entry can reach about
     /// 1.9 GB, and sixteen of them about 30 GB.
     pub fn bytes(&self) -> usize {
-        self.layers
-            .iter()
-            .chain(self.ssm.iter())
-            .flatten()
-            .map(|(k, v)| pair_bytes(k, v))
-            .sum()
+        self.pairs().map(|(k, v)| pair_bytes(k, v)).sum()
     }
 
     /// Bytes this snapshot costs the KV budget of `memory` (#262): its layers
@@ -297,10 +363,7 @@ impl KvSnapshot {
         if self.home() != SnapshotHome::BesideLive {
             return 0;
         }
-        self.layers
-            .iter()
-            .chain(self.ssm.iter())
-            .flatten()
+        self.pairs()
             .filter(|(k, _)| KvHome::of(k.device()) == memory)
             .map(|(k, v)| pair_bytes(k, v))
             .sum()
@@ -1697,57 +1760,38 @@ impl PrefixCache {
         layouts: &[Option<CacheLayout>],
     ) -> Result<usize, SwarmError> {
         let snapshot: &KvSnapshot = &snapshot;
-        let num_layers = snapshot.layers.len();
+        let num_layers = snapshot.layer_count();
         let key = KvCacheStore::cache_key(model_key, request_id);
         let mut entry = kv_store.get_or_create_keyed(&key, num_layers);
         let started = Instant::now();
-        for (i, layer_kv) in snapshot.layers.iter().enumerate() {
-            let Some((k_src, v_src)) = layer_kv else {
+        for (i, kv_slot) in entry.layers.iter_mut().enumerate().take(num_layers) {
+            let Some(parts) = snapshot.layer_parts(i) else {
                 continue;
             };
-            // A layer kept in host RAM goes back to its card first: the
-            // cache below allocates on its source's device (#257).
-            let moved;
-            let (k_src, v_src) = match snapshot.restore_to.get(i).and_then(Option::as_ref) {
-                Some(card) => {
-                    moved = k_src
-                        .to_device(card)
-                        .and_then(|k| Ok((k, v_src.to_device(card)?)))
-                        .map_err(|e| {
-                            SwarmError::Internal(format!(
-                                "prefix-cache hydrate layer {i}: copy back to the card failed: {e}"
-                            ))
-                        })?;
-                    (&moved.0, &moved.1)
-                }
-                None => (k_src, v_src),
-            };
-            let kv_slot = &mut entry.layers[i];
+            let card = snapshot.restore_to.get(i).and_then(Option::as_ref);
             // A slid layer's copy starts past 0, and so does its cache — never
             // more positions than it would have held unslid (FUTURE_WORK #281).
             let from = snapshot.layer_held_from(i);
             let layout = layouts.get(i).copied().flatten();
             // A windowed layer keeps what its window reads, as its first slide
             // would leave it: the rest of a long snapshot is never read again.
-            let held = k_src.dim(snapshot.dim).map_err(SwarmError::internal)?;
+            let mut lengths = Vec::with_capacity(parts.len());
+            for (k, _) in &parts {
+                lengths.push(k.dim(snapshot.dim).map_err(SwarmError::internal)?);
+            }
+            let held: usize = lengths.iter().sum();
             let kept = layout
                 .and_then(|l| l.window)
                 .map(super::kv_cache::positions_kept_for_window)
                 .filter(|&keep| held > keep);
-            let newest;
-            let (from, k_src, v_src) = match kept {
-                Some(keep) => {
-                    let skip = held - keep;
-                    newest = (|| -> candle_core::Result<(Tensor, Tensor)> {
-                        Ok((
-                            k_src.narrow(snapshot.dim, skip, keep)?,
-                            v_src.narrow(snapshot.dim, skip, keep)?,
-                        ))
-                    })()
-                    .map_err(SwarmError::internal)?;
-                    (from + skip, &newest.0, &newest.1)
-                }
-                None => (from, k_src, v_src),
+            let skip = kept.map_or(0, |keep| held - keep);
+            let from = from + skip;
+            // Where the restored cache lives: the card a host-RAM copy goes
+            // back to, else where the copy already is.
+            let device = match (card, parts.first()) {
+                (Some(card), _) => card.clone(),
+                (None, Some((k, _))) => k.device().clone(),
+                (None, None) => continue,
             };
             // Reserve from the snapshot's TOKEN COUNT, not its recorded
             // `max_seq_len`. Snapshots cross the network between peers
@@ -1769,7 +1813,7 @@ impl PrefixCache {
                 crate::inference::layers::KV_CACHE_GROWTH_TOKENS,
             );
             if let Some(layout) = layout {
-                kv.conform_to(layout.storage, k_src.device()).map_err(|e| {
+                kv.conform_to(layout.storage, &device).map_err(|e| {
                     SwarmError::Internal(format!(
                         "prefix-cache hydrate layer {i}: conform failed: {e}"
                     ))
@@ -1781,11 +1825,47 @@ impl PrefixCache {
             if let Some(layout) = layout {
                 kv.slide_beyond(layout.window);
             }
-            kv.append(k_src, v_src).map_err(|e| {
-                SwarmError::Internal(format!(
-                    "prefix-cache hydrate layer {i}: append failed: {e}"
-                ))
-            })?;
+            // Run by run, in position order: the cache above was sized for the
+            // whole copy, so each run is written where the last one ended —
+            // the same buffer one append of their concatenation leaves
+            // (`SeqCache::append`). A windowed layer's skipped opening is cut
+            // off the front runs first.
+            let mut to_skip = skip;
+            for ((k_src, v_src), len) in parts.into_iter().zip(lengths) {
+                if to_skip >= len {
+                    to_skip -= len;
+                    continue;
+                }
+                // A layer kept in host RAM goes back to its card first: the
+                // cache allocates on its source's device (#257).
+                let (k_src, v_src) = match card {
+                    Some(card) => k_src
+                        .to_device(card)
+                        .and_then(|k| Ok((k, v_src.to_device(card)?)))
+                        .map_err(|e| {
+                            SwarmError::Internal(format!(
+                                "prefix-cache hydrate layer {i}: copy back to the card failed: {e}"
+                            ))
+                        })?,
+                    None => (k_src.clone(), v_src.clone()),
+                };
+                let (k_src, v_src) = if to_skip > 0 {
+                    let keep = len - to_skip;
+                    let cut = k_src
+                        .narrow(snapshot.dim, to_skip, keep)
+                        .and_then(|k| Ok((k, v_src.narrow(snapshot.dim, to_skip, keep)?)))
+                        .map_err(SwarmError::internal)?;
+                    to_skip = 0;
+                    cut
+                } else {
+                    (k_src, v_src)
+                };
+                kv.append(&k_src, &v_src).map_err(|e| {
+                    SwarmError::Internal(format!(
+                        "prefix-cache hydrate layer {i}: append failed: {e}"
+                    ))
+                })?;
+            }
             *kv_slot = Some(kv);
         }
         // Each recurrent layer gets a COPY on its own device: a card's steps
@@ -2142,15 +2222,10 @@ fn narrow_snapshot(snap: &KvSnapshot, target_tokens: usize) -> Result<KvSnapshot
         )));
     }
     if target_tokens == snap.token_count {
-        // Shallow clone — candle Tensors are ref-counted.
-        let layers: Vec<Option<(Tensor, Tensor)>> = snap
-            .layers
-            .iter()
-            .map(|kv| kv.as_ref().map(|(k, v)| (k.clone(), v.clone())))
-            .collect();
+        // Shallow clone — every run is shared by `Arc`.
         return Ok(KvSnapshot {
             token_count: target_tokens,
-            layers,
+            segments: snap.segments.clone(),
             dim: snap.dim,
             max_seq_len: snap.max_seq_len,
             restore_to: snap.restore_to.clone(),
@@ -2169,24 +2244,38 @@ fn narrow_snapshot(snap: &KvSnapshot, target_tokens: usize) -> Result<KvSnapshot
             snap.token_count
         )));
     }
-    let mut out: Vec<Option<(Tensor, Tensor)>> = Vec::with_capacity(snap.layers.len());
-    for (i, kv_opt) in snap.layers.iter().enumerate() {
-        let Some((k, v)) = kv_opt else {
-            out.push(None);
+    // Every run that ends by the target is kept as it is (shared by `Arc`);
+    // the run the target falls inside is cut to it, and the rest dropped.
+    let mut segments = Vec::with_capacity(snap.segments.len());
+    // Where the run being read starts: each layer's own start for the first.
+    let mut run_starts_at: Option<usize> = None;
+    for segment in &snap.segments {
+        if segment.end <= target_tokens {
+            segments.push(Arc::clone(segment));
+            if segment.end == target_tokens {
+                break;
+            }
+            run_starts_at = Some(segment.end);
             continue;
-        };
-        // A layer kept in host RAM stays a VIEW: compacting it here is a
-        // fresh host copy of the whole layer (a hit cost 0.2-0.9 s more than
-        // on the card for a 4.8K-token 7B on WSL2, 2026-10-13), while the
-        // restore copies the layer to its card as it is and
-        // `LayerKv::append` compacts it there (#257). Every other reader of a
-        // narrowed snapshot (`serialize_snapshot_*`, `snapshot_is_finite`)
-        // makes its own contiguous copy.
-        let stays_a_view = snap.restore_to.get(i).is_some_and(Option::is_some);
-        // A slid layer's copy starts past 0; `serves_from` kept the target past it.
-        let held = target_tokens - snap.layer_held_from(i);
-        let narrow =
-            |t: &Tensor| {
+        }
+        let mut out: Vec<Option<(Tensor, Tensor)>> = Vec::with_capacity(segment.layers.len());
+        for (i, kv_opt) in segment.layers.iter().enumerate() {
+            let Some((k, v)) = kv_opt else {
+                out.push(None);
+                continue;
+            };
+            // A layer kept in host RAM stays a VIEW: compacting it here is a
+            // fresh host copy of the whole layer (a hit cost 0.2-0.9 s more
+            // than on the card for a 4.8K-token 7B on WSL2, 2026-10-13), while
+            // the restore copies the layer to its card as it is and
+            // `LayerKv::append` compacts it there (#257). Every other reader
+            // of a narrowed snapshot (`serialize_snapshot_*`,
+            // `snapshot_is_finite`) makes its own contiguous copy.
+            let stays_a_view = snap.restore_to.get(i).is_some_and(Option::is_some);
+            // A slid layer's copy starts past 0; `serves_from` kept the
+            // target past it.
+            let held = target_tokens - run_starts_at.unwrap_or_else(|| snap.layer_held_from(i));
+            let narrow = |t: &Tensor| {
                 t.narrow(snap.dim, 0, held).and_then(|n| {
                     if stays_a_view {
                         Ok(n)
@@ -2195,15 +2284,21 @@ fn narrow_snapshot(snap: &KvSnapshot, target_tokens: usize) -> Result<KvSnapshot
                     }
                 })
             };
-        let k_narrow =
-            narrow(k).map_err(|e| SwarmError::Internal(format!("narrow_snapshot k: {e}")))?;
-        let v_narrow =
-            narrow(v).map_err(|e| SwarmError::Internal(format!("narrow_snapshot v: {e}")))?;
-        out.push(Some((k_narrow, v_narrow)));
+            let k_narrow =
+                narrow(k).map_err(|e| SwarmError::Internal(format!("narrow_snapshot k: {e}")))?;
+            let v_narrow =
+                narrow(v).map_err(|e| SwarmError::Internal(format!("narrow_snapshot v: {e}")))?;
+            out.push(Some((k_narrow, v_narrow)));
+        }
+        segments.push(Arc::new(SnapshotSegment {
+            layers: out,
+            end: target_tokens,
+        }));
+        break;
     }
     Ok(KvSnapshot {
         token_count: target_tokens,
-        layers: out,
+        segments,
         dim: snap.dim,
         max_seq_len: snap.max_seq_len,
         restore_to: snap.restore_to.clone(),
@@ -2350,7 +2445,7 @@ fn snapshot_at(
     Ok((
         KvSnapshot {
             token_count: pos,
-            layers: out,
+            segments: SnapshotSegment::whole(out, pos),
             dim,
             max_seq_len,
             restore_to,
@@ -2501,10 +2596,14 @@ pub fn serialize_snapshot_with_block_size(
                 .into(),
         ));
     }
-    let mut layer_meta: Vec<Option<SnapshotLayerMeta>> = Vec::with_capacity(snap.layers.len());
+    let mut layer_meta: Vec<Option<SnapshotLayerMeta>> = Vec::with_capacity(snap.layer_count());
     let mut body: Vec<u8> = Vec::new();
-    for kv_opt in &snap.layers {
-        let Some((k, v)) = kv_opt else {
+    for i in 0..snap.layer_count() {
+        // One tensor a layer: the format knows nothing of runs.
+        let joined = snap
+            .joined_layer(i)
+            .map_err(|e| SwarmError::Internal(format!("serialize_snapshot join: {e}")))?;
+        let Some((k, v)) = joined else {
             layer_meta.push(None);
             continue;
         };
@@ -2567,8 +2666,7 @@ pub fn serialize_snapshot_with_block_size(
 /// drops the snapshot and penalizes trust. Called BEFORE hydration so a
 /// bad peer can never poison our KV cache.
 pub fn snapshot_is_finite(snap: &KvSnapshot) -> bool {
-    for kv_opt in &snap.layers {
-        let Some((k, v)) = kv_opt else { continue };
+    for (k, v) in snap.segments.iter().flat_map(|s| s.layers.iter()).flatten() {
         for tensor in [k, v] {
             let flat: Vec<f32> = match tensor
                 .to_dtype(candle_core::DType::F32)
@@ -2675,7 +2773,7 @@ pub fn deserialize_snapshot_full(
     }
     let snap = KvSnapshot {
         token_count: header.token_count,
-        layers,
+        segments: SnapshotSegment::whole(layers, header.token_count),
         dim: header.dim,
         max_seq_len: header.max_seq_len,
         restore_to: Vec::new(),
@@ -2832,10 +2930,10 @@ mod tests {
         let s = &entry.snapshot;
         entry.snapshot = Arc::new(KvSnapshot {
             token_count: s.token_count,
-            layers: s.layers.clone(),
+            segments: s.segments.clone(),
             dim: s.dim,
             max_seq_len: s.max_seq_len,
-            restore_to: vec![Some(Device::Cpu); s.layers.len()],
+            restore_to: vec![Some(Device::Cpu); s.layer_count()],
             held_from: s.held_from.clone(),
             serves_from: s.serves_from,
             ssm: Vec::new(),
@@ -2930,7 +3028,7 @@ mod tests {
         let v = (&k + 1000.0).unwrap();
         let snap = |restore_to: Vec<Option<Device>>| KvSnapshot {
             token_count: 6,
-            layers: vec![Some((k.clone(), v.clone()))],
+            segments: SnapshotSegment::whole(vec![Some((k.clone(), v.clone()))], 6),
             dim: 2,
             max_seq_len: 4096,
             restore_to,
@@ -2939,10 +3037,14 @@ mod tests {
             ssm: Vec::new(),
         };
         let host = narrow_snapshot(&snap(vec![Some(Device::Cpu)]), 4).unwrap();
-        let (hk, hv) = host.layers[0].as_ref().unwrap();
+        let (hk, hv) = host.segments[0].layers[0].as_ref().unwrap();
         assert!(!hk.is_contiguous() && !hv.is_contiguous(), "kept as a view");
         let beside = narrow_snapshot(&snap(Vec::new()), 4).unwrap();
-        assert!(beside.layers[0].as_ref().unwrap().0.is_contiguous());
+        assert!(beside.segments[0].layers[0]
+            .as_ref()
+            .unwrap()
+            .0
+            .is_contiguous());
 
         let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
         let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
@@ -3003,7 +3105,7 @@ mod tests {
         live.append(&other, &other).unwrap();
 
         let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let (sk, sv) = snap.layers[0].as_ref().unwrap();
+        let (sk, sv) = snap.segments[0].layers[0].as_ref().unwrap();
         assert_eq!(flat(sk), flat(&k));
         assert_eq!(flat(sv), flat(&v));
     }
@@ -3244,7 +3346,7 @@ mod tests {
         assert_eq!(snap.token_count, 6);
         // The narrowed snapshot's tensors must actually be 6 positions long —
         // hydration appends them verbatim.
-        for layer in snap.layers.iter().flatten() {
+        for layer in snap.segments[0].layers.iter().flatten() {
             assert_eq!(layer.0.dims()[2], 6);
             assert_eq!(layer.1.dims()[2], 6);
         }
@@ -3318,7 +3420,7 @@ mod tests {
         assert_eq!(m1.len(), m2.len());
         let lookup_tokens: Vec<u32> = (1..=10).collect();
         let snap = pc.lookup("m", &lookup_tokens).expect("hit");
-        let (k, _) = snap.layers[0].as_ref().expect("layer");
+        let (k, _) = snap.segments[0].layers[0].as_ref().expect("layer");
         let vals: Vec<f32> = k.flatten_all().unwrap().to_vec1().unwrap();
         assert!(
             vals.iter().all(|v| *v == 0.0),
@@ -3914,7 +4016,7 @@ mod tests {
         .unwrap();
         let snap = KvSnapshot {
             token_count: 4,
-            layers: vec![Some((k0, v0)), Some((k1, v1))],
+            segments: SnapshotSegment::whole(vec![Some((k0, v0)), Some((k1, v1))], 4),
             dim: 2,
             max_seq_len: 4096,
             restore_to: Vec::new(),
@@ -3929,8 +4031,12 @@ mod tests {
         assert_eq!(decoded.dim, 2);
         assert_eq!(decoded.max_seq_len, 4096);
         assert_eq!(decoded_tokens, tokens);
-        assert_eq!(decoded.layers.len(), 2);
-        for (orig, got) in snap.layers.iter().zip(decoded.layers.iter()) {
+        assert_eq!(decoded.layer_count(), 2);
+        for (orig, got) in snap.segments[0]
+            .layers
+            .iter()
+            .zip(decoded.segments[0].layers.iter())
+        {
             let (ok, ov) = orig.as_ref().expect("orig some");
             let (dk, dv) = got.as_ref().expect("decoded some");
             assert_eq!(ok.shape().dims(), dk.shape().dims());
@@ -4321,7 +4427,7 @@ mod tests {
         let v = Tensor::from_vec(vec![5.0f32, 6.0, 7.0, 8.0], (1usize, 1, 2, 2), &device).unwrap();
         let snap = KvSnapshot {
             token_count: 2,
-            layers: vec![Some((k, v))],
+            segments: SnapshotSegment::whole(vec![Some((k, v))], 2),
             dim: 2,
             max_seq_len: 128,
             restore_to: Vec::new(),
@@ -4341,7 +4447,7 @@ mod tests {
         let v = Tensor::from_vec(vec![5.0f32, 6.0, 7.0, 8.0], (1usize, 1, 2, 2), &device).unwrap();
         let snap = KvSnapshot {
             token_count: 2,
-            layers: vec![Some((k, v))],
+            segments: SnapshotSegment::whole(vec![Some((k, v))], 2),
             dim: 2,
             max_seq_len: 128,
             restore_to: Vec::new(),
@@ -4365,7 +4471,7 @@ mod tests {
         .unwrap();
         let snap = KvSnapshot {
             token_count: 2,
-            layers: vec![Some((k, v))],
+            segments: SnapshotSegment::whole(vec![Some((k, v))], 2),
             dim: 2,
             max_seq_len: 128,
             restore_to: Vec::new(),
@@ -4380,7 +4486,7 @@ mod tests {
     fn snapshot_is_finite_ignores_none_layers() {
         let snap = KvSnapshot {
             token_count: 0,
-            layers: vec![None, None],
+            segments: SnapshotSegment::whole(vec![None, None], 0),
             dim: 2,
             max_seq_len: 128,
             restore_to: Vec::new(),
@@ -4420,7 +4526,7 @@ mod tests {
         let v = Tensor::from_vec(vec![5.0f32, 6.0, 7.0, 8.0], (1usize, 1, 2, 2), &device).unwrap();
         let snap = KvSnapshot {
             token_count: 2,
-            layers: vec![None, Some((k, v)), None],
+            segments: SnapshotSegment::whole(vec![None, Some((k, v)), None], 2),
             dim: 2,
             max_seq_len: 128,
             restore_to: Vec::new(),
@@ -4431,10 +4537,10 @@ mod tests {
         let tokens: Vec<u32> = vec![11, 12];
         let bytes = serialize_snapshot_with_block_size(&snap, &tokens, None).unwrap();
         let (decoded, _) = deserialize_snapshot(&bytes, &device).unwrap();
-        assert_eq!(decoded.layers.len(), 3);
-        assert!(decoded.layers[0].is_none());
-        assert!(decoded.layers[1].is_some());
-        assert!(decoded.layers[2].is_none());
+        assert_eq!(decoded.layer_count(), 3);
+        assert!(decoded.segments[0].layers[0].is_none());
+        assert!(decoded.segments[0].layers[1].is_some());
+        assert!(decoded.segments[0].layers[2].is_none());
     }
 
     #[test]
@@ -4837,6 +4943,162 @@ mod tests {
             positions_in(&kv_store, "unshaped", 0),
             (0..positions).collect::<Vec<_>>()
         );
+    }
+
+    /// `snap` cut into runs at `cuts` (absolute positions, every layer from 0)
+    /// — the shape a save that copies only a turn's new positions makes
+    /// (#367 (e)).
+    fn in_runs(snap: &KvSnapshot, cuts: &[usize]) -> KvSnapshot {
+        let mut bounds = vec![0];
+        bounds.extend_from_slice(cuts);
+        bounds.push(snap.token_count);
+        let only = &snap.segments[0];
+        let segments = bounds
+            .windows(2)
+            .map(|w| {
+                let layers = only
+                    .layers
+                    .iter()
+                    .map(|kv| {
+                        kv.as_ref().map(|(k, v)| {
+                            let cut = |t: &Tensor| {
+                                t.narrow(snap.dim, w[0], w[1] - w[0])
+                                    .unwrap()
+                                    .contiguous()
+                                    .unwrap()
+                            };
+                            (cut(k), cut(v))
+                        })
+                    })
+                    .collect();
+                Arc::new(SnapshotSegment { layers, end: w[1] })
+            })
+            .collect();
+        KvSnapshot {
+            token_count: snap.token_count,
+            segments,
+            dim: snap.dim,
+            max_seq_len: snap.max_seq_len,
+            restore_to: snap.restore_to.clone(),
+            held_from: snap.held_from.clone(),
+            serves_from: snap.serves_from,
+            ssm: Vec::new(),
+        }
+    }
+
+    /// #367 (e): a snapshot held in several runs is restored, narrowed, sent
+    /// and charged exactly as the one copy it was cut from — a windowed
+    /// layer's skip crossing a run's end included — and a narrow keeps the
+    /// runs before its cut by `Arc`, copying none of them.
+    #[test]
+    fn a_snapshot_in_runs_restores_narrows_and_sends_as_one_copy() {
+        use crate::inference::split::kv_cache::{positions_kept_for_window, KvStorage};
+        let positions = 200;
+        // Position p of layer l reads p (K) and p + 1000 (V), two heads.
+        let layer = |l: f32| {
+            let k = Tensor::arange(0f32, positions as f32, &Device::Cpu)
+                .unwrap()
+                .reshape((1, 1, positions, 1))
+                .unwrap()
+                .broadcast_as((1, 2, positions, 4))
+                .unwrap()
+                .contiguous()
+                .unwrap();
+            let k = (k + f64::from(l) * 0.5).unwrap();
+            let v = (&k + 1000.0).unwrap();
+            Some((k, v))
+        };
+        let one = KvSnapshot {
+            token_count: positions,
+            segments: SnapshotSegment::whole(vec![layer(0.0), None, layer(2.0)], positions),
+            dim: 2,
+            max_seq_len: 4096,
+            restore_to: Vec::new(),
+            held_from: Vec::new(),
+            serves_from: 0,
+            ssm: Vec::new(),
+        };
+        let runs = in_runs(&one, &[100, 150]);
+        assert_eq!(runs.segments.len(), 3);
+        assert_eq!(runs.layer_count(), 3);
+        assert_eq!(runs.bytes(), one.bytes());
+
+        let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let restored = |snap: KvSnapshot, id: &str, layouts: &[Option<CacheLayout>]| {
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let seeded = pc
+                .hydrate_request_from_snapshot(&kv_store, "m", id, Arc::new(snap), layouts)
+                .unwrap();
+            let entry = kv_store
+                .get_entry(&KvCacheStore::cache_key("m", id))
+                .unwrap();
+            let read = entry
+                .layers
+                .iter()
+                .map(|kv| {
+                    kv.as_ref().map(|kv| {
+                        (
+                            kv.held_from(),
+                            kv.current_seq_len(),
+                            flat(&kv.k().unwrap().unwrap()),
+                            flat(&kv.v().unwrap().unwrap()),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            (seeded, read)
+        };
+        let as_one = restored(in_runs(&one, &[]), "one", &[]);
+        assert_eq!(restored(in_runs(&one, &[100, 150]), "runs", &[]), as_one);
+        assert_eq!(as_one.1[0].as_ref().unwrap().1, positions);
+
+        // A window of 4 keeps 67 positions: the restore skips 133, all of the
+        // first run and 33 of the second.
+        let windowed = [
+            Some(CacheLayout {
+                storage: KvStorage::F32,
+                window: Some(4),
+            }),
+            None,
+            None,
+        ];
+        let as_one = restored(in_runs(&one, &[]), "one", &windowed);
+        let held_from = as_one.1[0].as_ref().unwrap().0;
+        assert_eq!(held_from, positions - positions_kept_for_window(4));
+        assert!(
+            held_from > 100 && held_from < 150,
+            "the skip ends inside the second run"
+        );
+        assert_eq!(
+            restored(in_runs(&one, &[100, 150]), "runs", &windowed),
+            as_one
+        );
+
+        // Narrowed inside the second run: the first is shared, not copied.
+        let cut = narrow_snapshot(&runs, 120).unwrap();
+        assert_eq!(cut.segments.len(), 2);
+        assert!(Arc::ptr_eq(&cut.segments[0], &runs.segments[0]));
+        assert_eq!(cut.segments[1].end, 120);
+        let cut_one = narrow_snapshot(&one, 120).unwrap();
+        for i in [0, 2] {
+            let (k, v) = cut.joined_layer(i).unwrap().unwrap();
+            let (k1, v1) = cut_one.joined_layer(i).unwrap().unwrap();
+            assert_eq!((flat(&k), flat(&v)), (flat(&k1), flat(&v1)));
+        }
+        assert!(cut.joined_layer(1).unwrap().is_none());
+        // Narrowed at a run's end: nothing is cut, nothing copied.
+        let at_end = narrow_snapshot(&runs, 150).unwrap();
+        assert_eq!(at_end.segments.len(), 2);
+        assert!(Arc::ptr_eq(&at_end.segments[1], &runs.segments[1]));
+
+        // The wire knows nothing of runs: the same bytes either way.
+        let tokens: Vec<u32> = (0..positions as u32).collect();
+        assert_eq!(
+            serialize_snapshot_with_block_size(&runs, &tokens, Some(4)).unwrap(),
+            serialize_snapshot_with_block_size(&one, &tokens, Some(4)).unwrap()
+        );
+        assert!(snapshot_is_finite(&runs));
     }
 
     /// A slid layer weighs per position what it weighed before it slid, and
