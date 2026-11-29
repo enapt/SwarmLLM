@@ -58,7 +58,7 @@ Default-feature `cargo check` compiles no `cfg`-gated path: after changing a sig
 
 Judge a change by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark), not the clock.
 
-- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined into one weight at load (`layers::merge_projections_sharing_an_input`; A/B `SWARMLLM_MERGE_PROJECTIONS=0`; a processor keeps gate|up apart, `SWARMLLM_MERGE_FFN_ON_PROCESSOR=1`) — on a card its shares are VIEWS read via `fast_math::RowView`: `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
+- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined into one weight at load (`layers::merge_projections_sharing_an_input`; A/B `SWARMLLM_MERGE_PROJECTIONS=0`; on a processor `SWARMLLM_MERGE_FFN_ON_PROCESSOR=0` keeps gate|up apart) — on a card its shares are VIEWS read via `fast_math::RowView`: `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
 - ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`).
 - A card test takes `cuda_graph::card_to_itself()` first.
 

@@ -2241,15 +2241,16 @@ decode 0.5B Q8_0 427.6-429.1 vs 414.2-416.4 tok/s (+3%), 1.5B Q8_0 174.4-176.0 v
 (`SWARM_BENCH_GROW=24,8`, "where the logits are") 0.5B 10.4 vs 10.8-11.0 ms, 1.5B 18.9-19.3 vs 20.0-20.1 ms (−4-5%);
 prompts at 512 0.5B 25.1-25.2K vs 23.7-24.1K tok/s (+5%), 1.5B +1-2%, 3B and 7B level.
 
-**On the processor** (`cpu_ab_1129.sh`, `cpuprof_1129.sh`: same binary, `SWARM_BENCH_DEVICE=cpu`, 4 threads,
-ABBA ×2, live node stopped) the join fired the same way (14 + 28 on the 7B) and was level where memory binds:
-decode best-of 0.5B 76.6 vs 72.4 tok/s, 3B 20.4 vs 19.4, 7B 9.90 vs 9.71, prompts at 512 level. But a 4-row
-check on the 1.5B read 58.6-61.3 ms joined against 57.9-58.9 apart, and the synced stage profile put it in
-FFN up + gate (30.1-31.2 vs 29.1-29.6 ms) while Q|K|V was faster joined at one row and four (2.2 vs 2.5,
-3.7-3.9 vs 4.1 ms). So **a processor joins Q|K|V and keeps gate and up apart**
-(`ffn_joins_on_the_processor`, `SWARMLLM_MERGE_FFN_ON_PROCESSOR=1` the A/B; the policy is a REQUIRED
-argument of `merge_projections_sharing_an_input`); llama.cpp keeps them apart on every backend. Why the
-17,920-wide product loses at four rows is not known (not the shares' copies: 287 KB a layer).
+**On the processor** (`cpu_ab_1129.sh`, `cpuprof_1129.sh`, `cpuwidth_1129.sh`: same binary, `SWARM_BENCH_DEVICE=cpu`,
+4 threads, ABBA, live node stopped) the join fired the same way (14 + 28 on the 7B) and is joined there too: decode best-of
+joined vs apart (Q|K|V joined in both) Llama 3.2 3B Q4_K_M 19.7-20.1 vs 19.2-19.3 tok/s, Qwen2.5-Coder-7B 9.5-9.8 vs
+9.3-9.5, Qwen2.5-1.5B Q8_0 25.3-26.5 vs 24.9-25.1; 2-8 row checks and prompts at 512 level within the runs' spread. A
+first sitting (11-29) read the 1.5B's 4-row check ~3% slower joined (58.6-61.3 vs 57.9-58.9 ms; the synced profile put
+it in FFN up + gate) and the commit kept gate|up apart on the processor; the three-arm rerun (11-30) did not reproduce it
+(57.5-60.2 apart, 58.1-60.1 joined), so the processor joins both (`ffn_joins_on_the_processor`,
+`SWARMLLM_MERGE_FFN_ON_PROCESSOR=0` the A/B; the policy is a REQUIRED argument of `merge_projections_sharing_an_input`).
+llama.cpp keeps gate and up apart on every backend; at 4 threads a processor's decode is memory-bound, so the join's
+gain there is the saved quantization and dispatch, ~2-3%.
 
 **Tests**: `joining_the_projections_that_read_one_activation_keeps_every_output_bit_for_bit` (processor),
 `a_joined_layer_on_the_card_reads_its_shares_in_place_bit_for_bit` (card: 1, 5 and 24 rows),

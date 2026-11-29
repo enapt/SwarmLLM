@@ -3174,6 +3174,29 @@ Two things that will otherwise be misread:
   reproducing to within 2.4% and 0.6%. **Do not report a load-time regression
   without a warm second run.**
 
+### Testing the Mac's processor kernels on this x86 machine (2026-11-29)
+
+No ARM computer is here, and CI's macOS job only runs what is committed. Before landing a change to
+`vendor/candle/candle-core/src/quantized/neon.rs`, run its tests as an aarch64 Linux binary under QEMU:
+
+1. A scratch crate with `candle-core = { path = "<repo>/vendor/candle/candle-core", default-features = false }`, an
+   empty `[workspace]`, and a copy of the tests to run in `src/lib.rs` (e.g. `qmatmul_exactness_tests`,
+   `processor_product_tests` from `src/inference/`).
+2. `rustup target add aarch64-unknown-linux-musl`. candle-core's `tokenizers` builds `onig_sys` from C, so it needs
+   an aarch64 C compiler: `pip install --target <dir> ziglang`, then a wrapper running
+   `zig cc -target aarch64-linux-musl` (dropping the `--target=` the `cc` crate adds) as
+   `CC_aarch64_unknown_linux_musl`, and `zig ar` as `AR_aarch64_unknown_linux_musl`.
+3. `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld RUSTFLAGS="-C target-feature=+dotprod -C
+   link-self-contained=yes" cargo test --release --target aarch64-unknown-linux-musl --no-run`; drop `+dotprod`
+   for the path a chip without it takes.
+4. `qemu-aarch64-static` without root: `apt-get download qemu-user-static && dpkg-deb -x *.deb root`. Run the test
+   binary under `-cpu max` (dotprod, i8mm), or `-cpu cortex-a53` (neither).
+
+It proves bits, never speed: QEMU emulates. Check what was compiled, not only that it passed: count `SDOT`
+words in `.text` (`w & 0xBFE0FC00 == 0x0E809400`), 412 with `+dotprod` and 0 without on 2026-11-29. Then break
+each kernel on purpose and watch its test go red (`diagnosis.md` rule 5). Time a Mac by a Mac peer's served
+speed after the release.
+
 ### Traps that have cost real time
 
 - **A whole `test-split` run cannot time decode on the card** (2026-10-11). A load

@@ -4184,17 +4184,20 @@ pub(crate) fn merges_projections() -> bool {
 }
 
 /// Whether a feed-forward held on the PROCESSOR joins its gate and up too
-/// (`SWARMLLM_MERGE_FFN_ON_PROCESSOR=1`, the A/B; a card always does). Not by
-/// default: there the joined product (17,920 wide on a 1.5B) read a 4-row check
-/// 0.5-2 ms slower than the two halves and one row ~0.5 ms faster (synced
-/// stage profile, ABBA, `~/swarmllm-gate/deep/merge1129/cpuprof_1129.sh`,
-/// 2026-11-29), and a split's processor node reads a check every round. Its
-/// Q|K|V joins on the processor too: faster at one row and at four.
+/// (`SWARMLLM_MERGE_FFN_ON_PROCESSOR=0` keeps them apart, the A/B; a card
+/// always joins). Joined by default since 2026-11-30: three arms in one binary,
+/// ABBA, 4 threads (`~/swarmllm-gate/deep/merge1129/cpuwidth_1129.sh`), decode
+/// best-of joined vs apart — Llama 3.2 3B Q4_K_M 19.7-20.1 vs 19.2-19.3 tok/s,
+/// Qwen2.5-Coder-7B 9.5-9.8 vs 9.3-9.5, Qwen2.5-1.5B Q8_0 25.3-26.5 vs
+/// 24.9-25.1 — and 2-8 row checks and prompts level within the runs' spread.
+/// A first sitting (11-29) read the 1.5B's 4-row check ~3% slower joined; it
+/// did not reproduce (57.5-60.2 apart, 58.1-60.1 joined).
 /// Prior art: llama.cpp keeps gate and up as two weights on every backend
-/// unless the file ships one `ffn_gate_up` (`llama-model.cpp`).
+/// unless the file ships one `ffn_gate_up` (`llama-model.cpp`); vLLM joins them
+/// (`MergedColumnParallelLinear`).
 pub(crate) fn ffn_joins_on_the_processor() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_MERGE_FFN_ON_PROCESSOR").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("SWARMLLM_MERGE_FFN_ON_PROCESSOR").as_deref() != Ok("0"))
 }
 
 /// How many groups [`merge_projections_sharing_an_input`] joined.
@@ -4235,8 +4238,8 @@ pub(crate) struct ProjectionsJoined {
 /// projection on its own) and a mixture-of-experts layer's shared expert.
 ///
 /// `ffn_on_the_processor`: whether a gate|up held on the processor is joined
-/// too — [`ffn_joins_on_the_processor`] for a load, REQUIRED so no caller
-/// forgets the processor keeps them apart by default.
+/// too — [`ffn_joins_on_the_processor`] for a load (its A/B), REQUIRED so no
+/// caller decides it on its own.
 pub(crate) fn merge_projections_sharing_an_input(
     layers: &mut [LayerVariant],
     ffn_on_the_processor: bool,
@@ -7929,11 +7932,10 @@ mod batched_attention_tests {
         }
     }
 
-    /// On the processor a feed-forward keeps gate and up as two weights unless
-    /// asked (`ffn_joins_on_the_processor`): the joined product read a 4-row
-    /// check slower there. Its Q|K|V still joins.
+    /// On the processor a feed-forward joins gate and up only when its switch
+    /// says so (`ffn_joins_on_the_processor`, the A/B); its Q|K|V joins either way.
     #[test]
-    fn a_processor_keeps_gate_and_up_apart_unless_asked() {
+    fn a_processor_joins_gate_and_up_only_when_its_switch_says() {
         let dev = Device::Cpu;
         for (ffn_on_the_processor, want) in [(false, (1, 0)), (true, (1, 1))] {
             let mut layers = vec![LayerVariant::Dense(quantized_layer(&dev))];
