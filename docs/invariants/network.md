@@ -835,6 +835,10 @@ dead identities only as its nodes update.
 Test: `an_address_another_computer_answered_at_is_forgotten_for_the_peer_it_meant` (feeds the real event through
 `handle_swarm_event`; red with the call removed).
 
+From the rules file (moved 2026-11-29):
+
+A dial that fails `WrongPeerId` proves the (peer, address) pair wrong: `NetworkManager::forget_address_answered_by_another` (from `dht::pair_proven_wrong`) removes exactly that pair from Kademlia, the peer registry and the peer cache (`stale_peers::ProvenWrong`, #413). Never back off a PEER on it. A peer evicts only on its OWN unreachability: out of reach for `stale_peers::UNREACHABLE_FOR` (across a restart too: `LastReached::seeded`, #472), its next failed dial (a transport error or `WrongPeerId`, never `Aborted`/`Denied`) takes it out of Kademlia (`leave_the_table_if_out_of_reach`) and `dial_bootstrap_peers` stops seeding it; Identify puts a connected peer back (#413).
+
 ## Peer Cache: storable vs dialable
 
 `network/peer_cache.rs` answers two different questions and they must not be
@@ -1547,6 +1551,10 @@ hash of"; a piece requested elsewhere is in flight, not had. Test
 
 → `docs/invariants/network.md`
 
+From the rules file (moved 2026-11-29):
+
+Nothing records a peer — or this node — as holding a shard until its BLAKE3 check passed. `daemon::dispatch::progress_claims_the_peer_holds_it` is the one reading of a `ShardDownloadProgress` (needs `DownloadState::Complete`; a percentage never asserts holding, `IN_FLIGHT_MAX_PCT`; #78, #184). `SharedState::parts_servable_here` is the one answer to which parts can be served: credited, no download under way, file EXACTLY its manifest size (`shard::shard_file_is_whole`, never "within 10%", #334 (1)); its base `SharedState::parts_landed_here` is what acquisition reconciles against every 10 s (#420). A download credits only what it FETCHED (`settle_finished_download`; `manifest::generate_manifest_from_header` credits none, #423) and an explicit one asks first (`admin_hf::shards::parts_already_here`, #393).
+
 ## A held part is read again only when it changed (2026-11-18, #477)
 
 **What it replaced.** `daemon::background::spawn_shard_verification` hashed EVERY registered part, whole, flat out,
@@ -1610,6 +1618,10 @@ read again alone (710 MiB) and reported. The busy-disk slowdown never fires on t
 Debian md `checkarray`'s MONTHLY scrub (the period); Linux md resync's `speed_limit_min`/`speed_limit_max`, dropping to
 the minimum while the array sees other I/O (the busy-disk pace). Not taken: the OSes' background I/O priorities
 (`IOPOL_THROTTLE`, `THREAD_MODE_BACKGROUND_BEGIN`, Linux `ioprio`) — three platform paths, two untestable here.
+
+From the rules file (moved 2026-11-29):
+
+`ShardStore::verify_shard` takes the record store (`model::parts_checked::PartsChecked`, `SharedState::parts_checked`) and a REQUIRED `Reread`: `Always` at an accept gate (bytes that just arrived), `IfChanged` / `IfChangedPaced` (the background pass) for bytes already held. A record — written ONLY by a passing `verify_shard` and `accept_origin_part`, its tree private to the module — answers only for the same file (size, mtime, device + inode, equal before AND after the hash), the same expected hash (#224), within `RECHECK_EVERY` (30 days). A mismatch, dispute or quarantine is never recorded, and a mismatch on a part that changed WHILE it was read judges nothing (`shard::judged_nothing` — every held-part check skips it, never quarantines; guard `no_check_of_a_held_part_judges_one_that_changed_while_it_was_read`). The background pass reads through `read_pace::hash_file_paced` (32 MiB/s, an eighth while the disk answers slow; page-cache and solid-state reads never set the speed to beat) and stops mid-part at shutdown. A/B `SWARMLLM_PARTS_CHECKED=0`, `SWARMLLM_PART_CHECK_PACE=0`.
 
 ## Destroying a shard we hold needs better evidence than a stranger's claim
 
@@ -1751,6 +1763,10 @@ is on disk), so it is deliberately not done. Settling it is open work:
 settled".
 
 → `docs/invariants/network.md`
+
+From the rules file (moved 2026-11-29):
+
+**`ModelRegistry::mismatch_policy`** is the single answer to "may this node quarantine its own copy?" — only when `expected` is the hash from the model's ORIGIN; `ShardStore::verify_shard` takes `OnMismatch` as a required parameter. A gossiped hash is a claim about the claimant's build; a disagreement is kept and served, NOT settled (`docs/FUTURE_WORK.md` § "A disputed shard is kept but the disagreement is never settled"). The one deletion on peers' word is the heal on a node with no origin to ask (`settle_by_checked_holders`, below).
 
 ## One writer per shard file, and finishing one shard says nothing about the others
 
@@ -1906,6 +1922,10 @@ transfer HOLDS its flag (`P2pDownloadSlot.cancel`) rather than looking the model
 up, because the map's entry is replaced when a download starts after a cancel.
 
 → `docs/invariants/network.md`
+
+From the rules file (moved 2026-11-29):
+
+One writer per `shard_NNN.bin.tmp`: `ModelMgmt::claim_shard_download` (RAII), `SharedState::remove_acquisition_if_idle` (the only tidy-up removal of a progress entry), `ModelMgmt::live_cancel_flag` (the one cancel flag). Only a download deletes its partial file, so EVERY writer claims from its first byte — a peer transfer through `handle_send_shard_request`'s REQUIRED `PartAsk` (`ModelMgmt::hold_for_a_peer_transfer`, `p2p_transfer_still_owns_the_file`; #418), a staging name through `StagingFile` (#419). A transfer resumes (`PartTransfer`); a failed check blames only a SOLE sender (`PartTransfer::sole_sender`, #191).
 
 ## Every peer transfer holds its file from its first ask (2026-11-07, #418)
 
@@ -2258,6 +2278,10 @@ credits), `the_other_pools_catalog_has_one_shape_and_says_whether_it_is_used` �
 with each check switched off. What it does not answer: a pool costs whoever makes it three keys, so
 the switch says plainly that those computers may belong to strangers (FUTURE_WORK #443).
 
+From the rules file (moved 2026-11-29):
+
+`pool::scope::request_scope(shared, model_id, asked)` is the single answer to which nodes a request's data may reach — "Keep on this computer" by the owner (per model) or by the REQUEST (`KeepAsked`, #251 (2b): `api::keep_here` reads the header, the body's `swarmllm` field or MCP's `_meta`; strictest wins, unreadable is a 400) → this node alone, else private mode's set; `allowed_node_set` is for shard management only. `InferenceRequest::local` takes the keep as a REQUIRED argument; a path that writes `KeepAsked::Unasked` is listed in `KEEP_UNASKED_IS_THE_ANSWER`. A kept request's prompt-cache entries are never announced or exported (`prefix_cache::Entry::kept_here`); cloud paths ask `providers::cloud_refused_for`. A failure is never broadcast. **Another pool's listing is acted on only through `pool::scope::listed_pool_members`** (`share_model_catalog_min_members`); a pool lists a model only from its devices' OWN holder records (#443).
+
 ## A network coordinate must be published rough, and fed a MINIMUM
 
 **Rule**: `.claude/rules/arch-network.md` § "Network coordinates".
@@ -2503,6 +2527,10 @@ Two halves, both learned by deploying rather than by review:
   statistic here, ask what feeds it and how often.**
 
 → `docs/invariants/network.md`
+
+From the rules file (moved 2026-11-29):
+
+**Two coordinates (#91): the capability's MOVES only when the node has moved; the timed answer is the one as it stands.** `netcoord::UpdateFilter` (Ledlie et al.'s RELATIVE heuristic; change past 0.3 of the round trip to the nearest neighbour, floor `UPDATE_MIN_MOVE_MS`) is fed only by `observe_network_coord` and read only by `network_coord_for_publication`; a peer-exchange answer carries `network_coord_now` (`PeerExchangeResponse::coord`), preferred by the asker (REQUIRED `sent_with_it`). Never a fixed threshold on the raw coordinate; a restored coordinate is NOT shipped. A/B `SWARMLLM_COORD_FILTER=0`; DIAG `published network coordinate moved`.
 
 ## Gossip volume: what an idle node was actually saying (2026-09-21)
 
@@ -3135,6 +3163,10 @@ coordinator's timeout was scored against the HEAD of the chain, an innocent peer
 only what came from its onward node. Units: unit tests in `hop_forwards.rs`; the network-level
 check is `split_rig.sh refusechain` against a release that drops it.
 
+From the rules file (moved 2026-11-29):
+
+**`layer_forward::reply_target`** is the single answer to who is WAITING; it returns a `ReplyTo` nothing else can build, so `send_error_result` cannot be handed the raw sender (#707). A refusal that cannot be addressed past the hop it came from is PASSED ON by that hop: every `LayerResult` this node takes in goes through **`NetworkManager::dispatch_layer_result`**, which asks **`hop_forwards::HopForwards::take_onward_failure`** (an error from the onward peer about the step handed on, once) and reports it to the coordinator in its own name; `fail_tensor_forward` takes the forward's step as a REQUIRED argument (#305).
+
 ## The caller's sampling reaches a remote sampler (2026-09-25)
 
 **What was wrong.** `LayerForward.sampling` was `#[serde(skip)]`: it carried the
@@ -3219,6 +3251,10 @@ writer means no concurrent pair; reading at write time means whichever update
 came last is what the next write reads. With no runtime (a synchronous caller)
 it still writes inline — there is no loop to stall. The same shape as the
 nickname persist on 2026-09-24.
+
+From the rules file (moved 2026-11-29):
+
+Never hash a whole shard on the swarm event loop (#108): hash on the blocking pool, post the verdict back (`shard_verdict_tx` → `requests.rs::finish_p2p_shard`, ON the loop). Guard `the_network_loop_never_hashes_a_shard_inline`.
 
 ## The network loop never waits for the disk (2026-10-20, #314)
 
@@ -3336,6 +3372,10 @@ across commits — `escrow::cleanup_expired` (an escrow entry and the credit
 balance, one commit per expired escrow) — and nothing on the loop takes either.
 To name the next one, a request-response stall line now says which message it
 was (`swarm_event:RequestResponse:in:ShardTransfer`, `helpers::swarm_event_arm`).
+
+From the rules file (moved 2026-11-29):
+
+`storage::Database::with_write_table` hands the worker's queue off before a commit; the loop's OWN writes go to the blocking pool (`peer_cache::CacheWriter`). Every arm starts with `loop_stall::ArmStart::now()` (set `loop_stall::ArmDetail` if it runs commands or messages); the swarm is polled through `loop_stall::TimedNext`. **No header parse on the loop** (Identify asks `SharedState::refused_model_if_learned`, never `refused_model` / `gguf_meta_for`; the health tick learns geometry) and **no guard on a map the loop touches (`peer_registry`) across a database write** — change under the lock, write after, many rows in ONE commit (`Database::put_json_many`).
 
 ## A result names the step it answers (2026-09-25, #113)
 
@@ -3687,6 +3727,10 @@ LAST (`want_spec_output`). The waiter pins the tail and admits every hop's
 refusal; a chained check resends on nothing (`ResendOnRefusal::Never`).
 `PipelineExecutor::verify_may_chain` decides; `SWARMLLM_CHAIN_VERIFY=0` is the
 control arm.
+
+From the rules file (moved 2026-11-29):
+
+`PipelineExecutor::verify_may_chain` decides whether a run of remote segments gets ONE forward (every hop advertising `features::CHAINED_VERIFY`); a chained check resends on nothing (`ResendOnRefusal::Never`). **A chained run that fails is re-run UNCHAINED there** and sets the REQUIRED `chain_failed` — every caller passes `&mut self.chaining_disabled` (#318). A middle hop refuses what it cannot hand on BEFORE its worker (`layer_forward::onward_refusal`) and dials an unmet next hop (`NetworkCommand::DialPeer` via `dial_checked`, addresses through `filter_dialable`). **The sender names that target, so the dial is rationed** (`dial_next_hop`): `state.next_hop_dial_budget` (4/min per sender, 16 in all), none on a metered hold, a target the DHT did not know not looked up for 60 s (`NextHopMisses`). `SWARMLLM_CHAIN_VERIFY=0` is the control arm.
 
 ## A connection the swarm denied is forgotten (2026-10-02)
 
@@ -4233,6 +4277,12 @@ paths (FUTURE_WORK #357). A/B `SWARMLLM_STREAM_DRAFT_CONFIDENCE=0.4`,
 `every_chunk_is_the_streams_width_while_the_context_allows`.
 
 → `docs/invariants/network.md` § "A stream of verifies runs in its order"
+
+From the rules file (moved 2026-11-29):
+
+Streamed verify forwards (`LayerForward::stream_seq`, `0x0C`, `features::STREAMED_VERIFY`) run in number order via `daemon::state::forward_streams`; an answer echoes its number (`0x08`). A stream is ONE piece of its sender's work (`dispatch::StreamWorkSlot`, `MAX_STREAM_CHUNKS_HERE`; refusals through `refuse_forward`; only to `features::STREAM_AS_ONE_WORK`). `dsd_stream::stream_shape` takes any plan whose peers' segments are ONE run (the boomerang too, #152): where this node holds the last layers the walk is ours and segments run as each answer is TAKEN, never as it arrives (#180). Several peers stream as a CHAIN (#318) only when every hop advertises `features::CHAINED_STREAM` (bit 27) and each machine appears once; a failed chain finishes in rounds, unchained (`EngineDrafter::follow`).
+
+- **A likely refusal's restart goes BEFORE the refusal** (`LayerForward::stream_branch`, `0x13`, AAD-bound, `features::STREAM_SPARES` bit 35, greedy only, #381): a `Spare` runs only on the exact refusal it names, once. Which spares go is PRICED (`dsd_stream::spare_pays`; A/B `SWARMLLM_STREAM_SPARE_LATENESS=0`, `SWARMLLM_STREAM_SPARE_MIN`). The coordinator is OFF by default (opt-in `SWARMLLM_STREAM_SPARES=1`); the far end's support is always on.
 
 ## A stream of checks travels a chain, and a chain that fails finishes unchained (2026-10-20, #318)
 
@@ -4959,6 +5009,10 @@ could never be split together (#151).
 
 → `docs/invariants/network.md` § "One upload per model id"
 
+From the rules file (moved 2026-11-29):
+
+**A node vouches only for bytes that are the swarm's upload:** announced tags are the tags of the BYTES (`ModelRegistry::announced_build_tag`); verdicts reach the dispute only through `SharedState::note_shard_disputed` / `note_shard_verified` (`ModelRegistry::note_bytes_checked`); a pass never clears a dispute outright (#224). A copy waiting to be replaced is WITHHELD: `SharedState::note_canonical_holding` is the one writer of `canonical_holding` and `ModelRegistry::set_model_withheld`. A peer's part is byte-checked (`auto_manage::canonical::part_is_from`).
+
 ## A key derived while ANSWERING an exchange waits until the peer proves it has it
 
 A rekey is two messages and the second can be lost, so a responder that installs
@@ -5080,6 +5134,10 @@ What a change must keep:
    an unknown code as no report and would lose the timings with it. Test
    `why_a_read_was_from_disk_goes_only_to_a_recipient_that_reads_it`.
 
+From the rules file (moved 2026-11-29):
+
+**A result says how long its node held the forward** (`LayerResult::served_us`, `0x0A`, after `0x09`; #388): `network::manager::served_time::ServedSince` stamps arrival at decode, per SENDING peer (authenticated PeerId, never an address, #888); only the forward's sender is told, to the millisecond, and only if it advertises `features::SERVED_TIME` (bit 36). The far's number: read only through `dsd_flow::believed_served_ms`. **And how it served it** (`LayerResult::how_served`, `0x0C` after `0x0B`, `features::HOW_SERVED` bit 43): `LayersFrom` (loaded / a copy's view, #449 / disk; the WHY only to `features::HOW_SERVED_WHY`, bit 44, else `LayersFrom::without_reason`) plus `worker_us`; `served_time::tell_the_recipient` is the ONE rule both ways an answer leaves. Logged, never priced.
+
 ## A chain hop tells its coordinator its own time, once a reply (2026-11-12, FUTURE_WORK #427)
 
 A coordinator times a chained split only end to end. A middle hop hands its output to the next hop,
@@ -5140,6 +5198,10 @@ Rules a change must keep:
    gates and is logged, never weights; hold it to the reply's round count if it ever weights.
 5. INFO — one `try_send` per inbound cancel; a full channel loses only a report.
 
+From the rules file (moved 2026-11-29):
+
+Each hop notes its held time — arrival (`ServedSince`, keyed by the predecessor) to its onward send or its answer to a coordinator that did not send it (`NetworkCommand::NoteHeldAsHop`) — for one-position decode steps, in `network::manager::hop_timings::HopHeld` (256 requests, 512 steps, 30 min), and answers the coordinator's own `CancelInference` (authenticated sender, never gossip) with `SwarmMessage::HopTimings` (its median), once, gated at the SENDER on `features::HOP_TIMINGS` (bit 40), never relayed (not `is_relay_eligible`). Each sending peer holds its own share (`MOST_REQUESTS_A_PEER`, 64). Never a list each hop appends on the forward (every hop re-seals it). Coordinator side: `arch-scheduling.md`.
+
 ## "Is this connection direct?" — `network::relay::addr_is_direct_transport`
 
 The single answer, for BOTH layers that choose a connection. A relay-carried
@@ -5164,6 +5226,10 @@ pick here is not a cosmetic error — it is added to every number routing uses.
 The loop-stall tripwire in `NetworkManager::run` (per-arm, ≥100 ms → `DIAG:
 network event loop stalled`) exists because this investigation's first
 hypothesis was the loop; a shadow node cleared it in four minutes. Keep it.
+
+From the rules file (moved 2026-11-29):
+
+**`network::relay::addr_is_direct_transport`** is the single answer, for both layers that choose a connection: a real `/ip4`, `/ip6` or `/dns*` hop AND no circuit. `is_relay_circuit_addr` alone misses the listener's view; the vendored request-response inbound handler records the send-back address. `peer_direct_conns` is gated on it; any new "prefer direct" logic uses it (gotchas #356, #179). Keep the loop-stall tripwire in `NetworkManager::run`.
 
 ## Centralised Wire-Format Helpers
 
@@ -5308,6 +5374,10 @@ silently break at the wire if duplicated:
   prefix-sniff helper used by API + frontend to route between v2 and
   the legacy 8-char path.
 
+From the rules file (moved 2026-11-29):
+
+- **`pool::invite::{encode_invite_code, decode_invite_code}`** — the `swarmpool://` v2 codec (`looks_like_v2` routes it from the legacy path); **`pool::invite::addresses_for_invite`** is what a code carries: the outbound route's own address (`outbound_addresses`) + internet-reachable ones, never a Docker bridge or an overlay off the default route; a CGNAT route (a Tailscale exit node) keeps the private LAN too.
+
 ## Gossip says what CHANGED, to everyone — and what one peer lacks, to that peer
 
 Three rules, all paid for on 2026-09-21 by measuring a node that held no models
@@ -5434,6 +5504,18 @@ and served nothing while spending ~2.6 Mbit/s.
   (red at a per-message weight: 0.80 against 3.95). An older RECEIVER blends a
   new sender's sparse messages per message (τ ~45 min) until it updates —
   minutes, by auto-update.
+
+From the rules file (moved 2026-11-29):
+
+Publish on CHANGE, never per item per tick — gate on a digest of what is ASSERTED, excluding any timestamp. A figure that changes on a tick goes on the tick (demand: `health::monitor::demand_send_due` — new, moved 10%, or 10 min), and its receiver weighs by TIME, never per message (`SharedState::note_region_demand_heard`: each publisher's latest, their mean blended by elapsed time; #91 (2m)). Gossip only what this node MEASURED (`local_region_demand`) and of that only work served FOR PEERS (`SharedState::note_request_served_for_a_peer`; `announced_score`, #389 (a); `models_served` by the DAY via `auto_manage::unused::models_served`, #452) and only what a reader uses (#91); size the mesh from the PEERS the cache names (`discovery::peers_named`), not addresses (#91 (1b)).
+
+- **Catch a newcomer up POINT TO POINT** (`NetworkCommand::SendDirectMessage`): capability AND parts list at identify time (`ModelMgmt::own_shard_announce`, #359) and our name while shown (`identity::nickname::own_record_for_a_newcomer`, #417).
+- **Don't repeat what the swarm just HEARD** (`state.models.manifest_heard`, `MANIFEST_QUIET_WINDOW`, GOSSIPED arrivals by VERSION); a version heard before this node last changed its OWN is not heard (`manifest_needs_broadcast`, #224); a change this node TOOK whole from a peer's message is its sender's to announce — the changed arm skips it (`ManifestSync::taken_at`, `taken_since_we_left`), a full round's repeat never (#91 (2n)).
+- **Unchanged capability and parts list repeat at a doubling wait** — 5, 10, 20, 40 min (`health::monitor::QuietRepeat`, Trickle; no gap passes a third of the 50 min `STALE_HOLDER_AFTER`; A/B `SWARMLLM_QUIET_REPEAT=fixed`, #91).
+- **A capability lists no parts** (#91 (2j), below); a v0.3.297/.298 sender's list is COUNTED against `MAX_HOSTED_SHARDS_IN_CAP` (`capability_fits`) — past it a receiver drops the WHOLE capability. **A saved-prompt announce is held to what every receiver takes**: `dispatch::blocks_for_the_announce` (`MAX_BLOCKS_PER_ANNOUNCE`, the shallowest blocks kept). → § "A capability lists no more parts than every receiver takes"
+- **A model whose last part went is NAMED, never left out**: `shard_announce_round` keeps it in `complete_for_models` with no parts for `RETRACTION_REPEATED_FOR` (`retracted_models`) — a connected holder's claim never ages out, so silence kept it credited on every peer (2026-11-17). → § "A model this node stopped holding is retracted by name"
+- **`health::monitor::capability_news`** compares whole capabilities, carrying over only uptime, the latency hint, free RAM where its one reader (`memory_for_model_layers_mb`) would not see it, and figures inside their deadband (memory 256 MB, disk 1 GB, coordinate 5 ms, decode timing 1.5x); a new field is news by default. Liveness is `HealthPing`'s job.
+- **`features::MANIFEST_DIGESTS` peers get VERSIONS (`ManifestDigest`) and pull (`ManifestPull`) what they lack**, at catch-up and every `MANIFEST_QUIET_WINDOW` (`health::monitor::send_manifest_digest`; `daemon::state::manifest_sync`, #91 (2)). A new connection is a new catch-up (BEP 3): `ManifestSync::note_new_connection`, told again when its capability arrives (`note_capability_heard` → `want_catch_up` → `catch_up_new_connections`; `ANSWER_AGAIN_AFTER`). The gossiped repeat waits `MANIFEST_QUIET_WINDOW_WITH_DIGESTS` (24 h) only while EVERY connected peer takes digests; neither digest message goes on gossip.
 
 ## A capability lists no more parts than every receiver takes (2026-11-17)
 
@@ -5572,6 +5654,10 @@ went in the first piece, and a short parts list was never cut however many it
 named. Bitcoin Core bounds its inventory lists the same way, at the message
 (`MAX_INV_SZ`). Test `a_long_list_of_models_retracted_whole_goes_in_pieces_a_receiver_takes`.
 
+From the rules file (moved 2026-11-29):
+
+Every node drops a `ShardAnnounce` past **`swarmllm_types::MAX_SHARDS_PER_ANNOUNCE`** (512) unread, so a sender never sends one: **`network::manager::commands::pieces_if_too_long`** (asked by the gossip publish and the direct send, never at call sites) cuts it with **`ShardAnnounce::into_pieces`**, each model's parts, tags and flags in ONE piece. No wire change; never raise the bound. **Every list in it is bounded by ONE predicate on both sides** — `ShardAnnounce::fits_one_message`: parts, `origin_checked_models` AND `complete_for_models`; a new list joins it.
+
 ## A peer's parts are read from its parts lists, never its capability (2026-11-18, #91 (2j))
 
 **What it replaced.** A capability carried its node's whole parts list beside the `ShardAnnounce` that already carried
@@ -5616,6 +5702,10 @@ as "holds parts" would call every peer of N+1 empty. Release N allowed `health/m
 `#[cfg(test)] mod tests;` as opening at the NEXT brace, masking the production item after each of seven such
 declarations from every guard that reads `production_code`; `a_test_module_declared_without_a_body_masks_nothing_after_it`
 pins the fix (red with it switched off).
+
+From the rules file (moved 2026-11-29):
+
+What a peer holds is asked of the registry its `ShardAnnounce` fills — **`ModelRegistry::holds_part_of`**, **`models_held_by`**, **`parts_credited_to`** — never its capability: `NodeCapability::hosted_shards` is a **`types::PartsNotListed`**, sent as `[]` and decoded to a COUNT only (`arrived()`, read only by `capability_fits`; the key stays because v0.3.298 requires it). Absence means "holds none": a connecting peer sends its list straight after its capability (#359), and one holding nothing sends no list. Guard: `a_peers_parts_are_read_from_its_parts_lists_never_its_capability`.
 
 ## A counter named for an outcome may only be counting the attempt
 
@@ -5728,6 +5818,13 @@ Full evidence: `docs/invariants/network.md`
 - **`SharedState::resolve_connected_peer_id_bytes`** — the resolver to use for any message that `network::manager::relay::is_relay_eligible` refuses, i.e. everything except `RemoteGenerateRequest` / `StreamingToken` / `CancelInference`. For those, "reachable" means "connected".
 - **`ModelRegistry::describes_a_different_build`** — is this manifest the same FILE as ours, or another build wearing the same name? A model id comes from a display name (`slugify_model_name`), so every independent GGUF build collapses into one identity. Compares SHAPE, never hashes, and is gated on `has_origin_knowledge`.
 - **`model::manifest::is_backup_artifact_id`** — canonical check for a model id that is a copied-folder backup (`<model>.FULLBACKUP`, `<model>.old`, `<model>~`, `… copy`) rather than a real model identity. Netted at `ModelRegistry::register_manifest`, the one point every adoption path funnels through.
+
+From the rules file (moved 2026-11-29):
+
+- **`SharedState::publicly_reachable`** — is this node reachable from the internet (a confirmed public external address). `node_stats.nat_status` is the last per-address NAT event, never the answer (`api::admin::nat_headline`, gotcha #796).
+- **`PeerInfo::ack_srtt_ms` is what routing prices a peer by** — capped at `ACK_SRTT_ROUTING_CAP_MS`. **`PeerInfo::round_trip_ms`** is the one COST reading (it, else the ping) for routing and a wait; a DISTANCE is the windowed minimum (`metrics.network_coord_samples` → `LatencyFilter::min`: the coordinate, near chains, `trees_wanted`) — the smoothed cost read 2.5-5 s on a 20 ms link through a first request.
+- **`pool::types::member_is_online`** — is a pool member on line: this device, connected now, or reported within 2.5 report intervals; never `PoolMembership::online` (set, never cleared — a device stopped two days showed `[on]`, field report 2026-10-15). Guard: `a_pool_members_liveness_is_never_read_from_its_stored_flag`.
+- **`ModelManifest::context_length`** — the model's declared context, OUTSIDE `manifest_hash` (like `mmproj`; a hashed field would make old and new nodes disagree on every manifest); filled by `SharedState::fill_declared_contexts` before gossip, kept unknown → known by `register_manifest` (#189).
 
 ## UPnP that the router refuses is said out loud
 
@@ -5958,6 +6055,10 @@ server with a public address of its own needs no UPnP, and would otherwise be to
 does not have before AutoNAT confirmed it. A mapping is never advice — the next reachability check
 settles it. Test `the_verdict_names_what_stands_in_the_way`.
 
+From the rules file (moved 2026-11-29):
+
+UPnP is the DIRECT `libp2p-upnp` ≥ 0.6 dependency (it backs off a refused mapping); the facade's `upnp` feature stays OFF. A refused mapping emits no event, so `network::manager::upnp_watch::UpnpWatch` explains the silence once (`UPNP_QUIET_AFTER`); `release_upnp_mappings` closes the P2P listeners at a clean shutdown (#239). The PATCHED copy is `vendor/libp2p-upnp`. **The external port is CHOSEN, never assumed** (`vendor/libp2p-upnp/src/choice.rs`): never ask for a port another computer holds; an unANSWERED table read is `Table::Unknown` (the request fails, #950); never an `expect` on the mapping table (libp2p #6377); a missing gateway is searched again (2 → 30 min, #329). A relay-only computer is told what is in the way (`UpnpWatch::verdict`, `UpnpVerdict`, via `SharedState::reachability_json`).
+
 ## A relayed circuit lasts while both ends hold it (2026-11-17, FUTURE_WORK #473 (c))
 
 **What happened.** Our relay server cut every circuit at one hour and at 1 GiB
@@ -6014,6 +6115,10 @@ answers a circuit request (`inbound_hop.rs`). Test
 `the_relay_a_node_runs_never_cuts_a_circuit_at_an_hour` builds from
 `NetworkConfig::default()` — red with the setting read, green without. **A fix to a
 struct's default is checked on the value the RUNNING path builds** (gotcha #1134).
+
+From the rules file (moved 2026-11-29):
+
+Our relay server sets no byte limit (`max_circuit_bytes` 0) and only a 30-day backstop duration: the ends redial at once, so a limit only cuts the pair. **`relay::server_config_for` is the one builder**; the limits are private to `relay.rs` and no setting reaches them (`relay_max_circuit_duration_secs` retired — it undid .296's fix on every node). A node that stops relaying ends the circuits it carries (`relay::circuits_to_end`, the discovery tick). Never add a total deadline a redial undoes.
 
 ## Every node keeps a home relay, reachable or not (2026-11-16, FUTURE_WORK #464)
 
@@ -6128,6 +6233,10 @@ per peer after a failed reservation (`WithBackoff`) and drops it after
 `the_home_relay_is_reserved_on_reaching_a_relay_and_re_armed_on_the_tick` also
 pins the back-off gate and the reset.
 
+From the rules file (moved 2026-11-29):
+
+Every node reserves once it reaches a bootstrap relay (`relay::HOME_RELAY`) and the liveness tick re-arms after a lost circuit, whatever its reachability. `relay::reason_to_reserve` is the one decision (a reachable anchor keeps none); `relay::bootstrap_relay` the one reading of a bootstrap entry as a relay (never this node). **The latch follows the relay LISTENER** (`relay_listener`). **A refusal backs off** (`relay::relay_retry_gap`, 20 s doubling to 10 min, reset by a granted reservation; only the relay's ANSWER counts, `relay::relay_refused_us`) **and the next try asks another relay** (`relay::relay_preference`: connected first, the refuser last, the rest by a hash of our id — never config order, #467). Never in offline mode; never depend on AutoNAT's "unreachable". "Direct" stays `publicly_reachable`, which counts no circuit.
+
 ## A hole punch offers our confirmed addresses, handed straight to DCUtR (2026-11-16, FUTURE_WORK #466)
 
 **Seen.** The Australian peer reached this node through its home relay (#464) at 13:50:39Z and stayed there 50
@@ -6217,6 +6326,16 @@ a node at most four lookups a 30 s tick. Peer exchange's answer stays 20 address
 `a_peer_exchange_answer_names_many_peers_a_few_addresses_each`,
 `every_peer_is_named_by_some_answer_and_connected_peers_come_first` (red with the old order and no per-peer cap).
 
+From the rules file (moved 2026-11-29):
+
+A peer that named a direct internet address at any Identify this run (`lost_peers::worth_looking_up`, remembered by
+`note_dialable` apart from the registry) is noted lost on its last close, whatever the branch, and looked up in the DHT — `get_closest_peers`, whose walk dials it — a minute after the loss, then at a gap doubling
+to an hour, for a day (`network::manager::lost_peers::LostPeers`, four a liveness tick); both DHT lookups read
+their answer through `addresses_the_dht_found` (public only). A peer-exchange answer is built ONLY by
+**`helpers::pex_answer`**: two addresses a peer (its best, then its best over the other transport), connected peers first, a new random order each answer — never the
+registry's own order, which named the same few peers in every answer. → `docs/invariants/network.md` § "A lost
+peer is looked up, and peer exchange names every peer in turn"
+
 ## Offline mode dials nothing on the open internet (2026-11-17, FUTURE_WORK #468)
 
 **The rule.** `network::transport::OfflineGate` is the one place offline mode stops an outbound connection: while
@@ -6285,6 +6404,10 @@ Proxmox node and the third node over this LAN. An online node on the new stack r
 `the_rows_add_up_to_the_transport_totals_on_tcp_and_quic`, now on `swarm_transport`;
 `offline_mode_drops_a_connection_arriving_from_the_open_internet` and
 `offline_mode_closes_the_peers_reached_over_the_open_internet` (each red with its mechanism disabled).
+
+From the rules file (moved 2026-11-29):
+
+`network::transport::OfflineGate` refuses, while `credits.offline_mode` is on (read at each dial), every dial of an address `pool::invite::multiaddr_is_internet_reachable` calls the internet (a public IP or any DNS name) before a byte is sent, whichever behaviour asked. It sits OUTSIDE the resolver and INSIDE the relay client, in `network::transport::swarm_transport`, the one builder of the TCP + QUIC + DNS stack: never add a transport around it in the manager (`.with_tcp(`, `.with_quic()`, `.with_dns()` there fail `every_transport_the_node_builds_is_metered_by_protocol`), never gate per dial site. Refused with `OfflineRefusal`, never `MultiaddrNotSupported`. An ARRIVING connection from such an address is dropped before noise; one open before the switch is closed by the liveness tick (`close_internet_connections_while_offline`). A VPN or overlay range (Tailscale's 100.64/10) counts as this computer's own network — never describe offline mode as "no packet crosses the internet". Prior art: go-libp2p's `ConnectionGater.InterceptAddrDial` / `InterceptAccept`.
 
 ## ACK-Timeout Fast-Fail for rr Sends
 
@@ -6524,6 +6647,10 @@ machine), a kept pass relayed between B and C: 76.8 / 70.1 s whole, 46.5 / 47.0 
 `a_prompt_span_survives_the_wire_after_the_prompt_cache_trailer`,
 `a_prompt_span_is_sealed_and_survives_the_encrypted_frame`.
 
+From the rules file (moved 2026-11-29):
+
+`pipeline::prompt_chunks` runs a prompt pass of ≥ 2 pieces with one driver per segment, concurrently; a piece carries `LayerForward::prompt_span` (`0x0E`, AAD-bound, gated at the SENDER on `features::PROMPT_CHUNKS`). Never a machine twice; this node on EVERY boundary unless the pass keeps its prompt (#10). A failure reads the pass whole once, ONLY if every piece was answered (`PiecesFailed::every_piece_answered`). One piece to a peer until it answers one; a piece waits `PIECE_TURN_WAIT` (600 s). Each piece is timed for its segment's prompt PRICE (`PassTimed::add`, `note_prompt_timed`). A/B `SWARMLLM_PROMPT_CHUNKS=0`; rig `split_rig.sh splitcache` with `CPUS_A/B`.
+
 ## A request someone is waiting on is sent until it is answered (2026-10-15)
 
 A gossip publish that succeeds says the message left; it says nothing about who
@@ -6710,6 +6837,10 @@ connection while this node does not relay (`relay::circuits_to_end`, below).
 A split already running is left to finish; a network switch drops it with the
 connection.
 
+From the rules file (moved 2026-11-29):
+
+**Relaying**: `SharedState::relay_forwarding_enabled` is the one answer (read live; the hold stops the AUTOMATIC donation only). It reaches the server — `network::relay::OnlyWhileRelaying`, a required `build_behaviour` argument — and its DHT record is withdrawn on the falling edge (`discovery::stop_providing_relay_service`). Gotcha #861.
+
 ## A hot computer takes no new work for others (2026-11-11, FUTURE_WORK #440)
 
 **What happened.** The development laptop (Ryzen 7 5800H, RTX 3070 Laptop, 8 GB)
@@ -6887,6 +7018,10 @@ and `a_prompt_piece_starts_a_request_and_a_streamed_check_continues_one`;
 with its planted self-test; and a dev daemon started with
 `SWARMLLM_FAULT_HOST_HEAT=driver` (the hold, the toast, the capability).
 
+From the rules file (moved 2026-11-29):
+
+`SharedState::peer_work_hold_now` is the one answer to "does this node take a peer's NEW request": `PeerWorkHold::Metered`, `Updating` (#444: `update_restart::drain` → `arch-state-and-config.md`) or `Heat` (`daemon::host_heat`: the card hot or cooling for `CARD_HOT_FOR` (120 s), its hardware protection on, the processor ≥ 93 °C for 5 min, or a reading of the card stuck a minute; resumes after `COOL_FOR` (60 s)). **Unknown is never hot**: a sensor silent `READING_GONE_AFTER` (5 min) is forgotten; sensors are read off-loop within `SENSOR_READ_LIMIT` (40 s) (`refresh_host_heat`). Every dispatch admission takes it as a REQUIRED argument (`admits_a_new_request`, `admit_own_forward`, `admit_stream_chunk`); prompt admission answers with it (`hold_refusal`); `can_serve_inference` reads the same predicate. Refused `ServiceUnavailable` (`heat_refusal`): re-plan, no penalty. **Running work stops too** (`PeerWorkHold::Heat { stops_running }`, latched): after `RUNNING_WORK_STOPS_AFTER` (120 s), at once on a stuck driver or hardware protection — forwards refused (`CoolingStopsRunning`), replies aborted (`inbound_generate_aborts`) so the coordinator fails over (#236). Off: `SWARMLLM_HEAT_GUARD=0` — every script that starts TEST nodes sets it; never the safety kit (`live_node_swap.sh`). Fault: `SWARMLLM_FAULT_HOST_HEAT=card|protecting|processor|driver|cool`, or `file:<path>`.
+
 ## A computer that shares nothing may look at the swarm, not use it (2026-11-04)
 
 **What happened.** A node in Russia (`54c49961`, v0.3.268, 2026-11-02 → 11-04) held no parts,
@@ -7009,6 +7144,13 @@ Tests: `swarm_use::tests::*`, `a_computer_that_shares_too_little_reaches_only_it
 `a_heads_own_swarm_use_refusal_reaches_the_requester_as_cannot_serve`,
 `a_computer_that_may_not_use_the_swarm_is_refused_the_requests_it_starts`,
 `cli::status::tests::a_node_that_may_not_use_the_swarm_says_why_and_how_to_lift_it`.
+
+From the rules file (moved 2026-11-29):
+
+`SharedState::swarm_use_of_peer` (the dispatcher, for every request a peer STARTS here: `admits_a_new_request`, a tensor-parallel prompt pass, every stream prompt piece `admit_stream_chunk`) and `swarm_use_here` (`pool::scope::request_scope`; the scheduler's `TooFewPartsToUseTheSwarm` / `TooFarBehindToUseTheSwarm`) are the one rule, `swarm_use::verdict`: at least `PARTS_TO_USE_THE_SWARM` (2) parts announced AND fewer than `RELEASES_BEHIND_TO_LOSE_USE` (2) releases behind the newest THIS node's update check found SIGNED (`UpdateInfo::signature_verified`) — never a peer's claim (`PeerVersionWatch`'s rule).
+
+- Judged from what the peer says of itself: its capability's version and the MORE of its capability's and announced parts; this node by **`SharedState::parts_toward_using_the_swarm`** — its announcement or, from the moment a part's check passes, the parts its next one lists (withheld copies never): its peers credit a part on its gossiped `Complete`, so the gate waits for no health round (2026-11-29).
+- The refusal is this node's OWNER's: never raised for a split led here for a peer; `ServiceUnavailable`-worded (`SwarmUse::peer_refusal`): bar and re-plan, no penalty. Behind is counted in PUBLISHED releases (`ReleasesKnown::behind`). The PARTS half withholds only use; the VERSION half costs connections (next rule). Display: `swarm_use_json`, `NodeCapability::{auto_manage, updates_itself}`.
 
 ## A computer two releases behind loses contact, not only use (2026-11-04)
 
@@ -7137,6 +7279,10 @@ Tests: `a_computer_two_releases_behind_is_cut_off_and_a_pool_device_never_is`,
 `cut_off_for` answering `None` / the list ignored), `computers_cut_off_are_blocked_only_up_to_a_cap`,
 `update::a_withdrawn_release_is_forgotten_at_the_next_check`.
 
+From the rules file (moved 2026-11-29):
+
+`SharedState::cut_off_for` is the one judgment (never a pool device, never a computer this node bootstraps from — `SharedState::bootstraps_from`, Bitcoin Core's `noban` — nobody while the pool state is busy); `NetworkManager::cut_off_peer` the one actor, on the network loop: at Identify, before registering or catching up, on the release the agent version names (`swarm_use::agent_version`, `swarmllm/<version>` from v0.3.271; libp2p's own `rust-libp2p/…` reads as v0.3.270 at most — `swarm_use::release_in_agent`, #415, #1079), and on the liveness tick over `peers_own_versions` — only what the computer stated ITSELF (`note_capability_heard`), never a gossiped or DHT one. The cut blocks it (`allow_block_list`), drops it from Kademlia, and `dial_checked` / `try_enqueue_redial` skip it, for `CUT_OFF_FOR` (10 min), at most `MAX_CUT_OFF` (1024) at once. A relayed body whose PROVEN origin is cut off is refused (`origin_is_cut_off`). One release behind keeps everything; a cut computer still updates from GitHub.
+
 ## A peer's catch-up that lands before its Identify is held, not dropped (2026-11-06, #415)
 
 **The rule.** A message a peer sends point to point reaches the dispatcher with an authenticated
@@ -7188,6 +7334,10 @@ for a peer refused at Identify. A new early-sent kind joins `before_identify::is
 `a_capability_that_arrives_before_identify_is_handed_on_after_it` (red without the hold: the
 capability reaches the dispatcher at once with no sender),
 `what_a_computer_cut_off_at_identify_sent_first_is_dropped`, `before_identify::tests`.
+
+From the rules file (moved 2026-11-29):
+
+**`NetworkManager::dispatch_authenticated`** (the one choke point) HOLDS a catch-up kind from an unmapped peer — `NodeCapabilityUpdate` within `dispatch::capability_fits`, `ShardAnnounce` within `fits_one_message`, `NicknameGossip` within `validate_nickname`; 8 messages and 1 MiB a peer, 8 MiB in all, 32 peers and 4 a `NetGroup`, 10 s (`network::manager::before_identify`) — and the Identify handler hands them on in order once the peer is mapped, registered and connected; a refused or gone peer has them dropped. A new kind a peer sends as it identifies us joins `is_a_catch_up`; never hold a forward or anything unbounded.
 
 ## A computer this node has not heard from is not judged allowed — unless it is connected (2026-11-04, #403)
 
@@ -7628,6 +7778,12 @@ The two call-site tests drive a real `NetworkManager` (`Target` in `network::man
 tests) and watch its dispatch feed; the third gives it a learned route to a target proven to
 relay but not to sign, and checks the send is refused and the route kept. `test_relay_mixed_version` takes a signed body through two
 re-encoding hops.
+
+From the rules file (moved 2026-11-29):
+
+An ephemeral seal is anonymous (`crypto::relay_seal`): `origin` in the AAD is a claim anyone can make. A relayed message or tensor is dispatched as `Some(origin)` only when `relay_seal::Opened::Proven` (the origin's signature inside the seal), `RelayReplayGuard::admit` takes it (refuse when full, never forget early), and the inner is `is_relay_eligible`; nothing is learned from a body before that (`take_proven_relayed_origin`). A node relays ONLY to a target that `target_speaks(RELAY_SIGNED)`; refusals go through `refuse_relayed`; a new relayed kind gets its own `RelayedKind`, signed (#298).
+
+**A share is counted by NETWORK, never by key or a name the peer chose (#299):** `network::helpers::NetGroup` (public IPv4 /16, IPv6 /32, a private host, a host name only if `ConfiguredNames` has it, else `Unaddressed`; a circuit is `Circuit` of OUR latest DIRECT connection to its relay — `manager::relay_network`, `PeerRemote::direct`, `record_peer_remote` — never the relay's own share), applied in `admit_relayed`, the one admission. A proven origin's registry entry goes through `identify::evict_one_registered_peer` / `unconnected_registry_entries` (#403; `MAX_UNCONNECTED_REGISTERED`) and its mapping through `remember_peer_id` — never a bare insert.
 
 ## Region summaries were a third of the gossip and read by nothing (2026-10-15, FUTURE_WORK #91)
 
@@ -8240,6 +8396,10 @@ the reverse index, no empty list left), `a_registered_node_that_is_not_connected
 own record), `a_dht_record_naming_a_connected_peer_takes_no_place_on_a_full_list` (the claimant a
 stranger), `a_dht_only_record_is_given_up_before_a_holders_own` (the holder a stranger).
 
+From the rules file (moved 2026-11-29):
+
+A node not connected here is displaced first and aged out, never refused. `SharedState::holder_standing` is where a holder stands (not connected, or connected from a network: `connected_networks`, `NetGroup`) for the registry's hook AND #333's `holder_counts`; asked with NO registry guard held. `holder_to_give_up` at `MAX_HOLDERS_PER_SHARD`: a stranger takes only a stale (`STALE_HOLDER_AFTER`, 2.5 h) STRANGER's place, else is ignored; a connected node whose network already holds the most places takes its own network's NEWEST arrival's place. `age_out_holders` (every `FULL_REANNOUNCE_EVERY_TICKS` ticks) forgets unconnected records past the bound. **A DHT provider record is the DHT's word, never the holder's** (#341): `merge_dht_providers` writes `HolderRecord::first_hand = false` through the one writer `record_holder` (aged out whoever it names). **No count of copies reads it** (2026-11-22, #177): `shard_holders` returns holders on their own word, and so do the readers that start from the holder (`parts_credited_to`, `holds_part_of`, `models_held_by` — the reverse index lists DHT records too) and a raw-map count (`holder_on_its_word`); only a download looking for a source asks `places_to_ask`; `global_holder_count` is believed only past `MAX_HOLDERS_PER_SHARD`. A/B `SWARMLLM_HOLDERS_ON_THEIR_WORD=0`.
+
 ## A peer that reconnects beside an old connection is told our subscriptions again (2026-11-05)
 
 **What was seen.** On 2026-11-05 the AU node (`aa3d1e66`, RTX 3060) showed no location in the
@@ -8328,6 +8488,12 @@ of `run` already let quinn close; main also logged `Closed this node's connectio
 rig cannot run an update's `exec`, the path the close was added for; the unit tests
 (`a_restart_closes_every_connection_before_it_execs`, red without the close) are its evidence.
 
+From the rules file (moved 2026-11-29):
+
+Gossip runs on the VENDORED `libp2p-gossipsub` 0.49.5 (`vendor/libp2p-gossipsub`, `[patch.crates-io]`): **`Behaviour::send_our_subscriptions`** re-sends every subscribed topic when a connection opens beside another (`other_established > 0`) AND when one closes beside a live one. Never drop the patch on a re-vendor; guard `gossip_runs_on_the_vendored_copy_that_tells_a_reconnected_peer_our_subscriptions`; the crate's own test runs in CI `vendored.yml`. Symptom: a peer whose `uptime_seconds` does not advance between two reads. **A node closes every connection before it restarts into an update or stops** (`NetworkManager::close_every_connection`, #407).
+
+**`api::admin::country_code`** reads every country — a peer's text and this node's own lookup: two ASCII letters, never `XX`. **A peer's region is read as it ARRIVES**: the capability installer goes through **`api::admin::capability_as_kept`**; a new installer calls it. This node's own is `effective_region` / `_sync`: the LIVE `identity.region` through `country_code`, else the lookup (`background::region_retry_after`). **`api::admin::map_region_of`** places a peer on BOTH map paths (`network_map`, WebSocket `region_summary`): its country, ours only for a LAN peer, else `??` — counted, drawn nowhere.
+
 ## A peer's clock may run minutes fast; gossip's gate allows 5 (2026-11-06, #416)
 
 **The rule.** The network loop's gate on timed gossip — health pings and pongs, parts lists, credit
@@ -8410,6 +8576,10 @@ connects, so the old build passes too.
 kept per sender; test `gossip_from_a_clock_a_minute_fast_is_heard_and_one_far_off_is_not` (33, 60
 and 300 s ahead heard; 301 s ahead, an hour ahead and 301 s old dropped) fails at the old 30 s.
 
+From the rules file (moved 2026-11-29):
+
+`network::manager::events::gossip_out_of_time` gates timed gossip (health pings, parts lists, credit gossip): at most `GOSSIP_MAX_AGE_SECS` (300) old and `GOSSIP_AHEAD_SECS` (300) ahead — credit gossip the ledger's `CLOCK_SKEW_TOLERANCE_SECS` (30) — one-sided (gotcha #44). A kind joins the gate only if kept per sender; the other timed checks are weighed one by one (FUTURE_WORK #416) — never one shared constant raised for all. The owner is told at 20 s off GitHub's `Date` (+ `Age`) header (`update::note_clock`, `CLOCK_OFF_TELL_SECS`), never by peers' stamps. A nickname's stamp is checked ONLY by `NicknameRecordExt::verify` (5 min ahead, 24 h old); a new record is stamped after the previous one (`new_signed`'s REQUIRED `after`).
+
 ## A vision encoder is fetched by its own origin, and pinned (2026-11-07, #422)
 
 Until #422 nothing fetched a vision encoder (`mmproj.gguf`, the part at `MMPROJ_SHARD_INDEX`):
@@ -8464,6 +8634,10 @@ from the pin, so the accept gate checks it like a part (`verify_shard`). With no
 never `AcceptUnchecked` (any GGUF a peer sent would become the model's image reader).
 
 **Open (FUTURE_WORK #422 step 5):** nothing fetches a second copy from a holder.
+
+From the rules file (moved 2026-11-29):
+
+**A vision encoder is fetched only by its own origin, and pinned (#422):** `model::huggingface::vision_encoder::fetch_from_origin`, from this node's own HuggingFace downloads only (never a peer's manifest or gossip, #421); llama.cpp's file (`best_encoder_for`) or the pinned one by HuggingFace's listed SHA-256 (`listed_with_sha256`, never a name). The pin (`ModelManifest::mmproj`, wire `vision_encoder`: v0.3.276 acts on a `mmproj` key) is kept like a part's hash (`manifest::keep_known_vision_encoder`; `MAX_VISION_ENCODER_BYTES`); a peer's copy is checked (`manifest::expected_part`) or refused (`P2pShardAcceptance::Refuse`). → `docs/invariants/network.md` § "A vision encoder is fetched by its own origin, and pinned"
 
 ## A block drafter's rows come back with the answer (2026-11-08, FUTURE_WORK #428 stage 3)
 
@@ -8543,6 +8717,10 @@ segment.
 `a_block_drafters_rows_ride_after_the_served_time`, and the worker's
 `split_block_rows_tests` (which layers and rows a segment sends, how the drafter
 joins them).
+
+From the rules file (moved 2026-11-29):
+
+A forward to a segment running a layer the block drafter reads carries `LayerForward::block_rows_wanted` (`0x14`, after every other trailer, AAD-bound: layers ≤ `MOST_BLOCK_ROW_LAYERS`, how many last rows at most), gated at the SENDER on `features::SENDS_BLOCK_ROWS` (bit 39); only `PipelineExecutor::block_rows_wanted_for` builds one. The answer's `LayerResult::block_rows` (`0x0B`, after `0x0A`) holds bf16 rows of only the asked layers the segment runs, bounded on read by `MOST_BLOCK_ROW_BYTES`; a cut-short, empty or over-bound trailer is refused, never read as absent. The coordinator holds each answer to what it asked of THAT segment (`BlockRowsAsk::note`, REQUIRED segment and rows) and again before the drafter reads it (`block_rows_for_the_drafter`; `PROMPT_WINDOW`). The serving side never holds more on its device than the ask allows; an onward hop drops the ask.
 
 ## A hand-off's prompt read is reported while it runs (2026-11-12, FUTURE_WORK #430)
 
@@ -8692,6 +8870,11 @@ rise) — the wait never falls below the fixed budget meanwhile.
 (`remote_generate`); `only_a_request_asking_for_prompt_progress_carries_the_field`
 (types crate).
 
+From the rules file (moved 2026-11-29):
+
+The worker's IPC writer is the main loop's (`&mut IpcWriter`). **`IpcWriter::second_handle`** exists for ONE use: `model_worker::PromptProgressOut::open`, whose window (`ReadingPrompt`) BORROWS the writer so the prompt pass can send `WorkerMsg::Progress`. Two writers interleave frames. A forward reports through `KvCacheStore::note_prompt_progress`; a sink that is not open sends nothing.
+
+
 ## A hand-off's last frame says how its writer guessed (2026-11-14)
 
 **Why.** A whole model handed to a peer is decoded THERE, and its speed is mostly
@@ -8805,3 +8988,8 @@ coordinator-signed chain. A conversation's predecessor can always poison its act
 
 Prior art: WireGuard binds a session to the peer's static key; QUIC's connection ids belong to one
 connection. Tests: `request_owners::tests::*`, `dispatch::cancel_owner_tests`.
+
+From the rules file (moved 2026-11-29):
+
+A `CancelInference` stops a hand-off, forwards or a cache here ONLY from the conversation's owner: the coordinator its FIRST admitted forward named (`layer_forward::judged_as`) or a hand-off's originator — `daemon::state::request_owners::RequestOwners` (written at forward admission and `stream_reply_to_requester`), asked through `dispatch::cancel_is_the_owners`. Never act on a request id alone: every computer of a chain sees it. Each sender of forwards holds at most `MOST_A_SENDER` (64) records, a full table gives up the least recently seen — never one shared first-in-first-out bound a peer can flood. A destructive FORWARD from another chain computer is still open (FUTURE_WORK #512).
+

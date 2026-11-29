@@ -66,10 +66,21 @@ AND every subagent (each loads them before it starts). Anthropic's target is
 under 200 lines per file — "longer files consume more context and reduce
 adherence". **Keep statements short; put the evidence in `docs/invariants/`.**
 
+**A path-scoped file costs as much as it is long, wherever it loads** — the
+session AND every subagent that reads one governed file — and Claude Code hands
+a 200K-context model only its first 40,000 characters (code.claude.com/docs/en/memory).
+By 2026-11-29 four had grown to 58-81K and a median session loaded 332 KB of
+them. Budgets, guarded by `every_rules_file_stays_within_its_budget`: 25,000
+characters per path-scoped file, 55,000 for `CLAUDE.md` plus the unscoped rules.
+A rule's body is 1-4 lines — the rule, its single-answer helper, guard, A/B
+switch; measurements, dates and history go to the invariants section it points
+at. A procedure needed only now and then (a release step, a hook's internals)
+goes in the document or skill that runs it, with a one-line pointer here.
+
 ## Memory hygiene
 
 - `MEMORY.md` is an INDEX: **Claude Code loads only its first 200 lines / 25 KB and silently drops the rest.** Keep it near 100 lines, one line per entry, detail in topic files. It was at 192/200 on 2026-09-16 — one entry from losing content.
 - `CLAUDE.md` target: **under 200 lines** — Anthropic's documented figure, because it loads every session and "bloated CLAUDE.md files cause Claude to ignore your actual instructions". Release history belongs in `memory/round_history.md`, the source tree in `docs/ARCHITECTURE.md`, subsystem rules in `arch-*.md`. For each line ask: *would removing this cause a mistake?* If not, cut it.
-- **Emphasis is a budget.** `**bold**`, ⚠ and IMPORTANT work by contrast; when most lines carry one, none of them stands out. Reserve them for rules that have actually been broken.
+- **Emphasis is a budget.** `**bold**`, ⚠ and IMPORTANT work by contrast; when most lines carry one, none of them stands out. Reserve them for rules that have actually been broken. Anthropic's current guidance goes further: current models follow a plainly worded line, piled-on emphasis makes them over-apply the rule, and a line that keeps getting lost means the file is too long or the rule belongs in a hook (code.claude.com/docs/en/best-practices).
 - Delete entries verifiably outdated (check code first).
 - Don't duplicate between `CLAUDE.md` and `rules/` — `CLAUDE.md` summarizes, `rules/` has detail.

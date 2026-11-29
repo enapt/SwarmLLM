@@ -232,6 +232,12 @@ it stands NOW".
 
 **Moved from `arch-scheduling.md` § "The component that will refuse must be asked while the plan can still change" (rules-file trim):** On a card that bound is what a RUNNING worker can ADD — the card alone; the card/processor split is a fresh worker's, for ONE run of layers: **`fresh_run_layers_for_planning`** → `NodeCandidate::fresh_run_layers`, held to one run by the search (`parallax::local_fits`) and by `local_can_hold_every_layer` (#234), and proposed as a split point at both ends of each range this node holds (`route_over`'s `fresh_run_of`, the same closure as the vertex filter — else a run that wide existed only where another holder's boundary fell, #354 (b)), offered only where the spawn would admit its processor share for the same requester (#250) — the whole model's split, else the widest SEGMENT run whose processor share it would admit at BOTH ends of the model (2026-10-25: a 70B's whole-model split never fits, so this node was offered its card alone).
 
+From the rules file (moved 2026-11-29):
+
+- **`ModelProcessPool::max_hostable_layers_for_planning`** (+ `held_layer_ranges_for_planning`) bounds the LOCAL node from the loader's own estimator, on the device the LOADER would use — never `serves_on_cpu` (#444 vs #129); `None` = unknowable, never "no room".
+- **`process_pool::segment_weights`** prices the segment the worker will map (#342).
+- An idle worker of the model gives its memory to that run (`a_fresh_spawn_fits_in_place_of_the_worker`, #350).
+
 ## A split leaves room for the model that guesses for it (2026-10-14, #275)
 
 ### What it replaced
@@ -585,6 +591,11 @@ the first request FAILED after five; the next two answered at **0.96 and 1.0 tok
 through Italy. Honest pricing alone moves the 27B onto routes the tail problem breaks, so it waits for
 #481 (5)'s tail (a card worker's charge reconciled, then the honest tail price) — and is measured again then.
 
+From the rules file (moved 2026-11-29):
+
+- Where this node cannot hold every layer, or its card is short and the search may cut its range (`scheduler::plans_room_for_the_drafter`, #3 (j1)), each planner FIRST plans with its bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`** → `ModelProcessPool::max_hostable_layers_beside_guest`; `scheduler::leaving_room_here`): on the CARD where planned there (#275 (4)), else system memory — ONLY where every peer is held to what it offers (`CapacityBound::Everyone`, greedy's strict pass in `greedy_assign_beside`).
+- The drafter is chosen only if it would load beside the layers the PLAN loads here (`guest_fit_beside`, `engine_drafter::TargetHere` REQUIRED), through ONE `engine_drafter::chosen`; room, choice and spawn price the REPLY's cache (`model_worker::drafter_cache_positions` → `vram::KvCharge::Conversation`).
+
 ## Room for more layers is not room for the layers already held (2026-09-24, #95)
 
 **`NodeCandidate::held_ranges` + `layers_it_would_add` — the local node is
@@ -795,6 +806,11 @@ meaning TOTAL for peers** — four consumers read it so; only the search gets th
 finer figure. A peer publishing no ranges is priced as before.
 
 → `docs/invariants/scheduling.md`
+
+From the rules file (moved 2026-11-29):
+
+- **`NodeCandidate::held_ranges` + `layers_it_would_add`** charge a local segment only the layers it would ADD (`process_pool::layers_added_by`), never its width; a run INSIDE a held range adds none, and no cold load, where its holder serves slices (`HeldRange::serves_slices`, #449: this node by `split::view::elastic_spans_on`, a peer only by `features::SERVES_SLICES`; `arch-worker-memory.md`).
+- Other candidates' ranges are cut at held endpoints only on a rung with no route (`parallax::route_over(.., meet_held)`).
 
 ## The hand-off gate proposes; the priced search decides
 
@@ -1298,6 +1314,11 @@ second plan **cannot** hand this node the whole model.
 → `docs/invariants/scheduling.md`
 
 **Moved from `arch-scheduling.md` § "A re-plan is warranted by a changed fact, never by a failed attempt" (rules-file trim):** **A PEER that refused the prompt when asked before the pass** (#252 (b)) gets the same treatment in `gather_candidates` — `max_hostable_layers_at_ceiling` held to what it said fit (`SharedState::peer_prompt_fits_for_request`), both flags set — and is never barred. **`router::another_replan_is_due` is the one answer to "may this request be planned again"**: the first re-plan unconditional, each later one, up to `MAX_REPLANS` (5), only for a fast refusal from a remote segment (`a_further_replan_is_earned`) — a 31B's three refusals in 2.2 s, each a new fact, ended at the old cap of 2 with a fitting plan untried (#446); a slow failure still earns one. 
+
+From the rules file (moved 2026-11-29):
+
+- `SwarmError::LocalMemoryUnavailable` is the one local failure `should_retry_after` re-plans; the router first calls `SharedState::note_local_memory_refusal(request_id)` so `local_can_hold_every_layer` stops handing this node the whole model, and for a refused LOAD (`ModelProcessPool::note_load_refusal`) gives it fewer new layers and no fresh-worker split (`local_layers_refused_for_request`; #234).
+- A PROMPT refused by conversation memory (`ModelProcessPool::admit_prompt`) holds ALL its layers to what fits (`local_layers_fitting_for_request` → `NodeCandidate::prompt_memory_refused`; #263).
 
 ## What prompt privacy costs is said for the route actually taken (#165)
 
@@ -2527,6 +2548,14 @@ acceptance differs by task type (2604.14682). No published system plans per requ
 `a_requests_kind_of_reply_is_read_from_what_it_asks`, the scheduler's
 `a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds` (each red with the kind read off).
 
+From the rules file (moved 2026-11-29):
+
+- Rounds are counted where each LEAVES (`RequestTrace::note_decode_round`), recorded ONLY by `PipelineExecutor::execute`; a path whose forwards OVERLAP counts the round trips it WAITED (**`split_rounds::round_trips_waited`**).
+- **A peer's `latency_ms` is a ROUND trip** (`PeerInfo::round_trip_ms`), charged ONCE per pass (#3 (h)) → `docs/invariants/scheduling.md` § "An unmeasured peer is charged one round trip a pass".
+- **Every figure is kept per TAIL** (#3 (j5)): `split_rounds::SplitTail` REQUIRED in `record` and `tokens_per_round`; exploration takes ONE tail (`SplitTail::BOTH`), restarted only by a split of THAT tail (`SplitRounds::tail_to_explore`, #3 (j9); `Exploring::fruitless`).
+- **`parallax::route_each_tail`** searches once per tail where `split_tokens_per_round` and `split_tokens_per_round_far_tail` differ (**`parallax::priced_for_tail`** is the one reader of the far figure), keeping the cheaper — `route_shortest_path`, its held-range fallback and `cheapest_split` all through it; `chain_cost_terms` / `chain_tokens_per_round` price a plan by its own tail; greedy reads the near figure.
+- **And per KIND of reply** (#469): **`pipeline::reply_kind`** is the one scoring, asked at plan time (`with_guessing_ahead`'s REQUIRED `kind`) and at record time; `ReplyKind` REQUIRED in `record` and `tokens_per_round`; an `Explore` request reads the tail's figure whatever its kind.
+
 ## An unmeasured peer is charged one round trip a pass (2026-10-29, #3 (h))
 
 `parallax::vertex_cost_as` prices a peer with no measured figure from priors:
@@ -2654,6 +2683,10 @@ every condition that prices it driven), `a_far_requester_takes_the_chain_its_pee
 (red with the fixed term kept whole), `a_chain_the_led_pass_cannot_price_is_still_routed_driven_from_here`
 (red with leading heads excluded from the driven pass).
 
+From the rules file (moved 2026-11-29):
+
+- **`parallax::chain_is_led_by_its_head` is the single answer to "is this chain priced as led by its head"**: `delegation_eligible`'s shape, for a request the hand-off takes (`PromptPlan::with_head_leading` ← `request_may_be_led_by_its_head`, set once in `distributed_exec`), every peer forwarding (`PIPELINE_CHAIN`) with a usable coordinate (`NodeCandidate::ring`).
+
 ## A reply whose machine failed mid-stream is continued
 
 (2026-10-08, FUTURE_WORK #236; design `docs/plans/mid_reply_continuation.md`.) Once a
@@ -2693,6 +2726,11 @@ is responsible". Tests: `a_reply_under_way_is_continued_only_when_another_route_
 split's case in `a_split_none_of_which_is_ours_is_led_by_its_head_and_only_that` (each
 red with its half off). Not covered: the batched dispatch path, which has no re-plan of
 any kind.
+
+From the rules file (moved 2026-11-29):
+
+- **`router::continuation_after` is the single answer** to "may a reply that already reached its reader go on after a failure": the re-plan's failure classes plus `ReplyTruncated`, at most `MAX_CONTINUATIONS`, from `RequestTrace::streamed_so_far` — text recorded by `StreamingTokenTx` only after a send SUCCEEDED.
+- The continued request carries `InferenceRequest::continuation`, honoured ONLY in `PipelineExecutor::build_prompt_with_header` (every path's prompt); a path rendering elsewhere stands aside (`delegation_eligible`, `local_executor_serves`).
 
 ## A reply under way is never moved to a machine that cannot continue it
 
@@ -3715,6 +3753,10 @@ range cleared, is not. Both predate v0.3.255; neither was seen in a field log �
 found by the v0.3.256 pre-release sweep. `layers_offered_at` (now `rooms_offered_at`) reads the same figure
 the same way (d5302e77).
 
+From the rules file (moved 2026-11-29):
+
+- `scheduler::standby_has_room(max_hostable_layers, already_committed, segment_layers)` is asked of every standby candidate, beside `standby_covers`: `standby_covers` asks whether a node HOLDS the range, `standby_has_room` whether it could RUN it (#452, #454).
+
 ## A wait on a peer's first answer allows for its load, on every path
 
 **Rule.** `pipeline::LoadAllowance` is the single answer to "may this peer
@@ -3800,6 +3842,10 @@ private network namespace; the server's load delayed by
 see the fix.
 
 **Moved from `arch-scheduling.md` § "A wait on a peer's first answer allows for its load, on every path (2026-10-07)" (rules-file trim):** **Its third REQUIRED argument, `remote_generate::MeasuredRead`** (#430): a whole hand-off to a peer with a believed prompt floor (`MeasuredRead::of_whole_model`) waits `2 × floor × layers × tokens` past the 600 s cap, up to an hour, never less than the allowance; a led split and the HTTP forward pass `Unknown`. **"Warm" is set by ANY answer** — `SharedState::note_peer_model_resident` is the mark's one writer, called by every timing sample and by a whole hand-off's reply of any length (`note_a_whole_reply`): marked only by a sample, a one-token reply left its peer cold and its next long prompt untimed (2026-11-12). 
+
+From the rules file (moved 2026-11-29):
+
+- **`pipeline::LoadAllowance` is the single answer to "may this peer first have to load the model"**: REQUIRED in `remote_generate::first_token_timeout`, asked by `SegmentBudget::for_forward`; outside tests built only by asking (`for_peer` / `for_segments`).
 
 ## A candidate that must first load the model is charged for it
 
@@ -3895,6 +3941,11 @@ now sees real load charges: pin rates where the subject is something else
 at the prior, ~37 s of loading entered the plan without privacy too and the
 privacy notice's ratio fell under its threshold, which is true of a first
 request and not that test's subject).
+
+From the rules file (moved 2026-11-29):
+
+- **`NodeCandidate::cold_load_ms(range)`** (`cold_load_ms_per_layer` × `layers_it_would_add`) is the one formula — 0 on a request that explores (`YieldPrior::Explore`): `parallax::vertex_cost`'s `cold_load_ms` (once per request, never × `expected_attempts`) AND greedy's `estimated_cost_per_layer` (÷ covered ÷ `ASSUMED_FORWARD_PASSES`; #10).
+- Rigs: `cold_load_test.sh … price`, `split_rig.sh splitcache` with `SPARE=1`.
 
 ## The units decide whether a forward is a prefill, not the byte count
 
@@ -3997,6 +4048,10 @@ for the caller's mistake. Gotcha #415.
 **The rule to carry.** Before failing over, ask whether the next holder could
 possibly answer differently — and never replace a reason you were given with one
 you invented.
+
+From the rules file (moved 2026-11-29):
+
+- **`pipeline::peer_error_from_result`** recovers a refusing peer's stated reason from its `LayerResult` (`finish_reason`, not `token_ids.is_empty()`) at the `forward_through_segments` choke point; **`failover_segment` loops over standbys** and a standby's error is that standby's failure, never the segment's output (#435); **`every_holder_would_refuse`** (only `Validation`) is asked BEFORE failing over.
 
 ## `ModelProcessPool::serves_on_cpu` is the whole-model delegation precondition
 
@@ -4515,6 +4570,10 @@ now takes the held ranges as a REQUIRED argument: the candidate passes its own
 `resident`), the chain planner `&[]` (a ceiling is cold). Test
 `a_range_a_peer_has_loaded_costs_its_width_in_its_total` (red with `&[]`: 9, false,
 true, 79 for 7, true, false, 80).
+
+From the rules file (moved 2026-11-29):
+
+- **`process_pool::RangeWeights::excess_layers`** puts the output head with the model's end and the token table with its start, in `NodeCandidate::capacity_charge`, `width_in_bound` (split points, greedy, both standby checks via `charge_in_bound`, `plan_exceeds_offered_memory` — beside the ranges the peer HOLDS, a REQUIRED argument; only a cold ceiling passes `&[]`), the booking, and `near_chain::Planner::reach`.
 
 ## Each rung cuts its split points at the bound it applies (2026-10-26, #350)
 
@@ -5551,6 +5610,11 @@ a peer's own decode timing (#3 (f)).
 
 **Moved from `arch-scheduling.md` § "A node is ranked on warm work only — including this node (2026-09-27)" (rules-file trim):** **A prompt is PRICED by a third figure, `ModelSpeed::prompt_ms_per_layer_token`** — warm forwards of at least `PROMPT_RATE_MIN_BYTES`, a smaller one may only lower it (BBR's app-limited rule): a load or a round trip scaled to a long prompt priced one route at 17.6 h (#287). **Per TOKEN, from the positions the hidden state carried, never per byte** — a byte figure priced at a nominal width read a 70B's own prompt at 1.88× its time (Q8_0 on the wire, 2026-11-12). **A chain hop's own report prices it, never faster than it states** (#427): **`SharedState::note_hop_report`** believes a `HopTimings` only from a peer of that reply's last plan with the width it ran, once, within `hop_reports::WAIT_FOR` (120 s), over ≥ `LEAST_STEPS` (4) and no longer than the reply's time over its rounds (`expect_hop_reports`, written by `PipelineExecutor::execute` for ≥ 2 peer segments); it becomes `TimedOn::HeldSteps` (`ModelSpeed::note_held_steps`, its own clock): below decode steps timed here, above prompt passes and never under them, the round trip charged beside it, floored at the stated speed as the candidate is built (`NodeCandidate::floor_a_peers_own_word`), and NEVER in `ranking_ms_per_layer` — what is gossiped and sorts holders is what this node timed. **This node's own WHOLE run is priced from what its whole replies delivered** (#3 (j3), 2026-11-13): **`SharedState::note_own_whole_run`** (the one writer, inside `publish_request_trace`: outcome Ok, route `Local`, one local segment over every layer, ≥ 2 tokens) records the reply's time a token after the first under our own id as `WorkKind::Delegated` — the hand-off's unit; read ONLY for this node's whole-model vertex (`parallax::vertex_cost_as`'s `own_whole_run`), never for a segment here. Its PROMPT keeps the price it had (`prompt_decode_price`): the figure has the drafter's guesses in it, ~4x under one pass.
 
+From the rules file (moved 2026-11-29):
+
+- A/B `SWARMLLM_HOP_TIMINGS=0`.
+- A/B `SWARMLLM_OWN_WHOLE_RUN_PRICE=0`.
+
 ## A split between two machines that could each run the model is measured by restricting BOTH (2026-09-27)
 
 **`swarm_route.pretend_peer_holds` — `{"<prefix>": "4-7"}` — plans as though
@@ -5897,6 +5961,14 @@ a head the hand-off then passes over. The head's `delegation: submitted` line sa
 or reach any request but the one it came with. Tests `a_head_plans_a_carried_route_from_its_own_side`,
 `a_route_the_requester_could_not_have_planned_is_refused`, the wire pair in `swarmllm-types`.
 
+From the rules file (moved 2026-11-29):
+
+- **A requester holding a drafter guesses for it; the head waits for a window only where it pays (#318).** `pipeline::requester_guesses::start` offers guesses (`DelegatedSplit::guesses`) only to a head advertising `features::REQUESTER_GUESSES` (bit 28) — NOT in `ALL`: advertised only where `requester_guesses::takes_guesses` says the head would open a slot, the one answer both ask.
+- The n-gram loop records every token BEFORE emitting it (`StreamingToken::reply_ids`); a continued reply takes none.
+- The head checks only as many guesses as its fitted check cost says pay (`ngram_only_spec::choose_guess_gamma` → `dsd_controller::best_gamma_for_check`; zero is an answer).
+- The stream is HANDED its slot (`OpenSlot::slot`), never finds one by the wire id.
+- **`remote_generate::features_a_head_needs` is the one answer to what a head must advertise** (`delegation_eligible`, and the planner's `PromptPlan::head_features` → `RingFacts::leads_splits`); template variables need `TEMPLATE_VARS` (bit 37, #391).
+
 ## A split checks a tree of guesses (2026-10-20, #134)
 
 **The gap.** Over a long link a check costs a round trip whatever it carries, and a chain keeps
@@ -6191,6 +6263,11 @@ card — two CUDA processes, the FECS shape: one came at its 5th arm, 10:36Z 10-
 processor, QUIC, every packet delayed).
 
 **Moved from `arch-scheduling.md` § "A split can check a TREE of guesses, and each row is checked only while it pays (2026-10-20, #134)" (rules-file trim):** **`draft_tree::worth_checking`** chooses the rows: the drafter's path probability × the calibration (`dsd_tree::TreeRounds`, kept ÷ rated) against the check's fitted cost per row (`CheckCost::fit`) — never a fixed size; on a long link a row is the hidden state crossing it. **The next tree grows while the check is on its way**: the round joins the check with a drafter call growing ON the tree it carries (`TreeAsk::seed`, the queue one call would have had), for `TreeRounds::beside_budget_ms` of the check's predicted time, 32 rows a forward up to 416 (`dsd_tree::beside_growth`: a drafter's forward costs nearly the same at 32 rows as at 8; A/B `SWARMLLM_TREE_BESIDE=8,128`); the part under what the round emitted (`GrownTree::after`) is the next tree, grown further first only where `grow_before_the_check` says it pays. A/B `SWARMLLM_TREE_REGROW=fixed`; logged `tree_steps_grown_before_each`. **On only where every segment AND the drafter run whole on a card AND the farthest peer segment is a measured `TREES_LEAST_ROUND_TRIP_MS` (300) or more away — `FLOW_LEAST_ROUND_TRIP_MS` (110 since 2026-11-15: the real link at 119-133 ms, flow 1.27-1.31× the stream on prose and code, both flat across that band; 120 from #411) where the reply's tree would FLOW from the far end** — a tree drawn HERE keeps 300 (`dsd_tree::FlowDraws`: "Start and finish on this computer" streamed 1.45-1.9× its flow at 127-133 ms) (`dsd_tree::least_round_trip_ms`; the decode loop asks `flow_possible` BEFORE the line, so a peer without bit 31 keeps the rounds' 300) (`pipeline::every_segment_runs_on_a_card` + the drafter's own worker + `pipeline::farthest_segment_round_trip_ms` ← the least round trip measured (`network_coord_samples`, never the smoothed cost), unknown is not far, → `dsd_tree::trees_wanted`; this node by `ModelProcessPool::runs_whole_on_the_card` — a LIVE worker's answer, so on a start with no read-ahead `dsd` has the drafter read the prompt first (`EngineDrafter::read_up_to_the_last`; asked before, each start's first split read false, #3 (j1); A/B `SWARMLLM_DRAFTER_READ_FIRST=0`) — a peer by `NodeCapability::models_run_on_card`; logged `drafter_on_card`, `farthest_round_trip_ms`; on a short link the schedule model, `examples/tree_schedule_sim.py`, put tree rounds at half the chain stream): with the drafter on the processor a missed seed waits ~300 ms for a fresh tree, and on the real TH↔AU link trees won at 160 tokens (5.33-5.74 vs 5.01-5.05) but lost at 400 (mean 5.42 vs 6.06) and 28 (2026-10-21); with the drafter on the card on the same link trees beat the chain stream 8.41 vs 5.95 tok/s at 160 tokens and 9.36 vs 6.48 at 400 (2026-10-22, arms alternating, replies rank-1 vs llama.cpp but for near-ties). Elsewhere the continuous stream, which also won with the head's part on a processor (rows 10-19 ms; 4.75-5.06 vs 5.03-5.52).
+
+From the rules file (moved 2026-11-29):
+
+- **`pipeline::tree_check_possible` is the one answer to "may this check carry a tree"** — every peer segment advertises `features::DRAFT_TREES` (bit 29, in `ALL`) and the tail walks; asked before growing one and by `forward_verify_through_segments` before sending one.
+- **On only where every segment AND the drafter run whole on a card AND the farthest peer segment is a measured `TREES_LEAST_ROUND_TRIP_MS` (300) or more away — `FLOW_LEAST_ROUND_TRIP_MS` (110, #411) where the tree would FLOW from the far end**; a tree drawn HERE keeps 300 (`dsd_tree::FlowDraws`, `dsd_tree::least_round_trip_ms`; the loop asks `flow_possible` BEFORE the line) via `pipeline::every_segment_runs_on_a_card` + the drafter's worker + `pipeline::farthest_segment_round_trip_ms` (least measured, never smoothed; unknown is not far) → `dsd_tree::trees_wanted`; this node by **`ModelProcessPool::runs_whole_on_the_card_for_a_plan`** (its LIVE worker, for the plan's RANGES — a slice of a card/processor split clear of its processor run counts, `worker_runs_ranges_on_the_card`, #508; with none yet, the plan's layers here within the planner's card bound — a recurrent target asks before anything loads, 2026-11-23; `EngineDrafter::read_up_to_the_last` reads the prompt first, #3 (j1); A/B `SWARMLLM_DRAFTER_READ_FIRST=0`), a peer by `NodeCapability::models_run_on_card`; `examples/tree_schedule_sim.py`.
 
 ## A tree that flows (2026-10-22, #134 (b))
 
@@ -7255,6 +7332,17 @@ to a next segment advertising it. Tests: `a_walks_row_survives_the_wire_and_a_ma
 whole). Security review 2026-11-22: no High or Medium; three Low fixed (the processor's per-row states, the
 unclaimed kept rows, a refused rebase left in place — `docs/plans/recurrent_flow.md` § Stage 3 (a)).
 
+From the rules file (moved 2026-11-29):
+
+**A tree that FLOWS is drawn at the tail, never walked there (#134 (b)).** `draft_tree_from` (`0x11`, after `0x10`, AAD-bound; gated at the SENDER on `features::DRAFT_TREE_FLOW` for every peer of the run; onward by `onward_refusal` + `draft_tree_from_onward`) appends rows to the segment's tree since `from`; the tail answers ONE draw per row (`sampling::draw_each_row`); the walk is the coordinator's. `model_worker::draft_tree_to_apply` is the one reading (refused unless `from ≤ index_pos` and the tree is `(index_pos − from) + positions` rows); a sampler reading history is refused (`refuse_draws_with_penalties`). **Through recurrent layers the walk's row goes WITH it** (`flow_walk`, `0x15`, after `0x14`, AAD-bound, written only beside `0x11` and a shape; a cut-short one or one with no tree that flows is refused, never read as absent; onward only to a segment advertising `features::RECURRENT_FLOW`, bit 47): `model_worker::flow_walk_to_apply` is the one reading — a recurrent segment's flowing tree with no walk, a walk with no flow, or one past the tree's rows is a 400 before anything runs; each flowing forward is CLAIMED (`KvCacheStore::bytes_a_flowing_forward_may_add`, security review 2026-11-22) (`docs/plans/recurrent_flow.md`).
+
+From the rules file (moved 2026-11-29):
+
+- **With no match in the conversation, the OWNER's earlier replies are looked in** (`inference::owner_replies`, #337): only through `OwnerReplies::for_the_owner` (`InferenceRequest::requested_by` REQUIRED in `::local`, never off the wire; AND `worker_requester`), copied only from a reply EVERY peer of the split served (`owner_replies::Exposure`, `dsd_flow::flow_exposure`, `PipelineExecutor::exposure_of_a_check`, `speculative::ngram_lookup_drafts`'s REQUIRED `earlier`).
+- **A RECURRENT target (Qwen 3.5) guesses ONLY in a flow** (`docs/plans/recurrent_flow.md` stage 4): `dsd_flow::flows_with_the_walk` is the one answer; `recurrent_flow_may_start` is asked before any token (refused → the n-gram loop); `flow_possible`'s `with_the_walk` needs `features::RECURRENT_FLOW` of every peer; the drafter's use is **`engine_drafter::DrafterUse::for_target`** — the ONE answer the reply, the planner's room, the download pass and `note_split_wanting_a_drafter` read (`OnlyInAFlow` for a recurrent target, `None` with its flow off) — and it must guess on a card (`guesses_on_a_card`); every flowing forward names `walk_on_the_forward`; outside a flow, a token a round; a peer's memory refusal is finished in rounds (`rounds_may_finish`).
+- ON since stage 5 measured it (9B TH↔AU: prose 1.86×, code 3.4×); A/B `SWARMLLM_RECURRENT_FLOW=0`.
+- A/B `SWARMLLM_TREE_FLOW=0`; knobs `SWARMLLM_FLOW_ROWS` / `_SIDE_ROWS` (rows a level kept for chains off the trunk, `split::side_rows_a_level`, default 0; measured null 2026-11-28: prose ±2%, code −4%) / `_LEVELS` / `_LIVE` / `_WINDOW` / `_DEPTH` (a call grows a later level only while its last is likely to be reached, `split::FlowStep::depth_floor`; off, measured null 2026-11-23); ⛔ never the drafter's call beside this node's layers while they are two processes on one card (gotcha #759; re-measured 2026-11-23, #228: 14.3 → 8.9 tok/s); faults `SWARMLLM_FAULT_SLOW_TURNS=<from>:<count>:<ms>`, `SWARMLLM_FAULT_FLOW_FAIL=<n>`, `SWARMLLM_FAULT_DRAFT_DELAY_MS=<ms>`.
+
 ## A flowing split is cut where its flows balanced (2026-11-27, #504)
 
 **What it replaced.** The planner prices a chain as the SUM of its segments (`parallax::chain_cost_terms`) — a
@@ -7354,6 +7442,12 @@ undone once as 7% slower. Gap shed against `SWARMLLM_FLOW_BALANCE_STEP=one`, ABB
 code 51.7 / 51.6, prose 21.9 / 20.3, prose2 22.2 / 21.8, prose3 21.8 / 21.2 (medians) — the same, as it must be
 where no shed fires. So the gap shed pays where the planner's sum leaves too many layers here (16 in the earlier
 shape); the planner's own cut, near the far end's limit, already sits where the hand-set best did (8-9).
+
+From the rules file (moved 2026-11-29):
+
+- **`daemon::state::flow_balance::FlowBalances`** steps this node's leading layers from the flows' own times — a shed to ONE far segment moves half the measured gap at once (`layers_to_shed`: the gap over the two stages' times a layer, at most `MOST_LAYERS_A_SHED` 4, a cut measured slower passed over; 2026-11-28, one layer a step took 28 flows from 16 to 9; A/B `SWARMLLM_FLOW_BALANCE_STEP=one`; a step the plans did not take marks EVERY cut `cut_for_the_flow` tried on the way, `refused_on_the_way`, and none past one is asked, `past_a_refused_cut` — `MOST_FLOW_CUTS_TRIED` ≥ `MOST_LAYERS_A_SHED`, asserted), a chain's and a step back ONE layer: the stages say which way (`far_said_ms` median ÷ `here_ms_a_forward`: under 0.97 shed, over 1.10 back), the flow's WALL time a forward, like for like by reply kind, says whether a step stays (3% slower than the cut it left → undone, and not taken again for 30 min) — the ratio alone carries the far's queue and held a slower cut (2026-11-27) — the far card's forward is not a straight line in its layers (flat 22-25, queued at 28).
+- **`parallax::cut_for_the_flow`** applies it AFTER `route_each_tail` chose (the cap never decides the tail): the far pass searched again with the cut offered (`route_over`'s `flow_cap_layers`, partial ranges or not), this node's leading run held to EXACTLY the cap, taken only as the SAME machines in order, at the cap or the nearest cut toward the sum's (`MOST_FLOW_CUTS_TRIED`) — fewer layers here or MORE (the sum often hands the far end all it has room for, 2026-11-27: [0,20) of a [0,26) here, the cut where the far card queued), never past the room the candidates give this node (the drafter's, #275).
+
 ## A chunk is as wide as it pays (2026-10-30, #374)
 
 **The rule**: the continuous stream sends each chunk at one of two widths — the narrow one
@@ -7498,6 +7592,10 @@ went wide on 0 chunks in the fixed arms and on 5-62 a reply in its own. It stays
 pays it matches five, and the simulation's other setups (above) are where a fixed 5 loses.
 
 **Moved from `arch-scheduling.md` § "A stream's chunk is as wide as it pays (2026-10-30, #374, #375)" (rules-file trim):**  **`dsd_stream::StreamWidth` chooses each chunk's width** of two — `SWARMLLM_SPEC_STREAM_GUESSES` (3) or two more — by `chunk_rate`: tokens a millisecond at the reply's RECENT acceptance against each width's check = this node's layers (timed per width) + the round trip + **the far end's own time, `dsd_controller::FarPace`** — the gap between two answers where the later chunk was already waiting there (`StreamWidth::note_arrival`; packet-pair dispersion), a median of ≥ 3, remembered per model and machines (#375). Never price a row from whole checks sent alone where chunks queue at the far end: on the 70B their spread (~190 ms) buried two rows' ~82 ms and the fit read 208, 3.7 and 55 ms a row — the choice was random. Never one fixed width: on the 70B 5 beat 3 by 5% but lost 11% on a reply guessed at 0.70, and the simulation put a fixed 5 at −16% on a LAN.
+
+From the rules file (moved 2026-11-29):
+
+- Never one fixed width; at most two (a new shape costs a card a capture).
 
 ## A peer that fails a model on every request is left out of its plans for a while (2026-10-02)
 
@@ -7875,6 +7973,13 @@ queue only ever adds to it.
 
 **Moved from `arch-scheduling.md` § "Speculation that does not pay steps aside — γ = 0 is an answer (2026-09-29)" (rules-file trim):** **The line's fixed part is never under the round trip to the plan's farthest peer** (`CheckCost::floor_ms`, capped by the cheapest check recorded): a fit is built only by `CheckCost::for_a_plan(pipeline::check_reach(..))` or a recalled one's `on_a_plan` — a stall in a request's first rounds, before the hold can act, fitted a line through the origin and remembered γ = 0 (2026-10-23, TH↔AU, next replies 2.4 tok/s for up to 10 min). Logged `check_floor_ms`, `check_fit_floored`. **It is JUDGED by the reply, never probed** (#425 (a), 2026-11-09): on a round it does not take it drafts anyway, unchecked (`dsd_controller::BlockShadow`), and the tokens the reply commits record its acceptance — no probe, no sat-out, no fade on a decline; each guesser is priced by its per-depth survival curve (`dsd_controller::DepthAcceptance`); `SET_ASIDE_AFTER_JUDGED` (8) judgements in a row under a plain step or the head's price — a round it TOOK judged by what it wrote, and being chosen restarts nothing (`SplitBlockDrafter::note_judgement`) — set it aside for the reply and narrow the rows ask to the head's layer (`PipelineExecutor::block_drafter_set_aside`). Learned only from rounds it checked, both guessers ran below either alone (BST class 6.5 against 9.7-10.4 tok/s). A reply's first block stays checked: judged instead, it kept the block from a hash map's code (card −15%) and let it lose to the head on the processor. The plain step is the MODEL's (`SplitModel::plain_steps`, re-timed every `PlainSteps::RETIME_AFTER` guessed rounds), and a step or a check under 0.75× its figure starts it over (`RecentMedian::record_trusting_a_faster`, `CheckCost::record_trusting_a_faster` — a stall-fitted 214 ms check shut every guesser out of a reply). **A check on one computer is priced by its WIDTH** (`CheckCost::width_price`: that width's recent median once two are timed, else the line; a peer's check keeps the line): a card's check is one recorded graph per width, a step function of it — one line through the block's wide checks and the head's narrow ones priced the head ~2.4 ms dear and declined it 47-67 rounds of a story against 8-18. A block round is charged its WHOLE time (`BlockGuesses::rest_ms`) against a plain round's (`LocalSpec::plain_round_per_ms`); A/B `SWARMLLM_BLOCK_CHARGE=draft`. 
 
+From the rules file (moved 2026-11-29):
+
+- **A peer not yet measured is still a peer** (`dsd_controller::CheckReach::Peer { round_trip_ms: None }`), never "this computer".
+- **On one computer** (`model_worker::LocalSpec`): **`dsd_controller::best_gamma_beside_a_step`**; A/B `SWARMLLM_LOCAL_GUESS_GAMMA=fixed`.
+- **A split's block drafter is priced the same way** (`pipeline::block_draft::SplitBlockDrafter`, #428 stage 3; `dsd_controller::Step::OverTheChecksRoute`) and **JUDGED by the reply, never probed** (#425 (a); `dsd_controller::BlockShadow`, `DepthAcceptance`); `SET_ASIDE_AFTER_JUDGED` (8) judgements under a plain step or the head's price set it aside (`SplitBlockDrafter::note_judgement`, `PipelineExecutor::block_drafter_set_aside`).
+- **Where a block check costs two plain steps or more** (`model_worker::SHADOW_FROM_STEPS`) **a block probe is drafted, NOT checked**; A/B `SWARMLLM_BLOCK_PROBE=check`.
+
 ## What a peer HOLDS on disk and what it has LOADED are different facts
 
 `NodeCapability::hosted_shards` is disk; `NodeCapability::resident_layers` is
@@ -7891,6 +7996,10 @@ consideration, so a peer warm for part of a model is credited with the whole of
 it.
 
 → `docs/invariants/scheduling.md`
+
+From the rules file (moved 2026-11-29):
+
+- A peer's parts lists (`ShardAnnounce`) are disk, `resident_layers` memory.
 
 ## Three consumers have now read `standbys.len()` as an answer it cannot give
 
@@ -7992,6 +8101,12 @@ another model's figure (`PeerSpeed::latest` is for display only). Dense models a
 more compute against the network, so a split onto a faster card is priced more attractive.
 Before release, a WAN split rig must show that this adds no route slower than the one it
 replaced (`docs/plans/regional_pipelines.md`).
+
+From the rules file (moved 2026-11-29):
+
+- **A measured figure is kept per (peer, model)** (`peer_speed::ModelSpeed`, read through `SharedState::peer_model_speed`); never scale another model's.
+- **A peer's OWN timing is a floor under the prior, never a discount** (#3 (f)): `OwnDecodeSpeed` (the fastest of 32 decode steps run FOR PEERS, never the owner's; published after 4, withdrawn an hour after the last) gossiped as `ResidentModelLayers::decode_us_per_layer`, read as `NodeCandidate::stated_ms_per_layer`, taken as `max(it, stated speed)`; what THIS node measured outranks it.
+- Rig: `split_rig.sh owntiming` (`RIG_NETNS=1`).
 
 ## A peer's own timing is a floor under its stated speed (2026-10-18, FUTURE_WORK #3 (f))
 
@@ -8272,6 +8387,16 @@ Full evidence: `docs/invariants/scheduling.md`
 
 **Moved from `arch-scheduling.md` § "Single-source-of-truth helpers — Scheduling, routing and failover" (rules-file trim):** **Where it answers yes and this node's card runs only part of the model, the search may cut ranges** (`scheduler::shares_what_its_card_cannot_hold`, #3 (j1)): partial ranges are otherwise off outside the boomerang (#180), and two computers holding the whole model then offered one indivisible range each — the 14B's split with a 3060 abroad (34-37 tok/s code, against 17-18 handed over) could not be planned.
 
+From the rules file (moved 2026-11-29):
+
+- - **`PipelineScheduler::local_speed_off_the_card`** — this node's speed for a model its card cannot hold whole (processor blended with the card by layer share: `ModelProcessPool::card_share_for_planning` → `split_tokens_per_sec`); the hand-off gate's baseline (`DelegationInput::local_cpu_tokens_per_sec`) and the search's local candidate where the loader would not split (#129) read it.
+- - **`ModelProcessPool::serves_on_cpu`** — the whole-model delegation precondition, and the fast path's: "fits the card" only with no layer on the processor (`whole_model_on_card`: `holds_gpu_memory` AND `!short_of_the_card`).
+- **Where it answers yes and the card runs only part, the search may cut ranges** (`scheduler::shares_what_its_card_cannot_hold`, #3 (j1); partial ranges are otherwise off outside the boomerang, #180), also where each candidate's CARD stops (`card_layers`, `MAX_SUBRANGE_VERTICES`).
+- A/B `SWARMLLM_SPLIT_BESIDE_CARD=0`. → § "A computer short of its card shares the rest"
+- - **A peer's capacity for a prompt is weights PLUS that prompt's KV cache** — weights at **`scheduler::weight_bytes_per_layer`** (less tensors its loader keeps in host memory where the peer runs on its card, `GgufTensorMeta::host_resident_bytes`, #296), in the bound, the published room, the booking and `allocate_offline`; a load's price keeps the file's figure.
+- - **`RequestTrace::finish_from`** — the one reading of a result as its outcome on every router completion path (a reader that left is `Cancelled`).
+- **`router::failure_worth_listing`** — what diagnostics list as a failure (never a reader who left). → § "A request its reader stopped is cancelled, not failed"
+
 ## A request its reader stopped is cancelled, not failed (2026-10-15)
 
 A tester pressed Stop after 30 s of an embedding model repeating one word. The
@@ -8360,3 +8485,10 @@ the same layer-wise hybrid. A/B `SWARMLLM_MOE_BESIDE_PRICE=processor` (every lay
 as before). Tests `a_moe_layer_beside_the_card_is_priced_by_the_experts_a_token_reads` (red with the MoE arm
 dropped), `a_token_reads_the_experts_it_is_routed_to_and_the_layers_whole`.
 
+From the rules file (moved 2026-11-29):
+
+- **`NodeCapability::memory_for_model_layers_mb` is the single answer to "how much memory can this peer give a model's layers"**; `ram_model_budget_mb` is a card-less node's figure.
+- It (`vram::live_headroom_mb`) is never more than the worker's admission honours (`kv_budget::device_free_margin_bytes`; #219) and is asked FOR a model (REQUIRED `model_id`, #447): stated room plus what idle workers of OTHER models give way (`ResidentModelLayers::gives_way`, `NodeCapability::given_way_for`), never the model's own worker.
+- **A card node's machine memory is offered BESIDE its card**: read only through **`NodeCapability::processor_beside_card`** (`machine_room_beside_card_mb` + `processor_tokens_per_sec_7b`), added by `scheduler::layers_beside_card`, recorded as `NodeCandidate::card_layers` — for a warm peer the layers its card RUNS (`ResidentModelLayers::card_layers` ← **`WorkerHandle::layers_on_card`**; #3 (j11)), never every layer it holds, never more than its card (#361).
+- A range is priced PER DEVICE — **`NodeCandidate::layers_by_device`**: `card_layers` of the run at the card's speed (a held copy's placement for a run it serves without a load: `HeldRange::covers_without_a_load` — its LAST layers where the holder loads a far range processor-first, `NodeCandidate::processor_run_first`, #461 (4); a fresh run is counted from its start in either order, since a piece cannot know where its run ends and the run's total holds; A/B `SWARMLLM_SLICE_PLACEMENT=start`), the rest at `processor_tokens_per_sec`, never one blended speed — except a mixture-of-experts layer beside the card, which its loader keeps ON the card with its routed experts in memory: card prior × (1 − s) + processor's × s, s the routed experts' share of a token's reads (**`NodeCandidate::decode_ms_by_device`**, the one split by device; `GgufTensorMeta::active_expert_share`; #481 (1), Fiddler; A/B `SWARMLLM_MOE_BESIDE_PRICE=processor`).
+- **A chain that is ONE machine from layer 0 to the last is its whole-model vertex, never pieces** (`route_over`).

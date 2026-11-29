@@ -3112,6 +3112,77 @@ fn frontend_payload_stays_within_budget() {
     );
 }
 
+/// The instructions Claude Code loads are measured, like the frontend payload.
+///
+/// A path-scoped rules file (`paths:` frontmatter) loads into the session AND
+/// every subagent the moment one file it governs is read, and Claude Code
+/// passes only the first 40,000 characters of one to a 200K-context model
+/// (code.claude.com/docs/en/memory). By 2026-11-29 four had grown to 58-81K
+/// characters of evidence that belongs in `docs/invariants/`, and a median
+/// session loaded 332 KB of them (`.claude/logs/instructions-loaded.jsonl`).
+/// A file is a heading, a short statement and a pointer per rule
+/// (`.claude/rules/learn.md` § "Where a rule lives"); this keeps it so.
+#[test]
+fn every_rules_file_stays_within_its_budget() {
+    // Under the 40,000-character cap with room to spare, so no model sees a cut
+    // copy; raise it only by moving evidence out first.
+    const PATH_SCOPED_BUDGET_CHARS: usize = 25_000;
+    // CLAUDE.md plus every unscoped rules file: loaded by every session and
+    // every subagent that does not omit CLAUDE.md.
+    const ALWAYS_ON_BUDGET_CHARS: usize = 55_000;
+
+    let root = repo_root();
+    let mut scoped = Vec::new();
+    let mut always_on = std::fs::read_to_string(root.join("CLAUDE.md"))
+        .expect("CLAUDE.md")
+        .chars()
+        .count();
+    let mut over = Vec::new();
+    for e in std::fs::read_dir(root.join(".claude/rules")).expect(".claude/rules") {
+        let p = e.expect("dir entry").path();
+        if p.extension().and_then(|x| x.to_str()) != Some("md") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&p).expect("rules file");
+        let chars = text.chars().count();
+        let frontmatter = text
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---"))
+            .map(|(fm, _)| fm)
+            .unwrap_or("");
+        if frontmatter
+            .lines()
+            .any(|l| l.trim_start().starts_with("paths:"))
+        {
+            scoped.push(p.clone());
+            if chars > PATH_SCOPED_BUDGET_CHARS {
+                over.push(format!("{} ({chars} chars)", p.display()));
+            }
+        } else {
+            always_on += chars;
+        }
+    }
+    assert!(
+        scoped.len() >= 9,
+        "only {} path-scoped rules files found — the frontmatter test no longer matches \
+         and this budget checks nothing",
+        scoped.len()
+    );
+    assert!(
+        over.is_empty(),
+        "path-scoped rules files over {PATH_SCOPED_BUDGET_CHARS} characters:\n  {}\n\
+         Keep each rule to its heading, a short statement and its `→ docs/invariants/…` \
+         pointer; move measurements and history into the invariants file.",
+        over.join("\n  ")
+    );
+    assert!(
+        always_on <= ALWAYS_ON_BUDGET_CHARS,
+        "CLAUDE.md plus the unscoped rules files are {always_on} characters, over the \
+         {ALWAYS_ON_BUDGET_CHARS} budget. Move what only one subsystem or one procedure \
+         needs into a path-scoped rule, a skill or a document it points to."
+    );
+}
+
 /// Every setting a user can put in `config.toml` appears in the reference.
 ///
 /// 16 were missing when this was first measured (2026-08-09) — reachability

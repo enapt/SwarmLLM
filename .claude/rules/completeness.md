@@ -26,49 +26,11 @@ payload budget, the i18n totals, the MSRV.
 
 ## README speeds are refreshed in every release's bump commit (user, 2026-10-29)
 
-The README's "How fast is it?" section shows what users can DOWNLOAD, so it
-changes at release, never per change. **The reader sees current figures only,
-and no version or month they were measured on** (user, 2026-11-09: "i dont want
-'it ran this fast at version x' also, it should be uptodate numbers only, less
-fluff"): a figure's version lives in an HTML comment, where the guard reads it.
-In the bump commit, beside the counts:
-
-1. **One computer**: `python3 -I examples/readme_speeds.py
-   ~/swarmllm-gate/v<previous release>/out/speed.jsonl` rewrites that table from
-   the last release check's own records (the downloaded release; each run's best
-   repeat, the range across runs). Never type those figures. The step times WRITING: its nodes run with the owner's reply
-   store off (`SWARMLLM_FLOW_COPY_STORE=0`), since a repeated ask copies its earlier reply — the v0.3.291-.298
-   tables showed the copy, ~3x the card's writing (`docs/DIAGNOSTICS.md` § Benchmarks). Read that check's
-   `release_gate_history.md` entry first: a check that shared the machine
-   (another program on the card, #708) is skipped by name after the block —
-   `<!-- release-check:skipped v<x.y.z> — <why> -->` — and the table stays from
-   the check before it (v0.3.266's, 2026-11-01). Checks in a row can each be
-   skipped (.269 and .270 were, 2026-11-04); a marker goes once the table is from
-   a check as new as the one it names. Compare the card's memory with the live
-   node stopped against the last clean check's before writing one. Rather than
-   skip, time the step again on the published release:
-   `~/swarmllm-gate-common/rebench.sh v<x.y.z>-alpha` (the candidate's arms; it
-   refuses with the card busy or the processor's boost off, gotcha #1037) writes
-   `v<x.y.z>-alpha-rebench/out/`, which `readme_speeds.py` notes as a re-run in
-   the block's comment (first for v0.3.273, 2026-11-05).
-2. **Across computers**: the versions go in one comment after the table
-   (`<!-- measured on: <row> v0.3.x; … -->`). A figure from a release more than
-   7 days older than the newest (`README_SPEED_MAX_AGE_DAYS`, by the CHANGELOG
-   headings' dates) is measured again on the current release, or its row goes.
-   Replace a row when this release's CHANGELOG entry or `faster_than_local.md`
-   carries a newer measurement of that setup; add a row for a setup newly
-   measured. A figure only main has waits for the release that ships it. A range
-   spans every run of the setup, never one run's best (gotcha #990), and names
-   the machines.
-3. **Against llama.cpp**: both columns come from ONE sitting of `~/swarmllm-gate-common/vs_llamacpp.sh`
-   (~15 min, the live node stopped; ours as the release check runs it, llama.cpp's `llama-bench` on the best
-   of a settings sweep, gotcha #843). Its version comment ages like an across-computer row: past 7 days, run
-   it again on the current release or drop the table. Never set an older llama.cpp figure beside a new one of ours.
-4. Set `reviewed for <new version>` in the section's opening marker.
-
-Guard: `the_readme_speeds_are_reviewed_at_every_release` — the bump changes
-`Cargo.toml`'s version, so the commit gate runs it there. A row's wording follows
-CLAUDE.md's privacy wording ("Start and finish on this computer" is never private).
+The README's "How fast is it?" shows what users can DOWNLOAD: it changes only in a release's bump
+commit, current figures only, no version or month visible (user, 2026-11-09). Never type a figure —
+`examples/readme_speeds.py` writes the one-computer table from the last release check; across-computer
+rows and the llama.cpp table age out after 7 days. Guard: `the_readme_speeds_are_reviewed_at_every_release`.
+The full procedure is in `memory/release_gate.md` § "README speeds — the full procedure".
 
 ## Error types
 

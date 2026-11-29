@@ -41,79 +41,16 @@ the work went worse; both times it was done, it changed the implementation.
 
 ## What the hooks enforce (2026-09-16)
 
-The checkable parts of the research rule run as `PreToolUse` hooks. **They gate
-MUTATIONS only** — reading is never blocked, so every denial is resolved by
-reading something. `research-gate.sh` refuses a change to a file when:
-
-1. **its subsystem rules never loaded** — `arch-*.md` load when a governed file
-   is Read, Written or Edited, or shown by a single-file Bash read (`cat`, `head`,
-   `sed -n`, `grep` on ONE file, no pipe or redirect — Claude Code's documented
-   rule, re-measured on 2.1.301 on 2026-10-16). A piped or multi-file Bash read
-   still loads nothing (on 2026-09-16 no Bash read did, gotcha #617). The gate
-   reads the InstructionsLoaded log, so it follows whatever actually loaded.
-   Read the file, or its rules file, first. A rules
-   file created mid-session is not auto-loaded until the next session — Read it
-   directly (#778). `i18n.md` is not gated (only `arch-*.md`).
-2. **the file exists and this session never looked at it** — read-before-edit
-   for the Bash path. A subagent's own reads count (#688).
-3. **the task consulted nothing this repo already knows** — per task
-   (`prompt_id`): `gotchas.md`, `closed_findings.md`, `open_cautions.md`,
-   `docs/invariants/`, `FUTURE_WORK.md`, `DIAGNOSTICS.md`, `ARCHITECTURE.md`,
-   the sweep log, or a web search satisfies it. **And PRODUCT code** (`src/`,
-   `crates/`, `vendor/`, `frontend/`) needs a look OUTSIDE the repo in the task
-   (item 1, 2026-11-06): a WebSearch/WebFetch, a reference source tree
-   (`~/.cargo/registry/src/`, `~/llama.cpp-ref/`), an agent asked for prior art,
-   or a `Prior art: <what>` line in a TOOL CALL — written into its entry, grepped
-   back from it, or `echo`ed for a mechanical change. Never only in the reply's
-   text: before a tool call it often reaches the transcript as an empty thinking
-   record (gotcha #1045).
-
-⚠ It reads any path NAMED in a mutating Bash command as a target, heredoc
-bodies included. For a multi-file edit script, write it to the scratchpad and
-run it by path.
-
-`commit-gate.sh` runs `cargo dev-test --test repo_consistency` (~2 s once built)
-before a `git commit` touching a file whose figures another document restates
-(`CLAUDE.md`, `README.md`, `docs/ARCHITECTURE.md`, `Cargo.toml`,
-`frontend/i18n/*.json`, the book's installation page) — it tests THIS content,
-which a stamp file could not.
-
-`release-window-gate.sh` (2026-11-07) refuses a `git commit` touching `src/`,
-`crates/`, `vendor/` or `frontend/` while `Cargo.toml`'s version is TAGGED and
-its release is not yet PUBLISHED (draft, or the Release run still building it).
-The user asked twice for ONE release carrying all the work (10-30, 11-07) and
-both times fixes landed after the tag; v0.3.276 missed seven. A fix that must
-ship re-cuts the release: tell the user, put `SWARMLLM_RECUT=1` in the commit
-command, abandon the draft, cut again. It reads the release with `gh` and says
-so when it cannot. Probe: `RWG_TEST_STATE=draft RWG_TEST_CHANGED=src/main.rs`.
-
-`running-script-gate.sh` (2026-11-21) refuses an IN-PLACE rewrite (Edit/Write, `>`,
-`tee`, `cp` onto, python `open(…,'w')`) of a file a running shell is executing, in or
-out of the repo: bash reads a script by offset as it runs (gotchas #551, #813, #1153 —
-knowing did not stop the third). Write a temp file and `mv` it over. Probe: `--probe`.
-
-`self-match-gate.sh` (2026-11-24) refuses a `pgrep -f` / `pkill -f` that can match the shell running it — the
-pattern sits in that shell's own command line, so a waiter on it never ends (gotchas #274, #283, #385; a fourth time
-on 11-24, a rig 13 min behind its own wait). It allows `-A` (`--ignore-ancestors`), `-P`, `-x` or a bracketed pattern
-(`'[r]un_x.sh'`), in a Bash command or a `.sh` written by Write/Edit; a heredoc's body counts only when a shell runs
-it or it becomes a `.sh`. Probe: `--probe`.
-
-**All five fail OPEN** (unparseable payload, missing cargo, timeout — the commit
-gate now SAYS so when a cold build outlasts it, #779), and **a hook is verified
-by its OUTPUT, never its exit code** (#614) — three hooks here sat
-inert for months looking healthy. After touching the gate's patterns run
-`python3 examples/research_gate_probe.py`: one planted violation per Bash
-mutation form plus a null control.
-
-**Under Code Mode** (measured 2026-11-17 on 2.1.326, in a scratch session): each
-call a script makes reaches the hooks as itself (`Bash`/`Read`/`Edit`,
-`tool_use_id` `repl_…`) and the transcript records it as its own `tool_use`; a
-Read made from code loads `arch-*.md`. So the three checks hold, with two
-differences. First, a shell call made in a folder arrives as
-`cd '<dir>' && …`, and the gate resolves its paths there (the probe's
-`cd` cases; before that, it missed them). Second, a hook that times out or
-fails REFUSES a call made from code, so every project hook sets
-`"onFailure": "continue"` to keep failing open.
+Five `PreToolUse` hooks gate MUTATIONS only — reading is never blocked, and each denial says what to
+read or do; follow it, then retry. `research-gate.sh`: a file's `arch-*.md` must have loaded (Read the
+file or its rules first), a file is read before it is changed, the task consulted what the repo knows,
+and PRODUCT code (`src/`, `crates/`, `vendor/`, `frontend/`) needs a look outside the repo or a
+`Prior art: <what>` line in a TOOL CALL (never only in reply text, gotcha #1045). `commit-gate.sh` runs
+`repo_consistency` before a commit touching restated figures. `release-window-gate.sh` refuses product
+code while a tagged release is unpublished (`SWARMLLM_RECUT=1` re-cuts). `running-script-gate.sh` refuses
+rewriting a running script in place (write a temp file, `mv` it). `self-match-gate.sh` refuses a
+`pgrep -f`/`pkill -f` that matches its own shell. All fail OPEN; a hook is verified by its OUTPUT, never
+its exit code. Full behaviour, probes and Code Mode notes: `.claude/scripts/README.md`.
 
 ## I do the mechanics. The user does what needs their hands. (2026-09-22)
 

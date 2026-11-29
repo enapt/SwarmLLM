@@ -290,6 +290,13 @@ release forgetting the conversation as a cancel does),
 `a_passes_parties_are_its_authenticated_sender_and_the_coordinator_it_names`,
 `still_in_the_swarm_is_this_node_a_connected_computer_or_one_in_the_registry`.
 
+From the rules file (moved 2026-11-29):
+
+**`KvCacheStore::release_finished_conversations`** runs before a prompt is refused (`ensure_room_for_prompt`) and before a growth claim (`claim_room`, `claimant` REQUIRED): caches silent for `FINISHED_CONVERSATION_AFTER` (= `process_pool::CONVERSATION_GAP_SECS`) go first; a segment served for another computer is never released by its coordinator. The worker runs `cleanup_expired` on its 30 s tick (guard `a_workers_kv_store_is_swept_by_the_worker_that_builds_it`). At a REQUEST's end (never an attempt's, #749) the coordinator tells every peer (`router::release_request_on_peers`, `CancelInference`); a worker drops a cancelled request's cache (`release_caches_of_cancelled`, #238) **BEFORE the next message it handles** (`model_worker::apply_cancels`, #501: the next one is often that coordinator's next question about room; guard `a_worker_settles_the_cancels_before_each_message_it_handles`).
+
+- **A cache whose prompt pass ran here is held past the TTL until its first step** (#448: `note_forward_ran`), up to `kv_cache::PROMPT_PASS_HOLD` = `remote_generate::MEASURED_FIRST_TOKEN_MAX` (one figure).
+
+
 ## `inference::worker_ipc::worker_error_is_fatal`
 
 (R146) — the single
@@ -2020,6 +2027,25 @@ carries it as `kept`, and `DIAG: a part asks for room and prune gave none back` 
 while a room note stands and the pass freed nothing) prints it beside the room asked. Tests:
 `kept_by_tests` (the summary's order and counts, the rate limit).
 
+From the rules file (moved 2026-11-29):
+
+- **The target moves while a part does not (#286)**: prune sheds against `shed_target_replicas` (`target_hold`), the pass reads the target as it is; never the reverse. A part of a model held whole here (or all but one in eight parts) is kept below urgent (`coverage::completes_model_here_counting`) and its missing parts fetched past the target (`parts_completing_model_here`, #320).
+
+- **Carrying (#231)**: `would_shed_copy` keeps a copy the model would fall short without (`coverage::copy_carries_model`); `coverage::carrier_for` chooses the one carrier, fetched past the target and the ring. A new rule about which copies matter goes in `coverage.rs`, asked by both passes. Guards: `coverage::tests::*`.
+
+- **Near chains**: for an asked-for model no NEAR machine (≤ 30 ms) can run whole, every near machine plans one chain alike (`coverage::near_chain`; `Planner::reach`, #353; `Planner::{compute_us, hop_into_us}`, #356; `worth_moving`, #318; `MOST_CARD_SEGMENTS`) and fetches its segment (`parts_this_node_plans`); prune keeps it (`copy_in_near_chain`, below urgent; #876). Where they cannot carry it, or one runs it whole only beside its processor (`Planned::OneRunsItWhole`, `ACardHoldsItWhole`, #318), the chain is planned over every machine in scope (`Reach::Far`, #346), its parts kept at ANY pressure (`ChainPart`); **carrying stands down while any chain is planned** (`near_chain::chain_planned_for`; `scheduler::layers_carried`). Layers loaded outside this node's segment of a chain every machine HOLDS (`chain_held_by_its_machines`) go back once idle past the conversation gap (`loaded_outside_near_segment`). A/B `SWARMLLM_NEAR_CHAIN=0`; rig `examples/near_chain_rig.sh`.
+
+- **Card ranges (#506)**: for an asked-for model no chain is planned for, every card is planned ONE contiguous run of its card's width — or, where its disk cannot take that, the widest its disk takes from each start (the run it holds when it can fetch nothing; `card_ranges::windows`' `takes`, 2026-11-28) — staggered so each layer is on the replica target's cards (`coverage::card_ranges`: settled runs first where they lie, then the weakest window); the download pass fetches the run (`this_nodes_card_run`, past target and ring) and nothing else of the model on a weighed card but a hole; prune keeps it below urgent and sheds an off-run copy the target's worth of other cards hold in theirs (`card_range_copy`, never a model whole here). Room is given back by the MODEL's rank — **only where every holder of the part advertises `CARD_RANGES`, else by the part as older releases rank** (`AutoShardManager::rank_by` → `coverage::RankBy`, the one reading; holders deciding at once must rank ALIKE). A run is planned only for a computer advertising `features::CARD_RANGES` (bit 48, not in `ALL`; an older one only for a run it holds); a card part-way through its last plan's run keeps it (`Card::before`); an off-run copy goes lowest-ranked first (`kept_by_rank`), never the last in its region, re-checked as itself (`PruneCandidate::card_surplus`). A/B `SWARMLLM_CARD_RANGES=0`.
+
+  - **The swarm's use decides what is KEPT**: run here by nobody AND served by no connected holder (**`unused::SwarmUse`**, from advertised `NodeCapability::models_served`, built ONLY by **`unused::models_served`**, never the owner's use, #389 (a)); `watch_model_use` runs every tick OUTSIDE the enabled gate. A holder that cannot say (`ModelServed::served_since`), or none advertising, gives back nothing.
+
+- **A drafter a split lacked (#134), or a larger one (#331)**: a split that guesses here records its target (`engine_drafter::note_split_wanting_a_drafter`) and the pass fetches **`engine_drafter::drafter_to_acquire`** — what `chosen` would pick were it held, of the target's family, ≤ `MOST_DRAFTER_BYTES_TO_FETCH` (2 GiB), trusted as adoption requires (`coverage::drafter::may_fetch_as_a_drafter`), once every likely candidate's header is here, never another copy of what is held (`HeldDrafter::beaten_by`, #370) — past the target and the ring (`parts_of_a_drafter_to_fetch`); prune keeps below urgent (`copy_drafts_for_a_split`) what **`DrafterToAcquire::keeps`**: the held one on EVERY step and the one being fetched — while splits want one (`DRAFTER_WANTED_FOR`, 7 days).
+
+- **A full node makes room for one — and for its planned part, and a part too few hold (#371)**: `ShardCandidate::asks_room` (**`manager::RoomFor`** `Hole` > `Placed` > `Scarce` — `scoring::is_scarce`, `AutoShardManager::worth_trying`, #452, `coverage::only_a_split_runs`); strongest tier first, and only a HOLE that did not fit, with no hole chosen, stops the tiers below.
+
+- The pass notes the room the FIRST that asks lacks (`scoring::room_lacked_after`, `first_part_wanting_room`; `AutoShardManager::room_wanted`, written by it alone every cycle, `budget == 0` included). While it stands `copy_kept_because` sheds a copy kept ONLY by the replica count or region rule if **`prune::spare_for_room`**: above the room's floor of live holders (`floor_for_room`; `Scarce` also `a ≥ b + 2`, #401), this node not among the first that many by rendezvous (`coverage::kept_by_rank`), not of the wanted part's model or a model with holes, not loaded, not completing a model here unless the wanted part's model is asked for MORE (**`coverage::demand_for`**, `RoomWanted::demand`), not `SharedState::owner_chose` (#400; `KEPT_WHOLE_HERE`) — up to `PruneCandidate::to_make_room`, and only where the pass could make ALL of it (**`prune::room_this_pass_could_make`**, #452). The owner is told at most every 6 h (`tell_owner_storage_is_full`). Never past a rule that keeps a copy for what it does (carrying, near chain, drafter, privacy, pins).
+
+
 ## A computer that cannot use the swarm yet runs its first download pass at once (2026-11-29, #515)
 
 **What it replaced.** The auto-manage loop skips its first tick and then waits a per-node phase offset — the first
@@ -3079,6 +3105,13 @@ repo's worker remembers a cancel that overtakes its own request for `CANCEL_RETE
 says what holds the copy ("its last forward came N s ago" / "a reply is under way"): Australia's own log is out
 of reach, and its words are all the asking computer sees.
 
+From the rules file (moved 2026-11-29):
+
+- **A released request's straggler holds nothing** (#503): `WorkerHandle::note_conversation`'s `HoldStamp` is REQUIRED; once `forget_conversation` ran (a release or cancel), only `OpensAPass` — a pass from the first position (`starts_a_pass`: a re-plan or a continued reply keeping its id) — holds the worker again; a later step of it (`WithinAPass`) stamps nothing for `CONVERSATION_GAP_SECS`. A new forward path states its stamp.
+
+- **A prompt pass awaiting its first step keeps its model from the IDLE unload only** (#448 (b): `ModelProcessPool::models_awaiting_a_first_step`, read by `try_idle_vram_unload`, up to `kv_cache::PROMPT_PASS_HOLD`) — never `in_use`.
+
+
 ## The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)
 
 The Settings page defines the contribution level as "how much of your computer
@@ -3356,6 +3389,13 @@ reads it where every forward picks its pool: the owner's PROMPT reading runs on
 `ResourceConfig::owner_prefill_threads` (physical cores, or an explicit
 `max_cpu_threads`); decode and the swarm's work keep the contribution width. A
 default node read its owner's prompts on half its cores (+39% at 2.4K tokens).
+
+From the rules file (moved 2026-11-29):
+
+- A one-token decode keeps its calibrated width, widened for the OWNER's step only where processor work is routed experts in RAM (`SplitModel::processor_works_only_on_experts`, #399; A/B `SWARMLLM_OWNER_DECODE=contribution`). A wider pick must beat the default (`cpu_pools::WIDEN_MARGIN_PCT`), is re-checked (#396; A/B `SWARMLLM_DECODE_CONFIRM=0`) and proved in blocks (`cpu_pools::PROVE_BLOCK_STEPS`, #453; A/B `SWARMLLM_DECODE_PROVE=0`).
+
+- **Memory:** `ModelProcessPool::ram_budget_now(requester)` is REQUIRED everywhere a budget is read and picks the cap via `RamBudget::judging` — swarm `inference_ram_budget_mb`, owner `ResourceConfig::owners_ram_budget_mb`; anti-swap headroom binds both. The scheduler names it with `pipeline::requester_for_override`. A drafter is weighed as the request it guesses for (`process_pool::drafter_requester`; #351; A/B `SWARMLLM_DRAFTER_CAP=swarm`). What the OWNER may run is **`vram::owners_model_budget_mb`** (`fits_here`); `node_model_budget_mb` stays the swarm's (#438).
+
 
 ## A worker that cannot grow gets the spawn's ladder (2026-09-27)
 
@@ -3857,6 +3897,11 @@ On the same rig (run 2, 09:13Z): the worker answered `free_mb=1315 reusable_mb=1
 `estimated_mb=411 reusing_mb=160 committed_mb=5727 budget_mb=6071 headroom_mb=93`, the tail loaded beside the lent
 head, and 4 of 4 asks were answered (code 5.7-7.2 tok/s, prose 5.3) where run 1 failed 4 of 4.
 
+From the rules file (moved 2026-11-29):
+
+- A range taking in one charged in the worker's BASE (`takes_in_a_range_charged_in_its_base`) **skips the split rung while idle** (#461). A/B `SWARMLLM_GROWTH_OVER_BASE_RANGE=split`. So does a plain range PARTLY overlapping any held one (`partly_overlaps_a_charged_range`): the worker keeps both, so a split beside it put the shared layers' new copy on the processor (2026-11-25). A/B `SWARMLLM_GROWTH_ACROSS_HELD_RANGE=split`. `WorkerHandle::step_aside_for` (`StepAside`) is the ONE answer both rungs ask. **Where the replacement fits the card standing free once the worker's own charge is back (`replacement_fits_the_card_as_it_stands`) and the machine, the idle worker is replaced BEFORE the reclaim rungs** — no other model gives the card back (#509: a range taking in the base is booked whole, so the reclaim took the drafter guessing for that reply). A/B `SWARMLLM_GROWTH_RETIRE_FIRST=0`. Where the retirement it stood aside for then cannot happen (no fresh spawn loads in its place, or a conversation took the worker), **the split serves after all** (`split_after_all`, `SplitRung::SteppedAside`): a slow copy beats a refused request.
+
+
 ## A model process holds one copy of the output head (2026-11-16, FUTURE_WORK #458)
 
 ### What it replaced
@@ -4296,6 +4341,13 @@ reloaded beside it, on the processor if the card was full. **`dsd.rs` reads
 ahead only once this node's target segments are loaded** (`holds_segment`): on a
 cold start the free memory is the memory those segments are about to take.
 
+From the rules file (moved 2026-11-29):
+
+**`process_pool::Tenancy` is a REQUIRED argument of `get_or_spawn`.** A `Guest` (the drafter, `ModelProcessPool::draft`) takes only memory that stands free: no reclaim, split, promotion, growth or notice; charged the cache of the reply it guesses for (`Tenancy::kv_charge`), not `ADMISSION_KV_CONTEXT` (#275). `dsd.rs` reads ahead only once `holds_segment`.
+
+- **On the card it leaves its target room for its conversations**: **`guest_fits_the_card`** — its estimate plus **`room_a_guest_leaves_mb(target)`** — is the ONE check, asked by `guest_fit` and the spawn (`Tenancy::Guest { leaves_mb }`); `draft`'s `beside` is REQUIRED. The planner leaves the same (`room_a_guest_leaves_per_card_layer_mb` per added layer, #3 (j10)).
+
+
 
 ## A card that stalls is given less work (2026-09-28)
 
@@ -4443,6 +4495,11 @@ skipping it gives them back. Test `work_ahead_waits_while_the_computer_is_paced`
 itself, a cool one never pauses or synchronizes, only the outermost pauses, an early return leaves the
 next step outermost, a cancel cuts the pause, short pauses are carried, the stopwatch leaves pauses
 out, the spawn pace is read and bounded; `a_pace_is_told_to_each_worker_once_and_again_when_it_changes`.
+
+From the rules file (moved 2026-11-29):
+
+**`inference::pace::Step`** is the one place a worker's work is paced, opened at the top of each forward entry point (`SplitModel::forward_inner_impl`, `forward_batch`, `forward_tp_phase`, `BlockDrafter::draft`, `MtpGuesses::guesses`); only the OUTERMOST on a thread pauses. While the daemon holds back for heat (`host_heat_hold_now` → `ModelProcessPool::pace_steps` → `DaemonMsg::Pace`; a spawn starts at `pace::WORKER_PACE_ENV`) it synchronizes the device and owes `HOT_PAUSE_PERMILLE` of the step (≤ 5 s, 50 ms slices a cancel cuts), **slept in pieces of `PAUSE_PIECE` (250 ms), never after every step** (A/B `SWARMLLM_PACE_PAUSE_FROM_MS=2`); rest between steps pays what is owed (`after_rest`). A new entry point opens a `Step`; work no reply waits for does not run while paced (`pace::work_ahead_may_run`). **A timer judging a step's length reads `pace::Stopwatch::worked()`** (`CardPace`'s decode tick does). Never fewer threads.
+
 
 ## A card's memory pool keeps what the worker frees (2026-09-28)
 
@@ -4818,6 +4875,13 @@ attaches) is done, BEFORE the worker measures what the load cost — vLLM emptie
 it measures memory (`gpu_worker`'s `init_device` and `determine_available_memory`). It costs the
 first forward the driver's allocations a trimmed pool would have reused; the idle trim stays.
 DIAG `card memory the load freed handed back to the driver`. A/B `SWARMLLM_TRIM_AFTER_LOAD=0`.
+
+From the rules file (moved 2026-11-29):
+
+- **A refusal is asked again ONCE** (#367 (d) (3a), PyTorch's `mallocAsync`): vendored **`CudaDevice::ask_again_after_a_refusal`** — every allocation of the device's own buffers, `clone_htod`'s included, never cudarc's allocating calls directly — synchronizes, trims the pool and asks again on `CUDA_ERROR_OUT_OF_MEMORY`, never inside a capture. A/B `SWARMLLM_CUDA_ASK_AGAIN=0`; fault `SWARMLLM_FAULT_CARD_OOM=<n>` (`SWARMLLM_FAULT_CARD_OOM_MIN_BYTES`).
+
+- **A forward still refused runs ONCE more after the saved prompts go** (#367 (d) (3b)): `forward_inner_impl` → `forward_once`; where **`executor::worth_running_again`** holds (a card, `permanent_gpu_failure` → `OutOfMemory`, caches in place: `KvCacheStore::positions_in_place`) **`KvCacheStore::let_saved_prompts_go`** (0 → no rerun) and `forward_once` again. Never a loop, never a conversation's cache.
+
 
 ## The daemon holds no CUDA context (2026-10-05)
 
@@ -5378,6 +5442,11 @@ rule. Tests: `a_slow_card_reading_does_not_hold_the_runtime_worker`,
 `a_slow_bounded_command_does_not_hold_the_runtime_worker` (a 10 ms ticker on a one-worker runtime;
 largest gap 506 ms without the fix). Its A/B switch, `SWARMLLM_NVIDIA_SMI_ON_RUNTIME`, went with #490.
 
+From the rules file (moved 2026-11-29):
+
+**`model::auto_manage::nvml`** is the only reading of the card — memory, temperature and cooling flags, target, name, compute capability: NVIDIA's library loaded at runtime, `nvmlInit` once a process, every call on ONE thread. A caller waits ≤ `READING_TIMEOUT` (10 s); while a call has outlived it, every reading is `None` at once, and the session is never shut down under it. A field is read only where its call answered `NVML_SUCCESS`. `src/` starts no `nvidia-smi` — under WSL2 each one left ~15 KB of Windows' kernel memory behind — and loads the library nowhere else: guard `the_card_is_read_through_one_nvml_session` (the launcher is exempt). A call stuck 60 s (`DRIVER_NOT_ANSWERING_AFTER`, #802; `nvml::still_not_answering`, which never starts a reading) makes `vram::graphics_driver_not_answering` true: new workers go to the processor (`CpuReason::DriverNotAnswering`, transient). **A wait never holds a Tokio runtime worker** (`executor::without_starving_the_runtime`, #244; test `a_slow_card_reading_does_not_hold_the_runtime_worker`). `vram::BoundedCommand` keeps the same rules for the programs still started (`busctl`, `powershell`).
+
+
 ## A card full of our own model is not pressure (2026-10-12, field report #035)
 
 Prune's phase 0 narrowed a loaded model's shard window — "VRAM soft-unload" — whenever
@@ -5561,6 +5630,11 @@ tells the owner `activity.card_stalled_restart_windows` under WSL2 (the log line
 - **Two processes, not one sample** — a single slow step is a hiccup; the shape is every process.
 - **Changes nothing the node does**, like the probe. `CardPace` (2 s, wall time) still paces.
 - Test end to end on a healthy card with `SWARMLLM_CARD_STALL_MS=0` (every judged step a stall).
+
+From the rules file (moved 2026-11-29):
+
+**And when its short steps STALL (2026-11-21, #146 (4))** — the probe read 7-8 ms through 0.45-5 s stalls (gotcha #1151). `pace::Step::begin`'s **`CardStep` is REQUIRED** at every forward entry point: only an OUTERMOST step of ≤ `SHORT_STEP_ROWS` (64) rows on a model wholly on the card is judged (`cuda_pool::note_card_step`), by the time its thread was BLOCKED (wall − `CLOCK_THREAD_CPUTIME_ID`: a kernel compile keeps the thread busy, the stall sleeps in the driver; off Linux nothing is judged) ≥ `CARD_STEP_STALL` (0.5 s). The worker sends its longest once per drain (`WorkerMsg::CardStepStalled`, gated `DAEMON_READS_CARD_STALL`); the owner is told (`card_stalled_restart_windows`) once `STALLED_PROCESSES_TO_TELL` (2) processes stalled within 6 h, on the same 12 h cadence. A new entry point states its `CardStep`; a step that waits on other computers is `NotJudged`. End to end on a healthy card: `SWARMLLM_CARD_STALL_MS=0`.
+
 
 ## A lone decode stream is never held for a batch (2026-09-29)
 
@@ -5887,6 +5961,15 @@ only go up. It read `loaded_mb=5124` eighteen seconds after boot with zero
 workers, and nodes delegated models smaller than their free graphics memory.
 Guard: `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`.
 
+From the rules file (moved 2026-11-29):
+
+- **Every byte a spawn places is charged to the device it lands on**: a split's card share to the card (`card_share_of_split_mb`), its processor share to the machine (`process_pool::ram_charged_share`; #264); experts in RAM (`CardSplit::ExpertsInRam`) charge the machine only those (`experts_in_ram_mb`). `SpawnCharge` puts both on the worker (`WorkerHandle::host_share_mb`), a departure releases both, a grown range is charged the same (`RangeCharge`, #265).
+
+- **A spawn's split is sized by the memory its worker READS** (#365: `DaemonMsg::ReadCardFree`): **`ModelProcessPool::refit_split_to_the_load`**, only toward the card, then `PlaceRange` before anything loads; a plan or growth uses `SplitCard::room`. A/B `SWARMLLM_SPLIT_READS_CARD=0`.
+
+- **A WHOLE card placement is read too (#322)**: **`ModelProcessPool::fit_whole_placement_to_the_load`** splits it where its weights leave less than the spawn's cache (`whole_placement_short_by_bytes`); promotion waits for the shortfall (`SplitByTheLoad`). Never a guest. A/B `SWARMLLM_WHOLE_READS_CARD=0`.
+
+
 ## A model process's output reaches the log file through the daemon (2026-10-08)
 
 The node keeps its log in `<data dir>/logs/swarmllm.log` as well as its window (`src/logging.rs`,
@@ -5933,6 +6016,17 @@ Full evidence: `docs/invariants/memory.md`
 - **`inference::split::kv_budget`** — the KV memory budget and the admission check against it.
 - **A prompt of known length is RESERVED, not grown into** — `KvCacheStore::set_reserved_positions` (written by the worker at the top of `ensure_room_for_prompt`, before any budget question) sizes every layer's FIRST allocation via `new_kv_cache(.., reserve_positions)`; growth by `Tensor::cat` is O(n²/quantum) in copies and one device allocation per step, none of it charged (97 GB copied and 2279 allocations for a 20837-token prompt). The guard charges what will be allocated, read off the buffer (`kv_budget::positions_to_allocate`), never derived from `index_pos`. Absent means "grow as before"; `SWARMLLM_KV_RESERVE=0` is the in-binary A/B. → `docs/invariants/memory.md` § "A prompt of known length is reserved"
 - **`inference::process_pool::worker_socket_path`** — the worker IPC socket path, and the ONLY place it is built.
+
+From the rules file (moved 2026-11-29):
+
+- **`kv_budget::KvLayout` → `KvGrowth` / `KvPrice`** — the ONE price of a conversation's caches, per layer off the header: the loader's budget, admission, the snapshot plan and the reported context read `KvGrowth`; before a load, admission's footprint, `process_pool::cost_curve_of` and the split read `VramFootprintInputs::kv` (`KvPrice::reading(reader, context)`, #281 (3)). Never restate `layers × heads × head_dim × positions`. The head-room guard reads the BUFFERS (`KvCacheStore::bytes_a_forward_adds`). → `docs/invariants/inference.md` § "A windowed layer is charged as its window".
+
+- **`ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`** — reclaim idle models first; **`fits_in_budget`** (every fit verdict, so `serves_on_cpu`) and the planner's ceiling count it (`reclaimable_vram_mb` / `idle_vram_reclaimable_mb`), or a held model goes abroad (#125, #129). A model that will not fit whole gets idle models' card memory for its SPLIT (`free_vram_for_split` + `plan_vram_reclaim_for_split`), never from a drafter (`split_reclaim_eligible`) — but for a WHOLE placement (`SplitFor::Whole`) of the one model it guessed for (`WorkerHandle::guesses_only_for`, #442); every split planner reads `split_budget_for_planning` with the same `SplitFor` (#355). On the processor the bound counts `idle_ram_reclaimable_mb` (`RamBudget::headroom_after_reclaim`, #276), never beside a guest; **an unload is counted as the spawn will READ it** (`RamBudget::after_unloading`, #372), and every reclaim reader goes through `headroom_after_reclaim`. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.
+
+- **`model::auto_manage::disk_space_for`** — the ONE reading of the disk a path is on (#334 (4); guard `a_disk_is_read_only_through_disk_space_for`): `statvfs` of the nearest existing ancestor on Linux, never sysinfo's disk list; the path is followed through any link first (`canonicalize`). **`auto_manage::models_disk`** is the disk the MODELS are on, asked of `models/` (`models_root`), never the data directory (#368; guard `the_models_disk_is_asked_of_the_models_directory`).
+
+- **`logging::forward_worker_output`** — while the log has a file (`logging::pipes_worker_output`), a worker's output is piped through the daemon: ONE writer, so the file can rotate; a new spawn path pipes through it too. → `docs/invariants/memory.md` § "A model process's output reaches the log file through the daemon"
+
 
 ## Under WSL2 a card's saved prompts live in host RAM (2026-10-13, FUTURE_WORK #257)
 
@@ -5995,6 +6089,11 @@ card's copy that does not fit whole now goes to host RAM when that holds more
 `SWARMLLM_PREFIX_CACHE_HOME=card`). Host RAM is asked only when the card falls short. The "not on
 native Linux" bullet above is about the DEFAULT home; this fallback is for a copy the card cannot
 hold. Test `a_snapshot_the_card_cannot_hold_whole_goes_to_host_memory`.
+
+From the rules file (moved 2026-11-29):
+
+**`prefix_cache::SnapshotHome::for_device`** is the one answer to where a snapshot is kept: host RAM for a card reached through WSL2 (`cuda_pool::card_is_reached_through_wsl`), beside the live cache elsewhere. `model_worker::snapshot_room` is REQUIRED by both inserts; host RAM is bounded by `kv_budget::host_snapshot_budget`; a card's copy that does not fit whole goes to host RAM (`room_off_the_card_if_more`, #321); the card's budget and `release` see only `BesideLive`. Judge a change by `pool_reserved_mb` rises, not tok/s on a fresh boot (gotcha #834). A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
+
 
 ## A split's stored prompt lives in the worker's prefix cache, under its one budget (2026-10-09, FUTURE_WORK #10)
 
@@ -6082,6 +6181,11 @@ standby. Admitted once for the span, the reservation (`set_reserved_positions`) 
 for the whole prompt at birth, and a later piece appends without growing. #10's store runs at
 the FINAL piece only; a piece outside its span is refused (`PromptSpan::holds`). The batch path
 never takes a piece (`forward_is_schedulable`).
+
+From the rules file (moved 2026-11-29):
+
+In `handle_forward` the FIRST piece of a `prompt_span` clears, restores and is admitted for `span.end - index_pos` positions (gotcha #447); a later piece is admitted nothing and continues exactly where the cache ends. #10's store runs at the FINAL piece only.
+
 
 ## A split's local segments are admitted together, before the first forward (2026-10-13, FUTURE_WORK #263)
 
@@ -6340,6 +6444,10 @@ the weigh off: the 8-layer ask is answered go ahead); A/B `SWARMLLM_PEER_LOAD_WE
 the asked node `DIAG: a peer's split asks this node for more layers than a worker here would be
 given memory for`.
 
+From the rules file (moved 2026-11-29):
+
+`SwarmMessage::PromptAdmissionAsk` / `PromptAdmissionAnswer`, gated at the SENDER on `features::PROMPT_ADMISSION` (bit 25). The coordinator's wait is keyed `(ask_id, NodeId)` — a fresh id per QUESTION (`pending_prompt_admissions`) — and dispatch resolves only the AUTHENTICATED sender's key (`resolve_connected_peer_id_bytes`). The asked node drops a malformed ask (`ask_is_well_formed`), answers a metered hold with `Refused`, rations weighing (`AskBudget`: 12/min per peer, 60/min in all) and weighs under a FRESH correlation id (`weigh_peer_prompt`): anything keyed or held by a request id is a peer's lever on a live request; the question may NAME it only to leave its own caches out (`IpcAdmitPrompt::weighs_for`, #448). A refusal is ONE class (`ServiceUnavailable`), told the caller in OUR words (`PeerRefusal::in_our_words`, #483 (b) E) — the peer's own (`peer_words`) only to the log; a missing answer is "go ahead". `Refused::counted` (`#[serde(default)]`) says what `layers_that_fit` counts; a NEW `LayersCounted` variant needs a feature bit. Worker side: `arch-worker-memory.md`.
+
 ## A cache is charged to the memory it lives in (2026-10-13, FUTURE_WORK #262)
 
 **What was wrong.** A card/processor split (`process_pool::split_for_card`, `hybrid::LayerPlacement`)
@@ -6491,6 +6599,11 @@ with the reserve off.
 **Card check, run 2 (08:19Z, with the reserve): PASS.** Both long prompts (15,285 and 15,248 tokens) were refused
 at 32 card layers, loaded again with 29 and answered; with `SWARMLLM_LONG_PROMPT_RELOAD=0` both were refused. The
 answers were slow (first word 135 s and 101 s): FUTURE_WORK #456 and #457.
+
+From the rules file (moved 2026-11-29):
+
+**`KvHome`** names the memory, **`KvOccupancy::allocated_in(home)`** is the only figure a budget is weighed against (`allocated_bytes` counts every device — report it, never compare it), **`SplitModel::kv_homes`** lists every memory a model charges; the growth claim (`claim_room(home, …)`) and admission (`admit_prompt_in`) ask each. A split's processor side has its own budget (`host_kv_budget_bytes`: `--kv-budget-bytes`, else available memory less the margin). **A saved prompt is charged the same way** (gotcha #1105): **`PrefixCache::bytes_on(home)`** is the only snapshot figure a budget reads, `release(needed, home)` counts only what THAT memory gets back, one external figure per memory (`KvOccupancy::external_in`, set only by `model_worker::reserve_beside_live`) — never `bytes_in(SnapshotHome::BesideLive)`.
+
 
 ## A split's processor share is charged to the machine (2026-10-13, FUTURE_WORK #264)
 
@@ -6889,6 +7002,11 @@ Tests: `draft_tree::tests::a_far_keeps_only_the_live_rows_and_answers_only_sound
 `a_rebase_forward_runs_whole_and_answers_its_kept_rows`, `a_far_refuses_rows_it_kept_a_different_count_of`;
 `split::tests::draft_trees::a_far_that_runs_only_its_live_rows_reads_them_as_their_paths_do` — three forwards on a
 model, the third's row read at a slot one lower than its row — red with the slot map read as wire rows.
+
+From the rules file (moved 2026-11-29):
+
+Where the far end of a flowing tree skips dead rows (`draft_tree::LiveRows`, kept on `KvCacheEntry::live_rows`), its cache holds only the rows it ran: **`KvCacheStore::local_position`** is the ONE translation of a requester's position into it — the continuity check and `truncate_request_to` read it, and so does any new check of a forward's position against the cache. **A draw goes back only for a row live AND sound** (computed after its whole path); `NOT_DRAWN` is never a word at the requester. **The first draw sent for a row stands at BOTH ends** (`draft_tree::SentBefore`, kept across a rebase's cut): a rebase's forward reads rows again in another row count and a card's near-tie can flip, so a far walking by the second draw parts from the requester (2 replies of 5, 2026-11-28). A walk standing on `NOT_DRAWN` rebases there (`FlowRun::rebase_where_the_walks_parted`), never hands the reply to the rounds. A tree's first forward (a rebase's too) runs whole. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
+
 
 ## Machine memory is read in one place, and a container's limit counts (2026-10-09)
 
