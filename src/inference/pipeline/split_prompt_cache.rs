@@ -245,6 +245,23 @@ pub(super) fn is_cache_miss(err: &crate::error::SwarmError) -> bool {
         )
 }
 
+/// May a prompt pass of this shape keep its prompt? A split's prompt pass
+/// (sequence 0) over two or more segments, with no tensor-parallel group,
+/// nothing pre-embedded — and no picture: a key is made of the prompt's text
+/// ids, where every picture is one marker, so two prompts that differ only in
+/// their pictures would share every key and one would be answered from the
+/// other's cache (the prefix cache refuses a picture's marker for the same
+/// reason, `prefix_cache::carries_a_picture`).
+pub(super) fn may_keep_the_prompt(
+    sequence_num: u32,
+    vision: bool,
+    pre_embedded: bool,
+    segments: usize,
+    tensor_parallel: bool,
+) -> bool {
+    sequence_num == 0 && !vision && !pre_embedded && segments >= 2 && !tensor_parallel
+}
+
 impl super::PipelineExecutor {
     /// The prompt's ids, when this pass should keep its prompt: a prompt pass
     /// of a plain split — no image, nothing pre-embedded, no tensor-parallel
@@ -260,12 +277,14 @@ impl super::PipelineExecutor {
         pre_embedded: bool,
     ) -> Option<Vec<u32>> {
         let segments = &self.assignment.segments;
-        if sequence_num != 0
-            || vision
-            || pre_embedded
-            || !switched_on()
-            || segments.len() < 2
-            || !self.assignment.tp_groups.is_empty()
+        if !switched_on()
+            || !may_keep_the_prompt(
+                sequence_num,
+                vision,
+                pre_embedded,
+                segments.len(),
+                !self.assignment.tp_groups.is_empty(),
+            )
         {
             return None;
         }
@@ -442,6 +461,34 @@ mod tests {
             },
             layer_range: range,
         }
+    }
+
+    /// A picture is one marker in the ids a key is made of, so a prompt with
+    /// one is never kept; nor is a later pass, a pre-embedded or
+    /// tensor-parallel one, or a pass with nothing to split.
+    #[test]
+    fn a_prompt_with_a_picture_is_never_kept() {
+        assert!(
+            may_keep_the_prompt(0, false, false, 2, false),
+            "a plain split's prompt pass keeps its prompt"
+        );
+        assert!(!may_keep_the_prompt(0, true, false, 2, false), "a picture");
+        assert!(
+            !may_keep_the_prompt(0, false, true, 2, false),
+            "pre-embedded"
+        );
+        assert!(
+            !may_keep_the_prompt(1, false, false, 2, false),
+            "a later pass"
+        );
+        assert!(
+            !may_keep_the_prompt(0, false, false, 1, false),
+            "one segment"
+        );
+        assert!(
+            !may_keep_the_prompt(0, false, false, 2, true),
+            "tensor-parallel"
+        );
     }
 
     /// A key names the whole prompt up to its block: two prompts that differ

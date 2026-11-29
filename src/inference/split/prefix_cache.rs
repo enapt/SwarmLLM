@@ -46,6 +46,26 @@ use crate::types::{KeepAsked, PrefixBlockEntry};
 
 use super::kv_cache::{CacheLayout, KvCacheEntry, KvCacheStore, KvHome};
 
+/// A picture's marker as it would read in a key here: `vision::IMAGE_TOKEN_ID`
+/// (-1, one per picture, whatever the picture shows) cut to this cache's `u32`
+/// ids. Every picture reads the SAME id, so two prompts that differ only in
+/// their pictures would share a key, and one would be answered from the
+/// other's cache. No path saves a picture's prompt today — `Generate` carries
+/// no picture, and a split keeps no prompt for one
+/// (`split_prompt_cache::may_keep_the_prompt`) — and this is where every path
+/// meets, so a prompt carrying one is refused here, once, for all of them.
+///
+/// Prior art: llama.cpp ids each picture by a SHA-256 of its bytes "for KV
+/// cache tracking" (`tools/mtmd/mtmd-helper.cpp`, `mtmd_bitmap_set_id`); vLLM
+/// adds each picture's content hash to the block hash. A path that ever saves
+/// a picture's prompt keys it that way, not by this marker.
+const PICTURE_MARKER: u32 = crate::inference::vision::IMAGE_TOKEN_ID as u32;
+
+/// Does this prompt carry a picture's marker? Then it is never a key here.
+fn carries_a_picture(tokens: &[u32]) -> bool {
+    tokens.contains(&PICTURE_MARKER)
+}
+
 /// Compute the chained BLAKE3 hash chain over a token sequence, in blocks of
 /// `block_size` tokens. Returns one entry per block boundary that lies inside
 /// `tokens` (i.e. positions `block_size, 2*block_size, ...`). The trailing
@@ -751,6 +771,13 @@ impl PrefixCache {
         if !self.enabled || input_tokens.len() < self.min_tokens {
             return None;
         }
+        if carries_a_picture(input_tokens) {
+            tracing::warn!(
+                model_key,
+                "prefix-cache: a prompt carrying a picture was looked up — answered as a miss (every picture reads one id)"
+            );
+            return None;
+        }
         // Must keep at least one token to forward — otherwise the model has
         // nothing to compute logits for. Clamp the usable prefix length.
         let usable_max = input_tokens.len().saturating_sub(1);
@@ -872,6 +899,13 @@ impl PrefixCache {
                 prompt_tokens = prompt_tokens.len(),
                 min_tokens = self.min_tokens,
                 "prefix-cache: not snapshotting — disabled or prompt below the floor"
+            );
+            return Vec::new();
+        }
+        if carries_a_picture(prompt_tokens) {
+            tracing::warn!(
+                model_key,
+                "prefix-cache: not snapshotting — the prompt carries a picture (every picture reads one id)"
             );
             return Vec::new();
         }
@@ -2729,6 +2763,58 @@ mod tests {
         assert_eq!(pc.release(usize::MAX, KvHome::Host), per_entry);
         assert_eq!(pc.bytes_in(SnapshotHome::BesideLive), 0);
         assert_eq!(pc.release(1, KvHome::Host), 0);
+    }
+
+    /// Two prompts that differ only in their pictures read the same ids (one
+    /// marker per picture), so a prompt carrying one is neither saved nor
+    /// answered from what another saved.
+    #[test]
+    fn a_prompt_carrying_a_picture_is_neither_saved_nor_restored() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let mut pictured: Vec<u32> = (100..110).collect();
+        pictured[3] = PICTURE_MARKER;
+        make_fake_kv(&kv_store, "m", "req-picture", 2, pictured.len());
+        let announced = pc.insert_from_kv(
+            "m",
+            "req-picture",
+            &kv_store,
+            &pictured,
+            ANYWHERE,
+            KeepAsked::Unasked,
+        );
+        assert!(
+            announced.is_empty(),
+            "nothing to announce from a picture's prompt"
+        );
+        assert_eq!(pc.entry_count("m"), 0, "a picture's prompt is not saved");
+
+        // A prompt without one is saved; a longer prompt opening the same way
+        // and then carrying a picture is never answered from it.
+        let plain: Vec<u32> = (100..110).collect();
+        make_fake_kv(&kv_store, "m", "req-plain", 2, plain.len());
+        pc.insert_from_kv(
+            "m",
+            "req-plain",
+            &kv_store,
+            &plain,
+            ANYWHERE,
+            KeepAsked::Unasked,
+        );
+        assert_eq!(pc.entry_count("m"), 1);
+        let mut longer = plain.clone();
+        longer.extend(200..205);
+        assert!(
+            pc.lookup("m", &longer).is_some(),
+            "the plain opening serves a longer plain prompt"
+        );
+        let mut pictured_later = plain.clone();
+        pictured_later.push(PICTURE_MARKER);
+        pictured_later.extend(200..205);
+        assert!(
+            pc.lookup("m", &pictured_later).is_none(),
+            "a prompt carrying a picture is never answered from the cache"
+        );
     }
 
     /// Mark the stored entry opening with `first_token` as `snapshot_at`

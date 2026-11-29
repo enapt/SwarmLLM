@@ -9537,6 +9537,20 @@ From the rules file (moved 2026-11-29):
 
 Every surface writes **`vision::MEDIA_MARKER`** where an image was (`vision::join_content`); **`vision::encode_prompt_with_images`** gives each marker one `IMAGE_TOKEN_ID` and the prompt one BOS; **`vision::splice_image_rows`** is the ONE place rows meet text (executor + local embedder) — no marker, or rows the markers do not divide, is REFUSED, never prepended; **`vision::positions_with_images`** is the one position count (rows from `vision::wire_rows`, never a cached module); **`vision::decode_wire_embeddings`** the one payload reader. A failed encode is the request's error. The payload goes only to a first segment advertising `features::IMAGES_AT_MARKERS`. A projector is dispatched on `clip.projector_type` — a new one is read off llama.cpp's `tools/mtmd/models/<type>.cpp`, preprocessing included. Check against `llama-mtmd-cli` (LLaVA: exact arithmetic, § "An image reader is read off its file").
 
+**A prompt carrying a picture is never a prompt-cache key (2026-11-29, before #367 (e)).** Every picture
+is ONE id (`vision::IMAGE_TOKEN_ID`, -1) in the token ids, and a split's keys are made of the prompt's text
+ids, where it is one `<__media__>` marker: two prompts that differ only in their pictures would share
+every key, and the second would be answered from the first's cache. No path saved one — `Generate`
+carries no picture; a split kept no prompt for a pass with `precomputed_vision` — but nothing tested
+it, and #367 (e)'s copy-only-the-new-positions save leans on the key naming the content. Now asserted
+where every path meets: `PrefixCache::lookup` and `insert_from_kv` refuse an id list carrying the marker
+(`prefix_cache::carries_a_picture`, a WARN either way), and the split rule is one tested function,
+`split_prompt_cache::may_keep_the_prompt`. Tests `a_prompt_carrying_a_picture_is_neither_saved_nor_restored`,
+`a_prompt_with_a_picture_is_never_kept` — both red with their guard switched off. Prior art: llama.cpp ids
+each picture by a SHA-256 of its bytes "for KV cache tracking" (`tools/mtmd/mtmd-helper.cpp`,
+`mtmd_bitmap_set_id`); vLLM puts each picture's hash into the block hash. A path that ever saves a
+picture's prompt keys it that way.
+
 ## A picture's rows attend both ways (2026-10-19, FUTURE_WORK #115 (2b))
 
 **What it replaced.** Every picture's rows were read in order, like text: row 40 saw rows 0-39

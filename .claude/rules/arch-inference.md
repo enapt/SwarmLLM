@@ -244,7 +244,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## An image sits at its marker, and its rows are counted as positions (2026-10-19, #115 (2a))
 
-Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`** is the one place rows meet text (a mismatch is REFUSED, never prepended); **`vision::positions_with_images`** is the one position count.
+Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`** is the one place rows meet text (a mismatch is REFUSED, never prepended); **`vision::positions_with_images`** is the one position count. A prompt carrying a picture is never a prompt-cache key (`prefix_cache::carries_a_picture`, `split_prompt_cache::may_keep_the_prompt`).
 
 → `docs/invariants/inference.md` § "An image sits at its marker"
 

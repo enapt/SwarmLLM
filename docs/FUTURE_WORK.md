@@ -3650,6 +3650,11 @@ pageable memory. Making room before the copy (2026-10-30, above) already hands t
 go of, yet the node's own copies on 11-28 still ran at the fresh-page rate — UNVERIFIED why; a growing turn's larger
 tensors may not fit the blocks the smaller entry freed. (e) answers it either way: the earlier positions stay where
 they are and only a turn's new ones are copied. Never stage through pinned memory for this copy.
+**(e)'s precondition DONE 2026-11-29**: a delta save reuses the replaced entry's bytes because its KEY names the
+same content, and every picture is one id — so a prompt carrying a picture is now refused as a key where every path
+meets (`PrefixCache::lookup`/`insert_from_kv`, `prefix_cache::carries_a_picture`) and the split's keep rule is one
+tested function (`split_prompt_cache::may_keep_the_prompt`); evidence `docs/invariants/inference.md` § "An image
+sits at its marker". (e) itself: build order in memory `issue367e_plan_1129.md` § 7 (step 1 = segments, `Whole` only).
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
