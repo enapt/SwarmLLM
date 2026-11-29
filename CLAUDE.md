@@ -24,25 +24,10 @@ No stubs. Deferred items go in `docs/ARCHITECTURE.md` § "Deferred Items", never
 ## Key Dependencies
 
 libp2p 0.56, axum 0.8, candle 0.10 (CUDA, **vendored + patched**, see `vendor/`),
-redb 4, dalek 2, chacha20poly1305, blake3, dashmap 6, tokio, clap 4, tracing.
-Five carry contracts, not just versions:
-
-- **minijinja 2.24 + minijinja-contrib (pycompat)** renders chat templates — the
-  engine HF's TGI and SGLang use. Its `trim_blocks` / `lstrip_blocks` /
-  `keep_trailing_newline` / `pycompat` settings, its Jinja features (`macros`,
-  #798) AND jinja2's answers where minijinja's differ (`none is iterable`) are part of the contract.
-- **`serde_json` and `minijinja` are both built with `preserve_order`.** Drop
-  either and every tool schema reaches the model alphabetised.
-- **`libp2p-gossipsub` is a DIRECT dep for its `metrics` feature** (drift from libp2p's pin builds
-  two copies and the traffic split reads as absent) **and VENDORED for two patches**: a peer
-  reconnecting beside an old connection is re-told our subscriptions (a restarted computer's gossip
-  reached nobody, 2026-11-05), and upstream's PRUNE fix (RUSTSEC-2026-0534; `cargo audit` still names 0.49.5). Guarded.
-- **`rayon-core` is vendored for ONE patch**: idle workers spin 200 µs before they
-  sleep (8-thread processor decode 172 → 123-127 ms, #137). A `rayon` needing a newer
-  core leaves the `[patch]` unused with only a warning. Guarded.
-- **`quinn-proto` is vendored for ONE patch** (upstream PR #2976): a stream behind lost
-  packets is merged, not closed at 1,024 gaps — a far split's 12.9 MB prompt died there (#429). A
-  `quinn`/`libp2p-quic` needing a newer quinn-proto leaves the patch unused. Guarded.
+redb 4, dalek 2, chacha20poly1305, blake3, dashmap 6, tokio, clap 4, tracing, minijinja 2.24.
+Five carry contracts beyond their version, each guarded by a test: minijinja's template settings,
+`preserve_order` on `serde_json` + `minijinja`, and the vendored patches of `libp2p-gossipsub`,
+`rayon-core` and `quinn-proto` → `.claude/rules/arch-dependencies.md` (loads with `Cargo.toml`, `vendor/`).
 
 ## Coding Conventions
 
@@ -130,13 +115,10 @@ mmproj). Never edit a count without the run behind it (`completeness.md`).
   registry, disk manifest, header and parts all describe one upload (#776).
 - **A family in `supported_list` is a claim**: check it against a REAL file's
   header (#715).
-- **A far split is fast when a drafter's tree FLOWS from the far end** (14B Thailand↔Australia, a card each end:
-  prose 17.8-20.5, code 40-43 tok/s against 11.0-11.3 / 14.1-14.5 alone; the flow's line is 110 ms, #411). A chain
-  that starts and finishes here keeps the 300 ms line (`dsd_tree::FlowDraws`); a lopsided split saturates the far
-  side; coordinates only PRICE a chain its head leads (#3 (a)) → `docs/plans/faster_than_local.md` § 9.
-- **Local GPU decode is bound by SUBMISSION COUNT**; ONE CUDA stream per device,
-  decode and speculative checks submitted as CUDA graphs → `arch-inference.md`,
-  `docs/plans/local_decode_submissions.md`.
+- **A far split is fast when a drafter's tree FLOWS from the far end** (#411: a 14B across two continents writes
+  faster than either card alone); a chain that starts and finishes here keeps the 300 ms line (`dsd_tree::FlowDraws`)
+  → `docs/plans/faster_than_local.md` § 9, `arch-scheduling.md`.
+- **Local GPU decode is bound by SUBMISSION COUNT** (one CUDA stream per device, CUDA graphs) → `arch-inference.md`.
 
 ## Releases, gates and this machine
 

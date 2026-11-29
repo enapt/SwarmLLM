@@ -19,6 +19,7 @@ replaced, what it was measured at, what a change must keep — lives in
 | `src/daemon/state/`, `src/config/`, `src/credit/`, `src/storage/` | `arch-state-and-config.md` | `docs/invariants/state-and-config.md` |
 | `frontend/` | `arch-frontend.md` | `docs/invariants/frontend.md` |
 | `tests/`, `examples/` | `arch-guards-and-tests.md` | — |
+| `Cargo.toml`, `Cargo.lock`, `vendor/`, `chat_template/` | `arch-dependencies.md` | the guards it names |
 | any file under `src/` | `arch-errors.md` | `docs/invariants/api-surfaces.md` § "Error type discipline" |
 | `frontend/`, `error.rs`, `auto_manage/`, `reference.rs` | `i18n.md` | — |
 

@@ -18,11 +18,17 @@ It is a REPORT, not a gate: some names are legitimately absent — a proposal in
 docs/FUTURE_WORK.md, another project's function, a GGUF key the loader does
 not read, a removed thing a "what it replaced" paragraph names on purpose.
 Read each line before changing anything; log a deliberate non-change as
-`wontfix` in .claude/sweep-log.jsonl so the next sweep skips it.
+`wontfix` in .claude/sweep-log.jsonl. Once every line of a run is fixed or
+judged legitimate, `--accept` records the rest in .claude/docs-drift-known.tsv
+(keyed by check, document and finding — never a line number, which moves), and
+later runs report only what is NEW: on 2026-11-29 a sweep re-read ~600
+findings, all but one already judged, because nothing remembered the verdicts.
 
-    python3 examples/docs_drift.py                 # all four checks, repo docs
+    python3 examples/docs_drift.py                 # all four checks, repo docs, new findings only
     python3 examples/docs_drift.py diag sections   # just these
     python3 examples/docs_drift.py --memory        # also the auto-memory files
+    python3 examples/docs_drift.py --all           # include findings already accepted
+    python3 examples/docs_drift.py --memory --accept   # after triage: remember this run's findings
 """
 import argparse
 import os
@@ -321,11 +327,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('checks', nargs='*', choices=['names', 'paths', 'diag', 'sections', []], default=[])
     ap.add_argument('--memory', action='store_true', help='also check the auto-memory files')
+    ap.add_argument('--all', action='store_true', help='also report findings already accepted')
+    ap.add_argument('--accept', action='store_true',
+                    help='record every finding of this run as judged, so later runs skip it')
     args = ap.parse_args()
     wanted = args.checks or ['names', 'paths', 'diag', 'sections']
     files = git_files()
     docs = doc_files(files, args.memory)
-    total = 0
+    known = read_known()
+    seen = set()
+    total = skipped = 0
     for check in wanted:
         if check == 'names':
             found = check_names(files, docs)
@@ -335,11 +346,46 @@ def main():
             found = check_diag(files)
         else:
             found = check_sections(files, args.memory)
-        print(f'== {check}: {len(found)}')
-        for line in found:
+        keys = [known_key(check, line) for line in found]
+        seen.update(keys)
+        new = [line for line, k in zip(found, keys) if args.all or k not in known]
+        skipped += len(found) - len(new)
+        print(f'== {check}: {len(new)}')
+        for line in new:
             print(line)
-        total += len(found)
-    print(f'== {total} to read (a report, not a verdict — see the module docstring)', file=sys.stderr)
+        total += len(new)
+    if args.accept:
+        write_known(known | seen)
+        print(f'== accepted {len(seen - known)} new finding(s) into {os.path.relpath(KNOWN, ROOT)}',
+              file=sys.stderr)
+    print(f'== {total} to read, {skipped} already accepted (a report, not a verdict — see the module docstring)',
+          file=sys.stderr)
+
+
+KNOWN = os.path.join(ROOT, '.claude', 'docs-drift-known.tsv')
+
+
+def known_key(check, line):
+    """A finding without its line numbers: `doc:123<TAB>rest` → `check<TAB>doc<TAB>rest`, and any
+    `:NNN` inside rest (a call site's line) dropped too, so an edit above it does not make it new."""
+    loc, _, rest = line.partition('\t')
+    doc = re.sub(r':\d+$', '', loc)
+    return '\t'.join([check, doc, re.sub(r':\d+', '', rest)])
+
+
+def read_known():
+    try:
+        with open(KNOWN) as f:
+            return {l.rstrip('\n') for l in f if l.strip() and not l.startswith('#')}
+    except FileNotFoundError:
+        return set()
+
+
+def write_known(keys):
+    with open(KNOWN + '.tmp', 'w') as f:
+        f.write('# Findings of examples/docs_drift.py judged legitimate or already fixed; written by --accept.\n')
+        f.writelines(k + '\n' for k in sorted(keys))
+    os.replace(KNOWN + '.tmp', KNOWN)
 
 
 if __name__ == '__main__':
