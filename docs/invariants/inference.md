@@ -325,7 +325,18 @@ test (Q5_0 −12.9 against −2.5) and a pass reading row 0's `s` for every row 
 one-row kernels for both, no several-row one); their levels come from one `vqtbl1q_s8` over the 16-entry table
 (`neon::levels`), as in llama.cpp's NEON kernels. Both added to the two exactness tests (so CI's macOS job runs
 them); each red on its own break (MXFP4 read through IQ4_NL's table: 237.2 against −0.54; IQ4_NL's halves
-swapped: −9.0 against −3.1). SDOTs 470 → 518. IQ4_XS (256-value blocks, Q8_K activations) is still scalar on ARM.
+swapped: −9.0 against −3.1). SDOTs 470 → 518. **IQ4_XS too**: `neon::dot_iq4_xs_q8k_rows`, llama.cpp's
+`ggml_vec_dot_iq4_xs_q8_K` order (each run's levels by `vqtbl1q_s8`, the run's sum times its 6-bit scale in
+INTEGERS, one `d · y.d · sum` a block), the block's levels and eight scales read once for up to four rows.
+Under QEMU (both arms) the llama.cpp-figure tests (`iq4_tests`, copied into the ARM crate) pass for IQ4_NL
+and IQ4_XS; swapped run scales fail them (−102.9 against 263.5), every row reading row 0's `d` fails the
+rows test (IQ4_XS m=2). SDOTs 518 → 614. Every format a GGUF from llama.cpp's K/I/legacy families writes
+that this build reads now has an ARM kernel, one row and several, except Q2_K / Q3_K / Q5_K several-row
+(their one-row NEON kernels serve each row).
+Baseline before these reach the Mac mini (`99aafc41`, Apple M4, 0.3.319, whole model on it, one request at
+a time through this node, `~/swarmllm-gate/deep/mac1130/mac_baseline.sh before`, 2026-11-29 18:54Z), median
+of 3, decode / ~540-token prompt tok/s: Qwen2.5-0.5B Q4_K_M 35.6 / 88.1, Qwen2.5-1.5B Q8_0 23.4 / 74.5,
+Llama 3.2 3B Q4_K_M 12.4 / 38.0. The same script with `after` once 0.3.320 reaches it is the measurement.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a

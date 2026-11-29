@@ -1,7 +1,7 @@
 use super::k_quants::{
-    e8m0_to_f32_half, BlockIq4Nl, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1,
-    BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8K, BlockQ8_0, BlockQ8_1, IQ4NL_VALUES,
-    MXFP4_VALUES, QK8_0, QK_K,
+    e8m0_to_f32_half, BlockIq4Nl, BlockIq4Xs, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0,
+    BlockQ4_1, BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8K, BlockQ8_0, BlockQ8_1,
+    IQ4NL_VALUES, MXFP4_VALUES, QK8_0, QK_K,
 };
 use byteorder::{ByteOrder, LittleEndian};
 
@@ -414,6 +414,97 @@ pub(crate) fn vec_dot_rows_mxfp4_q8_0(
     out: &mut [f32],
 ) {
     rows_of_32_values(n, xs, ys, rows, out)
+}
+
+/// SwarmLLM patch (2026-11-30): one IQ4_XS column against `rows` Q8_K rows. A
+/// Mac multiplied IQ4_XS in candle's scalar loop. llama.cpp's
+/// `ggml_vec_dot_iq4_xs_q8_K` (`ggml-cpu/arch/arm/quants.c`): each 32-value
+/// run's levels looked up with `vqtbl1q_s8`, two `vdotq_s32`, the lanes summed
+/// and times the run's 6-bit scale — all in integers until the block's one
+/// `d · y.d · sum`. The block's levels and scales are read once for up to four
+/// rows; a row's operations are the one-row kernel's (the pass at one row), in
+/// its order, so several rows are each the same bits.
+#[inline(always)]
+unsafe fn dot_iq4_xs_q8k_rows<const R: usize>(
+    xs: &[BlockIq4Xs],
+    ys: &[BlockQ8K],
+    kb: usize,
+    out: &mut [f32],
+) {
+    let table = vld1q_s8(IQ4NL_VALUES.as_ptr());
+    let m4b = vdupq_n_u8(0x0F);
+    let mut sumf = [0.0f32; R];
+    for (i, x) in xs.iter().enumerate() {
+        let mut scale = [0i32; QK_K / 32];
+        let mut h = x.scales_h;
+        for (ib, pair) in scale.chunks_exact_mut(2).enumerate() {
+            let l = x.scales_l[ib];
+            pair[0] = ((l & 0x0F) as i32 | ((h << 4) & 0x30) as i32) - 32;
+            pair[1] = ((l >> 4) as i32 | ((h << 2) & 0x30) as i32) - 32;
+            h >>= 4;
+        }
+        let mut level = [[vdupq_n_s8(0); 2]; QK_K / 32];
+        for (run, v) in level.iter_mut().enumerate() {
+            let q = vld1q_u8(x.qs.as_ptr().add(16 * run));
+            *v = [
+                vqtbl1q_s8(table, vandq_u8(q, m4b)),
+                vqtbl1q_s8(table, vshrq_n_u8(q, 4)),
+            ];
+        }
+        let x_d = x.d.to_f32();
+        for (r, sum) in sumf.iter_mut().enumerate() {
+            let y = &ys[r * kb + i];
+            let q8 = y.qs.as_ptr();
+            let mut sumi = 0i32;
+            for (run, (v, ls)) in level.iter().zip(scale).enumerate() {
+                let p = vaddq_s32(
+                    vdotq_s32(v[0], vld1q_s8(q8.add(32 * run))),
+                    vdotq_s32(v[1], vld1q_s8(q8.add(32 * run + 16))),
+                );
+                sumi += vaddvq_s32(p) * ls;
+            }
+            *sum += x_d * y.d * sumi as f32;
+        }
+    }
+    out[..R].copy_from_slice(&sumf);
+}
+
+#[inline(always)]
+pub(crate) fn vec_dot_iq4_xs_q8k(n: usize, xs: &[BlockIq4Xs], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(n.is_multiple_of(QK_K), "{n} is not divisible by {QK_K}");
+    let nb = n / QK_K;
+    let mut out = [0.0f32];
+    unsafe { dot_iq4_xs_q8k_rows::<1>(&xs[..nb], &ys[..nb], nb, &mut out) };
+    out[0]
+}
+
+#[inline(always)]
+pub(crate) fn vec_dot_rows_iq4_xs_q8k(
+    n: usize,
+    xs: &[BlockIq4Xs],
+    ys: &[BlockQ8K],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let kb = xs.len();
+    debug_assert!(n.is_multiple_of(QK_K), "{n} is not divisible by {QK_K}");
+    debug_assert_eq!(kb, n / QK_K, "blocks of a row");
+    debug_assert_eq!(ys.len(), rows * kb, "rows × blocks");
+    debug_assert!(out.len() >= rows);
+    const R: usize = 4;
+    let mut r0 = 0;
+    while r0 + R <= rows {
+        let (ys, out) = (&ys[r0 * kb..(r0 + R) * kb], &mut out[r0..r0 + R]);
+        unsafe { dot_iq4_xs_q8k_rows::<R>(xs, ys, kb, out) };
+        r0 += R;
+    }
+    let (ys, out) = (&ys[r0 * kb..rows * kb], &mut out[r0..rows]);
+    match rows - r0 {
+        3 => unsafe { dot_iq4_xs_q8k_rows::<3>(xs, ys, kb, out) },
+        2 => unsafe { dot_iq4_xs_q8k_rows::<2>(xs, ys, kb, out) },
+        1 => out[0] = vec_dot_iq4_xs_q8k(n, xs, ys),
+        _ => {}
+    }
 }
 
 #[inline(always)]

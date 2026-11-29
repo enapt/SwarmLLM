@@ -1266,8 +1266,8 @@ mod finalize_reply_text_tests {
 #[cfg(test)]
 mod qmatmul_exactness_tests {
     use candle_core::quantized::k_quants::{
-        matmul, BlockIq4Nl, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1,
-        BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, GgmlType,
+        matmul, BlockIq4Nl, BlockIq4Xs, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0,
+        BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, GgmlType,
     };
 
     /// The upstream algorithm: batch row outer, one `vec_dot` per element.
@@ -1338,6 +1338,7 @@ mod qmatmul_exactness_tests {
         check::<BlockQ5_1>("Q5_1");
         check::<BlockIq4Nl>("IQ4_NL");
         check::<BlockMxfp4>("MXFP4");
+        check::<BlockIq4Xs>("IQ4_XS");
     }
 
     /// The 32-value formats' SIMD dot products (Q5_0, Q4_1 and Q5_1 had none
