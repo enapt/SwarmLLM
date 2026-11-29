@@ -1084,7 +1084,8 @@ IEEE add either way.
 **The rule.** **`layers::LayerWeights::heads_first`** is the ONE preparation of `attend`'s Q, K and
 V — bias, per-head norm, heads-first, rotation — and on a card, where no per-head norm comes before
 RoPE (`HeadNorm::None`), it asks **`inference::heads_first::on_the_card`** first: ONE launch of
-`kernels/fused_decode.cu::heads_first_f32` (a thread per rotated pair or copied channel; candle's
+`kernels/fused_decode.cu::heads_first_f32` (a thread per rotated pair or copied channel, a block per row
+since 2026-11-30; candle's
 `rope` / `rope_i` expressions for the pair, the bias added to each input in a register, every
 channel past `rope_dim` copied as `rope_partial_f32` does). `fusable` checks every precondition
 (f32, contiguous, whole heads, a `[width]` bias, `[seq, rope_dim / 2]` tables, even `rope_dim` ≤
@@ -2318,6 +2319,32 @@ element, and the pass ran well under the card's bandwidth.
 - **Test:** `cuda_silu_mul_is_bit_identical_to_the_composed_path`, which gained 70,000 rows to cover the stride.
 - **Prior art:** PyTorch's elementwise kernels never divide in hardware (`IntDivider`, a multiply-high);
   llama.cpp's `unary_gated_op_kernel` divides in int64 but is built with `-use_fast_math`.
+
+**Attention's queries reach flash as half in ONE pass, and heads-first takes its row from the grid (2026-11-30).**
+- **Q for flash:** candle composed it as `transpose(1, 2).contiguous()` (`ucopy_f32`, an index divided four times
+  an element) then `to_dtype(F16)` (`cast_f32_f16`). That is two launches, with the f32 written and read back
+  between them. `fast_math::bshd_half` (`bhsd_to_bshd_f16`) reads each head's row where it lies and writes it where
+  flash wants it, with `__float2half`, which is round to nearest even like candle's cast, so it is bit-identical. It
+  is the one conversion for Q, for the f32 K/V fallback and for the f32 cache's half mirror (`LayerKv::to_bshd_f16`).
+  The microbench (`~/swarmllm-gate/deep/qhalf1130/qcast.cu`, 28 × 512 × 128) gave 166.9 µs for the pair, 119.8 for candle's strided
+  cast, and 39.9-41.0 for one row a block; 0 bits differ.
+- **Heads-first:** `heads_first_f32` found each element's row by three 64-bit divisions. It now runs a block per
+  `(batch, position, head)` row (`fast_math::row_blocks`), the same expressions over the same elements.
+- **A/B:** `SWARMLLM_BSHD_HALF=compose SWARMLLM_HEADS_FIRST=divided` is the old arm.
+  `~/swarmllm-gate/deep/qhalf1130/qhalf_1130.sh`: `prefill_bench`, a 2,048-token prompt, best of 5, ABBA twice,
+  live node stopped.
+  - **Qwen2.5-0.5B:** 28,626-29,791 tok/s against 27,751-28,324, about +3-4%.
+  - **Qwen2.5-Coder-7B:** the card sat in two states, both arms in each; within a state the new arm read
+    2,454-2,461 against 2,411-2,424, and 2,624-2,635 against 2,589, about +1.5%. Decode moved with the state
+    (13.5-14.0 against 14.4-14.5 ms a token) and never runs these kernels.
+  - **Mechanism** (one trace an arm, the same calls): Q's conversion 40.1 ms (`ucopy_f32` + `cast_f32_f16`) →
+    7.6 ms (`bhsd_to_bshd_f16`, 84 calls); heads-first 21.8 → 16.2 ms (1,764 calls, 12.4 → 9.2 µs).
+- **Tests:** `cuda_bshd_half_is_bit_identical_to_the_composed_path` (head widths 64-256, two batches, 70,000
+  positions, values past f16's range and under its normals; the op is called directly, so a pass means it ran);
+  `cuda_heads_first_is_bit_identical_to_the_composed_path` covers the grid.
+- **Prior art:** llama.cpp's flash kernels read Q as f32 and convert on load (no copy at all). TensorRT-LLM's
+  `addFusedQKVBiasTranspose` writes the attention layout from the kernel that makes Q. Writing Q as half from
+  heads-first itself is the larger follow-up (FUTURE_WORK #147).
 
 **Tests**: `joining_the_projections_that_read_one_activation_keeps_every_output_bit_for_bit` (processor),
 `a_joined_layer_on_the_card_reads_its_shares_in_place_bit_for_bit` (card: 1, 5 and 24 rows),
@@ -5211,7 +5238,12 @@ every even offset of a 16-byte line and cannot be copied block by block. A stage
 WINDOW covering each row's block (14 `cp.async` of 16 bytes) and reads a word at a 2-mod-4 offset from two aligned
 ones by `__funnelshift_r`; the last row's window reaches at most 14 bytes past the weight's last block, inside the
 `MATRIX_ROW_PADDING` (512 elements = 420 bytes of Q6_K) every quantized card buffer is allocated with — every
-`PaddedCudaSlice` constructor in `quantized/cuda.rs` pads so, and a new one must. The −32 is done a byte at a time
+`PaddedCudaSlice` constructor in `quantized/cuda.rs` pads so, and a new one must. And ZEROES it (llama.cpp's
+`ggml_backend_cuda_buffer_init_tensor`, "to avoid possible NaN values"): MMQ reads a row's last k-tile past the row's
+end whenever k is not a multiple of 256, and a padding block's f16 scale left over from earlier memory, times a zero
+activation, is NaN in the weight's LAST output. The four on-card `quantize*` paths allocated it unzeroed until
+2026-11-30, seen as `a_few_rows_product_takes_mmq_inside_a_capture` writing NaN to output 4,863 of 4,864 after other
+card tests had left their memory to the pool. Every load path was already zeroed. The −32 is done a byte at a time
 with no borrow leaving a byte (each byte's top bit set first, XOR'd back after): three operations where
 `__vsubss4` compiles to eight (`cuobjdump -sass`): the 9B down at 16 rows 163.7 → 139.8 µs, 2-15% on the large
 weights. Per-16 scales: each
@@ -6320,8 +6352,16 @@ of a few rows left most of the card idle — flash-decoding's case (FlashAttenti
 (`decode_attn::gqa_tree_attention_cuda`: the cache split across blocks, tiled over a half cache, the context on flash in
 runs past `PAST_FLASH_FROM`), and a chain is a tree.
 
-- **The visibility is one constant a device**: `layers::chain_visibility_on` keeps an 8-row table (row `i` sets bits
-  `0..=i` of its first word) per card, made at the first card attention call OUTSIDE a capture — every call asks, so a
+- **The visibility is one constant a card**: `layers::chain_visibility_on` keeps an 8-row table (row `i` sets bits
+  `0..=i` of its first word) per CARD, read by every device on it. Each range a worker loads opens the card as a device
+  of its own, with its own stream (gotcha #1118); they share the card's primary context, so the table's address is
+  valid on all of them. It is written once, synchronized after its upload before any device reads it, and kept for
+  the process. The tree kernel therefore takes a visibility on any device of the same card
+  (`gqa_tree_attention_cuda`). As first built, the kernel asked for the same DEVICE, so every range after the first
+  kept flash, silently, and the card test met it whenever another card test ran before it. A table per device would
+  have pinned each load's cuBLAS handle, kernel modules and streams for the worker's life, since a worker unloads
+  and loads ranges without exiting (gotcha #1206, 2026-11-30). It is made at the first
+  card attention call OUTSIDE a capture — every call asks, so a
   request's prompt pass or the idle recording of check widths makes it before any check is captured — and narrowed per
   call. An upload inside a capture would replay from a host address that is gone (gotcha #758); a capture that comes
   first gets `None` and keeps flash.

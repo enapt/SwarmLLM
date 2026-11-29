@@ -27,6 +27,14 @@ fn fused() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_HEADS_FIRST").as_deref() != Ok("compose"))
 }
 
+/// `SWARMLLM_HEADS_FIRST=divided` launches the first `heads_first_f32` back, the one that found
+/// each element's row by dividing its index, so the grid-indexed one can be A/B'd inside one
+/// binary. Bit-identical (the same expressions over the same elements); read once.
+fn divided() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_HEADS_FIRST").as_deref() == Ok("divided"))
+}
+
 /// The rotation an [`on_the_card`] call applies: `cos` / `sin` `[seq,
 /// rope_dim / 2]` over the leading `rope_dim` channels of every head, the rest
 /// copied. `contiguous_halves` is `ModelArch::use_rope_contiguous` (NEOX) —
@@ -214,13 +222,22 @@ impl HeadsFirst {
 
         let numel = b * seq * width;
         let out = dev.alloc_fully_overwritten::<f32>(numel)?;
+        let divided = divided();
         let func = dev.get_or_load_custom_func(
-            "heads_first_f32",
+            if divided {
+                "heads_first_divided_f32"
+            } else {
+                "heads_first_f32"
+            },
             "swarmllm_fused_decode",
             crate::inference::fast_math::FUSED_DECODE_PTX,
         )?;
         let per_row = half + (head_dim - self.rope_dim);
-        let cfg = LaunchConfig::for_num_elems((b * heads * seq * per_row) as u32);
+        let cfg = if divided {
+            LaunchConfig::for_num_elems((b * heads * seq * per_row) as u32)
+        } else {
+            crate::inference::fast_math::row_blocks(b, seq, heads, per_row)
+        };
         let (b_u, seq_u, heads_u, head_u, rope_u) = (
             b as u32,
             seq as u32,

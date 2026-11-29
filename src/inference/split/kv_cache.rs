@@ -765,9 +765,10 @@ impl LayerKv {
         }
     }
 
-    /// BHSD f32 -> BSHD f16, for the new positions only.
+    /// BHSD f32 -> BSHD f16, for the new positions only (`fast_math::bshd_half`, one launch on a
+    /// card).
     fn to_bshd_f16(t: &Tensor) -> candle_core::Result<Tensor> {
-        t.transpose(1, 2)?.contiguous()?.to_dtype(DType::F16)
+        crate::inference::fast_math::bshd_half(t)
     }
 
     /// Does this cache hold — or, before its first append, will it hold — the

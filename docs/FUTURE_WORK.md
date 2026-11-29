@@ -4134,9 +4134,16 @@ against llama.cpp's 27.8: `silu_mul_rows_f32` found each element's row by a 64-b
 runs at a plain copy's speed: 125 against 173 µs a call in a 7B prompt pass, and +1.2% on a 2,048-token read
 (A/B `SWARMLLM_SILU_ROWS=divided`; `docs/invariants/inference.md` § "Q|K|V and gate|up are ONE weight").
 
+**The `ucopy_f32` before flash and the heads-first division, fixed the same night.** Q's transpose and its cast to
+f16 are one pass (`fast_math::bshd_half`): 40.1 → 7.6 ms over a traced 7B run. `heads_first_f32` runs a block a row:
+21.8 → 16.2 ms. A 2,048-token read is about 1.5% faster on the 7B and 3-4% on the 0.5B (A/B
+`SWARMLLM_BSHD_HALF=compose SWARMLLM_HEADS_FIRST=divided`; `docs/invariants/inference.md` § "Q|K|V and gate|up
+are ONE weight").
+
 **What this item still owns:**
-- the `ucopy_f32` around attention, ~13-16 ms a read. It is the transpose before the cast to f16; a cast that
-  reads the strided view would save the copy's round trip.
+- writing Q as f16 BSHD from heads-first itself (TensorRT-LLM's `addFusedQKVBiasTranspose` shape), which drops the
+  f32 Q write and read (~7.6 ms over the trace above), and reading flash's output as f32 in place of the cast back;
+- the MMQ difference, which is the clock (#522), not the tile;
 - against it, our cheaper quantize and attention.
 
 #### #258 — One long prompt in about ten pauses ~0.7 s in a single middle chunk on the card

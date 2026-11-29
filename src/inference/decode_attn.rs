@@ -863,7 +863,12 @@ pub(crate) fn gqa_tree_attention_cuda(
         )
         || v.dtype() != cache_dtype
         || visibility.dtype() != candle_core::DType::U32
-        || !visibility.device().same_device(q.device())
+        // The same CARD, not the same device: a chain's table is one a card,
+        // written once and synchronized before any device reads it, and every
+        // device of a card shares its primary context
+        // (`layers::chain_visibility_on`); a tree's is made by the forward's
+        // own device.
+        || visibility.device().location() != q.device().location()
     {
         return Ok(None);
     }

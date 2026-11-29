@@ -6326,8 +6326,18 @@ static CHAIN_CHECKS_ON_TREE_KERNEL: std::sync::atomic::AtomicUsize =
 /// query), as a tree check of the same rows already does — on an RTX 3070 a
 /// 0.5B's 2-row check took 3.4 ms through flash against 2.8 for a tree's.
 ///
-/// One `[8, VISIBILITY_WORDS]` table a device, made at the first call on that
-/// device outside a capture — a capture would record an upload from a host
+/// One `[8, VISIBILITY_WORDS]` table a CARD, read by every device on it. Each
+/// range a worker loads opens the card as a device of its own, with its own
+/// stream (`loader::load_device`, gotcha #1118), and they share the card's
+/// primary context, so a buffer of one is a valid address on all. The table is
+/// written once and never again: it is synchronized after its upload, before
+/// any device reads it, and kept for the process, as a captured graph holds its
+/// address. `gqa_tree_attention_cuda` takes a visibility on any device of the
+/// card for that reason. (As first built, the tree kernel asked for the same
+/// DEVICE, so every range after the first kept flash, silently; keeping a table
+/// a device instead pinned each load's cuBLAS, kernels and streams for the
+/// worker's life — gotcha #1206, 2026-11-30.) Made at the first call on the
+/// card outside a capture — a capture would record an upload from a host
 /// address that is gone by its replay (gotcha #758) — and narrowed per call.
 /// A request's first forward on a card is an uncaptured prompt pass, and the
 /// idle recording of check widths starts with one, so the table is there
@@ -6360,6 +6370,10 @@ fn chain_visibility_on(device: &Device, rows: usize) -> CandleResult<Option<Tens
                     (CHAIN_ON_TREE_KERNEL_MOST_ROWS, VISIBILITY_WORDS),
                     device,
                 )?;
+                // Landed before any other device's stream can read it: the
+                // upload is on this device's stream, and nothing orders the
+                // others after it.
+                device.synchronize()?;
                 made.push((at, table.clone()));
                 table
             }
@@ -6681,11 +6695,11 @@ pub(crate) fn run_attention_windowed(
             // and converts the WHOLE cache every token — O(history) work to add
             // one position, and the dominant term in long-context decode.
             //
-            // **Fusing the two into `transpose().to_dtype()` was measured and
-            // REJECTED.** It is numerically exact and one pass instead of two,
-            // and `examples/gpu_decode_bench.rs` prices it 2.9 ms/token cheaper
-            // at 912 KV — but in the forward pass it is not faster. Four
-            // alternations at 528 KV, min of 3 each, one binary:
+            // **candle's strided cast, `transpose().to_dtype()`, was measured
+            // against the two calls and REJECTED.** It is numerically exact and
+            // one pass instead of two, and `examples/gpu_decode_bench.rs` prices
+            // it 2.9 ms/token cheaper at 912 KV — but in the forward pass it is
+            // not faster. Four alternations at 528 KV, min of 3 each, one binary:
             //
             //   separate  39.55  33.52  35.83  41.61   (mean 37.6)
             //   fused     32.81  35.22  34.95  37.67   (mean 35.2)
@@ -6693,17 +6707,19 @@ pub(crate) fn run_attention_windowed(
             // The spread WITHIN each arm (24%) dwarfs the gap between them, so
             // there is nothing to prefer. See `docs/FUTURE_WORK.md` — the cost
             // only goes away by storing the cache as f16, not by reordering
-            // these two calls.
-            let q_bshd = q.transpose(1, 2)?.contiguous()?;
-
-            // Flash attention requires F16.
+            // these two calls. That cast still divides its index four times an
+            // element; `fast_math::bshd_half` reads a row per block and is
+            // ~4x quicker than the pair (2026-11-30).
+            //
+            // Flash attention requires F16, BSHD: `fast_math::bshd_half` is the
+            // one conversion, a single launch on the card.
             //
             // Q is one step's worth and is converted here regardless. K and V
             // are the whole history, so they come from the [`LayerKv`] f16 BSHD
             // mirror when the caller has one — that is the O(history) cost this
             // avoids. Converting here is the fallback for every path without a
             // mirror, and is what the numbers above were measured against.
-            let q_f16 = q_bshd.to_dtype(DType::F16)?;
+            let q_f16 = crate::inference::fast_math::bshd_half(q)?;
             let (k_f16, v_f16) = match flash_kv {
                 Some((k_mirror, v_mirror)) => (k_mirror.clone(), v_mirror.clone()),
                 // The half cache (FUTURE_WORK #194), read where it lies: a
@@ -6715,8 +6731,8 @@ pub(crate) fn run_attention_windowed(
                     (k.transpose(1, 2)?, v.transpose(1, 2)?)
                 }
                 None => (
-                    k.transpose(1, 2)?.contiguous()?.to_dtype(DType::F16)?,
-                    v.transpose(1, 2)?.contiguous()?.to_dtype(DType::F16)?,
+                    crate::inference::fast_math::bshd_half(k)?,
+                    crate::inference::fast_math::bshd_half(v)?,
                 ),
             };
 
@@ -9358,10 +9374,16 @@ mod flash_vs_standard {
             return;
         };
         let (n_head, n_kv_head, head_dim) = (24usize, 8usize, 128usize);
-        // (query block, positions held, positions allocated)
-        for (q_len, held, allocated) in
-            [(128usize, 384usize, 512usize), (4, 912, 1024), (2, 64, 64)]
-        {
+        // (query block, positions held, positions allocated). A check of 2-8 rows reads the tree
+        // kernel, not flash (#521; `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally`
+        // covers both caches there), so the few-row shapes sit just past it. Until 2026-11-30 they were 4
+        // and 2 rows, and passed only while the tree kernel's table was kept for another device.
+        let few = CHAIN_ON_TREE_KERNEL_MOST_ROWS + 1;
+        for (q_len, held, allocated) in [
+            (128usize, 384usize, 512usize),
+            (few, 912, 1024),
+            (few + 3, 64, 64),
+        ] {
             let q = Tensor::randn(0f32, 1.0, (1, n_head, q_len, head_dim), &dev).unwrap();
             let kbuf = Tensor::randn(0f32, 1.0, (1, n_kv_head, allocated, head_dim), &dev).unwrap();
             let vbuf = Tensor::randn(0f32, 1.0, (1, n_kv_head, allocated, head_dim), &dev).unwrap();
@@ -10313,6 +10335,14 @@ mod card_quantized_products {
                             .map(|i| f64::from(a[r * k + i]) * f64::from(wrow[i]))
                             .sum();
                         scale = scale.max(exact.abs());
+                        // `f64::max` drops a NaN, so a NaN output passed this check
+                        // until it was asked for by name (2026-11-30: output 4,863
+                        // read the weight's unzeroed padding).
+                        assert!(
+                            got_row[o].is_finite(),
+                            "{dtype:?} rows={rows}: output {o} of row {r} is {}",
+                            got_row[o]
+                        );
                         worst = worst.max((f64::from(got_row[o]) - exact).abs());
                     }
                 }

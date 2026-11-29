@@ -342,6 +342,125 @@ fn rows_grid(rows: usize, width: usize) -> candle_core::cuda_backend::cudarc::dr
     }
 }
 
+/// The launch of a kernel that gives each `(batch, position, head)` row a block: head across the
+/// grid's x, position down its y, batch along its z, each clamped to what a grid holds (the
+/// kernels stride past it), and `width` threads across the row, rounded up to whole warps, at most
+/// 256. No index is divided (`heads_first_f32`, `bhsd_to_bshd_f16` in `kernels/fused_decode.cu`).
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn row_blocks(
+    b: usize,
+    seq: usize,
+    heads: usize,
+    width: usize,
+) -> candle_core::cuda_backend::cudarc::driver::LaunchConfig {
+    let threads = width.next_multiple_of(32).clamp(32, 256) as u32;
+    candle_core::cuda_backend::cudarc::driver::LaunchConfig {
+        grid_dim: (
+            heads.clamp(1, i32::MAX as usize) as u32,
+            seq.clamp(1, 65_535) as u32,
+            b.clamp(1, 65_535) as u32,
+        ),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// `SWARMLLM_BSHD_HALF=compose` puts candle's composition back under [`bshd_half`], so the
+/// one-pass kernel can be A/B'd inside one binary. Read once and cached.
+#[cfg(feature = "candle-cuda")]
+fn bshd_half_composed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BSHD_HALF").as_deref() == Ok("compose"))
+}
+
+/// Heads-first `[b, heads, seq, head_dim]` f32 as flash attention's `[b, seq, heads, head_dim]`
+/// f16: the one answer for every tensor flash attention is handed that way (a prompt pass's
+/// queries, and keys and values kept as f32).
+///
+/// On a card, from a contiguous f32 tensor, it is ONE launch (`bhsd_to_bshd_f16`) where candle's
+/// `transpose(1, 2).contiguous().to_dtype(F16)` is two (`ucopy_f32`, then `cast_f32_f16`), with
+/// the f32 written once and read back between them. Bit-identical to that composition, which runs
+/// everywhere else. On the 7B's 512-row prompt chunk it is 40 µs against 167 µs a layer.
+/// → `docs/invariants/inference.md` § "Q|K|V and gate|up are ONE weight".
+pub(crate) fn bshd_half(t: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "candle-cuda")]
+    if t.device().is_cuda()
+        && t.dtype() == DType::F32
+        && t.rank() == 4
+        && t.is_contiguous()
+        && t.elem_count() < u32::MAX as usize
+        && !bshd_half_composed()
+    {
+        return t.apply_op1_no_bwd(&BshdHalf);
+    }
+    t.transpose(1, 2)?.contiguous()?.to_dtype(DType::F16)
+}
+
+/// The card's one-pass [`bshd_half`]; reached only through it.
+#[cfg(feature = "candle-cuda")]
+struct BshdHalf;
+
+#[cfg(feature = "candle-cuda")]
+impl candle_core::CustomOp1 for BshdHalf {
+    fn name(&self) -> &'static str {
+        "bshd-half"
+    }
+
+    /// Never reached: [`bshd_half`] hands only card tensors to this op and composes elsewhere.
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("bshd-half is card-only; `bshd_half` composes elsewhere")
+    }
+
+    /// One `bhsd_to_bshd_f16` launch. The output comes from `alloc_fully_overwritten`: the kernel
+    /// assigns every element of every row.
+    fn cuda_fwd(
+        &self,
+        s1: &candle_core::CudaStorage,
+        l1: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::PushKernelArg;
+        use candle_core::cuda_backend::WrapErr;
+
+        let dev = s1.device.clone();
+        let &[b, heads, seq, head_dim] = l1.shape().dims() else {
+            candle_core::bail!(
+                "bshd-half: {:?} is not [b, heads, seq, head_dim]",
+                l1.shape()
+            );
+        };
+        let Some((o, e)) = l1.contiguous_offsets() else {
+            candle_core::bail!("bshd-half: the input must be contiguous");
+        };
+        let numel = e - o;
+        if numel != b * heads * seq * head_dim || numel >= u32::MAX as usize {
+            candle_core::bail!("bshd-half: {numel} elements for {:?}", l1.shape());
+        }
+        let src = s1.as_cuda_slice::<f32>()?.slice(o..e);
+        let out = dev.alloc_fully_overwritten::<half::f16>(numel)?;
+        let func = dev.get_or_load_custom_func(
+            "bhsd_to_bshd_f16",
+            "swarmllm_fused_decode",
+            FUSED_DECODE_PTX,
+        )?;
+        let (b_u, heads_u, seq_u, head_u) = (b as u32, heads as u32, seq as u32, head_dim as u32);
+        let mut builder = func.builder();
+        builder.arg(&src);
+        builder.arg(&out);
+        builder.arg(&b_u);
+        builder.arg(&heads_u);
+        builder.arg(&seq_u);
+        builder.arg(&head_u);
+        // SAFETY: ffi. The input is contiguous and exactly `b * heads * seq * head_dim` long
+        // (checked above), all of which the kernel reads; it writes `numel` of `out`, allocated at
+        // that length.
+        unsafe { builder.launch(row_blocks(b, seq, heads, head_dim)) }.w()?;
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(out, dev),
+            Shape::from_dims(&[b, seq, heads, head_dim]),
+        ))
+    }
+}
+
 /// `silu(gate) * up` as one fused pass where possible; the candle composition
 /// (two ops, two temporaries) everywhere else.
 ///
@@ -763,6 +882,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The card's one-pass `bhsd_to_bshd_f16` against candle's `transpose(1, 2).contiguous()` and
+    /// `to_dtype(F16)`, bit for bit: a 7B's prompt chunk and decode row, two batches, head widths of
+    /// 64, 80, 128 and 256, and more positions than a grid has (65,535). The op is called directly,
+    /// so a pass means the kernel ran. ⚠ Needs a card: run with `--nocapture`, no SKIPPED line.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn cuda_bshd_half_is_bit_identical_to_the_composed_path() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let dev = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED bshd-half bit-identity: no CUDA device ({e})");
+                return;
+            }
+        };
+        for (b, heads, seq, head_dim) in [
+            (1usize, 28usize, 512usize, 128usize),
+            (1, 28, 1, 128),
+            (2, 4, 37, 64),
+            (1, 3, 5, 80),
+            (1, 2, 9, 256),
+            (1, 1, 70_000, 64),
+        ] {
+            // Ordinary values, values past f16's largest (65,504) and values below its smallest
+            // normal one (6.1e-5), where rounding differs most.
+            for spread in [1.0f32, 2.0e4, 1.0e-6] {
+                let t = Tensor::randn(0f32, spread, (b, heads, seq, head_dim), &dev).unwrap();
+                let got = t.apply_op1_no_bwd(&BshdHalf).unwrap();
+                let want = t
+                    .transpose(1, 2)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap()
+                    .to_dtype(DType::F16)
+                    .unwrap();
+                assert_eq!(got.dims(), want.dims());
+                assert_eq!(got.dtype(), DType::F16);
+                let bits = |x: &Tensor| -> Vec<u16> {
+                    x.flatten_all()
+                        .unwrap()
+                        .to_vec1::<half::f16>()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                let (g, w) = (bits(&got), bits(&want));
+                let differ = g.iter().zip(&w).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    differ, 0,
+                    "{b}x{heads}x{seq}x{head_dim}: {differ} values differ"
+                );
+            }
+        }
+        // The helper takes the kernel for a contiguous card tensor and composes for a view.
+        let t = Tensor::randn(0f32, 1.0, (1, 4, 6, 64), &dev).unwrap();
+        let view = t.transpose(2, 3).unwrap();
+        assert!(!view.is_contiguous());
+        let composed = bshd_half(&view).unwrap();
+        assert_eq!(composed.dims(), &[1, 64, 4, 6]);
     }
 
     #[cfg(feature = "candle-cuda")]

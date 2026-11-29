@@ -27,6 +27,7 @@
 // correctness regression into a judgement call.
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 // silu(gate) * up, the SwiGLU tail of every dense FFN, as ONE kernel.
 //
@@ -316,6 +317,54 @@ extern "C" __global__ void heads_first_f32(
 ) {
     const unsigned int half = rope_dim / 2;
     const unsigned int per_row = half + (head_dim - rope_dim);
+    // A block per row of `dst` (head across the grid's x, position down its y, batch along its z,
+    // each striding past the grid), its threads across the row: nothing is divided.
+    for (unsigned int bi = blockIdx.z; bi < b; bi += gridDim.z) {
+        for (unsigned int t = blockIdx.y; t < seq; t += gridDim.y) {
+            for (unsigned int h = blockIdx.x; h < heads; h += gridDim.x) {
+                const float *in = src + ((size_t)bi * seq + t) * row_stride + (size_t)h * head_dim;
+                const float *bias_h = bias == nullptr ? nullptr : bias + (size_t)h * head_dim;
+                float *out = dst + (((size_t)bi * heads + h) * seq + t) * head_dim;
+                for (unsigned int j = threadIdx.x; j < per_row; j += blockDim.x) {
+                    if (j < half) {
+                        const size_t i_cs = (size_t)t * half + j;
+                        const float c = cos[i_cs];
+                        const float s = sin[i_cs];
+                        const unsigned int i1 = interleaved ? 2 * j : j;
+                        const unsigned int i2 = interleaved ? i1 + 1 : i1 + half;
+                        const float x1 = bias_h == nullptr ? in[i1] : in[i1] + bias_h[i1];
+                        const float x2 = bias_h == nullptr ? in[i2] : in[i2] + bias_h[i2];
+                        out[i1] = x1 * c - x2 * s;
+                        out[i2] = x1 * s + x2 * c;
+                    } else {
+                        const unsigned int k = rope_dim + (j - half);
+                        out[k] = bias_h == nullptr ? in[k] : in[k] + bias_h[k];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The first `heads_first_f32`, which found each element's row by dividing its index three times
+// (64-bit; a card has no integer divider) — kept only for its A/B (`SWARMLLM_HEADS_FIRST=divided`).
+// The same expressions over the same elements, so the two are bit-identical.
+extern "C" __global__ void heads_first_divided_f32(
+    const float *src,
+    const float *bias,
+    const float *cos,
+    const float *sin,
+    float *dst,
+    const unsigned int b,
+    const unsigned int seq,
+    const unsigned int heads,
+    const unsigned int head_dim,
+    const unsigned int rope_dim,
+    const int interleaved,
+    const size_t row_stride
+) {
+    const unsigned int half = rope_dim / 2;
+    const unsigned int per_row = half + (head_dim - rope_dim);
     const size_t total = (size_t)b * heads * seq * per_row;
     for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
          idx += (size_t)blockDim.x * gridDim.x) {
@@ -342,6 +391,39 @@ extern "C" __global__ void heads_first_f32(
         } else {
             const unsigned int k = rope_dim + (j - half);
             out[k] = bias_h == nullptr ? in[k] : in[k] + bias_h[k];
+        }
+    }
+}
+
+// Heads-first `[b, heads, seq, head_dim]` f32 (contiguous) as flash attention's
+// `[b, seq, heads, head_dim]` half, in ONE pass.
+//
+// candle composes it as `transpose(1, 2).contiguous()` (`ucopy_f32`, an index divided four times
+// an element to find it in four dimensions) and `to_dtype(F16)` (`cast_f32_f16`): two launches,
+// the f32 written once and read back. This reads each head's row where it lies and writes it
+// where flash wants it.
+//
+// ⚠ **Bit-identical to the composition**: the conversion is `__float2half`, round to nearest even,
+// which is what candle's cast does (`out[i] = inp[i]` into a `__half`).
+// `cuda_bshd_half_is_bit_identical_to_the_composed_path` pins it. Every element of `dst` is
+// assigned, so it may come from `alloc_fully_overwritten`.
+extern "C" __global__ void bhsd_to_bshd_f16(
+    const float *src,
+    __half *dst,
+    const unsigned int b,
+    const unsigned int heads,
+    const unsigned int seq,
+    const unsigned int head_dim
+) {
+    for (unsigned int bi = blockIdx.z; bi < b; bi += gridDim.z) {
+        for (unsigned int t = blockIdx.y; t < seq; t += gridDim.y) {
+            for (unsigned int h = blockIdx.x; h < heads; h += gridDim.x) {
+                const float *in = src + (((size_t)bi * heads + h) * seq + t) * head_dim;
+                __half *out = dst + (((size_t)bi * seq + t) * heads + h) * head_dim;
+                for (unsigned int c = threadIdx.x; c < head_dim; c += blockDim.x) {
+                    out[c] = __float2half(in[c]);
+                }
+            }
         }
     }
 }

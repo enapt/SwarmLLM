@@ -1956,7 +1956,14 @@ impl QCudaStorage {
         let data = qcpu_storage.data()?;
         let padded_len =
             data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
+        // SwarmLLM patch: the padding ZEROED, as llama.cpp's
+        // `ggml_backend_cuda_buffer_init_tensor` does "to avoid possible NaN
+        // values": MMQ reads a row's last k-tile past its end, and a padding
+        // block's scale left from earlier memory (the pool keeps what it
+        // frees) times a zero activation is NaN in the weight's LAST output
+        // (2026-11-30, `a_few_rows_product_takes_mmq_inside_a_capture` after
+        // other card tests). Every load path already allocates zeroed.
+        let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
@@ -1984,7 +1991,8 @@ impl QCudaStorage {
         let data = qcpu_storage.data()?;
         let padded_len =
             data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
+        // SwarmLLM patch: the padding ZEROED, as in `quantize` above.
+        let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
@@ -2013,7 +2021,8 @@ impl QCudaStorage {
         let data = qcpu_storage.data()?;
         let padded_len =
             data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
+        // SwarmLLM patch: the padding ZEROED, as in `quantize` above.
+        let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
@@ -2037,7 +2046,8 @@ impl QCudaStorage {
         let data = qcpu_storage.data()?;
         let padded_len =
             data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
+        // SwarmLLM patch: the padding ZEROED, as in `quantize` above.
+        let mut inner = self.device.alloc_zeros::<u8>(padded_len)?;
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
