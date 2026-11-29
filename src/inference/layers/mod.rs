@@ -103,6 +103,26 @@ impl QMatMul {
         }
     }
 
+    /// The device the weight a slice reads lives on; `None` for a plain weight
+    /// or a dequantized one.
+    fn joined_weight_device(&self) -> Option<Device> {
+        match &self.inner {
+            QMatMulInner::FusedSlice { fused, .. } => match fused.as_ref() {
+                candle_core::quantized::QMatMul::QTensor(q) => Some(q.device()),
+                _ => None,
+            },
+            QMatMulInner::Standard(_) => None,
+        }
+    }
+
+    /// Where a weight not yet joined to another is held, if it is quantized.
+    fn quantized_weight_device(&self) -> Option<Device> {
+        match &self.inner {
+            QMatMulInner::Standard(candle_core::quantized::QMatMul::QTensor(q)) => Some(q.device()),
+            _ => None,
+        }
+    }
+
     fn wrap(inner: QMatMulInner) -> Self {
         Self {
             inner,
@@ -159,19 +179,81 @@ impl QMatMul {
 
     /// Elements of one token's input and output rows through this projection
     /// — what each token of a prompt chunk costs it in activations (#138 (1e),
-    /// [`prompt_bytes_per_token`]). A slice of a fused weight is charged the
-    /// fused weight's whole output, which its call computes before slicing.
+    /// [`prompt_bytes_per_token`]). A slice of a fused weight is charged its
+    /// own output (the slice copied out) and the input; the fused weight's
+    /// whole output, which ONE call computes for every slice
+    /// ([`Self::forward_shared`]), is charged once, to the slice at offset 0.
     pub(crate) fn row_elems(&self) -> usize {
         use candle_core::quantized::QMatMul as Q;
-        let m = match &self.inner {
-            QMatMulInner::Standard(m) => m,
-            QMatMulInner::FusedSlice { fused, .. } => fused.as_ref(),
-        };
-        let dims = match m {
+        let dims_of = |m: &Q| match m {
             Q::QTensor(q) => q.shape().dims().to_vec(),
             Q::Tensor(t) | Q::TensorF16(t) => t.dims().to_vec(),
         };
-        dims.iter().take(2).sum()
+        match &self.inner {
+            QMatMulInner::Standard(m) => dims_of(m).iter().take(2).sum(),
+            QMatMulInner::FusedSlice { fused, offset, len } => {
+                let dims = dims_of(fused);
+                let (out, input) = (
+                    dims.first().copied().unwrap_or(0),
+                    dims.get(1).copied().unwrap_or(0),
+                );
+                input + len + if *offset == 0 { out } else { 0 }
+            }
+        }
+    }
+
+    /// `parts` — projections that read ONE activation — as slices of one
+    /// weight holding all their rows, in order ([`QTensor::rows_joined`]), or
+    /// `None` where they cannot be joined: fewer than two, a part that is not
+    /// a plain quantized weight (a dequantized one, or already a slice), parts
+    /// of different types, widths or devices, a part marked for an f32
+    /// accumulator, or one weight held twice (Gemma 4's V that IS its K —
+    /// joining would keep it twice). Each slice keeps its part's prompt card.
+    /// The products are the parts' own: each output row is its weight row's
+    /// dot product with the same quantized activation.
+    pub(crate) fn joined(parts: &[&Self]) -> CandleResult<Option<Vec<Self>>> {
+        if parts.len() < 2 {
+            return Ok(None);
+        }
+        let mut weights = Vec::with_capacity(parts.len());
+        for p in parts {
+            match p.quantized_weight() {
+                Some(w) if !p.card_accumulates_f32 => weights.push(w),
+                _ => return Ok(None),
+            }
+        }
+        if weights
+            .iter()
+            .enumerate()
+            .any(|(i, a)| weights[..i].iter().any(|b| std::sync::Arc::ptr_eq(a, b)))
+        {
+            return Ok(None);
+        }
+        let first = weights[0];
+        let Ok((_, cols)) = first.shape().dims2() else {
+            return Ok(None);
+        };
+        let device = first.device();
+        let alike = weights.iter().all(|w| {
+            w.dtype() == first.dtype()
+                && w.shape().dims2().is_ok_and(|(_, c)| c == cols)
+                && w.device().same_device(&device)
+        });
+        if !alike {
+            return Ok(None);
+        }
+        let refs: Vec<&QTensor> = weights.iter().map(|w| w.as_ref()).collect();
+        let fused = Self::make_fused(QTensor::rows_joined(&refs)?)?;
+        let mut offset = 0;
+        let mut slices = Vec::with_capacity(parts.len());
+        for (p, w) in parts.iter().zip(&weights) {
+            let rows = w.shape().dims()[0];
+            let mut slice = Self::from_fused_slice(fused.clone(), offset, rows);
+            slice.prompt_card = p.prompt_card.clone();
+            slices.push(slice);
+            offset += rows;
+        }
+        Ok(Some(slices))
     }
 
     /// Create a shared fused QMatMul that can be used by multiple FusedSlice variants.
@@ -310,7 +392,11 @@ impl QMatMul {
     ///   matmul work these models were doing on that projection.
     ///
     /// Falls back to a plain loop for a mixed or single-weight group, so it is
-    /// always correct to call. Returns one tensor per weight, in order.
+    /// always correct to call. Returns one tensor per weight, in order — on a
+    /// card, a fused weight's outputs as VIEWS of its one product (rows at a
+    /// stride, `fast_math::RowView`), which every reader there takes in place
+    /// or through candle's own ops; never hand one to an op that needs a
+    /// contiguous input without `.contiguous()`.
     pub(crate) fn forward_shared(xs: &Tensor, ws: &[&Self]) -> CandleResult<Vec<Tensor>> {
         let given = ws
             .iter()
@@ -342,12 +428,25 @@ impl QMatMul {
                 });
                 if all_same {
                     let full = first.forward(xs)?;
+                    // On a card each share stays a view of the one product:
+                    // its readers take rows at a stride (`fast_math::RowView`
+                    // — `heads_first`, `silu_mul`) or are candle's own ops,
+                    // which read any layout, so copying each share out
+                    // (`ucopy_f32`, 3.5 a layer on a 7B prompt) is saved, as
+                    // llama.cpp's `ggml_view_*` of a fused product is read in
+                    // place. A one-row share is contiguous either way.
+                    let in_place = full.device().is_cuda();
                     return ws
                         .iter()
                         .map(|w| match &w.inner {
-                            QMatMulInner::FusedSlice { offset, len, .. } => full
-                                .narrow(candle_core::D::Minus1, *offset, *len)?
-                                .contiguous(),
+                            QMatMulInner::FusedSlice { offset, len, .. } => {
+                                let share = full.narrow(candle_core::D::Minus1, *offset, *len)?;
+                                if in_place {
+                                    Ok(share)
+                                } else {
+                                    share.contiguous()
+                                }
+                            }
                             // Unreachable: `all_same` established every variant.
                             _ => w.forward_here(xs),
                         })
@@ -383,9 +482,11 @@ impl QMatMul {
         let (copies, x) =
             crate::inference::prof::timed!(P::WeightsToCard, Self::copied_to(card, xs, ws))?;
         let refs: Vec<&Self> = copies.iter().collect();
+        // A share of one product is copied out first: `to_device` of a view
+        // copies its whole storage.
         Self::forward_shared_here(&x, &refs)?
             .into_iter()
-            .map(|t| t.to_device(xs.device()))
+            .map(|t| t.contiguous()?.to_device(xs.device()))
             .collect()
     }
 
@@ -4010,6 +4111,121 @@ pub(crate) fn accumulate_output_projections_in_f32(layers: &mut [LayerVariant]) 
     (marked, missed)
 }
 
+/// Whether the loader joins the projections that read one activation into one
+/// weight ([`merge_projections_sharing_an_input`]). `SWARMLLM_MERGE_PROJECTIONS=0`
+/// keeps them apart, the A/B.
+pub(crate) fn merges_projections() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_MERGE_PROJECTIONS").as_deref() != Ok("0"))
+}
+
+/// Whether a feed-forward held on the PROCESSOR joins its gate and up too
+/// (`SWARMLLM_MERGE_FFN_ON_PROCESSOR=1`, the A/B; a card always does). Not by
+/// default: there the joined product (17,920 wide on a 1.5B) read a 4-row check
+/// 0.5-2 ms slower than the two halves and one row ~0.5 ms faster (synced
+/// stage profile, ABBA, `~/swarmllm-gate/deep/merge1129/cpuprof_1129.sh`,
+/// 2026-11-29), and a split's processor node reads a check every round. Its
+/// Q|K|V joins on the processor too: faster at one row and at four.
+/// Prior art: llama.cpp keeps gate and up as two weights on every backend
+/// unless the file ships one `ffn_gate_up` (`llama-model.cpp`).
+pub(crate) fn ffn_joins_on_the_processor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_MERGE_FFN_ON_PROCESSOR").as_deref() == Ok("1"))
+}
+
+/// How many groups [`merge_projections_sharing_an_input`] joined.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjectionsJoined {
+    /// Layers whose Q, K and V became one weight.
+    pub(crate) attention: usize,
+    /// Dense gated feed-forwards whose gate and up became one weight.
+    pub(crate) feed_forward: usize,
+    /// Groups the device refused to join (kept apart).
+    pub(crate) refused: usize,
+}
+
+/// Join the projections that read ONE activation into one weight each
+/// ([`QMatMul::joined`]): Q|K|V of a dense layer that keeps its own cache, and
+/// the gate|up of every dense gated feed-forward, whatever kind of layer holds
+/// it. A decoded token's step is bound by how many kernels it launches (#147,
+/// `docs/invariants/inference.md` § "A decode token is bound by GPU submission
+/// COUNT"): [`QMatMul::forward_shared`] already quantized the activation once
+/// for the group, and one product now replaces three (attention) and two
+/// (feed-forward) — 3 fewer launches a layer. A decoded row's slices are
+/// views of the one product, copied nowhere (one row is contiguous); a
+/// several-row forward copies each slice out. Run once by the loader, after
+/// every layer is built and before anything else marks or copies a weight. A
+/// layer whose parts cannot be joined (types differ — a Q4_K_M file's Q6_K V —,
+/// V is K, a dequantized weight) keeps them apart. Each joined layer on a
+/// card gives its parts' memory back to the driver before the next is joined
+/// (`cuda_pool::trim`), so a load holds at most one layer's join beyond the
+/// model: under WSL an allocation past the card is lent host memory instead
+/// of refused, and a weight there would stay slow.
+///
+/// Prior art: vLLM loads Q, K, V into one `QKVParallelLinear` and gate, up
+/// into one `MergedColumnParallelLinear`; llama.cpp fuses the gate/up GEMV
+/// with its GLU instead (ggml-org/llama.cpp#16715) and discusses QKV weights
+/// stored together (#16813). Taken: vLLM's load-time join, which needs no new
+/// kernel; the GLU fusion would also drop the activation's launch.
+/// Not joined yet: Qwen 3.5's attention (its forward multiplies each
+/// projection on its own) and a mixture-of-experts layer's shared expert.
+///
+/// `ffn_on_the_processor`: whether a gate|up held on the processor is joined
+/// too — [`ffn_joins_on_the_processor`] for a load, REQUIRED so no caller
+/// forgets the processor keeps them apart by default.
+pub(crate) fn merge_projections_sharing_an_input(
+    layers: &mut [LayerVariant],
+    ffn_on_the_processor: bool,
+) -> ProjectionsJoined {
+    let mut joined = ProjectionsJoined::default();
+    // A join the device refuses (no room for it) keeps that group apart: the
+    // load that worked without joining still works.
+    let mut join = |parts: &[&QMatMul], what: &str| match QMatMul::joined(parts) {
+        Ok(slices) => slices,
+        Err(e) => {
+            joined.refused += 1;
+            tracing::warn!(error = %e, what, "projections kept apart: the join was refused");
+            None
+        }
+    };
+    let mut attention = 0;
+    let mut feed_forward = 0;
+    for layer in layers.iter_mut() {
+        let mut card = None;
+        if let LayerVariant::Dense(w) = &mut *layer {
+            if w.kv_source.is_none() {
+                let parts = [&w.attention_wq, &w.attention_wk, &w.attention_wv];
+                if let Some(Ok([q, k, v])) = join(&parts, "Q|K|V").map(<[QMatMul; 3]>::try_from) {
+                    card = q.joined_weight_device().filter(Device::is_cuda);
+                    (w.attention_wq, w.attention_wk, w.attention_wv) = (q, k, v);
+                    attention += 1;
+                }
+            }
+        }
+        if let FfnVariant::Dense(m) = layer.ffn_mut() {
+            let pair = m
+                .ffn_gate
+                .as_ref()
+                .filter(|gate| {
+                    gate.quantized_weight_device()
+                        .is_some_and(|on| on.is_cuda() || ffn_on_the_processor)
+                })
+                .and_then(|gate| join(&[gate, &m.ffn_up], "gate|up"));
+            if let Some(Ok([g, u])) = pair.map(<[QMatMul; 2]>::try_from) {
+                card = card.or_else(|| g.joined_weight_device().filter(Device::is_cuda));
+                (m.ffn_gate, m.ffn_up) = (Some(g), u);
+                feed_forward += 1;
+            }
+        }
+        if let Some(card) = card {
+            crate::inference::cuda_pool::trim(&card);
+        }
+    }
+    joined.attention = attention;
+    joined.feed_forward = feed_forward;
+    joined
+}
+
 /// Extra metadata for DeepSeek-V2/V3 MoE+MLA models.
 #[derive(Clone, Debug)]
 pub(crate) struct DeepSeekMeta {
@@ -7483,6 +7699,207 @@ mod batched_attention_tests {
         assert!(lw
             .forward_attn_batched(&x, None, &[0, 0, 0], &mut caches, 64, &[], None)
             .is_err());
+    }
+
+    /// A projection of `dtype` from `in_d` to `out_d`: a real quantized weight
+    /// (an F32 one is kept dequantized, and is never joined).
+    fn quantized(in_d: usize, out_d: usize, dtype: GgmlDType, dev: &Device) -> QMatMul {
+        let w = Tensor::randn(0f32, 0.05, (out_d, in_d), dev).unwrap();
+        QMatMul::from_qtensor(QTensor::quantize(&w, dtype).unwrap()).unwrap()
+    }
+
+    /// [`test_layer_weights`] with Q8_0 Q, K, V, gate and up.
+    fn quantized_layer(dev: &Device) -> LayerWeights {
+        let (n_head, n_kv_head, head_dim) = (4, 2, 32);
+        let (hidden, kv_dim) = (n_head * head_dim, n_kv_head * head_dim);
+        let mut lw = test_layer_weights(n_head, n_kv_head, head_dim, dev);
+        lw.attention_wq = quantized(hidden, hidden, GgmlDType::Q8_0, dev);
+        lw.attention_wk = quantized(hidden, kv_dim, GgmlDType::Q8_0, dev);
+        lw.attention_wv = quantized(hidden, kv_dim, GgmlDType::Q8_0, dev);
+        lw.ffn = FfnVariant::Dense(Mlp {
+            ffn_gate: Some(quantized(hidden, hidden * 2, GgmlDType::Q8_0, dev)),
+            ffn_down: qmm(hidden * 2, hidden, dev),
+            ffn_up: quantized(hidden, hidden * 2, GgmlDType::Q8_0, dev),
+            activation: Activation::SiLU,
+        });
+        lw
+    }
+
+    /// Joining Q|K|V and gate|up changes no layer's output, bit for bit: a
+    /// prompt of several rows (each slice copied out) and a decoded row after
+    /// it (each slice a view of the one product), through attention with its
+    /// cache and through the feed-forward. And the join really happened.
+    #[test]
+    fn joining_the_projections_that_read_one_activation_keeps_every_output_bit_for_bit() {
+        let dev = Device::Cpu;
+        let apart = quantized_layer(&dev);
+        let mut layers = vec![LayerVariant::Dense(apart.clone())];
+        let joined = merge_projections_sharing_an_input(&mut layers, true);
+        assert_eq!(
+            joined,
+            ProjectionsJoined {
+                attention: 1,
+                feed_forward: 1,
+                refused: 0
+            }
+        );
+        let LayerVariant::Dense(together) = layers.remove(0) else {
+            unreachable!("a dense layer stays dense")
+        };
+        assert!(
+            matches!(
+                together.attention_wk.inner,
+                QMatMulInner::FusedSlice {
+                    offset: 128,
+                    len: 64,
+                    ..
+                }
+            ),
+            "K is the joined weight's rows after Q's"
+        );
+
+        let prompt = Tensor::randn(0f32, 1.0, (1, 5, 128), &dev).unwrap();
+        let step = Tensor::randn(0f32, 1.0, (1, 1, 128), &dev).unwrap();
+        let run = |lw: &LayerWeights| {
+            let mut cache = None;
+            let a = lw
+                .forward_attn(&prompt, None, 0, &mut cache, 64, 0, None)
+                .unwrap();
+            let b = lw
+                .forward_attn(&step, None, 5, &mut cache, 64, 0, None)
+                .unwrap();
+            let f = lw.ffn.forward(&prompt, &prompt, None).unwrap();
+            let g = lw.ffn.forward(&step, &step, None).unwrap();
+            [a, b, f, g].map(|t| t.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+        };
+        assert_eq!(run(&together), run(&apart));
+    }
+
+    /// [`joining_the_projections_that_read_one_activation_keeps_every_output_bit_for_bit`]
+    /// on a card, where each share of the joined product stays a VIEW read in
+    /// place (`fast_math::RowView`: `heads_first` for Q and K, its copy for a
+    /// V with neither bias nor rotation, the strided `silu_mul`): a decoded
+    /// row, a tree-sized forward and a prompt the tensor-core kernels take.
+    ///
+    /// ⚠ Needs a card: `cargo test --features candle-cuda --lib
+    /// joined_layer_on_the_card -- --nocapture`, and no SKIPPED line.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_joined_layer_on_the_card_reads_its_shares_in_place_bit_for_bit() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let dev = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED joined layer on the card: no CUDA device ({e})");
+                return;
+            }
+        };
+        let apart = quantized_layer(&dev);
+        let mut layers = vec![LayerVariant::Dense(apart.clone())];
+        let joined = merge_projections_sharing_an_input(&mut layers, true);
+        assert_eq!(
+            (joined.attention, joined.feed_forward, joined.refused),
+            (1, 1, 0)
+        );
+        let LayerVariant::Dense(together) = layers.remove(0) else {
+            unreachable!("a dense layer stays dense")
+        };
+        for rows in [1usize, 5, 24] {
+            let prompt = Tensor::randn(0f32, 1.0, (1, rows, 128), &dev).unwrap();
+            let step = Tensor::randn(0f32, 1.0, (1, 1, 128), &dev).unwrap();
+            let run = |lw: &LayerWeights| {
+                let mut cache = None;
+                let a = lw
+                    .forward_attn(&prompt, None, 0, &mut cache, 64, 0, None)
+                    .unwrap();
+                let b = lw
+                    .forward_attn(&step, None, rows, &mut cache, 64, 0, None)
+                    .unwrap();
+                let f = lw.ffn.forward(&prompt, &prompt, None).unwrap();
+                let g = lw.ffn.forward(&step, &step, None).unwrap();
+                [a, b, f, g].map(|t| t.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+            };
+            let (got, want) = (run(&together), run(&apart));
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                let differ = g
+                    .iter()
+                    .zip(w)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    differ,
+                    0,
+                    "{rows} rows, output {i}: {differ} of {} differ",
+                    g.len()
+                );
+            }
+        }
+    }
+
+    /// What cannot be one weight stays apart: a V that IS the layer's K
+    /// (Gemma 4's global layers — joined, the weight would be held twice), Q,
+    /// K and V of different types (a Q4_K_M file's Q6_K V), a layer reading
+    /// another's cache (it multiplies Q alone), a dequantized weight.
+    #[test]
+    fn projections_that_cannot_be_one_weight_are_kept_apart() {
+        let dev = Device::Cpu;
+        let mut value_is_key = quantized_layer(&dev);
+        value_is_key.attention_wv = value_is_key.attention_wk.clone();
+        let mut mixed = quantized_layer(&dev);
+        mixed.attention_wv = quantized(128, 64, GgmlDType::Q4_0, &dev);
+        let mut shared_cache = quantized_layer(&dev);
+        shared_cache.kv_source = Some(0);
+        let mut dense_gate = quantized_layer(&dev);
+        if let FfnVariant::Dense(m) = &mut dense_gate.ffn {
+            m.ffn_gate = Some(qmm(128, 256, &dev));
+        }
+        for (what, lw, want) in [
+            ("V is K", value_is_key, (0, 1)),
+            ("mixed types", mixed, (0, 1)),
+            ("another's cache", shared_cache, (0, 1)),
+            ("a dequantized gate", dense_gate, (1, 0)),
+        ] {
+            let mut layers = vec![LayerVariant::Dense(lw)];
+            let j = merge_projections_sharing_an_input(&mut layers, true);
+            assert_eq!((j.attention, j.feed_forward), want, "{what}");
+        }
+    }
+
+    /// On the processor a feed-forward keeps gate and up as two weights unless
+    /// asked (`ffn_joins_on_the_processor`): the joined product read a 4-row
+    /// check slower there. Its Q|K|V still joins.
+    #[test]
+    fn a_processor_keeps_gate_and_up_apart_unless_asked() {
+        let dev = Device::Cpu;
+        for (ffn_on_the_processor, want) in [(false, (1, 0)), (true, (1, 1))] {
+            let mut layers = vec![LayerVariant::Dense(quantized_layer(&dev))];
+            let j = merge_projections_sharing_an_input(&mut layers, ffn_on_the_processor);
+            assert_eq!(
+                (j.attention, j.feed_forward),
+                want,
+                "asked: {ffn_on_the_processor}"
+            );
+        }
+    }
+
+    /// A joined group's prompt activations are charged as the forward makes
+    /// them: the input per slice, each slice's own output, and the one
+    /// product's whole output ONCE — never once per slice, which would shrink
+    /// a split's prompt chunks for memory it never uses (#138 (1e)).
+    #[test]
+    fn a_joined_groups_whole_product_is_charged_once() {
+        let dev = Device::Cpu;
+        let mut layers = vec![LayerVariant::Dense(quantized_layer(&dev))];
+        merge_projections_sharing_an_input(&mut layers, true);
+        let LayerVariant::Dense(w) = &layers[0] else {
+            unreachable!("a dense layer stays dense")
+        };
+        let charged: usize = [&w.attention_wq, &w.attention_wk, &w.attention_wv]
+            .iter()
+            .map(|p| p.row_elems())
+            .sum();
+        // 3 inputs of 128, slices 128 + 64 + 64, the product's 256 once.
+        assert_eq!(charged, 3 * 128 + 256 + 256);
     }
 }
 

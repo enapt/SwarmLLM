@@ -324,19 +324,26 @@ fn fuse_silu_mul_on_cuda() -> bool {
 /// launches, two allocations and two frees for an elementwise pass over a few
 /// KB. → `docs/invariants/inference.md` § "A decode token is bound by GPU
 /// submission COUNT, not bandwidth".
+///
+/// On a card the two may be views of rows (`RowView`, card builds) — the gate and up of
+/// ONE product, joined at load (`layers::merge_projections_sharing_an_input`)
+/// — and are read in place.
 pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
-    let shapes_fusable = gate.dtype() == DType::F32
-        && up.dtype() == DType::F32
-        && gate.is_contiguous()
-        && up.is_contiguous()
-        && gate.dims() == up.dims();
+    let shapes_fusable =
+        gate.dtype() == DType::F32 && up.dtype() == DType::F32 && gate.dims() == up.dims();
 
     if shapes_fusable {
         match gate.device() {
-            Device::Cpu => return gate.apply_op2_no_bwd(up, &SiluMul),
+            Device::Cpu if gate.is_contiguous() && up.is_contiguous() => {
+                return gate.apply_op2_no_bwd(up, &SiluMul)
+            }
             #[cfg(feature = "candle-cuda")]
             Device::Cuda(_)
-                if up.device().same_device(gate.device()) && fuse_silu_mul_on_cuda() =>
+                if up.device().same_device(gate.device())
+                    && fuse_silu_mul_on_cuda()
+                    && gate.elem_count() < u32::MAX as usize
+                    && RowView::of(gate.layout()).is_some()
+                    && RowView::of(up.layout()).is_some() =>
             {
                 return gate.apply_op2_no_bwd(up, &SiluMul);
             }
@@ -344,6 +351,67 @@ pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         }
     }
     candle_nn::ops::silu(gate)? * up
+}
+
+/// A tensor read as rows: `rows` of `width` adjacent elements from `start`,
+/// each row `row_stride` after the last — a contiguous tensor (`row_stride ==
+/// width`) or one narrowed in its last dimension out of a wider contiguous one
+/// (`row_stride` its full width), such as one projection's share of a product
+/// of projections joined at load (`layers::merge_projections_sharing_an_input`).
+/// `None` for every other layout. A card kernel handed one reads the view in
+/// place, as llama.cpp's kernels read a `ggml_view_2d` by its `nb[1]`.
+#[cfg(feature = "candle-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowView {
+    pub(crate) start: usize,
+    pub(crate) rows: usize,
+    pub(crate) width: usize,
+    pub(crate) row_stride: usize,
+}
+
+#[cfg(feature = "candle-cuda")]
+impl RowView {
+    pub(crate) fn of(layout: &Layout) -> Option<Self> {
+        let (&width, lead) = layout.dims().split_last()?;
+        let (&last_stride, lead_strides) = layout.stride().split_last()?;
+        if width == 0 || (width > 1 && last_stride != 1) {
+            return None;
+        }
+        // Innermost first, every leading dimension longer than one must step
+        // by the rows inside it: the first sets the row stride, which may not
+        // overlap a row.
+        let mut row_stride = None;
+        let mut inside = 1usize;
+        for (&d, &stride) in lead.iter().zip(lead_strides).rev() {
+            if d == 1 {
+                continue;
+            }
+            match row_stride {
+                None if stride >= width => row_stride = Some(stride),
+                Some(rs) if stride == rs.checked_mul(inside)? => {}
+                _ => return None,
+            }
+            inside = inside.checked_mul(d)?;
+        }
+        Some(Self {
+            start: layout.start_offset(),
+            rows: lead.iter().product(),
+            width,
+            row_stride: row_stride.unwrap_or(width),
+        })
+    }
+
+    /// The elements from `start` to the end of the last row.
+    pub(crate) fn extent(&self) -> usize {
+        match self.rows {
+            0 => 0,
+            rows => (rows - 1) * self.row_stride + self.width,
+        }
+    }
+
+    pub(crate) fn is_packed(&self) -> bool {
+        self.row_stride == self.width
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -410,30 +478,53 @@ impl CustomOp2 for SiluMul {
         let dev = s1.device.clone();
         let g = s1.as_cuda_slice::<f32>()?;
         let u = s2.as_cuda_slice::<f32>()?;
-        let (Some((go, ge)), Some((uo, ue))) = (l1.contiguous_offsets(), l2.contiguous_offsets())
-        else {
-            candle_core::bail!("silu-mul: inputs must be contiguous");
+        let (Some(gv), Some(uv)) = (RowView::of(l1), RowView::of(l2)) else {
+            candle_core::bail!("silu-mul: inputs must be rows");
         };
-        let numel = ge - go;
-        if numel != ue - uo {
-            candle_core::bail!("silu-mul: shape mismatch {numel} vs {}", ue - uo);
+        if (gv.rows, gv.width) != (uv.rows, uv.width) {
+            candle_core::bail!("silu-mul: shape mismatch {gv:?} vs {uv:?}");
         }
-        let g = g.slice(go..ge);
-        let u = u.slice(uo..ue);
+        let numel = gv.rows * gv.width;
+        let g = g.slice(gv.start..gv.start + gv.extent());
+        let u = u.slice(uv.start..uv.start + uv.extent());
 
         let out = dev.alloc_fully_overwritten::<f32>(numel)?;
-        let func =
-            dev.get_or_load_custom_func("silu_mul_f32", "swarmllm_fused_decode", FUSED_DECODE_PTX)?;
         let cfg = LaunchConfig::for_num_elems(numel as u32);
-        let mut builder = func.builder();
-        builder.arg(&numel);
-        builder.arg(&g);
-        builder.arg(&u);
-        builder.arg(&out);
-        // SAFETY: ffi. Shapes and contiguity are checked above; the kernel
-        // reads `numel` elements of each input and writes `numel` of the
-        // output, all three allocated at that length.
-        unsafe { builder.launch(cfg) }.w()?;
+        if gv.is_packed() && uv.is_packed() {
+            let func = dev.get_or_load_custom_func(
+                "silu_mul_f32",
+                "swarmllm_fused_decode",
+                FUSED_DECODE_PTX,
+            )?;
+            let mut builder = func.builder();
+            builder.arg(&numel);
+            builder.arg(&g);
+            builder.arg(&u);
+            builder.arg(&out);
+            // SAFETY: ffi. Shapes and layouts are checked above; the kernel
+            // reads `numel` elements of each input and writes `numel` of the
+            // output, all three at least that long.
+            unsafe { builder.launch(cfg) }.w()?;
+        } else {
+            let func = dev.get_or_load_custom_func(
+                "silu_mul_rows_f32",
+                "swarmllm_fused_decode",
+                FUSED_DECODE_PTX,
+            )?;
+            let (rows, width, gs, us) = (gv.rows, gv.width, gv.row_stride, uv.row_stride);
+            let mut builder = func.builder();
+            builder.arg(&rows);
+            builder.arg(&width);
+            builder.arg(&g);
+            builder.arg(&gs);
+            builder.arg(&u);
+            builder.arg(&us);
+            builder.arg(&out);
+            // SAFETY: ffi. Each input slice is its view's `extent`, which is
+            // exactly where row `rows - 1`, element `width - 1` lands at its
+            // stride; the kernel writes `rows * width` of the output.
+            unsafe { builder.launch(cfg) }.w()?;
+        }
 
         Ok((
             candle_core::CudaStorage::wrap_cuda_slice(out, dev),
@@ -666,9 +757,29 @@ mod tests {
         // Shapes a real FFN produces: one decode row against several
         // intermediate widths, plus a prefill-sized block and a width that is
         // not a multiple of the block size.
-        for (rows, cols) in [(1usize, 5632usize), (1, 8960), (128, 5632), (3, 1001)] {
-            let gate = Tensor::randn(0f32, 3.0, (rows, cols), &dev).unwrap();
-            let up = Tensor::randn(0f32, 1.0, (rows, cols), &dev).unwrap();
+        // `apart`: the gate and up are shares of ONE product (joined at load),
+        // views of rows read in place by `silu_mul_rows_f32`.
+        for (rows, cols, apart) in [
+            (1usize, 5632usize, false),
+            (1, 8960, false),
+            (128, 5632, false),
+            (3, 1001, false),
+            (1, 8960, true),
+            (5, 1001, true),
+            (128, 5632, true),
+        ] {
+            let (gate, up) = if apart {
+                let both = Tensor::randn(0f32, 3.0, (1, rows, 2 * cols + 7), &dev).unwrap();
+                let up = both.narrow(2, 0, cols).unwrap();
+                let gate = both.narrow(2, cols + 7, cols).unwrap();
+                assert_eq!(gate.is_contiguous(), rows == 1);
+                (gate, up)
+            } else {
+                (
+                    Tensor::randn(0f32, 3.0, (rows, cols), &dev).unwrap(),
+                    Tensor::randn(0f32, 1.0, (rows, cols), &dev).unwrap(),
+                )
+            };
 
             let want = (candle_nn::ops::silu(&gate).unwrap() * &up)
                 .unwrap()
@@ -693,5 +804,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What a card kernel may read in place: a contiguous tensor, or one
+    /// narrowed in its last dimension out of a contiguous one — and no other
+    /// layout (a transpose, a narrowed middle dimension, overlapping rows).
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_row_view_is_a_contiguous_tensor_or_its_last_dimension_narrowed() {
+        let t = Tensor::zeros((2usize, 3, 10), DType::F32, &Device::Cpu).unwrap();
+        let view = |t: &Tensor| RowView::of(t.layout());
+        let rows = |start, rows, width, row_stride| {
+            Some(RowView {
+                start,
+                rows,
+                width,
+                row_stride,
+            })
+        };
+        assert_eq!(view(&t), rows(0, 6, 10, 10));
+        assert_eq!(view(&t.narrow(2, 3, 4).unwrap()), rows(3, 6, 4, 10));
+        // One position of one batch: contiguous, packed.
+        let one = t.narrow(0, 1, 1).unwrap().narrow(1, 2, 1).unwrap();
+        assert_eq!(view(&one.narrow(2, 6, 4).unwrap()), rows(56, 1, 4, 4));
+        // A batch of single positions steps by the batch's stride.
+        let batch = t.narrow(1, 0, 1).unwrap().narrow(2, 0, 4).unwrap();
+        assert_eq!(view(&batch), rows(0, 2, 4, 30));
+        assert_eq!(
+            view(&t.narrow(1, 1, 2).unwrap()),
+            None,
+            "rows not evenly spaced"
+        );
+        assert_eq!(view(&t.transpose(1, 2).unwrap()), None, "a transpose");
+        let repeated = Tensor::zeros((1usize, 4), DType::F32, &Device::Cpu)
+            .unwrap()
+            .broadcast_as((3usize, 4))
+            .unwrap();
+        assert_eq!(view(&repeated), None, "overlapping rows");
     }
 }

@@ -3528,6 +3528,26 @@ impl SplitModel {
             );
         }
 
+        // Q|K|V and gate|up — projections reading one activation — joined
+        // into one weight each, once every layer is built, whatever branch
+        // built it: 3 fewer kernels a decoded layer
+        // (`layers::merge_projections_sharing_an_input`). Before the marks and
+        // the prompt cards below, which then see the slices.
+        if crate::inference::layers::merges_projections() {
+            let joined = crate::inference::layers::merge_projections_sharing_an_input(
+                &mut layers,
+                crate::inference::layers::ffn_joins_on_the_processor(),
+            );
+            tracing::info!(
+                arch = %model_arch,
+                layers = layers.len(),
+                attention = joined.attention,
+                feed_forward = joined.feed_forward,
+                refused = joined.refused,
+                "DIAG: projections reading one activation joined into one weight"
+            );
+        }
+
         // A card's prompt pass accumulates quantized products in f16 (llama.cpp's
         // default), except where an architecture's numbers need f32 — marked
         // here, once every layer is built, whatever branch built it (#147).

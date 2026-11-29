@@ -1023,6 +1023,56 @@ impl QTensor {
         Self::new(storage, (slots, rows, cols))
     }
 
+    /// SwarmLLM patch: `[rows_i, cols]` weights of one type on one device,
+    /// joined into ONE `[Σ rows_i, cols]` weight there, still quantized — the
+    /// parts' rows one after another. A quantized row is a whole number of
+    /// blocks laid out on its own, so the join is the parts' bytes in order;
+    /// on a card they are copied device to device, never through the host.
+    /// Projections that read one activation (Q, K, V; a gated feed-forward's
+    /// gate and up) multiplied as one weight are one product (vLLM's
+    /// `QKVParallelLinear` / `MergedColumnParallelLinear`; SwarmLLM
+    /// `layers::merge_projections_sharing_an_input`).
+    pub fn rows_joined(parts: &[&QTensor]) -> Result<Self> {
+        let Some(first) = parts.first() else {
+            crate::bail!("rows_joined: no parts")
+        };
+        let (dtype, device) = (first.dtype(), first.device());
+        let (_, cols) = first.shape().dims2()?;
+        let mut rows = 0;
+        for p in parts {
+            let (r, c) = p.shape().dims2()?;
+            if p.dtype() != dtype || c != cols || !p.device().same_device(&device) {
+                crate::bail!(
+                    "rows_joined: a {:?} {:?} part beside {dtype:?} rows of {cols}",
+                    p.dtype(),
+                    p.shape()
+                )
+            }
+            rows += r;
+        }
+        let storage = match &device {
+            Device::Cuda(_) => {
+                let cards = parts
+                    .iter()
+                    .map(|p| match &p.storage {
+                        QStorage::Cuda(s) => Ok(s),
+                        _ => crate::bail!("rows_joined: a part is off the card"),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                QStorage::Cuda(cuda::QCudaStorage::rows_joined(&cards)?)
+            }
+            Device::Cpu => {
+                let mut joined = Vec::with_capacity(parts.iter().map(|p| p.storage_size_in_bytes()).sum());
+                for p in parts {
+                    joined.extend_from_slice(&p.data()?);
+                }
+                QStorage::from_data(Cow::Owned(joined), &device, dtype)?
+            }
+            Device::Metal(_) => crate::bail!("rows_joined: not implemented on Metal"),
+        };
+        Self::new(storage, (rows, cols))
+    }
+
     /// SwarmLLM patch: rows of a `[vocab, hidden]` quantized tensor, gathered
     /// on whatever device the tensor lives on, returned still quantized.
     ///

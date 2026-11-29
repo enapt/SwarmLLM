@@ -2192,6 +2192,64 @@ Measure `PROF seq_len=N`, make prompts unique, and filter to ONE chunk size —
 a 600-token prompt arrives as 118- and 128-token chunks, which are not
 comparable to each other.
 
+### Q|K|V and gate|up are ONE weight — joined at load (2026-11-29)
+
+**Why.** `forward_shared` quantizes a group's activation once, but each projection was still its own
+matmul launch: three for Q, K and V, two for gate and up. On a card whose decode is bound by launches,
+that is two launches a layer more than the arithmetic needs. vLLM merges them at load (`QKVParallelLinear`,
+`MergedColumnParallelLinear`), which is what this does; llama.cpp multiplies a fused weight only where the file ships one
+(Phi-3's `attn_qkv`) and instead fuses gate+up+SwiGLU into its vector kernel for one decoded row (PR #16715, 1.03-1.08×).
+
+**What it does.** `layers::merge_projections_sharing_an_input`, run once by the loader (A/B
+`SWARMLLM_MERGE_PROJECTIONS=0`), joins each dense layer's Q|K|V and its gate|up into one quantized weight
+(`QTensor::rows_joined`: the parts' rows back to back, the card copy's padding zeroed as a load makes it)
+and makes each part a `FusedSlice` of it — the shape Phi-3 already had. It never fails a load: a group
+that cannot be one weight stays apart and is counted (`refused`). Kept apart: a V that IS the K (Gemma 4's
+global layers), parts of different types (a Q4_K_M file's Q6_K V — 14 of the 7B's 28 layers), a layer
+reading another's cache (it multiplies Q alone), a dequantized (F32/F16/BF16) weight, and a part whose
+card product accumulates in f32. Each joined layer's freed parts are trimmed from the card's pool before
+the next (`cuda_pool::trim`): under WSL2 an allocation past the card spills to host memory. The loader's
+line `DIAG: projections reading one activation joined into one weight` carries the counts.
+
+**A joined product's shares are VIEWS on the card.** Narrowing one row out of the product is contiguous
+already; several rows are not, and copying each share out cost 3.5 `ucopy_f32` a layer — on a 1.5B
+prompt more than the join saved (10.5K → 7.9K tok/s). So on CUDA `forward_shared_here` hands back the
+views uncopied, as llama.cpp reads a `ggml_view_2d` of a fused product by its `nb[1]`: `heads_first_f32`
+takes a row stride, `silu_mul_rows_f32` reads gate and up each at its own, both checked through
+`fast_math::RowView` (a contiguous tensor or one narrowed in its last dimension, nothing else), and every
+other reader is a candle op, which reads any layout. A strided V with neither bias nor rotation goes to the
+heads-first kernel too: its composition would copy it twice. `on_the_card` copies a share contiguous before
+`to_device`, which copies a view's whole storage. The processor keeps copying each share out.
+
+**Measured** (2026-11-29, `~/swarmllm-gate/deep/merge1129/merge_ab{,2}_1129.sh`: `prefill_bench` on this laptop's RTX
+3070 under WSL2, one CUDA release binary, `SWARMLLM_MERGE_PROJECTIONS=0` the off arm, arms ABBA, live node stopped,
+safety kit, 0 driver events). Mechanism: Qwen2.5-Coder-7B Q4_K_M joined 14 attention groups (the other 14 have a Q6_K V)
+and 28 feed-forward groups, 0 refused; a decoded token 595 → 539 launches (21.2 → 19.2 a layer). **Before the views**
+(each share copied out): a 32-row prompt 318 → 416 counted launches (`ucopy_f32` 1.0 → 4.5 a layer), prompts 15-20%
+SLOWER (1.5B Q8_0 at 512: 9.2-10.2K → 7.9-8.3K tok/s; 7B 2.4-2.6K → 2.1K), a drafter's 8-row level slower too.
+**With the views**: the 32-row prompt is 318 counted launches in both arms (`silu_mul_rows_f32` in `silu_mul_f32`'s
+place; the joined arm's fewer matmuls are llama.cpp's, which the counter does not see). Best of the runs, on against off:
+decode 0.5B Q8_0 427.6-429.1 vs 414.2-416.4 tok/s (+3%), 1.5B Q8_0 174.4-176.0 vs 169.8-172.6 (+2%), Llama 3.2 3B and the
+7B level (the 7B's decode reads 4.4 GB in ~14 ms: bandwidth-bound, nothing a launch can buy); a drafter's tree level
+(`SWARM_BENCH_GROW=24,8`, "where the logits are") 0.5B 10.4 vs 10.8-11.0 ms, 1.5B 18.9-19.3 vs 20.0-20.1 ms (−4-5%);
+prompts at 512 0.5B 25.1-25.2K vs 23.7-24.1K tok/s (+5%), 1.5B +1-2%, 3B and 7B level.
+
+**On the processor** (`cpu_ab_1129.sh`, `cpuprof_1129.sh`: same binary, `SWARM_BENCH_DEVICE=cpu`, 4 threads,
+ABBA ×2, live node stopped) the join fired the same way (14 + 28 on the 7B) and was level where memory binds:
+decode best-of 0.5B 76.6 vs 72.4 tok/s, 3B 20.4 vs 19.4, 7B 9.90 vs 9.71, prompts at 512 level. But a 4-row
+check on the 1.5B read 58.6-61.3 ms joined against 57.9-58.9 apart, and the synced stage profile put it in
+FFN up + gate (30.1-31.2 vs 29.1-29.6 ms) while Q|K|V was faster joined at one row and four (2.2 vs 2.5,
+3.7-3.9 vs 4.1 ms). So **a processor joins Q|K|V and keeps gate and up apart**
+(`ffn_joins_on_the_processor`, `SWARMLLM_MERGE_FFN_ON_PROCESSOR=1` the A/B; the policy is a REQUIRED
+argument of `merge_projections_sharing_an_input`); llama.cpp keeps them apart on every backend. Why the
+17,920-wide product loses at four rows is not known (not the shares' copies: 287 KB a layer).
+
+**Tests**: `joining_the_projections_that_read_one_activation_keeps_every_output_bit_for_bit` (processor),
+`a_joined_layer_on_the_card_reads_its_shares_in_place_bit_for_bit` (card: 1, 5 and 24 rows),
+`projections_that_cannot_be_one_weight_are_kept_apart`, `a_joined_groups_whole_product_is_charged_once`,
+`cuda_heads_first_is_bit_identical_to_the_composed_path` and `cuda_silu_mul_is_bit_identical_to_the_composed_path`
+(views added), `a_row_view_is_a_contiguous_tensor_or_its_last_dimension_narrowed`.
+
 ### What a change must keep
 
 - **Read the kernel before calling `alloc_fully_overwritten`.** The bound it

@@ -26,6 +26,11 @@ impl QCudaStorage {
         Err(Error::NotCompiledWithCudaSupport)
     }
 
+    /// SwarmLLM patch: the CUDA build's `rows_joined`.
+    pub fn rows_joined(_parts: &[&Self]) -> Result<Self> {
+        Err(Error::NotCompiledWithCudaSupport)
+    }
+
     pub fn dequantize_f16(&self, _elem_count: usize) -> Result<CudaStorage> {
         Err(Error::NotCompiledWithCudaSupport)
     }

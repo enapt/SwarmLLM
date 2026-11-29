@@ -16,6 +16,7 @@
 //! Bit-identical to the composition, so the A/B switch
 //! (`SWARMLLM_HEADS_FIRST=compose`) moves the launch count and nothing else.
 
+use crate::inference::fast_math::RowView;
 use candle_core::{DType, Device, Result, Tensor};
 
 /// `SWARMLLM_HEADS_FIRST=compose` puts the composition back on the card, so
@@ -37,10 +38,12 @@ pub(crate) struct Rotation<'a> {
     pub(crate) contiguous_halves: bool,
 }
 
-/// `lin` (`[b, seq, heads * head_dim]`, a projection's output) plus `bias`
-/// (`[heads * head_dim]`), rotated by `rotation`, as `[b, heads, seq,
-/// head_dim]` — in ONE launch, contiguous, when `lin` is on a card and every
-/// precondition of the kernel holds; `None` otherwise, and the caller composes.
+/// `lin` (`[b, seq, heads * head_dim]`, a projection's output — contiguous, or
+/// its share of one product of projections joined at load, read in place as a
+/// [`RowView`]) plus `bias` (`[heads * head_dim]`), rotated by `rotation`, as
+/// `[b, heads, seq, head_dim]` — in ONE launch, contiguous, when `lin` is on a
+/// card and every precondition of the kernel holds; `None` otherwise, and the
+/// caller composes.
 pub(crate) fn on_the_card(
     lin: &Tensor,
     bias: Option<&Tensor>,
@@ -65,8 +68,8 @@ pub(crate) fn on_the_card(
     .map(Some)
 }
 
-/// Every precondition the kernel relies on, checked rather than assumed: a
-/// contiguous f32 projection of whole heads, a contiguous bias of one row of
+/// Every precondition the kernel relies on, checked rather than assumed: an
+/// f32 projection of whole heads in rows ([`RowView`]), a contiguous bias of one row of
 /// heads, one cos/sin row per position, an even rotary width no wider than the
 /// head, and indices that fit the kernel's 32-bit counts.
 fn fusable(
@@ -90,9 +93,13 @@ fn fusable(
     // needed — none for a decoded token, whose `transpose(1, 2)` of one
     // position is already contiguous. Fusing it ADDED a launch a layer to every
     // bias-free family's decode (TinyLlama: +3 heads-first −2 rope, 2026-10-23).
-    if bias.is_none() && rotation.is_none() {
+    // A view of a joined product is the exception: the composition copies it
+    // twice (the reshape, then the transpose), the kernel once.
+    if bias.is_none() && rotation.is_none() && lin.is_contiguous() {
         return false;
     }
+    let lin_reads = lin.dtype() == DType::F32
+        && RowView::of(lin.layout()).is_some_and(|v| v.width == width && v.rows == b * seq);
     let bias_fits = bias.is_none_or(|t| on_this_card(t) && t.dims() == [width]);
     let rotation_fits = rotation.is_none_or(|r| {
         let half = r.rope_dim / 2;
@@ -106,7 +113,7 @@ fn fusable(
     });
     seq > 0
         && width == heads * head_dim
-        && on_this_card(lin)
+        && lin_reads
         && bias_fits
         && rotation_fits
         && (b * seq)
@@ -145,21 +152,23 @@ impl HeadsFirst {
         use candle_core::cuda_backend::WrapErr;
 
         let dev = s1.device.clone();
-        let Some((xo, xe)) = l1.contiguous_offsets() else {
-            candle_core::bail!("heads-first: the projection must be contiguous");
+        let Some(view) = RowView::of(l1) else {
+            candle_core::bail!("heads-first: the projection must be rows of heads");
         };
         let &[b, seq, width] = l1.shape().dims() else {
             candle_core::bail!("heads-first: the projection must be [b, seq, heads * head_dim]");
         };
         let (heads, head_dim) = (self.heads, self.head_dim);
         let half = self.rope_dim / 2;
-        if width != heads * head_dim || xe - xo != b * seq * width {
+        if width != heads * head_dim || view.width != width || view.rows != b * seq {
             candle_core::bail!(
                 "heads-first: {:?} is not {heads} heads of {head_dim}",
                 l1.shape().dims()
             );
         }
-        let x = s1.as_cuda_slice::<f32>()?.slice(xo..xe);
+        let x = s1
+            .as_cuda_slice::<f32>()?
+            .slice(view.start..view.start + view.extent());
         // The bias's view, held for the launch.
         let bias_storage = self.bias.as_ref().map(|t| t.storage_and_layout());
         let bias = match &bias_storage {
@@ -203,7 +212,7 @@ impl HeadsFirst {
             candle_core::bail!("heads-first: a rotation without its tables");
         }
 
-        let numel = xe - xo;
+        let numel = b * seq * width;
         let out = dev.alloc_fully_overwritten::<f32>(numel)?;
         let func = dev.get_or_load_custom_func(
             "heads_first_f32",
@@ -244,9 +253,12 @@ impl HeadsFirst {
         builder.arg(&head_u);
         builder.arg(&rope_u);
         builder.arg(&interleaved);
-        // SAFETY: ffi. Contiguity and every length are checked above and in
-        // `fusable` (the element count fits u32); the kernel reads `numel` of
-        // `x`, `heads * head_dim` of the bias, `seq * rope_dim / 2` of `cos`
+        let row_stride = view.row_stride;
+        builder.arg(&row_stride);
+        // SAFETY: ffi. The layout and every length are checked above and in
+        // `fusable` (the element count fits u32); the kernel reads the view's
+        // `extent` of `x` (row `b * seq - 1` ends there at its stride),
+        // `heads * head_dim` of the bias, `seq * rope_dim / 2` of `cos`
         // and `sin` (none when `rope_dim` is 0), and writes `numel` of `out`,
         // allocated at that length.
         unsafe { builder.launch(cfg) }.w()?;
@@ -350,11 +362,22 @@ mod tests {
             (2, 5, 8, 128, 96, true, 9),
             (1, 24, 4, 128, 0, true, 0),
             (1, 1, 2, 64, 0, false, 0),
+            (1, 6, 2, 64, 0, false, 0),
         ];
         let mut fused_ran = 0;
-        for interleaved in [false, true] {
+        let mut fused_wanted = 0;
+        // `as_view`: the projection is a share of one wider product (Q, K and
+        // V joined at load), handed over as a view of rows — read in place.
+        for (interleaved, as_view) in [(false, false), (true, false), (false, true), (true, true)] {
             for &(b, s, h, d, rope_dim, with_bias, at) in &shapes {
-                let lin = Tensor::randn(0f32, 1.0, (b, s, h * d), &dev).unwrap();
+                let lin = if as_view {
+                    Tensor::randn(0f32, 1.0, (b, s, h * d + 96), &dev)
+                        .unwrap()
+                        .narrow(2, 32, h * d)
+                        .unwrap()
+                } else {
+                    Tensor::randn(0f32, 1.0, (b, s, h * d), &dev).unwrap()
+                };
                 let bias = with_bias.then(|| Tensor::randn(0f32, 1.0, h * d, &dev).unwrap());
                 let table = 64 + at + s;
                 let half = rope_dim.max(2) / 2;
@@ -393,11 +416,13 @@ mod tests {
                     contiguous_halves: !interleaved,
                 });
                 let got = on_the_card(&lin, bias.as_ref(), rotation, h, d).unwrap();
-                if bias.is_none() && rope_dim == 0 {
-                    // A copy alone is left to the composition (`fusable`).
+                if bias.is_none() && rope_dim == 0 && lin.is_contiguous() {
+                    // A copy alone is left to the composition (`fusable`) —
+                    // unless it is a view the composition would copy twice.
                     assert!(got.is_none(), "a plain copy must not be fused");
                     continue;
                 }
+                fused_wanted += 1;
                 let got = got.expect("every other shape here is one the kernel takes");
                 fused_ran += 1;
                 assert!(got.is_contiguous(), "the KV cache writes K with slice_set");
@@ -418,6 +443,12 @@ mod tests {
                 );
             }
         }
-        assert_eq!(fused_ran, 2 * (shapes.len() - 1));
+        assert_eq!(fused_ran, fused_wanted);
+        // Two shapes are a plain copy: contiguous, both are composed; as views,
+        // only the one-position one is (a single row's view is contiguous).
+        assert_eq!(
+            fused_wanted,
+            2 * (shapes.len() - 2) + 2 * (shapes.len() - 1)
+        );
     }
 }

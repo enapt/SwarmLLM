@@ -57,6 +57,32 @@ extern "C" __global__ void silu_mul_f32(
     }
 }
 
+// `silu_mul_f32` over two views of rows — each row `width` wide, a row of the
+// gate `gate_stride` elements after the last and of `up` `up_stride` after
+// its last — into a contiguous `[rows, width]`. A gate and an up projection
+// joined into one weight at load are two such views of ONE product
+// (`layers::merge_projections_sharing_an_input`); reading them in place saves
+// copying each out (llama.cpp's `ggml_swiglu_split` reads two `ggml_view_2d`s
+// the same way). The same expression as `silu_mul_f32`, so bit-identical to it.
+extern "C" __global__ void silu_mul_rows_f32(
+    const size_t rows,
+    const size_t width,
+    const float *gate,
+    const size_t gate_stride,
+    const float *up,
+    const size_t up_stride,
+    float *out
+) {
+    const size_t numel = rows * width;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel;
+         i += (size_t)blockDim.x * gridDim.x) {
+        const size_t r = i / width;
+        const size_t c = i - r * width;
+        const float g = gate[r * gate_stride + c];
+        out[i] = (g / (1.0f + expf(-g))) * up[r * up_stride + c];
+    }
+}
+
 // gpt-oss's clamped SwiGLU (`ggml_swiglu_oai`, FUTURE_WORK #390 step 7) as ONE
 // kernel: llama.cpp's CUDA `ggml_cuda_op_swiglu_oai_single` (ggml-cuda/unary.cuh,
 // master 4b1a27f) expression for expression — the gate clamped from above
@@ -232,8 +258,12 @@ extern "C" __global__ void rope_partial_f32(
 // values, with the same cos/sin index (position × half + j); every other
 // channel is copied (biased). `cuda_heads_first_is_bit_identical_to_the_composed_path` pins it.
 //
-// LAYOUT: `src` is `[b, seq, heads, head_dim]` contiguous (a projection's
-// `[b, seq, heads * head_dim]`); `bias` is `[heads * head_dim]` or null;
+// LAYOUT: `src` is `[b, seq, heads, head_dim]` with each position's row
+// `row_stride` elements after the last — `heads * head_dim` for a projection's
+// own `[b, seq, heads * head_dim]`, wider for a view of one product of Q, K
+// and V joined at load (`layers::merge_projections_sharing_an_input`), read in
+// place as llama.cpp reads its `ggml_view_3d` of a fused QKV; `bias` is
+// `[heads * head_dim]` or null;
 // `cos` and `sin` are `[seq, rope_dim / 2]` (unread when `rope_dim` is 0);
 // `dst` is `[b, heads, seq, head_dim]`. Every element of `dst` is assigned, so
 // it may come from `alloc_fully_overwritten`.
@@ -248,7 +278,8 @@ extern "C" __global__ void heads_first_f32(
     const unsigned int heads,
     const unsigned int head_dim,
     const unsigned int rope_dim,
-    const int interleaved
+    const int interleaved,
+    const size_t row_stride
 ) {
     const unsigned int half = rope_dim / 2;
     const unsigned int per_row = half + (head_dim - rope_dim);
@@ -262,7 +293,7 @@ extern "C" __global__ void heads_first_f32(
         const size_t bh = r / seq;
         const unsigned int h = (unsigned int)(bh % heads);
         const size_t bi = bh / heads;
-        const float *in = src + ((bi * seq + t) * heads + h) * head_dim;
+        const float *in = src + (bi * seq + t) * row_stride + (size_t)h * head_dim;
         const float *bias_h = bias == nullptr ? nullptr : bias + (size_t)h * head_dim;
         float *out = dst + r * head_dim;
         if (j < half) {

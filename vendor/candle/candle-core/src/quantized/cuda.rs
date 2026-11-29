@@ -1875,6 +1875,41 @@ impl QCudaStorage {
         })
     }
 
+    /// SwarmLLM patch: `QTensor::rows_joined` on the card — the parts' bytes
+    /// one after another in ONE new buffer, copied device to device on the
+    /// device's stream, padded as [`load_quantized`] pads (zeroed: a kernel
+    /// reading past the last row reads zeros). Every part of one type and
+    /// precision rule; the caller checked the shapes.
+    pub fn rows_joined(parts: &[&Self]) -> Result<Self> {
+        let Some(first) = parts.first() else {
+            crate::bail!("rows_joined: no parts")
+        };
+        let (dtype, dev) = (first.dtype, first.device.clone());
+        if parts
+            .iter()
+            .any(|p| p.dtype != dtype || p.accumulate_f32 != first.accumulate_f32)
+        {
+            crate::bail!("rows_joined: parts of different types or precision rules")
+        }
+        let len: usize = parts.iter().map(|p| p.data.len).sum();
+        let padded_len = len + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
+        let mut inner = dev.alloc_zeros::<u8>(padded_len)?;
+        let mut at = 0;
+        for p in parts {
+            dev.memcpy_dtod(
+                &p.data.inner.slice(..p.data.len),
+                &mut inner.slice_mut(at..at + p.data.len),
+            )?;
+            at += p.data.len;
+        }
+        Ok(Self {
+            data: PaddedCudaSlice { inner, len },
+            dtype,
+            device: dev,
+            accumulate_f32: first.accumulate_f32,
+        })
+    }
+
     pub fn quantize(&mut self, src: &CudaStorage) -> Result<()> {
         // Run the quantization on cpu.
         let src = match &src.slice {
