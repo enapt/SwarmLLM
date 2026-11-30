@@ -234,7 +234,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 - A computer short of `PARTS_TO_USE_THE_SWARM` parts fetches them and prune never takes it under (`SharedState::parts_short_of_using_the_swarm`; #518).
 - `SharedState::metered_hold` is asked before every automatic download (guard `every_automatic_download_asks_whether_the_connection_is_metered`). A/B `SWARMLLM_NEAR_CHAIN=0`, `SWARMLLM_CARD_RANGES=0`.
 - Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`** (asked for, served within the quiet window, or worth trying), never `asked_for` alone; for an unasked model only a `features::CARD_RANGES_BY_USE` computer follows. A/B `SWARMLLM_CARD_RANGES_FOR=asked`. A card's run is sized by **`NodeCapability::card_budget_mb`** (`vram::node_card_budget_mb`: the budget with the least other programs held over 6 h), never its whole memory.
-- **The owner's own download comes first**: while an acquisition with `trigger` "user" runs (`scoring::owners_downloads`, 3 h cap), `select_within_budget` takes no part of another model but one the owner needs to use the swarm — the one gate every tier passes. → `docs/invariants/memory.md` § Card ranges (#506)
+- **The owner's own download comes first**: while an acquisition with `trigger` "user" runs (`scoring::owners_downloads`, 3 h cap), the cycle hands on no part of another model but one the owner needs to use the swarm — applied at `gather_candidates`' return (`owner_first`), so selection and prune's room request see one list. → `docs/invariants/memory.md` § Card ranges (#506)
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 

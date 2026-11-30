@@ -892,7 +892,10 @@ impl AutoShardManager {
             }
         }
 
-        candidates
+        // The owner's own download first — here, where every consumer of the
+        // candidates (the selection, and `first_part_wanting_room`, which asks
+        // prune for room) sees the same list (review of `1010229bd`).
+        owner_first(&self.shared_state, candidates, chrono::Utc::now())
     }
 
     /// Select candidates that fit within the remaining budget — and that the
@@ -967,11 +970,6 @@ impl AutoShardManager {
             set
         };
 
-        // The owner's own download first: while this computer's owner fetches
-        // a model, this cycle takes only that model's parts and the parts the
-        // owner needs to share to use the swarm (`owners_downloads`).
-        let owners = owners_downloads(&self.shared_state, chrono::Utc::now());
-
         // Round-robin interleaving: group candidates by model, take one per model
         // in rotation instead of pure score-descending. This ensures shards from
         // different models are downloaded in the same cycle when possible.
@@ -1016,17 +1014,6 @@ impl AutoShardManager {
                 if downloading_shards
                     .contains(&(candidate.model_id.0.clone(), candidate.shard_index))
                 {
-                    continue;
-                }
-                if !owners.is_empty()
-                    && !candidate.to_use_the_swarm
-                    && !owners.contains(&candidate.model_id)
-                {
-                    tracing::debug!(
-                        model = %candidate.model_id,
-                        shard = candidate.shard_index,
-                        "Waiting for the owner's own download before fetching this part for the swarm"
-                    );
                     continue;
                 }
                 if !by_model.contains_key(&candidate.model_id.0) {
@@ -1390,6 +1377,29 @@ pub(super) fn owners_downloads(
         })
         .map(|e| e.key().clone())
         .collect()
+}
+
+/// `candidates` less every part of another model while the owner downloads
+/// (`owners_downloads`): only that model's parts and the parts the owner needs
+/// to share to use the swarm stay.
+pub(super) fn owner_first(
+    state: &crate::daemon::state::SharedState,
+    mut candidates: Vec<super::manager::ShardCandidate>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<super::manager::ShardCandidate> {
+    let owners = owners_downloads(state, now);
+    if owners.is_empty() {
+        return candidates;
+    }
+    let before = candidates.len();
+    candidates.retain(|c| c.to_use_the_swarm || owners.contains(&c.model_id));
+    if candidates.len() < before {
+        tracing::debug!(
+            waiting = before - candidates.len(),
+            "Waiting for the owner's own download before fetching parts of other models for the swarm"
+        );
+    }
+    candidates
 }
 
 #[cfg(test)]
@@ -3424,9 +3434,8 @@ mod holes_first {
 
     /// While the owner downloads a model (`trigger` "user"), a cycle fetches
     /// no part of another model for the swarm — the owner's link is theirs in
-    /// their first hour — but still a part of that model (and, by the same
-    /// line, a part the owner needs to share to use the swarm, which this
-    /// fixture never asks for). An auto-manage entry, a finished
+    /// their first hour — but still a part of that model, and a part the owner
+    /// needs to share to use the swarm. An auto-manage entry, a finished
     /// download, or one started more than `OWNER_FIRST_FOR` ago holds nothing
     /// back.
     #[test]
@@ -3465,10 +3474,13 @@ mod holes_first {
             budget: reading.budget(),
             reading,
         };
-        // This fixture takes one part a cycle, so each ask offers one.
+        // This fixture takes one part a cycle, so each ask offers one, as
+        // `gather_candidates` hands it on (`owner_first` at its return).
+        let offered =
+            |mid: &ModelId| super::owner_first(&state, vec![candidate(mid, 0)], chrono::Utc::now());
         let takes = |mid: &ModelId| -> bool {
             !manager
-                .select_within_budget(vec![candidate(mid, 0)], &report)
+                .select_within_budget(offered(mid), &report)
                 .is_empty()
         };
         let download = |trigger: &str, state_now: AcquisitionState, started: chrono::TimeDelta| {
@@ -3495,6 +3507,21 @@ mod holes_first {
         assert!(
             takes(&theirs),
             "a part of the owner's own model still comes"
+        );
+        // Nor does prune make room for a part this cycle will not fetch
+        // (review of `1010229bd`: the room was asked for before the yield).
+        assert!(
+            manager
+                .first_part_wanting_room(&offered(&other), &report)
+                .is_none(),
+            "no room asked for another model's part"
+        );
+        let mut needed = candidate(&other, 0);
+        needed.to_use_the_swarm = true;
+        assert_eq!(
+            super::owner_first(&state, vec![needed], chrono::Utc::now()).len(),
+            1,
+            "a part the owner needs to use the swarm stays"
         );
         download(
             "auto_manage",

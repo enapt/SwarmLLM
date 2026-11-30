@@ -384,7 +384,7 @@ impl AutoShardManager {
                 // and each needs its own shard_progress entry tracked.
                 if let Some(mut entry) = self.shared_state.models.acquisition_progress.get_mut(&mid)
                 {
-                    entry.state = crate::model::acquisition::AcquisitionState::Downloading;
+                    revive_as_auto_manage(&mut entry);
                     // Set total_shards from the manifest, not by incrementing
                     // (incrementing causes inflated counts when merging progress entries)
                     if let Some(manifest) = self.shared_state.model_registry.get_manifest(&mid) {
@@ -1052,7 +1052,7 @@ impl AutoShardManager {
                         .acquisition_progress
                         .get_mut(&candidate.model_id)
                     {
-                        entry.state = crate::model::acquisition::AcquisitionState::Downloading;
+                        revive_as_auto_manage(&mut entry);
                         entry.total_bytes = shard_bytes;
                         entry.downloaded_bytes = 0;
                         entry.speed_bytes_per_sec = 0;
@@ -1223,6 +1223,20 @@ impl AutoShardManager {
     }
 }
 
+/// An auto-manage fetch joining a model's progress entry: `Downloading`, and,
+/// where the entry had ENDED (a finished, failed or cancelled owner's
+/// download), no longer the owner's — else it would read as the owner
+/// downloading again and hold every other model back
+/// (`scoring::owners_downloads`, review of `1010229bd`). An owner's download
+/// still running keeps its mark.
+fn revive_as_auto_manage(entry: &mut crate::model::acquisition::AcquisitionStatus) {
+    use crate::model::acquisition::AcquisitionState;
+    if !matches!(entry.state, AcquisitionState::Downloading) {
+        entry.trigger = "auto_manage".to_string();
+    }
+    entry.state = AcquisitionState::Downloading;
+}
+
 #[cfg(test)]
 mod origin_first_tests {
     use super::origin_before_peers;
@@ -1256,6 +1270,47 @@ mod origin_first_tests {
             !origin_before_peers(true, true, true, minimal_holder),
             "a part that just failed is asked of peers first, so an origin \
              that fails cannot hold a newcomer back"
+        );
+    }
+}
+
+#[cfg(test)]
+mod revive_tests {
+    use super::revive_as_auto_manage;
+    use crate::model::acquisition::{AcquisitionState, AcquisitionStatus};
+    use crate::types::ModelId;
+
+    /// An auto-manage fetch that reopens an owner's ENDED download entry takes
+    /// the owner's mark off it, or the owner would read as downloading again and
+    /// every other model's parts would wait (`scoring::owners_downloads`); an
+    /// owner's download still running keeps its mark.
+    #[test]
+    fn a_reopened_entry_is_the_owners_only_while_their_download_runs() {
+        let entry = |state: AcquisitionState| {
+            let mut s = AcquisitionStatus::new_downloading(
+                ModelId("m".into()),
+                2,
+                2,
+                "peers",
+                "user",
+                "start",
+            );
+            s.state = state;
+            s
+        };
+        let mut ended = entry(AcquisitionState::Complete);
+        revive_as_auto_manage(&mut ended);
+        assert!(matches!(ended.state, AcquisitionState::Downloading));
+        assert_eq!(
+            ended.trigger, "auto_manage",
+            "an ended download is not reopened as the owner's"
+        );
+
+        let mut running = entry(AcquisitionState::Downloading);
+        revive_as_auto_manage(&mut running);
+        assert_eq!(
+            running.trigger, "user",
+            "the owner's running download keeps its mark"
         );
     }
 }
