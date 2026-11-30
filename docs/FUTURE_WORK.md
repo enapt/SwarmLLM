@@ -1064,7 +1064,7 @@ best (`GoodputEstimator`). Tests `a_cards_run_is_sized_by_its_budget_not_its_who
 `the_card_budget_reads_the_least_other_programs_held_lately`. A reading counts toward that least only once this
 node's own card charge has stood 5 min (`vram::CHARGES_SETTLE_FOR`, review 2026-11-30). A load is charged its whole
 estimate before it allocates, so `used − committed` reads ~0 while it loads, and a 6 h least would keep that moment
-(test `a_loads_moment_is_not_the_least_other_programs_held`, red without the rule).
+(test `a_loads_moment_is_not_the_least_other_programs_held`, red without the rule). Residual: a load slower than the 5 min settle (a 70B from a slow disk) still counts its moment, so the card is advertised too wide for up to 6 h; a load-in-progress signal would close it (pre-release review, 2026-11-30).
 **A card's queued runs wait while it works through them (2026-11-30).** Planned by use, this node was given runs of
 eleven models and fetched three parts at a time (one 14B part every 1-4 minutes). At 16:43:55Z its 27B and both
 0.5B runs lapsed ("has fetched none of it"), so it was planned around for 2 h while it was working. A run's lease
