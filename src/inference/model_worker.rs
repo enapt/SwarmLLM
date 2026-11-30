@@ -4510,7 +4510,8 @@ struct SpecRound {
 /// SmartSpec, as every other speculating path chooses), at the recent
 /// acceptance (`AcceptanceEstimate::recent`): two guesses found can be worth
 /// less than the check that reads them, where seven are not. On a card a check
-/// is held to a graph's width.
+/// is held to a graph's width (`SplitModel::widest_captured_check`: 16 rows on
+/// a dense model since #523, 8 on others).
 ///
 /// **A one-off is not a price** ([`Self::one_offs`]). On a card a worker's
 /// first forward of each shape runs without a graph (`cuda_graph`: a capture
@@ -6878,7 +6879,8 @@ fn refit_stale_priors(
 }
 
 /// Record every check width a reply on a card may ask for — a plain step up to
-/// [`MAX_POSITIONS`](crate::inference::cuda_graph::MAX_POSITIONS) — on a
+/// `SplitModel::widest_captured_check` (16 rows on a dense model, #523; else
+/// [`MAX_POSITIONS`](crate::inference::cuda_graph::MAX_POSITIONS)) — on a
 /// throwaway request while the worker has nothing to do, stopping the moment a
 /// message comes (`keep_going`, as [`refit_stale_priors`]). Otherwise a width's
 /// graph is made inside the first reply that asks for it: an ordinary forward,
@@ -6989,7 +6991,7 @@ pub(crate) fn record_check_widths(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<bool, SwarmError> {
     // Longer than any captured forward, so the prompt pass is no width of its own.
-    const PROMPT: usize = crate::inference::cuda_graph::MAX_POSITIONS + 4;
+    const PROMPT: usize = crate::inference::cuda_graph::MAX_TREE_POSITIONS + 4;
     // An ordinary forward, then the recording; one more where a cache grew.
     const TRIES: usize = 3;
     let request = format!("check-widths-{}", Uuid::new_v4());
@@ -7125,8 +7127,10 @@ impl LocalSpec {
         model: &crate::inference::split::SplitModel,
         fixed: bool,
     ) -> Self {
+        // The widest check one graph carries: 16 rows on a dense model since
+        // #523, else 8.
         let widest = if model.device().is_cuda() && !fixed {
-            crate::inference::cuda_graph::MAX_POSITIONS
+            model.widest_captured_check()
         } else {
             usize::MAX
         };

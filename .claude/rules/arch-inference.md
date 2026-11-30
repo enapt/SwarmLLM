@@ -120,9 +120,9 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## A speculative check is captured too, and a layout is uploaded once (2026-09-30)
 
-A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no causal mask is read (`SplitModel::mask_is_read`). An idle worker records every shape ahead (`model_worker::warm_check_widths`) and a reply makes no graph before that (`DecodeGraph::may_make_graph`). A/B `SWARMLLM_CUDA_GRAPH_WARM=0`.
+A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no causal mask is read (`SplitModel::mask_is_read`), a dense model's to 16 (`wide_check_may_be_captured`). An idle worker records every shape ahead (`model_worker::warm_check_widths`) and a reply makes no graph before that (`DecodeGraph::may_make_graph`). A/B `SWARMLLM_CUDA_GRAPH_WARM=0`, `SWARMLLM_CHECK_GRAPH_WIDE=0`.
 
-→ `docs/invariants/inference.md` § "A speculative check is captured too, and a layout is uploaded once"
+→ `docs/invariants/inference.md` § "A speculative check is captured too, and a layout is uploaded once", § "A dense check of 9-16 rows is captured"
 
 ## A tree of guesses is read through ONE wrapper, each row at its own depth (2026-10-20, #134; on a card 2026-10-22)
 
@@ -132,7 +132,7 @@ A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no cau
 
 ## Attention kernel choice and the query-length cliff (2026-08-23)
 
-Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offset_causal`**, **`layers::cuda_decode_prefers_standard`**, **`layers::grouping_applies`**, **`cpu_pools::DECODE_SHAPED_MAX_TOKENS`**. A GQA call too big for one pass is blocked over query positions, never `repeat_kv`. A plain 2-8 row card check reads the tree kernel through **`layers::chain_visibility_on`** (A/B `SWARMLLM_CHAIN_ATTN=flash`).
+Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offset_causal`**, **`layers::cuda_decode_prefers_standard`**, **`layers::grouping_applies`**, **`cpu_pools::DECODE_SHAPED_MAX_TOKENS`**. A GQA call too big for one pass is blocked over query positions, never `repeat_kv`. A plain 2-16 row card check reads the tree kernel through **`layers::chain_visibility_on`** (A/B `SWARMLLM_CHAIN_ATTN=flash`).
 
 → `docs/invariants/inference.md` § "Attention kernel choice and the query-length cliff", § "A plain check of 2-8 rows reads its attention on the tree kernel"
 

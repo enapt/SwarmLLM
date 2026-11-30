@@ -86,7 +86,9 @@ pub(crate) fn requested() -> bool {
 pub(crate) const MAX_POSITIONS: usize = 8;
 
 /// The most rows a captured forward of a FLOWING tree may carry
-/// (`SplitModel::wide_tree_may_be_captured`): a flowing forward carries every
+/// (`SplitModel::wide_tree_may_be_captured`), and since #523 any check or tree
+/// of a dense model (`SplitModel::wide_check_may_be_captured`, 16 rows 7.4-8.0
+/// → 4.3 ms on Qwen2.5-0.5B Q8_0): a flowing forward carries every
 /// row its drafter call grew — two levels of 8 on a Qwen 3.5 split — and past
 /// [`MAX_POSITIONS`] it ran op by op, ~20.6 ms a forward of 16 rows on the
 /// 9B's near half against ~15 of card work (TH↔AU, 2026-11-23). Past 8 rows
@@ -112,6 +114,23 @@ pub(crate) fn wide_trees_requested() -> bool {
     *ON.get_or_init(|| {
         !matches!(
             std::env::var("SWARMLLM_TREE_GRAPH_WIDE").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
+/// On unless `SWARMLLM_CHECK_GRAPH_WIDE=0`: a dense model's check or tree of
+/// up to [`MAX_TREE_POSITIONS`] rows may be captured
+/// (`SplitModel::wide_check_may_be_captured`), its widths recorded while the
+/// worker is idle, a chain of them read on the card's tree kernel
+/// (`layers::chain_visibility_on`) and the worker's own guesses checked that
+/// wide (`model_worker::LocalSpec`); off, all four keep 8 rows, as before
+/// 2026-11-30 (#523) — the A/B in one binary.
+pub(crate) fn wide_checks_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_CHECK_GRAPH_WIDE").as_deref(),
             Ok("0") | Ok("off") | Ok("false")
         )
     })
@@ -166,21 +185,24 @@ impl std::fmt::Display for StepShape {
 
 /// The step shapes an idle worker records before a reply needs them
 /// (`model_worker::warm_check_widths`), widest first: a chain of every width
-/// up to `widest_chain` (1 where the model reads a mask), then — where a
-/// tree's rows are captured (`trees`) — a tree of every row count up to
-/// [`MAX_POSITIONS`], leaving out each one `recorded` already. A tree's level
-/// and a flowing tree's new rows come in any count from 1 to 8, each first
-/// met inside a reply: on the 14B split between Thailand and Australia
-/// (v0.3.286, the card 2.8 GB fuller) each such first graph took 289-958 ms
-/// against 10-14 ms at v0.3.284, ~0.8 s of a 5 s reply (FUTURE_WORK #357 (b)).
+/// up to `widest_chain` (1 where the model reads a mask), then a tree of every
+/// row count up to `widest_tree` (0 where a tree's rows are not captured),
+/// leaving out each one `recorded` already. A tree's level and a flowing
+/// tree's new rows come in any count from 1 to 8 (16 on a dense model, #523),
+/// each first met inside a reply: on the 14B split between Thailand and
+/// Australia (v0.3.286, the card 2.8 GB fuller) each such first graph took
+/// 289-958 ms against 10-14 ms at v0.3.284, ~0.8 s of a 5 s reply
+/// (FUTURE_WORK #357 (b)). More widths are not more card memory in proportion:
+/// a graph's pages may be reused by another that never runs beside it (CUDA
+/// Programming Guide § 4.2.5, graph memory nodes), and one stream runs one.
 /// Prior art: vLLM records a graph for every capture size at start-up;
 /// SGLang records its draft model's tree steps there too.
 pub(crate) fn shapes_to_record(
     widest_chain: usize,
-    trees: bool,
+    widest_tree: usize,
     recorded: impl Fn(StepShape) -> bool,
 ) -> Vec<StepShape> {
-    let tree_rows = if trees { MAX_POSITIONS } else { 0 };
+    let tree_rows = widest_tree;
     (1..=widest_chain)
         .rev()
         .map(StepShape::chain)
@@ -2252,13 +2274,14 @@ mod tests {
     }
 
     /// The idle recording names every chain width, widest first, then — where
-    /// a tree's rows are captured — every tree row count up to
-    /// `MAX_POSITIONS`, and nothing already recorded. Before #357 (b) it named
-    /// chains only, so each tree level's first graph was made inside a reply.
+    /// a tree's rows are captured — every tree row count up to the widest
+    /// captured, and nothing already recorded. Before #357 (b) it named
+    /// chains only, so each tree level's first graph was made inside a reply;
+    /// before #523 a dense model's 9-16 rows were not named at all.
     #[test]
     fn the_idle_recording_names_every_tree_row_count_after_the_chains() {
         let none = |_: StepShape| false;
-        let shapes = shapes_to_record(3, true, none);
+        let shapes = shapes_to_record(3, MAX_POSITIONS, none);
         let mut want = vec![
             StepShape::chain(3),
             StepShape::chain(2),
@@ -2267,7 +2290,7 @@ mod tests {
         want.extend((1..=MAX_POSITIONS).rev().map(StepShape::tree));
         assert_eq!(shapes, want);
         assert_eq!(
-            shapes_to_record(MAX_POSITIONS, false, none),
+            shapes_to_record(MAX_POSITIONS, 0, none),
             (1..=MAX_POSITIONS)
                 .rev()
                 .map(StepShape::chain)
@@ -2276,10 +2299,19 @@ mod tests {
         );
         // A model that reads a mask records its step and its trees.
         let recorded = |s: StepShape| s == StepShape::tree(5) || s == StepShape::chain(1);
-        let left = shapes_to_record(1, true, recorded);
+        let left = shapes_to_record(1, MAX_POSITIONS, recorded);
         assert!(!left.contains(&StepShape::tree(5)) && !left.contains(&StepShape::chain(1)));
         assert_eq!(left.len(), MAX_POSITIONS - 1, "{left:?}");
         assert_eq!(left.first(), Some(&StepShape::tree(MAX_POSITIONS)));
+        // A dense model whose checks are captured to 16 rows names all 16 of
+        // each, widest first.
+        let wide = shapes_to_record(MAX_TREE_POSITIONS, MAX_TREE_POSITIONS, none);
+        assert_eq!(wide.len(), 2 * MAX_TREE_POSITIONS, "{wide:?}");
+        assert_eq!(wide.first(), Some(&StepShape::chain(MAX_TREE_POSITIONS)));
+        assert_eq!(
+            wide[MAX_TREE_POSITIONS],
+            StepShape::tree(MAX_TREE_POSITIONS)
+        );
     }
 
     /// A capture needs a decode step of the SAME conversation to have run the

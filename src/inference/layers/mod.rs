@@ -6296,16 +6296,30 @@ pub(crate) fn flash_handles_offset_causal() -> bool {
 }
 
 /// The most rows of a plain check whose attention the card's tree kernel reads
-/// ([`chain_visibility_on`], #521): its per-row kernel's limit.
+/// ([`chain_visibility_on`]): 16, the widest check captured (#523), where
+/// `cuda_graph::wide_checks_requested`, else its per-row kernel's limit, 8
+/// (#521). Past 8 rows only the tiled kernel over the half cache takes it
+/// (`decode_attn::tree_tiles`); over another cache that call keeps flash.
 #[cfg(feature = "flash-attn")]
-const CHAIN_ON_TREE_KERNEL_MOST_ROWS: usize = crate::inference::decode_attn::TREE_KERNEL_MOST_ROWS;
+fn chain_rows_on_tree_kernel() -> usize {
+    if crate::inference::cuda_graph::wide_checks_requested() {
+        CHAIN_TABLE_ROWS
+    } else {
+        crate::inference::decode_attn::TREE_KERNEL_MOST_ROWS
+    }
+}
+
+/// The rows of the card's one chain table ([`chain_visibility_on`]).
+#[cfg(feature = "flash-attn")]
+const CHAIN_TABLE_ROWS: usize = crate::inference::cuda_graph::MAX_TREE_POSITIONS;
 
 // A chain's visibility sits in each row's first word.
 #[cfg(feature = "flash-attn")]
-const _: () = assert!(CHAIN_ON_TREE_KERNEL_MOST_ROWS <= 32);
+const _: () = assert!(CHAIN_TABLE_ROWS <= 32);
 
-/// Does a plain check of 2-8 rows read its attention on the card's tree kernel
-/// (#521)? `SWARMLLM_CHAIN_ATTN=flash` keeps flash, for an A/B inside one binary.
+/// Does a plain check of 2-16 rows read its attention on the card's tree kernel
+/// (#521, 9-16 since #523: [`chain_rows_on_tree_kernel`])?
+/// `SWARMLLM_CHAIN_ATTN=flash` keeps flash, for an A/B inside one binary.
 #[cfg(feature = "flash-attn")]
 fn chain_on_tree_kernel() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6326,7 +6340,7 @@ static CHAIN_CHECKS_ON_TREE_KERNEL: std::sync::atomic::AtomicUsize =
 /// query), as a tree check of the same rows already does — on an RTX 3070 a
 /// 0.5B's 2-row check took 3.4 ms through flash against 2.8 for a tree's.
 ///
-/// One `[8, VISIBILITY_WORDS]` table a CARD, read by every device on it. Each
+/// One `[16, VISIBILITY_WORDS]` table a CARD, read by every device on it. Each
 /// range a worker loads opens the card as a device of its own, with its own
 /// stream (`loader::load_device`, gotcha #1118), and they share the card's
 /// primary context, so a buffer of one is a valid address on all. The table is
@@ -6361,15 +6375,11 @@ fn chain_visibility_on(device: &Device, rows: usize) -> CandleResult<Option<Tens
                 if qwen35::capturing(device) {
                     return Ok(None);
                 }
-                let mut words = vec![0u32; CHAIN_ON_TREE_KERNEL_MOST_ROWS * VISIBILITY_WORDS];
-                for row in 0..CHAIN_ON_TREE_KERNEL_MOST_ROWS {
+                let mut words = vec![0u32; CHAIN_TABLE_ROWS * VISIBILITY_WORDS];
+                for row in 0..CHAIN_TABLE_ROWS {
                     words[row * VISIBILITY_WORDS] = (1u32 << (row + 1)) - 1;
                 }
-                let table = Tensor::from_vec(
-                    words,
-                    (CHAIN_ON_TREE_KERNEL_MOST_ROWS, VISIBILITY_WORDS),
-                    device,
-                )?;
+                let table = Tensor::from_vec(words, (CHAIN_TABLE_ROWS, VISIBILITY_WORDS), device)?;
                 // Landed before any other device's stream can read it: the
                 // upload is on this device's stream, and nothing orders the
                 // others after it.
@@ -6379,7 +6389,7 @@ fn chain_visibility_on(device: &Device, rows: usize) -> CandleResult<Option<Tens
             }
         }
     };
-    if !(2..=CHAIN_ON_TREE_KERNEL_MOST_ROWS).contains(&rows) {
+    if !(2..=chain_rows_on_tree_kernel()).contains(&rows) {
         return Ok(None);
     }
     Ok(Some(table.narrow(0, 0, rows)?))
@@ -6668,7 +6678,7 @@ pub(crate) fn run_attention_windowed(
                 );
             }
 
-            // A plain check of 2-8 rows past a context (#521): every call that
+            // A plain check of 2-16 rows past a context (#521, #523): every call that
             // reaches here goes to flash as plain causal (flash reads no
             // mask), and a chain's visibility on the tree kernel is that same
             // causality, read with the cache split across blocks.
@@ -9374,11 +9384,11 @@ mod flash_vs_standard {
             return;
         };
         let (n_head, n_kv_head, head_dim) = (24usize, 8usize, 128usize);
-        // (query block, positions held, positions allocated). A check of 2-8 rows reads the tree
-        // kernel, not flash (#521; `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally`
+        // (query block, positions held, positions allocated). A check of 2-16 rows reads the tree
+        // kernel, not flash (#521, #523; `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally`
         // covers both caches there), so the few-row shapes sit just past it. Until 2026-11-30 they were 4
         // and 2 rows, and passed only while the tree kernel's table was kept for another device.
-        let few = CHAIN_ON_TREE_KERNEL_MOST_ROWS + 1;
+        let few = CHAIN_TABLE_ROWS + 1;
         for (q_len, held, allocated) in [
             (128usize, 384usize, 512usize),
             (few, 912, 1024),
@@ -9692,9 +9702,11 @@ mod flash_vs_standard {
     /// #521: a plain check of 2-8 rows past a context reads its attention on
     /// the card's tree kernel, through a chain's visibility, and answers what
     /// standard attention under the causal mask answers — over an f32 and a
-    /// half cache, GQA and MHA, with a soft cap (Gemma 2's) and without. Fails
-    /// under `SWARMLLM_CHAIN_ATTN=flash` (the switch off): the kernel did not
-    /// run.
+    /// half cache, GQA and MHA, with a soft cap (Gemma 2's) and without. And
+    /// 9-16 rows (#523) over the half cache, where only the tiled kernel takes
+    /// them; over an f32 cache those keep flash, and answer causally too.
+    /// Fails under `SWARMLLM_CHAIN_ATTN=flash` (the switch off): the kernel did
+    /// not run; the wide rows fail under `SWARMLLM_CHECK_GRAPH_WIDE=0`.
     #[test]
     fn a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally() {
         let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
@@ -9713,8 +9725,14 @@ mod flash_vs_standard {
             (32, 32, 96, 300, 3, None),
             (8, 4, 256, 100, 5, Some(50.0f32)),
             (32, 8, 128, 2000, 8, None),
+            (14, 2, 64, 700, 12, None),
+            (28, 4, 128, 37, 16, None),
+            (32, 8, 128, 2000, 16, None),
+            (8, 4, 256, 100, 9, Some(50.0f32)),
         ] {
             for cache in [DType::F32, DType::F16] {
+                let on_the_kernel = rows <= crate::inference::decode_attn::TREE_KERNEL_MOST_ROWS
+                    || cache == DType::F16;
                 let k_len = context + rows;
                 let q = Tensor::randn(0f32, 1.0, (1, n_head, rows, d), &dev).unwrap();
                 let k = Tensor::randn(0f32, 1.0, (1, n_kv_head, k_len, d), &dev)
@@ -9735,9 +9753,11 @@ mod flash_vs_standard {
                 let out =
                     run_attention(&q, &k, &v, None, n_head, n_kv_head, d, softcap, None).unwrap();
                 let after = CHAIN_CHECKS_ON_TREE_KERNEL.load(std::sync::atomic::Ordering::Relaxed);
-                assert!(
+                assert_eq!(
                     after > before,
-                    "{rows} rows over {context} ({cache:?} cache) did not run on the tree kernel"
+                    on_the_kernel,
+                    "{rows} rows over {context} ({cache:?} cache): on the tree kernel {}",
+                    after > before
                 );
                 let diff = (out.to_dtype(DType::F32).unwrap()
                     - reference.to_dtype(DType::F32).unwrap())

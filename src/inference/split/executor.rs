@@ -1266,7 +1266,11 @@ impl SplitModel {
                     None => true,
                     Some(capture) => self.graph_keeps_rows(capture),
                 };
-                let widest = if self.draft_tree.is_some() && self.wide_tree_may_be_captured(seq_len)
+                // Past 8 rows: a recurrent model's flowing tree, or any check
+                // or tree of a dense model (#523).
+                let widest = if (self.draft_tree.is_some()
+                    && self.wide_tree_may_be_captured(seq_len))
+                    || self.wide_check_may_be_captured(seq_len)
                 {
                     crate::inference::cuda_graph::MAX_TREE_POSITIONS
                 } else {
@@ -1381,8 +1385,9 @@ impl SplitModel {
     /// [`Self::tree_steps_may_be_captured`], which the caller asks too. Only a
     /// flow's (a tree check that does not flow sizes its rows by price, so its
     /// widths are many) — and a walk is set only for a flow through recurrent
-    /// layers (`model_worker::flow_walk_to_apply`), so a dense model's flowing
-    /// forward keeps 8 rows — and only where every attention layer reads the tree
+    /// layers (`model_worker::flow_walk_to_apply`); a dense model's forwards,
+    /// flowing or not, are [`Self::wide_check_may_be_captured`]'s (#523) — and
+    /// only where every attention layer reads the tree
     /// through the tiled kernel over the half cache
     /// (`decode_attn::tree_rows_tiled`, `layers::kv_half_on_card_enabled`): past
     /// 8 rows the other kernel declines and the matmul path would read a mask
@@ -1413,6 +1418,47 @@ impl SplitModel {
                 }
                 LayerVariant::DeepSeek { .. } => false,
             })
+    }
+
+    /// Whether a DENSE model's check or tree of `rows` may be captured past
+    /// `cuda_graph::MAX_POSITIONS`, up to `MAX_TREE_POSITIONS` (2026-11-30,
+    /// #523) — beside what the caller asks of every capture (no mask read for
+    /// a chain, [`Self::tree_steps_may_be_captured`] for a tree). A split's
+    /// coordinator asks a segment for up to 16 guesses a check
+    /// (`MAX_GUESSES_PER_CHECK`), a tree's price picks any row count, and op by
+    /// op past 8 rows a small model's check cost what one of 32 does (0.5B
+    /// Q8_0 at 2,052 positions: 8 rows 3.9 ms captured, 16 rows 7.6, 32 rows
+    /// 7.8). Every layer a dense one with a dense FFN — a recurrent model's
+    /// rows are [`Self::wide_tree_may_be_captured`]'s, and experts keep 8 rows
+    /// for the reason given there — and its attention tiled over the half
+    /// cache, as a wide flowing tree's (`decode_attn::tree_rows_tiled`,
+    /// `layers::kv_half_on_card_enabled`): a chain past 8 rows reads the same
+    /// kernel through `layers::chain_visibility_on`. The widths a reply may
+    /// meet are recorded while the worker is idle ([`Self::widths_to_record`]).
+    /// `SWARMLLM_CHECK_GRAPH_WIDE=0` keeps 8 rows, as before.
+    fn wide_check_may_be_captured(&self, rows: usize) -> bool {
+        crate::inference::cuda_graph::wide_checks_requested()
+            && self.device.is_cuda()
+            && crate::inference::layers::kv_half_on_card_enabled()
+            && crate::inference::decode_attn::tree_rows_tiled(rows)
+            && self.layers.iter().all(|layer| match layer {
+                LayerVariant::Dense(lw) => matches!(lw.ffn, FfnVariant::Dense(_)),
+                _ => false,
+            })
+    }
+
+    /// The most positions one captured check of this model may carry: 16 where
+    /// a dense model's wide checks are captured
+    /// ([`Self::wide_check_may_be_captured`]), else 8 — the widest the worker's
+    /// own guesses check on a card (`model_worker::LocalSpec`) and the widest
+    /// the idle recording names.
+    pub(crate) fn widest_captured_check(&self) -> usize {
+        use crate::inference::cuda_graph::{MAX_POSITIONS, MAX_TREE_POSITIONS};
+        if self.wide_check_may_be_captured(MAX_TREE_POSITIONS) {
+            MAX_TREE_POSITIONS
+        } else {
+            MAX_POSITIONS
+        }
     }
 
     /// Why this model's decode steps may NOT be captured, if they may not. The
@@ -1506,27 +1552,26 @@ impl SplitModel {
     /// ([`crate::inference::cuda_graph::shapes_to_record`]): every check width,
     /// then every tree row count where a tree's rows are captured
     /// ([`Self::tree_steps_may_be_captured`]) and read
-    /// ([`Self::draft_tree_refusal`]). A whole model, or a split's FIRST
+    /// ([`Self::draft_tree_refusal`]), each up to
+    /// [`Self::widest_captured_check`] (16 on a dense model, #523). A whole model, or a split's FIRST
     /// segment — its forwards carry token ids, as the recording's do (#357
     /// (b)); a later segment's carry another computer's rows. Empty where
     /// nothing is captured (off a card, a card/processor split) and once
     /// recorded. A check of several positions is captured only where no mask
     /// is read ([`Self::mask_is_read`]); there only the step is named.
     pub(crate) fn widths_to_record(&mut self) -> Vec<crate::inference::cuda_graph::StepShape> {
-        use crate::inference::cuda_graph::{DecodeGraphSlot, MAX_POSITIONS};
+        use crate::inference::cuda_graph::DecodeGraphSlot;
         if !self.widths_recorded_ahead() || self.draft_tree.is_some() {
             return Vec::new();
         }
         self.settle_decode_graph();
-        let widest = if self.mask_is_read() {
-            1
-        } else {
-            MAX_POSITIONS
-        };
+        let widest_check = self.widest_captured_check();
+        let widest = if self.mask_is_read() { 1 } else { widest_check };
         let trees = self.tree_steps_may_be_captured() && self.draft_tree_refusal().is_none();
+        let widest_tree = if trees { widest_check } else { 0 };
         match &self.decode_graph {
             DecodeGraphSlot::On(graph) if !graph.widths_recorded() => {
-                crate::inference::cuda_graph::shapes_to_record(widest, trees, |shape| {
+                crate::inference::cuda_graph::shapes_to_record(widest, widest_tree, |shape| {
                     graph.has_graph(shape)
                 })
             }

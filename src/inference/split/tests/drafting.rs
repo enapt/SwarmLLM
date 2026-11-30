@@ -1354,6 +1354,141 @@ fn captured_flowing_levels_read_as_the_ordinary_ones(width: usize) {
     eprintln!("captured flowing levels: worst logit difference {worst_of_all}");
 }
 
+/// A DENSE file's checks of 12 and 16 rows, and its trees of 16, captured
+/// (#523, `SplitModel::wide_check_may_be_captured`) read what the same
+/// forwards read op by op — and WERE captured, with none refused. Past 8 rows
+/// the file's quantized products are MMQ's and a chain's attention the tiled
+/// tree kernel's (`layers::chain_visibility_on`), so both runs read the same
+/// kernels. Each chain is a rejected check, cut back to its first position as
+/// a reply cuts one; each tree a level of siblings and children read at the
+/// conversation's end, then cut back off. Red under
+/// `SWARMLLM_CHECK_GRAPH_WIDE=0` (nothing past 8 rows launched).
+///
+/// Needs a dense file and a card:
+/// `SWARMLLM_CHECK_TEST_GGUF=…/qwen2.5-0.5b-instruct-q8_0.gguf cargo test --release --features cuda --lib
+/// captured_wide_check -- --ignored --nocapture --test-threads=1`.
+#[cfg(feature = "candle-cuda")]
+#[test]
+#[ignore = "needs a dense GGUF in SWARMLLM_CHECK_TEST_GGUF and a card"]
+fn a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one() {
+    use crate::inference::cuda_graph::{DecodeGraphSlot, MAX_TREE_POSITIONS};
+    use crate::inference::draft_tree::DraftTree;
+    let Ok(path) = std::env::var("SWARMLLM_CHECK_TEST_GGUF") else {
+        eprintln!("SKIPPED captured wide check: SWARMLLM_CHECK_TEST_GGUF not set");
+        return;
+    };
+    let mut model =
+        SplitModel::load_from_gguf(std::path::Path::new(&path), 0, 999, true, true, false)
+            .expect("load the file");
+    if !model.device.is_cuda() {
+        eprintln!("SKIPPED captured wide check: the model is not on a card");
+        return;
+    }
+    assert!(
+        !model.carries_recurrent_state(),
+        "the file is not a dense one"
+    );
+    assert_eq!(
+        model.widest_captured_check(),
+        MAX_TREE_POSITIONS,
+        "the dense file's wide checks are not captured (SWARMLLM_CHECK_GRAPH_WIDE=0?)"
+    );
+    let context = model.encode_ids("fn parse_date(text: &str) -> Option<Date> { let parts");
+    let token = |i: usize| (i * 37 % 900 + 11) as u32;
+    let run = |model: &mut SplitModel, rid: &str| -> Vec<Vec<f32>> {
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let prompt = model.tensor_from_ids(&context).unwrap();
+        model.forward(&prompt, 0, &kv, rid).unwrap();
+        let mut at = context.len();
+        let mut rows = Vec::new();
+        let mut keep = |out: Tensor| {
+            let out = out.to_device(&Device::Cpu).unwrap();
+            rows.extend(out.squeeze(0).unwrap().to_vec2::<f32>().unwrap());
+        };
+        // A step, then rejected checks: each width three times, so the
+        // second and third update the graph the first was recorded into.
+        let step = model.tensor_from_ids(&[token(1)]).unwrap();
+        model.forward(&step, at, &kv, rid).unwrap();
+        at += 1;
+        for width in [
+            12,
+            MAX_TREE_POSITIONS,
+            12,
+            MAX_TREE_POSITIONS,
+            12,
+            MAX_TREE_POSITIONS,
+        ] {
+            let ids: Vec<u32> = (0..width).map(|i| token(at + i)).collect();
+            let input = model.tensor_from_ids(&ids).unwrap();
+            keep(
+                model
+                    .forward_verify_all_positions(&input, at, &kv, rid)
+                    .unwrap(),
+            );
+            kv.truncate_request_to(model.kv_model_key(), rid, at + 1)
+                .unwrap();
+            at += 1;
+        }
+        // Trees of 16: siblings of the context's end, then each row a child
+        // of the row before's sibling — read and cut back, three times.
+        for round in 0..3 {
+            let parents: Vec<Option<u16>> = (0..MAX_TREE_POSITIONS)
+                .map(|i| (i >= 4).then(|| (i - 4) as u16))
+                .collect();
+            let tree = DraftTree::new(at, parents).unwrap();
+            let ids: Vec<u32> = (0..MAX_TREE_POSITIONS)
+                .map(|i| token(round * 97 + i))
+                .collect();
+            let input = model.tensor_from_ids(&ids).unwrap();
+            keep(
+                model
+                    .with_draft_tree(tree, None, |m| {
+                        m.forward_verify_all_positions(&input, at, &kv, rid)
+                    })
+                    .unwrap()
+                    .unwrap(),
+            );
+            kv.truncate_request_to(model.kv_model_key(), rid, at)
+                .unwrap();
+        }
+        rows
+    };
+    model.decode_graph = DecodeGraphSlot::Off;
+    let ordinary = run(&mut model, "op-by-op");
+    model.decode_graph = DecodeGraphSlot::Unchecked;
+    let _ = model.widths_to_record();
+    model.set_recording_widths(true);
+    let captured = run(&mut model, "captured");
+    model.set_recording_widths(false);
+    let DecodeGraphSlot::On(graph) = &model.decode_graph else {
+        panic!("the card model's decode steps were not to be captured");
+    };
+    let (launched, refused) = graph.launches();
+    let (made, updated) = graph.made_and_updated();
+    eprintln!(
+        "captured wide checks: {launched} launched, {refused} refused, \
+         {made} graphs made, {updated} updated in place"
+    );
+    assert_eq!(refused, 0, "a captured wide check was refused");
+    // 12 and 16 rows twice each after their first, and two trees of 16.
+    assert!(
+        launched >= 6,
+        "the later wide checks were not captured ({launched} launched)"
+    );
+    assert_eq!(ordinary.len(), captured.len());
+    let mut worst_of_all = 0f32;
+    for (i, (a, b)) in ordinary.iter().zip(&captured).enumerate() {
+        let worst = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-3, "row {i}: captured differs by {worst}");
+        worst_of_all = worst_of_all.max(worst);
+    }
+    eprintln!("captured wide checks: worst logit difference {worst_of_all}");
+}
+
 /// What a flowing level of a recurrent drafter costs on the card captured
 /// against op by op, over a flow long enough to fill its store several times:
 /// eight lines of 8-row levels, the walk one row down a line each level, as a

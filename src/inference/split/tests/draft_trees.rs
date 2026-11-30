@@ -324,7 +324,9 @@ fn one_offs_in_a_reply_after_the_recording(
     // Every shape a reply may ask for — never only the ones recorded, or a
     // shape the recording left out would never be run here and its one-off
     // never counted.
-    let reply_shapes = crate::inference::cuda_graph::shapes_to_record(widest, true, |_| false);
+    let widest_tree = model.widest_captured_check();
+    let reply_shapes =
+        crate::inference::cuda_graph::shapes_to_record(widest, widest_tree, |_| false);
     for &w in reply_shapes.iter().rev() {
         let ids: Vec<u32> = (0..w.positions as u32).map(|i| 7 + i).collect();
         let input = model.tensor_from_ids(&ids).unwrap();
@@ -370,7 +372,7 @@ fn one_offs_in_a_reply_after_the_recording(
 #[cfg(feature = "candle-cuda")]
 #[test]
 fn a_reply_after_the_idle_recording_makes_no_graph() {
-    use crate::inference::cuda_graph::MAX_POSITIONS;
+    use crate::inference::cuda_graph::MAX_TREE_POSITIONS;
     let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
     let card = match Device::new_cuda(0) {
         Ok(d) => d,
@@ -380,9 +382,15 @@ fn a_reply_after_the_idle_recording_makes_no_graph() {
         }
     };
     let mut model = whole_model_on(&card);
+    // A dense model's checks and trees are captured to 16 rows (#523).
+    let rows = model.widest_captured_check();
+    assert_eq!(
+        rows, MAX_TREE_POSITIONS,
+        "a dense model's wide checks are not captured"
+    );
     // Several positions are captured only where flash attention reads no mask.
     let widest = if cfg!(feature = "flash-attn") {
-        MAX_POSITIONS
+        rows
     } else {
         1
     };
@@ -397,7 +405,7 @@ fn a_reply_after_the_idle_recording_makes_no_graph() {
         "a whole model on the card names every width, widest first: {widths:?}"
     );
     assert!(
-        (1..=MAX_POSITIONS).all(|r| widths.contains(&StepShape::tree(r))),
+        (1..=rows).all(|r| widths.contains(&StepShape::tree(r))),
         "a whole model whose trees are captured names every tree row count: {widths:?}"
     );
 }
@@ -471,7 +479,7 @@ fn a_reply_before_the_idle_recording_makes_no_graph() {
 #[cfg(feature = "candle-cuda")]
 #[test]
 fn a_first_segment_records_its_shapes_before_a_reply_needs_them() {
-    use crate::inference::cuda_graph::MAX_POSITIONS;
+    use crate::inference::cuda_graph::MAX_TREE_POSITIONS;
     let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
     let card = match Device::new_cuda(0) {
         Ok(d) => d,
@@ -482,8 +490,13 @@ fn a_first_segment_records_its_shapes_before_a_reply_needs_them() {
     };
     let mut model = first_segment_on(&card);
     assert!(model.is_first() && !model.is_last());
+    let rows = model.widest_captured_check();
+    assert_eq!(
+        rows, MAX_TREE_POSITIONS,
+        "a dense segment's wide checks are not captured"
+    );
     let widest = if cfg!(feature = "flash-attn") {
-        MAX_POSITIONS
+        rows
     } else {
         1
     };
@@ -494,7 +507,7 @@ fn a_first_segment_records_its_shapes_before_a_reply_needs_them() {
     );
     assert!(
         widths.contains(&StepShape::chain(1))
-            && (1..=MAX_POSITIONS).all(|r| widths.contains(&StepShape::tree(r))),
+            && (1..=rows).all(|r| widths.contains(&StepShape::tree(r))),
         "a first segment names its step and every tree row count: {widths:?}"
     );
 }

@@ -6428,6 +6428,62 @@ runs past `PAST_FLASH_FROM`), and a chain is a tree.
 - Test `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally` (card: against standard attention under
   the causal mask, f32 and half caches, GQA and MHA, a soft cap; counts the calls, red under the switch). A/B
   `SWARMLLM_CHAIN_ATTN=flash`.
+- **16 rows since #523** (next section): the table has 16 rows, and a chain of 9-16 reads it over the half cache only,
+  where the tiled kernel takes any rows (`layers::chain_rows_on_tree_kernel`); over an f32 cache it keeps flash.
+
+## A dense check of 9-16 rows is captured (2026-11-30, #523)
+
+**What it replaced.** A forward was captured up to `cuda_graph::MAX_POSITIONS` (8) rows, except a recurrent model's
+flowing tree (16, previous sections). Past 8 rows a dense model's check ran op by op, and on a small model a card is
+bound by submission count: a 16-row check of Qwen2.5-0.5B Q8_0 cost what a 32-row one did (2,052 positions: 8 rows
+3.9 ms, 16 rows 7.6, 32 rows 7.8; nsys: 2,016 weight-kernel launches for 20 forwards of 16 rows against 484 for the
+captured 8-row ones). Who asks for 9-16 rows: a split's coordinator (`MAX_GUESSES_PER_CHECK` 16 guesses a check), a
+tree's price (`worth_checking` picks any row count), and since this change the worker's own n-gram guesses
+(`LocalSpec` widest = `SplitModel::widest_captured_check`).
+
+**The rule.** `SplitModel::wide_check_may_be_captured(rows)`: a forward of up to `MAX_TREE_POSITIONS` (16) rows, chain or
+tree, is captured where every layer is a dense one with a dense FFN (a recurrent model keeps its own rule; experts keep
+8, as the previous section says why), and its attention is tiled over the half cache (`decode_attn::tree_rows_tiled`,
+`layers::kv_half_on_card_enabled`). A chain past 8 rows reads the tiled tree kernel through the 16-row chain table
+(`layers::chain_visibility_on`); a tree, through its staged visibility, as at 8. The idle recording names chains AND
+trees 1-16 (`SplitModel::widths_to_record` → `cuda_graph::shapes_to_record(widest_chain, widest_tree, …)`; its
+throwaway prompt is `MAX_TREE_POSITIONS + 4` long, so the prompt pass is no captured width). More widths are not more
+card memory in proportion: a graph's pages may be reused by another that never runs beside it (CUDA Programming Guide
+§ 4.2.5, graph memory nodes). Not padded to 12 and 16, vLLM's way (`cudagraph_capture_sizes`): a chain padded with
+rows would need its cache cut back and its rows narrowed on every path, and each width recorded costs 20-40 ms idle.
+A/B `SWARMLLM_CHECK_GRAPH_WIDE=0` (all four parts keep 8 rows).
+
+**Measured** (RTX 3070 Laptop, live node stopped, the safety kit on, uptime 17 h, `~/swarmllm-gate/deep/t1b1130/wide523.sh`):
+- *Correctness*: `a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one` (chains of 12 and 16, trees of 16,
+  each three times) on Qwen3-1.7B Q8_0 and Qwen2.5-Coder-7B Q4_K_M: 6 launched, 0 refused, 3 graphs made and 3 updated
+  in place, worst logit difference 0 against op by op; red under the switch. The chain kernel test at 12 and 16 rows
+  (half cache on the tree kernel, f32 on flash, both causal) passes, and fails under the switch ("12 rows over 700 (F16
+  cache): on the tree kernel false"). The recurrent 16-row flow (Qwen3.5-0.8B) unchanged: 6 launched, 0 refused, 0.
+- *Speed*, `prefill_bench`'s width sweep at ~2,052 positions, min of 7 pairs, ABBA (on/off/off/on), ms a forward:
+
+  | model | 1 row | 8 rows | 12 rows off → on | 16 rows off → on |
+  |---|---|---|---|---|
+  | Qwen2.5-0.5B Q8_0 | 2.7-2.8 | 4.0 | 7.5-7.7 → 4.2-4.3 | 7.4-8.0 → 4.3 |
+  | Qwen2.5-1.5B Q8_0 | 6.1-6.2 | 7.0-7.2 | 11.4-11.5 → 8.2-8.4 | 11.7-11.9 → 8.6-8.7 |
+  | Qwen2.5-Coder-7B Q4_K_M | 14.1-14.5 | 16.9-17.0 | 21.6-21.7 → 18.8-18.9 | 22.0-22.1 → 19.2-19.3 |
+
+  A 16-row check now costs 1.07x an 8-row one on the 0.5B (1.86x before), 1.21x on the 1.5B, 1.14x on the 7B; the
+  recording took 0.6-1.2 s for 32 shapes (0.3-0.6 for 16).
+- *Replies* (the daemon on the card, n-gram guesses, temperature 0, one binary, ABBA, `wide523.sh` § 3): the 7B's code
+  copy checked 9.8 guesses a round on (256 drafted in 26 rounds), past the old 7. Where both arms wrote the same
+  reply, the 7B's code copy ran 296-304 tok/s against 271-287 and the 1.5B's level (449-485). Elsewhere the arms
+  wrote different replies — a 9-16 row chain now reads the tiled kernel, whose f32 queries flash rounds to half (#521's
+  near-ties) — so their speeds do not compare. One model a node, whole on the card (`replycheck523.sh`, scored by
+  `examples/score_against_reference.py`): the 7B's three replies identical in both arms, the code copy (809 prompt
+  tokens) rank 1 at all 220 tokens in each, written in 23 checks against 31 — 1.009 s against 1.140.
+- *What it does not fix*: a captured chain or tree's topology still changes with the context's depth, where the tree
+  kernel starts reading the context on flash (`decode_attn::past_runs`, `PAST_FLASH_FROM`); each width's first deep
+  check is refused once (two host copies) and rebuilt — 4-6 rebuilds and 2 refusals over the off arm's 16 replies, 6-8
+  and 4-5 on (FUTURE_WORK #524).
+
+**What a change must keep**: a dense wide capture only where every attention layer is tiled over the half cache; a
+shape's first forward uncaptured (MMQ's limit); every width a reply may meet named by the idle recording; the local
+guesser no wider than a graph carries.
 
 ## A tree level's rows are ranked on the card in two launches (2026-10-22, #134 (b))
 

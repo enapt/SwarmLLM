@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #524**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #525**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3987,48 +3987,26 @@ card holds most of the model (the 9B's 30.4 against 20.9). The
 per-round rule (`best_gamma_beside_a_step_per_round`) sets the block aside where a processor draft
 costs more than it writes — read its share there.
 
-#### #523 — A card checks 16 guesses on a small model at the cost of 32: past 8 rows a dense check is not captured
-`P3` · perf-local · **OPEN — measured, not built** — 2026-11-30
+#### #524 — A captured check's graph changes topology with the context's depth: each width rebuilt where flash starts reading the context
+`P3` · perf-local · **OPEN — measured, not built** — 2026-11-30 · found while measuring #523
 
-**Measured 2026-11-30.** Setup: `~/swarmllm-gate/deep/t1b1130/`, `prefill_bench` with `SWARM_BENCH_SPEC_WIDTHS`, each
-K-row forward paired with a 1-row one at the same cache depth (2,052), min of 7 pairs, RTX 3070 Laptop.
+The card's tree kernel reads a chain's or a tree's context on flash once rows × context × head width reaches
+`PAST_FLASH_FROM` (700,000; `decode_attn::past_runs`), so every captured width has TWO topologies, shallow and deep,
+and the crossing depth is per width (16 rows of d 128: ~512 positions; 8 rows: ~684). The idle recording runs at a
+20-position context, so it records the shallow one; the first deep check of each width is REFUSED once ("a
+host-to-device copy inside the capture", 2 copies: something the past-on-flash path makes on first use) and then
+REBUILT (`CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED`), and every switch between a short and a long conversation
+rebuilds that width again. Measured 2026-11-30 (`~/swarmllm-gate/deep/t1b1130/wide523.sh` § 3, Qwen2.5-Coder-1.5B
+Q8_0 and the 7B on the card, a ~800-position code prompt alternating with a ~30-position story, 8 replies a model):
+4-6 rebuilds and 2 refusals an arm with checks held to 8 rows, 6-8 and 4-5 with #523's 16. A 0.5B rebuilds in ~6 ms,
+a 7B check in 65-108 ms (#233).
 
-| Rows in one forward | 1 | 8 | 16 | 32 |
-|---|---|---|---|---|
-| Qwen2.5-0.5B Q8_0 | 2.7 ms | 3.9 ms (1.50x) | 7.6 ms (2.91x) | 7.8 ms (2.99x) |
-| Qwen2.5-Coder-7B Q4_K_M | 13.4-13.9 ms | 15.9-16.4 ms | 18.6-21.3 ms | 27.1-29.6 ms |
-
-The 7B has no step at 16 rows: 4-24 rows of a large Q4_K weight take `mul_mat_via_rows_tc`.
-
-**Traced the same night** (`deep/t1b1130/nsys523/`, nsys, checks of 8 rows against 16 at depth 516). Three things change
-at the 9th row:
-- **The forward is no longer captured.** `cuda_graph::MAX_POSITIONS` is 8, so the 16-row forwards launch kernel by
-  kernel. nsys's default graph tracing shows the 8-row run's captured forwards only as whole graphs: 484 weight-kernel
-  calls listed for its 20 forwards, against 2,016 for the 16-row run. On a model this small the card is bound by
-  submission count (`arch-inference.md`), so this is probably most of the step. The 7B is compute-bound and hides it.
-- **Every weight goes to MMQ's 16-row tile:** 40.2 ms over 2,016 calls, 20.0 µs each, against
-  `mul_mat_q8_0_rows_tc`'s 16.4 µs at 8 rows.
-- **Attention goes to flash** (20.7 ms, 504 calls, 41 µs each) in place of the tree kernel (9.7 µs at 8 rows);
-  `TREE_KERNEL_MOST_ROWS` is 8 too.
-
-**Who meets it.** A tree check of 9-16 guesses (`MAX_GUESSES_PER_CHECK` is 16) on a small Q8_0 model held on a card:
-Qwen3.5-0.8B, Qwen2.5-1.5B, Qwen3-1.7B. A 0.5B is mostly a drafter, and a drafter steps one row at a time.
-
-**Before building:**
-- capture first, and most of it is built. Since 2026-11-23, `SplitModel::wide_tree_may_be_captured` captures up to
-  `cuda_graph::MAX_TREE_POSITIONS` (16) rows, read through the tiled tree kernel over the half cache. MMQ's tile
-  limits are raised by each shape's uncaptured first forward. It does this only for a recurrent model's FLOWING tree;
-  "dense flows keep 8" (`docs/invariants/inference.md` § "A flowing forward of up to 16 rows is captured too": 9B,
-  16 rows, 37.5 → 35.0 ms). Extend it to a dense model's 9-16 row check, chain or tree. Its doc comment says why
-  that was not done: "a tree check that does not flow sizes its rows by price, so its widths are many". Each width is
-  a graph a reply may have to make. So either pad a check to 12 or 16 rows, which leaves two shapes, or record 9-16
-  while idle. The chain's 2-8 rows already reach the tree kernel through `layers::chain_visibility_on`, whose table
-  covers 8 rows; past 8 a chain needs the tiled kernel's own visibility. Have `model_worker::warm_check_widths` record those
-  widths. A/B at 12 and 16 rows on the 0.5B and the 1.5B;
-- then, if a step remains, the Q8_0 rows kernel at 9-16 rows (two passes of 8, or a 16-row tile).
-
-**Prior art.** llama.cpp draws the same line: MMVQ up to `MMVQ_MAX_BATCH_SIZE` (8, `ggml-cuda/mmvq.cuh`), MMQ above
-it (`ggml-cuda.cu`). It has no 9-16 row kernel either.
+**Before building:** make the topology independent of depth while captured — vLLM fixes FlashAttention's split count
+for CUDA-graph replays (`max_num_splits`) for exactly this reason — or key a graph by whether its context is read on
+flash (`StepShape` gains the flag, the recording records both, at 20 and at a context past the crossing), and make
+whatever the deep path uploads on first use before any capture (as `layers::chain_visibility_on`'s table is). Measure
+the tiled kernel alone against flash runs at 2-16 rows and 1-8K positions first: at 600-1,400 positions they were
+within ~10% either way (`tree_context_on_flash_timing`, 2026-10-22).
 
 #### #147 — Prompt reading on the card: the smaller items left after f16 accumulation
 `P3` · perf-local · **PARTIAL — 2026-11-29: the release read prompts ~15% slower than a local build (MMQ at sm_80 spilled; fixed in the build) — at parity with llama.cpp's flash prompt pass on a local build** — 2026-10-09 · history: archive row #147 and § "Prompt reading on the card (#147, 2026-09-29)"
@@ -9227,7 +9205,8 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-11-30** (#522, #521)
+**Closed 2026-11-30** (#523, #522, #521)
+- #523 — `P3` — **A card checked 16 guesses on a small model at the cost of 32: past 8 rows a dense check was not captured.** Fixed: `SplitModel::wide_check_may_be_captured` captures a dense model's check or tree of up to `cuda_graph::MAX_TREE_POSITIONS` (16) rows where every attention layer is tiled over the half cache and no layer has experts; a chain of 9-16 reads the tiled tree kernel through the 16-row chain table (`layers::chain_visibility_on`); the idle recording names chains and trees 1-16; the worker's own n-gram guesses check that wide (`LocalSpec`, `widest_captured_check`). Measured (RTX 3070 Laptop, `prefill_bench` at ~2,052 positions, ABBA): a 16-row check 7.4-8.0 → 4.3 ms on Qwen2.5-0.5B Q8_0, 11.7-11.9 → 8.6-8.7 on the 1.5B Q8_0, 22.0-22.1 → 19.2-19.3 on the 7B Q4_K_M; captured against op by op on Qwen3-1.7B Q8_0 and the 7B, worst logit difference 0, none refused. Prior art: vLLM captures every size in `cudagraph_capture_sizes` and pads up; llama.cpp captures any batch size keyed by shape; not padded here (a padded chain needs its cache cut back on every path). A/B `SWARMLLM_CHECK_GRAPH_WIDE=0`. Left: the graph's topology changes with the context's depth (#524). → `docs/invariants/inference.md` § "A dense check of 9-16 rows is captured"
 - #522 — `P3` — **A card that idled ~2 s read the next prompt ~20% slower: its clocks drop, in every program, and an agent's tool result comes back in that window.** Fixed: a local reply whose request offered tools holds the card's clocks `clock_hold::turn_hold_for` (3 s) from the moment its worker next goes idle — the reply's end on both the batched and the sequential path (`Hold::Turn`, read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate` on all four local paths) — never on battery (`clock_hold::on_mains_power`: systemd's `on_ac_power` rule over `/sys/class/power_supply`, Windows' `GetSystemPowerStatus`), paused beside our other card work and for heat as a split's hold is. Measured (`~/swarmllm-gate/deep/fr/turn_hold_1130.sh`, CUDA, one binary, held / `SWARMLLM_CARD_TURN_HOLD_MS=0` ABBA, Qwen2.5-Coder-7B whole on the RTX 3070 Laptop, a 1,929-token prompt with one tool offered, 4 asks a gap an arm): 0.3 s gap 0.80 s both; 2.5 s 0.796-0.805 held (1,680-1,710 MHz at the ask) against 0.815-1.035 (330-1,290 MHz); 4.5 s 0.852-0.888 (1,005-1,140 MHz) against 1.002-1.093 (210 MHz); 7 s 1.008-1.090 against 0.967-1.022 — an ask landing while the governor steps DOWN (P5 → P8) ramps ~0.3 s later than one at a card idle for seconds, so the hold moves that ~30-70 ms window from ~2-3 s after a reply to ~5-7 s. Power over the gap +4-5 W (4.5 s: 43.1-45.5 W against 38.7-42.0; 7 s: 36.4-38.3 against 31.7-33.5; idle 16.2), ~20-35 J a turn. A Llama 3.2 1B reply on the same card started 0.1 s into a hold: 206.6-229.3 tok/s held against 210.4-222.1 (one ~45 tok/s stall in each arm, the driver's); the hold paused 290-296 turns beside it. Holds logged 9-10 an arm held (`after_a_turn=true`), 0 off. Tests `an_agents_turn_holds_the_card_from_the_replys_end` (red with `Hold::Turn` planted out), `a_turn_holds_nothing_on_battery_or_when_switched_off`, `mains_power_is_read_as_systemd_reads_it`. Not held: a peer's whole-model hand-off — its prompt arrives rendered and nothing says its next turn comes back here. Prior art: Continuum (arXiv 2511.02230, vLLM) keeps a request's cache for a time-to-live after a reply that calls a tool; NVIDIA's locked clocks need administrator rights. → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks" (**And after an agent's turn**).
 - #521 — `P3` — **A plain 2-8 row check on a card read its attention through flash, one block a head and no split over the cache, where a tree check of the same rows read the tree kernel.** Fixed: a chain is a tree — `layers::chain_visibility_on` keeps one 8-row chain table a card (made outside any capture, gotcha #758; narrowed per call) and `run_attention_windowed` sends an offset-causal 2-8 row call with no window to `decode_attn::gqa_tree_attention_cuda` ahead of flash. RTX 3070, ABBA ×2, min of 4, ms a check at 2/4/8 rows: Qwen2.5-0.5B 2.7/3.0/3.5 against 3.3/3.4/3.9; Qwen2.5-Coder-7B level (14.8/14.8/15.6 against 14.8/14.9/15.7); decode level. Test `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally`; A/B `SWARMLLM_CHAIN_ATTN=flash`. Prior art: flash-decoding's split-KV for few-row queries (FlashAttention-2 `num_splits_heuristic`), FlashInfer's packed custom mask. → `docs/invariants/inference.md` § "A plain check of 2-8 rows reads its attention on the tree kernel".
 
