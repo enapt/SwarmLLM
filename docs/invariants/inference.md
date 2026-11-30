@@ -336,7 +336,14 @@ that this build reads now has an ARM kernel, one row and several, except Q2_K / 
 Baseline before these reach the Mac mini (`99aafc41`, Apple M4, 0.3.319, whole model on it, one request at
 a time through this node, `~/swarmllm-gate/deep/mac1130/mac_baseline.sh before`, 2026-11-29 18:54Z), median
 of 3, decode / ~540-token prompt tok/s: Qwen2.5-0.5B Q4_K_M 35.6 / 88.1, Qwen2.5-1.5B Q8_0 23.4 / 74.5,
-Llama 3.2 3B Q4_K_M 12.4 / 38.0. The same script with `after` once 0.3.320 reaches it is the measurement.
+Llama 3.2 3B Q4_K_M 12.4 / 38.0. **Measured on the M4 after 0.3.320 reached it** (the same script with `after`,
+2026-11-30 03:19-03:26Z, the peer reporting 0.3.320, the same route — the whole model handed to `99aafc41`), median of 3,
+decode (128 tokens) / ~540-token prompt tok/s: Qwen2.5-0.5B Q4_K_M **56.4 / 195.9** (1.59x / 2.22x), Qwen2.5-1.5B Q8_0
+**26.8 / 93.0** (1.15x / 1.25x), Llama 3.2 3B Q4_K_M **18.2 / 49.3** (1.47x / 1.30x). Decode is one row, so its gain is
+the one-instruction SDOT; the 0.5B's prompt gains most because 44% of its bytes are Q5_0, which ran candle's scalar
+loop before. Two sittings 8.5 h apart on a computer someone else owns — not an A/B inside one binary; the gains are
+far past the spread of 3 (0.5B decode 33.7-35.7 before, 52.6-57.0 after). gpt-oss-20b could not be read either time
+(no reachable holder of layers 12-23). Raw: `~/swarmllm-gate/deep/mac1130/{before,after}/`.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a

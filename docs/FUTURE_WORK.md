@@ -104,13 +104,16 @@ the top track (`docs/plans/large_model_splits.md`).
    Mac to verify on). That processor path gained one SDOT per 16 int8 products (it had been emulated)
    and Q4_K/Q6_K row kernels on 2026-11-29 (`docs/ARCHITECTURE.md` § "An Apple Silicon processor
    multiplies int8 with one instruction"), and on 2026-11-30 a Q8_0 row kernel and NEON kernels for every
-   32-value format and IQ4_XS (Q5_0, Q4_1, Q5_1, IQ4_NL, MXFP4 had run a scalar loop). Next there: the Mac
-   peer's served speed after v0.3.320 against its baseline (`docs/invariants/inference.md`, rerun
-   `deep/mac1130/mac_baseline.sh after`); then i8mm `SMMLA` 2×2 tiles for Q4_K/Q6_K/Q8_0 rows, as llama.cpp's
-   `arch/arm/quants.c` does for `nrc == 2` — checked at run time, since the macOS build's `apple-m1`
+   32-value format and IQ4_XS (Q5_0, Q4_1, Q5_1, IQ4_NL, MXFP4 had run a scalar loop). On the swarm's Mac
+   mini (`99aafc41`, an Apple M4 with 10 cores) 0.3.320 writes 1.15-1.59x and reads prompts 1.25-2.22x as fast as
+   0.3.319 (`docs/invariants/inference.md` § "ARM has Q4_K and Q6_K row kernels too"). Next there: i8mm `SMMLA`
+   2×2 tiles, as llama.cpp's `arch/arm/quants.c` does for `nrc == 2`, into `GgmlType::vec_dot_rows2` (the
+   two-column call `k_quants::matmul` already makes) — checked at run time, since the macOS build's `apple-m1`
    baseline lacks i8mm (M2 on has it) and CI's macOS runners are M1, so QEMU `-cpu max` is its only test bench.
-   The swarm's Mac mini (`99aafc41`) reports an Apple M4 with 10 cores (peer list, 2026-11-30): it has i8mm, and
-   SME, which llama.cpp reaches through KleidiAI.
+   `smmla` written as `asm!` assembles on that baseline inside `#[target_feature(enable = "i8mm")]` (checked
+   2026-11-30). Q4_K first: its kernel turns every group into an integer before any float, so the tile can
+   give the same bits; Q8_0's kernels add lanes as floats across blocks, so Q8_0 needs that changed first.
+   The M4 also has SME, which llama.cpp reaches through KleidiAI (no K-quant kernels there).
 4. **#220** — WATCH: a worker's card faulted once (illegal memory access, 2026-10-04) and the driver
    took 14 minutes to reset; the kernel is still unknown. Every planned run is done (memcheck clean
    over ~27 min on two boots, FECS shown with no SwarmLLM code at 48 h, the drafter-in-one-process

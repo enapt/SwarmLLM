@@ -3248,6 +3248,10 @@ The one-row kernel is that pass at one row; Q4_0's one-row answer keeps its bits
 `SWARMLLM_QDOT_32=scalar` is the A/B, as on x86. → `docs/invariants/inference.md` § "ARM has Q4_K and Q6_K
 row kernels too".
 
+**On the swarm's Mac mini (an Apple M4), 0.3.320 against 0.3.319 (2026-11-30):** writing 1.15-1.59x as fast and
+reading a prompt 1.25-2.22x (Qwen2.5 0.5B Q4_K_M, 1.5B Q8_0, Llama 3.2 3B Q4_K_M; the figures are in the
+invariants section above).
+
 ### MXFP4 is read, on the processor and on a card (2026-11-02)
 
 `vendor/candle/candle-core/src/quantized/k_quants.rs::BlockMxfp4` adds GGML type 39,
