@@ -4008,6 +4008,16 @@ whatever the deep path uploads on first use before any capture (as `layers::chai
 the tiled kernel alone against flash runs at 2-16 rows and 1-8K positions first: at 600-1,400 positions they were
 within ~10% either way (`tree_context_on_flash_timing`, 2026-10-22).
 
+**At the release gate's card prompt the rebuilds cost nothing measurable (2026-11-30, after v0.3.321).** The gate's
+card decode read 0.96x for v0.3.321 (every sample under v0.3.320's), so #523 was A/B'd inside the published binary
+(`SWARMLLM_CHECK_GRAPH_WIDE=0` as the other arm; `~/swarmllm-gate/v0.3.321-alpha-wideab-card-1035/`, the gate's
+Qwen2.5-Coder-7B prompt of ~1,815 positions, 5 replies an arm, off/on/on/off). Refused group updates
+(`TOPOLOGY_CHANGED`, a group 40 → 44 kernels and 35 → 41 allocations) follow the switch, 28 an off arm against 70-84
+an on arm, all inside the replies, though the guessing is identical (96 rounds, 130 drafted, 34 accepted a reply, so
+checks of ~1-4 rows). Decode does not follow it: off 81.2 and 79.1, on 79.2 and 79.0 tokens a second; the first slot
+ran fastest, so the gate's 0.96x was its middle slots (gotcha #1086), not #523. Why the wider recording multiplies
+rebuilds of short checks is not established; a fix of the topology removes both.
+
 #### #147 — Prompt reading on the card: the smaller items left after f16 accumulation
 `P3` · perf-local · **PARTIAL — 2026-11-29: the release read prompts ~15% slower than a local build (MMQ at sm_80 spilled; fixed in the build) — at parity with llama.cpp's flash prompt pass on a local build** — 2026-10-09 · history: archive row #147 and § "Prompt reading on the card (#147, 2026-09-29)"
 
