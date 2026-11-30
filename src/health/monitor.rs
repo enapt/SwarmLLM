@@ -533,6 +533,11 @@ fn capability_news(
     if let (Some(n), Some(s)) = (now.card_room_mb.as_mut(), sent.card_room_mb) {
         hold(n, s, CAPABILITY_MEMORY_DEADBAND_MB);
     }
+    // And the card's budget for runs of parts: a few MB less held by another
+    // program is not news.
+    if let (Some(n), Some(s)) = (now.card_budget_mb.as_mut(), sent.card_budget_mb) {
+        hold(n, s, CAPABILITY_MEMORY_DEADBAND_MB);
+    }
     if let (Some(n), Some(s)) = (now.gpu.as_mut(), sent.gpu.as_ref()) {
         hold(
             &mut n.vram_available_mb,
@@ -1742,6 +1747,13 @@ impl HealthMonitor {
             // so a peer prices a range this node must load as its spawn will
             // (#483 (b) D1) — the driver's free figure keeps the reserve in.
             card_room_mb: crate::model::auto_manage::vram::node_card_room_mb(
+                &self.shared_state,
+                card_free_read,
+            ),
+            // And the most its models may hold of the card, the least other
+            // programs held lately taken off: what a run of parts kept for
+            // this card is sized by (card ranges, chains).
+            card_budget_mb: crate::model::auto_manage::vram::node_card_budget_mb(
                 &self.shared_state,
                 card_free_read,
             ),
@@ -3579,6 +3591,7 @@ pub(crate) mod tests {
             model_memory_ceiling_mb: Some(24_000),
             machine_room_beside_card_mb: None,
             card_room_mb: None,
+            card_budget_mb: None,
             processor_tokens_per_sec_7b: None,
         }
     }

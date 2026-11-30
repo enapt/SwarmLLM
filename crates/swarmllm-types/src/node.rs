@@ -1008,6 +1008,32 @@ pub struct NodeCapability {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_room_mb: Option<u64>,
 
+    /// On a node whose models go to a graphics card: the card memory its
+    /// models may hold at most, in MB — its card budget for the swarm's work
+    /// (the reserve its contribution level keeps back taken off) with the
+    /// LEAST that other programs held on the card over the last hours, and
+    /// nothing taken off for its own models. What a planner sizes a run of
+    /// parts kept for this card by (`near_chain::Devices::of`): where
+    /// [`Self::card_room_mb`] is the room for a load NOW, this is the most a
+    /// card can be given across loads, steady while a game holds the card for
+    /// an hour.
+    ///
+    /// Without it card ranges were sized by `gpu.vram_total_mb`: a 12 GB card
+    /// was planned 44 layers of Qwen3.8-27B where its load placed 32 with
+    /// 9,840 MB free (2026-11-30), and an 8 GB card with a 6,676 MB budget 30
+    /// where ~24 fit — the rest of each run sat on disk or on a processor.
+    /// Prior art: Kubernetes' node Allocatable (capacity less kube-reserved,
+    /// system-reserved and the eviction threshold, published by the node and
+    /// never over-subscribed by the scheduler, apart from what pods request
+    /// now — `card_room_mb`'s part); Petals sizes a server's blocks from its
+    /// accelerator's memory (`_choose_num_blocks`); a capacity is read at its
+    /// best (`GoodputEstimator` keeps a maximum).
+    ///
+    /// `None` from a node without a card, from one whose card budget cannot be
+    /// read, and from an older node: then `gpu.vram_total_mb`, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_budget_mb: Option<u64>,
+
     /// This node's PROCESSOR speed, in the units of `est_tokens_per_sec_7b` —
     /// which on a card node is the card's. What a layer planned into
     /// [`Self::machine_room_beside_card_mb`] runs at. Stated beside that field

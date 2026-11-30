@@ -1757,6 +1757,68 @@ pub fn node_card_room_mb(shared: &crate::daemon::SharedState, free_mb: Option<u6
     Some(budget.saturating_sub(shared.model_process_pool.vram_committed_mb()))
 }
 
+/// How long the least other programs held on the card stands for
+/// [`node_card_budget_mb`]: an evening's game does not shrink the runs
+/// planned for the card, and a program that now holds more for good is
+/// believed within this.
+const OTHER_PROGRAMS_LOW_FOR: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// The least other programs held on the card within `window` of `now`, given
+/// the last such reading (`prev`, with when it was taken) and the reading now:
+/// a lower or equal reading, or one after the last has stood `window`, replaces it.
+fn least_lately(
+    prev: Option<(u64, std::time::Instant)>,
+    reading: u64,
+    now: std::time::Instant,
+    window: std::time::Duration,
+) -> (u64, std::time::Instant) {
+    match prev {
+        Some((least, at)) if reading > least && now.saturating_duration_since(at) < window => {
+            (least, at)
+        }
+        _ => (reading, now),
+    }
+}
+
+/// The figure behind `NodeCapability::card_budget_mb`: on a node whose models
+/// go to a card, the most of it they may hold — the spawn's card budget
+/// ([`vram_budget_given_free`]'s arithmetic, the contribution reserve kept
+/// back) with the least other programs held on the card over the last
+/// [`OTHER_PROGRAMS_LOW_FOR`], nothing taken off for this node's own models.
+/// What card ranges and chains size this card's run of parts by
+/// (`near_chain::Devices::of`); a capacity read at its best, as
+/// `GoodputEstimator` reads a link (Kubernetes' node Allocatable is the same
+/// split from `card_room_mb`'s "room now"). `None` without a card in use or a
+/// reading.
+pub fn node_card_budget_mb(
+    shared: &crate::daemon::SharedState,
+    free_mb: Option<u64>,
+) -> Option<u64> {
+    static LOW: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+    if !models_go_to_the_card(shared) {
+        return None;
+    }
+    let gpu_total = shared.gpu_info.as_ref()?.vram_total_mb;
+    let others_now = gpu_total
+        .saturating_sub(free_mb?)
+        .saturating_sub(shared.model_process_pool.vram_committed_mb());
+    let others = {
+        let mut low = LOW.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = least_lately(
+            *low,
+            others_now,
+            std::time::Instant::now(),
+            OTHER_PROGRAMS_LOW_FOR,
+        );
+        *low = Some(kept);
+        kept.0
+    };
+    shared
+        .cfg()
+        .resources
+        .inference_vram_budget_mb(gpu_total, Some(others), shared.contribution())
+}
+
 pub fn compute_vram_budget(shared: &crate::daemon::SharedState) -> Option<u64> {
     vram_budget_given_free(shared, query_gpu_vram_free_mb())
 }
@@ -1880,6 +1942,28 @@ pub fn ram_budget_now(shared: &crate::daemon::SharedState) -> Option<RamBudget> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The card budget a run is sized by reads the LEAST other programs held
+    /// lately: a higher reading inside the window keeps the low, a lower one
+    /// replaces it at once, and after the window the reading now stands —
+    /// a program that holds more for good is believed within six hours.
+    #[test]
+    fn the_card_budget_reads_the_least_other_programs_held_lately() {
+        let t0 = std::time::Instant::now();
+        let hour = std::time::Duration::from_secs(3600);
+        let w = OTHER_PROGRAMS_LOW_FOR;
+        assert_eq!(least_lately(None, 900, t0, w), (900, t0));
+        let low = least_lately(Some((900, t0)), 2_400, t0 + hour, w);
+        assert_eq!(low, (900, t0), "a game's hour does not shrink the card");
+        let lower = least_lately(Some(low), 700, t0 + 2 * hour, w);
+        assert_eq!(lower, (700, t0 + 2 * hour), "a lower reading replaces it");
+        let later = least_lately(Some(lower), 1_500, t0 + 9 * hour, w);
+        assert_eq!(
+            later,
+            (1_500, t0 + 9 * hour),
+            "after the window, the reading now"
+        );
+    }
 
     /// **A card node's ceiling is its card plus the swarm's RAM cap** (#344):
     /// a peer's request is admitted against `RamBudget::cap_mb`, so room past it

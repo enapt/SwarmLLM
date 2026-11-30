@@ -5165,8 +5165,13 @@ trade between processor layers and extra hops is ours.
 **The rule** (`near_chain::plan_chain`, `Planner::{compute_us, hop_into_us}`, `Devices::of`,
 `worth_moving`; the hop, the segment allowance and the move bar as amended by #318 below).
 Each machine's devices come from what it advertises: a card where its models run on one
-(`models_run_on_card`), holding `layers_that_fit(gpu.vram_total_mb)` on the model's CARD curve
-(the same card figure its ceiling counts), the card's layers the first of any run it is given as
+(`models_run_on_card`), holding `layers_that_fit(card_budget_mb)` on the model's CARD curve
+(`NodeCapability::card_budget_mb`, 2026-11-30: the spawn's card budget with the LEAST other programs
+held over 6 h, never above the card; `gpu.vram_total_mb` from an older machine — by total memory a
+12 GB card was planned 44 layers of Qwen3.8-27B where its load placed 32 at 9,840 MB free, an 8 GB
+card with a 6,676 MB budget 30 where ~24 fit; Kubernetes' node Allocatable, apart from
+`card_room_mb`'s room now; test `a_cards_run_is_sized_by_its_budget_not_its_whole_memory`, red on the
+total), the card's layers the first of any run it is given as
 the loader places them; card layers at `est_tokens_per_sec_7b`, the rest at
 `processor_tokens_per_sec_7b` (a machine without a card: every layer at its stated speed), each
 converted by `scheduler::stated_layer_ms` — the routers' own `prior_ms_per_layer` arithmetic,

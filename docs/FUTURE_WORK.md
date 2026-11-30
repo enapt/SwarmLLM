@@ -1048,6 +1048,20 @@ Prior art: Petals' servers are pointed at a model by their operator, so it has n
 taken: the replica target stays `shed_target_replicas`. **Residual (6)**: when a card's disk cannot take a run of
 every model the cards should split, the first plans to fetch keep their runs (`KEPT_IN_CARD_RUN`) and later ones
 lapse and pass the card over. There is no ranking across models by how much each is used.
+**Verified on the live node the same day** (main `3cb31f32e` as the live node from 16:18Z): within 4 min it fetched
+the headers of four models nobody asked it for (Gemma 3 4B, Llama 3.1 8B, two Qwen2.5-0.5B builds) and planned card
+runs for eleven models across its card, AU and BE, among them Qwen3.8-27B as an all-card cover (here 0-30, AU 18-62,
+BE 43-64, every layer on a card) and Llama 3.3 70B as far as three cards reach (least 0).
+**A card's run is sized by its budget, not its whole memory (2026-11-30).** Those runs were too wide: a card was
+sized by `gpu.vram_total_mb`, so this 8 GB card (6,676 MB budget) was planned 30 of the 27B's layers where ~24 fit,
+and AU's 12 GB card 44 where its load placed 32 with 9,840 MB free — the rest of a run sat on disk, or ran on a
+processor (tonight's A/B lost its far card that way). A card node now advertises `NodeCapability::card_budget_mb`
+(the spawn's budget with the least other programs held on the card over 6 h, `vram::node_card_budget_mb`), and
+`near_chain::Devices::of` sizes card ranges and chains by it (an older node: its total, as before). Prior art:
+Kubernetes' node Allocatable (capacity less the system's and kubelet's reserves, published by the node and never
+over-subscribed by the scheduler, kept apart from what pods request now — here `card_room_mb`); a capacity read at its
+best (`GoodputEstimator`). Tests `a_cards_run_is_sized_by_its_budget_not_its_whole_memory` (red on the total) and
+`the_card_budget_reads_the_least_other_programs_held_lately`.
 
 **Residual**: (1) a SETTLED run is never moved, so a layout that started badly (three cards at the
 start) stays until a run is given back — Petals' rebalance with its 0.75 hysteresis and a cooldown

@@ -2227,6 +2227,7 @@ fn slow_peer_capability(node: &NodeId) -> crate::types::NodeCapability {
         model_memory_ceiling_mb: None,
         machine_room_beside_card_mb: None,
         card_room_mb: None,
+        card_budget_mb: None,
         processor_tokens_per_sec_7b: None,
     }
 }
@@ -4868,6 +4869,7 @@ fn capability_with_gpu(free_mb: Option<u64>) -> crate::types::NodeCapability {
         model_memory_ceiling_mb: None,
         machine_room_beside_card_mb: None,
         card_room_mb: None,
+        card_budget_mb: None,
         processor_tokens_per_sec_7b: None,
     }
 }

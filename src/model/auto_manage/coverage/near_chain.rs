@@ -393,8 +393,9 @@ pub(super) struct Devices {
 
 impl Devices {
     /// From what a machine advertises: a card only where its models run on
-    /// it (`NodeCapability::models_run_on_card`), holding what the card's
-    /// memory takes on the model's card curve; the card at its stated speed
+    /// it (`NodeCapability::models_run_on_card`), holding what its models may
+    /// have of the card (`NodeCapability::card_budget_mb`, its whole memory
+    /// from an older machine) takes on the model's card curve; the card at its stated speed
     /// (`est_tokens_per_sec_7b`), its processor at the speed it states beside
     /// the card (`processor_tokens_per_sec_7b`), or — a machine without a card
     /// — at its stated speed. Each at `scheduler::stated_layer_ms`, the
@@ -428,7 +429,8 @@ impl Devices {
             .zip(card_curve)
             .and_then(|(gpu, (fixed_mb, per_layer_mb))| {
                 crate::inference::process_pool::layers_that_fit(
-                    gpu.vram_total_mb,
+                    c.card_budget_mb
+                        .map_or(gpu.vram_total_mb, |b| b.min(gpu.vram_total_mb)),
                     fixed_mb,
                     per_layer_mb,
                 )
@@ -2953,5 +2955,41 @@ mod tests {
         assert!(run.len() <= 3, "a 12-layer card: {run:?}");
         s.manager.forget_card_ranges();
         assert_eq!(s.offered(), run);
+    }
+
+    /// A card's run is sized by what its models may hold of it
+    /// (`card_budget_mb`), not by its whole memory: an 8 GB card with a
+    /// 6,676 MB budget was planned 30 layers of the 27B where ~24 fit
+    /// (2026-11-30). An older machine, stating no budget, keeps its whole
+    /// memory; a budget above the card is never believed.
+    #[test]
+    fn a_cards_run_is_sized_by_its_budget_not_its_whole_memory() {
+        let card = |total: u64, budget: Option<u64>| {
+            let mut c = capability(None, 100_000);
+            c.gpu = Some(crate::types::GpuInfo {
+                name: "card".to_string(),
+                vram_total_mb: total,
+                vram_available_mb: total,
+                compute_capability: None,
+                memory_bandwidth_gbps: 0.0,
+            });
+            c.card_budget_mb = budget;
+            super::Devices::of(&c, 64, Some(CURVE), 1.0).card
+        };
+        assert_eq!(
+            card(ceiling_for(30), None),
+            Some(30),
+            "no budget stated: the whole card"
+        );
+        assert_eq!(
+            card(ceiling_for(30), Some(ceiling_for(24))),
+            Some(24),
+            "the budget sizes the run"
+        );
+        assert_eq!(
+            card(ceiling_for(30), Some(ceiling_for(40))),
+            Some(30),
+            "never more than the card"
+        );
     }
 }
