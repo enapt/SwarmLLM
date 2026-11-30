@@ -362,8 +362,14 @@ binary): the exactness tests pass under `-cpu max` (i8mm, the new kernel) and `c
 helper inlined, no symbol); `{s0, s1, s0, s1}` planted for the scale lanes fails
 `multi_row_kernels_are_bit_identical_to_the_per_row_ordering` under `max` (Q4_K m=2: 96/192 differ) and
 passes on `cortex-a76`, so the test reaches the kernel. CI's macOS runners are M1 (no i8mm): there the
-fallback runs. Not timed on an ARM machine — the M4 peer's served speed after the release
-(`mac_baseline.sh`) is the measurement; `SWARMLLM_QMATMUL_COLS=1` is the A/B inside one binary.
+fallback runs. `SWARMLLM_QMATMUL_COLS=1` is the A/B inside one binary. **Timed on the M4 peer after
+v0.3.321 updated it** (`99aafc41`, served through this node, `mac_baseline.sh after321` against `after` = v0.3.320 on
+the same Mac, 2026-11-30 10:56-11:02Z, 3 prompts of ~540 tokens each, median): prompt reading on Llama 3.2 3B
+Q4_K_M 49.3 → 70.0 tokens a second (first token 10.9 → 7.9 s), Qwen2.5-0.5B Q4_K_M 195.9 → 207.3 (a small
+model's prompt is less its products), Qwen2.5-1.5B Q8_0 (no tile; the control) 93.0 → 89.7. Decode is a one-row
+step the tile never reaches: a first sitting read 0.5B 56.4 → 54.2, 1.5B 26.8 → 21.8, 3B 18.2 → 16.4, and a second
+(5 replies, 11:03-11:06Z) 1.5B 24.7 (16.4-26.7) against 26.8 (24.5-28.7) and 3B 17.7 (14.7-18.5) against 18.2
+(16.2-18.7) — the Mac's own spread between sittings (it is a live peer; its load is not reported), so level.
 **Q6_K the same way, the same day** — `neon::vec_dot_rows2_q6k_q8k`, llama.cpp's `ggml_vec_dot_q6_K_q8_K`
 `nrc == 2` shape (two SMMLAs a 16-value group, `{s0, s0, s1, s1}` on the tile). Its one-row kernel is all
 ints until one float step a superblock — `sum += (d_all · y.d) · (isum − 32 · isum_mins)` — so the tile
