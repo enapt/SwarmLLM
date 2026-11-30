@@ -1484,6 +1484,109 @@ fn a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one() {
     eprintln!("captured wide checks: worst logit difference {worst_of_all}");
 }
 
+/// #524: a check of 16 rows reads a short context on the tiled kernel alone
+/// and a long one on flash too (`decode_attn::past_runs`, past
+/// `PAST_FLASH_FROM`) — two graph topologies of one width. A group keeps a
+/// graph of each (`cuda_graph::topologies_a_group`), so checks that alternate
+/// between a short conversation and a long one are updated in place once both
+/// are made, where one graph a group was rebuilt at every switch. Red under
+/// `SWARMLLM_GRAPH_TOPOLOGIES=1`; vacuous unless the long checks read flash,
+/// which it asserts.
+///
+/// Needs a dense file and a card:
+/// `SWARMLLM_CHECK_TEST_GGUF=…/qwen2.5-0.5b-instruct-q8_0.gguf cargo test --release --features cuda --lib
+/// crosses_the_flash_depth_line -- --ignored --nocapture --test-threads=1`.
+#[cfg(feature = "candle-cuda")]
+#[test]
+#[ignore = "needs a dense GGUF in SWARMLLM_CHECK_TEST_GGUF and a card"]
+fn a_check_that_crosses_the_flash_depth_line_updates_both_of_its_graphs() {
+    use crate::inference::cuda_graph::{DecodeGraphSlot, MAX_TREE_POSITIONS};
+    let Ok(path) = std::env::var("SWARMLLM_CHECK_TEST_GGUF") else {
+        eprintln!("SKIPPED flash depth line: SWARMLLM_CHECK_TEST_GGUF not set");
+        return;
+    };
+    let mut model =
+        SplitModel::load_from_gguf(std::path::Path::new(&path), 0, 999, true, true, false)
+            .expect("load the file");
+    if !model.device.is_cuda() {
+        eprintln!("SKIPPED flash depth line: the model is not on a card");
+        return;
+    }
+    assert_eq!(
+        model.widest_captured_check(),
+        MAX_TREE_POSITIONS,
+        "the dense file's wide checks are not captured (SWARMLLM_CHECK_GRAPH_WIDE=0?)"
+    );
+    let token = |i: usize| (i * 37 % 900 + 11) as u32;
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+    model.decode_graph = DecodeGraphSlot::Unchecked;
+    let _ = model.widths_to_record();
+    model.set_recording_widths(true);
+    // A short conversation and one ~1,100 positions deep: 16 rows of a
+    // 0.5B's 64-wide heads cross the line at ~684.
+    let mut at = Vec::new();
+    for (rid, len) in [("short", 20usize), ("long", 1_100)] {
+        let ids: Vec<u32> = (0..len).map(|i| token(i + 3)).collect();
+        let prompt = model.tensor_from_ids(&ids).unwrap();
+        model.forward(&prompt, 0, &kv, rid).unwrap();
+        let step = model.tensor_from_ids(&[token(len)]).unwrap();
+        model.forward(&step, len, &kv, rid).unwrap();
+        at.push((rid, len + 1));
+    }
+    // A rejected check of 16, cut back to its first position as a reply cuts
+    // one, in each conversation by turns.
+    let check = |model: &mut SplitModel, rid: &str, pos: &mut usize| {
+        let ids: Vec<u32> = (0..MAX_TREE_POSITIONS).map(|i| token(*pos + i)).collect();
+        let input = model.tensor_from_ids(&ids).unwrap();
+        model
+            .forward_verify_all_positions(&input, *pos, &kv, rid)
+            .unwrap();
+        kv.truncate_request_to(model.kv_model_key(), rid, *pos + 1)
+            .unwrap();
+        *pos += 1;
+    };
+    let made_after = |model: &SplitModel| match &model.decode_graph {
+        DecodeGraphSlot::On(graph) => graph.made_and_updated(),
+        _ => panic!("the card model's checks were not to be captured"),
+    };
+    // Two turns each make both graphs (a conversation's first check may
+    // grow its cache and run uncaptured; a topology's first capture may be
+    // refused once); the six after them must only update.
+    let flash_before = crate::inference::decode_attn::past_on_flash_calls();
+    for _ in 0..2 {
+        for (rid, pos) in &mut at {
+            check(&mut model, *rid, pos);
+        }
+    }
+    let (made_warm, updated_warm) = made_after(&model);
+    for _ in 0..6 {
+        for (rid, pos) in &mut at {
+            check(&mut model, *rid, pos);
+        }
+    }
+    model.set_recording_widths(false);
+    let (made, updated) = made_after(&model);
+    let on_flash = crate::inference::decode_attn::past_on_flash_calls() - flash_before;
+    eprintln!(
+        "flash depth line: {made_warm} made / {updated_warm} updated after two turns, \
+         {made} / {updated} after eight; {on_flash} attention calls read the context on flash"
+    );
+    assert!(
+        on_flash > 0,
+        "no check read its context on flash — the long conversation never crossed the line"
+    );
+    assert!(
+        updated >= updated_warm + 10,
+        "the alternating checks were not updated in place ({updated_warm} → {updated})"
+    );
+    assert_eq!(
+        made,
+        made_warm,
+        "an alternating check rebuilt its graph: {} made after both topologies were",
+        made - made_warm
+    );
+}
+
 /// What a flowing level of a recurrent drafter costs on the card captured
 /// against op by op, over a flow long enough to fill its store several times:
 /// eight lines of 8-row levels, the walk one row down a line each level, as a

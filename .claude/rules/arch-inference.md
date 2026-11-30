@@ -96,9 +96,9 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 ## A decode step goes to the card as CUDA graphs — ON by default since 2026-09-30
 
-`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (make it before, `executor::Prepared`), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`.
+`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (make it before, `executor::Prepared`), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A layer group keeps a graph per capture topology (`cuda_graph::cuda::GroupGraphs`, #524); A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`.
 
-→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", § "A graph pays only when it is updated" and § "A rest is weighed on the card's timeline, and a step's ids are one type", § "Qwen 3.5's decode steps are captured too", § "A mixture-of-experts layer stacked on the card is captured too"
+→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", § "A graph pays only when it is updated", § "A layer group keeps a graph per topology its captures have had" and § "A rest is weighed on the card's timeline, and a step's ids are one type", § "Qwen 3.5's decode steps are captured too", § "A mixture-of-experts layer stacked on the card is captured too"
 
 ## A head width reaches the card only after the flash kernel is checked at it (2026-10-16)
 

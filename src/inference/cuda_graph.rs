@@ -301,6 +301,22 @@ pub(crate) fn record_widths_ahead() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_CUDA_GRAPH_WARM").as_deref() != Ok("0"))
 }
 
+/// How many graphs of different topologies one layer group of one
+/// [`StepShape`] keeps (`cuda::GroupGraphs`, #524): 2, a check's context read
+/// by the tiled kernel and one read on flash past `decode_attn`'s depth line.
+/// `SWARMLLM_GRAPH_TOPOLOGIES=1` keeps one, rebuilt at every switch, as before
+/// — the A/B inside one binary; at most 4. Read once.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn topologies_a_group() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::env::var("SWARMLLM_GRAPH_TOPOLOGIES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(2, |n| n.clamp(1, 4))
+    })
+}
+
 /// The A/B of [`DecodeGraph::may_make_graph`]: `SWARMLLM_CUDA_GRAPH_MADE=in-replies`
 /// lets a reply make a shape's graph before the idle recording has, as before
 /// FUTURE_WORK #357 (d).
@@ -611,14 +627,16 @@ struct Stats {
 /// and what the caller needs to decide whether a step may be captured.
 #[derive(Default)]
 pub(crate) struct DecodeGraph {
-    /// One instantiated graph per layer GROUP ([`group_layers`]), per
+    /// The instantiated graphs of each layer GROUP ([`group_layers`]), per
     /// [`StepShape`]: the same group covers the same layers every token, so
     /// each updates in place. Keyed by the shape because a speculative check
     /// of 3 runs other kernels than a step of 1, and a tree level of 8 other
     /// kernels than a chain check of 8 — one shared graph would be rebuilt
-    /// every time a round alternated between them.
+    /// every time a round alternated between them. A group keeps up to
+    /// [`topologies_a_group`] graphs, one a TOPOLOGY its captures have had
+    /// (`cuda::GroupGraphs`, #524).
     #[cfg(feature = "candle-cuda")]
-    execs: HashMap<StepShape, Vec<Option<cuda::Exec>>>,
+    execs: HashMap<StepShape, Vec<cuda::GroupGraphs>>,
     /// Where the residual stream crosses from one group's graph to the next,
     /// per number of positions: made OUTSIDE every capture and reused every
     /// token (two, alternating, so a group never writes the buffer its own
@@ -738,9 +756,9 @@ impl DecodeGraph {
     pub(crate) fn has_graph(&self, shape: StepShape) -> bool {
         #[cfg(feature = "candle-cuda")]
         {
-            self.execs
-                .get(&shape)
-                .is_some_and(|groups| !groups.is_empty() && groups.iter().all(Option::is_some))
+            self.execs.get(&shape).is_some_and(|groups| {
+                !groups.is_empty() && groups.iter().all(|kept| !kept.is_empty())
+            })
         }
         #[cfg(not(feature = "candle-cuda"))]
         {
@@ -1219,7 +1237,46 @@ mod cuda {
     pub(super) struct Exec {
         raw: sys::CUgraphExec,
         census: String,
+        /// The captured graph's [`topology_of`]: which kept graph a later
+        /// capture of the group is an update of.
+        topology: Topology,
         launches: Option<Launches>,
+    }
+
+    /// One layer group's graphs, the last launched first: one per TOPOLOGY
+    /// the group's captures have had, at most [`super::topologies_a_group`]
+    /// (#524). A check's attention reads its context on flash once rows ×
+    /// context × head width passes `decode_attn::PAST_FLASH_FROM`, so the same
+    /// width captures 1 kernel a layer below that depth and 3 (and two
+    /// buffers) past it — a graph the driver will not update across the line
+    /// (`CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED`). With one graph a group,
+    /// every switch between a short conversation and a long one rebuilt each
+    /// width it checked at (a 7B check 65-108 ms, #233): 70-84 rebuilds in 5
+    /// replies at the release gate's prompt. A capture is matched to the kept
+    /// graph of its own topology and updated in place; only a topology no kept
+    /// graph has is instantiated, and past the cap the oldest goes.
+    ///
+    /// Prior art: llama.cpp (`ggml-cuda/common.cuh`, llama-cpp-sys-2 0.1.158)
+    /// keeps a MAP of CUDA graphs a context, keyed by the computation (its
+    /// first node), evicting one unused for 10 s; vLLM instead keeps one
+    /// topology by fixing FlashAttention's split count under graphs
+    /// (`max_num_splits`). Ours keys by what the capture recorded, so no caller
+    /// has to predict the depth at which each layer's reader changes.
+    pub(super) type GroupGraphs = Vec<Exec>;
+
+    /// A captured graph's node count — what tells two captures of a group
+    /// apart cheaply: one call, no node walk (the depth line adds 2 kernels and
+    /// 2 allocations a layer, 40 → 44 kernels a group on the 7B). Two
+    /// topologies of one count are told apart by the update's own refusal,
+    /// which rebuilds as before. (The edge count's call is not bound for every
+    /// CUDA version cudarc builds against.)
+    type Topology = usize;
+
+    fn topology_of(graph: sys::CUgraph) -> Topology {
+        let mut nodes = 0usize;
+        // SAFETY: a live graph; a null array asks for the count alone.
+        let _ = unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut nodes) };
+        nodes
     }
 
     // SAFETY: a graph exec may be used from any thread with the context bound,
@@ -1838,7 +1895,7 @@ mod cuda {
     /// left capturing refuses everything after.
     pub(crate) struct Session<'a> {
         dev: &'a candle_core::CudaDevice,
-        execs: &'a mut Vec<Option<Exec>>,
+        execs: &'a mut Vec<GroupGraphs>,
         group: usize,
         copies_before: u64,
         capturing: bool,
@@ -1911,17 +1968,27 @@ mod cuda {
                 return Err(refused("a CUDA call failed inside the capture", e));
             }
             if self.execs.len() <= self.group {
-                self.execs.resize_with(self.group + 1, || None);
+                self.execs.resize_with(self.group + 1, Vec::new);
             }
-            let slot = &mut self.execs[self.group];
+            let kept = &mut self.execs[self.group];
+            // The kept graph of this capture's topology to the front: it is
+            // the one updated and launched (#524).
+            let topology = topology_of(graph.0);
+            if let Some(i) = kept.iter().position(|x| x.topology == topology) {
+                kept[..=i].rotate_right(1);
+            }
+            let matched = kept.first().is_some_and(|x| x.topology == topology);
             let launches = param_diff_on().then(|| launches_of(graph.0)).flatten();
-            if let (Some(now), Some(before)) =
-                (&launches, slot.as_ref().and_then(|x| x.launches.as_ref()))
-            {
+            if let (Some(now), Some(before)) = (
+                &launches,
+                kept.first()
+                    .filter(|_| matched)
+                    .and_then(|x| x.launches.as_ref()),
+            ) {
                 note_moved(before, now);
             }
             let began = std::time::Instant::now();
-            let updated = slot.as_ref().is_some_and(|x| {
+            let updated = kept.first().filter(|_| matched).is_some_and(|x| {
                 // SAFETY: zeroed is a valid bit pattern for this plain C
                 // struct, and the driver writes it before returning.
                 let mut info: sys::CUgraphExecUpdateResultInfo = unsafe { std::mem::zeroed() };
@@ -1943,32 +2010,53 @@ mod cuda {
                 }
             });
             if !updated {
-                // A refused update leaves the old graph in an unspecified
-                // state: replace it, as llama.cpp does.
-                *slot = None;
+                if matched {
+                    // A refused update leaves the old graph in an unspecified
+                    // state: replace it, as llama.cpp does.
+                    kept.remove(0);
+                } else if !kept.is_empty() && kept.len() >= super::topologies_a_group() {
+                    // A topology none of the kept graphs has, and no room for
+                    // one more: the least recently launched goes, and the
+                    // capture counts as a rebuild (`DecodeGraph::note_launched`).
+                    let census = node_census(graph.0);
+                    tracing::debug!(
+                        group = self.group,
+                        kept = kept.len(),
+                        now = %census,
+                        "DIAG: decode graph: no kept graph of this group has the capture's topology — the oldest is replaced"
+                    );
+                    self.refused_updates.push(format!(
+                        "CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED: none of the group's kept graphs has the capture's topology"
+                    ));
+                    kept.pop();
+                }
                 let mut raw: sys::CUgraphExec = std::ptr::null_mut();
                 // SAFETY: `graph` is a complete captured graph; flags 0.
                 unsafe { sys::cuGraphInstantiateWithFlags(&mut raw, graph.0, 0) }
                     .result()
                     .map_err(|e| refused("could not instantiate the graph", e))?;
-                *slot = Some(Exec {
-                    raw,
-                    census: node_census(graph.0),
-                    launches: None,
-                });
+                kept.insert(
+                    0,
+                    Exec {
+                        raw,
+                        census: node_census(graph.0),
+                        topology,
+                        launches: None,
+                    },
+                );
                 self.all_updated = false;
             }
-            if let (Some(x), Some(now)) = (slot.as_mut(), launches) {
+            if let (Some(x), Some(now)) = (kept.first_mut(), launches) {
                 x.launches = Some(now);
             }
             timed(Stage::GraphUpdate, began);
-            let x = slot.as_ref().expect("set just above");
+            let x = kept.first().expect("set just above");
             let began = std::time::Instant::now();
             // SAFETY: a live exec, launched on the stream it was captured from.
             let launched = unsafe { result::graph::launch(x.raw, stream.cu_stream()) };
             timed(Stage::GraphLaunch, began);
             if let Err(e) = launched {
-                *slot = None;
+                kept.remove(0);
                 return Err(refused("the graph would not launch", e));
             }
             Ok(())
@@ -2018,7 +2106,7 @@ mod cuda {
     /// existing one could not be.
     pub(super) fn capture_in_groups(
         dev: &candle_core::CudaDevice,
-        execs: &mut Vec<Option<Exec>>,
+        execs: &mut Vec<GroupGraphs>,
         forward: impl FnOnce(&mut super::Cutter<'_>) -> Result<(), SwarmError>,
     ) -> Result<super::Launched, Refusal> {
         let mut session = Session {
@@ -2053,10 +2141,10 @@ mod cuda {
     #[cfg(test)]
     pub(super) fn relaunch(
         dev: &candle_core::CudaDevice,
-        execs: &[Option<Exec>],
+        execs: &[GroupGraphs],
         times: usize,
     ) -> Result<(f64, f64), String> {
-        if execs.is_empty() || execs.iter().any(Option::is_none) {
+        if execs.is_empty() || execs.iter().any(Vec::is_empty) {
             return Err(format!("{} groups, not every one made", execs.len()));
         }
         let stream = dev.cuda_stream();
@@ -2068,7 +2156,8 @@ mod cuda {
         let times = times.max(1);
         let began = std::time::Instant::now();
         for _ in 0..times {
-            for x in execs.iter().flatten() {
+            // Each group's last launched graph: the topology the last capture had.
+            for x in execs.iter().filter_map(|kept| kept.first()) {
                 // SAFETY: live execs, launched in their recorded order on the
                 // stream they were captured from.
                 unsafe { result::graph::launch(x.raw, stream.cu_stream()) }

@@ -6535,14 +6535,46 @@ A/B `SWARMLLM_CHECK_GRAPH_WIDE=0` (all four parts keep 8 rows).
   near-ties) — so their speeds do not compare. One model a node, whole on the card (`replycheck523.sh`, scored by
   `examples/score_against_reference.py`): the 7B's three replies identical in both arms, the code copy (809 prompt
   tokens) rank 1 at all 220 tokens in each, written in 23 checks against 31 — 1.009 s against 1.140.
-- *What it does not fix*: a captured chain or tree's topology still changes with the context's depth, where the tree
+- *What it did not fix*: a captured chain or tree's topology changes with the context's depth, where the tree
   kernel starts reading the context on flash (`decode_attn::past_runs`, `PAST_FLASH_FROM`); each width's first deep
-  check is refused once (two host copies) and rebuilt — 4-6 rebuilds and 2 refusals over the off arm's 16 replies, 6-8
-  and 4-5 on (FUTURE_WORK #524).
+  check is refused once (two host copies) and was rebuilt at every later switch — 4-6 rebuilds and 2 refusals over the
+  off arm's 16 replies, 6-8 and 4-5 on. Fixed the same day: the next section (FUTURE_WORK #524).
 
 **What a change must keep**: a dense wide capture only where every attention layer is tiled over the half cache; a
 shape's first forward uncaptured (MMQ's limit); every width a reply may meet named by the idle recording; the local
 guesser no wider than a graph carries.
+
+## A layer group keeps a graph per topology its captures have had (2026-11-30, #524)
+
+**What it replaced.** One instantiated graph per layer group per `StepShape`. A check's attention reads its context on
+the tiled kernel below `decode_attn::PAST_FLASH_FROM` (rows × context × head width, 700,000) and on flash runs past it,
+which adds 2 kernels and 2 allocations a layer (a 7B group 40 → 44 kernels, 35 → 41 allocations). The driver refuses
+to update a graph across that line (`CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED`), so every switch between a short
+conversation and a long one rebuilt each width it checked at: a 0.5B ~6 ms, a 7B check 65-108 ms (#233); 70-84 refused
+updates in 5 replies of the release gate's card prompt, against 28 with `SWARMLLM_CHECK_GRAPH_WIDE=0`.
+
+**The rule.** `cuda_graph::cuda::GroupGraphs`: a group keeps up to `cuda_graph::topologies_a_group()` graphs (2; at
+most 4), the last launched first. A capture is matched by `topology_of` (its node count, one `cuGraphGetNodes` call;
+cudarc 0.17 does not bind the edge count for every CUDA version) to the kept graph of its topology and updated in
+place; a topology no kept graph has is instantiated, and past the cap the least recently launched goes. Two topologies
+of one node count are told apart by the update's own refusal, which rebuilds as before. A/B inside one binary
+`SWARMLLM_GRAPH_TOPOLOGIES=1` (one graph a group, as before). Prior art: llama.cpp (`ggml-cuda/common.cuh`,
+llama-cpp-sys-2 0.1.158) keeps a map of graphs a context keyed by the computation's first node and evicts one unused
+for 10 s; vLLM keeps one topology by fixing FlashAttention's split count under graphs (`max_num_splits`). Keying by
+what the capture recorded means no caller predicts the depth at which each layer's reader changes.
+
+**Measured** (RTX 3070 Laptop, live node stopped, the safety kit on, `~/swarmllm-gate/deep/g524/cardtests.sh`):
+`a_check_that_crosses_the_flash_depth_line_updates_both_of_its_graphs` (Qwen2.5-Coder-0.5B Q8_0, 16-row rejected checks
+alternating between a 20-position and a 1,100-position conversation, 194 attention calls on flash): 2 graphs made in
+two warm turns, then 12 updated in place and none made over six more; under `SWARMLLM_GRAPH_TOPOLOGIES=1`, 4 made and
+0 updated (the test fails). The captured wide check on the 0.5B and on Qwen3-1.7B Q8_0 still reads as op by op (worst
+logit difference 0), as do tree levels and `cuda_graph`'s own tests. Not timed in a reply: the gate's 7B prompt showed
+no decode cost from the rebuilds (#524's entry), so the gain is the rebuilds' own time where conversations of both
+depths share a worker. Left: each width's first deep check is still refused once (two host copies the flash path
+makes on first use) and runs op by op that once.
+
+**What a change must keep**: a capture is updated only into the kept graph of its own topology; a refused update
+replaces that graph, never launches it; a launch failure drops the graph it launched.
 
 ## A tree level's rows are ranked on the card in two launches (2026-10-22, #134 (b))
 

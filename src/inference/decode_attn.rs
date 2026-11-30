@@ -683,6 +683,18 @@ pub(crate) fn tiled_tree_calls() -> u64 {
     TILED_TREE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Tiled calls whose context flash read ([`past_runs`]) in this process — what
+/// a test reads to know a check crossed the depth line (#524,
+/// `a_check_that_crosses_the_flash_depth_line_updates_both_of_its_graphs`).
+#[cfg(feature = "candle-cuda")]
+static PAST_ON_FLASH_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `PAST_ON_FLASH_CALLS`.
+#[cfg(all(test, feature = "candle-cuda"))]
+pub(crate) fn past_on_flash_calls() -> u64 {
+    PAST_ON_FLASH_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Does the TILED tree kernel read this call? A half cache whose rows start on
 /// 16 bytes (the kernel stages eight halves a load), at least
 /// [`tree_tiled_from_rows`] rows. The geometry and the visibility's reach are
@@ -984,6 +996,9 @@ pub(crate) fn gqa_tree_attention_cuda(
         let out = q_rows.apply_op3_no_bwd(k, v, &op)?;
         if tiled {
             TILED_TREE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if runs > 0 {
+            PAST_ON_FLASH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // What a rig greps to know the kernel ran (an A/B whose arms measure
         // alike proves nothing without it).
