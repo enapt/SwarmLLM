@@ -523,6 +523,17 @@ pub(crate) fn vec_dot_rows_q5_1_q8_1(
     rows_of_32_values(n, xs, ys, rows, out)
 }
 
+/// SwarmLLM patch (2026-11-30): each block's 32-value dot is taken WHOLE as an
+/// int (exact: at most 32 · 127² < 2²⁴, so its float is exact too) and added
+/// to one float sum, `sum += isum · (x.d · y.d)` a block in order — upstream
+/// kept four float lanes of 8-value partial dots and summed them at the end.
+/// That is the arithmetic an `SMMLA` tile gives each of its four outputs, so
+/// the i8mm two-column kernel ([`vec_dot_rows2_q8_0_q8_0`]), the several-row
+/// kernel ([`vec_dot_rows_q8_0_q8_0`]) and this one agree bit for bit — a
+/// check's rows and a decode step's must, or a speculated reply differs from
+/// one that is not. llama.cpp's i8mm branch of `ggml_vec_dot_q8_0_q8_0`
+/// (`ggml-cpu/arch/arm/quants.c`) scales the same exact block ints. Kept in
+/// lock-step with both: change one, change all three.
 #[inline(always)]
 pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) -> f32 {
     debug_assert!(
@@ -530,30 +541,20 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
         "vec_dot_q8_0_q8_0: {n} is not divisible by {QK8_0}"
     );
     let nb = n / QK8_0;
-    unsafe {
-        let mut sumv0 = vdupq_n_f32(0.0f32);
-        for i in 0..nb {
-            let x0 = &xs[i];
-            let y0 = &ys[i];
-
-            let x0_0 = vld1q_s8(x0.qs.as_ptr());
-            let x0_1 = vld1q_s8(x0.qs.as_ptr().add(16));
-
-            // load y
-            let y0_0 = vld1q_s8(y0.qs.as_ptr());
-            let y0_1 = vld1q_s8(y0.qs.as_ptr().add(16));
-
-            let p0 = vdotq_s32(x0_0, y0_0);
-            let p1 = vdotq_s32(x0_1, y0_1);
-
-            sumv0 = vmlaq_n_f32(
-                sumv0,
-                vcvtq_f32_s32(vaddq_s32(p0, p1)),
-                x0.d.to_f32() * y0.d.to_f32(),
+    let mut sumf = 0f32;
+    for (x, y) in xs[..nb].iter().zip(&ys[..nb]) {
+        // SAFETY: each block holds 32 values; the loads read 16 at a time.
+        let isum = unsafe {
+            let p0 = vdotq_s32(vld1q_s8(x.qs.as_ptr()), vld1q_s8(y.qs.as_ptr()));
+            let p1 = vdotq_s32(
+                vld1q_s8(x.qs.as_ptr().add(16)),
+                vld1q_s8(y.qs.as_ptr().add(16)),
             );
-        }
-        vaddvq_f32(sumv0)
+            vaddvq_s32(vaddq_s32(p0, p1))
+        };
+        sumf += isum as f32 * (x.d.to_f32() * y.d.to_f32());
     }
+    sumf
 }
 
 /// SwarmLLM patch (2026-11-30): `rows` activation rows against one Q8_0
@@ -607,21 +608,19 @@ unsafe fn dot_q8_0_q8_0_rows<const R: usize>(
     kb: usize,
     out: &mut [f32],
 ) {
-    let mut sumv = [vdupq_n_f32(0.0f32); R];
+    let mut sumf = [0f32; R];
     for (i, x) in xs.iter().enumerate() {
         let x_0 = vld1q_s8(x.qs.as_ptr());
         let x_1 = vld1q_s8(x.qs.as_ptr().add(16));
         let x_d = x.d.to_f32();
-        for (r, sum) in sumv.iter_mut().enumerate() {
+        for (r, sum) in sumf.iter_mut().enumerate() {
             let y = &ys[r * kb + i];
             let p0 = vdotq_s32(x_0, vld1q_s8(y.qs.as_ptr()));
             let p1 = vdotq_s32(x_1, vld1q_s8(y.qs.as_ptr().add(16)));
-            *sum = vmlaq_n_f32(*sum, vcvtq_f32_s32(vaddq_s32(p0, p1)), x_d * y.d.to_f32());
+            *sum += vaddvq_s32(vaddq_s32(p0, p1)) as f32 * (x_d * y.d.to_f32());
         }
     }
-    for (o, sum) in out.iter_mut().zip(sumv) {
-        *o = vaddvq_f32(sum);
-    }
+    out[..R].copy_from_slice(&sumf);
 }
 
 #[inline(always)]
@@ -1239,13 +1238,42 @@ pub(crate) fn vec_dot_rows2_q6k_q8k(
     rows2_in_pairs(n, xs0, xs1, ys, rows, out0, out1)
 }
 
-/// A k-quant with an i8mm two-column kernel — what [`rows2_in_pairs`] calls.
+/// SwarmLLM patch (2026-11-30): [`vec_dot_rows2_q4k_q8k`] for Q8_0 — a Q8_0
+/// file's every product, and the 0.5B drafters the swarm runs. Each block's
+/// four `SMMLA`s give its exact 32-value dot for both columns and both rows
+/// at once, scaled and added a block in order as [`vec_dot_q8_0_q8_0`] adds
+/// its own, so every output is the same bits as that one-row kernel. Prior
+/// art: llama.cpp's `ggml_vec_dot_q8_0_q8_0` `nrc == 2` branch under
+/// `__ARM_FEATURE_MATMUL_INT8` (`ggml-cpu/arch/arm/quants.c`) — the pairs
+/// interleaved with `vzip1q_s64` / `vzip2q_s64`, `{d00, d01, d10, d11}` on
+/// the converted tile; here a block's two columns are interleaved once for four
+/// row pairs.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn vec_dot_rows2_q8_0_q8_0(
+    n: usize,
+    xs0: &[BlockQ8_0],
+    xs1: &[BlockQ8_0],
+    ys: &[BlockQ8_0],
+    rows: usize,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    rows2_in_pairs(n, xs0, xs1, ys, rows, out0, out1)
+}
+
+/// A type with an i8mm two-column kernel — what [`rows2_in_pairs`] calls.
 #[cfg(target_arch = "aarch64")]
 trait PairTile: Sized {
+    /// The activation block the type is multiplied with.
+    type Act;
+    /// Values a block.
+    const BLOCK: usize;
     /// The type's SDOT kernel, one column against `rows` rows.
-    fn rows(n: usize, xs: &[Self], ys: &[BlockQ8K], rows: usize, out: &mut [f32]);
+    fn rows(n: usize, xs: &[Self], ys: &[Self::Act], rows: usize, out: &mut [f32]);
     /// The type's one-row kernel.
-    fn one_row(n: usize, xs: &[Self], ys: &[BlockQ8K]) -> f32;
+    fn one_row(n: usize, xs: &[Self], ys: &[Self::Act]) -> f32;
     /// `P` row pairs against two columns: rows `2p` and `2p + 1` of `ys` into
     /// `out0[2p..2p + 2]` (column 0) and `out1[2p..2p + 2]` (column 1).
     ///
@@ -1254,7 +1282,7 @@ trait PairTile: Sized {
     unsafe fn pairs<const P: usize>(
         xs0: &[Self],
         xs1: &[Self],
-        ys: &[BlockQ8K],
+        ys: &[Self::Act],
         kb: usize,
         out0: &mut [f32],
         out1: &mut [f32],
@@ -1262,7 +1290,32 @@ trait PairTile: Sized {
 }
 
 #[cfg(target_arch = "aarch64")]
+impl PairTile for BlockQ8_0 {
+    type Act = BlockQ8_0;
+    const BLOCK: usize = QK8_0;
+    fn rows(n: usize, xs: &[Self], ys: &[BlockQ8_0], rows: usize, out: &mut [f32]) {
+        vec_dot_rows_q8_0_q8_0(n, xs, ys, rows, out)
+    }
+    fn one_row(n: usize, xs: &[Self], ys: &[BlockQ8_0]) -> f32 {
+        vec_dot_q8_0_q8_0(n, xs, ys)
+    }
+    #[inline(always)]
+    unsafe fn pairs<const P: usize>(
+        xs0: &[Self],
+        xs1: &[Self],
+        ys: &[BlockQ8_0],
+        kb: usize,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        dot_q8_0_pairs_i8mm::<P>(xs0, xs1, ys, kb, out0, out1)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 impl PairTile for BlockQ4K {
+    type Act = BlockQ8K;
+    const BLOCK: usize = QK_K;
     fn rows(n: usize, xs: &[Self], ys: &[BlockQ8K], rows: usize, out: &mut [f32]) {
         vec_dot_rows_q4k_q8k(n, xs, ys, rows, out)
     }
@@ -1284,6 +1337,8 @@ impl PairTile for BlockQ4K {
 
 #[cfg(target_arch = "aarch64")]
 impl PairTile for BlockQ6K {
+    type Act = BlockQ8K;
+    const BLOCK: usize = QK_K;
     fn rows(n: usize, xs: &[Self], ys: &[BlockQ8K], rows: usize, out: &mut [f32]) {
         vec_dot_rows_q6k_q8k(n, xs, ys, rows, out)
     }
@@ -1314,7 +1369,7 @@ fn rows2_in_pairs<X: PairTile>(
     n: usize,
     xs0: &[X],
     xs1: &[X],
-    ys: &[BlockQ8K],
+    ys: &[X::Act],
     rows: usize,
     out0: &mut [f32],
     out1: &mut [f32],
@@ -1326,8 +1381,9 @@ fn rows2_in_pairs<X: PairTile>(
     }
     let kb = xs0.len();
     debug_assert!(
-        n.is_multiple_of(QK_K),
-        "rows2_in_pairs: {n} is not divisible by {QK_K}"
+        n.is_multiple_of(X::BLOCK),
+        "rows2_in_pairs: {n} is not divisible by {}",
+        X::BLOCK
     );
     debug_assert_eq!(xs1.len(), kb, "rows2_in_pairs: two columns of one length");
     debug_assert_eq!(ys.len(), rows * kb, "rows2_in_pairs: rows × blocks");
@@ -1428,6 +1484,50 @@ unsafe fn q4k_scales_and_mins(x: &BlockQ4K) -> ([u8; 8], int16x8_t) {
         scales,
         vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u32(mins8))),
     )
+}
+
+/// `P` row pairs of [`vec_dot_rows2_q8_0_q8_0`]: rows `2p` and `2p + 1` of
+/// `ys` into `out0[2p..2p + 2]` (column 0) and `out1[2p..2p + 2]` (column 1).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "i8mm")]
+unsafe fn dot_q8_0_pairs_i8mm<const P: usize>(
+    xs0: &[BlockQ8_0],
+    xs1: &[BlockQ8_0],
+    ys: &[BlockQ8_0],
+    kb: usize,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    // Lanes: (column 0, row 2p), (column 0, row 2p + 1), (column 1, row 2p),
+    // (column 1, row 2p + 1) — the order of SMMLA's sums.
+    let mut sumf = [vdupq_n_f32(0.0); P];
+    let halves = |b: &BlockQ8_0| [vld1q_s8(b.qs.as_ptr()), vld1q_s8(b.qs.as_ptr().add(16))];
+    for (i, (x0, x1)) in xs0.iter().zip(xs1).enumerate() {
+        // The columns' side, once: a block of both as four SMMLA operands.
+        let w = interleave_pairs(halves(x0), halves(x1));
+        let (d0, d1) = (x0.d.to_f32(), x1.d.to_f32());
+        for (p, sumf) in sumf.iter_mut().enumerate() {
+            let (y0, y1) = (&ys[2 * p * kb + i], &ys[(2 * p + 1) * kb + i]);
+            let a = interleave_pairs(halves(y0), halves(y1));
+            let mut tile = vdupq_n_s32(0);
+            for (w, a) in w.iter().zip(&a) {
+                tile = smmla(tile, *w, *a);
+            }
+            // Each lane's `x.d · y.d`, as the one-row kernel forms it, then
+            // `sum += isum · d` — a multiply and an add, never fused.
+            let (e0, e1) = (y0.d.to_f32(), y1.d.to_f32());
+            let d = vld1q_f32([d0 * e0, d0 * e1, d1 * e0, d1 * e1].as_ptr());
+            *sumf = vaddq_f32(*sumf, vmulq_f32(vcvtq_f32_s32(tile), d));
+        }
+    }
+    for (p, sumf) in sumf.iter().enumerate() {
+        let mut lanes = [0f32; 4];
+        vst1q_f32(lanes.as_mut_ptr(), *sumf);
+        out0[2 * p] = lanes[0];
+        out0[2 * p + 1] = lanes[1];
+        out1[2 * p] = lanes[2];
+        out1[2 * p + 1] = lanes[3];
+    }
 }
 
 /// `P` row pairs of [`vec_dot_rows2_q4k_q8k`]: rows `2p` and `2p + 1` of `ys`

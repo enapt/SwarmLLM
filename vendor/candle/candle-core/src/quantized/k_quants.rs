@@ -1498,6 +1498,11 @@ impl GgmlType for BlockQ8_0 {
         #[cfg(target_feature = "avx2")]
         return super::avx::vec_dot_rows2_q8_0_q8_0(n, xs0, xs1, ys, rows, out0, out1);
 
+        // SwarmLLM patch (2026-11-30): an ARM chip with `i8mm` (see
+        // `neon::vec_dot_rows2_q8_0_q8_0`; it checks the chip itself).
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return super::neon::vec_dot_rows2_q8_0_q8_0(n, xs0, xs1, ys, rows, out0, out1);
+
         Self::vec_dot_rows(n, xs0, ys, rows, out0);
         Self::vec_dot_rows(n, xs1, ys, rows, out1);
     }

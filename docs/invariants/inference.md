@@ -385,7 +385,17 @@ alone, as `k_quants::matmul` does. Prior art: llama.cpp's plain `mul_mat_id` chu
 this hands Q8_0 experts to the AVX2 two-column kernel (`avx::vec_dot_rows2_q8_0_q8_0`) — not priced on an
 expert layer. `many_row_products_in_one_region_match_forward` (Q4_K, Q6_K, Q2_K, Q8_0 against `forward`)
 holds the bits; copied into the QEMU crate it passes under `max` and `cortex-a76`, and the two columns
-swapped in the pair call fail it (Q4K rows 3..10: 672 of 672 differ).
+swapped in the pair call fail it (Q4K rows 3..10: 672 of 672 differ). **Q8_0 the same way (2026-11-30)** —
+`neon::vec_dot_rows2_q8_0_q8_0` through the same `rows2_in_pairs` driver (`PairTile` gained its activation type and
+block size): a 32-value block pair is two 16-byte halves interleaved, four SMMLAs, scales `{d0·e0, d0·e1, d1·e0,
+d1·e1}` on the tile's lanes. Prior art: llama.cpp's `ggml_vec_dot_q8_0_q8_0` `nrc == 2` i8mm branch. For the bits to
+match, the one-row and several-row Q8_0 kernels changed too: each block's dot is taken whole as an int (≤ 32·127² <
+2²⁴, so exact in f32) and added as `sum += isum · (x.d · y.d)` a block in order, where upstream kept four float lanes
+of 8-value partials and summed them at the end — the arithmetic each tile output gets. One add a block stays the
+loop's chain, plus one horizontal int add; not timed on the M4 yet. QEMU: the exactness tests pass under `max`,
+`cortex-a76` and (the build without dotprod) `cortex-a53` (336 SMMLAs); a fused `vfmaq_f32` planted in the tile's float
+step fails `multi_row_kernels_are_bit_identical_to_the_per_row_ordering` under `max` (Q8_0 m=2: 117/192 differ) and
+passes on `cortex-a76`.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a
