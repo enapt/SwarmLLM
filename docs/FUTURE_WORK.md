@@ -8318,7 +8318,11 @@ p50 3.4 s, p90 8.0 s, max 13.2 s — the 70B's slices p50 6.4 s, p90 11.6 s (n =
 35B-A3B's 2.2 / 3.7 s (n = 68); 678 whole-model loads p50 1.8 s, p90 4.2 s. So a cold peer costs a request seconds,
 not the "< ~1 s" that would drop the typing preload: it stays first (memory `issue516_preload_design_1129.md`). The
 count of how OFTEN a request meets a cold peer is not in this log (slice loads here fell from 13-26 a day 11-18..21 to
-~1 a day since — fewer requests reached this node, not fewer cold ones). Script: memory `tools/loads516.py`.
+~1 a day since — fewer requests reached this node, not fewer cold ones). Script: memory `tools/loads516.py`. **Since
+2026-11-30 a whole hand-off's wait is in this node's log**: the end-of-reply line "how the computer that wrote this
+reply guessed ahead" carries `first_token_ms` (send → first token: the far load when cold, plus the prompt), and the
+send line carries `cold_loads`. First reading: a 27B handed whole to AU, cold, 64-token prompt — 34 s of 56 s
+(18:19Z, 6.2 tok/s after it).
 
 #### #62 — The Network map is blank on a node that has not served across regions
 `P3` · ux · **PARTIAL** — 2026-09-13 · history: archive row #62 and § "The Network map is blank on a node that has not served across regions"
