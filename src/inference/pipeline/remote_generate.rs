@@ -2063,7 +2063,7 @@ impl PipelineExecutor {
                 &segment.node_id,
                 &self.request.model_id,
                 completion_tokens,
-                first_token_at.map(|at| at.elapsed()),
+                first_token_at.map(|at| (at.duration_since(sent_at), at.elapsed())),
                 how_guessed.as_ref(),
             );
         }
@@ -2161,16 +2161,24 @@ impl PipelineExecutor {
 /// not why, and what each guesser's checks kept. A hand-off's speed is mostly
 /// that, and it was known only in the far computer's own log. Its word, so
 /// logged and never priced; one line a reply.
+///
+/// `first_token` is (the wait from the send to the first token, the time
+/// since it): the wait is the far computer's load, when it was cold, plus its
+/// read of the prompt — 34 of a 27B hand-off's 56 s on 2026-11-30, known only
+/// by subtracting the decode from the total. Prior art: vLLM and TGI report
+/// time-to-first-token apart from the time per output token in every
+/// request's metrics, for the same reason.
 fn log_how_the_writer_guessed(
     request_id: uuid::Uuid,
     peer: &crate::types::NodeId,
     model_id: &crate::types::ModelId,
     tokens: u32,
-    since_first_token: Option<std::time::Duration>,
+    first_token: Option<(std::time::Duration, std::time::Duration)>,
     how: Option<&swarmllm_types::HowGuessed>,
 ) {
-    let decode_tok_s = since_first_token
-        .map(|d| d.as_secs_f64())
+    let first_token_ms = first_token.map(|(wait, _)| wait.as_millis());
+    let decode_tok_s = first_token
+        .map(|(_, since)| since.as_secs_f64())
         .filter(|s| *s > 0.0 && tokens > 1)
         .map(|s| format!("{:.1}", f64::from(tokens - 1) / s));
     tracing::info!(
@@ -2178,6 +2186,7 @@ fn log_how_the_writer_guessed(
         %peer,
         model = %model_id,
         tokens,
+        first_token_ms = ?first_token_ms,
         decode_tok_s = decode_tok_s.as_deref().unwrap_or("-"),
         guessed = %how_guessed_words(how),
         "DIAG: how the computer that wrote this reply guessed ahead"
