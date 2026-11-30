@@ -80,8 +80,6 @@ Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows to llama.cpp's 
 
 → `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ", § "A few rows: the line per type and size, inside a capture too", § "2-8 rows of a Q8_0 weight: one tensor-core kernel", § "4-24 rows of a large Q4_K weight", § "Q5_K on the same kernel", § "Q6_K: aligned windows over 210-byte blocks", § "17-24 rows: two stages, the next issued early"
 
-→ `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ" (its bullet "MMQ carries 8.6 machine code beside a lower floor")
-
 ## A prompt pass on the card multiplies quantized weights on the tensor cores (2026-09-29)
 
 At ≥ 64 rows `mul_mat_via_f16_cublas`; `prefill_pacer::prompt_chunk_ceiling` is the one chunk answer. f16 accumulation except `ModelArch::accumulates_outputs_in_f32` weights (llama.cpp's `GGML_PREC_F32`). Judge replies against llama.cpp, never byte-equality. A/B `SWARMLLM_QMATMUL_CUBLAS=0`.
@@ -96,9 +94,9 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 ## A decode step goes to the card as CUDA graphs — ON by default since 2026-09-30
 
-`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (make it before, `executor::Prepared`), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A layer group keeps a graph per capture topology (`cuda_graph::cuda::GroupGraphs`, #524); A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`.
+`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (make it before, `executor::Prepared`), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps one graph per topology (`cuda::GroupGraphs`, #524; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`).
 
-→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", § "A graph pays only when it is updated", § "A layer group keeps a graph per topology its captures have had" and § "A rest is weighed on the card's timeline, and a step's ids are one type", § "Qwen 3.5's decode steps are captured too", § "A mixture-of-experts layer stacked on the card is captured too"
+→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", § "A graph pays only when it is updated", § "A layer group keeps a graph per topology" and § "A rest is weighed on the card's timeline, and a step's ids are one type", § "Qwen 3.5's decode steps are captured too", § "A mixture-of-experts layer stacked on the card is captured too"
 
 ## A head width reaches the card only after the flash kernel is checked at it (2026-10-16)
 

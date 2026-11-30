@@ -6554,7 +6554,7 @@ A/B `SWARMLLM_CHECK_GRAPH_WIDE=0` (all four parts keep 8 rows).
 shape's first forward uncaptured (MMQ's limit); every width a reply may meet named by the idle recording; the local
 guesser no wider than a graph carries.
 
-## A layer group keeps a graph per topology its captures have had (2026-11-30, #524)
+## A layer group keeps a graph per topology (2026-11-30, #524)
 
 **What it replaced.** One instantiated graph per layer group per `StepShape`. A check's attention reads its context on
 the tiled kernel below `decode_attn::PAST_FLASH_FROM` (rows × context × head width, 700,000) and on flash runs past it,
