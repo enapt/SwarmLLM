@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #526**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #527**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -4007,6 +4007,27 @@ flash (`StepShape` gains the flag, the recording records both, at 20 and at a co
 whatever the deep path uploads on first use before any capture (as `layers::chain_visibility_on`'s table is). Measure
 the tiled kernel alone against flash runs at 2-16 rows and 1-8K positions first: at 600-1,400 positions they were
 within ~10% either way (`tree_context_on_flash_timing`, 2026-10-22).
+
+#### #526 — A short, many-row Q8_0 product on the card's row kernel streams at ~70% of the card's rate
+`P3` · perf-local · **OPEN — measured, cause UNDETERMINED** — 2026-11-30 · found in #525's kernel table
+
+After #525, a pure 8-row level of the Qwen2.5-0.5B drafter (nsys, node-level graph trace, `~/swarmllm-gate/deep/t1b1130/
+rowstc525/`, RTX 3070 Laptop) spends 804 µs of its 3.09 ms in the joined gate|up product (9,728 × 896 Q8_0, 9.3 MB,
+24 launches at 33.5 µs) — ~277 GB/s, where the same kernel reads the 151,936-row output head at ~404 GB/s and the
+1.5B's 1,536-wide products at ~337. At ~380 GB/s it would take ~590 µs: ~0.2 ms a level, ~7%.
+Two explanations, neither checked: (a) **wave quantization** — `rows_tc_warps` gives a weight of ≥ 128 groups one warp
+a group, a one-warp block keeps 3 stages × 4,352 bytes (+ 1.5 KB) of shared memory, so ~6-7 blocks fit an SM and 608
+blocks run in ~2.2-2.5 waves; but even the last, partial wave keeps ~600 KB of reads in flight, more than the ~400 KB
+the card's rate × latency needs, which argues against it; (b) **a short kernel's fixed cost** — 9.3 MB is ~23 µs of
+reads, and a launch's start and drain (first bytes ~1-2 µs, the last blocks' epilogue) are paid once per 33 µs kernel
+but once per 360 µs for the head. (b) is answered only by fewer, larger kernels (Ampere has no programmatic dependent
+launch to overlap them).
+**Before building:** read the blocks an SM holds and the achieved occupancy — `ncu --section LaunchStats --section
+Occupancy` needs the Windows host's "Allow access to the GPU performance counters to all users" (ERR_NVGPUCTRPERM on
+11-30; nsys does not), or `cudaOccupancyMaxActiveBlocksPerMultiprocessor` from a test — and time the product alone at
+9,728 and 4 × 9,728 rows: a per-launch constant says (b). A ring depth changes no arithmetic (bit-identical A/B); a
+different warp split changes the sum's order (judge replies against llama.cpp). Prior art: CUTLASS's stream-K exists for
+a grid that does not divide into whole waves; llama.cpp's MMQ sizes its tile by the SM count.
 
 #### #147 — Prompt reading on the card: the smaller items left after f16 accumulation
 `P3` · perf-local · **PARTIAL — 2026-11-29: the release read prompts ~15% slower than a local build (MMQ at sm_80 spilled; fixed in the build) — at parity with llama.cpp's flash prompt pass on a local build** — 2026-10-09 · history: archive row #147 and § "Prompt reading on the card (#147, 2026-09-29)"

@@ -6260,6 +6260,27 @@ attention"); `a_tree_call_the_kernel_cannot_take_without_a_mask_fails` (the per-
 f32 cache; the half cache's 9 rows are the tiled kernel's); `a_captured_tree_level_reads_as_the_ordinary_one`
 (the captured drafter level, now tiled).
 
+**A head of 64 has an entry of its own (2026-11-30).** `_d128` served every head to 128, so a
+64-wide head (Qwen2.5-0.5B, Llama 3.2 1B, TinyLlama, SmolLM2 — the drafters of most splits)
+staged a row of zeros beside each K/V and query row and ran Σ exp·V over a second, all-zero word a
+lane. `tree_attn_tiled_f16kv_d64` is the same tile (64 positions, 32 queries) at `DMAX` 64:
+~25 KB of shared memory, half the staging loads, one word a lane in Σ exp·V. The score loop was
+already bounded by `d`, so the sums are the same in the same order and the answer is `_d128`'s
+bit for bit. **`decode_attn::tiled_kernel`** picks the entry; `SWARMLLM_TREE_ATTN_D64=0` reads a
+64-wide head through `_d128` (the A/B). Prior art: FlashAttention (`run_mha_fwd_hdim64`),
+FlashInfer (`DISPATCH_HEAD_DIM`) and llama.cpp's fattn compile a kernel per head width rather
+than pad to the widest. *Measured* (RTX 3070 Laptop, live node stopped, kit, 0 driver events,
+`~/swarmllm-gate/deep/t1b1130/d64.sh`): nsys of a pure 8-row level of the 0.5B Q8_0 at ~900
+positions, the kernel 17.79 → 15.76 µs a call (24 a level), the level's card time 3.09 → 3.03 ms
+(−1.8%); the drafter's three-level call (prefill_bench GROW=24,8, ABBA) 9.6-9.7 → 9.4-9.5 ms from
+nothing and level on a seed — inside the run's noise (the 1.5B control, d 128 and untouched,
+moved 0.3-0.5 ms between arms). Past ~1,400 positions (rows × context × d ≥ `PAST_FLASH_FROM`) the
+context is flash's and the tiled kernel reads only the tree's own rows, so the gain is a
+chat-length one. *Test*: `cuda_tree_kernel_matches_the_masked_matmul_path` runs each 64-wide case
+through both entries under its card lock (`NARROW_TILES_IN_TEST`) and requires the same bits, and
+that each entry ran (`tiled_tree_calls`); the tolerance arm judges the `_d64` answer against the
+matmul path.
+
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** `decode_attn::tree_tiles` -> `tree_attn_tiled_f16kv_d128/_d256` (2026-10-22): a block stages one KV head's chunk and serves a tile of rows x query heads; shared memory stays under 48 KB so a capture may hold it; it writes the per-row kernel's partials and one combine. Over an f32 cache <= 8 rows go one block a row (`TREE_KERNEL_MOST_ROWS` = `cuda_graph::MAX_POSITIONS`) because it re-reads the cache per ROW (gotcha #934).
 
 ## A tree's context is read by flash attention, in runs (2026-10-23, #134 (b))

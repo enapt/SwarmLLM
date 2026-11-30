@@ -1085,6 +1085,13 @@ static __device__ __forceinline__ void tree_attn_tiled_body(
 // `decode_attn::tiled_chunk` is the chunk each one is launched with.
 TA_ENTRY(tree_attn_tiled_f16kv_d128, 64, 32, 128)
 TA_ENTRY(tree_attn_tiled_f16kv_d256, 32, 16, 256)
+// Head dims to 64 (Qwen2.5-0.5B, Llama 3.2 1B, TinyLlama: the drafters of most
+// splits), d128's tile without its other half: at d 64 that entry staged a row
+// of zeros beside each K/V and query row and ran Σ exp·V over them. The sums
+// are the same in the same order, so its answer is d128's bit for bit
+// (`decode_attn::tiled_kernel`; ~25 KB of shared memory). FlashAttention,
+// FlashInfer and llama.cpp's fattn compile one kernel a head width the same way.
+TA_ENTRY(tree_attn_tiled_f16kv_d64, 64, 32, 64)
 
 // Merge the chunks: out = Σ_c e^(m_c - M) o_c / Σ_c e^(m_c - M) l_c — the CPU
 // kernel's pass 2, in the same order. A tree's rows are batch elements here

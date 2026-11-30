@@ -577,7 +577,7 @@ pub fn gqa_decode_attention_cuda(
 pub(crate) const TREE_KERNEL_MOST_ROWS: usize = 8;
 
 /// Positions a block of the TILED tree kernel stages for head width `d`
-/// (`kernels/decode_attn.cu`'s `tree_attn_tiled_f16kv_d128` / `_d256`): fixed
+/// (`kernels/decode_attn.cu`'s `tree_attn_tiled_f16kv_d64` / `_d128` / `_d256`): fixed
 /// per width, so a captured call only updates its chunk count as the cache
 /// grows.
 #[cfg(feature = "candle-cuda")]
@@ -599,6 +599,50 @@ fn tiled_queries(d: usize) -> usize {
         16
     }
 }
+
+/// The tiled tree kernel's entry for head width `d`: `_d64` to 64 (the same
+/// chunk and tile as `_d128`, so [`tiled_chunk`] and [`tiled_queries`] hold for
+/// both, and the same sums in the same order — bit for bit `_d128`'s answer,
+/// without the zero half a 64-wide head left in every staged row and in
+/// Σ exp·V), `_d128` to 128, `_d256` past it. FlashAttention, FlashInfer
+/// (`DISPATCH_HEAD_DIM`) and llama.cpp's fattn instantiate a kernel per head
+/// width the same way. `SWARMLLM_TREE_ATTN_D64=0` reads a 64-wide head through
+/// `_d128`, as before — the A/B in one binary.
+#[cfg(feature = "candle-cuda")]
+fn tiled_kernel(d: usize) -> &'static str {
+    if d <= 64 && narrow_tiles() {
+        "tree_attn_tiled_f16kv_d64"
+    } else if d <= 128 {
+        "tree_attn_tiled_f16kv_d128"
+    } else {
+        "tree_attn_tiled_f16kv_d256"
+    }
+}
+
+/// Whether a head of 64 or fewer is read through the 64-wide tiled entry
+/// ([`tiled_kernel`]); a card test may hold it for its own call
+/// ([`NARROW_TILES_IN_TEST`]).
+#[cfg(feature = "candle-cuda")]
+fn narrow_tiles() -> bool {
+    #[cfg(test)]
+    match NARROW_TILES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_TREE_ATTN_D64").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
+/// A card test's hold on [`narrow_tiles`] (0 the setting, 1 on, 2 off), set
+/// only under `cuda_graph::card_to_itself`, so no other card test sees it.
+#[cfg(all(test, feature = "candle-cuda"))]
+static NARROW_TILES_IN_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The fewest rows a tree's forward must have for the TILED kernel to read it
 /// ([`tree_tiles`]). `SWARMLLM_TREE_ATTN_TILED=0` (or `off`) never tiles — a
@@ -1277,11 +1321,7 @@ mod cuda {
                 };
                 let tree = self.tree.as_ref().expect("tiled is a tree's");
                 let func = dev.get_or_load_custom_func(
-                    if d <= 128 {
-                        "tree_attn_tiled_f16kv_d128"
-                    } else {
-                        "tree_attn_tiled_f16kv_d256"
-                    },
+                    super::tiled_kernel(d),
                     "swarmllm_decode_attn",
                     super::DECODE_ATTN_PTX,
                 )?;
@@ -2321,6 +2361,38 @@ mod tests {
                 continue;
             };
             let entry = flat(entry);
+            // A head of 64 or fewer on the tiled kernel: its `_d64` entry is
+            // `_d128`'s answer bit for bit (`tiled_kernel`). The hold is this
+            // test's alone (`card_to_itself` above); the tolerance checks below
+            // judge the `_d64` answer itself against the matmul path.
+            if d <= 64 && tree_tiles(seq, &kc, &vc) {
+                let through = |hold: u8| {
+                    NARROW_TILES_IN_TEST.store(hold, std::sync::atomic::Ordering::Relaxed);
+                    let name = tiled_kernel(d);
+                    let before = tiled_tree_calls();
+                    let got = gqa_tree_attention_cuda(&qc, &kc, &vc, &vis, base, scale, softcap);
+                    let ran = tiled_tree_calls() > before;
+                    NARROW_TILES_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let got = got.unwrap().expect("the tiled kernel takes a half cache");
+                    assert!(ran, "heads {n_head}/{n_kv_head} d={d}: {name} did not run");
+                    (name, flat(got))
+                };
+                let (narrow, wide) = (through(1), through(2));
+                assert_eq!(
+                    (narrow.0, wide.0),
+                    ("tree_attn_tiled_f16kv_d64", "tree_attn_tiled_f16kv_d128")
+                );
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert!(
+                    bits(&narrow.1) == bits(&wide.1),
+                    "heads {n_head}/{n_kv_head} d={d} base {base} rows {seq}: the 64-wide tiled \
+                     entry is not the 128-wide one's answer bit for bit"
+                );
+                assert!(
+                    bits(&narrow.1) == bits(&entry),
+                    "the 64-wide entry is not what the default reads"
+                );
+            }
             if seq == TREE_KERNEL_MOST_ROWS && !tree_tiles(seq + 1, &kc, &vc) {
                 // One row more is the matmul path's.
                 let wider = Tensor::randn(0f32, 1.0, (1, n_head, seq + 1, d), &card).unwrap();
