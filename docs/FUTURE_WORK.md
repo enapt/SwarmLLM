@@ -111,10 +111,10 @@ the top track (`docs/plans/large_model_splits.md`).
    one-row kernel's bits, QEMU `-cpu max` their only test bench since CI's macOS runners are M1) — not yet
    timed: the M4 peer's served speed after the release that carries them (`mac_baseline.sh`). Next there:
    Q8_0, whose kernels add lanes as floats across blocks,
-   so it needs that changed (and its replies judged against llama.cpp) first; `matmul_rows` (a mixture-of-experts
-   layer's experts, `matmul_many`) still calls one column at a time — pair its columns through
-   `vec_dot_rows2_chosen` (bit-identical by the contract; on x86 it reaches the AVX2 Q8_0 two-column kernel too,
-   so price it there). The M4 also has SME, which llama.cpp reaches through KleidiAI (no K-quant kernels there).
+   so it needs that changed (and its replies judged against llama.cpp) first. A mixture-of-experts layer's
+   experts (`matmul_many` → `matmul_rows`) take the column pairs too since 2026-11-30; on x86 that hands Q8_0
+   experts to the AVX2 two-column kernel, not yet priced on an expert layer. The M4 also has SME, which
+   llama.cpp reaches through KleidiAI (no K-quant kernels there).
 4. **#220** — WATCH: a worker's card faulted once (illegal memory access, 2026-10-04) and the driver
    took 14 minutes to reset; the kernel is still unknown. Every planned run is done (memcheck clean
    over ~27 min on two boots, FECS shown with no SwarmLLM code at 48 h, the drafter-in-one-process

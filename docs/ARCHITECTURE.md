@@ -3260,8 +3260,9 @@ time, since the macOS build targets the M1) multiplies 8 values of two weight co
 activation rows with one `SMMLA`, as llama.cpp's `nrc == 2` kernel does, instead of two SDOTs and a lane
 sum per column and row. Each output is the one-row kernel's bits (integer group sums, the two float steps
 in order, never fused); a chip without `i8mm` takes the SDOT row kernel once per column, as
-`SWARMLLM_QMATMUL_COLS=1` does anywhere. A mixture-of-experts layer's experts (`matmul_many`) still go one
-column at a time. → `docs/invariants/inference.md` § "ARM has Q4_K and Q6_K row kernels too".
+`SWARMLLM_QMATMUL_COLS=1` does anywhere. A mixture-of-experts layer's experts (`matmul_many` →
+`matmul_rows`) take the same column pairs. → `docs/invariants/inference.md` § "ARM has Q4_K and Q6_K row
+kernels too".
 
 ### MXFP4 is read, on the processor and on a card (2026-11-02)
 

@@ -559,9 +559,10 @@ where
     }
 
     // The loops of `k_quants::matmul` over a range of its columns: one
-    // `T::vec_dot` per output for one row, `T::vec_dot_rows` over blocks of
-    // `k_quants::row_block_for` rows for more (`k_quants::matmul`'s blocks,
-    // which keep them in L2) — the same operands, so the same bits.
+    // `T::vec_dot` per output for one row, `T::vec_dot_rows2` over column
+    // pairs and blocks of `k_quants::row_block_for` rows for more
+    // (`k_quants::matmul`'s blocks, which keep them in L2) — the same
+    // operands, so the same bits.
     fn matmul_rows(
         &self,
         k: usize,
@@ -600,12 +601,37 @@ where
             return Ok(());
         }
         let row_block = k_quants::row_block_for::<T>(k_in_blocks);
+        let width = dst.len() / rows;
         let mut base = 0;
         while base < rows {
             let n = row_block.min(rows - base);
             let block = &lhs[base * k_in_blocks..(base + n) * k_in_blocks];
-            for (j, out) in dst.chunks_mut(rows).enumerate() {
-                k_quants::vec_dot_rows_chosen::<T>(k, col(j), block, n, &mut out[base..base + n]);
+            // SwarmLLM patch (2026-11-30): two columns a call, as
+            // `k_quants::matmul` makes them (a type's `vec_dot_rows2`: i8mm on
+            // ARM for Q4_K / Q6_K, AVX2 for Q8_0), an odd last column alone —
+            // each output the same bits either way (the `vec_dot_rows2`
+            // contract). Prior art: llama.cpp's plain expert product
+            // (`ggml_compute_forward_mul_mat_id_one_chunk`) calls its dot with
+            // `nrc = 1` even where the dense one takes `nrc = 2`; only its
+            // repacked-weight path tiles experts. Here experts take the dense
+            // path's tile.
+            let mut j = 0;
+            while j + 1 < width {
+                let (first, second) = dst[j * rows..(j + 2) * rows].split_at_mut(rows);
+                k_quants::vec_dot_rows2_chosen::<T>(
+                    k,
+                    col(j),
+                    col(j + 1),
+                    block,
+                    n,
+                    &mut first[base..base + n],
+                    &mut second[base..base + n],
+                );
+                j += 2;
+            }
+            if j < width {
+                let out = &mut dst[j * rows + base..j * rows + base + n];
+                k_quants::vec_dot_rows_chosen::<T>(k, col(j), block, n, out);
             }
             base += n;
         }
@@ -739,9 +765,9 @@ const MATMUL_COLS_PER_TASK: usize = 64;
 /// #138), each task applying its 64 weight rows to all of its job's
 /// activation rows, as `k_quants::matmul` does.
 ///
-/// Each output is the `T::vec_dot` (one row) or `T::vec_dot_rows` (several)
-/// over the operands `forward` uses, so the result is bit-identical to
-/// calling it per job.
+/// Each output is the `T::vec_dot` (one row) or `T::vec_dot_rows2` /
+/// `T::vec_dot_rows` (several) over the operands `forward` uses, so the result
+/// is bit-identical to calling it per job.
 pub fn matmul_many(jobs: Vec<MatMulJob<'_>>) -> Result<()> {
     use rayon::prelude::*;
     let mut tasks = Vec::new();

@@ -345,8 +345,8 @@ loop before. Two sittings 8.5 h apart on a computer someone else owns — not an
 far past the spread of 3 (0.5B decode 33.7-35.7 before, 52.6-57.0 after). gpt-oss-20b could not be read either time
 (no reachable holder of layers 12-23). Raw: `~/swarmllm-gate/deep/mac1130/{before,after}/`.
 **Two Q4_K columns × two rows by `SMMLA` on an i8mm chip (2026-11-30)** — `neon::vec_dot_rows2_q4k_q8k`,
-reached through `GgmlType::vec_dot_rows2` (the two-column call `k_quants::matmul` makes at m ≥ 2; dense
-weights only — `matmul_many`'s experts call `vec_dot_rows` a column at a time). Prior art: llama.cpp's
+reached through `GgmlType::vec_dot_rows2` (the two-column call `k_quants::matmul` makes at m ≥ 2, and
+since the same day `matmul_rows` too — `matmul_many`'s experts; see the end of this entry). Prior art: llama.cpp's
 `ggml_vec_dot_q4_K_q8_K` `nrc == 2` branch (`arch/arm/quants.c`, under `__ARM_FEATURE_MATMUL_INT8`): pairs
 interleaved 8 bytes at a time by `vzip1q_s64`/`vzip2q_s64`, `{s0, s0, s1, s1}` on the int tile, mins from
 `bsums` outside it. Differences: the two columns are unpacked and interleaved once a superblock for four
@@ -371,7 +371,15 @@ keeps its bits too (≤ 28 bits: 16·63·128·128·16). Both types share one dri
 trait `PairTile`) and the Q6_K row kernel and the tile one value unpacker (`neon::q6k_values`). QEMU: the
 exactness tests pass under `max`, `cortex-a76` and `cortex-a53` (with and without dotprod; 320 SMMLAs);
 the scale lanes swapped in the Q6_K tile alone fail it under `max` (Q6_K m=2: 96/192 differ, Q4_K still
-passing) and pass on `cortex-a76`.
+passing) and pass on `cortex-a76`. **A mixture-of-experts layer's experts take the pair too**:
+`QuantizedType::matmul_rows` (what `matmul_many` runs per 64-column task) called `vec_dot_rows` one column
+at a time; it now hands columns over in pairs through `k_quants::vec_dot_rows2_chosen`, an odd last one
+alone, as `k_quants::matmul` does. Prior art: llama.cpp's plain `mul_mat_id` chunk calls its dot with
+`nrc = 1` even where the dense product takes `nrc = 2`; only its repacked-weight path tiles experts. On x86
+this hands Q8_0 experts to the AVX2 two-column kernel (`avx::vec_dot_rows2_q8_0_q8_0`) — not priced on an
+expert layer. `many_row_products_in_one_region_match_forward` (Q4_K, Q6_K, Q2_K, Q8_0 against `forward`)
+holds the bits; copied into the QEMU crate it passes under `max` and `cortex-a76`, and the two columns
+swapped in the pair call fail it (Q4K rows 3..10: 672 of 672 differ).
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a
