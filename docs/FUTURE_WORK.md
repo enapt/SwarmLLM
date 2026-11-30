@@ -1061,7 +1061,10 @@ processor (tonight's A/B lost its far card that way). A card node now advertises
 Kubernetes' node Allocatable (capacity less the system's and kubelet's reserves, published by the node and never
 over-subscribed by the scheduler, kept apart from what pods request now — here `card_room_mb`); a capacity read at its
 best (`GoodputEstimator`). Tests `a_cards_run_is_sized_by_its_budget_not_its_whole_memory` (red on the total) and
-`the_card_budget_reads_the_least_other_programs_held_lately`.
+`the_card_budget_reads_the_least_other_programs_held_lately`. A reading counts toward that least only once this
+node's own card charge has stood 5 min (`vram::CHARGES_SETTLE_FOR`, review 2026-11-30). A load is charged its whole
+estimate before it allocates, so `used − committed` reads ~0 while it loads, and a 6 h least would keep that moment
+(test `a_loads_moment_is_not_the_least_other_programs_held`, red without the rule).
 **A card's queued runs wait while it works through them (2026-11-30).** Planned by use, this node was given runs of
 eleven models and fetched three parts at a time (one 14B part every 1-4 minutes). At 16:43:55Z its 27B and both
 0.5B runs lapsed ("has fetched none of it"), so it was planned around for 2 h while it was working. A run's lease

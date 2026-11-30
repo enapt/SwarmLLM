@@ -1780,11 +1780,67 @@ fn least_lately(
     }
 }
 
+/// How long this node's own card charge must stand unchanged before a reading
+/// of other programs counts toward [`OTHER_PROGRAMS_LOW_FOR`]'s least. A load
+/// is charged its whole estimate at admission (`ModelProcessPool::admit_to_gpu`)
+/// before it allocates anything, so `used − committed` reads near 0 for the
+/// load's length, and a least held for hours would keep that moment
+/// (review 2026-11-30). Prior art: the kubelet's
+/// `eviction-pressure-transition-period` (5 min) — a node condition changes
+/// only once its signal has held that long, so a moment does not flip it.
+const CHARGES_SETTLE_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// What [`node_card_budget_mb`] keeps between readings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OtherProgramsLow {
+    /// The least other programs held while the charges were settled, and when
+    /// ([`least_lately`]).
+    least: Option<(u64, std::time::Instant)>,
+    /// This node's own card charge at the last reading, and since when it has
+    /// stood.
+    charged: Option<(u64, std::time::Instant)>,
+}
+
+/// The other programs a card budget is read with, given the last state, the
+/// reading now (`used − committed`) and this node's card charge now: the
+/// least within [`OTHER_PROGRAMS_LOW_FOR`] of the readings taken once the
+/// charge had stood [`CHARGES_SETTLE_FOR`]; the reading now where there is
+/// none, as the spawn's budget reads it.
+fn other_programs_low(
+    last: OtherProgramsLow,
+    reading: u64,
+    charged_mb: u64,
+    now: std::time::Instant,
+) -> (u64, OtherProgramsLow) {
+    let since = match last.charged {
+        Some((mb, at)) if mb == charged_mb => at,
+        _ => now,
+    };
+    let settled = now.saturating_duration_since(since) >= CHARGES_SETTLE_FOR;
+    let least = if settled {
+        Some(least_lately(
+            last.least,
+            reading,
+            now,
+            OTHER_PROGRAMS_LOW_FOR,
+        ))
+    } else {
+        last.least
+    }
+    .filter(|&(_, at)| now.saturating_duration_since(at) < OTHER_PROGRAMS_LOW_FOR);
+    let next = OtherProgramsLow {
+        least,
+        charged: Some((charged_mb, since)),
+    };
+    (least.map_or(reading, |(mb, _)| mb), next)
+}
+
 /// The figure behind `NodeCapability::card_budget_mb`: on a node whose models
 /// go to a card, the most of it they may hold — the spawn's card budget
 /// ([`vram_budget_given_free`]'s arithmetic, the contribution reserve kept
 /// back) with the least other programs held on the card over the last
-/// [`OTHER_PROGRAMS_LOW_FOR`], nothing taken off for this node's own models.
+/// [`OTHER_PROGRAMS_LOW_FOR`] while its own charges stood settled
+/// ([`other_programs_low`]), nothing taken off for this node's own models.
 /// What card ranges and chains size this card's run of parts by
 /// (`near_chain::Devices::of`); a capacity read at its best, as
 /// `GoodputEstimator` reads a link (Kubernetes' node Allocatable is the same
@@ -1794,24 +1850,22 @@ pub fn node_card_budget_mb(
     shared: &crate::daemon::SharedState,
     free_mb: Option<u64>,
 ) -> Option<u64> {
-    static LOW: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+    static LOW: std::sync::Mutex<OtherProgramsLow> = std::sync::Mutex::new(OtherProgramsLow {
+        least: None,
+        charged: None,
+    });
     if !models_go_to_the_card(shared) {
         return None;
     }
     let gpu_total = shared.gpu_info.as_ref()?.vram_total_mb;
-    let others_now = gpu_total
-        .saturating_sub(free_mb?)
-        .saturating_sub(shared.model_process_pool.vram_committed_mb());
+    let charged = shared.model_process_pool.vram_committed_mb();
+    let others_now = gpu_total.saturating_sub(free_mb?).saturating_sub(charged);
     let others = {
         let mut low = LOW.lock().unwrap_or_else(|p| p.into_inner());
-        let kept = least_lately(
-            *low,
-            others_now,
-            std::time::Instant::now(),
-            OTHER_PROGRAMS_LOW_FOR,
-        );
-        *low = Some(kept);
-        kept.0
+        let (others, next) =
+            other_programs_low(*low, others_now, charged, std::time::Instant::now());
+        *low = next;
+        others
     };
     shared
         .cfg()
@@ -1962,6 +2016,37 @@ mod tests {
             later,
             (1_500, t0 + 9 * hour),
             "after the window, the reading now"
+        );
+    }
+
+    /// A load is charged before it allocates, so `used − committed` reads near
+    /// 0 while it loads; that moment never becomes the least other programs
+    /// held for six hours (review 2026-11-30). Only a reading taken once this
+    /// node's charge has stood `CHARGES_SETTLE_FOR` counts; before the first,
+    /// the reading now stands, as the spawn's budget reads it.
+    #[test]
+    fn a_loads_moment_is_not_the_least_other_programs_held() {
+        let t0 = std::time::Instant::now();
+        let min = std::time::Duration::from_secs(60);
+        let settle = CHARGES_SETTLE_FOR;
+        let (others, s) = other_programs_low(OtherProgramsLow::default(), 1_200, 3_000, t0);
+        assert_eq!(others, 1_200, "no settled reading yet: the reading now");
+        let (others, s) = other_programs_low(s, 1_200, 3_000, t0 + settle);
+        assert_eq!(others, 1_200);
+        assert_eq!(s.least.map(|l| l.0), Some(1_200), "settled: it counts");
+        // A load is charged 4,000 MB more and has allocated none of it yet.
+        let (others, s) = other_programs_low(s, 0, 7_000, t0 + settle + min);
+        assert_eq!(others, 1_200, "the load's moment does not count");
+        let (others, s) = other_programs_low(s, 0, 7_000, t0 + settle + 2 * min);
+        assert_eq!(others, 1_200, "nor while the charge has not settled");
+        // Loaded: the card shows it, and the charge has stood.
+        let (others, s) = other_programs_low(s, 1_100, 7_000, t0 + 2 * settle + min);
+        assert_eq!(others, 1_100, "a settled lower reading replaces it");
+        let late = t0 + OTHER_PROGRAMS_LOW_FOR + 3 * settle;
+        let (others, _) = other_programs_low(s, 2_000, 9_000, late);
+        assert_eq!(
+            others, 2_000,
+            "past the window with nothing settled: the reading now"
         );
     }
 

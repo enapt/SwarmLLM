@@ -5167,7 +5167,10 @@ trade between processor layers and extra hops is ours.
 Each machine's devices come from what it advertises: a card where its models run on one
 (`models_run_on_card`), holding `layers_that_fit(card_budget_mb)` on the model's CARD curve
 (`NodeCapability::card_budget_mb`, 2026-11-30: the spawn's card budget with the LEAST other programs
-held over 6 h, never above the card; `gpu.vram_total_mb` from an older machine — by total memory a
+held over 6 h — counted only once this node's own card charge has stood 5 min (`CHARGES_SETTLE_FOR`; a
+load is charged before it allocates, so `used − committed` reads ~0 while it loads; the kubelet's
+`eviction-pressure-transition-period`; test `a_loads_moment_is_not_the_least_other_programs_held`) —
+never above the card; `gpu.vram_total_mb` from an older machine — by total memory a
 12 GB card was planned 44 layers of Qwen3.8-27B where its load placed 32 at 9,840 MB free, an 8 GB
 card with a 6,676 MB budget 30 where ~24 fit; Kubernetes' node Allocatable, apart from
 `card_room_mb`'s room now; test `a_cards_run_is_sized_by_its_budget_not_its_whole_memory`, red on the
