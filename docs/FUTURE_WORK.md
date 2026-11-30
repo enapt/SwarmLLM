@@ -7680,6 +7680,12 @@ charged range lies inside it; `worker_should_return_to_gpu` returns it (fast pat
 estimate; the slow path's success return, unchecked today because a fresh spawn is charged for exactly the ask,
 then needs `serves_segment(asked, shape)`. `grow_worker`'s `Growth::Respawn` retires before the lock and must carry
 the range through.
+**Field reading 2026-11-30** (real link `TAG=readme321h`, both computers on the released v0.3.321, the 14B, AU asked
+`[12..38)`): AU loaded the slice with 11 of 26 layers on its card while something held its card (3,305 MB free at the
+load, 7,366 MB a minute later) — prose 6.2 tok/s against 12.0 all-card. After ~4 min with no request (under the 5 min
+idle unload) the next ask found all 26 on its card (`card_free_at_load_mb` 9,840), so the split half of (3) appears to
+fire in the field; AU's own log is not readable from here, so a reload is not ruled out. Within the arm (replies 1-2 s
+apart) it stayed at 11, as the idle floor says.
 
 #### #458 — A range grown onto a card worker that its loader then refuses pins the WHOLE model to the processor
 `P3` · memory / admission · **PARTIAL — the double head FIXED (card-checked 2026-11-16); residual (1)-(2)** — 2026-11-15 · found on the real link (`real_link27d.sh`, `TAG=c2h1115b` and `c2hfresh1115`)
