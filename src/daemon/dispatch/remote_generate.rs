@@ -335,6 +335,9 @@ pub(super) async fn handle_remote_generate_request(
             req.session_id,
             Some(token_tx),
             opened,
+            // A peer's prompt arrives rendered, its tools inside it: nothing
+            // says its next turn comes back here, so the card rests (#522).
+            crate::inference::worker_ipc::AfterTheReply::Rest,
         )
         .await
     });

@@ -10909,7 +10909,8 @@ times (49 ms in one run toward the US, 116-151 in another) are expected to fall 
   the only work on its card while the check runs abroad), `HeadGuess`, `BlockDraft`. The match names every variant,
   so a new message is weighed there. The `Draft`-only worker's dip is inferred from the same idle pattern, not
   measured yet.
-- **Not `Generate`**: a reply this computer runs alone keeps its card busy itself. Checked the same evening
+- **Not `Generate`** while it runs: a reply this computer runs alone keeps its card busy itself (after it, one
+  whose request offered tools holds: **And after an agent's turn**, below). Checked the same evening
   (`~/swarmllm-gate/clock_local`, the release-check harness on published 0.3.302): the 14B card/processor split
   (13.4-13.9 tok/s) and the 30B MoE with experts in system memory (19.5-27.3) decoded at 1440-1755 MHz, 50-70 W.
 - A piece ends by the card's `%globaltimer` OR three cycles a nanosecond of `clock64()`, so a timer that stood
@@ -10957,9 +10958,46 @@ owner's reply beside a held card — with the small model PROVEN to run here (`r
 `device=Cuda` at its load): a Qwen2.5-0.5B asked from here for that check was served from Australia, and the run
 measured nothing.
 
+**And after an agent's turn (2026-11-30, FUTURE_WORK #522).** The clock drops after ~1.9 s of idle in ours and
+in llama.cpp's server alike (`~/swarmllm-gate/deep/fr/gap_ab_1130.sh`: a 1,792-token read 0.79-0.80 s after 0.3 s,
+0.96-1.00 after 2.5 s; llama.cpp 0.85-0.86 / 1.03-1.08), and an agent's tool result comes back in that window. A
+local reply whose request offered tools (`worker_ipc::AfterTheReply::for_tools`, the one reading, a REQUIRED
+argument of `ModelProcessPool::generate` on all four local paths: `local_generate`, both API fast paths, and a
+peer's hand-off, which passes `Rest`) starts `Hold::Turn`: `ClockHold::start_piece` turns it into a hold of
+`turn_hold_for` (3 s, `SWARMLLM_CARD_TURN_HOLD_MS`, at most 30 s) at the worker's NEXT idle turn — a batched reply
+is handed over long before it ends, so the moment it was handed over would hold nothing. No hold makes another
+shorter (`note_forward` and `note_turn_end` both keep the later end). Never on battery: `on_mains_power` reads
+systemd's `on_ac_power` rule (`src/shared/battery-util.c`: on mains if any non-battery supply is online, on battery
+if a battery reads `Discharging`, else on mains; a device's own battery and one not present left out) over
+`/sys/class/power_supply` — WSL2 lists the host's `AC1`/`BAT1` there — and `GetSystemPowerStatus`'s
+`ACLineStatus` on Windows (255, unknown, is mains). Prior art: Continuum (arXiv 2511.02230) keeps a request's KV
+cache for a time-to-live after a reply that calls a tool — the next turn is predictable from that signal; we keep
+the clocks.
+
+Measured (`~/swarmllm-gate/deep/fr/turn_hold_1130.sh`, `turn_hold_read.py`; CUDA build of this change, arms held /
+`SWARMLLM_CARD_TURN_HOLD_MS=0` / 0 / held, Qwen2.5-Coder-7B whole on the RTX 3070 Laptop, a 1,929-token prompt
+offering one tool, 1 token, 4 asks a gap an arm, clocks every 100 ms):
+
+| gap before the ask | held: ask (SM MHz at its start) | off |
+|---|---|---|
+| 0.3 s | 0.798-0.806 s (1,755) | 0.801-0.804 s (1,590-1,755) |
+| 2.5 s | 0.796-0.805 s (1,680-1,710) | 0.815-1.035 s (330-1,290) |
+| 4.5 s | 0.852-0.888 s (1,005-1,140) | 1.002-1.093 s (210) |
+| 7 s | 1.008-1.090 s (315-450, stepping down) | 0.967-1.022 s (210) |
+| mean power over the gap, 4.5 s / 7 s | 43.1-45.5 W / 36.4-38.3 W | 38.7-42.0 W / 31.7-33.5 W |
+
+Idle reads 16.2 W. An ask that lands while the governor steps DOWN (P5 → P8: memory clock 5,501 → 810 → 405 MHz,
+~1.5-2 s after the last work) is still at 270 MHz 0.33 s in, where one at a card idle for seconds reads 1,290 by
+0.30-0.39 s: ~30-70 ms worse than either. The off arm pays it at 2.5 s (1.020/1.035 at 330-360 MHz), the held arm
+at 7 s. The second process: a Llama 3.2 1B reply on the same card, 0.1 s after a tool turn (`device=Cuda`, 200
+tokens): 206.6-229.3 tok/s held (n 7) against 210.4-222.1 off (n 5), one ~45 tok/s stall in each arm (the driver's,
+gotcha #1151); the turn's hold paused 290-296 turns beside it (`busy_beside`). **What a change must keep**: the
+hold starts at the reply's END, on both paths; a request with no tools, a peer's hand-off and a computer on battery
+hold nothing; and a longer hold only moves the stepping-down window later — re-measure the gaps either side of it.
+
 From the rules file (moved 2026-11-29):
 
-A split's segment idles ~250-450 ms a round; the card's governor read it as idle (210-420 MHz of 1755) and the same 21-layer forward took 76 ms where it takes 25. **`inference::clock_hold::ClockHold`** holds it: from every step of a reply shared with other computers a worker is handed (**`clock_hold::starts_a_hold`**, one exhaustive match: forwards, batched forwards and the guesses beside them — never `Generate`), for `HOLD_FOR` (1 s) past the step's END (`note_handled`, after the handler), a `PIECE` (2 ms, one block, `kernels/clock_hold.cu`) every `PERIOD` (4 ms) on the device's ONE stream, started only in the worker loop's idle branch (a message is waited for between pieces), never while paced for heat (`pace::work_ahead_may_run`), off for good on a failed launch. A piece ends by the card's timer or a cycle bound — never near the TDR watchdog. Never queue more than one piece: one starts only on an idle stream (`cuStreamQuery`). **On unless `SWARMLLM_CARD_CLOCK_HOLD=0`**, because a hold **pauses while another of our card workers has a reply in flight** (#489): a second process on the card (a drafter model, the owner's own reply) is time-sliced against the pieces — the 14B split with its drafter here ran ~38 ms a forward held vs ~27 off before the pause. The daemon alone sees that: **`ModelProcessPool::tell_cards_who_is_busy`** (woken by `card_work_changed`, rung ONLY where a reply slot opens, `register_unseen`, and closes, `ResponseGuard`'s drop) sends a change-only `DaemonMsg::CardBusyBeside` — work counts for `CARD_WORK_LINGERS_FOR` (1 s) past its last step, so a drafter between two guesses still counts — the reader task sets `clock_hold::set_busy_beside` — and **a drafter model's `Draft` never starts a hold** (its target holds the card for both). A change to the hold is measured on three shapes: the 27B (one process), the 14B flow with its drafter, and the owner's reply beside a held card — from a model PROVEN to run here (`route=local`).
+A split's segment idles ~250-450 ms a round; the card's governor read it as idle (210-420 MHz of 1755) and the same 21-layer forward took 76 ms where it takes 25. **`inference::clock_hold::ClockHold`** holds it: from every step of a reply shared with other computers a worker is handed (**`clock_hold::starts_a_hold`**, one exhaustive match: forwards, batched forwards and the guesses beside them — a `Generate` only after it ends, where its request offered tools, #522), for `HOLD_FOR` (1 s) past the step's END (`note_handled`, after the handler), a `PIECE` (2 ms, one block, `kernels/clock_hold.cu`) every `PERIOD` (4 ms) on the device's ONE stream, started only in the worker loop's idle branch (a message is waited for between pieces), never while paced for heat (`pace::work_ahead_may_run`), off for good on a failed launch. A piece ends by the card's timer or a cycle bound — never near the TDR watchdog. Never queue more than one piece: one starts only on an idle stream (`cuStreamQuery`). **On unless `SWARMLLM_CARD_CLOCK_HOLD=0`**, because a hold **pauses while another of our card workers has a reply in flight** (#489): a second process on the card (a drafter model, the owner's own reply) is time-sliced against the pieces — the 14B split with its drafter here ran ~38 ms a forward held vs ~27 off before the pause. The daemon alone sees that: **`ModelProcessPool::tell_cards_who_is_busy`** (woken by `card_work_changed`, rung ONLY where a reply slot opens, `register_unseen`, and closes, `ResponseGuard`'s drop) sends a change-only `DaemonMsg::CardBusyBeside` — work counts for `CARD_WORK_LINGERS_FOR` (1 s) past its last step, so a drafter between two guesses still counts — the reader task sets `clock_hold::set_busy_beside` — and **a drafter model's `Draft` never starts a hold** (its target holds the card for both). A change to the hold is measured on three shapes: the 27B (one process), the 14B flow with its drafter, and the owner's reply beside a held card — from a model PROVEN to run here (`route=local`).
 
 ## A split's first segment keeps its token table in system memory (2026-11-27, FUTURE_WORK #507)
 

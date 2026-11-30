@@ -918,6 +918,40 @@ pub struct IpcGenerate {
     /// payoff figure decides only when others wait behind it (2026-11-15).
     #[serde(default)]
     pub others_in_flight: u32,
+    /// What its request says follows the reply (#522): an agent's next turn
+    /// within seconds, which the worker meets with its card's clocks held
+    /// (`clock_hold::ClockHold`). Built only by [`IpcGenerate::new`].
+    #[serde(default)]
+    pub after_the_reply: AfterTheReply,
+}
+
+/// What a local reply's request says comes after it (#522) — read off the
+/// request on every surface by [`AfterTheReply::for_tools`], a REQUIRED
+/// argument of `ModelProcessPool::generate`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfterTheReply {
+    /// Nothing known to follow it soon: a person reads the reply first.
+    #[default]
+    Rest,
+    /// The request offered the model tools: an agent's loop, whose tool result
+    /// comes back seconds after a reply that calls one. Its worker holds the
+    /// card's clocks up for a few seconds once the reply ends
+    /// (`clock_hold::turn_hold_for`), so the next turn's prompt is not read on
+    /// a card that has dropped them (~190 ms on a 1,792-token prompt).
+    NextTurnSoon,
+}
+
+impl AfterTheReply {
+    /// The one reading: a request whose caller offered tools expects the next
+    /// turn soon (`None` and `Some([])` both mean no tools, as on
+    /// `InferenceRequest::tools`).
+    pub fn for_tools(tools: Option<&[serde_json::Value]>) -> Self {
+        if tools.is_some_and(|t| !t.is_empty()) {
+            Self::NextTurnSoon
+        } else {
+            Self::Rest
+        }
+    }
 }
 
 impl IpcGenerate {
@@ -934,6 +968,7 @@ impl IpcGenerate {
         for_the_owner: bool,
         keep_here: bool,
         reads_owner_replies: bool,
+        after_the_reply: AfterTheReply,
     ) -> Self {
         let grammar = sampling.reply_grammar.as_deref().cloned();
         Self {
@@ -948,6 +983,7 @@ impl IpcGenerate {
             reads_owner_replies,
             grammar,
             others_in_flight: 0,
+            after_the_reply,
         }
     }
 
@@ -1474,6 +1510,7 @@ mod tests {
             true,
             false,
             true,
+            AfterTheReply::NextTurnSoon,
         );
         let mut got: IpcGenerate =
             serde_json::from_slice(&serde_json::to_vec(&sent).unwrap()).unwrap();
@@ -1487,6 +1524,23 @@ mod tests {
             got.reads_owner_replies,
             "the owner's flag crosses too (#337)"
         );
+        assert_eq!(
+            got.after_the_reply,
+            AfterTheReply::NextTurnSoon,
+            "what follows the reply crosses too (#522)"
+        );
+    }
+
+    /// #522: only a request that offered tools expects its next turn soon.
+    #[test]
+    fn only_a_request_that_offered_tools_expects_the_next_turn_soon() {
+        let tool = serde_json::json!({"type": "function", "function": {"name": "read"}});
+        assert_eq!(
+            AfterTheReply::for_tools(Some(&[tool])),
+            AfterTheReply::NextTurnSoon
+        );
+        assert_eq!(AfterTheReply::for_tools(Some(&[])), AfterTheReply::Rest);
+        assert_eq!(AfterTheReply::for_tools(None), AfterTheReply::Rest);
     }
 
     /// Write one frame by hand: a header this build may not know, and a payload.

@@ -498,6 +498,8 @@ pub fn spawn_split_stream(
     route_override: Option<crate::inference::route_override::RoutePlanOverride>,
 ) -> Option<SplitStream> {
     let meta = get_split_model_meta(&state.shared_state, model_id)?;
+    // Read off the same tools the prompt is built with (#522).
+    let after_the_reply = crate::inference::worker_ipc::AfterTheReply::for_tools(tools);
     let ask = FastPathAsk {
         model_id: model_id.clone(),
         messages: messages.to_vec(),
@@ -612,6 +614,7 @@ pub fn spawn_split_stream(
             None,
             Some(token_tx),
             opened,
+            after_the_reply,
         );
         tokio::select! {
             result = generate => match result {
@@ -850,6 +853,8 @@ pub async fn run_split_generate(
             None,
             None,
             opened,
+            // Read off the same tools the prompt was built with (#522).
+            crate::inference::worker_ipc::AfterTheReply::for_tools(tools),
         )
         .await;
     let mut output = match generated {

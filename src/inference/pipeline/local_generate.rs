@@ -92,6 +92,9 @@ impl PipelineExecutor {
                 self.request.session_id.clone(),
                 token_tx,
                 self.prompt_opened().await,
+                crate::inference::worker_ipc::AfterTheReply::for_tools(
+                    self.request.tools.as_deref(),
+                ),
             ),
             self.request.cancel.as_ref(),
         )

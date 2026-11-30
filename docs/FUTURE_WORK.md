@@ -3987,48 +3987,6 @@ card holds most of the model (the 9B's 30.4 against 20.9). The
 per-round rule (`best_gamma_beside_a_step_per_round`) sets the block aside where a processor draft
 costs more than it writes — read its share there.
 
-#### #522 — A card that idled ~2 s reads the next prompt ~20% slower: its clocks drop, in every program
-`P3` · perf-local · **OPEN — measured, not built** — 2026-11-30
-
-**Measured 2026-11-30.** Setup: `~/swarmllm-gate/deep/fr/gap_ab_1130/`, RTX 3070 Laptop, Qwen2.5-Coder-7B Q4_K_M
-whole on the card. Each ask is a 1,792-token document opened with its own nonce, for one token, after one warm-up.
-Gaps alternate 0.3 / 2.5 s (ABBA twice), with `nvidia-smi` read every 100 ms.
-
-**The clock.** The SM clock holds 1,755 MHz for ~1.9 s of idle, then reads 300-390 MHz. An ask arriving after that
-drop runs at 1,290-1,395 MHz and reaches 1,755 only as it ends.
-
-**The cost, ~190 ms, the same in both programs:**
-
-| Gap before the ask | Ours | llama.cpp's server (`-fa on`, no prompt cache) |
-|---|---|---|
-| 0.3 s | 0.79-0.80 s | 0.85-0.86 s (its own prompt timing 722-737 ms) |
-| 2.5 s | 0.96-1.00 s | 1.03-1.08 s (900-957 ms) |
-
-Six traced asks (`deep/fr/kprof_repeat_1130/`, nsys) agree. Every ask ran the same 3,213 kernels with the same MMQ
-launch configurations. MMQ took 571 ms on the second ask and 751-761 ms on the third to sixth, each sent ~2 s after
-the last.
-
-**Who meets it.** An agent's loop does: a tool result comes back 1-5 s after a reply (Claude Code through
-`/v1/messages`). A chat follow-up meets it only if typed fast.
-
-**Lever.** Let a whole-model reply's last step start a `clock_hold::ClockHold` for a few seconds. Today only a
-split's steps start one (`starts_a_hold`, `HOLD_FOR` 1 s); 2 ms pieces at half the time held this card at 1,755 MHz.
-
-**Its costs.**
-- The card's power for those seconds, after every reply: heat on a laptop that has already paced for heat, and
-  battery.
-- Another process sharing the card is time-sliced against the pieces (#489). The hold already pauses while one of
-  ours works.
-
-**Before building:**
-- the same rig, holding 3 s against none, with asks at 0.3, 2.5 and 5 s;
-- the power the card draws while it holds;
-- a rule for battery and heat (`pace::work_ahead_may_run`).
-
-**Prior art** (#487's research, `clock_hold.rs`): NVIDIA's forum answers "first batch after idle is much slower"
-with locked clocks (`nvidia-smi -lgc`), which need administrator rights no node has; the user-space answer is
-filler work. llama.cpp's server pays the same ~190 ms (above).
-
 #### #523 — A card checks 16 guesses on a small model at the cost of 32: past 8 rows a dense check is not captured
 `P3` · perf-local · **OPEN — measured, not built** — 2026-11-30
 
@@ -9269,7 +9227,8 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-11-30** (#521)
+**Closed 2026-11-30** (#522, #521)
+- #522 — `P3` — **A card that idled ~2 s read the next prompt ~20% slower: its clocks drop, in every program, and an agent's tool result comes back in that window.** Fixed: a local reply whose request offered tools holds the card's clocks `clock_hold::turn_hold_for` (3 s) from the moment its worker next goes idle — the reply's end on both the batched and the sequential path (`Hold::Turn`, read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate` on all four local paths) — never on battery (`clock_hold::on_mains_power`: systemd's `on_ac_power` rule over `/sys/class/power_supply`, Windows' `GetSystemPowerStatus`), paused beside our other card work and for heat as a split's hold is. Measured (`~/swarmllm-gate/deep/fr/turn_hold_1130.sh`, CUDA, one binary, held / `SWARMLLM_CARD_TURN_HOLD_MS=0` ABBA, Qwen2.5-Coder-7B whole on the RTX 3070 Laptop, a 1,929-token prompt with one tool offered, 4 asks a gap an arm): 0.3 s gap 0.80 s both; 2.5 s 0.796-0.805 held (1,680-1,710 MHz at the ask) against 0.815-1.035 (330-1,290 MHz); 4.5 s 0.852-0.888 (1,005-1,140 MHz) against 1.002-1.093 (210 MHz); 7 s 1.008-1.090 against 0.967-1.022 — an ask landing while the governor steps DOWN (P5 → P8) ramps ~0.3 s later than one at a card idle for seconds, so the hold moves that ~30-70 ms window from ~2-3 s after a reply to ~5-7 s. Power over the gap +4-5 W (4.5 s: 43.1-45.5 W against 38.7-42.0; 7 s: 36.4-38.3 against 31.7-33.5; idle 16.2), ~20-35 J a turn. A Llama 3.2 1B reply on the same card started 0.1 s into a hold: 206.6-229.3 tok/s held against 210.4-222.1 (one ~45 tok/s stall in each arm, the driver's); the hold paused 290-296 turns beside it. Holds logged 9-10 an arm held (`after_a_turn=true`), 0 off. Tests `an_agents_turn_holds_the_card_from_the_replys_end` (red with `Hold::Turn` planted out), `a_turn_holds_nothing_on_battery_or_when_switched_off`, `mains_power_is_read_as_systemd_reads_it`. Not held: a peer's whole-model hand-off — its prompt arrives rendered and nothing says its next turn comes back here. Prior art: Continuum (arXiv 2511.02230, vLLM) keeps a request's cache for a time-to-live after a reply that calls a tool; NVIDIA's locked clocks need administrator rights. → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks" (**And after an agent's turn**).
 - #521 — `P3` — **A plain 2-8 row check on a card read its attention through flash, one block a head and no split over the cache, where a tree check of the same rows read the tree kernel.** Fixed: a chain is a tree — `layers::chain_visibility_on` keeps one 8-row chain table a card (made outside any capture, gotcha #758; narrowed per call) and `run_attention_windowed` sends an offset-causal 2-8 row call with no window to `decode_attn::gqa_tree_attention_cuda` ahead of flash. RTX 3070, ABBA ×2, min of 4, ms a check at 2/4/8 rows: Qwen2.5-0.5B 2.7/3.0/3.5 against 3.3/3.4/3.9; Qwen2.5-Coder-7B level (14.8/14.8/15.6 against 14.8/14.9/15.7); decode level. Test `a_plain_checks_attention_runs_on_the_tree_kernel_and_answers_causally`; A/B `SWARMLLM_CHAIN_ATTN=flash`. Prior art: flash-decoding's split-KV for few-row queries (FlashAttention-2 `num_splits_heuristic`), FlashInfer's packed custom mask. → `docs/invariants/inference.md` § "A plain check of 2-8 rows reads its attention on the tree kernel".
 
 **Closed 2026-11-29** (#519, #518, #515)

@@ -14870,6 +14870,9 @@ impl ModelProcessPool {
         session_id: Option<String>,
         token_tx: Option<crate::inference::router::StreamingTokenTx>,
         opened: crate::inference::PromptOpened,
+        // What the request says follows the reply (#522): REQUIRED, read on
+        // every surface by `AfterTheReply::for_tools`.
+        after_the_reply: crate::inference::worker_ipc::AfterTheReply,
     ) -> Result<crate::inference::router::InferenceOutput, SwarmError> {
         if let Some(tx) = &token_tx {
             tx.note_prompt_opened(opened);
@@ -14903,6 +14906,7 @@ impl ModelProcessPool {
                 session_id.clone(),
                 token_tx.clone(),
                 opened,
+                after_the_reply,
                 &emitted,
                 &room_made,
             )
@@ -14933,6 +14937,7 @@ impl ModelProcessPool {
                     session_id,
                     token_tx,
                     opened,
+                    after_the_reply,
                     &std::sync::atomic::AtomicBool::new(false),
                     &std::sync::atomic::AtomicBool::new(false),
                 )
@@ -14968,6 +14973,7 @@ impl ModelProcessPool {
                         session_id,
                         token_tx,
                         opened,
+                        after_the_reply,
                         &emitted_retry,
                         &std::sync::atomic::AtomicBool::new(false),
                     )
@@ -14993,6 +14999,7 @@ impl ModelProcessPool {
         session_id: Option<String>,
         token_tx: Option<crate::inference::router::StreamingTokenTx>,
         opened: crate::inference::PromptOpened,
+        after_the_reply: crate::inference::worker_ipc::AfterTheReply,
         emitted: &std::sync::atomic::AtomicBool,
         room_made: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::inference::router::InferenceOutput, SwarmError> {
@@ -15026,6 +15033,7 @@ impl ModelProcessPool {
             requester == Requester::Owner,
             keep.is_kept(),
             crate::inference::owner_replies::the_owner_asked(requested_by, requester),
+            after_the_reply,
         );
 
         if handle.dead.load(Ordering::Acquire) {

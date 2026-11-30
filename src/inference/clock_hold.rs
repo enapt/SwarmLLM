@@ -60,11 +60,25 @@
 //! 24 ms a forward held against 51 off, replies 8-15% faster; the 14B split's
 //! drafting the same a forward held and not (0-29 pieces a reply); the owner's
 //! 1B reply on this card beside a held 27B 204 tok/s held against 198 off.
+//!
+//! **And after an agent's turn (2026-11-30, #522).** A card left idle ~1.9 s
+//! drops its clocks in every program — llama.cpp's server pays the same — and
+//! an agent's tool result comes back 1-5 s after a reply that calls a tool,
+//! so its next prompt was read ~190 ms slower (1,792 tokens, 7B, this card).
+//! A local reply whose request offered tools ([`Hold::Turn`], read off the
+//! request by `worker_ipc::AfterTheReply::for_tools`) holds the card
+//! [`turn_hold_for`] from the moment its worker next goes idle — the reply's
+//! end on both paths — and the governor's own grace runs on past it. Never on
+//! battery ([`on_mains_power`]); heat and our other work pause it as above.
+//! Prior art: Continuum (arXiv 2511.02230, on vLLM) keeps a request's cache
+//! for a time-to-live after a reply that calls a tool, because the next turn
+//! is predictable; the same signal here keeps the card's clocks. Battery read
+//! as systemd's `on_ac_power` (`src/shared/battery-util.c`) reads it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::inference::worker_ipc::DaemonMsg;
+use crate::inference::worker_ipc::{AfterTheReply, DaemonMsg};
 
 /// How long one piece keeps the card busy.
 pub(crate) const PIECE: Duration = Duration::from_millis(2);
@@ -77,6 +91,47 @@ pub(crate) const PERIOD: Duration = PIECE.saturating_mul(2);
 /// has been measured to wait (~440 ms here ↔ the US), short enough that a reply
 /// that has ended stops holding the card within a second.
 pub(crate) const HOLD_FOR: Duration = Duration::from_secs(1);
+
+/// How long a card's clocks are held after a local reply whose request offered
+/// tools (#522), unless `SWARMLLM_CARD_TURN_HOLD_MS` says otherwise (`0` off).
+/// The governor keeps the clocks ~1.9 s past the last piece, so a turn back
+/// within ~5 s meets them up.
+pub(crate) const TURN_HOLD_FOR: Duration = Duration::from_secs(3);
+
+/// The longest turn hold the switch may ask for.
+const TURN_HOLD_MOST: Duration = Duration::from_secs(30);
+
+/// The turn hold's length ([`TURN_HOLD_FOR`]; the switch is an A/B, read once).
+pub(crate) fn turn_hold_for() -> Duration {
+    static LEN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LEN.get_or_init(|| turn_hold_by(std::env::var("SWARMLLM_CARD_TURN_HOLD_MS").ok().as_deref()))
+}
+
+/// The switch's rule: milliseconds, at most [`TURN_HOLD_MOST`]; unreadable or
+/// unset is the default.
+fn turn_hold_by(setting: Option<&str>) -> Duration {
+    setting
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(TURN_HOLD_FOR, |ms| {
+            Duration::from_millis(ms).min(TURN_HOLD_MOST)
+        })
+}
+
+/// What a message handed to a worker asks of its card's clocks once it is
+/// handled ([`starts_a_hold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// Nothing: housekeeping, a drafter model's guess, a local reply nothing
+    /// is known to follow soon.
+    No,
+    /// A step of a reply shared with other computers: held [`HOLD_FOR`] after
+    /// it is handled.
+    Step,
+    /// A local reply whose request offered tools (#522): held
+    /// [`turn_hold_for`] from when the worker next goes idle — the reply's end,
+    /// whether it ran in the batched table or `handle_generate`.
+    Turn,
+}
 
 /// `SWARMLLM_CARD_CLOCK_HOLD=0` turns the hold off; it is on otherwise (it
 /// pauses while another process of ours works on the card: the module's notes).
@@ -117,18 +172,48 @@ pub(crate) struct ClockHold {
     /// working on the card ([`busy_beside`]).
     beside: u64,
     failed: bool,
+    /// A local reply that expects its next turn soon was handed over; its
+    /// hold starts when the worker next goes idle ([`Hold::Turn`]).
+    turn_pending: bool,
+    /// The hold under way includes an agent's turn (reported at its end).
+    turn: bool,
 }
 
 impl ClockHold {
-    /// A message has been HANDLED at `now`: one that was a step of a reply
-    /// shared with other computers (`step`, [`starts_a_hold`] asked before the
-    /// message was handed over) holds the card's clocks until [`HOLD_FOR`]
-    /// after its end — never after its arrival, which a long forward would
-    /// leave behind with the hold already spent.
-    pub(crate) fn note_handled(&mut self, step: bool, now: Instant) {
-        if step && enabled() {
-            self.note_forward(now);
+    /// A message has been HANDLED at `now` (`hold`, [`starts_a_hold`] asked
+    /// before it was handed over): a step of a reply shared with other
+    /// computers holds the card's clocks until [`HOLD_FOR`] after its end —
+    /// never after its arrival, which a long forward would leave behind with
+    /// the hold already spent; a local reply that expects its next turn soon
+    /// holds them from the worker's next idle turn ([`Hold::Turn`]).
+    pub(crate) fn note_handled(&mut self, hold: Hold, now: Instant) {
+        if !enabled() {
+            return;
         }
+        match hold {
+            Hold::Step => self.note_forward(now),
+            Hold::Turn => self.turn_pending = true,
+            Hold::No => {}
+        }
+    }
+
+    /// The reply that expects its next turn soon has ended at `now`: hold the
+    /// card's clocks for `length` past it (never shortening a hold under way),
+    /// unless the computer runs on battery (`on_mains`, read only here).
+    fn note_turn_end(&mut self, now: Instant, length: Duration, on_mains: impl FnOnce() -> bool) {
+        if self.failed || length.is_zero() {
+            return;
+        }
+        if !on_mains() {
+            tracing::debug!(
+                "DIAG: on battery — the card's clocks are not held for an agent's next turn"
+            );
+            return;
+        }
+        let until = now + length;
+        self.until = Some(self.until.map_or(until, |held| held.max(until)));
+        self.since.get_or_insert(now);
+        self.turn = true;
     }
 
     /// A step of such a reply was handed to this worker: hold the card's
@@ -137,7 +222,9 @@ impl ClockHold {
         if self.failed {
             return;
         }
-        self.until = Some(now + HOLD_FOR);
+        // Never shorter than a hold under way (an agent's turn, #522).
+        let until = now + HOLD_FOR;
+        self.until = Some(self.until.map_or(until, |held| held.max(until)));
         self.since.get_or_insert(now);
     }
 
@@ -152,7 +239,9 @@ impl ClockHold {
         card: Option<&candle_core::Device>,
         beside: bool,
     ) -> Option<Duration> {
-        let until = self.until?;
+        if self.until.is_none() && !self.turn_pending {
+            return None;
+        }
         let Some(card) = card else {
             // No model here runs on a card: nothing to hold, nothing to report.
             *self = Self {
@@ -161,6 +250,11 @@ impl ClockHold {
             };
             return None;
         };
+        // The worker is idle: a reply that expects its next turn soon is over.
+        if std::mem::take(&mut self.turn_pending) {
+            self.note_turn_end(now, turn_hold_for(), on_mains_power);
+        }
+        let until = self.until?;
         let paced = !crate::inference::pace::work_ahead_may_run();
         if now >= until || paced || self.failed {
             self.end(
@@ -207,14 +301,16 @@ impl ClockHold {
                 stream_busy = self.busy,
                 busy_beside = self.beside,
                 held_ms = now.saturating_duration_since(since).as_millis() as u64,
+                after_a_turn = self.turn,
                 why,
-                "DIAG: the card's clocks were held between a split's forwards"
+                "DIAG: the card's clocks were held between a split's forwards or an agent's turns"
             );
         }
         self.until = None;
         self.pieces = 0;
         self.busy = 0;
         self.beside = 0;
+        self.turn = false;
     }
 }
 
@@ -225,17 +321,22 @@ impl ClockHold {
 /// drafter MODEL's `Draft` does not: it runs in a process of its own beside
 /// its target, whose hold keeps the card up for both — two holding processes
 /// would time-slice their pieces against each other's work (#489). A local
-/// reply (`Generate`) keeps its card busy itself (a card/processor run held
-/// 1440-1755 MHz, 2026-11-20), and housekeeping is no reply's step. A new
-/// variant is weighed here: the match names every one.
-pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> bool {
+/// reply (`Generate`) keeps its card busy itself while it runs (a
+/// card/processor run held 1440-1755 MHz, 2026-11-20); after it, only one
+/// whose request offered tools holds — an agent's next turn is seconds away
+/// ([`Hold::Turn`], #522). Housekeeping is no reply's step. A new variant is
+/// weighed here: the match names every one.
+pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> Hold {
     match msg {
         DaemonMsg::Forward(_)
         | DaemonMsg::BatchForward { .. }
         | DaemonMsg::HeadGuess(_)
-        | DaemonMsg::BlockDraft(_) => true,
+        | DaemonMsg::BlockDraft(_) => Hold::Step,
+        DaemonMsg::Generate(g) => match g.after_the_reply {
+            AfterTheReply::NextTurnSoon => Hold::Turn,
+            AfterTheReply::Rest => Hold::No,
+        },
         DaemonMsg::Draft(_)
-        | DaemonMsg::Generate(_)
         | DaemonMsg::Unload { .. }
         | DaemonMsg::PlaceRange { .. }
         | DaemonMsg::ReadCardFree
@@ -247,8 +348,74 @@ pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> bool {
         | DaemonMsg::ReleaseRequestKv { .. }
         | DaemonMsg::Pace { .. }
         | DaemonMsg::CardBusyBeside { .. }
-        | DaemonMsg::Shutdown => false,
+        | DaemonMsg::Shutdown => Hold::No,
     }
+}
+
+/// Whether this computer runs on mains power, as systemd's `on_ac_power`
+/// reads it: on mains unless a battery is discharging and no other supply is
+/// online; a computer with no reading — a desktop, an unknown — is on mains.
+#[allow(unreachable_code)]
+fn on_mains_power() -> bool {
+    #[cfg(target_os = "linux")]
+    return on_mains_in(std::path::Path::new("/sys/class/power_supply"));
+    #[cfg(windows)]
+    return windows_on_mains();
+    true
+}
+
+/// The Linux reading over `dir` (`/sys/class/power_supply`; WSL2 lists the
+/// host's `AC1` and `BAT1` there). A device's own battery (`scope` `Device`,
+/// a mouse's) and one not present are left out, as systemd leaves them; so
+/// is a USB-C port, which may be a SOURCE — systemd asks its role — and is
+/// then wrong only where a battery also reads `Discharging`, the answer.
+#[cfg(any(target_os = "linux", test))]
+fn on_mains_in(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let read = |supply: &std::path::Path, name: &str| {
+        std::fs::read_to_string(supply.join(name))
+            .ok()
+            .map(|v| v.trim().to_owned())
+    };
+    let mut discharging = false;
+    for supply in entries.flatten().map(|e| e.path()) {
+        match read(&supply, "type").as_deref() {
+            None | Some("USB") => {}
+            Some("Battery") => {
+                let counted = read(&supply, "scope").as_deref() != Some("Device")
+                    && read(&supply, "present").as_deref() != Some("0");
+                discharging |= counted && read(&supply, "status").as_deref() == Some("Discharging");
+            }
+            Some(_) => {
+                // "1" and "2" both mean online (systemd's comment).
+                if read(&supply, "online")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|v| v > 0)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    !discharging
+}
+
+/// The Windows reading: `GetSystemPowerStatus`'s `ACLineStatus` is 0 on
+/// battery, 1 on mains, 255 unknown (read as mains).
+#[cfg(windows)]
+fn windows_on_mains() -> bool {
+    windows_power_line().is_none_or(|line| line != 0)
+}
+
+/// `ACLineStatus` as Windows reports it; `None` where the call failed.
+#[cfg(windows)]
+fn windows_power_line() -> Option<u8> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: ffi; the call fills the struct it is handed and keeps nothing.
+    (unsafe { GetSystemPowerStatus(&mut status) } != 0).then_some(status.ACLineStatus)
 }
 
 /// PTX for `kernels/clock_hold.cu`, compiled by `build.rs`.
@@ -403,7 +570,7 @@ mod tests {
             requests: Vec::new(),
             activation_lens: Vec::new(),
         };
-        assert!(starts_a_hold(&batch));
+        assert_eq!(starts_a_hold(&batch), Hold::Step);
         // A drafter model's guess runs in a process of its own beside its
         // target, which holds the card for both (#489).
         let draft = DaemonMsg::Draft(crate::inference::worker_ipc::IpcDraft {
@@ -432,12 +599,159 @@ mod tests {
                 request_id: uuid::Uuid::nil(),
             },
         ] {
-            assert!(!starts_a_hold(&quiet), "{quiet:?}");
+            assert_eq!(starts_a_hold(&quiet), Hold::No, "{quiet:?}");
         }
         let mut hold = ClockHold::default();
         hold.note_handled(starts_a_hold(&DaemonMsg::ReadCardFree), Instant::now());
         assert!(hold.until.is_none());
         hold.note_handled(starts_a_hold(&batch), Instant::now());
         assert_eq!(hold.until.is_some(), enabled());
+    }
+
+    fn generate(after: AfterTheReply) -> DaemonMsg {
+        DaemonMsg::Generate(crate::inference::worker_ipc::IpcGenerate::new(
+            uuid::Uuid::nil(),
+            crate::types::ModelId("m".into()),
+            (0, 2),
+            "hi".into(),
+            crate::types::SamplingParams::default(),
+            None,
+            true,
+            false,
+            false,
+            after,
+        ))
+    }
+
+    /// #522: a local reply holds the card only where its request offered
+    /// tools, and the hold starts when the worker next goes idle — not when
+    /// the reply was handed over, which a batched reply's table leaves behind.
+    #[test]
+    fn an_agents_turn_holds_the_card_from_the_replys_end() {
+        assert_eq!(starts_a_hold(&generate(AfterTheReply::Rest)), Hold::No);
+        assert_eq!(
+            starts_a_hold(&generate(AfterTheReply::NextTurnSoon)),
+            Hold::Turn
+        );
+        let t0 = Instant::now();
+        let mut hold = ClockHold::default();
+        hold.note_handled(Hold::Turn, t0);
+        if !enabled() {
+            assert!(!hold.turn_pending, "the switch turns every hold off");
+            return;
+        }
+        assert!(
+            hold.turn_pending && hold.until.is_none(),
+            "nothing held yet"
+        );
+        // A worker with no model on a card forgets it without reading power.
+        assert_eq!(hold.start_piece(t0, None, false), None);
+        assert!(!hold.turn_pending && hold.until.is_none());
+        // The reply ends 4 s later: held from then.
+        let end = t0 + Duration::from_secs(4);
+        hold.note_turn_end(end, TURN_HOLD_FOR, || true);
+        assert_eq!(hold.until, Some(end + TURN_HOLD_FOR));
+        assert!(hold.turn && hold.since == Some(end));
+        // A split's step inside it never shortens it, nor a shorter turn…
+        hold.note_forward(end);
+        assert_eq!(hold.until, Some(end + TURN_HOLD_FOR));
+        hold.note_turn_end(end, HOLD_FOR, || true);
+        assert_eq!(hold.until, Some(end + TURN_HOLD_FOR), "the longer stands");
+        // …and the processor, no card, ends it with its report.
+        assert_eq!(
+            hold.start_piece(end, Some(&candle_core::Device::Cpu), false),
+            None
+        );
+        assert!(hold.until.is_none() && !hold.turn);
+    }
+
+    /// #522: on battery, or with the switch at 0, a turn holds nothing; a
+    /// card that failed a piece is never held again.
+    #[test]
+    fn a_turn_holds_nothing_on_battery_or_when_switched_off() {
+        let t0 = Instant::now();
+        let mut hold = ClockHold::default();
+        hold.note_turn_end(t0, TURN_HOLD_FOR, || false);
+        assert!(hold.until.is_none() && hold.since.is_none());
+        let mut read = false;
+        hold.note_turn_end(t0, Duration::ZERO, || {
+            read = true;
+            true
+        });
+        assert!(
+            hold.until.is_none() && !read,
+            "off: the power is not even read"
+        );
+        hold.failed = true;
+        hold.note_turn_end(t0, TURN_HOLD_FOR, || true);
+        assert!(hold.until.is_none());
+        assert_eq!(turn_hold_by(None), TURN_HOLD_FOR);
+        assert_eq!(turn_hold_by(Some("0")), Duration::ZERO);
+        assert_eq!(turn_hold_by(Some(" 4500 ")), Duration::from_millis(4500));
+        assert_eq!(turn_hold_by(Some("999999")), TURN_HOLD_MOST);
+        assert_eq!(turn_hold_by(Some("soon")), TURN_HOLD_FOR);
+    }
+
+    /// The power reading, as systemd's `on_ac_power` reads it.
+    #[test]
+    fn mains_power_is_read_as_systemd_reads_it() {
+        let root = std::env::temp_dir().join(format!("swarm-power-{}", uuid::Uuid::new_v4()));
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, value) in files {
+                std::fs::write(dir.join(file), format!("{value}\n")).unwrap();
+            }
+        };
+        assert!(on_mains_in(&root), "no such folder: a desktop");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(on_mains_in(&root), "no supplies: a desktop");
+        supply("BAT1", &[("type", "Battery"), ("status", "Discharging")]);
+        assert!(!on_mains_in(&root), "a battery discharging, nothing online");
+        supply("AC1", &[("type", "Mains"), ("online", "0")]);
+        assert!(!on_mains_in(&root));
+        supply(
+            "ucsi-source-psy-USBC000-001",
+            &[("type", "USB"), ("online", "1")],
+        );
+        assert!(!on_mains_in(&root), "a USB-C port may be a source");
+        supply("AC1", &[("type", "Mains"), ("online", "1")]);
+        assert!(on_mains_in(&root), "the charger is in");
+        supply("AC1", &[("type", "Mains"), ("online", "0")]);
+        supply("BAT1", &[("type", "Battery"), ("status", "Not charging")]);
+        supply(
+            "hidpp_battery_0",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Discharging"),
+            ],
+        );
+        assert!(
+            on_mains_in(&root),
+            "a mouse's battery is not the computer's"
+        );
+        supply(
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("present", "0"),
+            ],
+        );
+        assert!(on_mains_in(&root), "a battery not present");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The reading answers on this computer's own system: Windows' call
+    /// succeeds and names one of its three lines.
+    #[test]
+    fn the_power_reading_answers_here() {
+        let _ = on_mains_power();
+        #[cfg(windows)]
+        {
+            let line = windows_power_line();
+            assert!(matches!(line, Some(0 | 1 | 255)), "{line:?}");
+        }
     }
 }

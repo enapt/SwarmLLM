@@ -3211,7 +3211,9 @@ speed after the release.
   1,800-token read arriving after the drop takes ~190 ms (~20%) longer, in ours and in llama.cpp's server alike
   (`~/swarmllm-gate/deep/fr/gap_ab_1130.sh`). `llama-bench` reads back to back, so it is comparable only with
   asks sent back to back. To compare with a server, ask both through one client: `vs_llamacpp.sh`'s
-  `llama_server` arm, `stream_bench.py`.
+  `llama_server` arm, `stream_bench.py`. Since #522 closed, a request that offers TOOLS holds our card 3 s after
+  its reply (`SWARMLLM_CARD_TURN_HOLD_MS=0` for a like-for-like comparison), and an ask landing while the
+  governor steps down (P5 → P8, ~2-3 s after the last work) ramps ~0.3 s later than one at a card idle for seconds.
 - **The box must be idle.** The same unchanged code path measured 0.42 ms and
   0.97 ms here. A run taken while a build or another bench is going is worthless,
   and it will not look wrong — it will look like a result.
