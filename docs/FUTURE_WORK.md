@@ -1081,6 +1081,12 @@ card whose own copy had gone quiet was still planned a run. Prune cools that cop
 it asks a card run's keep, and the download pass will not fetch it. `wanted_on_cards` now also asks prune's verdict
 (`unused_verdict`) where this computer has a record of the model, and plans nothing on `Unused` or `Cooled`. Test
 `the_cards_plan_no_run_of_a_model_prune_is_cooling_here`.
+**A new install's own download comes first (2026-11-30).** Planned by use, a new card computer is handed runs of
+about a dozen models it never asked for, and nothing made them wait for the model its owner was downloading: three
+download slots of them would have split the owner's link in their first hour. While an owner's download runs
+(`trigger` "user", started within 3 h) a cycle now fetches nothing of another model for the swarm but the parts the
+owner needs to share to use it (`scoring::owners_downloads`; test red without it). Prior art: Windows' Background
+Intelligent Transfer Service, which gives background transfers only idle bandwidth.
 **Residual (7), decided 2026-11-30: processor nodes are not planned by use beyond a second copy.** A model people
 run outside the swarm, or one the swarm served, already gets a second holder (`scoring::is_scarce` with
 `worth_trying`), and prune keeps it (`unused::kept_on_the_cards`). Carrying (`needs_carrier`) and near chains

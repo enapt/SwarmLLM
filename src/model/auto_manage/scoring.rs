@@ -967,6 +967,11 @@ impl AutoShardManager {
             set
         };
 
+        // The owner's own download first: while this computer's owner fetches
+        // a model, this cycle takes only that model's parts and the parts the
+        // owner needs to share to use the swarm (`owners_downloads`).
+        let owners = owners_downloads(&self.shared_state, chrono::Utc::now());
+
         // Round-robin interleaving: group candidates by model, take one per model
         // in rotation instead of pure score-descending. This ensures shards from
         // different models are downloaded in the same cycle when possible.
@@ -1011,6 +1016,17 @@ impl AutoShardManager {
                 if downloading_shards
                     .contains(&(candidate.model_id.0.clone(), candidate.shard_index))
                 {
+                    continue;
+                }
+                if !owners.is_empty()
+                    && !candidate.to_use_the_swarm
+                    && !owners.contains(&candidate.model_id)
+                {
+                    tracing::debug!(
+                        model = %candidate.model_id,
+                        shard = candidate.shard_index,
+                        "Waiting for the owner's own download before fetching this part for the swarm"
+                    );
                     continue;
                 }
                 if !by_model.contains_key(&candidate.model_id.0) {
@@ -1333,6 +1349,47 @@ impl AutoShardManager {
                     .is_shard_in_progress(&c.model_id, c.shard_index)
         })
     }
+}
+
+/// How long an owner's download holds back the fetches for the swarm,
+/// counted from its start. A 16 GB model at 20 Mbit/s takes ~1.8 h; a download
+/// still running after this — stalled, or on a very slow link — no longer
+/// keeps the computer from sharing.
+const OWNER_FIRST_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(3);
+
+/// The models this computer's OWNER is downloading now (`trigger` "user":
+/// the download-shards endpoint the page's Get button calls, or turning on a
+/// model's privacy — auto-manage's own fetches make no such entry), started
+/// within [`OWNER_FIRST_FOR`]. While any is, a cycle fetches no part of
+/// another model for the swarm, except one the owner needs to share to use it.
+///
+/// Since 2026-11-30 the cards plan runs of every model the swarm uses
+/// (`CARD_RANGES_BY_USE`), so a new install with a card would otherwise start
+/// fetching runs of other models beside the one its owner is waiting for,
+/// splitting the owner's link three or four ways in their first hour.
+/// Prior art: Windows' Background Intelligent Transfer Service runs background
+/// jobs on idle bandwidth only, giving way to foreground transfers; Steam
+/// pauses background downloads while a game runs. Here the owner's download is
+/// the foreground.
+pub(super) fn owners_downloads(
+    state: &crate::daemon::state::SharedState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::collections::HashSet<crate::types::ModelId> {
+    state
+        .models
+        .acquisition_progress
+        .iter()
+        .filter(|e| {
+            let s = e.value();
+            matches!(
+                s.state,
+                crate::model::acquisition::AcquisitionState::Downloading
+            ) && s.trigger == "user"
+                && s.started_at
+                    .is_some_and(|at| now.signed_duration_since(at) < OWNER_FIRST_FOR)
+        })
+        .map(|e| e.key().clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -3363,6 +3420,100 @@ mod holes_first {
             "a hole was chosen"
         );
         assert_eq!(room_lacked(None, false, 0, 0), None, "no hole offered");
+    }
+
+    /// While the owner downloads a model (`trigger` "user"), a cycle fetches
+    /// no part of another model for the swarm — the owner's link is theirs in
+    /// their first hour — but still a part of that model (and, by the same
+    /// line, a part the owner needs to share to use the swarm, which this
+    /// fixture never asks for). An auto-manage entry, a finished
+    /// download, or one started more than `OWNER_FIRST_FOR` ago holds nothing
+    /// back.
+    #[test]
+    fn the_owners_own_download_comes_before_parts_for_the_swarm() {
+        use super::super::manager::ShardCandidate;
+        use super::super::{DiskSpace, StorageReading};
+        use super::BudgetReport;
+        use crate::model::acquisition::{AcquisitionState, AcquisitionStatus};
+
+        let (state, manager) = make_test_manager_with_config(Config::default());
+        let theirs = register_manifest_with_sized_shards(&state, "theirs", 8, &[(0, 8)], 100 * MIB);
+        let other = register_manifest_with_sized_shards(&state, "other", 8, &[(0, 8)], 100 * MIB);
+        let candidate = |mid: &ModelId, index: u32| ShardCandidate {
+            model_id: mid.clone(),
+            model_name: mid.0.clone(),
+            shard_index: index,
+            shard_size_bytes: 100 * MIB,
+            holder_count: 1,
+            score: 1.0,
+            asks_room: Some(RoomFor::Scarce),
+            to_use_the_swarm: false,
+        };
+        let reading = StorageReading {
+            max_storage_mb: 10_000,
+            max_disk_mb: 50_000,
+            contribution: ContributionMode::Maximum,
+            disk: Some(DiskSpace {
+                free_bytes: 400_000 * MIB,
+                total_bytes: 1_000_000 * MIB,
+            }),
+            held_bytes: 0,
+        };
+        let report = BudgetReport {
+            held_bytes: 0,
+            held_shards: 0,
+            budget: reading.budget(),
+            reading,
+        };
+        // This fixture takes one part a cycle, so each ask offers one.
+        let takes = |mid: &ModelId| -> bool {
+            !manager
+                .select_within_budget(vec![candidate(mid, 0)], &report)
+                .is_empty()
+        };
+        let download = |trigger: &str, state_now: AcquisitionState, started: chrono::TimeDelta| {
+            let mut s = AcquisitionStatus::new_downloading(
+                theirs.clone(),
+                8,
+                800 * MIB,
+                "huggingface",
+                trigger,
+                "start",
+            );
+            s.state = state_now;
+            s.started_at = Some(chrono::Utc::now() - started);
+            state.models.acquisition_progress.insert(theirs.clone(), s);
+        };
+
+        assert!(takes(&other), "nothing downloading: a part for the swarm");
+        download(
+            "user",
+            AcquisitionState::Downloading,
+            chrono::TimeDelta::minutes(5),
+        );
+        assert!(!takes(&other), "the owner's download first: no other model");
+        assert!(
+            takes(&theirs),
+            "a part of the owner's own model still comes"
+        );
+        download(
+            "auto_manage",
+            AcquisitionState::Downloading,
+            chrono::TimeDelta::minutes(5),
+        );
+        assert!(takes(&other), "not the owner's: nothing held back");
+        download(
+            "user",
+            AcquisitionState::Complete,
+            chrono::TimeDelta::minutes(5),
+        );
+        assert!(takes(&other), "finished: nothing held back");
+        download(
+            "user",
+            AcquisitionState::Downloading,
+            chrono::TimeDelta::hours(4),
+        );
+        assert!(takes(&other), "started 4 h ago: nothing held back");
     }
 
     /// A hole the budget cannot fit keeps what is left for itself: with 300 MB
