@@ -539,6 +539,25 @@ pub(crate) fn judge(
     }
 }
 
+/// Does the swarm keep a model on its cards whether or not anyone asks for it
+/// now (#506; user, 2026-11-30: "pickup popular models swarmwide not just ones
+/// they are requested for")? The swarm's word over the quiet window decides
+/// first, as it decides a copy held nowhere here ([`judge`]): served for
+/// another computer → yes; tried and nobody ran it → no. Otherwise only where
+/// the day's reading says people run it outside the swarm and the swarm's
+/// cards could (`popular`, [`AutoShardManager::worth_trying`]) — never on "no
+/// reading", which would make every model in the registry a candidate.
+pub(crate) fn kept_on_the_cards(
+    popular: impl FnOnce() -> Option<bool>,
+    swarm: impl FnOnce() -> SwarmUse,
+) -> bool {
+    match swarm() {
+        SwarmUse::Served => true,
+        SwarmUse::Quiet { tried: true } => false,
+        SwarmUse::Quiet { tried: false } | SwarmUse::Unknown => popular() == Some(true),
+    }
+}
+
 /// What this node advertises of its models' use (#452,
 /// `NodeCapability::models_served`), from its records: each model it holds —
 /// the day it began holding it and the day it last served it for another
@@ -767,7 +786,7 @@ impl AutoShardManager {
     /// connected computer sends its list beside its capability on every
     /// connection (#359). A computer saying it held the model unserved is
     /// weighed only while it holds a part ([`Word::Says`]).
-    fn swarm_use(&self, model_id: &ModelId, now: i64, window: i64) -> SwarmUse {
+    pub(super) fn swarm_use(&self, model_id: &ModelId, now: i64, window: i64) -> SwarmUse {
         /// What one connected computer's capability says, read under its
         /// registry guard: its entry, or that its list is full without one, or
         /// that it advertises none.
@@ -964,6 +983,26 @@ impl UsesReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cards keep a model the swarm served, never one it tried that nobody
+    /// ran, and otherwise only what people run outside the swarm — never on no
+    /// reading (#506, 2026-11-30).
+    #[test]
+    fn the_cards_keep_what_the_swarm_serves_or_people_run_outside_it() {
+        let quiet = SwarmUse::Quiet { tried: false };
+        let tried = SwarmUse::Quiet { tried: true };
+        for reading in [Some(true), Some(false), None] {
+            assert!(kept_on_the_cards(|| reading, || SwarmUse::Served));
+            assert!(!kept_on_the_cards(|| reading, || tried));
+            for swarm in [quiet, SwarmUse::Unknown] {
+                assert_eq!(
+                    kept_on_the_cards(|| reading, || swarm),
+                    reading == Some(true),
+                    "{reading:?} {swarm:?}"
+                );
+            }
+        }
+    }
 
     /// Is it a model nobody runs ([`judge`] says [`Verdict::Unused`])? The
     /// tests' shorthand for the verdict prune and the download pass act on.

@@ -526,10 +526,21 @@ pub mod features {
     /// (`SWARMLLM_FLOW_LIVE_ROWS`, on by default).
     pub const FLOW_LIVE_ROWS: u64 = 1 << 49;
 
+    /// Plans the card ranges (#506) for a model nobody asks for now too — one
+    /// the swarm served within the quiet window, or worth trying for what
+    /// people run outside it (2026-11-30) — and keeps its run of one. A node
+    /// planning such a model plans a run only for a computer advertising this
+    /// and counts only its run as keeping a part: one advertising
+    /// [`CARD_RANGES`] alone keeps no run of a model nobody asks for, and
+    /// counting it as the keeper would let both give the copy back. NOT in
+    /// [`ALL`]: advertised while the node places parts so
+    /// (`SWARMLLM_CARD_RANGES` not `0`, `SWARMLLM_CARD_RANGES_FOR` not `asked`).
+    pub const CARD_RANGES_BY_USE: u64 = 1 << 50;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
-    /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`] and
-    /// [`FLOW_LIVE_ROWS`] beside it where they apply.
+    /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
+    /// [`FLOW_LIVE_ROWS`] and [`CARD_RANGES_BY_USE`] beside it where they apply.
     pub const ALL: u64 = RELAY
         | TENSOR_RELAY
         | PIPELINE_CHAIN

@@ -1026,6 +1026,29 @@ GPU at the bottleneck), Dynamo/CRUSH (a plan in hash order moves every later bou
 Petals issue #389 (servers re-choosing at once overshoot), libtorrent's sequential mode (rarest-first
 only picks which end of a run grows). Taken: weakest window first in layer counts, and incumbency.
 
+**Planned by use too, not only by request (2026-11-30)**. The user: "fixing the pruning system so its actually
+works so they pickup popular models swarmwide not just ones they are requested for. gpu nodes should aim to split
+models evenly over the network". The plan stood down for any model nobody was asking for at that moment
+(`asked_for`: region demand, which one request keeps above zero ~5 h, or a request routed here since the last
+decay). The live node's log held 186 plans over the day, every one for a test or drafter model or for the 27B,
+70B and gpt-oss while a test was asking. So the Belgian card's 27B parts were placed and given back one at a time
+by the replica count, never card-shaped. Now a model is planned where the cards should split it
+(`AutoShardManager::wanted_on_cards`): asked for now; or served for another computer within the quiet window;
+or, where the swarm has not tried it and found nobody ran it, worth trying for what people run outside the swarm
+(`unused::kept_on_the_cards`, the same word prune's unused verdict keeps a held copy by, so a planned run is never
+a copy prune gives back for want of use). A card learns the header of such a model it lacks, four a pass
+(`learn_headers_the_cards_need`): a plan is priced from the header, so a card that never held a part was never
+planned. For a model nobody asks for, only a computer advertising `features::CARD_RANGES_BY_USE` (bit 50, not in
+`ALL`) is planned a run or counted as keeping a part. A v0.3.321 card advertises `CARD_RANGES` but keeps no run of
+such a model, and counting it as the keeper would let both give a copy back. Tests:
+`the_cards_split_a_model_the_swarm_uses_whoever_asks` (red with the old gate, and red with every `CARD_RANGES` peer
+counted) and `the_cards_keep_what_the_swarm_serves_or_people_run_outside_it`. A/B `SWARMLLM_CARD_RANGES_FOR=asked`.
+Prior art: Petals' servers are pointed at a model by their operator, so it has no such choice. Cohen & Shenker
+(SIGCOMM 2002) show that copies in proportion to the square root of the request rate search best. That is not
+taken: the replica target stays `shed_target_replicas`. **Residual (6)**: when a card's disk cannot take a run of
+every model the cards should split, the first plans to fetch keep their runs (`KEPT_IN_CARD_RUN`) and later ones
+lapse and pass the card over. There is no ranking across models by how much each is used.
+
 **Residual**: (1) a SETTLED run is never moved, so a layout that started badly (three cards at the
 start) stays until a run is given back — Petals' rebalance with its 0.75 hysteresis and a cooldown
 is the next step; (2) the plan stands down while a chain is planned (the chain places its segments);

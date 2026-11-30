@@ -152,9 +152,10 @@ struct Card {
     /// it fetches into it (Petals' incumbency — a card part-way through its
     /// run is never re-windowed because another card settled meanwhile).
     before: Option<(u32, u32)>,
-    /// Places its parts by the ranges (`features::CARD_RANGES`). A machine
-    /// that does not is weighed only for a run it already holds whole — its
-    /// copies are real, but it is never planned one to fetch.
+    /// Places its parts by the ranges (`features::CARD_RANGES`; for a model
+    /// nobody asks for now, `features::CARD_RANGES_BY_USE`). A machine that
+    /// does not is weighed only for a run it already holds whole — its copies
+    /// are real, but it is never planned one to fetch.
     follows: bool,
 }
 
@@ -381,7 +382,112 @@ pub(crate) fn card_ranges_on() -> bool {
     !card_ranges_switched_off()
 }
 
+/// Card ranges planned only for a model asked for now, as before 2026-11-30 —
+/// for an A/B (`SWARMLLM_CARD_RANGES_FOR=asked`).
+fn card_ranges_only_when_asked() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| {
+        std::env::var("SWARMLLM_CARD_RANGES_FOR")
+            .map(|v| v.eq_ignore_ascii_case("asked"))
+            .unwrap_or(false)
+    })
+}
+
+/// Does this node plan and keep card ranges for a model nobody asks for now
+/// ([`AutoShardManager::wanted_on_cards`])? What it advertises
+/// (`features::CARD_RANGES_BY_USE`).
+pub(crate) fn card_ranges_by_use_on() -> bool {
+    card_ranges_on() && !card_ranges_only_when_asked()
+}
+
+/// The most headers [`AutoShardManager::learn_headers_the_cards_need`] learns
+/// in one pass: each is a few MB, but a pass waits for them.
+const HEADERS_A_PASS: usize = 4;
+
 impl AutoShardManager {
+    /// Should the swarm's cards split `manifest` between them? Asked for now
+    /// ([`Self::asked_for`]), or one the swarm keeps on its cards whoever asks
+    /// (`unused::kept_on_the_cards`: served for another computer within the
+    /// quiet window, or worth trying for what people run outside the swarm
+    /// where the swarm has not tried it and found nobody ran it). Until
+    /// 2026-11-30 only the first: a popular model nobody happened to be asking
+    /// for was planned no run, so a card's parts of it were placed one at a
+    /// time by the replica count and given back by it, never card-shaped (the
+    /// 27B on the Belgian card, 2026-11-30). The verdict prune keeps a held
+    /// copy by reads the same word, so a run planned here is never a copy
+    /// prune gives back for want of use.
+    ///
+    /// Prior art: Petals' `block_selection` rebalances blocks toward the
+    /// weakest, but its operator picks the model; here the swarm's own use
+    /// picks it. Cohen & Shenker (SIGCOMM 2002) show copies in proportion to
+    /// the square root of the request rate search best — not taken: the
+    /// replica target stays `shed_target_replicas`.
+    pub(in crate::model::auto_manage) fn wanted_on_cards(&self, manifest: &ModelManifest) -> bool {
+        if self.asked_for(&manifest.id) {
+            return true;
+        }
+        if !card_ranges_by_use_on() {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        super::super::unused::kept_on_the_cards(
+            || {
+                self.worth_trying(&manifest.id, || {
+                    Some(super::super::vram::card_weight_bytes(manifest))
+                })
+            },
+            || self.swarm_use(&manifest.id, now, super::super::unused::QUIET_WINDOW_SECS),
+        )
+    }
+
+    /// Learn the header of each model the cards should split
+    /// ([`Self::wanted_on_cards`]) that this node lacks, at most
+    /// [`HEADERS_A_PASS`] a pass: a plan is priced from the header
+    /// (`segment_cost_curve`), so a card that never held a part of a model was
+    /// never planned a run of it. Only on a node with a card, not offline, not
+    /// on a metered connection; a model whose header could not be fetched
+    /// waits out `ensure_model_geometry`'s cooldown.
+    pub(in crate::model::auto_manage) async fn learn_headers_the_cards_need(&self) {
+        let state = &self.shared_state;
+        let local = state.identity.node_id().clone();
+        if card_ranges_switched_off()
+            || state
+                .credits
+                .offline_mode
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || !self
+                .advertised(&local, |c| c.gpu.is_some())
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let now = Instant::now();
+        let wanted: Vec<ModelId> = state
+            .model_registry
+            .models()
+            .into_iter()
+            .filter(|m| {
+                m.num_layers > 0
+                    && state.models.hf_sources.contains_key(&m.id)
+                    && state
+                        .models
+                        .geometry_probe_retry_after
+                        .get(&m.id)
+                        .is_none_or(|until| now >= *until)
+                    && state.gguf_meta_for(&m.id).is_none()
+                    && self.wanted_on_cards(m)
+            })
+            .map(|m| m.id)
+            .take(HEADERS_A_PASS)
+            .collect();
+        if wanted.is_empty() || state.metered_hold().await {
+            return;
+        }
+        for model in wanted {
+            state.ensure_model_geometry(&model).await;
+        }
+    }
+
     /// `manifest`'s card ranges, as last computed within [`PLAN_ANSWERS_FOR`].
     fn card_ranges(&self, manifest: &ModelManifest) -> Option<Arc<CardRanges>> {
         let book = &self.card_range_book;
@@ -418,15 +524,16 @@ impl AutoShardManager {
         self.card_range_book.plans.clear();
     }
 
-    /// `manifest`'s card ranges, computed now. `None`: switched off, nobody
-    /// asked for it, a chain is planned for it (the chain places its
-    /// segments), no header or card curve here, its parts do not tile its
-    /// layers, this node states no ceiling, or no machine weighed has a card.
+    /// `manifest`'s card ranges, computed now. `None`: switched off, the cards
+    /// are not to split it ([`Self::wanted_on_cards`]), a chain is planned for
+    /// it (the chain places its segments), no header or card curve here, its
+    /// parts do not tile its layers, this node states no ceiling, or no
+    /// machine weighed has a card.
     fn compute_card_ranges(&self, manifest: &ModelManifest) -> Option<CardRanges> {
         let layers = manifest.num_layers;
         if layers == 0
             || card_ranges_switched_off()
-            || !self.asked_for(&manifest.id)
+            || !self.wanted_on_cards(manifest)
             || self.chain_planned_for(manifest)
         {
             return None;
@@ -469,6 +576,15 @@ impl AutoShardManager {
             .plans
             .get(&manifest.id)
             .and_then(|p| p.1.clone());
+        // A model nobody asks for now is kept in runs only by a computer that
+        // plans such models too: one placing by the ranges for an asked-for
+        // model alone keeps no run of it, and counting it as the keeper would
+        // let both give a copy back.
+        let follows_bit = if self.asked_for(&manifest.id) {
+            swarmllm_types::node::features::CARD_RANGES
+        } else {
+            swarmllm_types::node::features::CARD_RANGES_BY_USE
+        };
         let mut cards = Vec::new();
         for node in self.machines_in_scope() {
             if self.passed_over_for_card_range(&manifest.id, &node) {
@@ -495,9 +611,7 @@ impl AutoShardManager {
                 .zip(&fetching_here)
                 .map(|(&h, &f)| h || f)
                 .collect();
-            let follows = node == local
-                || state
-                    .peer_advertises_feature(&node, swarmllm_types::node::features::CARD_RANGES);
+            let follows = node == local || state.peer_advertises_feature(&node, follows_bit);
             cards.push(Card {
                 held,
                 fetching: fetching_here,
@@ -1341,6 +1455,102 @@ mod manager_tests {
             g.manager.card_range_copy(&g.part(0)),
             CardRangeCopy::OutsideTheRun,
             "this node is ranked first among part 0's holders: it keeps it"
+        );
+    }
+
+    /// The whole holder's word on the model (#452): held since `held_since`,
+    /// last served for another computer at `served` (Unix seconds, 0 = never).
+    fn whole_holder_says(f: &Fleet, held_since: i64, served: i64) {
+        let entry = crate::types::ModelServed {
+            model_id: f.mid.0.clone(),
+            held_since: crate::types::ModelServed::day_of(held_since),
+            served: crate::types::ModelServed::day_of(served),
+            gave_back_unused: 0,
+            served_since: 0,
+        };
+        f.state
+            .peer_registry
+            .get_mut(&f.whole)
+            .unwrap()
+            .capability
+            .as_mut()
+            .unwrap()
+            .models_served = Some(vec![entry]);
+    }
+
+    /// #506 for a model NOBODY asks for now (user, 2026-11-30: "pickup popular
+    /// models swarmwide not just ones they are requested for"): the cards
+    /// split it where the swarm served it within the quiet window, or where
+    /// people run it outside the swarm and the swarm has not tried it — and
+    /// not where it was tried and nobody ran it, nor on no reading at all.
+    #[test]
+    fn the_cards_split_a_model_the_swarm_uses_whoever_asks() {
+        const DAY: i64 = 86_400;
+        let f = fleet();
+        f.state.region_demand.clear();
+        assert!(!f.manager.asked_for(&f.mid), "fixture: nobody asks");
+        let now = chrono::Utc::now().timestamp();
+        whole_holder_says(&f, now - 30 * DAY, now - DAY);
+        let run = f
+            .run()
+            .expect("served yesterday: this card is planned its run");
+        assert_eq!(run.len(), 3, "{run:?}");
+        // A peer placing by the ranges only for what is asked for keeps no run
+        // of this model: its copy is never counted as the keeper of ours.
+        let mut held = run.clone();
+        held.push(0);
+        holds(&f.state, &f.mid, &f.local(), &held);
+        f.manager.forget_card_ranges();
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::OutsideTheRun,
+            "the whole holder does not plan a model nobody asks for"
+        );
+        f.state
+            .peer_registry
+            .get_mut(&f.whole)
+            .unwrap()
+            .capability
+            .as_mut()
+            .unwrap()
+            .features |= swarmllm_types::node::features::CARD_RANGES_BY_USE;
+        f.manager.forget_card_ranges();
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::Surplus,
+            "...and once it does, part 0 is in its run and held there"
+        );
+        whole_holder_says(&f, now - 30 * DAY, 0);
+        assert_eq!(
+            f.run(),
+            None,
+            "held a month and never served: tried, nobody ran it"
+        );
+        whole_holder_says(&f, now - DAY, 0);
+        assert_eq!(
+            f.run(),
+            None,
+            "on its trial, and no reading of what people run"
+        );
+        f.state.models.hf_popular.store(Arc::new(
+            crate::model::huggingface::popular::PopularSnapshot {
+                bases: vec![crate::model::huggingface::popular::PopularBase {
+                    model_id: f.mid.0.clone(),
+                    ..Default::default()
+                }],
+                fetched_at: now,
+                ..Default::default()
+            },
+        ));
+        assert!(
+            f.run().is_some_and(|run| run.len() == 3),
+            "people run it outside the swarm: planned"
+        );
+        whole_holder_says(&f, now - 30 * DAY, 0);
+        assert_eq!(
+            f.run(),
+            None,
+            "popular outside, but the swarm tried it and nobody ran it"
         );
     }
 

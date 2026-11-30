@@ -233,6 +233,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 - Holes first: `scoring::fills_a_hole`, never a multiplier. Room is made by `manager::RoomFor` tier, never past a rule that keeps a copy for what it does.
 - A computer short of `PARTS_TO_USE_THE_SWARM` parts fetches them and prune never takes it under (`SharedState::parts_short_of_using_the_swarm`; #518).
 - `SharedState::metered_hold` is asked before every automatic download (guard `every_automatic_download_asks_whether_the_connection_is_metered`). A/B `SWARMLLM_NEAR_CHAIN=0`, `SWARMLLM_CARD_RANGES=0`.
+- Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`** (asked for, served within the quiet window, or worth trying), never `asked_for` alone; for an unasked model only a `features::CARD_RANGES_BY_USE` computer follows. A/B `SWARMLLM_CARD_RANGES_FOR=asked`.
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 

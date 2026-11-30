@@ -1307,6 +1307,9 @@ impl AutoShardManager {
         // So is the drafter a split here lacked: its candidates' headers say
         // which can guess for it (`coverage::drafter`).
         self.learn_headers_drafters_need().await;
+        // And the models the cards should split: a card is planned a run only
+        // of a model whose header it has (`coverage::card_ranges`).
+        self.learn_headers_the_cards_need().await;
 
         // 2. Gather candidate shards across all known models (VRAM-aware scoring)
         let candidates = self.gather_candidates(&local_node_id, pool_vram);
