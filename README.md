@@ -149,23 +149,23 @@ idea, applied to running AI instead of sharing files.)
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.319-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.320-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.318 release check's speed step, timed again on the published release with the machine idle, the check's own figures set aside -->
+<!-- from the v0.3.319 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 80 | 1,980 |
-| Qwen2.5 14B | card and processor (too big for the card) | 14.8–16.4 | 620–640 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 28.1–28.5 | 250–260 |
-| Llama 3.2 3B | the processor only | 18.8–19.0 | 80 |
+| Qwen2.5 Coder 7B | the graphics card | 80 | 2,250–2,370 |
+| Qwen2.5 14B | card and processor (too big for the card) | 15.1–15.8 | 750–760 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 27.9–29.5 | 260 |
+| Llama 3.2 3B | the processor only | 17.5–19.5 | 100 |
 <!-- release-check:end -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
@@ -178,10 +178,10 @@ several words.
 | Model, and how it is shared | Writing code | Writing prose |
 |---|---|---|
 | Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 48.3–52.9 | 16.6–26.2 |
-| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 32.7–33.3 | 15.8–16.0 |
+| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 35.0–35.5 | 13.7–13.8 |
 | Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 23.5–30.9 | 17.2–17.5 |
 | Qwen3.8 27B across three computers: this laptop (its first and last layers), one in the US or Thailand, and one in Australia running its 47 layers on its processor | 3.2–3.7 | 2.3–2.4 |
-<!-- measured on: the 14B sixth-and-rest row main as v0.3.318 ships it, the card clock hold on (real_link.sh flowwide, t504gap 11-28 08:36-08:58Z: the far computer aa3d1e66 on v0.3.317 holding layers [3, 48) on its card, the planner's own cut [0, 8) here, the balance stepping to [0, 9) in every arm, the 1.5B helper on this card, the owner's reply store off, 160-token greedy replies, the client's decode_tok_s, this computer on main f8a836451's CUDA build, later commits before the cut docs only; four arms of 12 replies, two with SWARMLLM_FLOW_BALANCE_STEP=one, which changed nothing here since no shed fired; 48 of 48 served: code 48.33-52.87 (medians 51.7 / 51.6), prose 16.64-26.16 (medians 20.3-22.2)); the laptop-alone 14B figures below main as v0.3.307 ships it (readme307 locald arms 1-3, 11-22 20:40-20:55Z on main cbc7e9499's CUDA build, the 0.5B helper on the card, the client's decode_tok_s — the node's own decode_ms within 1% — code 14.99 / 15.83 / 16.47, prose 13.88 / 13.03 / 14.13); the "start and finish" row main as v0.3.305 ships it (readme305 dsdwfit arms 2 and 4, 11-21 14:30-14:34Z, one sitting, the 0.5B helper on the card, the client's decode_tok_s: code 33.3 / 32.7, prose 15.8 / 16.0) and its processor-helper figures v0.3.308 (readme308h, the published release, 11-23 15:53-16:04Z, 116-125 ms: dsdw × 3 with the helper on the processor in every reply — code 21.22 / 22.27 / 21.82, prose 11.50 / 11.45 / 11.65); every figure the node's own decode_ms (the client's wall clock stepped, gotcha #1112); the Qwen3.5 9B row main as v0.3.309 ships it (real_link9b.sh flowc, parts 0-4 [0, 17) here, 5-9 and the head on aa3d1e66's card, Qwen3.5-2B Q8_0 guessing on this card, 160-token greedy replies, the client's decode_tok_s, rf9b25_1123 arms 1 and 8 on 11-23 16:39-16:57Z, main 4a204cc76's code in a CUDA release build with no switch set (two levels a call, the 16-row near step captured) — code 23.54 / 30.91, prose 17.16 / 17.46; the owner's reply store on as a user's node runs it, no prompt asked twice in an arm (copied_rows 10-78 a reply)); the 27B row v0.3.308 (tier27_1123, the live node's own route: here, US 5bfbd36e (TH 96842635 for the second prose ask), AU aa3d1e66 with 47 layers on its processor (card_layers 0 beside 10,063 MB of its card free, FUTURE_WORK #498), here; ask_tier.py, 160 tokens, thinking off, code and prose twice each after a warm-up, 11-23 17:37-17:49Z: code 3.16 / 3.70, prose 2.38 / 2.28) -->
+<!-- measured on: the 14B sixth-and-rest row main as v0.3.318 ships it, the card clock hold on (real_link.sh flowwide, t504gap 11-28 08:36-08:58Z: the far computer aa3d1e66 on v0.3.317 holding layers [3, 48) on its card, the planner's own cut [0, 8) here, the balance stepping to [0, 9) in every arm, the 1.5B helper on this card, the owner's reply store off, 160-token greedy replies, the client's decode_tok_s, this computer on main f8a836451's CUDA build, later commits before the cut docs only; four arms of 12 replies, two with SWARMLLM_FLOW_BALANCE_STEP=one, which changed nothing here since no shed fired; 48 of 48 served: code 48.33-52.87 (medians 51.7 / 51.6), prose 16.64-26.16 (medians 20.3-22.2)); the laptop-alone 14B figures below main as v0.3.307 ships it (readme307 locald arms 1-3, 11-22 20:40-20:55Z on main cbc7e9499's CUDA build, the 0.5B helper on the card, the client's decode_tok_s — the node's own decode_ms within 1% — code 14.99 / 15.83 / 16.47, prose 13.88 / 13.03 / 14.13); the "start and finish" row the published v0.3.319 (real_link.sh TAG=readme320 dsdwfit × 2, 11-30 01:03-01:06Z, one sitting, aa3d1e66 on v0.3.319 holding shards 4-11, 119-126 ms, the 0.5B helper on the card, the client's decode_tok_s: code 34.98 / 35.47, prose 13.69 / 13.76, the node's decode_ms within 1%; the prose reply differs from .305's from its 178th character, so its helper kept 94 of 251 guesses against 102 of 249, each check 152-162 ms as before) and its processor-helper figures v0.3.308 (readme308h, the published release, 11-23 15:53-16:04Z, 116-125 ms: dsdw × 3 with the helper on the processor in every reply — code 21.22 / 22.27 / 21.82, prose 11.50 / 11.45 / 11.65); every figure the node's own decode_ms (the client's wall clock stepped, gotcha #1112); the Qwen3.5 9B row main as v0.3.309 ships it (real_link9b.sh flowc, parts 0-4 [0, 17) here, 5-9 and the head on aa3d1e66's card, Qwen3.5-2B Q8_0 guessing on this card, 160-token greedy replies, the client's decode_tok_s, rf9b25_1123 arms 1 and 8 on 11-23 16:39-16:57Z, main 4a204cc76's code in a CUDA release build with no switch set (two levels a call, the 16-row near step captured) — code 23.54 / 30.91, prose 17.16 / 17.46; the owner's reply store on as a user's node runs it, no prompt asked twice in an arm (copied_rows 10-78 a reply)); the 27B row v0.3.308 (tier27_1123, the live node's own route: here, US 5bfbd36e (TH 96842635 for the second prose ask), AU aa3d1e66 with 47 layers on its processor (card_layers 0 beside 10,063 MB of its card free, FUTURE_WORK #498), here; ask_tier.py, 160 tokens, thinking off, code and prose twice each after a warm-up, 11-23 17:37-17:49Z: code 3.16 / 3.70, prose 2.38 / 2.28) -->
 
 These replies always take the model's likeliest next word. Many chat apps ask
 for some randomness instead (a "temperature" of 0.7 to 1.0): on the 14B split
@@ -198,16 +198,18 @@ gigabyte of the card, the helper runs on the processor and the split writes
 21–22 tokens a second of code and 11–12 of prose.
 
 **Against llama.cpp.** The same laptop and the same 1,800-token document, the
-two programs run one after the other, llama.cpp on its best settings:
+two programs run one after the other, llama.cpp on its best settings and, on
+the graphics card, asked the same way as SwarmLLM, through its own server:
 
 | Model, and where it runs | Writing: SwarmLLM | Writing: llama.cpp | Reading: SwarmLLM | Reading: llama.cpp |
 |---|---|---|---|---|
-| Qwen2.5 Coder 7B, the graphics card | 72–73 | 61 | 1,670–1,780 | 2,220 |
-| Llama 3.2 3B, the processor only | 15–17 | 14–17 | 77–81 | 74–77 |
+| Qwen2.5 Coder 7B, the graphics card | 78–82 | 64–65 | 2,090–2,440 | 2,160–2,170 |
+| Llama 3.2 3B, the processor only | 17–19 | 16 | 91–95 | 77–82 |
 
-On the card SwarmLLM writes about a fifth faster, and llama.cpp reads the
-document about a quarter faster. On the processor the two are level.
-<!-- measured on: both programs in one sitting, 11-28 11:37-11:49Z (~/swarmllm-gate-common/vs_llamacpp.sh, first run ~/swarmllm-gate/deep/vsllama/): SwarmLLM the published v0.3.318 as the release check runs it (its own 1,812-token document, 128 tokens written, the reply store off, two runs of two replies, range across all four); llama.cpp 4b1a27f's llama-bench, reading -p 1812, writing -n 128 -d 1812 (after a document of the same length), the best setting of a sweep: the card -ngl 99 with flash attention on (writing 60.6-61.0, reading 2,216-2,228; off: writing 56.6-56.7 with one 116.3 sample above what the card's memory can feed, reading 1,840-1,846), the processor llama.cpp's CPU-only build at 8 threads (4 threads: writing 12.5-14.8, reading 50.3-50.7). The card held ~0.9-1.0 GB of another program throughout, both programs alike; 0 driver events. -->
+On the card SwarmLLM writes about a quarter faster and reads the document at
+about the same speed. On the processor it reads the document about a seventh
+faster and writes about a tenth faster.
+<!-- measured on: both programs in one sitting, 11-30 21:22-21:34Z (~/swarmllm-gate-common/vs_llamacpp.sh, ~/swarmllm-gate/deep/vsllama-1130-2125/): SwarmLLM the published v0.3.319 as the release check runs it (its own 1,812-token document, 128 tokens written, the reply store off, two runs of two replies, range across all four); on the card llama.cpp 4b1a27f's llama-server (-ngl 99, flash attention on, no prompt cache) asked by the SAME client, nonces and warm-up (reading 2,162-2,172, writing 64.4-64.9) — llama-bench reads back to back and never meets the card's clock drop after ~2 s idle (it read 2,515-2,527 and wrote 66.4-69.2 the same sitting); on the processor llama.cpp's CPU-only build in llama-bench, 8 threads (4: reading 51.3-51.4, writing 11.5-14.1). 0 driver events. -->
 <!-- speeds:end -->
 
 ## Help build the swarm
@@ -423,7 +425,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(4934 lib tests + 80 integration tests) before it ships, and regular
+(4963 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

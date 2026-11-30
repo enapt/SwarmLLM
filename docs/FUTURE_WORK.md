@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #523**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #524**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -109,6 +109,8 @@ the top track (`docs/plans/large_model_splits.md`).
    `deep/mac1130/mac_baseline.sh after`); then i8mm `SMMLA` 2×2 tiles for Q4_K/Q6_K/Q8_0 rows, as llama.cpp's
    `arch/arm/quants.c` does for `nrc == 2` — checked at run time, since the macOS build's `apple-m1`
    baseline lacks i8mm (M2 on has it) and CI's macOS runners are M1, so QEMU `-cpu max` is its only test bench.
+   The swarm's Mac mini (`99aafc41`) reports an Apple M4 with 10 cores (peer list, 2026-11-30): it has i8mm, and
+   SME, which llama.cpp reaches through KleidiAI.
 4. **#220** — WATCH: a worker's card faulted once (illegal memory access, 2026-10-04) and the driver
    took 14 minutes to reset; the kernel is still unknown. Every planned run is done (memcheck clean
    over ~27 min on two boots, FECS shown with no SwarmLLM code at 48 h, the drafter-in-one-process
@@ -4022,6 +4024,49 @@ split's steps start one (`starts_a_hold`, `HOLD_FOR` 1 s); 2 ms pieces at half t
 **Prior art** (#487's research, `clock_hold.rs`): NVIDIA's forum answers "first batch after idle is much slower"
 with locked clocks (`nvidia-smi -lgc`), which need administrator rights no node has; the user-space answer is
 filler work. llama.cpp's server pays the same ~190 ms (above).
+
+#### #523 — A card checks 16 guesses on a small model at the cost of 32: past 8 rows a dense check is not captured
+`P3` · perf-local · **OPEN — measured, not built** — 2026-11-30
+
+**Measured 2026-11-30.** Setup: `~/swarmllm-gate/deep/t1b1130/`, `prefill_bench` with `SWARM_BENCH_SPEC_WIDTHS`, each
+K-row forward paired with a 1-row one at the same cache depth (2,052), min of 7 pairs, RTX 3070 Laptop.
+
+| Rows in one forward | 1 | 8 | 16 | 32 |
+|---|---|---|---|---|
+| Qwen2.5-0.5B Q8_0 | 2.7 ms | 3.9 ms (1.50x) | 7.6 ms (2.91x) | 7.8 ms (2.99x) |
+| Qwen2.5-Coder-7B Q4_K_M | 13.4-13.9 ms | 15.9-16.4 ms | 18.6-21.3 ms | 27.1-29.6 ms |
+
+The 7B has no step at 16 rows: 4-24 rows of a large Q4_K weight take `mul_mat_via_rows_tc`.
+
+**Traced the same night** (`deep/t1b1130/nsys523/`, nsys, checks of 8 rows against 16 at depth 516). Three things change
+at the 9th row:
+- **The forward is no longer captured.** `cuda_graph::MAX_POSITIONS` is 8, so the 16-row forwards launch kernel by
+  kernel. nsys's default graph tracing shows the 8-row run's captured forwards only as whole graphs: 484 weight-kernel
+  calls listed for its 20 forwards, against 2,016 for the 16-row run. On a model this small the card is bound by
+  submission count (`arch-inference.md`), so this is probably most of the step. The 7B is compute-bound and hides it.
+- **Every weight goes to MMQ's 16-row tile:** 40.2 ms over 2,016 calls, 20.0 µs each, against
+  `mul_mat_q8_0_rows_tc`'s 16.4 µs at 8 rows.
+- **Attention goes to flash** (20.7 ms, 504 calls, 41 µs each) in place of the tree kernel (9.7 µs at 8 rows);
+  `TREE_KERNEL_MOST_ROWS` is 8 too.
+
+**Who meets it.** A tree check of 9-16 guesses (`MAX_GUESSES_PER_CHECK` is 16) on a small Q8_0 model held on a card:
+Qwen3.5-0.8B, Qwen2.5-1.5B, Qwen3-1.7B. A 0.5B is mostly a drafter, and a drafter steps one row at a time.
+
+**Before building:**
+- capture first, and most of it is built. Since 2026-11-23, `SplitModel::wide_tree_may_be_captured` captures up to
+  `cuda_graph::MAX_TREE_POSITIONS` (16) rows, read through the tiled tree kernel over the half cache. MMQ's tile
+  limits are raised by each shape's uncaptured first forward. It does this only for a recurrent model's FLOWING tree;
+  "dense flows keep 8" (`docs/invariants/inference.md` § "A flowing forward of up to 16 rows is captured too": 9B,
+  16 rows, 37.5 → 35.0 ms). Extend it to a dense model's 9-16 row check, chain or tree. Its doc comment says why
+  that was not done: "a tree check that does not flow sizes its rows by price, so its widths are many". Each width is
+  a graph a reply may have to make. So either pad a check to 12 or 16 rows, which leaves two shapes, or record 9-16
+  while idle. The chain's 2-8 rows already reach the tree kernel through `layers::chain_visibility_on`, whose table
+  covers 8 rows; past 8 a chain needs the tiled kernel's own visibility. Have `model_worker::warm_check_widths` record those
+  widths. A/B at 12 and 16 rows on the 0.5B and the 1.5B;
+- then, if a step remains, the Q8_0 rows kernel at 9-16 rows (two passes of 8, or a 16-row tile).
+
+**Prior art.** llama.cpp draws the same line: MMVQ up to `MMVQ_MAX_BATCH_SIZE` (8, `ggml-cuda/mmvq.cuh`), MMQ above
+it (`ggml-cuda.cu`). It has no 9-16 row kernel either.
 
 #### #147 — Prompt reading on the card: the smaller items left after f16 accumulation
 `P3` · perf-local · **PARTIAL — 2026-11-29: the release read prompts ~15% slower than a local build (MMQ at sm_80 spilled; fixed in the build) — at parity with llama.cpp's flash prompt pass on a local build** — 2026-10-09 · history: archive row #147 and § "Prompt reading on the card (#147, 2026-09-29)"

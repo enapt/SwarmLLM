@@ -5243,7 +5243,9 @@ ones by `__funnelshift_r`; the last row's window reaches at most 14 bytes past t
 end whenever k is not a multiple of 256, and a padding block's f16 scale left over from earlier memory, times a zero
 activation, is NaN in the weight's LAST output. The four on-card `quantize*` paths allocated it unzeroed until
 2026-11-30, seen as `a_few_rows_product_takes_mmq_inside_a_capture` writing NaN to output 4,863 of 4,864 after other
-card tests had left their memory to the pool. Every load path was already zeroed. The −32 is done a byte at a time
+card tests had left their memory to the pool. Every load path was already zeroed. One constructor stays unzeroed on
+purpose: `gather_rows`, the token lookup each decoded token makes inside a CUDA graph capture, where a memset cannot
+go; its rows are read only by dequantize, which stops at a row's end and never reaches MMQ. The −32 is done a byte at a time
 with no borrow leaving a byte (each byte's top bit set first, XOR'd back after): three operations where
 `__vsubss4` compiles to eight (`cuobjdump -sass`): the 9B down at 16 rows 163.7 → 139.8 µs, 2-15% on the large
 weights. Per-16 scales: each

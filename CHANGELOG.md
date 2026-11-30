@@ -1,5 +1,91 @@
 # Changelog
 
+## [0.3.320-alpha] — 2026-11-30
+
+**A chat's first answer no longer waits for the other computers to load the model.** A model split across computers,
+or handed whole to another computer, used to meet every computer cold when the question was sent: loading a slice
+takes 3-12 s on a home machine, and the chat box only loaded a model ahead of time when it runs whole on this computer.
+Now, while you type, the chat box also warms the computers the question will use: this computer loads its own part,
+and each computer in the plan is asked the question a split already asks before it starts, whose "go ahead" loads its
+layers. Nothing new crosses the network, each computer's own limits still apply, it runs at most once a minute for a
+model, and private mode, pools and "Keep on this computer" decide who is asked, as they do for the question. On the
+test rig (two computers 50 ms apart, every load held 20 s, the question sent 25 s after typing began) a split answered
+in 1.6 s against 23.3 s without it, and a whole hand-off in 1.4 s against 23.0 s (`SWARMLLM_ROUTE_PRELOAD=0` turns it
+off; docs/FUTURE_WORK.md #516).
+
+**A new computer gets its first two model parts from the fastest source.** A new computer can use the swarm only once
+it shares two model parts, and both were asked of the nearest holder, which sends every part under one upload limit
+(10 Mbit/s by default) while other holders sat idle. Each part is now asked of the holder with the most upload to spare
+for it, and holders announce their limit. While a computer is still short of its two parts, it fetches a part
+straight from HuggingFace when no holder has 50 Mbit/s to spare. On the test rig two holders at 80 Mbit/s delivered
+both parts in 57-58 s, against 87-88 s from the nearest alone; a new computer whose only holder ran at the default
+limit had both parts of Qwen2.5-0.5B (670 MB) in 54 s from HuggingFace, against 610 s from the holder
+(`SWARMLLM_SPREAD_PART_SOURCES=0`, `SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`; #517).
+
+**Graphics cards check guessed tokens faster.** SwarmLLM writes replies faster by guessing a few tokens ahead and
+checking the guesses in one pass. On a card that check now uses the fast tensor-core kernel from two tokens a pass
+instead of four, and for more of a model's weights (Q4_K weights from 2,048 rows instead of 4,096, which takes in the output
+and down projections of most mid-size models). On an RTX 3070, checking three tokens of Qwen2.5-Coder-7B in one pass takes
+16.3-16.5 ms instead of 20.8, four 15.2-15.3 ms instead of 16.5-16.6, and eight 16.1-16.4 ms instead of 17.2-17.6. A
+check of two to eight tokens also reads the conversation so far with the kernel a tree of guesses already used, which
+spreads that reading across the whole card: on Qwen2.5-0.5B a check of two tokens takes 2.7 ms instead of 3.3, four
+3.0 instead of 3.4, and eight 3.5 instead of 3.9 (level on the 7B). Every model also multiplies its Q, K and V weights as one, and its gate and up weights as another, so a
+decoded token on the 7B launches 539 card kernels instead of 595: decode is 2-3% faster on 0.5B and 1.5B models, a
+drafter's guess step 4-5% faster, and prompts 5% faster on the 0.5B. Ordinary writing (one token a pass) and prompt
+reading on larger models are unchanged by that join (`SWARMLLM_MERGE_PROJECTIONS=0`, `SWARMLLM_QMATMUL_ROWS_TC_K_FROM=4`,
+`SWARMLLM_QMATMUL_ROWS_TC_K_LEAST_ROWS=4096`, `SWARMLLM_CHAIN_ATTN=flash` restore the old behaviour; #521). The step that
+applies SiLU to the joined gate and up also found each value's row by an integer division, which a card has no
+hardware for; it now takes the row from its launch grid and runs as fast as a plain copy of the same memory (125 µs
+instead of 173 on a 7B's 512-token chunk), so the 7B reads a prompt about 1% faster, with identical results
+(`SWARMLLM_SILU_ROWS=divided` restores it). Two more steps of a prompt pass got the same treatment: attention's
+queries are reordered and converted to half precision in one pass instead of two, and the step that adds each head's
+bias and rotation takes its position from the launch grid. Prompts read about 1.5% faster on the 7B and 3-4% faster
+on the 0.5B, again with identical results (`SWARMLLM_BSHD_HALF=compose`, `SWARMLLM_HEADS_FIRST=divided`).
+
+**Processor computers write 2-3% faster.** Most computers in the swarm run their part on the processor. They now join
+each layer's gate and up weights into one, as the card does: on four threads of the test laptop, Llama 3.2 3B decodes
+at 19.7-20.1 tokens a second against 19.2-19.3, Qwen2.5-Coder-7B at 9.5-9.8 against 9.3-9.5, and Qwen2.5-1.5B (Q8_0)
+at 25.3-26.5 against 24.9-25.1; checking guesses and reading prompts are level (`SWARMLLM_MERGE_FFN_ON_PROCESSOR=0`
+keeps them apart).
+
+**Apple Silicon Macs get vector kernels for every common model format.** On a Mac's processor:
+- every int8 dot product, the step all quantized formats are built on, is now one instruction (SDOT) instead of an
+  emulation of five;
+- Q5_0, Q4_1, Q5_1, IQ4_NL, IQ4_XS and MXFP4 (gpt-oss's experts) had no vector kernel at all and ran in a scalar
+  loop, one value at a time. llama.cpp writes Q5_0 into most Q4_K_M files wherever a row length is not a multiple of
+  256, so a Q4_K_M 0.5B model is 44% Q5_0. Each now has a NEON kernel following llama.cpp's;
+- reading a prompt or checking guesses now unpacks each weight block once for up to four rows (Q4_K, Q6_K, Q8_0 and
+  every format above), as the x86 build already did.
+The results are the same to the last bit for several rows as for one, and for the k-quants and Q4_0 as before
+(Q8_0 may move in the last bit, as llama.cpp's does between chips). These were tested on an emulated ARM processor,
+not timed on a Mac: before this release the Mac mini in the swarm (Apple M4) served Qwen2.5-0.5B at 35.6 tokens a
+second and read prompts at 88 a second, Qwen2.5-1.5B (Q8_0) at 23.4 / 74.5, and Llama 3.2 3B at 12.4 / 38.0, and the
+same measurement after it updates is the result (`SWARMLLM_QMATMUL_ROWS=per-row`, `SWARMLLM_QDOT_32=scalar`).
+
+**A conversation's next message starts sooner.** At the end of each reply a computer saves the conversation so far,
+so the next message need not read it again, and that save copied the whole conversation every turn while the next
+message waited. It now keeps the previous turn's copy and adds only the new positions. On a 7B on a laptop card each
+later save copied about 200 positions in 7-31 ms instead of 2,000-3,200 in 37-108 ms, and the first token of turns
+3-8 came in 153 ms on average instead of 181. A conversation split across computers saves the same way
+(`SWARMLLM_PREFIX_SEGMENTS=whole` restores the old behaviour; #367).
+
+**A split led by another computer is priced at the speed such splits actually run.** A computer that holds none of
+a model hands its split to the computer holding the first layers, which leads it with its own guesses. The planner
+priced those chains at one pass per word, so it passed over led chains that would have won (a 3B over 150 ms ran
+17.96 tokens a second led, against 7.75 driven). It now times each led reply on its own clock and, once four have
+run, prices the next by what they delivered: on the test rig the prediction went from 20.1 s to 6.1-6.3 s, against
+5.9-7.8 s taken (#492).
+
+**Fixes**
+- A computer that handed a split to another no longer sends that split's computers a "stop" under an id they never
+  saw, which each logged as a warning once per reply.
+- A prompt carrying a picture is never answered from the prompt cache. No path saves one today; the guard keeps
+  two prompts that differ only in their pictures from ever sharing a saved answer.
+- Tensor-parallel groups (off by default) cut Phi-3/3.5/4's fused weights from each projection's own rows; they had
+  computed with the wrong weights.
+- The security audit records why RUSTSEC-2026-0620 (curve25519-dalek's AVX-512 code) does not reach any SwarmLLM
+  build: in the version used, that code is compiled only by a nightly compiler, and every build is stable.
+
 ## [0.3.319-alpha] — 2026-11-29
 
 **A new computer gets the two model parts it needs before other computers will answer its chats.** Other
