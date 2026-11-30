@@ -321,6 +321,7 @@ impl PipelineExecutor {
             let chosen =
                 engine_drafter_for(&self.shared_state, &target, conversation, &here, using);
             if recurrent
+                && !(chosen.is_some() && super::dsd_flow::recurrent_drafter_off_card())
                 && !chosen.as_ref().is_some_and(|spec| {
                     super::engine_drafter::guesses_on_a_card(
                         &self.shared_state,

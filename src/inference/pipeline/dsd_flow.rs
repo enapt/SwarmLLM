@@ -976,6 +976,20 @@ pub(crate) fn recurrent_flow_on() -> bool {
     })
 }
 
+/// May a recurrent model's tree flow with its drafter on this computer's
+/// PROCESSOR where no card here has room for it
+/// (`SWARMLLM_FLOW_DRAFTER_OFF_CARD=1`)? Off — the default until the real link
+/// measures it — such a reply guesses with the n-gram loop, one check a round
+/// trip (a 27B split at 2-3 tok/s, 2026-11-27). The user, 2026-11-30: "we
+/// should be using gpu where possible and falling back to cpu if necessary".
+/// Prior art: llama.cpp's `--device-draft` / `-ngld 0` runs the draft model on
+/// the processor beside a target on the card; across a link the draft's cost
+/// is weighed against the round trip, not a card step (Leviathan et al. 2023).
+pub(crate) fn recurrent_drafter_off_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FLOW_DRAFTER_OFF_CARD").as_deref() == Ok("1"))
+}
+
 /// Whether a run that finishes on this node's own last layers — "start and
 /// finish on this computer", automatic wherever this node holds both ends —
 /// flows too, its rows drawn here (`FlowRun::finish_here`, #369): ON unless
