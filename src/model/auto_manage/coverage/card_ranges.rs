@@ -71,6 +71,45 @@ use super::{rendezvous, CARRIER_PATIENCE, PASSED_OVER_FOR};
 /// minute (`near_chain::CHAIN_ANSWERS_FOR`).
 const PLAN_ANSWERS_FOR: Duration = Duration::from_secs(60);
 
+/// How long a planned run may go with no progress of its own while its card
+/// makes progress on its OTHER planned runs (2026-11-30). Planned by use
+/// (#506), a card is given runs of a dozen models at once and fetches
+/// `max_concurrent_downloads` parts at a time — the live node took one 14B
+/// part every 1-4 minutes — so every run queued behind the first lapsed at
+/// [`CARRIER_PATIENCE`] and was planned around a card that was working. Bounded,
+/// so a card whose disk refuses one model's run while it fetches another's
+/// does not hold those layers "covered" for ever. Prior art: Ceph marks an
+/// OSD out only after the OSD as a whole has been unresponsive for
+/// `mon_osd_down_out_interval` (600 s) — liveness is the machine's, not each
+/// placement group's.
+const RUN_QUEUED_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// A planned run's lease, given what it was (`lease`: when it lapses unless
+/// renewed, the layers held then), the run's layers held now, whether a part
+/// of it is being fetched, and when the card last made progress on any of its
+/// runs (`busy_at`): whether it has lapsed, and the lease to keep if renewed.
+/// Progress inside the run renews it; without it the run waits past its
+/// deadline while the card has been busy within [`CARRIER_PATIENCE`], until
+/// [`RUN_QUEUED_FOR`] after its own last progress.
+fn run_lease(
+    lease: Option<(Instant, u32)>,
+    held_now: u32,
+    fetching: bool,
+    busy_at: Option<Instant>,
+    now: Instant,
+) -> (bool, Option<(Instant, u32)>) {
+    let renewed = Some((now + CARRIER_PATIENCE, held_now));
+    match lease {
+        None => (false, renewed),
+        Some((_, held)) if held_now > held || fetching => (false, renewed),
+        Some((lapses_at, _)) => {
+            let busy = busy_at.is_some_and(|t| now.saturating_duration_since(t) < CARRIER_PATIENCE);
+            let queued_until = lapses_at + RUN_QUEUED_FOR.saturating_sub(CARRIER_PATIENCE);
+            (now >= lapses_at && !(busy && now < queued_until), None)
+        }
+    }
+}
+
 /// What the card ranges remember between passes. Each entry is a DEADLINE.
 #[derive(Default)]
 pub(in crate::model::auto_manage) struct CardRangeBook {
@@ -81,6 +120,8 @@ pub(in crate::model::auto_manage) struct CardRangeBook {
     leases: DashMap<(ModelId, NodeId), (Instant, u32)>,
     /// Until when a machine whose lease lapsed is left out of a model's plan.
     passed_over_until: DashMap<(ModelId, NodeId), Instant>,
+    /// When each machine last made progress on any run planned it ([`run_lease`]).
+    busy: DashMap<NodeId, Instant>,
 }
 
 /// A model's card ranges.
@@ -701,7 +742,8 @@ impl AutoShardManager {
     /// while it gains layers or fetches; after [`CARRIER_PATIENCE`] with
     /// neither it is passed over for [`PASSED_OVER_FOR`] — a machine whose
     /// budget or disk refuses its run says nothing, and would hold its layers
-    /// "covered" for ever.
+    /// "covered" for ever. A card busy with its OTHER planned runs keeps this
+    /// one waiting up to [`RUN_QUEUED_FOR`] ([`run_lease`]).
     fn planned_card_keeps_its_place(
         &self,
         model: &ModelId,
@@ -719,19 +761,15 @@ impl AutoShardManager {
         let fetching = parts.iter().zip(&card.fetching).any(|(p, &f)| {
             f && crate::inference::split::part_serves_layers((p.start, p.end), x, e, layers)
         });
-        let renewed = (now + CARRIER_PATIENCE, held_layers);
         let lease = book.leases.get(&key).map(|l| *l);
-        let lapsed = match lease {
-            Some((_, held)) if held_layers > held || fetching => {
-                book.leases.insert(key.clone(), renewed);
-                false
+        let busy_at = book.busy.get(&card.node).map(|t| *t);
+        let (lapsed, renewed) = run_lease(lease, held_layers, fetching, busy_at, now);
+        if let Some(renewed) = renewed {
+            book.leases.insert(key.clone(), renewed);
+            if lease.is_some() {
+                book.busy.insert(card.node.clone(), now);
             }
-            Some((lapses_at, _)) => now >= lapses_at,
-            None => {
-                book.leases.insert(key.clone(), renewed);
-                false
-            }
-        };
+        }
         if lapsed {
             tracing::info!(
                 model = %model,
@@ -834,8 +872,56 @@ impl AutoShardManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_card_ranges, windows, Card, Part};
+    use super::{plan_card_ranges, run_lease, windows, Card, Part};
+    use super::{CARRIER_PATIENCE, RUN_QUEUED_FOR};
     use crate::types::NodeId;
+
+    /// A card planned runs of many models fetches a few parts at a time: a
+    /// run with no progress of its own waits while the card is busy with its
+    /// other runs, but only up to `RUN_QUEUED_FOR`, and a card busy with
+    /// nothing lapses at `CARRIER_PATIENCE` as before (2026-11-30: the live
+    /// node's 27B and 0.5B runs lapsed while it fetched its 14B run).
+    #[test]
+    fn a_run_waits_while_its_card_fetches_its_other_runs_but_not_for_ever() {
+        let t0 = std::time::Instant::now();
+        let min = std::time::Duration::from_secs(60);
+        let first = run_lease(None, 4, false, None, t0);
+        assert_eq!(
+            first,
+            (false, Some((t0 + CARRIER_PATIENCE, 4))),
+            "first sight starts the lease"
+        );
+        let lease = first.1;
+        // Its own progress renews it.
+        let grew = run_lease(lease, 8, false, None, t0 + 5 * min);
+        assert_eq!(grew, (false, Some((t0 + 5 * min + CARRIER_PATIENCE, 8))));
+        // Past its deadline with no progress anywhere: lapsed, as before.
+        let idle = t0 + CARRIER_PATIENCE + min;
+        assert_eq!(
+            run_lease(lease, 4, false, None, idle),
+            (true, None),
+            "an idle card lapses"
+        );
+        // `idle` is CARRIER_PATIENCE + 1 min after t0.
+        let stale_busy = Some(t0);
+        assert!(
+            run_lease(lease, 4, false, stale_busy, idle).0,
+            "busy too long ago is idle"
+        );
+        // Past it while the card fetches another run: kept, without renewing.
+        let busy = Some(t0 + CARRIER_PATIENCE);
+        assert_eq!(
+            run_lease(lease, 4, false, busy, idle),
+            (false, None),
+            "a busy card's queue waits"
+        );
+        // But not past RUN_QUEUED_FOR after its own last progress.
+        let late = t0 + RUN_QUEUED_FOR + min;
+        assert!(
+            run_lease(lease, 4, false, Some(t0 + RUN_QUEUED_FOR), late).0,
+            "and not for ever"
+        );
+    }
 
     const GB: u64 = 1 << 30;
 

@@ -1062,6 +1062,16 @@ Kubernetes' node Allocatable (capacity less the system's and kubelet's reserves,
 over-subscribed by the scheduler, kept apart from what pods request now — here `card_room_mb`); a capacity read at its
 best (`GoodputEstimator`). Tests `a_cards_run_is_sized_by_its_budget_not_its_whole_memory` (red on the total) and
 `the_card_budget_reads_the_least_other_programs_held_lately`.
+**A card's queued runs wait while it works through them (2026-11-30).** Planned by use, this node was given runs of
+eleven models and fetched three parts at a time (one 14B part every 1-4 minutes). At 16:43:55Z its 27B and both
+0.5B runs lapsed ("has fetched none of it"), so it was planned around for 2 h while it was working. A run's lease
+is per (model, card) and renewed only by progress inside that run (`CARRIER_PATIENCE`, 20 min). Now a run with no
+progress of its own is kept past its deadline while its card has made progress on any of its planned runs within
+`CARRIER_PATIENCE`, up to `RUN_QUEUED_FOR` (2 h) after its own last progress (`card_ranges::run_lease`). A card
+whose disk refuses one run while it fetches another therefore still lapses, only later. An idle card lapses as
+before. Prior art: Ceph marks an OSD out after the OSD as a whole has been unresponsive for
+`mon_osd_down_out_interval` (600 s): liveness is the machine's, not each placement group's. Test
+`a_run_waits_while_its_card_fetches_its_other_runs_but_not_for_ever` (red without the busy rule).
 
 **Residual**: (1) a SETTLED run is never moved, so a layout that started badly (three cards at the
 start) stays until a run is given back — Petals' rebalance with its 0.75 hysteresis and a cooldown
@@ -2553,6 +2563,11 @@ connection in `handle_established_outbound_connection`) is closed without a line
 reads exactly so here; that is the 10-02 mechanism (the AutoNAT v2 server dials back with
 `PeerCondition::Always`), still unproven. Next, the next time it runs: the box at debug for 10
 minutes, counting `OutgoingConnectionError` / denied dial-backs against this node's inbound count.
+
+**2026-11-30: the same shape from a FAR peer.** In 22 minutes (16:18-16:40Z) this node logged 47 connections from
+the Belgian processor node (`7c10ea04`, v0.3.321, reachable directly and through a relay), each closed by it at once
+(`ApplicationClosed 0`, one connection left), in bursts of five within two seconds; 1,859 in the last 50 MB of
+`node.log`. Its debug log is out of reach, so the cause stays UNDETERMINED here too.
 
 **As filed:**
 
