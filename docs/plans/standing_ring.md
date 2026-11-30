@@ -505,6 +505,59 @@ next prose lever this pair can test is **a stronger prose drafter**, priced the 
   room for it on the card, the node chose the 1.5B in SYSTEM MEMORY, no tree flowed, and prose fell to 7.2 — fixed
   (a card drafter first, `engine_drafter::largest_that_can_draft`).
 
+## 12. Acceptance, and an MoE's rows — MEASURED (2026-11-30, a five-round panel)
+
+A panel asked for a multiple, not a percent (`memory/archive/fable_panel_1130_r{1..5}.md`). Its round 2 restated the
+law as an invariant: on prose a far split keeps about **3.5-4 tokens per verdict delay** `L` whatever the acceptance
+rule (14B pair 3.5; one card at 100 / 40 / 20 ms loops 4.1 / 3.6 / 3.5; code 8.6), so tok/s ≈ E ÷ L, and the offline
+best tree of 128 nodes bounds E at 4.3-4.4 for the 0.5B, 5.7-5.9 for the 1.5B, 6.5-6.6 for the 3B (`gumbelrank_*`).
+20 tok/s needs E ≈ 4.3 at L 215 ms and ≈ 8 at 300 ms. Three of its questions were settled by measurement:
+
+- **Exact ratio acceptance (maximal coupling) — DEAD.** Accepting a guess with probability min(1, p/q) reaches
+  Σmin(p, q) = 1 − TV, the most any rule can keep from one proposal; shared-noise Gumbel coupling keeps at least
+  (1 − TV)/(1 + TV) (Daliri et al.). `~/swarmllm-ref/spec/maxcouple.py` on the REAL target (Qwen2.5-Coder-7B Q4_K_M
+  writing its own sampled replies, T 0.7, top-k 40, top-p 0.9, 6 prompts × 200 tokens, ~1,200 positions; all / prose):
+
+  | drafter | coupled (today) | Σmin(p, q) | recursive rejection, 2 / 3 / 4 proposals | Gumbel top-2 / 3 / 4 children |
+  |---|---|---|---|---|
+  | Qwen2.5-Coder-0.5B Q8_0 | 0.636 / 0.590 | 0.657 / 0.616 | 0.711 / 0.739 / 0.757 | 0.743 / 0.782 / 0.799 |
+  | Qwen2.5-Coder-1.5B Q8_0 | 0.733 / 0.702 | 0.758 / 0.728 | 0.806 / 0.829 / 0.844 | 0.843 / 0.877 / 0.888 |
+
+  +2.1 and +2.5 points against the +6 the panel's kill line asked; a drafter temperature of 0.85× or 1.15× moves each
+  figure by about a point. Today's coupled tree keeps MORE than exact multi-draft rejection (SpecInfer's) at every
+  width. The acceptance rule is not a lever. (Near-tie acceptance at δ 0.25 failed its own line the same night; δ 0.5
+  was cut by a heat stop at 3 of 6 prompts: −4.6 points, −15%, undecided.)
+- **An MoE's rows read far fewer experts than independent routing predicts.** Qwen3-30B-A3B Q2_K (48 layers, 128
+  experts, top-8), the router's ids dumped through llama.cpp's eval callback along 6 sampled replies × 200 tokens
+  (`~/swarmllm-ref/moeunion/`): distinct experts a layer for R consecutive positions — 2: 12.2, 4: 18.4, 8: 27.0
+  (3.4× one row), 16: 36.8, 32: 46.8; R rows from different replies 41.7 at 8; uniform 51.6. The 8 likeliest
+  children of one position (a tree's siblings, 240 branch points): 2: 10.7, 4: 14.2, 8: **18.8** (2.4×). In bytes an
+  8-row sibling level reads ~1.9× one row (Q2_K: attention ~7.3 MB a layer, an expert ~1.71 MB), a chain of 8 ~2.5×.
+  So a wide tree is affordable on an MoE, on a processor too; the shape need not change.
+- **The tail drafting on a stood-in head — DEAD** (`faster_than_local.md` § 6.6, parked 10-23, its test never run until
+  now). The tail drafts about D ÷ λ ≈ 10 positions past the last true row, so what decides it is the mean unbroken run
+  at gamma 12, against 5.6 (a geometric 0.875, the least that ties today's 14B at 300 ms). `skip_agreement_probe`
+  (Qwen2.5-Coder-7B Q4_K_M on the card, `PROBE_BRIDGE=1 PROBE_START=1 PROBE_SKIP=8 PROBE_GAMMA=12 PROBE_N=150`, three
+  prose prompts, greedy): the best stand-in (`online`) agreed 85.3% on the first guess and ran **3.22 a round**. That
+  is optimistic twice (layer 0 runs for real; greedy flatters a sampled reply), so the fail is final; the probe was
+  stopped after the first prompt (17.5 min a prompt). Every drafted position's rows would also have to be cut and read
+  again before the true rows land (`guesses_through_far_run` does exactly that at the head), which adds ~25-50% to the
+  tail's work a token.
+- **A small sibling drafter for a model run WHOLE on a processor — DEAD on x86.** Local whole-model replies guess with
+  the n-gram loop, an MTP head, a block drafter or the card's own skipped layers, never a small model of the same family
+  (`dsd.rs` `eligible` needs two segments). Kill test before building one: llama.cpp master's
+  `llama-speculative-simple --spec-type draft-simple`, Qwen2.5-Coder-7B Q4_K_M with Qwen2.5-Coder-0.5B Q8_0, 4 threads,
+  greedy, 200 tokens. Line: +25% prose and +40% code over plain decode (9.5 tok/s, ours and llama.cpp's tg128 alike).
+
+  | draft size | 2 | 3 | 4 | 6 |
+  |---|---|---|---|---|
+  | prose tok/s (accepted) | 8.03 (58%) | 8.55 (50%) | 6.89 (43%) | 5.19 (32%) |
+  | code tok/s (accepted) | 9.05 (78%) | 11.06 (77%) | 9.99 (72%) | 8.57 (60%) |
+
+  Prose loses at every size and code gains 16% at best. The 0.5B's token costs about a seventh of the 7B's, and a
+  check of 3-4 rows 1.3-1.55× a step (`perf_cpu_1130_vs_llamacpp.md`); the M4 Mac's ratio is no better (its 0.5B
+  decodes in 18.5 ms, its 3B in 57). A card-resident whole model already has the block drafter and MTP.
+
 ## Appendix — every concept raised
 
 | concept | verdict | reason |
