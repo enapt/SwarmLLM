@@ -514,6 +514,12 @@ pub struct NetworkManager {
     /// downloader keeps its offset and asks a holder that is not busy, or the
     /// first to come free when its wait ends. Gone with the transfer.
     shard_busy_holders: HashMap<crate::types::ShardId, shard_transfer::BusyHolders>,
+    /// Holders that took over a part mid-transfer which then failed its check,
+    /// and when (#517 C): never moved to again for
+    /// [`shard_transfer::NO_MOVE_TO_AFTER_A_FAILED_PART`]. A part with two
+    /// senders blames neither (#191), so a computer sending bad bytes only
+    /// after a move would cost others a part each time, unblamed.
+    no_part_move_to: HashMap<crate::types::NodeId, std::time::Instant>,
     /// The one timeline every part this node serves books its share of the
     /// upload limit on (#335) — never a wait per request.
     upload_pacer: upload_pacer::UploadPacer,
@@ -1068,6 +1074,7 @@ impl NetworkManager {
             shard_p2p_retries: HashMap::new(),
             shard_last_progress_at: HashMap::new(),
             shard_busy_holders: HashMap::new(),
+            no_part_move_to: HashMap::new(),
             upload_pacer: upload_pacer::UploadPacer::default(),
             peer_to_node: DashMap::new(),
             buffered_gossip: Vec::new(),

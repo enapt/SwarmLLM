@@ -5497,12 +5497,24 @@ impl SharedState {
     /// `--lowest-speed-limit` drops a connection at or below a rate. Here the
     /// part is not dropped: the next chunk is asked of the faster holder and
     /// the bytes on disk are kept (#191's resume by offset).
+    ///
+    /// Never for a part that failed its check here (`shard_p2p_failed`, set on
+    /// a failed or incomplete transfer, cleared when one lands verified): its
+    /// re-fetch comes whole from one holder, so a second failure can blame
+    /// that one (#191) — a part moved mid-transfer has two senders and blames
+    /// neither. Never to a holder `barred` says took over a part that then
+    /// failed: a holder sending bad bytes only after it is moved to escapes
+    /// blame, so the move is the privilege it loses (one bad part a computer).
     pub fn faster_part_source(
         &self,
         part: &crate::types::ShardId,
         current: &crate::types::NodeId,
+        barred: impl Fn(&crate::types::NodeId) -> bool,
     ) -> Option<crate::types::NodeId> {
-        if !spreads_part_sources() || !switches_part_source_on_measured_rate() {
+        if !spreads_part_sources()
+            || !switches_part_source_on_measured_rate()
+            || self.models.shard_p2p_failed.contains(part)
+        {
             return None;
         }
         self.models.part_rate_kbps_from(current)?;
@@ -5519,6 +5531,7 @@ impl SharedState {
             .into_iter()
             .find(|(nid, share, _)| {
                 nid != current
+                    && !barred(nid)
                     && *share >= current_share.saturating_mul(SWITCH_PART_SOURCE_AT)
                     && (slow || self.models.part_rate_kbps_from(nid).is_some())
             })
@@ -6593,23 +6606,38 @@ mod shard_peer_scope_tests {
         }
         fetching(&state, &part(1), &open);
         assert_eq!(
-            state.faster_part_source(&part(1), &open),
+            state.faster_part_source(&part(1), &open, |_| false),
             None,
             "nothing measured yet"
         );
         // ~50 Mbit/s: 80 is not twice that.
         delivered(&state, &open, 2, 1.34);
-        assert_eq!(state.faster_part_source(&part(1), &open), None);
+        assert_eq!(state.faster_part_source(&part(1), &open, |_| false), None);
         // ~12 Mbit/s for long enough to move the mean below 40.
         delivered(&state, &open, 4, 5.6);
         assert_eq!(
-            state.faster_part_source(&part(1), &open),
+            state.faster_part_source(&part(1), &open, |_| false),
             Some(capped.clone()),
             "80 is more than twice ~12-20"
         );
+        // A holder that took over a part which then failed its check is never
+        // moved to again: bad bytes sent after a move would blame nobody.
+        assert_eq!(
+            state.faster_part_source(&part(1), &open, |n| *n == capped),
+            None,
+            "a barred holder is not moved to"
+        );
+        // A part that failed its check comes whole from one holder (#191).
+        state.models.shard_p2p_failed.insert(part(1));
+        assert_eq!(
+            state.faster_part_source(&part(1), &open, |_| false),
+            None,
+            "a re-fetch is never moved mid-part"
+        );
+        state.models.shard_p2p_failed.remove(&part(1));
         // The capped holder measured slower still: the part stays.
         delivered(&state, &capped, 2, 11.2);
-        assert_eq!(state.faster_part_source(&part(1), &open), None);
+        assert_eq!(state.faster_part_source(&part(1), &open, |_| false), None);
     }
 
     /// #517 C: a part arriving faster than the origin usually would (50
@@ -6640,7 +6668,7 @@ mod shard_peer_scope_tests {
         // ~60 Mbit/s: 8 MiB in 1.12 s.
         delivered(&state, &current, 2, 1.12);
         assert_eq!(
-            state.faster_part_source(&part(1), &current),
+            state.faster_part_source(&part(1), &current, |_| false),
             None,
             "fast enough: no unmeasured holder is tried"
         );
@@ -6650,7 +6678,7 @@ mod shard_peer_scope_tests {
         // ~130 Mbit/s, measured on an earlier part.
         delivered(&state, &measured, 2, 0.52);
         assert_eq!(
-            state.faster_part_source(&part(1), &current),
+            state.faster_part_source(&part(1), &current, |_| false),
             Some(measured),
             "a holder measured twice as fast takes the rest"
         );

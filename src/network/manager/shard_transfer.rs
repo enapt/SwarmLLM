@@ -615,6 +615,20 @@ impl NetworkManager {
         );
     }
 
+    /// A part that came from several computers failed its check: the one that
+    /// sent its last chunk — the one moved to, where a move made it mixed — is
+    /// never moved to again for a while (#517 C). Not a dock on its trust: it
+    /// may be honest and the earlier sender not (#191); only the move is lost.
+    pub(super) fn bar_part_moves_to(&mut self, last_sender: &libp2p::PeerId) {
+        let now = std::time::Instant::now();
+        self.no_part_move_to.retain(|_, &mut at| {
+            now.saturating_duration_since(at) < NO_MOVE_TO_AFTER_A_FAILED_PART
+        });
+        if let Some(node) = self.peer_to_node.get(last_sender).map(|n| n.clone()) {
+            self.no_part_move_to.insert(node, now);
+        }
+    }
+
     /// The peer bytes of a holder to carry `part` on from instead of
     /// `current`, at a chunk's end (`SharedState::faster_part_source`, #517 C):
     /// only one this node is connected to now, so a switch never sends the
@@ -624,7 +638,12 @@ impl NetworkManager {
         part: &crate::types::ShardId,
         current: &crate::types::NodeId,
     ) -> Option<Vec<u8>> {
-        let next = self.shared_state.faster_part_source(part, current)?;
+        let now = std::time::Instant::now();
+        let next = self.shared_state.faster_part_source(part, current, |n| {
+            self.no_part_move_to.get(n).is_some_and(|&at| {
+                now.saturating_duration_since(at) < NO_MOVE_TO_AFTER_A_FAILED_PART
+            })
+        })?;
         let bytes = self
             .shared_state
             .peer_registry
@@ -927,6 +946,14 @@ pub(super) async fn read_shard_chunk_async(
         }
     }
 }
+
+/// How long a holder that took over a part which then failed its check is
+/// never moved to again (#517 C). A day: long enough that one computer costs
+/// this node at most a part a day this way; short enough that an honest one,
+/// mixed with a dishonest earlier sender, is not shut out for good. It still
+/// serves parts it is asked for first.
+pub(super) const NO_MOVE_TO_AFTER_A_FAILED_PART: std::time::Duration =
+    std::time::Duration::from_secs(24 * 3600);
 
 /// The shortest wait before asking a busy holder again, whatever it named.
 const BUSY_WAIT_LEAST: std::time::Duration = std::time::Duration::from_secs(1);

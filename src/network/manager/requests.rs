@@ -1622,6 +1622,8 @@ impl NetworkManager {
                         last_sender = %peer,
                         "The part came from more than one computer — not blaming any of them"
                     );
+                    // Nor moving a part to the last of them again (#517 C).
+                    self.bar_part_moves_to(&peer);
                 }
                 _ => {}
             }

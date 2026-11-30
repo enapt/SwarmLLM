@@ -7634,6 +7634,19 @@ asks for both at once — both went to the same holder, every time.
   origin usually would (`ORIGIN_FIRST_BELOW_MBPS`, 50 Mbit/s): a part arriving fast never visits every
   unmeasured holder two chunks at a time; a MEASURED holder twice as fast still takes it
   (`a_fast_part_moves_only_to_a_holder_measured_faster`).
+  **A move never lets bad bytes go unblamed twice** (review of `e38f097e0`, 2026-11-30): a part with two senders
+  blames neither (#191), so a holder advertising "no limit" could take over the rest of slow parts and send garbage
+  unblamed, a part each time. So a part that failed its check is never moved mid-transfer (`shard_p2p_failed`): its
+  re-fetch comes whole from one holder, which a second failure blames. And the computer that sent the last chunk of a
+  failed mixed part is never moved to again for a day (`NO_MOVE_TO_AFTER_A_FAILED_PART`, `bar_part_moves_to`). That is
+  not a trust dock, since it may be honest and the earlier sender not; it loses only the move, so it costs this node at
+  most one part a day. Leaving a mixed part by answering "busy" (#335) predates the move and is unchanged. A rate is
+  read only off a WHOLE 8 MiB chunk: a part's last chunk is mostly the round trip that asked for it
+  (`PART_RATE_SMALLEST_CHUNK`).
+  Known and left: a rate is end to end, so on a computer whose own downlink is under 50 Mbit/s every holder reads
+  under it. Each unmeasured holder is then tried once for two chunks (again 10 min after its reading goes stale), and
+  the newcomer's origin-first check (`most_upload_to_spare_kbps`) prefers HuggingFace, which that link cannot fetch
+  faster either.
   **Measured** (`split_rig.sh spread`, RIG_NETNS, dev build, processor; A advertises and gives 80 Mbit/s;
   C advertises no limit (`SPREAD_C_MBPS=1000`) but its link carries 12 Mbit/s (`SPREAD_C_RATE=12mbit`,
   netem on C's side), so C ranks first; B asks for part 1 of llama-3.2-1b-instruct-q8-0, ~430 MB):

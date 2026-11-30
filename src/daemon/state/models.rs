@@ -564,9 +564,11 @@ pub const PART_RATE_STANDS_FOR: std::time::Duration = std::time::Duration::from_
 /// start (a fresh stream, a pacer's empty bucket) as well as the link.
 pub const PART_RATE_SAMPLES_BELIEVED: u32 = 2;
 
-/// A chunk smaller than this is no reading of a link: a part's last chunk is
-/// mostly the round trip that asked for it.
-pub const PART_RATE_SMALLEST_CHUNK: u64 = 1 << 20;
+/// Only a whole chunk is a reading of a link: a part's last chunk, 1 to 8 MiB,
+/// carries the same round trip that asked for it, so a 1 MiB tail at
+/// 100 Mbit/s over 200 ms reads ~3.5x slow and, half the smoothed figure,
+/// could move the next part off a holder that never slowed down.
+pub const PART_RATE_SMALLEST_CHUNK: u64 = crate::network::protocol::SHARD_CHUNK_SIZE;
 
 /// A holder's rate after one more chunk at `sample_kbps`: the mean of the two
 /// while the last stands ([`PART_RATE_STANDS_FOR`]), else the chunk alone.
