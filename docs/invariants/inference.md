@@ -344,6 +344,26 @@ the one-instruction SDOT; the 0.5B's prompt gains most because 44% of its bytes 
 loop before. Two sittings 8.5 h apart on a computer someone else owns — not an A/B inside one binary; the gains are
 far past the spread of 3 (0.5B decode 33.7-35.7 before, 52.6-57.0 after). gpt-oss-20b could not be read either time
 (no reachable holder of layers 12-23). Raw: `~/swarmllm-gate/deep/mac1130/{before,after}/`.
+**Two Q4_K columns × two rows by `SMMLA` on an i8mm chip (2026-11-30)** — `neon::vec_dot_rows2_q4k_q8k`,
+reached through `GgmlType::vec_dot_rows2` (the two-column call `k_quants::matmul` makes at m ≥ 2; dense
+weights only — `matmul_many`'s experts call `vec_dot_rows` a column at a time). Prior art: llama.cpp's
+`ggml_vec_dot_q4_K_q8_K` `nrc == 2` branch (`arch/arm/quants.c`, under `__ARM_FEATURE_MATMUL_INT8`): pairs
+interleaved 8 bytes at a time by `vzip1q_s64`/`vzip2q_s64`, `{s0, s0, s1, s1}` on the int tile, mins from
+`bsums` outside it. Differences: the two columns are unpacked and interleaved once a superblock for four
+row pairs (llama.cpp redoes it per pair), the chip is asked at run time (`is_aarch64_feature_detected!`;
+llama.cpp decides at compile time, and our macOS baseline is the M1), and the float steps stay a multiply
+then a subtract/add — llama.cpp's `vmlsq_f32` may fuse — so each output is the one-row kernel's bits.
+Why the bits can match: every 32-value group is one exact int either way, scaled as an int, the eight added
+as ints (≤ 25 bits: 32·15·128·63·8), and the per-superblock `sumf -= dmin·mins; sumf += d·sumi` runs lane by
+lane in that order; the four mins sums reduce by two `vpaddq_s32` levels instead of four `vaddvq_s32`,
+exact either way. A change must keep the float steps unfused and in that order. QEMU (aarch64 musl test
+binary): the exactness tests pass under `-cpu max` (i8mm, the new kernel) and `cortex-a76` / `cortex-a53`
+(no i8mm, the fallback), built with `dotprod` and without (160 SMMLAs in `.text` both ways; the `smmla`
+helper inlined, no symbol); `{s0, s1, s0, s1}` planted for the scale lanes fails
+`multi_row_kernels_are_bit_identical_to_the_per_row_ordering` under `max` (Q4_K m=2: 96/192 differ) and
+passes on `cortex-a76`, so the test reaches the kernel. CI's macOS runners are M1 (no i8mm): there the
+fallback runs. Not timed on an ARM machine — the M4 peer's served speed after the release
+(`mac_baseline.sh`) is the measurement; `SWARMLLM_QMATMUL_COLS=1` is the A/B inside one binary.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a

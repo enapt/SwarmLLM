@@ -1054,7 +1054,8 @@ pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32
 /// sees the one-row kernel's operations in its order, so each output is the
 /// same bits (`multi_row_kernels_are_bit_identical_to_the_per_row_ordering`,
 /// run on CI's Apple Silicon job; `SWARMLLM_QMATMUL_ROWS=per-row` is the A/B).
-/// Kept in lock-step with [`vec_dot_q4k_q8k`]: change one, change both.
+/// Kept in lock-step with [`vec_dot_q4k_q8k`] and `vec_dot_rows2_q4k_q8k`:
+/// change one, change all three.
 #[inline(always)]
 pub(crate) fn vec_dot_rows_q4k_q8k(
     n: usize,
@@ -1164,6 +1165,256 @@ unsafe fn dot_q4k_q8k_rows<const R: usize>(
         }
     }
     out[..R].copy_from_slice(&sumf);
+}
+
+/// SwarmLLM patch (2026-11-30): TWO Q4_K columns against `rows` activation
+/// rows on a chip with `i8mm` (Apple M2 and later, the swarm's M4 Mac mini) —
+/// one `SMMLA` multiplies 8 values of two weight columns by the same 8 of two
+/// activation rows into all four sums at once, where the SDOT kernel above
+/// needs two SDOTs and a lane sum (`ADDV`) for each column and row. A chip
+/// without it (M1, CI's macos-15 runners, most ARM servers) takes
+/// [`vec_dot_rows_q4k_q8k`] once per column, which is also the A/B inside one
+/// binary: `SWARMLLM_QMATMUL_COLS=1`.
+///
+/// Every output is the same bits as [`vec_dot_q4k_q8k`] on its own column and
+/// row (the `vec_dot_rows2` contract): a 32-value group's dot is one exact int
+/// either way, its scale multiplies it as an int, the eight groups add as ints
+/// (≤ 28 bits, nothing wraps), and each output's two float steps a superblock —
+/// `sumf -= dmin · mins`, then `sumf += d · sumi` — run lane by lane in that
+/// order, as a multiply and then a subtract or add, never fused.
+///
+/// Prior art: llama.cpp's `ggml_vec_dot_q4_K_q8_K` `nrc == 2` branch under
+/// `__ARM_FEATURE_MATMUL_INT8` (`ggml-cpu/arch/arm/quants.c`): the weight and
+/// activation pairs interleaved 8 bytes at a time with `vzip1q_s64` /
+/// `vzip2q_s64`, `block_scale = {s0, s0, s1, s1}` on the int tile, the mins
+/// from `bsums` outside it. Taken as is, except that llama.cpp interleaves the
+/// weights again for every row pair and fuses its float steps (`vmlsq_f32`);
+/// here a superblock's two columns are unpacked once for four row pairs, and
+/// the float steps stay apart so the bits match the one-row kernel. It picks
+/// i8mm at COMPILE time; the macOS build targets the M1, so here the chip is
+/// asked at run time (`is_aarch64_feature_detected!`, cached by std).
+/// `SMMLA` is `asm!` because `vmmlaq_s32` is still nightly-only.
+/// Kept in lock-step with [`vec_dot_q4k_q8k`]: change one, change all three.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn vec_dot_rows2_q4k_q8k(
+    n: usize,
+    xs0: &[BlockQ4K],
+    xs1: &[BlockQ4K],
+    ys: &[BlockQ8K],
+    rows: usize,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    if !std::arch::is_aarch64_feature_detected!("i8mm") {
+        vec_dot_rows_q4k_q8k(n, xs0, ys, rows, out0);
+        vec_dot_rows_q4k_q8k(n, xs1, ys, rows, out1);
+        return;
+    }
+    let kb = xs0.len();
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_rows2_q4k_q8k: {n} is not divisible by {QK_K}"
+    );
+    debug_assert_eq!(
+        xs1.len(),
+        kb,
+        "vec_dot_rows2_q4k_q8k: two columns of one length"
+    );
+    debug_assert_eq!(ys.len(), rows * kb, "vec_dot_rows2_q4k_q8k: rows × blocks");
+    debug_assert!(out0.len() >= rows && out1.len() >= rows);
+    // Four row pairs a pass, so the columns' unpacking is shared by eight rows.
+    const P: usize = 4;
+    let mut r0 = 0;
+    while r0 + 2 * P <= rows {
+        let (ys, o0, o1) = (
+            &ys[r0 * kb..(r0 + 2 * P) * kb],
+            &mut out0[r0..],
+            &mut out1[r0..],
+        );
+        // SAFETY: the chip has i8mm (checked above).
+        unsafe { dot_q4k_q8k_pairs_i8mm::<P>(xs0, xs1, ys, kb, o0, o1) };
+        r0 += 2 * P;
+    }
+    let pairs = (rows - r0) / 2;
+    let (pys, o0, o1) = (
+        &ys[r0 * kb..(r0 + 2 * pairs) * kb],
+        &mut out0[r0..],
+        &mut out1[r0..],
+    );
+    // SAFETY: as above.
+    match pairs {
+        3 => unsafe { dot_q4k_q8k_pairs_i8mm::<3>(xs0, xs1, pys, kb, o0, o1) },
+        2 => unsafe { dot_q4k_q8k_pairs_i8mm::<2>(xs0, xs1, pys, kb, o0, o1) },
+        1 => unsafe { dot_q4k_q8k_pairs_i8mm::<1>(xs0, xs1, pys, kb, o0, o1) },
+        _ => {}
+    }
+    r0 += 2 * pairs;
+    if r0 < rows {
+        let y = &ys[r0 * kb..(r0 + 1) * kb];
+        out0[r0] = vec_dot_q4k_q8k(n, xs0, y);
+        out1[r0] = vec_dot_q4k_q8k(n, xs1, y);
+    }
+}
+
+/// One `SMMLA`: `acc += [a0·b0, a0·b1, a1·b0, a1·b1]`, where `a0`/`a1` are the
+/// low and high 8 bytes of `a`, and `b0`/`b1` of `b`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "i8mm")]
+#[inline]
+unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    let mut acc = acc;
+    core::arch::asm!(
+        "smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+        acc = inout(vreg) acc,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    acc
+}
+
+/// 32 values of two sources as four `SMMLA` operands: the first 8 of `a` then
+/// of `b`, the next 8 of each, and so on.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn interleave_pairs(a: [int8x16_t; 2], b: [int8x16_t; 2]) -> [int8x16_t; 4] {
+    let zip = |a: int8x16_t, b: int8x16_t| {
+        let (a, b) = (vreinterpretq_s64_s8(a), vreinterpretq_s64_s8(b));
+        (
+            vreinterpretq_s8_s64(vzip1q_s64(a, b)),
+            vreinterpretq_s8_s64(vzip2q_s64(a, b)),
+        )
+    };
+    let (c0, c1) = zip(a[0], b[0]);
+    let (c2, c3) = zip(a[1], b[1]);
+    [c0, c1, c2, c3]
+}
+
+/// A Q4_K block's eight 6-bit scales and its eight mins as [`vec_dot_q4k_q8k`]
+/// unpacks them.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn q4k_scales_and_mins(x: &BlockQ4K) -> ([u8; 8], int16x8_t) {
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+    let mut utmp = [0u32; 3];
+    LittleEndian::read_u32_into(&x.scales, &mut utmp);
+    let mins8 = vld1_u32(
+        [
+            utmp[1] & KMASK1,
+            ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4),
+        ]
+        .as_ptr(),
+    );
+    let mut scales = [0u8; 8];
+    LittleEndian::write_u32_into(
+        &[
+            utmp[0] & KMASK1,
+            (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4),
+        ],
+        &mut scales,
+    );
+    (
+        scales,
+        vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u32(mins8))),
+    )
+}
+
+/// `P` row pairs of [`vec_dot_rows2_q4k_q8k`]: rows `2p` and `2p + 1` of `ys`
+/// into `out0[2p..2p + 2]` (column 0) and `out1[2p..2p + 2]` (column 1).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "i8mm")]
+unsafe fn dot_q4k_q8k_pairs_i8mm<const P: usize>(
+    xs0: &[BlockQ4K],
+    xs1: &[BlockQ4K],
+    ys: &[BlockQ8K],
+    kb: usize,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    let m4b = vdupq_n_u8(0xF);
+    // Lanes, everywhere below: (column 0, row 2p), (column 0, row 2p + 1),
+    // (column 1, row 2p), (column 1, row 2p + 1) — the order of SMMLA's sums.
+    let mut sumf = [vdupq_n_f32(0.0); P];
+    for (i, (x0, x1)) in xs0.iter().zip(xs1).enumerate() {
+        // The columns' side, once: each 32-value group of both columns as four
+        // SMMLA operands (group 2j = the low nibbles of bytes 32j..32j+32,
+        // group 2j + 1 their high nibbles), and each group's scales as an int
+        // per lane.
+        let (scales0, mins0) = q4k_scales_and_mins(x0);
+        let (scales1, mins1) = q4k_scales_and_mins(x1);
+        let mut w = [[vdupq_n_s8(0); 4]; QK_K / 32];
+        let (mut q0, mut q1) = (x0.qs.as_ptr(), x1.qs.as_ptr());
+        for j in 0..QK_K / 64 {
+            let (a, b) = (vld1q_u8_x2(q0), vld1q_u8_x2(q1));
+            (q0, q1) = (q0.add(32), q1.add(32));
+            let low = |v: uint8x16_t| vreinterpretq_s8_u8(vandq_u8(v, m4b));
+            let high = |v: uint8x16_t| vreinterpretq_s8_u8(vshrq_n_u8(v, 4));
+            w[2 * j] = interleave_pairs([low(a.0), low(a.1)], [low(b.0), low(b.1)]);
+            w[2 * j + 1] = interleave_pairs([high(a.0), high(a.1)], [high(b.0), high(b.1)]);
+        }
+        let mut scale = [vdupq_n_s32(0); QK_K / 32];
+        for (g, scale) in scale.iter_mut().enumerate() {
+            let (s0, s1) = (scales0[g] as i32, scales1[g] as i32);
+            *scale = vld1q_s32([s0, s0, s1, s1].as_ptr());
+        }
+        let x_d = {
+            let (d0, d1) = (x0.d.to_f32(), x1.d.to_f32());
+            vld1q_f32([d0, d0, d1, d1].as_ptr())
+        };
+        let x_dmin = {
+            let (m0, m1) = (x0.dmin.to_f32(), x1.dmin.to_f32());
+            vld1q_f32([m0, m0, m1, m1].as_ptr())
+        };
+        // Each row pair's side, in the one-row kernel's order per lane.
+        for (p, sumf) in sumf.iter_mut().enumerate() {
+            let (y0, y1) = (&ys[2 * p * kb + i], &ys[(2 * p + 1) * kb + i]);
+            let y_d = vld1q_f32([y0.d, y1.d, y0.d, y1.d].as_ptr());
+            let (d, dmin) = (vmulq_f32(y_d, x_d), vmulq_f32(y_d, x_dmin));
+            let q8sums = |y: &BlockQ8K| {
+                vpaddq_s16(
+                    vld1q_s16(y.bsums.as_ptr()),
+                    vld1q_s16(y.bsums.as_ptr().add(8)),
+                )
+            };
+            let (sums0, sums1) = (q8sums(y0), q8sums(y1));
+            let prod = |sums: int16x8_t, mins: int16x8_t| {
+                vaddq_s32(
+                    vmull_s16(vget_low_s16(sums), vget_low_s16(mins)),
+                    vmull_s16(vget_high_s16(sums), vget_high_s16(mins)),
+                )
+            };
+            // Each lane's whole `Σ bsums · mins` (`vaddvq_s32` in the one-row
+            // kernel), the four reduced together.
+            let mins = vpaddq_s32(
+                vpaddq_s32(prod(sums0, mins0), prod(sums1, mins0)),
+                vpaddq_s32(prod(sums0, mins1), prod(sums1, mins1)),
+            );
+            *sumf = vsubq_f32(*sumf, vmulq_f32(dmin, vcvtq_f32_s32(mins)));
+            let (mut qa, mut qb) = (y0.qs.as_ptr(), y1.qs.as_ptr());
+            let mut sumi = vdupq_n_s32(0);
+            for (w, scale) in w.iter().zip(&scale) {
+                let (a, b) = (vld1q_s8_x2(qa), vld1q_s8_x2(qb));
+                (qa, qb) = (qa.add(32), qb.add(32));
+                let y = interleave_pairs([a.0, a.1], [b.0, b.1]);
+                let mut group = vdupq_n_s32(0);
+                for (w, y) in w.iter().zip(&y) {
+                    group = smmla(group, *w, *y);
+                }
+                sumi = vmlaq_s32(sumi, group, *scale);
+            }
+            *sumf = vaddq_f32(*sumf, vmulq_f32(d, vcvtq_f32_s32(sumi)));
+        }
+    }
+    for (p, sumf) in sumf.iter().enumerate() {
+        let mut lanes = [0f32; 4];
+        vst1q_f32(lanes.as_mut_ptr(), *sumf);
+        (out0[2 * p], out0[2 * p + 1]) = (lanes[0], lanes[1]);
+        (out1[2 * p], out1[2 * p + 1]) = (lanes[2], lanes[3]);
+    }
 }
 
 #[inline(always)]
