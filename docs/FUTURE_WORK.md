@@ -1072,6 +1072,19 @@ whose disk refuses one run while it fetches another therefore still lapses, only
 before. Prior art: Ceph marks an OSD out after the OSD as a whole has been unresponsive for
 `mon_osd_down_out_interval` (600 s): liveness is the machine's, not each placement group's. Test
 `a_run_waits_while_its_card_fetches_its_other_runs_but_not_for_ever` (red without the busy rule).
+**A run is never planned of a model prune is giving back here (review 2026-11-30).** `kept_on_the_cards`
+hears only the OTHER computers, so where they had not held a popular model through the quiet window ("not tried"), a
+card whose own copy had gone quiet was still planned a run. Prune cools that copy on this computer's own record before
+it asks a card run's keep, and the download pass will not fetch it. `wanted_on_cards` now also asks prune's verdict
+(`unused_verdict`) where this computer has a record of the model, and plans nothing on `Unused` or `Cooled`. Test
+`the_cards_plan_no_run_of_a_model_prune_is_cooling_here`.
+**Residual (7), decided 2026-11-30: processor nodes are not planned by use beyond a second copy.** A model people
+run outside the swarm, or one the swarm served, already gets a second holder (`scoring::is_scarce` with
+`worth_trying`), and prune keeps it (`unused::kept_on_the_cards`). Carrying (`needs_carrier`) and near chains
+(`may_plan_a_near_chain`) still need `asked_for`. Carrying puts a whole model on one machine, which the
+spread-the-load rule treats as a reference, never the design (user, 2026-11-13/20/29). A near chain spans machines
+inside `NEAR_RTT_MS`, which today's fleet barely has. Planning either by use would also need a follow bit like
+`CARD_RANGES_BY_USE`, because chains and carrying do not ask a peer's version.
 
 **Residual**: (1) a SETTLED run is never moved, so a layout that started badly (three cards at the
 start) stays until a run is given back — Petals' rebalance with its 0.75 hysteresis and a cooldown

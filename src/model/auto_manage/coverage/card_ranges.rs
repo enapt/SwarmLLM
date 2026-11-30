@@ -454,9 +454,18 @@ impl AutoShardManager {
     /// 2026-11-30 only the first: a popular model nobody happened to be asking
     /// for was planned no run, so a card's parts of it were placed one at a
     /// time by the replica count and given back by it, never card-shaped (the
-    /// 27B on the Belgian card, 2026-11-30). The verdict prune keeps a held
-    /// copy by reads the same word, so a run planned here is never a copy
-    /// prune gives back for want of use.
+    /// 27B on the Belgian card, 2026-11-30).
+    ///
+    /// **Never a model prune is giving back here for want of use.** Prune
+    /// judges a copy held here by this computer's own record first
+    /// (`unused::judge`): quiet for the window, it cools or goes whatever the
+    /// other computers say, and prune asks that before a card run's keep.
+    /// `kept_on_the_cards` hears only the other computers — so where they had
+    /// not held it through the window ("not tried"), a run was planned here
+    /// that the download pass would not fetch and prune would give back
+    /// (review 2026-11-30). So where this computer has a record of the model,
+    /// prune's own verdict ([`Self::unused_verdict`]) is asked too; only
+    /// there, since its storage reading walks the data directory.
     ///
     /// Prior art: Petals' `block_selection` rebalances blocks toward the
     /// weakest, but its operator picks the model; here the swarm's own use
@@ -464,6 +473,7 @@ impl AutoShardManager {
     /// the square root of the request rate search best — not taken: the
     /// replica target stays `shed_target_replicas`.
     pub(in crate::model::auto_manage) fn wanted_on_cards(&self, manifest: &ModelManifest) -> bool {
+        use super::super::unused::Verdict;
         if self.asked_for(&manifest.id) {
             return true;
         }
@@ -478,7 +488,15 @@ impl AutoShardManager {
                 })
             },
             || self.swarm_use(&manifest.id, now, super::super::unused::QUIET_WINDOW_SECS),
-        )
+        ) && !(self
+            .shared_state
+            .models
+            .model_use
+            .contains_key(&manifest.id)
+            && matches!(
+                self.unused_verdict(&manifest.id, self.disk_pressure()),
+                Verdict::Unused | Verdict::Cooled
+            ))
     }
 
     /// Learn the header of each model the cards should split

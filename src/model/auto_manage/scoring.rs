@@ -2401,6 +2401,37 @@ mod fetch_what_prune_keeps {
         assert!(record(&only_here).is_some_and(|r| r.gave_back_unused == 0));
     }
 
+    /// The cards plan no run of a popular model this computer has held quiet
+    /// through the window (#506, review 2026-11-30): prune cools such a copy
+    /// on this computer's own record before it asks a card run's keep, while
+    /// the other computers, who never listed it, read "not tried". A copy
+    /// still on trial here, or one with no record here, is planned as before.
+    #[tokio::test]
+    async fn the_cards_plan_no_run_of_a_model_prune_is_cooling_here() {
+        use crate::model::auto_manage::unused::Verdict;
+        let (state, manager) = manager_with(Config::default());
+        let now = chrono::Utc::now().timestamp();
+        let quiet = model_nobody_runs(&state, &manager, "popular-quiet-q4", 3);
+        let trial = model_nobody_runs(&state, &manager, "popular-trial-q4", 1);
+        reading_names(&state, &["popular-quiet-q4", "popular-trial-q4"], now);
+        let manifest = |mid: &ModelId| state.model_registry.get_manifest(mid).expect("registered");
+        assert_eq!(manager.unused_verdict(&quiet, 0.0), Verdict::Cooled);
+        assert_eq!(manager.unused_verdict(&trial, 0.0), Verdict::OnTrial);
+        assert!(
+            !manager.wanted_on_cards(&manifest(&quiet)),
+            "quiet here for the window: prune cools it, so no run is planned"
+        );
+        assert!(
+            manager.wanted_on_cards(&manifest(&trial)),
+            "on trial here: still planned on what people run"
+        );
+        state.models.model_use.remove(&quiet);
+        assert!(
+            manager.wanted_on_cards(&manifest(&quiet)),
+            "no record here: the swarm's word and the reading decide"
+        );
+    }
+
     /// The first of a cooled part's two copies stays for the week whatever
     /// room another model asks; the second goes for it where an origin could
     /// give it back (pre-release review 2026-11-15: with both keepers full and
