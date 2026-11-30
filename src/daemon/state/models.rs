@@ -317,6 +317,11 @@ pub struct ModelMgmt {
     /// landed) parks the permit forever and `max_concurrent_downloads`
     /// silently freezes after enough silent drops.
     pub p2p_download_permits: DashMap<crate::types::ShardId, P2pDownloadSlot>,
+    /// What each holder was measured delivering parts to this node (#517 C):
+    /// written only by [`ModelMgmt::note_part_rate_from`] as each chunk lands,
+    /// read only through [`ModelMgmt::part_rate_kbps_from`] by the ranking of a
+    /// part's holders (`SharedState::select_best_allowed_peer`).
+    pub part_rate_from: DashMap<crate::types::NodeId, PartRate>,
     /// Shards a download task is *actually writing right now*, one entry per
     /// live writer, held by an RAII `ShardDownloadClaim`.
     ///
@@ -535,6 +540,55 @@ pub struct P2pDownloadSlot {
     pub source: Option<crate::types::NodeId>,
 }
 
+/// What one holder was measured delivering parts to this node (#517 C): the
+/// rate every chunk from it came at, times the transfers it was sending us
+/// then — its delivery to this node as a whole, which a share divides again —
+/// smoothed over the chunks while they keep coming ([`next_part_rate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartRate {
+    /// The smoothed rate, kbit/s.
+    pub kbps: u64,
+    /// The chunks it was measured over since it last went stale.
+    pub samples: u32,
+    /// When the last chunk landed.
+    pub at: std::time::Instant,
+}
+
+/// How long a holder's measured rate stands without a chunk from it. A home
+/// connection's spare upload changes over an evening; aria2 forgets a
+/// server's measured speed a day after it last spoke to it, but its servers do
+/// not share their owner's connection with a household.
+pub const PART_RATE_STANDS_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The fewest chunks a rate is believed on: the first carries the connection's
+/// start (a fresh stream, a pacer's empty bucket) as well as the link.
+pub const PART_RATE_SAMPLES_BELIEVED: u32 = 2;
+
+/// A chunk smaller than this is no reading of a link: a part's last chunk is
+/// mostly the round trip that asked for it.
+pub const PART_RATE_SMALLEST_CHUNK: u64 = 1 << 20;
+
+/// A holder's rate after one more chunk at `sample_kbps`: the mean of the two
+/// while the last stands ([`PART_RATE_STANDS_FOR`]), else the chunk alone.
+pub fn next_part_rate(
+    prev: Option<PartRate>,
+    sample_kbps: u64,
+    now: std::time::Instant,
+) -> PartRate {
+    match prev {
+        Some(p) if now.saturating_duration_since(p.at) < PART_RATE_STANDS_FOR => PartRate {
+            kbps: p.kbps / 2 + sample_kbps / 2,
+            samples: p.samples.saturating_add(1),
+            at: now,
+        },
+        _ => PartRate {
+            kbps: sample_kbps,
+            samples: 1,
+            at: now,
+        },
+    }
+}
+
 impl P2pDownloadSlot {
     /// Has the download this transfer belongs to been cancelled?
     pub fn is_cancelled(&self) -> bool {
@@ -660,6 +714,36 @@ impl ModelMgmt {
         if let Some(mut slot) = self.p2p_download_permits.get_mut(shard) {
             slot.last_progress_at = std::time::Instant::now();
         }
+    }
+
+    /// A chunk of `bytes` from `holder` took `secs` from its ask to its landing,
+    /// while `holder` was sending this node `transfers` parts, this one
+    /// included (#517 C). A chunk smaller than [`PART_RATE_SMALLEST_CHUNK`], or
+    /// one timed at nothing, is no reading.
+    pub fn note_part_rate_from(
+        &self,
+        holder: &crate::types::NodeId,
+        bytes: u64,
+        secs: f64,
+        transfers: usize,
+    ) {
+        if bytes < PART_RATE_SMALLEST_CHUNK || secs <= 0.001 {
+            return;
+        }
+        let kbps = (bytes as f64 * 8.0 / 1000.0 / secs) * transfers.max(1) as f64;
+        let now = std::time::Instant::now();
+        let prev = self.part_rate_from.get(holder).map(|r| *r);
+        self.part_rate_from
+            .insert(holder.clone(), next_part_rate(prev, kbps as u64, now));
+    }
+
+    /// What `holder` was measured delivering this node's parts, kbit/s, while
+    /// that reading stands and is believed ([`PART_RATE_STANDS_FOR`],
+    /// [`PART_RATE_SAMPLES_BELIEVED`]); `None` otherwise.
+    pub fn part_rate_kbps_from(&self, holder: &crate::types::NodeId) -> Option<u64> {
+        let rate = self.part_rate_from.get(holder).map(|r| *r)?;
+        (rate.samples >= PART_RATE_SAMPLES_BELIEVED && rate.at.elapsed() < PART_RATE_STANDS_FOR)
+            .then_some(rate.kbps)
     }
 
     /// This transfer's next bytes are asked of `holder` (#517). Called at the
@@ -1256,6 +1340,26 @@ mod tests {
     use super::*;
     use crate::types::ModelId;
 
+    /// A holder's measured rate is the mean of its chunks while they keep
+    /// coming, and starts over from the next chunk once it has stood
+    /// `PART_RATE_STANDS_FOR` (#517 C): an evening's other upload does not
+    /// stay against it.
+    #[test]
+    fn a_holders_part_rate_is_smoothed_and_goes_stale() {
+        let t0 = std::time::Instant::now();
+        let first = next_part_rate(None, 12_000, t0);
+        assert_eq!((first.kbps, first.samples), (12_000, 1));
+        let second = next_part_rate(Some(first), 20_000, t0 + std::time::Duration::from_secs(5));
+        assert_eq!((second.kbps, second.samples), (16_000, 2));
+        let later = t0 + PART_RATE_STANDS_FOR + std::time::Duration::from_secs(6);
+        let fresh = next_part_rate(Some(second), 80_000, later);
+        assert_eq!(
+            (fresh.kbps, fresh.samples),
+            (80_000, 1),
+            "stale: the chunk alone"
+        );
+    }
+
     /// A heard manifest only silences re-announcements when the swarm actually
     /// HEARD it, and only while that is recent — the state half of the Trickle
     /// rule in `HealthMonitor::broadcast_manifests`, where a mistake would
@@ -1394,6 +1498,7 @@ mod tests {
             cross_node_prefix_index: DashMap::new(),
             peer_prefix_blocks: DashMap::new(),
             p2p_download_permits: DashMap::new(),
+            part_rate_from: DashMap::new(),
             shard_download_claims: Arc::new(dashmap::DashSet::new()),
             wishlist: arc_swap::ArcSwap::from_pointee(
                 crate::model::auto_manage::wishlist::Wishlist::default(),

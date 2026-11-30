@@ -7617,8 +7617,38 @@ asks for both at once — both went to the same holder, every time.
   unspent (`has_peer_holders && permit.is_some()`); without that, a part the origin took was
   asked of a peer too and the second `take()` of the slot panicked.
 
+- **A holder's limit is what it ALLOWS, not what reaches us (#517 C, 2026-11-30).** Each chunk that
+  lands records the holder's rate (`ModelMgmt::note_part_rate_from`: the chunk's bytes over the time
+  from its ask to its landing, times the parts that holder is sending us, so its delivery to this
+  node as a whole), smoothed as the mean of the last and the new while chunks keep coming within
+  `PART_RATE_STANDS_FOR` (10 min), believed from `PART_RATE_SAMPLES_BELIEVED` (2) chunks — the first
+  carries the connection's start — and never from a chunk under 1 MiB (a part's last chunk is mostly
+  its round trip). A holder's share is its advertised share capped by that measured rate shared the
+  same way (`SharedState::part_source_share_kbps`), the one figure the first choice, the newcomer's
+  comparison with the origin and a switch mid-part read. At each chunk's end the rest of the part is
+  asked of another connected holder whose share is at least `SWITCH_PART_SOURCE_AT` (2×) what the
+  current one was measured giving it (`faster_part_source`, through `handle_send_shard_request` with
+  `PartAsk::Continues`, so the bytes on disk stay and the slot records its new source). Two holders
+  within 2× of each other never trade a part back and forth. A holder not yet measured ranks at what it
+  advertises ("no limit" at a gigabit), so it is tried only while the current one gives less than the
+  origin usually would (`ORIGIN_FIRST_BELOW_MBPS`, 50 Mbit/s): a part arriving fast never visits every
+  unmeasured holder two chunks at a time; a MEASURED holder twice as fast still takes it
+  (`a_fast_part_moves_only_to_a_holder_measured_faster`).
+  **Measured** (`split_rig.sh spread`, RIG_NETNS, dev build, processor; A advertises and gives 80 Mbit/s;
+  C advertises no limit (`SPREAD_C_MBPS=1000`) but its link carries 12 Mbit/s (`SPREAD_C_RATE=12mbit`,
+  netem on C's side), so C ranks first; B asks for part 1 of llama-3.2-1b-instruct-q8-0, ~430 MB):
+  switch arm — asked of C, two chunks in 12 s measured 11,139 kbit/s, the rest asked of A at offset
+  16 MiB, landed **62.5 s** after the ask; control (`SWARMLLM_PART_RATE_SWITCH=0`) — every byte from C,
+  landed **348.4 s** after it (`~/swarmllm-gate/deep/s517c/`, 2026-11-30 17:51-18:00Z). A/B `SWARMLLM_PART_RATE_SWITCH=0`.
+  Tests `a_holder_is_ranked_by_what_it_was_measured_delivering`,
+  `a_part_moves_mid_transfer_only_to_a_holder_twice_as_fast`,
+  `a_holders_part_rate_is_smoothed_and_goes_stale`.
+
 **Prior art.** aria2's mirror choice (`FeedbackURISelector`) first tries a server whose host
-this download is not already using, then the fastest. Windows Delivery Optimization downloads
+this download is not already using, then the fastest. Its default `--uri-selector=feedback` picks
+the server with the best speed it measured (its server-stat profile, forgotten 24 h after it last
+spoke to the server); `--lowest-speed-limit` drops a connection at or below a rate — here the part is
+not dropped, its next chunk is asked elsewhere. Windows Delivery Optimization downloads
 from the HTTP source beside peers and trims HTTP only once peers reach a target speed;
 BitTorrent web seeds (BEP 19) are an HTTP source asked beside slow peers. Here both choices are
 made up front from the holders' advertised limits, so no part is fetched twice.

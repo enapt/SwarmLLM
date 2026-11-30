@@ -459,6 +459,12 @@
 #          Needs RIG_NETNS=1: C gets a network of its own, SPREAD_C_RTT_MS
 #          (default 40) farther than A, so "nearest" names A on every ask — on
 #          one loopback the two were a coin toss and the control spread too.
+#          #517 C (a part moves off a holder MEASURED slow): SPREAD_C_MBPS=1000
+#          (C advertises no limit, so it ranks first) and SPREAD_C_RATE=12mbit
+#          (netem on C's own side of its link: what really reaches B), with
+#          SPREAD_PARTS=1. PASS (the switch arm) = the part landed, first asked
+#          of C, then of A. Control arm: ENV_B=SWARMLLM_PART_RATE_SWITCH=0
+#          (every byte from C).
 #   newcomer FUTURE_WORK #517: B is a new computer — no parts, auto-manage on (a
 #          30 s pass), the default first hour — and A holds every part under
 #          NEWCOMER_MBPS (default 10, the Minimal level's limit), and B runs the
@@ -1091,12 +1097,23 @@ if [ "$MODE" = spread ]; then
       && in_c ip link set lo up && in_c ip addr add 10.77.0.2/24 dev vC && in_c ip link set vC up \
       && tc qdisc add dev vA root netem delay "${SPREAD_C_RTT_MS:-40}ms"; } \
     || { echo "cannot give C a network of its own (veth, netem)"; exit 2; }
+  # #517 C: what C really sends B, whatever it advertises (C's egress only).
+  if [ -n "${SPREAD_C_RATE:-}" ]; then
+    in_c tc qdisc add dev vC root netem rate "$SPREAD_C_RATE" \
+      || { echo "cannot hold C's link to $SPREAD_C_RATE (netem rate)"; exit 2; }
+    echo "rig: C sends at most $SPREAD_C_RATE"
+  fi
   echo "rig: C on a network of its own (10.77.0.2): $(in_c ping -c 2 -q 10.77.0.1 | tail -1)"
   # B must reach BOTH holders, as a newcomer reaches many peers: known only
   # through A's gossip, C was never one B could ask (the first run, 11-29).
   ID_B=$(grep -a -m1 -oE "Initializing network peer_id=12D3Koo[A-Za-z0-9]+" "$BASE/B/node.log" | cut -d= -f2)
   ADDR_B=$(rig_addr 8920 "$ID_B")
   make_node "$BASE/C" "$SHARDS_C" "\"${ADDR/127.0.0.1/10.77.0.1}\", \"${ADDR_B/127.0.0.1/10.77.0.1}\""
+  if [ -n "${SPREAD_C_MBPS:-}" ]; then
+    sed -i "s/^max_bandwidth_mbps = .*/max_bandwidth_mbps = $SPREAD_C_MBPS/" "$BASE/C/config.toml"
+    grep -q "^max_bandwidth_mbps = $SPREAD_C_MBPS\$" "$BASE/C/config.toml" \
+      || { echo "spread: C's config has no max_bandwidth_mbps to set"; exit 2; }
+  fi
   PC=$(start "$BASE/C" 8940 "$BIN_A" "${GPU_C:-0}")
   up "$BASE/C" 8940 || exit 1
   PEERS_EXPECTED=2
@@ -1309,12 +1326,13 @@ except Exception: print(0)'
     [ "$(grep -ac 'P2P shard download complete' "$BASE/B/node.log")" -ge "$want" ] && break
     sleep 1
   done
-  python3 - "$BASE/B/node.log" "$T0" "$ID_A" "$ID_C" "$PARTS" "${ENV_B:-}" "${SPREAD_MBPS:-80}" <<'PY'
+  python3 - "$BASE/B/node.log" "$T0" "$ID_A" "$ID_C" "$PARTS" "${ENV_B:-}" "${SPREAD_MBPS:-80}" "${SPREAD_C_RATE:-}" <<'PY'
 import re, sys
 from datetime import datetime, timezone
 log = open(sys.argv[1], errors="replace").read().splitlines()
 t0, ids = float(sys.argv[2]), {sys.argv[3]: "A", sys.argv[4]: "C"}
 parts, control, mbps = [int(x) for x in sys.argv[5].split()], "SWARMLLM_SPREAD_PART_SOURCES=0" in sys.argv[6], int(sys.argv[7])
+c_rate, no_switch = sys.argv[8], "SWARMLLM_PART_RATE_SWITCH=0" in sys.argv[6]
 def at(l):
     try:
         return datetime.strptime(l[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc).timestamp()
@@ -1342,6 +1360,16 @@ firsts = [asked.get(p, ["?"])[0] for p in parts]
 print(f"spread: {len(landed)} of {len(parts)} parts landed, all by {max(landed.values()):.1f} s" if landed else "spread: nothing landed")
 print(f"spread: each holder serves under {mbps} Mbit/s ({mbps / 8:.0f} MB/s); B logged the spread DIAG {diag}x")
 spread_out = len(set(firsts)) == len(firsts) and "?" not in firsts
+if c_rate:
+    # #517 C: C ranks first on what it advertises; only a measured rate moves the part.
+    moved = sum("DIAG: the rest of a part is asked of a holder at least twice as fast" in l and (at(l) or 0) >= t0 for l in log)
+    print(f"spread: C sends at most {c_rate}; B moved a part mid-transfer {moved}x")
+    turns = [asked.get(p, []) for p in parts]
+    switched = all(t[:1] == ["C"] and "A" in t for t in turns)
+    stayed = all(t and set(t) == {"C"} for t in turns)
+    ok = len(landed) == len(parts) and (stayed if no_switch else switched)
+    print(f"spread {'PASS' if ok else 'FAIL'} ({'control arm: expected every byte from C' if no_switch else 'switch arm: expected C first, then A'})")
+    sys.exit(0 if ok else 1)
 ok = len(landed) == len(parts) and (not spread_out if control else spread_out)
 print(f"spread {'PASS' if ok else 'FAIL'} ({'control arm: expected one holder for every part' if control else 'spread arm: expected a holder per part'})")
 sys.exit(0 if ok else 1)

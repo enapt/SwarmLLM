@@ -7,6 +7,7 @@
 pub mod canonical;
 mod coverage;
 mod download;
+pub(crate) use download::ORIGIN_FIRST_BELOW_MBPS;
 pub(crate) mod nvml;
 mod parallax;
 mod prune;

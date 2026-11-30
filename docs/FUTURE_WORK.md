@@ -8270,9 +8270,17 @@ is asked of the holder with the most upload to spare for it". Prior art: aria2's
 download is not using, then the fastest); Windows Delivery Optimization (HTTP beside peers, trimmed once peers reach a
 target); BitTorrent web seeds (BEP 19).
 
-**Residual.** (C) A holder's advertised limit is what it ALLOWS, not what reaches us: a part from a holder measured slow
-mid-transfer is not moved (a switch on a measured low rate; the downloader already resumes by offset, so only the
-trigger is missing). The dashboard's download button chooses its holder before the network manager parks the slot, so
+**(C) BUILT 2026-11-30: a holder is ranked by what it was MEASURED delivering, and a part moves mid-transfer.** Each
+landed chunk records its holder's rate (`ModelMgmt::note_part_rate_from`, believed from two chunks, standing 10 min);
+a holder's share is its advertised one capped by that (`SharedState::part_source_share_kbps`), for the first choice,
+the newcomer's origin comparison and, at each chunk's end, a switch to a connected holder at least twice as fast
+(`faster_part_source`; the bytes on disk stay; an unmeasured holder only while the part runs under 50 Mbit/s). A/B
+`SWARMLLM_PART_RATE_SWITCH=0`. Measured (`split_rig.sh spread`, a holder advertising no limit over a 12 Mbit/s link
+beside one giving 80): a ~430 MB part landed in 62.5 s against 348.4 s. Evidence: `docs/invariants/network.md`
+§ "A part is asked of the holder with the most upload to spare for it". Prior art: aria2's `--uri-selector=feedback`
+(the fastest server it measured) and `--lowest-speed-limit`.
+
+**Residual.** The dashboard's download button chooses its holder before the network manager parks the slot, so
 two clicks within one command's handling can still name one holder. A fresh install against the REAL swarm, with
 Minimal peers in it, is unmeasured (the one run, #518's, took both parts from an unlimited holder in ~1 min — the case
 the rule keeps). Not: lifting the 10 Mbit/s default — that is the serving owner's connection.

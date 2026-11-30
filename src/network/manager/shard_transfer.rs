@@ -615,6 +615,37 @@ impl NetworkManager {
         );
     }
 
+    /// The peer bytes of a holder to carry `part` on from instead of
+    /// `current`, at a chunk's end (`SharedState::faster_part_source`, #517 C):
+    /// only one this node is connected to now, so a switch never sends the
+    /// rest of a part down the failover path.
+    pub(super) fn faster_connected_part_source(
+        &self,
+        part: &crate::types::ShardId,
+        current: &crate::types::NodeId,
+    ) -> Option<Vec<u8>> {
+        let next = self.shared_state.faster_part_source(part, current)?;
+        let bytes = self
+            .shared_state
+            .peer_registry
+            .get(&next)
+            .and_then(|p| p.peer_id_bytes.clone())?;
+        let peer_id = libp2p::PeerId::from_bytes(&bytes).ok()?;
+        if !self.swarm.is_connected(&peer_id) {
+            return None;
+        }
+        tracing::info!(
+            model = %part.model_id,
+            shard = part.index,
+            from = %current,
+            to = %next,
+            from_kbps = ?self.shared_state.models.part_rate_kbps_from(current),
+            to_kbps = ?self.shared_state.models.part_rate_kbps_from(&next),
+            "DIAG: the rest of a part is asked of a holder at least twice as fast as the one sending it (#517 C)"
+        );
+        Some(bytes)
+    }
+
     /// Send a shard transfer request to a specific peer. `ask` says whether
     /// it starts a transfer (a new record) or carries one on — a retry, or an
     /// ask after a busy answer — keeping who sent the bytes before it.

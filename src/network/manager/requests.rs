@@ -878,6 +878,24 @@ impl NetworkManager {
                         .get(&shard_id)
                         .map(|t| t.elapsed().as_secs_f64())
                         .unwrap_or(0.0);
+                    // What this holder delivered, for the ranking of this
+                    // part's holders and of every next part's (#517 C): the
+                    // chunk's rate times the parts it is sending us, this one
+                    // included — its delivery to this node as a whole.
+                    let holder = self.peer_to_node.get(&peer).map(|r| r.clone());
+                    if let Some(holder) = &holder {
+                        let from_it = self
+                            .shared_state
+                            .models
+                            .p2p_transfers_by_source(&shard_id)
+                            .get(holder)
+                            .copied()
+                            .unwrap_or(0)
+                            + 1;
+                        self.shared_state
+                            .models
+                            .note_part_rate_from(holder, chunk_len, chunk_secs, from_it);
+                    }
 
                     // Update acquisition_progress so the frontend download bar moves
                     if let Some(mut entry) = self
@@ -936,6 +954,20 @@ impl NetworkManager {
                                 chunk_offset: new_offset,
                                 chunk_size: crate::network::protocol::SHARD_CHUNK_SIZE,
                             };
+                            // A holder measured giving this part less than half
+                            // what another has for it hands the rest over at
+                            // this chunk's end; the bytes on disk stay (#517 C).
+                            if let Some(faster) = holder
+                                .as_ref()
+                                .and_then(|h| self.faster_connected_part_source(&shard_id, h))
+                            {
+                                self.handle_send_shard_request(
+                                    faster,
+                                    next_req,
+                                    super::shard_transfer::PartAsk::Continues,
+                                );
+                                return;
+                            }
                             let req = SwarmRequest::ShardTransfer(next_req);
                             let new_req_id = self
                                 .swarm

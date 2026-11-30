@@ -46,8 +46,10 @@ fn report_refused_model(
 /// HuggingFace usually is (a 512 MB part in about a minute, measured 11-28 and
 /// 11-29 on this project's node): what a Moderate holder gives a part on its
 /// own. A holder at the default Minimal limit (10 Mbit/s, ~7 minutes a part)
-/// is under it; one with no limit is over it.
-const ORIGIN_FIRST_BELOW_MBPS: u64 = 50;
+/// is under it; one with no limit is over it. Also the line below which a
+/// part mid-transfer may try a holder not yet measured
+/// (`SharedState::faster_part_source`, #517 C).
+pub(crate) const ORIGIN_FIRST_BELOW_MBPS: u64 = 50;
 
 /// Whether a part comes from the origin although peers hold it (#517): only
 /// while this computer is still `waiting_on_parts` to use the swarm (one held

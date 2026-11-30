@@ -1789,6 +1789,7 @@ impl SharedState {
                 cross_node_prefix_index: DashMap::new(),
                 peer_prefix_blocks: DashMap::new(),
                 p2p_download_permits: DashMap::new(),
+                part_rate_from: DashMap::new(),
                 shard_download_claims: Arc::new(dashmap::DashSet::new()),
                 wishlist: arc_swap::ArcSwap::from_pointee(
                     crate::model::auto_manage::wishlist::Wishlist::default(),
@@ -5394,25 +5395,7 @@ impl SharedState {
         } else {
             std::collections::HashMap::new()
         };
-        let mut scored: Vec<_> = permitted
-            .iter()
-            .filter_map(|nid| {
-                self.peer_registry.get(*nid).map(|p| {
-                    let is_lan = if p.is_lan_peer { 0u64 } else { 1 };
-                    let latency = p.latency_ms.unwrap_or(9999) as u64;
-                    let trust = (10000.0 - p.trust_score * 100.0) as u64;
-                    let sending_us = ours_from.get(*nid).copied().unwrap_or(0);
-                    let share = if spread {
-                        part_upload_share_kbps(p.capability.as_ref(), sending_us)
-                    } else {
-                        0
-                    };
-                    let nearness = is_lan * 100_000 + latency * 100 + trust;
-                    ((*nid).clone(), share, nearness)
-                })
-            })
-            .collect();
-        scored.sort_by_key(|(_, share, nearness)| (std::cmp::Reverse(*share), *nearness));
+        let scored = self.ranked_part_sources(&permitted, &ours_from, spread);
         if let (Some(chosen), Some(nearest)) = (
             scored.first(),
             scored.iter().min_by_key(|(_, _, nearness)| *nearness),
@@ -5437,6 +5420,109 @@ impl SharedState {
             // still a legitimate target: the caller resolves its PeerId
             // separately and gives up there if it cannot.
             .or_else(|| permitted.first().map(|nid| (*nid).clone()))
+    }
+
+    /// `permitted` holders, best first, each with its share of upload for one
+    /// more part ([`Self::part_source_share_kbps`]; 0 for all where `spread` is
+    /// off) and its nearness (LAN, latency, trust; lower is nearer).
+    fn ranked_part_sources(
+        &self,
+        permitted: &[&crate::types::NodeId],
+        ours_from: &std::collections::HashMap<crate::types::NodeId, usize>,
+        spread: bool,
+    ) -> Vec<(crate::types::NodeId, u64, u64)> {
+        let mut scored: Vec<_> = permitted
+            .iter()
+            .filter_map(|nid| {
+                // Read under the registry's guard: the share reads only
+                // `part_rate_from`, and nothing holds that while it reads here.
+                self.peer_registry.get(*nid).map(|p| {
+                    let is_lan = if p.is_lan_peer { 0u64 } else { 1 };
+                    let latency = p.latency_ms.unwrap_or(9999) as u64;
+                    let trust = (10000.0 - p.trust_score * 100.0) as u64;
+                    let sending_us = ours_from.get(*nid).copied().unwrap_or(0);
+                    let share = if spread {
+                        self.part_source_share_kbps(nid, p.capability.as_ref(), sending_us)
+                    } else {
+                        0
+                    };
+                    let nearness = is_lan * 100_000 + latency * 100 + trust;
+                    ((*nid).clone(), share, nearness)
+                })
+            })
+            .collect();
+        scored.sort_by_key(|(_, share, nearness)| (std::cmp::Reverse(*share), *nearness));
+        scored
+    }
+
+    /// The upload, kbit/s, `holder` has for one more part from this node: its
+    /// advertised share ([`part_upload_share_kbps`]), never more than it was
+    /// MEASURED delivering this node, shared the same way, while that reading
+    /// stands (`ModelMgmt::part_rate_kbps_from`, #517 C). A holder's limit is
+    /// what it allows, not what reaches us: an "unlimited" holder on a home
+    /// connection was read as a gigabit for every part. The one figure the
+    /// ranking, the newcomer's comparison with the origin and a switch
+    /// mid-part read.
+    fn part_source_share_kbps(
+        &self,
+        holder: &crate::types::NodeId,
+        capability: Option<&crate::types::NodeCapability>,
+        sending_us: usize,
+    ) -> u64 {
+        let advertised = part_upload_share_kbps(capability, sending_us);
+        match self
+            .models
+            .part_rate_kbps_from(holder)
+            .filter(|_| switches_part_source_on_measured_rate())
+        {
+            Some(measured) => advertised.min(measured / (sending_us as u64 + 1)),
+            None => advertised,
+        }
+    }
+
+    /// A holder to carry `part` on from instead of `current`, at a chunk's end
+    /// (#517 C): the best other by the ranking, where its share
+    /// ([`Self::part_source_share_kbps`]) is at least
+    /// [`SWITCH_PART_SOURCE_AT`] times what `current` was measured giving this
+    /// transfer. `None` while `current`'s rate is not believed yet, or no other
+    /// holder is that much better — so a part never ping-pongs between two
+    /// holders within that factor of each other. A holder not yet measured
+    /// ranks at what it advertises ("no limit" at a gigabit), so it is tried
+    /// only while `current` gives less than the origin usually would
+    /// (`ORIGIN_FIRST_BELOW_MBPS`): a part arriving fast never visits every
+    /// unmeasured holder two chunks at a time.
+    ///
+    /// Prior art: aria2's default `--uri-selector=feedback` picks the server
+    /// with the best speed it measured (its server-stat profile); its
+    /// `--lowest-speed-limit` drops a connection at or below a rate. Here the
+    /// part is not dropped: the next chunk is asked of the faster holder and
+    /// the bytes on disk are kept (#191's resume by offset).
+    pub fn faster_part_source(
+        &self,
+        part: &crate::types::ShardId,
+        current: &crate::types::NodeId,
+    ) -> Option<crate::types::NodeId> {
+        if !spreads_part_sources() || !switches_part_source_on_measured_rate() {
+            return None;
+        }
+        self.models.part_rate_kbps_from(current)?;
+        let holders = self.model_registry.places_to_ask(part);
+        let permitted = self.permitted_part_sources(&holders);
+        let ours_from = self.models.p2p_transfers_by_source(part);
+        let ranked = self.ranked_part_sources(&permitted, &ours_from, true);
+        let current_share = ranked
+            .iter()
+            .find(|(nid, _, _)| nid == current)
+            .map(|(_, share, _)| *share)?;
+        let slow = current_share < crate::model::auto_manage::ORIGIN_FIRST_BELOW_MBPS * 1000;
+        ranked
+            .into_iter()
+            .find(|(nid, share, _)| {
+                nid != current
+                    && *share >= current_share.saturating_mul(SWITCH_PART_SOURCE_AT)
+                    && (slow || self.models.part_rate_kbps_from(nid).is_some())
+            })
+            .map(|(nid, _, _)| nid)
     }
 
     /// The holders a part may be fetched from: never this node, and only
@@ -5475,7 +5561,8 @@ impl SharedState {
             .map(|nid| {
                 let sending_us = ours_from.get(nid).copied().unwrap_or(0);
                 let peer = self.peer_registry.get(nid);
-                part_upload_share_kbps(
+                self.part_source_share_kbps(
+                    nid,
                     peer.as_ref().and_then(|p| p.capability.as_ref()),
                     sending_us,
                 )
@@ -6420,6 +6507,155 @@ mod shard_peer_scope_tests {
         );
     }
 
+    /// `chunks` 8 MiB chunks of `part` landed from `holder`, each in `secs`,
+    /// while it sent us that part alone.
+    fn delivered(state: &crate::daemon::SharedState, holder: &NodeId, chunks: usize, secs: f64) {
+        for _ in 0..chunks {
+            state.models.note_part_rate_from(holder, 8 << 20, secs, 1);
+        }
+    }
+
+    /// #517 C: a holder's limit is what it allows, not what reaches us. An
+    /// "unlimited" holder measured at ~12 Mbit/s ranks below one advertising
+    /// 80, once two chunks say so — never on one chunk, which carries the
+    /// connection's start.
+    #[test]
+    fn a_holder_is_ranked_by_what_it_was_measured_delivering() {
+        let state = test_state();
+        let open = NodeId([1u8; 32]);
+        let capped = NodeId([2u8; 32]);
+        register(&state, &open, 20, false);
+        register(&state, &capped, 200, false);
+        advertise(
+            &state,
+            &open,
+            crate::types::ContributionLevel::Maximum,
+            Some(0),
+        );
+        advertise(
+            &state,
+            &capped,
+            crate::types::ContributionLevel::Maximum,
+            Some(80),
+        );
+        let holders = [open.clone(), capped.clone()];
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(0)),
+            Some(open.clone()),
+            "unmeasured: the unlimited holder"
+        );
+        // 8 MiB in 5.6 s is ~12 Mbit/s.
+        delivered(&state, &open, 1, 5.6);
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(0)),
+            Some(open.clone()),
+            "one chunk is not believed"
+        );
+        delivered(&state, &open, 1, 5.6);
+        assert_eq!(
+            state.select_best_allowed_peer(&holders, &part(0)),
+            Some(capped.clone()),
+            "two chunks at ~12 Mbit/s: the holder advertising 80 is asked"
+        );
+        assert_eq!(
+            state.most_upload_to_spare_kbps(&holders, &part(0)),
+            Some(80_000),
+            "the newcomer's comparison with the origin reads the same figure"
+        );
+    }
+
+    /// #517 C: mid-part, the rest goes to another holder only where its share
+    /// is at least twice what the current one was measured giving the part,
+    /// and never before the current one's rate is believed.
+    #[test]
+    fn a_part_moves_mid_transfer_only_to_a_holder_twice_as_fast() {
+        let state = test_state();
+        let open = NodeId([1u8; 32]);
+        let capped = NodeId([2u8; 32]);
+        register(&state, &open, 20, false);
+        register(&state, &capped, 200, false);
+        advertise(
+            &state,
+            &open,
+            crate::types::ContributionLevel::Maximum,
+            Some(0),
+        );
+        advertise(
+            &state,
+            &capped,
+            crate::types::ContributionLevel::Maximum,
+            Some(80),
+        );
+        for holder in [&open, &capped] {
+            state
+                .model_registry
+                .record_shard_holder(part(1), holder.clone());
+        }
+        fetching(&state, &part(1), &open);
+        assert_eq!(
+            state.faster_part_source(&part(1), &open),
+            None,
+            "nothing measured yet"
+        );
+        // ~50 Mbit/s: 80 is not twice that.
+        delivered(&state, &open, 2, 1.34);
+        assert_eq!(state.faster_part_source(&part(1), &open), None);
+        // ~12 Mbit/s for long enough to move the mean below 40.
+        delivered(&state, &open, 4, 5.6);
+        assert_eq!(
+            state.faster_part_source(&part(1), &open),
+            Some(capped.clone()),
+            "80 is more than twice ~12-20"
+        );
+        // The capped holder measured slower still: the part stays.
+        delivered(&state, &capped, 2, 11.2);
+        assert_eq!(state.faster_part_source(&part(1), &open), None);
+    }
+
+    /// #517 C: a part arriving faster than the origin usually would (50
+    /// Mbit/s) does not go exploring — an unmeasured "no limit" holder ranks at
+    /// a gigabit, and trying each for two chunks would cost a fast part more
+    /// than it could win. A MEASURED holder twice as fast still takes it.
+    #[test]
+    fn a_fast_part_moves_only_to_a_holder_measured_faster() {
+        let state = test_state();
+        let current = NodeId([1u8; 32]);
+        let unmeasured = NodeId([2u8; 32]);
+        let measured = NodeId([3u8; 32]);
+        for (node, latency) in [(&current, 20), (&unmeasured, 30), (&measured, 200)] {
+            register(&state, node, latency, false);
+            advertise(
+                &state,
+                node,
+                crate::types::ContributionLevel::Maximum,
+                Some(0),
+            );
+        }
+        for holder in [&current, &unmeasured] {
+            state
+                .model_registry
+                .record_shard_holder(part(1), holder.clone());
+        }
+        fetching(&state, &part(1), &current);
+        // ~60 Mbit/s: 8 MiB in 1.12 s.
+        delivered(&state, &current, 2, 1.12);
+        assert_eq!(
+            state.faster_part_source(&part(1), &current),
+            None,
+            "fast enough: no unmeasured holder is tried"
+        );
+        state
+            .model_registry
+            .record_shard_holder(part(1), measured.clone());
+        // ~130 Mbit/s, measured on an earlier part.
+        delivered(&state, &measured, 2, 0.52);
+        assert_eq!(
+            state.faster_part_source(&part(1), &current),
+            Some(measured),
+            "a holder measured twice as fast takes the rest"
+        );
+    }
+
     /// Private mode must scope where a shard is fetched FROM, not only where
     /// inference runs. Before this was a single helper, three of the four
     /// peer-selection sites built their list straight from `shard_holders`.
@@ -6504,6 +6740,19 @@ fn part_upload_share_kbps(
         limit.min(NO_LIMIT_STANDS_FOR_MBPS)
     };
     limit * 1000 / (sending_us as u64 + 1)
+}
+
+/// How many times what the current holder was measured giving a part another
+/// holder's share must be before the part moves to it mid-transfer (#517 C):
+/// twice, so measurement noise and two holders near each other never trade a
+/// part back and forth.
+const SWITCH_PART_SOURCE_AT: u64 = 2;
+
+/// `SWARMLLM_PART_RATE_SWITCH=0` ranks a part's holders by what they
+/// advertise alone and never moves a part mid-transfer — #517 C's control arm.
+fn switches_part_source_on_measured_rate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PART_RATE_SWITCH").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SWARMLLM_SPREAD_PART_SOURCES=0` ranks a part's holders as before #517 —
