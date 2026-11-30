@@ -9146,6 +9146,17 @@ appears. Listed so sweeps and future sessions do not re-file them; the reasoning
 archive under the named heading. Reopen one only with the evidence its line names.
 
 **Engine and speed**
+- **#528 — keeping a sampled split's guess that loses a near-tie** (2026-12-01, killed by its own test). At a
+  temperature of 0.7 the far end draws each row with the coupled noise, and a guess that loses that draw by a hair
+  costs the same round trip as a wild one. Prior art: Medusa-2's typical acceptance, Judge Decoding (ICLR 2025),
+  fuzzy speculative decoding (2025) — all lossy; ours would bound each token's distortion at e^δ by keeping a guess
+  whose perturbed score (logit/T + Gumbel) is within δ of the draw's, decided at the far end alone. Kill line decided
+  before running: corrections down ≥ 4 points per 100 AND ≥ 15% at some δ ≤ 0.5, the target's NLL up < 0.01
+  (`~/swarmllm-ref/spec/relaxed_sampled.py`; Qwen2.5-Coder-7B Q4_K_M checking the 0.5B coder Q8_0, top-k 40, top-p
+  0.9, γ 12, 6 prompts × 160 tokens). Exact: 37.6 corrections per 100, NLL 0.487. δ 0.25: 36.5 (−3%), δ 0.5: 32.6
+  (−5.0 points, −13.3%, NLL +0.002), δ 1.0: 30.4 (−19%, NLL +0.036, past the bound). Fails both ways: under the
+  bound it buys 15% more words a round trip, under the line. Logs `relaxed_sampled_c7d05-T07{,b}.{log,json}`.
+  Reopen only with a drafter pair whose δ 0.5 clears the line.
 - **#496 — a pool for what a captured step allocates, so a capture records no memory nodes** (2026-11-23, built as a
   prototype and measured, not merged). `examples/cuda_graph_cost_probe.cu` put an alloc/free pair beside each of
   1,000 kernels at ~2 µs (3.7-4.0 ms a token against 1.6 without), and a Qwen3.5-0.8B flowing level carries ~900
