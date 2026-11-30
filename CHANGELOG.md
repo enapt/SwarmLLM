@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.3.321-alpha] — 2026-11-30
+
+**An agent's next turn no longer starts on a slowed-down graphics card.** A graphics card left idle for about two
+seconds drops its clocks, in every program, llama.cpp's server too, and a coding agent's tool result comes back in
+exactly that window, so its next prompt was read about 20% slower. A reply run on this computer whose request offered
+tools now keeps the card's clocks up for 3 s after it ends, with the same tiny filler work a split already uses
+between its steps: never on battery, never while the computer is paced for heat, and paused while another model on
+this computer works on the card. On an RTX 3070 Laptop (Qwen2.5-Coder-7B, a 1,929-token prompt) the next turn 2.5 s
+later read in 0.80 s against 0.82-1.04 s, and 4.5 s later in 0.85-0.89 s against 1.00-1.09 s, for about 4-5 W more
+over the gap (`SWARMLLM_CARD_TURN_HOLD_MS=0` turns it off; docs/FUTURE_WORK.md #522).
+
+**Graphics cards check up to 16 guessed tokens at once for about the price of 8.** SwarmLLM writes faster by guessing
+tokens ahead and checking the guesses in one pass. A card ran a check as one recorded CUDA graph only up to 8 guesses;
+past that it launched every kernel one by one, and a small model on a card is bound by how many kernels it launches,
+so a 16-guess check of Qwen2.5-0.5B cost what a 32-guess one did. A dense model's checks of up to 16 guesses are now
+recorded too (the worker records each width while it is idle), and this computer's own guesses check as many. On an
+RTX 3070 Laptop a 16-guess check takes 4.3 ms instead of 7.4-8.0 on Qwen2.5-0.5B, 8.6-8.7 instead of 11.7-11.9 on
+Qwen2.5-1.5B, and 19.2-19.3 instead of 22.0-22.1 on Qwen2.5-Coder-7B; a 7B reply that copies code came out the same
+in 23 checks instead of 31 (`SWARMLLM_CHECK_GRAPH_WIDE=0` restores 8; #523).
+
+**A Qwen2.5-0.5B helper drafts about 15% faster on a card.** A split guesses with a small helper model, often
+Qwen2.5-0.5B. Its weights are 896 values wide, which the card's fast tensor-core kernel for a few rows did not accept
+(it needed a multiple of 256), so most of its products ran on kernels reading memory at about a third of the card's
+rate. The kernel now takes any width a Q8_0 file can have: a helper's three-step draft takes 9.4 ms instead of 10.8,
+and checking 8 guesses on the 0.5B 3.5 ms instead of 4.1-4.2, with the same replies (scored against llama.cpp).
+Gemma 3 1B, gpt-oss and SmolLM2's Q8_0 files have such widths too (`SWARMLLM_QMATMUL_ROWS_TC_UNALIGNED=0`; #525).
+Models with 64-wide attention heads (Qwen2.5-0.5B, Llama 3.2 1B, TinyLlama, SmolLM2) also read a tree of guesses on a
+kernel of their own width instead of a 128-wide one padded with zeros: 15.8 µs a layer instead of 17.8 on the 0.5B,
+with the same results to the last bit (`SWARMLLM_TREE_ATTN_D64=0`).
+
+**Newer Macs read prompts with the chip's matrix instruction.** On an Apple M2 or later (the swarm's Mac mini is an
+M4), reading a prompt or checking guesses against Q4_K and Q6_K weights, the bulk of a Q4_K_M file, now multiplies two
+weight columns by two rows in one instruction (SMMLA), as llama.cpp does; an M1 keeps the previous kernel. A
+mixture-of-experts layer's experts now take two weight columns a call on every processor, as dense weights already
+did. Replies do not change by a single bit (checked on an emulated ARM processor with and without the instruction);
+the Mac mini times them once it updates (`SWARMLLM_QMATMUL_COLS=1` is the old path). The previous release's Mac
+kernels, timed on that Mac mini before and after it updated: Qwen2.5-0.5B writes 56.4 tokens a second (was 35.6) and
+reads prompts at 195.9 (was 88.1); Qwen2.5-1.5B Q8_0 26.8 / 93.0 (was 23.4 / 74.5); Llama 3.2 3B 18.2 / 49.3 (was
+12.4 / 38.0).
+
 ## [0.3.320-alpha] — 2026-11-30
 
 **A chat's first answer no longer waits for the other computers to load the model.** A model split across computers,
