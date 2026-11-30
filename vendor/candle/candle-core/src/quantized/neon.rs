@@ -793,14 +793,11 @@ pub(crate) fn vec_dot_rows_q6k_q8k(
     }
 }
 
-/// `R` rows of [`vec_dot_q6k_q8k`] sharing one pass over the column.
+/// A Q6_K block's 256 six-bit values as sixteen int8 vectors, in the order
+/// [`vec_dot_q6k_q8k`] dots them: `vals[i]` meets activations `16i..16i + 16`
+/// with scale `i`.
 #[inline(always)]
-unsafe fn dot_q6k_q8k_rows<const R: usize>(
-    xs: &[BlockQ6K],
-    ys: &[BlockQ8K],
-    kb: usize,
-    out: &mut [f32],
-) {
+unsafe fn q6k_values(x: &BlockQ6K) -> [int8x16_t; 16] {
     let m4b = vdupq_n_u8(0xF);
     let mone = vdupq_n_u8(3);
     // A value's two high bits, `shift` down in `qh`, moved up past its nibble.
@@ -813,6 +810,36 @@ unsafe fn dot_q6k_q8k_rows<const R: usize>(
         };
         vshlq_n_u8(vandq_u8(mone, bits), 4)
     };
+    let mut vals = [vdupq_n_s8(0); 16];
+    let (mut q6, mut qh) = (x.ql.as_ptr(), x.qh.as_ptr());
+    for half in vals.chunks_exact_mut(8) {
+        let qhbits = vld1q_u8_x2(qh);
+        qh = qh.add(32);
+        let q6bits = vld1q_u8_x4(q6);
+        q6 = q6.add(64);
+        let low = |b: uint8x16_t, h: uint8x16_t| vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b, m4b), h));
+        let upper =
+            |b: uint8x16_t, h: uint8x16_t| vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b, 4), h));
+        half[0] = low(q6bits.0, high(qhbits.0, 0));
+        half[1] = low(q6bits.1, high(qhbits.1, 0));
+        half[2] = low(q6bits.2, high(qhbits.0, 2));
+        half[3] = low(q6bits.3, high(qhbits.1, 2));
+        half[4] = upper(q6bits.0, high(qhbits.0, 4));
+        half[5] = upper(q6bits.1, high(qhbits.1, 4));
+        half[6] = upper(q6bits.2, high(qhbits.0, 6));
+        half[7] = upper(q6bits.3, high(qhbits.1, 6));
+    }
+    vals
+}
+
+/// `R` rows of [`vec_dot_q6k_q8k`] sharing one pass over the column.
+#[inline(always)]
+unsafe fn dot_q6k_q8k_rows<const R: usize>(
+    xs: &[BlockQ6K],
+    ys: &[BlockQ8K],
+    kb: usize,
+    out: &mut [f32],
+) {
     let mut sum = [0f32; R];
     for (i, x) in xs.iter().enumerate() {
         let d_all = x.d.to_f32();
@@ -821,29 +848,7 @@ unsafe fn dot_q6k_q8k_rows<const R: usize>(
             vmovl_s8(vget_low_s8(scales)),
             vmovl_s8(vget_high_s8(scales)),
         );
-        // The column's 256 values as sixteen int8 vectors, in the order the
-        // one-row kernel dots them: each 64 activations' group `g` reads
-        // `vals[4g..4g + 4]` with scales `4g..4g + 4`.
-        let mut vals = [vdupq_n_s8(0); 16];
-        let (mut q6, mut qh) = (x.ql.as_ptr(), x.qh.as_ptr());
-        for half in vals.chunks_exact_mut(8) {
-            let qhbits = vld1q_u8_x2(qh);
-            qh = qh.add(32);
-            let q6bits = vld1q_u8_x4(q6);
-            q6 = q6.add(64);
-            let low =
-                |b: uint8x16_t, h: uint8x16_t| vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b, m4b), h));
-            let upper =
-                |b: uint8x16_t, h: uint8x16_t| vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b, 4), h));
-            half[0] = low(q6bits.0, high(qhbits.0, 0));
-            half[1] = low(q6bits.1, high(qhbits.1, 0));
-            half[2] = low(q6bits.2, high(qhbits.0, 2));
-            half[3] = low(q6bits.3, high(qhbits.1, 2));
-            half[4] = upper(q6bits.0, high(qhbits.0, 4));
-            half[5] = upper(q6bits.1, high(qhbits.1, 4));
-            half[6] = upper(q6bits.2, high(qhbits.0, 6));
-            half[7] = upper(q6bits.3, high(qhbits.1, 6));
-        }
+        let vals = q6k_values(x);
         // Each row's side, in the one-row kernel's order.
         for (r, sum) in sum.iter_mut().enumerate() {
             let y = &ys[r * kb + i];
@@ -1207,24 +1212,126 @@ pub(crate) fn vec_dot_rows2_q4k_q8k(
     out0: &mut [f32],
     out1: &mut [f32],
 ) {
+    rows2_in_pairs(n, xs0, xs1, ys, rows, out0, out1)
+}
+
+/// SwarmLLM patch (2026-11-30): [`vec_dot_rows2_q4k_q8k`] for Q6_K — a Q4_K_M
+/// file's output head, half its FFN downs and V. The same contract and the same
+/// reason the bits hold: each 16-value group's dot is one exact int, scaled as
+/// an int, the sixteen and the `32 · Σ bsums · scales` offset taken as ints
+/// (≤ 28 bits), and each output's one float step a superblock —
+/// `sum += (d · y.d) · isum` — runs lane by lane in that order. Prior art:
+/// llama.cpp's `ggml_vec_dot_q6_K_q8_K` `nrc == 2` branch (`arch/arm/quants.c`):
+/// two SMMLAs a 16-value group, `{s0, s0, s1, s1}` on the tile. Kept in
+/// lock-step with [`vec_dot_q6k_q8k`]: change one, change all three.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn vec_dot_rows2_q6k_q8k(
+    n: usize,
+    xs0: &[BlockQ6K],
+    xs1: &[BlockQ6K],
+    ys: &[BlockQ8K],
+    rows: usize,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    rows2_in_pairs(n, xs0, xs1, ys, rows, out0, out1)
+}
+
+/// A k-quant with an i8mm two-column kernel — what [`rows2_in_pairs`] calls.
+#[cfg(target_arch = "aarch64")]
+trait PairTile: Sized {
+    /// The type's SDOT kernel, one column against `rows` rows.
+    fn rows(n: usize, xs: &[Self], ys: &[BlockQ8K], rows: usize, out: &mut [f32]);
+    /// The type's one-row kernel.
+    fn one_row(n: usize, xs: &[Self], ys: &[BlockQ8K]) -> f32;
+    /// `P` row pairs against two columns: rows `2p` and `2p + 1` of `ys` into
+    /// `out0[2p..2p + 2]` (column 0) and `out1[2p..2p + 2]` (column 1).
+    ///
+    /// # Safety
+    /// The chip has `i8mm`.
+    unsafe fn pairs<const P: usize>(
+        xs0: &[Self],
+        xs1: &[Self],
+        ys: &[BlockQ8K],
+        kb: usize,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+impl PairTile for BlockQ4K {
+    fn rows(n: usize, xs: &[Self], ys: &[BlockQ8K], rows: usize, out: &mut [f32]) {
+        vec_dot_rows_q4k_q8k(n, xs, ys, rows, out)
+    }
+    fn one_row(n: usize, xs: &[Self], ys: &[BlockQ8K]) -> f32 {
+        vec_dot_q4k_q8k(n, xs, ys)
+    }
+    #[inline(always)]
+    unsafe fn pairs<const P: usize>(
+        xs0: &[Self],
+        xs1: &[Self],
+        ys: &[BlockQ8K],
+        kb: usize,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        dot_q4k_q8k_pairs_i8mm::<P>(xs0, xs1, ys, kb, out0, out1)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl PairTile for BlockQ6K {
+    fn rows(n: usize, xs: &[Self], ys: &[BlockQ8K], rows: usize, out: &mut [f32]) {
+        vec_dot_rows_q6k_q8k(n, xs, ys, rows, out)
+    }
+    fn one_row(n: usize, xs: &[Self], ys: &[BlockQ8K]) -> f32 {
+        vec_dot_q6k_q8k(n, xs, ys)
+    }
+    #[inline(always)]
+    unsafe fn pairs<const P: usize>(
+        xs0: &[Self],
+        xs1: &[Self],
+        ys: &[BlockQ8K],
+        kb: usize,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        dot_q6k_q8k_pairs_i8mm::<P>(xs0, xs1, ys, kb, out0, out1)
+    }
+}
+
+/// The two-column driver of the i8mm kernels: without i8mm the type's SDOT
+/// kernel once per column; with it, four row pairs a pass (the columns'
+/// unpacking shared by eight rows), a tail of one to three pairs, and an odd
+/// last row through the one-row kernel for each column.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rows2_in_pairs<X: PairTile>(
+    n: usize,
+    xs0: &[X],
+    xs1: &[X],
+    ys: &[BlockQ8K],
+    rows: usize,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
     if !std::arch::is_aarch64_feature_detected!("i8mm") {
-        vec_dot_rows_q4k_q8k(n, xs0, ys, rows, out0);
-        vec_dot_rows_q4k_q8k(n, xs1, ys, rows, out1);
+        X::rows(n, xs0, ys, rows, out0);
+        X::rows(n, xs1, ys, rows, out1);
         return;
     }
     let kb = xs0.len();
     debug_assert!(
         n.is_multiple_of(QK_K),
-        "vec_dot_rows2_q4k_q8k: {n} is not divisible by {QK_K}"
+        "rows2_in_pairs: {n} is not divisible by {QK_K}"
     );
-    debug_assert_eq!(
-        xs1.len(),
-        kb,
-        "vec_dot_rows2_q4k_q8k: two columns of one length"
-    );
-    debug_assert_eq!(ys.len(), rows * kb, "vec_dot_rows2_q4k_q8k: rows × blocks");
+    debug_assert_eq!(xs1.len(), kb, "rows2_in_pairs: two columns of one length");
+    debug_assert_eq!(ys.len(), rows * kb, "rows2_in_pairs: rows × blocks");
     debug_assert!(out0.len() >= rows && out1.len() >= rows);
-    // Four row pairs a pass, so the columns' unpacking is shared by eight rows.
     const P: usize = 4;
     let mut r0 = 0;
     while r0 + 2 * P <= rows {
@@ -1234,7 +1341,7 @@ pub(crate) fn vec_dot_rows2_q4k_q8k(
             &mut out1[r0..],
         );
         // SAFETY: the chip has i8mm (checked above).
-        unsafe { dot_q4k_q8k_pairs_i8mm::<P>(xs0, xs1, ys, kb, o0, o1) };
+        unsafe { X::pairs::<P>(xs0, xs1, ys, kb, o0, o1) };
         r0 += 2 * P;
     }
     let pairs = (rows - r0) / 2;
@@ -1245,16 +1352,16 @@ pub(crate) fn vec_dot_rows2_q4k_q8k(
     );
     // SAFETY: as above.
     match pairs {
-        3 => unsafe { dot_q4k_q8k_pairs_i8mm::<3>(xs0, xs1, pys, kb, o0, o1) },
-        2 => unsafe { dot_q4k_q8k_pairs_i8mm::<2>(xs0, xs1, pys, kb, o0, o1) },
-        1 => unsafe { dot_q4k_q8k_pairs_i8mm::<1>(xs0, xs1, pys, kb, o0, o1) },
+        3 => unsafe { X::pairs::<3>(xs0, xs1, pys, kb, o0, o1) },
+        2 => unsafe { X::pairs::<2>(xs0, xs1, pys, kb, o0, o1) },
+        1 => unsafe { X::pairs::<1>(xs0, xs1, pys, kb, o0, o1) },
         _ => {}
     }
     r0 += 2 * pairs;
     if r0 < rows {
         let y = &ys[r0 * kb..(r0 + 1) * kb];
-        out0[r0] = vec_dot_q4k_q8k(n, xs0, y);
-        out1[r0] = vec_dot_q4k_q8k(n, xs1, y);
+        out0[r0] = X::one_row(n, xs0, y);
+        out1[r0] = X::one_row(n, xs1, y);
     }
 }
 
@@ -1409,12 +1516,101 @@ unsafe fn dot_q4k_q8k_pairs_i8mm<const P: usize>(
             *sumf = vaddq_f32(*sumf, vmulq_f32(d, vcvtq_f32_s32(sumi)));
         }
     }
-    for (p, sumf) in sumf.iter().enumerate() {
+    store_pair_lanes(&sumf, out0, out1);
+}
+
+/// Each row pair's four lanes — (column 0, row 2p), (column 0, row 2p + 1),
+/// (column 1, row 2p), (column 1, row 2p + 1) — into the two columns' outputs.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_pair_lanes(sums: &[float32x4_t], out0: &mut [f32], out1: &mut [f32]) {
+    for (p, sum) in sums.iter().enumerate() {
         let mut lanes = [0f32; 4];
-        vst1q_f32(lanes.as_mut_ptr(), *sumf);
+        vst1q_f32(lanes.as_mut_ptr(), *sum);
         (out0[2 * p], out0[2 * p + 1]) = (lanes[0], lanes[1]);
         (out1[2 * p], out1[2 * p + 1]) = (lanes[2], lanes[3]);
     }
+}
+
+/// [`PairTile::pairs`] for Q6_K (see [`vec_dot_rows2_q6k_q8k`]); lanes as in
+/// [`dot_q4k_q8k_pairs_i8mm`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "i8mm")]
+unsafe fn dot_q6k_q8k_pairs_i8mm<const P: usize>(
+    xs0: &[BlockQ6K],
+    xs1: &[BlockQ6K],
+    ys: &[BlockQ8K],
+    kb: usize,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    let mut sum = [vdupq_n_f32(0.0); P];
+    for (i, (x0, x1)) in xs0.iter().zip(xs1).enumerate() {
+        // The columns' side, once: each 16-value group of both columns as two
+        // SMMLA operands, its scales as an int per lane, the scales widened
+        // for the `bsums` offset.
+        let (v0, v1) = (q6k_values(x0), q6k_values(x1));
+        let mut w = [[vdupq_n_s8(0); 2]; QK_K / 16];
+        let mut scale = [vdupq_n_s32(0); QK_K / 16];
+        for (g, (w, scale)) in w.iter_mut().zip(scale.iter_mut()).enumerate() {
+            let (a, b) = (vreinterpretq_s64_s8(v0[g]), vreinterpretq_s64_s8(v1[g]));
+            *w = [
+                vreinterpretq_s8_s64(vzip1q_s64(a, b)),
+                vreinterpretq_s8_s64(vzip2q_s64(a, b)),
+            ];
+            let (s0, s1) = (x0.scales[g] as i32, x1.scales[g] as i32);
+            *scale = vld1q_s32([s0, s0, s1, s1].as_ptr());
+        }
+        let widened = |x: &BlockQ6K| {
+            let s = vld1q_s8(x.scales.as_ptr());
+            int16x8x2_t(vmovl_s8(vget_low_s8(s)), vmovl_s8(vget_high_s8(s)))
+        };
+        let (sc0, sc1) = (widened(x0), widened(x1));
+        let d_all = {
+            let (d0, d1) = (x0.d.to_f32(), x1.d.to_f32());
+            vld1q_f32([d0, d0, d1, d1].as_ptr())
+        };
+        // Each row pair's side, in the one-row kernel's order per lane.
+        for (p, sum) in sum.iter_mut().enumerate() {
+            let (y0, y1) = (&ys[2 * p * kb + i], &ys[(2 * p + 1) * kb + i]);
+            let prod = |y: &BlockQ8K, sc: int16x8x2_t| {
+                let q8sums = vld1q_s16_x2(y.bsums.as_ptr());
+                vaddq_s32(
+                    vaddq_s32(
+                        vmull_s16(vget_low_s16(q8sums.0), vget_low_s16(sc.0)),
+                        vmull_s16(vget_high_s16(q8sums.0), vget_high_s16(sc.0)),
+                    ),
+                    vaddq_s32(
+                        vmull_s16(vget_low_s16(q8sums.1), vget_low_s16(sc.1)),
+                        vmull_s16(vget_high_s16(q8sums.1), vget_high_s16(sc.1)),
+                    ),
+                )
+            };
+            // Each lane's whole `isum_mins` (`vaddvq_s32` in the one-row
+            // kernel), the four reduced together.
+            let mins = vpaddq_s32(
+                vpaddq_s32(prod(y0, sc0), prod(y1, sc0)),
+                vpaddq_s32(prod(y0, sc1), prod(y1, sc1)),
+            );
+            let (mut qa, mut qb) = (y0.qs.as_ptr(), y1.qs.as_ptr());
+            let mut isum = vdupq_n_s32(0);
+            for (w, scale) in w.iter().zip(&scale) {
+                let (a, b) = (
+                    vreinterpretq_s64_s8(vld1q_s8(qa)),
+                    vreinterpretq_s64_s8(vld1q_s8(qb)),
+                );
+                (qa, qb) = (qa.add(16), qb.add(16));
+                let lo = vreinterpretq_s8_s64(vzip1q_s64(a, b));
+                let hi = vreinterpretq_s8_s64(vzip2q_s64(a, b));
+                let group = smmla(smmla(vdupq_n_s32(0), w[0], lo), w[1], hi);
+                isum = vmlaq_s32(isum, group, *scale);
+            }
+            let y_d = vld1q_f32([y0.d, y1.d, y0.d, y1.d].as_ptr());
+            let isum = vsubq_s32(isum, vmulq_n_s32(mins, 32));
+            *sum = vaddq_f32(*sum, vmulq_f32(vmulq_f32(d_all, y_d), vcvtq_f32_s32(isum)));
+        }
+    }
+    store_pair_lanes(&sum, out0, out1);
 }
 
 #[inline(always)]

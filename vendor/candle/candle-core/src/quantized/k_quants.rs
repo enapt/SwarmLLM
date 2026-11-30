@@ -2833,6 +2833,25 @@ impl GgmlType for BlockQ6K {
         vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
     }
 
+    // SwarmLLM patch (2026-11-30): two columns a pass on an ARM chip with
+    // `i8mm` (see `neon::vec_dot_rows2_q6k_q8k`; it checks the chip itself).
+    #[allow(unreachable_code)]
+    fn vec_dot_rows2(
+        n: usize,
+        xs0: &[Self],
+        xs1: &[Self],
+        ys: &[Self::VecDotType],
+        rows: usize,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return super::neon::vec_dot_rows2_q6k_q8k(n, xs0, xs1, ys, rows, out0, out1);
+
+        Self::vec_dot_rows(n, xs0, ys, rows, out0);
+        Self::vec_dot_rows(n, xs1, ys, rows, out1);
+    }
+
     fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
         debug_assert!(
             n.is_multiple_of(QK_K),

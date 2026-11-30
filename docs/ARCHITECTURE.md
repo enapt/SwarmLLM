@@ -3252,8 +3252,9 @@ row kernels too".
 reading a prompt 1.25-2.22x (Qwen2.5 0.5B Q4_K_M, 1.5B Q8_0, Llama 3.2 3B Q4_K_M; the figures are in the
 invariants section above).
 
-**On an M2 or later, two Q4_K columns meet two rows in one instruction (2026-11-30).**
-`neon::vec_dot_rows2_q4k_q8k` is `GgmlType::vec_dot_rows2` for Q4_K on ARM — the two-column call
+**On an M2 or later, two Q4_K or Q6_K columns meet two rows in one instruction (2026-11-30).**
+`neon::vec_dot_rows2_q4k_q8k` / `vec_dot_rows2_q6k_q8k` (one driver, `neon::rows2_in_pairs`) are
+`GgmlType::vec_dot_rows2` for Q4_K and Q6_K on ARM — the two-column call
 `k_quants::matmul` makes for every product of several rows. A chip with `i8mm` (Apple M2 on; asked at run
 time, since the macOS build targets the M1) multiplies 8 values of two weight columns by the same 8 of two
 activation rows with one `SMMLA`, as llama.cpp's `nrc == 2` kernel does, instead of two SDOTs and a lane

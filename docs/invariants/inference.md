@@ -364,6 +364,14 @@ helper inlined, no symbol); `{s0, s1, s0, s1}` planted for the scale lanes fails
 passes on `cortex-a76`, so the test reaches the kernel. CI's macOS runners are M1 (no i8mm): there the
 fallback runs. Not timed on an ARM machine — the M4 peer's served speed after the release
 (`mac_baseline.sh`) is the measurement; `SWARMLLM_QMATMUL_COLS=1` is the A/B inside one binary.
+**Q6_K the same way, the same day** — `neon::vec_dot_rows2_q6k_q8k`, llama.cpp's `ggml_vec_dot_q6_K_q8_K`
+`nrc == 2` shape (two SMMLAs a 16-value group, `{s0, s0, s1, s1}` on the tile). Its one-row kernel is all
+ints until one float step a superblock — `sum += (d_all · y.d) · (isum − 32 · isum_mins)` — so the tile
+keeps its bits too (≤ 28 bits: 16·63·128·128·16). Both types share one driver (`neon::rows2_in_pairs`,
+trait `PairTile`) and the Q6_K row kernel and the tile one value unpacker (`neon::q6k_values`). QEMU: the
+exactness tests pass under `max`, `cortex-a76` and `cortex-a53` (with and without dotprod; 320 SMMLAs);
+the scale lanes swapped in the Q6_K tile alone fail it under `max` (Q6_K m=2: 96/192 differ, Q4_K still
+passing) and pass on `cortex-a76`.
 
 **The block is sized by the row's BYTES, and the outputs are written in place
 (2026-11-28).** The block was a fixed 128 rows: 278 KB of Q8_0 activations at a
