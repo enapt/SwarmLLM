@@ -5120,9 +5120,41 @@ products a layer of the 28, and the head).
   of MMQ or the vector kernel (another order of the same block products).
 - A/B `SWARMLLM_QMATMUL_ROWS_TC=0`; `rows_tc_products()` proves it fired. Test
   `card_quantized_products::a_few_rows_q8_0_product_on_the_tensor_cores_is_each_rows_own`.
-- Not covered: K % 256 != 0 (a Qwen2.5-0.5B drafter's 896 stays on MMQ / the vector kernel); the
-  Q4_K and Q5_K weights have a kernel of their own (§ "4-24 rows of a large Q4_K weight", § "Q5_K on the same
-  kernel"), Q6_K none yet.
+- Not covered: an odd number of k-blocks (`q8_0_rows_tc_copy_bytes` → `None`, below); the Q4_K, Q5_K and
+  Q6_K weights have kernels of their own (§ "4-24 rows of a large Q4_K weight", § "Q5_K on the same kernel",
+  § "Q6_K: aligned windows over 210-byte blocks").
+
+**A weight whose rows are not 16-byte aligned (2026-11-30, #525).** Until then the rule was K % 256 == 0: a Q8_0
+row is K/32 × 34 bytes, 16-byte aligned only there, and the kernel copies 16 bytes a `cp.async`. A Qwen2.5-0.5B
+drafter's 896 (Gemma 3 1B's 1,152, gpt-oss's 2,880, SmolLM2's 960 and 576) missed it: in a pure 8-row level of the
+0.5B (nsys node-level graph trace, `~/swarmllm-gate/deep/t1b1130/qfuse_prof.sh` + `pure_levels.py`) Q|K|V and the
+attention output ran the 8-column vector kernel (48 launches, 11.1 µs each, ~90 GB/s) and gate|up with the
+151,936-row head MMQ (25 launches, 59.6 µs) — 2.42 ms of products for ~519 MB, where the aligned 1.5B streams at
+~337 GB/s. Now `q8_0_rows_tc_copy_bytes(k)` is the one answer to the copy: 16, 8 or 4 bytes, the widest dividing
+a row's bytes, so every row starts aligned to it (`mul_mat_q8_0_rows_tc`, `_a8`, `_a4`, one templated body), and
+the last stage holds the k-blocks left over — a whole number of copies by the same arithmetic, the rest
+zero-filled by the copy and never read (`kb < kb_total`). For K % 256 == 0 that test always holds and the
+arithmetic is the 16-byte kernel's, in its order. Prior art: llama.cpp reads Q8_0 at any K through 2-byte-aligned
+int loads (`get_int_b2`); here the copies are the kernel's bandwidth, so the widest the stride allows. The
+processor's Q8_0 row kernels (x86 `dot_q8_0_q8_0_rows2`, ARM `dot_q8_0_q8_0_rows`) walk blocks one at a time at
+any K: nothing to carry there. A/B `SWARMLLM_QMATMUL_ROWS_TC_UNALIGNED=0`.
+
+Measured (RTX 3070 Laptop, live node stopped, the safety kit on, `~/swarmllm-gate/deep/t1b1130/rowstc525.sh`):
+- *Correctness*: the row-kernel test at 200 × 896, 1,024 × 1,152 (three warps over five stages), 300 × 2,880 and
+  64 × 576 against the f64 product, bit-stable across 2-8 rows, shared and captured; red under the switch.
+  Captured = op by op on the coder 0.5B file (chains of 4, 8, 12 and 16, trees of 16): 10 launched, 0 refused,
+  worst logit difference 0; the Qwen3-1.7B (K 2,048, the old path) the same.
+- *A pure 8-row level of the 0.5B*: card busy 3.64 → 3.09 ms; products 2.42 → 1.88 ms, none of MMQ or the vector
+  kernel left — `mul_mat_q8_0_rows_tc_a8` 73 launches, 1,453 µs for ~414 MB (~285 GB/s), the aligned down 24.
+- *A drafter's call* (`prefill_bench` `SWARM_BENCH_GROW=24,8`, three levels of 8 ranked on the card, min of 5,
+  ABBA): Qwen2.5-0.5B 10.8 / 10.8 → 9.4 / 9.5 ms, the coder 0.5B 10.4 / 10.8 → 9.4 / 9.4; on a 24-row seed (MMQ
+  past 8 rows, untouched) 9.6 → 9.3-9.4. The 1.5B (aligned, the control) 20.3 both arms.
+- *Local checks* (the coder 0.5B, ~2,052 positions, min of 7 interleaved pairs, ABBA): 8 rows 4.1 / 4.2 → 3.5 /
+  3.5 ms, 4 rows 3.4 → 3.2; 2 rows 3.0-3.1 → 3.2, inside the noise (the unchanged 1-row control moved 2.6-3.0).
+- *Replies* (the card daemon, the coder 0.5B, n-gram guesses, temperature 0, ABBA, scored by
+  `examples/score_against_reference.py`): all four arms wrote the same three replies; against llama.cpp rank 1 at
+  every token of two (89, 110), and 219 of 220 on the code copy, the other a rank-2 near-tie (0.025) in both arms.
+  Reply times at ~600 tok/s overlap (0.36-0.40 s against 0.38) — a reply that short does not resolve the gain.
 
 ### 4-24 rows of a large Q4_K weight: four warps share one staged activation (2026-11-24)
 

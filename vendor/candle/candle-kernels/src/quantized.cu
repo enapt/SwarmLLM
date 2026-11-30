@@ -4701,7 +4701,11 @@ extern "C" __global__ void indexed_moe_forward_q8_0_q8_1(
 // round(x/d)), laid out k-block-major so a fragment load is one 128-byte line:
 //   qs int8 [KB][2][8][16] (half h: a block's bytes 16h..16h+15, row by row), then
 //   d  f32  [KB][8]
-// Needs K % 256 == 0 (a stage is 8 whole k-blocks, 272 bytes a row: 16-byte aligned) and sm_80.
+// Needs sm_80 and an even number of k-blocks. A weight row is KB x 34 bytes: 16-byte aligned when
+// K % 256 == 0 (mul_mat_q8_0_rows_tc), else 8 (K % 128 == 0, a Qwen2.5-0.5B's 896, Gemma 3 1B's
+// 1,152: mul_mat_q8_0_rows_tc_a8) or 4 (K % 64 == 0, gpt-oss's 2,880: _a4) — the copy width the
+// weight's rows allow, with the last stage holding the k-blocks left over (zeros past them, never
+// read). Prior art: llama.cpp reads Q8_0 at any K through 2-byte-aligned int loads (get_int_b2).
 #define SWARM_ROWS_TC_STAGES 3
 #define SWARM_ROWS_TC_SB 8
 #define SWARM_ROWS_TC_ROW_BYTES (SWARM_ROWS_TC_SB * 34)
@@ -4729,6 +4733,17 @@ static __device__ __forceinline__ void swarm_cp_async16(void *smem, const void *
     const int n = pred ? 16 : 0;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(n));
 }
+// CW bytes (16, 8 or 4) a copy: 16 by .cg (L2 only), the narrower by .ca, the only form with them.
+template <int CW>
+static __device__ __forceinline__ void swarm_cp_async(void *smem, const void *gmem, bool pred) {
+    if constexpr (CW == 16) {
+        swarm_cp_async16(smem, gmem, pred);
+    } else {
+        const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
+        const int n = pred ? CW : 0;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n" ::"r"(s), "l"(gmem), "n"(CW), "r"(n));
+    }
+}
 // Four bytes at a 2-byte-aligned shared address (a Q8_0 block's quants start 2 bytes in).
 static __device__ __forceinline__ uint32_t swarm_ld_u32_a2(const uint8_t *p) {
     const uint16_t *h = (const uint16_t *)p;
@@ -4736,35 +4751,40 @@ static __device__ __forceinline__ uint32_t swarm_ld_u32_a2(const uint8_t *p) {
 }
 #endif
 
-// Grid (ceil(nrows_x / 16)), block (32, W), dynamic shared W * 3 * 4352 bytes.
-// dst [nrows_act][nrows_x]: every element assigned once.
-extern "C" __global__ void __launch_bounds__(32 * 3) mul_mat_q8_0_rows_tc(
-    const uint8_t *__restrict__ vx, const int8_t *__restrict__ act, float *__restrict__ dst,
-    const int ncols_x, const int nrows_x, const int nrows_act) {
 #if __CUDA_ARCH__ >= 800
-    extern __shared__ __align__(16) uint8_t swarm_rows_tc_smem[];
+// The body of mul_mat_q8_0_rows_tc{,_a8,_a4}: weight rows CW-byte aligned. Each warp's stages are
+// 8 k-blocks but the last of the weight's, which holds what is left (`kb < kb_total`); for K % 256
+// == 0 that test always holds and the arithmetic is the 16-byte kernel's, in its order.
+template <int CW>
+static __device__ __forceinline__ void swarm_rows_tc_q8_0(
+    uint8_t *__restrict__ smem, const uint8_t *__restrict__ vx, const int8_t *__restrict__ act,
+    float *__restrict__ dst, const int ncols_x, const int nrows_x, const int nrows_act) {
     constexpr int STAGES = SWARM_ROWS_TC_STAGES, SB = SWARM_ROWS_TC_SB;
     constexpr int ROW_BYTES = SWARM_ROWS_TC_ROW_BYTES, STAGE_BYTES = SWARM_ROWS_TC_STAGE_BYTES;
-    constexpr int CHUNKS = STAGE_BYTES / 16;
+    constexpr int PIECES = ROW_BYTES / CW, CHUNKS = 16 * PIECES;
+    static_assert(ROW_BYTES % CW == 0, "a stage's row is whole copies");
     const int warp = threadIdx.y, W = blockDim.y, lane = threadIdx.x;
     const int n0 = blockIdx.x * 16;
-    uint8_t *ring = swarm_rows_tc_smem + warp * (STAGES * STAGE_BYTES);
+    uint8_t *ring = smem + warp * (STAGES * STAGE_BYTES);
     const int kb_total = ncols_x / QK8_0;
-    const int stages_all = kb_total / SB;
+    const int stages_all = (kb_total + SB - 1) / SB;
     const int stages = (stages_all - warp + W - 1) / W;
     const size_t row_bytes_x = (size_t)kb_total * 34;
     const float *ad = (const float *)(act + (size_t)kb_total * 256);
 
     auto issue = [&](int i) {
         const int s = warp + i * W;
+        // The bytes of this stage's k-blocks in a row: a whole stage's, or the last one's.
+        const int bytes = min(SB, kb_total - s * SB) * 34;
         uint8_t *st = ring + (i % STAGES) * STAGE_BYTES;
 #pragma unroll
         for (int c = lane; c < CHUNKS; c += 32) {
-            const int row = c / 17, piece = c % 17;
-            const bool ok = n0 + row < nrows_x;
-            const uint8_t *src = vx + (size_t)(ok ? n0 + row : n0) * row_bytes_x
-                + (size_t)s * ROW_BYTES + piece * 16;
-            swarm_cp_async16(st + row * ROW_BYTES + piece * 16, src, ok);
+            const int row = c / PIECES, piece = c % PIECES;
+            const bool ok = n0 + row < nrows_x && piece * CW < bytes;
+            const uint8_t *src = ok
+                ? vx + (size_t)(n0 + row) * row_bytes_x + (size_t)s * ROW_BYTES + piece * CW
+                : vx;
+            swarm_cp_async<CW>(st + row * ROW_BYTES + piece * CW, src, ok);
         }
     };
 
@@ -4782,16 +4802,19 @@ extern "C" __global__ void __launch_bounds__(32 * 3) mul_mat_q8_0_rows_tc(
 #pragma unroll
         for (int j = 0; j < SB; j++) {
             const int kb = s * SB + j;
-            const int8_t *q = act + (size_t)kb * 256 + g * 16 + 4 * t;
-            b0[j] = __ldg((const unsigned *)q);
-            b1[j] = __ldg((const unsigned *)(q + 128));
-            da[j] = __ldg((const float2 *)(ad + (size_t)kb * 8 + 2 * t));
+            if (kb < kb_total) {
+                const int8_t *q = act + (size_t)kb * 256 + g * 16 + 4 * t;
+                b0[j] = __ldg((const unsigned *)q);
+                b1[j] = __ldg((const unsigned *)(q + 128));
+                da[j] = __ldg((const float2 *)(ad + (size_t)kb * 8 + 2 * t));
+            }
         }
         asm volatile("cp.async.wait_group %0;\n" ::"n"(STAGES - 2));
         __syncwarp();
         const uint8_t *st = ring + (i % STAGES) * STAGE_BYTES;
 #pragma unroll
         for (int j = 0; j < SB; j++) {
+            if (s * SB + j >= kb_total) break;
             const uint8_t *wg = st + g * ROW_BYTES + j * 34;
             const uint8_t *wg8 = wg + 8 * ROW_BYTES;
             const uint32_t a0 = swarm_ld_u32_a2(wg + 2 + 4 * t), a2 = swarm_ld_u32_a2(wg + 18 + 4 * t);
@@ -4834,10 +4857,30 @@ extern "C" __global__ void __launch_bounds__(32 * 3) mul_mat_q8_0_rows_tc(
         if (ng < nrows_x) dst[(size_t)r1 * nrows_x + ng] = acc[1];
         if (ng8 < nrows_x) dst[(size_t)r1 * nrows_x + ng8] = acc[3];
     }
-#else
-    __trap();
-#endif
 }
+#endif
+
+// Grid (ceil(nrows_x / 16)), block (32, W), dynamic shared W * 3 * 4352 bytes.
+// dst [nrows_act][nrows_x]: every element assigned once.
+#if __CUDA_ARCH__ >= 800
+#define SWARM_ROWS_TC_Q8_0_KERNEL(NAME, CW)                                                        \
+    extern "C" __global__ void __launch_bounds__(32 * 3) NAME(                                     \
+        const uint8_t *__restrict__ vx, const int8_t *__restrict__ act, float *__restrict__ dst, \
+        const int ncols_x, const int nrows_x, const int nrows_act) {                               \
+        extern __shared__ __align__(16) uint8_t swarm_rows_tc_smem[];                              \
+        swarm_rows_tc_q8_0<CW>(swarm_rows_tc_smem, vx, act, dst, ncols_x, nrows_x, nrows_act);     \
+    }
+#else
+#define SWARM_ROWS_TC_Q8_0_KERNEL(NAME, CW)                                                        \
+    extern "C" __global__ void __launch_bounds__(32 * 3) NAME(                                     \
+        const uint8_t *__restrict__ vx, const int8_t *__restrict__ act, float *__restrict__ dst, \
+        const int ncols_x, const int nrows_x, const int nrows_act) {                               \
+        __trap();                                                                                  \
+    }
+#endif
+SWARM_ROWS_TC_Q8_0_KERNEL(mul_mat_q8_0_rows_tc, 16)
+SWARM_ROWS_TC_Q8_0_KERNEL(mul_mat_q8_0_rows_tc_a8, 8)
+SWARM_ROWS_TC_Q8_0_KERNEL(mul_mat_q8_0_rows_tc_a4, 4)
 
 // SwarmLLM patch: a product of 4-24 activation rows against a Q4_K or Q5_K weight of 4,096+ rows
 // on the int8 tensor cores (`quantized/cuda.rs` `mul_mat_via_rows_tc`; A/B

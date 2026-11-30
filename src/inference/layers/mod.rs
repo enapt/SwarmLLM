@@ -10427,13 +10427,17 @@ mod card_quantized_products {
     /// answer is the f64 product of the same quantized weight to the 8-bit
     /// activation. Shapes: a partial group of 16 rows split over two warps
     /// (200 × 512), three warps on a narrow long weight (1,024 × 3,584, an FFN
-    /// down), and one warp a group (2,048 × 1,024). Each weight row and each
+    /// down), and one warp a group (2,048 × 1,024); and rows that are not
+    /// 16-byte aligned (#525), each with a short last stage — 8-byte copies at
+    /// 200 × 896 (a Qwen2.5-0.5B's width) and 1,024 × 1,152 (three warps over
+    /// five stages), 4-byte at 300 × 2,880 and 64 × 576 (one stage a warp, the
+    /// last warp's the short one). Each weight row and each
     /// activation row is scaled by its own power of three, so a scale paired
     /// with the wrong row (a weight row's for its neighbour's, one activation
     /// row's for the other's) is off by far more than the bound. Fails on the
     /// kernels before it: MMQ answers 7-8 rows and the vector kernel 2, in
     /// different orders. The rule's other side is pinned too: one row, nine,
-    /// a width not a multiple of 256, a Q6_K weight and a Q4_K or Q5_K one
+    /// an odd number of k-blocks, a Q6_K weight and a Q4_K or Q5_K one
     /// outside their own line keep the kernels before it.
     #[test]
     fn a_few_rows_q8_0_product_on_the_tensor_cores_is_each_rows_own() {
@@ -10456,10 +10460,28 @@ mod card_quantized_products {
             rows_tc_takes(GgmlDType::Q8_0, 2, 200, 256),
             "two rows of 256"
         );
+        // The copy a weight's rows allow: 16 bytes at K % 256 == 0, 8 at a
+        // Qwen2.5-0.5B's 896, 4 at gpt-oss's 2,880, none at an odd number of
+        // k-blocks (#525).
+        use candle_core::quantized::cuda::q8_0_rows_tc_copy_bytes;
+        assert_eq!(
+            [512, 896, 1152, 2880, 576, 288, 864, 100].map(q8_0_rows_tc_copy_bytes),
+            [
+                Some(16),
+                Some(8),
+                Some(8),
+                Some(4),
+                Some(4),
+                None,
+                None,
+                None
+            ],
+            "SWARMLLM_QMATMUL_ROWS_TC_UNALIGNED=0 is set, or the rule moved"
+        );
         for (dtype, rows, n, k) in [
             (GgmlDType::Q8_0, 1, 200, 512),
             (GgmlDType::Q8_0, 9, 200, 512),
-            (GgmlDType::Q8_0, 8, 200, 896),
+            (GgmlDType::Q8_0, 8, 200, 864),
             (GgmlDType::Q8_0, 8, 200, 288),
             (GgmlDType::Q4K, 8, 2047, 512),
             (GgmlDType::Q4K, 1, 4096, 512),
@@ -10488,7 +10510,15 @@ mod card_quantized_products {
             v
         };
         let mut seed: u64 = 0x5851_f42d_4c95_7f2d;
-        for (n, k) in [(200usize, 512usize), (1024, 3584), (2048, 1024)] {
+        for (n, k) in [
+            (200usize, 512usize),
+            (1024, 3584),
+            (2048, 1024),
+            (200, 896),
+            (1024, 1152),
+            (300, 2880),
+            (64, 576),
+        ] {
             let w = Tensor::from_vec(scaled(values(&mut seed, n * k), k), (n, k), &card).unwrap();
             let q = QTensor::quantize(&w, GgmlDType::Q8_0).unwrap();
             let wq = q

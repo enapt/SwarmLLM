@@ -1201,15 +1201,45 @@ pub fn rows_tc_products() -> usize {
     ROWS_TC_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// SwarmLLM patch: the bytes a `cp.async` of [`mul_mat_via_rows_tc`]'s Q8_0
+/// kernel copies for a weight of `k` columns — 16, 8 or 4, the widest that
+/// divides a row's `k / 32 * 34` bytes, so every row starts aligned to it — or
+/// `None` where only 2 does (an odd number of k-blocks) or `k` is no whole
+/// number of blocks. 16 is `k % 256 == 0`; 8 a Qwen2.5-0.5B's 896 or Gemma 3
+/// 1B's 1,152; 4 gpt-oss's 2,880. The last stage then holds the k-blocks left
+/// over, a whole number of copies by the same arithmetic. Prior art: llama.cpp
+/// reads a Q8_0 row at any `k` through 2-byte-aligned int loads (`get_int_b2`:
+/// a block is 34 bytes); a copy is the widest the stride allows here because
+/// the copies are the kernel's bandwidth. `SWARMLLM_QMATMUL_ROWS_TC_UNALIGNED=0`
+/// keeps 16 alone, as before 2026-11-30 — the A/B in one binary.
+pub fn q8_0_rows_tc_copy_bytes(k: usize) -> Option<usize> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let unaligned = *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_QMATMUL_ROWS_TC_UNALIGNED").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    });
+    if k == 0 || k % 32 != 0 {
+        return None;
+    }
+    let row_bytes = k / 32 * 34;
+    let widths: &[usize] = if unaligned { &[16, 8, 4] } else { &[16] };
+    widths.iter().copied().find(|w| row_bytes % w == 0)
+}
+
 /// SwarmLLM patch: whether a product of `rows` activation rows against a
 /// weight of `dtype` with `n` rows and `k` columns goes to
-/// [`mul_mat_via_rows_tc`], `k` a multiple of 256 either way (a stage is whole
-/// blocks at 16-byte aligned offsets):
+/// [`mul_mat_via_rows_tc`]:
 ///
-/// - a Q8_0 weight, 2-8 rows (one row stays on the vector kernel);
+/// - a Q8_0 weight, 2-8 rows (one row stays on the vector kernel), whose rows
+///   some copy width fits ([`q8_0_rows_tc_copy_bytes`]: `k` a multiple of 64);
+///   before 2026-11-30 only a multiple of 256, which left a Qwen2.5-0.5B's
+///   896-wide products on the vector kernel and MMQ at ~90-270 GB/s (#525);
 /// - a Q4_K weight of at least [`ROWS_TC_Q4K_LEAST_WEIGHT_ROWS`] rows, a Q5_K
 ///   one of at least [`ROWS_TC_K_LEAST_WEIGHT_ROWS`], or a Q6_K one of at
-///   least [`ROWS_TC_Q6K_LEAST_WEIGHT_ROWS`], 2-24
+///   least [`ROWS_TC_Q6K_LEAST_WEIGHT_ROWS`], `k` a multiple of 256 (a stage
+///   is whole blocks at 16-byte aligned offsets), 2-24
 ///   activation rows — past 24 MMQ's tiles have caught up (1.02x of ours on a
 ///   27B's Q4_K feed-forward up). From 2 rows since 2026-11-30: 2-3 rows had
 ///   stayed on the vector kernel, a 2024 copy of llama.cpp's `mmvq` that
@@ -1259,13 +1289,18 @@ pub fn rows_tc_takes(dtype: GgmlDType, rows: usize, n: usize, k: usize) -> bool 
             .unwrap_or(ROWS_TC_Q4K_LEAST_WEIGHT_ROWS);
         (on, on && q4, on && q5, on && q6, k_from, k_least)
     });
-    if !on || k == 0 || k % 256 != 0 {
+    if !on || k == 0 {
+        return false;
+    }
+    if dtype == GgmlDType::Q8_0 {
+        return (2..=8).contains(&rows) && q8_0_rows_tc_copy_bytes(k).is_some();
+    }
+    if k % 256 != 0 {
         return false;
     }
     let k_quant =
         |type_on: bool, least: usize| type_on && (k_from..=24).contains(&rows) && n >= least;
     match dtype {
-        GgmlDType::Q8_0 => (2..=8).contains(&rows),
         GgmlDType::Q4K => k_quant(q4k_on, k_least),
         GgmlDType::Q5K => k_quant(q5k_on, ROWS_TC_K_LEAST_WEIGHT_ROWS),
         GgmlDType::Q6K => k_quant(q6k_on, ROWS_TC_Q6K_LEAST_WEIGHT_ROWS),
@@ -1402,11 +1437,18 @@ fn mul_mat_via_rows_tc(
         }
     };
     let groups = x_rows.div_ceil(16);
-    let warps = rows_tc_warps(groups, blocks / 8);
+    // A stage is 8 k-blocks; the last holds what is left (K % 256 != 0).
+    let warps = rows_tc_warps(groups, blocks.div_ceil(8));
+    let kernel = match q8_0_rows_tc_copy_bytes(k) {
+        Some(16) => "mul_mat_q8_0_rows_tc",
+        Some(8) => "mul_mat_q8_0_rows_tc_a8",
+        Some(4) => "mul_mat_q8_0_rows_tc_a4",
+        other => crate::bail!("rows-tc: no copy width for {k} columns ({other:?})"),
+    };
     // Every element is assigned once: each group's rows < x_rows, each
     // activation row < rows.
     let dst = dev.alloc_fully_overwritten::<f32>(x_rows * rows)?;
-    let func = dev.get_or_load_func("mul_mat_q8_0_rows_tc", &candle_kernels::QUANTIZED)?;
+    let func = dev.get_or_load_func(kernel, &candle_kernels::QUANTIZED)?;
     let cfg = cudarc::driver::LaunchConfig {
         grid_dim: (groups as u32, 1, 1),
         block_dim: (WARP_SIZE as u32, warps as u32, 1),

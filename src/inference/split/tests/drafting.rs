@@ -1354,14 +1354,16 @@ fn captured_flowing_levels_read_as_the_ordinary_ones(width: usize) {
     eprintln!("captured flowing levels: worst logit difference {worst_of_all}");
 }
 
-/// A DENSE file's checks of 12 and 16 rows, and its trees of 16, captured
-/// (#523, `SplitModel::wide_check_may_be_captured`) read what the same
-/// forwards read op by op — and WERE captured, with none refused. Past 8 rows
-/// the file's quantized products are MMQ's and a chain's attention the tiled
-/// tree kernel's (`layers::chain_visibility_on`), so both runs read the same
-/// kernels. Each chain is a rejected check, cut back to its first position as
-/// a reply cuts one; each tree a level of siblings and children read at the
-/// conversation's end, then cut back off. Red under
+/// A DENSE file's checks of 4, 8, 12 and 16 rows, and its trees of 16,
+/// captured (#523, `SplitModel::wide_check_may_be_captured`) read what the
+/// same forwards read op by op — and WERE captured, with none refused. Past 8
+/// rows the file's quantized products are MMQ's, at 2-8 the tensor-core row
+/// kernel's (a Q8_0 file of any width a copy fits since #525: a
+/// Qwen2.5-0.5B's 896 copies 8 bytes at a time), and a chain's attention the
+/// tiled tree kernel's (`layers::chain_visibility_on`), so both runs read the
+/// same kernels. Each chain is a rejected check, cut back to its first
+/// position as a reply cuts one; each tree a level of siblings and children
+/// read at the conversation's end, then cut back off. Red under
 /// `SWARMLLM_CHECK_GRAPH_WIDE=0` (nothing past 8 rows launched).
 ///
 /// Needs a dense file and a card:
@@ -1410,14 +1412,7 @@ fn a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one() {
         let step = model.tensor_from_ids(&[token(1)]).unwrap();
         model.forward(&step, at, &kv, rid).unwrap();
         at += 1;
-        for width in [
-            12,
-            MAX_TREE_POSITIONS,
-            12,
-            MAX_TREE_POSITIONS,
-            12,
-            MAX_TREE_POSITIONS,
-        ] {
+        for width in [4, 8, 12, MAX_TREE_POSITIONS].repeat(3) {
             let ids: Vec<u32> = (0..width).map(|i| token(at + i)).collect();
             let input = model.tensor_from_ids(&ids).unwrap();
             keep(
@@ -1470,9 +1465,9 @@ fn a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one() {
          {made} graphs made, {updated} updated in place"
     );
     assert_eq!(refused, 0, "a captured wide check was refused");
-    // 12 and 16 rows twice each after their first, and two trees of 16.
+    // 4, 8, 12 and 16 rows twice each after their first, and two trees of 16.
     assert!(
-        launched >= 6,
+        launched >= 10,
         "the later wide checks were not captured ({launched} launched)"
     );
     assert_eq!(ordinary.len(), captured.len());
