@@ -1343,6 +1343,22 @@ left is not a kernel and not a shape:
    a forward), and every level is one more ~4.5 ms launch-bound forward of the 0.5B: a one-layer head (EAGLE, a
    file's MTP head as in § 14) or a block drafter (#428) gives depth without the 24-layer stack per level.
 
+## 16. A 27B with every layer on a card, over three continents, loses to one computer's whole copy (2026-11-30)
+
+With the Belgian RTX 4050 back, the 27B (Qwen3.8-27B Q4_K_M, 64 layers) could run with every layer on a card: this
+laptop's layers 0-21, Australia's RTX 3060 21-51, Belgium's 51-65. Nobody holds exactly those runs, so the router
+never priced it. Asked plainly, the live node handed the model whole to Australia, which holds 26-28 layers on its card
+and the rest on its processor: 6.2 tok/s, predicted within 12%. Forced through `swarm_route` (one request at a time,
+live node on main `42c1f4cb2`, peers on v0.3.321, prose, 200 tokens, greedy): **ring 2.33 and 1.79 tok/s against the
+whole copy's 6.35 and 5.62** (the first pair clean; the later runs overlapped a compile here; the code prompt read as
+thinking in both arms and is not counted). Three things held the ring down. This laptop's 21-layer slice filled its
+card, so the 0.8B drafter ran on the processor and the 27B's 2 GB block drafter did not fit at all (749 MB left).
+The tree's flow then failed on an out-of-memory in Australia's speculative check (`output_proj`, 30 layers on a card
+the planner credits with 28, a v0.3.321 peer). The ring also crosses three continents (131, ~300 and 213 ms legs). The
+router's hand-off was right; no planner change follows. A 27B at the 20-30 tok/s line needs a short ring of cards that
+leave the head room for its drafter, which this fleet does not have (the plan's item 2, card-cover-first, waits for
+three or more remote cards). Raw: `~/swarmllm-gate/deep/ring27/runs.jsonl`, client `scratchpad/ring27.py`.
+
 ## Sources
 
 Petals 2312.08361 · Pope et al. 2211.05102 · StagFormer 2501.15665 · Layer
