@@ -237,9 +237,11 @@ const KEPT_FOR_ITS_COUNT: &str = "not more copies than the target";
 const KEPT_FOR_ITS_REGION: &str = "the last close holder in this region";
 const KEPT_WHOLE_HERE: &str = "this computer holds the whole model, or completes it";
 const KEPT_IN_CARD_RUN: &str = "this copy is in the run of the model this computer's card holds";
-/// A copy of a model its owner downloaded (`ModelTrustInfo::pinned_by_user`):
-/// kept at every pressure, never offered for room — and, where it keeps most
-/// parts, what the over-budget notice names ([`over_budget_notice`]).
+/// A copy of a model its owner downloaded (`ModelTrustInfo::pinned_by_user`)
+/// while that download holds (`AutoShardManager::owner_choice_holds` — it lapses
+/// where storage is pressed and nobody has run it here for a week): never
+/// offered for room — and, where it keeps most parts, what the over-budget
+/// notice names ([`over_budget_notice`]).
 const KEPT_PINNED: &str = "the user pinned the model";
 /// A copy a part of a model nobody ran lately keeps on the swarm
 /// (`unused::Verdict::Cooled`, `coverage::COOLED_COPIES`) — given back only
@@ -2229,14 +2231,20 @@ impl AutoShardManager {
         ) {
             return Some("prompt privacy needs this end");
         }
-        // A model the user explicitly pinned/trusted.
-        if self
-            .shared_state
-            .models
-            .model_trust
-            .get(&shard_id.model_id)
-            .is_some_and(|t| t.pinned_by_user)
-        {
+        // A model its owner chose, while that choice holds
+        // (`owner_choice_holds`: "Keep on this computer" always; a fetch until
+        // storage is pressed and nobody has run it here for a week — read here
+        // as the use rule reads it, or a lapsed fetch of a model the swarm runs
+        // keeps every copy, 2026-12-01). The room this computer ADVERTISES
+        // reads the owner's choices whole (`owner_chose`, never lapsed): the
+        // lapse follows this owner's own use, which no other computer may
+        // learn (#389 (a)).
+        let owner_holds = if room.is_some_and(|r| r.advertised) {
+            self.shared_state.owner_chose(&shard_id.model_id)
+        } else {
+            self.owner_choice_holds(&shard_id.model_id, pressure)
+        };
+        if owner_holds {
             return Some(KEPT_PINNED);
         }
         // The room this computer ADVERTISES (`RoomAsk::advertised`) reads

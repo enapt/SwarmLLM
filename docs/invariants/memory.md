@@ -1592,7 +1592,7 @@ a_configured_shard_range_is_kept_past_the_use_rule}`, and the no-origin half of
 `a_model_nobody_runs_is_given_back_and_each_kind_of_use_keeps_it`. With the keeper rule off, the
 first and that one fail (checked 2026-11-15).
 
-#### An owner's fetch lapses after a month unused where storage is pressed (2026-11-15)
+#### An owner's fetch lapses after a week unused where storage is pressed (2026-11-15; a week since 2026-12-01)
 
 **What it replaced**: `SharedState::owner_chose` exempted every model whose `pinned_by_user` was
 set — and a dashboard download sets it, with no way to unset it but deleting the model. A test of
@@ -1623,9 +1623,27 @@ only when storage is short — the three conditions here.
 
 What a change must keep: "Keep on this computer" never lapsing; the lapse only under pressure and
 only past a month from the later of the watch's start and the last use; the advertised room never
-reading it. Tests: `unused::tests::an_owners_fetch_lapses_after_a_month_unused_where_storage_is_pressed`,
+reading it. Tests: `unused::tests::an_owners_fetch_lapses_after_a_week_unused_where_storage_is_pressed`,
 the fetch half of `scoring::fetch_what_prune_keeps::a_model_nobody_runs_is_given_back_and_each_kind_of_use_keeps_it`.
-Records began with #389 (d)'s watch (2026-11-01), so the first fetch lapses on 2026-12-01.
+Records began with #389 (d)'s watch (2026-11-01), so the first fetch lapsed on 2026-12-01.
+
+**2026-12-01 — a week, and prune's per-part rule reads the lapse too** (#531; user: "ensure the pruning
+and auto manage system works so we can move forward properly", "we keep hitting this issue"). This
+project's node sat at its 100 GB budget (`held_mb=99863`) with every part kept by a rule — 101 of 180 by
+"the user pinned the model" — and refused room every pass to the models the swarm asked it to hold
+(`a part asks for room and prune gave none back … candidates=0`: Ornith 1.5 9B ×16 in a day, Gemma 4 12B
+×12, Qwen3-30B-A3B, Qwen2.5-14B). Every pinned model had been run within the month, so the 30 days freed
+nothing; several had not been run for 9-14 days. Two changes: (1) the lapse is the swarm's own week
+(`OWNER_FETCH_LAPSES_SECS = USE_WINDOW_SECS`): a model its owner runs every week keeps every part; (2)
+**prune's per-part pin check read the bare pin**, so a lapsed fetch of a model the swarm still runs —
+the use rule's verdict for it is "kept", which falls through to the per-part rules — kept EVERY copy,
+never counted against the target. Both now ask `AutoShardManager::owner_choice_holds` ("Keep on this
+computer" always, a fetch until it lapses); the room this computer advertises reads `owner_chose` whole
+(the lapse follows the owner's own use, #389 (a)). Prior art: macOS's "Optimize Mac Storage" removes the
+least recently opened iCloud downloads when space is needed and never one set "Keep Downloaded"; Storage
+Sense offers 1, 14, 30 or 60 days. Test `scoring::fetch_what_prune_keeps::a_lapsed_owners_fetch_keeps_no_more_copies_than_any_other_model`
+(a fourth copy of a part of a model a holder served yesterday, fetched here and not run for 8 days, goes
+at pressure 0.9; red with the bare pin read back, 2026-12-01).
 
 #### "Stop keeping it for me" hands a model to the use rule; Remove stays "never again" (2026-11-19)
 

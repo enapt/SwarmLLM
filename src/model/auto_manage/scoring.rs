@@ -2396,23 +2396,23 @@ mod fetch_what_prune_keeps {
             .insert(mid.clone(), crate::types::ModelTrustInfo::new_pinned());
         assert!(!shed(), "its owner pinned it");
         // The owner's FETCH lapses where storage is pressed and nobody has run
-        // it here for a month (2026-11-15: every model on a node its owner had
-        // downloaded was exempt for good, months unused). "Keep on this
-        // computer" never lapses.
+        // it here for a week (2026-11-15 at a month: every model on a node its
+        // owner had downloaded was exempt for good, months unused; the week
+        // since 2026-12-01). "Keep on this computer" never lapses.
         let here = std::slice::from_ref(&local);
         assert!(
             shed_at(here, 0.9),
             "fetched, watched 40 days, nobody ran it, storage pressed: the fetch lapsed"
         );
-        watched(20 * DAY, None);
+        watched(6 * DAY, None);
         assert!(
             !shed_at(here, 0.9),
-            "fetched, watched 20 days: still the owner's month"
+            "fetched, watched 6 days: still the owner's week"
         );
-        watched(40 * DAY, Some(29 * DAY));
-        assert!(!shed_at(here, 0.9), "run here 29 days ago: still theirs");
-        watched(40 * DAY, Some(31 * DAY));
-        assert!(shed_at(here, 0.9), "run here 31 days ago: lapsed");
+        watched(40 * DAY, Some(6 * DAY));
+        assert!(!shed_at(here, 0.9), "run here 6 days ago: still theirs");
+        watched(40 * DAY, Some(8 * DAY));
+        assert!(shed_at(here, 0.9), "run here 8 days ago: lapsed");
         state.keep_on_this_computer(&mid, true).unwrap();
         assert!(
             !shed_at(here, 0.9),
@@ -2420,6 +2420,69 @@ mod fetch_what_prune_keeps {
         );
         state.keep_on_this_computer(&mid, false).unwrap();
         assert!(shed_at(here, 0.9), "control: the keep removed");
+    }
+
+    /// A LAPSED owner's fetch keeps no more copies than any other model, in
+    /// prune's per-part rules as in the use rule (2026-12-01). The per-part pin
+    /// check read the bare pin, so a fetch that had lapsed of a model the swarm
+    /// still runs kept every copy here: this project's node held 101 of its 180
+    /// parts that way and gave nothing back for the models the swarm asked it
+    /// to hold. A fourth copy of a part (the target is two) of a model a holder
+    /// served for another computer yesterday, fetched by this owner.
+    #[test]
+    fn a_lapsed_owners_fetch_keeps_no_more_copies_than_any_other_model() {
+        use crate::model::auto_manage::unused::ModelUse;
+        const DAY: i64 = 86_400;
+        let (state, manager) = manager_with(Config::default());
+        let mid = model_nobody_runs(&state, &manager, "fetched-once-q4", 40);
+        let now = chrono::Utc::now().timestamp();
+        swarm_says(
+            &state,
+            &[(7, holder_entry(&mid, now - 40 * DAY, now - DAY))],
+        );
+        let part2 = ShardId {
+            model_id: mid.clone(),
+            index: 2,
+        };
+        let holders = [
+            state.identity.node_id().clone(),
+            NodeId([7; 32]),
+            NodeId([8; 32]),
+            NodeId([9; 32]),
+        ];
+        let shed = || manager.would_shed_copy(&part2, &holders, 0.9, &[]);
+        assert!(
+            shed(),
+            "fixture: a surplus copy of a model the swarm runs goes where storage is pressed"
+        );
+        state
+            .models
+            .model_trust
+            .insert(mid.clone(), crate::types::ModelTrustInfo::new_pinned());
+        let run_here = |ago: i64| {
+            state.models.model_use.insert(
+                mid.clone(),
+                ModelUse {
+                    watched_since: now - 40 * DAY,
+                    last_used: now - ago,
+                    served_recorded_since: now - 40 * DAY,
+                    ..Default::default()
+                },
+            );
+        };
+        run_here(2 * DAY);
+        assert!(
+            !shed(),
+            "its owner fetched it and ran it two days ago: theirs"
+        );
+        run_here(8 * DAY);
+        assert!(
+            shed(),
+            "nobody has run it here for a week: the fetch lapsed, and the copy is counted \
+             like any other"
+        );
+        state.keep_on_this_computer(&mid, true).unwrap();
+        assert!(!shed(), "kept on this computer: never lapses");
     }
 
     /// Prune gives back a cooled model's copies past the two each part keeps,

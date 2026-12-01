@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #531**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #532**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1657,8 +1657,8 @@ asks answered — 32-token warm 9.0 tok/s, 160 tokens code 5.7 / 7.2, prose 5.3 
 > since it was first watched); "Keep on this computer", the default model and privacy by hand
 > (`owner_keeps`) never do. Prior art: Storage Sense's 30 days unopened → online-only, exempting
 > "Always keep on this device"; Android's auto-archive under low storage. Evidence:
-> `docs/invariants/memory.md` § "An owner's fetch lapses after a month unused". First lapses
-> 2026-12-01 (records began 11-01).
+> `docs/invariants/memory.md` § "An owner's fetch lapses after a week unused". First lapses
+> 2026-12-01 (records began 11-01). A week, and prune's per-part rule reads it too, since 2026-12-01 (#531).
 > **2026-11-19 — "Stop keeping it for me"** (user: "letting use and popularity decide would be better
 > than perma striking"): `SharedState::let_use_decide` (`POST /api/admin/models/{id}/let-use-decide`,
 > a button beside Delete on a model the owner downloaded or keeps here) forgets the download pin,
@@ -9328,7 +9328,19 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-01** (#529, #528)
+**Closed 2026-12-01** (#531, #529, #528)
+- #531 — `P1` — **A full computer kept every part its owner had ever downloaded, and gave nothing back for the models
+  the swarm asked it to hold — FIXED.** This project's node sat at its 100 GB budget with every part kept by a rule,
+  101 of 180 by "the user pinned the model", and refused room every pass (`candidates=0`) to Ornith 1.5 9B, Gemma 4
+  12B, Qwen3-30B-A3B and Qwen2.5-14B — the "no room" behind the 30B-A3B tier failure (gotcha #1216). Two causes: an
+  owner's download held for 30 days unused, and every pinned model had been run within the month; and prune's per-part
+  pin check read the bare pin, so even a lapsed download of a model the swarm still runs kept every copy, never counted
+  against the swarm's target. Now a download lapses after the swarm's own week unused where storage is pressed
+  (`unused::OWNER_FETCH_LAPSES_SECS = USE_WINDOW_SECS`), and the use rule and prune's per-part rule both ask
+  `AutoShardManager::owner_choice_holds` ("Keep on this computer" never lapses; the advertised room reads `owner_chose` whole,
+  #389 (a)). Prior art: macOS "Optimize Mac Storage", Windows Storage Sense, Android auto-archive. Test
+  `scoring::fetch_what_prune_keeps::a_lapsed_owners_fetch_keeps_no_more_copies_than_any_other_model` (red with the bare
+  pin). Evidence: `docs/invariants/memory.md` § "An owner's fetch lapses after a week unused".
 - #529 — `P2` — **A recurrent model's split whose flow did not fit wrote one token a round trip on every reply — FIXED.**
   A recurrent target (Qwen 3.5 family) guesses only in a flow, and a failed flow finishes in rounds that guess nothing
   (`rounds_may_finish`, `drafting_off`). On a run where the flow did not fit, every reply flowed, failed within ~1.5 s

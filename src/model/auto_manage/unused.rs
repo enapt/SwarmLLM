@@ -106,27 +106,34 @@ pub(crate) const PRESSED_QUIET_WINDOW_SECS: i64 = 86_400;
 /// How long a model this computer's owner FETCHED (`SharedState::owner_fetched`
 /// — a dashboard download pins) stays theirs with nobody running it here,
 /// where storage is pressed ([`owner_fetch_lapsed`]). Past it the use rule
-/// judges the model like any other: two copies of each part stay while the
-/// swarm runs it, the last copies of one no origin could give back stay
+/// judges the model like any other — prune's per-part rules too
+/// (`AutoShardManager::owner_choice_holds` is the one reading): its copies are
+/// counted against the swarm's target while the swarm runs it, two of each part
+/// stay once it cools, the last copies of one no origin could give back stay
 /// always, and the model stays listed and is fetched again when asked for.
 ///
-/// 2026-11-15: a test of the use rule on this project's own node found every
-/// one of its 31 models exempt — each had been downloaded, so each was pinned
-/// for good, and no rule could ever give back a model nobody had run in
-/// months. Prior art: Windows Storage Sense makes a OneDrive file not opened
-/// for 30 days online-only (the Windows 11 22H2 default), exempting "Always
-/// keep on this device" — here "Keep on this computer" (`owner_keeps`), which
-/// never lapses; Android's auto-archive removes an app nobody used when
-/// storage is low and keeps its icon, re-downloading it on a tap while the
-/// store still lists it.
-pub(crate) const OWNER_FETCH_LAPSES_SECS: i64 = 30 * 86_400;
+/// The swarm's own week ([`USE_WINDOW_SECS`]): a model its owner runs every
+/// week keeps every part. It was 30 days until 2026-12-01: this project's node
+/// sat at its storage budget with 101 of its 180 parts kept as "the user
+/// pinned the model", every one run within the month, and gave nothing back
+/// for the models the swarm asked it to hold (Ornith 9B, Gemma 4 12B,
+/// Qwen3-30B-A3B, Qwen2.5-14B: `candidates=0` every pass). 2026-11-15 began
+/// it: every one of its 31 models was exempt for good, months unused.
+/// Prior art: macOS's "Optimize Mac Storage" removes the least recently opened
+/// iCloud downloads when space is needed, never one set "Keep Downloaded";
+/// Windows Storage Sense makes a cloud file not opened for 1, 14, 30 or 60
+/// days online-only, never one set "Always keep on this device" — here "Keep
+/// on this computer" (`owner_keeps`), which never lapses; Android's
+/// auto-archive removes an app nobody used when storage is low and keeps its
+/// icon, re-downloading it on a tap while the store still lists it.
+pub(crate) const OWNER_FETCH_LAPSES_SECS: i64 = USE_WINDOW_SECS;
 
 /// Has the owner's fetch of a model lapsed ([`OWNER_FETCH_LAPSES_SECS`])?
 /// Only where storage is pressed (`prune::PRESSURE_NORMAL` — with room there
 /// is nothing to win), and only once nobody has run it here — a request here
-/// or one served for a peer, `ModelUse::last_used` — since a month after this
+/// or one served for a peer, `ModelUse::last_used` — for the week since this
 /// node began watching it (`watched_since`: a model fetched yesterday has its
-/// month). No record (a model not yet watched) never lapses.
+/// week). No record (a model not yet watched) never lapses.
 pub(crate) fn owner_fetch_lapsed(record: Option<ModelUse>, disk_pressure: f64, now: i64) -> bool {
     disk_pressure >= super::prune::PRESSURE_NORMAL
         && record.is_some_and(|r| {
@@ -838,6 +845,28 @@ impl AutoShardManager {
         swarm_use_of(words, now, window)
     }
 
+    /// Does this computer's owner's choice still hold `model_id` here at
+    /// `disk_pressure`? "Keep on this computer", the default model and prompt
+    /// privacy given by hand always do (`SharedState::owner_keeps`); a FETCH
+    /// (`SharedState::owner_fetched`, a dashboard download) does until it
+    /// lapses ([`owner_fetch_lapsed`]). The one reading for every rule that
+    /// keeps a copy for the owner: the use rule ([`Self::unused_verdict`]) and
+    /// prune's per-part rule (`prune::KEPT_PINNED`). Until 2026-12-01 prune
+    /// read the bare pin, so a lapsed fetch of a model the swarm still runs
+    /// kept every copy here. Not for the room this computer ADVERTISES: the
+    /// lapse follows this owner's own use, which no other computer may learn
+    /// (#389 (a)).
+    pub(super) fn owner_choice_holds(&self, model_id: &ModelId, disk_pressure: f64) -> bool {
+        let state = &self.shared_state;
+        state.owner_keeps(model_id)
+            || (state.owner_fetched(model_id)
+                && !owner_fetch_lapsed(
+                    state.models.model_use.get(model_id).map(|r| *r),
+                    disk_pressure,
+                    chrono::Utc::now().timestamp(),
+                ))
+    }
+
     /// Why `model_id` is or is not one nobody runs (#389 (d), #452). Never a
     /// model chosen by this computer's owner
     /// ([`crate::daemon::SharedState::owner_chose`]), a reference model testers
@@ -854,11 +883,9 @@ impl AutoShardManager {
         let now = chrono::Utc::now().timestamp();
         let record = state.models.model_use.get(model_id).map(|r| *r);
         // The owner's fetch lapses where nobody has run the model here for a
-        // month and storage is pressed (`owner_fetch_lapsed`); "Keep on this
+        // week and storage is pressed (`owner_choice_holds`); "Keep on this
         // computer", the default model and prompt privacy never do.
-        if state.owner_keeps(model_id)
-            || (state.owner_fetched(model_id) && !owner_fetch_lapsed(record, disk_pressure, now))
-        {
+        if self.owner_choice_holds(model_id, disk_pressure) {
             return Verdict::Exempt("its owner chose it");
         }
         if crate::model::reference::is_reference_model(&model_id.0) {
@@ -1222,10 +1249,11 @@ mod tests {
     }
 
     /// The owner's fetch lapses only where storage is pressed and nobody has
-    /// run the model here for a month since it was first watched — Storage
-    /// Sense's 30 days unopened (2026-11-15).
+    /// run the model here for a week since it was first watched (2026-11-15 at
+    /// a month, Storage Sense's 30 days unopened; the swarm's week since
+    /// 2026-12-01).
     #[test]
-    fn an_owners_fetch_lapses_after_a_month_unused_where_storage_is_pressed() {
+    fn an_owners_fetch_lapses_after_a_week_unused_where_storage_is_pressed() {
         let now = 100 * DAY;
         let unused_40_days = watched(now - 40 * DAY, 0);
         assert!(owner_fetch_lapsed(Some(unused_40_days), 0.8, now));
@@ -1238,15 +1266,15 @@ mod tests {
             "NaN reads as room"
         );
         assert!(
-            !owner_fetch_lapsed(Some(watched(now - 29 * DAY, 0)), 0.9, now),
-            "watched 29 days: still the owner's month, however unused"
+            !owner_fetch_lapsed(Some(watched(now - 6 * DAY, 0)), 0.9, now),
+            "watched 6 days: still the owner's week, however unused"
         );
         assert!(
-            !owner_fetch_lapsed(Some(watched(now - 40 * DAY, now - 29 * DAY)), 0.9, now),
-            "run here 29 days ago"
+            !owner_fetch_lapsed(Some(watched(now - 40 * DAY, now - 6 * DAY)), 0.9, now),
+            "run here 6 days ago"
         );
         assert!(owner_fetch_lapsed(
-            Some(watched(now - 40 * DAY, now - 31 * DAY)),
+            Some(watched(now - 40 * DAY, now - 8 * DAY)),
             0.9,
             now
         ));

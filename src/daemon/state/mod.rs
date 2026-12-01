@@ -3620,10 +3620,11 @@ impl SharedState {
 
     /// Did this computer's owner fetch or pin `model_id` (`pinned_by_user` —
     /// a download from the dashboard pins)? The weakest of the owner's
-    /// choices: the use rule lets it lapse once nobody has run the model here
-    /// for `unused::OWNER_FETCH_LAPSES_SECS` where storage is pressed
-    /// (`AutoShardManager::unused_verdict`), as Storage Sense makes a cloud
-    /// file not opened for 30 days online-only. Everything else reads
+    /// choices: it lapses once nobody has run the model here for
+    /// `unused::OWNER_FETCH_LAPSES_SECS` (the swarm's week) where storage is
+    /// pressed, as Storage Sense makes a cloud file not opened for a while
+    /// online-only. Every rule that keeps a copy for the owner asks
+    /// `AutoShardManager::owner_choice_holds`; everything else reads
     /// [`Self::owner_chose`].
     pub fn owner_fetched(&self, model_id: &crate::types::ModelId) -> bool {
         self.models

@@ -230,6 +230,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 - A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas`, the pass reads the target as it is.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
 - An unused model is judged by `AutoShardManager::unused_verdict` — the swarm's use decides what is kept (`unused::models_served`), never the owner's; a model nobody holds answers `ModelIncompleteInSwarm` (`SharedState::no_route_error`).
+- The owner's choice holds a copy only through **`AutoShardManager::owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`) — the use rule and prune's per-part pin alike; the advertised room reads `owner_chose` whole (#389 (a), #531).
 - Holes first: `scoring::fills_a_hole`, never a multiplier. Room is made by `manager::RoomFor` tier, never past a rule that keeps a copy for what it does.
 - A computer short of `PARTS_TO_USE_THE_SWARM` parts fetches them and prune never takes it under (`SharedState::parts_short_of_using_the_swarm`; #518).
 - `SharedState::metered_hold` is asked before every automatic download (guard `every_automatic_download_asks_whether_the_connection_is_metered`). A/B `SWARMLLM_NEAR_CHAIN=0`, `SWARMLLM_CARD_RANGES=0`.
