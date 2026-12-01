@@ -282,6 +282,7 @@ impl RoomWanted {
             floor: self.floor,
             demand: self.demand,
             advertised: false,
+            placed: self.why == RoomFor::Placed,
         }
     }
 }

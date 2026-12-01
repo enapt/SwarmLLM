@@ -237,6 +237,9 @@ const KEPT_FOR_ITS_COUNT: &str = "not more copies than the target";
 const KEPT_FOR_ITS_REGION: &str = "the last close holder in this region";
 const KEPT_WHOLE_HERE: &str = "this computer holds the whole model, or completes it";
 const KEPT_IN_CARD_RUN: &str = "this copy is in the run of the model this computer's card holds";
+/// Why a copy placed here is no spare for another part only placed (#534).
+pub(super) const PLACED_FOR_A_PLACED_ASK: &str =
+    "this computer is placed to hold this copy, and the part asking is placed too and its model asked for no more";
 /// A copy of a model its owner downloaded (`ModelTrustInfo::pinned_by_user`)
 /// while that download holds (`AutoShardManager::owner_choice_holds` — it lapses
 /// where storage is pressed and nobody has run it here for a week): never
@@ -374,6 +377,10 @@ pub(super) struct RoomAsk<'a> {
     /// never on this owner's own use (#389 (a)) — `unused_verdict`, which reads
     /// it, is not asked; `cools_whoever_asked` is.
     pub advertised: bool,
+    /// The part asking is this computer's PLACED part (`RoomFor::Placed`: its
+    /// share of a chain, its card run, a model it carries): a copy placed here
+    /// goes for it only to a model asked for more (#534).
+    pub placed: bool,
 }
 
 impl RoomAsk<'static> {
@@ -385,6 +392,7 @@ impl RoomAsk<'static> {
             floor,
             demand: f64::INFINITY,
             advertised: true,
+            placed: false,
         }
     }
 }
@@ -2040,6 +2048,14 @@ impl AutoShardManager {
         self.not_spare_for_room(shard_id, holders, room).is_none()
     }
 
+    /// Is this copy one this computer is PLACED to hold: its part of a chain
+    /// of machines (`coverage::near_chain`) or its card run of the model
+    /// (`coverage::card_ranges`)? (#534)
+    fn copy_placed_here(&self, shard_id: &ShardId) -> bool {
+        self.copy_in_near_chain(shard_id).is_some()
+            || self.card_range_copy(shard_id) == super::coverage::CardRangeCopy::InThisRun
+    }
+
     /// Why [`Self::spare_for_room`] refuses this copy — the first condition it
     /// fails, in the order it asks them — or `None` when it is spare. Prune's
     /// account of what it kept ([`KeptBy`]) reads it, so a full node that frees
@@ -2060,6 +2076,22 @@ impl AutoShardManager {
         }
         if room.model == Some(&shard_id.model_id) {
             return Some("a copy of the model asking for room");
+        }
+        // #534: a copy this computer is PLACED to hold — its part of a chain of
+        // machines, its card run — goes to a part only placed too only where
+        // that part's model is asked for MORE. On a full disk every pass is
+        // urgent, where those keeps lapse, and each placed part of one model
+        // made room for another's, and that one later for the first: on 12-01
+        // Qwen2.5-14B's part 6 was given back four times and fetched back
+        // three, and a Qwen3-30B-A3B part went for it. TinyLFU's admission: a
+        // newcomer replaces a victim only when it is worth more, and a tie
+        // keeps the incumbent — so of two models, only one can take the
+        // other's place. A hole or a scarce part still may.
+        if room.placed
+            && self.copy_placed_here(shard_id)
+            && self.demand_for(&shard_id.model_id) >= room.demand
+        {
+            return Some(PLACED_FOR_A_PLACED_ASK);
         }
         // The first `floor` holders every computer ranks alike keep theirs,
         // so holders deciding at once never all give theirs back.

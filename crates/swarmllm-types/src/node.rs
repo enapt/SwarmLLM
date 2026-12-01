@@ -537,10 +537,23 @@ pub mod features {
     /// (`SWARMLLM_CARD_RANGES` not `0`, `SWARMLLM_CARD_RANGES_FOR` not `asked`).
     pub const CARD_RANGES_BY_USE: u64 = 1 << 50;
 
+    /// A computer whose models run on its PROCESSOR places its parts by the
+    /// card ranges too (#532): it fetches the one contiguous run it is
+    /// planned, sized by its memory ceiling and placed only over the layers
+    /// the cards leave short, after every card. A node planning the ranges
+    /// plans a processor computer a run only where it advertises this (beside
+    /// [`CARD_RANGES`] or [`CARD_RANGES_BY_USE`] as the model asks). An older
+    /// one fetches part by part and would never fetch it, leaving those
+    /// layers "covered" by nobody. NOT in [`ALL`]: advertised while the
+    /// node's setting places parts so (`SWARMLLM_PROCESSOR_RUNS` not `0`,
+    /// card ranges on).
+    pub const PROCESSOR_RUNS: u64 = 1 << 51;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
-    /// [`FLOW_LIVE_ROWS`] and [`CARD_RANGES_BY_USE`] beside it where they apply.
+    /// [`FLOW_LIVE_ROWS`], [`CARD_RANGES_BY_USE`] and [`PROCESSOR_RUNS`] beside
+    /// it where they apply.
     pub const ALL: u64 = RELAY
         | TENSOR_RELAY
         | PIPELINE_CHAIN

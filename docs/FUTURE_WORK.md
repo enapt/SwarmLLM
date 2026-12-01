@@ -6953,26 +6953,6 @@ Measure on the same route (`~/swarmllm-gate/split27c_1201/` against `split27d_12
 
 ### Model families and platforms
 
-
-#### #532 — A processor computer's parts fill the holes around another holder's: together they cover a model, and neither holds a run
-`P2` · placement · **OPEN** — 2026-12-01 · history: #506 (runs for CARD machines only), #427 (measured)
-
-#506 gives every machine whose models run on its card one contiguous run of a model; a machine without a card still
-chooses part by part (rarest first, the region's last close holder, holes first). On 12-01 (v0.3.323,
-`~/swarmllm-gate/tiers_1201b`, the scheduler's `pipeline candidate` lines) the two Thai computers together held the
-whole Llama 3.3 70B — this laptop 0-34, 38-49, 51-58, 60-62, 64-65, 67-70, 75-80, the Thai processor computer
-`96842635` exactly the gaps, 34-38, 49-51, 58-60, 62-64, 65-67, 70-75 — and no route used them: one through both takes
-~12 hops, so the 70B ran through AU. Qwen3-30B-A3B's last nine layers have the same shape (AU 40, 42, 44; the Thai one 39,
-41, 43, 45-46; the Mac 39, 45-47), and its route took a one-layer hop through the Thai computer before Belgium's
-processor finished it (four computers, 4.4 / 3.1 tok/s). Coverage evened out; runs did not. Which rule chose each Thai
-part is INFERRED from the pattern (the complement of this laptop's holes in one region), not read from its log.
-To build: weigh a processor machine as #506 weighs a card — a run of its memory budget's width, placed where layers are
-on fewest machines — so what it holds serves as one segment. Check first that a processor run is worth a hop on the
-routes it would join (its per-layer pace against the link's round trip), and that a run plan never drops the region's
-last close copy of a part. Prior art: Petals' servers each serve one contiguous span of blocks, chosen where the swarm's
-throughput per block is lowest, and rebalance by moving the whole span (`petals/server/block_selection.py`) — read it
-before building.
-
 #### #404 — IQ/TQ quantizations, split uploads and files in a repo folder cannot be hosted
 `P3` · models · **OPEN** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
 
@@ -9365,7 +9345,36 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-01** (#533, #531, #529, #528)
+**Closed 2026-12-01** (#534, #532, #533, #531, #529, #528)
+- #534 — `P1` — **A full computer gave its planned part of one model to make room for its planned part of another, then
+  fetched the first back — FIXED.** On this project's node (v0.3.323, disk pressure 0.98-1.00 all day) about 25
+  give-backs of ~650 MB on 12-01 were each fetched again: Qwen2.5-14B's part 6 went four times (for Gemma 4 12B,
+  Qwen3-30B-A3B, Qwen3-14B, Ornith) and came back three; a Qwen3-30B-A3B part went for a Qwen2.5-14B part. At urgent
+  pressure the chain and card-run keeps lapse, so one `Placed` ask's victim was another `Placed` part, and nothing
+  compared the two. Now `prune::not_spare_for_room` refuses a copy placed here (`copy_placed_here`) to a placed ask
+  unless the asker's model is asked for MORE (TinyLFU's admission; antisymmetric, so two models cannot swap). Holes and
+  scarce parts still take such copies. Cause found by a root-cause read of the live log (`gave back a spare copy to
+  make room`); the card-run plan flapping as holdings changed (`4-44` → `47-48` in 80 min) is the same loop seen from
+  the plan. Test `a_run_part_makes_room_only_for_a_placed_part_of_a_model_asked_for_more`. Live check: the next
+  release's node log should show no part given back for room and fetched back within the day (`docs/invariants/memory.md`).
+- #532 — `P2` — **A processor computer's parts filled the holes around another holder's: together they covered a model
+  and neither held a run — FIXED in code, the live check waits for the release.** On 12-01 (v0.3.323, `tiers_1201b`) the
+  Thai processor computer `96842635` held exactly the gaps of this laptop's Llama 3.3 70B parts (34-38, 49-51, 58-60,
+  62-64, 65-67, 70-75), so a route through both took ~12 hops and the 70B ran through AU; Qwen3-30B-A3B's last nine
+  layers lay in one- and two-layer pieces, and its route took a one-layer hop. #506 gave runs to CARD machines only.
+  **Now** a machine whose card holds none of the model is weighed with its memory ceiling's width where it advertises
+  `features::PROCESSOR_RUNS` (bit 51), planned AFTER every card over the layers the cards leave short (a settled one's held run marked first,
+  which a card weighs only to break a tie, then grown only over layers still short), its window trimmed to the parts it lifts or holds
+  (`card_ranges::trimmed_to_what_it_lifts`: a 64 GB computer's ceiling is a whole 70B). One planned no run is not
+  weighed, so its parts stay today's rules' to place. Whether a run is worth a hop stays the scheduler's price; the
+  region's last copy is still never given back (`would_eliminate_region`). Prior art: Petals' `block_selection.py`, one
+  span per server sized by memory, GPU or CPU; cards first is ours (`docs/invariants/memory.md` § Card ranges). Tests
+  `a_processor_computer_takes_one_run_where_the_cards_leave_layers_short`,
+  `a_card_joining_takes_the_layers_a_settled_processor_run_leaves`,
+  `a_settled_processor_is_not_widened_past_what_the_cards_leave_short`,
+  `a_processor_only_machine_is_planned_the_run_the_cards_leave_short`. A/B `SWARMLLM_PROCESSOR_RUNS=0`. **Live check**:
+  once the release reaches the Thai computer, its 70B parts should form one run (a `…(processor)` run in the `DIAG: card ranges planned`
+  line, and one segment in the scheduler's `pipeline candidate` lines here).
 - #533 — `P1` — **A full computer gave back a copy every cycle to make room for a part its download pass then never
   fetched — FIXED.** On this project's node after v0.3.323's deploy, every cycle for an hour, Ornith-1.5-9B part 1 (one
   holder) asked a full node for room (`RoomFor::Scarce`, `is_scarce` reading the day's popularity alone), prune gave
