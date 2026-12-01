@@ -83,6 +83,16 @@ impl RmsNorm {
             eps: self.eps,
         })
     }
+
+    /// This norm on `device` — the same weight where it is there already. A
+    /// whole model's output norm read by its guess head beside a run cut from
+    /// it (`SplitModel::view_of`), wherever that head runs.
+    pub(crate) fn on_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            weight: self.weight.to_device(device)?,
+            eps: self.eps,
+        })
+    }
 }
 
 impl Module for RmsNorm {

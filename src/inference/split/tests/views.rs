@@ -159,7 +159,7 @@ fn a_first_segment_served_from_a_longer_one_keeps_its_guessers() {
         view.block_drafter_state(),
         swarmllm_types::BlockDrafterState::Attached
     );
-    assert!(!first.guessers_a_view_drops(0));
+    assert!(!first.guessers_left_behind(&view));
     // Counted once, with the instance that loaded them.
     assert_eq!(
         (view.drafter_head_bytes, view.mtp_card_bytes),
@@ -172,24 +172,49 @@ fn a_first_segment_served_from_a_longer_one_keeps_its_guessers() {
     assert!(later.mtp.is_none() && later.block_drafter.is_none());
     assert!(later.drafter_head.is_none());
     assert!(
-        !first.guessers_a_view_drops(1),
-        "nothing to drop from layer 1"
+        !first.guessers_left_behind(&later),
+        "nothing to run from layer 1"
     );
 }
 
-/// A WHOLE model's guess head reads its trunk through the model's own output
-/// norm, which a view short of the end does not carry: such a view runs
-/// without guessers, and the worker says so (`guessers_a_view_drops`).
+/// A first segment cut from a model loaded WHOLE here guesses too: its guess
+/// head, which beside the whole model read the trunk through the model's own
+/// output norm, reads the trunk's last rows from the peer through a copy of
+/// that norm, and the guessers read through the model's own head. Without
+/// the norm to lend, the head stays behind and the worker says so
+/// (`guessers_left_behind`).
 #[test]
-fn a_first_segment_cut_from_a_whole_model_says_it_guesses_nothing() {
+fn a_first_segment_cut_from_a_whole_model_guesses_through_its_head() {
     let hidden = 64;
     let mut whole = first_segment_with_guessers(hidden);
     whole.total_layers = 4;
     whole.output = whole.drafter_head.take();
+    whole.norm = Some(super::common::make_rms_norm_dim(hidden, &Device::Cpu));
     whole.mtp.as_mut().unwrap().trunk_norm = None;
+    assert_eq!(
+        whole.split_head_reads_layer(),
+        None,
+        "beside the whole model"
+    );
+
     let view = whole.view_of(0, 2).unwrap();
-    assert!(view.mtp.is_none() && view.block_drafter.is_none());
-    assert!(whole.guessers_a_view_drops(0));
+    assert!(
+        view.output.is_none() && view.norm.is_none(),
+        "not the model's end"
+    );
+    assert_eq!(view.split_head_reads_layer(), Some(3), "the trunk's last");
+    assert!(view.drafter_head.is_some(), "the model's own head");
+    assert!(std::sync::Arc::ptr_eq(
+        view.block_drafter.as_ref().expect("the block drafter"),
+        whole.block_drafter.as_ref().unwrap()
+    ));
+    assert!(!whole.guessers_left_behind(&view));
+
+    whole.norm = None;
+    let short = whole.view_of(0, 2).unwrap();
+    assert!(short.mtp.is_none(), "no norm to read the trunk through");
+    assert!(short.block_drafter.is_some(), "the drafter needs none");
+    assert!(whole.guessers_left_behind(&short));
 }
 
 /// What a view is never made of: the range itself, a range reaching outside

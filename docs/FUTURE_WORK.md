@@ -4977,26 +4977,6 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
 
-#### #528 — A split's first segment cut from a model loaded WHOLE here guesses nothing
-`P3` · inference · **OPEN** — 2026-12-01 · seen: the 27B two-computer test's arm D (`docs/plans/faster_than_local.md` § 17)
-
-A worker serves a run inside a range it loaded from that range's weights (#449, `SplitModel::view_of`). Until
-2026-12-01 every view dropped the guess head and the block drafter, so a first segment served from a longer one ran
-one token a round trip and logged nothing: arm D planned `[0..9)` of the 27B, the worker still held arm H's
-`[0..18)`, and no load, attach or refusal line was written — read at the time as the block drafter refusing to
-attach. Fixed for a view of a split's FIRST SEGMENT from its first layer (`SplitModel::guessers_a_view_shares`):
-the view shares the guess head, the drafter (an `Arc`) and the borrowed output head, charged once with the loaded
-instance (`guessers_card_bytes` is 0 for a view). Test `a_first_segment_served_from_a_longer_one_keeps_its_guessers`.
-
-**Left:** a view `[0..b)` of a model loaded WHOLE here still runs without guessers. Beside a whole model the guess
-head reads its trunk through the model's `output_norm` (`MtpHead::trunk_norm` is `None`; `mtp_hidden_from` reads
-`self.norm`), which a view short of the end does not carry, on the head's device (a mixture-of-experts head can sit
-in system memory). The worker now says so (`DIAG: this run of layers guesses nothing`, `guessers_a_view_drops`).
-To build: a view from a whole instance takes `drafter_head = output.clone()`, `suppressed_logits`, and a guess
-head whose `trunk_norm` is the instance's norm on the head's device. First count how often it happens: grep the
-DIAG line on a node whose card holds a whole model while splits ask it for a first segment (the asker-off ring,
-#492, makes this node the head of other computers' splits).
-
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
 
@@ -9321,6 +9301,9 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-01** (#528)
+- #528 — `P3` — **A split's first segment served from a range already loaded here ran without its guessers — FIXED.** A worker serves a run inside a range it loaded from that range's weights (#449, `SplitModel::view_of`), and every such view dropped the guess head and the block drafter, so the split ran one token a round trip and logged nothing. Seen in the 27B two-computer test's arm D (`docs/plans/faster_than_local.md` § 17): `[0..9)` was served from the previous arm's `[0..18)` with no load line, read at the time as the drafter refusing to attach (gotcha #1218). A view from the model's first layer now shares the loaded instance's guessers (`SplitModel::guessers_a_view_shares`): a first segment's as they are (the drafter an `Arc`, the borrowed head a clone), a WHOLE model's with its own head as the borrowed one and a copy of its output norm, on the guess head's device, as the head's trunk norm (`view_guess_head`, `RmsNorm::on_device`) — the case a cards-first plan makes of a card/processor whole copy cut to its card layers. Charged once, with the instance (`guessers_card_bytes` is 0 for a view). A view that still lacks one logs `DIAG: this run of layers runs without a guesser the copy it is cut from holds` (`guessers_left_behind`). Tests `a_first_segment_served_from_a_longer_one_keeps_its_guessers`, `a_first_segment_cut_from_a_whole_model_guesses_through_its_head` (the first red with the sharing switched off). Prior art: llama.cpp's DFlash drafter references the target's head and table through `ctx_other`, never a copy.
 
 **Closed 2026-11-30** (#526, #525, #524, #523, #522, #521)
 - #526 — `P3` — **A short, many-row Q8_0 product on the row kernel streams below the card's rate — ANSWERED, no change: a per-launch constant, not the grid.** The 0.5B's joined gate|up (9,728 × 896 Q8_0, 9.26 MB, 608 groups of 16) read at ~283 GB/s (32.7 µs). Suspected wave quantization (a one-warp block keeps 13 KB of shared memory, ~6-7 blocks an SM, 608 blocks in ~2.5 waves): REFUTED by one-binary nsys with the warps a large grid gets forced (an uncommitted experiment, `~/swarmllm-gate/deep/t1b1130/exp526.sh`, RTX 3070 Laptop, live node stopped) — two warps double each block's shared memory and halve the blocks an SM holds, and gate|up took 33.1 µs against 32.7 (the head 409 against 406); three warps 38.6 and 450. Per launch, t ≈ bytes / ~362 GB/s + ~7 µs fits gate|up and the 151,936-row head (144.6 MB, 406 µs = ~356 GB/s — not the ~404 the commit opening this entry said, which was derived by subtraction). The ~7 µs is each launch's ramp and drain, paid by every product in a level; only fewer, larger launches (the head's pace lever 6, a per-layer kernel) remove it. One warp a group stays. Prior art: CUTLASS stream-K for grids that do not divide into whole waves — not this case.

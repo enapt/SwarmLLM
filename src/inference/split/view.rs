@@ -122,19 +122,37 @@ impl SplitModel {
     }
 
     /// Does a view of this loaded instance from layer `start` share its
-    /// guessers ([`Self::view_of`])? Only where this instance is a split's
-    /// first segment — the model's first layer, no output head of its own —
-    /// and the view starts there too.
+    /// guessers ([`Self::view_of`])? Where the view starts at the model's
+    /// first layer and this instance was loaded from there too: a split's
+    /// first segment, or the whole model.
     pub(crate) fn guessers_a_view_shares(&self, start: usize) -> bool {
-        start == 0 && self.layer_start == 0 && self.output.is_none() && self.viewed_from.is_none()
+        start == 0 && self.layer_start == 0 && self.viewed_from.is_none()
     }
 
-    /// Does this loaded instance hold a guesser a view from layer `start`
-    /// would run without ([`Self::guessers_a_view_shares`])?
-    pub(crate) fn guessers_a_view_drops(&self, start: usize) -> bool {
-        !self.guessers_a_view_shares(start)
-            && start == 0
-            && (self.mtp.is_some() || self.block_drafter.is_some())
+    /// Did `view`, cut from this instance, come without a guesser this
+    /// instance holds? The worker says so where it serves one
+    /// (`model_worker::serve_from_a_loaded_copy`).
+    pub(crate) fn guessers_left_behind(&self, view: &SplitModel) -> bool {
+        view.layer_start == 0
+            && ((self.mtp.is_some() && view.mtp.is_none())
+                || (self.block_drafter.is_some() && view.block_drafter.is_none()))
+    }
+
+    /// The guess head a view from the model's first layer runs: this
+    /// instance's own. Beside a whole model it read the trunk through the
+    /// model's own output norm, which a view short of the end does not load;
+    /// the view's copy reads it as a split's first segment does
+    /// (`MtpHead::trunk_norm`, `mtp_hidden_from`), on the head's device.
+    fn view_guess_head(&self) -> Option<super::mtp::MtpHead> {
+        let head = self.mtp.as_ref()?;
+        if head.trunk_norm.is_some() {
+            return Some(head.clone());
+        }
+        let norm = self.norm.as_ref()?.on_device(&head.device).ok()?;
+        Some(super::mtp::MtpHead {
+            trunk_norm: Some(norm),
+            ..head.clone()
+        })
     }
 
     /// Set when this view was last used (tests).
@@ -167,17 +185,15 @@ impl SplitModel {
     /// graphs, the masks, the reply's counters, and the stand-in prior.
     ///
     /// Its guessers — the guess head, the block drafter and the output head
-    /// they borrow — it shares only where the loaded instance is a split's
-    /// first segment and the view starts at its first layer
-    /// ([`Self::guessers_a_view_shares`]): the shape the loader built them for
-    /// (#425 (a), #428), with the rows they read from layers past the view
-    /// coming from the peers that run them, as past the instance. Without
-    /// that, a 27B's `[0..18)` served `[0..9)` with no guesser and no line
-    /// saying why — one token a round trip (2026-12-01,
-    /// `docs/plans/faster_than_local.md` § 17). Beside a WHOLE model the guess
-    /// head reads its trunk through the model's own norm, which a view short
-    /// of the end does not carry; there the view guesses nothing
-    /// (FUTURE_WORK #528). Prior art: llama.cpp's DFlash and Gemma 4
+    /// they read through — it shares where it starts at the model's first
+    /// layer and the loaded instance does too ([`Self::guessers_a_view_shares`]):
+    /// a split's first segment, the shape the loader built them for (#425 (a),
+    /// #428), or the whole model, whose own head and output norm the view's
+    /// guessers then borrow ([`Self::view_guess_head`]). The rows they read
+    /// from layers past the view come from the peers that run them, as past a
+    /// first segment. Without that, a 27B's `[0..18)` served `[0..9)` with no
+    /// guesser and no line saying why — one token a round trip (2026-12-01,
+    /// `docs/plans/faster_than_local.md` § 17, FUTURE_WORK #528). Prior art: llama.cpp's DFlash and Gemma 4
     /// assistant drafters reference the target's head and token table through
     /// `ctx_other` instead of loading copies, each context keeping only its
     /// own memory (`src/models/dflash.cpp` :166-170, `llama-context.cpp`
@@ -197,7 +213,12 @@ impl SplitModel {
         }
         let starts_model = start == 0;
         let ends_model = end == self.total_layers;
+        // The same guessers, weights and all; their memory is counted once,
+        // with the instance (`guessers_card_bytes`).
         let guessers = self.guessers_a_view_shares(start);
+        let mtp = guessers.then(|| self.view_guess_head()).flatten();
+        let block_drafter = self.block_drafter.clone().filter(|_| guessers);
+        let guesses = mtp.is_some() || block_drafter.is_some();
         let from = start - self.layer_start;
         let to = end - self.layer_start;
         let layer_devices = if self.layer_devices.is_empty() {
@@ -220,19 +241,23 @@ impl SplitModel {
             } else {
                 None
             },
-            // The same guessers, weights and all; their memory is counted
-            // once, with the instance (`guessers_card_bytes`).
-            mtp: self.mtp.clone().filter(|_| guessers),
-            block_drafter: self.block_drafter.clone().filter(|_| guessers),
+            mtp,
+            block_drafter,
             block_drafter_state: if guessers {
                 self.block_drafter_state
             } else {
                 swarmllm_types::BlockDrafterState::Unknown
             },
-            drafter_head: self.drafter_head.clone().filter(|_| guessers),
+            // The head they read through: a first segment's borrowed one, or
+            // the whole model's own.
+            drafter_head: self
+                .drafter_head
+                .clone()
+                .or_else(|| self.output.clone())
+                .filter(|_| guesses),
             drafter_head_bytes: 0,
             mtp_card_bytes: 0,
-            drafter_hot: self.drafter_hot.clone().filter(|_| guessers),
+            drafter_hot: self.drafter_hot.clone().filter(|_| guesses),
             plain_steps: Default::default(),
             masks: None,
             image_spans: Vec::new(),
@@ -262,7 +287,8 @@ impl SplitModel {
             kv_layout: self.kv_layout.clone(),
             kv_model_key: format!("{start}-{end}-{}", self.total_layers),
             final_logit_softcap: self.final_logit_softcap,
-            suppressed_logits: if ends_model {
+            // Read by the head, and by the guessers scoring through it.
+            suppressed_logits: if ends_model || guesses {
                 self.suppressed_logits.clone()
             } else {
                 None

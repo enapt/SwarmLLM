@@ -1105,17 +1105,16 @@ fn serve_from_a_loaded_copy(
          nothing read from disk"
     );
     // A first segment with no guesser and no word why read as a guesser
-    // refusing to attach (2026-12-01, faster_than_local.md § 17).
+    // refusing to attach (2026-12-01, faster_than_local.md § 17, #528).
     if models
         .get(&(root.0, root.1, 0, 1))
-        .is_some_and(|m| m.guessers_a_view_drops(layer_start))
+        .is_some_and(|m| m.guessers_left_behind(&view))
     {
-        tracing::info!(
+        tracing::warn!(
             model = %model_id,
             layers = format!("[{layer_start}..{layer_end})"),
             from_resident = format!("[{}..{})", root.0, root.1),
-            "DIAG: this run of layers guesses nothing — the guess head and block \
-             drafter loaded beside the whole model stay with it (#528)"
+            "DIAG: this run of layers runs without a guesser the copy it is cut from holds"
         );
     }
     models.insert(key, view);
