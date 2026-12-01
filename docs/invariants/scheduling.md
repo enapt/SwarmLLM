@@ -7412,10 +7412,9 @@ From the rules file (moved 2026-11-29):
 - **A refusal for room halves the run's live rows before it holds the run** (#530, 2026-12-01). What a flow costs a
   computer grows with the rows it keeps ahead of the walk: each recurrent layer keeps every such row's inputs to replay
   (`qwen35::FlowRows`; the 27B's row is 80 KB a layer, from its header: 10,240 convolution channels and 48 value heads,
-  f32), its store grown half again when full; the live budget (`FlowGuard`, 128 by default) is what decides it. Under
-  the 27B's states — 3.3 MB a pair a recurrent layer, ~3 copies held by a flow — the rows sit on a floor no budget
-  moves: Australia's 233 MB in use at the first refusal is mostly states over its 23 recurrent card layers, this
-  laptop's 107 of 139 more nearly rows. 12-01 (`~/swarmllm-gate/split27f_1201/`, arm N, hold off): five replies, five
+  f32), its store grown half again when full; the live budget (`FlowGuard`, 128 by default) is what decides it. What
+  else a far end holds (states at 3.3 MB a recurrent layer, its row store) is not read from here: Australia's 233 MB
+  in use at the refusal at 32 live rows is a floor no live budget moved (live check, 12-01, `split27g_1201`). 12-01 (`~/swarmllm-gate/split27f_1201/`, arm N, hold off): five replies, five
   flows refused (three here), each finishing in rounds at 2.0-2.6 tok/s. **Now** `dsd.rs` asks
   `error::refused_room_to_continue` (the executor's one phrase, `error::NO_ROOM_TO_CONTINUE`) and
   `dsd_flow::note_flow_refused_for_room` cuts the run's live budget to half what the flow ran at (`FlowFailed::live`),
@@ -7425,9 +7424,15 @@ From the rules file (moved 2026-11-29):
   the cut keeps it. **A stale answer refused for room fails the flow**: a forward from before a rebase that the far
   had no room for never reached its cache, which the rebase counted on, so every later forward was refused as "the
   stream arrived out of order" — 12-01 the flow ran on 18 s and failed on the fourth such refusal, classed as
-  something else. Prior art: TCP halves what it keeps in flight on a loss (RFC 5681 § 3.1, AIMD) rather than stop
+  something else. **A failed flow is what its room refusal was, not the knock-on beside it**: the two answers land
+  together (44 µs apart, 12-01) and the flow fails on whichever it takes first, so the answers it drains before the
+  rounds take over are read too (`dsd_flow::refusal_for_room`, one conversion with `take_answer`); one in six failures
+  had been read as "the stream arrived out of order" and held the run instead of cutting it. The refusal's words carry
+  what the step asked for ("this step asked N MB more"): they are all a coordinator learns of a peer's room. Prior art:
+  a report names the first cause, as `router::peer_error_from_result` takes a peer's stated reason. Prior art: TCP halves what it keeps in flight on a loss (RFC 5681 § 3.1, AIMD) rather than stop
   sending; llama.cpp's server sizes each draft to its slot's room (`get_n_draft_max`). Tests
-  `a_refusal_for_room_halves_the_runs_live_rows_down_to_the_least`, `a_refusal_for_room_is_told_from_the_refusals_it_causes`.
+  `a_refusal_for_room_halves_the_runs_live_rows_down_to_the_least`, `a_refusal_for_room_is_told_from_the_refusals_it_causes`,
+  `a_drained_refusal_for_room_is_read_from_either_side_of_the_wire`.
   A/B `SWARMLLM_FLOW_ROOM_CUT=0`. Fewer live rows are no slower where the link binds (`LIVE_LEAST`'s own measurement:
   32 ran 6.3-6.5 tok/s at 5 Mbit/s, 128 ran 4.5-4.8).
 

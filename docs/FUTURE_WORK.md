@@ -6943,27 +6943,41 @@ refused for room fails the flow at once; it was dropped, and the flow ran on 18 
 arrived out of order". A/B `SWARMLLM_FLOW_ROOM_CUT=0`; evidence in `docs/invariants/scheduling.md` § "A tree that flows".
 Prior art: RFC 5681 § 3.1 (halve what is in flight on a loss); llama.cpp's `get_n_draft_max`.
 
-**Open: the states.** A flow holds ~3 copies of each recurrent layer's state (the current, the walk's anchor and the
-state before it, the rollback copy), ~10 MB a layer on the 27B. That is Australia's 233 MB in use at the first refusal,
-before any row. No live budget moves it. Two levers:
-- **Fewer copies, or charged at load.** llama.cpp allocates `mem_size * (1 + n_rs_seq)` state cells up front
-  (`llama-memory-recurrent.cpp`), so a moving checkpoint never grows memory. Here either the flow keeps fewer copies,
-  or the card plan (`process_pool::split_for_card` → `card_kv_bytes_of_split`, which charges a recurrent layer no
-  state at all) reserves them for a range that will serve a flow (a part of the model, not the whole: a whole copy
-  never flows). On Australia that is ~2 layers fewer on its card.
-- **A guesser beside a recurrent target's first segment takes the room its flow needs.** The block drafter (2,270 MB)
-  attached beside layers 0-9 under vLLM's one-conversation rule (`fits_beside_one_conversation`), and that left the
-  flow 139 MB. A recurrent target with an engine drafter goes to the flow, where the block drafter never guesses
-  (gotcha #1219). For such a target, the rule should count a flowing forward's claim, or the plan should choose one
-  of the two guessers. The same rig's arms, four replies each after a warm-up: H (default: drafter and hold on)
-  6.3/3.7/5.4/4.1 tok/s, one flow failed and the hold sent the rest to the loop; N (both off) 2.0-2.6, five flows
-  failed; W (layers 0-17 here, both off) 8.6/5.5/7.6/6.6, mostly the loop. W is the fastest because Australia keeps its
-  loaded range 9-64 and serves 18-64 inside it (#449), so 15 fewer layers run on its processor, not because of the
-  room here.
+**Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
+the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
+refused the first flow at 128 live rows (287 MB in use, budget 381). The cut went to 64; the next reply's flow was
+refused again (233 against 381, or this laptop's 129 against 119 with the block drafter on) and cut to 32. At 32
+Australia refused once more, and the hold sent the rest to the loop. Replies: C 2.6/2.6/5.5/4.9 tok/s, D
+2.5/2.7/6.4/5.1. The cut works; Australia's room does not fit a flow at any width. One of C's failures was blamed
+on its knock-on ("holds 67 positions … not the 84"), not the room refusal that came 44 µs before it: the flow fails
+on whichever answer it takes first. **Fixed the same night:** a failed flow drains the answers still out, and a
+refusal for room among them is what it failed as (`dsd_flow::refusal_for_room`, one conversion shared with
+`take_answer`). A refusal now also says what the step asked for ("this step asked N MB more"), since a peer's
+refusal reaches its coordinator only as these words.
 
-Live check of the fix: on a run refused for room, `DSD: a computer on this run had no room for the flow's rows` with
-`live=64`, then the next reply flows at ≤ 64 live rows (`DSD: a tree that flowed is complete`) or is refused again
-and cut to 32.
+**Open: Australia's room for a flow.** What holds the 233 MB there is NOT known: Australia's log is unreadable from
+here, and the refusal said only what was in use. The earlier reading here, "~3 copies of each state", was an inference
+that the arithmetic does not single out. A 96-row store (`qwen35::store_capacity_for`) of 80 KB rows over ~23 card
+layers is ~180 MB alone, and the walk's pair claimed per forward is ~150 MB. Next: reproduce the far end on the
+netns rig, where both ends' logs can be read. Use Qwen3.5-9B with B's card held tight (`split_rig.sh`, `GPU_B`,
+`max_gpu_vram_mb`), read B's claim and holdings per forward, and only then choose the lever. The candidates
+stand as before:
+- **Charged at load.** llama.cpp allocates `mem_size * (1 + n_rs_seq)` state cells up front
+  (`llama-memory-recurrent.cpp`); vLLM sizes a hybrid model's state per request in its cache pages (`MambaSpec`),
+  with extra blocks for speculation. The card plan here (`process_pool::split_for_card` → `card_kv_bytes_of_split`)
+  charges a recurrent layer no state and no flow rows. It could reserve them for a range that will serve a flow:
+  a part of the model, not the whole, since a whole copy never flows.
+- **Fewer copies,** where the rig shows copies are what binds.
+- **A guesser beside a recurrent target's first segment takes the room its flow needs.** The block drafter (2,270 MB)
+  attached beside layers 0-9 under vLLM's one-conversation rule (`fits_beside_one_conversation`). That left the flow
+  119-139 MB here, refused in arm C, never in arm D. A recurrent target with an engine drafter goes to the flow,
+  where the block drafter never guesses (gotcha #1219). For such a target, the rule should count a flowing forward's
+  claim, or the plan should choose one of the two guessers.
+- split27f's arms for the record, four replies each after a warm-up:
+  - H (default: drafter and hold on): 6.3/3.7/5.4/4.1 tok/s.
+  - N (both off): 2.0-2.6, five flows failed.
+  - W (layers 0-17 here, both off): 8.6/5.5/7.6/6.6, mostly the loop. W is the fastest because Australia serves
+    18-64 inside its loaded 9-64 (#449), so 15 fewer layers run on its processor.
 
 ### Model families and platforms
 

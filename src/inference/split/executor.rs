@@ -2108,6 +2108,7 @@ impl SplitModel {
                         request_id,
                         total_seq,
                         claiming_positions = claiming,
+                        claim_mb = claim / (1024 * 1024),
                         flowing_rows_mb = flowing / (1024 * 1024),
                         in_use_mb = in_use / (1024 * 1024),
                         live_caches_mb = refused.live_bytes / (1024 * 1024),
@@ -2169,13 +2170,19 @@ impl SplitModel {
                             mb(budget),
                         )
                     } else {
+                        // What the step asked rides along: a peer's refusal
+                        // reaches its coordinator only as these words, and
+                        // without the claim a far end refused at every flow
+                        // width read the same as one refused by its rows (#530).
                         format!(
-                            "{} ({} MB of KV cache already in use, budget {} MB). Shorter \
-                             conversations still work; free memory on this node (close other \
-                             programs, or raise its memory budget) to raise this.",
+                            "{} ({} MB of KV cache already in use, budget {} MB, this step \
+                             asked {} MB more). Shorter conversations still work; free memory \
+                             on this node (close other programs, or raise its memory budget) \
+                             to raise this.",
                             crate::error::NO_ROOM_TO_CONTINUE,
                             mb(in_use),
                             mb(budget),
+                            mb(claim).max(1),
                         )
                     }));
                 }

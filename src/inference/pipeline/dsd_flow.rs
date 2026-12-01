@@ -1098,6 +1098,35 @@ pub(super) fn a_failed_flow_holds_its_run(error: &SwarmError, cancelled: bool) -
     !cancelled && !crate::inference::cancel::is_request_abandoned(error)
 }
 
+/// The words a forward's answer was refused with, this node's own or a peer's.
+fn refusal_words(result: &Result<LayerResult, SwarmError>) -> Option<String> {
+    match result {
+        Err(e) => Some(e.to_string()),
+        Ok(r) => match &r.finish_reason {
+            Some(NetworkFinishReason::Error(why)) => Some(why.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// What a refused answer fails the flow as: this node's own error as it is, a
+/// peer's read back from its words — it crossed the wire as a string.
+fn refusal_error(result: Result<LayerResult, SwarmError>, why: &str) -> SwarmError {
+    match result {
+        Err(e) => e,
+        Ok(_) => crate::error::reclassify_flattened_error(why)
+            .unwrap_or_else(|| SwarmError::Inference(format!("a tree that flows: {why}"))),
+    }
+}
+
+/// A forward's answer that refused it for room ([`crate::error::refused_room_to_continue`]),
+/// as the flow would have failed on it.
+fn refusal_for_room(result: Result<LayerResult, SwarmError>) -> Option<SwarmError> {
+    let why = refusal_words(&result)?;
+    let error = refusal_error(result, &why);
+    crate::error::refused_room_to_continue(&error).then_some(error)
+}
+
 /// A flow that failed, and where the reply stands in every segment's cache.
 pub(super) struct FlowFailed {
     pub(super) error: SwarmError,
@@ -1972,7 +2001,7 @@ impl PipelineExecutor {
         };
         let started = std::time::Instant::now();
         let emitted_before = run.reply.generated.len();
-        let outcome = run.run_with().await;
+        let mut outcome = run.run_with().await;
         let flowed_ms = started.elapsed().as_secs_f64() * 1000.0;
         // The rounds the price will read for this reply (FUTURE_WORK #3 (d)):
         // the round trips the flow waited, its forwards overlapping.
@@ -1989,7 +2018,25 @@ impl PipelineExecutor {
             .as_ref()
             .is_err_and(|e| chained || rounds_may_finish(e))
         {
-            while run.out.next().await.is_some() {}
+            // The cause, not its knock-on (#530): a computer that had no room
+            // for a forward never held its rows, so the forwards after it are
+            // refused as "the stream arrived out of order", and the two
+            // answers land together — 12-01 within 44 µs — in either order.
+            // The flow fails on whichever it took first; a refusal for room
+            // still out is what the failure was.
+            let mut room_refusal = None;
+            while let Some((_, result, _)) = run.out.next().await {
+                if room_refusal.is_none() {
+                    room_refusal = refusal_for_room(result);
+                }
+            }
+            let knock_on = outcome.as_ref().is_err_and(|e| {
+                !crate::error::refused_room_to_continue(e)
+                    && !crate::inference::cancel::is_request_abandoned(e)
+            });
+            if let Some(cause) = room_refusal.filter(|_| knock_on) {
+                outcome = Err(cause);
+            }
         }
         run.drafter.flow_ended(run.flow.base());
         // The reply so far is kept as seen by this run's peers (#337): every
@@ -3169,14 +3216,7 @@ impl FlowRun<'_, '_> {
             ));
         }
         let current = sent.epoch == self.epoch;
-        let refused = match &result {
-            Err(e) => Some(e.to_string()),
-            Ok(r) => match &r.finish_reason {
-                Some(NetworkFinishReason::Error(msg)) => Some(msg.clone()),
-                _ => None,
-            },
-        };
-        if let Some(why) = refused {
+        if let Some(why) = refusal_words(&result) {
             // A forward from before the rebase that a computer had no room
             // for is no stale answer: its rows never reached that computer's
             // cache, which the rebase counted on, so every forward after it
@@ -3195,11 +3235,7 @@ impl FlowRun<'_, '_> {
                 );
                 return Ok(Taken::Continue);
             }
-            return Err(match result {
-                Err(e) => e,
-                Ok(_) => crate::error::reclassify_flattened_error(&why)
-                    .unwrap_or_else(|| SwarmError::Inference(format!("a tree that flows: {why}"))),
-            });
+            return Err(refusal_error(result, &why));
         }
         let mut result = result.expect("an error answer returned above");
         // #510 step 0: this answer's own rows the walk had already left as it
@@ -4497,6 +4533,32 @@ mod tests {
         assert!(!crate::error::refused_room_to_continue(
             &SwarmError::Inference(crate::error::NO_ROOM_TO_CONTINUE.into())
         ));
+    }
+
+    /// What a flow fails as is the refusal for room among the answers it
+    /// drains, never the knock-on that came with it (#530).
+    #[test]
+    fn a_drained_refusal_for_room_is_read_from_either_side_of_the_wire() {
+        let room = "Worker: Service unavailable: Not enough free memory on this node to continue \
+                    this conversation (233 MB of KV cache already in use, budget 381 MB).";
+        let id = uuid::Uuid::new_v4();
+        let peers = refusal_for_room(Ok(LayerResult::error(id, room))).expect("a peer's refusal");
+        assert!(crate::error::refused_room_to_continue(&peers), "{peers:?}");
+        assert!(
+            refusal_for_room(Err(SwarmError::LocalMemoryUnavailable(format!(
+                "{} (9 MB of KV cache already in use, budget 8 MB).",
+                crate::error::NO_ROOM_TO_CONTINUE
+            ))))
+            .is_some()
+        );
+        let knock_on = "Worker: Service unavailable: this computer holds 67 positions of request \
+                        r, not the 84 its next streamed check continues from — the stream arrived \
+                        out of order";
+        assert!(refusal_for_room(Ok(LayerResult::error(id, knock_on))).is_none());
+        // An answer that is no refusal is none.
+        let mut answered = LayerResult::error(id, "unused");
+        answered.finish_reason = None;
+        assert!(refusal_for_room(Ok(answered)).is_none());
     }
 
     #[test]
