@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.323-alpha] — 2026-12-01
+
+**A full computer gives back models its owner downloaded but no longer runs, so it can hold the models the swarm
+needs.** A model you download from the dashboard is kept for you. Until now it was kept for a month after you last
+ran it, even with storage full. Prune's own per-copy check also ignored that limit entirely, so it kept every copy of
+a model you downloaded long ago as long as anyone in the swarm still ran it. This project's node sat at its storage
+budget with 101 of its 180 parts held that way. Every pass, it refused room to the models the swarm asked it to hold
+(Gemma 4 12B, Qwen3-30B-A3B, Qwen2.5-14B among them). Now, when storage is full, a download is kept only while you run
+the model at least once a week. Its copies then count like any other model's: some stay while the swarm runs it, and it
+stays in your list and comes back when you use it. "Keep on this computer" still keeps a model for good (#531).
+
+**A split's first layers keep their guessers when they are served from a copy already loaded.** A computer serves
+any run of layers inside a range it has loaded straight from those weights (#449). When a split asked it for only
+the first part of what it held, the guess head and block drafter beside its first layers were left behind, and the
+split wrote one token per round trip with no warning. That held both for a copy of the model's first layers and for
+a model held whole. A run served that way now keeps them, reading through the model's own output head where it
+holds the whole model. A run that still lacks a guesser its copy holds says so in the log. On Qwen3.8-27B split
+between this project's laptop and Australia, a run of the first 9 layers served from an 18-layer load had guessed
+nothing (#528).
+
+**A Qwen 3.5-family split whose guessing does not fit stops trying on every reply.** These models guess ahead only
+while a "flow" of guesses streams through every computer of the split, and a flow keeps state for each guessed row
+at both ends. Where a computer had too little room left, every reply started a flow, was refused within about a
+second and a half, and wrote the rest one token per round trip. After such a failure, the next replies on the same
+computers guess through the ordinary loop for ten minutes (its word lists and the block drafter or guess head where
+one is loaded), then one reply tries the flow again. A reply its user stops does not count as a failure. On Qwen3.8-27B between this laptop and Australia, every reply
+whose flow failed wrote 2.8 tokens a second, and the same route through the ordinary loop wrote 4.6-10.3
+(`SWARMLLM_FAILED_FLOW_HOLD=0` keeps the old behaviour; #529).
+
 ## [0.3.322-alpha] — 2026-12-01
 
 **Graphics cards now split the models the swarm uses, not only ones asked for right now.** Each computer with a
