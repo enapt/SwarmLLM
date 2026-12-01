@@ -7409,6 +7409,27 @@ From the rules file (moved 2026-11-29):
   A/B `SWARMLLM_FAILED_FLOW_HOLD=0`. A reply its client stopped holds nothing (`a_failed_flow_holds_its_run`: the
   cancel ends the awaited forward with `request_abandoned`, which the take-over accepts; pre-release review 12-01;
   test `a_flow_its_client_stopped_holds_nothing`).
+- **A refusal for room halves the run's live rows before it holds the run** (#530, 2026-12-01). What a flow costs a
+  computer grows with the rows it keeps ahead of the walk: each recurrent layer keeps every such row's inputs to replay
+  (`qwen35::FlowRows`; the 27B's row is 80 KB a layer, from its header: 10,240 convolution channels and 48 value heads,
+  f32), its store grown half again when full; the live budget (`FlowGuard`, 128 by default) is what decides it. Under
+  the 27B's states — 3.3 MB a pair a recurrent layer, ~3 copies held by a flow — the rows sit on a floor no budget
+  moves: Australia's 233 MB in use at the first refusal is mostly states over its 23 recurrent card layers, this
+  laptop's 107 of 139 more nearly rows. 12-01 (`~/swarmllm-gate/split27f_1201/`, arm N, hold off): five replies, five
+  flows refused (three here), each finishing in rounds at 2.0-2.6 tok/s. **Now** `dsd.rs` asks
+  `error::refused_room_to_continue` (the executor's one phrase, `error::NO_ROOM_TO_CONTINUE`) and
+  `dsd_flow::note_flow_refused_for_room` cuts the run's live budget to half what the flow ran at (`FlowFailed::live`),
+  never below `LIVE_LEAST`; `FlowGuard::new` is handed the cut as its `live_most`. Only at the least does the hold
+  (#529) decide; the least is kept as the cut for `ROOM_CUT_KEPT_FOR` (twice the hold), so a held run comes back at
+  it — one refused reply a hold, as before, never three while it halves from the top again. A flow that ran whole under
+  the cut keeps it. **A stale answer refused for room fails the flow**: a forward from before a rebase that the far
+  had no room for never reached its cache, which the rebase counted on, so every later forward was refused as "the
+  stream arrived out of order" — 12-01 the flow ran on 18 s and failed on the fourth such refusal, classed as
+  something else. Prior art: TCP halves what it keeps in flight on a loss (RFC 5681 § 3.1, AIMD) rather than stop
+  sending; llama.cpp's server sizes each draft to its slot's room (`get_n_draft_max`). Tests
+  `a_refusal_for_room_halves_the_runs_live_rows_down_to_the_least`, `a_refusal_for_room_is_told_from_the_refusals_it_causes`.
+  A/B `SWARMLLM_FLOW_ROOM_CUT=0`. Fewer live rows are no slower where the link binds (`LIVE_LEAST`'s own measurement:
+  32 ran 6.3-6.5 tok/s at 5 Mbit/s, 128 ran 4.5-4.8).
 
 ## A flowing split is cut where its flows balanced (2026-11-27, #504)
 

@@ -6926,30 +6926,44 @@ cannot tell an earlier attempt's range from a second range of this one without t
    re-arming the hold — now bounded by (4) too once the coordinator is gone, and the dispatcher aborts the handler.
 
 #### #530 — A recurrent model's flow asks for more room than a tight split has, and fails instead of fitting it
-`P2` · perf-split · **OPEN** — 2026-12-01 · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
+`P2` · perf-split · **NARROWED 2026-12-01: the rows half fixed; the states half OPEN** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
 
 A flowing forward claims room for every row it keeps at each recurrent layer until the tree settles
-(`SsmState::bytes_a_flowing_forward_may_add`: ~80 KB a row a layer on the 27B), plus the walk's state pair. With 12
-forwards of ~16 rows out before the first answer, the 27B split over this laptop (layers 0-9) and Australia (9-64)
-was refused at both ends within 1.5 s on every reply. Here 107 MB were in use and 96 MB more were claimed against
-139; Australia had 233 in use against 395. A failed flow finishes in rounds, which for a recurrent target guess
-nothing (2.8 tok/s), and since #529 the run's next replies take the n-gram loop (4.6-10.3 tok/s on the same route).
-The flow itself is still lost wherever the room is tight. On the 9B with room it was 1.9-3.0x the loop.
+(`SsmState::bytes_a_flowing_forward_may_add`), plus the walk's state pair. Read off the 27B's header: a row is 80 KB a
+layer (10,240 convolution channels, 48 value heads, f32), a state pair 3.3 MB. On the 27B over this laptop (layers 0-9,
+~7 recurrent) and Australia (9-64, 31 on its card, ~23 recurrent there), every flow was refused for room at one end or
+the other: 12-01 `~/swarmllm-gate/split27f_1201/` arm N (hold off), five replies, five flows refused (three here: 107 MB in
+use and 96 more claimed against 139; Australia 233-287 against 381-395), each finished in tree rounds at 2.0-2.6 tok/s.
+With #529's hold the n-gram loop wrote 3.7-6.3.
 
-Two causes, two levers:
-- **The flow's window is sized for the link, never the room.** `FlowGuard` narrows on queueing delay (LEDBAT++), and
-  a memory refusal ends the flow outright. llama.cpp's server sizes each draft to what its slot has left
-  (`server-context.cpp`, `get_n_draft_max`). The equivalent here: a refusal (or room a peer reports up front, beside
-  `PromptAdmissionAsk`'s answer, behind a feature bit) cuts the live budget the rows are kept for. Check first
-  whether the pair or the rows dominate the claim. If the pair is claimed whole on a forward that lets the last
-  one go (`bytes_a_flow_lets_go_as_it_begins`), the claim overstates, and narrowing rows would not help.
+**Fixed (2026-12-01): the flow's window now gives way to the room.** A refusal for room halves the run's live rows
+(`dsd_flow::note_flow_refused_for_room`, `FlowFailed::live`, read off `error::refused_room_to_continue`). The hold
+decides only at `LIVE_LEAST`. The least is kept past the hold, so a held run comes back at it. And a stale answer
+refused for room fails the flow at once; it was dropped, and the flow ran on 18 s to fail on its knock-on, "the stream
+arrived out of order". A/B `SWARMLLM_FLOW_ROOM_CUT=0`; evidence in `docs/invariants/scheduling.md` § "A tree that flows".
+Prior art: RFC 5681 § 3.1 (halve what is in flight on a loss); llama.cpp's `get_n_draft_max`.
+
+**Open: the states.** A flow holds ~3 copies of each recurrent layer's state (the current, the walk's anchor and the
+state before it, the rollback copy), ~10 MB a layer on the 27B. That is Australia's 233 MB in use at the first refusal,
+before any row. No live budget moves it. Two levers:
+- **Fewer copies, or charged at load.** llama.cpp allocates `mem_size * (1 + n_rs_seq)` state cells up front
+  (`llama-memory-recurrent.cpp`), so a moving checkpoint never grows memory. Here either the flow keeps fewer copies,
+  or the card plan (`process_pool::split_for_card` → `card_kv_bytes_of_split`, which charges a recurrent layer no
+  state at all) reserves them for a range that will serve a flow (a part of the model, not the whole: a whole copy
+  never flows). On Australia that is ~2 layers fewer on its card.
 - **A guesser beside a recurrent target's first segment takes the room its flow needs.** The block drafter (2,270 MB)
   attached beside layers 0-9 under vLLM's one-conversation rule (`fits_beside_one_conversation`), and that left the
   flow 139 MB. A recurrent target with an engine drafter goes to the flow, where the block drafter never guesses
   (gotcha #1219). For such a target, the rule should count a flowing forward's claim, or the plan should choose one
-  of the two guessers.
+  of the two guessers. The same rig's arms, four replies each after a warm-up: H (default: drafter and hold on)
+  6.3/3.7/5.4/4.1 tok/s, one flow failed and the hold sent the rest to the loop; N (both off) 2.0-2.6, five flows
+  failed; W (layers 0-17 here, both off) 8.6/5.5/7.6/6.6, mostly the loop. W is the fastest because Australia keeps its
+  loaded range 9-64 and serves 18-64 inside it (#449), so 15 fewer layers run on its processor, not because of the
+  room here.
 
-Measure on the same route (`~/swarmllm-gate/split27c_1201/` against `split27d_1201/`) before and after either lever.
+Live check of the fix: on a run refused for room, `DSD: a computer on this run had no room for the flow's rows` with
+`live=64`, then the next reply flows at ≤ 64 live rows (`DSD: a tree that flowed is complete`) or is refused again
+and cut to 32.
 
 ### Model families and platforms
 

@@ -2161,19 +2161,19 @@ impl SplitModel {
                     let mb = |b: u64| b / (1024 * 1024);
                     return Err(SwarmError::LocalMemoryUnavailable(if busy {
                         format!(
-                            "Not enough free memory on this node to continue this conversation \
-                             right now: other conversations on this node are using {} MB of the \
-                             {} MB budget. It fits once they finish, so try again in a moment; a \
-                             shorter conversation will not help.",
+                            "{} right now: other conversations on this node are using {} MB of \
+                             the {} MB budget. It fits once they finish, so try again in a \
+                             moment; a shorter conversation will not help.",
+                            crate::error::NO_ROOM_TO_CONTINUE,
                             mb(others),
                             mb(budget),
                         )
                     } else {
                         format!(
-                            "Not enough free memory on this node to continue this conversation \
-                             ({} MB of KV cache already in use, budget {} MB). Shorter \
+                            "{} ({} MB of KV cache already in use, budget {} MB). Shorter \
                              conversations still work; free memory on this node (close other \
                              programs, or raise its memory budget) to raise this.",
+                            crate::error::NO_ROOM_TO_CONTINUE,
                             mb(in_use),
                             mb(budget),
                         )

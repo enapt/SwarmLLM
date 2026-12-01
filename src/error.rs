@@ -551,6 +551,32 @@ pub fn reclassify_flattened_error(message: &str) -> Option<SwarmError> {
     None
 }
 
+/// How a forward refused for room to CONTINUE a conversation begins — the one
+/// phrase `split::executor`'s head-room claim writes, read by
+/// [`names_no_room_to_continue`] here and, once a peer's refusal has crossed
+/// the wire as text, at the coordinator (#530).
+pub const NO_ROOM_TO_CONTINUE: &str =
+    "Not enough free memory on this node to continue this conversation";
+
+/// Do these words say a computer had no room to continue a conversation —
+/// this node's own refusal or a peer's, its type flattened on the wire? Read
+/// off the writer's fixed phrase, as `router::holders_refusal_for_the_caller`
+/// reads a peer's figures; never a class (that is
+/// [`reclassify_flattened_error`]'s). A flow refused so is narrowed, not held
+/// off (`dsd_flow::note_flow_refused_for_room`).
+pub fn names_no_room_to_continue(words: &str) -> bool {
+    words.contains(NO_ROOM_TO_CONTINUE)
+}
+
+/// Was `error` a refusal for room to continue ([`names_no_room_to_continue`])?
+/// Only a 503 says so: the phrase quoted inside any other error is not one.
+pub fn refused_room_to_continue(error: &SwarmError) -> bool {
+    matches!(
+        error,
+        SwarmError::ServiceUnavailable(_) | SwarmError::LocalMemoryUnavailable(_)
+    ) && names_no_room_to_continue(&error.to_string())
+}
+
 /// What a refusal names as missing: its parts numbered from 1 as the activity
 /// feed numbers them (`ShardId::display_index` — "Pruned part 9" is index 8),
 /// and the image encoder by name — `MMPROJ_SHARD_INDEX` is a sentinel, not a

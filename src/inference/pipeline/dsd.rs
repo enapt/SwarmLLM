@@ -717,10 +717,33 @@ impl PipelineExecutor {
                         if chained {
                             self.chaining_disabled = true;
                         }
+                        // A computer with no room for the rows: the run's
+                        // next flows keep fewer ahead of the walk (#530) —
+                        // never for a client that left.
+                        let room_cut = (!self.request.is_cancelled()
+                            && crate::error::refused_room_to_continue(&failed.error))
+                        .then(|| {
+                            super::dsd_flow::note_flow_refused_for_room(
+                                super::dsd_flow::run_key(self),
+                                failed.live,
+                                std::time::Instant::now(),
+                            )
+                        })
+                        .flatten();
+                        if let Some(live) = room_cut {
+                            tracing::info!(
+                                %request_id,
+                                was = failed.live,
+                                live,
+                                "DSD: a computer on this run had no room for the flow's rows — its next flows keep fewer ahead of the walk"
+                            );
+                        }
                         // Its rounds guess nothing: the next replies on this
                         // run take the n-gram loop for a while — unless the
-                        // client left (`a_failed_flow_holds_its_run`).
-                        if recurrent
+                        // client left (`a_failed_flow_holds_its_run`), or a
+                        // narrower flow is to be tried first.
+                        if room_cut.is_none()
+                            && recurrent
                             && super::dsd_flow::failed_flow_hold_on()
                             && super::dsd_flow::a_failed_flow_holds_its_run(
                                 &failed.error,

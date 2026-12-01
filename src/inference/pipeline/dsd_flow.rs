@@ -891,6 +891,110 @@ pub(super) fn failed_flow_hold_on() -> bool {
     })
 }
 
+/// Whether a refusal for room narrows its run's flows ([`note_flow_refused_for_room`]):
+/// ON unless `SWARMLLM_FLOW_ROOM_CUT=0` (or `off` / `false`), where such a
+/// refusal holds a recurrent run off the flow as any other does (#529) — the
+/// A/B. Read once.
+pub(super) fn flow_room_cut_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_FLOW_ROOM_CUT").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
+type RoomCuts = std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>;
+
+fn room_cuts() -> &'static RoomCuts {
+    static STORE: OnceLock<RoomCuts> = OnceLock::new();
+    STORE.get_or_init(Default::default)
+}
+
+/// How long a run's room cut is kept from its last refusal or the last flow
+/// that fitted under it: TWICE the hold ([`FAILED_FLOW_HOLDS`]), so a run held
+/// off the flow at the least comes back at the least — one refusal a hold, as
+/// before the cut, never three while it halves again from the top.
+const ROOM_CUT_KEPT_FOR: std::time::Duration =
+    std::time::Duration::from_secs(2 * FAILED_FLOW_HOLDS.as_secs());
+
+/// The live rows a flow over `key` keeps ahead of its walk at most, where a
+/// computer on the run had no room for more within [`ROOM_CUT_KEPT_FOR`]
+/// ([`note_flow_refused_for_room`]).
+fn room_cut(key: &str, now: std::time::Instant) -> Option<u32> {
+    room_cuts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .filter(|(_, at)| now.saturating_duration_since(*at) < ROOM_CUT_KEPT_FOR)
+        .map(|(cut, _)| *cut)
+}
+
+/// A flow over `key` ran whole under its cut: the cut is kept another
+/// [`ROOM_CUT_KEPT_FOR`] from `now`.
+fn keep_room_cut(key: &str, now: std::time::Instant) {
+    if let Some((_, at)) = room_cuts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(key)
+    {
+        *at = now;
+    }
+}
+
+/// A computer on the run `key` had no room for a flow keeping `live` rows
+/// ahead of its walk (#530): the run's next flows keep half as many, never
+/// fewer than the guard's least ([`LIVE_LEAST`]) — the cut, or `None` where
+/// `live` was at the least already (or the A/B is off), and the refusal then
+/// holds a recurrent run off the flow as any other ([`note_recurrent_flow_failed`]);
+/// the least is kept as the run's cut all the same, for when the hold ends.
+///
+/// What a flow costs a computer grows with the rows it keeps ahead of the
+/// walk: a recurrent layer keeps every such row's inputs to replay
+/// (`qwen35::FlowRows`, ~80 KB a row a layer on the 27B, its store grown half
+/// again when full), so the live budget — 128 by default — is what decides
+/// whether the far card's room holds. 12-01, the 27B over this laptop and
+/// Australia: all five flows of five replies refused for room (here 107 MB in
+/// use and 96 more claimed against 139; Australia 233-287 against 381-395),
+/// each reply finishing in tree rounds at 2.0-2.6 tok/s; under the hold
+/// (#529) the n-gram loop took its replies at 3.7-6.3. Fewer live rows are no
+/// slower where the link binds (32 ran 6.3-6.5 tok/s at 5 Mbit/s, 128 ran
+/// 4.5-4.8 — [`LIVE_LEAST`]'s measurement).
+///
+/// Prior art: TCP's answer to a loss is to halve what it keeps in flight, not
+/// to stop sending (RFC 5681 § 3.1, AIMD); llama.cpp's server sizes each draft
+/// to the room its slot has left (`get_n_draft_max`) and drafts less, down to
+/// none. A flow cannot learn a peer's room before it asks, so the refusal is
+/// the signal, and the budget the guard already keeps (LEDBAT, RFC 6817) is
+/// what gives way. The cut only falls while refusals come; a flow that ran
+/// whole under it keeps it ([`keep_room_cut`]) — the room it fitted in is all
+/// there is — and it lapses [`ROOM_CUT_KEPT_FOR`] after the last of either.
+/// Where the states, not the rows, fill the room — Australia's 233 MB in use
+/// at the first refusal is ~3 copies of the 27B's 3.3 MB state pair over its
+/// 23 recurrent card layers — no cut fits it, and the hold answers as before.
+pub(super) fn note_flow_refused_for_room(
+    key: String,
+    live: u32,
+    now: std::time::Instant,
+) -> Option<u32> {
+    if !flow_room_cut_on() {
+        return None;
+    }
+    let least = LIVE_LEAST.min(live_most());
+    let mut store = room_cuts().lock().unwrap_or_else(|e| e.into_inner());
+    if store.len() >= GUARDS_KEPT_MOST && !store.contains_key(&key) {
+        store.clear();
+    }
+    let halved = (live / 2).max(least);
+    let cut = store
+        .get(&key)
+        .filter(|(_, at)| now.saturating_duration_since(*at) < ROOM_CUT_KEPT_FOR)
+        .map_or(halved, |(kept, _)| (*kept).min(halved));
+    store.insert(key, (cut, now));
+    (live > least).then_some(cut)
+}
+
 /// Forwards out at once. 12: in the schedule model at 425 ms (each forward
 /// its own read at the far end, a full window growing on into the next) 8 gave
 /// 9.30 tok/s, 12 gave 9.81, no limit 9.86. A serving node holds up to
@@ -1000,6 +1104,10 @@ pub(super) struct FlowFailed {
     /// The tree's start: the caches hold the reply up to it, and past it the
     /// tree's rows in the order they were SENT, not the reply's.
     pub(super) base: usize,
+    /// The live rows the flow kept ahead of its walk at most when it failed
+    /// (`FlowGuard::at`): what a refusal for room halves
+    /// ([`note_flow_refused_for_room`]).
+    pub(super) live: u32,
 }
 
 /// How the tree rounds take over a reply whose flow failed (`FlowFailed`).
@@ -1759,11 +1867,15 @@ impl PipelineExecutor {
         let chained = shape.chained();
         // The guard is the run's link's.
         let guard_key = run_key(self);
+        let now = std::time::Instant::now();
+        // A computer on the run that had no room for the rows lately keeps
+        // the budget where its refusal left it (#530).
+        let room_cut = room_cut(&guard_key, now);
         let guard = FlowGuard::new(
             rows_a_level(),
-            live_most(),
+            room_cut.map_or(live_most(), |cut| live_most().min(cut)),
             guard_on(),
-            kept_guard(&guard_key, std::time::Instant::now()),
+            kept_guard(&guard_key, now),
         );
         let guard_at_start = guard.at();
         let copy = super::speculative::ngram_lookup_config(&self.shared_state.cfg().inference)
@@ -1794,6 +1906,7 @@ impl PipelineExecutor {
             flow: FlowTree::new(start_pos as usize, root).map_err(|e| FlowFailed {
                 error: SwarmError::Internal(e),
                 base: start_pos as usize,
+                live: guard_at_start.live,
             })?,
             draws: vec![None],
             sent: 0,
@@ -1883,6 +1996,11 @@ impl PipelineExecutor {
         // row of it crossed them. A reply the rounds finish keeps this part.
         if let Some((earlier, seen)) = &run.earlier {
             earlier.keep(run.reply.generated, seen);
+        }
+        // A flow that ran whole under a room cut keeps it: the room it fitted
+        // in is still all there is (#530).
+        if outcome.is_ok() && room_cut.is_some() {
+            keep_room_cut(&guard_key, std::time::Instant::now());
         }
         if run.guard.guarded {
             keep_guard(guard_key, run.guard.to_keep(), std::time::Instant::now());
@@ -2025,9 +2143,11 @@ impl PipelineExecutor {
                 }
             }
         }
+        let live = run.guard.at().live;
         outcome.map_err(|error| FlowFailed {
             error,
             base: run.settled_base,
+            live,
         })
     }
 }
@@ -3057,7 +3177,14 @@ impl FlowRun<'_, '_> {
             },
         };
         if let Some(why) = refused {
-            if !current {
+            // A forward from before the rebase that a computer had no room
+            // for is no stale answer: its rows never reached that computer's
+            // cache, which the rebase counted on, so every forward after it
+            // is refused as out of order — 12-01, the 27B over this laptop and
+            // Australia: a refusal for room dropped so, and the flow ran on 18 s
+            // to fail on the fourth "holds 68 positions, not the 100" (#530).
+            // It fails the flow now, as what it was.
+            if !current && !crate::error::names_no_room_to_continue(&why) {
                 // A turn the rebase skipped, or one whose rows it read again.
                 self.stale_answers += 1;
                 tracing::debug!(
@@ -4298,6 +4425,78 @@ mod tests {
         assert!(!rounds_may_finish(&SwarmError::PeerUnresponsive(
             "silent".into()
         )));
+    }
+
+    /// #530: a refusal for room halves the live rows the run's next flows
+    /// keep ahead of the walk, down to the guard's least and never back up
+    /// while refusals come; at the least it is the hold's (`None`).
+    #[test]
+    fn a_refusal_for_room_halves_the_runs_live_rows_down_to_the_least() {
+        let now = std::time::Instant::now();
+        let key = "a_refusal_for_room_halves|aa,bb".to_string();
+        assert_eq!(room_cut(&key, now), None, "nothing refused yet");
+        assert_eq!(note_flow_refused_for_room(key.clone(), 128, now), Some(64));
+        assert_eq!(room_cut(&key, now), Some(64));
+        // A flow that fitted under the cut keeps it past the window it began.
+        let later = now + ROOM_CUT_KEPT_FOR.saturating_sub(std::time::Duration::from_secs(1));
+        keep_room_cut(&key, later);
+        assert_eq!(
+            room_cut(&key, later + std::time::Duration::from_secs(2)),
+            Some(64)
+        );
+        // A second refusal halves again; one at a wider budget never widens it.
+        assert_eq!(
+            note_flow_refused_for_room(key.clone(), 64, later),
+            Some(LIVE_LEAST)
+        );
+        assert_eq!(
+            note_flow_refused_for_room(key.clone(), 128, later),
+            Some(LIVE_LEAST)
+        );
+        // At the least, narrowing cannot help: the hold decides — and the
+        // least is kept past the hold, so the run comes back at it.
+        let at_least = later + std::time::Duration::from_secs(5);
+        assert_eq!(
+            note_flow_refused_for_room(key.clone(), LIVE_LEAST, at_least),
+            None
+        );
+        assert_eq!(
+            room_cut(&key, at_least + FAILED_FLOW_HOLDS),
+            Some(LIVE_LEAST)
+        );
+        // And the cut lapses at last.
+        assert_eq!(room_cut(&key, at_least + ROOM_CUT_KEPT_FOR), None);
+    }
+
+    /// The refusal a flow is narrowed for is read off its writer's phrase, on
+    /// this node (`LocalMemoryUnavailable`) and once a peer's crossed the wire;
+    /// its knock-on refusal, a stream out of order, is not one, nor the phrase
+    /// quoted in an error that is no 503.
+    #[test]
+    fn a_refusal_for_room_is_told_from_the_refusals_it_causes() {
+        let peers = crate::error::reclassify_flattened_error(
+            "Worker: Service unavailable: Not enough free memory on this node to continue \
+             this conversation (287 MB of KV cache already in use, budget 381 MB). Shorter \
+             conversations still work; free memory on this node (close other programs, or \
+             raise its memory budget) to raise this.",
+        )
+        .expect("a flattened refusal is reclassified");
+        assert!(crate::error::refused_room_to_continue(&peers), "{peers:?}");
+        assert!(crate::error::refused_room_to_continue(
+            &SwarmError::LocalMemoryUnavailable(format!(
+                "{} right now: other conversations on this node are using 9 MB",
+                crate::error::NO_ROOM_TO_CONTINUE
+            ))
+        ));
+        let knock_on = crate::error::reclassify_flattened_error(
+            "Worker: Service unavailable: this computer holds 68 positions of request r, not \
+             the 100 its next streamed check continues from — the stream arrived out of order",
+        )
+        .unwrap();
+        assert!(!crate::error::refused_room_to_continue(&knock_on));
+        assert!(!crate::error::refused_room_to_continue(
+            &SwarmError::Inference(crate::error::NO_ROOM_TO_CONTINUE.into())
+        ));
     }
 
     #[test]
