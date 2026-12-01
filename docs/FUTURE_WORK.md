@@ -7018,7 +7018,7 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
 ### Model families and platforms
 
 #### #536 — A mixture-of-experts split whose layers here cannot move elsewhere guesses on the processor
-`P2` · perf-split · **OPEN (measure first)** — 2026-12-02 · history: #275 (4) (the drafter keeps the card), #138 (3) (experts in system memory), #427 (the tier table), #532
+`P3` · perf-split · **OPEN (measure first; #138 (3)'s figures predict no gain)** — 2026-12-02 · history: #275 (4) (the drafter keeps the card), #138 (3) (experts in system memory), #427 (the tier table), #532
 
 **Seen on v0.3.323 (12-01 11:22-11:29Z, `~/swarmllm-gate/tiers_1201b`).** Qwen3-30B-A3B Q4_K_M ran over four
 computers (AU's card 0-23, this laptop's card 23-39, a Thai processor 39-40, Belgium's processor 40-48) at 3.9 code
@@ -7039,7 +7039,12 @@ the 1.8 GB guesser room on the card beside 16 attention blocks.
 reads its own experts through the processor: ~8 active experts × ~2.6 MB a layer (Q4_K) is ~21 MB a row a layer,
 ~340 MB a row over 16 layers — ~17 ms a row at ~20 GB/s, more for a check of several rows whose rows pick different
 experts. Against that: a guess on the card at ~5 ms instead of ~52, and trees of guesses instead of a two-guess
-chain. Measure on the real route before building: the live node's 30B-A3B request with the segment's experts forced
+chain. **#138 (3)'s own measurement already prices it** (`docs/invariants/inference.md` § "A card-held layer can keep its
+experts in RAM"): Qwen3-30B-A3B Q2_K with 23 layers' experts in system memory spent 21.6-24 ms of a decode step in
+them, ~1 ms a layer a row; at Q4_K about twice that, so this card's 16 layers would add ~35 ms to a one-row step and
+up to ~290 ms to a 16-row tree that reads nearly every expert (~365 MB a layer). Today's processor guessing costs
+~104 ms a round (two guesses at ~52 ms). So the trade is at best level for a short chain and worse for trees —
+ranked P3 on that arithmetic (2026-12-02). Measure on the real route before building: the live node's 30B-A3B request with the segment's experts forced
 to system memory and the guesser on the card, against today's placement, ABBA, 160-token code and prose (the route
 must hold: AU 0-23 + this card 23-39 + the processors' tail). Build only if it is faster, and then as the third
 choice in `guest_fit` after a cut: experts to system memory where no other holder can take the layers.
