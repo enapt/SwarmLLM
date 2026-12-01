@@ -5492,6 +5492,18 @@ What it says:
   priced room for it went from 28 layers (card 2) to 80 (card 23) in the 69 s between the two asks — the previous
   model's worker there had not given its memory back yet.
 
+**Re-read 2026-12-01** (the live node on the released v0.3.321 in Thailand, every listed peer on v0.3.321, its own route,
+ONE ask at a time, thinking off, a warm-up then one code and one prose reply of 160 tokens; `~/swarmllm-gate/tiers_1201`,
+the 27B from `tier27_1130` the evening before, the 14B split from the README's `cand322` arms): Gemma 4 12B AU whole
+25.6 code / 25.2 prose (11-13: a split, 2.6-2.7); Qwen3-14B AU whole 19.7 / 19.0; gpt-oss-20b MXFP4 on this laptop
+22.6 / 21.7 (11-13: a split, 1.1-1.4); Qwen2.5-14B split here ↔ AU 55.0-61.9 / 20.6-28.8; Qwen3.8-27B AU whole, 26 of
+64 layers on its card, its block drafter in system memory, 7.7-8.2 / 4.8; Llama 3.3 70B split here ↔ AU 3.8 / 3.0
+(first token 15 s and 4.6 s warm, 67 s cold). **Qwen3-30B-A3B Q4_K_M failed every ask** ("Not enough memory in the
+swarm … room for about 43 of its 48 layers"): its only holders were two processor computers, the Mac mini (room for
+13-14 of 48) and a Belgian one (30 of 48); no card held any of it (11-13: AU ran it whole at 29.5-30.3). Below the
+20 tok/s line now: the 27B, the 70B, and the 30B-A3B at Q4 when no card holds it — v0.3.322's card runs by use
+(#506) are the change that should put it back on cards; read the same table after its deploy.
+
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
 
