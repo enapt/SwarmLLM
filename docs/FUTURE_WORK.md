@@ -6956,18 +6956,25 @@ refusal for room among them is what it failed as (`dsd_flow::refusal_for_room`, 
 refusal reaches its coordinator only as these words.
 
 **Open: Australia's room for a flow.** What holds the 233 MB there is NOT known: Australia's log is unreadable from
-here, and the refusal said only what was in use. The earlier reading here, "~3 copies of each state", was an inference
-that the arithmetic does not single out. A 96-row store (`qwen35::store_capacity_for`) of 80 KB rows over ~23 card
-layers is ~180 MB alone, and the walk's pair claimed per forward is ~150 MB. Next: reproduce the far end on the
-netns rig, where both ends' logs can be read. Use Qwen3.5-9B with B's card held tight (`split_rig.sh`, `GPU_B`,
-`max_gpu_vram_mb`), read B's claim and holdings per forward, and only then choose the lever. The candidates
-stand as before:
-- **Charged at load.** llama.cpp allocates `mem_size * (1 + n_rs_seq)` state cells up front
-  (`llama-memory-recurrent.cpp`); vLLM sizes a hybrid model's state per request in its cache pages (`MambaSpec`),
-  with extra blocks for speculation. The card plan here (`process_pool::split_for_card` → `card_kv_bytes_of_split`)
-  charges a recurrent layer no state and no flow rows. It could reserve them for a range that will serve a flow:
-  a part of the model, not the whole, since a whole copy never flows.
-- **Fewer copies,** where the rig shows copies are what binds.
+here, and v0.3.323's refusal said only what was in use. From v0.3.324 it also says what the step asked for, so the
+next live refusal names the claim. **The far end reproduced on one card (12-01 16:37-17:01Z,
+`~/swarmllm-gate/flow530_1201/`, Qwen3.5-4B over the netns rig at 150 ms):** B holds parts 1-5 and the head, and A
+holds part 0 with the 0.8B drafter. A ballast holds the card to a set FREE level until B has read it, then gives 3 GB
+back so A's drafter loads on the card (`ballast.py`; a fixed-size ballast gave B 3,961 MB free in one arm and 4,910 in
+the next as Windows' own use moved). B's refusals read 15.3 MB in use per recurrent layer: five states of 2.2 MB and a
+64-row store. The claim was the store growing by ~63 rows (96 MB), or 298 MB once. The room cut handled every budget
+the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
+- **Charged at load: BUILT, MEASURED, DROPPED (12-01).** A part of a recurrent model reserved five states and a 96-row
+  store per recurrent layer through `KvPrice::flow_room` (prior art: llama.cpp `llama-memory-recurrent.cpp`,
+  `mem_size * (1 + n_rs_seq)`; vLLM `MambaSpec`). The mechanism fired: B held 7 layers on its processor instead of 3,
+  with no refusals. But every one of those layers reads each flowing forward's rows on the processor, so replies ran
+  27.7-32.3 s against 13.9-15.8 s without it (160 tokens, four replies an arm, U R U R). At 533 MB, where the flow
+  fit unaided, the cost was 5 processor layers and 31.2 s against 22.7 s on the flowing reply. Patch:
+  `memory/archive/flow_room_at_load_1201.patch`. A reservation buys room with card layers, and on a flow those
+  layers cost more than the room is worth.
+- **Fewer copies.** The candidate that costs no layer: a flowing layer can hold the tree's start, two cut starts, the
+  anchor and the state before it, and the rollback copy's old pair (`SsmState::flow_begun`, `qwen35::FlowRows`). On
+  the 27B a state is 3.3 MB, and two copies fewer over Australia's ~23 card layers is ~150 MB of its 381 MB budget.
 - **A guesser beside a recurrent target's first segment takes the room its flow needs.** The block drafter (2,270 MB)
   attached beside layers 0-9 under vLLM's one-conversation rule (`fits_beside_one_conversation`). That left the flow
   119-139 MB here, refused in arm C, never in arm D. A recurrent target with an engine drafter goes to the flow,

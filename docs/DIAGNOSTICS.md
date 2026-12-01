@@ -803,6 +803,20 @@ Since 2026-11-14 a retirement waits for the card's memory to come back before th
 never filled), so the wait ended when two readings in a row held steady. At `-v` a wait that was not needed shows as `DIAG: a stopped worker's card memory is back`. A/B
 `SWARMLLM_CARD_MEMORY_BACK=0`.
 
+### A far computer's tight card, reproduced on this one (2026-12-01, #530)
+
+A far end's KV budget is read from the card's PHYSICAL free memory at its load (`kv_headroom_bytes`, then capped by
+`kv_budget_now` at each claim), so `[resources] max_gpu_vram_mb` cannot make it tight. Hold the card with a
+ballast instead: `~/swarmllm-gate/flow530_1201/ballast.py <free MiB> <release MiB>` allocates through `libcuda`
+(ctypes, no torch) until only that much stands free. Hold to a FREE level, never a size, because Windows' own use of the
+card moves by ~1 GB between runs. On `SIGUSR1` it gives back `<release>`. `run.sh` there sends that signal the moment
+B's live log (`~/.split-rig.*/B/node.log`; the rig copies it to `$OUT` only at the end) shows its KV budget line.
+That way A's guesser, which loads a second later, lands on the card as on a real coordinator. Without the release it
+fell to the processor, and a recurrent target's replies after the first went to the n-gram loop (`DSD: no drafter
+here grows this recurrent model's tree on a card`). Read B's
+`DIAG: refusing to grow the KV cache past this worker's budget` line: `in_use_mb`, `claim_mb`, `flowing_rows_mb`,
+`budget_mb`.
+
 ## "A computer shows no location" / "its figures never change" (2026-11-05, #406 #407)
 
 Read the peer TWICE, a minute or more apart (`/api/admin/peers`, `swarmllm peers`). A computer whose
