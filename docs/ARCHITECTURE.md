@@ -2145,6 +2145,8 @@ The replica-target tiers, by disk pressure:
 
 **Per-Shard Lock** — `PUT /api/admin/models/:id/shards/:index/lock` pins individual shards, preventing auto-pruning regardless of model-level settings.
 
+**The owner's choice** — a download (any of the three download paths, `SharedState::owner_fetches`) keeps a model for its owner while they run it at least once a week where storage is pressed (`unused::OWNER_FETCH_LAPSES_SECS`, the swarm's own `USE_WINDOW_SECS`); past that its copies are judged like any model's, and it stays listed. "Keep on this computer", the default model and prompt privacy set by hand never lapse. Every rule that keeps a copy for the owner asks `AutoShardManager::owner_choice_holds` — the use rule and prune's per-part pin; the room a node advertises reads `owner_chose` whole (#389 (a), #531).
+
 **Notifications** — prune events flow through the unified `activity_event` WebSocket message (kind: `shard_pruned`, with `toast_level: "info"` and structured prune data fields). Prune history accessible via `GET /api/admin/prune-history`.
 
 ### Model Trust System
