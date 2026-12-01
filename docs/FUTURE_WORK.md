@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #536**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #537**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7016,6 +7016,36 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   miss, `may_be_a_room_refusals_knock_on`).
 
 ### Model families and platforms
+
+#### #536 — A mixture-of-experts split whose layers here cannot move elsewhere guesses on the processor
+`P2` · perf-split · **OPEN (measure first)** — 2026-12-02 · history: #275 (4) (the drafter keeps the card), #138 (3) (experts in system memory), #427 (the tier table), #532
+
+**Seen on v0.3.323 (12-01 11:22-11:29Z, `~/swarmllm-gate/tiers_1201b`).** Qwen3-30B-A3B Q4_K_M ran over four
+computers (AU's card 0-23, this laptop's card 23-39, a Thai processor 39-40, Belgium's processor 40-48) at 3.9 code
+/ 2.9 prose tok/s. Its guesser, Qwen3-1.7B Q8_0, ran here on the PROCESSOR: `drafter_on_card=false`,
+`draft_ms_each` 50.7-52.1, `final_gamma=2`, `tree_rounds=0` — trees pay only with the guesser on a card
+(`dsd_tree::trees_wanted`), so the split checked a two-guess chain each round (`check_fixed_ms` 345-463).
+
+**Why the card trade did not happen.** #275 (4) cuts a card plan so the guesser keeps the card
+(`ModelProcessPool::max_hostable_layers_beside_guest`, SpecExec's trade) — but a cut moves layers to another holder,
+and nobody else held 23-39 (the card-range plan for this model, `card_ranges planned`, was AU 0-23 and this laptop 25-33
+with `least=0`: two cards cannot hold its 18.6 GB). So the 16 layers stayed and filled the card, and `guest_fit` sent
+the guesser to system memory ("the layers this plan loads here leave the drafter no room on the card"). The option
+not weighed: a mixture-of-experts layer can stay on the card with its EXPERTS in system memory
+(`hybrid::LayerPlacement::experts_in_ram`, #138 (3), today used only when a segment does not fit), which would leave
+the 1.8 GB guesser room on the card beside 16 attention blocks.
+
+**Whether it pays is a measurement, not arithmetic.** With the experts in system memory every row of every check
+reads its own experts through the processor: ~8 active experts × ~2.6 MB a layer (Q4_K) is ~21 MB a row a layer,
+~340 MB a row over 16 layers — ~17 ms a row at ~20 GB/s, more for a check of several rows whose rows pick different
+experts. Against that: a guess on the card at ~5 ms instead of ~52, and trees of guesses instead of a two-guess
+chain. Measure on the real route before building: the live node's 30B-A3B request with the segment's experts forced
+to system memory and the guesser on the card, against today's placement, ABBA, 160-token code and prose (the route
+must hold: AU 0-23 + this card 23-39 + the processors' tail). Build only if it is faster, and then as the third
+choice in `guest_fit` after a cut: experts to system memory where no other holder can take the layers.
+Prior art: SpecExec (arXiv 2406.02532) keeps the drafter on a consumer card and moves the target's layers off it;
+llama.cpp's `--override-tensor exps=CPU` and ktransformers keep experts in host memory beside attention on the card.
+The combination (experts to system memory so the guesser keeps the card) was not found in either.
 
 #### #404 — IQ/TQ quantizations, split uploads and files in a repo folder cannot be hosted
 `P3` · models · **OPEN** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
