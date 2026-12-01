@@ -494,13 +494,19 @@ fn plan_card_ranges(
             .into_iter()
             .filter(|&(x, e)| card.follows || lacking_bytes(parts, &card.has, x, e, layers) == 0)
             .map(|w| {
+                // The replica target is the CARDS': a processor lifts only
+                // the layers no machine holds, toward one copy (pre-release
+                // review, 2026-12-01). Toward the default two, a processor
+                // with memory for the model was planned all of it wherever a
+                // card covered part of it — a 64 GB computer all of a 70B.
+                let target = if card.processor { 1 } else { copies };
                 let (x, e) = if card.processor && kept.is_none() {
-                    trimmed_to_what_it_lifts(parts, &card.has, &on_any, copies, w, layers)
+                    trimmed_to_what_it_lifts(parts, &card.has, &on_any, target, w, layers)
                 } else {
                     w
                 };
                 let own = if card.processor { &on_any } else { &on_cards };
-                let short = shortfall(own, x, e, copies);
+                let short = shortfall(own, x, e, target);
                 let around = shortfall(&on_any, x, e, copies);
                 let held = layers_held(parts, &card.has, x, e);
                 let again = card.before == Some((x, e));
@@ -654,9 +660,11 @@ impl AutoShardManager {
     /// ([`Self::wanted_on_cards`]) that this node lacks, at most
     /// [`HEADERS_A_PASS`] a pass: a plan is priced from the header
     /// (`segment_cost_curve`), so a card that never held a part of a model was
-    /// never planned a run of it. Only on a node with a card, not offline, not
-    /// on a metered connection; a model whose header could not be fetched
-    /// waits out `ensure_model_geometry`'s cooldown.
+    /// never planned a run of it. On a node with a card, or one planned
+    /// processor runs (#532: before the pre-release review, 2026-12-01, a
+    /// processor computer was planned a run only of a model it already held a
+    /// part of); not offline, not on a metered connection; a model whose header
+    /// could not be fetched waits out `ensure_model_geometry`'s cooldown.
     pub(in crate::model::auto_manage) async fn learn_headers_the_cards_need(&self) {
         let state = &self.shared_state;
         let local = state.identity.node_id().clone();
@@ -665,9 +673,10 @@ impl AutoShardManager {
                 .credits
                 .offline_mode
                 .load(std::sync::atomic::Ordering::Relaxed)
-            || !self
-                .advertised(&local, |c| c.gpu.is_some())
-                .unwrap_or(false)
+            || !(processor_runs_on()
+                || self
+                    .advertised(&local, |c| c.gpu.is_some())
+                    .unwrap_or(false))
         {
             return;
         }
@@ -884,6 +893,24 @@ impl AutoShardManager {
             });
             if let Some(i) = stalled {
                 cards.remove(i);
+                continue;
+            }
+            // The guard above asks of the cards WEIGHED; a card weighed but
+            // planned no run — no room on its disk, automatic downloads off,
+            // or the one card removed as stalled just now — leads nothing,
+            // and the processors are planned without it over every layer
+            // (pre-release review, 2026-12-01). Planned again without them,
+            // the plan is the one before #532.
+            if cards.iter().any(|c| c.processor)
+                && !runs
+                    .iter()
+                    .zip(&cards)
+                    .any(|(run, c)| !c.processor && run.is_some())
+            {
+                cards.retain(|c| !c.processor);
+                if cards.is_empty() {
+                    return None;
+                }
                 continue;
             }
             self.card_range_book
@@ -1201,6 +1228,23 @@ mod tests {
         let wide = card(1, 24, &[]);
         let runs = plan_card_ranges(32, &parts(), &[roomy, wide], 1);
         assert_eq!(runs, vec![Some((24, 32)), Some((0, 24))]);
+    }
+
+    /// The replica target is the cards' (pre-release review, 2026-12-01): at
+    /// the default of two copies, a processor with memory for the whole model
+    /// still fetches only the layers no machine holds — the eight a card
+    /// leaves, not a second copy of the 24 it runs. Planned toward two, it was
+    /// given all 32 wherever a card covered part of a model.
+    #[test]
+    fn a_processor_lifts_only_the_layers_no_machine_holds_at_any_replica_target() {
+        let roomy = processor(9, 32, &[]);
+        let wide = card(1, 24, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[roomy.clone(), wide], 2);
+        assert_eq!(runs, vec![Some((24, 32)), Some((0, 24))]);
+        // A card covering every layer once leaves a processor nothing.
+        let whole = card(1, 32, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[roomy, whole], 2);
+        assert_eq!(runs, vec![None, Some((0, 32))]);
     }
 
     /// A settled processor computer whose memory holds the whole model is not
@@ -1981,6 +2025,31 @@ mod manager_tests {
             f.manager.card_range_copy(&f.part(6)),
             CardRangeCopy::InThisRun
         );
+    }
+
+    /// A card weighed but planned no run leads nothing, so no processor is
+    /// planned without it (pre-release review, 2026-12-01): the one card left
+    /// here has no room on its disk for a part, and this processor computer
+    /// was planned over every layer — the processor-only plan the guard on
+    /// the cards WEIGHED was meant to rule out.
+    #[test]
+    fn a_processor_is_planned_no_run_where_no_card_is() {
+        let f = fleet();
+        let mut own = (*f.state.local_capability.load_full().unwrap()).clone();
+        own.gpu = None;
+        f.state.local_capability.store(Some(Arc::new(own)));
+        // The whole holder runs it on its processor: an older machine, weighed
+        // by no plan.
+        if let Some(mut peer) = f.state.peer_registry.get_mut(&f.whole) {
+            peer.capability.as_mut().unwrap().gpu = None;
+        }
+        // The other card has no room for a part.
+        if let Some(mut peer) = f.state.peer_registry.get_mut(&NodeId([2; 32])) {
+            let c = peer.capability.as_mut().unwrap();
+            c.storage = None;
+            c.disk_available_mb = 0;
+        }
+        assert_eq!(f.run(), None);
     }
 
     /// A processor machine the cards leave nothing short for is planned no

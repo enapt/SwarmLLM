@@ -1574,6 +1574,9 @@ impl AutoShardManager {
         // kept each copy, every few minutes, so the box that frees nothing
         // says why without a debug log.
         if let Some(room) = room_wanted.as_ref() {
+            if room_made == 0 {
+                self.note_placed_room_unmet(room, std::time::Instant::now());
+            }
             if room_made == 0 && due_every(&self.last_kept_report, KEPT_REPORT_EVERY) {
                 tracing::info!(
                     for_model = %room.model,

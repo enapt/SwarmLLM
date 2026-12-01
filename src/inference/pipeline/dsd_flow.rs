@@ -1085,6 +1085,20 @@ pub(super) fn rounds_may_finish(e: &SwarmError) -> bool {
     )
 }
 
+/// May a failed flow's `error` be the knock-on of a refusal for room still on
+/// its way, and so be replaced by it? Only an error the tree rounds take over
+/// from ([`rounds_may_finish`]) — the class a forward's refusal crosses as ("the
+/// stream arrived out of order") — and neither the refusal itself nor a reader
+/// who left. Through a chain the drain also follows a silent peer, a lost
+/// prompt or a failover with no standby: each names its own answer, the router's
+/// failover or a re-sent prompt, which a room refusal put in its place took
+/// away (pre-release review, 2026-12-01).
+fn may_be_a_room_refusals_knock_on(error: &SwarmError) -> bool {
+    rounds_may_finish(error)
+        && !crate::error::refused_room_to_continue(error)
+        && !crate::inference::cancel::is_request_abandoned(error)
+}
+
 /// Does a flow that failed with `error` hold its run off the flow
 /// ([`note_recurrent_flow_failed`])? Not where the client left: a cancel that
 /// lands while a forward is awaited ends the wait with
@@ -1772,6 +1786,14 @@ struct FlowRun<'a, 'r> {
     /// or not — the unit the flow's rounds are counted in when it ends
     /// (`split_rounds::round_trips_waited`).
     least_answer_ms: Option<f64>,
+    /// The widest live budget the guard granted this flow ([`FlowGuard::at`]
+    /// at each growth, from its start): what a refusal for room halves
+    /// ([`FlowFailed::live`]). The guard's budget when the flow ENDS may have
+    /// been cut since by the link's or the far's window, while the refused
+    /// forward carried rows grown under the wider one — read at the end, a cut
+    /// to the least skipped the halving and went straight to the hold
+    /// (pre-release review, 2026-12-01).
+    live_granted_most: u32,
     /// The tree's start every segment has been ANSWERED at: the caches hold
     /// the reply up to it whatever is still on its way. A rebase builds only
     /// on one settled — `forward_streams`' premise for a restart is that every
@@ -1963,6 +1985,7 @@ impl PipelineExecutor {
             waiting_ms: 0.0,
             answers: 0,
             least_answer_ms: None,
+            live_granted_most: guard_at_start.live,
             settled_base: start_pos as usize,
             unsettled: false,
             parted_waiting: false,
@@ -2030,10 +2053,7 @@ impl PipelineExecutor {
                     room_refusal = refusal_for_room(result);
                 }
             }
-            let knock_on = outcome.as_ref().is_err_and(|e| {
-                !crate::error::refused_room_to_continue(e)
-                    && !crate::inference::cancel::is_request_abandoned(e)
-            });
+            let knock_on = outcome.as_ref().is_err_and(may_be_a_room_refusals_knock_on);
             if let Some(cause) = room_refusal.filter(|_| knock_on) {
                 outcome = Err(cause);
             }
@@ -2190,7 +2210,7 @@ impl PipelineExecutor {
                 }
             }
         }
-        let live = run.guard.at().live;
+        let live = run.live_granted_most.max(run.guard.at().live);
         outcome.map_err(|error| FlowFailed {
             error,
             base: run.settled_base,
@@ -2259,6 +2279,7 @@ impl FlowRun<'_, '_> {
     async fn grow(&mut self) -> Result<bool, SwarmError> {
         let live = self.flow.live_rows() as u32;
         let guard = self.guard.at();
+        self.live_granted_most = self.live_granted_most.max(guard.live);
         if self.drafting_off
             || live >= guard.live
             || self.reply.generated.len() as u32 >= self.io.max_tokens
@@ -4559,6 +4580,35 @@ mod tests {
         let mut answered = LayerResult::error(id, "unused");
         answered.finish_reason = None;
         assert!(refusal_for_room(Ok(answered)).is_none());
+    }
+
+    /// Only a knock-on gives way to a drained refusal for room: an error with an
+    /// answer of its own — the router's failover from a silent peer, a prompt
+    /// sent again, a failover with no standby — keeps it, and so does a reader
+    /// who left (pre-release review of #530, 2026-12-01).
+    #[test]
+    fn only_a_knock_on_gives_way_to_a_refusal_for_room() {
+        let knock_on = crate::error::reclassify_flattened_error(
+            "Worker: Service unavailable: this computer holds 67 positions of request r, not \
+             the 84 its next streamed check continues from — the stream arrived out of order",
+        )
+        .unwrap();
+        assert!(may_be_a_room_refusals_knock_on(&knock_on), "{knock_on:?}");
+        for keeps_its_answer in [
+            SwarmError::PeerUnresponsive("the far end went silent".into()),
+            SwarmError::PromptCacheMiss("the opening is gone".into()),
+            SwarmError::SegmentFailoverExhausted("no standby".into()),
+            crate::inference::cancel::request_abandoned(),
+            SwarmError::LocalMemoryUnavailable(format!(
+                "{} (9 MB of KV cache already in use, budget 8 MB).",
+                crate::error::NO_ROOM_TO_CONTINUE
+            )),
+        ] {
+            assert!(
+                !may_be_a_room_refusals_knock_on(&keeps_its_answer),
+                "{keeps_its_answer:?}"
+            );
+        }
     }
 
     #[test]

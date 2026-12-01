@@ -1329,8 +1329,10 @@ impl AutoShardManager {
     ) -> Option<&'a ShardCandidate> {
         let shard_pins = super::manager::read_shard_pins(&self.shared_state);
         let short_of_the_swarm = self.shared_state.parts_short_of_using_the_swarm();
+        let now = std::time::Instant::now();
         candidates.iter().find(|c| {
             c.asks_room.is_some()
+                && !self.placed_room_unmet_lately(c, now)
                 && c.shard_size_bytes > 0
                 && could_ever_hold(c.shard_size_bytes, report)
                 && !self
@@ -3783,6 +3785,80 @@ mod holes_first {
                 .collect::<Vec<_>>(),
             vec![small],
             "control: with no hole waiting, the copy is taken"
+        );
+    }
+
+    /// A placed part whose room prune could not make steps aside, so the next
+    /// part wanting room is the one noted (pre-release review of #534,
+    /// 2026-12-01): first in line every cycle, a placed ask nothing could
+    /// answer kept a part one computer holds from ever being noted. A scarce
+    /// ask prune could not meet is never passed over, and the placed model
+    /// asks again once [`PLACED_ROOM_UNMET_PASSES_OVER`] has gone by.
+    #[test]
+    fn a_placed_ask_prune_could_not_meet_steps_aside_for_a_scarce_part() {
+        use super::super::manager::{RoomWanted, ShardCandidate, PLACED_ROOM_UNMET_PASSES_OVER};
+        use super::super::{DiskSpace, StorageReading};
+        use super::BudgetReport;
+
+        let (_state, manager) = make_test_manager_with_config(Config::default());
+        let part = |mid: &str, why: RoomFor| ShardCandidate {
+            model_id: ModelId(mid.into()),
+            model_name: mid.into(),
+            shard_index: 0,
+            shard_size_bytes: 500 * MIB,
+            holder_count: 0,
+            score: 1.0,
+            asks_room: Some(why),
+            to_use_the_swarm: false,
+        };
+        let reading = StorageReading {
+            max_storage_mb: 1_000,
+            max_disk_mb: 50_000,
+            contribution: ContributionMode::Maximum,
+            disk: Some(DiskSpace {
+                free_bytes: 400_000 * MIB,
+                total_bytes: 1_000_000 * MIB,
+            }),
+            held_bytes: 700 * MIB,
+        };
+        let report = BudgetReport {
+            held_bytes: reading.held_bytes,
+            held_shards: 2,
+            budget: reading.budget(),
+            reading,
+        };
+        let placed = part("placed", RoomFor::Placed);
+        let scarce = part("scarce", RoomFor::Scarce);
+        let offered = [placed.clone(), scarce.clone()];
+        let first = |m: &super::AutoShardManager| {
+            m.first_part_wanting_room(&offered, &report)
+                .map(|c| c.model_id.0.clone())
+        };
+        assert_eq!(first(&manager).as_deref(), Some("placed"), "first in line");
+        let unmet = |why: RoomFor, model: &str| RoomWanted {
+            bytes: 200 * MIB,
+            floor: 1,
+            model: ModelId(model.into()),
+            demand: 1.0,
+            why,
+            noted: std::time::Instant::now(),
+        };
+        let now = std::time::Instant::now();
+        manager.note_placed_room_unmet(&unmet(RoomFor::Scarce, "scarce"), now);
+        assert_eq!(
+            first(&manager).as_deref(),
+            Some("placed"),
+            "a scarce ask unmet passes nothing over"
+        );
+        manager.note_placed_room_unmet(&unmet(RoomFor::Placed, "placed"), now);
+        assert_eq!(
+            first(&manager).as_deref(),
+            Some("scarce"),
+            "the placed ask prune could not meet steps aside"
+        );
+        assert!(
+            !manager.placed_room_unmet_lately(&placed, now + PLACED_ROOM_UNMET_PASSES_OVER),
+            "and asks again once the pass-over has gone by"
         );
     }
 

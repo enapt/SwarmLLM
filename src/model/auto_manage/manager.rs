@@ -210,6 +210,12 @@ pub struct AutoShardManager {
     /// by prune, which may give back spare copies for up to that many bytes
     /// (`prune::spare_for_room`).
     pub(super) room_wanted: std::sync::Mutex<Option<RoomWanted>>,
+    /// Models a PLACED part asked room for (`RoomFor::Placed`) and prune could
+    /// not make it, and when: the download pass passes over their placed asks
+    /// for [`PLACED_ROOM_UNMET_PASSES_OVER`], so the next part wanting room —
+    /// a scarce one, a hole — is the one noted ([`Self::note_placed_room_unmet`]).
+    pub(super) placed_room_unmet:
+        std::sync::Mutex<std::collections::HashMap<ModelId, std::time::Instant>>,
     /// The graphics memory of every card the swarm has online, MB, as the
     /// download pass last summed it (`vram::global_pool_vram_mb`, once a cycle
     /// — on a node without a card each reading runs `nvidia-smi`); 0 until
@@ -320,6 +326,13 @@ fn storage_full_notice(limited_by: &super::StorageLimit) -> (&'static str, &'sta
 /// its cycles. A note nobody renewed gives nothing back.
 pub(super) const ROOM_WANTED_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// How long a placed part's model is passed over for room after prune could
+/// not make it ([`AutoShardManager::note_placed_room_unmet`]): longer than a
+/// planned run's lease (`coverage::CARRIER_PATIENCE`, 20 min), so a scarce part
+/// is noted while the run that asked is passed over; then it asks once more.
+pub(super) const PLACED_ROOM_UNMET_PASSES_OVER: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+
 /// A candidate shard identified for auto-download.
 #[derive(Debug, Clone)]
 pub(super) struct ShardCandidate {
@@ -420,6 +433,7 @@ impl AutoShardManager {
             drafter_book: Default::default(),
             targets_seen,
             room_wanted: std::sync::Mutex::new(None),
+            placed_room_unmet: Default::default(),
             swarm_card_mb: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -441,6 +455,41 @@ impl AutoShardManager {
         if let Ok(mut noted) = self.room_wanted.lock() {
             *noted = room;
         }
+    }
+
+    /// Prune could not make the room `room` noted: where a PLACED part asked
+    /// for it, its model's placed asks are passed over for
+    /// [`PLACED_ROOM_UNMET_PASSES_OVER`] (pre-release review of #534,
+    /// 2026-12-01). A placed copy goes only to a placed part of a model asked
+    /// for MORE, so a placed ask can find nothing spare — and, first in line
+    /// every cycle, it kept a scarce part that could take the room from ever
+    /// being noted until its run's lease lapsed, and again after each two-hour
+    /// pass-over. A hole or a scarce part is never passed over: its ask is the
+    /// one this makes way for.
+    pub(super) fn note_placed_room_unmet(&self, room: &RoomWanted, now: std::time::Instant) {
+        if room.why != RoomFor::Placed {
+            return;
+        }
+        if let Ok(mut unmet) = self.placed_room_unmet.lock() {
+            unmet
+                .retain(|_, at| now.saturating_duration_since(*at) < PLACED_ROOM_UNMET_PASSES_OVER);
+            unmet.insert(room.model.clone(), now);
+        }
+    }
+
+    /// Is `part` a placed ask prune could not meet lately
+    /// ([`Self::note_placed_room_unmet`])?
+    pub(super) fn placed_room_unmet_lately(
+        &self,
+        part: &ShardCandidate,
+        now: std::time::Instant,
+    ) -> bool {
+        part.asks_room == Some(RoomFor::Placed)
+            && self.placed_room_unmet.lock().is_ok_and(|unmet| {
+                unmet.get(&part.model_id).is_some_and(|at| {
+                    now.saturating_duration_since(*at) < PLACED_ROOM_UNMET_PASSES_OVER
+                })
+            })
     }
 
     /// Is the line saying `part` wants room here due in the log? When the

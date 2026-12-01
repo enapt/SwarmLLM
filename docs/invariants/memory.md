@@ -2076,6 +2076,13 @@ test already breaks the cycle without a second record. Test
 `a_run_part_makes_room_only_for_a_placed_part_of_a_model_asked_for_more` (red with the check removed). Found by the
 root-cause read of the live node's 12-01 log (`gave back a spare copy to make room`, 25 lines).
 
+**And a placed ask nothing could answer steps aside (pre-release review, 2026-12-01).** The rule above left a placed ask
+nothing spare at a full disk, and `first_part_wanting_room` named that ask first every cycle, so a part one computer
+holds behind it was never noted until the run's lease lapsed (20 min) and again after each 2 h pass-over. Prune now
+records a `Placed` room it made none of (`AutoShardManager::note_placed_room_unmet`), and the room ask passes that
+model's placed parts over for `PLACED_ROOM_UNMET_PASSES_OVER` (30 min, longer than the lease); a hole or a scarce ask is
+never passed over. Test `a_placed_ask_prune_could_not_meet_steps_aside_for_a_scarce_part`.
+
 **Prune says which rule kept each copy (2026-11-02).** After v0.3.270 the Proxmox box (43.9 of
 44 GB) noted room every minute for Ornith 1.5 35B's part 9 (one holder, `Scarce`, floor 3), held
 seven copies with four to six live holders (Llama 3.2 1B parts 0 and 2, xLAM 3B parts 0 and 3,

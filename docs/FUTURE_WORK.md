@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #534**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #535**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -6985,6 +6985,14 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   - N (both off): 2.0-2.6, five flows failed.
   - W (layers 0-17 here, both off): 8.6/5.5/7.6/6.6, mostly the loop. W is the fastest because Australia serves
     18-64 inside its loaded 9-64 (#449), so 15 fewer layers run on its processor.
+- **The cut never widens back (pre-release review, 12-01).** A run cut to 64 or 32 rows stays there until 20 min
+  pass with no refusal AND no flow that ran whole under the cut (`ROOM_CUT_KEPT_FOR`; both renew it, `keep_room_cut`),
+  so a run in steady use stays narrow even once the far end has room again — one refusal while other requests held its
+  room is enough. TCP's answer is additive increase after the halving (RFC 5681 § 3.1): widen by a step after each flow
+  that completed without a refusal. Left until a live run shows a run held narrow that a wider window would serve
+  (the width A/B, `~/swarmllm-gate/flow530_1201/width.sh`, asks whether 128 beats 64 at all); the same review's two fixes shipped (the cut halves the widest budget the flow
+  granted, `FlowRun::live_granted_most`; a drained refusal replaces only a knock-on, never a silent peer or a cache
+  miss, `may_be_a_room_refusals_knock_on`).
 
 ### Model families and platforms
 
@@ -9390,8 +9398,20 @@ grep `^| N |`).
   unless the asker's model is asked for MORE (TinyLFU's admission; antisymmetric, so two models cannot swap). Holes and
   scarce parts still take such copies. Cause found by a root-cause read of the live log (`gave back a spare copy to
   make room`); the card-run plan flapping as holdings changed (`4-44` → `47-48` in 80 min) is the same loop seen from
-  the plan. Test `a_run_part_makes_room_only_for_a_placed_part_of_a_model_asked_for_more`. Live check: the next
-  release's node log should show no part given back for room and fetched back within the day (`docs/invariants/memory.md`).
+  the plan. Test `a_run_part_makes_room_only_for_a_placed_part_of_a_model_asked_for_more`. **Live (12-01 17:12-17:36Z,
+  main's build as this node, `~/swarmllm-gate/prune533_1201/`, with #533):** 24 min at disk pressure 0.98-1.00, no copy
+  given back (v0.3.323 in the same state: five in 26 min); room was asked only for Qwen2.5-14B part 11 (placed, two
+  holders), and three placed parts were fetched as space freed (Qwen3-30B-A3B 12, Qwen2.5-14B 12, Qwen3-14B 7). Over a
+  day the release's log should show no part given back for room and fetched back (`docs/invariants/memory.md`).
+  **The pre-release review (12-01) found its knock-on, fixed the same night**: a placed ask the rule now leaves nothing
+  spare for stayed first in `first_part_wanting_room` every cycle, so a part one computer holds behind it was never
+  noted until the run's lease lapsed (20 min), and again after each 2 h pass-over. Prune now records a placed ask it
+  made no room for (`AutoShardManager::note_placed_room_unmet`) and the room ask passes that model's placed parts over
+  for 30 min (`PLACED_ROOM_UNMET_PASSES_OVER`); a hole or a scarce ask is never passed over. Test
+  `a_placed_ask_prune_could_not_meet_steps_aside_for_a_scarce_part`. **Residual, checked, left**: the room ask judges a
+  part at `reading + size` and the next cycle's selection at `reading − freed + size`; at a full disk both read ≈1.0
+  (`StorageReading::pressure` caps it), so they differ only where prune freed a whole part larger than the lack, and
+  then the ask is the stricter, which asks less room, never a loop.
 - #532 — `P2` — **A processor computer's parts filled the holes around another holder's: together they covered a model
   and neither held a run — FIXED in code, the live check waits for the release.** On 12-01 (v0.3.323, `tiers_1201b`) the
   Thai processor computer `96842635` held exactly the gaps of this laptop's Llama 3.3 70B parts (34-38, 49-51, 58-60,
@@ -9409,7 +9429,14 @@ grep `^| N |`).
   `a_settled_processor_is_not_widened_past_what_the_cards_leave_short`,
   `a_processor_only_machine_is_planned_the_run_the_cards_leave_short`. A/B `SWARMLLM_PROCESSOR_RUNS=0`. **Live check**:
   once the release reaches the Thai computer, its 70B parts should form one run (a `…(processor)` run in the `DIAG: card ranges planned`
-  line, and one segment in the scheduler's `pipeline candidate` lines here).
+  line, and one segment in the scheduler's `pipeline candidate` lines here). **The pre-release review (12-01) found three
+  gaps, fixed the same night**: (1) a processor was planned toward the CARDS' replica target (default 2), so one with
+  memory for the model was planned all of it wherever a card covered part of it — it now lifts only the layers no
+  machine holds (target 1; test `a_processor_lifts_only_the_layers_no_machine_holds_at_any_replica_target`); (2) the
+  "no card, no processor plan" guard asked of the cards WEIGHED, so a card weighed but planned no run (a full disk, or
+  removed as stalled) left a processor-only plan over every layer — the plan is now made again without the processors
+  (`a_processor_is_planned_no_run_where_no_card_is`); (3) a processor computer never learned the header of a model it
+  held no part of (`learn_headers_the_cards_need` asked for a card), so it was planned only models it already held.
 - #533 — `P1` — **A full computer gave back a copy every cycle to make room for a part its download pass then never
   fetched — FIXED.** On this project's node after v0.3.323's deploy, every cycle for an hour, Ornith-1.5-9B part 1 (one
   holder) asked a full node for room (`RoomFor::Scarce`, `is_scarce` reading the day's popularity alone), prune gave
