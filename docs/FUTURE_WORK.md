@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #532**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #534**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -5506,6 +5506,16 @@ swarm … room for about 43 of its 48 layers"): its only holders were two proces
 as hosted, and the same ask now answers — split AU (RTX 3060) ↔ a Belgian processor computer, 4.7 tok/s of code (first
 token 59 s cold, 2.9 s warm; `~/swarmllm-gate/tiers30_1201`). Usable, not yet at the line: 11-18 AU ran it whole at
 29.5-30.3. The 27B whole on AU on v0.3.322: code 8.8-9.5, prose 5.5-5.8 (`split27_1201`).
+**After v0.3.323 (11:21-12:08Z, every listed peer on v0.3.323; `~/swarmllm-gate/tiers_1201b`, gpt-oss re-asked alone in
+`tiers_1201c`):** Qwen3-30B-A3B Q4_K_M answers from the first ask, 4.4 code / 3.1 prose (first token 20 s cold, 4.1-4.6 s
+warm), over FOUR computers: AU's card 0-23, this laptop 23-39, a Thai processor computer ONE layer (39-40), Belgium's
+processor 40-48. Its first 39 layers lie in long runs, its last nine in one- and two-layer pieces (#532). Gemma 4 12B AU
+whole 24.1 / 22.0; Qwen3-14B AU whole 18.4 / 17.2; Qwen2.5-14B AU whole 19.3 / 18.2; the 27B AU whole 9.0 / 5.3 (no split,
+so #529's hold had nothing to hold); gpt-oss-20b MXFP4 here 16.0 / 17.9 with 8 of 24 layers' experts on the card, not 9
+(other programs held 1,210 MB of the card against 807 at 02:19: the owner at the desktop, whose processor runs the rest);
+Llama 3.3 70B here 0-5 → AU 5-75 → here 75-80, 2.8 / 2.3 (first token 5.1 / 9.2 s warm, **352 s** for the warm-up asked
+19 s after AU served the 27B, #479). The 12B/14B rows are 5-10% under the morning's on identical routes, a shared live
+peer, not read as a change. At or over the 20 tok/s line: the 12B and both 14Bs, gpt-oss when the card is free.
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
@@ -5545,6 +5555,13 @@ is to hold such a refusal for the busy holders' next capability (≤ 30 s idle +
 only where `short_while_busy` names a holder and nothing has reached the reader. Not built: the wait costs a genuine
 refusal (another model in steady use) up to a minute, and the room a busy worker holds is not stated (stating its
 idle age would tell peers when this computer's owner last used each model — the MEDIUM the #447 review dropped).
+
+**Measured again 2026-12-01 11:48Z (v0.3.323, `~/swarmllm-gate/tiers_1201b`).** Llama 3.3 70B asked 19 s after AU had
+served Qwen3.8-27B whole (64 layers, 26 on its card): AU, handed the whole 70B, could not serve it; the re-plan held it to
+5-75 (15 on its card) with this laptop at both ends, and that reply waited **352 s** for its first token (AU's
+`served_ms` 338,639, a load from cold beside the model it was giving back) against 67 s when AU had been idle (02:30Z,
+`tiers_1201`). The next two asks: 5.1 and 9.2 s. A user switching models on a busy holder meets this; the residual —
+wait for the room and plan again — is the lever.
 
 #### #480 — A segment serving ONE token a step for a peer that leads runs at its card's idle clocks
 `P3` · inference-split-speed · **OPEN — cause CAUSED, fix deliberately NOT built** — 2026-11-19 · history: the
@@ -6935,6 +6952,43 @@ Two causes, two levers:
 Measure on the same route (`~/swarmllm-gate/split27c_1201/` against `split27d_1201/`) before and after either lever.
 
 ### Model families and platforms
+
+
+#### #532 — A processor computer's parts fill the holes around another holder's: together they cover a model, and neither holds a run
+`P2` · placement · **OPEN** — 2026-12-01 · history: #506 (runs for CARD machines only), #427 (measured)
+
+#506 gives every machine whose models run on its card one contiguous run of a model; a machine without a card still
+chooses part by part (rarest first, the region's last close holder, holes first). On 12-01 (v0.3.323,
+`~/swarmllm-gate/tiers_1201b`, the scheduler's `pipeline candidate` lines) the two Thai computers together held the
+whole Llama 3.3 70B — this laptop 0-34, 38-49, 51-58, 60-62, 64-65, 67-70, 75-80, the Thai processor computer
+`96842635` exactly the gaps, 34-38, 49-51, 58-60, 62-64, 65-67, 70-75 — and no route used them: one through both takes
+~12 hops, so the 70B ran through AU. Qwen3-30B-A3B's last nine layers have the same shape (AU 40, 42, 44; the Thai one 39,
+41, 43, 45-46; the Mac 39, 45-47), and its route took a one-layer hop through the Thai computer before Belgium's
+processor finished it (four computers, 4.4 / 3.1 tok/s). Coverage evened out; runs did not. Which rule chose each Thai
+part is INFERRED from the pattern (the complement of this laptop's holes in one region), not read from its log.
+To build: weigh a processor machine as #506 weighs a card — a run of its memory budget's width, placed where layers are
+on fewest machines — so what it holds serves as one segment. Check first that a processor run is worth a hop on the
+routes it would join (its per-layer pace against the link's round trip), and that a run plan never drops the region's
+last close copy of a part. Prior art: Petals' servers each serve one contiguous span of blocks, chosen where the swarm's
+throughput per block is lowest, and rebalance by moving the whole span (`petals/server/block_selection.py`) — read it
+before building.
+
+#### #533 — Prune makes room for a part the download pass then never fetches; another model's parts churn through the room
+`P1` · placement · **OPEN** — 2026-12-01 · history: #531 (the same node, the same hour), #506
+
+On the live node after v0.3.323's deploy (10:56Z), every cycle for an hour: the manager logged Ornith-1.5-9B part 1
+(one holder, the Mac mini; 544 MB) as `a part the swarm is short of does not fit what storage is left` (164-209 MB
+short), prune gave back a Qwen2.5-14B part with four holders `to make room` for it (parts 1, 2, 3, 6, 4 at 11:41, 11:50,
+11:55, 12:01, 12:07Z), and the download pass never once requested Ornith: it fetched Qwen2.5-14B parts 12, 13, 11, 14
+(two holders each, scores 50-75, `asks_room=None`) into the room instead, and the next cycle asked again. ~2.9 GB given
+back and ~2.4 GB fetched in an hour, Ornith still one holder. Part 6 had been fetched at 11:13Z for this node's card run
+of the 14B (`asks_room=Some(Placed)`); that run was 0-20 → 0-32 layers from 10:59Z and left the plan at 11:41:17Z
+(`weighed=1`, AU's 1-47 alone), which is what made its parts spare. This node holds no Ornith part and no
+`gguf_header.bin` for it (the header was reclaimed 11-27 as a derived file of a model held nowhere here). **Cause
+UNDETERMINED**: which predicate lets the room ask count a part the fetch path skips is being read; the rule this breaks
+is the room-side mirror of `would_shed_copy` (`arch-worker-memory.md` § "The download pass fetches only what prune
+would keep"). Also unexplained: why the card run left the plan (a planned card fetching nothing for 20 min is passed
+over 2 h — this node was at its 100 GB budget the whole time).
 
 #### #404 — IQ/TQ quantizations, split uploads and files in a repo folder cannot be hosted
 `P3` · models · **OPEN** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
