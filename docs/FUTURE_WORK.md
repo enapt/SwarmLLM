@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #537**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #538**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7051,6 +7051,31 @@ choice in `guest_fit` after a cut: experts to system memory where no other holde
 Prior art: SpecExec (arXiv 2406.02532) keeps the drafter on a consumer card and moves the target's layers off it;
 llama.cpp's `--override-tensor exps=CPU` and ktransformers keep experts in host memory beside attention on the card.
 The combination (experts to system memory so the guesser keeps the card) was not found in either.
+
+#### #537 — A full computer is planned card runs on room its prune would not make for them, and each lapses after 20 minutes
+`P3` · placement · **OPEN** — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
+
+**Seen** on this node (100 GB budget, 102 GB held, 96 parts pinned): its own card runs of six models lapsed together
+at 21:15:41Z 12-02, 28 min after main started ("a card planned a run of this model has fetched none of it — planning the
+card ranges without it for a while": Qwen3-14B, Gemma 4 26B-A4B, Qwen3.8-27B, Qwen3-30B-A3B, Qwen3.5 9B, Gemma 4 12B).
+**Not new**: v0.3.323 lapsed four at once at 09:51Z and 11:41-11:50Z 12-01, and on earlier days, each ~20-30 min into
+a run of the node. Nothing is fetched or given back, so it costs plan churn, not bytes: the other cards are planned
+around this one "for a while", then it is planned again.
+
+**Why**: a run is planned only where its lacking parts fit `Card::disk_bytes` (`compute_card_ranges`), which reads the
+machine's ADVERTISED `StorageRoom::room_mb` — free plus `spare_mb`, and `spare_mb` is judged against
+`RoomAsk::advertised`, "a demand above any" (`prune::spare_for_any_room`). The run's real ask is judged against its own
+model's demand: a placed part of a model nobody asks for now may not take another placed part's room (#534), and prune
+answered the night's one ask "the copies that may go for it would not make all of it" (1,017 of 2,686 MB). Two readings
+of one room — the planner's and prune's — the shape of #533.
+
+**Fix sketch** (not built): plan a by-use run (a model nobody asks for now, `follows_bit == CARD_RANGES_BY_USE`) on the
+room prune would make for THAT ask — locally `prune` can answer it exactly; for a peer the advertisement needs a second
+figure (`spare_for_placed_mb`, `#[serde(default)]`, the room a placed part of an un-asked model gets) — and keep
+`room_mb` for a model people ask for. Test: a full node with only placed copies to give is planned no by-use run it
+lacks parts of (red today). Prior art: Kubernetes' scheduler fits a pod against a node's Allocatable less what is
+already requested — the one figure the kubelet admits by; Ceph's CRUSH weight is the one capacity both placement and
+backfill read.
 
 #### #404 — IQ/TQ quantizations, split uploads and files in a repo folder cannot be hosted
 `P3` · models · **OPEN** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
