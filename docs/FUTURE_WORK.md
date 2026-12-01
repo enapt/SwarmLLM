@@ -6984,11 +6984,25 @@ short), prune gave back a Qwen2.5-14B part with four holders `to make room` for 
 back and ~2.4 GB fetched in an hour, Ornith still one holder. Part 6 had been fetched at 11:13Z for this node's card run
 of the 14B (`asks_room=Some(Placed)`); that run was 0-20 → 0-32 layers from 10:59Z and left the plan at 11:41:17Z
 (`weighed=1`, AU's 1-47 alone), which is what made its parts spare. This node holds no Ornith part and no
-`gguf_header.bin` for it (the header was reclaimed 11-27 as a derived file of a model held nowhere here). **Cause
-UNDETERMINED**: which predicate lets the room ask count a part the fetch path skips is being read; the rule this breaks
-is the room-side mirror of `would_shed_copy` (`arch-worker-memory.md` § "The download pass fetches only what prune
-would keep"). Also unexplained: why the card run left the plan (a planned card fetching nothing for 20 min is passed
-over 2 h — this node was at its 100 GB budget the whole time).
+`gguf_header.bin` for it (the header was reclaimed 11-27 as a derived file of a model held nowhere here).
+
+**Cause, read in the code 12:20Z** (the skip itself logs at `debug!`, so it is not yet SEEN firing for Ornith): the room
+ask and the fetch read two predicates. `AutoShardManager::first_part_wanting_room` (`scoring.rs`) takes the first
+candidate with `asks_room` — Ornith is `RoomFor::Scarce` through `is_scarce`'s `run_outside`, which is `worth_trying`:
+the popularity reading alone. `select_within_budget` then skips any part `would_shed_once_fetched` (the `Not fetching a
+part prune would delete again once it landed` branch), and for a model held nowhere here `unused::judge` answers
+`Unused` where the swarm tried it and nobody ran it, or where this node gave it back recently — Ornith was held here
+until 11-27. So prune evicts a victim for a candidate the admission then rejects, every cycle. (Inferred, not read: that
+it is the verdict branch rather than `sheds_at`'s at pressure ≥ 0.95; both make the same skip.) **Fix**: the room ask
+applies the same keep check selection does — one helper both call, with selection's `for_the_swarm` bypass — so a part
+prune would shed once landed asks no room; and `run_outside` reads the verdict (`WorthTrying`/`Served`), not the
+reading, so `is_scarce` and `unused_verdict` agree. Test: a full node whose one `Scarce` candidate is judged `Unused`
+notes no room (red today). Verify with `-v` (the debug line for Ornith before, none after) and live as #531 was
+(`~/swarmllm-gate/prune531_1201/run.sh`: no Qwen2.5-14B give-back "for_model=ornith…"). Prior art: Caffeine's
+`BoundedLocalCache.evictFromMain` evicts the victim only after `admit(candidate, victim)` says the candidate wins; a
+rejected candidate is dropped, never the victim (TinyLFU, Einziger, Friedman & Manes 2017). Also unexplained, separately:
+why this node's card run of the 14B left the plan at 11:41:17Z (a planned card fetching nothing for 20 min is passed over
+2 h — this node sat at its 100 GB budget throughout).
 
 #### #404 — IQ/TQ quantizations, split uploads and files in a repo folder cannot be hosted
 `P3` · models · **OPEN** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
