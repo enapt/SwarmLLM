@@ -6486,6 +6486,11 @@ round costs one per check.
   in 8.4-9.1 / 4.8-5.6 s with the far all on its card against 128's 9.9-11.2 / 5.6-7.2 and 16's 10.1-10.7 / 7.0-7.2
   (the walk starved on the round trip), and 11.8-12.2 / 7.2 with 3 far layers on its processor against 128's
   14.9-17.5 / 9.8-14.9 (far forward 0.6-1.4 s) and 16's 10.9-13.6 / 8.7-9.7.
+- **A far end all on its processor draws no tree** (`dsd_tree::trees_wanted_given`: every segment on a card), even
+  skipping dead rows: on the same rig with the far all on its processor (12-02, `flow530_1201/pL*`), flows that
+  skipped (13-61% of the rows sent run, the far's forward still 0.6-2.2 s median) wrote 28.0-28.4 / 24.1-26.1 s at 32
+  rows and 26.1-27.5 / 18.5-27.0 at 16, against the n-gram loop's 26.4-28.8 / 23.9-24.0 — level, never past it
+  (without the skip, 12-01: 40-53 s at 32, 30-36 at 16).
 - **Gated** on `features::DRAFT_TREE_FLOW` (bit 31) for every peer of the run, beside
   `DRAFT_TREES`; off with `SWARMLLM_TREE_FLOW=0` (the tree rounds), on by default wherever trees
   are checked from the start (`dsd_tree::trees_wanted`).

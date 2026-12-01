@@ -6945,7 +6945,12 @@ Prior art: RFC 5681 § 3.1 (halve what is in flight on a loss); llama.cpp's `get
 recurrent flow STARTS at 32 live rows** (`dsd_flow::live_by_default`, faster on the rig with the far on a card and on a
 far split card/processor), so its rows claim a quarter of what they did at 128 and the cut acts only where
 `SWARMLLM_FLOW_LIVE` widens it; a refusal at 32 holds the run as before. What still binds a tight far is the states half
-below.
+below. **Live 12-02 19:19-20:0xZ** (`~/swarmllm-gate/split27h_1202/`, the 27B this laptop 0-4 / Australia 5-31 on v0.3.323,
+five replies an arm): at 32 live rows Australia still refused every flow, with 287 MB in use against its 398 MB budget
+(at 128: 233 in use, then the cut to 64 and 32, then the same refusal), and this laptop's end refused none (the 12-01
+run: one). So Australia's refusal is not the rows store: the pair claim and the states it holds bind. A v0.3.323 far
+does not say what it asked; once it runs the next release its refusal names "this step asked N MB more", and that
+number picks between the levers below. Lever (2) was weighed again that night and left for that number: between forwards a layer's `current` points at start A (`oldest_start_unless_holding`, the 27B's 114 MB fix), and the capture check reads `current`'s device, so moving A to host memory reaches the capture rule (gotcha #1165), the rollback copy, `tensors()` and `follow`; and (3) cannot be read off the walk: an old epoch's answer, remapped, moves the walk into a rebased tree before the rebase is answered (`dsd_flow::Taken`), so the far cannot tell settlement without a message.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
@@ -9422,7 +9427,7 @@ grep `^| N |`).
   waited 5 s a reply on the round trip); 3 far layers on its processor 11.8-12.2 / 7.2 at 32, 14.9-17.5 / 9.8-14.9 at
   128 (far forward 0.6-1.4 s), 10.9-13.6 / 8.7-9.7 at 16. All on its processor no width beat the n-gram loop (16 /
   32 / 64 / 128 rows: 30-36 / 40-53 / 62-89 / 64-90 s against 24-26), and the loop is that plan's default already (a
-  processor far end draws no tree, `dsd_tree::trees_wanted_given`). Prior art: #510 (ours); FlowSpec (arXiv
+  processor far end draws no tree, `dsd_tree::trees_wanted_given`). **Re-measured with the skip (12-02 20:03Z, `flow530_1201/pL*`, the far all on its processor, 4 threads, loop/32/16 twice each): level with the loop, never past it** — 32 rows 28.0-28.4 / 24.1-26.1 s, 16 rows 26.1-27.5 / 18.5-27.0, the loop 26.4-28.8 / 23.9-24.0. The skip fired (13-61% of the rows sent run) and the far's forward still took 0.6-2.2 s median, so a processor far end keeps drawing no tree. Prior art: #510 (ours); FlowSpec (arXiv
   2507.02620) prunes a pipelined tree as verification moves on; STree (arXiv 2505.14969) and SGLang start each tree
   node from its parent's state — so a row past a skipped one is never a checkpoint. Tests:
   `draft_tree::tests::a_walk_goes_to_its_deepest_row_computed_on_its_own_path`,
