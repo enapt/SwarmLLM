@@ -1374,17 +1374,20 @@ off (`~/swarmllm-gate/split27_1201/`, `split27b_1201/`). The whole copy on Austr
 - **Layers 0-18, the guess head on this card** (395 MB left): the tree flowed for six tokens, then ran out of room for
   the conversation's cache ("255 MB of KV cache already in use, budget 395 MB") and finished in tree rounds at 1.9 tok/s
   — half the split without guessing, as each round checked ~16 rows through Australia's processor layers.
-- **Layers 0-9, room for the block drafter**: neither guesser attached and no line says why (the drafter file is here,
-  1.96 GB; the attach returns `NotThisSegment` without a log when the output head is not beside the segment — not yet
-  confirmed as the cause).
+- **Layers 0-9, room for the block drafter**: neither guesser ran and no line said why. Corrected the same day: the
+  guess that the attach refused (`NotThisSegment`, no output head beside the segment) was wrong — nothing was loaded
+  or attached at all. The worker still held the previous arm's layers 0-18 and served 0-9 from them (#449, no 27B load
+  in the arm's log), and a range served that way dropped every guesser. A first segment served from a longer one now
+  keeps its guessers (FUTURE_WORK #528). So this arm measured an UNGUESSED 0-9 split (7.1 tok/s code, 3.1 prose, the
+  code on the reply store's help), not the block drafter.
 - **Every later repeat is inflated**: the live node guesses from its owner's earlier replies (#337,
   `SWARMLLM_FLOW_COPY_STORE`), and each arm asked the same two prompts twice — the guess-head arm's code went 1.9 → 7.7
   tok/s on the repeat. Only each arm's first reply of a prompt is clean.
 
 What it does say: the default rule holds — a tree checked through processor layers on the far end costs more than it
 keeps. What it does not: whether the block drafter, attached, lifts the split past the whole copy. A clean re-test needs
-the reply store off (`SWARMLLM_FLOW_COPY_STORE=0`), a different prompt for every ask, and the drafter's attach seen in the
-log first.
+the reply store off (`SWARMLLM_FLOW_COPY_STORE=0`), a different prompt for every ask, the model's worker unloaded
+between arms (or each arm in its own node start), and the drafter's attach seen in the log first.
 
 ## Sources
 

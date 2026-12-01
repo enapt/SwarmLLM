@@ -70,6 +70,128 @@ fn a_view_runs_its_layers_of_the_loaded_copy() {
     );
 }
 
+/// A guess head beside a split's first segment, of placeholder weights — the
+/// tests ask where it sits, never what it guesses.
+fn placeholder_guess_head(hidden: usize) -> super::super::mtp::MtpHead {
+    use super::super::{Activation, FfnVariant, Mlp, Qwen35AttnWeights};
+    use super::common::{make_qmatmul, make_rms_norm_dim};
+    let d = Device::Cpu;
+    let q = |i, o| make_qmatmul(i, o, &d);
+    let n = || make_rms_norm_dim(hidden, &d);
+    let empty = Tensor::zeros((1, 1), candle_core::DType::F32, &d).unwrap();
+    super::super::mtp::MtpHead {
+        eh_proj: q(2 * hidden, hidden),
+        enorm: n(),
+        hnorm: n(),
+        head_norm: n(),
+        attn: Qwen35AttnWeights {
+            wq_gate: q(hidden, 2 * hidden),
+            wk: q(hidden, hidden),
+            wv: q(hidden, hidden),
+            wo: q(hidden, hidden),
+            q_norm: n(),
+            k_norm: n(),
+            n_head: 1,
+            n_kv_head: 1,
+            head_dim: hidden,
+            cos: empty.clone(),
+            sin: empty,
+            rope_dim: hidden,
+        },
+        ffn: FfnVariant::Dense(Mlp {
+            ffn_gate: None,
+            ffn_down: q(hidden, hidden),
+            ffn_up: q(hidden, hidden),
+            activation: Activation::SiLU,
+        }),
+        attention_norm: n(),
+        post_attention_norm: n(),
+        hot: None,
+        trunk_norm: Some(n()),
+        device: d,
+    }
+}
+
+/// A split's first segment with both guessers beside it, as the shard loader
+/// and `attach_block_drafter` leave one: its own layers `[0..4)` of a 6-layer
+/// model, the borrowed output head, the guess head reading the last layer.
+fn first_segment_with_guessers(hidden: usize) -> crate::inference::split::SplitModel {
+    let mut first = make_test_split_model(4, hidden);
+    assert_eq!((first.layer_start, first.total_layers), (0, 6));
+    first.drafter_head = Some(super::common::make_qmatmul(hidden, 32, &Device::Cpu));
+    first.drafter_head_bytes = 1 << 20;
+    first.mtp = Some(placeholder_guess_head(hidden));
+    first.mtp_card_bytes = 1 << 20;
+    first.block_drafter = Some(std::sync::Arc::new(
+        super::super::block_drafter::BlockDrafter::placeholder(hidden, vec![1, 3, 5]),
+    ));
+    first.block_drafter_state = swarmllm_types::BlockDrafterState::Attached;
+    first
+}
+
+/// A first segment served from a longer one loaded here runs with ITS guess
+/// head and block drafter — the same ones, nothing loaded again — so a split
+/// planned short of what this computer loaded still guesses. On 2026-12-01 a
+/// 27B's `[0..9)` served from `[0..18)` guessed nothing and said nothing
+/// (`docs/plans/faster_than_local.md` § 17). A run from a later layer has no
+/// guessers to run, and is given none.
+#[test]
+fn a_first_segment_served_from_a_longer_one_keeps_its_guessers() {
+    let hidden = 64;
+    let first = first_segment_with_guessers(hidden);
+    assert_eq!(
+        first.split_head_reads_layer(),
+        Some(5),
+        "the fixture's head"
+    );
+
+    let view = first.view_of(0, 2).expect("a run inside the loaded range");
+    assert_eq!(view.split_head_reads_layer(), Some(5), "the guess head");
+    assert!(
+        std::sync::Arc::ptr_eq(
+            view.block_drafter.as_ref().expect("the block drafter"),
+            first.block_drafter.as_ref().unwrap()
+        ),
+        "the same drafter, not a second"
+    );
+    assert!(view.drafter_head.is_some(), "the head they read through");
+    assert_eq!(
+        view.block_drafter_state(),
+        swarmllm_types::BlockDrafterState::Attached
+    );
+    assert!(!first.guessers_a_view_drops(0));
+    // Counted once, with the instance that loaded them.
+    assert_eq!(
+        (view.drafter_head_bytes, view.mtp_card_bytes),
+        (0, 0),
+        "a view charges nothing"
+    );
+    assert_eq!(view.guessers_card_bytes(), 0);
+
+    let later = first.view_of(1, 3).unwrap();
+    assert!(later.mtp.is_none() && later.block_drafter.is_none());
+    assert!(later.drafter_head.is_none());
+    assert!(
+        !first.guessers_a_view_drops(1),
+        "nothing to drop from layer 1"
+    );
+}
+
+/// A WHOLE model's guess head reads its trunk through the model's own output
+/// norm, which a view short of the end does not carry: such a view runs
+/// without guessers, and the worker says so (`guessers_a_view_drops`).
+#[test]
+fn a_first_segment_cut_from_a_whole_model_says_it_guesses_nothing() {
+    let hidden = 64;
+    let mut whole = first_segment_with_guessers(hidden);
+    whole.total_layers = 4;
+    whole.output = whole.drafter_head.take();
+    whole.mtp.as_mut().unwrap().trunk_norm = None;
+    let view = whole.view_of(0, 2).unwrap();
+    assert!(view.mtp.is_none() && view.block_drafter.is_none());
+    assert!(whole.guessers_a_view_drops(0));
+}
+
 /// What a view is never made of: the range itself, a range reaching outside
 /// it, an empty one — and a model whose layers read each other's caches,
 /// which runs only whole.

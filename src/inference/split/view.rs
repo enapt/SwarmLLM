@@ -121,6 +121,22 @@ impl SplitModel {
             .is_some_and(|v| now.saturating_duration_since(v.used_at) < VIEW_BUSY_FOR)
     }
 
+    /// Does a view of this loaded instance from layer `start` share its
+    /// guessers ([`Self::view_of`])? Only where this instance is a split's
+    /// first segment — the model's first layer, no output head of its own —
+    /// and the view starts there too.
+    pub(crate) fn guessers_a_view_shares(&self, start: usize) -> bool {
+        start == 0 && self.layer_start == 0 && self.output.is_none() && self.viewed_from.is_none()
+    }
+
+    /// Does this loaded instance hold a guesser a view from layer `start`
+    /// would run without ([`Self::guessers_a_view_shares`])?
+    pub(crate) fn guessers_a_view_drops(&self, start: usize) -> bool {
+        !self.guessers_a_view_shares(start)
+            && start == 0
+            && (self.mtp.is_some() || self.block_drafter.is_some())
+    }
+
     /// Set when this view was last used (tests).
     #[cfg(test)]
     pub(crate) fn set_view_used_at(&mut self, at: std::time::Instant) {
@@ -148,9 +164,25 @@ impl SplitModel {
     /// tensor parallelism (`tp_size == 1`).
     ///
     /// What a view does NOT share: the KV cache (its own key), the decode
-    /// graphs, the masks, the reply's counters — and no guess head, block
-    /// drafter or stand-in prior, each of which belongs to a whole model or to
-    /// a first segment loaded beside the head's part.
+    /// graphs, the masks, the reply's counters, and the stand-in prior.
+    ///
+    /// Its guessers — the guess head, the block drafter and the output head
+    /// they borrow — it shares only where the loaded instance is a split's
+    /// first segment and the view starts at its first layer
+    /// ([`Self::guessers_a_view_shares`]): the shape the loader built them for
+    /// (#425 (a), #428), with the rows they read from layers past the view
+    /// coming from the peers that run them, as past the instance. Without
+    /// that, a 27B's `[0..18)` served `[0..9)` with no guesser and no line
+    /// saying why — one token a round trip (2026-12-01,
+    /// `docs/plans/faster_than_local.md` § 17). Beside a WHOLE model the guess
+    /// head reads its trunk through the model's own norm, which a view short
+    /// of the end does not carry; there the view guesses nothing
+    /// (FUTURE_WORK #528). Prior art: llama.cpp's DFlash and Gemma 4
+    /// assistant drafters reference the target's head and token table through
+    /// `ctx_other` instead of loading copies, each context keeping only its
+    /// own memory (`src/models/dflash.cpp` :166-170, `llama-context.cpp`
+    /// :144-158, read 2026-12-01) — here a clone of reference-counted weights,
+    /// and each reply's caches its own (`BlockCache`, `MtpCache`).
     pub(crate) fn view_of(&self, start: usize, end: usize) -> Option<SplitModel> {
         if !serves_inside((self.layer_start, self.layer_end), (start, end)) {
             return None;
@@ -165,6 +197,7 @@ impl SplitModel {
         }
         let starts_model = start == 0;
         let ends_model = end == self.total_layers;
+        let guessers = self.guessers_a_view_shares(start);
         let from = start - self.layer_start;
         let to = end - self.layer_start;
         let layer_devices = if self.layer_devices.is_empty() {
@@ -187,13 +220,19 @@ impl SplitModel {
             } else {
                 None
             },
-            mtp: None,
-            block_drafter: None,
-            block_drafter_state: swarmllm_types::BlockDrafterState::Unknown,
-            drafter_head: None,
+            // The same guessers, weights and all; their memory is counted
+            // once, with the instance (`guessers_card_bytes`).
+            mtp: self.mtp.clone().filter(|_| guessers),
+            block_drafter: self.block_drafter.clone().filter(|_| guessers),
+            block_drafter_state: if guessers {
+                self.block_drafter_state
+            } else {
+                swarmllm_types::BlockDrafterState::Unknown
+            },
+            drafter_head: self.drafter_head.clone().filter(|_| guessers),
             drafter_head_bytes: 0,
             mtp_card_bytes: 0,
-            drafter_hot: None,
+            drafter_hot: self.drafter_hot.clone().filter(|_| guessers),
             plain_steps: Default::default(),
             masks: None,
             image_spans: Vec::new(),

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #528**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #529**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -4976,6 +4976,26 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 (placement by distance, #192), `docs/plans/faster_than_local.md` (the ranked list),
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
+
+#### #528 — A split's first segment cut from a model loaded WHOLE here guesses nothing
+`P3` · inference · **OPEN** — 2026-12-01 · seen: the 27B two-computer test's arm D (`docs/plans/faster_than_local.md` § 17)
+
+A worker serves a run inside a range it loaded from that range's weights (#449, `SplitModel::view_of`). Until
+2026-12-01 every view dropped the guess head and the block drafter, so a first segment served from a longer one ran
+one token a round trip and logged nothing: arm D planned `[0..9)` of the 27B, the worker still held arm H's
+`[0..18)`, and no load, attach or refusal line was written — read at the time as the block drafter refusing to
+attach. Fixed for a view of a split's FIRST SEGMENT from its first layer (`SplitModel::guessers_a_view_shares`):
+the view shares the guess head, the drafter (an `Arc`) and the borrowed output head, charged once with the loaded
+instance (`guessers_card_bytes` is 0 for a view). Test `a_first_segment_served_from_a_longer_one_keeps_its_guessers`.
+
+**Left:** a view `[0..b)` of a model loaded WHOLE here still runs without guessers. Beside a whole model the guess
+head reads its trunk through the model's `output_norm` (`MtpHead::trunk_norm` is `None`; `mtp_hidden_from` reads
+`self.norm`), which a view short of the end does not carry, on the head's device (a mixture-of-experts head can sit
+in system memory). The worker now says so (`DIAG: this run of layers guesses nothing`, `guessers_a_view_drops`).
+To build: a view from a whole instance takes `drafter_head = output.clone()`, `suppressed_logits`, and a guess
+head whose `trunk_norm` is the instance's norm on the head's device. First count how often it happens: grep the
+DIAG line on a node whose card holds a whole model while splits ask it for a first segment (the asker-off ring,
+#492, makes this node the head of other computers' splits).
 
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run

@@ -53,7 +53,9 @@ pub struct SplitModel {
     pub(super) mtp: Option<super::mtp::MtpHead>,
     /// A block drafter beside the whole model (#428), attached after the
     /// load from the model's directory (`SplitModel::attach_block_drafter`).
-    pub(super) block_drafter: Option<super::block_drafter::BlockDrafter>,
+    /// Shared, weights and all, with a view of a first segment from its
+    /// first layer (`SplitModel::view_of`): its caches are each reply's own.
+    pub(super) block_drafter: Option<std::sync::Arc<super::block_drafter::BlockDrafter>>,
     /// What [`Self::attach_block_drafter`] made of the drafter: attached, or
     /// why not (`Unknown` until it is asked).
     pub(super) block_drafter_state: swarmllm_types::BlockDrafterState,
@@ -356,8 +358,11 @@ impl SplitModel {
     /// it after a load (`WorkerMsg::CardBeside`) and its charge follows (#481
     /// (5)): Qwen3.8-27B's first range kept a 994 MB head on an 8 GB card that
     /// its 4,732 MB charge never counted (2026-11-19). 0 on the processor and
-    /// for a view.
+    /// for a view, whose guessers are the loaded instance's (`view_of`).
     pub(crate) fn guessers_card_bytes(&self) -> u64 {
+        if self.viewed_from().is_some() {
+            return 0;
+        }
         let mtp = self
             .mtp
             .as_ref()

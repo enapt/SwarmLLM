@@ -121,7 +121,11 @@ pub(crate) fn alphabet_past(vocabulary: &[String], hot: usize) -> Vec<u32> {
         .collect()
 }
 
-/// The head, loaded only where the segment ends the model.
+/// The head, loaded only where the segment ends the model — or beside a
+/// split's first segment (`trunk_norm`), which a view of that segment from its
+/// first layer shares (`SplitModel::view_of`): a clone is the same weights, and
+/// its cache is each reply's own ([`MtpCache`]).
+#[derive(Clone)]
 pub(crate) struct MtpHead {
     pub(super) eh_proj: QMatMul,
     pub(super) enorm: RmsNorm,

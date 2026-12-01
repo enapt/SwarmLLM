@@ -1099,9 +1099,25 @@ fn serve_from_a_loaded_copy(
         model = %model_id,
         layers = format!("[{layer_start}..{layer_end})"),
         from_resident = format!("[{}..{})", root.0, root.1),
+        guess_head = view.split_head_reads_layer().is_some(),
+        block_drafter = view.block_drafter().is_some(),
         "model-worker: serving a run of layers from the copy already loaded — \
          nothing read from disk"
     );
+    // A first segment with no guesser and no word why read as a guesser
+    // refusing to attach (2026-12-01, faster_than_local.md § 17).
+    if models
+        .get(&(root.0, root.1, 0, 1))
+        .is_some_and(|m| m.guessers_a_view_drops(layer_start))
+    {
+        tracing::info!(
+            model = %model_id,
+            layers = format!("[{layer_start}..{layer_end})"),
+            from_resident = format!("[{}..{})", root.0, root.1),
+            "DIAG: this run of layers guesses nothing — the guess head and block \
+             drafter loaded beside the whole model stay with it (#528)"
+        );
+    }
     models.insert(key, view);
     Ok(true)
 }

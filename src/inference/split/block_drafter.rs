@@ -959,6 +959,51 @@ impl BlockDrafter {
         })
     }
 
+    /// A drafter with no layers reading `target_layers` of a `hidden`-wide
+    /// model on the processor — for tests that ask where one sits, never
+    /// what it guesses.
+    #[cfg(test)]
+    pub(crate) fn placeholder(hidden: usize, target_layers: Vec<usize>) -> Self {
+        let quantized = |rows: usize, cols: usize| {
+            let w = Tensor::zeros((rows, cols), candle_core::DType::F32, &Device::Cpu).unwrap();
+            let q = candle_core::quantized::QTensor::quantize(
+                &w,
+                candle_core::quantized::GgmlDType::F32,
+            )
+            .unwrap();
+            QMatMul::from_qtensor(q).unwrap()
+        };
+        let norm = || {
+            let w = Tensor::ones((hidden,), candle_core::DType::F32, &Device::Cpu).unwrap();
+            let q = candle_core::quantized::QTensor::quantize(
+                &w,
+                candle_core::quantized::GgmlDType::F32,
+            )
+            .unwrap();
+            RmsNorm::from_qtensor(q, 1e-6).unwrap()
+        };
+        let empty = Tensor::zeros((1, 1), candle_core::DType::F32, &Device::Cpu).unwrap();
+        Self {
+            fc: quantized(hidden, target_layers.len() * hidden),
+            hidden_norm: norm(),
+            layers: Vec::new(),
+            norm: norm(),
+            target_layers,
+            block_size: 16,
+            mask_token: 0,
+            n_head: 1,
+            n_kv_head: 1,
+            head_dim: hidden,
+            cos: empty.clone(),
+            sin: empty,
+            window: None,
+            rule: AttentionRule::BothWays,
+            selector: None,
+            device: Device::Cpu,
+            bytes: 0,
+        }
+    }
+
     /// The target layers (absolute) a forward keeps for the drafter.
     pub(crate) fn target_layers(&self) -> &[usize] {
         &self.target_layers
@@ -1660,6 +1705,16 @@ impl SplitModel {
             None
         };
         if let Some(refused) = refused {
+            // A drafter file here that a first segment cannot read: the part
+            // holding the output head is not held here whole (`shards`), so
+            // nothing would say why no block was ever guessed.
+            if refused == BlockDrafterState::NotThisSegment && path.is_file() {
+                tracing::info!(
+                    layers = format!("[{}..{})", self.layer_start, self.layer_end),
+                    "block drafter not attached: the model's output head is not held here \
+                     whole beside this first segment"
+                );
+            }
             self.drop_drafter_head();
             return refused;
         }
@@ -1781,7 +1836,7 @@ impl SplitModel {
             "block drafter (#428)"
         );
         if fits {
-            self.block_drafter = Some(drafter);
+            self.block_drafter = Some(std::sync::Arc::new(drafter));
             self.drafter_hot = hot.map(|(rows, _)| rows);
             if in_system_memory {
                 BlockDrafterState::AttachedInSystemMemory
@@ -1905,7 +1960,7 @@ impl SplitModel {
     }
 
     pub(crate) fn block_drafter(&self) -> Option<&BlockDrafter> {
-        self.block_drafter.as_ref()
+        self.block_drafter.as_deref()
     }
 }
 
