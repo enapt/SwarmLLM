@@ -718,8 +718,15 @@ impl PipelineExecutor {
                             self.chaining_disabled = true;
                         }
                         // Its rounds guess nothing: the next replies on this
-                        // run take the n-gram loop for a while.
-                        if recurrent && super::dsd_flow::failed_flow_hold_on() {
+                        // run take the n-gram loop for a while — unless the
+                        // client left (`a_failed_flow_holds_its_run`).
+                        if recurrent
+                            && super::dsd_flow::failed_flow_hold_on()
+                            && super::dsd_flow::a_failed_flow_holds_its_run(
+                                &failed.error,
+                                self.request.is_cancelled(),
+                            )
+                        {
                             super::dsd_flow::note_recurrent_flow_failed(
                                 super::dsd_flow::run_key(self),
                                 std::time::Instant::now(),

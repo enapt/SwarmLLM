@@ -7406,7 +7406,9 @@ From the rules file (moved 2026-11-29):
   `run_key` (model + machines in order) for `FAILED_FLOW_HOLDS` (600 s), then one reply flows again (a circuit breaker's
   reset timeout). Prior art: llama.cpp's server sizes a draft to its slot's room (`get_n_draft_max`); sizing the flow to the
   room is #530. Test `a_failed_recurrent_flow_holds_its_runs_next_replies_off_the_flow` (red with the gate's read off).
-  A/B `SWARMLLM_FAILED_FLOW_HOLD=0`.
+  A/B `SWARMLLM_FAILED_FLOW_HOLD=0`. A reply its client stopped holds nothing (`a_failed_flow_holds_its_run`: the
+  cancel ends the awaited forward with `request_abandoned`, which the take-over accepts; pre-release review 12-01;
+  test `a_flow_its_client_stopped_holds_nothing`).
 
 ## A flowing split is cut where its flows balanced (2026-11-27, #504)
 

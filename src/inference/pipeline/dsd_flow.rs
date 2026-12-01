@@ -858,6 +858,8 @@ fn failed_flows() -> &'static FailedFlows {
 /// ("half-open"); here the timeout ends the hold and the next reply flows
 /// again. `block_draft::REFUSAL_HOLDS` holds a refused guesser the same way.
 /// `SWARMLLM_FAILED_FLOW_HOLD=0` flows every reply (the A/B).
+/// Only a flow that failed on its own account is noted
+/// ([`a_failed_flow_holds_its_run`]).
 pub(super) fn note_recurrent_flow_failed(key: String, now: std::time::Instant) {
     let mut store = failed_flows().lock().unwrap_or_else(|e| e.into_inner());
     if store.len() >= GUARDS_KEPT_MOST && !store.contains_key(&key) {
@@ -977,6 +979,19 @@ pub(super) fn rounds_may_finish(e: &SwarmError) -> bool {
             | SwarmError::ServiceUnavailable(_)
             | SwarmError::LocalMemoryUnavailable(_)
     )
+}
+
+/// Does a flow that failed with `error` hold its run off the flow
+/// ([`note_recurrent_flow_failed`])? Not where the client left: a cancel that
+/// lands while a forward is awaited ends the wait with
+/// [`crate::inference::cancel::request_abandoned`], a `ServiceUnavailable`
+/// that [`rounds_may_finish`] accepts, and a reply stopped by its client would
+/// otherwise keep every reply on its run off the flow for ten minutes
+/// (pre-release review, 2026-12-01). A circuit breaker trips on the callee's
+/// failures, never the caller's own abandonment — the reason
+/// `failure_is_penalty_worthy` exempts the same marker.
+pub(super) fn a_failed_flow_holds_its_run(error: &SwarmError, cancelled: bool) -> bool {
+    !cancelled && !crate::inference::cancel::is_request_abandoned(error)
 }
 
 /// A flow that failed, and where the reply stands in every segment's cache.
@@ -3562,6 +3577,29 @@ mod tests {
         let key = run_key(&exec);
         assert!(recurrent_flow_failed_lately(&key, t0 + Duration::from_secs(1)).is_some());
         assert!(recurrent_flow_failed_lately(&key, t0 + FAILED_FLOW_HOLDS).is_none());
+    }
+
+    /// A flow its client stopped holds nothing (pre-release review,
+    /// 2026-12-01): a cancel ends the awaited forward with the abandoned
+    /// marker, which `rounds_may_finish` takes over like a refusal, and one
+    /// stopped reply would have kept its run off the flow for ten minutes.
+    #[test]
+    fn a_flow_its_client_stopped_holds_nothing() {
+        let room = SwarmError::LocalMemoryUnavailable("no room for the flow's rows".into());
+        assert!(rounds_may_finish(&room) && a_failed_flow_holds_its_run(&room, false));
+        let left = crate::inference::cancel::request_abandoned();
+        assert!(
+            rounds_may_finish(&left),
+            "fixture: the abandoned marker reaches the take-over arm"
+        );
+        assert!(
+            !a_failed_flow_holds_its_run(&left, false),
+            "the wait noticed the cancel before the flag was read"
+        );
+        assert!(
+            !a_failed_flow_holds_its_run(&room, true),
+            "a cancelled request's failure is its client's, whatever the error"
+        );
     }
 
     #[test]
