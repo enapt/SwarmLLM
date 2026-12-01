@@ -1359,7 +1359,7 @@ router's hand-off was right; no planner change follows. A 27B at the 20-30 tok/s
 leave the head room for its drafter, which this fleet does not have (the plan's item 2, card-cover-first, waits for
 three or more remote cards). Raw: `~/swarmllm-gate/deep/ring27/runs.jsonl`, client `scratchpad/ring27.py`.
 
-## 17. A 27B split over two computers, trees allowed over a far segment partly on its processor: not settled (2026-12-01)
+## 17. A 27B split over two computers, its far segment partly on a processor: as fast as the whole copy, not faster (2026-12-01)
 
 The question after § 16: with only this laptop and Australia, can the 27B's split guess its way past the whole copy if
 trees are allowed even though Australia's share keeps some layers on its processor (`SWARMLLM_DRAFT_TREES=1`; by default
@@ -1388,6 +1388,48 @@ What it does say: the default rule holds — a tree checked through processor la
 keeps. What it does not: whether the block drafter, attached, lifts the split past the whole copy. A clean re-test needs
 the reply store off (`SWARMLLM_FLOW_COPY_STORE=0`), a different prompt for every ask, the model's worker unloaded
 between arms (or each arm in its own node start), and the drafter's attach seen in the log first.
+
+**The clean re-test (`~/swarmllm-gate/split27c_1201/`, same day) measured the 0.8B's flow, not the block drafter.**
+It ran on a fresh node start. Layers 0-9 loaded as themselves with the guess head kept and the block drafter attached
+(2,270 MB, 325 MB of the budget left beside it). It used six different prompts and the reply store was off. The split
+wrote 2.79-2.84 tok/s on every reply, code and prose alike. The whole copy on Australia in the same sitting wrote
+code 7.0-8.3 and prose 5.3-6.1. Read in the log, not guessed:
+
+- **The block drafter never guessed.** It is driven only by the plan's one-check loop (`ngram_only_spec`). A
+  recurrent target with an engine drafter on hand goes to the DSD flow instead (`DrafterUse::OnlyInAFlow`), and the
+  0.8B drafted every reply. The block drafter's 2.27 GB only took this card's room.
+- **The flow died for room at both ends within its first 1.5 s, on every reply.** Here, 107 MB of the conversation
+  was in use and a flowing forward claimed 96 MB more against a budget of 139 MB. Australia refused with 233 MB in
+  use against 395 MB. A flowing forward keeps every row's inputs at each recurrent layer until the tree settles
+  (`SsmState::bytes_a_flowing_forward_may_add`, ~80 KB a row a layer on the 27B), plus the walk's state pair. Twelve
+  forwards of ~16 rows went out before the first answer came back.
+- **A recurrent target outside a flow writes one token a round trip.** That is the rounds' take-over
+  (`rounds_may_finish`, stage 5 of `recurrent_flow.md`, never exercised on a link until now): 159 one-position
+  rounds at ~350 ms, which is 2.8 tok/s. That is below the unguessed split (3.1-3.7).
+
+So the bar was not judged a third time. The block drafter's arm is the same route with the flow off
+(`SWARMLLM_RECURRENT_FLOW=0`, which leaves the one-check loop with the block drafter and guess head):
+`split27d_1201/`.
+
+**The block drafter's arm (`split27d_1201/`, 07:33-08:12Z): the split equals the whole copy, and the bar is not met.**
+The run was a fresh start, a fresh 0-9 load with the drafter attached and no view, six new prompts, and the whole
+copy timed in the same sitting. On every reply the block drafter guessed (`block_rounds` 9-54 and `block_kept`
+16-119 a reply; trees on prose) and the guess head joined in (`split_head_rounds` up to 60). Results in tok/s:
+
+| | code | prose |
+|---|---|---|
+| split, layers 0-9 here | 6.29 / 10.28 / 7.96 | 5.41 / 4.62 / 5.25 |
+| whole copy on Australia | 6.25 / 10.12 / 10.77 | 5.10 / 4.47 / 5.41 |
+
+Split prose is ~1.0x the whole copy's, against a bar of 1.5x. **Verdict: with only these two computers, the 27B split
+is as fast as Australia's whole copy and no faster.** It takes 9 of the 64 layers off Australia's processor and card
+(the per-node load the swarm is built to spread), but a reply goes no faster. A round checks through the 55 layers Australia
+still runs, 12 of them on its processor, which is the same bound the whole copy has. What would lift it is a far end
+with every layer on a card, or more cards in the chain (§ 9's 14B over US cards). This laptop's 8 GB card cannot take
+the processor share.
+
+The failed flow's 2.8 tok/s against this loop's 4.6-10.3 on the same route is what #529 fixes: a recurrent flow that
+failed holds its run's next replies off the flow for 10 minutes. The flow fitting a tight split's room is #530.
 
 ## Sources
 

@@ -717,6 +717,18 @@ impl PipelineExecutor {
                         if chained {
                             self.chaining_disabled = true;
                         }
+                        // Its rounds guess nothing: the next replies on this
+                        // run take the n-gram loop for a while.
+                        if recurrent && super::dsd_flow::failed_flow_hold_on() {
+                            super::dsd_flow::note_recurrent_flow_failed(
+                                super::dsd_flow::run_key(self),
+                                std::time::Instant::now(),
+                            );
+                            tracing::info!(
+                                %request_id,
+                                "DSD: this recurrent model's flow failed on this run — its next replies take the n-gram loop for 10 minutes"
+                            );
+                        }
                         last_token = *generated.last().expect("the prompt pass's token");
                         current_pos = prompt_token_count + generated.len() - 1;
                         expected_kv_len = take_over.kv_len;

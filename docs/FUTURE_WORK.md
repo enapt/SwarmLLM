@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #529**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #531**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -6908,6 +6908,32 @@ cannot tell an earlier attempt's range from a second range of this one without t
    review (LOW): a cancel arriving while a cold model loads can be followed by the pass's `note_forward_sent`,
    re-arming the hold — now bounded by (4) too once the coordinator is gone, and the dispatcher aborts the handler.
 
+#### #530 — A recurrent model's flow asks for more room than a tight split has, and fails instead of fitting it
+`P2` · perf-split · **OPEN** — 2026-12-01 · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
+
+A flowing forward claims room for every row it keeps at each recurrent layer until the tree settles
+(`SsmState::bytes_a_flowing_forward_may_add`: ~80 KB a row a layer on the 27B), plus the walk's state pair. With 12
+forwards of ~16 rows out before the first answer, the 27B split over this laptop (layers 0-9) and Australia (9-64)
+was refused at both ends within 1.5 s on every reply. Here 107 MB were in use and 96 MB more were claimed against
+139; Australia had 233 in use against 395. A failed flow finishes in rounds, which for a recurrent target guess
+nothing (2.8 tok/s), and since #529 the run's next replies take the n-gram loop (4.6-10.3 tok/s on the same route).
+The flow itself is still lost wherever the room is tight. On the 9B with room it was 1.9-3.0x the loop.
+
+Two causes, two levers:
+- **The flow's window is sized for the link, never the room.** `FlowGuard` narrows on queueing delay (LEDBAT++), and
+  a memory refusal ends the flow outright. llama.cpp's server sizes each draft to what its slot has left
+  (`server-context.cpp`, `get_n_draft_max`). The equivalent here: a refusal (or room a peer reports up front, beside
+  `PromptAdmissionAsk`'s answer, behind a feature bit) cuts the live budget the rows are kept for. Check first
+  whether the pair or the rows dominate the claim. If the pair is claimed whole on a forward that lets the last
+  one go (`bytes_a_flow_lets_go_as_it_begins`), the claim overstates, and narrowing rows would not help.
+- **A guesser beside a recurrent target's first segment takes the room its flow needs.** The block drafter (2,270 MB)
+  attached beside layers 0-9 under vLLM's one-conversation rule (`fits_beside_one_conversation`), and that left the
+  flow 139 MB. A recurrent target with an engine drafter goes to the flow, where the block drafter never guesses
+  (gotcha #1219). For such a target, the rule should count a flowing forward's claim, or the plan should choose one
+  of the two guessers.
+
+Measure on the same route (`~/swarmllm-gate/split27c_1201/` against `split27d_1201/`) before and after either lever.
+
 ### Model families and platforms
 
 #### #404 — IQ/TQ quantizations, split uploads and files in a repo folder cannot be hosted
@@ -9302,7 +9328,21 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-01** (#528)
+**Closed 2026-12-01** (#529, #528)
+- #529 — `P2` — **A recurrent model's split whose flow did not fit wrote one token a round trip on every reply — FIXED.**
+  A recurrent target (Qwen 3.5 family) guesses only in a flow, and a failed flow finishes in rounds that guess nothing
+  (`rounds_may_finish`, `drafting_off`). On a run where the flow did not fit, every reply flowed, failed within ~1.5 s
+  and went a token a round trip. The 27B over this laptop (layers 0-9) and Australia wrote 2.79-2.84 tok/s on six
+  replies (`~/swarmllm-gate/split27c_1201/`): each flow was refused for room at both ends (#530). The same route through
+  the n-gram loop, with the block drafter and guess head guessing beside layers 0-9 (`split27d_1201/`,
+  `SWARMLLM_RECURRENT_FLOW=0`, six other prompts), wrote code at 6.29 / 10.28 / 7.96 tok/s and prose at 5.41 / 4.62 /
+  5.25. Fix: a recurrent flow that failed on a run (`dsd_flow::run_key`: the model and the machines in order)
+  holds that run's next replies off the flow for 10 minutes (`note_recurrent_flow_failed`, read by the one gate
+  `why_a_recurrent_flow_may_not_start`). They take the n-gram loop, then one reply flows again. Prior art: llama.cpp's
+  server sizes a draft to the room its slot has left (`get_n_draft_max`) and never fails a reply for room; a flow
+  learns its peers' room only from a refusal, so this is the coarse form: the circuit breaker (Nygard, *Release It!*)
+  with a reset timeout, as `block_draft::REFUSAL_HOLDS` holds a refused guesser. The flow fitting its room is #530.
+  A/B `SWARMLLM_FAILED_FLOW_HOLD=0`. Test `a_failed_recurrent_flow_holds_its_runs_next_replies_off_the_flow`.
 - #528 — `P3` — **A split's first segment served from a range already loaded here ran without its guessers — FIXED.** A worker serves a run inside a range it loaded from that range's weights (#449, `SplitModel::view_of`), and every such view dropped the guess head and the block drafter, so the split ran one token a round trip and logged nothing. Seen in the 27B two-computer test's arm D (`docs/plans/faster_than_local.md` § 17): `[0..9)` was served from the previous arm's `[0..18)` with no load line, read at the time as the drafter refusing to attach (gotcha #1218). A view from the model's first layer now shares the loaded instance's guessers (`SplitModel::guessers_a_view_shares`): a first segment's as they are (the drafter an `Arc`, the borrowed head a clone), a WHOLE model's with its own head as the borrowed one and a copy of its output norm, on the guess head's device, as the head's trunk norm (`view_guess_head`, `RmsNorm::on_device`) — the case a cards-first plan makes of a card/processor whole copy cut to its card layers. Charged once, with the instance (`guessers_card_bytes` is 0 for a view). A view that still lacks one logs `DIAG: this run of layers runs without a guesser the copy it is cut from holds` (`guessers_left_behind`). Tests `a_first_segment_served_from_a_longer_one_keeps_its_guessers`, `a_first_segment_cut_from_a_whole_model_guesses_through_its_head` (the first red with the sharing switched off). Prior art: llama.cpp's DFlash drafter references the target's head and table through `ctx_other`, never a copy.
 
 **Closed 2026-11-30** (#526, #525, #524, #523, #522, #521)

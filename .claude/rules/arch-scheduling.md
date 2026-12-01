@@ -347,7 +347,7 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 ## A tree flows where trees are checked from the start (2026-10-22, #134 (b))
 
-**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). Read a far computer's own time only through `dsd_flow::believed_served_ms`. A recurrent target guesses only in a flow (`dsd_flow::flows_with_the_walk`).
+**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). Read a far computer's own time only through `dsd_flow::believed_served_ms`. A recurrent target guesses only in a flow (`dsd_flow::flows_with_the_walk`); a flow of one that FAILED holds its run (`dsd_flow::run_key`) off the flow for 10 min (`note_recurrent_flow_failed`, read only by `why_a_recurrent_flow_may_not_start`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529).
 
 → `docs/invariants/scheduling.md` § "A tree that flows" (On the REAL link: the knob sweep and the drafter table)
 

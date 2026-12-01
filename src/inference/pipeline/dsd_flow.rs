@@ -806,6 +806,89 @@ fn keep_guard(key: String, guard: GuardAt, now: std::time::Instant) {
     store.insert(key, (guard, now));
 }
 
+/// The run a reply's flow goes over — the model (a row's bytes) and the
+/// machines in order: what a guard is kept for ([`kept_guard`]) and what a
+/// failed recurrent flow holds off ([`note_recurrent_flow_failed`]).
+pub(super) fn run_key(exec: &PipelineExecutor) -> String {
+    format!(
+        "{}|{}",
+        exec.request.model_id.0,
+        exec.assignment
+            .segments
+            .iter()
+            .map(|s| s.node_id.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+/// How long a recurrent model's failed flow keeps its run's replies in the
+/// n-gram loop: LEDBAT's base window, as a guard is kept ([`GUARD_KEPT_FOR`]),
+/// and as long as `block_draft`'s refusal hold.
+const FAILED_FLOW_HOLDS: std::time::Duration = GUARD_KEPT_FOR;
+
+type FailedFlows = std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>;
+
+fn failed_flows() -> &'static FailedFlows {
+    static STORE: OnceLock<FailedFlows> = OnceLock::new();
+    STORE.get_or_init(Default::default)
+}
+
+/// A recurrent model's flow over the run `key` failed at `now` — the peers or
+/// this node answered it with a refusal (`rounds_may_finish`): its replies take
+/// the n-gram loop for [`FAILED_FLOW_HOLDS`] ([`recurrent_flow_failed_lately`]).
+///
+/// Outside a flow a recurrent target's rounds guess nothing — a token a round
+/// trip (`dsd.rs`, `drafting_off`) — and every reply on a run whose flow does
+/// not fit flowed, failed and finished so: the 27B over this laptop and
+/// Australia (2026-12-01, `docs/plans/faster_than_local.md` § 17) wrote
+/// 2.8 tok/s on six replies, each flow refused for room at both ends within
+/// 1.5 s (here 107 MB in use and 96 more claimed against 139; Australia 233
+/// against 395), where the n-gram loop — its n-grams, and the block drafter
+/// or guess head beside the first segment where one is attached — guesses
+/// every round.
+///
+/// Prior art: llama.cpp's server sizes each draft to the room its slot has
+/// left (`server-context.cpp`, `get_n_draft_max`: `n_ctx` less the prompt) —
+/// it drafts less, down to none, and never fails a reply for room. A flow
+/// cannot learn its peers' room before it starts, so a refusal is the first
+/// word of it, and the coarse form of the same answer is to stop asking for
+/// the room: the circuit breaker (Nygard, *Release It!*, 2007) — a call that
+/// failed is not made again until a reset timeout, then tried once
+/// ("half-open"); here the timeout ends the hold and the next reply flows
+/// again. `block_draft::REFUSAL_HOLDS` holds a refused guesser the same way.
+/// `SWARMLLM_FAILED_FLOW_HOLD=0` flows every reply (the A/B).
+pub(super) fn note_recurrent_flow_failed(key: String, now: std::time::Instant) {
+    let mut store = failed_flows().lock().unwrap_or_else(|e| e.into_inner());
+    if store.len() >= GUARDS_KEPT_MOST && !store.contains_key(&key) {
+        store.clear();
+    }
+    store.insert(key, now);
+}
+
+/// How long ago a recurrent flow over `key` failed, while that still holds
+/// its replies off the flow ([`note_recurrent_flow_failed`]).
+fn recurrent_flow_failed_lately(key: &str, now: std::time::Instant) -> Option<std::time::Duration> {
+    failed_flows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .map(|at| now.saturating_duration_since(*at))
+        .filter(|ago| *ago < FAILED_FLOW_HOLDS)
+}
+
+/// Whether a failed recurrent flow holds its run's replies off the flow: ON
+/// unless `SWARMLLM_FAILED_FLOW_HOLD=0` (or `off` / `false`). Read once.
+pub(super) fn failed_flow_hold_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_FAILED_FLOW_HOLD").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
 /// Forwards out at once. 12: in the schedule model at 425 ms (each forward
 /// its own read at the far end, a full window growing on into the next) 8 gave
 /// 9.30 tok/s, 12 gave 9.81, no limit 9.86. A serving node holds up to
@@ -1313,6 +1396,16 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
     if !flow_requested() {
         return Some("trees that flow are off (SWARMLLM_TREE_FLOW=0)".into());
     }
+    if let Some(ago) = failed_flow_hold_on()
+        .then(|| recurrent_flow_failed_lately(&run_key(exec), std::time::Instant::now()))
+        .flatten()
+    {
+        return Some(format!(
+            "a flow on this run failed {} s ago — the n-gram loop runs its replies until {} s",
+            ago.as_secs(),
+            FAILED_FLOW_HOLDS.as_secs()
+        ));
+    }
     if !super::tree_check_possible(state, segments, swarmllm_types::node::features::DRAFT_TREES) {
         return Some("a peer segment does not check trees, or the tail does not walk".into());
     }
@@ -1649,18 +1742,8 @@ impl PipelineExecutor {
             .last()
             .expect("a reply holds its first token before any check");
         let chained = shape.chained();
-        // The guard is the run's link's: the model (a row's bytes) and the
-        // machines in order.
-        let guard_key = format!(
-            "{}|{}",
-            self.request.model_id.0,
-            self.assignment
-                .segments
-                .iter()
-                .map(|s| s.node_id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        // The guard is the run's link's.
+        let guard_key = run_key(self);
         let guard = FlowGuard::new(
             rows_a_level(),
             live_most(),
@@ -3398,6 +3481,88 @@ fn median_of(values: &[f32]) -> f32 {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// An executor for `model` over this node alone — what the gate keys by.
+    fn executor_for(
+        state: std::sync::Arc<crate::daemon::SharedState>,
+        model: &str,
+    ) -> PipelineExecutor {
+        use crate::types::{
+            ChatMessage, InferenceRequest, ModelId, NetworkCommand, PipelineAssignment,
+            PipelineSegment, PriorityTier, Role, SamplingParams, ShardId,
+        };
+        let request = InferenceRequest {
+            id: uuid::Uuid::new_v4(),
+            model_id: ModelId(model.into()),
+            messages: vec![ChatMessage {
+                role: Role::User,
+                content: "hello".into(),
+                images: vec![],
+                tool: Default::default(),
+            }],
+            sampling_params: SamplingParams::default(),
+            stream: false,
+            requester: state.identity.node_id().clone(),
+            priority: PriorityTier::Silver,
+            created_at: chrono::Utc::now(),
+            session_id: None,
+            lora_adapter: None,
+            tools: None,
+            template_vars: None,
+            cancel: None,
+            route_override: None,
+            continuation: None,
+            keep: Default::default(),
+            requested_by: Default::default(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel::<NetworkCommand>(8);
+        let assignment = PipelineAssignment {
+            request_id: request.id,
+            segments: vec![PipelineSegment {
+                node_id: state.identity.node_id().clone(),
+                shard_id: ShardId {
+                    model_id: ModelId(model.into()),
+                    index: 0,
+                },
+                layer_range: (0, 1),
+            }],
+            standbys: vec![],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        PipelineExecutor::new(state, tx, request, assignment)
+    }
+
+    /// A recurrent model's flow that failed on a run keeps that run's next
+    /// replies off the flow — the gate every reply asks before its first
+    /// token refuses it, naming the failure — for [`FAILED_FLOW_HOLDS`], then
+    /// lets one flow again; another run is not held. The 27B over two
+    /// computers (2026-12-01) flowed, failed and went a token a round trip on
+    /// every reply.
+    #[tokio::test]
+    async fn a_failed_recurrent_flow_holds_its_runs_next_replies_off_the_flow() {
+        let state = crate::inference::pipeline::tests::make_test_state();
+        let exec = executor_for(state.clone(), "held-run-model");
+        let other = executor_for(state, "another-run-model");
+        let held = || why_a_recurrent_flow_may_not_start(&exec).unwrap_or_default();
+        assert!(!held().contains("failed"), "nothing failed yet: {}", held());
+
+        let t0 = Instant::now();
+        note_recurrent_flow_failed(run_key(&exec), t0);
+        assert!(held().contains("a flow on this run failed"), "{}", held());
+        assert!(!recurrent_flow_may_start(&exec));
+        assert!(
+            !why_a_recurrent_flow_may_not_start(&other)
+                .unwrap_or_default()
+                .contains("failed"),
+            "another run flows as before"
+        );
+
+        // The reset timeout: the hold ends and the next reply flows again.
+        let key = run_key(&exec);
+        assert!(recurrent_flow_failed_lately(&key, t0 + Duration::from_secs(1)).is_some());
+        assert!(recurrent_flow_failed_lately(&key, t0 + FAILED_FLOW_HOLDS).is_none());
+    }
 
     #[test]
     fn a_row_the_far_left_undrawn_is_never_read_as_a_word() {

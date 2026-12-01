@@ -7399,6 +7399,14 @@ From the rules file (moved 2026-11-29):
 - **A RECURRENT target (Qwen 3.5) guesses ONLY in a flow** (`docs/plans/recurrent_flow.md` stage 4): `dsd_flow::flows_with_the_walk` is the one answer; `recurrent_flow_may_start` is asked before any token (refused → the n-gram loop); `flow_possible`'s `with_the_walk` needs `features::RECURRENT_FLOW` of every peer; the drafter's use is **`engine_drafter::DrafterUse::for_target`** — the ONE answer the reply, the planner's room, the download pass and `note_split_wanting_a_drafter` read (`OnlyInAFlow` for a recurrent target, `None` with its flow off) — and it must guess on a card (`guesses_on_a_card`); every flowing forward names `walk_on_the_forward`; outside a flow, a token a round; a peer's memory refusal is finished in rounds (`rounds_may_finish`).
 - ON since stage 5 measured it (9B TH↔AU: prose 1.86×, code 3.4×); A/B `SWARMLLM_RECURRENT_FLOW=0`.
 - A/B `SWARMLLM_TREE_FLOW=0`; knobs `SWARMLLM_FLOW_ROWS` / `_SIDE_ROWS` (rows a level kept for chains off the trunk, `split::side_rows_a_level`, default 0; measured null 2026-11-28: prose ±2%, code −4%) / `_LEVELS` / `_LIVE` / `_WINDOW` / `_DEPTH` (a call grows a later level only while its last is likely to be reached, `split::FlowStep::depth_floor`; off, measured null 2026-11-23); ⛔ never the drafter's call beside this node's layers while they are two processes on one card (gotcha #759; re-measured 2026-11-23, #228: 14.3 → 8.9 tok/s); faults `SWARMLLM_FAULT_SLOW_TURNS=<from>:<count>:<ms>`, `SWARMLLM_FAULT_FLOW_FAIL=<n>`, `SWARMLLM_FAULT_DRAFT_DELAY_MS=<ms>`.
+- **A failed flow of a recurrent target holds its run off the flow** (#529, 2026-12-01): its rounds guess nothing, so on a run
+  whose flow does not fit, every reply flowed, failed within ~1.5 s and went a token a round trip. The 27B over this laptop
+  (0-9) and Australia wrote 2.79-2.84 tok/s (`~/swarmllm-gate/split27c_1201/`); the same route through the n-gram loop with
+  the block drafter and guess head wrote 4.6-10.3 (`split27d_1201/`). `dsd_flow::note_recurrent_flow_failed` keys the hold by
+  `run_key` (model + machines in order) for `FAILED_FLOW_HOLDS` (600 s), then one reply flows again (a circuit breaker's
+  reset timeout). Prior art: llama.cpp's server sizes a draft to its slot's room (`get_n_draft_max`); sizing the flow to the
+  room is #530. Test `a_failed_recurrent_flow_holds_its_runs_next_replies_off_the_flow` (red with the gate's read off).
+  A/B `SWARMLLM_FAILED_FLOW_HOLD=0`.
 
 ## A flowing split is cut where its flows balanced (2026-11-27, #504)
 
