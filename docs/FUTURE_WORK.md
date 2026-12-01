@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #527**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #528**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -9152,7 +9152,7 @@ appears. Listed so sweeps and future sessions do not re-file them; the reasoning
 archive under the named heading. Reopen one only with the evidence its line names.
 
 **Engine and speed**
-- **#528 — keeping a sampled split's guess that loses a near-tie** (2026-12-01, killed by its own test). At a
+- **#527 — keeping a sampled split's guess that loses a near-tie** (2026-12-01, killed by its own test). At a
   temperature of 0.7 the far end draws each row with the coupled noise, and a guess that loses that draw by a hair
   costs the same round trip as a wild one. Prior art: Medusa-2's typical acceptance, Judge Decoding (ICLR 2025),
   fuzzy speculative decoding (2025) — all lossy; ours would bound each token's distortion at e^δ by keeping a guess
