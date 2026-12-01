@@ -9340,7 +9340,11 @@ grep `^| N |`).
   `AutoShardManager::owner_choice_holds` ("Keep on this computer" never lapses; the advertised room reads `owner_chose` whole,
   #389 (a)). Prior art: macOS "Optimize Mac Storage", Windows Storage Sense, Android auto-archive. Test
   `scoring::fetch_what_prune_keeps::a_lapsed_owners_fetch_keeps_no_more_copies_than_any_other_model` (red with the bare
-  pin). Evidence: `docs/invariants/memory.md` § "An owner's fetch lapses after a week unused".
+  pin). Evidence: `docs/invariants/memory.md` § "An owner's fetch lapses after a week unused". **Live check (12-01
+  08:47-09:07Z, the fixed CUDA build as this project's node, `~/swarmllm-gate/prune531_1201/out/`)**: within six minutes
+  prune gave back Qwen3.5-9B (5 parts, 3 holders each) and a stray 2-of-33-part copy nobody ran for a week, 99,851 →
+  94,774 MB, and the room fetched Qwen2.5-14B ×7 and Qwen3-30B-A3B ×3 parts (held 173 → 179); parts kept by a pin
+  101 → 94. Shipped in v0.3.323.
 - #529 — `P2` — **A recurrent model's split whose flow did not fit wrote one token a round trip on every reply — FIXED.**
   A recurrent target (Qwen 3.5 family) guesses only in a flow, and a failed flow finishes in rounds that guess nothing
   (`rounds_may_finish`, `drafting_off`). On a run where the flow did not fit, every reply flowed, failed within ~1.5 s

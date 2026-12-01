@@ -1644,6 +1644,10 @@ least recently opened iCloud downloads when space is needed and never one set "K
 Sense offers 1, 14, 30 or 60 days. Test `scoring::fetch_what_prune_keeps::a_lapsed_owners_fetch_keeps_no_more_copies_than_any_other_model`
 (a fourth copy of a part of a model a holder served yesterday, fetched here and not run for 8 days, goes
 at pressure 0.9; red with the bare pin read back, 2026-12-01).
+Live (2026-12-01 08:47-09:07Z, the fixed build as this project's node): six minutes in, prune gave back the
+two models whose download had lapsed — Qwen3.5-9B whole (three other holders of each part) and a stray copy
+nobody ran — 5.1 GB, and the download pass filled it with the parts it had been refused (Qwen2.5-14B ×7,
+Qwen3-30B-A3B ×3); the parts kept by a pin fell 101 → 94. The models run within the week stayed.
 
 #### "Stop keeping it for me" hands a model to the use rule; Remove stays "never again" (2026-11-19)
 
