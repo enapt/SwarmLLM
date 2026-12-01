@@ -5502,7 +5502,10 @@ the 27B from `tier27_1130` the evening before, the 14B split from the README's `
 swarm … room for about 43 of its 48 layers"): its only holders were two processor computers, the Mac mini (room for
 13-14 of 48) and a Belgian one (30 of 48); no card held any of it (11-18: AU ran it whole at 29.5-30.3). Below the
 20 tok/s line now: the 27B, the 70B, and the 30B-A3B at Q4 when no card holds it — v0.3.322's card runs by use
-(#506) are the change that should put it back on cards; read the same table after its deploy.
+(#506) are the change that should put it back on cards; read the same table after its deploy. **After the deploy (05:44Z, every listed peer on v0.3.322):** AU lists the 30B-A3B Q4_K_M
+as hosted, and the same ask now answers — split AU (RTX 3060) ↔ a Belgian processor computer, 4.7 tok/s of code (first
+token 59 s cold, 2.9 s warm; `~/swarmllm-gate/tiers30_1201`). Usable, not yet at the line: 11-18 AU ran it whole at
+29.5-30.3. The 27B whole on AU on v0.3.322: code 8.8-9.5, prose 5.5-5.8 (`split27_1201`).
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218

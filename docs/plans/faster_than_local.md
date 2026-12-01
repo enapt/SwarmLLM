@@ -1359,6 +1359,33 @@ router's hand-off was right; no planner change follows. A 27B at the 20-30 tok/s
 leave the head room for its drafter, which this fleet does not have (the plan's item 2, card-cover-first, waits for
 three or more remote cards). Raw: `~/swarmllm-gate/deep/ring27/runs.jsonl`, client `scratchpad/ring27.py`.
 
+## 17. A 27B split over two computers, trees allowed over a far segment partly on its processor: not settled (2026-12-01)
+
+The question after § 16: with only this laptop and Australia, can the 27B's split guess its way past the whole copy if
+trees are allowed even though Australia's share keeps some layers on its processor (`SWARMLLM_DRAFT_TREES=1`; by default
+a tree needs every segment on a card)? Decided before running: a split's prose must reach 1.5x the whole copy's. Live
+node on the released v0.3.322 in every arm, Australia on v0.3.322, one request at a time, 160 tokens, greedy, thinking
+off (`~/swarmllm-gate/split27_1201/`, `split27b_1201/`). The whole copy on Australia read 8.8-9.5 tok/s of code and
+5.5-5.8 of prose (v0.3.321 the evening before: 7.7-8.2 and 4.8), so the bar was ~8.5.
+
+- **This laptop holding layers 0-21** (Australia 21-64: 31 on its card, 12 on its processor): 3.6-3.7 tok/s of code
+  and prose — but neither guesser attached. 696 MB were left on this 8 GB card; the block drafter needs 3.3 GB and the
+  guess head 994 MB. One token a round trip.
+- **Layers 0-18, the guess head on this card** (395 MB left): the tree flowed for six tokens, then ran out of room for
+  the conversation's cache ("255 MB of KV cache already in use, budget 395 MB") and finished in tree rounds at 1.9 tok/s
+  — half the split without guessing, as each round checked ~16 rows through Australia's processor layers.
+- **Layers 0-9, room for the block drafter**: neither guesser attached and no line says why (the drafter file is here,
+  1.96 GB; the attach returns `NotThisSegment` without a log when the output head is not beside the segment — not yet
+  confirmed as the cause).
+- **Every later repeat is inflated**: the live node guesses from its owner's earlier replies (#337,
+  `SWARMLLM_FLOW_COPY_STORE`), and each arm asked the same two prompts twice — the guess-head arm's code went 1.9 → 7.7
+  tok/s on the repeat. Only each arm's first reply of a prompt is clean.
+
+What it does say: the default rule holds — a tree checked through processor layers on the far end costs more than it
+keeps. What it does not: whether the block drafter, attached, lifts the split past the whole copy. A clean re-test needs
+the reply store off (`SWARMLLM_FLOW_COPY_STORE=0`), a different prompt for every ask, and the drafter's attach seen in the
+log first.
+
 ## Sources
 
 Petals 2312.08361 · Pope et al. 2211.05102 · StagFormer 2501.15665 · Layer
