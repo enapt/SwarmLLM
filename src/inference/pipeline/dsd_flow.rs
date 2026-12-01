@@ -4555,6 +4555,27 @@ mod tests {
         assert_eq!(room_cut(&key, at_least + ROOM_CUT_KEPT_FOR), None);
     }
 
+    /// #535: a recurrent flow STARTS at the least (32 live rows), so a refusal
+    /// there is the hold's at once; one widened by `SWARMLLM_FLOW_LIVE` still
+    /// halves. A dense flow keeps 128.
+    #[test]
+    fn a_recurrent_flow_starts_at_the_least_and_a_widened_one_still_halves() {
+        assert_eq!(live_by_default(true), LIVE_LEAST);
+        assert_eq!(live_by_default(false), 128);
+        let now = std::time::Instant::now();
+        let key = "a_recurrent_flow_starts_at_the_least|aa,bb".to_string();
+        assert_eq!(
+            note_flow_refused_for_room(key.clone(), LIVE_LEAST, true, now),
+            None,
+            "at its default a recurrent run has nothing to halve"
+        );
+        let widened = "a_recurrent_flow_widened|aa,bb".to_string();
+        assert_eq!(
+            note_flow_refused_for_room(widened, 128, true, now),
+            Some(64)
+        );
+    }
+
     /// The refusal a flow is narrowed for is read off its writer's phrase, on
     /// this node (`LocalMemoryUnavailable`) and once a peer's crossed the wire;
     /// its knock-on refusal, a stream out of order, is not one, nor the phrase

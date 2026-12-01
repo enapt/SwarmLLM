@@ -9437,6 +9437,10 @@ grep `^| N |`).
   it held (dense since #510) — now `truncate_request_to_local`. Residuals it named: while the walks are parted the
   far keeps the rows under the requester's walk unanswered until the rebase; and a second rebase before any forward
   on the new tree leaves `SentBefore` at the old base, so the first draws are not reused (older than #535, dense too).
+  The pre-release review (sonnet, 12-02) confirmed no defect; it named one more residual: a padded row, and a row
+  computed past a skipped one, follows the anchor, so a recurrent far keeps its inputs until the walk passes it — up
+  to `LIVE_ROWS_WIDTH` such rows a forward that the 32-row budget does not count. Settled by a far's store length
+  against the guard's `live` on the 27B, once a far runs this release.
 
 **Closed 2026-12-01** (#534, #532, #533, #531, #529, #528)
 - #534 — `P1` — **A full computer gave its planned part of one model to make room for its planned part of another, then

@@ -6485,7 +6485,11 @@ round costs one per check.
   the walk's checkpoint again, so its forward grows with the rows kept ahead. Swept 12-01 (Qwen3.5-4B, netns rig at 150 ms): 32 wrote replies
   in 8.4-9.1 / 4.8-5.6 s with the far all on its card against 128's 9.9-11.2 / 5.6-7.2 and 16's 10.1-10.7 / 7.0-7.2
   (the walk starved on the round trip), and 11.8-12.2 / 7.2 with 3 far layers on its processor against 128's
-  14.9-17.5 / 9.8-14.9 (far forward 0.6-1.4 s) and 16's 10.9-13.6 / 8.7-9.7.
+  14.9-17.5 / 9.8-14.9 (far forward 0.6-1.4 s) and 16's 10.9-13.6 / 8.7-9.7. On the REAL link (12-02
+  20:19-20:24Z, `~/swarmllm-gate/deep/fr/real_link_rf9b_1202/`: Qwen3.5 9B, parts 0-4 here with the 2B guessing, 5-9 and
+  the head on Australia's card on v0.3.323, ~133 ms, ABBA, 160 tokens): 32 and 128 wrote alike — prose 16.5-17.9 /
+  17.7-17.8 tok/s, code 26.5-28.2 / 26.1-30.9, the far's forward 19-22 ms, so the link bound — and at 32 the far
+  answered 1,294-1,957 rows a reply against 1,604-2,880: the same speed for about a third less of its work.
 - **A far end all on its processor draws no tree** (`dsd_tree::trees_wanted_given`: every segment on a card), even
   skipping dead rows: on the same rig with the far all on its processor (12-02, `flow530_1201/pL*`), flows that
   skipped (13-61% of the rows sent run, the far's forward still 0.6-2.2 s median) wrote 28.0-28.4 / 24.1-26.1 s at 32
