@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #535**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #536**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -6941,7 +6941,11 @@ With #529's hold the n-gram loop wrote 3.7-6.3.
 decides only at `LIVE_LEAST`. The least is kept past the hold, so a held run comes back at it. And a stale answer
 refused for room fails the flow at once; it was dropped, and the flow ran on 18 s to fail on its knock-on, "the stream
 arrived out of order". A/B `SWARMLLM_FLOW_ROOM_CUT=0`; evidence in `docs/invariants/scheduling.md` § "A tree that flows".
-Prior art: RFC 5681 § 3.1 (halve what is in flight on a loss); llama.cpp's `get_n_draft_max`.
+Prior art: RFC 5681 § 3.1 (halve what is in flight on a loss); llama.cpp's `get_n_draft_max`. **Since #535 (12-02) a
+recurrent flow STARTS at 32 live rows** (`dsd_flow::live_by_default`, faster on the rig with the far on a card and on a
+far split card/processor), so its rows claim a quarter of what they did at 128 and the cut acts only where
+`SWARMLLM_FLOW_LIVE` widens it; a refusal at 32 holds the run as before. What still binds a tight far is the states half
+below.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
@@ -6975,6 +6979,18 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
 - **Fewer copies.** The candidate that costs no layer: a flowing layer can hold the tree's start, two cut starts, the
   anchor and the state before it, and the rollback copy's old pair (`SsmState::flow_begun`, `qwen35::FlowRows`). On
   the 27B a state is 3.3 MB, and two copies fewer over Australia's ~23 card layers is ~150 MB of its 381 MB budget.
+  **Mapped 12-01 (read of `qwen35.rs` / `layers/mod.rs`):** distinct pairs are at most 6, usually 4-5 — start A
+  (`FlowRows::starts[0]`, which `current` points at), start B (pushed by `rebase_onto` from `before_anchor`), the
+  anchor, `before_anchor`, and the rollback copy's old anchor and old `before_anchor` (`flow_begun`, only when the walk
+  moved two or more rows). The claim (`SsmState::bytes_a_flowing_forward_may_add`) charges two new pairs less what the
+  last rollback copy lets go (`bytes_a_flow_lets_go_as_it_begins`), so it matches the steady state; the rows store,
+  not the pairs, was every rig refusal's claim. Ranked: (1) where the walk's row is not on the tree's first chain,
+  `state_at` never returns `before_anchor` and `rebase_onto` refuses (`line_is_chain`), so `advance_to` could replay
+  all `reach` rows into the anchor at once and share the old pair: one pair less, and one less in the next rollback
+  copy, but only on off-chain walks, so the peak is unchanged; (2) start A is read only by a failed flow's cut —
+  kept in host memory (copied out at a rebase, outside any capture; back through `SsmState::follow` on a cut) it
+  frees one pair for every flow, ~76 MB over 23 layers of the 27B; (3) let start A go once every segment has
+  answered the new base (`settled_base`) — the same saving, but a message on the wire.
 - **A guesser beside a recurrent target's first segment takes the room its flow needs.** The block drafter (2,270 MB)
   attached beside layers 0-9 under vLLM's one-conversation rule (`fits_beside_one_conversation`). That left the flow
   119-139 MB here, refused in arm C, never in arm D. A recurrent target with an engine drafter goes to the flow,
@@ -9387,6 +9403,35 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-02** (#535)
+- #535 — `P1` — **A Qwen 3.5-family flow's far end computed every row it was sent, most of them already dead — FIXED.**
+  #510's far-end skip (dense models, +28-31% on the real link) was off wherever the flow carried the walk: every
+  recurrent target — Qwen 3.5 / 3.6 / 3.8 and Ornith, among the most-asked models. Measured 12-01
+  (`~/swarmllm-gate/flow530_1201/`, Qwen3.5-4B over the netns rig at 150 ms, the 0.8B drafter on this card): 75-92%
+  of the rows the far computed were already off its walk when it served them, on its processor (4 threads, forward
+  median 2.3-7.1 s at 32-128 rows a forward) and with 3 of its layers on its processor (0.6-0.7 s). Now the DeltaNet
+  layers read the rows run as their own tree and keep their checkpoint at the walk's row among them
+  (`ServeRows::local_walk`: a row computed AND sound — where the walks parted, the deepest such row on the walk's
+  path; never a row run past a skipped one, whose state read the wrong line). No new feature bit: a far of v0.3.323
+  or before runs such a flow whole whatever it is asked, and answers every row. **Measured 12-02** (`~/swarmllm-gate/flow530_1201/kL*`: Qwen3.5-4B over the netns rig at 150 ms, the 0.8B drafter on this card, the far end with 3 of its layers on its processor, 32 live rows, two 96-token replies an arm, arms alternating): skipping, the far ran 17-23% of the rows it was sent (522-853 of 670-1,026 not drawn; no walk parted, no flow failed or refused), its forward's median 87-143 ms against 258-314, and the replies took 9.3-11.4 / 5.9 s against 11.8-12.7 / 7.1-7.7 (16.3-19.7 tok/s while flowing against 11.1-15.6). Every text parts from the first unskipped arm where the second unskipped arm parts from it too (q1 at character 190, q2 at 358): near-equal words the run without the skip writes both ways.
+  **And a recurrent flow keeps 32 live rows ahead of the walk, not 128** (`dsd_flow::live_by_default`): its far end
+  reads each new row's line from the walk's checkpoint again, so its forward grows with the rows kept ahead, which
+  dense flows (where 128 was measured) never pay. Swept on the same rig, two 96-token replies an arm, two arms each:
+  the far all on its card 8.4-9.1 / 4.8-5.6 s at 32, 9.9-11.2 / 5.6-7.2 at 128, 10.1-10.7 / 7.0-7.2 at 16 (the walk
+  waited 5 s a reply on the round trip); 3 far layers on its processor 11.8-12.2 / 7.2 at 32, 14.9-17.5 / 9.8-14.9 at
+  128 (far forward 0.6-1.4 s), 10.9-13.6 / 8.7-9.7 at 16. All on its processor no width beat the n-gram loop (16 /
+  32 / 64 / 128 rows: 30-36 / 40-53 / 62-89 / 64-90 s against 24-26), and the loop is that plan's default already (a
+  processor far end draws no tree, `dsd_tree::trees_wanted_given`). Prior art: #510 (ours); FlowSpec (arXiv
+  2507.02620) prunes a pipelined tree as verification moves on; STree (arXiv 2505.14969) and SGLang start each tree
+  node from its parent's state — so a row past a skipped one is never a checkpoint. Tests:
+  `draft_tree::tests::a_walk_goes_to_its_deepest_row_computed_on_its_own_path`,
+  `qwen35::tests::a_far_that_skips_rows_writes_each_sound_row_as_its_line_alone` — both red with the soundness
+  dropped or the walk passed untranslated. The Fable review (12-02) found no checkpoint path wrong and one position
+  translated twice: a refused capture put a skipping far's forward back through `truncate_request_to`, cutting a row
+  it held (dense since #510) — now `truncate_request_to_local`. Residuals it named: while the walks are parted the
+  far keeps the rows under the requester's walk unanswered until the rebase; and a second rebase before any forward
+  on the new tree leaves `SentBefore` at the old base, so the first draws are not reused (older than #535, dense too).
 
 **Closed 2026-12-01** (#534, #532, #533, #531, #529, #528)
 - #534 — `P1` — **A full computer gave its planned part of one model to make room for its planned part of another, then

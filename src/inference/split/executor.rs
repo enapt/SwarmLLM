@@ -1954,8 +1954,10 @@ impl SplitModel {
         drop(staged_tree);
         // Refused: nothing the capture recorded will run, but the forward
         // still moved each layer's cache length on by one on the host. Put it
-        // back, then take the step the ordinary way.
-        kv_cache_store.truncate_request_to(&self.kv_model_key, request_id, index_pos)?;
+        // back, then take the step the ordinary way. `index_pos` is this
+        // cache's own position (a far that skips rows runs from past only the
+        // rows it ran, #510/#535): cut there, never translated again.
+        kv_cache_store.truncate_request_to_local(&self.kv_model_key, request_id, index_pos)?;
         let began = graph.begin_step(&device, shape);
         let (out, caught) = self.forward_inner_body(
             &input,

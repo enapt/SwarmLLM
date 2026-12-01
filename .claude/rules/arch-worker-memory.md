@@ -87,7 +87,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 ## A far end that skips rows holds only those it ran (2026-11-28, #510)
 
-**`KvCacheStore::local_position`** is the ONE translation of a requester's position into a cache that skips dead rows (`draft_tree::LiveRows`); any new position check reads it. `NOT_DRAWN` is never a word at the requester. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
+**`KvCacheStore::local_position`** is the ONE translation of a requester's position into a cache that skips dead rows (`draft_tree::LiveRows`); any new position check reads it, and a position already the cache's own is cut with `truncate_request_to_local`, never translated twice. **`ServeRows::local_walk`** is the ONE translation of its walk row for recurrent layers (#535): a row computed AND sound, never one run past a skipped row. `NOT_DRAWN` is never a word at the requester. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
 
 → `docs/invariants/memory.md` § "A far end that skips rows holds only those it ran"
 

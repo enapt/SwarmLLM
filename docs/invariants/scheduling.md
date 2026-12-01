@@ -6480,7 +6480,12 @@ round costs one per check.
 - **The window**: 12 forwards out for one peer, 8 through a chain (a hop remembers 16 of a
   stream's forwards on the rule that a coordinator keeps half that out). A serving node holds 16
   of one stream (`MAX_STREAM_CHUNKS_HERE`).
-- **Live rows ≤ 128** (`SWARMLLM_FLOW_LIVE`): the walk's row and those under it.
+- **Live rows ≤ 128** (`SWARMLLM_FLOW_LIVE`): the walk's row and those under it — **32 where the flow carries
+  the walk** (a recurrent target, `dsd_flow::live_by_default`, #535): its far end reads each new row's line from
+  the walk's checkpoint again, so its forward grows with the rows kept ahead. Swept 12-01 (Qwen3.5-4B, netns rig at 150 ms): 32 wrote replies
+  in 8.4-9.1 / 4.8-5.6 s with the far all on its card against 128's 9.9-11.2 / 5.6-7.2 and 16's 10.1-10.7 / 7.0-7.2
+  (the walk starved on the round trip), and 11.8-12.2 / 7.2 with 3 far layers on its processor against 128's
+  14.9-17.5 / 9.8-14.9 (far forward 0.6-1.4 s) and 16's 10.9-13.6 / 8.7-9.7.
 - **Gated** on `features::DRAFT_TREE_FLOW` (bit 31) for every peer of the run, beside
   `DRAFT_TREES`; off with `SWARMLLM_TREE_FLOW=0` (the tree rounds), on by default wherever trees
   are checked from the start (`dsd_tree::trees_wanted`).

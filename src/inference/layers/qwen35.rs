@@ -6040,6 +6040,136 @@ mod tests {
         );
     }
 
+    /// A far end that skips rows (#535): the layer reads only the rows a far
+    /// ran (`draft_tree::LiveRows::plan`) as their own tree, its checkpoint at
+    /// the walk's row among them (`ServeRows::local_walk`), and every row it
+    /// ran SOUND — after every row on its line — writes what its line read
+    /// alone writes, 0.0 apart. A row run past a skipped one (padding) is never
+    /// answered and not compared. Two walks: along the far's draws, then onto
+    /// a row the far ran but left (the requester drew it another way); and
+    /// onto a row the far skipped, which keeps the checkpoint on its path.
+    #[test]
+    fn a_far_that_skips_rows_writes_each_sound_row_as_its_line_alone() {
+        use crate::inference::draft_tree::{DraftTree, LiveRows};
+        use std::collections::BTreeSet;
+        let device = Device::Cpu;
+        let w = weights_of(&device, true);
+        let pool = exact(Tensor::randn(0f32, 1.0, (1, 64, 8), &device).unwrap(), 8.0);
+        // The requester's tree from position 3, (parent, token) a row: 1 and
+        // 2 follow 0; 3 follows 1, 4 follows 2, 5 follows 3, 6 follows 1, 7
+        // follows 3; 8 follows 5, 9 follows 6, 10 follows 8; 11 follows 7.
+        let rows: [(Option<u16>, u32); 12] = [
+            (None, 100),
+            (Some(0), 101),
+            (Some(0), 102),
+            (Some(1), 103),
+            (Some(2), 104),
+            (Some(3), 105),
+            (Some(1), 106),
+            (Some(3), 107),
+            (Some(5), 108),
+            (Some(6), 109),
+            (Some(8), 110),
+            (Some(7), 111),
+        ];
+        // The far's draw at each row (1: no row's token). Its walk goes
+        // 0 → 1 → 3 → 5 → 8 → 10; rows 2, 4, 6, 9 are off it.
+        let far_draw = |row: usize| [101, 103, 1, 105, 1, 108, 1, 111, 110, 1, 1, 1][row];
+        let line = |row: usize| {
+            let mut line = vec![row];
+            while let Some(p) = rows[*line.last().unwrap()].0 {
+                line.push(usize::from(p));
+            }
+            line.reverse();
+            line
+        };
+        let alone = |line: &[usize]| {
+            let mut s = None;
+            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut s, 0)
+                .unwrap();
+            let x: Vec<Tensor> = line
+                .iter()
+                .map(|&r| pool.narrow(1, 3 + r, 1).unwrap())
+                .collect();
+            let out = w
+                .forward_deltanet(&Tensor::cat(&x, 1).unwrap(), &mut s, 3)
+                .unwrap();
+            out.narrow(1, line.len() - 1, 1).unwrap()
+        };
+        // One sequence of far forwards: (rows, the requester's walk), each
+        // planned with a shape of four. Returns the rows compared and the
+        // layer's checkpoint row (among the rows run) after the last.
+        let far = |forwards: &[(std::ops::Range<usize>, usize)]| {
+            let mut state = None;
+            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut state, 0)
+                .unwrap();
+            let (mut held, mut ran, mut compared) = (None, BTreeSet::new(), Vec::new());
+            for (span, walk) in forwards {
+                let tree =
+                    DraftTree::new(3, rows[..span.end].iter().map(|r| r.0).collect()).unwrap();
+                let tokens: Vec<u32> = rows[..span.end].iter().map(|r| r.1).collect();
+                let plan =
+                    LiveRows::plan(held.take(), &tree, &tokens, *walk, span.len(), 4).unwrap();
+                let run: Vec<usize> = plan.rows.iter().map(|&i| span.start + i).collect();
+                if !run.is_empty() {
+                    let compact = plan.tree.clone().unwrap();
+                    let at = plan.index_pos();
+                    let (positions, visible) = compact.rows_for(at, run.len()).unwrap();
+                    let local = plan.local_walk(*walk).unwrap();
+                    let x: Vec<Tensor> = run
+                        .iter()
+                        .map(|&r| pool.narrow(1, 3 + r, 1).unwrap())
+                        .collect();
+                    // The tree's scope only for the flowing forward: the lines
+                    // read alone below are plain steps.
+                    let out = {
+                        let _flow = super::super::RowPositions::for_tree_walked(
+                            positions,
+                            visible,
+                            Some(local),
+                        );
+                        w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), &mut state, at)
+                            .unwrap()
+                    };
+                    ran.extend(run.iter().copied());
+                    for (i, &row) in run.iter().enumerate() {
+                        if line(row).iter().all(|r| ran.contains(r)) {
+                            assert_eq!(
+                                max_abs_diff(&out.narrow(1, i, 1).unwrap(), &alone(&line(row))),
+                                0.0,
+                                "row {row} (walk {walk}), its line {:?}",
+                                line(row)
+                            );
+                            compared.push(row);
+                        }
+                    }
+                }
+                let draws: Vec<u32> = run.iter().map(|&r| far_draw(r)).collect();
+                held = Some(plan.answer(&draws).unwrap().1);
+            }
+            let anchor = state.as_ref().unwrap().flow.as_ref().unwrap().anchor_row;
+            (ran, compared, anchor)
+        };
+        // Along the far's draws: rows 3 and 5 live of 3-7, padded with 4
+        // (its line all ran: sound) and 7; 6 skipped. Then 8-10 whole, 9 past
+        // the skipped 6. Then the requester's walk at 7, which the far ran but
+        // left: the checkpoint goes there and 11 reads from it.
+        let (ran, compared, anchor) = far(&[(0..3, 0), (3..8, 0), (8..11, 3), (11..12, 7)]);
+        assert!(!ran.contains(&6), "row 6 skipped: {ran:?}");
+        assert_eq!(
+            compared,
+            vec![0, 1, 2, 3, 4, 5, 7, 8, 10, 11],
+            "9 not compared"
+        );
+        assert_eq!(anchor, Some(6), "the checkpoint on row 7, the sixth run");
+        // The walks parted: the requester stands on row 6, which the far
+        // skipped. The checkpoint goes to row 1, on its path, and rows 8 and
+        // 10 (along 1 → 3 → 5) still write their lines.
+        let (_, compared, anchor) = far(&[(0..3, 0), (3..8, 0), (8..11, 6)]);
+        assert_eq!(compared, vec![0, 1, 2, 3, 4, 5, 7, 8, 10]);
+        assert_eq!(anchor, Some(1));
+    }
+
     /// [`flowing_script`] on a card (`docs/plans/recurrent_flow.md` stage 2)
     /// writes what it writes on the processor, every row, anchor and start
     /// within float rounding — the convolution along the tree's lines and the

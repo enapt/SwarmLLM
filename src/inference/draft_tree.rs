@@ -790,6 +790,31 @@ impl ServeRows {
         self.next.from + self.read_before
     }
 
+    /// The requester's walk row `walk` (`LayerForward::flow_walk`) among the
+    /// rows this segment computed (#535): where a recurrent layer's
+    /// checkpoint goes. The walk's row where it is computed and sound — its
+    /// state is the reply's; else the deepest such row on its path, where the
+    /// walks parted (the requester rebases on the "not drawn" it meets). That
+    /// row is never behind the checkpoint: every walk before this one stood on
+    /// the same path, and the sound rows of a path are a run from its start.
+    /// Never a row computed past a skipped one: its state read the wrong
+    /// line. `None` where no row of the path is (none of the tree ran).
+    pub(crate) fn local_walk(&self, walk: usize) -> Option<u32> {
+        let rows = &self.next;
+        let mut at = Some(walk);
+        while let Some(row) = at {
+            if let (Some(Some(slot)), Some(true)) = (rows.local.get(row), rows.sound.get(row)) {
+                return Some(u32::from(*slot));
+            }
+            at = rows
+                .shape
+                .get(row)
+                .and_then(|(parent, _)| parent.map(usize::from))
+                .filter(|&parent| parent < row);
+        }
+        None
+    }
+
     /// The forward's answer — per row, its draw where it goes back,
     /// [`NOT_DRAWN`] elsewhere — from the rows run's draws (`draws[i]` is
     /// `rows[i]`'s), and what to keep. A row drawn before keeps the draw sent
@@ -1519,6 +1544,46 @@ mod tests {
         let (out, after) = none.answer(&[]).unwrap();
         assert_eq!(out, vec![NOT_DRAWN; 4]);
         assert_eq!(after.local_position(107), 103);
+    }
+
+    /// A recurrent layer's checkpoint goes to the walk's row among the rows
+    /// computed (#535): itself where it is computed and sound, else the
+    /// deepest such row on its path — never a row computed past a skipped one.
+    #[test]
+    fn a_walk_goes_to_its_deepest_row_computed_on_its_own_path() {
+        let (tree, tokens) = two_branches();
+        let three = DraftTree::new(100, vec![None, Some(0), Some(0)]).unwrap();
+        let first = LiveRows::plan(None, &three, &tokens[..3], 0, 3, 8).unwrap();
+        assert_eq!(
+            (0..3).map(|w| first.local_walk(w)).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2)],
+            "a forward run whole: every row where it is"
+        );
+        let (_, kept) = first.answer(&[10, 20, 99]).unwrap();
+        // Rows 3 and 5 run (slots 3, 4), 4 and 6 skipped.
+        let second = LiveRows::plan(Some(kept), &tree, &tokens, 0, 4, 2).unwrap();
+        assert_eq!(second.rows, vec![0, 2]);
+        assert_eq!(second.local_walk(3), Some(3));
+        assert_eq!(second.local_walk(5), Some(4));
+        assert_eq!(
+            second.local_walk(6),
+            Some(2),
+            "past two skipped rows: the row they follow"
+        );
+        assert_eq!(second.local_walk(4), Some(2));
+        let (_, kept2) = second.answer(&[30, 7]).unwrap();
+        // The walk stands on the skipped row 6; row 7 follows it and runs
+        // unsound (slot 5), row 8 follows 5 and runs sound (slot 6).
+        let (grown, grown_tokens) = two_branches_grown();
+        let third = LiveRows::plan(Some(kept2), &grown, &grown_tokens, 6, 2, 8).unwrap();
+        assert_eq!(third.rows, vec![0, 1]);
+        assert_eq!(
+            third.local_walk(7),
+            Some(2),
+            "a row computed past a skipped one is never the checkpoint"
+        );
+        assert_eq!(third.local_walk(8), Some(6));
+        assert_eq!(third.local_walk(9), None, "a row past the tree: none");
     }
 
     #[test]

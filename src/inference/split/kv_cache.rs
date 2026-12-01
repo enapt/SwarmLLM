@@ -2524,6 +2524,27 @@ impl KvCacheStore {
         Ok(())
     }
 
+    /// Put a request's cache back to `local_len` positions of ITS OWN — a
+    /// position this cache already holds rows by, never the requester's — and
+    /// leave what it keeps of a flowing tree (`live_rows`) as it is: a forward
+    /// taken back to where it began (a refused capture rerun the ordinary way,
+    /// `SplitModel::forward` with a graph), whose rows `live_rows` never took
+    /// in. [`Self::truncate_request_to`] would translate such a position again
+    /// past the rows this segment skipped (#510) and cut a row it holds (Fable
+    /// review, 2026-12-02).
+    pub fn truncate_request_to_local(
+        &self,
+        model_key: &str,
+        request_id: &str,
+        local_len: usize,
+    ) -> Result<(), crate::error::SwarmError> {
+        let key = Self::cache_key(model_key, request_id);
+        if let Some(mut entry) = self.caches.get_mut(key.as_str()) {
+            entry.truncate_to(local_len)?;
+        }
+        Ok(())
+    }
+
     /// Where the requester's position `pos` sits in this request's cache: the
     /// same, unless this segment skipped rows of a flowing tree (#510) — then
     /// past only the rows it computed. Every check of a forward's position
@@ -3952,6 +3973,53 @@ mod tests {
             "mirror kept a different number of positions than the f32 cache"
         );
         assert!(slot.flash_operands().is_some());
+    }
+
+    /// A far that skipped rows (#510) runs its next forward from past only the
+    /// rows it ran; a refused capture puts that forward back to where it began
+    /// — the cache's OWN position — and keeps the tree map it had. Translated
+    /// again as a requester's position it cut one row this cache holds (Fable
+    /// review, 2026-12-02).
+    #[test]
+    fn a_forward_put_back_cuts_at_this_caches_own_position() {
+        use crate::inference::draft_tree::{DraftTree, LiveRows};
+        let dev = candle_core::Device::Cpu;
+        // Rows 0-2 run whole from position 2, then of 3-6 only 3 and 5:
+        // the map reads 0, 1, 2, 3, skipped, 4, skipped — seven rows held.
+        let three = DraftTree::new(2, vec![None, Some(0), Some(0)]).unwrap();
+        let first = LiveRows::plan(None, &three, &[1, 10, 11], 0, 3, 8).unwrap();
+        let (_, kept) = first.answer(&[10, 20, 99]).unwrap();
+        let tree = DraftTree::new(
+            2,
+            vec![None, Some(0), Some(0), Some(1), Some(2), Some(3), Some(4)],
+        )
+        .unwrap();
+        let second =
+            LiveRows::plan(Some(kept), &tree, &[1, 10, 11, 20, 21, 30, 31], 0, 4, 2).unwrap();
+        assert_eq!(second.rows, vec![0, 2]);
+        let (_, kept) = second.answer(&[30, 7]).unwrap();
+        let held = |store: &KvCacheStore| {
+            let key = KvCacheStore::cache_key("m", "r");
+            let e = store.get_entry(&key).unwrap();
+            let len = e.layers[0].as_ref().unwrap().current_seq_len();
+            (len, e.live_rows.clone())
+        };
+        let store = KvCacheStore::new(std::time::Duration::from_secs(60));
+        {
+            let mut e = store.get_or_create("m", "r", 1);
+            let mut slot = LayerKv::with_capacity(2, 64, 64);
+            // The 7 positions held, then the refused forward's one more.
+            let k = t(&dev, 1, 2, 8, 4);
+            slot.append(&k, &k).unwrap();
+            e.layers[0] = Some(slot);
+            e.live_rows = Some(kept.clone());
+        }
+        store.truncate_request_to_local("m", "r", 7).unwrap();
+        assert_eq!(
+            held(&store),
+            (7, Some(kept)),
+            "back to where the forward began, the map untouched"
+        );
     }
 
     /// A worker refuses a forward that continues a conversation when this

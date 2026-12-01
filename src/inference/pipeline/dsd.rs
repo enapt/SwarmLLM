@@ -726,6 +726,7 @@ impl PipelineExecutor {
                             super::dsd_flow::note_flow_refused_for_room(
                                 super::dsd_flow::run_key(self),
                                 failed.live,
+                                recurrent,
                                 std::time::Instant::now(),
                             )
                         })

@@ -3013,8 +3013,11 @@ async fn handle_forward(
     // drawn" (#510), runs only the rows its own draws leave on the walk — 86-90%
     // of a far's rows were already off it as it served them (TH→AU, the 14B,
     // 2026-11-27) — padded to one captured shape, its cache holding only the
-    // rows it ran (`draft_tree::LiveRows`). Dense layers only: a recurrent
-    // layer keeps its checkpoint at the walk (`flow_walk`).
+    // rows it ran (`draft_tree::LiveRows`). Recurrent layers too (#535): they
+    // read the rows run as their tree, and keep their checkpoint at the walk's
+    // row among them (`ServeRows::local_walk`, below). A far of v0.3.323 or
+    // before runs a recurrent flow whole whatever the requester says, and
+    // answers every row: nothing on the wire changed.
     let live_rows = match draft_tree.as_ref() {
         Some(tree)
             if fwd.rows_may_skip
@@ -3023,7 +3026,6 @@ async fn handle_forward(
                 && is_last
                 && !is_first
                 && tp_meta.is_none()
-                && !model.carries_recurrent_state()
                 && crate::inference::draft_tree::live_rows_on() =>
         {
             Some(
@@ -3050,6 +3052,21 @@ async fn handle_forward(
             (plan.tree.clone(), live, plan.rows.len())
         }
         _ => (draft_tree, input_tensor, input_positions),
+    };
+    // A recurrent layer's checkpoint goes to the walk's row among the rows
+    // this segment ran (#535): the requester's walk names a row of ITS tree,
+    // and the layer numbers only the rows it read. A path none of whose rows
+    // ran is the requester's mistake — the walk only stands on rows drawn
+    // here, or past them.
+    let flow_walk = match (live_rows.as_ref(), flow_walk) {
+        (Some(plan), Some(walk)) if !plan.rows.is_empty() => {
+            Some(plan.local_walk(walk as usize).ok_or_else(|| {
+                SwarmError::Validation(format!(
+                    "a flowing tree's walk on row {walk}, no row of whose path ran here"
+                ))
+            })?)
+        }
+        (_, walk) => walk,
     };
     // Where the rows run from in this cache: the requester's position, but
     // past only the rows this segment ran where it skips (#510).

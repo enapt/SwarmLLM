@@ -168,12 +168,41 @@ fn depth_floor() -> Option<f32> {
 }
 
 /// Live rows (the walk's row and those following it) past which the drafter
-/// is not asked for more: past ~128 a row's chance of lying on the reply's
-/// path is too small to pay for its place (the model: 128 lost nothing
-/// against 1024, 64 lost a fifth). `SWARMLLM_FLOW_LIVE` (16-448).
-fn live_most() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| knob("SWARMLLM_FLOW_LIVE", 128, 16, 448))
+/// is not asked for more. `SWARMLLM_FLOW_LIVE` (16-448) sets every flow's;
+/// else [`live_by_default`].
+fn live_most(with_the_walk: bool) -> u32 {
+    static SET: OnceLock<Option<u32>> = OnceLock::new();
+    SET.get_or_init(|| {
+        std::env::var("SWARMLLM_FLOW_LIVE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(16, 448))
+    })
+    .unwrap_or_else(|| live_by_default(with_the_walk))
+}
+
+/// 128 live rows for a dense flow: past ~128 a row's chance of lying on the
+/// reply's path is too small to pay for its place (the model: 128 lost
+/// nothing against 1024, 64 lost a fifth; 256 and 448 gained nothing on the
+/// real link). [`LIVE_LEAST`] where the flow carries the walk (a recurrent
+/// target, Qwen 3.5): a recurrent layer reads each new row's line from the
+/// checkpoint at the walk again (`qwen35::FlowRows`), so its far end's
+/// forward grows with the rows kept ahead of the walk, not only the rows
+/// sent (#535). Swept 12-01 (Qwen3.5-4B over the netns rig at 150 ms, the
+/// 0.8B drafter on this card, two 96-token replies an arm, two arms each,
+/// `~/swarmllm-gate/flow530_1201/`): the far end on its card wrote them in
+/// 8.4-9.1 / 4.8-5.6 s at 32, 9.9-11.2 / 5.6-7.2 at 128 (its forward 60-345
+/// ms against 39-111) and 10.1-10.7 / 7.0-7.2 at 16, where the walk waited 5 s
+/// a reply on the round trip; with 3 of its layers on its processor 11.8-12.2
+/// / 7.2 at 32, 14.9-17.5 / 9.8-14.9 at 128 (its forward 0.6-1.4 s) and
+/// 10.9-13.6 / 8.7-9.7 at 16. All on its processor no width beat the n-gram
+/// loop (24-26 s), which is that plan's default already.
+fn live_by_default(with_the_walk: bool) -> u32 {
+    if with_the_walk {
+        LIVE_LEAST
+    } else {
+        128
+    }
 }
 
 /// Whether the flow is held down while its forwards queue ([`FlowGuard`]): ON
@@ -953,7 +982,7 @@ fn keep_room_cut(key: &str, now: std::time::Instant) {
 /// What a flow costs a computer grows with the rows it keeps ahead of the
 /// walk: a recurrent layer keeps every such row's inputs to replay
 /// (`qwen35::FlowRows`, ~80 KB a row a layer on the 27B, its store grown half
-/// again when full), so the live budget — 128 by default — is what decides
+/// again when full), so the live budget ([`live_by_default`]) is what decides
 /// whether the far card's room holds. 12-01, the 27B over this laptop and
 /// Australia: all five flows of five replies refused for room (here 107 MB in
 /// use and 96 more claimed against 139; Australia 233-287 against 381-395),
@@ -976,12 +1005,13 @@ fn keep_room_cut(key: &str, now: std::time::Instant) {
 pub(super) fn note_flow_refused_for_room(
     key: String,
     live: u32,
+    with_the_walk: bool,
     now: std::time::Instant,
 ) -> Option<u32> {
     if !flow_room_cut_on() {
         return None;
     }
-    let least = LIVE_LEAST.min(live_most());
+    let least = LIVE_LEAST.min(live_most(with_the_walk));
     let mut store = room_cuts().lock().unwrap_or_else(|e| e.into_inner());
     if store.len() >= GUARDS_KEPT_MOST && !store.contains_key(&key) {
         store.clear();
@@ -1426,25 +1456,21 @@ fn walk_on_the_forward(lead: usize, at: usize) -> Result<u16, SwarmError> {
 }
 
 /// Whether this flow's far end runs only the rows its draws leave on the
-/// walk (#510): ONE peer that draws (`far_walks`, no chain), dense layers — a
-/// flow with the walk carries it for a recurrent checkpoint — that peer
+/// walk (#510): ONE peer that draws (`far_walks`, no chain), that peer
 /// advertising `features::FLOW_LIVE_ROWS`, and the switch on here
 /// (`draft_tree::live_rows_on`: the A/B lever where the far is someone else's).
-/// And only where a row drawn twice draws alike (`draws_repeat`: greedy, or the
-/// shared noise): a rebase's forward draws its kept rows again, the far walks
-/// those and this node the first in — two random draws would part the walks
-/// at every rebase (security review, 2026-11-28).
-fn far_skips_rows(
-    state: &SharedState,
-    shape: &StreamShape,
-    with_the_walk: bool,
-    draws_repeat: bool,
-) -> bool {
+/// Recurrent layers too (#535): the far keeps their checkpoint at the walk's
+/// row among the rows it ran (`ServeRows::local_walk`); a far of v0.3.323 or
+/// before runs such a flow whole and answers every row, as if asked nothing.
+/// And only where a row drawn twice draws alike (`draws_repeat`:
+/// greedy, or the shared noise): a rebase's forward draws its kept rows again,
+/// the far walks those and this node the first in — two random draws would
+/// part the walks at every rebase (security review, 2026-11-28).
+fn far_skips_rows(state: &SharedState, shape: &StreamShape, draws_repeat: bool) -> bool {
     crate::inference::draft_tree::live_rows_on()
         && draws_repeat
         && shape.far_walks()
         && !shape.chained()
-        && !with_the_walk
         && state.peer_advertises_feature(
             &shape.far.node_id,
             swarmllm_types::node::features::FLOW_LIVE_ROWS,
@@ -1922,9 +1948,11 @@ impl PipelineExecutor {
         // A computer on the run that had no room for the rows lately keeps
         // the budget where its refusal left it (#530).
         let room_cut = room_cut(&guard_key, now);
+        let with_the_walk = flows_with_the_walk(&self.shared_state, &self.request.model_id);
+        let live_budget = live_most(with_the_walk);
         let guard = FlowGuard::new(
             rows_a_level(),
-            room_cut.map_or(live_most(), |cut| live_most().min(cut)),
+            room_cut.map_or(live_budget, |cut| live_budget.min(cut)),
             guard_on(),
             kept_guard(&guard_key, now),
         );
@@ -1945,7 +1973,6 @@ impl PipelineExecutor {
         let skips_rows = far_skips_rows(
             &state,
             &shape,
-            flows_with_the_walk(&self.shared_state, &self.request.model_id),
             self.request.sampling_params.temperature <= 0.0 || coupling.is_some(),
         );
         let mut run = FlowRun {
@@ -1969,7 +1996,7 @@ impl PipelineExecutor {
             drafter,
             drafting_off: false,
             drafter_warm: false,
-            with_the_walk: flows_with_the_walk(&self.shared_state, &self.request.model_id),
+            with_the_walk,
             far_said_ms: Vec::new(),
             coupling,
             io,
@@ -2121,7 +2148,7 @@ impl PipelineExecutor {
                 (run.drafting_ms + run.near_ms + run.here_ms) / f64::from(run.forwards.max(1))
             ),
             far_said_ms_median = format_args!("{:.1}", median_of(&run.far_said_ms)),
-            live_most = live_most(),
+            live_most = live_most(run.with_the_walk),
             guard = run.guard.guarded,
             guard_at_start = format_args!("{}x{}", guard_at_start.width, guard_at_start.live),
             guard_least = format_args!("{}x{}", run.guard.least_width, run.guard.least_live),
@@ -4492,7 +4519,10 @@ mod tests {
         let now = std::time::Instant::now();
         let key = "a_refusal_for_room_halves|aa,bb".to_string();
         assert_eq!(room_cut(&key, now), None, "nothing refused yet");
-        assert_eq!(note_flow_refused_for_room(key.clone(), 128, now), Some(64));
+        assert_eq!(
+            note_flow_refused_for_room(key.clone(), 128, false, now),
+            Some(64)
+        );
         assert_eq!(room_cut(&key, now), Some(64));
         // A flow that fitted under the cut keeps it past the window it began.
         let later = now + ROOM_CUT_KEPT_FOR.saturating_sub(std::time::Duration::from_secs(1));
@@ -4503,18 +4533,18 @@ mod tests {
         );
         // A second refusal halves again; one at a wider budget never widens it.
         assert_eq!(
-            note_flow_refused_for_room(key.clone(), 64, later),
+            note_flow_refused_for_room(key.clone(), 64, false, later),
             Some(LIVE_LEAST)
         );
         assert_eq!(
-            note_flow_refused_for_room(key.clone(), 128, later),
+            note_flow_refused_for_room(key.clone(), 128, false, later),
             Some(LIVE_LEAST)
         );
         // At the least, narrowing cannot help: the hold decides — and the
         // least is kept past the hold, so the run comes back at it.
         let at_least = later + std::time::Duration::from_secs(5);
         assert_eq!(
-            note_flow_refused_for_room(key.clone(), LIVE_LEAST, at_least),
+            note_flow_refused_for_room(key.clone(), LIVE_LEAST, false, at_least),
             None
         );
         assert_eq!(

@@ -7171,6 +7171,28 @@ Tests: `draft_tree::tests::a_far_keeps_only_the_live_rows_and_answers_only_sound
 `split::tests::draft_trees::a_far_that_runs_only_its_live_rows_reads_them_as_their_paths_do` — three forwards on a
 model, the third's row read at a slot one lower than its row — red with the slot map read as wire rows.
 
+**Recurrent layers skip too (2026-12-02, FUTURE_WORK #535).** A Qwen 3.5-family far ran every row it was sent:
+the skip was off wherever the flow carried the walk. Measured (12-01, Qwen3.5-4B over the netns rig at 150 ms, the
+0.8B drafter here): 75-92% of a far's rows were off its walk when it served them, on the processor and on a far
+with layers on both. Now the DeltaNet layers read the rows run as their own tree, as attention does, and the
+checkpoint (`qwen35::FlowRows`'s anchor) goes to the walk's row AMONG THEM: **`ServeRows::local_walk`** is the one
+translation of the requester's walk row. A row's slot is stable across forwards (`plan` numbers rows in the order
+run; `rebased_to` shifts every slot alike, and only where no row before the new base was skipped), so the layer's
+tree rows, `kept` and `read` stay in one numbering. **The danger is silent:** a recurrent state advanced along a
+line with a skipped row is wrong where attention only misses a key, so the checkpoint goes only to a row computed
+AND sound — the walk's own, else the deepest such row on its path (the walks parted: the requester rebases on the
+`NOT_DRAWN` it meets). That row is never behind the checkpoint: every earlier walk stood on the same path, and a
+path's sound rows are a run from its start. A far of v0.3.323 or before runs such a flow whole whatever
+`rows_may_skip` says (its worker kept `!carries_recurrent_state()`), so nothing on the wire changed. Tests:
+`draft_tree::tests::a_walk_goes_to_its_deepest_row_computed_on_its_own_path`;
+`qwen35::tests::a_far_that_skips_rows_writes_each_sound_row_as_its_line_alone` — every sound row run 0.0 from its
+line read alone, through padding, a row run past a skipped one, a walk onto a row the far left, and one onto a row
+it skipped. **Measured 12-02** (`~/swarmllm-gate/flow530_1201/kL*`: Qwen3.5-4B over the netns rig at 150 ms, the 0.8B drafter on this card, the far end with 3 of its layers on its processor, 32 live rows, two 96-token replies an arm, arms alternating): skipping, the far ran 17-23% of the rows it was sent (522-853 of 670-1,026 not drawn; no walk parted, no flow failed or refused), its forward's median 87-143 ms against 258-314, and the replies took 9.3-11.4 / 5.9 s against 11.8-12.7 / 7.1-7.7 (16.3-19.7 tok/s while flowing against 11.1-15.6). Every text parts from the first unskipped arm where the second unskipped arm parts from it too (q1 at character 190, q2 at 358): near-equal words the run without the skip writes both ways. **A forward put back where it began cuts at the cache's OWN position**
+(`KvCacheStore::truncate_request_to_local`): a refused capture (`SplitModel::forward` with a graph) reran the step
+after `truncate_request_to(index_pos)`, which translated the far's already-local position again and cut a row it
+held — on a dense far since #510, a failed flow on a recurrent one (Fable review of #535, 2026-12-02). Test:
+`kv_cache::tests::a_forward_put_back_cuts_at_this_caches_own_position` (the translating call cuts to 6 of 7).
+
 From the rules file (moved 2026-11-29):
 
 Where the far end of a flowing tree skips dead rows (`draft_tree::LiveRows`, kept on `KvCacheEntry::live_rows`), its cache holds only the rows it ran: **`KvCacheStore::local_position`** is the ONE translation of a requester's position into it — the continuity check and `truncate_request_to` read it, and so does any new check of a forward's position against the cache. **A draw goes back only for a row live AND sound** (computed after its whole path); `NOT_DRAWN` is never a word at the requester. **The first draw sent for a row stands at BOTH ends** (`draft_tree::SentBefore`, kept across a rebase's cut): a rebase's forward reads rows again in another row count and a card's near-tie can flip, so a far walking by the second draw parts from the requester (2 replies of 5, 2026-11-28). A walk standing on `NOT_DRAWN` rebases there (`FlowRun::rebase_where_the_walks_parted`), never hands the reply to the rounds. A tree's first forward (a rebase's too) runs whole. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
