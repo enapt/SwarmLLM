@@ -149,53 +149,52 @@ idea, applied to running AI instead of sharing files.)
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.321-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.322-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.320 release check, timed on the downloaded release -->
+<!-- from the v0.3.321 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 85–87 | 2,340–2,450 |
-| Qwen2.5 14B | card and processor (too big for the card) | 15.1–15.3 | 750 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 28.5–28.9 | 260 |
-| Llama 3.2 3B | the processor only | 19.0–19.3 | 100 |
+| Qwen2.5 Coder 7B | the graphics card | 78–80 | 2,330 |
+| Qwen2.5 14B | card and processor (too big for the card) | 15.0–15.2 | 710–750 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 25.5–27.3 | 250 |
+| Llama 3.2 3B | the processor only | 18.2–18.3 | 90 |
 <!-- release-check:end -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
-computer in Australia with a 12 GB RTX 3060 card, about 115-135 ms there and back
-(the 27B reaches the US too, a computer with a 16 GB RTX 5080 laptop card).
+computer in Australia with a 12 GB RTX 3060 card, about 115-135 ms there and back.
 When a model is split, a small helper guesses the next few words and the big
 model checks them all at once, so each trip across the long link brings back
 several words.
 
 | Model, and how it is shared | Writing code | Writing prose |
 |---|---|---|
-| Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 48.3–52.9 | 16.6–26.2 |
+| Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 55.0–61.9 | 20.6–28.8 |
 | Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 35.0–35.5 | 13.7–13.8 |
 | Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 23.5–30.9 | 17.2–17.5 |
-| Qwen3.8 27B across three computers: this laptop (its first and last layers), one in the US or Thailand, and one in Australia running its 47 layers on its processor | 3.2–3.7 | 2.3–2.4 |
-<!-- measured on: the 14B sixth-and-rest row main as v0.3.318 ships it, the card clock hold on (real_link.sh flowwide, t504gap 11-28 08:36-08:58Z: the far computer aa3d1e66 on v0.3.317 holding layers [3, 48) on its card, the planner's own cut [0, 8) here, the balance stepping to [0, 9) in every arm, the 1.5B helper on this card, the owner's reply store off, 160-token greedy replies, the client's decode_tok_s, this computer on main f8a836451's CUDA build, later commits before the cut docs only; four arms of 12 replies, two with SWARMLLM_FLOW_BALANCE_STEP=one, which changed nothing here since no shed fired; 48 of 48 served: code 48.33-52.87 (medians 51.7 / 51.6), prose 16.64-26.16 (medians 20.3-22.2)); the laptop-alone 14B figures below main as v0.3.307 ships it (readme307 locald arms 1-3, 11-22 20:40-20:55Z on main cbc7e9499's CUDA build, the 0.5B helper on the card, the client's decode_tok_s — the node's own decode_ms within 1% — code 14.99 / 15.83 / 16.47, prose 13.88 / 13.03 / 14.13); the "start and finish" row the published v0.3.319 (real_link.sh TAG=readme320 dsdwfit × 2, 11-30 01:03-01:06Z, one sitting, aa3d1e66 on v0.3.319 holding shards 4-11, 119-126 ms, the 0.5B helper on the card, the client's decode_tok_s: code 34.98 / 35.47, prose 13.69 / 13.76, the node's decode_ms within 1%; the prose reply differs from .305's from its 178th character, so its helper kept 94 of 251 guesses against 102 of 249, each check 152-162 ms as before) and its processor-helper figures v0.3.308 (readme308h, the published release, 11-23 15:53-16:04Z, 116-125 ms: dsdw × 3 with the helper on the processor in every reply — code 21.22 / 22.27 / 21.82, prose 11.50 / 11.45 / 11.65); every figure the node's own decode_ms (the client's wall clock stepped, gotcha #1112); the Qwen3.5 9B row main as v0.3.309 ships it (real_link9b.sh flowc, parts 0-4 [0, 17) here, 5-9 and the head on aa3d1e66's card, Qwen3.5-2B Q8_0 guessing on this card, 160-token greedy replies, the client's decode_tok_s, rf9b25_1123 arms 1 and 8 on 11-23 16:39-16:57Z, main 4a204cc76's code in a CUDA release build with no switch set (two levels a call, the 16-row near step captured) — code 23.54 / 30.91, prose 17.16 / 17.46; the owner's reply store on as a user's node runs it, no prompt asked twice in an arm (copied_rows 10-78 a reply)); the 27B row v0.3.308 (tier27_1123, the live node's own route: here, US 5bfbd36e (TH 96842635 for the second prose ask), AU aa3d1e66 with 47 layers on its processor (card_layers 0 beside 10,063 MB of its card free, FUTURE_WORK #498), here; ask_tier.py, 160 tokens, thinking off, code and prose twice each after a warm-up, 11-23 17:37-17:49Z: code 3.16 / 3.70, prose 2.38 / 2.28) -->
+| Qwen3.8 27B, the whole model on the computer in Australia, 26 of its 64 layers on its card and the rest on its processor | 7.7–8.2 | 4.8 |
+<!-- measured on: the 14B sixth-and-rest row main as v0.3.322 ships it (real_link.sh flowwide, TAG=cand322 arms 2-3, 11-30 19:48-20:01Z, ABBA against the published v0.3.321 in arms 1 and 4 — code medians 58.1 / 57.7, prose 25.0 / 25.6, level; this computer on main 42c1f4cb2's CUDA build, later commits off the inference path; the far computer aa3d1e66 on v0.3.321 holding layers [8, 48), all 40 on its card; the planner's own cut [0, 8) here, the flow balance stepping to 9-10; the 1.5B helper on this card, the owner's reply store off, 160-token greedy replies, 116-130 ms; the client's decode_tok_s, 24 of 24 served: code 54.97-61.89 (medians 56.3 / 57.6), prose 20.64-28.80 (medians 24.5 / 26.5)); the laptop-alone 14B figures below the published v0.3.321 (real_link.sh TAG=readme321 locald arms 1, 3 and 5, 11-30 19:01-19:09Z, interleaved with dsdw arms, the client's decode_tok_s — the node's own decode_ms within 1% — code 17.53 / 16.58 / 15.35, prose 13.57 / 13.91 / 13.09); the "start and finish" row the published v0.3.319 (real_link.sh TAG=readme320 dsdwfit × 2, 11-30 01:03-01:06Z, one sitting, aa3d1e66 on v0.3.319 holding shards 4-11, 119-126 ms, the 0.5B helper on the card, the client's decode_tok_s: code 34.98 / 35.47, prose 13.69 / 13.76, the node's decode_ms within 1%; the prose reply differs from .305's from its 178th character, so its helper kept 94 of 251 guesses against 102 of 249, each check 152-162 ms as before) and its processor-helper figures the published v0.3.321 (real_link.sh dsdwfit with SWARMLLM_PROCESSOR_MODELS=qwen2.5-0.5b-instruct-q8-0, drafter_on_card=false in every reply; TAG=readme321h arms 2-3 and readme321h2 arms 1-2, 11-30 19:39-20:10Z, aa3d1e66 on v0.3.321 with the far layers all on its card, 119-127 ms; the client's decode_tok_s, the node's own decode_ms within 1%: code 19.16 / 22.77 / 22.49 / 23.99, prose 8.08 / 12.02 / 11.93 / 9.74; readme321h arm 1 left out — AU had loaded its slice with 11 of 26 layers on its card while something else held the card, prose 6.22, code 16.46); every figure the node's own decode_ms (the client's wall clock stepped, gotcha #1112); the Qwen3.5 9B row main as v0.3.309 ships it (real_link9b.sh flowc, parts 0-4 [0, 17) here, 5-9 and the head on aa3d1e66's card, Qwen3.5-2B Q8_0 guessing on this card, 160-token greedy replies, the client's decode_tok_s, rf9b25_1123 arms 1 and 8 on 11-23 16:39-16:57Z, main 4a204cc76's code in a CUDA release build with no switch set (two levels a call, the 16-row near step captured) — code 23.54 / 30.91, prose 17.16 / 17.46; the owner's reply store on as a user's node runs it, no prompt asked twice in an arm (copied_rows 10-78 a reply)); the 27B row main as v0.3.322 ships it (main 42c1f4cb2's CUDA build as the live node, later commits off the inference path; the far computer on v0.3.321) (tier27_1130, the live node's own route: the whole model to AU aa3d1e66, card_layers 26, the rest on its processor, its block drafter in system memory; ask_tier.py, 160 tokens, thinking off, code and prose twice each after a warm-up, 11-30 18:47-18:51Z: code 8.2 / 7.71, prose 4.76 / 4.83) -->
 
 These replies always take the model's likeliest next word. Many chat apps ask
 for some randomness instead (a "temperature" of 0.7 to 1.0): on the 14B split
 such replies ran a tenth to a quarter slower, since a random pick is harder to
 guess.
 
-On its own this laptop writes the 14B's code at 15.0–16.5 tokens a second and
-its prose at 13.0–14.1, so the two continents together write code two and a half
-to three and a half times as fast, and prose 40% faster to twice as fast. Code is easier to
+On its own this laptop writes the 14B's code at 15.4–17.5 tokens a second and
+its prose at 13.1–13.9, so the two continents together write code three
+to four times as fast, and prose one and a half to two times as fast. Code is easier to
 guess, and the guesses keep the long link busy ([how](docs/plans/faster_than_local.md)).
 "Start and finish on this computer" is that fast only while its small helper
 model fits on this laptop's card beside the 14B: with other programs holding a
 gigabyte of the card, the helper runs on the processor and the split writes
-21–22 tokens a second of code and 11–12 of prose.
+19–24 tokens a second of code and 8–12 of prose.
 
 **Against llama.cpp.** The same laptop and the same 1,800-token document, the
 two programs run one after the other, llama.cpp on its best settings and, on
@@ -425,7 +424,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(4968 lib tests + 80 integration tests) before it ships, and regular
+(4981 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

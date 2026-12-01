@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.3.322-alpha] — 2026-12-01
+
+**Graphics cards now split the models the swarm uses, not only ones asked for right now.** Each computer with a
+graphics card holds one run of a model's layers, staggered with the other cards so every layer sits on several of
+them (#506). That plan was made only for a model somebody was asking for at that moment; otherwise its parts were
+placed and given back one at a time, scattered over cards that could not run them. The cards now also split a model
+the swarm served for another computer in the last two days, or one people run outside the swarm that the swarm has
+not already tried and found nobody ran — the same judgement that decides when a copy is kept, so a planned run is
+never one the clean-up is giving back. A run is sized by what the card can really hold: its budget less the least
+other programs held on it over six hours, so an evening's game does not shrink it and the moment a model loads is not
+counted (this 8 GB card was planned 30 of Qwen3.8-27B's 64 layers where about 24 fit). A card working through a
+dozen planned runs keeps the ones it has not reached yet for up to two hours. While a computer's owner downloads a
+model, it fetches nothing for the swarm but that model and the parts it needs to share, so a new computer's first
+download is not slowed by these runs. On this project's node, within four minutes it learned four models nobody had
+asked it for and planned runs for eleven across its card and two volunteers' (Australia, Belgium), Qwen3.8-27B with
+every layer on a card. Only computers on this release follow a run of a model nobody is asking for
+(`SWARMLLM_CARD_RANGES_FOR=asked` restores the old rule).
+
+**A part download moves off a computer that turns out to be slow.** A computer fetching a model's part asked the peer
+with the most upload to spare by that peer's own setting, so one set to "no limit" behind a slow home link was taken
+for a gigabit one. Each 8 MB piece now records how fast that peer really delivered it, peers are ranked by their
+setting capped at what they were measured giving, and after each piece the rest of the part goes to another peer at
+least twice as fast, keeping what already arrived. A part that failed its check is fetched again whole from one
+peer, and a peer that took over a part which then failed is not moved to again for a day. On the test rig, a peer
+set to "no limit" over a 12 Mbit/s link ranked first for a 430 MB part, which then landed in 62.5 s instead of 348
+(`SWARMLLM_PART_RATE_SWITCH=0`; #517).
+
+**A graphics card no longer rebuilds its recorded checks when a conversation grows long.** A card reads a long
+conversation's context with different kernels than a short one's, and the driver refuses to update a recorded CUDA
+graph across that change, so switching between short and long conversations rebuilt each check's graph (65-108 ms
+each time on a 7B; 70-84 times in five replies of the release check's prompt). Each layer group now keeps a graph
+per shape and updates the matching one (`SWARMLLM_GRAPH_TOPOLOGIES=1` is the old behaviour; #524).
+
+**Newer Macs read Q8_0 models' prompts with the chip's matrix instruction too.** v0.3.321 did this for Q4_K and Q6_K
+weights; on the swarm's M4 Mac mini a Llama 3.2 3B Q4_K_M prompt then read at 70.0 tokens a second instead of 49.3
+(Qwen2.5-0.5B 207.3 instead of 195.9). Q8_0 weights (on an M2 or later) now take the same path; replies stay
+identical to the last bit, checked under emulation. The Mac mini times it once it updates.
+
+**Smaller changes.** A reply another computer writes whole now logs how long its first token took beside its writing
+speed (`first_token_ms`), so a cold start can be counted. `SWARMLLM_FLOW_DRAFTER_OFF_CARD=1` lets a split of a Qwen
+3.5-family model guess with a drafter on the processor when the card is full (off by default: not yet measured fairly).
+
 ## [0.3.321-alpha] — 2026-11-30
 
 **An agent's next turn no longer starts on a slowed-down graphics card.** A graphics card left idle for about two
