@@ -225,7 +225,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 ## The download pass fetches only what prune would keep (2026-10-06)
 
-**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching. File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
+**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching, through **`fetch_passes_over`** — selection, the pending fetches and the room a part asks prune for alike (#533). File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
 - A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas`, the pass reads the target as it is.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.

@@ -1070,15 +1070,12 @@ impl AutoShardManager {
                             // Past prune's question only where its keep rule
                             // holds (not at urgent pressure): a part prune
                             // could still shed would be fetched again (#795).
-                            let for_the_swarm = short_of_the_swarm > 0
-                                && pressure_after <= super::prune::PRESSURE_URGENT;
-                            if !for_the_swarm
-                                && self.would_shed_once_fetched(
-                                    candidate,
-                                    pressure_after,
-                                    &shard_pins,
-                                )
-                            {
+                            if self.fetch_passes_over(
+                                candidate,
+                                pressure_after,
+                                &shard_pins,
+                                short_of_the_swarm,
+                            ) {
                                 tracing::debug!(
                                     model = %candidate.model_id,
                                     shard = candidate.shard_index,
@@ -1319,13 +1316,19 @@ pub(super) fn room_lacked_after(
 impl AutoShardManager {
     /// The first part offered that asks for room ([`RoomFor`] — candidates
     /// come strongest reason first), could ever fit this node's storage
-    /// ([`could_ever_hold`]) and is not being fetched here already — what the
-    /// room noted for prune is measured by, and held to.
+    /// ([`could_ever_hold`]), is not being fetched here already, and is one
+    /// selection would fetch once the room is made — asked with selection's
+    /// own keep check (`fetch_passes_over`) at the pressure selection judges
+    /// it by. What the room noted for prune is measured by, and held to.
+    /// Without the last, prune gave back a copy every cycle for a part
+    /// selection then skipped as one prune would shed again (#533).
     pub(super) fn first_part_wanting_room<'a>(
         &self,
         candidates: &'a [ShardCandidate],
         report: &BudgetReport,
     ) -> Option<&'a ShardCandidate> {
+        let shard_pins = super::manager::read_shard_pins(&self.shared_state);
+        let short_of_the_swarm = self.shared_state.parts_short_of_using_the_swarm();
         candidates.iter().find(|c| {
             c.asks_room.is_some()
                 && c.shard_size_bytes > 0
@@ -1334,6 +1337,12 @@ impl AutoShardManager {
                     .shared_state
                     .models
                     .is_shard_in_progress(&c.model_id, c.shard_index)
+                && !self.fetch_passes_over(
+                    c,
+                    report.reading.with_added(c.shard_size_bytes).pressure(),
+                    &shard_pins,
+                    short_of_the_swarm,
+                )
         })
     }
 }
@@ -1836,6 +1845,70 @@ mod fetch_what_prune_keeps {
             .into_iter()
             .map(|c| (c.model_id, c.shard_index))
             .collect()
+    }
+
+    /// **#533: a full node asks room only for a part selection would fetch
+    /// once it is made.** A part one close peer holds asks for room by its
+    /// holder count (`RoomFor::Scarce`). Once this node has given the model
+    /// back as unused a day ago, and nobody has served it since
+    /// (`unused::judge` → `Unused`), selection passes the part over as one
+    /// prune would shed again once it landed. So the room ask passes it over
+    /// too. Before, prune gave back a Qwen2.5-14B copy every cycle to make room
+    /// for an Ornith part that selection then skipped. The control is the same
+    /// part with no give-back on record, which still asks.
+    #[test]
+    fn a_part_selection_would_pass_over_asks_no_room() {
+        use super::super::manager::{RoomFor, ShardCandidate};
+        let (state, manager) = manager_with(Config::default());
+        let mid = register_manifest_with_sized_shards(&state, "ornith", 8, &[(0, 8)], PART);
+        close_peer_holding(&state, 7, &mid, 0);
+        let part = ShardCandidate {
+            model_id: mid.clone(),
+            model_name: mid.0.clone(),
+            shard_index: 0,
+            shard_size_bytes: PART,
+            holder_count: 1,
+            score: 1.0,
+            asks_room: Some(RoomFor::Scarce),
+            to_use_the_swarm: false,
+        };
+        let full = report_holding(10_000);
+        assert_eq!(full.remaining_bytes(), 0, "fixture: storage is full");
+        assert!(
+            manager
+                .first_part_wanting_room(std::slice::from_ref(&part), &full)
+                .is_some(),
+            "control: a part one computer holds asks a full node for room"
+        );
+
+        let now = chrono::Utc::now().timestamp();
+        state.models.model_use.insert(
+            mid.clone(),
+            super::super::unused::ModelUse {
+                watched_since: now - 20 * 86_400,
+                last_used: 0,
+                served_for_others: 0,
+                gave_back_unused: now - 86_400,
+                served_recorded_since: now - 20 * 86_400,
+            },
+        );
+        let pressure_after = full.reading.with_added(PART).pressure();
+        assert!(
+            manager.would_shed_once_fetched(&part, pressure_after, &[]),
+            "fixture: given back unused a day ago, selection passes it over"
+        );
+        assert!(
+            manager
+                .select_within_budget(vec![part.clone()], &report_holding(1_000))
+                .is_empty(),
+            "fixture: even with room to spare selection does not fetch it"
+        );
+        assert!(
+            manager
+                .first_part_wanting_room(std::slice::from_ref(&part), &full)
+                .is_none(),
+            "a part selection would pass over asks prune for no room"
+        );
     }
 
     /// **The loop** (gotcha #795). A third copy is wanted by the RAW target, so

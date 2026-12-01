@@ -1131,6 +1131,26 @@ dropped, because a stale entry also keeps the evaluation cooldown bypassed
 its half switched off. **A change must keep**: any new automatic fetch path
 asks `would_shed_copy` too — this rule is about FETCHING, not about one pass.
 
+**And the room a part asks prune for is asked the same question (2026-12-01,
+#533).** The room ask (`first_part_wanting_room`) took the first candidate with
+a `RoomFor` reason, and `is_scarce` read "people run it outside the swarm" off
+the day's popularity reading alone. Selection then skipped that candidate as
+one prune would shed again: `unused::judge` answers `Unused` for a model held
+nowhere here that this node gave back recently, or that the swarm tried and
+nobody ran. Prune evicted a victim every cycle for a candidate the admission
+then rejected. On the live node after v0.3.323's deploy, it gave back five
+Qwen2.5-14B parts in an hour for an Ornith-1.5-9B part, and other Qwen2.5-14B
+parts were fetched into the room. Now one helper,
+`AutoShardManager::fetch_passes_over` (`would_shed_once_fetched` plus the
+`for_the_swarm` bypass, #518), is asked by selection, the pending fetches AND
+the room ask, at the pressure selection judges by (`with_added(part)`). A part
+selection would pass over asks no room. Prior art: Caffeine's
+`BoundedLocalCache.evictFromMain` evicts a victim only once
+`admit(candidate, victim)` says the candidate wins; a rejected candidate is
+dropped, never the victim (TinyLFU). Guard
+`fetch_what_prune_keeps::a_part_selection_would_pass_over_asks_no_room`, which
+fails with the room ask's check removed.
+
 **And an entry nothing can fetch is dropped (2026-10-07, the residual).** The
 pass skipped (`continue`) an entry whose model had no recorded origin, and its
 own check was `hf_sources.contains_key` — not `can_fetch_shard_from_origin`,

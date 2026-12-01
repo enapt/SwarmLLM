@@ -1044,9 +1044,12 @@ impl AutoShardManager {
             let pressure_after = super::StorageReading::now(&self.shared_state)
                 .with_added(candidate.shard_size_bytes)
                 .pressure();
-            if short_of_the_swarm > 0 && pressure_after <= super::prune::PRESSURE_URGENT {
-                short_of_the_swarm -= 1;
-            } else if self.would_shed_once_fetched(&candidate, pressure_after, &shard_pins) {
+            if !self.fetch_passes_over(&candidate, pressure_after, &shard_pins, short_of_the_swarm)
+            {
+                if short_of_the_swarm > 0 && pressure_after <= super::prune::PRESSURE_URGENT {
+                    short_of_the_swarm -= 1;
+                }
+            } else {
                 tracing::info!(
                     model = %sid.model_id,
                     shard = sid.index,

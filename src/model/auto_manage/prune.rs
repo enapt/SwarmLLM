@@ -2494,6 +2494,32 @@ impl AutoShardManager {
         }
     }
 
+    /// Does the download pass pass `candidate` over — prune would shed it again
+    /// once it landed at `pressure_after` ([`Self::would_shed_once_fetched`]),
+    /// and this computer is not taking it toward the parts it needs to use the
+    /// swarm (`short_of_the_swarm` above 0 below urgent pressure, #518)? The ONE
+    /// keep check of the download pass: selection (`select_within_budget`), the
+    /// pending fetches (`manager`'s repair pass) and the room a part asks prune
+    /// for (`scoring::first_part_wanting_room`) all ask it. When the room ask
+    /// read a looser rule than selection, prune gave back a copy every cycle for
+    /// a part selection then never fetched, and another model's parts churned
+    /// through the room (#533: a Qwen2.5-14B part an hour, five times, for an
+    /// Ornith part judged unused). Prior art: Caffeine's
+    /// `BoundedLocalCache.evictFromMain` evicts the victim only once
+    /// `admit(candidate, victim)` says the candidate wins (TinyLFU, Einziger,
+    /// Friedman & Manes 2017) — a rejected candidate is dropped, never the
+    /// victim.
+    pub(super) fn fetch_passes_over(
+        &self,
+        candidate: &super::manager::ShardCandidate,
+        pressure_after: f64,
+        shard_pins: &[crate::types::ShardPin],
+        short_of_the_swarm: usize,
+    ) -> bool {
+        let for_the_swarm = short_of_the_swarm > 0 && pressure_after <= PRESSURE_URGENT;
+        !for_the_swarm && self.would_shed_once_fetched(candidate, pressure_after, shard_pins)
+    }
+
     /// Check if we can re-acquire this shard if needed later.
     fn can_reacquire(
         &self,
