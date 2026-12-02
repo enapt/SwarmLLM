@@ -1014,11 +1014,18 @@ computer alike): `225e6fe7:27-43 7c10ea04:0-30(processor) 35b70672:47-48(process
 96842635:37-47(processor)`; the evening sweep's replies crossed AU, TH, TH-LAN and BE at 2.0 and 4.4 tok/s, then
 AU + BE at 3.1 (`~/swarmllm-gate/tiers_1202m/asks.jsonl`; #170's note).
 
-**Candidate fix**: a whole run defers a chain only where that machine HOLDS every part of the model already (the
-router can use it today) — otherwise the far chain is planned, which for this model is two segments (Australia's
-card and this laptop's, the rest on a processor of one of them) instead of four computers. One condition in
-`plan_over`, no new state; the 70B and 27B chains, planned today, are unchanged (no machine's ceiling covers them
-whole). **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
+**Candidate fix**: a whole run defers a chain only where it is real or carrying will make it — that machine HOLDS
+every part already (`held_layers`, never `has_layers`: a peer's fetch is only its word, v0.3.247's review), OR the
+holders fall short so carrying's carrier closes the gap (`carried_layers(manifest, None) < layers` — gotcha #973:
+`OneRunsItWhole` is also how carrying gets its shortfall, test `the_chosen_carrier_fetches_only_what_closes_the_shortfall`).
+Otherwise the far chain is planned, which for this model is two segments (Australia's card and this laptop's, the
+rest on a processor of one of them) instead of four computers. **Tried 2026-12-02 ~22:00Z, NOT committed** (patch
+`memory/archive/patch_540_whole_run_defers_only_when_real_1202.patch`, 15 lines in `plan_over`): 11 coverage tests go
+red — 7 in `card_ranges::manager_tests` (their fleets now plan a chain, so card ranges stand down), plus
+`a_machine_that_runs_a_model_whole_only_beside_its_processor_still_joins_a_chain_of_cards`,
+`a_machine_that_could_run_the_model_whole_is_never_cut_from_the_count`, `a_part_named_for_this_computer_is_kept_a_day`,
+`coverage::tests::a_holder_with_no_ceiling_changes_nothing`. So it is a placement policy shift — which models get a
+chain instead of card runs — not a one-line fix: decide per test whether its expectation or the condition is wrong. **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
 2026-10-21 design) with a fleet like 12-02's, every model asked: no fetch loop between chain parts and card runs,
 and the planned chains' priced speed against today's staggered routes; then a live A/B of the 30B-A3B's route after
 the parts land. Prior art: Petals' clients route over whatever spans servers chose, so the span choice must leave
