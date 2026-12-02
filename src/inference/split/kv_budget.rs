@@ -489,10 +489,12 @@ pub(crate) struct KvPrice {
     pub(crate) prompt_chunk: usize,
     /// What the flows a PART of a recurrent model serves hold on its recurrent
     /// layers whatever the conversation's length — their states and rows
-    /// (`layers::flow_room_reserved`) — charged beside the caches by every
-    /// placement (`process_pool::card_kv_bytes_of_split`, admission's
-    /// footprint), so the card keeps it free; 0 for a whole copy, a model with
-    /// no recurrent layer, or `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
+    /// (`layers::flow_room_reserved`). Read only by a card/processor split of
+    /// whole layers (`process_pool::split_for_card`, which keeps it free where
+    /// `card_layers_beside_the_flows_room` says so); never by admission, and
+    /// not by a placement that keeps experts in system memory
+    /// (`experts_in_ram_for_card`). 0 for a whole copy, a model with no
+    /// recurrent layer, or `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
     pub(crate) flow_room: u64,
 }
 

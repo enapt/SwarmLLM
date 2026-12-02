@@ -6995,7 +6995,9 @@ four states would fit. The room has to come from the card's weights: one layer o
 and a forward's rows beside them, ~24 MB a 27B layer against the 16-19 read), and `split_for_card` plans with and
 without it; `process_pool::card_layers_beside_the_flows_room` keeps the reserved plan only where the part already runs
 processor layers, the room moves at most a quarter as many again, and a layer stays on the card. Admission and the
-block drafter never add it. The dropped patch reserved it everywhere and moved the 4B rig's B from 3 to 7 processor
+block drafter never add it, and neither does a placement that keeps a mixture-of-experts part's experts in system
+memory (`experts_in_ram_for_card`, tried first): a Qwen 3.5-family MoE part placed that way reserves nothing, as on
+v0.3.324 (found by the .325 pre-release review) — open, to measure once a peer holds such a part. The dropped patch reserved it everywhere and moved the 4B rig's B from 3 to 7 processor
 layers, doubling a reply; that case now keeps its card layers. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`. Rig (05:18-05:26Z,
 `~/swarmllm-gate/flow530_1201/` gU1-gR4, B held to 2,602 MiB free): the reservation moved B from 16-17 processor layers
 to 18, every arm flowed 4 of 4, and the four replies took U 86.0 / 97.2 s, R 98.3 / 98.0 s, so the cost is inside the
@@ -7115,6 +7117,17 @@ the processor already waits, so a few more layers add their share; here 5 of a 7
 the 3B, ~5 × 14 ms on a forward its processor already spends ~200 ms in). Whether it pays is the same measurement:
 the tree must earn more than the moved layers cost, and Australia's ~600 ms stage bounds what any guessing here can
 reach (~7 tok/s at α 0.86) until those layers run somewhere faster.
+**Measured, cost side only (12-02, `~/swarmllm-gate/guesser536{,b,c}_1202`; a measurement switch
+`SWARMLLM_GUESSER_CARD_MB=<n>` that left n MB of the card beside a segment already running processor layers, patch kept
+outside the repo).** Route pinned to this laptop's shards 0-21 and Australia's 22-78, 160 tokens: today 60.0-63.0 s
+a reply (4 replies). Leaving 1,800 MB moved 3 layers to the processor (11 → 8 on the card) but the planner still chose
+the 3B, which still did not fit (4,603 MB committed): the cut alone cost 64.9 / 71.5 s, ~5-15%. Leaving 2,600 MB
+(enough for the 3B) moved 5 layers and the part then needed 10,210 MB of system memory against this node's 9,660 MB
+budget: refused. So on this laptop the trade is bounded by SYSTEM memory as much as by the card — a rule must weigh
+both, and the drafter it leaves room for must be the one the drafter choice then takes. Unmeasured: the benefit (a
+3B on the card beside fewer layers); the next run pins this node to 20 layers (shards 0-18) so the 5-layer cut fits.
+Unpinned, the 70B's route changed between asks (2, 3 and 5 hops: Australia now holds all 80 layers; this laptop and
+the LAN peer hold complementary gapped halves), so an A/B here must pin the route (`swarm_route`).
 
 #### #537 — A full computer is planned card runs on room its prune would not make for them, and each lapses after 20 minutes
 `P3` · placement · **PARTIAL** (a model nobody asks for: FIXED 2026-12-02; a model asked for a little: OPEN) — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
@@ -9621,6 +9634,9 @@ grep `^| N |`).
   wait of `declined_leads`), and a reply with ids forgets it. Verified on the live node (`guessdecl_1202/`): the
   second and third hand-offs started no guessing. Evidence `docs/invariants/scheduling.md` § "A requester guesses for
   the split its head leads". Prior art: Linux's TCP Fast Open blackhole timeout. A/B `SWARMLLM_GUESS_DECLINES=0`.
+  Known cost (the .325 pre-release review): a head that does take guesses but answers one reply on its plain loop —
+  its tokenizer not yet loaded, the request not eligible, an all-local plan — sends no ids, so that head and model
+  get the 5-minute wait too. Guessing is lost for the wait, never a reply; the wait ends by itself.
 - #535 — `P1` — **A Qwen 3.5-family flow's far end computed every row it was sent, most of them already dead — FIXED.**
   #510's far-end skip (dense models, +28-31% on the real link) was off wherever the flow carried the walk: every
   recurrent target — Qwen 3.5 / 3.6 / 3.8 and Ornith, among the most-asked models. Measured 12-01
