@@ -33,17 +33,18 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**2026-12-02: the order after v0.3.324** (it shipped #533, #532, #534, #535 and #530's rows half). Split speed for
-the models between stays first. The numbered list further down keeps each item's own standing; this is the order
-the work goes in now.
+**2026-12-02: the order after v0.3.325** (it shipped #530's states half, #537's by-use half and #539; v0.3.324 shipped
+#533, #532, #534, #535 and #530's rows half). Split speed for the models between stays first. The numbered list
+further down keeps each item's own standing; this is the order the work goes in now.
 1. **#530** (the states half) and **#427**: the 27B split on its real link was refused room at the far card even at 32
-   rows. Its size named the fix, built on main 12-02 (a part keeps its flows' room on the card where its processor
-   already runs layers); the field check waits for Australia on the next release. Then the tier table re-measured on
-   .324 (14B, 27B, 30B-A3B, 35B-A3B, 70B).
+   rows. Its size named the fix, released in v0.3.325 (a part keeps its flows' room on the card where its processor
+   already runs layers); the field check waits for Australia to run it (`split27h_1202/run.sh`). The tier table was
+   re-measured on .324 (#427's "After v0.3.324" paragraph).
 2. **#428**: a block drafter at the split's far end. Measured on the rig at 1.6-1.8x for code across processors, the
    largest split gain on record that also reaches computers without a card.
-3. **#536**: measure whether a mixture-of-experts split guesses faster with its experts in system memory and its
-   guesser on the card.
+3. **#536**: measure whether a split guesses faster with its guesser on the card and a few more of its layers on the
+   processor — the 70B's cost side is measured (12-02), the benefit is the next run (a 20-layer local share so the
+   cut fits system memory); then the mixture-of-experts form.
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count), checked on
    processor computers and the Mac too.
 5. Placement and packaging: **#537** (its by-use half fixed 12-02; the residual is a model asked for a little), **#538** (a Linux AppImage).
@@ -6951,7 +6952,7 @@ cannot tell an earlier attempt's range from a second range of this one without t
    re-arming the hold — now bounded by (4) too once the coordinator is gone, and the dispatcher aborts the handler.
 
 #### #530 — A recurrent model's flow asks for more room than a tight split has, and fails instead of fitting it
-`P2` · perf-split · **NARROWED 2026-12-02: the rows half fixed (12-01); the states half BUILT on main (12-02), its field check OPEN** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
+`P2` · perf-split · **NARROWED 2026-12-02: the rows half fixed (12-01); the states half BUILT (12-02, released in v0.3.325), its field check OPEN** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
 
 A flowing forward claims room for every row it keeps at each recurrent layer until the tree settles
 (`SsmState::bytes_a_flowing_forward_may_add`), plus the walk's state pair. Read off the 27B's header: a row is 80 KB a
@@ -7003,7 +7004,7 @@ layers, doubling a reply; that case now keeps its card layers. A/B `SWARMLLM_FLO
 to 18, every arm flowed 4 of 4, and the four replies took U 86.0 / 97.2 s, R 98.3 / 98.0 s, so the cost is inside the
 U arms' own 13% spread; this rig's B fits a 32-row flow either way, so the gain is Australia's to show. Evidence:
 `docs/invariants/memory.md` § "A part of a recurrent model keeps its flows' room where its processor already waits".
-**Residual: the field check** once Australia runs the next release, the same forced route (`split27h_1202/run.sh`): its
+**Residual: the field check** once Australia runs v0.3.325 (or later), the same forced route (`split27h_1202/run.sh`): its
 `processor_layers=` one or two higher, flows complete with no "this step asked" refusal, replies against the 2.9-10.0
 tok/s above. If Australia still refuses, the 16-19 MB read is low and the state count is the next number to move.
 
@@ -7130,7 +7131,7 @@ Unpinned, the 70B's route changed between asks (2, 3 and 5 hops: Australia now h
 the LAN peer hold complementary gapped halves), so an A/B here must pin the route (`swarm_route`).
 
 #### #537 — A full computer is planned card runs on room its prune would not make for them, and each lapses after 20 minutes
-`P3` · placement · **PARTIAL** (a model nobody asks for: FIXED 2026-12-02; a model asked for a little: OPEN) — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
+`P3` · placement · **PARTIAL** (a model nobody asks for: FIXED 2026-12-02, released in v0.3.325; a model asked for a little: OPEN) — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
 
 **Seen** on this node (100 GB budget, 102 GB held, 96 parts pinned): its own card runs of six models lapsed together
 at 21:15:41Z 12-01, 28 min after main started ("a card planned a run of this model has fetched none of it — planning the
@@ -9626,7 +9627,7 @@ retired before the 2026-09-09 index existed. The history of each is in the archi
 grep `^| N |`).
 
 **Closed 2026-12-02** (#535, #539)
-- #539 — `P3` — **A requester loaded its guesser for every split handed to a head that guesses its own way — FIXED.**
+- #539 — `P3` — **A requester loaded its guesser for every split handed to a head that guesses its own way — FIXED (v0.3.325).**
   Seen on the v0.3.324 tier sweep (`~/swarmllm-gate/tiers_1202`): Qwen3-30B-A3B handed to Australia to lead three
   times, and each time this node loaded Qwen3-1.7B onto its card (2.4 GB), read the prompt ahead and asked for a
   drafter to be fetched, for a head whose reply began without ids (it guesses with a drafter of its own). Now a reply
