@@ -5531,6 +5531,16 @@ so #529's hold had nothing to hold); gpt-oss-20b MXFP4 here 16.0 / 17.9 with 8 o
 Llama 3.3 70B here 0-5 → AU 5-75 → here 75-80, 2.8 / 2.3 (first token 5.1 / 9.2 s warm, **352 s** for the warm-up asked
 19 s after AU served the 27B, #479). The 12B/14B rows are 5-10% under the morning's on identical routes, a shared live
 peer, not read as a change. At or over the 20 tok/s line: the 12B and both 14Bs, gpt-oss when the card is free.
+**After v0.3.324 (2026-12-02 05:36-06:14Z, every listed peer on v0.3.324; `~/swarmllm-gate/tiers_1202`, the same
+asks):** Gemma 4 12B AU whole 25.1 code / 23.6 prose; Qwen2.5-14B AU whole 20.5 / 20.2; Qwen3-14B AU whole 17.9 / 16.6;
+gpt-oss-20b MXFP4 here 17.2 / 19.1; the 27B AU whole (26 of 64 on its card) 9.0 / 5.2 — all within a few percent of
+.323 on the same routes. **Qwen3-30B-A3B Q4_K_M is now THREE long hops** — AU 0-27 (22-23 on its card), a Belgian
+processor 27-41, a Thai processor 41-48, no one-layer piece (#532's field read: fixed) — at 4.8 / 2.9 (.323: 4.4 / 3.1
+over four hops; 11-18 AU whole: 29.5-30.3). It was handed to AU to lead, and this node's Qwen3-1.7B guessed for none of
+it: "the head's first token came without ids" on all three asks, AU guessing its own way. **Llama 3.3 70B is now two
+hops**, here 0-25 → AU 25-80 (13 of its 55 on its card, 9,764 MB free at load), 3.6 / 2.9 (.323: 2.8 / 2.3 over three
+hops; first token 5.0-5.5 s warm, 208 s for the cold warm-up). At or over the 20 tok/s line: the 12B and Qwen2.5-14B;
+Qwen3-14B and gpt-oss just under it. Below it, by how far: the 70B (~3), the 30B-A3B split (~3-5), the 27B (5-9).
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
