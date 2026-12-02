@@ -2434,9 +2434,14 @@ laptop's plan lines for request `46a8b483`): Qwen3-30B-A3B, one of the popular m
 card serves the 14Bs and Gemma 4 12B whole at 15-31 tok/s in the same sweep, held it with gaps — layers 0-27, 32-38,
 40-45, 47-48, 37 of 48 — and the only whole copy was in Belgium (222 ms, priced at ~7 tok/s). The plan went four
 segments (Australia, this laptop 27-38, the LAN Proxmox 38-47, Belgium): 2.0 and 4.4 tok/s, the third ask Australia +
-Belgium at 3.1. Australia's own disk and prune decisions are not visible from here, so whether it was short of room
-or chose otherwise is UNDETERMINED; the cost of the gap is not — the missing 11 layers are ~4.3 GB. Read Australia's
-`DIAG: models held here` / room lines before designing (a peer's log only reaches us over the wire, #427).
+Belgium at 3.1. The gaps are by PLAN, not for lack of room: the card-range plan every computer computes alike (#506)
+names Australia's card for 1-25 only — `DIAG: card ranges planned … copies=3 … plan=225e6fe7…:27-43
+7c10ea04…:0-30(processor) 35b70672…:47-48(processor) aa3d1e66…:1-25 96842635…:37-47(processor)` (this laptop, 20:57Z)
+— its card budget shared with the other models it serves whole; the layers it holds past 25 are leftovers. So a
+popular mid-size model that ONE card could serve whole is staggered over cards and processors on three continents,
+and every reply crosses them all; the missing 11 layers are ~4.3 GB. A design here weighs #506's redundancy and the
+spread-the-load rule against the 20-30 tok/s floor (user, 2026-11-20): e.g. a run that covers a model whole on a card
+that can hold it, as one of the `copies`, before staggering the rest.
 
 #### #190 — A GPU node with every layer but no room for the request runs it locally instead of using an idle peer
 `P3` · routing · **PARTIAL** — 2026-08-03 · history: archive § "Full local coverage bypasses the network, even with no headroom" (its heading says FIXED; its body says the fix was REVERTED)
