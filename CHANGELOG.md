@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.3.324-alpha] — 2026-12-02
+
+**A full computer no longer gives back copies to make room for a part it would never fetch.** When storage is full,
+a computer asks prune for room for a part the swarm is short of, then fetches it. The room ask and the fetch read two
+different keep rules, so on this project's node, every cycle for an hour, prune gave back a Qwen2.5-14B part to make
+room for an Ornith part the fetch then skipped, and other Qwen2.5-14B parts were fetched into the room instead. Both now
+ask one check: a part the fetch would pass over asks no room (#533).
+
+**A full computer stops trading one model's planned parts for another's.** Where the network plans a computer a run of
+a model's parts, a full disk let one model's planned part be given back for another's, and later fetched back the same
+way: about 25 such downloads of ~650 MB in one day on this project's node. A planned part now gives way to another
+planned part only for a model people ask for more; a part nobody else holds still gets room. And a planned part that
+can find no room steps aside for half an hour, so the parts the swarm is short of are asked for in its place (#534).
+
+**Computers without a graphics card now hold one unbroken run of a model's layers.** A computer that runs models on its
+processor fetched parts one at a time, so its parts could fill the gaps around another computer's: together they
+covered a 70B, and a reply through both took about twelve hops. Such a computer is now planned one run, over the layers
+the graphics cards leave uncovered and never more than one copy of them, and only where a card is planned too. It
+learns the model's layout ahead of time so it can be planned a model it holds nothing of yet
+(`SWARMLLM_PROCESSOR_RUNS=0` keeps the old behaviour; #532).
+
+**Qwen 3.5-family replies split across computers are faster and need less memory.** These models guess ahead only
+while a "flow" of guesses streams through every computer of the split. The far computer worked through every guess it
+was sent, though about four in five were already ruled out by the time it reached them, and the flow kept up to 128 guesses
+ahead, which these models pay for again on every step. The far computer now skips guesses already ruled out, as it has
+for other models since v0.3.317, and a Qwen 3.5-family flow keeps 32 guesses ahead: on a test split of Qwen3.5-4B over a
+150 ms link, with three of the far computer's layers on its processor, two 96-token replies took 9.3-11.4 and 5.9 seconds, against
+14.9-17.5 and 9.8-14.9 before (the narrower flow alone: 11.8-12.7 and 7.1-7.7) (`SWARMLLM_FLOW_LIVE_ROWS=0` and `SWARMLLM_FLOW_LIVE=128` keep the old
+behaviour; #535). Fewer guesses ahead also need a quarter of the room on the far computer, and less of its work: on the real link
+between this project's laptop in Thailand and a computer in Australia, a Qwen3.5 9B split wrote as fast at 32 as at 128
+(prose 16.5-17.9 tokens a second, code 26.5-28.2) while the computer in Australia worked through about a third fewer
+guesses a reply. Where a computer still had
+too little room, the flow was refused and the split fell back to its slower loop; a refusal for room now halves the
+guesses kept ahead before giving up (from a wider setting down to 32), a failed flow is reported as the refusal that
+caused it, never a knock-on error, and a refusal says how much more the step asked for, so a far computer's shortfall
+can be read from here (`SWARMLLM_FLOW_ROOM_CUT=0` keeps the old behaviour; #530). Reserving that room when the model
+loads was built and measured, and dropped: it pushed layers onto the processor, and replies took twice as long.
+
+**A split's far computer no longer fails a flow when its graphics card declines to record a step.** Since v0.3.317 a
+far computer that skips ruled-out guesses, on its card declining to record a step as a graph, took that step back one
+position too far, cutting a guess it had already worked out; the flow then failed and the reply finished in the slower
+loop. It now takes the step back to exactly where it began (found by review; #535).
+
+**The library that sets up encrypted connections between computers is updated to its patched release** (`snow` 0.9.7,
+RUSTSEC-2026-0626). A handshake message that failed to read could leave part of its state behind for a retry; libp2p
+closes the connection on such a failure instead of retrying, so it never applied here, and the update keeps the
+security audit clean.
+
 ## [0.3.323-alpha] — 2026-12-01
 
 **A full computer gives back models its owner downloaded but no longer runs, so it can hold the models the swarm
