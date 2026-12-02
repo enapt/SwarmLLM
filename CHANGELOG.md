@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.3.325-alpha] — 2026-12-02
+
+**A Qwen 3.5-family split's far computer keeps room for its guesses where it already runs layers on its processor.**
+Split across computers, these models guess ahead only while a "flow" of guesses streams through every computer of the
+split, and each flow needs a little room on each computer's graphics card for the states it saves. Nothing set that
+room aside when the model loaded, so on a full card the far computer refused every flow: on the 27B split between this
+project's laptop in Thailand and a computer in Australia (23 of its 55 layers on its processor), each flow asked for
+135 MB with 52 MB free, and the split fell back to its slower loop. A part of such a model now sets the room aside when
+it loads, where it already runs some layers on its processor and the room moves at most a quarter as many again there;
+a part wholly on its card keeps every layer, as before, and a mixture-of-experts part that keeps its experts in system
+memory sets none aside yet. (v0.3.324 dropped setting it aside everywhere: that pushed
+layers onto the processor of parts that had none there, and replies took twice as long.) On a test split of Qwen3.5-4B
+over a 150 ms link, the far computer went from 16-17 layers on its processor to 18, every flow completed, and reply
+times stayed within run-to-run spread (`SWARMLLM_FLOW_ROOM_AT_LOAD=0` keeps the old behaviour; #530).
+
+**A full computer is no longer planned runs of models nobody asks for.** The network plans each graphics card a run of
+a model's layers. A computer at its storage limit was planned runs of models nobody was asking for, on room its own
+clean-up would never make for them: each run fetched nothing and lapsed 20-30 minutes later (on v0.3.324, six of this
+project's node's runs lapsed together), and the other cards were planned around runs that never came. Nothing was
+downloaded or deleted. A run of a model nobody asks for now takes free room only; a model people ask for is planned as
+before (#537).
+
+**A split no longer loads a guessing model for a first computer that guesses on its own.** When a split's first layers
+are on another computer, this computer offers it guesses from a small model of its own, but a first computer that
+guesses with a model it chose itself reads none of them. Every reply still loaded the small model here (2.4 GB of
+graphics memory for Qwen3-30B-A3B), read the prompt ahead with it, and asked to download one where none was held. A
+reply whose first computer took no guesses is now remembered for that computer and model, for 5 minutes, doubling to an
+hour while it repeats, and the next replies start no guessing: checked on a live node, the second and third replies of
+the same model started none (`SWARMLLM_GUESS_DECLINES=0` keeps the old behaviour; #539).
+
 ## [0.3.324-alpha] — 2026-12-02
 
 **A full computer no longer gives back copies to make room for a part it would never fetch.** When storage is full,
