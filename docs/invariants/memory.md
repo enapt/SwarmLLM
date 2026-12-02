@@ -4117,7 +4117,13 @@ and `refused_room_to_continue` holds (test `a_flows_refusal_for_room_narrows_the
 **Verified on the card** (2026-12-02 15:05Z, `~/swarmllm-gate/split27j_1202/` arm F, fault switch
 `SWARMLLM_FAULT_FLOW_OUT_OF_MEMORY_AT=10`, the 27B over this laptop and Australia): the DIAG line with the card's
 clause (`3190 MB free of 8191 MB; … caches 189 MB, its graphs 32 MB, its pool keeping 44 MB`), the reply finished in
-tree rounds, no fatal line and no pin, the next two replies on the card at 4.55 and 6.87 tok/s.
+tree rounds, no fatal line and no pin, the next two replies on the card at 4.55 and 6.87 tok/s. **And the reply is
+right, not only finished** (20:04-20:22Z, `~/swarmllm-gate/split27o_1202/`, main `3f3876219`, each reply's text kept,
+greedy, the pace choice off so every reply flows): the faulted reply (refused for room at its 10th flowing step,
+finished in tree rounds) is word for word the control arm's, as is the code reply; the prose reply after it parts at
+character 300 ("subway turnstile" / "subway station") — after the fault that arm's replies took the loop while the
+control's flowed, and different forward widths part greedy text at a near tie. A cache put back wrong would not
+write the control's 48 tokens.
 
 **What a change must keep.** Only a flow's step: a flow is the one forward whose requester asks for less on a refusal
 (every other check fails its reply, and on a worker that kept its card would fail the next the same way — survey of

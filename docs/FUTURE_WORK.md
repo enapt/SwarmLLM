@@ -7166,7 +7166,8 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   a flow` with `[the card then: 3190 MB free of 8191 MB; this worker's caches 189 MB, its graphs 32 MB, its pool
   keeping 44 MB to hand out again]`, the reply finished in tree rounds, `fatal=0 pinned=0`, and the next two replies
   ran on the card (4.55, 6.87 tok/s). The run was held, not cut: its live rows were at the least already, as in every
-  27B arm. Residual: WHY the far card ran dry — read off the clause in the field.
+  27B arm. **The faulted reply is also RIGHT** (`split27o_1202`, 20:04-20:22Z, reply texts kept): word for word the
+  control arm's (`docs/invariants/memory.md`). Residual: WHY the far card ran dry — read off the clause in the field.
 
 ### Model families and platforms
 
