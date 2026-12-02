@@ -42,9 +42,7 @@ further down keeps each item's own standing; this is the order the work goes in 
    re-measured on .324 (#427's "After v0.3.324" paragraph).
 2. **#428**: a block drafter at the split's far end. Measured on the rig at 1.6-1.8x for code across processors, the
    largest split gain on record that also reaches computers without a card.
-3. **#536**: measure whether a split guesses faster with its guesser on the card and a few more of its layers on the
-   processor — the 70B's cost side is measured (12-02), the benefit is the next run (a 20-layer local share so the
-   cut fits system memory); then the mixture-of-experts form.
+3. ~~#536~~ closed 12-02 (measured: the guesser on the card beside fewer layers is no faster on the 70B; see § Closed).
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count), checked on
    processor computers and the Mac too.
 5. Placement and packaging: **#537** (its by-use half fixed 12-02; the residual is a model asked for a little), **#538** (a Linux AppImage).
@@ -7171,63 +7169,6 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
 
 ### Model families and platforms
 
-#### #536 — A mixture-of-experts split whose layers here cannot move elsewhere guesses on the processor
-`P3` · perf-split · **OPEN (measure first; #138 (3)'s figures predict no gain)** — 2026-12-02 · history: #275 (4) (the drafter keeps the card), #138 (3) (experts in system memory), #427 (the tier table), #532
-
-**Seen on v0.3.323 (12-01 11:22-11:29Z, `~/swarmllm-gate/tiers_1201b`).** Qwen3-30B-A3B Q4_K_M ran over four
-computers (AU's card 0-23, this laptop's card 23-39, a Thai processor 39-40, Belgium's processor 40-48) at 3.9 code
-/ 2.9 prose tok/s. Its guesser, Qwen3-1.7B Q8_0, ran here on the PROCESSOR: `drafter_on_card=false`,
-`draft_ms_each` 50.7-52.1, `final_gamma=2`, `tree_rounds=0` — trees pay only with the guesser on a card
-(`dsd_tree::trees_wanted`), so the split checked a two-guess chain each round (`check_fixed_ms` 345-463).
-
-**Why the card trade did not happen.** #275 (4) cuts a card plan so the guesser keeps the card
-(`ModelProcessPool::max_hostable_layers_beside_guest`, SpecExec's trade) — but a cut moves layers to another holder,
-and nobody else held 23-39 (the card-range plan for this model, `card_ranges planned`, was AU 0-23 and this laptop 25-33
-with `least=0`: two cards cannot hold its 18.6 GB). So the 16 layers stayed and filled the card, and `guest_fit` sent
-the guesser to system memory ("the layers this plan loads here leave the drafter no room on the card"). The option
-not weighed: a mixture-of-experts layer can stay on the card with its EXPERTS in system memory
-(`hybrid::LayerPlacement::experts_in_ram`, #138 (3), today used only when a segment does not fit), which would leave
-the 1.8 GB guesser room on the card beside 16 attention blocks.
-
-**Whether it pays is a measurement, not arithmetic.** With the experts in system memory every row of every check
-reads its own experts through the processor: ~8 active experts × ~2.6 MB a layer (Q4_K) is ~21 MB a row a layer,
-~340 MB a row over 16 layers — ~17 ms a row at ~20 GB/s, more for a check of several rows whose rows pick different
-experts. Against that: a guess on the card at ~5 ms instead of ~52, and trees of guesses instead of a two-guess
-chain. **#138 (3)'s own measurement already prices it** (`docs/invariants/inference.md` § "A card-held layer can keep its
-experts in RAM"): Qwen3-30B-A3B Q2_K with 23 layers' experts in system memory spent 21.6-24 ms of a decode step in
-them, ~1 ms a layer a row; at Q4_K about twice that, so this card's 16 layers would add ~35 ms to a one-row step and
-up to ~290 ms to a 16-row tree that reads nearly every expert (~365 MB a layer). Today's processor guessing costs
-~104 ms a round (two guesses at ~52 ms). So the trade is at best level for a short chain and worse for trees —
-ranked P3 on that arithmetic (2026-12-02). Measure on the real route before building: the live node's 30B-A3B request with the segment's experts forced
-to system memory and the guesser on the card, against today's placement, ABBA, 160-token code and prose (the route
-must hold: AU 0-23 + this card 23-39 + the processors' tail). Build only if it is faster, and then as the third
-choice in `guest_fit` after a cut: experts to system memory where no other holder can take the layers.
-Prior art: SpecExec (arXiv 2406.02532) keeps the drafter on a consumer card and moves the target's layers off it;
-llama.cpp's `--override-tensor exps=CPU` and ktransformers keep experts in host memory beside attention on the card.
-The combination (experts to system memory so the guesser keeps the card) was not found in either.
-**The same refusal on a dense model (12-02, v0.3.324, `~/swarmllm-gate/tiers_1202`).** Llama 3.3 70B over this
-laptop (0-25: 10-11 on the card, 15 on its processor) and Australia (25-80: 13 on its card, 42 on its processor):
-the guesser, Llama-3.2-3B (2.3 GB), "does not fit the graphics memory that is free — running it on the processor",
-so trees never started and the split ran streamed chains (α 0.85-0.87, 6-7 guesses, 26 of 53 chunks restarted),
-3.6 code / 2.9 prose tok/s; each check waited ~600 ms on Australia (`far_narrow_ms`), its processor's 42 layers.
-**A second candidate, simpler than the experts:** where this node already runs target layers on its processor, move
-a few more there so the guesser keeps the card — the condition #530's flow room took (`process_pool::card_layers_beside_the_flows_room`:
-the processor already waits, so a few more layers add their share; here 5 of a 70B's ~0.5 GB layers make room for
-the 3B, ~5 × 14 ms on a forward its processor already spends ~200 ms in). Whether it pays is the same measurement:
-the tree must earn more than the moved layers cost, and Australia's ~600 ms stage bounds what any guessing here can
-reach (~7 tok/s at α 0.86) until those layers run somewhere faster.
-**Measured, cost side only (12-02, `~/swarmllm-gate/guesser536{,b,c}_1202`; a measurement switch
-`SWARMLLM_GUESSER_CARD_MB=<n>` that left n MB of the card beside a segment already running processor layers, patch kept
-outside the repo).** Route pinned to this laptop's shards 0-21 and Australia's 22-78, 160 tokens: today 60.0-63.0 s
-a reply (4 replies). Leaving 1,800 MB moved 3 layers to the processor (11 → 8 on the card) but the planner still chose
-the 3B, which still did not fit (4,603 MB committed): the cut alone cost 64.9 / 71.5 s, ~5-15%. Leaving 2,600 MB
-(enough for the 3B) moved 5 layers and the part then needed 10,210 MB of system memory against this node's 9,660 MB
-budget: refused. So on this laptop the trade is bounded by SYSTEM memory as much as by the card — a rule must weigh
-both, and the drafter it leaves room for must be the one the drafter choice then takes. Unmeasured: the benefit (a
-3B on the card beside fewer layers); the next run pins this node to 20 layers (shards 0-18) so the 5-layer cut fits.
-Unpinned, the 70B's route changed between asks (2, 3 and 5 hops: Australia now holds all 80 layers; this laptop and
-the LAN peer hold complementary gapped halves), so an A/B here must pin the route (`swarm_route`).
-
 #### #537 — A full computer is planned card runs on room its prune would not make for them, and each lapses after 20 minutes
 `P3` · placement · **PARTIAL** (a model nobody asks for: FIXED 2026-12-02, released in v0.3.325; a model asked for a little: OPEN) — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
 
@@ -9728,7 +9669,24 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-02** (#535, #539)
+**Closed 2026-12-02** (#536, #535, #539)
+- #536 — `P3` — **A split whose layers here cannot move elsewhere guesses on the processor — CLOSED, measured: the
+  card is no faster for it.** Seen 12-01/12-02: Qwen3-30B-A3B and Llama 3.3 70B splits filled this laptop's card with
+  their layers, so the guesser (Qwen3-1.7B, Llama-3.2-3B) ran on the processor at ~52 ms a guess. The dense form was
+  measured with a switch leaving 2,600 MB of the card beside a segment that already runs processor layers
+  (`SWARMLLM_GUESSER_CARD_MB`, patch `memory/archive/patch_536_guesser_card_mb_1202.patch`, never in the repo), the 70B
+  route pinned to this laptop's shards 0-14 and Australia's 15-78, U R U R, 160 tokens (`~/swarmllm-gate/guesser536e_1202/`,
+  2026-12-02 18:12-18:52Z): today code 55.5 / 48.4 s, prose 56.7 / 66.4 s; the guesser on the card code 58.1 / 44.9 s,
+  prose 59.6 / 66.6 s — level within the noise. The card drafted at 10.9-14.8 ms a guess against 52.7-54.2, but the
+  5-9 layers moved to the processor raised the check from 747-1,049 ms to 1,206-1,221 and the far answer from 913 to
+  1,025-1,141; trees never started either way (`dsd_tree::trees_wanted`: neither end runs its part wholly on a card).
+  At 20 layers here (`guesser536d_1202/`) the moved layers needed 10,878 MB of system memory against a 9,310 MB budget
+  and every R reply was refused — a rule would have to weigh both memories for no gain. The mixture-of-experts form
+  (experts to system memory so the guesser keeps the card) was not built: the same day gpt-oss-20b measured a check
+  with its experts in system memory at 30.8 + 24.7 ms a position (#428, stage 4's gpt-oss half), so each extra row of
+  a tree would cost about what a guess on the processor does. Prior art: SpecExec (arXiv 2406.02532) keeps the
+  drafter on the card and moves the target's layers off — on a datacentre card that holds whole layers fast; Cascade
+  (arXiv 2506.20675) on mixture-of-experts checks.
 - #539 — `P3` — **A requester loaded its guesser for every split handed to a head that guesses its own way — FIXED (v0.3.325).**
   Seen on the v0.3.324 tier sweep (`~/swarmllm-gate/tiers_1202`): Qwen3-30B-A3B handed to Australia to lead three
   times, and each time this node loaded Qwen3-1.7B onto its card (2.4 GB), read the prompt ahead and asked for a
