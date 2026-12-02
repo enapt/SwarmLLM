@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #538**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #539**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -8654,6 +8654,66 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
    `load_ms` lines.
 
 ### Packaging, release and operations
+
+#### #538 — Linux has no download-and-double-click file: ship an AppImage that updates itself
+`P3` · packaging · **OPEN — specced, not built** — 2026-12-02 (asked for on Discord) · history: the Windows launcher (`src/bin/launcher.rs`), the asset matrix (`update::asset_name_for`)
+
+**What Linux gets today**: a bare binary (CPU 72 MB, baseline 71 MB, CUDA **1.24 GB**, each with a `.tar.gz`; CUDA
+747 MB), a `.deb`, an `.rpm` (CPU only, 18-19 MB) and an AUR `PKGBUILD`. Every one needs a terminal or a package
+manager. The binary needs glibc ≥ 2.35, OpenSSL 3 (`libssl.so.3`), `libstdc++`, `libgomp` and, for CUDA, the
+driver's `libcuda.so.1` (`readelf -d`, v0.3.324). An AppImage is one file that runs on most distributions without
+installing: mark it executable, double-click it. Its honest gain here is that one step for a non-technical user on
+Fedora, Arch, Mint or openSUSE. It also removes the OpenSSL-3 requirement. It does not lower the glibc floor.
+
+**Design (decided):**
+1. **Two files, not one.** Bundling both builds would make every processor-only user download the 747 MB CUDA build.
+   Ship `swarmllm-linux-x86_64.AppImage` (any computer, ~30 MB) and `swarmllm-linux-x86_64-cuda.AppImage` (NVIDIA).
+   The README names them "any computer" and "NVIDIA graphics card". Pre-2013 processors keep the `-baseline` bare
+   binary.
+2. **Inside**: `usr/bin/swarmllm`, `AppRun` → it (a bare `swarmllm` is `run`, which opens the dashboard),
+   `swarmllm.desktop` with **`Terminal=true`**, so the window is the on/off switch (close it, the node stops; a
+   non-technical owner has no other visible state), and a 256 px icon. Bundle `libssl.so.3`, `libcrypto.so.3`,
+   `libgomp`, `libstdc++` with `linuxdeploy`, whose excludelist keeps out glibc. Never bundle `libcuda.so.1`: it is
+   the host driver's.
+3. **The self-update replaces the AppImage, not the binary inside it.** Today `update.rs` derives the target from
+   `current_exe_path()`. Inside an AppImage that is `$APPDIR/usr/bin/swarmllm`, on a read-only FUSE mount, so the
+   swap would fail every check. Changes:
+   - When `APPIMAGE` is set **and** `current_exe_path()` lies under `APPDIR`, the file swapped is `$APPIMAGE` (same
+     atomic write-beside-and-rename, `swap_binary_into_place`).
+   - The asset is that build's `.AppImage`. `asset_name_for` takes the packaging as a REQUIRED argument, so no path
+     can forget it.
+   - `update_restart::exec_into` execs `$APPIMAGE`, giving a fresh mount of the new image. Never exec the mounted
+     path: it is the OLD image.
+   - Both env vars are required, because `APPIMAGE` is inherited. A bare binary started from a terminal that is
+     itself an AppImage would otherwise overwrite THAT program's file.
+   - Workers keep spawning `current_exe_path()`: the mount lives as long as the node, and it is the version
+     running.
+4. **Release**: the Linux and CUDA jobs build the AppImage after the bare binary, with `linuxdeploy` and
+   `appimagetool` at pinned versions. The static type2 runtime means no `libfuse2` is needed on the host; Ubuntu 22.04+
+   no longer installs it, which is the classic "AppImages require FUSE" failure. Each file gets a `.sha256`;
+   `sign_release.sh` signs it. Counts move together: draft 27 → 31 files, minisigs 8 → 10 (`watch_release.sh`,
+   `deploy.sh`, `release_gate.md`, the "8 vs 10" note). Add rows to `asset_names_match_the_published_release_matrix`
+   and `every_published_build_asks_for_its_own_asset`.
+5. **Gate**: `release.sh` also downloads the CUDA AppImage and starts it as a node (FUSE path) for smoke and one
+   reply. The first release AFTER the one that ships it proves the update path: an AppImage of N updates itself to
+   N+1. Check the mechanism (the log names `$APPIMAGE` as the file replaced; the file's hash is N+1's), not only
+   the version string.
+
+**Tests (red without the change)**:
+- `APPIMAGE` + exe under `APPDIR` → the target is `$APPIMAGE` and the asset is the AppImage;
+- `APPIMAGE` set but exe NOT under `APPDIR` → the bare binary (red without the `APPDIR` check);
+- the restart execs `$APPIMAGE`.
+
+**Not doing**:
+- AppImageUpdate/zsync delta updates and embedded update information. That would be a second update path beside
+  the signed one: one invariant, two paths.
+- AppImage's embedded GPG signature. Minisign over `.sha256` is the one signature a node trusts.
+
+Prior art: electron-builder's `AppImageUpdater` (what Obsidian- and Joplin-style Electron apps use) downloads the new
+AppImage, replaces the file at `process.env.APPIMAGE`, and relaunches it. That is the pattern taken here. LM Studio
+and Jan ship their Linux desktop builds as AppImages beside a `.deb`. The AppImage runtime sets `APPIMAGE` (the file)
+and `APPDIR` (the mount). The type2 runtime links FUSE statically, and `--appimage-extract-and-run` covers a host
+without FUSE (the README says so). Check both against the type2-runtime README when building.
 
 #### #474 — chrono is unmaintained (RUSTSEC-2026-0543), and every timestamp here is chrono's
 `P4` · build · **OPEN** — 2026-11-17 (the sweep's `cargo audit`: a warning, not a failure — informational, no patched version) · history: `SECURITY.md` row RUSTSEC-2026-0543
