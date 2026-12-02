@@ -6177,6 +6177,18 @@ silence — skipping the biases, turning plainly — so a drafter's loader now R
 table is the model layers' own (`split::rope::tables_for`, one builder for both). Next: the A/B on the card
 (`SWARMLLM_BLOCK_DRAFTER=0` vs on, gpt-oss-20b whole on this node), acceptance against z-lab's 4.2-5.1 a block of 8;
 pin it in `model/huggingface/block_drafter.rs` only if it gains.
+**Measured 2026-12-02, NOT pinned: on an 8 GB card the drafter cannot pay.** gpt-oss-20b whole here keeps 15 layers'
+experts in system memory and every layer's attention on the card, so the 814 MB drafter (weights, cache) was refused
+`system_memory=None` (`~/swarmllm-gate/dflash_oss_1202/`): `drafter_may_sit_in_system_memory` asks the CACHE's growth
+there, and experts grow none. Let into system memory (`memory/archive/patch_moe_drafter_in_ram_1202.patch`, the host
+budget made known where only experts sit there) it attached, and was no faster: OFF 20.0/21.8 code, 21.5/22.5 prose;
+ON 20.0/16.4, 19.7/20.3 tok/s (`dflash_oss_1202b/`, OFF ON OFF ON). The debug run (`dflash_oss_1202c/`) says why:
+a decode step 43.9 ms, a check 30.8 + 24.7 ms a position (8 positions 223 ms — each position wakes its own experts on
+the processor), the drafter's pass 61 ms on the processor; the cost model declined the block in 133 of 147 rounds,
+and its upkeep is the loss. Cascade (arXiv 2506.20675) names it: a mixture-of-experts check grows with the positions it
+reads. Not shipped. Residual: a card holding gpt-oss whole (≥ 16 GB), where a check's positions share the card's
+experts — measure there before a pin. (`SWARMLLM_LOGGING_LEVEL` takes a level NAME only, gotcha #1228: the first
+rig's directive string logged nothing at debug.)
 
 #### #435 — A split's far end sends the block drafter one row a position, not one per layer it reads
 `P2` · perf-split · **OPEN** (designed 2026-11-08, not built) · history: #428 stage 3 (the rows come back)
