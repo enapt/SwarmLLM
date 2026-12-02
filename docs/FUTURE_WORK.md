@@ -33,6 +33,20 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
+**2026-12-02: the order after v0.3.324** (it shipped #533, #532, #534, #535 and #530's rows half). Split speed for
+the models between stays first. The numbered list further down keeps each item's own standing; this is the order
+the work goes in now.
+1. **#530** (the states half) and **#427**: the 27B split on its real link is refused room at the far card even at 32
+   rows. The refusal now names its size, which decides the fix. Then the tier table re-measured on .324 (14B, 27B,
+   30B-A3B, 35B-A3B, 70B).
+2. **#428**: a block drafter at the split's far end. Measured on the rig at 1.6-1.8x for code across processors, the
+   largest split gain on record that also reaches computers without a card.
+3. **#536**: measure whether a mixture-of-experts split guesses faster with its experts in system memory and its
+   guesser on the card.
+4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count), checked on
+   processor computers and the Mac too.
+5. Placement and packaging: **#537** (#506's residual), **#538** (a Linux AppImage).
+
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
 14B TH↔AU flow; #510's step 0 since measured: 86-90% of the far's rows dead, 24 rows +24-29% over 8): the flow fits R = λ / (1 + m·λ·D) (λ levels a second, D
 the verdict's delay, m the loss a level in flight; checked against the 11-16 US link, 11.5 predicted vs 11.7-11.8),
