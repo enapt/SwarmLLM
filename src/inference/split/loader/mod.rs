@@ -18,10 +18,7 @@ use crate::error::SwarmError;
 
 use super::kv_budget::KvGrowth;
 use super::model::SplitModel;
-use super::rope::{
-    load_longrope_factors, precompute_freqs_cis, precompute_freqs_cis_longrope,
-    precompute_freqs_cis_scaled,
-};
+use super::rope::{load_longrope_factors, precompute_freqs_cis};
 use super::token_embedding::TokenEmbedding;
 use super::{
     Activation, DeepSeekMeta, DeltaNetWeights, FfnVariant, GroupedValueHeads, InputProjections,
@@ -1867,39 +1864,12 @@ impl SplitModel {
         let layer_rope = super::rope::LayerRope::read(&ct, rope_freq_base);
         let rope_table =
             |dim: usize, base: f32, scaling: &super::rope::RopeScaling, file_factors: bool| {
-                let rope_factors = if file_factors { &rope_factors } else { &None };
-                match (rope_factors, scaling) {
-                    // Plain or linearly scaled RoPE keeps its own builder: at a
-                    // scale of 1, the tables every release before built, bit for bit.
-                    (None, super::rope::RopeScaling::Linear(scale)) => {
-                        precompute_freqs_cis_scaled(dim, base, *scale, context_length, &device)
-                    }
-                    // A pair's angle times its multiplier is the same angle as its
-                    // divisor over the multiplier; the lifts on cos/sin multiply.
-                    // With no scaling, every multiplier and lift is 1 and the
-                    // file's divisors are untouched.
-                    _ => {
-                        let (multipliers, lift) = scaling.per_pair(base, dim);
-                        let (divisors, attn_factor) = match rope_factors {
-                            Some((factors, attn_factor)) => (factors.clone(), *attn_factor),
-                            None => (vec![1.0; dim / 2], 1.0),
-                        };
-                        let factors: Vec<f32> = divisors
-                            .iter()
-                            .zip(&multipliers)
-                            .map(|(divisor, multiplier)| divisor / multiplier)
-                            .collect();
-                        precompute_freqs_cis_longrope(
-                            dim,
-                            base,
-                            context_length,
-                            &factors,
-                            attn_factor * lift,
-                            &device,
-                        )
-                    }
-                }
-                .map_err(SwarmError::internal)
+                let factors = rope_factors
+                    .as_ref()
+                    .filter(|_| file_factors)
+                    .map(|(factors, attn_factor)| (factors.as_slice(), *attn_factor));
+                super::rope::tables_for(dim, base, scaling, factors, context_length, &device)
+                    .map_err(SwarmError::internal)
             };
         let (cos, sin) = rope_table(rope_dim, rope_freq_base, &layer_rope.scaling, true)?;
         let windowed_rope = match layer_rope.windowed {

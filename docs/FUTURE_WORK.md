@@ -6154,6 +6154,30 @@ the owner's reply copier more than the drafter (`earlier_kept`). The README meth
 for this reason. **What it settles for #437**: prose keeps ~1 guess a round across a real split (0.85-1.1), so a TREE of
 guesses (#437) is the prose lever here, as on the rig.
 
+**Stage 5 (EAGLE-3) weighed 2026-12-02, not built: it does not move the 70B, the model it was for.** Prior art: llama.cpp
+`src/models/eagle3.cpp` (our ref `4b1a27fa`) is one Llama decoder layer whose q/k/v read `[norm(token), norm(fc(3 tapped
+layers))]` (2 × hidden), its own head over a 32K draft vocabulary mapped back by `d2t`, and for the 70B its own token
+table; it drafts one token a forward, feeding its pre-norm output back as the next step's features. The published 70B
+head is `lmsys/SGLang-EAGLE3-Llama-3.3-70B-Instruct-SpecForge` (safetensors; no GGUF found). At hidden 8192 / FFN 28672
+it is ~1.4 B weights without its token table (~2.5 B with it) — inside the 2 GiB rule only by lending the target's
+table. What it could buy: (a) acceptance — published 69-82% on the 70B, against the 3B guesser's 0.82 top-1 on our
+recorded replies; #318's 11-07 rule ("drop it unless clearly above 0.85") is met by no published figure; (b) drafting
+cost — one 8192-wide layer is not much cheaper than the 3B, and drafting was 14% of a 70B miss cycle (#318 item 8:
+the far check 54%, this node's layers 22%, the round trip 10%). On .324 the 70B round is bound by processor layers at
+both ends (AU runs 42 of its 55 on its processor), which a cheaper guesser does not touch. The unbuilt drafter stage
+that remains is stage 4's gpt-oss half.
+
+**Stage 4's gpt-oss half: the loader reads it, 2026-12-02; its speed is NOT measured yet, so it is not pinned.** Prior
+art: z-lab's `dflash.py` and the `gpt-oss-20b-DFlash` config, and the GGUF EntityDeletr converted from it (header read
+2026-12-02, 598,561,600 bytes Q5_K_M). The drafter has NO sinks and no windowed layers, whatever its target has: what it
+needs beyond the Qwen 3 drafters is attention biases on q, k, v and o (added inside the projection, before q/k norm)
+and its target's YaRN (factor 32 over 4,096, ramps 32 and 1). Before this the loader would have run that file wrong in
+silence — skipping the biases, turning plainly — so a drafter's loader now REFUSES any tensor it did not read, by name
+(`block_drafter::unread_tensors`), and any rope scaling it would turn otherwise (`rope_scaling_refusal`); the YaRN
+table is the model layers' own (`split::rope::tables_for`, one builder for both). Next: the A/B on the card
+(`SWARMLLM_BLOCK_DRAFTER=0` vs on, gpt-oss-20b whole on this node), acceptance against z-lab's 4.2-5.1 a block of 8;
+pin it in `model/huggingface/block_drafter.rs` only if it gains.
+
 #### #435 — A split's far end sends the block drafter one row a position, not one per layer it reads
 `P2` · perf-split · **OPEN** (designed 2026-11-08, not built) · history: #428 stage 3 (the rows come back)
 A DFlash drafter beside the coordinator reads the target's outputs at ~5 layers spread through depth
@@ -6952,7 +6976,7 @@ cannot tell an earlier attempt's range from a second range of this one without t
    re-arming the hold — now bounded by (4) too once the coordinator is gone, and the dispatcher aborts the handler.
 
 #### #530 — A recurrent model's flow asks for more room than a tight split has, and fails instead of fitting it
-`P2` · perf-split · **NARROWED 2026-12-02: the rows half fixed (12-01); the states half BUILT (12-02, released in v0.3.325), its field check OPEN** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
+`P2` · perf-split · **NARROWED 2026-12-02: the rows half fixed (12-01); the states half BUILT (12-02, released in v0.3.325); its field check read 12-02: AU +2 processor layers as designed, 1 of 2 flows completed, the refusal now at the head's end** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
 
 A flowing forward claims room for every row it keeps at each recurrent layer until the tree settles
 (`SsmState::bytes_a_flowing_forward_may_add`), plus the walk's state pair. Read off the 27B's header: a row is 80 KB a
@@ -7070,6 +7094,21 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   (the width A/B, `~/swarmllm-gate/flow530_1201/width.sh`, asks whether 128 beats 64 at all); the same review's two fixes shipped (the cut halves the widest budget the flow
   granted, `FlowRun::live_granted_most`; a drained refusal replaces only a knock-on, never a silent peer or a cache
   miss, `may_be_a_room_refusals_knock_on`).
+- **The states half in the field, 2026-12-02 13:14-13:34Z** (both ends v0.3.325, AU `aa3d1e66`, route pinned here
+  0-4 / AU 5-31, `~/swarmllm-gate/split27h_1202/run.sh`, arm N only; the .324 run of the same morning is in its
+  `run324/`). AU loaded [9,64) with 30 of its 55 layers on its card against 32 on .324 — the two processor layers the
+  reserve costs, as designed. Flows: 1 completed, 1 failed (.324: 2 and 2, with no refusal on this end, so at AU).
+  This time the one room refusal was on THIS end's card, the head part 0-4 (`this step asked 78 MB more`, budget
+  161 MB, 85 in use, 78 of it flowing rows) — one failure, one refusal here; AU's own log is not reachable to
+  confirm it refused none. Replies: code 7.4, prose 3.96 and 3.51 tok/s (.324: 9.32, 4.59, 2.95); a second code ask (3.15, first token
+  41 s) ran beside a disk scan on this machine and is not counted. Arms W and N2 were stopped: at W's load AU's card
+  had 3 GB free and took 3 layers — something else held it. **Why this end had 161 MB**: the split's block drafter
+  (#428) attached beside the head part on this card (`block drafter (#428) mb=2270 head_mb=994 budget_left_mb=161
+  one_conversation_mb=64 attached=true`; on .324 the same attach left 500-540). Its fit rule keeps room for one
+  conversation's caches and never for a flow's rows (78 MB here), while a flowing reply drafts with the tree drafter
+  and leaves the block drafter idle — so the attach starves the one mechanism that would use the card. Next: the
+  block drafter's fit counts the flow's room wherever the segment may flow (`KvPrice::flow_room`, the states half's
+  own price), or steps aside for it.
 
 ### Model families and platforms
 

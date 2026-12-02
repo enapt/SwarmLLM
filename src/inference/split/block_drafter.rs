@@ -174,6 +174,7 @@ struct DrafterLayer {
     gate: QMatMul,
     up: QMatMul,
     down: QMatMul,
+    biases: AttentionBiases,
     /// DFlash 2's convolutions around the attention and the feed-forward.
     attn_conv: Option<DynamicConv>,
     ffn_conv: Option<DynamicConv>,
@@ -181,6 +182,83 @@ struct DrafterLayer {
     windowed: bool,
     /// A block row sees no later block row.
     one_way: bool,
+}
+
+/// A drafter layer's attention biases (`attn_q.bias` … `attn_output.bias`),
+/// each added straight after its projection — before `q_norm` / `k_norm`, as
+/// z-lab's `dflash.py` adds them inside `q_proj` / `k_proj` (`nn.Linear(...,
+/// bias=config.attention_bias)`, read 2026-12-02). gpt-oss's drafters carry all
+/// four (`attention_bias: true`); a file carrying none has none. llama.cpp's
+/// `dflash.cpp` (our ref `4b1a27f`) reads no attention bias, so it refuses such
+/// a file on its tensor count rather than run it.
+#[derive(Default)]
+struct AttentionBiases {
+    q: Option<Tensor>,
+    k: Option<Tensor>,
+    v: Option<Tensor>,
+    o: Option<Tensor>,
+}
+
+/// `x` with `bias` added to every row, where there is one.
+fn plus_bias(x: Tensor, bias: Option<&Tensor>) -> candle_core::Result<Tensor> {
+    match bias {
+        Some(b) => x.broadcast_add(b),
+        None => Ok(x),
+    }
+}
+
+/// Layer `layer`'s attention biases off the file, as f32 on `device`: each
+/// read where `has` names it, and refused unless it is as wide as its
+/// projection's output (`widths`: the queries', keys', values' and output's).
+fn attention_biases(
+    has: impl Fn(&str) -> bool,
+    tensor: &mut impl FnMut(String) -> Result<candle_core::quantized::QTensor, SwarmError>,
+    layer: usize,
+    widths: [usize; 4],
+    device: &Device,
+) -> Result<AttentionBiases, String> {
+    let mut read = |part: &str, width: usize| -> Result<Option<Tensor>, String> {
+        let name = format!("blk.{layer}.{part}.bias");
+        if !has(&name) {
+            return Ok(None);
+        }
+        let bias = tensor(name.clone())
+            .map_err(|e| e.to_string())?
+            .dequantize(device)
+            .and_then(|t| t.to_dtype(DType::F32))
+            .map_err(|e| format!("{name}: {e}"))?;
+        if bias.dims() != [width] {
+            return Err(format!("{name} is {:?}, not [{width}]", bias.dims()));
+        }
+        Ok(Some(bias))
+    };
+    let [q, k, v, o] = widths;
+    Ok(AttentionBiases {
+        q: read("attn_q", q)?,
+        k: read("attn_k", k)?,
+        v: read("attn_v", v)?,
+        o: read("attn_output", o)?,
+    })
+}
+
+/// The RoPE scaling a drafter's file names, refused where this build would
+/// turn it otherwise than the file says: a type other than none, linear or
+/// YaRN, or YaRN ramps other than `RopeScaling::per_pair`'s (`beta_fast` 32,
+/// `beta_slow` 1 — gpt-oss's drafter names exactly those).
+fn rope_scaling_refusal(ct: &gguf_file::Content) -> Option<String> {
+    let md = |key: &str| ct.metadata.get(&format!("dflash.rope.scaling.{key}"));
+    let kind = md("type").and_then(|v| v.to_string().ok()).cloned();
+    match kind.as_deref() {
+        None | Some("none" | "linear") => None,
+        Some("yarn") => [("yarn_beta_fast", 32.0), ("yarn_beta_slow", 1.0)]
+            .into_iter()
+            .find_map(|(key, built)| {
+                let named = md(key).and_then(|v| v.to_f32().ok())?;
+                (named != built)
+                    .then(|| format!("dflash.rope.scaling.{key} = {named}, built {built}"))
+            }),
+        Some(other) => Some(format!("dflash.rope.scaling.type = {other:?} is not built")),
+    }
 }
 
 /// One sublayer's DFlash 2 convolution (`attention_conv` / `mlp_conv`): its
@@ -613,6 +691,25 @@ fn target_layers_in(ct: &gguf_file::Content) -> Option<Vec<usize>> {
         .collect()
 }
 
+/// Why a drafter file cannot run as written when it carries tensors the
+/// loader never read (`read`): the first by name, and how many more — `None`
+/// where every one was read. "A GGUF tensor the loader ignores is a feature
+/// silently missing" (`arch-inference.md`): llama.cpp's DFlash layer reads
+/// optional post-norms, an output scale, per-layer `rope_freqs` and sinks that
+/// no drafter here carries yet, and gpt-oss's carries attention biases.
+fn unread_tensors<'a>(
+    names: impl Iterator<Item = &'a String>,
+    read: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let mut unread: Vec<&String> = names.filter(|name| !read.contains(*name)).collect();
+    unread.sort();
+    let first = unread.first()?;
+    Some(match unread.len() {
+        1 => format!("tensor {first} is not built"),
+        n => format!("tensor {first} and {} more are not built", n - 1),
+    })
+}
+
 /// What a split's coordinator needs of the drafter beside its first segment
 /// before it asks the segments for rows (#428 stage 3), read off the file's
 /// header ([`plan_in`]).
@@ -741,6 +838,9 @@ impl BlockDrafter {
                 return Err(fail(format!("rope sections {s:?} are not plain")));
             }
         }
+        if let Some(why) = rope_scaling_refusal(&ct) {
+            return Err(fail(why));
+        }
         // DFlash 2: convolutions in every layer and a selector, read only
         // together, as llama.cpp reads them (`selector_hidden.weight` names
         // the file DFlash 2, its keys required).
@@ -849,13 +949,29 @@ impl BlockDrafter {
             }
             None => None,
         };
+        // Every tensor read is named here, so one the file carries and this
+        // loader never reads is refused below, never skipped: until 2026-12-02
+        // gpt-oss's drafter would have loaded without its attention biases
+        // and guessed from the wrong arithmetic, saying nothing.
+        let mut read: std::collections::HashSet<String> = if codebooks.is_some() {
+            ["selector_predecessor.weight", "selector_successor.weight"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        } else {
+            Default::default()
+        };
         let mut tensor = |name: String| {
             if !ct.tensor_infos.contains_key(&name) {
                 return Err(fail(format!("no {name}")));
             }
-            ct.tensor(&mut file, &name, &device)
-                .map_err(|e| fail(format!("{name}: {e}")))
+            let t = ct
+                .tensor(&mut file, &name, &device)
+                .map_err(|e| fail(format!("{name}: {e}")));
+            read.insert(name);
+            t
         };
+        let has = |name: &str| ct.tensor_infos.contains_key(name);
         let mm = |t: candle_core::quantized::QTensor| {
             QMatMul::from_qtensor(t).map_err(SwarmError::internal)
         };
@@ -891,6 +1007,19 @@ impl BlockDrafter {
                 ),
                 None => (None, None),
             };
+            let biases = attention_biases(
+                has,
+                &mut tensor,
+                l,
+                [
+                    n_head * head_dim,
+                    n_kv_head * head_dim,
+                    n_kv_head * head_dim,
+                    hidden,
+                ],
+                &device,
+            )
+            .map_err(fail)?;
             layers.push(DrafterLayer {
                 attn_norm: norm(tensor(p("attn_norm"))?)?,
                 wq: mm(tensor(p("attn_q"))?)?,
@@ -903,6 +1032,7 @@ impl BlockDrafter {
                 gate: mm(tensor(p("ffn_gate"))?)?,
                 up: mm(tensor(p("ffn_up"))?)?,
                 down: mm(tensor(p("ffn_down"))?)?,
+                biases,
                 attn_conv,
                 ffn_conv,
                 windowed,
@@ -913,9 +1043,22 @@ impl BlockDrafter {
                 },
             });
         }
-        let (cos, sin) = super::rope::precompute_freqs_cis(
+        // Its positions turn as the file says, read as a model's are
+        // (`rope::LayerRope`, its `dflash.rope.scaling.*` keys): gpt-oss's
+        // drafter turns by its target's YaRN (a factor of 32 over 4,096
+        // positions, z-lab's `rope_scaling`), every other drafter here names no
+        // scaling and keeps the plain tables bit for bit. llama.cpp's
+        // `dflash.cpp` turns it the same way (`ggml_rope_ext` with the file's
+        // YaRN figures); z-lab's config says `truncate: false`, which rounds
+        // the ramp's ends a fraction of a pair differently from llama.cpp's
+        // `ggml_rope_yarn_corr_dims`, whose rounding the target's own layers
+        // take here too.
+        let scaling = super::rope::LayerRope::read(&ct, theta).scaling;
+        let (cos, sin) = super::rope::tables_for(
             head_dim,
             theta,
+            &scaling,
+            None,
             BLOCK_MOST_POSITIONS + block_size,
             &device,
         )
@@ -938,6 +1081,9 @@ impl BlockDrafter {
             }
             _ => None,
         };
+        if let Some(why) = unread_tensors(ct.tensor_infos.keys(), &read) {
+            return Err(fail(why));
+        }
         Ok(Self {
             fc,
             hidden_norm,
@@ -1066,7 +1212,8 @@ impl BlockDrafter {
         };
         let (n_in, k, v) = self.keys_and_values(layer, &kv_in, base)?;
         let start = base + n_in - rows;
-        let q = layer.wq.forward(&normed)?.reshape((1, rows, h, d))?;
+        let q = plus_bias(layer.wq.forward(&normed)?, layer.biases.q.as_ref())?
+            .reshape((1, rows, h, d))?;
         let q = layer.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
         let q = self.rope(&q, start, rows)?;
         let (k_all, v_all) = crate::inference::layers::append_to_cache(
@@ -1098,7 +1245,7 @@ impl BlockDrafter {
             None,
         )?;
         let y = y.transpose(1, 2)?.reshape((1, rows, h * d))?;
-        let y = layer.wo.forward(&y)?;
+        let y = plus_bias(layer.wo.forward(&y)?, layer.biases.o.as_ref())?;
         let y = match (&layer.attn_conv, &attn_coefficients) {
             (Some(conv), Some(c)) => conv.apply(&y, c, 1)?,
             _ => y,
@@ -1179,11 +1326,10 @@ impl BlockDrafter {
     ) -> candle_core::Result<(usize, Tensor, Tensor)> {
         let (kh, d) = (self.n_kv_head, self.head_dim);
         let n = rows.dim(1)?;
-        let k = layer.wk.forward(rows)?.reshape((1, n, kh, d))?;
+        let k =
+            plus_bias(layer.wk.forward(rows)?, layer.biases.k.as_ref())?.reshape((1, n, kh, d))?;
         let k = layer.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
-        let v = layer
-            .wv
-            .forward(rows)?
+        let v = plus_bias(layer.wv.forward(rows)?, layer.biases.v.as_ref())?
             .reshape((1, n, kh, d))?
             .transpose(1, 2)?
             .contiguous()?;
@@ -2410,6 +2556,129 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// A drafter file runs only as written: a tensor the loader never read is
+    /// refused by name — gpt-oss's drafter's attention biases were skipped in
+    /// silence before 2026-12-02 — the first by name and the rest counted; a
+    /// file read whole is not refused.
+    #[test]
+    fn a_drafter_tensor_the_loader_never_read_is_refused_by_name() {
+        let names: Vec<String> = [
+            "fc.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_q.bias",
+            "blk.0.attn_k.bias",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut read: std::collections::HashSet<String> = names[..2].iter().cloned().collect();
+        assert_eq!(
+            unread_tensors(names.iter(), &read).as_deref(),
+            Some("tensor blk.0.attn_k.bias and 1 more are not built")
+        );
+        read.insert("blk.0.attn_k.bias".into());
+        assert_eq!(
+            unread_tensors(names.iter(), &read).as_deref(),
+            Some("tensor blk.0.attn_q.bias is not built")
+        );
+        read.insert("blk.0.attn_q.bias".into());
+        assert_eq!(unread_tensors(names.iter(), &read), None);
+    }
+
+    /// gpt-oss's drafter names its target's YaRN (EntityDeletr's
+    /// `gpt-oss-20b-DFlash.gguf`, header read 2026-12-02: a factor of 32 over
+    /// 4,096, ramps 32 and 1): read as a model's scaling is read, and run. A
+    /// type or a ramp this build would turn otherwise is refused by name; a
+    /// file naming none — every other drafter here — turns plainly.
+    #[test]
+    fn a_drafters_rope_scaling_is_run_as_its_file_says_or_refused() {
+        use crate::inference::split::gguf_meta::sliding_window_tests::header;
+        use crate::inference::split::rope::{LayerRope, RopeScaling, Yarn};
+        use gguf_file::Value;
+        let gpt_oss = |beta_fast: f32| {
+            vec![
+                ("dflash.rope.scaling.type", Value::String("yarn".into())),
+                ("dflash.rope.scaling.factor", Value::F32(32.0)),
+                (
+                    "dflash.rope.scaling.original_context_length",
+                    Value::U32(4_096),
+                ),
+                ("dflash.rope.scaling.yarn_beta_fast", Value::F32(beta_fast)),
+                ("dflash.rope.scaling.yarn_beta_slow", Value::F32(1.0)),
+            ]
+        };
+        let file = header("dflash", gpt_oss(32.0));
+        assert_eq!(rope_scaling_refusal(&file), None);
+        assert_eq!(
+            LayerRope::read(&file, 150_000.0).scaling,
+            RopeScaling::Yarn(Yarn {
+                freq_scale: 1.0 / 32.0,
+                original_context: 4_096.0,
+                attn_factor: 1.0,
+            })
+        );
+        let steeper = rope_scaling_refusal(&header("dflash", gpt_oss(16.0)));
+        assert!(
+            steeper
+                .as_deref()
+                .is_some_and(|why| why.contains("yarn_beta_fast")),
+            "{steeper:?}"
+        );
+        let longrope = header(
+            "dflash",
+            vec![("dflash.rope.scaling.type", Value::String("longrope".into()))],
+        );
+        assert!(rope_scaling_refusal(&longrope).is_some());
+        let plain = header("dflash", vec![]);
+        assert_eq!(rope_scaling_refusal(&plain), None);
+        assert_eq!(LayerRope::read(&plain, 10_000.0).scaling, RopeScaling::NONE);
+    }
+
+    /// A layer's attention biases are read where the file has them, as f32
+    /// and each as wide as its projection's output — one of another width is
+    /// refused by name — and each is added to every row of its projection.
+    #[test]
+    fn a_drafters_attention_biases_are_read_at_their_widths_and_added_to_every_row(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let dev = Device::Cpu;
+        let file: std::collections::HashMap<String, usize> = [
+            ("blk.0.attn_q.bias", 4usize),
+            ("blk.0.attn_k.bias", 2),
+            ("blk.0.attn_output.bias", 3),
+        ]
+        .into_iter()
+        .map(|(name, width)| (name.to_string(), width))
+        .collect();
+        let mut tensor = |name: String| -> Result<QTensor, SwarmError> {
+            let counting = Tensor::arange(0f32, file[&name] as f32, &Device::Cpu)
+                .map_err(SwarmError::internal)?;
+            QTensor::quantize(&counting, GgmlDType::F32).map_err(SwarmError::internal)
+        };
+        let has = |name: &str| file.contains_key(name);
+        let biases = attention_biases(has, &mut tensor, 0, [4, 2, 2, 3], &dev)?;
+        assert!(biases.v.is_none(), "a bias the file lacks is none");
+        assert_eq!(biases.k.as_ref().map(|k| k.dims().to_vec()), Some(vec![2]));
+        assert_eq!(biases.o.as_ref().map(|o| o.dims().to_vec()), Some(vec![3]));
+        let rows = plus_bias(
+            Tensor::ones((1, 2, 4), DType::F32, &dev)?,
+            biases.q.as_ref(),
+        )?;
+        assert_eq!(
+            rows.to_vec3::<f32>()?,
+            vec![vec![vec![1.0, 2.0, 3.0, 4.0], vec![1.0, 2.0, 3.0, 4.0]]]
+        );
+        let narrow = attention_biases(has, &mut tensor, 0, [4, 2, 2, 5], &dev);
+        assert!(
+            narrow
+                .as_ref()
+                .is_err_and(|why| why.contains("attn_output.bias")),
+            "{:?}",
+            narrow.err()
+        );
         Ok(())
     }
 }

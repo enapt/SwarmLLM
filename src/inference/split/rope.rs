@@ -63,6 +63,53 @@ pub(super) fn precompute_freqs_cis_longrope(
     Ok((cos, sin))
 }
 
+/// The cos/sin tables of `positions` positions over `dim` rotated dimensions
+/// at `base`, turned as `scaling` says ([`RopeScaling::per_pair`]) and each
+/// pair's angle also divided by the file's `factors` (`rope_freqs` or LongRoPE,
+/// with their attention factor) where given — the ONE builder of a layer's
+/// tables, for a model's layers and a block drafter's alike (gpt-oss's DFlash
+/// drafter turns by the same YaRN as its target, #428 stage 4).
+///
+/// Plain or linearly scaled RoPE with no factors keeps its own builder: at a
+/// scale of 1, the tables every release before built, bit for bit. Otherwise
+/// a pair's angle times its multiplier is the same angle as its divisor over
+/// the multiplier, and the lifts on cos/sin multiply; with no scaling every
+/// multiplier and lift is 1 and the file's divisors are untouched.
+pub(super) fn tables_for(
+    dim: usize,
+    base: f32,
+    scaling: &RopeScaling,
+    factors: Option<(&[f32], f32)>,
+    positions: usize,
+    device: &Device,
+) -> CandleResult<(Tensor, Tensor)> {
+    match (factors, scaling) {
+        (None, RopeScaling::Linear(scale)) => {
+            precompute_freqs_cis_scaled(dim, base, *scale, positions, device)
+        }
+        _ => {
+            let (multipliers, lift) = scaling.per_pair(base, dim);
+            let (divisors, attn_factor) = match factors {
+                Some((factors, attn_factor)) => (factors.to_vec(), attn_factor),
+                None => (vec![1.0; dim / 2], 1.0),
+            };
+            let factors: Vec<f32> = divisors
+                .iter()
+                .zip(&multipliers)
+                .map(|(divisor, multiplier)| divisor / multiplier)
+                .collect();
+            precompute_freqs_cis_longrope(
+                dim,
+                base,
+                positions,
+                &factors,
+                attn_factor * lift,
+                device,
+            )
+        }
+    }
+}
+
 /// The per-dimension frequency divisors a GGUF carries as `rope_freqs.weight` —
 /// how llama.cpp's converter bakes Llama 3.1/3.2's "llama3" RoPE scaling into the
 /// file (llama.cpp PR #8676: `1 / ((1 - smooth) / factor + smooth)` per pair,
@@ -618,6 +665,49 @@ mod tests {
         // No scaling: every multiplier and the lift are 1.
         let (m, lift) = RopeScaling::NONE.per_pair(1_000_000.0, 128);
         assert!(m.iter().all(|&x| x == 1.0) && lift == 1.0);
+    }
+
+    /// [`tables_for`] is the one table builder. Unscaled and unfactored it is
+    /// the plain builder bit for bit (every drafter before gpt-oss's, every
+    /// model naming no scaling). With gpt-oss's YaRN — a factor of 32 over
+    /// 4,096 positions, base 150,000, 64 rotated dimensions, which its DFlash
+    /// drafter names too — the ramp runs from pair
+    /// floor(64 ln(4096 / 64π) / 2 ln 150000) = 8 to
+    /// ceil(64 ln(4096 / 2π) / 2 ln 150000) = 18, each pair turns at its
+    /// multiplier and cos/sin are lifted by 1 + 0.1 ln 32.
+    #[test]
+    fn one_table_builder_plain_bit_for_bit_and_yarn_by_its_pairs() {
+        let dev = Device::Cpu;
+        let rows = |t: Tensor| t.to_vec2::<f32>().unwrap();
+        let (c0, s0) = precompute_freqs_cis(64, 150_000.0, 300, &dev).unwrap();
+        let (c1, s1) = tables_for(64, 150_000.0, &RopeScaling::NONE, None, 300, &dev).unwrap();
+        assert_eq!(rows(c0), rows(c1));
+        assert_eq!(rows(s0), rows(s1));
+
+        let yarn = RopeScaling::Yarn(Yarn {
+            freq_scale: 1.0 / 32.0,
+            original_context: 4_096.0,
+            attn_factor: 1.0,
+        });
+        let (m, lift) = yarn.per_pair(150_000.0, 64);
+        assert!(m[..=8].iter().all(|&x| x == 1.0), "{:?}", &m[..=8]);
+        assert!(m[18..].iter().all(|&x| x == 1.0 / 32.0), "{:?}", &m[18..]);
+        assert!((lift - (1.0 + 0.1 * 32f32.ln())).abs() < 1e-6, "{lift}");
+        let (c, s) = tables_for(64, 150_000.0, &yarn, None, 1_000, &dev).unwrap();
+        let (c, s) = (rows(c), rows(s));
+        for (p, pair) in [(1usize, 0usize), (37, 5), (999, 12), (999, 31)] {
+            let angle = p as f32 * m[pair] / 150_000f32.powf(2.0 * pair as f32 / 64.0);
+            assert!(
+                (c[p][pair] - lift * angle.cos()).abs() < 1e-3,
+                "cos at {p}, pair {pair}: {} against {}",
+                c[p][pair],
+                lift * angle.cos()
+            );
+            assert!(
+                (s[p][pair] - lift * angle.sin()).abs() < 1e-3,
+                "sin at {p}, pair {pair}"
+            );
+        }
     }
 
     #[test]
