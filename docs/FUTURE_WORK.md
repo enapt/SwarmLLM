@@ -1040,7 +1040,12 @@ fleets that do not state their intent: `a_holder_with_no_ceiling_changes_nothing
 computer_is_kept_a_day` (local holds all 8 parts). Risks the simulation must cover: a WAN chain slower than a lone
 machine replacing today's card runs (compare priced speeds); `carrying_acts` flipping as holders change (the fetch
 loop between chain parts and card runs); a far chain with a processor share displacing an all-card stagger (check
-`processor_layers`); far machines' leases (`CARRIER_PATIENCE`). **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
+`processor_layers`); far machines' leases (`CARRIER_PATIENCE`). **Built and tested 2026-12-02 ~22:30Z on the local
+branch `fix-540-chain` (`fe4566029`, never pushed)**: the condition plus `LoneRun::NeverFetchesWhole` in
+`Planner::ends` (only `chain_us`'s best call; `plan_chain` keeps `MayFetchWhole` for carrying's lone pricing), the 3
+fleets restated, and `a_whole_run_nobody_would_fetch_does_not_stand_a_chain_down` — red with either half off (the
+filter off: no chain; the rule off: the near machine named alone for 0-32); 5026 lib tests green, lint clean. What
+remains before it lands: the simulation and a live A/B against the risks above. **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
 2026-10-21 design) with a fleet like 12-02's, every model asked: no fetch loop between chain parts and card runs,
 and the planned chains' priced speed against today's staggered routes; then a live A/B of the 30B-A3B's route after
 the parts land. Prior art: Petals' clients route over whatever spans servers chose, so the span choice must leave
