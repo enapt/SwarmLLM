@@ -7486,7 +7486,10 @@ From the rules file (moved 2026-11-29):
   loop figure give ONE reply to the loop to measure it (marked, at most one a `PACES_KEPT_FOR`, twice the longest
   wait — never after one flow, whose drafter load and captures are its own); nothing
   measured flows as before. Each way's figure is the better of its last two replies (`Pace::with`), so one stalled
-  reply never decides alone (gotcha #943's shape). Prior art: BanditSpec (Hou et al., ICML 2025)
+  reply never decides alone (gotcha #943's shape) — the loop takes the run only once the flow has two replies, even
+  where the loop already holds a figure (it ran while a failed flow was held), and a loss counts only from a flow's
+  third reply on, a retry (the pre-release review of 2026-12-02: a run's first, cold flow had counted as a loss;
+  `a_runs_first_flow_alone_decides_nothing_against_the_loops_figure`). Prior art: BanditSpec (Hou et al., ICML 2025)
   picks among speculative-decoding set-ups while generating as a multi-armed bandit (UCBSpec, EXP3Spec) and matches the
   best fixed choice; UCB tries every arm before trusting a mean. With two arms and one reply at a time the same shape is
   its simplest form — each tried once, the faster kept, the slower tried again when its figure ages (the circuit
