@@ -1044,8 +1044,20 @@ loop between chain parts and card runs); a far chain with a processor share disp
 branch `fix-540-chain` (`fe4566029`, never pushed)**: the condition plus `LoneRun::NeverFetchesWhole` in
 `Planner::ends` (only `chain_us`'s best call; `plan_chain` keeps `MayFetchWhole` for carrying's lone pricing), the 3
 fleets restated, and `a_whole_run_nobody_would_fetch_does_not_stand_a_chain_down` — red with either half off (the
-filter off: no chain; the rule off: the near machine named alone for 0-32); 5026 lib tests green, lint clean. What
-remains before it lands: the simulation and a live A/B against the risks above. **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
+filter off: no chain; the rule off: the near machine named alone for 0-32); 5026 lib tests green, lint clean.
+**KILLED as built, same night (~22:45Z)** — the real fleet through the real planner (`probe_540_the_30b_fleet` on the
+branch, `633bd5237`: the 21:45Z debug line's ceilings, cards, speeds, disk, the 34 parts, coordinates from the known
+round trips, AU's 39 held layers tried as a gap at the end and in the middle): with #540 the far chain is AU 0-47 +
+a ONE-LAYER tail on another computer — the lone rule sidestepped, AU still fetching 7-8 parts (a whole copy in all
+but name) — at ~326 ms a token (~3 tok/s, one ~290 ms hop). Held parts only: AU 0-24 + Belgium's processor 24-48,
+~328 ms. AU alone: 37.8 ms (~26 tok/s). So today's `OneRunsItWhole` verdict is the RIGHT price; what is wrong is that
+the run it names is a copy the project never makes (the user, 2026-09-28 and 2026-11-29), and the far chains it
+could plan instead cross ~290 ms a token. Deferring to a held whole run does not help this fleet, and no letter-of-
+the-rule cap ("never the whole model") stops a 47-of-48 run. The lever is where the parts sit, not which verdict
+stands a chain down: a chain within ONE region of the asker (here: this laptop's card and processor + AU's card, one
+131 ms hop, and a flow from the far end, #411) — the #170/#506 design lead (a layer short in a region that asks for
+the model is a hole THERE; `docs/plans/regional_pipelines.md`). Kept: the branch (reference) and its probe test, the
+fixture for that design's kill test. **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
 2026-10-21 design) with a fleet like 12-02's, every model asked: no fetch loop between chain parts and card runs,
 and the planned chains' priced speed against today's staggered routes; then a live A/B of the 30B-A3B's route after
 the parts land. Prior art: Petals' clients route over whatever spans servers chose, so the span choice must leave
