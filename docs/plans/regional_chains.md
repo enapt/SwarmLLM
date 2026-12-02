@@ -248,6 +248,12 @@ with a coordinate-formed region of two or more machines change.
    - **Stop** if the Region price is not at least 2× better than the staggered route's.
    - **Stop** if `region_of` puts AU outside TH's region with the 12-02 coordinates read from `/api/admin/peers`
      (`predicted_rtt_ms`), not the probe's synthetic ones.
+     **Read 2026-12-02 22:55Z from the laptop** (predicted / measured minimum): AU 145 / 126 ms — inside the reach,
+     this stop does not fire. But BE is 201 / 197 ms, ON the 200 ms line (the probe assumed ~230), so the reach is
+     a knife edge for BE in a TH region; complete linkage still keeps it out while AU is in (AU↔BE, not readable
+     from here, is a far longer path). `35b70672` is in FRANCE (275 / 315 ms from here), not the 5 ms from BE the
+     probe assumed; a BE↔FR link of ~10-20 ms keeps § 2's EU pair plausible, still unmeasured. The probe's arm
+     takes these figures, and the reach is chosen so that measurement noise (§ 6 risk 1) cannot flip a member.
 2. **Simulator**: `examples/placement_sim.py` (regional_pipelines.md:370-381). Add a `region` policy, the 12-02 fleet
    plus the `metro` case, every model asked, 48 h. Measure re-fetches between Region chain parts and card runs,
    bytes fetched, the largest share per node, and the price per asker.
