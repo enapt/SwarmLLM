@@ -1867,15 +1867,26 @@ impl PipelineExecutor {
                 if let Some(lp) = t.logprob.clone() {
                     token_logprobs.push(lp);
                 }
-                if guessing
-                    .as_mut()
-                    .is_some_and(|g| !g.hear(t.reply_ids.as_ref()))
-                {
-                    tracing::info!(
-                        %request_id,
-                        "requester guesses: the head's first token came without ids — it takes no guesses, stopping"
-                    );
-                    guessing = None;
+                if let Some(g) = guessing.as_mut() {
+                    let had_ids = g.heard_ids();
+                    if !g.hear(t.reply_ids.as_ref()) {
+                        // Remembered for this head and model, so the next
+                        // hand-off loads no drafter for it
+                        // (`SharedState::head_takes_requester_guesses`).
+                        let wait = self
+                            .shared_state
+                            .note_head_took_no_guesses(&segment.node_id, &self.request.model_id);
+                        tracing::info!(
+                            %request_id,
+                            head = %segment.node_id,
+                            asked_again_in_s = wait.as_secs(),
+                            "requester guesses: the head's first token came without ids — it takes no guesses for this model, stopping"
+                        );
+                        guessing = None;
+                    } else if !had_ids && g.heard_ids() {
+                        self.shared_state
+                            .note_head_took_guesses(&segment.node_id, &self.request.model_id);
+                    }
                 }
                 if t.text.is_empty() {
                     continue;

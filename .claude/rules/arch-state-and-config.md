@@ -81,6 +81,7 @@ Metrics (`state.metrics.*`) and events (`state.events.*`):
 - `hop_reports_awaited` (#427) — written by `expect_hop_reports`, taken by `note_hop_report`. → `docs/invariants/scheduling.md` § "A chain hop's own report prices it"
 - `upnp_verdict` — written only by `publish_upnp_verdict`, read by `reachability_json`; reachability is `publicly_reachable`. → `docs/invariants/network.md` § "UPnP that the router refuses is said out loud"
 - `declined_leads` (#372) — `note_head_declined_to_lead` / `note_head_led`, read by `peer_may_lead`. → `docs/invariants/scheduling.md` § "A split none of which is ours is LED by its head"
+- `declined_guesses` (#539) — `note_head_took_no_guesses` / `note_head_took_guesses`, read by `head_takes_requester_guesses`. → `docs/invariants/scheduling.md` § "A requester guesses for the split its head leads"
 - `host_heat` (#440) — written by `refresh_host_heat`, read via `host_heat_hold_now` / `peer_work_hold_now`.
 - `prompt_progress_to` (#430) — started by the remote-generate handlers, read via `frame_due`. `update_drain` (#444) — a count of draining updates; started only by `update_restart::drain`.
 - `segment_latency` — `record_segment_latency` / `peer_performance_rows`; no hedging of a stateful step (#94). `peer_speed` — price only through `peer_model_speed`. → `docs/invariants/scheduling.md` § "A layer is priced as the model it belongs to"

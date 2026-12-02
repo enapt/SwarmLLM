@@ -238,6 +238,14 @@ pub struct MetricsProviders {
     /// `note_head_led` (`remote_generate::try_delegated_split`), read ONLY by
     /// `SharedState::peer_may_lead`.
     pub declined_leads: super::declined_leads::DeclinedLeads,
+    /// Heads whose reply to a model's hand-off began without its ids — they
+    /// guess their own way and read none of this node's guesses — skipped by
+    /// the requester's guessing for that model for the same doubling wait
+    /// (`declined_leads`' `DeclinedLeads`, its `note_led` the head taking
+    /// guesses again). Written ONLY by `SharedState::note_head_took_no_guesses`
+    /// / `note_head_took_guesses` (`remote_generate`'s reply stream), read ONLY
+    /// by `SharedState::head_takes_requester_guesses`.
+    pub declined_guesses: super::declined_leads::DeclinedLeads,
     /// Chains driven from here waiting for each hop's own report of how long
     /// it held their decode steps (#427, `hop_reports`). Written ONLY by
     /// `SharedState::expect_hop_reports` (`PipelineExecutor::execute`), taken

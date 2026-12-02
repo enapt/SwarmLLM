@@ -6018,6 +6018,26 @@ a head the hand-off then passes over. The head's `delegation: submitted` line sa
 or reach any request but the one it came with. Tests `a_head_plans_a_carried_route_from_its_own_side`,
 `a_route_the_requester_could_not_have_planned_is_refused`, the wire pair in `swarmllm-types`.
 
+**A head that guesses its own way is not guessed for again, for that model (2026-12-02, #539).** The bit
+`REQUESTER_GUESSES` is a NODE's, but whether its head loop reads a requester's windows is decided per model: only
+`ngram_only_spec` does, and a head guessing with a drafter it chose for the model answers without the reply's ids.
+`GuessingAhead::hear` already stopped the requester at that first token, but nothing remembered it, so every hand-off
+of the model loaded the drafter here, read the prompt ahead and asked for a drafter to be fetched
+(`note_split_wanting_a_drafter`) — the waste `takes_guesses`' configured-drafter rule exists to prevent, reached by
+another path. Seen on the .324 tier sweep: Qwen3-30B-A3B handed to Australia three times, Qwen3-1.7B loaded on this
+card each time (2.4 GB), no window sent. Now the reply stream notes a first token without ids
+(`SharedState::note_head_took_no_guesses`) and one with them (`note_head_took_guesses`), and
+**`SharedState::head_takes_requester_guesses`** — the bit AND no recent decline for this model — is the one answer
+`requester_guesses::start` asks before anything else. The wait is `declined_leads`' (5 min, doubling to an hour while
+the head keeps declining, forgotten when a reply comes with ids), keyed by head and model. Prior art: Linux's TCP Fast
+Open blackhole detection (`tcp_fastopen_blackhole_timeout_sec`) stops offering Fast Open after a failure for a period
+that doubles while it fails again right after re-enabling, and resets once it works. Verified on the live node
+(12-02 06:31-06:36Z, `~/swarmllm-gate/guessdecl_1202/`, main's CUDA build, the 30B-A3B asked three times): the first
+hand-off guessed and noted the decline (`asked_again_in_s=300`); the second and third went to the same head with no
+"guessing for the split handed to its head" line, the request leaving 35-40 ms after the plan against 129 ms with the
+drafter looked for. Test `a_head_that_took_no_guesses_is_not_guessed_for_again_for_that_model` (red with the bit
+alone). A/B `SWARMLLM_GUESS_DECLINES=0`.
+
 From the rules file (moved 2026-11-29):
 
 - **A requester holding a drafter guesses for it; the head waits for a window only where it pays (#318).** `pipeline::requester_guesses::start` offers guesses (`DelegatedSplit::guesses`) only to a head advertising `features::REQUESTER_GUESSES` (bit 28) — NOT in `ALL`: advertised only where `requester_guesses::takes_guesses` says the head would open a slot, the one answer both ask.

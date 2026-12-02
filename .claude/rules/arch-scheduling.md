@@ -331,7 +331,7 @@ One place per decision (`.claude/rules/architecture.md` § "One invariant, N pat
 
 → `docs/invariants/scheduling.md` § "A split none of which is ours is LED by its head, never driven from here (2026-10-02)"
 
-A requester guesses only for a head advertising `features::REQUESTER_GUESSES` (bit 28, not in `ALL`); a carried `swarm_route` needs `features::CARRIED_ROUTE` (bit 30); `remote_generate::features_a_head_needs` is the one answer.
+A requester guesses only where **`SharedState::head_takes_requester_guesses`** says so — the head advertises `features::REQUESTER_GUESSES` (bit 28, not in `ALL`) and its last reply of this model did not begin without ids (`declined_guesses`, A/B `SWARMLLM_GUESS_DECLINES=0`); a carried `swarm_route` needs `features::CARRIED_ROUTE` (bit 30); `remote_generate::features_a_head_needs` is the one answer.
 
 → `docs/invariants/scheduling.md` § "A requester guesses for the split its head leads"
 

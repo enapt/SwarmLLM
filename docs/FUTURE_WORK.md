@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #539**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #540**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -9601,7 +9601,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-02** (#535)
+**Closed 2026-12-02** (#535, #539)
+- #539 — `P3` — **A requester loaded its guesser for every split handed to a head that guesses its own way — FIXED.**
+  Seen on the v0.3.324 tier sweep (`~/swarmllm-gate/tiers_1202`): Qwen3-30B-A3B handed to Australia to lead three
+  times, and each time this node loaded Qwen3-1.7B onto its card (2.4 GB), read the prompt ahead and asked for a
+  drafter to be fetched, for a head whose reply began without ids (it guesses with a drafter of its own). Now a reply
+  that begins without ids is remembered per head and model (`SharedState::head_takes_requester_guesses`, the doubling
+  wait of `declined_leads`), and a reply with ids forgets it. Verified on the live node (`guessdecl_1202/`): the
+  second and third hand-offs started no guessing. Evidence `docs/invariants/scheduling.md` § "A requester guesses for
+  the split its head leads". Prior art: Linux's TCP Fast Open blackhole timeout. A/B `SWARMLLM_GUESS_DECLINES=0`.
 - #535 — `P1` — **A Qwen 3.5-family flow's far end computed every row it was sent, most of them already dead — FIXED.**
   #510's far-end skip (dense models, +28-31% on the real link) was off wherever the flow carried the walk: every
   recurrent target — Qwen 3.5 / 3.6 / 3.8 and Ornith, among the most-asked models. Measured 12-01

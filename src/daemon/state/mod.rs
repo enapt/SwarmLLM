@@ -204,6 +204,12 @@ fn remember_declined_leads() -> bool {
     std::env::var("SWARMLLM_DECLINED_LEADS").map_or(true, |v| v.trim() != "0")
 }
 
+/// `SWARMLLM_GUESS_DECLINES=0` forgets every head that took no guesses — the
+/// control arm of `declined_guesses`.
+fn remember_guess_declines() -> bool {
+    std::env::var("SWARMLLM_GUESS_DECLINES").map_or(true, |v| v.trim() != "0")
+}
+
 /// `SWARMLLM_HOP_TIMINGS=0` asks no chain hop how long it held this node's
 /// steps — the control arm of `hop_reports` (#427).
 fn ask_hops_their_timings() -> bool {
@@ -1644,6 +1650,7 @@ impl SharedState {
                 peer_speed: DashMap::new(),
                 peer_outliers: Default::default(),
                 declined_leads: Default::default(),
+                declined_guesses: Default::default(),
                 hop_reports_awaited: Default::default(),
                 upnp_verdict: Default::default(),
                 host_heat: Default::default(),
@@ -4280,6 +4287,60 @@ impl SharedState {
     /// `head` led `model`'s split: forget its declines.
     pub fn note_head_led(&self, head: &crate::types::NodeId, model: &crate::types::ModelId) {
         self.metrics.declined_leads.note_led(head, model);
+    }
+
+    /// Does `head` take this node's guesses for `model`'s split it leads? It
+    /// advertises `features::REQUESTER_GUESSES` AND has not answered a recent
+    /// hand-off of this model without the reply's ids (`declined_guesses`).
+    /// The ONE answer, asked by `requester_guesses::start` before it loads a
+    /// drafter, reads the prompt ahead or asks for a drafter to be fetched. The
+    /// bit is the node's, but whether its head loop reads a requester's guesses
+    /// is decided per model: a head guessing with a drafter of its own answers
+    /// without ids, and before this every hand-off of that model loaded the
+    /// drafter here for nothing (12-02: Qwen3-30B-A3B led from Australia, a
+    /// 2.4 GB guesser on this card for three asks in a row, none sent).
+    /// Prior art: Linux's TCP Fast Open blackhole detection
+    /// (`tcp_fastopen_blackhole_timeout_sec`) stops offering Fast Open after a
+    /// failure, for a period that doubles while it fails again right after
+    /// re-enabling and resets once it works; here per head and model, the wait
+    /// `declined_leads` keeps. A/B `SWARMLLM_GUESS_DECLINES=0` forgets every
+    /// decline.
+    pub fn head_takes_requester_guesses(
+        &self,
+        head: &crate::types::NodeId,
+        model: &crate::types::ModelId,
+    ) -> bool {
+        self.peer_advertises_feature(head, crate::types::features::REQUESTER_GUESSES)
+            && !(remember_guess_declines()
+                && self
+                    .metrics
+                    .declined_guesses
+                    .declining(head, model, std::time::Instant::now()))
+    }
+
+    /// `head`'s reply to `model`'s hand-off began without its ids: it takes no
+    /// guesses for that model. Returns how long
+    /// [`Self::head_takes_requester_guesses`] now answers no for it — 5 min,
+    /// doubling to an hour while it keeps answering so (`declined_leads`'
+    /// wait).
+    pub fn note_head_took_no_guesses(
+        &self,
+        head: &crate::types::NodeId,
+        model: &crate::types::ModelId,
+    ) -> std::time::Duration {
+        self.metrics
+            .declined_guesses
+            .note_declined(head, model, std::time::Instant::now())
+    }
+
+    /// `head`'s reply to `model`'s hand-off began with its ids: it takes
+    /// guesses again, and its earlier declines are forgotten.
+    pub fn note_head_took_guesses(
+        &self,
+        head: &crate::types::NodeId,
+        model: &crate::types::ModelId,
+    ) {
+        self.metrics.declined_guesses.note_led(head, model);
     }
 
     /// Is `node_id` ejected from `model_id`'s plans right now?

@@ -145,6 +145,11 @@ impl GuessingAhead {
     /// each token before it emits it, so its first token always carries one
     /// (security review of #318: a head whose owner turned speculation off
     /// still advertises the bit, and this node drafted for nothing).
+    /// Has a token with the reply's ids arrived yet?
+    pub(super) fn heard_ids(&self) -> bool {
+        self.heard
+    }
+
     pub(super) fn hear(&mut self, ids: Option<&ReplyIds>) -> bool {
         let Some(ids) = ids else {
             return self.heard;
@@ -182,8 +187,10 @@ pub(super) fn start(
     requester: crate::inference::process_pool::Requester,
 ) -> Option<(GuessesAsked, GuessingAhead)> {
     let ids = prompt_ids?;
-    let head_takes_them =
-        state.peer_advertises_feature(head, crate::types::features::REQUESTER_GUESSES);
+    // Advertised AND not answered without ids lately for this model: a head
+    // that guesses its own way costs a drafter load and a prompt read here for
+    // nothing (`SharedState::head_takes_requester_guesses`).
+    let head_takes_them = state.head_takes_requester_guesses(head, target);
     let on = switched_on();
     // Looked for only where it would be used: the choice weighs memory.
     let spec = (head_takes_them && on)
@@ -482,6 +489,60 @@ mod tests {
 
     /// Guesses go only to a head that takes them, and only with the switch on
     /// and a drafter here.
+    /// **A head whose reply began without ids is not guessed for again, for
+    /// that model, until its wait ends or it takes guesses** (2026-12-02:
+    /// Qwen3-30B-A3B handed to Australia three times, a 2.4 GB guesser loaded
+    /// on this card each time and none sent). Read off what a start does
+    /// before any drafter: it asks for one to be fetched for the target
+    /// (`drafters_wanted`), which a passed-over head no longer costs.
+    #[tokio::test]
+    async fn a_head_that_took_no_guesses_is_not_guessed_for_again_for_that_model() {
+        use crate::inference::pipeline::tests::{make_test_state, peer_advertising};
+        use crate::inference::process_pool::Requester;
+        use crate::types::features::REQUESTER_GUESSES;
+        let state = make_test_state();
+        let head = NodeId([0x0b; 32]);
+        state
+            .peer_registry
+            .insert(head.clone(), peer_advertising(&head, REQUESTER_GUESSES));
+        let (model, other) = (ModelId("target-a".into()), ModelId("target-b".into()));
+        let (tx, _rx) = mpsc::channel(8);
+        let started = |target: &ModelId| {
+            state.models.drafters_wanted.remove(target);
+            let guessing = start(
+                &state,
+                &tx,
+                &head,
+                &[0x0b],
+                uuid::Uuid::new_v4(),
+                target,
+                Some(&[1, 2, 3]),
+                &SamplingParams::default(),
+                Requester::Owner,
+            );
+            assert!(guessing.is_none(), "fixture: no drafter is held here");
+            state.models.drafters_wanted.contains_key(target)
+        };
+        assert!(
+            started(&model),
+            "fixture: a head taking guesses is guessed for"
+        );
+
+        state.note_head_took_no_guesses(&head, &model);
+        assert!(
+            !state.head_takes_requester_guesses(&head, &model),
+            "a head whose reply began without ids takes none for that model"
+        );
+        assert!(!started(&model), "and no drafter is looked for it");
+        assert!(started(&other), "another model of the same head still is");
+
+        state.note_head_took_guesses(&head, &model);
+        assert!(
+            started(&model),
+            "a reply that came with ids forgets the decline"
+        );
+    }
+
     #[test]
     fn a_head_that_does_not_take_guesses_is_never_offered_them() {
         assert!(offers(true, true, true));
