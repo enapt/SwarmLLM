@@ -877,6 +877,8 @@ pub async fn run_worker(
                         &mut writer,
                         slot.request_id,
                         SwarmError::Internal(format!("BatchGenerate decode failed: {e}")),
+                        &models,
+                        &kv_store,
                     )
                     .await;
                 }
@@ -1132,10 +1134,110 @@ fn drop_views_of(
     models.retain(|_, m| m.viewed_from() != Some(held));
 }
 
+/// `message` with what the card held when the step ran out of its memory
+/// (`kv_budget::what_the_card_held`) — where `message` is a card's
+/// out-of-memory (`permanent_gpu_failure`'s `OutOfMemory`, the daemon's own
+/// reading of it) and `device` a card — for both senders of a worker's error
+/// ([`send_worker_error`], `finalize_slot`): the error crosses to the daemon
+/// and, for a peer's step, over the wire to the computer that asked, where the
+/// peer's own log never arrives (#530).
+fn with_the_card_if_it_ran_out(
+    mut message: String,
+    device: Option<&candle_core::Device>,
+    kv_store: &KvCacheStore,
+) -> String {
+    use crate::inference::worker_ipc::{permanent_gpu_failure, PermanentGpuFailure};
+    if !matches!(
+        permanent_gpu_failure(&message),
+        Some(PermanentGpuFailure::OutOfMemory)
+    ) {
+        return message;
+    }
+    if let Some(clause) = device
+        .and_then(|card| crate::inference::split::kv_budget::what_the_card_held(card, kv_store))
+    {
+        message.push_str(&clause);
+    }
+    message
+}
+
+#[cfg(test)]
+mod card_when_it_ran_out_tests {
+    use super::*;
+    use crate::inference::split::kv_budget::card_when_it_ran_out;
+    use crate::inference::worker_ipc::{
+        permanent_gpu_failure, worker_error_is_fatal, PermanentGpuFailure,
+    };
+
+    const OOM: &str = "Forward speculative verify (pre-embedded): Internal error: output_proj: \
+                       DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")";
+
+    /// The clause names each term apart — the driver's free beside the pool's
+    /// idle bytes, never their sum (gotcha #1004) — and an unread graph
+    /// figure as unknown, never 0.
+    #[test]
+    fn the_card_is_described_term_by_term() {
+        let mb = 1u64 << 20;
+        assert_eq!(
+            card_when_it_ran_out(64 * mb, 12_288 * mb, 1_300 * mb, Some(32), 410 * mb),
+            " [the card then: 64 MB free of 12288 MB; this worker's caches 1300 MB, its graphs \
+             32 MB, its pool keeping 410 MB to hand out again]"
+        );
+        assert!(card_when_it_ran_out(0, 0, 0, None, 0).contains("its graphs unknown"));
+    }
+
+    /// What is appended leaves the message as every reader classes it: still
+    /// fatal, still the card's out-of-memory the daemon pins a model by, and
+    /// neither a card too old nor the loader's no-room marker.
+    #[test]
+    fn the_clause_changes_no_reading_of_the_error() {
+        let with = format!("{OOM}{}", card_when_it_ran_out(1, 2, 3, Some(4), 5));
+        assert!(worker_error_is_fatal(&with));
+        assert!(matches!(
+            permanent_gpu_failure(&with),
+            Some(PermanentGpuFailure::OutOfMemory)
+        ));
+        let class = |m: &str| {
+            crate::error::reclassify_flattened_error(m).map(|e| {
+                let (status, _, kind) = crate::error::classify_error(&e);
+                (status, kind)
+            })
+        };
+        assert_eq!(class(&with), class(OOM));
+    }
+
+    /// Only a card's out-of-memory is told about the card, and only by a
+    /// worker on one: another error, or a worker on the processor, sends its
+    /// message as it was.
+    #[test]
+    fn only_a_cards_out_of_memory_is_told_about_the_card() {
+        let store = KvCacheStore::new(std::time::Duration::from_secs(60));
+        let illegal = "Forward: cuda error: an illegal memory access was encountered";
+        assert_eq!(
+            with_the_card_if_it_ran_out(illegal.into(), None, &store),
+            illegal
+        );
+        assert_eq!(
+            with_the_card_if_it_ran_out(OOM.into(), Some(&candle_core::Device::Cpu), &store),
+            OOM
+        );
+        assert_eq!(with_the_card_if_it_ran_out(OOM.into(), None, &store), OOM);
+    }
+}
+
 /// Send a `WorkerMsg::Error` back to the daemon. Used by the `run_worker`
 /// dispatch loop to report handler failures without crashing the subprocess.
-async fn send_worker_error(writer: &mut IpcWriter, request_id: uuid::Uuid, err: SwarmError) {
-    let message = err.to_string();
+/// `models` and `kv_store` are REQUIRED: an out-of-memory says what held the
+/// card ([`with_the_card_if_it_ran_out`]).
+async fn send_worker_error(
+    writer: &mut IpcWriter,
+    request_id: uuid::Uuid,
+    err: SwarmError,
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+) {
+    let card = models.values().map(|m| m.device()).find(|d| d.is_cuda());
+    let message = with_the_card_if_it_ran_out(err.to_string(), card, kv_store);
     let fatal = crate::inference::worker_ipc::worker_error_is_fatal(&message);
     // Taken from the VARIANT, here, while it still exists. One line further on
     // it is a string, and the string is deliberately indistinguishable from a
@@ -1931,7 +2033,7 @@ async fn handle_batch_forward(
         )
         .await
         {
-            send_worker_error(writer, request_id, e).await;
+            send_worker_error(writer, request_id, e, models, kv_store).await;
         }
     }
     Ok(())
@@ -12782,10 +12884,13 @@ async fn finalize_slot(
     let finish_label = slot.finish_reason.unwrap_or("length").to_string();
 
     if finish_label == "error" {
-        let message = slot
-            .error_message
-            .clone()
-            .unwrap_or_else(|| "BatchGenerate slot failed without a recorded message".to_string());
+        let message = with_the_card_if_it_ran_out(
+            slot.error_message.clone().unwrap_or_else(|| {
+                "BatchGenerate slot failed without a recorded message".to_string()
+            }),
+            model.map(|m| m.device()),
+            kv_store,
+        );
         let fatal = crate::inference::worker_ipc::worker_error_is_fatal(&message);
         if prompt_outlives(Some(message.as_str())) {
             save_slot_prompt_when_done(writer, kv_store, prefix_cache, model, &slot).await;
@@ -12906,13 +13011,13 @@ async fn handle_daemon_msg(
             .await;
             match forwarded {
                 Ok(_) => block_drafts.note_forward(&request_id, first, at),
-                Err(e) => send_worker_error(writer, request_id, e).await,
+                Err(e) => send_worker_error(writer, request_id, e, models, kv_store).await,
             }
         }
         DaemonMsg::HeadGuess(g) => {
             let request_id = g.request_id;
             if let Err(e) = handle_head_guess(writer, models, kv_store, far_runs, g).await {
-                send_worker_error(writer, request_id, e).await;
+                send_worker_error(writer, request_id, e, models, kv_store).await;
             }
         }
         DaemonMsg::BlockDraft(d) => {
@@ -12920,7 +13025,7 @@ async fn handle_daemon_msg(
             if let Err(e) =
                 handle_block_draft(writer, models, kv_store, block_drafts, d, &payload).await
             {
-                send_worker_error(writer, request_id, e).await;
+                send_worker_error(writer, request_id, e, models, kv_store).await;
             }
         }
         DaemonMsg::Draft(d) => {
@@ -12938,7 +13043,7 @@ async fn handle_daemon_msg(
             )
             .await
             {
-                send_worker_error(writer, request_id, e).await;
+                send_worker_error(writer, request_id, e, models, kv_store).await;
             }
         }
         DaemonMsg::BatchForward {
@@ -12988,6 +13093,8 @@ async fn handle_daemon_msg(
                     SwarmError::LocalMemoryUnavailable(
                         crate::inference::card_pace::refusal_message(running, ceiling),
                     ),
+                    models,
+                    kv_store,
                 )
                 .await;
                 return false;
@@ -13024,7 +13131,7 @@ async fn handle_daemon_msg(
                 {
                     Ok(_) => { /* registered — chunked prefill happens in step_decode_pool */ }
                     Err(SlotAdmitError::Fatal(e)) => {
-                        send_worker_error(writer, request_id, e).await;
+                        send_worker_error(writer, request_id, e, models, kv_store).await;
                     }
                     Err(SlotAdmitError::FallThrough(g)) => {
                         pending = Some(*g);
@@ -13050,7 +13157,7 @@ async fn handle_daemon_msg(
                 )
                 .await
                 {
-                    send_worker_error(writer, request_id, e).await;
+                    send_worker_error(writer, request_id, e, models, kv_store).await;
                 }
             }
         }

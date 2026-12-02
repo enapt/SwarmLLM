@@ -1165,17 +1165,24 @@ impl SplitModel {
         let num_layers = self.layers.len();
         let held_before =
             kv_cache_store.positions_in_place(&self.kv_model_key, request_id, num_layers);
-        let first = self.forward_once(
-            input,
-            index_pos,
-            kv_cache_store,
-            request_id,
-            lora_adapter,
-            capture_layers,
-            skip_embedding,
-            all_positions,
-            skip_mask,
-        );
+        let first =
+            if self.flow_walk.is_some() && self.device.is_cuda() && fault_flow_out_of_memory() {
+                Err(SwarmError::Internal(
+                    r#"fault: DriverError(CUDA_ERROR_OUT_OF_MEMORY, "out of memory")"#.into(),
+                ))
+            } else {
+                self.forward_once(
+                    input,
+                    index_pos,
+                    kv_cache_store,
+                    request_id,
+                    lora_adapter,
+                    capture_layers,
+                    skip_embedding,
+                    all_positions,
+                    skip_mask,
+                )
+            };
         let e = match first {
             Err(e)
                 if worth_running_again(
@@ -1187,11 +1194,19 @@ impl SplitModel {
             {
                 e
             }
-            other => return other,
+            Err(e) => {
+                return Err(self.a_flows_step_without_room(
+                    e,
+                    kv_cache_store,
+                    request_id,
+                    held_before,
+                ))
+            }
+            ok => return ok,
         };
         let freed = kv_cache_store.let_saved_prompts_go(KvHome::of(&self.device));
         if freed == 0 {
-            return Err(e);
+            return Err(self.a_flows_step_without_room(e, kv_cache_store, request_id, held_before));
         }
         let again = self.forward_once(
             input,
@@ -1215,6 +1230,67 @@ impl SplitModel {
              the forward run again"
         );
         again
+            .map_err(|e| self.a_flows_step_without_room(e, kv_cache_store, request_id, held_before))
+    }
+
+    /// `e`, or — where `e` is the card running out of memory in a step of a
+    /// FLOW (`flow_walk` set, the one marker of a flowing forward here), its
+    /// caches put back where the step began — the refusal for room the flow
+    /// already answers ([`crate::error::NO_ROOM_TO_CONTINUE`], what this
+    /// executor's own budget says when it sees the step coming): the
+    /// requester's flow finishes the reply in tree rounds and its run's next
+    /// flows keep fewer rows ahead of the walk (`dsd_flow::note_flow_refused_for_room`),
+    /// and this worker stays on its card.
+    ///
+    /// Raw, the error is fatal (`worker_ipc::worker_error_is_fatal`): the
+    /// worker is recycled and the model pinned to the processor
+    /// (`CpuPins`). The 27B's far end in Australia ran out inside its output
+    /// head 87 forwards into a flow (2026-12-02, and on 11-30): its 55 layers
+    /// reloaded with none on its card and the next reply read 1.78 tok/s, for
+    /// a step whose caches were whole and whose memory went with the flow.
+    /// Only a flow's: a flow is the one forward whose requester answers a
+    /// refusal by asking for less (any other check fails its reply, and would
+    /// fail the next one the same way on a worker that kept the card). Not
+    /// where the caches could not be put back — that conversation is lost
+    /// whatever answers. The refusal carries the card's state
+    /// (`kv_budget::what_the_card_held`) and no word the fatal reading
+    /// matches. `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`: the raw error, as before.
+    ///
+    /// Prior art: llama.cpp's server answers a decode with no room by halving
+    /// its batch and trying again, resetting it on success, and fails only the
+    /// slots at a batch of one — never the process (`server.cpp`, "retrying
+    /// with smaller batch", #6637/#13746); fairseq's trainer catches an
+    /// out-of-memory in one step and goes on (`trainer.py`, "attempting to
+    /// recover from OOM").
+    fn a_flows_step_without_room(
+        &self,
+        e: SwarmError,
+        kv_cache_store: &KvCacheStore,
+        request_id: &str,
+        held_before: Option<usize>,
+    ) -> SwarmError {
+        let held_after =
+            kv_cache_store.positions_in_place(&self.kv_model_key, request_id, self.layers.len());
+        if !(flow_out_of_memory_refuses()
+            && refused_for_room_in_a_flow(
+                &e,
+                self.flow_walk.is_some(),
+                self.device.is_cuda(),
+                held_before,
+                held_after,
+            ))
+        {
+            return e;
+        }
+        let card =
+            super::kv_budget::what_the_card_held(&self.device, kv_cache_store).unwrap_or_default();
+        tracing::warn!(
+            request_id,
+            error = %e,
+            card = %card,
+            "DIAG: the graphics card had no room for a step of a flow — refused for room, the worker keeps its card"
+        );
+        a_flows_refusal_for_room(&card)
     }
 
     /// One forward, bound to its phase's thread pool — the body of
@@ -4332,6 +4408,75 @@ fn note_a_layer_stayed_on_the_processor(e: &SwarmError) {
     });
 }
 
+/// Whether a forward that failed with `e` is a flow's step the card ran out of
+/// memory for, with its caches where they began
+/// (`SplitModel::a_flows_step_without_room`): it `flows`, ran `on_card`, the
+/// error is the card's out-of-memory (`worker_ipc::permanent_gpu_failure` →
+/// `OutOfMemory`, the reading that would pin the model) and the request's
+/// caches hold as many positions as before, in place — as
+/// [`worth_running_again`] reads them.
+fn refused_for_room_in_a_flow(
+    e: &SwarmError,
+    flows: bool,
+    on_card: bool,
+    held_before: Option<usize>,
+    held_after: Option<usize>,
+) -> bool {
+    use crate::inference::worker_ipc::{permanent_gpu_failure, PermanentGpuFailure};
+    flows
+        && on_card
+        && held_before.is_some()
+        && held_before == held_after
+        && permanent_gpu_failure(&e.to_string()) == Some(PermanentGpuFailure::OutOfMemory)
+}
+
+/// The refusal a flow's step the card had no room for answers with
+/// (`SplitModel::a_flows_step_without_room`), `card` the clause saying what
+/// the card held (`kv_budget::what_the_card_held`, empty where unread): the
+/// phrase the requester narrows a flow by ([`crate::error::NO_ROOM_TO_CONTINUE`])
+/// and no word `worker_ipc::worker_error_is_fatal` reads.
+fn a_flows_refusal_for_room(card: &str) -> SwarmError {
+    SwarmError::LocalMemoryUnavailable(format!(
+        "{} (the graphics card had no room left for this step of a flow{card}). A flow that \
+         keeps fewer rows ahead still fits.",
+        crate::error::NO_ROOM_TO_CONTINUE,
+    ))
+}
+
+/// `SWARMLLM_FAULT_FLOW_OUT_OF_MEMORY_AT=<n>`: the `n`th flowing forward this
+/// worker runs on a card (counted from 1) fails before it runs, as the card's
+/// out-of-memory does — the far end in Australia's, 87 forwards into a flow
+/// (#530) — so a rig sees `SplitModel::a_flows_step_without_room` fire end to
+/// end. Unset in production. Read once.
+fn fault_flow_out_of_memory() -> bool {
+    static AT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(at) = *AT.get_or_init(|| {
+        let at = std::env::var("SWARMLLM_FAULT_FLOW_OUT_OF_MEMORY_AT")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        tracing::warn!(
+            at,
+            "FAULT: a flowing forward will fail as the card's out-of-memory \
+             (SWARMLLM_FAULT_FLOW_OUT_OF_MEMORY_AT)"
+        );
+        Some(at)
+    }) else {
+        return false;
+    };
+    RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == at
+}
+
+/// Whether a flow's step the card ran out of memory for is refused for room
+/// (`SplitModel::a_flows_step_without_room`): yes unless
+/// `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`, the A/B. Read once.
+fn flow_out_of_memory_refuses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FLOW_OUT_OF_MEMORY").as_deref() != Ok("fatal"))
+}
+
 /// Whether a forward that failed with `e` is run once more after the card's
 /// saved prompts are let go (`SplitModel::forward_inner_impl`, FUTURE_WORK
 /// #367 (d) (3b)): it ran on a card, the error is the one that would pin the
@@ -4589,6 +4734,72 @@ mod forward_rerun_tests {
             !worth_running_again(&no_room, true, Some(10), Some(10)),
             "the loader's own no-room verdict is not a refusal a rerun can meet"
         );
+    }
+
+    /// A flow's step the card ran out of memory for, its caches where they
+    /// began, is refused for room — and nothing else is: a check that does not
+    /// flow, a processor's step, another error, or caches the step moved or
+    /// lost keep the error as it was.
+    #[test]
+    fn only_a_flows_step_the_card_had_no_room_for_is_refused_for_room() {
+        use super::refused_for_room_in_a_flow as refused;
+        assert!(refused(&ran_out(), true, true, Some(3_000), Some(3_000)));
+        assert!(
+            !refused(&ran_out(), false, true, Some(3_000), Some(3_000)),
+            "no flow"
+        );
+        assert!(
+            !refused(&ran_out(), true, false, Some(3_000), Some(3_000)),
+            "the processor"
+        );
+        assert!(
+            !refused(&ran_out(), true, true, Some(3_000), Some(3_001)),
+            "caches moved"
+        );
+        assert!(
+            !refused(&ran_out(), true, true, Some(3_000), None),
+            "caches lost"
+        );
+        assert!(
+            !refused(&ran_out(), true, true, None, None),
+            "nothing held before"
+        );
+        let illegal = SwarmError::Internal("cuda error: an illegal memory access".into());
+        assert!(
+            !refused(&illegal, true, true, Some(3_000), Some(3_000)),
+            "another error"
+        );
+    }
+
+    /// The refusal reads as every reader must read it, with the card's clause
+    /// and without: not fatal and pinning nothing at the worker, and — flattened
+    /// as `handle_forward` flattens it, then read back as the requester reads a
+    /// peer's words (`reclassify_flattened_error`) — a refusal for room to
+    /// continue, the one error a flow narrows by (`dsd_flow::note_flow_refused_for_room`).
+    #[test]
+    fn a_flows_refusal_for_room_narrows_the_flow_and_recycles_no_worker() {
+        use crate::inference::worker_ipc::{permanent_gpu_failure, worker_error_is_fatal};
+        let card = crate::inference::split::kv_budget::card_when_it_ran_out(
+            64 << 20,
+            12_288 << 20,
+            1_300 << 20,
+            Some(32),
+            410 << 20,
+        );
+        for clause in ["", card.as_str()] {
+            let refusal = super::a_flows_refusal_for_room(clause);
+            let words = refusal.to_string();
+            assert!(!worker_error_is_fatal(&words), "{words}");
+            assert_eq!(permanent_gpu_failure(&words), None, "{words}");
+            assert!(crate::error::refused_room_to_continue(&refusal), "{words}");
+            let flattened = format!("Forward speculative verify (pre-embedded): {refusal}");
+            let read_back = crate::error::reclassify_flattened_error(&flattened)
+                .expect("a class read back off the words");
+            assert!(
+                crate::error::refused_room_to_continue(&read_back),
+                "{flattened}"
+            );
+        }
     }
 }
 

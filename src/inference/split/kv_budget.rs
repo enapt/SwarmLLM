@@ -763,6 +763,65 @@ pub(crate) fn device_free_and_total_bytes(device: &candle_core::Device) -> Optio
     None
 }
 
+/// What `card` held when a step on it ran out of memory, as the clause an
+/// error carries over to the computer that asked — where a peer's own log
+/// never arrives (#530: the 27B's far end in Australia ran out inside its
+/// output head 87 forwards into a flow, 2026-12-02 and once on 11-30, and its
+/// error carried no figure). `None` off a card or where the driver will not
+/// say. Read through [`device_free_and_total_bytes`], so the reading hands
+/// the pool's idle memory back as any budget's reading does.
+///
+/// The driver's free memory and the pool's idle bytes are said APART: their
+/// sum is the budget's room, and #385's out-of-memory came from the driver's
+/// term running dry under a comfortable sum (gotcha #1004). Prior art:
+/// PyTorch's out-of-memory message (`c10/cuda/CUDACachingAllocator.cpp`: the
+/// card's total and free, what the allocator holds allocated and what it keeps
+/// reserved but unallocated) — the same facts but the size asked, which
+/// candle's `DriverError` does not keep.
+pub(crate) fn what_the_card_held(
+    card: &candle_core::Device,
+    kv_store: &super::kv_cache::KvCacheStore,
+) -> Option<String> {
+    if !card.is_cuda() {
+        return None;
+    }
+    let (room, total) = device_free_and_total_bytes(card)?;
+    let pool = crate::inference::cuda_pool::reusable_bytes(card);
+    Some(card_when_it_ran_out(
+        room.saturating_sub(pool),
+        total,
+        kv_store
+            .occupancy()
+            .allocated_in(super::kv_cache::KvHome::Card),
+        crate::inference::cuda_graph::graph_memory_reserved_mb(card),
+        pool,
+    ))
+}
+
+/// [`what_the_card_held`]'s clause: the driver's free memory and the card's
+/// total, and of what this worker holds, its caches on the card, its graphs'
+/// reserve and what its memory pool keeps freed to hand out again. No word in
+/// it is one `worker_ipc::worker_error_is_fatal` reads, so it changes no
+/// reading of the error it is added to.
+pub(crate) fn card_when_it_ran_out(
+    driver_free: u64,
+    total: u64,
+    caches: u64,
+    graphs_mb: Option<u64>,
+    pool: u64,
+) -> String {
+    let mb = |bytes: u64| bytes >> 20;
+    let graphs = graphs_mb.map_or_else(|| "unknown".to_string(), |g| format!("{g} MB"));
+    format!(
+        " [the card then: {} MB free of {} MB; this worker's caches {} MB, its graphs {graphs}, \
+         its pool keeping {} MB to hand out again]",
+        mb(driver_free),
+        mb(total),
+        mb(caches),
+        mb(pool)
+    )
+}
+
 /// `SWARMLLM_KV_RECONCILE=0` → the processor keeps its load-time budget, the
 /// behaviour before gotcha #462. An A/B switch inside ONE binary, the same
 /// discipline as `SWARMLLM_DECODE_ATTN` and `SWARMLLM_KV_TRUNCATE`.

@@ -85,6 +85,12 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A part of a recurrent model keeps its flows' room where its processor already waits"
 
+## A flow's step the card had no room for is refused for room, and the worker keeps its card (2026-12-02, #530)
+
+**`SplitModel::a_flows_step_without_room`** (every error path of `forward_inner_unpaced`, after the rerun): a card's out-of-memory in a forward with `flow_walk` set, its caches put back, answers `NO_ROOM_TO_CONTINUE` with `kv_budget::what_the_card_held` — never fatal, never a pin; any other forward keeps the raw error. A card out-of-memory a worker sends carries the same clause (`model_worker::with_the_card_if_it_ran_out`). A/B `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`.
+
+→ `docs/invariants/memory.md` § "A flow's step the card had no room for is refused for room"
+
 ## A worker serves any run inside a range it loaded (2026-11-13, #449)
 
 **`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site; `RunShape` is REQUIRED. Views come from `split::view::view_of` (never a view of a view); what the daemon did not charge is never loaded (`IpcForward::served_from`). A/B `SWARMLLM_ELASTIC_SPANS=0`.

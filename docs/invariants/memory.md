@@ -4092,6 +4092,41 @@ sizes them per request in `MambaSpec` pages. All reserve up front and hold every
 costs in LAYERS is ours to weigh. Tests `the_flows_room_is_kept_only_where_the_processor_already_waits`,
 `a_part_of_a_recurrent_model_leaves_its_flows_room_on_the_card`, `a_part_is_priced_its_flows_room_and_a_whole_copy_none`.
 
+## A flow's step the card had no room for is refused for room, and the worker keeps its card (2026-12-02, FUTURE_WORK #530)
+
+**What it replaced.** A card's out-of-memory inside a forward is fatal to its worker (`worker_ipc::worker_error_is_fatal`):
+the daemon recycles the worker and pins the model to the processor for a doubling hold (`CpuPins`, 120 s first). For a
+load that cannot fit, that is right — the respawn would fail the same way. For a FLOW's step it is not: the step's
+caches are put back where it began (`executor::put_back_where_the_step_began`), the memory that ran out went with the
+flow's rows and states, and the flow's requester already answers "no room": it finishes the reply in tree rounds and
+halves the rows its run's next flows keep ahead of the walk (`dsd_flow::note_flow_refused_for_room`). The 27B's far
+end in Australia ran out inside its output head 87 forwards into a flow, twice (2026-11-30 18:34Z; 2026-12-02
+13:54:51Z, `~/swarmllm-gate/split27i_1202/` arm N): `Forward speculative verify (pre-embedded): … output_proj:
+DriverError(CUDA_ERROR_OUT_OF_MEMORY)`. Its 55 layers reloaded with `card_layers: 0` and the next reply read 1.78 tok/s,
+against 4.3-9.3 for the n-gram loop's replies with the far part on its card.
+
+**What it is now.** `SplitModel::a_flows_step_without_room`, on every error path of `forward_inner_unpaced` (the one
+forward both verify entry points pass): the card's out-of-memory (`permanent_gpu_failure` → `OutOfMemory`) in a
+forward with `flow_walk` set, on a card, its caches holding as many positions as before
+(`KvCacheStore::positions_in_place`, as `worth_running_again` reads them) becomes `LocalMemoryUnavailable` with
+`error::NO_ROOM_TO_CONTINUE` — the words this executor's own budget writes when it sees the step coming — and the card's
+state (`kv_budget::what_the_card_held`: the driver's free, the total, the worker's caches, graphs and pool apart). It
+runs after the rerun (`worth_running_again`), never instead of it. The words carry nothing the fatal reading matches,
+and survive `handle_forward`'s flattening and the wire: `reclassify_flattened_error` reads `Service unavailable: ` back
+and `refused_room_to_continue` holds (test `a_flows_refusal_for_room_narrows_the_flow_and_recycles_no_worker`).
+
+**What a change must keep.** Only a flow's step: a flow is the one forward whose requester asks for less on a refusal
+(every other check fails its reply, and on a worker that kept its card would fail the next the same way — survey of
+the callers, 2026-12-02: DSD chains, n-gram-only chains, the local n-gram loop, SWIFT). Never where the caches moved or
+were lost (the conversation is gone whatever answers). Test `only_a_flows_step_the_card_had_no_room_for_is_refused_for_room`.
+A/B `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`.
+
+**Prior art**: llama.cpp's server answers a decode with no KV room by halving its batch and trying again, resetting it
+on success, and fails only the slots at a batch of one — never the process (`server.cpp`, "retrying with smaller
+batch", PRs #6637 and #13746); fairseq's trainer catches an out-of-memory in one step and goes on ("attempting to
+recover from OOM"); PyTorch's out-of-memory message names the card's total and free, what the allocator holds and what
+it keeps reserved but unused — the figures `what_the_card_held` sends.
+
 ## A worker serves any run inside a range it loaded (2026-11-13, FUTURE_WORK #449)
 
 ### What it replaced

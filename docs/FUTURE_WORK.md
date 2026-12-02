@@ -7105,10 +7105,40 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   had 3 GB free and took 3 layers — something else held it. **Why this end had 161 MB**: the split's block drafter
   (#428) attached beside the head part on this card (`block drafter (#428) mb=2270 head_mb=994 budget_left_mb=161
   one_conversation_mb=64 attached=true`; on .324 the same attach left 500-540). Its fit rule keeps room for one
-  conversation's caches and never for a flow's rows (78 MB here), while a flowing reply drafts with the tree drafter
-  and leaves the block drafter idle — so the attach starves the one mechanism that would use the card. Next: the
-  block drafter's fit counts the flow's room wherever the segment may flow (`KvPrice::flow_room`, the states half's
-  own price), or steps aside for it.
+  conversation's caches and never for a flow's rows (78 MB here). **But it is not the only taker** (the next sitting,
+  `~/swarmllm-gate/split27i_1202/`, arm B, `SWARMLLM_BLOCK_DRAFTER=0` here): with no block drafter this end's budget was
+  143 MB, and the second reply's flow was refused here the same way (94 MB in use, `this step asked 61 MB more`) — the
+  tree drafter (Qwen3.5-4B, a guest that takes what stands free) had taken the card instead. The head part's flow room
+  is reserved by nothing: the states half reserves it only where a part already runs processor layers, and this head
+  is all on the card, so whichever loads next — block drafter or guest drafter — takes it.
+- **And given the room, the flow was the SLOWER reply** (the same rig, four arms interleaved N B N2 B2, 13:48-14:50Z,
+  five asks an arm, reply tok/s; N = defaults, B = `SWARMLLM_BLOCK_DRAFTER=0` here): the replies that flowed were the
+  slowest of every arm — 2.2-2.4 for the 48-token warm-up, 2.9 for B's and B2's first code reply, whose flow was
+  refused here at 107 positions (94 MB in use, 61 more against 143-154) and finished in tree rounds — while the n-gram
+  loop wrote 4.3-6.8 and, with the block drafter attached beside the head (N2, 237 MB left), 9.3 for code. N2's later
+  replies took the loop by themselves (the guest drafter no longer fitted beside the block drafter). Both of N's
+  flows ended in AU's raw out-of-memory (the bullet below). On this pair the recurrent 27B's flow has never beaten
+  the loop (12-01: 2.0-2.6 in tree rounds vs 3.7-6.3). **So the block drafter's attach STAYS** — reserving the flow's
+  room against it would buy the slower mechanism — and the reservation against later takers is NOT built. **Next**:
+  a recurrent run's flow earns its place by measuring faster than the loop on that run, not by being tried first each
+  time the hold lapses (`dsd_flow::note_recurrent_flow_failed` holds a run off only after a FAILED flow) — the TH↔AU
+  27B as the case, a dense far split that flows faster (#411's 14B) as the guard it must not slow.
+- **The far end then ran out of card memory, raw, 87 forwards into a flow** (2026-12-02 13:54:51Z, the next sitting,
+  `~/swarmllm-gate/split27i_1202/`, arm N, where this end's budget fell 31 MB short and the block drafter did NOT
+  attach): `worker fatal error: … Forward speculative verify (pre-embedded): … output_proj:
+  DriverError(CUDA_ERROR_OUT_OF_MEMORY)` from AU — once before, 11-30 18:34Z. A raw out-of-memory is fatal (the
+  worker is recycled) and pins the model to the processor: AU's next load ran its 55 layers with `card_layers: 0`, and
+  that code reply read 1.78 tok/s. Not the head's whole f16 copy: after an MMQ no-room a product of 64+ rows
+  dequantizes its whole weight (`quantized/cuda.rs`, `mul_mat_via_f16_cublas`; 2.5 GB for this head), but these
+  forwards carried 7.2 rows on average, 32 live at most. AU's log does not reach us and the error carried no figure,
+  so since 2026-12-02 a worker's card out-of-memory carries the card's free and total, its caches, its graphs and its
+  pool's idle bytes apart (`kv_budget::what_the_card_held`; gotcha #1004 — #385's was the driver's term running dry
+  under a comfortable sum): the first field run on a release with it names the term that ran dry. **And such a step no
+  longer costs the far part its card** (2026-12-02): a flow's step the card ran out of memory for, its caches put back,
+  is refused for room (`SplitModel::a_flows_step_without_room`) — the requester finishes in tree rounds and halves the
+  run's next flows, the worker is not recycled and nothing is pinned. Prior art: llama.cpp's server halves its batch
+  on no KV room and never stops the process; fairseq recovers from one step's out-of-memory. A/B
+  `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`. Residual: WHY the far card ran dry — read off the clause in the field.
 
 ### Model families and platforms
 
