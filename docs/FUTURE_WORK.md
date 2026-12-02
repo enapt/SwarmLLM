@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #540**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #541**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -993,7 +993,38 @@ owner's ask. Weigh it against the use rule's give-back (#389 (d), #452) before b
 
 ### Routing and placement
 
-#### #506 — Each card holds one contiguous run of a model, staggered for redundancy; a placed run is never moved to rebalance
+#### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
+`P2` · placement · **OPEN** — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
+
+The chain pass (`coverage::near_chain::plan_over`) stands aside with `Planned::OneRunsItWhole` when one machine
+whose memory ceiling covers the model — beside its processor — prices at or under every chain, that machine priced
+ALONE with `disk_bytes: u64::MAX` ("priced whatever its disk, as carrying chooses who fetches"). The enum's own doc
+says the whole run is "carrying's to fill". It never is: carrying (`coverage.rs`, #231) fetches only to close a
+CAPACITY shortfall of the holders' ceilings, and never asks a machine to hold a model whole ("no machine holds the
+whole model", user 2026-09-28). So where the holders could carry it between them, the verdict defers to a run nobody
+will fetch, no chain is planned, and card ranges (#506) stagger the model with no distance term.
+
+**Evidence** (`~/swarmllm-gate/chainwhy_1202/chain_30b.txt`: the live v0.3.325 node at
+`SWARMLLM_LOGGING_LEVEL=debug`, 21:40-21:48Z 12-02). Near pass: this laptop `ceiling=33,card=16` + the LAN Proxmox
+`ceiling=10` = 43 of 48 layers → cannot carry. Far pass: Australia `ceiling=48,card=24,card_us=201,processor_us=1374,
+has=39,disk_mb=33222`, Belgium `ceiling=30, has=48` (whole on disk, short in memory), this laptop, three processor
+machines → no chain line follows, i.e. the verdict was not a chain (`ACardHoldsItWhole` is ruled out: no card of 48;
+`CannotCarry` too: the ceilings sum past 48) — `OneRunsItWhole`, Australia alone. The card plan then (20:57Z, every
+computer alike): `225e6fe7:27-43 7c10ea04:0-30(processor) 35b70672:47-48(processor) aa3d1e66:1-25
+96842635:37-47(processor)`; the evening sweep's replies crossed AU, TH, TH-LAN and BE at 2.0 and 4.4 tok/s, then
+AU + BE at 3.1 (`~/swarmllm-gate/tiers_1202m/asks.jsonl`; #170's note).
+
+**Candidate fix**: a whole run defers a chain only where that machine HOLDS every part of the model already (the
+router can use it today) — otherwise the far chain is planned, which for this model is two segments (Australia's
+card and this laptop's, the rest on a processor of one of them) instead of four computers. One condition in
+`plan_over`, no new state; the 70B and 27B chains, planned today, are unchanged (no machine's ceiling covers them
+whole). **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
+2026-10-21 design) with a fleet like 12-02's, every model asked: no fetch loop between chain parts and card runs,
+and the planned chains' priced speed against today's staggered routes; then a live A/B of the 30B-A3B's route after
+the parts land. Prior art: Petals' clients route over whatever spans servers chose, so the span choice must leave
+a short route (`block_selection.py`); Parallax places by a global scheduler — neither defers to a placement
+nobody will make. Not in the release cut 2026-12-03: a placement change moves parts across the fleet, which needs
+the simulation first. Each card holds one contiguous run of a model, staggered for redundancy; a placed run is never moved to rebalance
 `P1` · placement · **PARTIAL** — 2026-11-27 · built `coverage/card_ranges.rs`; residual below
 
 The user, 2026-11-27: "improve the pruning and auto manage system to evenly distribute chunks
@@ -2442,7 +2473,8 @@ popular mid-size model that ONE card could serve whole is staggered over cards a
 and every reply crosses them all. A whole copy on one card is NOT the fix — a whole copy is a reference, never the
 design (user, 2026-11-29: "nobody has datacentres, or wants their gpu locked up by an entire model"). The lever is
 the stagger's GEOGRAPHY: runs that chain among near cards (`coverage::near_chain`, #492's short ring) so a reply
-crosses one region, not three continents, measured against the 20-30 tok/s floor (user, 2026-11-20).
+crosses one region, not three continents, measured against the 20-30 tok/s floor (user, 2026-11-20). Why no chain
+was planned for it at all: #540.
 
 #### #190 — A GPU node with every layer but no room for the request runs it locally instead of using an idle peer
 `P3` · routing · **PARTIAL** — 2026-08-03 · history: archive § "Full local coverage bypasses the network, even with no headroom" (its heading says FIXED; its body says the fix was REVERTED)
