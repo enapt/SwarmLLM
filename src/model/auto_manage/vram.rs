@@ -2189,8 +2189,12 @@ mod tests {
                 .max()
                 .unwrap()
         });
+        // A held worker leaves the ticker no tick for the command's whole 0.5 s;
+        // anything under it was handed over. 250 ms failed once on CI's macOS
+        // runner at 264.6 ms (run 46814189532, 2026-12-02; every run after it
+        // passed): its scheduling, not a hold.
         assert!(
-            largest_gap < Duration::from_millis(250),
+            largest_gap < Duration::from_millis(400),
             "the ticker waited {largest_gap:?} behind a 0.5 s command"
         );
     }
