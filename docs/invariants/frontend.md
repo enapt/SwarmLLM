@@ -634,7 +634,9 @@ pinned) and **already projected**: TopoJSON in the pixels of a 1000-wide frame,
 origin top left, drawn as it is. Objects: `default` and `IN`, the outlines in two
 border views (below), each carrying `c`, its two-letter code from `ISO_A2_EH`
 (Northern Cyprus and Somaliland have none and are drawn with Cyprus and Somalia,
-as an address lookup answers for a computer there); `points`, each code's label
+as an address lookup answers for a computer there; a piece Natural Earth counts in
+a country but an address lookup names on its own takes its own code, below);
+`points`, each code's label
 point from the 1:50m countries and map units (246 codes); `frame`, `grid`,
 `equator`. `network-map.js::regionCenter` is the ONE place a code becomes a point:
 dots, recent routes, the planned path, the "This computer" ring.
@@ -665,6 +667,25 @@ back as `geometry: null` (its documented answer), the drawing threw on it, the
 Australia, Japan, New Zealand, Iceland, Greenland and ~30 more — went undrawn,
 silently. The build now drops such an outline (and fails if its country has no
 label point), and `geomToPath(null)` draws nothing.
+
+**A place an address lookup names on its own is an outline of its own, and a code
+names ONE outline** (2026-12-02). The label points above fixed France's DOT, but
+its OUTLINE still held French Guiana: two computers an address lookup placed in
+France (FR) lit the north coast of South America too (user report: "france nodes
+seem to also appear in south africa?" — the patch was French Guiana). A computer
+there is placed under GF, never FR. The build now cuts each country's outline
+into its pieces and gives a piece the code of the Natural Earth MAP UNIT its
+inner point lies in (`ne_10m_admin_0_map_units`, the edition Natural Earth keeps
+for exactly this split), where that unit's code differs from its country's. The
+inner point is the piece's centroid, or a point between it and a vertex where the
+centroid falls outside: a vertex lies on the unit's border as on the piece's, and
+a ray-casting test reads it either way. The same step merges the outlines that end
+under one code: the dashboard lights `region-<code>` by `getElementById`, which
+finds the first of two, and the file had four such pairs — CY and SO (Northern
+Cyprus and Somaliland, drawn with them by design), KZ and BR — so one of each pair
+had never lit. Guard `every_country_the_map_draws_has_a_code_and_a_marker` asserts
+one outline a code and GF drawn on its own in both views; both failed on the file
+before the rebuild.
 
 **Border views.** A new user in India reported the map overlapped into Myanmar.
 Two causes: the de facto borders cut India short of its official boundaries (all

@@ -40,12 +40,93 @@ mkdir -p "$WORK"
 cd "$WORK"
 
 base="https://raw.githubusercontent.com/nvkelso/natural-earth-vector/$NE_TAG/geojson"
-for f in ne_10m_admin_0_countries ne_10m_admin_0_countries_ind \
+for f in ne_10m_admin_0_countries ne_10m_admin_0_countries_ind ne_10m_admin_0_map_units \
          ne_50m_admin_0_countries ne_50m_admin_0_map_units; do
   [ -s "$f.geojson" ] || curl -sSfL -m 300 -o "$f.geojson" "$base/$f.geojson"
 done
-cp ne_10m_admin_0_countries.geojson default.geojson
-cp ne_10m_admin_0_countries_ind.geojson IN.geojson
+
+# A country's outline in pieces, each under the code an address lookup gives a
+# computer there. Natural Earth's countries count overseas regions in their
+# country — France's outline holds French Guiana — so two computers an address
+# lookup placed in France (FR) lit South America too (user report, 2026-12-02),
+# though a computer in French Guiana is placed under GF. Its map units edition
+# draws each such place as a unit of its own: a piece takes the code of the
+# unit its inner point lies in, where that unit's code differs from its
+# country's. Prior art: Natural Earth's map units, made for this split (the
+# label points below already take theirs).
+python3 -I - "$WORK" <<'EOF'
+import json, sys
+work = sys.argv[1]
+def code(p):
+    v = p.get("ISO_A2_EH")
+    return v.upper() if isinstance(v, str) and len(v) == 2 and v.isalpha() else None
+def polys(g):
+    return g["coordinates"] if g["type"] == "MultiPolygon" else [g["coordinates"]]
+def inside_ring(pt, ring):
+    x, y = pt
+    hit, j = False, len(ring) - 1
+    for i in range(len(ring)):
+        (xi, yi), (xj, yj) = ring[i][:2], ring[j][:2]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            hit = not hit
+        j = i
+    return hit
+def inside(pt, poly):
+    return inside_ring(pt, poly[0]) and not any(inside_ring(pt, h) for h in poly[1:])
+def inner_point(poly):
+    # The outer ring's centroid where it lies inside the piece, else a point
+    # between it and a vertex that does — never a vertex itself, which lies on
+    # the unit's border as well as the piece's and reads either way.
+    ring = [r[:2] for r in poly[0]]
+    a = cx = cy = 0.0
+    for (x0, y0), (x1, y1) in zip(ring, ring[1:] + ring[:1]):
+        k = x0 * y1 - x1 * y0
+        a += k
+        cx += (x0 + x1) * k
+        cy += (y0 + y1) * k
+    c = (cx / (3 * a), cy / (3 * a)) if a else tuple(ring[0])
+    if inside(c, poly):
+        return c
+    for x, y in ring:
+        for t in (0.5, 0.1, 0.01):
+            p = (x + (c[0] - x) * t, y + (c[1] - y) * t)
+            if inside(p, poly):
+                return p
+    return None
+units = {}
+for f in json.load(open(f"{work}/ne_10m_admin_0_map_units.geojson"))["features"]:
+    p, c = f["properties"], code(f["properties"])
+    if c and f["geometry"]:
+        units.setdefault(p["ADM0_A3"], []).append((c, polys(f["geometry"])))
+# Somaliland and Northern Cyprus carry no code and are drawn with Somalia and
+# Cyprus — what an address lookup answers for a computer there.
+DRAWN_WITH = {"Somaliland": "SO", "N. Cyprus": "CY"}
+for view, src in (("default", "ne_10m_admin_0_countries"), ("IN", "ne_10m_admin_0_countries_ind")):
+    fc = json.load(open(f"{work}/{src}.geojson"))
+    by_code, uncoded = {}, []
+    for f in fc["features"]:
+        p, g = f["properties"], f["geometry"]
+        own = code(p) or DRAWN_WITH.get(p.get("NAME"))
+        if not g or not own:
+            uncoded.append(f)
+            continue
+        others = [(c, ups) for c, ups in units.get(p.get("ADM0_A3"), []) if c != own]
+        pieces = {}
+        for poly in polys(g):
+            at = inner_point(poly) if others else None
+            unit = next((c for c, ups in others if at and any(inside(at, up) for up in ups)), own)
+            pieces.setdefault(unit, []).append(poly)
+        if len(pieces) > 1:
+            print(f"{view}: {own} drawn as " + ", ".join(f"{u} ({len(ps)} pieces)" for u, ps in sorted(pieces.items())))
+        for unit, ps in pieces.items():
+            by_code.setdefault(unit, (dict(p, ISO_A2_EH=unit), []))[1].extend(ps)
+    # ONE outline a code: the dashboard lights `region-<code>` by id, which
+    # finds the first of two — Somaliland's or Somalia's, never both.
+    fc["features"] = uncoded + [
+        {"type": "Feature", "properties": p, "geometry": {"type": "MultiPolygon", "coordinates": ps}}
+        for _, (p, ps) in sorted(by_code.items())]
+    json.dump(fc, open(f"{work}/{view}.geojson", "w"))
+EOF
 
 # Label points, the graticule and the frame, in longitude and latitude; the
 # projection bends them with everything else.
@@ -84,16 +165,15 @@ layer("frame", [{"type": "Feature", "properties": {}, "geometry": {"type": "Poly
 print(f"{len(at)} label points")
 EOF
 
-# A code: Natural Earth's ISO_A2_EH where it is two letters; Somaliland and
-# Northern Cyprus carry none and are drawn with Somalia and Cyprus — what an
-# address lookup answers for a computer there. Simplified AFTER projecting, so
-# what `densify` added stays only where the projection bends a line; 25 km
-# between kept points (a pixel of the 1000-wide map is ~40 km), and Equal Earth
-# keeps areas true, so the island cut is in real square kilometres.
+# A code: the ISO_A2_EH the step above wrote, where it is two letters.
+# Simplified AFTER projecting, so what `densify` added stays only where the
+# projection bends a line; 25 km between kept points (a pixel of the 1000-wide
+# map is ~40 km), and Equal Earth keeps areas true, so the island cut is in
+# real square kilometres.
 proj=(-proj +proj=eqearth densify clip-bbox=-180,-58,180,84 target='*')
 fit=(-o format=topojson width=1000 margin=4 quantization=10000 target='*')
 npx --yes "$MAPSHAPER" -i default.geojson IN.geojson points.geojson frame.geojson combine-files \
-  -each "c = (ISO_A2_EH && /^[A-Z]{2}$/.test(ISO_A2_EH)) ? ISO_A2_EH : (NAME == 'Somaliland' ? 'SO' : (NAME == 'N. Cyprus' ? 'CY' : null))" target=default,IN \
+  -each "c = (ISO_A2_EH && /^[A-Z]{2}$/.test(ISO_A2_EH)) ? ISO_A2_EH : null" target=default,IN \
   -filter "c != 'AQ'" target=default,IN \
   -filter-fields c target=default,IN \
   "${proj[@]}" \

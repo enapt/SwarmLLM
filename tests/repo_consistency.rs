@@ -10449,6 +10449,11 @@ fn the_windows_gpu_update_swaps_one_file_and_the_cuda_pin_still_allows_that() {
 /// outline with NO shape (Vatican City, too small for the quantization) once made
 /// the drawing throw and every outline after it — Australia, Japan, Iceland and
 /// 30 more — went undrawn; the build drops it, and the country is a dot.
+///
+/// A code names ONE outline — the dashboard lights `region-<code>` by id, which
+/// finds the first of two — and a place an address lookup names on its own is
+/// an outline of its own: French Guiana sat inside France's, so two computers in
+/// France lit South America too (user report, 2026-12-02).
 #[test]
 fn every_country_the_map_draws_has_a_code_and_a_marker() {
     let p = repo_root().join("frontend/data/countries.json");
@@ -10501,7 +10506,10 @@ fn every_country_the_map_draws_has_a_code_and_a_marker() {
                     if c == "IN" {
                         india.insert(view, g["arcs"].clone());
                     }
-                    codes.insert(c.clone());
+                    assert!(
+                        codes.insert(c.clone()),
+                        "two outlines in `{view}` carry {c}; the map lights only the first"
+                    );
                 }
                 other => {
                     panic!("an outline in `{view}` has code {other} — two capital letters or null")
@@ -10523,6 +10531,10 @@ fn every_country_the_map_draws_has_a_code_and_a_marker() {
                 "the `{view}` view has no outline for {once_missing}"
             );
         }
+        assert!(
+            codes.contains("GF"),
+            "the `{view}` view draws French Guiana inside another country's outline"
+        );
     }
     assert_ne!(
         india.get("default"),
