@@ -5205,7 +5205,16 @@ part of each segment on its machine's disk, this node's included, fetches not co
 (`CONVERSATION_GAP_SECS`, 120 s) — `near_chain::loaded_outside_near_segment`, asked by
 `try_idle_vram_unload` — then leaves the model to the ordinary rule for 30 min, Petals'
 hysteresis, so a router that still prefers the old route (a far card faster than the near
-processors) is not fought every conversation. (It skipped a deliberately held model until 2026-11-02, when holds stopped governing memory at all.) Tests
+processors) is not fought every conversation. (It skipped a deliberately held model until 2026-11-02, when holds stopped governing memory at all.)
+**Each give-back after the first doubles the hold** (2026-12-02): a second give-back can only follow a router
+planning the range outside the segment AGAIN, i.e. preferring the old route. That day all sixteen give-backs of
+Llama 3.3 70B's 0-25 here were loaded back by the very next request (one at 19:51Z cost 9.3 s of a 19.9 s first
+token) while its near chain (0-13 here, 13-80 mostly on a far processor) was never planned; their ~10-minute spacing
+came from rigs restarting the node, which clears the in-memory hold, not from the hold failing. So 30, 60, 120, then
+240 min at most (`OffSegmentRelease::after`, Akka/Pekko `CircuitBreaker`'s capped exponential backoff, as
+`dsd_flow::flow_retried_after`); a give-back 4 h after the last hold ended starts over. The give-back's log line
+carries `held_off_mins`. Test `a_give_back_the_router_undid_holds_the_model_off_twice_as_long` (red with the doubling
+off); A/B `SWARMLLM_OFF_SEGMENT_HOLD=fixed`. Tests
 `layers_loaded_outside_this_computers_segment_are_given_back`,
 `a_segment_still_being_fetched_keeps_what_is_loaded`; each of the four conditions toggled off →
 red. **A peer's segment counted only once HELD** (security review, v0.3.247): the chain had been

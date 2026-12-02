@@ -154,12 +154,62 @@ const EXTRA_SEGMENTS: usize = 1;
 const MOST_HEADERS_A_PASS: usize = 2;
 
 /// After this node gives back memory holding layers outside its segment, how
-/// long that model is left to the ordinary idle rule. A router that still
-/// prefers the old route (a far card faster than the near processors) loads
-/// the range again, and is not fought every conversation — the hysteresis
-/// Petals' servers keep before moving to other blocks
-/// (`block_selection.py::should_choose_other_blocks`).
+/// long that model is left to the ordinary idle rule — the first time. A
+/// router that still prefers the old route (a far card faster than the near
+/// processors) loads the range again, and is not fought every conversation —
+/// the hysteresis Petals' servers keep before moving to other blocks
+/// (`block_selection.py::should_choose_other_blocks`). Each give-back after the
+/// first doubles it ([`OffSegmentRelease::after`]).
 const OFF_SEGMENT_RELEASE_HOLD: Duration = NEAR_GRACE;
+
+/// How many times a give-back's hold may double: 30 min to 4 h.
+const OFF_SEGMENT_RELEASE_DOUBLINGS: u32 = 3;
+
+/// The longest hold, and how long after a hold ends a give-back still counts
+/// as the next of a row.
+const OFF_SEGMENT_RELEASE_HOLD_MOST: Duration =
+    Duration::from_secs(OFF_SEGMENT_RELEASE_HOLD.as_secs() << OFF_SEGMENT_RELEASE_DOUBLINGS);
+
+/// A model's give-back of layers outside this node's segment: until when it is
+/// left to the ordinary idle rule, and how many give-backs in a row led here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::model::auto_manage) struct OffSegmentRelease {
+    until: Instant,
+    releases: u32,
+}
+
+impl OffSegmentRelease {
+    /// The hold a give-back at `now` starts, `previous` the model's last.
+    ///
+    /// A second give-back can only follow a router planning the range outside
+    /// this node's segment AGAIN once the first hold ended: it is the router
+    /// answering that it prefers the old route. On 2026-12-02 every one of
+    /// sixteen give-backs of Llama 3.3 70B's 0-25 was loaded back by the very
+    /// next request — 9.3 s of a 19.9 s first token at 19:51Z — while the near
+    /// chain (0-13 here, 13-80 mostly on a far processor) was never planned. So
+    /// each give-back after the first doubles the hold, to at most
+    /// [`OFF_SEGMENT_RELEASE_HOLD_MOST`]; one that comes that long after the
+    /// last hold ended starts over, the swarm around this node having had time
+    /// to change. Prior art: Akka/Pekko's `CircuitBreaker` doubles its open
+    /// period each time a trial fails, to a cap (`withExponentialBackoff`), as
+    /// `dsd_flow::flow_retried_after` does for a losing flow (#530). A/B
+    /// `SWARMLLM_OFF_SEGMENT_HOLD=fixed` keeps every hold at 30 min.
+    fn after(previous: Option<Self>, now: Instant) -> Self {
+        let releases = match previous {
+            Some(last)
+                if now.saturating_duration_since(last.until) < OFF_SEGMENT_RELEASE_HOLD_MOST =>
+            {
+                last.releases.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let doublings = (releases - 1).min(OFF_SEGMENT_RELEASE_DOUBLINGS);
+        Self {
+            until: now + OFF_SEGMENT_RELEASE_HOLD * (1u32 << doublings),
+            releases,
+        }
+    }
+}
 
 /// What the near chain remembers between passes. Each entry is a DEADLINE,
 /// so nothing needs a clock set in the past.
@@ -177,8 +227,9 @@ pub(in crate::model::auto_manage) struct NearChainBook {
     /// Until when a machine whose lease lapsed is left out of a model's chain.
     passed_over_until: DashMap<(ModelId, NodeId), Instant>,
     /// Until when a model whose layers outside this node's segment were given
-    /// back is left to the ordinary idle rule ([`OFF_SEGMENT_RELEASE_HOLD`]).
-    off_segment_released_until: DashMap<ModelId, Instant>,
+    /// back is left to the ordinary idle rule, and how many give-backs in a
+    /// row led there ([`OffSegmentRelease`]).
+    off_segment_released_until: DashMap<ModelId, OffSegmentRelease>,
 }
 
 /// The chain a neighbourhood plans for a model.
@@ -1512,7 +1563,7 @@ impl AutoShardManager {
         if book
             .off_segment_released_until
             .get(model_id)
-            .is_some_and(|until| Instant::now() < *until)
+            .is_some_and(|release| Instant::now() < release.until)
         {
             return false;
         }
@@ -1556,11 +1607,23 @@ impl AutoShardManager {
     }
 
     /// `model_id`'s layers outside this node's segment were given back: leave
-    /// it to the ordinary idle rule for [`OFF_SEGMENT_RELEASE_HOLD`].
-    pub(in crate::model::auto_manage) fn note_off_segment_release(&self, model_id: &ModelId) {
-        self.near_chain_book
-            .off_segment_released_until
-            .insert(model_id.clone(), Instant::now() + OFF_SEGMENT_RELEASE_HOLD);
+    /// it to the ordinary idle rule for the hold [`OffSegmentRelease::after`]
+    /// chooses, which is returned for the log.
+    pub(in crate::model::auto_manage) fn note_off_segment_release(
+        &self,
+        model_id: &ModelId,
+    ) -> Duration {
+        let now = Instant::now();
+        let fixed = std::env::var("SWARMLLM_OFF_SEGMENT_HOLD").as_deref() == Ok("fixed");
+        let book = &self.near_chain_book.off_segment_released_until;
+        let previous = if fixed {
+            None
+        } else {
+            book.get(model_id).map(|release| *release)
+        };
+        let release = OffSegmentRelease::after(previous, now);
+        book.insert(model_id.clone(), release);
+        release.until.saturating_duration_since(now)
     }
 
     /// The models whose header this node should learn so it can plan their
@@ -1652,7 +1715,7 @@ impl AutoShardManager {
 mod tests {
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::super::super::test_support::{
         capability, fetched, holds, make_test_manager_with_config, offered, peer_with_disk,
@@ -1660,8 +1723,8 @@ mod tests {
     };
     use super::super::super::AutoShardManager;
     use super::{
-        plan_chain, worth_moving, ChainPrice, Machine, NearChain, NetworkCoord, Part, RangeWeights,
-        Reach, Step,
+        plan_chain, worth_moving, ChainPrice, Machine, NearChain, NetworkCoord, OffSegmentRelease,
+        Part, RangeWeights, Reach, Step, OFF_SEGMENT_RELEASE_HOLD_MOST,
     };
     use crate::config::Config;
     use crate::daemon::SharedState;
@@ -1988,6 +2051,56 @@ mod tests {
         assert!(
             !s.manager.held_outside_near_segment(&s.mid, &[(12, 20)]),
             "loaded again after a release: the ordinary idle rule, for the hold"
+        );
+    }
+
+    /// Each give-back after the first was undone by a router planning the old
+    /// range again, so it doubles the hold — 30, 60, 120, 240 min, no further —
+    /// and one long after the last hold ended starts over (2026-12-02: sixteen
+    /// give-backs of the 70B's 0-25, each loaded back by the next request).
+    #[test]
+    fn a_give_back_the_router_undid_holds_the_model_off_twice_as_long() {
+        let mins = |release: &OffSegmentRelease, now: Instant| {
+            release.until.saturating_duration_since(now).as_secs() / 60
+        };
+        let start = Instant::now();
+        let first = OffSegmentRelease::after(None, start);
+        assert_eq!(mins(&first, start), 30, "the first hold is Petals' 30 min");
+
+        let mut last = first;
+        for want in [60, 120, 240, 240] {
+            // The router loaded the range again once the hold ended; the next
+            // conversation gap gives it back.
+            let now = last.until + Duration::from_secs(5 * 60);
+            last = OffSegmentRelease::after(Some(last), now);
+            assert_eq!(
+                mins(&last, now),
+                want,
+                "after {} give-backs",
+                last.releases - 1
+            );
+        }
+
+        let much_later = last.until + OFF_SEGMENT_RELEASE_HOLD_MOST;
+        assert_eq!(
+            mins(
+                &OffSegmentRelease::after(Some(last), much_later),
+                much_later
+            ),
+            30,
+            "4 h after the last hold ended a give-back starts over"
+        );
+
+        // Through the book prune writes.
+        let s = fleet(4.0);
+        assert_eq!(
+            s.manager.note_off_segment_release(&s.mid).as_secs() / 60,
+            30
+        );
+        let second = s.manager.note_off_segment_release(&s.mid).as_secs() / 60;
+        assert_eq!(
+            second, 60,
+            "a second give-back holds the model off for an hour"
         );
     }
 

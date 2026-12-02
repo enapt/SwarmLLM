@@ -2667,9 +2667,10 @@ impl AutoShardManager {
 
             // Free the VRAM; shards remain on disk for a fast re-spawn.
             pool.unload_and_clear_window(&model_id).await;
-            if off_segment {
-                self.note_off_segment_release(&model_id);
-            }
+            // How long the model is now left to the ordinary idle rule: 30 min,
+            // doubled for each give-back a router undid (`OffSegmentRelease`).
+            let held_off_mins =
+                off_segment.then(|| self.note_off_segment_release(&model_id).as_secs() / 60);
             let mname = self
                 .shared_state
                 .model_registry
@@ -2692,6 +2693,7 @@ impl AutoShardManager {
                 threshold_secs = window,
                 outside_near_chain_segment = off_segment,
                 device,
+                held_off_mins = ?held_off_mins,
                 "Idle unload — freed model (shards kept on disk)"
             );
             self.shared_state.emit_activity(
