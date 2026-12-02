@@ -347,6 +347,43 @@ pub(crate) fn layer_is_recurrent(ct: &gguf_file::Content, layer_idx: usize) -> b
         .contains_key(&recurrent_layer_marker(layer_idx))
 }
 
+/// One Gated DeltaNet layer's state and one row of a flowing tree's inputs, in
+/// bytes, as `layers::qwen35` keeps them (f32): the state is the convolution's
+/// window (`channels × (conv_kernel − 1)`) and the delta rule's
+/// (`inner_size × state_size`); a row is its convolution's inputs and outputs and
+/// two gates a value head (`SsmState::bytes_a_flowing_forward_may_add`), where
+/// `channels` is q, k and v side by side (`2 · group_count · state_size +
+/// inner_size`). On the 27B (Qwen 3.5 family, 10,240 channels, 48 value heads)
+/// that is 3.27 MB and 80 KB. `None` for a family that runs no such layer.
+pub(crate) fn recurrent_state_and_row_bytes(ct: &gguf_file::Content) -> Option<(u64, u64)> {
+    let arch = gguf_arch_str(ct);
+    if !crate::inference::model_arch::ModelArch::from_gguf_arch(&arch).is_hybrid_ssm() {
+        return None;
+    }
+    let read = |key: &str| {
+        ct.metadata
+            .get(&format!("{arch}.ssm.{key}"))
+            .and_then(|v| v.to_u32().ok())
+            .map(u64::from)
+    };
+    let kernel = read("conv_kernel")?;
+    let state = read("state_size")?;
+    let inner = read("inner_size")?;
+    let channels = read("group_count")?
+        .checked_mul(2 * state)?
+        .checked_add(inner)?;
+    let value_heads = read("time_step_rank")?;
+    let f32_bytes = 4u64;
+    let slot = channels
+        .checked_mul(kernel.saturating_sub(1))?
+        .checked_add(inner.checked_mul(state)?)?
+        .checked_mul(f32_bytes)?;
+    let row = channels
+        .checked_add(value_heads)?
+        .checked_mul(2 * f32_bytes)?;
+    Some((slot, row))
+}
+
 /// A model's sliding-window attention, read as llama.cpp reads it — the ONE
 /// reading: the loader sets each layer's `LayerWeights::sliding_window` from
 /// [`Self::for_layer`].
@@ -2218,6 +2255,40 @@ mod kv_layer_tests {
         assert_eq!(kv_layers(&ct, 0, 8).collect::<Vec<_>>(), [3, 7]);
         assert_eq!(kv_layers(&ct, 0, 4).count(), 1);
         assert_eq!(kv_layers(&ct, 4, 7).count(), 0);
+    }
+
+    /// The 27B's own header figures (Qwen 3.5 family): 16 key groups and 48
+    /// value heads of 128, a 4-wide convolution — the 3.27 MB state and 80 KB
+    /// row a part reserves its flows' room by (#530). A family with no Gated
+    /// DeltaNet layer reserves none, whatever its `ssm.*` keys say.
+    #[test]
+    fn a_recurrent_layers_state_and_row_are_read_off_the_header() {
+        use gguf_file::Value;
+        let with = |arch: &str| {
+            let mut ct = header(&[]);
+            ct.metadata.insert(
+                "general.architecture".into(),
+                Value::String(arch.to_string()),
+            );
+            for (key, value) in [
+                ("conv_kernel", 4u32),
+                ("state_size", 128),
+                ("group_count", 16),
+                ("time_step_rank", 48),
+                ("inner_size", 6144),
+            ] {
+                ct.metadata
+                    .insert(format!("{arch}.ssm.{key}"), Value::U32(value));
+            }
+            ct
+        };
+        let (state, row) = recurrent_state_and_row_bytes(&with("qwen35")).expect("a qwen35 file");
+        // 10,240 channels × 3 of window + 6,144 × 128 of delta-rule state, f32.
+        assert_eq!(state, (10_240 * 3 + 6_144 * 128) * 4);
+        // Inputs and outputs of 10,240 channels and two gates a value head, f32.
+        assert_eq!(row, (2 * 10_240 + 2 * 48) * 4);
+        assert!(recurrent_state_and_row_bytes(&with("mamba2")).is_none());
+        assert!(recurrent_state_and_row_bytes(&header(&[])).is_none());
     }
 
     /// A transformer: every layer keeps one.

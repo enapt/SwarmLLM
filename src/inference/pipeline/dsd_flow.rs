@@ -4607,6 +4607,16 @@ mod tests {
         ));
     }
 
+    /// What a part reserves at load holds a flow cut to its least live rows
+    /// and a forward's rows beside them (#530): cut lower than the reserve
+    /// and the reserve is waste; raise the least past it and the cut's floor
+    /// is refused again on a card the reserve was meant to fit.
+    #[test]
+    fn a_parts_reserved_rows_hold_a_flow_at_its_least() {
+        assert!(crate::inference::layers::FLOW_ROWS_RESERVED as u32 >= 2 * LIVE_LEAST);
+        assert!(crate::inference::layers::FLOW_ROWS_RESERVED as u32 <= 4 * LIVE_LEAST);
+    }
+
     /// What a flow fails as is the refusal for room among the answers it
     /// drains, never the knock-on that came with it (#530).
     #[test]

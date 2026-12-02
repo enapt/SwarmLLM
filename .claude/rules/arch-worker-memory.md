@@ -79,6 +79,12 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A long prompt asks for the room back"
 
+## A part of a recurrent model keeps its flows' room where its processor already waits (2026-12-02, #530)
+
+**`process_pool::card_layers_beside_the_flows_room`** decides inside `split_for_card` from plans with and without `KvPrice::flow_room` (`kv_budget::Holding` REQUIRED by `KvLayout::price`): only where the part already runs processor layers and the room moves at most a quarter as many again, never its last card layer; never at admission. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
+
+→ `docs/invariants/memory.md` § "A part of a recurrent model keeps its flows' room where its processor already waits"
+
 ## A worker serves any run inside a range it loaded (2026-11-13, #449)
 
 **`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site; `RunShape` is REQUIRED. Views come from `split::view::view_of` (never a view of a view); what the daemon did not charge is never loaded (`IpcForward::served_from`). A/B `SWARMLLM_ELASTIC_SPANS=0`.

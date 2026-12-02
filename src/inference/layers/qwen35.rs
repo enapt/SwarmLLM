@@ -2633,7 +2633,7 @@ fn flow_rows_as_before() -> bool {
 /// three times, against two), as Java's `ArrayList` and folly's `fbvector`
 /// grow by half (CPython's lists by an eighth) to keep memory near what is
 /// held, where Rust's `Vec` doubles.
-fn store_capacity_for(rows: usize) -> usize {
+pub(super) fn store_capacity_for(rows: usize) -> usize {
     (rows + rows / 2).max(32).next_multiple_of(32)
 }
 

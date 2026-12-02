@@ -263,6 +263,30 @@ pub(crate) struct KvLayout {
     windows_here: bool,
     /// The caches' growth quantum at this context (`layers::kv_growth_quantum`).
     quantum: usize,
+    /// Per layer of the whole model: what a flowing tree may hold on it
+    /// (`layers::flow_room_reserved`), 0 where it keeps no recurrent state —
+    /// what a PART of the model reserves at load ([`KvPrice::flow_room`]).
+    flow_room: Vec<u64>,
+}
+
+/// Is a range the whole model, or a part of it a flow may cross
+/// ([`KvLayout::price`])? A whole copy never flows: a tree flows only between
+/// computers (`dsd_flow::flow_possible`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holding {
+    Whole,
+    Part,
+}
+
+impl Holding {
+    /// A segment's holding by its ends.
+    pub(crate) fn of(is_first: bool, is_last: bool) -> Self {
+        if is_first && is_last {
+            Self::Whole
+        } else {
+            Self::Part
+        }
+    }
 }
 
 impl KvLayout {
@@ -295,6 +319,20 @@ impl KvLayout {
         // them where it advertises it does (`growth_on_peer`), this node
         // where it attends them (`windows_here`).
         let window = super::SlidingWindow::from_file(ct);
+        let flow_room_a_layer = super::gguf_meta::recurrent_state_and_row_bytes(ct)
+            .filter(|_| crate::inference::layers::flow_room_at_load())
+            .map_or(0, |(state, row)| {
+                crate::inference::layers::flow_room_reserved(state, row)
+            });
+        let flow_room = (0..shapes.len())
+            .map(|layer| {
+                if super::gguf_meta::layer_is_recurrent(ct, layer) {
+                    flow_room_a_layer
+                } else {
+                    0
+                }
+            })
+            .collect();
         let mut layers = vec![None; shapes.len()];
         for layer in super::kv_layers(ct, 0, shapes.len()) {
             let shape = shapes[layer];
@@ -315,6 +353,7 @@ impl KvLayout {
             window: window.map_or(0, |w| w.size),
             windows_here: super::gguf_meta::windows_attended(),
             quantum: crate::inference::layers::kv_growth_quantum(context_length),
+            flow_room,
         })
     }
 
@@ -390,12 +429,31 @@ impl KvLayout {
     }
 
     /// [`Self::growth`] on both devices, for a pool reading prompts in
-    /// `prompt_chunk`-position forwards.
-    pub(crate) fn price(&self, from: usize, to: usize, prompt_chunk: usize) -> KvPrice {
+    /// `prompt_chunk`-position forwards — and, for a `Part`, the room the flows
+    /// it serves hold on its recurrent layers ([`KvPrice::flow_room`]).
+    /// `holding` is REQUIRED: a price that left it out charged a far segment
+    /// none of it (#530).
+    pub(crate) fn price(
+        &self,
+        from: usize,
+        to: usize,
+        prompt_chunk: usize,
+        holding: Holding,
+    ) -> KvPrice {
+        let flow_room = match holding {
+            Holding::Whole => 0,
+            Holding::Part => {
+                let to = to.min(self.flow_room.len());
+                self.flow_room[from.min(to)..to]
+                    .iter()
+                    .fold(0u64, |sum, &bytes| sum.saturating_add(bytes))
+            }
+        };
         KvPrice {
             card: self.growth(from, to, true),
             processor: self.growth(from, to, false),
             prompt_chunk,
+            flow_room,
         }
     }
 }
@@ -429,6 +487,13 @@ pub(crate) struct KvPrice {
     pub(crate) processor: KvGrowth,
     /// `inference.prefill_chunk_tokens`; 0 reads a prompt in one forward.
     pub(crate) prompt_chunk: usize,
+    /// What the flows a PART of a recurrent model serves hold on its recurrent
+    /// layers whatever the conversation's length — their states and rows
+    /// (`layers::flow_room_reserved`) — charged beside the caches by every
+    /// placement (`process_pool::card_kv_bytes_of_split`, admission's
+    /// footprint), so the card keeps it free; 0 for a whole copy, a model with
+    /// no recurrent layer, or `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
+    pub(crate) flow_room: u64,
 }
 
 impl KvPrice {
@@ -458,6 +523,7 @@ impl KvPrice {
             card: on(true),
             processor: on(false),
             prompt_chunk: 128,
+            flow_room: 0,
         }
     }
 
@@ -482,6 +548,7 @@ impl KvPrice {
         Self {
             card: self.card.share(part, whole),
             processor: self.processor.share(part, whole),
+            flow_room: self.flow_room.saturating_mul(part) / whole.max(1),
             ..self
         }
     }
@@ -1611,6 +1678,34 @@ mod tests {
         assert!(!without_sliding, "caches that keep every position");
     }
 
+    /// A PART of a recurrent model is priced the room its flows hold on its
+    /// recurrent layers; a whole copy, which never flows, none (#530). Qwen
+    /// 3.5's shape: recurrent where `(il + 1) % 4 != 0`.
+    #[test]
+    fn a_part_is_priced_its_flows_room_and_a_whole_copy_none() {
+        let flow_room: Vec<u64> = (0..8)
+            .map(|il| if (il + 1) % 4 != 0 { 1_000 } else { 0 })
+            .collect();
+        let layout = KvLayout {
+            layers: vec![None; 8],
+            attention: crate::inference::layers::KvAttention::Standard,
+            head_count: 16,
+            window: 0,
+            windows_here: false,
+            quantum: 256,
+            flow_room,
+        };
+        assert_eq!(layout.price(0, 8, 128, Holding::Whole).flow_room, 0);
+        assert_eq!(layout.price(0, 8, 128, Holding::Part).flow_room, 6_000);
+        // Layers 2..6: 2, 4 and 5 recurrent, 3 attention.
+        let part = layout.price(2, 6, 128, Holding::Part);
+        assert_eq!(part.flow_room, 3_000);
+        assert_eq!(part.share(1, 3).flow_room, 1_000);
+        assert_eq!(Holding::of(true, true), Holding::Whole);
+        assert_eq!(Holding::of(true, false), Holding::Part);
+        assert_eq!(Holding::of(false, true), Holding::Part);
+    }
+
     /// **Every estimate before a load prices a model's caches as the loader
     /// does** (#281 (II)): each layer by its own shape, a sliding-window layer
     /// by its window. Gemma 4 12B on the processor at admission's 4,096
@@ -1640,7 +1735,7 @@ mod tests {
 
         let read_in = |chunk| {
             layout
-                .price(0, 48, chunk)
+                .price(0, 48, chunk, Holding::Whole)
                 .reading(PromptReader::Processor, context)
         };
         let held = crate::inference::split::kv_cache::most_positions_a_window_holds(

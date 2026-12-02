@@ -4051,6 +4051,47 @@ Test: `a_range_ending_the_model_shares_the_output_head_its_process_holds` (the
 very weight, `Arc::ptr_eq`; another shape is read; the lend ends with its guard;
 red with `SWARMLLM_SHARE_OUTPUT_HEAD=0`). A/B `SWARMLLM_SHARE_OUTPUT_HEAD=0`.
 
+## A part of a recurrent model keeps its flows' room where its processor already waits (2026-12-02, FUTURE_WORK #530)
+
+**The rule**: a PART of a recurrent model (Qwen 3.5 family; a whole copy never flows) is priced the room its flowing
+trees hold on its recurrent layers — five states and a 96-row store a layer (`layers::flow_room_reserved`, from
+`gguf_meta::recurrent_state_and_row_bytes`; `KvLayout::price` with `Holding::Part`) — and `split_for_card` plans its
+card layers with and without that room. `process_pool::card_layers_beside_the_flows_room` keeps the reserved plan only
+where the unreserved one already leaves layers on the processor, the room moves at most a quarter as many again, and
+some layer stays on the card. Admission's footprint never adds it (a part wholly on its card is never pushed onto its
+processor for it), and neither does the block drafter's weighing. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
+
+**What it replaced**: no placement priced a recurrent layer's states at all (`KvLayout` keeps attention caches only),
+so a flow's states and rows came out of what the weights left. On the 27B's far end in Australia (layers 9-64, 32 on
+its 12 GB card, 23 on its processor; both ends v0.3.324, 12-02 04:05-04:50Z) every flowing forward was refused: "238
+MB of KV cache already in use, budget 290 MB, this step asked 135 MB more", at 32 and 128 live rows alike — the 32-row
+store's least and one net state on each of 23 card recurrent layers. A steady flow holds four to five states and its
+store, ~16-19 MB a layer of the 27B, 370-440 MB; dropping one copy of a state (start A in host memory, or a settle
+message) frees ~76 MB, so no lever on the copies fits that budget. The room has to come from the card's weights.
+
+**Why the condition**: reserved everywhere (12-01, the same price), it moved the 4B rig's far end from 3 processor
+layers to 7 and its replies took 27.7-32.3 s against 13.9-15.8 s: on a far end wholly or nearly on its card, a moved
+layer is a new wait on every forward. Where the processor already holds layers, each forward waits on them, and a few
+more add their share: Australia's two of 23 is ~9%. A part the reservation would leave nothing on its card is never
+handed a flowing tree, so the room is not bought with its last card layer.
+
+**Measured (12-02 05:18-05:26Z, `~/swarmllm-gate/flow530_1201/` arms gU1-gR4, main's CUDA build, Qwen3.5-4B over the
+netns rig at 150 ms, B's card held to 2,602 MiB free at its load, four 160-token replies an arm, U R U R, 0 driver
+events)**: unreserved B ran 16-17 of its 31 layers on its processor, reserved 18 — the mechanism fired, moving 1-2. On
+this rig B's budget fits a 32-row flow either way (every arm flowed 4 of 4, no refusals), so it shows only the cost:
+U 86.0 / 97.2 s, R 98.3 / 98.0 s for the four replies. The R arms sit at the slower U arm (+1.1% and +0.8% beside
+it, +14% beside the faster), and the U arms differ by 13% between themselves, so four replies an arm bound the cost by
+that spread and no closer. The reservation is ~24 MB a 27B layer against the 16-19 MB a steady flow was read to hold:
+~5 MB of slack, half a layer of weights over Australia's card layers. The gain is the field's to show: on Australia every flow was refused without it. Field check after the
+release: the far end's `processor_layers=` one or two higher, and `a tree that flowed is complete` with no `this step
+asked` refusal on the 27B route.
+
+**Prior art**: SGLang gives each draft token of a hybrid model its own state slot, sized at startup per running request
+(PR #14792); llama.cpp allocates `mem_size * (1 + n_rs_seq)` state cells up front (`llama-memory-recurrent.cpp`); vLLM
+sizes them per request in `MambaSpec` pages. All reserve up front and hold every layer on one device, so what the room
+costs in LAYERS is ours to weigh. Tests `the_flows_room_is_kept_only_where_the_processor_already_waits`,
+`a_part_of_a_recurrent_model_leaves_its_flows_room_on_the_card`, `a_part_is_priced_its_flows_room_and_a_whole_copy_none`.
+
 ## A worker serves any run inside a range it loaded (2026-11-13, FUTURE_WORK #449)
 
 ### What it replaced

@@ -3403,6 +3403,45 @@ pub(crate) struct SsmState {
     flow_begun: Option<FlowBegun>,
 }
 
+/// States of one recurrent layer a flowing tree may hold at once: the tree's
+/// start, the walk's anchor and the state before it, and the rollback copy's
+/// pair ([`SsmState::flow_begun`]) — what a part of a recurrent model reserves
+/// at load for the flows it will serve ([`flow_room_reserved`]).
+pub(crate) const FLOW_STATES_RESERVED: u64 = 5;
+
+/// Rows of a flowing tree's inputs a part reserves room for: the least a
+/// coordinator cuts a flow's live rows to (`dsd_flow::LIVE_LEAST`) and a
+/// forward's rows beside them, in the store those make
+/// (`qwen35::store_capacity_for`).
+pub(crate) const FLOW_ROWS_RESERVED: usize = 64;
+
+/// What a flowing tree may hold on one recurrent layer whose state is
+/// `state_bytes` and whose row is `row_bytes`
+/// (`gguf_meta::recurrent_state_and_row_bytes`): reserved at load by a PART of
+/// a recurrent model, through the price every placement reads
+/// (`kv_budget::KvPrice::flow_room`). Claimed per forward instead, it met a card
+/// the weights had already filled: the 27B's far end in Australia refused the
+/// flow at 128, 64 and 32 live rows alike (#530, 12-01). Prior art: llama.cpp
+/// allocates a recurrent model's state cells, the rollback copies included, up
+/// front (`llama-memory-recurrent.cpp`, `mem_size * (1 + n_rs_seq)`), and vLLM
+/// sizes a hybrid model's state per request in its cache pages (`MambaSpec`),
+/// with extra blocks for speculation — neither grows it per step.
+pub(crate) fn flow_room_reserved(state_bytes: u64, row_bytes: u64) -> u64 {
+    FLOW_STATES_RESERVED
+        .saturating_mul(state_bytes)
+        .saturating_add(
+            (qwen35::store_capacity_for(FLOW_ROWS_RESERVED) as u64).saturating_mul(row_bytes),
+        )
+}
+
+/// Does a part of a recurrent model reserve its flow's room at load
+/// ([`flow_room_reserved`])? `SWARMLLM_FLOW_ROOM_AT_LOAD=0` is the A/B arm
+/// that does not: each forward claims it as it goes, as before.
+pub(crate) fn flow_room_at_load() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FLOW_ROOM_AT_LOAD").as_deref() != Ok("0"))
+}
+
 /// [`SsmState::flow_begun`].
 #[derive(Debug, Clone)]
 struct FlowBegun {

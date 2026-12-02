@@ -4671,13 +4671,51 @@ fn split_for_card(
     // The room is the loader's share of the card, never the budget less a
     // reserve alone — past its share the load refuses the card outright
     // (`hybrid::split_room_bytes`, field report v0.3.258).
-    let n = crate::inference::split::hybrid::plan_gpu_layers(
-        crate::inference::split::hybrid::split_room_bytes(card).saturating_sub(up_front),
-        layer_weights,
-        card_kv_bytes_of_split(inputs),
-        place,
-    );
+    let room = crate::inference::split::hybrid::split_room_bytes(card).saturating_sub(up_front);
+    let kv = card_kv_bytes_of_split(inputs);
+    let plan =
+        |kv| crate::inference::split::hybrid::plan_gpu_layers(room, layer_weights, kv, place);
+    let unreserved = plan(kv);
+    let n = if inputs.kv.flow_room == 0 {
+        unreserved
+    } else {
+        card_layers_beside_the_flows_room(
+            unreserved,
+            plan(kv.saturating_add(inputs.kv.flow_room)),
+            layers,
+        )
+    };
     (n > 0).then_some((n, layers))
+}
+
+/// A part of a recurrent model that already runs layers on its processor
+/// keeps its flows' room on the card where that moves at most a quarter as
+/// many layers again to the processor (#530): `unreserved` card layers
+/// planned without the room, `reserved` with it, of `layers`.
+///
+/// Its flows hold four to five states and a row store on each recurrent
+/// layer (`layers::flow_room_reserved`), which no placement prices: claimed per
+/// forward, they met a card the weights had filled, and the 27B's far end in
+/// Australia (23 of its 55 layers on its processor) refused every flow, 135 MB
+/// asked against 52 free (12-02). Reserved everywhere (12-01), it moved a 4B's
+/// far end from 3 processor layers to 7 and doubled its replies. Where the
+/// processor already holds layers, the forward waits on them, and a few more
+/// add their share of that — two of Australia's 23 is ~9%; where it holds
+/// none, the first one is a new wait on every forward, so no layer moves for
+/// the room. Prior art: SGLang and llama.cpp reserve a hybrid model's state
+/// slots up front, per running request (sglang PR #14792,
+/// `llama-memory-recurrent.cpp`); both hold every layer on one device, so
+/// what the room costs in layers is ours to weigh. A part left nothing on its
+/// card is never handed a flowing tree, so the room is not bought with its last
+/// card layer. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0` reserves nothing.
+fn card_layers_beside_the_flows_room(unreserved: usize, reserved: usize, layers: usize) -> usize {
+    let on_processor = layers.saturating_sub(unreserved);
+    let moved = unreserved.saturating_sub(reserved);
+    if reserved > 0 && on_processor > 0 && moved.saturating_mul(4) <= on_processor {
+        reserved
+    } else {
+        unreserved
+    }
 }
 
 /// Each of a segment's layers' bytes, from the same read of the header as its
@@ -7002,6 +7040,7 @@ impl ModelProcessPool {
             first_layer + segment_layers as usize,
             self.prefill_chunk_tokens
                 .load(std::sync::atomic::Ordering::Relaxed) as usize,
+            crate::inference::split::kv_budget::Holding::of(is_first, is_last),
         );
         let segment_end = first_layer + segment_layers as usize;
         let expert_bytes = (first_layer..segment_end)
@@ -23812,6 +23851,76 @@ mod tests {
             ),
             Some((6, 10))
         );
+    }
+
+    /// **A part of a recurrent model leaves its flows' room on the card**
+    /// (#530): its price carries what the flows it serves hold on its
+    /// recurrent layers (`KvPrice::flow_room`), so the plan puts fewer layers
+    /// there and the load's budget holds the card layers' share of it.
+    #[test]
+    fn a_part_of_a_recurrent_model_leaves_its_flows_room_on_the_card() {
+        use crate::inference::split::hybrid::RunPlace;
+        use crate::inference::split::kv_budget::{kv_headroom_bytes, KvPrice};
+        const MIB: u64 = 1024 * 1024;
+        // The 27B's far end in Australia (#530, 12-01): layers 9-64, ~258 MB
+        // each, on a card its load read 9,686 MB free of; 41 of the 55 are
+        // Gated DeltaNet layers (3.27 MB of state, 80 KB a row).
+        let weights = vec![270_000_000u64; 55];
+        let whole = crate::model::auto_manage::vram::VramFootprintInputs {
+            quantized_weight_bytes: weights.iter().sum::<u64>(),
+            segment_layers: 55,
+            ..seventy_b_inputs()
+        };
+        let a_layer = crate::inference::layers::flow_room_reserved(3_268_608, 82_304);
+        let part = crate::model::auto_manage::vram::VramFootprintInputs {
+            kv: KvPrice {
+                flow_room: 41 * a_layer,
+                ..whole.kv
+            },
+            ..whole
+        };
+        let free = 9_686 * MIB;
+        let place = |inputs| {
+            split_for_card(inputs, &weights, SplitCard::room(free), RunPlace::Tail)
+                .expect("it splits")
+                .0
+        };
+        let (unreserved, reserved) = (place(&whole), place(&part));
+        assert!(
+            reserved < unreserved,
+            "{reserved} card layers with the flows' room against {unreserved} without"
+        );
+        // What the load then leaves holds the card layers' caches AND their
+        // share of the flows' room.
+        let budget = kv_headroom_bytes(weights[..reserved].iter().sum(), free);
+        let needs = (card_kv_bytes_of_split(&part) + part.kv.flow_room) / 55 * reserved as u64;
+        assert!(
+            budget >= needs,
+            "{reserved} layers leave {} MB of the {} MB their caches and flows need",
+            budget / MIB,
+            needs / MIB
+        );
+    }
+
+    /// #530: the flows' room is kept on the card only where the part already
+    /// runs layers on its processor and it moves at most a quarter as many
+    /// again — never from a part wholly on its card (the 4B rig's far end, 3
+    /// processor layers, moved 4 more and replied at half the speed), and never
+    /// with the part's last card layer.
+    #[test]
+    fn the_flows_room_is_kept_only_where_the_processor_already_waits() {
+        // Australia's 27B: 33 of 55 on the card, two more to the processor.
+        assert_eq!(card_layers_beside_the_flows_room(33, 31, 55), 31);
+        // Nothing moved: the room is free.
+        assert_eq!(card_layers_beside_the_flows_room(40, 40, 55), 40);
+        // Wholly on its card: no layer moves for the room.
+        assert_eq!(card_layers_beside_the_flows_room(27, 26, 27), 27);
+        // The 4B rig's far end: 3 on its processor, 4 more is too many.
+        assert_eq!(card_layers_beside_the_flows_room(24, 20, 27), 24);
+        // A quarter, exactly.
+        assert_eq!(card_layers_beside_the_flows_room(15, 12, 27), 12);
+        // Never its last card layer.
+        assert_eq!(card_layers_beside_the_flows_room(2, 0, 40), 2);
     }
 
     /// **A card split leaves the card what its load keeps back** (field

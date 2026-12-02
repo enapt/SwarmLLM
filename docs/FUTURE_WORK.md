@@ -36,9 +36,10 @@ residual).
 **2026-12-02: the order after v0.3.324** (it shipped #533, #532, #534, #535 and #530's rows half). Split speed for
 the models between stays first. The numbered list further down keeps each item's own standing; this is the order
 the work goes in now.
-1. **#530** (the states half) and **#427**: the 27B split on its real link is refused room at the far card even at 32
-   rows. The refusal now names its size, which decides the fix. Then the tier table re-measured on .324 (14B, 27B,
-   30B-A3B, 35B-A3B, 70B).
+1. **#530** (the states half) and **#427**: the 27B split on its real link was refused room at the far card even at 32
+   rows. Its size named the fix, built on main 12-02 (a part keeps its flows' room on the card where its processor
+   already runs layers); the field check waits for Australia on the next release. Then the tier table re-measured on
+   .324 (14B, 27B, 30B-A3B, 35B-A3B, 70B).
 2. **#428**: a block drafter at the split's far end. Measured on the rig at 1.6-1.8x for code across processors, the
    largest split gain on record that also reaches computers without a card.
 3. **#536**: measure whether a mixture-of-experts split guesses faster with its experts in system memory and its
@@ -6940,7 +6941,7 @@ cannot tell an earlier attempt's range from a second range of this one without t
    re-arming the hold — now bounded by (4) too once the coordinator is gone, and the dispatcher aborts the handler.
 
 #### #530 — A recurrent model's flow asks for more room than a tight split has, and fails instead of fitting it
-`P2` · perf-split · **NARROWED 2026-12-01: the rows half fixed; the states half OPEN** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
+`P2` · perf-split · **NARROWED 2026-12-02: the rows half fixed (12-01); the states half BUILT on main (12-02), its field check OPEN** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
 
 A flowing forward claims room for every row it keeps at each recurrent layer until the tree settles
 (`SsmState::bytes_a_flowing_forward_may_add`), plus the walk's state pair. Read off the 27B's header: a row is 80 KB a
@@ -6977,13 +6978,22 @@ unchanged from .323 (code 2.9-10.0, prose 2.9-5.3 tok/s): each reply either fini
 it decides:** levers (2) and (3) each free one state a layer, ~76 MB, after the first forward. The first forward is
 83 MB short, and a flow in steady state holds four to five states and its store, ~16-19 MB a layer, 370-440 MB
 against 290. At Australia's budget today no lever on the copies alone fits a flow; .323's run saw 381-398, which
-four states would fit. The room has to come from the card's weights: one layer of the 27B is ~258 MB. **Next: the
-charge at load, right-sized and only where it is cheap.** The dropped patch
-(`memory/archive/flow_room_at_load_1201.patch`) reserved five states and a 96-row store everywhere, and on the 4B rig
-moved B from 3 to 7 processor layers, doubling a reply. Australia already runs 23 of its 55 layers on its processor,
-so one more is ~4% of a forward. Reserve at 32 rows (#535) and only where the part already places layers on its
-processor, so a moved layer adds at most a small share of that. Measure on the netns rig with B mostly on its
-processor before building for Australia.
+four states would fit. The room has to come from the card's weights: one layer of the 27B is ~258 MB.
+
+**Built (12-02): the charge at load, only where it is cheap.** A part of a recurrent model is priced its flows' room
+(`KvPrice::flow_room`: five states and a 96-row store a recurrent layer, the store holding a flow at its 32-row least
+and a forward's rows beside them, ~24 MB a 27B layer against the 16-19 read), and `split_for_card` plans with and
+without it; `process_pool::card_layers_beside_the_flows_room` keeps the reserved plan only where the part already runs
+processor layers, the room moves at most a quarter as many again, and a layer stays on the card. Admission and the
+block drafter never add it. The dropped patch reserved it everywhere and moved the 4B rig's B from 3 to 7 processor
+layers, doubling a reply; that case now keeps its card layers. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`. Rig (05:18-05:26Z,
+`~/swarmllm-gate/flow530_1201/` gU1-gR4, B held to 2,602 MiB free): the reservation moved B from 16-17 processor layers
+to 18, every arm flowed 4 of 4, and the four replies took U 86.0 / 97.2 s, R 98.3 / 98.0 s, so the cost is inside the
+U arms' own 13% spread; this rig's B fits a 32-row flow either way, so the gain is Australia's to show. Evidence:
+`docs/invariants/memory.md` § "A part of a recurrent model keeps its flows' room where its processor already waits".
+**Residual: the field check** once Australia runs the next release, the same forced route (`split27h_1202/run.sh`): its
+`processor_layers=` one or two higher, flows complete with no "this step asked" refusal, replies against the 2.9-10.0
+tok/s above. If Australia still refuses, the 16-19 MB read is low and the state count is the next number to move.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
