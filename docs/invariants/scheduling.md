@@ -7469,6 +7469,24 @@ From the rules file (moved 2026-11-29):
   `a_drained_refusal_for_room_is_read_from_either_side_of_the_wire`.
   A/B `SWARMLLM_FLOW_ROOM_CUT=0`. Fewer live rows are no slower where the link binds (`LIVE_LEAST`'s own measurement:
   32 ran 6.3-6.5 tok/s at 5 Mbit/s, 128 ran 4.5-4.8).
+- **A recurrent run keeps the way of guessing that wrote faster on it** (#530, 2026-12-02). The failed-flow hold and the
+  room cut answer a flow that FAILS; a flow that runs and is slow had no answer — every reply flowed. On the 27B over
+  this laptop and Australia, given the room, the flow was the slowest reply of every arm (`~/swarmllm-gate/split27i_1202/`,
+  four arms interleaved: 2.2-2.9 tok/s against the n-gram loop's 4.3-6.8, 9.3 with the block drafter; 12-01: 2.0-2.6
+  against 3.7-6.3; `split27j_1202` the same evening, one prose prompt: 2.66 flowing, 4.55 in the loop), while on the 9B over the same link the flow wrote 14-28 against the loop's ~7 — which way pays is the
+  run's, so it is measured per `run_key`, never fixed by family. And the flow's out-of-memory now answering as a refusal
+  for room (`SplitModel::a_flows_step_without_room`, the same day) means fewer such flows end in the hold. **Now**
+  `dsd.rs` and `ngram_only_spec.rs` keep each recurrent reply's pace after its first token
+  (`dsd_flow::note_recurrent_pace`, ≥ `PACE_LEAST_TOKENS`) and `why_a_recurrent_flow_may_not_start` asks
+  `the_loop_takes_this_reply` LAST, after every condition that refuses the flow anyway: the loop takes the run's
+  replies while its figure beats the flow's, until the flow's is `FAILED_FLOW_HOLDS` old, then the flow is tried once
+  more; a flow with a figure and a loop with none gives ONE reply to the loop to measure it (marked, at most one a
+  `PACES_KEPT_FOR`, twice the hold); nothing measured flows as before. Prior art: BanditSpec (Hou et al., ICML 2025)
+  picks among speculative-decoding set-ups while generating as a multi-armed bandit (UCBSpec, EXP3Spec) and matches the
+  best fixed choice; UCB tries every arm before trusting a mean. With two arms and one reply at a time the same shape is
+  its simplest form — each tried once, the faster kept, the slower tried again when its figure ages (the circuit
+  breaker's half-open retry, driven by a pace). Tests `a_recurrent_run_keeps_the_way_of_guessing_that_wrote_faster_on_it`,
+  `a_short_reply_keeps_no_pace_and_a_pace_is_its_runs_own`. A/B `SWARMLLM_FLOW_BY_PACE=0`.
 
 ## A flowing split is cut where its flows balanced (2026-11-27, #504)
 

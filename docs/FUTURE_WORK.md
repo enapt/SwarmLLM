@@ -7121,8 +7121,12 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   the loop (12-01: 2.0-2.6 in tree rounds vs 3.7-6.3). **So the block drafter's attach STAYS** — reserving the flow's
   room against it would buy the slower mechanism — and the reservation against later takers is NOT built. **Next**:
   a recurrent run's flow earns its place by measuring faster than the loop on that run, not by being tried first each
-  time the hold lapses (`dsd_flow::note_recurrent_flow_failed` holds a run off only after a FAILED flow) — the TH↔AU
-  27B as the case, a dense far split that flows faster (#411's 14B) as the guard it must not slow.
+  time the hold lapses (`dsd_flow::note_recurrent_flow_failed` holds a run off only after a FAILED flow). **Built
+  2026-12-02** (`dsd_flow::the_loop_takes_this_reply`, A/B `SWARMLLM_FLOW_BY_PACE=0`; prior art BanditSpec, ICML 2025):
+  each recurrent reply's pace is kept per run, the loop takes the run's replies while it wrote faster, the flow is
+  tried again when its figure is a hold old, and one reply measures the loop where only the flow has a figure. Field
+  check: on the TH↔AU 27B the second reply after a slow flow takes the loop (its DEBUG reason names both figures);
+  a run where the flow wins (the 9B's 14-28 against ~7) keeps flowing, one loop reply a 20 min.
 - **The far end then ran out of card memory, raw, 87 forwards into a flow** (2026-12-02 13:54:51Z, the next sitting,
   `~/swarmllm-gate/split27i_1202/`, arm N, where this end's budget fell 31 MB short and the block drafter did NOT
   attach): `worker fatal error: … Forward speculative verify (pre-embedded): … output_proj:
@@ -7138,7 +7142,13 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   is refused for room (`SplitModel::a_flows_step_without_room`) — the requester finishes in tree rounds and halves the
   run's next flows, the worker is not recycled and nothing is pinned. Prior art: llama.cpp's server halves its batch
   on no KV room and never stops the process; fairseq recovers from one step's out-of-memory. A/B
-  `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`. Residual: WHY the far card ran dry — read off the clause in the field.
+  `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`. **Verified 2026-12-02 15:05Z** (`~/swarmllm-gate/split27j_1202/`, arm F,
+  `SWARMLLM_FAULT_FLOW_OUT_OF_MEMORY_AT=10` on this end's head, the CUDA build of `d6b55623b`): the 10th flowing
+  forward failed as the card's out-of-memory, the executor answered `DIAG: the graphics card had no room for a step of
+  a flow` with `[the card then: 3190 MB free of 8191 MB; this worker's caches 189 MB, its graphs 32 MB, its pool
+  keeping 44 MB to hand out again]`, the reply finished in tree rounds, `fatal=0 pinned=0`, and the next two replies
+  ran on the card (4.55, 6.87 tok/s). The run was held, not cut: its live rows were at the least already, as in every
+  27B arm. Residual: WHY the far card ran dry — read off the clause in the field.
 
 ### Model families and platforms
 

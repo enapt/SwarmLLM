@@ -1420,6 +1420,17 @@ impl PipelineExecutor {
             }
         }
 
+        // A recurrent run's loop pace, beside its flow's: the run keeps the
+        // faster (`dsd_flow::the_loop_takes_this_reply`).
+        if super::dsd_flow::flows_with_the_walk(&self.shared_state, &self.request.model_id) {
+            super::dsd_flow::note_recurrent_pace(
+                super::dsd_flow::run_key(self),
+                super::dsd_flow::RecurrentGuessing::Loop,
+                generated.len().saturating_sub(1),
+                decode_started.elapsed(),
+                std::time::Instant::now(),
+            );
+        }
         tracing::info!(
             request_id = %request_id,
             generated_tokens = generated.len(),

@@ -486,6 +486,9 @@ impl PipelineExecutor {
             Drafter::Engine(e) => e.model_id().0.clone(),
         };
 
+        // From the first token on: the reply's pace, kept for a recurrent
+        // run's choice between the flow and the loop (`dsd_flow::note_recurrent_pace`).
+        let decode_started = std::time::Instant::now();
         let mut generated: Vec<u32> = vec![first_token];
         let mut current_pos = prompt_token_count;
         let mut last_token = first_token;
@@ -1416,6 +1419,15 @@ impl PipelineExecutor {
             }
         }
 
+        if recurrent {
+            super::dsd_flow::note_recurrent_pace(
+                super::dsd_flow::run_key(self),
+                super::dsd_flow::RecurrentGuessing::Flow,
+                generated.len().saturating_sub(1),
+                decode_started.elapsed(),
+                std::time::Instant::now(),
+            );
+        }
         crate::inference::dsd_controller::remember(
             learned_key,
             crate::inference::dsd_controller::Learned {

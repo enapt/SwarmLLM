@@ -920,6 +920,189 @@ pub(super) fn failed_flow_hold_on() -> bool {
     })
 }
 
+/// How a recurrent model's reply guessed on its run: in a flow (`dsd.rs`, the
+/// drafter's tree flowing) or in the n-gram loop (`ngram_only_spec.rs`), the
+/// two ways such a reply guesses ahead at all ([`recurrent_flow_may_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecurrentGuessing {
+    Flow,
+    Loop,
+}
+
+/// What one way of guessing wrote on a recurrent run: the better of its last
+/// two replies (one stalled reply never decides alone, gotcha #943), when the
+/// last was, and how many replies in a row it has kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pace {
+    best_of_two: f64,
+    last: f64,
+    at: std::time::Instant,
+    replies: u32,
+}
+
+impl Pace {
+    /// `this` (`None` where the way had none, or past [`PACES_KEPT_FOR`]: it
+    /// starts again) with a reply that wrote `tok_s` at `now` added.
+    fn with(this: Option<Pace>, tok_s: f64, now: std::time::Instant) -> Pace {
+        match this.filter(|p| now.saturating_duration_since(p.at) < PACES_KEPT_FOR) {
+            Some(p) => Pace {
+                best_of_two: p.last.max(tok_s),
+                last: tok_s,
+                at: now,
+                replies: p.replies.saturating_add(1),
+            },
+            None => Pace {
+                best_of_two: tok_s,
+                last: tok_s,
+                at: now,
+                replies: 1,
+            },
+        }
+    }
+}
+
+/// What each way of guessing wrote on a recurrent run ([`Pace`]), and when the
+/// loop was last given a reply to measure it ([`the_loop_takes_this_reply`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct RunPaces {
+    flow: Option<Pace>,
+    ngram: Option<Pace>,
+    loop_tried: Option<std::time::Instant>,
+}
+
+/// How long a way of guessing's figure stands for its run: TWICE the hold
+/// ([`FAILED_FLOW_HOLDS`]), as a room cut is kept ([`ROOM_CUT_KEPT_FOR`]) — the
+/// loop's figure outlives the flow's hold, so a flow tried again at the end of
+/// one is weighed against it.
+const PACES_KEPT_FOR: std::time::Duration =
+    std::time::Duration::from_secs(2 * FAILED_FLOW_HOLDS.as_secs());
+
+/// A reply shorter than this says too little of a way of guessing to be kept:
+/// its first round and its last are most of it.
+const PACE_LEAST_TOKENS: usize = 16;
+
+type Paces = std::sync::Mutex<std::collections::HashMap<String, RunPaces>>;
+
+fn run_paces() -> &'static Paces {
+    static STORE: OnceLock<Paces> = OnceLock::new();
+    STORE.get_or_init(Default::default)
+}
+
+/// A recurrent model's reply over the run `key` wrote `tokens` after its first
+/// in `decode` by `how` — kept as that way's figure for the run
+/// ([`the_loop_takes_this_reply`]); a reply shorter than [`PACE_LEAST_TOKENS`]
+/// or with no time keeps nothing.
+pub(super) fn note_recurrent_pace(
+    key: String,
+    how: RecurrentGuessing,
+    tokens: usize,
+    decode: std::time::Duration,
+    now: std::time::Instant,
+) {
+    let secs = decode.as_secs_f64();
+    if tokens < PACE_LEAST_TOKENS || secs <= 0.0 {
+        return;
+    }
+    let tok_s = tokens as f64 / secs;
+    let mut store = run_paces().lock().unwrap_or_else(|e| e.into_inner());
+    if store.len() >= GUARDS_KEPT_MOST && !store.contains_key(&key) {
+        store.clear();
+    }
+    let paces = store.entry(key).or_default();
+    match how {
+        RecurrentGuessing::Flow => paces.flow = Some(Pace::with(paces.flow, tok_s, now)),
+        RecurrentGuessing::Loop => paces.ngram = Some(Pace::with(paces.ngram, tok_s, now)),
+    }
+}
+
+/// Whether the n-gram loop takes this reply of a recurrent run instead of the
+/// flow, and why — the run's own measured choice between its two ways of
+/// guessing (FUTURE_WORK #530), each read as the better of its last two
+/// replies ([`Pace`]): where the loop wrote faster, the loop takes the run's
+/// replies until the flow's figure is [`FAILED_FLOW_HOLDS`] old, and the flow
+/// is then tried once more; where the flow has two replies and the loop none,
+/// ONE reply goes to the loop to measure it (marked here, at most one a
+/// [`PACES_KEPT_FOR`]) — never after the first, whose drafter load and graph
+/// captures are its own. Nothing measured: the flow, as before.
+///
+/// The flow was the slowest reply of every arm on the 27B over this laptop and
+/// Australia (2026-12-02, `split27i_1202`: 2.2-2.9 tok/s against the loop's
+/// 4.3-6.8, 9.3 with the block drafter), as on 12-01 (2.0-2.6 against 3.7-6.3),
+/// while on the 9B over the same link it wrote 14-28 against the loop's ~7 —
+/// which way pays is the run's, not the family's, so it is measured per run
+/// ([`run_key`]) and never fixed by model.
+///
+/// Prior art: BanditSpec (Hou et al., ICML 2025) chooses among speculative
+/// decoding set-ups while generating as a multi-armed bandit (UCBSpec, EXP3Spec)
+/// and matches the best fixed choice; UCB tries every arm before it trusts a
+/// mean. Two arms and one reply at a time here, so the same shape in its
+/// simplest form: each way tried once, the faster kept, the slower tried again
+/// when its figure ages — the circuit breaker's half-open retry
+/// ([`note_recurrent_flow_failed`]) driven by a measured pace rather than a
+/// failure. `SWARMLLM_FLOW_BY_PACE=0`: the flow whenever it may start (the A/B).
+fn the_loop_takes_this_reply(key: &str, now: std::time::Instant) -> Option<String> {
+    if !flow_by_pace_on() {
+        return None;
+    }
+    let mut store = run_paces().lock().unwrap_or_else(|e| e.into_inner());
+    let paces = store.get_mut(key)?;
+    let (verdict, explores) = loop_verdict(paces, now);
+    if explores {
+        paces.loop_tried = Some(now);
+    }
+    verdict
+}
+
+/// [`the_loop_takes_this_reply`]'s reading of a run's `paces` at `now`: why
+/// the loop takes the reply, or `None`, and whether that is the one reply given
+/// to the loop to measure it.
+fn loop_verdict(paces: &RunPaces, now: std::time::Instant) -> (Option<String>, bool) {
+    let age = |at: std::time::Instant| now.saturating_duration_since(at);
+    let Some(flow) = paces.flow.filter(|p| age(p.at) < PACES_KEPT_FOR) else {
+        return (None, false);
+    };
+    let flow_tok_s = flow.best_of_two;
+    match paces.ngram.filter(|p| age(p.at) < PACES_KEPT_FOR) {
+        Some(ngram) if ngram.best_of_two > flow_tok_s && age(flow.at) < FAILED_FLOW_HOLDS => (
+            Some(format!(
+                "on this run a flow wrote {flow_tok_s:.1} tok/s and the n-gram loop {:.1} — the \
+                 loop runs its replies until the flow's figure is {} s old",
+                ngram.best_of_two,
+                FAILED_FLOW_HOLDS.as_secs()
+            )),
+            false,
+        ),
+        Some(_) => (None, false),
+        None if flow.replies >= 2
+            && paces
+                .loop_tried
+                .is_none_or(|tried| age(tried) >= PACES_KEPT_FOR) =>
+        {
+            (
+                Some(format!(
+                    "on this run a flow wrote {flow_tok_s:.1} tok/s and the n-gram loop has no \
+                     figure — this reply measures the loop"
+                )),
+                true,
+            )
+        }
+        None => (None, false),
+    }
+}
+
+/// Whether a recurrent run chooses between the flow and the n-gram loop by
+/// their measured paces ([`the_loop_takes_this_reply`]): ON unless
+/// `SWARMLLM_FLOW_BY_PACE=0` (or `off` / `false`). Read once.
+fn flow_by_pace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_FLOW_BY_PACE").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
 /// Whether a refusal for room narrows its run's flows ([`note_flow_refused_for_room`]):
 /// ON unless `SWARMLLM_FLOW_ROOM_CUT=0` (or `off` / `false`), where such a
 /// refusal holds a recurrent run off the flow as any other does (#529) — the
@@ -1623,12 +1806,16 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
     } else {
         FlowDraws::Here
     };
-    (!super::dsd_tree::trees_wanted(on_card, true, round_trip_ms, Some(draws))).then(|| {
-        format!(
+    if !super::dsd_tree::trees_wanted(on_card, true, round_trip_ms, Some(draws)) {
+        return Some(format!(
             "under the tree line: every segment on a card {on_card}, farthest round trip \
              {round_trip_ms:?} ms, drawn {draws:?}"
-        )
-    })
+        ));
+    }
+    // Last: every condition above refuses the flow anyway, and this one may
+    // mark a reply given to the loop to measure it (gotcha #943 read: a pace
+    // is the better of two replies, never one cold one).
+    the_loop_takes_this_reply(&run_key(exec), std::time::Instant::now())
 }
 
 /// A forward out being read.
@@ -3788,6 +3975,128 @@ mod tests {
         let key = run_key(&exec);
         assert!(recurrent_flow_failed_lately(&key, t0 + Duration::from_secs(1)).is_some());
         assert!(recurrent_flow_failed_lately(&key, t0 + FAILED_FLOW_HOLDS).is_none());
+    }
+
+    /// A recurrent run keeps the way of guessing that wrote faster on it: the
+    /// flow with nothing measured, and after ONE flow (its drafter load and
+    /// captures are its own, gotcha #943); one reply to the loop after two
+    /// flows with no loop figure (no second while that try stands); the loop
+    /// while its better reply beat the flow's, until the flow's figure is a
+    /// hold old; the flow while it wrote faster; nothing kept past its time.
+    #[test]
+    fn a_recurrent_run_keeps_the_way_of_guessing_that_wrote_faster_on_it() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut paces = RunPaces::default();
+        assert_eq!(
+            loop_verdict(&paces, t0),
+            (None, false),
+            "nothing measured: the flow"
+        );
+
+        paces.flow = Some(Pace::with(None, 2.2, t0));
+        assert_eq!(
+            loop_verdict(&paces, at(1)),
+            (None, false),
+            "one cold flow decides nothing"
+        );
+        paces.flow = Some(Pace::with(paces.flow, 2.6, at(30)));
+        assert_eq!(
+            paces.flow.map(|p| (p.best_of_two, p.replies)),
+            Some((2.6, 2))
+        );
+        let (why, explores) = loop_verdict(&paces, at(31));
+        assert!(explores && why.unwrap_or_default().contains("measures the loop"));
+        paces.loop_tried = Some(at(31));
+        assert_eq!(
+            loop_verdict(&paces, at(32)),
+            (None, false),
+            "one try a window"
+        );
+        let mut later = paces;
+        later.flow = Some(Pace::with(paces.flow, 2.5, at(30) + PACES_KEPT_FOR));
+        later.flow = Some(Pace::with(later.flow, 2.5, at(31) + PACES_KEPT_FOR));
+        assert!(
+            loop_verdict(&later, at(31) + PACES_KEPT_FOR).1,
+            "a try a window old tries again"
+        );
+
+        paces.ngram = Some(Pace::with(None, 5.2, at(60)));
+        let (why, explores) = loop_verdict(&paces, at(61));
+        assert!(!explores && why.unwrap_or_default().contains("the n-gram loop 5.2"));
+        assert_eq!(
+            loop_verdict(&paces, at(30) + FAILED_FLOW_HOLDS),
+            (None, false),
+            "the flow's figure a hold old: the flow is tried again"
+        );
+
+        paces.flow = Some(Pace::with(paces.flow, 14.0, at(700)));
+        assert_eq!(
+            loop_verdict(&paces, at(701)),
+            (None, false),
+            "the flow wrote faster"
+        );
+
+        let past = at(700) + PACES_KEPT_FOR;
+        paces.ngram = Some(Pace::with(paces.ngram, 30.0, at(61)));
+        assert_eq!(
+            loop_verdict(&paces, past),
+            (None, false),
+            "nothing kept past its time"
+        );
+    }
+
+    /// One reply that stalled never decides alone: a way's figure is the
+    /// better of its last two, and a figure past its time starts again.
+    #[test]
+    fn a_ways_pace_is_the_better_of_its_last_two_replies() {
+        let t0 = Instant::now();
+        let fast = Pace::with(None, 14.0, t0);
+        let stalled = Pace::with(Some(fast), 1.0, t0 + Duration::from_secs(60));
+        assert_eq!((stalled.best_of_two, stalled.replies), (14.0, 2));
+        let slow_again = Pace::with(Some(stalled), 2.0, t0 + Duration::from_secs(120));
+        assert_eq!(
+            slow_again.best_of_two, 2.0,
+            "two slow replies are the figure"
+        );
+        let anew = Pace::with(
+            Some(slow_again),
+            9.0,
+            t0 + Duration::from_secs(120) + PACES_KEPT_FOR,
+        );
+        assert_eq!((anew.best_of_two, anew.replies), (9.0, 1));
+    }
+
+    /// A reply too short to say anything keeps no figure, and the store is
+    /// per run: another run's paces decide nothing here.
+    #[test]
+    fn a_short_reply_keeps_no_pace_and_a_pace_is_its_runs_own() {
+        let t0 = Instant::now();
+        let key = "pace-run-model|a,b".to_string();
+        let flow = RecurrentGuessing::Flow;
+        note_recurrent_pace(key.clone(), flow, 4, Duration::from_secs(2), t0);
+        note_recurrent_pace(key.clone(), flow, 4, Duration::from_secs(2), t0);
+        assert!(
+            the_loop_takes_this_reply(&key, t0).is_none(),
+            "4 tokens keep nothing"
+        );
+        note_recurrent_pace(key.clone(), flow, 48, Duration::from_secs(20), t0);
+        note_recurrent_pace(key.clone(), flow, 160, Duration::from_secs(60), t0);
+        assert!(
+            the_loop_takes_this_reply(&key, t0).is_some(),
+            "the loop is measured once"
+        );
+        assert!(
+            the_loop_takes_this_reply(&key, t0).is_none(),
+            "and only once"
+        );
+        let ngram = RecurrentGuessing::Loop;
+        note_recurrent_pace(key.clone(), ngram, 160, Duration::from_secs(30), t0);
+        assert!(
+            the_loop_takes_this_reply(&key, t0).is_some(),
+            "5.3 tok/s beat 2.7"
+        );
+        assert!(the_loop_takes_this_reply("pace-other-model|a,b", t0).is_none());
     }
 
     /// A flow its client stopped holds nothing (pre-release review,
