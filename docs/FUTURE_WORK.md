@@ -2429,6 +2429,15 @@ speed-up. Then add a bounded multiplicative term to scoring — and to retention
 (`PeerSpeed::ranking_ms_per_layer`, not the advertised figure) clearly beats the holders'.
 Must not make fast nodes hoover up the swarm (cap it; keep `spread_bonus` multiplicative).
 
+**Seen again 2026-12-02 19:19-19:28Z** (the evening tier sweep on main, `~/swarmllm-gate/tiers_1202m/asks.jsonl`; this
+laptop's plan lines for request `46a8b483`): Qwen3-30B-A3B, one of the popular models between (#427). Australia, whose
+card serves the 14Bs and Gemma 4 12B whole at 15-31 tok/s in the same sweep, held it with gaps — layers 0-27, 32-38,
+40-45, 47-48, 37 of 48 — and the only whole copy was in Belgium (222 ms, priced at ~7 tok/s). The plan went four
+segments (Australia, this laptop 27-38, the LAN Proxmox 38-47, Belgium): 2.0 and 4.4 tok/s, the third ask Australia +
+Belgium at 3.1. Australia's own disk and prune decisions are not visible from here, so whether it was short of room
+or chose otherwise is UNDETERMINED; the cost of the gap is not — the missing 11 layers are ~4.3 GB. Read Australia's
+`DIAG: models held here` / room lines before designing (a peer's log only reaches us over the wire, #427).
+
 #### #190 — A GPU node with every layer but no room for the request runs it locally instead of using an idle peer
 `P3` · routing · **PARTIAL** — 2026-08-03 · history: archive § "Full local coverage bypasses the network, even with no headroom" (its heading says FIXED; its body says the fix was REVERTED)
 
