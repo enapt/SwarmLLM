@@ -2439,9 +2439,10 @@ names Australia's card for 1-25 only — `DIAG: card ranges planned … copies=3
 7c10ea04…:0-30(processor) 35b70672…:47-48(processor) aa3d1e66…:1-25 96842635…:37-47(processor)` (this laptop, 20:57Z)
 — its card budget shared with the other models it serves whole; the layers it holds past 25 are leftovers. So a
 popular mid-size model that ONE card could serve whole is staggered over cards and processors on three continents,
-and every reply crosses them all; the missing 11 layers are ~4.3 GB. A design here weighs #506's redundancy and the
-spread-the-load rule against the 20-30 tok/s floor (user, 2026-11-20): e.g. a run that covers a model whole on a card
-that can hold it, as one of the `copies`, before staggering the rest.
+and every reply crosses them all. A whole copy on one card is NOT the fix — a whole copy is a reference, never the
+design (user, 2026-11-29: "nobody has datacentres, or wants their gpu locked up by an entire model"). The lever is
+the stagger's GEOGRAPHY: runs that chain among near cards (`coverage::near_chain`, #492's short ring) so a reply
+crosses one region, not three continents, measured against the 20-30 tok/s floor (user, 2026-11-20).
 
 #### #190 — A GPU node with every layer but no room for the request runs it locally instead of using an idle peer
 `P3` · routing · **PARTIAL** — 2026-08-03 · history: archive § "Full local coverage bypasses the network, even with no headroom" (its heading says FIXED; its body says the fix was REVERTED)
