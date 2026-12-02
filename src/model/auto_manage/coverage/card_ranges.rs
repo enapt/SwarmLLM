@@ -75,7 +75,7 @@ use crate::types::{ModelId, ModelManifest, NodeId, ShardId, MMPROJ_SHARD_INDEX};
 
 use super::super::AutoShardManager;
 use super::near_chain::{parts_in_order, parts_touching, Part};
-use super::{rendezvous, CARRIER_PATIENCE, PASSED_OVER_FOR};
+use super::{rendezvous, RoomTaken, CARRIER_PATIENCE, PASSED_OVER_FOR};
 
 /// How long a model's plan answers before it is computed again — a chain's
 /// minute (`near_chain::CHAIN_ANSWERS_FOR`).
@@ -800,11 +800,18 @@ impl AutoShardManager {
         // A model nobody asks for now is kept in runs only by a computer that
         // plans such models too: one placing by the ranges for an asked-for
         // model alone keeps no run of it, and counting it as the keeper would
-        // let both give a copy back.
-        let follows_bit = if self.asked_for(&manifest.id) {
-            swarmllm_types::node::features::CARD_RANGES
+        // let both give a copy back. And its run takes only free room: prune
+        // gives no placed copy or model held whole for it (#537).
+        let (follows_bit, taking) = if self.asked_for(&manifest.id) {
+            (
+                swarmllm_types::node::features::CARD_RANGES,
+                RoomTaken::FreeAndGivenBack,
+            )
         } else {
-            swarmllm_types::node::features::CARD_RANGES_BY_USE
+            (
+                swarmllm_types::node::features::CARD_RANGES_BY_USE,
+                RoomTaken::FreeOnly,
+            )
         };
         let mut cards = Vec::new();
         for node in self.machines_in_scope() {
@@ -850,7 +857,7 @@ impl AutoShardManager {
                 held,
                 fetching: fetching_here,
                 disk_bytes: if follows {
-                    self.room_to_fetch_bytes(&node)
+                    self.room_to_fetch_bytes(&node, taking)
                 } else {
                     0
                 },
@@ -2007,6 +2014,56 @@ mod manager_tests {
             ),
             Some(PLACED_FOR_A_PLACED_ASK),
             "a part outside the run is not placed here"
+        );
+    }
+
+    /// This node's own capability says `storage` of its disk.
+    fn local_storage_says(f: &Fleet, storage: crate::types::StorageRoom) {
+        let mut own = (*f.state.local_capability.load_full().expect("fixture")).clone();
+        own.storage = Some(storage);
+        f.state.local_capability.store(Some(Arc::new(own)));
+    }
+
+    /// #537: a full computer is planned a run of a model nobody asks for only
+    /// in its FREE room — prune gives such a run no placed copy and no model
+    /// held whole (#534), so the room it would give back for a part asked for
+    /// more was never this run's (2026-12-02: six such runs on a full node
+    /// lapsed together 28 min after a start). A model somebody asks for is
+    /// still planned in that room.
+    #[test]
+    fn a_full_computer_is_planned_no_run_of_a_model_nobody_asks_for() {
+        use crate::types::{StorageLimitKind, StorageRoom};
+        const DAY: i64 = 86_400;
+        let f = fleet();
+        let full = StorageRoom {
+            limit_mb: 100_000,
+            held_mb: 100_000,
+            spare_mb: 30_000,
+            limited_by: StorageLimitKind::ShareOfDisk,
+        };
+        local_storage_says(&f, full);
+        assert!(
+            f.run().is_some_and(|run| run.len() == 3),
+            "asked for: planned in the room it would give back"
+        );
+        f.state.region_demand.clear();
+        assert!(!f.manager.asked_for(&f.mid), "fixture: nobody asks");
+        let now = chrono::Utc::now().timestamp();
+        whole_holder_says(&f, now - 30 * DAY, now - DAY);
+        assert!(
+            f.run().unwrap_or_default().is_empty(),
+            "nobody asks: no run on room prune would not make for it"
+        );
+        local_storage_says(
+            &f,
+            StorageRoom {
+                limit_mb: 102_000,
+                ..full
+            },
+        );
+        assert!(
+            f.run().is_some_and(|run| run.len() == 3),
+            "2 GB free under its limit: planned its 1.5 GB run"
         );
     }
 

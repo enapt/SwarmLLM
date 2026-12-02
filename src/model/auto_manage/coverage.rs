@@ -84,6 +84,30 @@ const PASSED_OVER_FOR: std::time::Duration = std::time::Duration::from_secs(2 * 
 /// nobody (#400).
 pub(super) const RING_ROOM_MB: u64 = crate::types::StorageRoom::ROOM_FOR_A_PART_MB;
 
+/// What a placement may take on a machine's disk
+/// ([`AutoShardManager::room_to_fetch_bytes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RoomTaken {
+    /// Its free room and what it would give back for a part of a model asked
+    /// for more (`StorageRoom::room_mb`): a chain's segment, a carrier's plan,
+    /// a card run of a model somebody asks for.
+    FreeAndGivenBack,
+    /// Its free room alone (`StorageRoom::free_mb`): a card run of a model
+    /// nobody asks for now (`features::CARD_RANGES_BY_USE`). Prune gives a
+    /// placed copy or a model held whole only to a part of a model asked for
+    /// MORE (#534), and nothing is asked for less than such a model, so the
+    /// room it advertises (judged for a demand above any) was room it never
+    /// made for one: 2026-12-02, a full computer was planned runs of six such
+    /// models that lapsed together 28 min after a start, as on earlier days
+    /// (#537).
+    ///
+    /// Prior art: Kubernetes' non-preempting priority (KEP-902,
+    /// `preemptionPolicy: Never`) — a pod that may evict nothing waits until a
+    /// node has the FREE resources for it, and the scheduler places it only
+    /// there; the lowest want takes free room, never another's place.
+    FreeOnly,
+}
+
 /// A model's chosen carrier, when its lease lapses unless renewed, and the
 /// layers it held at the last renewal.
 #[derive(Debug, Clone)]
@@ -184,13 +208,19 @@ impl AutoShardManager {
     /// limit, with 779 GB free and thirteen small models it held whole, 24
     /// layers of a 70B — it fetched none, its segment lapsed after the lease,
     /// it was passed over for two hours and planned again.
-    fn room_to_fetch_bytes(&self, node: &NodeId) -> u64 {
+    ///
+    /// `taking` is REQUIRED: a placement for a model nobody asks for now takes
+    /// only the free room ([`RoomTaken::FreeOnly`], #537).
+    fn room_to_fetch_bytes(&self, node: &NodeId, taking: RoomTaken) -> u64 {
         if !self.fetches_parts(node) {
             return 0;
         }
         self.advertised(node, |c| {
             c.storage
-                .map_or(c.disk_available_mb, |storage| storage.room_mb())
+                .map_or(c.disk_available_mb, |storage| match taking {
+                    RoomTaken::FreeAndGivenBack => storage.room_mb(),
+                    RoomTaken::FreeOnly => storage.free_mb(),
+                })
                 .saturating_mul(1024 * 1024)
         })
         .unwrap_or(0)
@@ -485,7 +515,8 @@ impl AutoShardManager {
             .filter(|node| {
                 let plan = self.parts_to_carry(manifest, node, curve, &holdings, shortfall);
                 let bytes: u64 = plan.iter().map(|(_, size)| size).sum();
-                !plan.is_empty() && self.room_to_fetch_bytes(node) > bytes
+                !plan.is_empty()
+                    && self.room_to_fetch_bytes(node, RoomTaken::FreeAndGivenBack) > bytes
             })
             .collect();
         ranked.sort_by_key(|node| std::cmp::Reverse(rendezvous(&manifest.id, node)));
@@ -888,6 +919,7 @@ mod tests {
         peer_with_disk, peer_with_id, register_manifest_with_sized_shards, write_sparse_shards,
     };
     use super::super::AutoShardManager;
+    use super::RoomTaken;
     use crate::config::Config;
     use crate::daemon::SharedState;
     use crate::types::{ModelId, NodeId, ShardId};
@@ -1314,10 +1346,16 @@ mod tests {
         let (state, manager, mid, _small) = the_reported_shape(0);
         let manifest = state.model_registry.get_manifest(&mid).unwrap();
         let big = peer(&state, 3, Some(ceiling_for(32)));
-        assert_eq!(manager.room_to_fetch_bytes(&big), 100_000 * MIB);
+        assert_eq!(
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeAndGivenBack),
+            100_000 * MIB
+        );
         says_it_fetches(&state, &big, Some(false));
         assert!(!manager.fetches_parts(&big));
-        assert_eq!(manager.room_to_fetch_bytes(&big), 0);
+        assert_eq!(
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeAndGivenBack),
+            0
+        );
         assert!(manager.needs_carrier(&manifest));
         assert_eq!(manager.carrier_for(&manifest), None);
     }
@@ -1344,7 +1382,7 @@ mod tests {
         let manifest = state.model_registry.get_manifest(&mid).unwrap();
         let big = peer(&state, 3, Some(ceiling_for(32)));
         assert_eq!(
-            manager.room_to_fetch_bytes(&big),
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeAndGivenBack),
             100_000 * MIB,
             "control: an older build's free disk"
         );
@@ -1360,7 +1398,10 @@ mod tests {
             limited_by: StorageLimitKind::ShareOfDisk,
         };
         says_its_storage(&state, &big, full);
-        assert_eq!(manager.room_to_fetch_bytes(&big), 0);
+        assert_eq!(
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeAndGivenBack),
+            0
+        );
         assert!(!manager.takes_ring_places(&big), "no place on the ring");
         manager.carrier_leases.clear();
         assert_eq!(
@@ -1377,9 +1418,14 @@ mod tests {
             },
         );
         assert_eq!(
-            manager.room_to_fetch_bytes(&big),
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeAndGivenBack),
             30_000 * MIB,
             "what it would give back for a part asked for more"
+        );
+        assert_eq!(
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeOnly),
+            0,
+            "a placement for a model nobody asks for takes no copy's place (#537)"
         );
         assert!(
             !manager.takes_ring_places(&big),
@@ -1393,7 +1439,15 @@ mod tests {
                 ..full
             },
         );
-        assert_eq!(manager.room_to_fetch_bytes(&big), 25_000 * MIB);
+        assert_eq!(
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeAndGivenBack),
+            25_000 * MIB
+        );
+        assert_eq!(
+            manager.room_to_fetch_bytes(&big, RoomTaken::FreeOnly),
+            25_000 * MIB,
+            "...and the room under its limit, whatever it is placed for"
+        );
         assert!(
             manager.takes_ring_places(&big),
             "room under its limit: its places"

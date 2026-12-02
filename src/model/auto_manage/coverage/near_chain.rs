@@ -1057,7 +1057,9 @@ impl AutoShardManager {
             let fetching_now = fetching.iter().any(|f| f.contains(&node));
             // What it may be handed to fetch: none where it does not fetch
             // parts (#400) — it still serves the segment it holds.
-            let disk_bytes = self.room_to_fetch_bytes(&node);
+            // A chain is planned only for a model somebody asks for
+            // (`may_plan_a_near_chain`).
+            let disk_bytes = self.room_to_fetch_bytes(&node, super::RoomTaken::FreeAndGivenBack);
             let devices = self
                 .advertised_devices(&node, manifest.num_layers, card_curve, layer_work)
                 .unwrap_or_default();

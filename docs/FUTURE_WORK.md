@@ -45,7 +45,7 @@ the work goes in now.
    guesser on the card.
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count), checked on
    processor computers and the Mac too.
-5. Placement and packaging: **#537** (#506's residual), **#538** (a Linux AppImage).
+5. Placement and packaging: **#537** (its by-use half fixed 12-02; the residual is a model asked for a little), **#538** (a Linux AppImage).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
 14B TH↔AU flow; #510's step 0 since measured: 86-90% of the far's rows dead, 24 rows +24-29% over 8): the flow fits R = λ / (1 + m·λ·D) (λ levels a second, D
@@ -7067,14 +7067,33 @@ llama.cpp's `--override-tensor exps=CPU` and ktransformers keep experts in host 
 The combination (experts to system memory so the guesser keeps the card) was not found in either.
 
 #### #537 — A full computer is planned card runs on room its prune would not make for them, and each lapses after 20 minutes
-`P3` · placement · **OPEN** — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
+`P3` · placement · **PARTIAL** (a model nobody asks for: FIXED 2026-12-02; a model asked for a little: OPEN) — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
 
 **Seen** on this node (100 GB budget, 102 GB held, 96 parts pinned): its own card runs of six models lapsed together
-at 21:15:41Z 12-02, 28 min after main started ("a card planned a run of this model has fetched none of it — planning the
+at 21:15:41Z 12-01, 28 min after main started ("a card planned a run of this model has fetched none of it — planning the
 card ranges without it for a while": Qwen3-14B, Gemma 4 26B-A4B, Qwen3.8-27B, Qwen3-30B-A3B, Qwen3.5 9B, Gemma 4 12B).
 **Not new**: v0.3.323 lapsed four at once at 09:51Z and 11:41-11:50Z 12-01, and on earlier days, each ~20-30 min into
 a run of the node. Nothing is fetched or given back, so it costs plan churn, not bytes: the other cards are planned
 around this one "for a while", then it is planned again.
+
+**Fixed for a model nobody asks for (2026-12-02)**: such a run takes FREE room only (`coverage::RoomTaken::FreeOnly`,
+a REQUIRED argument of `room_to_fetch_bytes`, chosen with the follows bit from one `asked_for`). Prune gives a placed
+copy or a model held whole to a part of a model asked for MORE, so no such room was ever this run's. The sketch's
+second advertised figure was not built: it reads which copies are placed here, and a near chain's part follows this
+owner's own requests, which the advertised room must never tell (#389 (a)). Free room needs no wire change and reads
+nothing new. Prior art: Kubernetes' non-preempting priority (KEP-902) places a pod that may evict nothing only where a
+node has free room. Test `a_full_computer_is_planned_no_run_of_a_model_nobody_asks_for`. **Field, v0.3.324**: the
+same six runs lapsed at 03:23:39Z 12-02, 23 min after the 03:00Z deploy. Five of the six models had no demand in any
+region, so this covers them. Qwen3.8-27B had some (AU 0.15). Prune: 102,172 MB held against 100,000, "would give back
+for a part asked for more: 2703 MB"; the 30B-A3B's own ask at 03:03:59Z found `candidates=0`.
+
+**Left: a model asked for a little.** Its run is still planned on `room_mb`, room judged for a demand above any. Prune
+judges the run's ask at the model's own demand, and gives no placed copy or model held whole of a model asked for as
+much. Only the two ends of that scale can be advertised without telling what this owner runs: "for any demand" (today's
+`spare_mb`, nothing is asked for more than it) and "for no demand" (everything is). A figure at the model's own demand
+reads each held model's demand, this owner's requests among it. Next: measure how often an asked-for run lapses once
+by-use runs no longer do (`has fetched none of it` lines against the plan's asked models). If it still churns, plan an
+asked-for model whose demand is below every model held here on free room too, where the planner reads demand anyway.
 
 **Why**: a run is planned only where its lacking parts fit `Card::disk_bytes` (`compute_card_ranges`), which reads the
 machine's ADVERTISED `StorageRoom::room_mb` — free plus `spare_mb`, and `spare_mb` is judged against
@@ -7083,7 +7102,7 @@ model's demand: a placed part of a model nobody asks for now may not take anothe
 answered the night's one ask "the copies that may go for it would not make all of it" (1,017 of 2,686 MB). Two readings
 of one room — the planner's and prune's — the shape of #533.
 
-**Fix sketch** (not built): plan a by-use run (a model nobody asks for now, `follows_bit == CARD_RANGES_BY_USE`) on the
+**Fix sketch** (2026-12-02, superseded by the fix above for its by-use half): plan a by-use run (a model nobody asks for now, `follows_bit == CARD_RANGES_BY_USE`) on the
 room prune would make for THAT ask — locally `prune` can answer it exactly; for a peer the advertisement needs a second
 figure (`spare_for_placed_mb`, `#[serde(default)]`, the room a placed part of an un-asked model gets) — and keep
 `room_mb` for a model people ask for. Test: a full node with only placed copies to give is planned no by-use run it
