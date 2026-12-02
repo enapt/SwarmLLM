@@ -1025,7 +1025,22 @@ red — 7 in `card_ranges::manager_tests` (their fleets now plan a chain, so car
 `a_machine_that_runs_a_model_whole_only_beside_its_processor_still_joins_a_chain_of_cards`,
 `a_machine_that_could_run_the_model_whole_is_never_cut_from_the_count`, `a_part_named_for_this_computer_is_kept_a_day`,
 `coverage::tests::a_holder_with_no_ceiling_changes_nothing`. So it is a placement policy shift — which models get a
-chain instead of card runs — not a one-line fix: decide per test whether its expectation or the condition is wrong. **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
+chain instead of card runs — not a one-line fix: decide per test whether its expectation or the condition is wrong.
+**Read of the 11 (sonnet, 2026-12-02 ~22:05Z, by reading — NOT run):** the patch alone is WORSE than today. Removing a
+lone machine from `whole_us` leaves it in `chain_us`: `plan_chain(best)` prices it as a ONE-SEGMENT chain that fetches
+the whole model — for this model Australia alone, ~33 GB of disk, cheaper than any WAN chain, i.e. the whole copy the
+user's rules forbid. 8 of the 11 flip that way (the 7 `card_ranges` tests' `fleet()` has nothing near and a local
+ceiling of 32, so the Near pass plans a lone local chain; `…still_joins_a_chain_of_cards` fails its `reach == Far`
+assert the same way) — their expectations are RIGHT. Second rule needed: a one-segment chain never fetches — with
+`may_fetch` on, a segment from 0 may not reach `layers` on a machine with `held_layers < layers` (`Planner::ends`, a
+flag set only by `chain_us`'s `best` call; `whole_us`'s call leaves it off so carrying keeps its shortfall, #973);
+a lone machine neither real nor carrying-backed is then `CannotCarry` and the plan goes on to Far. The other 3 are
+fleets that do not state their intent: `a_holder_with_no_ceiling_changes_nothing` (use `the_reported_shape(0)`),
+`…never_cut_from_the_count` (holders on parts 0-3 only, so carrying really acts: 28 of 32), `a_part_named_for_this_
+computer_is_kept_a_day` (local holds all 8 parts). Risks the simulation must cover: a WAN chain slower than a lone
+machine replacing today's card runs (compare priced speeds); `carrying_acts` flipping as holders change (the fetch
+loop between chain parts and card runs); a far chain with a processor share displacing an all-card stagger (check
+`processor_layers`); far machines' leases (`CARRIER_PATIENCE`). **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
 2026-10-21 design) with a fleet like 12-02's, every model asked: no fetch loop between chain parts and card runs,
 and the planned chains' priced speed against today's staggered routes; then a live A/B of the 30B-A3B's route after
 the parts land. Prior art: Petals' clients route over whatever spans servers chose, so the span choice must leave
