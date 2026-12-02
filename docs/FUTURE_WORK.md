@@ -1057,7 +1057,13 @@ the-rule cap ("never the whole model") stops a 47-of-48 run. The lever is where 
 stands a chain down: a chain within ONE region of the asker (here: this laptop's card and processor + AU's card, one
 131 ms hop, and a flow from the far end, #411) — the #170/#506 design lead (a layer short in a region that asks for
 the model is a hole THERE; `docs/plans/regional_pipelines.md`). Kept: the branch (reference) and its probe test, the
-fixture for that design's kill test. **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
+fixture for that design's kill test. **That design: `docs/plans/regional_chains.md` (2026-12-03, not built)** —
+regions formed per model by capacity and predicted round trip (≤ 200 ms, complete linkage), a `Reach::Region` pass
+between Near and Far where only a HELD whole copy stands a chain down and no fetched run passes 2/3 of the model, the
+card ranges' replica target counted per wanting region. Priced on the 12-02 fleet: AU 0-24 (card) → this laptop 24-48,
+~149 ms a token (~6.7 tok/s against 2.0-4.4 measured), AU holding 24 layers instead of 39 — the three-continent
+crossing gone, the floor NOT reached: the region's cards cover 40 of 48 layers, so the reply cannot flow (one more
+card with ~3 GB free would). Its kill test is in three steps (probe arm, simulator, live A/B) with stop lines. **Kill test before shipping**: the near-chain simulator (`docs/plans/regional_pipelines.md` § Stage 3, the
 2026-10-21 design) with a fleet like 12-02's, every model asked: no fetch loop between chain parts and card runs,
 and the planned chains' priced speed against today's staggered routes; then a live A/B of the 30B-A3B's route after
 the parts land. Prior art: Petals' clients route over whatever spans servers chose, so the span choice must leave
