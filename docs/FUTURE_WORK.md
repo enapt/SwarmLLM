@@ -6959,12 +6959,31 @@ Prior art: RFC 5681 § 3.1 (halve what is in flight on a loss); llama.cpp's `get
 recurrent flow STARTS at 32 live rows** (`dsd_flow::live_by_default`, faster on the rig with the far on a card and on a
 far split card/processor), so its rows claim a quarter of what they did at 128 and the cut acts only where
 `SWARMLLM_FLOW_LIVE` widens it; a refusal at 32 holds the run as before. What still binds a tight far is the states half
-below. **Live 12-02 19:19-20:0xZ** (`~/swarmllm-gate/split27h_1202/`, the 27B this laptop 0-4 / Australia 5-31 on v0.3.323,
+below. **Live 12-01 19:19-20:0xZ** (`~/swarmllm-gate/split27h_1202/run323/`, the 27B this laptop 0-4 / Australia 5-31 on v0.3.323,
 five replies an arm): at 32 live rows Australia still refused every flow, with 287 MB in use against its 398 MB budget
 (at 128: 233 in use, then the cut to 64 and 32, then the same refusal), and this laptop's end refused none (the 12-01
 run: one). So Australia's refusal is not the rows store: the pair claim and the states it holds bind. A v0.3.323 far
 does not say what it asked; once it runs the next release its refusal names "this step asked N MB more", and that
 number picks between the levers below. Lever (2) was weighed again that night and left for that number: between forwards a layer's `current` points at start A (`oldest_start_unless_holding`, the 27B's 114 MB fix), and the capture check reads `current`'s device, so moving A to host memory reaches the capture rule (gotcha #1165), the rollback copy, `tensors()` and `follow`; and (3) cannot be read off the walk: an old epoch's answer, remapped, moves the walk into a rebased tree before the rebase is answered (`dsd_flow::Taken`), so the far cannot tell settlement without a message.
+
+**The claim, named (12-02 04:05-04:50Z, both ends v0.3.324, `~/swarmllm-gate/split27h_1202/`, the same route and
+prompts, arms N / W (`SWARMLLM_FLOW_LIVE=128`) / N2, 0 driver events):** all seven refusals came from Australia and
+read the same claim: "238 MB of KV cache already in use, budget 290 MB, this step asked 135 MB more" (181 in use
+after W's cuts). The claim does not move with the width (32 or 128 live rows), so it is the first flowing forward's
+fixed part. Read against `SsmState::bytes_a_flowing_forward_may_add`, with 23 recurrent layers on Australia's card:
+a 32-row store (`store_capacity_for`'s least, 2.6 MB a layer) plus two states less the `previous` one let go (3.3 MB a
+layer), 5.9 MB × 23 = 136 MB. In use is ~10.3 MB a layer: the state, `previous` and the kept rows. Replies were
+unchanged from .323 (code 2.9-10.0, prose 2.9-5.3 tok/s): each reply either finished in tree rounds after a refused flow or ran the n-gram loop under #529's hold (N 2 + 3, W 3 + 2, N2 2 + 3). **What
+it decides:** levers (2) and (3) each free one state a layer, ~76 MB, after the first forward. The first forward is
+83 MB short, and a flow in steady state holds four to five states and its store, ~16-19 MB a layer, 370-440 MB
+against 290. At Australia's budget today no lever on the copies alone fits a flow; .323's run saw 381-398, which
+four states would fit. The room has to come from the card's weights: one layer of the 27B is ~258 MB. **Next: the
+charge at load, right-sized and only where it is cheap.** The dropped patch
+(`memory/archive/flow_room_at_load_1201.patch`) reserved five states and a 96-row store everywhere, and on the 4B rig
+moved B from 3 to 7 processor layers, doubling a reply. Australia already runs 23 of its 55 layers on its processor,
+so one more is ~4% of a forward. Reserve at 32 rows (#535) and only where the part already places layers on its
+processor, so a moved layer adds at most a small share of that. Measure on the netns rig with B mostly on its
+processor before building for Australia.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
