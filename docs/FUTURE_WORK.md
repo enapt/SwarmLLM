@@ -7123,10 +7123,17 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   a recurrent run's flow earns its place by measuring faster than the loop on that run, not by being tried first each
   time the hold lapses (`dsd_flow::note_recurrent_flow_failed` holds a run off only after a FAILED flow). **Built
   2026-12-02** (`dsd_flow::the_loop_takes_this_reply`, A/B `SWARMLLM_FLOW_BY_PACE=0`; prior art BanditSpec, ICML 2025):
-  each recurrent reply's pace is kept per run, the loop takes the run's replies while it wrote faster, the flow is
-  tried again when its figure is a hold old, and one reply measures the loop where only the flow has a figure. Field
-  check: on the TH↔AU 27B the second reply after a slow flow takes the loop (its DEBUG reason names both figures);
-  a run where the flow wins (the 9B's 14-28 against ~7) keeps flowing, one loop reply a 20 min.
+  each recurrent reply's pace is kept per run as the better of its last two, the loop takes the run's replies while it
+  wrote faster, the flow is tried again when its figure is a hold old — twice that after each re-tried flow that lost
+  again, to 80 min (`flow_retried_after`, Akka's circuit-breaker backoff) — and one reply measures the loop after two flows
+  where only the flow has a figure. **Verified 2026-12-02 15:38-16:11Z** (`~/swarmllm-gate/split27k_1202/`, the 27B
+  here [0,9) + Australia, CUDA build of `a5aabefbc`, the failed-flow hold off so only the pace decides, five asks an
+  arm): P (pace on) flowed 2.14, 2.82, then the loop measured at 7.02 and took the last two on pace, 5.85, 6.27; O
+  (`SWARMLLM_FLOW_BY_PACE=0`) flowed all five at 1.46, 1.77, 1.83, 2.85, 2.94 — 2.1-3.8x on the last three, and four of
+  O's five flows were refused for this end's room (`budget 166 MB`) and finished in tree rounds. The reason a reply
+  takes the loop is now an info line (`DSD: the n-gram loop takes this reply of a recurrent run`; the rig's could not
+  be read at debug). Field check: a run where the flow wins (the 9B's 14-28 against ~7) keeps flowing, one loop
+  reply a 20 min.
 - **The far end then ran out of card memory, raw, 87 forwards into a flow** (2026-12-02 13:54:51Z, the next sitting,
   `~/swarmllm-gate/split27i_1202/`, arm N, where this end's budget fell 31 MB short and the block drafter did NOT
   attach): `worker fatal error: … Forward speculative verify (pre-embedded): … output_proj:
@@ -7237,6 +7244,10 @@ much. Only the two ends of that scale can be advertised without telling what thi
 reads each held model's demand, this owner's requests among it. Next: measure how often an asked-for run lapses once
 by-use runs no longer do (`has fetched none of it` lines against the plan's asked models). If it still churns, plan an
 asked-for model whose demand is below every model held here on free room too, where the planner reads demand anyway.
+**Field read, v0.3.325 on this node (2026-12-02 10:33-11:30Z, storage full)**: 3 lapse lines against .324's 6, all
+for ASKED models (the 30B-A3B on two machines at 10:57Z, the 27B at 11:02Z); the four by-use models planned here at
+10:36Z (Qwen3-14B, Gemma 4 12B and 26B-A4B, Qwen3.5 9B) lapsed none in 58 min — the by-use half holds; the residual
+is these asked models' lapses.
 
 **Why**: a run is planned only where its lacking parts fit `Card::disk_bytes` (`compute_card_ranges`), which reads the
 machine's ADVERTISED `StorageRoom::room_mb` — free plus `spare_mb`, and `spare_mb` is judged against
@@ -9827,7 +9838,9 @@ grep `^| N |`).
   08:47-09:07Z, the fixed CUDA build as this project's node, `~/swarmllm-gate/prune531_1201/out/`)**: within six minutes
   prune gave back Qwen3.5-9B (5 parts, 3 holders each) and a stray 2-of-33-part copy nobody ran for a week, 99,851 →
   94,774 MB, and the room fetched Qwen2.5-14B ×7 and Qwen3-30B-A3B ×3 parts (held 173 → 179); parts kept by a pin
-  101 → 94. Shipped in v0.3.323.
+  101 → 94. Shipped in v0.3.323. Field read on v0.3.325 (2026-12-02 10:50Z, this node at 101 GB of a 100 GB budget):
+  parts kept by a pin 26 (the week's lapse took the rest); the rest kept by the copies target (75), the last close
+  holder (65) and the two-copy floor (18).
 - #529 — `P2` — **A recurrent model's split whose flow did not fit wrote one token a round trip on every reply — FIXED.**
   A recurrent target (Qwen 3.5 family) guesses only in a flow, and a failed flow finishes in rounds that guess nothing
   (`rounds_may_finish`, `drafting_off`). On a run where the flow did not fit, every reply flowed, failed within ~1.5 s

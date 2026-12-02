@@ -961,21 +961,41 @@ impl Pace {
     }
 }
 
-/// What each way of guessing wrote on a recurrent run ([`Pace`]), and when the
-/// loop was last given a reply to measure it ([`the_loop_takes_this_reply`]).
+/// What each way of guessing wrote on a recurrent run ([`Pace`]), when the
+/// loop was last given a reply to measure it ([`the_loop_takes_this_reply`]),
+/// and how many flows in a row were tried again and lost to the loop
+/// ([`flow_retried_after`]).
 #[derive(Clone, Copy, Debug, Default)]
 struct RunPaces {
     flow: Option<Pace>,
     ngram: Option<Pace>,
     loop_tried: Option<std::time::Instant>,
+    flow_losses: u32,
 }
 
-/// How long a way of guessing's figure stands for its run: TWICE the hold
-/// ([`FAILED_FLOW_HOLDS`]), as a room cut is kept ([`ROOM_CUT_KEPT_FOR`]) — the
-/// loop's figure outlives the flow's hold, so a flow tried again at the end of
-/// one is weighed against it.
-const PACES_KEPT_FOR: std::time::Duration =
-    std::time::Duration::from_secs(2 * FAILED_FLOW_HOLDS.as_secs());
+/// The most times the wait before a losing flow is tried again doubles: 10,
+/// 20, 40, then 80 minutes ([`flow_retried_after`]).
+const FLOW_RETRY_DOUBLINGS_MOST: u32 = 3;
+
+/// How long the loop keeps a run after its flow last wrote, where the loop
+/// wrote faster: [`FAILED_FLOW_HOLDS`], doubled for each flow in a row that was
+/// tried again and lost (`losses`), at most [`FLOW_RETRY_DOUBLINGS_MOST`]
+/// times. A flow re-tried every 10 minutes on the TH↔AU 27B was one reply at
+/// 2-3 tok/s against the loop's 6-7 every 10 minutes for as long as the run was
+/// used (`split27k_1202`). Prior art: Akka's (and Pekko's) `CircuitBreaker`
+/// lengthens its reset timeout by a factor of 2 for each failed attempt to
+/// close, to a `maxResetTimeout`; a win resets it here as a close does there.
+fn flow_retried_after(losses: u32) -> std::time::Duration {
+    FAILED_FLOW_HOLDS.saturating_mul(1 << losses.min(FLOW_RETRY_DOUBLINGS_MOST))
+}
+
+/// How long a way of guessing's figure stands for its run: TWICE the longest
+/// wait before a losing flow is tried again ([`flow_retried_after`]) — the
+/// loop's figure outlives that wait, so a flow tried again at the end of one is
+/// weighed against it.
+const PACES_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(
+    2 * FAILED_FLOW_HOLDS.as_secs() * (1 << FLOW_RETRY_DOUBLINGS_MOST),
+);
 
 /// A reply shorter than this says too little of a way of guessing to be kept:
 /// its first round and its last are most of it.
@@ -1010,7 +1030,21 @@ pub(super) fn note_recurrent_pace(
     }
     let paces = store.entry(key).or_default();
     match how {
-        RecurrentGuessing::Flow => paces.flow = Some(Pace::with(paces.flow, tok_s, now)),
+        RecurrentGuessing::Flow => {
+            let flow = Pace::with(paces.flow, tok_s, now);
+            // A flow written while the loop holds a figure that still beats it
+            // was a flow tried again that lost: the next waits twice as long.
+            let lost = paces
+                .ngram
+                .filter(|n| now.saturating_duration_since(n.at) < PACES_KEPT_FOR)
+                .is_some_and(|n| n.best_of_two > flow.best_of_two);
+            paces.flow_losses = if lost {
+                paces.flow_losses.saturating_add(1)
+            } else {
+                0
+            };
+            paces.flow = Some(flow);
+        }
         RecurrentGuessing::Loop => paces.ngram = Some(Pace::with(paces.ngram, tok_s, now)),
     }
 }
@@ -1019,8 +1053,9 @@ pub(super) fn note_recurrent_pace(
 /// flow, and why — the run's own measured choice between its two ways of
 /// guessing (FUTURE_WORK #530), each read as the better of its last two
 /// replies ([`Pace`]): where the loop wrote faster, the loop takes the run's
-/// replies until the flow's figure is [`FAILED_FLOW_HOLDS`] old, and the flow
-/// is then tried once more; where the flow has two replies and the loop none,
+/// replies until the flow's figure is [`flow_retried_after`] old — the hold,
+/// doubling with each re-tried flow that lost again — and the flow is then
+/// tried once more; where the flow has two replies and the loop none,
 /// ONE reply goes to the loop to measure it (marked here, at most one a
 /// [`PACES_KEPT_FOR`]) — never after the first, whose drafter load and graph
 /// captures are its own. Nothing measured: the flow, as before.
@@ -1050,6 +1085,12 @@ fn the_loop_takes_this_reply(key: &str, now: std::time::Instant) -> Option<Strin
     if explores {
         paces.loop_tried = Some(now);
     }
+    // At info, unlike the other reasons a flow may not start: a reply that
+    // skips its flow by pace is otherwise read off a log as the flow failing
+    // to start (gotcha #1202's shape — the deciding line was at debug).
+    if let Some(why) = &verdict {
+        tracing::info!(run = %key, %why, "DSD: the n-gram loop takes this reply of a recurrent run");
+    }
     verdict
 }
 
@@ -1063,15 +1104,20 @@ fn loop_verdict(paces: &RunPaces, now: std::time::Instant) -> (Option<String>, b
     };
     let flow_tok_s = flow.best_of_two;
     match paces.ngram.filter(|p| age(p.at) < PACES_KEPT_FOR) {
-        Some(ngram) if ngram.best_of_two > flow_tok_s && age(flow.at) < FAILED_FLOW_HOLDS => (
-            Some(format!(
-                "on this run a flow wrote {flow_tok_s:.1} tok/s and the n-gram loop {:.1} — the \
-                 loop runs its replies until the flow's figure is {} s old",
-                ngram.best_of_two,
-                FAILED_FLOW_HOLDS.as_secs()
-            )),
-            false,
-        ),
+        Some(ngram)
+            if ngram.best_of_two > flow_tok_s
+                && age(flow.at) < flow_retried_after(paces.flow_losses) =>
+        {
+            (
+                Some(format!(
+                    "on this run a flow wrote {flow_tok_s:.1} tok/s and the n-gram loop {:.1} — the \
+                     loop runs its replies until the flow's figure is {} s old",
+                    ngram.best_of_two,
+                    flow_retried_after(paces.flow_losses).as_secs()
+                )),
+                false,
+            )
+        }
         Some(_) => (None, false),
         None if flow.replies >= 2
             && paces
@@ -4065,6 +4111,56 @@ mod tests {
             t0 + Duration::from_secs(120) + PACES_KEPT_FOR,
         );
         assert_eq!((anew.best_of_two, anew.replies), (9.0, 1));
+    }
+
+    /// A flow tried again that loses to the loop waits twice as long before
+    /// the next try, to eight times the hold; a flow that wins starts over.
+    #[test]
+    fn a_flow_that_keeps_losing_is_tried_again_less_often() {
+        assert_eq!(flow_retried_after(0), FAILED_FLOW_HOLDS);
+        assert_eq!(flow_retried_after(1), FAILED_FLOW_HOLDS * 2);
+        assert_eq!(flow_retried_after(3), FAILED_FLOW_HOLDS * 8);
+        assert_eq!(flow_retried_after(u32::MAX), FAILED_FLOW_HOLDS * 8);
+        assert!(
+            PACES_KEPT_FOR > flow_retried_after(u32::MAX),
+            "the loop's figure outlives the longest wait"
+        );
+
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let key = "pace-backoff-model|a,b".to_string();
+        let (flow, ngram) = (RecurrentGuessing::Flow, RecurrentGuessing::Loop);
+        let losses = || {
+            run_paces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|p| p.flow_losses)
+        };
+        let hold = FAILED_FLOW_HOLDS.as_secs();
+        // Two flows at 2.5 tok/s, then the loop at 6.25: a hold to the next try.
+        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(40), at(0));
+        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(40), at(10));
+        note_recurrent_pace(key.clone(), ngram, 100, Duration::from_secs(16), at(20));
+        assert_eq!(losses(), Some(0), "the first flows lost to nothing yet");
+        assert!(the_loop_takes_this_reply(&key, at(10 + hold - 1)).is_some());
+        assert!(the_loop_takes_this_reply(&key, at(10 + hold)).is_none());
+
+        // The flow tried again loses: two holds to the next try.
+        let retried = 10 + hold;
+        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(40), at(retried));
+        assert_eq!(losses(), Some(1));
+        assert!(the_loop_takes_this_reply(&key, at(retried + 2 * hold - 1)).is_some());
+        assert!(the_loop_takes_this_reply(&key, at(retried + 2 * hold)).is_none());
+
+        // A flow that wins starts the wait over.
+        let won = retried + 2 * hold;
+        note_recurrent_pace(key.clone(), flow, 400, Duration::from_secs(20), at(won));
+        assert_eq!(losses(), Some(0));
+        assert!(
+            the_loop_takes_this_reply(&key, at(won + 1)).is_none(),
+            "the flow wrote faster"
+        );
     }
 
     /// A reply too short to say anything keeps no figure, and the store is

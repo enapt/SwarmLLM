@@ -7479,14 +7479,23 @@ From the rules file (moved 2026-11-29):
   `dsd.rs` and `ngram_only_spec.rs` keep each recurrent reply's pace after its first token
   (`dsd_flow::note_recurrent_pace`, ≥ `PACE_LEAST_TOKENS`) and `why_a_recurrent_flow_may_not_start` asks
   `the_loop_takes_this_reply` LAST, after every condition that refuses the flow anyway: the loop takes the run's
-  replies while its figure beats the flow's, until the flow's is `FAILED_FLOW_HOLDS` old, then the flow is tried once
-  more; a flow with a figure and a loop with none gives ONE reply to the loop to measure it (marked, at most one a
-  `PACES_KEPT_FOR`, twice the hold); nothing measured flows as before. Prior art: BanditSpec (Hou et al., ICML 2025)
+  replies while its figure beats the flow's, until the flow's is `flow_retried_after` old, then the flow is tried once
+  more — `FAILED_FLOW_HOLDS`, doubled for each re-tried flow in a row that lost again, to 8× (80 min; Akka's and
+  Pekko's `CircuitBreaker` double the reset timeout per failed close the same way; a win starts it over). Re-tried every
+  10 min, the TH↔AU 27B's flow was one reply at 2-3 tok/s against the loop's 6-7 every 10 min of use. Two flows and no
+  loop figure give ONE reply to the loop to measure it (marked, at most one a `PACES_KEPT_FOR`, twice the longest
+  wait — never after one flow, whose drafter load and captures are its own); nothing
+  measured flows as before. Each way's figure is the better of its last two replies (`Pace::with`), so one stalled
+  reply never decides alone (gotcha #943's shape). Prior art: BanditSpec (Hou et al., ICML 2025)
   picks among speculative-decoding set-ups while generating as a multi-armed bandit (UCBSpec, EXP3Spec) and matches the
   best fixed choice; UCB tries every arm before trusting a mean. With two arms and one reply at a time the same shape is
   its simplest form — each tried once, the faster kept, the slower tried again when its figure ages (the circuit
   breaker's half-open retry, driven by a pace). Tests `a_recurrent_run_keeps_the_way_of_guessing_that_wrote_faster_on_it`,
-  `a_short_reply_keeps_no_pace_and_a_pace_is_its_runs_own`. A/B `SWARMLLM_FLOW_BY_PACE=0`.
+  `a_ways_pace_is_the_better_of_its_last_two_replies`, `a_flow_that_keeps_losing_is_tried_again_less_often`,
+  `a_short_reply_keeps_no_pace_and_a_pace_is_its_runs_own`.
+  A/B `SWARMLLM_FLOW_BY_PACE=0`. **Measured 2026-12-02** (`~/swarmllm-gate/split27k_1202/`, the 27B TH [0,9) + AU,
+  hold off, five asks an arm): on, 2.14 / 2.82 flowing then 7.02 / 5.85 / 6.27 in the loop; off, 1.46-2.94 flowing
+  throughout, four of five flows refused for this end's 166 MB budget. A reply the loop takes logs why at info.
 
 ## A flowing split is cut where its flows balanced (2026-11-27, #504)
 
