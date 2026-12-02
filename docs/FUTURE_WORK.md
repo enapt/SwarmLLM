@@ -7104,6 +7104,17 @@ choice in `guest_fit` after a cut: experts to system memory where no other holde
 Prior art: SpecExec (arXiv 2406.02532) keeps the drafter on a consumer card and moves the target's layers off it;
 llama.cpp's `--override-tensor exps=CPU` and ktransformers keep experts in host memory beside attention on the card.
 The combination (experts to system memory so the guesser keeps the card) was not found in either.
+**The same refusal on a dense model (12-02, v0.3.324, `~/swarmllm-gate/tiers_1202`).** Llama 3.3 70B over this
+laptop (0-25: 10-11 on the card, 15 on its processor) and Australia (25-80: 13 on its card, 42 on its processor):
+the guesser, Llama-3.2-3B (2.3 GB), "does not fit the graphics memory that is free — running it on the processor",
+so trees never started and the split ran streamed chains (α 0.85-0.87, 6-7 guesses, 26 of 53 chunks restarted),
+3.6 code / 2.9 prose tok/s; each check waited ~600 ms on Australia (`far_narrow_ms`), its processor's 42 layers.
+**A second candidate, simpler than the experts:** where this node already runs target layers on its processor, move
+a few more there so the guesser keeps the card — the condition #530's flow room took (`process_pool::card_layers_beside_the_flows_room`:
+the processor already waits, so a few more layers add their share; here 5 of a 70B's ~0.5 GB layers make room for
+the 3B, ~5 × 14 ms on a forward its processor already spends ~200 ms in). Whether it pays is the same measurement:
+the tree must earn more than the moved layers cost, and Australia's ~600 ms stage bounds what any guessing here can
+reach (~7 tok/s at α 0.86) until those layers run somewhere faster.
 
 #### #537 — A full computer is planned card runs on room its prune would not make for them, and each lapses after 20 minutes
 `P3` · placement · **PARTIAL** (a model nobody asks for: FIXED 2026-12-02; a model asked for a little: OPEN) — 2026-12-02 · history: #506 (card runs; its residual (6)), #534 (placed parts trade only for a model asked for more), #400 (`spare_mb`)
