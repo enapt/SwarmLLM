@@ -5214,7 +5214,10 @@ came from rigs restarting the node, which clears the in-memory hold, not from th
 240 min at most (`OffSegmentRelease::after`, Akka/Pekko `CircuitBreaker`'s capped exponential backoff, as
 `dsd_flow::flow_retried_after`); a give-back 4 h after the last hold ended starts over. The give-back's log line
 carries `held_off_mins`. Test `a_give_back_the_router_undid_holds_the_model_off_twice_as_long` (red with the doubling
-off); A/B `SWARMLLM_OFF_SEGMENT_HOLD=fixed`. Tests
+off); A/B `SWARMLLM_OFF_SEGMENT_HOLD=fixed`. **Verified on the live node** (2026-12-02, `~/swarmllm-gate/hold_1202/`,
+main `d3b8ad156`, the 70B on the planner's own route): a 32-token ask at 20:57Z, given back at 21:01:07Z with
+`outside_near_chain_segment=true … held_off_mins=Some(30)`; the router loaded 0-25 again for the next ask once the hold
+ended (21:32Z), given back at 21:36:07Z with `held_off_mins=Some(60)`. Tests
 `layers_loaded_outside_this_computers_segment_are_given_back`,
 `a_segment_still_being_fetched_keeps_what_is_loaded`; each of the four conditions toggled off →
 red. **A peer's segment counted only once HELD** (security review, v0.3.247): the chain had been
