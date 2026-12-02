@@ -122,8 +122,9 @@ the top track (`docs/plans/large_model_splits.md`).
    mini (`99aafc41`, an Apple M4 with 10 cores) 0.3.320 writes 1.15-1.59x and reads prompts 1.25-2.22x as fast as
    0.3.319 (`docs/invariants/inference.md` § "ARM has Q4_K and Q6_K row kernels too"). Q4_K and Q6_K now have
    i8mm `SMMLA` 2×2 tiles (`neon::vec_dot_rows2_q4k_q8k` / `_q6k_q8k`, 2026-11-30; checked at run time, the
-   one-row kernel's bits, QEMU `-cpu max` their only test bench since CI's macOS runners are M1) — not yet
-   timed: the M4 peer's served speed after the release that carries them (`mac_baseline.sh`). Next there:
+   one-row kernel's bits, QEMU `-cpu max` their only test bench since CI's macOS runners are M1) — timed on the
+   M4 peer after v0.3.321 updated it: Llama 3.2 3B Q4_K_M reads a prompt at 70.0 tokens a second against 49.3
+   (`docs/invariants/inference.md` § "Vendored `GgmlType::vec_dot_rows` + the row-blocked tiled matmul"; decode, one row, level). Next there:
    Q8_0, whose kernels add lanes as floats across blocks,
    so it needs that changed (and its replies judged against llama.cpp) first. A mixture-of-experts layer's
    experts (`matmul_many` → `matmul_rows`) take the column pairs too since 2026-11-30; on x86 that hands Q8_0
