@@ -254,6 +254,14 @@ with a coordinate-formed region of two or more machines change.
      from here, is a far longer path). `35b70672` is in FRANCE (275 / 315 ms from here), not the 5 ms from BE the
      probe assumed; a BE↔FR link of ~10-20 ms keeps § 2's EU pair plausible, still unmeasured. The probe's arm
      takes these figures, and the reach is chosen so that measurement noise (§ 6 risk 1) cannot flip a member.
+   - **The arm, run 2026-12-02 ~23:10Z** (the probe on the local branch, real `plan_chain`, the region {AU, this
+     laptop, the LAN box} at 145 / 3.5 ms, AU's 39 layers as a gap at the end and in the middle): with the room each
+     machine ADVERTISED that night — this laptop 0 MB, the LAN box 0 MB, only AU able to fetch — **no chain at any
+     cap** (whole-model, 2/3, 1/2): risk 5 is real, and the Region pass would fall to Far, i.e. today's behaviour.
+     With room on this laptop: AU 0-32 → laptop 32-48 (or laptop 0-16 → AU 16-48), 8 layers on a processor,
+     **~165 ms a token (~6 tok/s)**, the slowest machine ~14-16 ms; the 1/2 cap moves AU to 0-25 at ~167 ms. So the
+     design's figure holds at the real round trip, and it is GATED on storage room: a machine whose storage budget
+     is full of models "asked for now" (gotcha #1226) can take part in no chain. That room comes first.
 2. **Simulator**: `examples/placement_sim.py` (regional_pipelines.md:370-381). Add a `region` policy, the 12-02 fleet
    plus the `metro` case, every model asked, 48 h. Measure re-fetches between Region chain parts and card runs,
    bytes fetched, the largest share per node, and the price per asker.
