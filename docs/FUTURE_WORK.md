@@ -3387,6 +3387,9 @@ A whole model run here (`local_generate`, and a hand-off a peer gave this node) 
 carry one — the model's own guess head (#425) or a DFlash block drafter (#428). A small model of the family drafted
 only for a SPLIT. So Qwen2.5, Qwen3, Llama 3.x, Gemma and Mistral wrote one token a step where their text was new.
 
+**Checked through a real node (12-03)**: a processor probe node chose and attached the 0.5B for Coder-7B itself; six
+distinct questions through the API, identical replies, code 1.85x and prose 1.38x (evidence § "Through a real node").
+
 **Stage 1, built (the processor)**: `engine_drafter::beside_a_whole_model` chooses a sibling held whole here
 (`sibling_beside`: the largest whose guess reads at most a tenth of a step, else the smallest within a third), a
 REQUIRED argument of `ModelProcessPool::generate`; the worker loads it beside a whole model run on the processor
@@ -7220,6 +7223,10 @@ U arms' own 13% spread; this rig's B fits a 32-row flow either way, so the gain 
 **Residual: the field check** once Australia runs v0.3.325 (or later), the same forced route (`split27h_1202/run.sh`): its
 `processor_layers=` one or two higher, flows complete with no "this step asked" refusal, replies against the 2.9-10.0
 tok/s above. If Australia still refuses, the 16-19 MB read is low and the state count is the next number to move.
+**Field read 12-03 (Australia on v0.3.326, an RTX 3060 12 GB; this node's log, request `ab2f4b34` 03:39Z, not the
+forced route — Australia held 55 layers):** it STILL refuses, at 32 live rows: "339 MB of KV cache already in use,
+budget 346 MB, this step asked 43 MB more"; the hold then sent the run to the n-gram loop (no pace line yet). So the
+load-time room does not cover a 55-layer part there either, and the next number to move is the state count, as above.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia

@@ -10,6 +10,14 @@ and the card's memory before/after.
 reads its prompt from the prefix cache a previous rep filled: the 2nd and 3rd
 reps of one prompt measure the cache, not the prompt (#257 hid behind a
 best-of-three of exactly that). Prompt tok/s is prompt_tokens / TTFT.
+
+It does NOT make a rep's REPLY new: a node's guessers copy from the replies it
+wrote before (gotcha #1137), so a second ask of one question times a copy of
+the first answer — 8 to 30 tok/s for one 7B on one processor (#541, 2026-12-03),
+and --unique's random line makes each reply differ, so two arms never write
+the same text. A decode figure for "a reply" asks each question once on a fresh
+node (`--reps 1 --warmup 0`, a warm-up on another question), or runs the node
+with SWARMLLM_FLOW_COPY_STORE=0; the bench says so when it repeats a question.
 --json-out appends each recorded rep as one JSON line, with the label.
 
 usage: bench.py MODEL [--reps N] [--max-tokens N] [--prompt TEXT | --prompt-file F] [--unique]
@@ -159,6 +167,10 @@ def one(rep):
 
 mem0 = gpu_mem()
 print(f"== {args.label or args.model} | model={args.model} max_tokens={args.max_tokens} reps={args.reps} gpu_mem_before={mem0} MiB", flush=True)
+if args.reps + args.warmup > 1:
+    print("  note: this asks one question more than once — a later rep's decode may time a copy of an earlier reply "
+          "(gotcha #1137); for a new reply's speed ask each question once, or run the node with "
+          "SWARMLLM_FLOW_COPY_STORE=0", flush=True)
 results = []
 for i in range(-args.warmup, args.reps):
     if args.gap > 0 and i > -args.warmup:

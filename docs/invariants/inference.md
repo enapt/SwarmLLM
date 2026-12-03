@@ -11041,6 +11041,16 @@ in the target's own worker, its cache kept between rounds and cut to what the ch
 (`SiblingGuesses::settle`, as `EngineDrafter` does for a split). Not taken: a second worker process — its pool's
 threads spin before they sleep (vendored `rayon-core`) and take cores the check needs.
 
+**Through a real node (2026-12-03, `~/swarmllm-gate/e2e541b/`, the release build of main, live node stopped,
+safety kit, 0 driver events).** A processor probe node off the swarm (`gpu_layers = 0`, the test-models folder as its
+models) chose Qwen2.5-0.5B Q8_0 for Coder-7B Q4_K_M itself and attached it (`sibling drafter (#541)` … `mb=830
+budget_mb=Some(5080) one_conversation_mb=896 attached=true`). Six distinct questions asked once each through
+`/v1/chat/completions` (greedy, 160 tokens), a fresh node an arm, arms ON OFF OFF ON (`SWARMLLM_SIBLING_DRAFTER=0`):
+every reply the same text in all four arms; decode code 13.9-18.7 tok/s against 8.2-9.2 (**1.85x** by time), prose
+10.7-12.1 against 7.9-8.5 (**1.38x**) — the lib test's 1.98x / 1.40x. A first run that asked each question three
+times read 8-30 tok/s in either arm: the later asks copied the earlier reply (gotcha #1137), and `--unique`'s random
+line made the arms write different replies; `stream_bench.py` now says so when it repeats a question.
+
 **What a change must keep.**
 - `engine_drafter::beside_a_whole_model` is the one choice, REQUIRED by `ModelProcessPool::generate` at all four
   call sites; the worker attaches only where `SplitModel::may_hold_a_sibling_drafter` (every layer on ONE device —
