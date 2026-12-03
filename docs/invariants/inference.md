@@ -6004,6 +6004,13 @@ split planner charge a processor cache 2 bytes an element. A peer says so with `
 (bit 52, NOT in `ALL`, ORed in by the health monitor); `scheduler::KvDevice::advertised` reads it for a node whose
 models run off its card, `layers::kv_storage_as_advertised` prices it — a peer without it as f32, as before.
 
+**Across builds.** No new frame: a saved prompt shared between peers is serialized as f32 whatever its cache keeps
+(`prefix_cache::serialize_snapshot_with_block_size` casts every K/V), and a restore writes each run into the layer's own
+storage (`hydrate_request_from_snapshot` conforms the layer to its layout, `kv_write::write_into` casts as it writes) —
+so a 0.3.327 peer receives what it always has, and a half-cache processor takes an f32 copy from anyone (checked
+2026-12-03 against the code; Prior art: llama.cpp's state files save the cache in its OWN type and refuse a mismatched
+one on load — `state_read_data`, "mismatched key type" — which a fixed f32 frame never meets).
+
 **Measured** (Ryzen 7 5800H, 15 GB, the 12-03 21:28Z CUDA release build run on the processor, live node stopped, A/B
 inside ONE binary via `SWARMLLM_KV_F16_PROCESSOR=0`, `~/swarmllm-gate/e2e541c/kvab.sh` and `attn_bench`):
 

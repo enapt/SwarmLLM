@@ -2826,11 +2826,12 @@ fn minor_faults_so_far() -> Option<u64> {
 //             contribute bytes; `None` entries emit zero bytes.
 //
 // Every K/V tensor is cast to `DType::F32` on the sender side before
-// encoding. The receiver casts back to whatever its local `KvCache`
-// expects (usually f32 on CPU, f16 on CUDA). This costs 2× wire size for
-// an f16 sender but is portable across GPU/CPU peer pairings — a common
-// configuration on SwarmLLM's heterogeneous swarm. Compression is
-// handled one level up by the request_response zstd wrapper.
+// encoding. The receiver casts back to what its own cache keeps
+// (`layers::kv_storage`: f16 on a card and, since #174, on a processor with
+// hardware f16 widening; f32 elsewhere) as it writes (`kv_write::write_into`).
+// This costs 2× wire size for an f16 sender but is portable across every
+// pairing of builds and devices — an f32 frame is all any build has sent.
+// Compression is handled one level up by the request_response zstd wrapper.
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SnapshotLayerMeta {

@@ -8792,9 +8792,13 @@ and the reply read `self.probs.extend(`. **Cause:** `finalize_reply_text` step 3
 included — built so a cut-off marker (`<|user`) does not leak. **Prior art:** vLLM holds back a possible stop only
 WHILE STREAMING and returns it at finish (`IncrementalDetokenizer`: the hold-back length is `0 if finished`);
 llama.cpp's non-streamed `content` is the whole generated text, only a COMPLETE stop removed. Neither trims a partial
-at the end. **Fix to weigh:** trim only a prefix long enough to be a marker and nothing else (`<|`+, `[I`+, never one
-character), or none on `finish_reason: "length"`; check the streamed paths' hold-back flushes the same way (scope
-unread). One choke point, so one change covers every surface. Low impact: at most a few characters of a reply that
+at the end. **The fix is by finish reason, not prefix length:** the trim is load-bearing where a stop COMPLETED —
+the worker withholds only the token that completes the match, so `<|im_end|` is left behind
+(`trims_a_partial_marker_left_by_multi_token_decoding`; a caller's `"\n用户"` leaves a lone `"\n"`, pinned by
+`a_stop_ending_in_a_multibyte_character_neither_panics_nor_over_trims`) — while after `finish_reason: "length"` no stop
+matched and the tail is the model's text. So `finalize_reply_text` takes how generation ended as a REQUIRED argument
+(six paths reach it, `docs/invariants/api-surfaces.md` § "A reply is finalised on the coordinator") and trims only
+after a stop; check the streamed paths' hold-back releases the same way (scope unread). Low impact: at most a few characters of a reply that
 was cut off anyway — but it misleads a reply scorer (the last token reads as a 6.48 gap, `docs/invariants/inference.md`
 § "The processor keeps its KV cache as f16").
 
