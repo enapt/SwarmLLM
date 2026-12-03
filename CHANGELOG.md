@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.3.326-alpha] — 2026-12-03
+
+**A split of a Qwen 3.5-family model now keeps whichever way of guessing ahead writes faster on its route.** Split
+across computers, these models guess ahead in one of two ways: a "flow", where a small model's guesses stream through
+every computer of the split, or a loop that guesses from the text so far. Which one pays depends on the route, not the
+model: on the 27B split between this project's laptop in Thailand and a computer in Australia, the flow was the slowest
+reply every time (2.2-2.9 tokens a second against the loop's 4.3-6.8), while on the 9B over the same link the flow
+writes 14-28 against the loop's ~7. Until now a route kept flowing every reply unless a flow failed outright. Each
+reply's speed is now kept for its route, judged by the better of its last two replies so one slow reply never decides
+alone, and the faster way takes the route's next replies. On the 27B split: two flows at 2.14 and 2.82 tokens a second,
+then the loop at 7.02, 5.85 and 6.27; with the choice off, every reply flowed at 1.46-2.94. The slower way is tried
+again after 10 minutes, and each time it loses again the wait doubles, up to 80 minutes; a win starts it over
+(`SWARMLLM_FLOW_BY_PACE=0` keeps the old behaviour; #530).
+
+**A far computer that runs out of graphics memory in the middle of a flow keeps its graphics card.** Until now the
+computer's model process was restarted and its part of the model was kept on the processor for minutes: the 27B's far
+end in Australia reloaded its 55 layers with none on its card, and the next reply wrote 1.78 tokens a second. The step
+now answers "no room", which the computer asking already handles by finishing the reply in shorter rounds, and the far
+computer keeps its card. Checked on a graphics card with a fault switch: the reply finished, no process was
+restarted, and it was word for word the reply written with no fault. Every out-of-memory a model process reports now also says what held the card — free memory, total, its
+caches, its graphs and its memory pool — since a far computer's own log never reaches the computer that asked
+(`SWARMLLM_FLOW_OUT_OF_MEMORY=fatal` keeps the old behaviour; #530).
+
+**A guessing model's file that this version cannot run correctly is refused by name instead of guessing wrong.** The
+loader for block drafters (small models that guess a whole block of the next words at once) now reads gpt-oss's
+drafter, which needs attention biases and the same long-context position scaling as gpt-oss itself; before, it would
+have run that file with both skipped, guessing wrong without saying so. Any drafter file carrying a part the loader does
+not read is now refused by name. Every drafter in use reads exactly as before. gpt-oss's drafter is not fetched
+automatically: on an 8 GB graphics card it made no reply faster, so it waits for a measurement on a card that holds
+gpt-oss whole (#428).
+
+**A computer in France no longer lights South America on the Network map.** France's outline included French Guiana;
+overseas regions are now drawn under their own codes, and four countries whose outline came in two pieces (Cyprus,
+Somalia, Kazakhstan and Brazil) now light in full.
+
+**A computer that keeps loading back the same layers it gave away waits longer before giving them away again.** A
+computer holding layers outside its part of a nearby chain gives them back after a two-minute pause, so the swarm can
+use the chain, and then leaves the model alone for 30 minutes. Where the swarm keeps preferring the old route anyway,
+each give-back was undone by the very next request: on this project's laptop, all sixteen of one day's give-backs of
+Llama 3.3 70B's first 25 layers were loaded straight back, one costing 9.3 seconds of a 19.9-second wait for the first
+word. Each give-back after the first now doubles the wait, from 30 minutes up to four hours, and starts over four
+hours after the last one ended (`SWARMLLM_OFF_SEGMENT_HOLD=fixed` keeps the old behaviour).
+
 ## [0.3.325-alpha] — 2026-12-02
 
 **A Qwen 3.5-family split's far computer keeps room for its guesses where it already runs layers on its processor.**
