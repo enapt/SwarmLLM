@@ -60,7 +60,10 @@ done
 K=$(cat "$D/api_key" 2>/dev/null) || { echo "node did not start"; exit 1; }
 : > "$OUT"
 for M in $MODELS; do
-  IFS="|" read -r -a PLIST <<< "${PROMPTS:-What is the capital of France? Answer in one sentence.|Write a short Python function that returns the factorial of n.}"
+  # The whole list, newlines and all: a plain `read` stops at the first newline,
+  # so a multi-line prompt (a file to rewrite) was silently asked as its FIRST
+  # LINE only — "you forgot to include the file" (2026-12-03, gotcha #1238).
+  IFS="|" read -r -d '' -a PLIST < <(printf '%s' "${PROMPTS:-What is the capital of France? Answer in one sentence.|Write a short Python function that returns the factorial of n.}") || true
   for P in "${PLIST[@]}"; do
     body=$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"max_tokens":int(sys.argv[3]),"temperature":0,"messages":[{"role":"user","content":sys.argv[2]}]}))' "$M" "$P" "${MAX_TOKENS:-96}")
     curl -s -m 900 -H "Authorization: Bearer $K" -H "Content-Type: application/json" \
