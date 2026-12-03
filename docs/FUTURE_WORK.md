@@ -7251,7 +7251,12 @@ building: no tensor may be freed inside a CUDA graph capture (gotcha #1165 — `
 `stage_flowing_level`); what else reads `can_rewind_to(begun.at)` (a re-sent forward?); and the price — the rollback
 is the cuda pool's rerun after a refused allocation, common on a tight card (#367 (d)), so each such refusal would
 fail the flow to its rounds instead. Build behind an A/B (`SWARMLLM_FLOW_ROLLBACK=keep`), measure replies, refusals
-and the far card's in-use on the rig, then on Australia.
+and the far card's in-use on the rig, then on Australia. ⚠ The put-back must change with it: with no rollback copy
+`can_rewind_to(step start)` is false and `executor::put_back_where_the_step_began` leaves the entry EMPTY — every
+later forward is then `conversation_lost` and the whole request fails, where today a failed flow finishes in tree
+rounds. So a flowing forward that fails part-way goes back to its TREE's start instead (`FlowRows::state_at(base)`,
+the attention caches cut to `base`) — where `dsd_flow::rounds_take_over` cuts every cache anyway — and is never rerun
+there; the refusal reaches the coordinator as `NO_ROOM_TO_CONTINUE`, which fails the flow to its rounds.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
