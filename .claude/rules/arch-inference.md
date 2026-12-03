@@ -183,7 +183,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it for the reply, never fails one; a head or block drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`) LENDS room (#541 (c)): `SplitModel::sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer, and a path refusing room calls `give_back_the_sibling` first (A/B `SWARMLLM_SIBLING_LENDS=0`).
+Each takes committed positions only; a failure stops it for the reply, never fails one; a head or block drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`) LENDS room (#541 (c)): `SplitModel::sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer, and a path refusing room calls `give_back_the_sibling` first (A/B `SWARMLLM_SIBLING_LENDS=0`). Its first read of a reply waits until the decode has paid for it (#541 (f), `split::sibling_may_start`; A/B `SWARMLLM_SIBLING_START=at-once`).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 
@@ -197,7 +197,7 @@ Each takes committed positions only; a failure stops it for the reply, never fai
 
 **`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it once for both attention entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Read per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure is the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer, and a new path that splits or pre-embeds asks it.
 
-→ `docs/invariants/inference.md` § "A sliding window is cut where it binds", § "A windowed layer's cache keeps its window", § "A windowed layer is charged as its window", § "A family's attention scale is read", § "Gemma 3: each layer turns at its own rate", § "A file's RoPE scaling is read for every family", § "Gemma 4: each layer's attention has a shape of its own", § "Gemma 4's E2B and E4B: shared caches and per-layer inputs"
+→ `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B: shared caches and per-layer inputs" (nine sections in a row)
 
 ## A split's first segment keeps its token table in system memory (2026-11-27, #507)
 

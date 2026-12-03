@@ -3472,9 +3472,8 @@ section.
   (arXiv 2512.22420) takes the draft model off the card under load for the cache; PyTorch's caching allocator frees and
   asks again; SGLang retracts requests. **Measured on the card** (12-03, evidence § "A sibling lends its room"): at
   1,129 MB beside the 7B, lending attaches the 0.5B where the whole-context rule refused it — code 1.66-2.01×, a long
-  rewrite 1.41× — and both give-backs fired on a real node, every reply finished. **Left**: a short PROSE reply over a
-  long prompt read 22.3 against 18.4 ms a token with it — the sibling's pricing (`SiblingGuesses`, its probing) should
-  decline it there; measure over more prose replies before changing it. **A window of the prompt measured and NOT
+  rewrite 1.41× — and both give-backs fired on a real node, every reply finished. A short PROSE reply over a long
+  prompt read 22.3 against 18.4 ms a token with it — the whole-prompt read, answered by (f). **A window of the prompt measured and NOT
   shipped (2026-12-03)**: the sibling's store starts empty each reply, so its first guess reads the whole prompt (~0.3 s
   for 5,000 positions on the card, ~3 ms a token of a 90-token reply). Reading only the last 512-2,048 positions
   afresh (StreamingLLM's sink argument for a fresh read; TriForce, arXiv 2404.11912) was built behind
@@ -3482,11 +3481,8 @@ section.
   run541w_card.out`): a 1,540-token rewrite over a 3,907-token prompt LOST 15-30% with every window (8.7 / 9.4 ms a
   token whole against 10.8-12.2; ~1,260 guesses kept against 910-1,040 — the reply copies from text the window
   dropped), and the 90-token reply over 5,027 did not clearly gain (whole 19.3 / 17.9 against 1,024's 15.8 / 18.7).
-  Reading whole stays, as llama.cpp's draft model reads the whole prompt beside its target (`common/speculative.cpp`).
-  What could still pay, unbuilt: rent-or-buy (ski rental, Karlin et al. 1988) — guess with the n-gram until what the
-  sibling would have saved so far reaches the catch-up read's cost, then read it — within twice the better choice in
-  hindsight whatever the reply's length, and a short reply never pays the read; worth ~0.3 s a short reply over a
-  long prompt on the card, so behind the levers that move every reply.
+  Reading whole stays: llama.cpp's draft model reads every position its target reads (`common/speculative.cpp`
+  `process`, fed the target's batches); WHEN it reads is (f).
 - (d) **The Mac and ARM processors**: measured on x86 only; the guess is the drafter's own decode step, so it
   goes wherever the target's does (`neon.rs` paths), but the ratio of a check to a step there is unmeasured.
 - (e) ✅ **The pool charges the sibling** (2026-12-03): the worker reports what its guessers keep in the machine's
@@ -3495,6 +3491,18 @@ section.
   `charged_mb` as it folds a card worker's guessers into `vram_reserved_mb` — once, and back out when the sibling
   goes. Before, it came out of the worker's conversation grant alone, whose headroom a later admission also counted
   free. Test `a_workers_charge_counts_what_its_guessers_keep_on_the_card` (red without it).
+- (f) ✅ **The first read waits until the reply has paid for it** (2026-12-03; evidence `docs/invariants/inference.md`
+  § "A whole model guesses with a small sibling", "The sibling's first read waits"): on the PROCESSOR the 0.5B's read
+  of a 5,027-token prompt (~14 s) made a 62-token reply 4.4× slower (69 → 305 ms a token) and a 400-token rewrite of
+  3,907 1.33× slower than no sibling. `split::sibling_may_start` guesses with the n-gram alone until a third of the
+  decode so far reaches the read's price, then reads — the ski-rental rule (Karlin, Manasse, Rudolph and Sleator 1988),
+  within about twice the better choice in hindsight. Measured: both losses gone (68 / 53 ms, = off), the card's
+  summary back to off (18 against 21), code unchanged; it costs a 300-token rewrite of 782 on the processor 15% and
+  the card's 1,540-token rewrite 3%. A/B `SWARMLLM_SIBLING_START=at-once`. **Left**: the sibling re-reads the whole
+  conversation every reply while the target reads only past its prefix cache — a chat's later turns pay it again; keep
+  its store across replies and read only past the common prefix, as llama.cpp's server trims its draft model's cache
+  with its target's at the prompt's common prefix (`common_memory::seq_rm` after `get_common_prefix`,
+  `tools/server/server-context.cpp`).
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)

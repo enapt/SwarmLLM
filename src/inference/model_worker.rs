@@ -5146,6 +5146,13 @@ struct SiblingGuesses {
     /// The request's key in the drafter's store.
     request: String,
     prefill_chunk_tokens: usize,
+    /// When the reply's decode began: what it has run since prices the first
+    /// guess's catch-up read (`split::sibling_may_start`).
+    decode_began: std::time::Instant,
+    /// What the reply's prompt pass cost a position on the TARGET, the read's
+    /// price before the drafter's own is timed
+    /// (`split::SIBLING_PRIOR_READ_SHARE`).
+    prompt_ms_per_position: Option<f64>,
     acceptance: crate::inference::dsd_controller::AcceptanceEstimate,
     /// One guess's time, its share of the call's catch-up read included.
     guess_ms: crate::inference::dsd_controller::RecentMedian,
@@ -5171,6 +5178,7 @@ impl SiblingGuesses {
         kv_store: &KvCacheStore,
         req_id_str: &str,
         prefill_chunk_tokens: usize,
+        prompt_ms_per_position: Option<f64>,
     ) -> Option<Self> {
         let drafter = model.sibling_drafter_mut()?;
         drafter.start_a_reply();
@@ -5182,6 +5190,8 @@ impl SiblingGuesses {
             open: None,
             request: req_id_str.to_string(),
             prefill_chunk_tokens,
+            decode_began: std::time::Instant::now(),
+            prompt_ms_per_position,
             acceptance: crate::inference::dsd_controller::AcceptanceEstimate::recent(),
             guess_ms: Default::default(),
             delivered: Default::default(),
@@ -5204,6 +5214,28 @@ impl SiblingGuesses {
             self.stopped = Some(why);
             self.open = None;
         }
+    }
+
+    /// May it guess now, its store holding `self.valid` of a sequence of
+    /// `ctx_len`? Once it has read the reply's sequence, always; before, only
+    /// once the reply has run long enough to pay for that read
+    /// (`split::sibling_may_start`), priced at the drafter's own timed rate,
+    /// else at a share of the target's prompt pass.
+    fn may_start(&self, model: &SplitModel, ctx_len: usize) -> bool {
+        if self.valid > 0 || self.open.is_some() {
+            return true;
+        }
+        let rate = model
+            .sibling_drafter()
+            .and_then(|d| d.read_ms_per_position)
+            .or(self
+                .prompt_ms_per_position
+                .map(|t| t * crate::inference::split::SIBLING_PRIOR_READ_SHARE));
+        crate::inference::split::sibling_may_start(
+            ctx_len,
+            rate,
+            self.decode_began.elapsed().as_secs_f64() * 1000.0,
+        )
     }
 
     /// Up to `gamma` guesses following `ctx` — the prompt, then the reply,
@@ -5240,6 +5272,7 @@ impl SiblingGuesses {
                 "the reply holds a token the drafter's vocabulary has no row for".into(),
             ));
         }
+        let read = std::time::Instant::now();
         let guesses = drafter.model.draft_after(
             &drafter.kv,
             &self.request,
@@ -5252,6 +5285,21 @@ impl SiblingGuesses {
             self.prefill_chunk_tokens,
             crate::inference::pipeline::draft_confidence_floor(),
         )?;
+        // The reply's first read — the one `may_start` prices — times the
+        // drafter's rate for the next reply's (a later catch-up can be single
+        // steps on a card, `SplitModel::read_after`).
+        if self.valid == 0 {
+            let read_ms = read.elapsed().as_secs_f64() * 1000.0;
+            tracing::debug!(
+                positions = append.len(),
+                read_ms = read_ms as u64,
+                after_decoding_ms = read.duration_since(self.decode_began).as_millis() as u64,
+                "DIAG: sibling drafter's first read of the reply (#541 (f))"
+            );
+            if append.len() >= crate::inference::split::SIBLING_TIMED_FROM {
+                drafter.read_ms_per_position = Some(read_ms / append.len() as f64);
+            }
+        }
         self.open = Some((ctx.len(), guesses.len()));
         Ok(guesses)
     }
@@ -7822,10 +7870,16 @@ impl LocalSpec {
         kv_store: &crate::inference::split::KvCacheStore,
         req_id_str: &str,
         prefill_chunk_tokens: usize,
+        prompt_ms_per_position: Option<f64>,
     ) -> Self {
         if !self.fixed {
-            self.sibling =
-                SiblingGuesses::for_model(model, kv_store, req_id_str, prefill_chunk_tokens);
+            self.sibling = SiblingGuesses::for_model(
+                model,
+                kv_store,
+                req_id_str,
+                prefill_chunk_tokens,
+                prompt_ms_per_position,
+            );
         }
         self
     }
@@ -8464,6 +8518,7 @@ impl LocalSpec {
                     && (found.is_empty()
                         || worth == 0
                         || s.acceptance.alpha() > self.acceptance.alpha())
+                    && s.may_start(model, self.ctx.len())
             });
         #[cfg(test)]
         let sibling_due = sibling_due && self.script.is_none();
@@ -11275,6 +11330,7 @@ async fn handle_generate(
         index_pos_start,
         prompt_ids.len(),
     );
+    let prompt_began = std::time::Instant::now();
     let prefill = tokio::task::block_in_place(|| {
         let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
         let mut from = index_pos_start;
@@ -11314,6 +11370,10 @@ async fn handle_generate(
             .map(|(logits, caught)| (logits, keeps.then_some(caught)))
     });
     drop(reading);
+    // The pass's cost a position, the sibling's first price (#541 (f)).
+    let prompt_ms_per_position = Some(prompt_ids.len().saturating_sub(index_pos_start))
+        .filter(|&n| n > 0)
+        .map(|n| prompt_began.elapsed().as_secs_f64() * 1000.0 / n as f64);
     // What the pass kept for the stand-in, learned once the first token is out
     // (`CardGuesses::take_the_prompt`).
     let mut prompt_caught: Option<(HashMap<usize, candle_core::Tensor>, usize)> = None;
@@ -11479,7 +11539,13 @@ async fn handle_generate(
                     .with_remembered_step(model, kv_store.serves_the_owner(&req_id_str))
                     .with_stand_in(stand_in.take(), prompt_caught.take())
                     .with_guessers(model, kv_store, &req_id_str, &prompt_ids, guess_prompt)
-                    .with_sibling(model, kv_store, &req_id_str, prefill_chunk_tokens)
+                    .with_sibling(
+                        model,
+                        kv_store,
+                        &req_id_str,
+                        prefill_chunk_tokens,
+                        prompt_ms_per_position,
+                    )
                     .with_earlier(earlier.clone())
             });
 
@@ -16536,7 +16602,7 @@ mod local_speculation_tests {
             LocalSpec::new(cfg, prompt, model, fixed)
                 .with_remembered_step(model, kv.serves_the_owner(request))
                 .with_guessers(model, kv, request, prompt, head_prompt.take())
-                .with_sibling(model, kv, request, 512)
+                .with_sibling(model, kv, request, 512, None)
                 .with_earlier(earlier)
         });
         // `SWARMLLM_GUESS_TEST_SCRIPT=3,0,7,…`: the guesses each round of the

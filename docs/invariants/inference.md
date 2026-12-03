@@ -11259,6 +11259,45 @@ position 5,637 and finished coherent, 9.8 against 13.9 ms a token (1.42×, the s
 agrees with the other arm's until a near-tie flip between check widths (`(c * fp + pp)` against `(c * fp) + pp`, ~550
 tokens in, before the give-back) — judged against llama.cpp, never by bytes.
 
+**The sibling's first read waits until the reply has paid for it (2026-12-03, #541 (f)).** Its store starts empty
+every reply (`SiblingDrafter::start_a_reply`), so its first guess reads the whole conversation. On a card that is
+~0.3 s for 5,000 positions; on the processor a 0.5B took ~14 s, and a short reply over a long prompt never earned it
+back. **What it replaced**: that read at the first guess, kept as the A/B arm `SWARMLLM_SIBLING_START=at-once`.
+**The rule** (`split::sibling_may_start`, asked by `SiblingGuesses::may_start` inside the round's `sibling_due`):
+guess with the n-gram alone until a third of the decode so far (`SIBLING_SAVES`, the sibling's measured share of a
+step: 52.5 → 35.2 ms on the processor, 16.4 → 9.4 on the card) reaches the read's price, then read. That is the
+deterministic ski-rental (rent-or-buy) rule (Karlin, Manasse, Rudolph and Sleator, "Competitive snoopy caching",
+1988): never more than about twice the better choice in hindsight, whatever the reply's length, which the worker
+cannot know. **The price** is the drafter's own rate, timed on the last reply's first read of 256 positions or more
+(`SiblingDrafter::read_ms_per_position`; a shorter read's time is mostly its guesses'), else the target's prompt pass a
+position × 0.25 (`SIBLING_PRIOR_READ_SHARE`; measured 0.20-0.21 on the processor, ~0.12 on the card, so the prior
+overprices a card about 2× until its rate is timed). An unknown price starts at once. **Prior art**: llama.cpp's draft
+model reads every position its target reads, in the same batches (`common/speculative.cpp` `process`), and its server
+trims both caches together at the prompt's common prefix (`common_memory::seq_rm`) — at once, never priced; none found
+that prices the read.
+
+**Measured** (`~/swarmllm-gate/e2e541c/run541r.sh`, `run541s.sh`; one release build, live node stopped, a fresh probe
+node per arm, two arms each, ms a token as the node logged it):
+
+| | off | at once (.327) | rent or buy |
+|---|---|---|---|
+| processor, Qwen2.5-3B + 0.5B: code, 59-token prompt, 300 tokens | 49.7 / 50.4 | 35.3 / 34.4, 37.3 / 36.2 | 37.1 / 37.0, 36.9 / 35.8 |
+| — 62-token summary of 5,027 | 68.4 / 69.1 | 304.8 / 304.9 | 68.3 / 69.0 |
+| — 400-token rewrite of 3,907 | 52.3 / 52.2 | 68.9 / 72.1 | 53.3 / 53.4 |
+| — 300-token rewrite of 782 | — | 41.9 / 41.6 | 48.2 / 49.1 |
+| card, Coder-7B + 0.5B: code, 59-token prompt, ~400 tokens | 16.4 / 16.9 | 9.4 / 9.9 | 9.5 / 9.0 |
+| — ~90-token summary of 5,027 | 18.2 / 19.0 | 21.1 / 20.6 | 17.9 / 18.0 |
+| — ~1,540-token rewrite of 3,907 | 12.9 / 13.7 | 9.0 / 9.4 | 9.4 / 9.6 |
+
+It costs the 782-token case 15% (it waited 8.9 s of decode for a read of 2.4 s: the prior priced it 25% high and the
+backlog grew from 783 to 991 positions while it waited) and the card's long rewrite 3% (1.25 s for 0.27 s, the prior's
+2×), and ends a 4.4×, a 1.33× and a 15% loss. The first-read line (`DIAG: sibling drafter's first read of the reply`,
+positions / read_ms / after_decoding_ms) shows each decision. **What a change must keep**: a price never known starts
+at once; a read already bought (`valid > 0`, or a guess open) is never priced again; only a reply's first read is timed,
+since a later catch-up runs as single steps on a card (`SplitModel::read_after`). Test
+`a_sibling_reads_a_long_backlog_only_once_the_reply_has_run_long_enough` (`split/sibling_drafter.rs`), red with
+`SWARMLLM_SIBLING_START=at-once`.
+
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 
 **What it replaced.** Nothing: a worker serving a split's segment sat idle between forwards, and the card's own

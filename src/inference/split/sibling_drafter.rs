@@ -104,6 +104,61 @@ pub(crate) struct SiblingDrafter {
     /// is answered by its target shedding graphs before the next try — up to
     /// `model_worker::SIBLING_STEP_TRIES`, never at every idle moment.
     pub(crate) step_tries: u8,
+    /// What reading one position cost it, timed on the last reply's first
+    /// read where that held [`SIBLING_TIMED_FROM`] positions or more — the
+    /// price of the next reply's ([`sibling_may_start`]); `None` until one is.
+    pub(crate) read_ms_per_position: Option<f64>,
+}
+
+/// The least positions a reply's first read must hold to time the drafter's
+/// rate (`SiblingDrafter::read_ms_per_position`): the call also makes its
+/// guesses, a few single steps — ~12 ms of a 0.5B on the card against 256
+/// positions read at ~0.06 ms, so a shorter read is mostly its guesses' cost
+/// and leaves the price to the prior ([`SIBLING_PRIOR_READ_SHARE`]).
+pub(crate) const SIBLING_TIMED_FROM: usize = 256;
+
+/// What share of a step the sibling is taken to save while it guesses, for
+/// pricing its catch-up read ([`sibling_may_start`]): Qwen2.5-3B on the
+/// processor wrote code at 52.5 ms a token alone and 35.2 with its 0.5B (0.33),
+/// Coder-7B on the card 1.4-1.6× (0.3-0.4) (2026-12-03).
+const SIBLING_SAVES: f64 = 1.0 / 3.0;
+
+/// The sibling's read cost a position as a share of its target's, before
+/// its own has been timed: Qwen2.5-0.5B Q8_0 read 2.8 ms a position on the
+/// processor where Qwen2.5-3B Q4_K_M read 13.3 (0.21); Coder-7B's 0.5B on
+/// the card ~0.06 against ~0.5 (0.12).
+pub(crate) const SIBLING_PRIOR_READ_SHARE: f64 = 0.25;
+
+/// May the sibling make its first guess of a reply — read the `backlog`
+/// positions its empty store lacks, at `ms_per_position` each — once the
+/// reply has decoded for `decoded_ms` (#541 (f), 2026-12-03)? Rent or buy
+/// (the ski-rental problem, Karlin et al. 1988): go on without it until what
+/// it would have saved so far ([`SIBLING_SAVES`] of the decode) has reached
+/// the read's cost, then pay it — never more than about twice the better of
+/// the two in hindsight, whatever the reply's length. Its store starts empty
+/// every reply, so its first guess read the whole conversation: on the
+/// processor a 0.5B read a 5,000-token prompt for ~14 s, and a 62-token
+/// reply over it went from 70 to 299 ms a token, a 400-token one over 3,907
+/// from 52 to 70 — slower than no sibling — while a short prompt's read is
+/// paid at once. llama.cpp's draft model reads the whole prompt beside its
+/// target (`common/speculative.cpp`), paying it every time. An unknown cost
+/// starts at once, as before. A/B `SWARMLLM_SIBLING_START=at-once`.
+pub(crate) fn sibling_may_start(
+    backlog: usize,
+    ms_per_position: Option<f64>,
+    decoded_ms: f64,
+) -> bool {
+    let Some(rate) = ms_per_position.filter(|r| r.is_finite() && *r > 0.0) else {
+        return true;
+    };
+    !sibling_rents_first() || decoded_ms * SIBLING_SAVES >= backlog as f64 * rate
+}
+
+/// Whether [`sibling_may_start`] rents first; `SWARMLLM_SIBLING_START=at-once`
+/// reads the whole backlog at the first guess, as before.
+fn sibling_rents_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_START").as_deref() != Ok("at-once"))
 }
 
 impl SiblingDrafter {
@@ -291,6 +346,12 @@ impl SplitModel {
         self.sibling_drafter.as_ref().map(|s| &s.model_id)
     }
 
+    /// The sibling drafter, where one is attached — to read what it measured;
+    /// anything that RUNS it goes through [`Self::sibling_drafter_mut`].
+    pub(crate) fn sibling_drafter(&self) -> Option<&SiblingDrafter> {
+        self.sibling_drafter.as_deref()
+    }
+
     /// The attached sibling, for anything that runs it. Every use of it comes
     /// through here, so this model first sheds its own coldest graphs where the
     /// card has refused a capture memory and the process holds more than it
@@ -364,6 +425,7 @@ impl SplitModel {
             reads,
             takes,
             step_tries: 0,
+            read_ms_per_position: None,
         }));
         SiblingAttach::Attached
     }
@@ -459,4 +521,35 @@ fn sibling_lends(serving_runs: bool) -> bool {
 pub(crate) fn sibling_on_card_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_ON_CARD").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **What it is for** (#541 (f)): a long prompt's catch-up read waits for a
+    /// reply long enough to pay it back — a short reply never pays it — a short
+    /// prompt's is bought within a few steps, and one whose cost is unknown is
+    /// read at once.
+    #[test]
+    fn a_sibling_reads_a_long_backlog_only_once_the_reply_has_run_long_enough() {
+        // The processor's 0.5B: 5,027 positions at 2.8 ms, ~14 s to read.
+        let rate = Some(2.8);
+        assert!(
+            !sibling_may_start(5_027, rate, 4_300.0),
+            "a 62-token reply never pays it"
+        );
+        assert!(!sibling_may_start(5_027, rate, 30_000.0));
+        assert!(
+            sibling_may_start(5_027, rate, 43_000.0),
+            "a third of 43 s covers 14 s"
+        );
+        // A short prompt's read (59 × 2.8 = 165 ms) is bought within half a
+        // second of decode.
+        assert!(!sibling_may_start(59, rate, 100.0));
+        assert!(sibling_may_start(59, rate, 500.0));
+        // Unknown cost: at once, as before.
+        assert!(sibling_may_start(5_027, None, 0.0));
+        assert!(sibling_may_start(5_027, Some(f64::NAN), 0.0));
+    }
 }
