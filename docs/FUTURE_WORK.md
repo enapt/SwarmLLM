@@ -3413,10 +3413,13 @@ section.
   holds the sibling (830 MB) or one conversation of the default 8,192 positions (896 MB), not both, so it attaches
   there only at a shorter context (measured at 4,096); Llama-3.1-8B + 3.2-1B (1,252 MB) not at all. Whether a card's
   sibling may hold room the longest conversation would need — given back when a prompt needs it — is (c)'s question
-  on a card. And a card node fetches none yet: the download pass notes a want only where the processor
-  serves the whole model (`beside_a_whole_model` → `serves_on_cpu`); widened as it stands it would fetch a dead copy
-  for every 8 GB card running a 7B. Next: the worker reports its room beside one conversation on the card
-  (`WorkerMsg::CardBeside`), and the pass fetches only a sibling whose weights and cache fit it.
+  on a card. **A card node fetches one that fits** (12-03): the worker reports the room beside one conversation of its
+  card's whole model (`SplitModel::sibling_room_on_the_card` → `WorkerMsg::CardBeside::sibling_room_bytes`), the pool
+  reads it (`ModelProcessPool::card_room_for_a_sibling`), `beside_a_whole_model` records the want only where it is
+  reported, and the chooser and the pass take only a sibling whose weights and cache fit it (`sibling_fits_beside`,
+  `sibling_card_bytes`) — an 8 GB card's 7B at 8,192 reports 654 MB, under the 0.5B's 830, so nothing is fetched
+  there. Tests `a_card_wants_a_sibling_only_within_the_room_its_worker_reported`,
+  `a_sibling_for_a_card_must_fit_the_room_its_worker_reported`.
 - (b) ✅ **A sibling is fetched for a model served whole** (2026-12-03): `engine_drafter::beside_a_whole_model` records
   each target the processor serves whole (`ModelMgmt::siblings_wanted`, found or not), and the download pass answers
   it with `engine_drafter::sibling_to_acquire` — the model `sibling_beside` would pick were every likely one held
@@ -3432,6 +3435,15 @@ section.
   a processor PEER's whole-model reply now says it in our log (`small sibling none (no room beside one
   conversation)`, `HowGuessed::sibling_drafter`, 2026-12-03), so the field's answer arrives with the next release.
   Next: count those words across a day of hand-offs, then decide whether a short conversation should be enough.
+  **The card answers it first** (12-03, (a)): an 8 GB card's 7B — the commonest consumer pairing — is `NoRoom` at the
+  default 8,192 (176 MB short) and gains 1.41-1.63x on code where it fits. **Design under study**: the sibling takes
+  only room nobody is promised, and GIVES IT BACK when a prompt admission would otherwise be refused (detach, admit
+  again — as finished conversations already give theirs, `release_finished_conversations`); attached again at the
+  next lone reply it fits beside. The rule a block drafter keeps (one whole-context conversation) stays its own: a
+  block drafter is the file's, reloading it is not cheap. Open before building: whether every admission can detach
+  (`admit_this_prompt` takes `&SplitModel` at five sites), and what a request arriving mid-reply sees. Prior art:
+  PyTorch's caching allocator frees its cache and asks once more before an out-of-memory; vLLM switches speculation off
+  under load (`--speculative-disable-by-batch-size`); SGLang retracts requests to make room.
 - (d) **The Mac and ARM processors**: measured on x86 only; the guess is the drafter's own decode step, so it
   goes wherever the target's does (`neon.rs` paths), but the ratio of a check to a step there is unmeasured.
 - (e) ✅ **The pool charges the sibling** (2026-12-03): the worker reports what its guessers keep in the machine's

@@ -111,6 +111,23 @@ impl SplitModel {
             .map_or(0, |s| s.takes)
     }
 
+    /// The room a sibling drafter would have beside this model on its card:
+    /// what the conversation budget keeps, any sibling's charge given back,
+    /// once one conversation of the whole context fits — the rule
+    /// [`Self::attach_sibling_drafter`] holds a sibling to. Reported to the
+    /// daemon (`WorkerMsg::CardBeside`), whose download pass fetches a sibling
+    /// for a card only within it (#541 (a)): an 8 GB card's 7B at 8,192 has
+    /// none, and a copy fetched for it would never load. 0 off a card, where
+    /// no sibling may sit, and where the budget is unknown.
+    pub(crate) fn sibling_room_on_the_card(&self) -> u64 {
+        if !self.device.is_cuda() || !self.may_hold_a_sibling_drafter() {
+            return 0;
+        }
+        let one_conversation = self.kv_growth.bytes_for(self.max_seq_len);
+        self.budget_without_the_sibling()
+            .map_or(0, |b| b.saturating_sub(one_conversation))
+    }
+
     /// The sibling beside this model, or why there is none, as the last
     /// attach found — told only where that attach ran (`LocalSpec::how_guessed`).
     pub(crate) fn sibling_drafter_state(&self) -> swarmllm_types::SiblingState {

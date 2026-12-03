@@ -11118,7 +11118,12 @@ one prose reply parts at token 4, a near tie (22.013 against 21.976), judged by 
 tests judge it. **Room**: at the default 8,192 context the 7B's conversation budget on this 8 GB card (1,550 MB) holds
 the sibling (830 MB: 639 MB of parts, its cache to `SIBLING_MOST_POSITIONS`) or one conversation (896 MB), not both, so
 it is `NoRoom` there; Llama-3.1-8B + 3.2-1B (1,252 MB) is `NoRoom` even at 4,096. A 12 GB card holds both. A/B
-`SWARMLLM_SIBLING_ON_CARD=0`.
+`SWARMLLM_SIBLING_ON_CARD=0`. **What a card fetches**: only a sibling that fits the room its worker REPORTS beside one
+conversation (`SplitModel::sibling_room_on_the_card` → `WorkerMsg::CardBeside` → `card_room_for_a_sibling`), weighed
+as the worker charges it (`ModelProcessPool::sibling_card_bytes`: parts plus cache to `SIBLING_MOST_POSITIONS`, off
+the header) — the want is never recorded for a card with no room, or the 8 GB card above would fetch a copy it
+refuses. Prior art: llama.cpp's `--fit` counts the draft model against the target's own devices first
+(`common/fit.cpp`, `common_fit_extra_model`).
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 
 **What it replaced.** Nothing: a worker serving a split's segment sat idle between forwards, and the card's own

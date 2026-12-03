@@ -771,8 +771,9 @@ pub(crate) fn beside_a_whole_model(
         return None;
     }
     let spec = sibling_held_for(state, target);
+    let pool = &state.model_process_pool;
     if state.cfg().inference.draft_model.is_none()
-        && state.model_process_pool.serves_on_cpu(target, requester)
+        && (pool.serves_on_cpu(target, requester) || pool.card_room_for_a_sibling(target).is_some())
     {
         note_whole_wanting_a_sibling(state, target, spec.is_some());
     }
@@ -790,17 +791,54 @@ pub(crate) fn beside_a_whole_model(
 fn sibling_held_for(state: &SharedState, target: &ModelId) -> Option<DrafterSpec> {
     match state.cfg().inference.draft_model.clone() {
         Some(named) => spec_for(state, target, ModelId(named), DrafterUse::Anywhere),
-        None => sibling_beside(
-            &release_line(target),
-            size_proxy(state, target)?.reads,
-            held_whole_sized(state),
-            |m| spec_for(state, target, m, DrafterUse::Anywhere),
-        ),
+        None => {
+            let fits = sibling_fits_beside(state, target);
+            sibling_beside(
+                &release_line(target),
+                size_proxy(state, target)?.reads,
+                held_whole_sized(state),
+                |m| {
+                    fits(&m)
+                        .then(|| spec_for(state, target, m, DrafterUse::Anywhere))
+                        .flatten()
+                },
+            )
+        }
     }
 }
 
-/// A whole `target` ran on this node's processor, with the sibling
-/// [`beside_a_whole_model`] found or with none: recorded for the download pass
+/// Would a sibling fit beside `target` where it runs here? On a card, only
+/// one whose weights and cache fit the room its worker reported
+/// ([`ModelProcessPool::card_room_for_a_sibling`], #541 (a)) — else a larger
+/// sibling chosen there would shut out a smaller one that fits, and the pass
+/// would fetch a copy the worker refuses. Elsewhere any: the processor's
+/// worker charges what it holds (#541 (e)).
+///
+/// [`ModelProcessPool::card_room_for_a_sibling`]: crate::inference::process_pool::ModelProcessPool::card_room_for_a_sibling
+fn sibling_fits_beside<'a>(
+    state: &'a SharedState,
+    target: &ModelId,
+) -> impl Fn(&ModelId) -> bool + 'a {
+    let room = state.model_process_pool.card_room_for_a_sibling(target);
+    move |m| {
+        fits_the_room(room, || {
+            state
+                .model_process_pool
+                .sibling_card_bytes(m, crate::inference::split::SIBLING_MOST_POSITIONS)
+        })
+    }
+}
+
+/// [`sibling_fits_beside`]'s rule: with no card `room` reported, any sibling;
+/// with one, a sibling whose charge (`takes`, unknown without its header) is
+/// known and fits it.
+fn fits_the_room(room: Option<u64>, takes: impl FnOnce() -> Option<u64>) -> bool {
+    room.is_none_or(|room| takes().is_some_and(|takes| takes <= room))
+}
+
+/// A whole `target` ran on this node's processor — or on its card with room
+/// for a sibling (#541 (a)) — with the sibling [`beside_a_whole_model`] found
+/// or with none: recorded for the download pass
 /// (`ModelMgmt::siblings_wanted`) as a split's want is
 /// ([`note_split_wanting_a_drafter`]) — with none, the pass is woken now, at
 /// most every [`NOTE_AGAIN_AFTER`].
@@ -813,15 +851,16 @@ fn note_whole_wanting_a_sibling(state: &SharedState, target: &ModelId, found: bo
     if before.is_none_or(|at| now.duration_since(at) > NOTE_AGAIN_AFTER) {
         tracing::info!(
             target_model = %target,
-            "DIAG: a whole model ran on this computer's processor with no small model here \
-             to guess for it — the download pass looks for one (#541)"
+            "DIAG: a whole model ran on this computer with no small model here to guess \
+             for it — the download pass looks for one (#541)"
         );
         state.models.auto_manage_notify.notify_one();
     }
 }
 
 /// What the download pass does so a whole `target` run on this node's
-/// processor guesses with a small sibling (#541 (b)) — [`drafter_to_acquire`]'s
+/// processor, or on a card with room ([`sibling_fits_beside`]), guesses with a
+/// small sibling (#541 (b)) — [`drafter_to_acquire`]'s
 /// counterpart, read by the same pass and prune: `held` is the sibling
 /// [`sibling_held_for`] picks, and the step fetches the model
 /// [`sibling_beside`] would pick were every likely one held
@@ -844,6 +883,7 @@ pub(crate) fn sibling_to_acquire(
         && sibling_drafter_on()
         && DrafterUse::for_target(state, target) == Some(DrafterUse::Anywhere)
     {
+        let fits = sibling_fits_beside(state, target);
         match likely_drafters(state, target, may_fetch) {
             Some(likely) => sibling_acquisition_among(
                 likely,
@@ -853,7 +893,9 @@ pub(crate) fn sibling_to_acquire(
                 held_whole_sized(state),
                 |m| size_proxy(state, m),
                 |m, fetched| {
-                    if fetched {
+                    if !fits(&m) {
+                        None
+                    } else if fetched {
                         could_draft(state, target, m, DrafterUse::Anywhere)
                     } else {
                         spec_for(state, target, m, DrafterUse::Anywhere)
@@ -2576,6 +2618,20 @@ mod tests {
             drafter_max_fraction(),
             "a card in play"
         );
+    }
+
+    /// A sibling for a whole model on a card is chosen and fetched only within
+    /// the room its worker reported (#541 (a)): one whose header is unknown is
+    /// never taken there, and where no card room is reported — the processor —
+    /// any sibling is, its worker charging what it holds.
+    #[test]
+    fn a_sibling_for_a_card_must_fit_the_room_its_worker_reported() {
+        const MIB: u64 = 1024 * 1024;
+        assert!(fits_the_room(None, || None), "the processor: any");
+        assert!(fits_the_room(Some(900 * MIB), || Some(596 * MIB)));
+        assert!(fits_the_room(Some(900 * MIB), || Some(900 * MIB)));
+        assert!(!fits_the_room(Some(900 * MIB), || Some(900 * MIB + 1)));
+        assert!(!fits_the_room(Some(900 * MIB), || None), "no header");
     }
 
     /// The live node holds Qwen2.5-0.5B as fp16, Q8_0 and Q4_K_M — one model, one

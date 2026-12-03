@@ -2183,15 +2183,18 @@ async fn reader_actor(
                     guessers_bytes,
                     lends_head_bytes,
                     machine_guessers_bytes,
+                    sibling_room_bytes,
                 } = msg
                 {
                     card_beside.note_report(guessers_bytes, lends_head_bytes);
                     card_beside.note_machine(machine_guessers_bytes);
+                    card_beside.note_sibling_room(sibling_room_bytes);
                     tracing::debug!(
                         model = %model_id,
                         guessers_mb = guessers_bytes >> 20,
                         lends_head_mb = lends_head_bytes >> 20,
                         machine_guessers_mb = machine_guessers_bytes >> 20,
+                        sibling_room_mb = sibling_room_bytes >> 20,
                         "DIAG: what the worker's guessers keep on the card"
                     );
                     continue;
@@ -4014,6 +4017,10 @@ pub(crate) struct CardBeside {
     /// folded into a processor worker's RAM charge.
     machine_reported_mb: AtomicU64,
     machine_charged_mb: AtomicU64,
+    /// The room a sibling drafter would have beside its whole model on the
+    /// card, as reported (#541 (a)) — read by the download pass through
+    /// [`ModelProcessPool::card_room_for_a_sibling`]; never charged.
+    sibling_room_mb: AtomicU64,
 }
 
 impl CardBeside {
@@ -4031,6 +4038,12 @@ impl CardBeside {
             machine_guessers_bytes.div_ceil(1024 * 1024),
             Ordering::Release,
         );
+    }
+
+    fn note_sibling_room(&self, sibling_room_bytes: u64) {
+        // Rounded down: a sibling is never fetched for room the card lacks.
+        self.sibling_room_mb
+            .store(sibling_room_bytes / (1024 * 1024), Ordering::Release);
     }
 
     /// The card-held output head the worker lends, MB.
@@ -7549,6 +7562,39 @@ impl ModelProcessPool {
     /// reachability, trust, room or a wide speed margin) are unchanged.
     pub fn serves_on_cpu(&self, model_id: &ModelId, requester: Requester) -> bool {
         !self.card_in_play() || self.is_cpu_bound_for_lack_of_vram(model_id, requester)
+    }
+
+    /// The room `target`'s live worker reported for a small sibling drafter
+    /// beside it on the card (`WorkerMsg::CardBeside`, #541 (a)), in bytes:
+    /// what its conversation budget keeps once one conversation of the whole
+    /// context fits. `None` with no live worker, no card in play, a model not
+    /// whole on the card, or no room — and then the download pass fetches no
+    /// sibling for the card: a copy nothing can hold is never fetched.
+    pub(crate) fn card_room_for_a_sibling(&self, target: &ModelId) -> Option<u64> {
+        if !self.card_in_play() {
+            return None;
+        }
+        // Read without handing the worker out: nothing is sent to it.
+        let room_mb = self
+            .workers
+            .get(target)
+            .filter(|h| !h.dead.load(Ordering::Acquire))?
+            .card_beside
+            .sibling_room_mb
+            .load(Ordering::Acquire);
+        (room_mb > 0).then(|| room_mb.saturating_mul(1024 * 1024))
+    }
+
+    /// What a sibling drafter `model` would take of a card's conversation
+    /// budget, read off its header: its weights and its cache to `positions` —
+    /// the charge its worker makes (`SplitModel::attach_sibling_drafter`).
+    pub(crate) fn sibling_card_bytes(&self, model: &ModelId, positions: usize) -> Option<u64> {
+        let inputs = self.footprint_inputs(model, None)?;
+        Some(
+            inputs
+                .quantized_weight_bytes
+                .saturating_add(inputs.kv.card.bytes_for(positions)),
+        )
     }
 
     /// Does `model_id`'s LIVE worker here run its layers whole on the
@@ -23512,6 +23558,59 @@ mod tests {
         assert_eq!(replaced.charged_mb.load(Ordering::Acquire), 0);
     }
 
+    /// A card's whole model reports the room a sibling drafter would have
+    /// beside it (#541 (a)), and the download pass reads it only through
+    /// `card_room_for_a_sibling`: none while the worker reports none (an 8 GB
+    /// card's 7B at 8,192), none for a dead worker or with no card in play;
+    /// rounded down, never up. A sibling is weighed as its worker charges it —
+    /// its weights and its cache to the sibling's most positions.
+    #[tokio::test]
+    async fn a_card_wants_a_sibling_only_within_the_room_its_worker_reported() {
+        const MIB: u64 = 1024 * 1024;
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-sibling-room"));
+        let target = ModelId("coder-7b".into());
+        let h = fake_worker_handle_on(false, None, false).await;
+        p.workers.insert(target.clone(), h.clone());
+        h.card_beside.note_sibling_room(900 * MIB + 5);
+        assert_eq!(p.card_room_for_a_sibling(&target), None, "no card in play");
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        assert_eq!(p.card_room_for_a_sibling(&target), Some(900 * MIB));
+        h.card_beside.note_sibling_room(MIB - 1);
+        assert_eq!(p.card_room_for_a_sibling(&target), None, "under a MiB");
+        h.card_beside.note_sibling_room(0);
+        assert_eq!(p.card_room_for_a_sibling(&target), None, "no room");
+        h.card_beside.note_sibling_room(900 * MIB);
+        h.dead.store(true, Ordering::Release);
+        assert_eq!(p.card_room_for_a_sibling(&target), None, "dead worker");
+        assert_eq!(
+            p.card_room_for_a_sibling(&ModelId("not-loaded".into())),
+            None
+        );
+        // Qwen2.5-0.5B's shape: 24 layers, 2 of 14 heads keep K and V, 64 wide.
+        let sibling = ModelId("qwen2.5-0.5b".into());
+        let mut inputs = seventy_b_inputs();
+        inputs.quantized_weight_bytes = 500 * MIB;
+        inputs.segment_layers = 24;
+        inputs.kv = crate::inference::split::kv_budget::KvPrice::uniform(
+            24,
+            2,
+            14,
+            64,
+            crate::inference::layers::KvAttention::Standard,
+        );
+        p.test_footprint_inputs.insert(sibling.clone(), inputs);
+        let positions = crate::inference::split::SIBLING_MOST_POSITIONS;
+        assert_eq!(
+            p.sibling_card_bytes(&sibling, positions),
+            Some(500 * MIB + inputs.kv.card.bytes_for(positions))
+        );
+        assert!(inputs.kv.card.bytes_for(positions) > 0);
+        assert_eq!(
+            p.sibling_card_bytes(&ModelId("no-header".into()), positions),
+            None
+        );
+    }
+
     /// The worker's report of what its guessers keep on the card reaches the
     /// handle's figures through the reader, as the load timing does.
     #[tokio::test]
@@ -23544,6 +23643,7 @@ mod tests {
                 guessers_bytes: 994 << 20,
                 lends_head_bytes: (994 << 20) + 5,
                 machine_guessers_bytes: 0,
+                sibling_room_bytes: 0,
             },
             &[],
         )
@@ -23668,6 +23768,7 @@ mod tests {
             guessers_bytes: 7 << 20,
             lends_head_bytes: 0,
             machine_guessers_bytes: 0,
+            sibling_room_bytes: 0,
         };
         send_worker(&mut worker_end, &marker, &[])
             .await

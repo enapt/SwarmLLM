@@ -383,11 +383,21 @@ pub enum WorkerMsg {
     /// RAM charge the same way. Prior art: vLLM's `determine_available_memory`
     /// profiles a worker after everything it loads, a draft model in the same
     /// worker included, so the drafter is in the instance's own figure.
+    ///
+    /// `sibling_room_bytes`: the room a sibling drafter would have beside a
+    /// whole model on the card once one conversation of its context fits
+    /// (`SplitModel::sibling_room_on_the_card`, #541 (a)) — 0 where none may
+    /// sit. The download pass fetches a sibling for a card only within it.
+    /// Prior art: llama.cpp's `--fit` counts the draft model against the
+    /// target's own devices before it sizes anything (`common/fit.cpp`,
+    /// `common_fit_extra_model`: "the extra model competes for the same memory").
     CardBeside {
         guessers_bytes: u64,
         lends_head_bytes: u64,
         #[serde(default)]
         machine_guessers_bytes: u64,
+        #[serde(default)]
+        sibling_room_bytes: u64,
     },
     /// Error for a specific request.
     ///
@@ -1688,6 +1698,7 @@ mod tests {
                 guessers_bytes: 994 << 20,
                 lends_head_bytes: 994 << 20,
                 machine_guessers_bytes: 644 << 20,
+                sibling_room_bytes: 512 << 20,
             },
             WorkerMsg::Drafted {
                 request_id: Uuid::nil(),
