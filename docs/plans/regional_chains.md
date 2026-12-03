@@ -262,6 +262,10 @@ with a coordinate-formed region of two or more machines change.
      **~165 ms a token (~6 tok/s)**, the slowest machine ~14-16 ms; the 1/2 cap moves AU to 0-25 at ~167 ms. So the
      design's figure holds at the real round trip, and it is GATED on storage room: a machine whose storage budget
      is full of models "asked for now" (gotcha #1226) can take part in no chain. That room comes first.
+   - **Real users' room, read 2026-12-03 03:2xZ** (every peer on .326; free room = limit − held, gotcha #1229): AU
+     ~23 GB, bound by its disk; IT full at its disk-bound 8.6 GB; BE with automatic management off (52 GB of its
+     owner's own downloads, nothing fetched automatically); the anchor holds nothing. One real computer can fetch,
+     so the gate stands; step 2 waits for computers with room to join (`docs/FUTURE_WORK.md` #540).
 2. **Simulator**: `examples/placement_sim.py` (regional_pipelines.md:370-381). Add a `region` policy, the 12-02 fleet
    plus the `metro` case, every model asked, 48 h. Measure re-fetches between Region chain parts and card runs,
    bytes fetched, the largest share per node, and the price per asker.

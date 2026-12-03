@@ -41,8 +41,8 @@ order the work goes in now.
 1. **#540 → regional chains** (`docs/plans/regional_chains.md`, not built): the 30B-A3B's runs land on three continents
    and every reply crosses them (2.0-4.4 tok/s). #540's first fix was KILLED by its real-fleet probe; the regional
    design keeps a split's chain inside one region. Its first check found it pays only where a region's computers have
-   room to fetch parts, so the next step is reading whether real users' computers advertise that room, then the
-   simulator (step 2), then a live A/B.
+   room to fetch parts, and on 2026-12-03 only one real user's computer (AU) had any: it waits for computers with
+   room to join, then the simulator (step 2) and a live A/B.
 2. **#530** residual: WHY the far card ran dry — v0.3.326's out-of-memory clause names the term in the field; and the
    pace choice's field check (a run the flow wins keeps flowing, one loop reply a 20 min).
 3. **#428**: a block drafter at the split's far end. gpt-oss's drafter loads (v0.3.326) but on an 8 GB card cannot pay
@@ -1073,7 +1073,15 @@ and the planned chains' priced speed against today's staggered routes; then a li
 the parts land. Prior art: Petals' clients route over whatever spans servers chose, so the span choice must leave
 a short route (`block_selection.py`); Parallax places by a global scheduler — neither defers to a placement
 nobody will make. Not in the release cut 2026-12-03: a placement change moves parts across the fleet, which needs
-the simulation first. Each card holds one contiguous run of a model, staggered for redundancy; a placed run is never moved to rebalance
+the simulation first. **Its step (a), read 2026-12-03 03:2xZ (`/api/admin/peers` `storage`, free room = limit − held,
+gotcha #1229; all peers on .326): of the three real users' computers only AU can fetch** — ~23 GB under its limit,
+bound by its disk; IT's limit is its disk and it is full (8.6 GB); Belgium runs with automatic management OFF and
+holds 52 GB of its owner's own downloads against a 30 GB setting (the owner's choice, not prune's — nothing is
+fetched there automatically). The anchor holds nothing by design; the LAN Proxmox peer (ours) is full at its 44 GB
+setting. So a region chain still cannot form on this fleet, and the simulator (step 2) fed today's fleet would
+re-state step 1. The design waits for computers with room to join; nothing to build until then.
+
+#### #506 — Each card holds one contiguous run of a model, staggered for redundancy; a placed run is never moved to rebalance
 `P1` · placement · **PARTIAL** — 2026-11-27 · built `coverage/card_ranges.rs`; residual below
 
 The user, 2026-11-27: "improve the pruning and auto manage system to evenly distribute chunks
@@ -7264,6 +7272,16 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   ran on the card (4.55, 6.87 tok/s). The run was held, not cut: its live rows were at the least already, as in every
   27B arm. **The faulted reply is also RIGHT** (`split27o_1202`, 20:04-20:22Z, reply texts kept): word for word the
   control arm's (`docs/invariants/memory.md`). Residual: WHY the far card ran dry — read off the clause in the field.
+- **Field read on v0.3.326, 2026-12-03 03:38-03:42Z** (both ends on .326; this laptop 0-9, AU 9-64 pinned with
+  `swarm_route`; three new prompts, 200 tokens; a fresh 0-9 load after the worker's idle unload): the block drafter
+  attached here (2,270 MB + the 994 MB head it borrows, 199 MB of the budget left); the first reply's flow ran 517
+  rows and then failed for room at THIS end ("339 MB of KV cache already in use, budget 346 MB, this step asked 43 MB
+  more") — no far-end refusal, so no clause to read yet — and finished in tree rounds at 2.1 tok/s (4B drafter, 39 of
+  460 kept); #529's hold sent the next two to the n-gram loop with the block drafter, 4.3 and 4.9 tok/s, level with
+  Australia's whole copy (4.8 the same hour). The far end's clause still waits for a reply that reaches it. ⚠ An A/B
+  that moves this node's first range must let the worker unload between arms: a narrower run is served from the wider
+  copy already loaded (#449), and a copy loaded without room for the block drafter has none to share (03:30Z: `[0..9)`
+  served from `[0..21)`, `block_drafter=false`, every reply the loop).
 
 ### Model families and platforms
 
