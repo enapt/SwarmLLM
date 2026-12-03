@@ -9051,6 +9051,22 @@ absent, which neither reports.
 when unknown, an older reader parses it, an unknown word is `Unknown`);
 `a_reply_guessed_far_away_is_described_in_the_requesters_log` (`remote_generate`).
 
+
+**The sibling (2026-12-03, #541).** The frame also carries a small sibling
+model's share (`HowGuessed::sibling`) and its state (`sibling_drafter`:
+attached, none held, no room, not this placement, failed to load) — how a
+processor peer's whole-model replies tell us whether the small model it guesses
+with found room (FUTURE_WORK #541 (c)). **Both ride only a `Speculated` frame**;
+every plain frame says `unknown`. Only the lone-reply loop attaches a sibling,
+so a state any plain frame told would say which loop ran. Two drafts leaked it:
+the first read the reply's own attach (`unknown` from the batched loop beside a
+known word from the lone one); the second kept the state on the model, which
+the security review (2026-12-03, medium) showed is still written by the lone
+loop alone — a requester keeps a fresh worker on the batched loop with a
+logprobs request, and its next reply's `unknown` then says another request was
+decoding. On a `Speculated` frame the word is that reply's own attach, and the
+path already says the lone loop ran (the residual accepted above). Guard
+`no_plain_frame_tells_the_siblings_state`.
 ## Moved from arch-network.md (trimmed rule detail and field evidence)
 
 Sentences cut from the rules file when it was shortened (2026-11-17); the rule itself stays there.

@@ -1543,6 +1543,16 @@ pub struct HowGuessed {
     /// The block drafter beside the model, or why there is none.
     #[serde(default)]
     pub block_drafter: BlockDrafterState,
+    /// A small sibling model's share, guessing beside a whole model on the
+    /// processor (#541).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling: Option<Guesser>,
+    /// The sibling beside the model, or why there is none (#541) — what a
+    /// processor peer's replies say of the room it found for one. Told only
+    /// with `Speculated` (the lone loop, which attaches it); `Unknown` on every
+    /// plain frame alike, or it would say which loop ran (#389 (a)).
+    #[serde(default)]
+    pub sibling_drafter: SiblingState,
 }
 
 /// One guesser's rounds, the guesses it proposed and those a check kept.
@@ -1589,6 +1599,27 @@ pub enum BlockDrafterState {
     /// Its weights do not fit beside one conversation of the model.
     NoRoom,
     /// Its file did not load.
+    FailedToLoad,
+    /// Not asked, or a word a newer computer sent.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether a small sibling model guesses beside a whole model, and if not, why
+/// (#541).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingState {
+    Attached,
+    /// None held there suits the model (or none is wanted: switched off, a
+    /// recurrent model).
+    NoneHeld,
+    /// The model is not whole on the processor there.
+    NotThisPlacement,
+    /// Its weights and cache do not fit beside one conversation of the model.
+    NoRoom,
+    /// Its parts did not load.
     FailedToLoad,
     /// Not asked, or a word a newer computer sent.
     #[default]
@@ -2235,6 +2266,12 @@ mod delegated_split_wire_tests {
                 head: None,
                 card: None,
                 block_drafter: BlockDrafterState::Attached,
+                sibling: Some(Guesser {
+                    rounds: 4,
+                    proposed: 12,
+                    accepted: 9,
+                }),
+                sibling_drafter: SiblingState::Attached,
             }),
             ..plain
         };
@@ -2255,13 +2292,15 @@ mod delegated_split_wire_tests {
             "how_guessed": {
                 "path": "a_loop_not_yet_written",
                 "rounds": 0, "produced": 0, "accepted": 0,
-                "block_drafter": "a_reason_not_yet_written"
+                "block_drafter": "a_reason_not_yet_written",
+                "sibling_drafter": "a_reason_not_yet_written"
             }
         });
         let back: GenerateUsage = serde_json::from_value(newer).unwrap();
         let how = back.how_guessed.unwrap();
         assert_eq!(how.path, GuessPath::Unknown);
         assert_eq!(how.block_drafter, BlockDrafterState::Unknown);
+        assert_eq!(how.sibling_drafter, SiblingState::Unknown);
         // A dropped count reads as none of it; a shape this build cannot read
         // at all is no record — never a frame that fails to decode.
         let dropped = serde_json::json!({

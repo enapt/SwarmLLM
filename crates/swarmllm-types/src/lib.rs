@@ -32,7 +32,7 @@ pub use inference::{
     InferenceRequest, KeepAsked, LayerForward, LayerResult, LayersFrom, NetworkFinishReason,
     PipelineAssignment, PipelineSegment, PromptCacheHint, PromptSpan, RemoteGenerateRequest,
     ReplyContinuation, ReplyGrammar, ReplyIds, RequestedBy, ResultStep, Role, SamplingParams,
-    StreamBranch, StreamingToken, TemplateVars, TensorFormat, TensorParallelGroup,
+    SiblingState, StreamBranch, StreamingToken, TemplateVars, TensorFormat, TensorParallelGroup,
     TensorParallelMeta, TokenLogProbEntry, ToolCallFunction, ToolCallTurn, ToolTurn,
     TpAllReduceRequest, TpAllReduceResponse, TpPhase, TpRingChunk, VisionEncodeRequest,
     VisionEncodeResponse, DEFAULT_REPLY_BUDGET,

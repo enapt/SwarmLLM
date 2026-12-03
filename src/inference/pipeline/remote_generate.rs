@@ -2206,7 +2206,7 @@ fn log_how_the_writer_guessed(
 
 /// [`log_how_the_writer_guessed`]'s words for one record.
 fn how_guessed_words(how: Option<&swarmllm_types::HowGuessed>) -> String {
-    use swarmllm_types::{BlockDrafterState as B, GuessPath as P};
+    use swarmllm_types::{BlockDrafterState as B, GuessPath as P, SiblingState as S};
     let Some(how) = how else {
         return "not told (an older computer)".to_string();
     };
@@ -2226,7 +2226,18 @@ fn how_guessed_words(how: Option<&swarmllm_types::HowGuessed>) -> String {
         B::FailedToLoad => "failed to load",
         B::Unknown => "unknown",
     };
+    let sibling = match how.sibling_drafter {
+        S::Attached => Some("attached"),
+        S::NoneHeld => Some("none (no small model of its family held there)"),
+        S::NoRoom => Some("none (no room beside one conversation)"),
+        S::FailedToLoad => Some("failed to load"),
+        // Said only where it could have guessed.
+        S::NotThisPlacement | S::Unknown => None,
+    };
     let mut words = format!("{path}; block drafter {drafter}");
+    if let Some(sibling) = sibling {
+        words.push_str(&format!("; small sibling {sibling}"));
+    }
     if how.rounds > 0 {
         words.push_str(&format!(
             "; {} rounds wrote {} ({:.2} a round, {} guesses kept)",
@@ -2236,7 +2247,12 @@ fn how_guessed_words(how: Option<&swarmllm_types::HowGuessed>) -> String {
             how.accepted
         ));
     }
-    for (name, guesser) in [("block", how.block), ("head", how.head), ("card", how.card)] {
+    for (name, guesser) in [
+        ("block", how.block),
+        ("head", how.head),
+        ("card", how.card),
+        ("sibling", how.sibling),
+    ] {
         if let Some(g) = guesser.filter(|g| g.rounds > 0) {
             words.push_str(&format!(
                 "; {name} {} rounds kept {} of {}",
@@ -2250,7 +2266,7 @@ fn how_guessed_words(how: Option<&swarmllm_types::HowGuessed>) -> String {
 #[cfg(test)]
 mod how_guessed_words_tests {
     use super::how_guessed_words;
-    use swarmllm_types::{BlockDrafterState, GuessPath, Guesser, HowGuessed};
+    use swarmllm_types::{BlockDrafterState, GuessPath, Guesser, HowGuessed, SiblingState};
 
     #[test]
     fn a_reply_guessed_far_away_is_described_in_the_requesters_log() {
@@ -2268,11 +2284,47 @@ mod how_guessed_words_tests {
             head: Some(Guesser::default()),
             card: None,
             block_drafter: BlockDrafterState::Attached,
+            ..Default::default()
         };
         assert_eq!(
             how_guessed_words(Some(&how)),
             "guesses checked; block drafter attached; 10 rounds wrote 31 \
              (3.10 a round, 21 guesses kept); block 6 rounds kept 18 of 90"
+        );
+        // A whole model on a processor peer, guessing with a small sibling (#541).
+        let sibling = HowGuessed {
+            path: GuessPath::Speculated,
+            rounds: 40,
+            produced: 120,
+            accepted: 80,
+            block_drafter: BlockDrafterState::NotHeld,
+            sibling: Some(Guesser {
+                rounds: 30,
+                proposed: 110,
+                accepted: 70,
+            }),
+            sibling_drafter: SiblingState::Attached,
+            ..Default::default()
+        };
+        assert_eq!(
+            how_guessed_words(Some(&sibling)),
+            "guesses checked; block drafter none (no drafter file there); small sibling attached; \
+             40 rounds wrote 120 (3.00 a round, 80 guesses kept); sibling 30 rounds kept 70 of 110"
+        );
+        // Only a frame that checked guesses carries it (#389 (a)).
+        let squeezed = HowGuessed {
+            path: GuessPath::Speculated,
+            rounds: 10,
+            produced: 14,
+            accepted: 4,
+            block_drafter: BlockDrafterState::NotHeld,
+            sibling_drafter: SiblingState::NoRoom,
+            ..Default::default()
+        };
+        assert_eq!(
+            how_guessed_words(Some(&squeezed)),
+            "guesses checked; block drafter none (no drafter file there); small sibling none \
+             (no room beside one conversation); 10 rounds wrote 14 (1.40 a round, 4 guesses kept)"
         );
         let refused = HowGuessed {
             path: GuessPath::Plain,

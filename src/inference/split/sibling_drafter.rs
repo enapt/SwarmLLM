@@ -87,6 +87,21 @@ impl SplitModel {
         self.sibling_drafter.as_ref().map_or(0, |s| s.takes)
     }
 
+    /// The sibling beside this model, or why there is none, as the last
+    /// attach found — told only where that attach ran (`LocalSpec::how_guessed`).
+    pub(crate) fn sibling_drafter_state(&self) -> swarmllm_types::SiblingState {
+        if self.sibling_drafter.is_some() {
+            swarmllm_types::SiblingState::Attached
+        } else {
+            self.sibling_state
+        }
+    }
+
+    /// Record what the last attach found (`model_worker::attach_sibling_drafter`).
+    pub(crate) fn note_sibling_state(&mut self, state: swarmllm_types::SiblingState) {
+        self.sibling_state = state;
+    }
+
     /// The model the attached sibling drafter is, if one is.
     pub(crate) fn sibling_drafter_id(&self) -> Option<&ModelId> {
         self.sibling_drafter.as_ref().map(|s| &s.model_id)

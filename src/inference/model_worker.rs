@@ -4904,18 +4904,36 @@ fn card_stand_in_on() -> bool {
 /// none lets it go. A drafter whose weights would not leave one conversation
 /// room is never read in (`SplitModel::room_for_a_sibling_drafter`). Any
 /// failure leaves the model without one and the reply guessing as before: a
-/// drafter never fails a reply.
+/// drafter never fails a reply. What it found is the model's
+/// (`SplitModel::note_sibling_state`), told on a `Speculated` frame only
+/// (`HowGuessed::sibling_drafter`).
 fn attach_sibling_drafter(
     model: &mut SplitModel,
     data_dir: &std::path::Path,
     ask: Option<&crate::inference::worker_ipc::SiblingDrafterAsk>,
-) {
-    let Some(ask) = ask.filter(|_| model.may_hold_a_sibling_drafter()) else {
+) -> crate::types::SiblingState {
+    let state = sibling_attached(model, data_dir, ask);
+    model.note_sibling_state(state);
+    state
+}
+
+/// [`attach_sibling_drafter`]'s work, and what it found.
+fn sibling_attached(
+    model: &mut SplitModel,
+    data_dir: &std::path::Path,
+    ask: Option<&crate::inference::worker_ipc::SiblingDrafterAsk>,
+) -> crate::types::SiblingState {
+    use crate::types::SiblingState;
+    if !model.may_hold_a_sibling_drafter() {
         model.detach_sibling_drafter();
-        return;
+        return SiblingState::NotThisPlacement;
+    }
+    let Some(ask) = ask else {
+        model.detach_sibling_drafter();
+        return SiblingState::NoneHeld;
     };
     if model.sibling_drafter_id() == Some(&ask.model_id) {
-        return;
+        return SiblingState::Attached;
     }
     let loaded = (|| -> Result<Option<(SplitModel, u64)>, SwarmError> {
         use crate::model::manifest::ModelManifestExt;
@@ -4957,12 +4975,27 @@ fn attach_sibling_drafter(
     })();
     match loaded {
         Ok(Some((drafter, weight_bytes))) => {
-            model.attach_sibling_drafter(drafter, ask.model_id.clone(), ask.reads, weight_bytes);
+            match model.attach_sibling_drafter(
+                drafter,
+                ask.model_id.clone(),
+                ask.reads,
+                weight_bytes,
+            ) {
+                crate::inference::split::SiblingAttach::Attached => SiblingState::Attached,
+                crate::inference::split::SiblingAttach::NotThisModel => {
+                    SiblingState::NotThisPlacement
+                }
+                crate::inference::split::SiblingAttach::NoRoom => SiblingState::NoRoom,
+            }
         }
-        Ok(None) => model.detach_sibling_drafter(),
+        Ok(None) => {
+            model.detach_sibling_drafter();
+            SiblingState::NoRoom
+        }
         Err(e) => {
             model.detach_sibling_drafter();
             tracing::warn!(drafter = %ask.model_id, error = %e, "sibling drafter not loaded (#541)");
+            SiblingState::FailedToLoad
         }
     }
 }
@@ -7816,17 +7849,26 @@ impl LocalSpec {
     fn how_guessed(
         &self,
         block_drafter: crate::types::BlockDrafterState,
+        sibling_drafter: crate::types::SiblingState,
     ) -> crate::types::HowGuessed {
         // A reply whose rounds checked no guess is told as a plain one: only
         // an idle worker runs this loop, and "speculating, checked nothing"
         // would say so (`GuessPath::Plain`, security review 2026-11-14).
         if self.accepted == 0 && self.rejected == 0 {
+            // Never the sibling's state on a plain frame: see below.
             return crate::types::HowGuessed {
                 path: crate::types::GuessPath::Plain,
                 block_drafter,
                 ..Default::default()
             };
         }
+        // The sibling's state rides ONLY this frame, whose `Speculated`
+        // already says the lone loop ran — the one loop that attaches it, so
+        // the word is this reply's own. On a plain frame it would say which
+        // loop ran: the batched loop never attaches, and a requester can keep
+        // a worker on it (logprobs), so a word only the lone loop sets would
+        // tell it whether another request shared the worker (#389 (a),
+        // security review 2026-12-03).
         let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         let guesser = |rounds: u64, proposed: u64, accepted: u64| crate::types::Guesser {
             rounds: n(rounds),
@@ -7851,6 +7893,11 @@ impl LocalSpec {
                 .as_ref()
                 .map(|c| guesser(c.rounds, c.proposed, c.accepted)),
             block_drafter,
+            sibling: self
+                .sibling
+                .as_ref()
+                .map(|s| guesser(s.rounds, s.proposed, s.accepted)),
+            sibling_drafter,
         }
     }
 
@@ -11314,7 +11361,9 @@ async fn handle_generate(
                 );
             }
             how_guessed = Some(match spec.as_ref() {
-                Some(spec) => spec.how_guessed(model.block_drafter_state()),
+                Some(spec) => {
+                    spec.how_guessed(model.block_drafter_state(), model.sibling_drafter_state())
+                }
                 None => crate::types::HowGuessed {
                     path: crate::types::GuessPath::Plain,
                     block_drafter: model.block_drafter_state(),
@@ -14529,7 +14578,8 @@ mod local_speculation_tests {
                 model_id: id("SWARMLLM_GUESS_TEST_SIBLING_ID"),
                 reads: u32::MAX,
             };
-            attach_sibling_drafter(&mut model, &data_dir, Some(&ask));
+            let attached = attach_sibling_drafter(&mut model, &data_dir, Some(&ask));
+            eprintln!("attached: {attached:?}");
             model
         } else {
             let Ok(sibling) = std::env::var("SWARMLLM_GUESS_TEST_SIBLING_GGUF") else {
@@ -17384,5 +17434,40 @@ mod prompt_outlives_tests {
         assert!(!prompt_outlives(Some(
             "Forward: Cuda(DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"))"
         )));
+    }
+}
+
+#[cfg(test)]
+mod sibling_state_tests {
+    /// No PLAIN frame carries the sibling's state (#541): only the lone loop
+    /// attaches a sibling, and a requester can keep a worker on the batched
+    /// loop (logprobs), so a state the plain frames told — fresh from the lone
+    /// loop, left over or `unknown` from the batched — would say whether
+    /// another request shared the worker (#389 (a), security review
+    /// 2026-12-03). It rides only a `Speculated` frame, which already says the
+    /// lone loop ran.
+    #[test]
+    fn no_plain_frame_tells_the_siblings_state() {
+        let src = include_str!("model_worker.rs");
+        let plain = concat!("path: crate::types::GuessPath::", "Plain,");
+        let frames: Vec<&str> = src
+            .match_indices(plain)
+            .map(|(at, _)| {
+                let rest = &src[at..];
+                &rest[..rest.find("..Default::default()").expect("a frame's end")]
+            })
+            .collect();
+        assert!(
+            frames.len() >= 4,
+            "fixture: the four plain frames ({})",
+            frames.len()
+        );
+        for frame in frames {
+            assert!(
+                !frame.contains("sibling"),
+                "a plain frame tells the sibling: {frame}"
+            );
+        }
+        assert!(!src.contains(concat!("sibling_drafter", ": model")));
     }
 }

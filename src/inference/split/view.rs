@@ -250,6 +250,7 @@ impl SplitModel {
             },
             // A sibling drafter guesses for a whole model only (#541).
             sibling_drafter: None,
+            sibling_state: Default::default(),
             // The head they read through: a first segment's borrowed one, or
             // the whole model's own.
             drafter_head: self

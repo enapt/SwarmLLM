@@ -63,6 +63,11 @@ pub struct SplitModel {
     /// worker and guessing for it (#541, `SplitModel::attach_sibling_drafter`):
     /// only beside a whole model on the processor; never shared with a view.
     pub(super) sibling_drafter: Option<Box<super::sibling_drafter::SiblingDrafter>>,
+    /// Why no sibling is attached, as the last attach found
+    /// (`SplitModel::note_sibling_state`) — told only on a `Speculated` frame
+    /// (`HowGuessed::sibling_drafter`), whose reply's own attach wrote it
+    /// (#389 (a), security review 2026-12-03).
+    pub(super) sibling_state: swarmllm_types::SiblingState,
     /// The model's output head, read for a block drafter beside a FIRST
     /// segment that does not end the model (#428): the drafter's block is
     /// read through it, never a forward of this segment — `output` stays

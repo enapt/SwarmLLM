@@ -3412,7 +3412,10 @@ section.
 - (c) **Room in the field**: the rule is the block drafter's — one conversation of the whole context (8,192
   positions by default) beside the sibling. This node's processor workers were granted 1.0-5.8 GB (`CPU worker KV
   budget`, 12-02/03) and one 14B conversation is ~1.6 GB, so it attaches in some placements and not others; the
-  attach line (`sibling drafter (#541)`: `mb`, `budget_mb`, `one_conversation_mb`, `attached`) says which.
+  attach line (`sibling drafter (#541)`: `mb`, `budget_mb`, `one_conversation_mb`, `attached`) says which — here;
+  a processor PEER's whole-model reply now says it in our log (`small sibling none (no room beside one
+  conversation)`, `HowGuessed::sibling_drafter`, 2026-12-03), so the field's answer arrives with the next release.
+  Next: count those words across a day of hand-offs, then decide whether a short conversation should be enough.
 - (d) **The Mac and ARM processors**: measured on x86 only; the guess is the drafter's own decode step, so it
   goes wherever the target's does (`neon.rs` paths), but the ratio of a check to a step there is unmeasured.
 - (e) ✅ **The pool charges the sibling** (2026-12-03): the worker reports what its guessers keep in the machine's
