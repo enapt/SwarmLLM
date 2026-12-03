@@ -6016,17 +6016,21 @@ inside ONE binary via `SWARMLLM_KV_F16_PROCESSOR=0`, `~/swarmllm-gate/e2e541c/kv
 
 | | f32 cache | half cache |
 |---|---|---|
-| Qwen2.5-3B cache at 920 / 4,120 positions (the bench's own line; the 8,024 half run was stopped by the heat stop) | 70 / 306 MB | 35 / 153 MB |
+| Qwen2.5-3B cache at 920 / 4,120 / 8,024 positions (the bench's own line) | 70 / 306 / 593 MB | 35 / 153 / 297 MB |
 | `attn_bench` `SWARM_ATTN_DECODE`, the 3B's geometry × 36 layers, 1,024 / 4,096 / 8,192 keys | 8.6 / 11.3 / 22.1 ms | 8.7 / 10.3 / 18.3 ms |
 | the same, cost of 1,000 more keys | 2.6 ms | 1.95 ms |
 | Qwen2.5-3B `prefill_bench` decode at ~4,120 cached, ms a token (f32, half, f32, half) | 68.6, 67.1 | 69.6, 68.9 |
 | its attention bucket at ~4,120 (`SWARMLLM_PROFILE=1`) | 9.5-10.5 ms | 8.8-9.4 ms |
 | its prompt pass of 4,096 tokens | 66.6, 70.5 tok/s | 70.5, 70.8 tok/s |
+| the same at ~8,024 cached (`kvab2.sh`, cooled under 75 °C before each run, 23:03-23:13Z) | 76.7, 75.0 | 75.2, 81.9 |
+| its attention bucket at ~8,024, the last three steps | 17.6-19.9 ms | 15.6-18.1 ms |
+| its prompt pass of 8,000 tokens | 64.7, 65.3 tok/s | 65.4, 65.6 tok/s |
 
 So the half cache HALVES what a processor conversation holds, and reads it a quarter faster, not twice: widening is
 cheap (0.056 ns an element, the `half` crate and a hand F16C loop alike, `attn_bench`), and what remains is the
-kernel's own arithmetic and dispatch — at 4K keys a decode step's attention is level within the run's noise, at 8K
-17% faster. The 2.1 ms per 1,000 positions measured before (§ FUTURE_WORK #174) was read as the box's bandwidth;
+kernel's own arithmetic and dispatch. Inside the model the gain is smaller still: at ~8K positions the 3B's attention
+bucket falls ~7% (the microbench's 17% is attention alone), and a decode step is level within the runs' noise at 4K and
+at 8K. **What #174 buys is memory, not speed.** The 2.1 ms per 1,000 positions measured before (§ FUTURE_WORK #174) was read as the box's bandwidth;
 halving the bytes showed it is only partly that. **Trap met measuring it**: back-to-back 8,000-token prompt passes
 held the thermal zone at 93-96 °C for 300 s and the safety kit stopped the run (21:35Z); `kvab.sh`'s bench is not a
 `swarmllm` process, so the kit's kill missed it — a bench rig sets `SAFETY_KILL_MATCH` and cools between runs.

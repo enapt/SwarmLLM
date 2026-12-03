@@ -9955,8 +9955,8 @@ grep `^| N |`).
   `the_half_cache_reads_as_its_widened_values_bit_for_bit`); a peer advertises `features::KV_HALF_ON_PROCESSOR` (bit
   52) and is priced so. Measured (Ryzen 7 5800H, one binary): a processor conversation's cache HALVES (Qwen2.5-3B at
   4,120 positions 306 → 153 MB); attention a quarter cheaper per 1,000 keys, not half (2.6 → 1.95 ms, `attn_bench` —
-  the kernel's own arithmetic and dispatch remain), so a decode step is level at 4K and 17% faster in attention at 8K;
-  prompt reading level. Replies (greedy, 400 tokens after a 2.7-3.6K-token prompt, 8 families on the processor, teacher-forced through llama.cpp): 4 identical to the f32 cache's, 4 part at a near tie and stay as close to llama.cpp (rank 1 on 390-398 of 400 either way, every other token rank 2). The 2026-11-07 key-splitting work stays as built; the entry as it stood is word for word in
+  the kernel's own arithmetic and dispatch remain); in the 3B's own profile attention falls ~7% at 8K and a decode
+  step is level at 4K and 8K (593 → 297 MB there); prompt reading level. Replies (greedy, 400 tokens after a 2.7-3.6K-token prompt, 8 families on the processor, teacher-forced through llama.cpp): 4 identical to the f32 cache's, 4 part at a near tie and stay as close to llama.cpp (rank 1 on 390-398 of 400 either way, every other token rank 2). The 2026-11-07 key-splitting work stays as built; the entry as it stood is word for word in
   `FUTURE_WORK_ARCHIVE.md` § "#174 — closed 2026-12-03". `docs/invariants/inference.md` § "The processor keeps its KV
   cache as f16".
 
