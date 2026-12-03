@@ -4,7 +4,10 @@ Status: stages 1-4 BUILT (2026-11-22: the layer on the processor and on a card, 
 recurrent drafter's own growth, the coordinator's gates and walk, with tests) and RELEASED in v0.3.306 — every node on it
 reads the walk (feature bit 47). Stage 5 MEASURED on the real link (2026-11-22, § Stage 5 as measured: the 9B split
 1.86× prose, 3.4× code): the computer driving a reply now flows by default (`SWARMLLM_RECURRENT_FLOW=0` is the A/B),
-and the planner and the download pass leave room for and fetch the flow's drafter. On main, not in a release yet.
+and the planner and the download pass leave room for and fetch the flow's drafter (released in v0.3.307). Since
+v0.3.326 a run keeps whichever of the flow and the n-gram loop wrote faster on it (FUTURE_WORK #530,
+`SWARMLLM_FLOW_BY_PACE=0` is the A/B): on the 27B between this laptop and Australia the loop wins (5.85-7.02 against
+2.14-2.82 tok/s), on the 9B the flow (14-28 against ~7).
 Figures are MEASURED (our records), READ (a header or source) or DERIVED.
 
 ## Why

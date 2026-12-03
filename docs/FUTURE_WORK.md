@@ -33,19 +33,23 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**2026-12-02: the order after v0.3.325** (it shipped #530's states half, #537's by-use half and #539; v0.3.324 shipped
-#533, #532, #534, #535 and #530's rows half). Split speed for the models between stays first. The numbered list
-further down keeps each item's own standing; this is the order the work goes in now.
-1. **#530** (the states half) and **#427**: the 27B split on its real link was refused room at the far card even at 32
-   rows. Its size named the fix, released in v0.3.325 (a part keeps its flows' room on the card where its processor
-   already runs layers); the field check waits for Australia to run it (`split27h_1202/run.sh`). The tier table was
-   re-measured on .324 (#427's "After v0.3.324" paragraph).
-2. **#428**: a block drafter at the split's far end. Measured on the rig at 1.6-1.8x for code across processors, the
-   largest split gain on record that also reaches computers without a card.
-3. ~~#536~~ closed 12-02 (measured: the guesser on the card beside fewer layers is no faster on the 70B; see § Closed).
+**2026-12-03: the order after v0.3.326** (it shipped #530's pace choice — a recurrent split keeps whichever of the
+flow and the n-gram loop wrote faster on its route — and the far flow step's out-of-memory refusal, #428's gpt-oss
+loader, and the give-back hold that doubles; v0.3.325 shipped #530's states half, #537's by-use half and #539). Split
+speed for the models between stays first. The numbered list further down keeps each item's own standing; this is the
+order the work goes in now.
+1. **#540 → regional chains** (`docs/plans/regional_chains.md`, not built): the 30B-A3B's runs land on three continents
+   and every reply crosses them (2.0-4.4 tok/s). #540's first fix was KILLED by its real-fleet probe; the regional
+   design keeps a split's chain inside one region. Its first check found it pays only where a region's computers have
+   room to fetch parts, so the next step is reading whether real users' computers advertise that room, then the
+   simulator (step 2), then a live A/B.
+2. **#530** residual: WHY the far card ran dry — v0.3.326's out-of-memory clause names the term in the field; and the
+   pace choice's field check (a run the flow wins keeps flowing, one loop reply a 20 min).
+3. **#428**: a block drafter at the split's far end. gpt-oss's drafter loads (v0.3.326) but on an 8 GB card cannot pay
+   (measured 12-02); it waits for a card that holds gpt-oss whole (a peer's, ≥ 16 GB).
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count), checked on
    processor computers and the Mac too.
-5. Placement and packaging: **#537** (its by-use half fixed 12-02; the residual is a model asked for a little), **#538** (a Linux AppImage).
+5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
 14B TH↔AU flow; #510's step 0 since measured: 86-90% of the far's rows dead, 24 rows +24-29% over 8): the flow fits R = λ / (1 + m·λ·D) (λ levels a second, D
@@ -746,8 +750,8 @@ stress test: safety kit, live node stopped); (2) split-pipeline segment forwards
 per-token forwards are unobserved; (3) the daemon does not advertise a tripped card to peers; (4) **the probe no longer sees it**: at 46-51 h
 (2026-11-20/21, #411) each model process stalled once 0.45-5.0 s early in its first reply, its main thread inside a
 synchronous call to Windows' graphics kernel (`dxgvmb_send_sync_msg`, nvidia-smi frozen alongside), while
-`cuda_pool::probe_once` read 7-8 ms — so the owner's "restart Windows" notice never fired. **Built 2026-11-21, released in v0.3.304,
-not in a release yet**: `pace::Step` judges each outermost short step (≤ 64 rows) of a model wholly on the card by the
+`cuda_pool::probe_once` read 7-8 ms — so the owner's "restart Windows" notice never fired. **Built 2026-11-21, released in
+v0.3.304**: `pace::Step` judges each outermost short step (≤ 64 rows) of a model wholly on the card by the
 time its thread was BLOCKED (wall − thread processor time, so a kernel compile is never a stall) ≥ 500 ms, and the owner
 is told (`activity.card_stalled_restart_windows`, WSL2) once two model processes stalled within 6 h — no warm-up
 exclusion, since the stall comes early in the first reply and healthy first replies stay ≤ 178 ms
@@ -994,7 +998,7 @@ owner's ask. Weigh it against the use rule's give-back (#389 (d), #452) before b
 ### Routing and placement
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
-`P2` · placement · **OPEN** — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
+`P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
 
 The chain pass (`coverage::near_chain::plan_over`) stands aside with `Planned::OneRunsItWhole` when one machine
 whose memory ceiling covers the model — beside its processor — prices at or under every chain, that machine priced
@@ -6258,7 +6262,7 @@ the far check 54%, this node's layers 22%, the round trip 10%). On .324 the 70B 
 both ends (AU runs 42 of its 55 on its processor), which a cheaper guesser does not touch. The unbuilt drafter stage
 that remains is stage 4's gpt-oss half.
 
-**Stage 4's gpt-oss half: the loader reads it, 2026-12-02; its speed is NOT measured yet, so it is not pinned.** Prior
+**Stage 4's gpt-oss half: the loader reads it, 2026-12-02 (released in v0.3.326); not pinned (measured below).** Prior
 art: z-lab's `dflash.py` and the `gpt-oss-20b-DFlash` config, and the GGUF EntityDeletr converted from it (header read
 2026-12-02, 598,561,600 bytes Q5_K_M). The drafter has NO sinks and no windowed layers, whatever its target has: what it
 needs beyond the Qwen 3 drafters is attention biases on q, k, v and o (added inside the projection, before q/k norm)
@@ -7079,7 +7083,7 @@ cannot tell an earlier attempt's range from a second range of this one without t
    re-arming the hold — now bounded by (4) too once the coordinator is gone, and the dispatcher aborts the handler.
 
 #### #530 — A recurrent model's flow asks for more room than a tight split has, and fails instead of fitting it
-`P2` · perf-split · **NARROWED 2026-12-02: the rows half fixed (12-01); the states half BUILT (12-02, released in v0.3.325); its field check read 12-02: AU +2 processor layers as designed, 1 of 2 flows completed, the refusal now at the head's end** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
+`P2` · perf-split · **NARROWED 2026-12-02: the rows half fixed (12-01); the states half BUILT (12-02, released in v0.3.325); its field check read 12-02: AU +2 processor layers as designed, 1 of 2 flows completed, the refusal now at the head's end; the pace choice (a run keeps the faster of flow and loop) and the far flow step's out-of-memory refusal released in v0.3.326** · history: #529 (the hold that stops the repeats), `docs/plans/faster_than_local.md` § 17, `docs/plans/recurrent_flow.md` § "Stage 5 as measured"
 
 A flowing forward claims room for every row it keeps at each recurrent layer until the tree settles
 (`SsmState::bytes_a_flowing_forward_may_add`), plus the walk's state pair. Read off the 27B's header: a row is 80 KB a
