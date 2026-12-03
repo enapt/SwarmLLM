@@ -3429,11 +3429,13 @@ section.
   reported, and the chooser and the pass take only a sibling whose weights and cache fit it (`sibling_fits_beside`,
   `sibling_card_bytes`) — an 8 GB card's 7B at 8,192 reports 654 MB, under the 0.5B's 830, so nothing is fetched
   there. Tests `a_card_wants_a_sibling_only_within_the_room_its_worker_reported`,
-  `a_sibling_for_a_card_must_fit_the_room_its_worker_reported`. **Residual** (pre-release review, 12-03): a want recorded while a
-  card target reported room stays for `DRAFTER_WANTED_FOR`; if that worker later reports none (or is gone),
-  `card_room_for_a_sibling` reads `None`, which `fits_the_room` takes as a processor target's "any" — a sibling that
-  no longer fits may still be fetched (≤ 2 GiB of disk; the worker refuses it at attach, `NoRoom`). Fix: a card
-  worker's zero room is `Some(0)`, not `None`, at the fetch filter only.
+  `a_sibling_for_a_card_must_fit_the_room_its_worker_reported`. ✅ **The pre-release review's residual** (fixed
+  2026-12-03): a want recorded while a card target reported room stayed for `DRAFTER_WANTED_FOR`, and once that worker
+  reported none (or was gone) `card_room_for_a_sibling` read `None`, which `fits_the_room` takes as a processor
+  target's "any" — a sibling that no longer fit could be fetched (≤ 2 GiB of disk; refused at attach, `NoRoom`). The
+  download pass now reads `ModelProcessPool::room_a_fetched_sibling_must_fit`: a card worker's "none" and a gone
+  worker are `Some(0)`, "any" only off the card (`sibling_fits_beside(.., for_the_fetch)`); the reply's choice reads
+  as before. Test `a_fetched_sibling_must_fit_the_room_a_card_worker_reports_now`.
 - (b) ✅ **A sibling is fetched for a model served whole** (2026-12-03): `engine_drafter::beside_a_whole_model` records
   each target the processor serves whole (`ModelMgmt::siblings_wanted`, found or not), and the download pass answers
   it with `engine_drafter::sibling_to_acquire` — the model `sibling_beside` would pick were every likely one held
@@ -3448,16 +3450,22 @@ section.
   attach line (`sibling drafter (#541)`: `mb`, `budget_mb`, `one_conversation_mb`, `attached`) says which — here;
   a processor PEER's whole-model reply now says it in our log (`small sibling none (no room beside one
   conversation)`, `HowGuessed::sibling_drafter`, 2026-12-03), so the field's answer arrives with the next release.
-  Next: count those words across a day of hand-offs, then decide whether a short conversation should be enough.
-  **The card answers it first** (12-03, (a)): an 8 GB card's 7B — the commonest consumer pairing — is `NoRoom` at the
-  default 8,192 (176 MB short) and gains 1.41-1.63x on code where it fits. **Design under study**: the sibling takes
-  only room nobody is promised, and GIVES IT BACK when a prompt admission would otherwise be refused (detach, admit
-  again — as finished conversations already give theirs, `release_finished_conversations`); attached again at the
-  next lone reply it fits beside. The rule a block drafter keeps (one whole-context conversation) stays its own: a
-  block drafter is the file's, reloading it is not cheap. Open before building: whether every admission can detach
-  (`admit_this_prompt` takes `&SplitModel` at five sites), and what a request arriving mid-reply sees. Prior art:
-  PyTorch's caching allocator frees its cache and asks once more before an out-of-memory; vLLM switches speculation off
-  under load (`--speculative-disable-by-batch-size`); SGLang retracts requests to make room.
+  Next: count those words across a day of hand-offs.
+  **Built: a sibling LENDS its room** (2026-12-03, both devices, evidence § "A sibling lends its room"): it takes room
+  nobody is promised — beside what conversations hold and one of HALF the context (`SIBLING_LEAVES_CONTEXT_OVER`),
+  `SplitModel::sibling_beside` the one answer — and a refused admission takes it back (`admit_this_prompt`, the
+  choke point every writing admission of one model reaches, and `admit_prompt_up_front`; a peer's question counts it
+  and writes nothing), and so does a reply growing past its reserve (`claim_room_for_forward`, before its refusal
+  clears the cache — the reserve is a reply's first quantum); the next reply it fits beside attaches it again. A request arriving mid-reply waits: a reply
+  holds its model `&mut` to the end. A view cannot reach its root's sibling, so a lending root gives it back before a
+  view is made and keeps the whole-context rule while it serves runs of itself. A/B `SWARMLLM_SIBLING_LENDS=0`. An 8 GB
+  card's Coder-7B at the default 8,192 now attaches its 0.5B (830 MB beside 1,550 MB less 448). Prior art: Nightjar
+  (arXiv 2512.22420) takes the draft model off the card under load for the cache; PyTorch's caching allocator frees and
+  asks again; SGLang retracts requests. **Measured on the card** (12-03, evidence § "A sibling lends its room"): at
+  1,129 MB beside the 7B, lending attaches the 0.5B where the whole-context rule refused it — code 1.66-2.01×, a long
+  rewrite 1.41× — and both give-backs fired on a real node, every reply finished. **Left**: a short PROSE reply over a
+  long prompt read 22.3 against 18.4 ms a token with it — the sibling's pricing (`SiblingGuesses`, its probing) should
+  decline it there; measure over more prose replies before changing it.
 - (d) **The Mac and ARM processors**: measured on x86 only; the guess is the drafter's own decode step, so it
   goes wherever the target's does (`neon.rs` paths), but the ratio of a check to a step there is unmeasured.
 - (e) ✅ **The pool charges the sibling** (2026-12-03): the worker reports what its guessers keep in the machine's

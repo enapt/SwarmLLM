@@ -41,7 +41,6 @@ Each heading is the rule; the text under it is what to do. The evidence is in `d
 
 **`inference::executor::context_retry_ladder`** answers what context a card accepts: halve to a floor, serve the first size accepted. Never refuse a context a smaller one would fit.
 
-→ `docs/FUTURE_WORK_ARCHIVE.md` § "A context that does not fit is refused instead of shrunk"
 → `docs/invariants/inference.md` § "A context that will not fit"
 
 ## Cross-feature compile checks
@@ -184,7 +183,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it for the reply, never fails one; a drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`), held where `SplitModel::may_hold_a_sibling_drafter`, on its target's card (`SiblingJoinsCard`), its step's graph made at attach (`record_sibling_step`) (A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`).
+Each takes committed positions only; a failure stops it for the reply, never fails one; a head or block drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`) LENDS room (#541 (c)): `SplitModel::sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer, and a path refusing room calls `give_back_the_sibling` first (A/B `SWARMLLM_SIBLING_LENDS=0`).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 

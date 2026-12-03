@@ -16,13 +16,71 @@
 //! carried by `IpcGenerate::sibling_drafter`), loaded from its own parts by the
 //! worker (`model_worker::attach_sibling_drafter`) and attached here, which
 //! charges it to this model's conversation budget: its weights and its cache
-//! to [`SIBLING_MOST_POSITIONS`], only while one conversation of this model
-//! still fits beside them — the rule a block drafter is held to. Its cache is
-//! a store of its own, which the target's admission never reads: what it may
-//! hold is already charged. `model_worker::SiblingGuesses` asks it for guesses.
+//! to [`SIBLING_MOST_POSITIONS`]. Its cache is a store of its own, which the
+//! target's admission never reads: what it may hold is already charged.
+//! `model_worker::SiblingGuesses` asks it for guesses.
+//!
+//! **It LENDS room, it does not keep it** (#541 (c)). A block drafter is held
+//! to one conversation of the whole context beside it — it is the file's, and
+//! reloading it is not cheap. A sibling is a small model read from its own
+//! parts in a second, so it takes only room nobody is promised: beside the
+//! conversations held now and one of half the context
+//! ([`SIBLING_LEAVES_CONTEXT_OVER`]), and a prompt that would not fit beside it
+//! gets its room back ([`SplitModel::give_back_the_sibling`], asked by the
+//! worker's admission) — attached again at the next reply it fits beside. Held
+//! to the whole context, an 8 GB card's 7B — the commonest consumer pairing —
+//! never had one at the default 8,192 positions (176 MB short), and gave up
+//! 1.41-1.63x on code. A model serving runs of itself for a split keeps the
+//! whole-context rule ([`ConversationsHold::serving_runs`]): a view's
+//! admission cannot ask its root's sibling for the room. Prior art: Nightjar
+//! (arXiv 2512.22420) takes the draft model off the card under load to give
+//! its memory to the cache, where vLLM keeps a draft resident even with
+//! speculation off; PyTorch's caching allocator frees what it keeps and asks
+//! once more before an out-of-memory; SGLang retracts requests for room.
 
 use crate::inference::split::{KvCacheStore, SplitModel};
 use crate::types::ModelId;
+
+/// A lending sibling leaves room beside it for a conversation of its target's
+/// context over this (#541 (c)): 2, half — 4,096 of the default 8,192, where
+/// an 8 GB card's Coder-7B was measured guessing with its 0.5B at 1.41-1.63x
+/// on code (12-03). Longer prompts take the sibling's room back.
+pub(crate) const SIBLING_LEAVES_CONTEXT_OVER: usize = 2;
+
+/// What a whole model's conversations hold in the memory its caches live in
+/// when a sibling is offered (#541 (c)) — read off the worker's stores
+/// (`model_worker::conversations_hold`) after the reply's own admission, so its
+/// promise is in it. A REQUIRED argument of every room question a sibling is
+/// asked ([`SplitModel::sibling_beside`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConversationsHold {
+    /// The caches allocated there.
+    pub(crate) live: u64,
+    /// What admitted prompts were promised there and have not allocated yet.
+    pub(crate) promised: u64,
+    /// Saved prompts there, which an admission may evict.
+    pub(crate) cached: u64,
+    /// Does this model serve runs of itself for a split (views,
+    /// `split::view`)? A view's admission cannot ask its root's sibling for
+    /// room, so the root's sibling keeps the whole-context rule.
+    pub(crate) serving_runs: bool,
+}
+
+/// The room a sibling is weighed against beside its target, and what it must
+/// leave of it ([`SplitModel::sibling_beside`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SiblingBeside {
+    /// The conversation budget; `None` (unknown) refuses nothing.
+    budget: Option<u64>,
+    /// What the sibling must leave of it for conversations.
+    keeps: u64,
+}
+
+impl SiblingBeside {
+    fn fits(self, takes: u64) -> bool {
+        super::block_drafter::fits_beside_one_conversation(self.budget, takes, self.keeps)
+    }
+}
 
 /// The most positions a sibling drafter's cache is charged for, and so the
 /// longest conversation it guesses in (`model_worker::SiblingGuesses` stops
@@ -65,7 +123,8 @@ pub(crate) enum SiblingAttach {
     /// Not a whole model run on the processor alone, or one whose family
     /// guesses with its own head or block drafter.
     NotThisModel,
-    /// It would not leave one conversation of the target room.
+    /// It would not leave the target the room [`SplitModel::sibling_beside`]
+    /// says it must.
     NoRoom,
 }
 
@@ -116,21 +175,100 @@ impl SplitModel {
             .map_or(0, |s| s.takes)
     }
 
-    /// The room a sibling drafter would have beside this model on its card:
-    /// what the conversation budget keeps, any sibling's charge given back,
-    /// once one conversation of the whole context fits — the rule
-    /// [`Self::attach_sibling_drafter`] holds a sibling to. Reported to the
-    /// daemon (`WorkerMsg::CardBeside`), whose download pass fetches a sibling
-    /// for a card only within it (#541 (a)): an 8 GB card's 7B at 8,192 has
-    /// none, and a copy fetched for it would never load. 0 off a card, where
-    /// no sibling may sit, and where the budget is unknown.
+    /// The room a sibling drafter would have beside this model on its card
+    /// with no conversation held: what the conversation budget keeps, any
+    /// sibling's charge given back, past what [`Self::sibling_beside`] keeps
+    /// for conversations. Reported to the daemon (`WorkerMsg::CardBeside`),
+    /// whose download pass fetches a sibling for a card only within it
+    /// (#541 (a)): a copy fetched past it would never load. 0 off a card,
+    /// where no sibling may sit, and where the budget is unknown.
     pub(crate) fn sibling_room_on_the_card(&self) -> u64 {
         if !self.device.is_cuda() || !self.may_hold_a_sibling_drafter() {
             return 0;
         }
-        let one_conversation = self.kv_growth.bytes_for(self.max_seq_len);
         self.budget_without_the_sibling()
-            .map_or(0, |b| b.saturating_sub(one_conversation))
+            .map_or(0, |b| b.saturating_sub(self.sibling_keeps_at_least(false)))
+    }
+
+    /// What a sibling must leave this model's conversations at the least:
+    /// one of half the context where it lends ([`SIBLING_LEAVES_CONTEXT_OVER`]),
+    /// one of the whole context where it may not — the model serves runs of
+    /// itself, or `SWARMLLM_SIBLING_LENDS=0`.
+    fn sibling_keeps_at_least(&self, serving_runs: bool) -> u64 {
+        let positions = if sibling_lends(serving_runs) {
+            self.max_seq_len / SIBLING_LEAVES_CONTEXT_OVER
+        } else {
+            self.max_seq_len
+        };
+        self.kv_growth.bytes_for(positions)
+    }
+
+    /// The room a sibling is weighed against beside this model, and what it
+    /// must leave of it (#541 (c)) — the ONE answer both room questions
+    /// ([`Self::room_for_a_sibling_drafter`] before the load,
+    /// [`Self::attach_sibling_drafter`] after) are handed, asked once before
+    /// the load, with no sibling attached (`model_worker::sibling_attached`
+    /// lets the one before go first): read after the load, the card's free
+    /// memory would count the sibling's own weights against it.
+    ///
+    /// Lending, it is weighed against the budget as the device can honour it
+    /// NOW (`kv_budget_now`: a tenant that came after the load is seen) and
+    /// leaves what conversations hold — allocated or promised — or one of half
+    /// the context, whichever is more. Not lending, it is held to one
+    /// conversation of the whole context beside it, as before.
+    pub(crate) fn sibling_beside(&self, holds: ConversationsHold) -> SiblingBeside {
+        let at_least = self.sibling_keeps_at_least(holds.serving_runs);
+        if !sibling_lends(holds.serving_runs) {
+            return SiblingBeside {
+                budget: self.budget_without_the_sibling(),
+                keeps: at_least,
+            };
+        }
+        // With a sibling still attached this is short by its charge (the card's
+        // reading cannot give back what it holds): conservative, never more.
+        let (budget, _) = self.kv_budget_now(self.kv_home(), holds.live, holds.cached);
+        SiblingBeside {
+            budget,
+            keeps: at_least.max(holds.live.saturating_add(holds.promised)),
+        }
+    }
+
+    /// Does the attached sibling leave one conversation of the whole context
+    /// beside it? `true` with none attached. A sibling that lends does not, and
+    /// gives its room back before a view of this model is made
+    /// (`model_worker::serve_from_a_loaded_copy`): the view's budget is a copy
+    /// of this one, taken once, and its admission cannot ask for the room.
+    pub(crate) fn sibling_leaves_the_whole_context(&self) -> bool {
+        self.sibling_drafter.as_ref().is_none_or(|s| {
+            super::block_drafter::fits_beside_one_conversation(
+                self.budget_without_the_sibling(),
+                s.takes,
+                self.kv_growth.bytes_for(self.max_seq_len),
+            )
+        })
+    }
+
+    /// The room the attached sibling holds in `home` and would give back
+    /// ([`Self::give_back_the_sibling`]) — what a peer's question counts as
+    /// free (`model_worker::admit_prompt_in`, `Admitting::OnlyWeigh`). It sits
+    /// where its target's caches do.
+    pub(crate) fn room_the_sibling_lends_in(&self, home: super::kv_cache::KvHome) -> u64 {
+        match &self.sibling_drafter {
+            Some(s) if home == self.kv_home() => s.takes,
+            _ => 0,
+        }
+    }
+
+    /// Give the attached sibling's room back to this model's conversations
+    /// (#541 (c)): asked by an admission that refused a prompt
+    /// (`model_worker::admit_this_prompt`), which then weighs it again. The
+    /// bytes given back, `None` where no sibling was attached. The next reply
+    /// it fits beside attaches it again (`model_worker::sibling_attached`).
+    pub(crate) fn give_back_the_sibling(&mut self) -> Option<u64> {
+        let takes = self.sibling_drafter.as_ref()?.takes;
+        self.detach_sibling_drafter();
+        self.note_sibling_state(swarmllm_types::SiblingState::NoRoom);
+        Some(takes)
     }
 
     /// The sibling beside this model, or why there is none, as the last
@@ -168,30 +306,31 @@ impl SplitModel {
         self.sibling_drafter.as_deref_mut()
     }
 
-    /// Would a drafter whose weights are `weight_bytes` leave one conversation
-    /// of this model room — asked before it is loaded, so one that cannot
-    /// stay is never read into memory. Its cache is added once it is loaded
+    /// Would a drafter whose weights are `weight_bytes` leave this model the
+    /// room `beside` says — asked before it is loaded, so one that cannot stay
+    /// is never read into memory. Its cache is added once it is loaded
     /// ([`Self::attach_sibling_drafter`]).
-    pub(crate) fn room_for_a_sibling_drafter(&self, weight_bytes: u64) -> bool {
-        let one_conversation = self.kv_growth.bytes_for(self.max_seq_len);
-        super::block_drafter::fits_beside_one_conversation(
-            self.budget_without_the_sibling(),
-            weight_bytes,
-            one_conversation,
-        )
+    pub(crate) fn room_for_a_sibling_drafter(
+        &self,
+        weight_bytes: u64,
+        beside: SiblingBeside,
+    ) -> bool {
+        beside.fits(weight_bytes)
     }
 
     /// Attach `drafter`, loaded from `model_id`'s own parts (`weight_bytes` of
     /// them), in place of any sibling attached before: charged its weights and
     /// its cache to [`SIBLING_MOST_POSITIONS`] against this model's conversation
-    /// budget, only while one conversation of this model still fits beside it.
-    /// Refused, the drafter is dropped and nothing is charged.
+    /// budget, only while it leaves the room `beside` says (asked before the
+    /// load, [`Self::sibling_beside`]). Refused, the drafter is dropped and
+    /// nothing is charged.
     pub(crate) fn attach_sibling_drafter(
         &mut self,
         drafter: SplitModel,
         model_id: ModelId,
         reads: u32,
         weight_bytes: u64,
+        beside: SiblingBeside,
     ) -> SiblingAttach {
         // Beside a whole model on one device, on that device: a sibling the
         // loader placed elsewhere — a card's limit short of its layers — is
@@ -201,15 +340,13 @@ impl SplitModel {
         }
         let takes =
             weight_bytes.saturating_add(drafter.kv_growth.bytes_for(SIBLING_MOST_POSITIONS));
-        let one_conversation = self.kv_growth.bytes_for(self.max_seq_len);
-        let budget = self.budget_without_the_sibling();
-        let fits =
-            super::block_drafter::fits_beside_one_conversation(budget, takes, one_conversation);
+        let fits = beside.fits(takes);
         tracing::info!(
             drafter = %model_id,
             mb = takes >> 20,
-            budget_mb = ?budget.map(|b| b >> 20),
-            one_conversation_mb = one_conversation >> 20,
+            budget_mb = ?beside.budget.map(|b| b >> 20),
+            keeps_mb = beside.keeps >> 20,
+            one_conversation_mb = self.kv_growth.bytes_for(self.max_seq_len) >> 20,
             attached = fits,
             "sibling drafter (#541)"
         );
@@ -303,6 +440,18 @@ impl Drop for SiblingJoinsCard {
 /// The card a sibling's load runs on while [`SiblingJoinsCard`] is held.
 pub(super) fn card_a_sibling_joins() -> Option<candle_core::Device> {
     sibling_joins_slot().clone()
+}
+
+/// Does a sibling lend its room (#541 (c))? Not beside a model serving runs of
+/// itself ([`ConversationsHold::serving_runs`]), nor under
+/// `SWARMLLM_SIBLING_LENDS=0` — held to one conversation of the whole context
+/// beside it, as before, for A/B inside one binary (read once).
+fn sibling_lends(serving_runs: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !serving_runs
+        && *ON.get_or_init(|| {
+            std::env::var("SWARMLLM_SIBLING_LENDS").map_or(true, |v| v.trim() != "0")
+        })
 }
 
 /// `SWARMLLM_SIBLING_ON_CARD=0`: a whole model on a card guesses without a

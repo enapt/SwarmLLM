@@ -11104,8 +11104,9 @@ line made the arms write different replies; `stream_bench.py` now says so when i
   `warm_check_widths` and `record_step_shapes_ahead` only if it could not be) — it sits inside its target, outside
   the worker's `models`, so nothing else records it.
 - The drafter is charged its weights and its cache to `SIBLING_MOST_POSITIONS` against the target's conversation
-  budget, only while one conversation of the target still fits — and its weights are weighed BEFORE it is read in
-  (`room_for_a_sibling_drafter`).
+  budget, only where it leaves the room `SplitModel::sibling_beside` says — and its weights are weighed BEFORE it is
+  read in (`room_for_a_sibling_drafter`). It LENDS that room (#541 (c), § "A sibling lends its room" below): every
+  admission that writes takes it back when a prompt needs it, and a view is made only after.
 - Its cache is a store of its own, renewed each reply (`SiblingDrafter::start_a_reply`).
 - A node without one fetches it: `beside_a_whole_model` records each target the processor serves whole
   (`siblings_wanted`), and the download pass fetches what `sibling_beside` would pick were every likely model held
@@ -11185,6 +11186,52 @@ as the worker charges it (`ModelProcessPool::sibling_card_bytes`: parts plus cac
 the header) — the want is never recorded for a card with no room, or the 8 GB card above would fetch a copy it
 refuses. Prior art: llama.cpp's `--fit` counts the draft model against the target's own devices first
 (`common/fit.cpp`, `common_fit_extra_model`).
+
+**A sibling lends its room (2026-12-03, #541 (c)).** Held to one conversation of the whole context beside it — a
+block drafter's rule — the 8 GB card's 7B above, the commonest consumer pairing, never had its 0.5B at the default
+8,192 positions, 176 MB short. A block drafter is the file's and reloading it is not cheap; a sibling is a small model
+read from its own parts in about a second, so it takes only room nobody is promised and gives it back when a prompt
+needs it. `SplitModel::sibling_beside` is the one room answer, asked once before the load with no sibling attached (read
+after it, the card's free memory would count the sibling's own weights against it): the budget as the device honours
+it NOW (`kv_budget_now`), less what conversations hold (allocated or promised — read after the reply's own admission,
+`model_worker::conversations_hold`) or one conversation of half the context (`SIBLING_LEAVES_CONTEXT_OVER`: 4,096 of
+8,192, where the card table above was measured), whichever is more. A prompt refused beside it gets the room back
+(`SplitModel::give_back_the_sibling`) where the room closes the gap — in `admit_this_prompt`, which every writing
+admission of one model goes through (both generate paths, a forward's, a draft's, a flow's), and in
+`admit_prompt_up_front`, whose forwards never admit themselves again; a peer's question counts the lent room and
+writes nothing (`room_the_sibling_lends_in`, added to the budget: it is not in `live`). **A reply growing past its
+reserve takes it back too**: admission reserves a reply's first quantum only, and the rest is claimed mid-reply by
+`SplitModel::claim_room_for_forward` — which gives the lent room back before it refuses, because its refusal CLEARS
+the conversation's cache (the review of the design, 12-03: "a relaxed rule must reserve the reply's whole length at
+admission first" — this answers it without reserving room a reply may never use). The sibling's guesses stop for the
+reply (`sibling_drafter_mut` answers none, `SiblingGuesses::stop`). The next reply it fits beside attaches it again. **A view is the one place it cannot reach**: a view's budget is a copy of its root's, taken once
+(`split::view`), and its admission cannot ask the root's sibling for room — so a root lending room gives it back
+before a view of it is made (`serve_from_a_loaded_copy`), and while it serves runs of itself its sibling keeps the
+whole-context rule (`ConversationsHold::serving_runs`). The state after a give-back is `NoRoom` (no new
+`SiblingState` variant: it crosses the wire). The fetch filter reads the same rule (`sibling_room_on_the_card`: the
+room past half the context). A/B `SWARMLLM_SIBLING_LENDS=0`. Tests:
+`a_sibling_lends_the_room_beside_half_the_context`, `a_prompt_needing_the_room_a_sibling_lends_gets_it_back`,
+`a_prompt_admitted_up_front_takes_back_the_room_a_sibling_lends`,
+`a_view_of_a_model_lending_room_to_a_sibling_copies_the_whole_budget`. Prior art: Nightjar (arXiv 2512.22420) takes the
+draft model off the card under load to give its memory to the KV cache, and notes vLLM keeps a draft resident even with
+speculation off; PyTorch's caching allocator frees what it keeps and asks once more before an out-of-memory; SGLang
+retracts requests to make room. Test of the mid-reply path:
+`a_reply_growing_past_its_reserve_takes_back_the_room_a_sibling_lends` (`split/tests/gemma2.rs`); each of the three
+give-back tests goes red with its give-back switched off.
+
+**Measured on the card (2026-12-03 15:43-15:53Z).** RTX 3070 Laptop 8 GB under WSL2, Qwen2.5-Coder-7B Q4_K_M with
+Coder-0.5B Q8_0 at the default 8,192, live node stopped, one binary, the other arm `SWARMLLM_SIBLING_LENDS=0`; the card
+held by a ballast at 6,550 MiB free (the user's other programs; 786 MiB in use at rest), `~/swarmllm-gate/e2e541c/`
+`run541d.sh`. The attach saw 1,129 MB: lending (keeps 224 MB) attached the 734 MB sibling, the whole-context rule (keeps
+448) refused it. Per token, read by the node: two code questions 9.6 / 8.5 ms against 15.9 / 17.1 (**1.66× / 2.01×**), a
+3,907-token file rewritten in 1,544 tokens 9.2 against 13.0 (**1.41×**); a 97-token prose summary of a 5,027-token
+file 22.3 against 18.4 — a short prose reply the sibling's pricing has yet to decline. At 6,450 MiB free both
+give-backs fired (`run541e.sh`, `run541f.sh`): a 6,549-token prompt took the room back at admission (734 MB) and was
+answered; the next short reply attached the sibling again; a 4,608-token prompt's 1,800-token rewrite took it back at
+position 5,637 and finished coherent, 9.8 against 13.9 ms a token (1.42×, the sibling's share before). Each reply
+agrees with the other arm's until a near-tie flip between check widths (`(c * fp + pp)` against `(c * fp) + pp`, ~550
+tokens in, before the give-back) — judged against llama.cpp, never by bytes.
+
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 
 **What it replaced.** Nothing: a worker serving a split's segment sat idle between forwards, and the card's own

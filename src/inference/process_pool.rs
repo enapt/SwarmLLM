@@ -7566,10 +7566,11 @@ impl ModelProcessPool {
 
     /// The room `target`'s live worker reported for a small sibling drafter
     /// beside it on the card (`WorkerMsg::CardBeside`, #541 (a)), in bytes:
-    /// what its conversation budget keeps once one conversation of the whole
-    /// context fits. `None` with no live worker, no card in play, a model not
-    /// whole on the card, or no room — and then the download pass fetches no
-    /// sibling for the card: a copy nothing can hold is never fetched.
+    /// what its conversation budget keeps past what a sibling must leave
+    /// conversations (`SplitModel::sibling_room_on_the_card`). `None` with no
+    /// live worker, no card in play, a model not whole on the card, or no
+    /// room — read by the reply's choice, where `None` is "any": a processor
+    /// target. The download pass reads [`Self::room_a_fetched_sibling_must_fit`].
     pub(crate) fn card_room_for_a_sibling(&self, target: &ModelId) -> Option<u64> {
         if !self.card_in_play() {
             return None;
@@ -7583,6 +7584,34 @@ impl ModelProcessPool {
             .sibling_room_mb
             .load(Ordering::Acquire);
         (room_mb > 0).then(|| room_mb.saturating_mul(1024 * 1024))
+    }
+
+    /// The room a sibling the download pass FETCHES for `target` must fit
+    /// (#541 (a), `engine_drafter::sibling_to_acquire`), in bytes: what its
+    /// live worker whole on the card reports, `Some(0)` where it reports none —
+    /// and `Some(0)` with no live worker, whose placement is not known here.
+    /// `None` (any sibling) only off the card: no card in play, or a worker
+    /// placed on the processor. Read as [`Self::card_room_for_a_sibling`]
+    /// reads, a want recorded while a card's worker had room stayed for
+    /// `DRAFTER_WANTED_FOR`, and once that worker reported none, or was gone,
+    /// its `None` read as "any" and fetched a sibling the worker then refused
+    /// (`NoRoom`, up to 2 GiB of disk; the pre-release review, 12-03). A want
+    /// for a processor target is fetched while its worker runs — the pass is
+    /// woken as the want is recorded.
+    pub(crate) fn room_a_fetched_sibling_must_fit(&self, target: &ModelId) -> Option<u64> {
+        if !self.card_in_play() {
+            return None;
+        }
+        let on_the_card = self
+            .workers
+            .get(target)
+            .filter(|h| !h.dead.load(Ordering::Acquire))
+            .map(|h| !h.short_of_the_card());
+        match on_the_card {
+            Some(false) => None,
+            Some(true) => Some(self.card_room_for_a_sibling(target).unwrap_or(0)),
+            None => Some(0),
+        }
     }
 
     /// What a sibling drafter `model` would take of a card's conversation
@@ -23556,6 +23585,59 @@ mod tests {
         p.charge_what_its_guessers_hold(&model, &replaced);
         assert_eq!(p.vram_committed_mb(), 4_732 + 227);
         assert_eq!(replaced.charged_mb.load(Ordering::Acquire), 0);
+    }
+
+    /// **The download pass fetches a card's sibling only into room its worker
+    /// reports** (#541 (a), the pre-release review's residual): where the
+    /// reply's choice reads a card worker's "none", or a gone worker, as a
+    /// processor target's "any", the fetch reads them as no room — a want
+    /// recorded while the card had room fetched a sibling its worker then
+    /// refused. Off the card — no card in play, a worker placed on the
+    /// processor — any.
+    #[tokio::test]
+    async fn a_fetched_sibling_must_fit_the_room_a_card_worker_reports_now() {
+        const MIB: u64 = 1024 * 1024;
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-sibling-fetch"));
+        let target = ModelId("coder-7b".into());
+        assert_eq!(
+            p.room_a_fetched_sibling_must_fit(&target),
+            None,
+            "no card in play"
+        );
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        assert_eq!(
+            p.room_a_fetched_sibling_must_fit(&target),
+            Some(0),
+            "no worker"
+        );
+        let card = fake_worker_handle_on(false, None, false).await;
+        p.workers.insert(target.clone(), card.clone());
+        card.card_beside.note_sibling_room(900 * MIB);
+        assert_eq!(p.room_a_fetched_sibling_must_fit(&target), Some(900 * MIB));
+        card.card_beside.note_sibling_room(0);
+        assert_eq!(
+            p.card_room_for_a_sibling(&target),
+            None,
+            "the reply's choice: any"
+        );
+        assert_eq!(
+            p.room_a_fetched_sibling_must_fit(&target),
+            Some(0),
+            "the fetch: no room"
+        );
+        card.dead.store(true, Ordering::Release);
+        assert_eq!(
+            p.room_a_fetched_sibling_must_fit(&target),
+            Some(0),
+            "a dead worker"
+        );
+        let processor = fake_worker_handle_on(false, Some(CpuReason::Configured), true).await;
+        p.workers.insert(target.clone(), processor);
+        assert_eq!(
+            p.room_a_fetched_sibling_must_fit(&target),
+            None,
+            "on the processor"
+        );
     }
 
     /// A card's whole model reports the room a sibling drafter would have

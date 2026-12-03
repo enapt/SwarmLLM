@@ -689,6 +689,24 @@ pub(crate) fn windowed_model_with_budget(
     model
 }
 
+/// [`windowed_model_with_budget`] made a WHOLE model — every layer, the final
+/// norm and an output head of 32 tokens — so a sibling drafter may join it
+/// (`SplitModel::may_hold_a_sibling_drafter`). For #541 (c)'s tests.
+pub(crate) fn whole_windowed_model_with_budget(
+    context: usize,
+    windows: &[Option<usize>],
+    growth: crate::inference::split::kv_budget::KvGrowth,
+    budget: u64,
+) -> SplitModel {
+    let mut model = windowed_model_with_budget(context, windows, growth, budget);
+    model.total_layers = windows.len();
+    model.layer_end = windows.len();
+    model.norm = Some(make_rms_norm_dim(256, &Device::Cpu));
+    model.output = Some(make_qmatmul(256, 32, &Device::Cpu));
+    assert!(model.may_hold_a_sibling_drafter(), "fixture: a whole model");
+    model
+}
+
 /// The geometry a coordinator learns from Gemma 4 12B's header
 /// (`gguf_meta`'s `gemma4_12b`, the real file's attention keys), its cache
 /// layout included — for a pricing test outside `split`.
@@ -960,4 +978,94 @@ fn the_query_scale_reaches_the_batched_path_too() {
         let diff = max_abs_diff(got, want);
         assert!(diff < 1e-4, "request {name}: batched differs by {diff}");
     }
+}
+
+/// **A reply growing past what its admission reserved takes back the room a
+/// sibling drafter lends** (#541 (c), `SplitModel::claim_room_for_forward`):
+/// admission reserves a reply's first quantum only, and the rest is claimed
+/// mid-reply — where a refusal CLEARS the conversation's cache. The budget here
+/// holds the prompt's quantum and half the next one beside the sibling, so the
+/// decode step crossing 512 positions fits only in the room it lends: the step
+/// goes on and the sibling is gone. Control: the same budget with no sibling to
+/// give anything back refuses that step.
+#[test]
+fn a_reply_growing_past_its_reserve_takes_back_the_room_a_sibling_lends() {
+    use crate::inference::split::kv_budget::KvGrowth;
+    use crate::inference::split::{ConversationsHold, SiblingAttach, SIBLING_MOST_POSITIONS};
+    let a = Tensor::randn(0f32, 1.0, (1, 600, 256), &Device::Cpu).unwrap();
+    // Positions `from..to`: the prompt's first 500 read in 64-position pieces,
+    // then one position a step — `false` at the first forward refused.
+    let runs = |model: &mut SplitModel, kv: &KvCacheStore, from: usize, to: usize| {
+        let mut pos = from;
+        while pos < to {
+            let len = if pos < 500 { 64.min(500 - pos) } else { 1 };
+            if model
+                .forward(&a.narrow(1, pos, len).unwrap(), pos, kv, "r")
+                .is_err()
+            {
+                return false;
+            }
+            pos += len;
+        }
+        true
+    };
+    let store = || KvCacheStore::new(std::time::Duration::from_secs(600));
+    // What the store really allocates: one quantum for the prompt, a second
+    // past 512 positions.
+    let held = |positions: usize| {
+        let mut model =
+            windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), u64::MAX / 4);
+        let kv = store();
+        assert!(runs(&mut model, &kv, 0, positions));
+        kv.occupancy().allocated_bytes
+    };
+    let (one, two) = (held(500), held(600));
+    assert!(two > one, "fixture: past 512 positions the cache grows");
+    let growth = two - one;
+    let sibling_weights = growth;
+    let takes = sibling_weights + KvGrowth::flat(1).bytes_for(SIBLING_MOST_POSITIONS);
+    let beside = one + growth / 2;
+
+    let mut model =
+        whole_windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), takes + beside);
+    let drafter = windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), 0);
+    let room = model.sibling_beside(ConversationsHold::default());
+    assert_eq!(
+        model.attach_sibling_drafter(
+            drafter,
+            crate::types::ModelId("sibling".into()),
+            u32::MAX,
+            sibling_weights,
+            room,
+        ),
+        SiblingAttach::Attached
+    );
+    let kv = store();
+    assert!(
+        runs(&mut model, &kv, 0, 500),
+        "the prompt fits beside the sibling"
+    );
+    assert!(model.sibling_drafter_id().is_some());
+    assert!(
+        runs(&mut model, &kv, 500, 600),
+        "the reply grows into the room it lent"
+    );
+    assert!(
+        model.sibling_drafter_id().is_none(),
+        "the sibling gave its room back"
+    );
+    assert_eq!(
+        kv.occupancy().allocated_bytes,
+        two,
+        "the conversation kept, grown"
+    );
+
+    let mut alone =
+        whole_windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), beside);
+    let kv = store();
+    assert!(runs(&mut alone, &kv, 0, 500));
+    assert!(
+        !runs(&mut alone, &kv, 500, 600),
+        "control: nothing to give back, refused"
+    );
 }

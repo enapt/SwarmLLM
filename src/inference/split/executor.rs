@@ -2081,7 +2081,7 @@ impl SplitModel {
     /// way until the claim moved out (2026-11-23).
     #[allow(clippy::too_many_arguments)]
     fn claim_room_for_forward(
-        &self,
+        &mut self,
         kv_cache_store: &KvCacheStore,
         cache_key: &str,
         request_id: &str,
@@ -2176,6 +2176,28 @@ impl SplitModel {
                 }
                 if leasable && fresh && claimed.is_ok() {
                     kv_cache_store.lease_flow_budget(home, flowing, budget);
+                }
+                // A reply growing past what its admission reserved takes back
+                // the room a sibling drafter lends (#541 (c)) before it is
+                // refused — and before the refusal below clears its cache. The
+                // admission reserves a reply's first quantum only, so a long
+                // reply claims the rest here, mid-reply; the sibling's guesses
+                // stop with it (`sibling_drafter_mut` answers none).
+                if claimed.is_err() && self.room_the_sibling_lends_in(home) > 0 {
+                    let given_back = self.give_back_the_sibling().unwrap_or(0);
+                    tracing::info!(
+                        request_id,
+                        total_seq,
+                        given_back_mb = given_back >> 20,
+                        "sibling drafter gave its room back to a reply that grew past it; \
+                         claiming again (#541 (c))"
+                    );
+                    let occ = kv_cache_store.occupancy();
+                    budget = self
+                        .kv_budget_now(home, occ.allocated_in(home), occ.external_in(home))
+                        .0
+                        .unwrap_or(load_time_budget.saturating_add(given_back));
+                    claimed = kv_cache_store.claim_room(home, budget, claim, request_id);
                 }
                 if let Err(refused) = claimed {
                     let in_use = refused.in_use_bytes;

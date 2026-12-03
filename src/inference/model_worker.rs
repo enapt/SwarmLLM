@@ -1056,7 +1056,7 @@ fn serve_from_a_loaded_copy(
 ) -> Result<bool, SwarmError> {
     use crate::inference::split::view::{serves_inside, MOST_VIEWS_A_COPY};
     let (layer_start, layer_end, _, _) = key;
-    let Some((root, view)) = models
+    let Some((root, mut view)) = models
         .iter()
         .filter(|((ls, le, tr, ts), m)| {
             *tr == 0
@@ -1068,6 +1068,27 @@ fn serve_from_a_loaded_copy(
     else {
         return Ok(false);
     };
+    // A view's budget is a copy of its root's, taken once, and its admission
+    // cannot ask the root's sibling for room: a sibling lending room (#541
+    // (c)) gives it back first, so the view copies the whole budget, and the
+    // root keeps the whole-context rule while it serves runs of itself
+    // (`ConversationsHold::serving_runs`).
+    if let Some(root_model) = models.get_mut(&(root.0, root.1, 0, 1)) {
+        if !root_model.sibling_leaves_the_whole_context() {
+            if let Some(given_back) = root_model.give_back_the_sibling() {
+                tracing::info!(
+                    model = %model_id,
+                    given_back_mb = given_back >> 20,
+                    run = format!("[{layer_start}..{layer_end})"),
+                    "sibling drafter gave its room back: this model now serves a run of \
+                     itself for a split (#541 (c))"
+                );
+                if let Some(again) = root_model.view_of(layer_start, layer_end) {
+                    view = again;
+                }
+            }
+        }
+    }
     // The copy's views, least recently used first; one not in use gives way —
     // in use being a conversation that holds it AND used it lately
     // (`VIEW_BUSY_FOR`). Its caches stay, keyed by its range.
@@ -4924,8 +4945,9 @@ fn attach_sibling_drafter(
     model: &mut SplitModel,
     data_dir: &std::path::Path,
     ask: Option<&crate::inference::worker_ipc::SiblingDrafterAsk>,
+    holds: crate::inference::split::ConversationsHold,
 ) -> crate::types::SiblingState {
-    let state = sibling_attached(model, data_dir, ask);
+    let state = sibling_attached(model, data_dir, ask, holds);
     model.note_sibling_state(state);
     if state == crate::types::SiblingState::Attached {
         if let Some(sibling) = model.sibling_drafter_mut() {
@@ -4933,6 +4955,34 @@ fn attach_sibling_drafter(
         }
     }
     state
+}
+
+/// What `model`'s conversations hold in the memory its caches live in, for the
+/// sibling's room question (#541 (c), `split::ConversationsHold`): read after
+/// the reply's own admission, so its promise is counted. `serving_runs`: does
+/// the worker hold a view of this model (`serve_from_a_loaded_copy`)?
+fn conversations_hold(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    serving_runs: bool,
+) -> crate::inference::split::ConversationsHold {
+    let home = model.kv_home();
+    crate::inference::split::ConversationsHold {
+        live: kv_store.occupancy().allocated_in(home),
+        promised: kv_store.outstanding_admission_bytes(home),
+        cached: prefix_cache.bytes_on(home) as u64,
+        serving_runs,
+    }
+}
+
+/// Does this worker serve runs of the model loaded at `range` for a split
+/// (`split::view`, #449)?
+fn serves_runs_of(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    range: (usize, usize),
+) -> bool {
+    models.values().any(|m| m.viewed_from() == Some(range))
 }
 
 /// Record the one shape a sibling drafter runs on a card, a single position
@@ -4989,6 +5039,7 @@ fn sibling_attached(
     model: &mut SplitModel,
     data_dir: &std::path::Path,
     ask: Option<&crate::inference::worker_ipc::SiblingDrafterAsk>,
+    holds: crate::inference::split::ConversationsHold,
 ) -> crate::types::SiblingState {
     use crate::types::SiblingState;
     if !model.may_hold_a_sibling_drafter() {
@@ -5002,6 +5053,10 @@ fn sibling_attached(
     if model.sibling_drafter_id() == Some(&ask.model_id) {
         return SiblingState::Attached;
     }
+    // Another sibling goes first, so the room is read with none attached: the
+    // card's free memory cannot count back what one still holds (#541 (c)).
+    model.detach_sibling_drafter();
+    let beside = model.sibling_beside(holds);
     let loaded = (|| -> Result<Option<(SplitModel, u64)>, SwarmError> {
         use crate::model::manifest::ModelManifestExt;
         let dir = crate::model::shard::model_dir(data_dir, &ask.model_id.0);
@@ -5016,12 +5071,13 @@ fn sibling_attached(
             .filter_map(|(_, path)| std::fs::metadata(path).ok())
             .map(|m| m.len())
             .sum();
-        if !model.room_for_a_sibling_drafter(weight_bytes) {
+        if !model.room_for_a_sibling_drafter(weight_bytes, beside) {
             tracing::info!(
                 drafter = %ask.model_id,
                 mb = weight_bytes >> 20,
-                "sibling drafter not loaded: it would not leave one conversation of this \
-                 model room (#541)"
+                beside = ?beside,
+                "sibling drafter not loaded: it would not leave this model's conversations \
+                 room (#541)"
             );
             return Ok(None);
         }
@@ -5050,6 +5106,7 @@ fn sibling_attached(
                 ask.model_id.clone(),
                 ask.reads,
                 weight_bytes,
+                beside,
             ) {
                 crate::inference::split::SiblingAttach::Attached => SiblingState::Attached,
                 crate::inference::split::SiblingAttach::NotThisModel => {
@@ -5160,9 +5217,12 @@ impl SiblingGuesses {
         sampling: &crate::types::SamplingParams,
         history: &[u32],
     ) -> Result<Vec<u32>, SwarmError> {
-        let drafter = model
-            .sibling_drafter_mut()
-            .ok_or_else(|| SwarmError::Internal("sibling drafter: none attached".into()))?;
+        let drafter = model.sibling_drafter_mut().ok_or_else(|| {
+            SwarmError::Internal(
+                "sibling drafter: none attached — its room went to a conversation (#541 (c))"
+                    .into(),
+            )
+        })?;
         if ctx.len().saturating_add(gamma) > crate::inference::split::SIBLING_MOST_POSITIONS {
             return Err(SwarmError::Inference(format!(
                 "the conversation is past the {} positions the drafter's cache was charged for",
@@ -9676,7 +9736,7 @@ fn width_handed_to_the_caches(
 /// layer's cache at once where that is wider than this worker's own chunk
 /// ([`width_handed_to_the_caches`]); 0 where it is not.
 fn ensure_room_for_prompt(
-    model: &SplitModel,
+    model: &mut SplitModel,
     kv_store: &KvCacheStore,
     prefix_cache: &PrefixCache,
     request_id: &str,
@@ -9699,8 +9759,13 @@ fn ensure_room_for_prompt(
 /// [`ensure_room_for_prompt`], keeping why a refusal was made — for the two
 /// generate admissions, which tell the daemon the room a prompt too long for
 /// this placement wanted ([`tell_the_room_a_prompt_wanted`], #454).
+///
+/// A prompt refused while a sibling drafter lends its room is weighed again
+/// with the room given back (#541 (c), `SplitModel::give_back_the_sibling`):
+/// every admission that writes reaches a model through here, so none can keep
+/// a sibling a prompt needs the room of.
 fn admit_this_prompt(
-    model: &SplitModel,
+    model: &mut SplitModel,
     kv_store: &KvCacheStore,
     prefix_cache: &PrefixCache,
     request_id: &str,
@@ -9708,19 +9773,42 @@ fn admit_this_prompt(
     reply_positions: usize,
     forward_width: usize,
 ) -> Result<(), PromptRefusal> {
-    let width = model.layer_end.saturating_sub(model.layer_start) as u32;
-    admit_prompt_over(
-        &[(model, width)],
-        KvGrowth::default(),
-        kv_store,
-        prefix_cache,
+    let admit = |model: &SplitModel| {
+        let width = model.layer_end.saturating_sub(model.layer_start) as u32;
+        admit_prompt_over(
+            &[(model, width)],
+            KvGrowth::default(),
+            kv_store,
+            prefix_cache,
+            request_id,
+            prompt_tokens,
+            reply_positions,
+            forward_width,
+            Admitting::Record,
+        )
+        .map(|_| ())
+    };
+    let refused = match admit(model) {
+        Ok(()) => return Ok(()),
+        Err(refused) => refused,
+    };
+    // Only where the room it lends would close the gap: a prompt too long
+    // without it keeps the sibling for the next reply.
+    let lent = model.room_the_sibling_lends_in(model.kv_home());
+    if lent == 0 || refused.short_by > lent {
+        return Err(refused);
+    }
+    let Some(given_back) = model.give_back_the_sibling() else {
+        return Err(refused);
+    };
+    tracing::info!(
         request_id,
         prompt_tokens,
-        reply_positions,
-        forward_width,
-        Admitting::Record,
-    )
-    .map(|_| ())
+        given_back_mb = given_back >> 20,
+        "sibling drafter gave its room back to a prompt that did not fit beside it; \
+         weighing the prompt again (#541 (c))"
+    );
+    admit(model)
 }
 
 /// Tell the daemon how much room a reply's prompt wanted when this worker
@@ -10047,11 +10135,19 @@ fn admit_prompt_in(
         let idle = crate::inference::split::kv_cache::FINISHED_CONVERSATION_AFTER;
         if admitting == Admitting::OnlyWeigh {
             // The room the release would give, released by nobody: a peer's
-            // question never ends another conversation.
+            // question never ends another conversation — and the room a
+            // sibling drafter lends, which this node's own admission takes
+            // back for the pass (#541 (c), `admit_this_prompt`).
+            // The lent room is not in `live` (the sibling's charge came off
+            // the budget), so it is given back to the budget.
+            let lent: u64 = ranges
+                .iter()
+                .map(|(m, _)| m.room_the_sibling_lends_in(home))
+                .fold(0, u64::saturating_add);
             let would_free = kv_store.finished_conversations_bytes_in(home, idle, request_id);
-            if would_free > 0 {
+            if would_free > 0 || lent > 0 {
                 live = live.saturating_sub(would_free);
-                verdict = admit_prompt(budget, live, cached, claim);
+                verdict = admit_prompt(budget.saturating_add(lent), live, cached, claim);
             }
         } else if kv_store.release_finished_conversations(idle, request_id) > 0 {
             // What was freed in THIS memory: the release counts every device.
@@ -10159,8 +10255,15 @@ fn admit_prompt_in(
 /// admits itself as it always has. A refusal says how many of the ranges'
 /// layers the room holds at this length: the fact the coordinator's re-plan
 /// needs, which a forward's own refusal never carried.
+///
+/// Refused up front while a holder's sibling drafter lends its room, the room
+/// is given back and the prompt weighed once more (#541 (c)), as
+/// [`admit_this_prompt`] does for a forward: a forward admitted up front does
+/// not admit itself again, so it could never take the room back. A peer's
+/// question counts the lent room instead and writes nothing
+/// (`SplitModel::room_the_sibling_lends_in`).
 fn admit_prompt_up_front(
-    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    models: &mut HashMap<(usize, usize, usize, usize), SplitModel>,
     kv_store: &KvCacheStore,
     prefix_cache: &PrefixCache,
     admit: &crate::inference::worker_ipc::IpcAdmitPrompt,
@@ -10174,16 +10277,19 @@ fn admit_prompt_up_front(
     // Each range: the loaded model holding it (a plan's range may sit inside a
     // loaded one) and the layers of it the prompt uses.
     let mut loaded: Vec<(&SplitModel, u32)> = Vec::new();
+    let mut holders: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut unloaded_layers = 0u32;
     for &(start, end) in &admit.layer_ranges {
         let width = end.saturating_sub(start);
         let holder = models
             .iter()
             .filter(|((_, _, tp_rank, tp_size), _)| *tp_rank == 0 && *tp_size == 1)
-            .find(|((ls, le, _, _), _)| *ls <= start as usize && end as usize <= *le)
-            .map(|(_, m)| m);
+            .find(|((ls, le, _, _), _)| *ls <= start as usize && end as usize <= *le);
         match holder {
-            Some(model) => loaded.push((model, width)),
+            Some((key, model)) => {
+                loaded.push((model, width));
+                holders.push(*key);
+            }
             None => unloaded_layers = unloaded_layers.saturating_add(width),
         }
     }
@@ -10244,6 +10350,29 @@ fn admit_prompt_up_front(
             Ok(())
         }
         Err(refused) => {
+            // A sibling lending room gives it back and the prompt is weighed
+            // again; with none left to give, the next refusal is the answer.
+            let lent: u64 = holders
+                .iter()
+                .filter_map(|key| models.get(key))
+                .map(|m| m.room_the_sibling_lends_in(m.kv_home()))
+                .fold(0, u64::saturating_add);
+            if admitting == Admitting::UpFront && lent > 0 && refused.short_by <= lent {
+                let given_back = holders
+                    .iter()
+                    .filter_map(|key| models.get_mut(key)?.give_back_the_sibling())
+                    .fold(0u64, u64::saturating_add);
+                if given_back > 0 {
+                    tracing::info!(
+                        request_id,
+                        prompt_tokens = admit.prompt_tokens,
+                        given_back_mb = given_back >> 20,
+                        "sibling drafter gave its room back to a prompt admitted up front; \
+                         weighing the prompt again (#541 (c))"
+                    );
+                    return admit_prompt_up_front(models, kv_store, prefix_cache, admit);
+                }
+            }
             // Nothing of this attempt runs here now: the reservation the
             // admission recorded before it weighed would hold room against
             // every other conversation until the re-plan's own admission.
@@ -10965,6 +11094,9 @@ async fn handle_generate(
     )?;
 
     ensure_whole_model_for_generate(models, (layer_start, layer_end, 0, 1), &model_id)?;
+    // Read before the model is borrowed: a sibling beside a model serving runs
+    // of itself keeps the whole-context rule (#541 (c)).
+    let serving_runs = serves_runs_of(models, (layer_start, layer_end));
 
     let model = models
         .get_mut(&(layer_start, layer_end, 0, 1))
@@ -11094,11 +11226,13 @@ async fn handle_generate(
     // the conditions, and the admission gate asks it the same question, so
     // the two cannot disagree about which requests get here.
     let speculating = ngram_spec_eligible(&gen.sampling, ngram_cfg, swift_cfg) && !swift_active;
-    // A small sibling the daemon chose guesses beside a whole model on the
-    // processor (#541): loaded once, before the prompt pass.
+    // A small sibling the daemon chose guesses beside a whole model (#541):
+    // loaded once, before the prompt pass, into room this reply's admission
+    // left nobody promised (#541 (c)).
     if speculating {
+        let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
         tokio::task::block_in_place(|| {
-            attach_sibling_drafter(model, data_dir, gen.sibling_drafter.as_ref())
+            attach_sibling_drafter(model, data_dir, gen.sibling_drafter.as_ref(), holds)
         });
     }
     // The card's stand-in for the run its guesses skip is fitted from the
@@ -14697,7 +14831,12 @@ mod local_speculation_tests {
                 model_id: id("SWARMLLM_GUESS_TEST_SIBLING_ID"),
                 reads: u32::MAX,
             };
-            let attached = attach_sibling_drafter(&mut model, &data_dir, Some(&ask));
+            let attached = attach_sibling_drafter(
+                &mut model,
+                &data_dir,
+                Some(&ask),
+                crate::inference::split::ConversationsHold::default(),
+            );
             eprintln!("attached: {attached:?}");
             model
         } else {
@@ -14712,11 +14851,14 @@ mod local_speculation_tests {
             let drafter = SplitModel::load_from_gguf(path, 0, 999, true, true, true).unwrap();
             let reads = drafter.vocab().map_or(u32::MAX, |v| v.len() as u32);
             let bytes = std::fs::metadata(path).unwrap().len();
+            let beside =
+                model.sibling_beside(crate::inference::split::ConversationsHold::default());
             let attached = model.attach_sibling_drafter(
                 drafter,
                 crate::types::ModelId("sibling".into()),
                 reads,
                 bytes,
+                beside,
             );
             eprintln!("attached: {attached:?}");
             model
@@ -17319,7 +17461,7 @@ mod forward_width_tests {
             let quantum = crate::inference::layers::kv_growth_quantum(8192);
             // Room for the global layer's every position and the windowed
             // one's window and a chunk — not for both keeping every position.
-            let model = windowed_model_with_budget(
+            let mut model = windowed_model_with_budget(
                 8192,
                 &[Some(64), None],
                 KvGrowth::with_window(1000, 1000, 64, quantum),
@@ -17327,7 +17469,7 @@ mod forward_width_tests {
             );
             let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
             let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
-            ensure_room_for_prompt(&model, &kv, &pc, "r", prompt, 0, width).is_ok()
+            ensure_room_for_prompt(&mut model, &kv, &pc, "r", prompt, 0, width).is_ok()
         };
         let read_in_chunks = width_handed_to_the_caches(false, false, false, prompt);
         assert!(
@@ -17346,7 +17488,9 @@ mod up_front_admission_tests {
     use super::*;
     use crate::inference::split::kv_budget::KvGrowth;
     use crate::inference::split::kv_cache::LayerKv;
-    use crate::inference::split::tests::gemma2::windowed_model_with_budget;
+    use crate::inference::split::tests::gemma2::{
+        whole_windowed_model_with_budget, windowed_model_with_budget,
+    };
     use crate::inference::split::SnapshotRoom;
     use candle_core::{DType, Device, Tensor};
 
@@ -17442,6 +17586,221 @@ mod up_front_admission_tests {
         assert!(kept, "and its refusal evicted nothing");
     }
 
+    /// A whole model of 8,192 positions at `per_position` bytes a position,
+    /// with a budget leaving `beyond` bytes past what a lending sibling must
+    /// leave (half the context), and the sibling attached: its weights
+    /// `sibling_weights`, its own cache 1 byte a position — and the budget.
+    /// For #541 (c)'s tests.
+    fn whole_model_beside_a_lending_sibling(
+        per_position: u64,
+        sibling_weights: u64,
+        beyond: u64,
+    ) -> (SplitModel, u64) {
+        let takes = sibling_weights
+            + KvGrowth::flat(1).bytes_for(crate::inference::split::SIBLING_MOST_POSITIONS);
+        let half = KvGrowth::flat(per_position)
+            .bytes_for(8192 / crate::inference::split::SIBLING_LEAVES_CONTEXT_OVER);
+        let budget = takes + half + beyond;
+        let mut model = whole_windowed_model_with_budget(
+            8192,
+            &[None, None],
+            KvGrowth::flat(per_position),
+            budget,
+        );
+        let drafter = windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), 0);
+        let beside = model.sibling_beside(crate::inference::split::ConversationsHold::default());
+        let attached = model.attach_sibling_drafter(
+            drafter,
+            crate::types::ModelId("sibling".into()),
+            u32::MAX,
+            sibling_weights,
+            beside,
+        );
+        assert_eq!(
+            attached,
+            crate::inference::split::SiblingAttach::Attached,
+            "fixture: the sibling lends room beside half the context"
+        );
+        (model, budget)
+    }
+
+    /// **A sibling drafter lends room: it attaches beside half the context, and
+    /// keeps the whole-context rule where its model serves runs of itself**
+    /// (#541 (c)). Held to one conversation of the whole context, an 8 GB
+    /// card's 7B — the commonest consumer pairing — never had its 0.5B at the
+    /// default 8,192 positions (176 MB short), and gave up 1.41-1.63x on code.
+    #[test]
+    fn a_sibling_lends_the_room_beside_half_the_context() {
+        use crate::inference::split::ConversationsHold;
+        let per_position = 1000;
+        let (model, budget) = whole_model_beside_a_lending_sibling(per_position, 2 << 20, 4096);
+        let whole = KvGrowth::flat(per_position).bytes_for(8192);
+        let half = KvGrowth::flat(per_position).bytes_for(4096);
+        let bare =
+            windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(per_position), budget);
+        let weights = 2 << 20;
+        let lending = bare.sibling_beside(ConversationsHold::default());
+        assert!(
+            bare.room_for_a_sibling_drafter(weights, lending),
+            "beside half the context"
+        );
+        let serving = bare.sibling_beside(ConversationsHold {
+            serving_runs: true,
+            ..Default::default()
+        });
+        assert!(
+            !bare.room_for_a_sibling_drafter(weights, serving),
+            "a model serving runs of itself keeps the whole context ({whole} > {half})"
+        );
+        // A conversation held now longer than half the context is left whole.
+        let busy = bare.sibling_beside(ConversationsHold {
+            live: half + 65_536,
+            promised: 4096,
+            ..Default::default()
+        });
+        assert!(
+            !bare.room_for_a_sibling_drafter(weights, busy),
+            "what is held is left"
+        );
+        // The fetch filter reads the same rule: room past half the context.
+        assert!(!model.sibling_leaves_the_whole_context());
+    }
+
+    /// **A prompt that needs the room a sibling drafter lends gets it back**
+    /// (#541 (c), `admit_this_prompt`): refused beside the sibling, the
+    /// sibling is let go and the prompt weighed again — admitted, its state
+    /// told as no room. Controls: a prompt that fits beside it keeps it; a
+    /// prompt too long even without it is refused and keeps it too.
+    #[test]
+    fn a_prompt_needing_the_room_a_sibling_lends_gets_it_back() {
+        let per_position = 1000;
+        let positions = |prompt: usize| {
+            per_position
+                * crate::inference::layers::kv_cache_reservation(prompt + REPLY_RESERVE_POSITIONS)
+                    as u64
+        };
+        let admit = |model: &mut SplitModel, prompt: usize| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            admit_this_prompt(model, &kv, &pc, "r", prompt, REPLY_RESERVE_POSITIONS, 0).is_ok()
+        };
+        let (mut model, budget) = whole_model_beside_a_lending_sibling(per_position, 2 << 20, 4096);
+        let lent = model.room_the_sibling_lends_in(model.kv_home());
+        // Fits beside the sibling: kept.
+        assert!(
+            positions(1000) <= budget - lent,
+            "fixture: a short prompt fits beside it"
+        );
+        assert!(admit(&mut model, 1000));
+        assert!(
+            model.sibling_drafter_id().is_some(),
+            "a prompt that fits leaves it"
+        );
+        // Fits only without it: given back, admitted.
+        let long = 5000;
+        assert!(
+            positions(long) > budget - lent && positions(long) <= budget,
+            "fixture: the long prompt fits only in the room the sibling lends"
+        );
+        assert!(
+            admit(&mut model, long),
+            "admitted once the room is given back"
+        );
+        assert!(
+            model.sibling_drafter_id().is_none(),
+            "the sibling gave its room back"
+        );
+        assert_eq!(
+            model.sibling_drafter_state(),
+            swarmllm_types::SiblingState::NoRoom
+        );
+        assert_eq!(
+            model.kv_budget(model.kv_home()).0,
+            Some(budget),
+            "its charge back in the budget"
+        );
+        // Too long even without it: refused, the sibling kept.
+        let (mut model, budget) = whole_model_beside_a_lending_sibling(per_position, 2 << 20, 4096);
+        assert!(
+            positions(8000) > budget,
+            "fixture: too long for the whole budget"
+        );
+        assert!(!admit(&mut model, 8000));
+        assert!(
+            model.sibling_drafter_id().is_some(),
+            "a hopeless prompt keeps it"
+        );
+    }
+
+    /// **Up front, a holder's lent room is given back; a peer's question
+    /// counts it and gives nothing** (#541 (c), `admit_prompt_up_front`): a
+    /// forward admitted up front does not admit itself again, so the room is
+    /// taken back here or never; a question writes no worker state.
+    #[test]
+    fn a_prompt_admitted_up_front_takes_back_the_room_a_sibling_lends() {
+        use crate::inference::worker_ipc::IpcAdmitPrompt;
+        let per_position = 1000;
+        let ask = |only_weigh: bool| {
+            let (model, _) = whole_model_beside_a_lending_sibling(per_position, 2 << 20, 4096);
+            let range = (model.layer_start, model.layer_end);
+            let admit = IpcAdmitPrompt {
+                request_id: Uuid::new_v4(),
+                model_id: crate::types::ModelId("m".into()),
+                layer_ranges: vec![(range.0 as u32, range.1 as u32)],
+                prompt_tokens: 5000,
+                only_weigh,
+                weighs_for: None,
+            };
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let mut models = HashMap::new();
+            models.insert((range.0, range.1, 0, 1), model);
+            let admitted = admit_prompt_up_front(&mut models, &kv, &pc, &admit).is_ok();
+            let kept = models[&(range.0, range.1, 0, 1)]
+                .sibling_drafter_id()
+                .is_some();
+            (admitted, kept)
+        };
+        assert_eq!(
+            ask(false),
+            (true, false),
+            "up front: admitted, the room given back"
+        );
+        assert_eq!(
+            ask(true),
+            (true, true),
+            "a question: it would fit, nothing given"
+        );
+    }
+
+    /// **A model that starts serving a run of itself gives a lending sibling's
+    /// room back first** (#541 (c), `serve_from_a_loaded_copy`): the view's
+    /// budget is a copy of its root's, taken once, and a view's admission
+    /// cannot ask the root's sibling for room — copied while the sibling held
+    /// it, a split's long prompt was refused on room the root could give.
+    #[test]
+    fn a_view_of_a_model_lending_room_to_a_sibling_copies_the_whole_budget() {
+        let (model, budget) = whole_model_beside_a_lending_sibling(1000, 2 << 20, 4096);
+        let root = (model.layer_start, model.layer_end, 0, 1);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let mut models = HashMap::new();
+        models.insert(root, model);
+        let run = (root.0, root.0 + 1, 0, 1);
+        let id = crate::types::ModelId("m".into());
+        assert!(serve_from_a_loaded_copy(&mut models, &kv, &id, run).unwrap());
+        assert!(
+            models[&root].sibling_drafter_id().is_none(),
+            "the root gave it back"
+        );
+        let view = &models[&run];
+        assert_eq!(
+            view.kv_budget(view.kv_home()).0,
+            Some(budget),
+            "the view copied all of it"
+        );
+        assert!(serves_runs_of(&models, (root.0, root.1)));
+    }
+
     /// **A peer's question about a re-planned prompt is weighed without that
     /// request's own earlier cache** (#448, 2026-11-12): the router re-plans
     /// under the same request id, so Italy still held the previous attempt's
@@ -17498,7 +17857,8 @@ mod up_front_admission_tests {
             };
             let mut models = HashMap::new();
             models.insert((model.layer_start, model.layer_end, 0, 1), model);
-            let answer = admit_prompt_up_front(&models, &kv, &pc, &admit).map_err(|(_, fit)| fit);
+            let answer =
+                admit_prompt_up_front(&mut models, &kv, &pc, &admit).map_err(|(_, fit)| fit);
             (answer, kv.occupancy().allocated_bytes == earlier)
         };
         let ours = replanned.to_string();

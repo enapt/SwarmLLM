@@ -792,7 +792,7 @@ fn sibling_held_for(state: &SharedState, target: &ModelId) -> Option<DrafterSpec
     match state.cfg().inference.draft_model.clone() {
         Some(named) => spec_for(state, target, ModelId(named), DrafterUse::Anywhere),
         None => {
-            let fits = sibling_fits_beside(state, target);
+            let fits = sibling_fits_beside(state, target, false);
             sibling_beside(
                 &release_line(target),
                 size_proxy(state, target)?.reads,
@@ -812,14 +812,24 @@ fn sibling_held_for(state: &SharedState, target: &ModelId) -> Option<DrafterSpec
 /// ([`ModelProcessPool::card_room_for_a_sibling`], #541 (a)) — else a larger
 /// sibling chosen there would shut out a smaller one that fits, and the pass
 /// would fetch a copy the worker refuses. Elsewhere any: the processor's
-/// worker charges what it holds (#541 (e)).
+/// worker charges what it holds (#541 (e)). `for_the_fetch`: the download
+/// pass's question, which reads a card worker's "none" and a gone worker as no
+/// room ([`ModelProcessPool::room_a_fetched_sibling_must_fit`]); the reply's
+/// choice reads them as a processor target's "any".
 ///
 /// [`ModelProcessPool::card_room_for_a_sibling`]: crate::inference::process_pool::ModelProcessPool::card_room_for_a_sibling
+/// [`ModelProcessPool::room_a_fetched_sibling_must_fit`]: crate::inference::process_pool::ModelProcessPool::room_a_fetched_sibling_must_fit
 fn sibling_fits_beside<'a>(
     state: &'a SharedState,
     target: &ModelId,
+    for_the_fetch: bool,
 ) -> impl Fn(&ModelId) -> bool + 'a {
-    let room = state.model_process_pool.card_room_for_a_sibling(target);
+    let pool = &state.model_process_pool;
+    let room = if for_the_fetch {
+        pool.room_a_fetched_sibling_must_fit(target)
+    } else {
+        pool.card_room_for_a_sibling(target)
+    };
     move |m| {
         fits_the_room(room, || {
             state
@@ -883,7 +893,7 @@ pub(crate) fn sibling_to_acquire(
         && sibling_drafter_on()
         && DrafterUse::for_target(state, target) == Some(DrafterUse::Anywhere)
     {
-        let fits = sibling_fits_beside(state, target);
+        let fits = sibling_fits_beside(state, target, true);
         match likely_drafters(state, target, may_fetch) {
             Some(likely) => sibling_acquisition_among(
                 likely,
