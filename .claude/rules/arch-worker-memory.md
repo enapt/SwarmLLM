@@ -91,6 +91,12 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A flow's step the card had no room for is refused for room"
 
+## A flow's rollback copy is taken after the walk (2026-12-03, #530)
+
+**`SsmState::advance_walk`** is the one first advance of a flowing forward: the copy let go, the old pair freed as the new is made (`Freeing::AsItGoes`), the copy taken again — never inside a capture. The claim reads the walk (`WalkAt` REQUIRED, `FlowRows::bytes_the_walk_adds`). A/B `SWARMLLM_FLOW_ROLLBACK=before-walk`.
+
+→ `docs/invariants/memory.md` § "A flow's rollback copy is taken after the walk"
+
 ## A worker serves any run inside a range it loaded (2026-11-13, #449)
 
 **`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site; `RunShape` is REQUIRED. Views come from `split::view::view_of` (never a view of a view); what the daemon did not charge is never loaded (`IpcForward::served_from`). A/B `SWARMLLM_ELASTIC_SPANS=0`.

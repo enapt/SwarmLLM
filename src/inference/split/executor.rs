@@ -2103,10 +2103,21 @@ impl SplitModel {
             let claiming = *claiming_once.get_or_insert_with(|| {
                 self.kv_positions_a_forward_adds(kv_cache_store, cache_key, kv_reserve, total_seq)
             });
-            let flowing = if count_flowing_rows && self.flow_walk.is_some() {
-                kv_cache_store.bytes_a_flowing_forward_may_add(cache_key, seq_len, home)
-            } else {
-                0
+            // The walk as the layers read it (`RowPositions::for_tree_walked`
+            // hands them `flow_walk` and the tree), set together by
+            // `with_draft_tree`.
+            let walk = self
+                .flow_walk
+                .zip(self.draft_tree.as_ref())
+                .map(|(row, tree)| crate::inference::layers::WalkAt {
+                    row: row as usize,
+                    base: tree.base(),
+                });
+            let flowing = match walk {
+                Some(walk) if count_flowing_rows => {
+                    kv_cache_store.bytes_a_flowing_forward_may_add(cache_key, seq_len, walk, home)
+                }
+                _ => 0,
             };
             if claiming > 0 || flowing > 0 {
                 // What this forward's caches newly allocate here.

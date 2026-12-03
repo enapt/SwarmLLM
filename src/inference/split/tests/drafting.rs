@@ -1140,23 +1140,27 @@ fn a_flowing_forward_refused_for_memory_keeps_the_conversation() {
         let input = model.tensor_from_ids(tokens).unwrap();
         model.forward_verify_all_positions(&input, at, kv, "f")
     };
-    let flowing = |model: &mut SplitModel, kv: &KvCacheStore, sent: std::ops::Range<usize>| {
-        let shape = DraftTree::new(p, parents[..sent.end].to_vec()).unwrap();
-        let input = model.tensor_from_ids(&rows[sent.clone()]).unwrap();
-        model
-            .with_draft_tree(shape, Some(0), |m| {
-                m.forward_verify_all_positions(&input, p + sent.start, kv, "f")
-            })
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
-    };
+    let flowing =
+        |model: &mut SplitModel, kv: &KvCacheStore, sent: std::ops::Range<usize>, walk: u32| {
+            let shape = DraftTree::new(p, parents[..sent.end].to_vec()).unwrap();
+            let input = model.tensor_from_ids(&rows[sent.clone()]).unwrap();
+            model
+                .with_draft_tree(shape, Some(walk), |m| {
+                    m.forward_verify_all_positions(&input, p + sent.start, kv, "f")
+                })
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        };
     let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
     read(&mut model, &kv, context, 0).unwrap();
-    flowing(&mut model, &kv, 0..2).expect("a flowing forward with room");
-    flowing(&mut model, &kv, 2..4).expect("a second flowing forward with room");
-    // No room for anything more: the next flowing forward claims its rows.
+    flowing(&mut model, &kv, 0..2, 0).expect("a flowing forward with room");
+    flowing(&mut model, &kv, 2..4, 0).expect("a second flowing forward with room");
+    // No room for anything more: the next flowing forward's walk moves two
+    // rows (0 → 1 → 2), and the state it makes past the one it gives back is
+    // claimed. A walk that moves nothing into a store with room claims nothing
+    // and is never refused (`FlowRows::bytes_the_walk_adds`).
     model.kv_budget_bytes = Some(0);
-    let refused = flowing(&mut model, &kv, 4..6).expect_err("a flowing forward past the budget");
+    let refused = flowing(&mut model, &kv, 4..6, 2).expect_err("a flowing forward past the budget");
     assert!(refused.contains("Not enough free memory"), "{refused}");
     model.kv_budget_bytes = None;
     // The take-over: every cache cut to the tree's start, the reply's tokens

@@ -1659,12 +1659,17 @@ impl KvCacheEntry {
 
     /// What a flowing forward of `rows` rows may newly hold in `home` across
     /// the recurrent layers ([`SsmState::bytes_a_flowing_forward_may_add`]).
-    fn bytes_a_flowing_forward_may_add(&self, rows: usize, home: KvHome) -> u64 {
+    fn bytes_a_flowing_forward_may_add(
+        &self,
+        rows: usize,
+        walk: crate::inference::layers::WalkAt,
+        home: KvHome,
+    ) -> u64 {
         self.ssm_states
             .iter()
             .flatten()
             .filter(|ssm| ssm.home() == home)
-            .map(|ssm| ssm.bytes_a_flowing_forward_may_add(rows))
+            .map(|ssm| ssm.bytes_a_flowing_forward_may_add(rows, walk))
             .sum()
     }
 
@@ -2164,11 +2169,12 @@ impl KvCacheStore {
         &self,
         key: &str,
         rows: usize,
+        walk: crate::inference::layers::WalkAt,
         home: KvHome,
     ) -> u64 {
-        self.caches
-            .get(key)
-            .map_or(0, |entry| entry.bytes_a_flowing_forward_may_add(rows, home))
+        self.caches.get(key).map_or(0, |entry| {
+            entry.bytes_a_flowing_forward_may_add(rows, walk, home)
+        })
     }
 
     /// Bytes the caches under `key` hold in `home`.

@@ -7244,30 +7244,25 @@ states) less what only the last forward's rollback copy (`SsmState::flow_begun`)
 moved two rows or more, one after a walk of one row (`before_anchor` is then the old anchor, shared), none after a
 walk that did not move. 43 MB is one state over Australia's ~30 recurrent card layers: the last walk moved one row,
 and the card holds four states a layer (a start, the pair, one rollback state) but not the fifth a walk of two
-needs. Two levers, neither built: (i) claim what THIS forward makes — 0, 1 or 2 states by how far its walk moves
-(`advance_to`'s path; it needs the layer's local walk at the claim, `ServeRows::local_walk` / `RowPositions::for_tree_walked`,
-so an exact claim repeats that translation before the forward — a claim under what is made is the 11-22 security
-finding) — which spares the forwards that make ≤ 1 state but not a walk of two after a walk of one; (ii) a recurrent
-flow keeps no rollback pair: the pair exists only so `put_back_where_the_step_began` can rerun a forward the card
-refused part-way, and `advance_to` never touches the starts, so a part-way failure could fail the flow and cut back to
-its start as a room refusal does — the peak falls from five states a layer to four (one walk: three), which is
-Australia's case. (ii) trades a rerun for a flow failure on a card out-of-memory; measure it on `flow530_1201`'s rig
-(the ballast set so four states fit and five do not) before building.
-**(ii) goes further than four** (same reading): without the rollback copy nothing else holds the walk's old pair
-while `advance_to` makes the new one — the old `before_anchor` is never read by the replay (it starts from the old
-anchor), and the old anchor is not read once the new `before` exists — so each could be let go before its successor
-is made, and a layer would hold a start and the pair THROUGH a forward: three states, the claim for states ~0 (only
-the store's rows), and `FLOW_STATES_RESERVED` 5 → 3 at load (more of a part's layers on its card). Open before
-building: no tensor may be freed inside a CUDA graph capture (gotcha #1165 — `advance_to` also runs from
-`stage_flowing_level`); what else reads `can_rewind_to(begun.at)` (a re-sent forward?); and the price — the rollback
-is the cuda pool's rerun after a refused allocation, common on a tight card (#367 (d)), so each such refusal would
-fail the flow to its rounds instead. Build behind an A/B (`SWARMLLM_FLOW_ROLLBACK=keep`), measure replies, refusals
-and the far card's in-use on the rig, then on Australia. ⚠ The put-back must change with it: with no rollback copy
-`can_rewind_to(step start)` is false and `executor::put_back_where_the_step_began` leaves the entry EMPTY — every
-later forward is then `conversation_lost` and the whole request fails, where today a failed flow finishes in tree
-rounds. So a flowing forward that fails part-way goes back to its TREE's start instead (`FlowRows::state_at(base)`,
-the attention caches cut to `base`) — where `dsd_flow::rounds_take_over` cuts every cache anyway — and is never rerun
-there; the refusal reaches the coordinator as `NO_ROOM_TO_CONTINUE`, which fails the flow to its rounds.
+needs. **Built 12-03 (both levers, as one): the rollback copy is taken AFTER the walk** (`SsmState::advance_walk`,
+`qwen35::rollback_after_the_walk`; A/B `SWARMLLM_FLOW_ROLLBACK=before-walk`). The copy exists so
+`put_back_where_the_step_began` can rerun a forward the card refused part-way; nothing needs it to undo the walk's
+advance, which only replays rows earlier forwards read. So the copy is let go before the advance, which then frees the
+state before the anchor before either replay (neither reads it) and the anchor once the state before the walk's row is
+made (that state is the anchor of the row before, so a failure between leaves a valid anchor, `before_known` false),
+and the copy is taken again of the flow advanced: a put-back restores it without the forward's rows, a rerun's advance
+moves nothing. A layer holds a start and the pair through a forward (three states; a second start after a rebase),
+not five. The claim reads the walk (`WalkAt` from `flow_walk` + `draft_tree`, `FlowRows::bytes_the_walk_adds`): a
+state per row of reach up to two, less the anchor and the state before it where nothing else holds them, plus a pair
+where the walk stands on one of the forward's own rows (the advance after them keeps the copy's pair — the case the
+first draft under-claimed, caught by `a_flowing_trees_rows_are_their_lines_read_alone`'s growth check). A walk that
+moves nothing into a store with room claims nothing. Rejected: no copy at all (a part-way failure cut to the tree's
+start) — it lost the cuda pool's rerun after a refused allocation and needed the put-back and the refusal reading to
+change; the copy after the walk keeps both and frees the same pair. `FLOW_STATES_RESERVED` stays 5 (two starts and
+the walk-on-own-row pair still bound a layer). Prior art: llama.cpp's recurrent memory keeps only the snapshots a
+rollback can return to (`llama-memory-recurrent.cpp`, `n_rs_seq`); ARIES-style undo records the rollback point after
+committed work. **Residual:** verified on the processor (unit tests, the 0.8B real-file refusal test) — the card and
+Australia below.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia

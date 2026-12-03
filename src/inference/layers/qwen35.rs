@@ -645,8 +645,9 @@ impl DeltaNetWeights {
             candle_core::bail!("a flowing tree reached a DeltaNet layer with no state");
         };
         held.flow_from(seen.base, index_pos)?;
-        let flow = held.flow_mut().expect("set by flow_from");
-        flow.check_walk(walk, before, &parents)?;
+        held.flow_mut()
+            .expect("set by flow_from")
+            .check_walk(walk, before, &parents)?;
 
         let [mixed, z]: [Tensor; 2] = QMatMul::forward_shared(x, &[&self.wqkv, &self.wz])?
             .try_into()
@@ -654,7 +655,8 @@ impl DeltaNetWeights {
         let gates = self.gates(x)?;
         // The walk's row may be one an earlier forward read: the anchor goes
         // there first, so fewer rows are read again.
-        flow.advance_to(walk)?;
+        held.advance_walk(walk)?;
+        let flow = held.flow_mut().expect("set by flow_from");
         let lines = flow.lines(before, &parents);
         let device = x.device();
         let ahead = lines.earlier.len();
@@ -784,7 +786,9 @@ impl DeltaNetWeights {
         )?;
         let gated = self.gated_output(&out.narrow(1, ahead, seq_len)?, &z)?;
         flow.keep_appended(before, &parents, &lines.live);
-        flow.advance_to(walk)?;
+        // A walk onto one of this forward's own rows: the rollback copy holds
+        // the pair (it puts the forward's rows back), so nothing is freed here.
+        flow.advance_to(walk, Freeing::Never)?;
         held.note_flow_read();
         self.ssm_out.forward(&gated)
     }
@@ -1339,6 +1343,12 @@ pub(crate) struct FlowRows {
     anchor: SsmSlot,
     /// The state before `anchor_row` — after its parent.
     before_anchor: SsmSlot,
+    /// Whether `before_anchor` is that state: false only where an advance that
+    /// lets the old pair go as it makes the new one ([`Freeing::AsItGoes`])
+    /// failed part-way. The anchor is then still a state on the walk's line, a
+    /// rerun's advance goes on from it, but no cut goes to the state before it
+    /// ([`Self::state_at`], [`Self::rebase_onto`]) until an advance succeeds.
+    before_known: bool,
     /// The rows following the anchor's, ascending, and where each one's
     /// inputs are in the store.
     kept: Vec<usize>,
@@ -1408,6 +1418,7 @@ impl FlowRows {
             anchor_row: None,
             anchor: at_base.clone(),
             before_anchor: at_base,
+            before_known: true,
             kept: Vec::new(),
             slots: Vec::new(),
             free: Vec::new(),
@@ -1519,7 +1530,8 @@ impl FlowRows {
             return Some(state);
         }
         let row = self.anchor_row?;
-        (positions == self.base + row && self.line_is_chain(row)).then_some(&self.before_anchor)
+        (self.before_known && positions == self.base + row && self.line_is_chain(row))
+            .then_some(&self.before_anchor)
     }
 
     pub(super) fn anchor(&self) -> &SsmSlot {
@@ -1672,6 +1684,11 @@ impl FlowRows {
     /// and the state before it is the new start's.
     pub(super) fn rebase_onto(&mut self, from: usize) -> CandleResult<()> {
         let shift = from - self.base;
+        if !self.before_known {
+            candle_core::bail!(
+                "a flowing tree goes on from {from}, where the state before the walk's row was let go by an advance that failed"
+            );
+        }
         if self.anchor_row != Some(shift) || !self.line_is_chain(shift) {
             candle_core::bail!(
                 "a flowing tree goes on from {from}, where the walk's row {:?} after {} is not its first",
@@ -2033,12 +2050,10 @@ impl FlowRows {
         }
     }
 
-    /// Moves the anchor down the walk's line as far as rows are kept — to the
-    /// walk's row once it has been read — replaying their inputs from the
-    /// anchor with the step's own kernel ([`replay_rows`]), so the anchor is
-    /// bit for bit the state a chain read of the reply reaches; then keeps
-    /// only the rows following the new anchor.
-    pub(super) fn advance_to(&mut self, walk: usize) -> CandleResult<()> {
+    /// The rows from the anchor's (not included) down to `walk`'s, in the
+    /// order read, and how many of the first are kept — how far
+    /// [`Self::advance_to`] moves the anchor.
+    fn walk_path(&self, walk: usize) -> (Vec<usize>, usize) {
         let mut path = Vec::new();
         let mut at = Some(walk);
         while let Some(r) = at {
@@ -2053,6 +2068,69 @@ impl FlowRows {
             .iter()
             .take_while(|r| self.kept.binary_search(r).is_ok())
             .count();
+        (path, reach)
+    }
+
+    /// Whether [`Self::advance_to`] would move the anchor for `walk`.
+    pub(super) fn walk_moves(&self, walk: usize) -> bool {
+        self.walk_path(walk).1 > 0
+    }
+
+    /// The bytes the walk's advances add, at most, to a forward of the copy
+    /// taken after the walk (`SsmState::advance_walk`), on top of what it
+    /// lets go as it begins: the advance as the forward begins
+    /// ([`Freeing::AsItGoes`]) makes a state for each row of its reach up to
+    /// two, into the memory of the anchor (a reach of two or more) and the
+    /// state before it, each where nothing else holds it — no start, not the
+    /// other of the pair, nothing in `held` (the layer's own state and rows) —
+    /// the state before it only where the flow keeps two starts (a rebase
+    /// makes it a start and lets the older go in its place only then); and
+    /// where the walk is on one of the forward's own rows, the advance after
+    /// them makes a pair the copy keeps nothing of to give back. `walk` and
+    /// `base` as the forward names them: a rebase onto `base` renumbers.
+    pub(super) fn bytes_the_walk_adds(
+        &self,
+        walk: usize,
+        base: usize,
+        held: &std::collections::HashSet<candle_core::TensorId>,
+    ) -> u64 {
+        let walk = walk + base.saturating_sub(self.base);
+        let alone = |slot: &SsmSlot, not: &SsmSlot| {
+            let id = slot.recurrent_state.id();
+            id != not.recurrent_state.id()
+                && !held.contains(&id)
+                && self
+                    .starts
+                    .iter()
+                    .all(|(_, start)| start.recurrent_state.id() != id)
+        };
+        let bytes = |t: &Tensor| t.elem_count() as u64 * t.dtype().size_in_bytes() as u64;
+        let state = bytes(&self.anchor.conv_state) + bytes(&self.anchor.recurrent_state);
+        let (_, reach) = self.walk_path(walk);
+        let before_goes = self.starts.len() >= 2 && alone(&self.before_anchor, &self.anchor);
+        let anchor_goes = alone(&self.anchor, &self.before_anchor);
+        let (made, freed) = match reach {
+            0 => (0, 0),
+            1 => (1, u64::from(before_goes)),
+            _ => (2, u64::from(before_goes) + u64::from(anchor_goes)),
+        };
+        let after_its_rows = if walk >= self.read { 2 } else { 0 };
+        state * (made - freed + after_its_rows)
+    }
+
+    /// Moves the anchor down the walk's line as far as rows are kept — to the
+    /// walk's row once it has been read — replaying their inputs from the
+    /// anchor with the step's own kernel ([`replay_rows`]), so the anchor is
+    /// bit for bit the state a chain read of the reply reaches; then keeps
+    /// only the rows following the new anchor.
+    ///
+    /// `freeing` says when the pair it replaces is let go: at the end
+    /// ([`Freeing::Never`] — a rollback copy may hold it anyway), or each
+    /// state as soon as nothing below reads it ([`Freeing::AsItGoes`], where
+    /// no copy holds the pair: `SsmState::advance_walk`), so the new states
+    /// are made into the memory the old ones gave back.
+    pub(super) fn advance_to(&mut self, walk: usize, freeing: Freeing) -> CandleResult<()> {
+        let (path, reach) = self.walk_path(walk);
         if reach == 0 {
             return Ok(());
         }
@@ -2070,20 +2148,41 @@ impl FlowRows {
         // (`SsmState::flow_begun`) may still hold it. Never zeroed: either
         // replay writes the pair whole (`unwritten_like`). A/B
         // `SWARMLLM_SSM_REPLAY=composed`.
-        let target = || -> CandleResult<Option<SsmSlot>> {
+        // Shaped as `like`, never borrowing the anchor: an advance that frees
+        // as it goes replaces it between the two replays.
+        let target = |like: &SsmSlot| -> CandleResult<Option<SsmSlot>> {
             if !device.is_cuda() {
                 return Ok(None);
             }
             Ok(Some(SsmSlot {
-                conv_state: unwritten_like(&self.anchor.conv_state)?,
-                recurrent_state: unwritten_like(&self.anchor.recurrent_state)?,
+                conv_state: unwritten_like(&like.conv_state)?,
+                recurrent_state: unwritten_like(&like.recurrent_state)?,
             }))
         };
+        let frees = freeing == Freeing::AsItGoes;
+        if frees {
+            // The state before the anchor is read by neither replay.
+            self.before_anchor = self.anchor.clone();
+            self.before_known = false;
+        }
         let before = if reach > 1 {
-            replay_rows(&self.anchor, &rows, reach - 1, target()?.as_ref())?
+            replay_rows(
+                &self.anchor,
+                &rows,
+                reach - 1,
+                target(&self.anchor)?.as_ref(),
+            )?
         } else {
             self.anchor.clone()
         };
+        if frees && reach > 1 {
+            // Nor is the anchor, once the state before the walk's row is
+            // made: that state IS the anchor of the row before it, so a
+            // failure below leaves an anchor on the walk's line a rerun
+            // advances from, one row on.
+            self.anchor = before.clone();
+            self.anchor_row = Some(path[reach - 2]);
+        }
         let last = |t: &Tensor| t.narrow(1, reach - 1, 1);
         let anchor = replay_rows(
             &before,
@@ -2095,10 +2194,11 @@ impl FlowRows {
                 beta: last(&rows.beta)?,
             },
             1,
-            target()?.as_ref(),
+            target(&before)?.as_ref(),
         )?;
         let row = path[reach - 1];
         self.before_anchor = before;
+        self.before_known = true;
         self.anchor = anchor;
         self.anchor_row = Some(row);
         let still: Vec<usize> = self
@@ -2545,6 +2645,42 @@ fn flow_slots_reused() -> bool {
         flow_rows_mode() == FlowRowsMode::Stored
             && std::env::var("SWARMLLM_FLOW_SLOTS").as_deref() != Ok("compacted")
     })
+}
+
+/// When a flow's advance lets go of the pair it replaces
+/// ([`FlowRows::advance_to`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Freeing {
+    /// At the end: a rollback copy may still hold the pair.
+    Never,
+    /// Each state once nothing below reads it, so each new one is made into
+    /// the memory an old one gave back.
+    AsItGoes,
+}
+
+/// Whether a flowing forward's rollback copy (`SsmState::flow_begun`) is
+/// taken AFTER the walk's advance (`SsmState::advance_walk`), so no copy holds
+/// the pair the advance replaces and the advance frees it as it goes: a
+/// recurrent layer holds the walk's pair once, not twice — three states a
+/// layer through a forward where it held five (a start, the pair, the copy's
+/// pair), the room a far card refused a 27B's flow for (#530, Australia's
+/// RTX 3060, 12-03: "339 MB in use, budget 346 MB, this step asked 43 MB
+/// more"). A put-back then restores the flow advanced, without the forward's
+/// rows — where a rerun's advance moves nothing and its rows are read again,
+/// to the same bits. `SWARMLLM_FLOW_ROLLBACK=before-walk`: the copy taken as
+/// the forward begins, the pair held twice, as before.
+///
+/// Prior art: llama.cpp's recurrent memory allocates its rollback snapshots up
+/// front, one per token a rollback may undo (`llama-memory-recurrent.cpp`,
+/// `n_rows = mem_size * (1 + n_rs_seq)`, "partial rollback via per-token
+/// snapshot index"): it keeps only what a rollback can return to. An undo log
+/// (ARIES) likewise records the state a rollback returns to, never work
+/// already committed. Here the walk's advance is the committed part — every
+/// row it replays was read by an earlier forward and the reply stands on it —
+/// so the copy is taken after it and shares its pair.
+pub(super) fn rollback_after_the_walk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FLOW_ROLLBACK").as_deref() != Ok("before-walk"))
 }
 
 /// Stores grown this process, a layer each ([`FlowRows::make_room`]'s
@@ -5605,7 +5741,11 @@ mod tests {
         // pair it drops is credited (#228 residual).
         let (claim, before) = {
             let h = held.as_ref().unwrap();
-            (h.bytes_a_flowing_forward_may_add(5), held_bytes(h))
+            let walk = super::super::WalkAt {
+                row: 0,
+                base: first.base,
+            };
+            (h.bytes_a_flowing_forward_may_add(5, walk), held_bytes(h))
         };
         send(&mut held, &first, 0..5, 0, &[0, 1, 2, 3, 4], seen).unwrap();
         let grew = held_bytes(held.as_ref().unwrap()).saturating_sub(before);
@@ -5674,9 +5814,14 @@ mod tests {
                 assert!(room > 0);
                 // The states less the rollback copy's pair its begin lets go
                 // (checked against what a forward adds below).
-                let credit = states - h.bytes_a_flowing_forward_may_add(room);
+                // A walk where the anchor stands: no advance makes anything.
+                let still = super::super::WalkAt {
+                    row: flow.anchor_row.unwrap_or(0),
+                    base: flow.base,
+                };
+                let credit = states - h.bytes_a_flowing_forward_may_add(room, still);
                 assert_eq!(
-                    h.bytes_a_flowing_forward_may_add(room + 1),
+                    h.bytes_a_flowing_forward_may_add(room + 1, still),
                     (store_capacity_for(flow.kept.len() + room + 1)
                         .saturating_sub(flow.store.capacity)) as u64
                         * row
@@ -5696,7 +5841,13 @@ mod tests {
                     .all(|t| t.dim(1).unwrap() == held_rows));
                 let row = store / held_rows as u64;
                 assert!(
-                    h.bytes_a_flowing_forward_may_add(3) <= (held_rows + 3) as u64 * row + states
+                    h.bytes_a_flowing_forward_may_add(
+                        3,
+                        super::super::WalkAt {
+                            row: flow.anchor_row.unwrap_or(0),
+                            base: flow.base,
+                        }
+                    ) <= (held_rows + 3) as u64 * row + states
                 );
             }
         }
@@ -5711,12 +5862,28 @@ mod tests {
             let h = next.as_ref().unwrap();
             let bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
             let states = 2 * (bytes(&h.current.conv_state) + bytes(&h.current.recurrent_state));
-            let claim = h.bytes_a_flowing_forward_may_add(3);
-            let before = held_bytes(h);
-            assert!(
-                claim < states,
-                "the rollback copy's pair is credited: claimed {claim} with the states at {states}"
+            let claim = h.bytes_a_flowing_forward_may_add(
+                3,
+                super::super::WalkAt {
+                    row: 13,
+                    base: first.base,
+                },
             );
+            let before = held_bytes(h);
+            // The copy taken after the walk (`rollback_after_the_walk`) holds no
+            // pair of its own to credit: the walk onto this forward's row 13
+            // makes ONE pair after its rows, claimed once.
+            if rollback_after_the_walk() {
+                assert!(
+                    claim <= states,
+                    "the walk's pair is claimed once: claimed {claim} with the states at {states}"
+                );
+            } else {
+                assert!(
+                    claim < states,
+                    "the rollback copy's pair is credited: claimed {claim} with the states at {states}"
+                );
+            }
             send(&mut next, &first, 13..16, 13, &[], &mut |_| {}).unwrap();
             let grew = held_bytes(next.as_ref().unwrap()).saturating_sub(before);
             assert!(
@@ -6038,6 +6205,105 @@ mod tests {
             reused >= FORWARDS - 2,
             "rows went where the walk left others: {reused}"
         );
+    }
+
+    /// The rollback copy is taken after the walk (#530,
+    /// `rollback_after_the_walk`): once a forward's walk has moved two rows
+    /// down kept ones, NOTHING the layer holds — the flow, its copy, its state
+    /// — still holds the anchor or the state before it that the walk left, so
+    /// the advance made the new pair into their memory; the copy shares the
+    /// new pair; the claim is the one state the walk adds — two made, the
+    /// anchor's memory given back (one start, so not the state before it,
+    /// which a rebase would keep); and every row still reads
+    /// as its line alone, the forward put back and read again too (that half
+    /// is `a_flows_new_rows_go_where_the_walk_left_old_ones`). Skipped under
+    /// `SWARMLLM_FLOW_ROLLBACK=before-walk`, where the copy holds the old pair
+    /// (red there before the skip, 2026-12-03: "forward 2: the pair the walk
+    /// left is still held").
+    #[test]
+    fn a_walk_that_moves_lets_the_pair_it_replaced_go() {
+        use crate::inference::draft_tree::DraftTree;
+        if !rollback_after_the_walk() {
+            eprintln!("SKIPPED: the copy is taken before the walk (SWARMLLM_FLOW_ROLLBACK)");
+            return;
+        }
+        const FORWARDS: usize = 6;
+        let device = Device::Cpu;
+        let w = weights_of(&device, true);
+        let pool = exact(Tensor::randn(0f32, 1.0, (1, 64, 8), &device).unwrap(), 8.0);
+        let mut parents: Vec<Option<usize>> = Vec::new();
+        for k in 0..FORWARDS {
+            let r = 4 * k;
+            parents.extend([r.checked_sub(3), Some(r), Some(r), Some(r + 2)]);
+        }
+        let input = |row: usize| 3 + row % 61;
+        let send = |held: &mut Option<SsmState>, k: usize| {
+            let rows = 4 * k..4 * k + 4;
+            let walk = if k == 0 { 0 } else { 4 * k - 3 };
+            let shape = DraftTree::new(
+                3,
+                parents[..rows.end]
+                    .iter()
+                    .map(|p| p.map(|p| p as u16))
+                    .collect(),
+            )
+            .unwrap();
+            let index_pos = 3 + rows.start;
+            let (positions, visible) = shape.rows_for(index_pos, rows.len()).unwrap();
+            let x: Vec<Tensor> = rows.map(|r| pool.narrow(1, input(r), 1).unwrap()).collect();
+            let _flow =
+                super::super::RowPositions::for_tree_walked(positions, visible, Some(walk as u32));
+            w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), held, index_pos)
+                .unwrap()
+        };
+        let mut held = None;
+        w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut held, 0)
+            .unwrap();
+        for k in 0..FORWARDS {
+            let flow = held.as_ref().unwrap().flow.as_ref();
+            let left = flow.map(|f| {
+                (
+                    f.anchor.recurrent_state.id(),
+                    f.before_anchor.recurrent_state.id(),
+                )
+            });
+            let claim_credit = flow.map(|f| {
+                let h = held.as_ref().unwrap();
+                let ids = [&h.current.conv_state, &h.current.recurrent_state]
+                    .into_iter()
+                    .map(Tensor::id)
+                    .collect();
+                let state = |t: &Tensor| t.elem_count() * t.dtype().size_in_bytes();
+                (
+                    f.bytes_the_walk_adds(4 * k - 3, 3, &ids),
+                    (state(&f.anchor.conv_state) + state(&f.anchor.recurrent_state)) as u64,
+                )
+            });
+            send(&mut held, k);
+            if k < 2 {
+                // The first forward's anchor is the tree's start, which stays.
+                continue;
+            }
+            let h = held.as_ref().unwrap();
+            let (anchor, before) = left.unwrap();
+            let holding: Vec<_> = h.tensors().into_iter().map(Tensor::id).collect();
+            assert!(
+                !holding.contains(&anchor) && !holding.contains(&before),
+                "forward {k}: the pair the walk left is still held (the copy taken before the walk?)"
+            );
+            let flow = h.flow.as_ref().unwrap();
+            let copy = h.flow_begun.as_ref().unwrap().flow.as_deref().unwrap();
+            assert_eq!(
+                copy.anchor.recurrent_state.id(),
+                flow.anchor.recurrent_state.id(),
+                "forward {k}: the copy does not share the walk's new anchor"
+            );
+            let (credit, state) = claim_credit.unwrap();
+            assert_eq!(
+                credit, state,
+                "forward {k}: the claim's credit for the walk"
+            );
+        }
     }
 
     /// A far end that skips rows (#535): the layer reads only the rows a far

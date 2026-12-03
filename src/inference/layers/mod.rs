@@ -3406,7 +3406,11 @@ pub(crate) struct SsmState {
 /// States of one recurrent layer a flowing tree may hold at once: the tree's
 /// start, the walk's anchor and the state before it, and the rollback copy's
 /// pair ([`SsmState::flow_begun`]) — what a part of a recurrent model reserves
-/// at load for the flows it will serve ([`flow_room_reserved`]).
+/// at load for the flows it will serve ([`flow_room_reserved`]). The copy taken
+/// after the walk ([`SsmState::advance_walk`]) shares the pair as a forward
+/// begins; it holds one of its own only where the walk stands on one of the
+/// forward's own rows (the advance after them), and a rebase keeps a second
+/// start — so five still bounds a layer.
 pub(crate) const FLOW_STATES_RESERVED: u64 = 5;
 
 /// Rows of a flowing tree's inputs a part reserves room for: the least a
@@ -3738,9 +3742,12 @@ impl SsmState {
             return Ok(false);
         }
         self.flow_from(base, index_pos)?;
+        self.flow
+            .as_ref()
+            .expect("kept by flow_from")
+            .check_walk(walk, before, parents)?;
+        self.advance_walk(walk)?;
         let flow = self.flow.as_mut().expect("kept by flow_from");
-        flow.check_walk(walk, before, parents)?;
-        flow.advance_to(walk)?;
         flow.stage_level(walk, before, parents, rows, device, shared_scratch)
     }
 
@@ -3926,7 +3933,7 @@ impl SsmState {
     /// walk that does not move makes no pair. The forward's head-room claim
     /// adds it (`executor`, security review 2026-11-22: unclaimed, a tree of
     /// 512 rows grew a segment's card memory past its budget).
-    pub(crate) fn bytes_a_flowing_forward_may_add(&self, rows: usize) -> u64 {
+    pub(crate) fn bytes_a_flowing_forward_may_add(&self, rows: usize, walk: WalkAt) -> u64 {
         let slot = &self.current;
         let bytes = |t: &Tensor| t.elem_count() as u64 * t.dtype().size_in_bytes() as u64;
         let channels = slot.conv_state.dims().get(1).copied().unwrap_or(0);
@@ -3935,7 +3942,26 @@ impl SsmState {
             (2 * channels + 2 * heads) as u64 * slot.conv_state.dtype().size_in_bytes() as u64;
         let allocated = qwen35::FlowRows::rows_a_forward_may_allocate(self.flow.as_ref(), rows);
         let pair = 2 * (bytes(&slot.conv_state) + bytes(&slot.recurrent_state));
-        allocated as u64 * row + pair.saturating_sub(self.bytes_a_flow_lets_go_as_it_begins())
+        // The copy taken after the walk ([`Self::advance_walk`]): the walk's
+        // advances, exactly — the one as the forward begins makes each state
+        // into memory an old one gave back, where nothing else held it. Not
+        // inside a capture — the staging, outside it, is where a captured
+        // forward's walk moves.
+        let walk_adds = match &self.flow {
+            Some(flow) if qwen35::rollback_after_the_walk() => {
+                let mut held: std::collections::HashSet<_> =
+                    [&self.current.conv_state, &self.current.recurrent_state]
+                        .into_iter()
+                        .map(Tensor::id)
+                        .collect();
+                if let Some(rows) = &self.rows {
+                    held.extend(rows.tensors().into_iter().map(Tensor::id));
+                }
+                flow.bytes_the_walk_adds(walk.row, walk.base, &held)
+            }
+            _ => pair,
+        };
+        allocated as u64 * row + walk_adds.saturating_sub(self.bytes_a_flow_lets_go_as_it_begins())
     }
 
     /// What a flowing forward lets go as it BEGINS, before it makes anything:
@@ -3992,6 +4018,41 @@ impl SsmState {
     /// The memory this layer's state lives in.
     pub(crate) fn home(&self) -> crate::inference::split::KvHome {
         crate::inference::split::KvHome::of(self.current.recurrent_state.device())
+    }
+
+    /// Moves the flow's anchor to the walk's row as a forward begins
+    /// (`qwen35::FlowRows::advance_to`), after [`Self::flow_from`]. Where the
+    /// copy is taken after the walk (`qwen35::rollback_after_the_walk`) and
+    /// no capture is under way, the forward's rollback copy is let go first,
+    /// the advance frees the pair it replaces as it makes the new one, and the
+    /// copy is taken again after it — of the flow advanced, which a put-back
+    /// restores and a rerun reads on from (its advance then moves nothing).
+    /// Inside a capture nothing is freed (gotcha #1165): the copy the staging
+    /// took stays, as it did. A walk that moves nothing touches nothing.
+    pub(crate) fn advance_walk(&mut self, walk: usize) -> CandleResult<()> {
+        let Some(flow) = self.flow.as_mut() else {
+            candle_core::bail!("a flowing forward's walk on a DeltaNet layer with no flow");
+        };
+        if !flow.walk_moves(walk) {
+            return Ok(());
+        }
+        let capturing = qwen35::capturing(self.current.conv_state.device());
+        let begun = self
+            .flow_begun
+            .as_mut()
+            .filter(|b| b.flow.is_some() && !capturing && qwen35::rollback_after_the_walk());
+        let Some(begun) = begun else {
+            return flow.advance_to(walk, qwen35::Freeing::Never);
+        };
+        drop(begun.flow.take());
+        let moved = flow.advance_to(walk, qwen35::Freeing::AsItGoes);
+        // The rows the walk left are no row of the copy taken next: this
+        // forward's rows may go where they were (`FlowRows::note_begun`).
+        flow.note_begun();
+        // Taken again whether or not the advance finished: one that failed
+        // part-way left an anchor on the walk's line (`FlowRows::advance_to`).
+        begun.flow = Some(Box::new(flow.clone()));
+        moved
     }
 
     /// The flow under way ([`Self::flow_from`]).
@@ -4782,6 +4843,16 @@ impl TreeRows {
             visibility_on: Vec::new(),
         }
     }
+}
+
+/// Where a flowing forward's walk stands, as the forward names it: its row in
+/// the forward's tree and where that tree's first row sits in the cache
+/// (`DraftTree::base`) — what the walk's advances make depends on both
+/// ([`SsmState::bytes_a_flowing_forward_may_add`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WalkAt {
+    pub(crate) row: usize,
+    pub(crate) base: usize,
 }
 
 /// What a tree's forward sets on the thread that runs its layers, and what a

@@ -4137,6 +4137,47 @@ batch", PRs #6637 and #13746); fairseq's trainer catches an out-of-memory in one
 recover from OOM"); PyTorch's out-of-memory message names the card's total and free, what the allocator holds and what
 it keeps reserved but unused — the figures `what_the_card_held` sends.
 
+## A flow's rollback copy is taken after the walk, so a recurrent layer holds the walk's pair once (2026-12-03, FUTURE_WORK #530)
+
+**What it replaced.** A flowing forward of a recurrent layer took its rollback copy (`SsmState::flow_begun`, a clone
+of the flow sharing its tensors) as it BEGAN, then moved the walk's checkpoint (`FlowRows::advance_to`), making a new
+pair — the anchor and the state before it — while the copy still held the old one. Through every forward a layer held
+the tree's start, the pair and the copy's pair: five states where the walk moved two rows, the figure
+`FLOW_STATES_RESERVED` names, and the claim (`bytes_a_flowing_forward_may_add`) asked for the new pair less what only
+the last copy held. On Australia's RTX 3060 (the 27B's far end, v0.3.326, 2026-12-03 03:39Z) that was one state too
+many at 32 live rows: "339 MB of KV cache already in use, budget 346 MB, this step asked 43 MB more" — 43 MB is one
+state over its ~30 recurrent card layers — and the run held off the flow.
+
+**What it is now.** `SsmState::advance_walk` is the one place a forward's first advance runs (the ordinary forward
+and `stage_flowing_level` alike): where `qwen35::rollback_after_the_walk` and no capture is under way, it lets the
+copy go, advances with `Freeing::AsItGoes` — the state before the anchor dropped before the replays (neither reads
+it), the anchor dropped once the state before the walk's row is made — so each new state is made into the memory an
+old one gave back, then takes the copy again, of the flow ADVANCED. The free list is recomputed after the advance
+(`FlowRows::note_begun`): no copy holds the rows the walk left, so this forward's rows may go there. A put-back
+(`put_back_where_the_step_began`) restores the advanced flow without the forward's rows; a rerun's advance moves
+nothing and its rows read the same bits (`a_flows_new_rows_go_where_the_walk_left_old_ones` puts every forward back
+and reads it again). A failure between the replays leaves an anchor on the walk's line — the state before the walk's
+row IS the anchor of the row before it — with `before_known` false, so no cut goes to the state before the anchor
+(`state_at`, `rebase_onto`) until an advance succeeds. The claim reads the walk (`WalkAt`, the row and the tree's
+base the layers read, from `flow_walk` and `draft_tree`): `FlowRows::bytes_the_walk_adds` — a state for each row of
+the first advance's reach up to two, less the anchor's and the state before it where nothing else holds them (the
+state before it only with two starts: a rebase makes it a start), plus a pair where the walk stands on one of the
+forward's own rows (the advance after its rows, `Freeing::Never`: the copy holds what it replaces). A walk that moves
+nothing into a store with room claims nothing.
+
+**What a change must keep.** Nothing is freed inside a capture (gotcha #1165): the staging, outside it, is where a
+captured forward's walk moves, and `advance_walk` keeps the old order whenever `capturing`. The claim is never under
+what a forward adds (the 11-22 security finding): `a_flowing_trees_rows_are_their_lines_read_alone` checks a forward's
+growth against its claim, a walk onto its own row included — the case the first draft under-claimed by a pair.
+Test `a_walk_that_moves_lets_the_pair_it_replaced_go` (red under the old order: "the pair the walk left is still
+held"). A/B `SWARMLLM_FLOW_ROLLBACK=before-walk`.
+
+**Prior art**: llama.cpp's recurrent memory allocates its rollback snapshots up front, one per token a rollback may
+undo (`llama-memory-recurrent.cpp`, `n_rows = mem_size * (1 + n_rs_seq)`, "partial rollback via per-token snapshot
+index") — it keeps only what a rollback can return to; an undo log (ARIES) records the state a rollback returns to,
+never work already committed. The walk's advance is the committed part: every row it replays was read by an earlier
+forward and the reply stands on it.
+
 ## A worker serves any run inside a range it loaded (2026-11-13, FUTURE_WORK #449)
 
 ### What it replaced
