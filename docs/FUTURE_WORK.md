@@ -3492,17 +3492,26 @@ section.
   goes. Before, it came out of the worker's conversation grant alone, whose headroom a later admission also counted
   free. Test `a_workers_charge_counts_what_its_guessers_keep_on_the_card` (red without it).
 - (f) ✅ **The first read waits until the reply has paid for it** (2026-12-03; evidence `docs/invariants/inference.md`
-  § "A whole model guesses with a small sibling", "The sibling's first read waits"): on the PROCESSOR the 0.5B's read
-  of a 5,027-token prompt (~14 s) made a 62-token reply 4.4× slower (69 → 305 ms a token) and a 400-token rewrite of
-  3,907 1.33× slower than no sibling. `split::sibling_may_start` guesses with the n-gram alone until a third of the
-  decode so far reaches the read's price, then reads — the ski-rental rule (Karlin, Manasse, Rudolph and Sleator 1988),
-  within about twice the better choice in hindsight. Measured: both losses gone (68 / 53 ms, = off), the card's
-  summary back to off (18 against 21), code unchanged; it costs a 300-token rewrite of 782 on the processor 15% and
-  the card's 1,540-token rewrite 3%. A/B `SWARMLLM_SIBLING_START=at-once`. **Left**: the sibling re-reads the whole
-  conversation every reply while the target reads only past its prefix cache — a chat's later turns pay it again; keep
-  its store across replies and read only past the common prefix, as llama.cpp's server trims its draft model's cache
-  with its target's at the prompt's common prefix (`common_memory::seq_rm` after `get_common_prefix`,
-  `tools/server/server-context.cpp`).
+  § "A whole model guesses with a small sibling", "The sibling's first read waits", "The rent is what the sibling would
+  have saved at the reply's own pace"): on the PROCESSOR the 0.5B's read of a 5,027-token prompt (~14 s) made a
+  62-token reply 4.4× slower (69 → 305 ms a token) and a 400-token rewrite of 3,907 1.33× slower than no sibling.
+  `split::sibling_may_start` guesses with the n-gram alone until what the sibling would have saved so far — a third of
+  each token's step, nothing where the copies already wrote faster (`Decoded`) — reaches the read's price, then reads:
+  the ski-rental rule (Karlin, Manasse, Rudolph and Sleator 1988), within about twice the better choice in hindsight.
+  Both losses gone (68 / 53 ms, = off), the card's summary back to off, code unchanged. A/B
+  `SWARMLLM_SIBLING_START=at-once`, `SWARMLLM_SIBLING_RENT=step`.
+- (g) ✅ **It keeps its conversation across replies** (2026-12-03): the sibling read a chat's whole history again each
+  turn while its target read only past its prefix cache. `SiblingDrafter::start_a_reply` keeps what the last
+  conversation shares with the new prompt, as llama.cpp's server cuts its draft cache with its target's at the common
+  prefix (`common_memory::seq_rm`); on the card each chat turn's read is 25-42 positions. A/B `SWARMLLM_SIBLING_KEEPS=0`.
+  One conversation at a time: interleaved ones share only their template's opening.
+- (h) ✅ **It takes a round from the copies only where it writes faster** (2026-12-03): rounds went to the higher
+  acceptance whatever a guess cost, and on the processor (a guess a third of a step) a chat's second turn ran at 37 ms a
+  token where the copies alone wrote at 24-25. `LocalSpec::sibling_writes_faster_than` prices both
+  (`dsd_controller::rated_beside_a_step_per_guess`): every processor chat turn now writes as fast as no sibling, code
+  keeps 1.35×. A/B `SWARMLLM_SIBLING_ROUNDS=acceptance`. **Left**: the head and a block drafter still take the copies'
+  rounds by acceptance — a head's guess costs about a layer and a block drafter is held to a plain step, so measure
+  where one costs more before moving them to the same rule.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)

@@ -1069,3 +1069,75 @@ fn a_reply_growing_past_its_reserve_takes_back_the_room_a_sibling_lends() {
         "control: nothing to give back, refused"
     );
 }
+
+/// **A sibling keeps what its last conversation shares with the next prompt**
+/// (#541 (g), `SiblingDrafter::start_a_reply`): a chat's next turn re-sends
+/// the history, and the drafter reads only past what its store still holds of
+/// it. Another conversation starts afresh, and so does a store that no longer
+/// holds the rows its record names. Red with `SWARMLLM_SIBLING_KEEPS=0`.
+#[test]
+fn a_sibling_keeps_the_conversation_a_next_prompt_shares() {
+    use crate::inference::split::kv_budget::KvGrowth;
+    use crate::inference::split::{ConversationsHold, SiblingAttach, SIBLING_CONVERSATION};
+    let a = Tensor::randn(0f32, 1.0, (1, 400, 256), &Device::Cpu).unwrap();
+    let with_sibling = |windows: &[Option<usize>]| {
+        let mut model =
+            whole_windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), u64::MAX / 4);
+        let drafter = windowed_model_with_budget(8192, windows, KvGrowth::flat(1), u64::MAX / 4);
+        let room = model.sibling_beside(ConversationsHold::default());
+        assert_eq!(
+            model.attach_sibling_drafter(
+                drafter,
+                crate::types::ModelId("sibling".into()),
+                u32::MAX,
+                0,
+                room,
+            ),
+            SiblingAttach::Attached
+        );
+        model
+    };
+    // Read `ids[from..]` into the drafter's store as a reply's guesses do.
+    let read = |model: &mut SplitModel, ids: &[u32], from: usize| {
+        let d = model.sibling_drafter_mut().unwrap();
+        let input = a.narrow(1, from, ids.len() - from).unwrap();
+        d.model
+            .forward(&input, from, &d.kv, SIBLING_CONVERSATION)
+            .unwrap();
+        d.held = ids.to_vec();
+    };
+    let in_store = |model: &mut SplitModel| {
+        let d = model.sibling_drafter_mut().unwrap();
+        d.kv.request_positions(d.model.kv_model_key(), SIBLING_CONVERSATION)
+    };
+    let start = |model: &mut SplitModel, prompt: &[u32]| {
+        model.sibling_drafter_mut().unwrap().start_a_reply(prompt)
+    };
+
+    let mut model = with_sibling(&[None, None]);
+    let turn1: Vec<u32> = (1..=40).collect();
+    assert_eq!(start(&mut model, &turn1), 0, "nothing held yet");
+    read(&mut model, &turn1, 0);
+    // The next turn re-sends the first 30 and goes on differently.
+    let turn2: Vec<u32> = turn1[..30].iter().copied().chain([900, 901, 902]).collect();
+    assert_eq!(start(&mut model, &turn2), 30);
+    assert_eq!(in_store(&mut model), 30, "cut to what the two share");
+    read(&mut model, &turn2, 30);
+    // The same prompt again keeps all but its last position: a call reads.
+    assert_eq!(start(&mut model, &turn2), 32);
+    // Another conversation starts afresh.
+    let other: Vec<u32> = (500..520).collect();
+    assert_eq!(start(&mut model, &other), 0);
+    assert_eq!(in_store(&mut model), 0);
+
+    // A store that lost the rows its record names (`held`) keeps only what it
+    // still holds: here nothing, so it starts afresh. (A cut a sliding window
+    // or a recurrent state refuses starts afresh the same way —
+    // `truncate_request_to` refuses it, pinned by
+    // `a_slid_cache_takes_a_rewind_its_window_still_answers_and_refuses_one_past_it`.)
+    read(&mut model, &turn1, 0);
+    model.sibling_drafter_mut().unwrap().kv =
+        KvCacheStore::new(std::time::Duration::from_secs(600));
+    assert_eq!(start(&mut model, &turn2), 0);
+    assert!(model.sibling_drafter_mut().unwrap().held.is_empty());
+}

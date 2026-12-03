@@ -11264,8 +11264,9 @@ every reply (`SiblingDrafter::start_a_reply`), so its first guess reads the whol
 ~0.3 s for 5,000 positions; on the processor a 0.5B took ~14 s, and a short reply over a long prompt never earned it
 back. **What it replaced**: that read at the first guess, kept as the A/B arm `SWARMLLM_SIBLING_START=at-once`.
 **The rule** (`split::sibling_may_start`, asked by `SiblingGuesses::may_start` inside the round's `sibling_due`):
-guess with the n-gram alone until a third of the decode so far (`SIBLING_SAVES`, the sibling's measured share of a
-step: 52.5 → 35.2 ms on the processor, 16.4 → 9.4 on the card) reaches the read's price, then read. That is the
+guess with the n-gram alone until what the sibling would have saved so far reaches the read's price, then read — a
+third of each token's step (`SIBLING_SAVES`, the sibling's measured share: 52.5 → 35.2 ms on the processor, 16.4 → 9.4
+on the card), less where the reply already ran faster (`Decoded::sibling_would_have_saved_ms`, the pace paragraph below). That is the
 deterministic ski-rental (rent-or-buy) rule (Karlin, Manasse, Rudolph and Sleator, "Competitive snoopy caching",
 1988): never more than about twice the better choice in hindsight, whatever the reply's length, which the worker
 cannot know. **The price** is the drafter's own rate, timed on the last reply's first read of 256 positions or more
@@ -11297,6 +11298,64 @@ at once; a read already bought (`valid > 0`, or a guess open) is never priced ag
 since a later catch-up runs as single steps on a card (`SplitModel::read_after`). Test
 `a_sibling_reads_a_long_backlog_only_once_the_reply_has_run_long_enough` (`split/sibling_drafter.rs`), red with
 `SWARMLLM_SIBLING_START=at-once`.
+
+**The rent is what the sibling would have saved at the reply's own pace (2026-12-03, #541 (f)).** Priced at a third
+of every token's plain step, the rent bought the read in replies the conversation's copies were already writing fast: a
+782-token Rust file rewritten in Python keeping every comment ran at 40 ms a token on a 52 ms step, the sibling's read
+(2.3 s) was bought 8.6 s in and never paid back (48 ms a token). `Decoded::sibling_would_have_saved_ms` counts the time
+taken less the tokens written at the sibling's pace (two thirds of a step), nothing where the reply ran faster; before a
+step is timed, a third of the time. A/B `SWARMLLM_SIBLING_RENT=step`. Test
+`a_reply_its_copies_write_fast_earns_the_siblings_read_slowly`, red with it.
+
+**The sibling keeps its conversation across replies (2026-12-03, #541 (g)).** A chat re-sends its history each turn;
+the target reads only past its prefix cache, but the sibling's store started empty every reply and read the whole
+history again. `SiblingDrafter::start_a_reply(prompt)` keeps what its last conversation (`held`, the ids its store
+holds under the one key `SIBLING_CONVERSATION`) shares with the new prompt, short of the prompt's last position, as far
+as the store still holds it; a cut its cache refuses (a sliding window or a recurrent state rewound past what it keeps,
+`KvCacheEntry::truncate_to`) starts afresh, and `held` is taken out while a read runs, so a failed read is never trusted.
+The owner's mark follows each reply (`KvCacheStore::set_owner_request`). One conversation at a time — a store charged
+for one cannot hold two — so interleaved conversations share only their template's opening. **Prior art**: llama.cpp's
+server cuts its draft model's cache with its target's at the prompt's common prefix (`common_memory::seq_rm` after
+`get_common_prefix`, `tools/server/server-context.cpp`), per slot. Measured on the card (Coder-7B + 0.5B, a three-turn
+chat over a 782-token file): each turn's read is 25-42 positions (746, 1,180 and 1,603 kept). On the processor, a
+three-turn PROSE chat (a story, its continuation, its ending; Qwen2.5-3B + 0.5B, `run541m.sh`, ms a token, two arms):
+off 58.3 / 55.9, 58.5 / 58.2, 55.5 / 54.6; kept 53.1 / 51.2, 52.7 / 53.0, 56.4 / 55.8; every reply read afresh
+52.7 / 51.8, 63.3 / 56.5, 58.3 / 58.4 — the second turn's 1.3 s re-read of 531 positions became 41. A/B
+`SWARMLLM_SIBLING_KEEPS=0`. Test `a_sibling_keeps_the_conversation_a_next_prompt_shares` (`split/tests/gemma2.rs`), red
+with it.
+
+**The sibling takes a round from the copies only where it writes faster (2026-12-03, #541 (h)).** The sibling, the
+head and a block drafter took a round from a run of copies wherever their acceptance was higher, whatever their guesses
+cost. On the processor a 0.5B's guess costs a third of a 3B's step: in a chat's second turn (pytest tests for the code
+just written, which the copies quote) the sibling took the copies' rounds and wrote at 37 ms a token where the copies
+alone wrote at 24-25. `LocalSpec::sibling_writes_faster_than` prices both at the count each writes fastest at beside
+the step and the check line (`guesser_writes_faster_than_copies`, over
+`dsd_controller::rated_beside_a_step_per_guess`): the copies at their acceptance with free guesses, at most the run's
+length; the sibling at its own, each guess charged its measured time. Unpriced, acceptance as before. The head (a guess
+costs about a layer) and a block drafter (held to a plain step by `delivers_less`) keep acceptance. A/B
+`SWARMLLM_SIBLING_ROUNDS=acceptance`. Test `a_sibling_takes_the_copies_round_only_where_it_writes_faster`.
+
+**Measured together** (`~/swarmllm-gate/e2e541c/run541j.sh`; one release build, live node stopped, a fresh probe node
+per arm, two arms each, ms a token as the node logged it; "new" = all three, "step" = the rent at a plain step,
+"acc" = rounds by acceptance):
+
+| | off | new | step | acc |
+|---|---|---|---|---|
+| processor, Qwen2.5-3B + 0.5B: code, 59-token prompt | 50.8 / 50.4 | 36.6 / 38.5 | 38.4 / 35.5 | 37.3 / 37.9 |
+| — chat t1: a 782-token file rewritten | 39.9 / 39.5 | 38.9 / 39.5 | 48.2 / 47.5 | 40.5 / 40.5 |
+| — t2: tests for it | 25.5 / 23.9 | 25.4 / 25.9 | 25.7 / 24.8 | 24.6 / 25.2 |
+| — t3: the file again with type hints | 28.5 / 28.8 | 28.0 / 29.1 | 33.2 / 33.0 | 29.7 / 29.4 |
+| card, Coder-7B + 0.5B: code, 59-token prompt | 16.5 / 16.0 | 9.7 / 9.7 | 10.0 / 9.5 | 10.2 / 10.2 |
+| — ~90-token summary of 5,027 | 18.7 / 19.8 | 23.0 / 19.1 | 22.0 / 18.1 | 18.3 / 19.1 |
+| — 1,540-token rewrite of 3,907 | 13.1 / 14.9 | 9.8 / 11.4 | 9.9 / 10.3 | 10.8 / 10.7 |
+| — chat t1 | 8.0 / 9.6 | 7.2 / 7.8 | 7.4 / 8.6 | 8.8 / 9.0 |
+| — chat t2 | 14.0 / 17.4 | 10.1 / 10.2 | 10.4 / 10.9 | 11.3 / 10.8 |
+| — chat t3 | 5.9 / 7.1 | 7.1 / 5.1 | 7.3 / 5.2 | 7.5 / 8.0 |
+
+On the processor every chat turn now writes as fast as no sibling and code keeps its 1.35×; on the card the sibling
+helps every chat turn. The card's 90-token summary is the rent's worst case: a 0.3 s read against a 1.7 s reply, bought
+in one arm of each pair (about twice the better choice, as the rule allows). On the earlier build (keeping, rounds by
+acceptance, rent at a step; `run541k.sh`) the processor's t2 and t3 ran at 36-38 ms a token.
 
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 

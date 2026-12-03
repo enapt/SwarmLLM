@@ -108,6 +108,23 @@ pub(crate) struct SiblingDrafter {
     /// read where that held [`SIBLING_TIMED_FROM`] positions or more — the
     /// price of the next reply's ([`sibling_may_start`]); `None` until one is.
     pub(crate) read_ms_per_position: Option<f64>,
+    /// The token ids its store holds at positions `0..held.len()` under
+    /// [`SIBLING_CONVERSATION`]: the last reply's sequence as far as it was
+    /// read. Taken out while a read runs (`model_worker::SiblingGuesses::guesses`),
+    /// so a read that failed part-way leaves it empty and is never trusted.
+    pub(crate) held: Vec<u32>,
+}
+
+/// The one key the drafter's store keeps its conversation under, across
+/// replies ([`SiblingDrafter::start_a_reply`]): the worker runs one guessed
+/// reply at a time, and the store is charged for one conversation.
+pub(crate) const SIBLING_CONVERSATION: &str = "sibling-conversation";
+
+/// Whether [`SiblingDrafter::start_a_reply`] keeps what the last conversation
+/// shares with the next; `SWARMLLM_SIBLING_KEEPS=0` reads every reply afresh.
+fn sibling_keeps_its_conversation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_KEEPS").as_deref() != Ok("0"))
 }
 
 /// The least positions a reply's first read must hold to time the drafter's
@@ -129,29 +146,66 @@ const SIBLING_SAVES: f64 = 1.0 / 3.0;
 /// the card ~0.06 against ~0.5 (0.12).
 pub(crate) const SIBLING_PRIOR_READ_SHARE: f64 = 0.25;
 
+/// What a reply has decoded so far, the rent side of [`sibling_may_start`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Decoded {
+    pub(crate) ms: f64,
+    /// Tokens the reply has written in that time.
+    pub(crate) tokens: usize,
+    /// A plain step's time, once timed.
+    pub(crate) step_ms: Option<f64>,
+}
+
+impl Decoded {
+    /// What the sibling would have saved so far: the time taken less its
+    /// tokens at the sibling's pace — [`SIBLING_SAVES`] off a plain step —
+    /// and nothing where the reply ran faster than that already, the
+    /// conversation's copies writing it (#541 (f), 2026-12-03: a rewrite
+    /// keeping every comment ran at 40 ms a token on a 52 ms step, and a
+    /// sibling bought there on a third of the decode never paid back its
+    /// 2.3 s read). [`SIBLING_SAVES`] of the time before a step was timed, and
+    /// always with `SWARMLLM_SIBLING_RENT=step`.
+    fn sibling_would_have_saved_ms(self) -> f64 {
+        match self
+            .step_ms
+            .filter(|s| s.is_finite() && *s > 0.0 && sibling_rent_at_the_pace())
+        {
+            Some(step) => (self.ms - self.tokens as f64 * (1.0 - SIBLING_SAVES) * step).max(0.0),
+            None => self.ms * SIBLING_SAVES,
+        }
+    }
+}
+
+/// Whether [`Decoded::sibling_would_have_saved_ms`] reads the reply's own
+/// pace; `SWARMLLM_SIBLING_RENT=step` prices every token as a plain step.
+fn sibling_rent_at_the_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_RENT").as_deref() != Ok("step"))
+}
+
 /// May the sibling make its first guess of a reply — read the `backlog`
-/// positions its empty store lacks, at `ms_per_position` each — once the
-/// reply has decoded for `decoded_ms` (#541 (f), 2026-12-03)? Rent or buy
-/// (the ski-rental problem, Karlin et al. 1988): go on without it until what
-/// it would have saved so far ([`SIBLING_SAVES`] of the decode) has reached
-/// the read's cost, then pay it — never more than about twice the better of
-/// the two in hindsight, whatever the reply's length. Its store starts empty
-/// every reply, so its first guess read the whole conversation: on the
-/// processor a 0.5B read a 5,000-token prompt for ~14 s, and a 62-token
-/// reply over it went from 70 to 299 ms a token, a 400-token one over 3,907
-/// from 52 to 70 — slower than no sibling — while a short prompt's read is
-/// paid at once. llama.cpp's draft model reads the whole prompt beside its
-/// target (`common/speculative.cpp`), paying it every time. An unknown cost
-/// starts at once, as before. A/B `SWARMLLM_SIBLING_START=at-once`.
+/// positions its store lacks, at `ms_per_position` each — after what the
+/// reply has `decoded` (#541 (f), 2026-12-03)? Rent or buy (the ski-rental
+/// problem, Karlin et al. 1988): go on without it until what it would have
+/// saved so far ([`Decoded::sibling_would_have_saved_ms`]) has reached the
+/// read's cost, then pay it — never more than about twice the better of the
+/// two in hindsight, whatever the reply's length. A store that starts empty
+/// reads the whole conversation at its first guess: on the processor a 0.5B
+/// read a 5,000-token prompt for ~14 s, and a 62-token reply over it went
+/// from 70 to 299 ms a token, a 400-token one over 3,907 from 52 to 70 —
+/// slower than no sibling — while a short prompt's read is paid at once.
+/// llama.cpp's draft model reads every position its target reads
+/// (`common/speculative.cpp`), at once. An unknown cost starts at once, as
+/// before. A/B `SWARMLLM_SIBLING_START=at-once`.
 pub(crate) fn sibling_may_start(
     backlog: usize,
     ms_per_position: Option<f64>,
-    decoded_ms: f64,
+    decoded: Decoded,
 ) -> bool {
     let Some(rate) = ms_per_position.filter(|r| r.is_finite() && *r > 0.0) else {
         return true;
     };
-    !sibling_rents_first() || decoded_ms * SIBLING_SAVES >= backlog as f64 * rate
+    !sibling_rents_first() || decoded.sibling_would_have_saved_ms() >= backlog as f64 * rate
 }
 
 /// Whether [`sibling_may_start`] rents first; `SWARMLLM_SIBLING_START=at-once`
@@ -162,12 +216,46 @@ fn sibling_rents_first() -> bool {
 }
 
 impl SiblingDrafter {
-    /// A store of its own for the reply starting now: the worker runs one
-    /// guessed reply at a time, and a reply that failed part way leaves its
-    /// rows behind only until the next one, so the drafter never holds more
-    /// than the one conversation it was charged for.
-    pub(crate) fn start_a_reply(&mut self) {
+    /// Ready the store for a reply over `prompt`, answering how many of its
+    /// positions it already holds (#541 (g), 2026-12-03): what the last
+    /// conversation shares with this prompt — a chat's earlier turns — is kept,
+    /// the rest cut, so the reply reads only past it. A sibling's store had
+    /// started empty every reply and read the whole conversation again each
+    /// turn while its target read only past its prefix cache. Kept only as far
+    /// as the store still holds it, and short of the prompt's last position (a
+    /// call reads something). A cut its cache refuses — a sliding window or a
+    /// recurrent state rewound past what it keeps (`KvCacheEntry::truncate_to`)
+    /// — and anything else start afresh, so the drafter never holds more than
+    /// the one conversation it was charged for. Prior art: llama.cpp's server
+    /// cuts its draft model's cache with its target's at the prompt's common
+    /// prefix (`common_memory::seq_rm` after `get_common_prefix`,
+    /// `tools/server/server-context.cpp`). A/B `SWARMLLM_SIBLING_KEEPS=0`.
+    pub(crate) fn start_a_reply(&mut self, prompt: &[u32]) -> usize {
+        let shared = self
+            .held
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(prompt.len().saturating_sub(1));
+        let key = self.model.kv_model_key().to_string();
+        let keep = if sibling_keeps_its_conversation() {
+            shared.min(self.kv.request_positions(&key, SIBLING_CONVERSATION))
+        } else {
+            0
+        };
+        if keep > 0
+            && self
+                .kv
+                .truncate_request_to(&key, SIBLING_CONVERSATION, keep)
+                .is_ok()
+        {
+            self.held.truncate(keep);
+            return keep;
+        }
         self.kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        self.held.clear();
+        0
     }
 }
 
@@ -426,6 +514,7 @@ impl SplitModel {
             takes,
             step_tries: 0,
             read_ms_per_position: None,
+            held: Vec::new(),
         }));
         SiblingAttach::Attached
     }
@@ -533,23 +622,57 @@ mod tests {
     /// read at once.
     #[test]
     fn a_sibling_reads_a_long_backlog_only_once_the_reply_has_run_long_enough() {
+        // Before a step is timed: a third of the time decoded.
+        let at = |ms: f64| Decoded {
+            ms,
+            tokens: 0,
+            step_ms: None,
+        };
         // The processor's 0.5B: 5,027 positions at 2.8 ms, ~14 s to read.
         let rate = Some(2.8);
         assert!(
-            !sibling_may_start(5_027, rate, 4_300.0),
+            !sibling_may_start(5_027, rate, at(4_300.0)),
             "a 62-token reply never pays it"
         );
-        assert!(!sibling_may_start(5_027, rate, 30_000.0));
+        assert!(!sibling_may_start(5_027, rate, at(30_000.0)));
         assert!(
-            sibling_may_start(5_027, rate, 43_000.0),
+            sibling_may_start(5_027, rate, at(43_000.0)),
             "a third of 43 s covers 14 s"
         );
         // A short prompt's read (59 × 2.8 = 165 ms) is bought within half a
         // second of decode.
-        assert!(!sibling_may_start(59, rate, 100.0));
-        assert!(sibling_may_start(59, rate, 500.0));
+        assert!(!sibling_may_start(59, rate, at(100.0)));
+        assert!(sibling_may_start(59, rate, at(500.0)));
         // Unknown cost: at once, as before.
-        assert!(sibling_may_start(5_027, None, 0.0));
-        assert!(sibling_may_start(5_027, Some(f64::NAN), 0.0));
+        assert!(sibling_may_start(5_027, None, at(0.0)));
+        assert!(sibling_may_start(5_027, Some(f64::NAN), at(0.0)));
+    }
+
+    /// **The rent is what the sibling would have saved at the reply's own
+    /// pace** (#541 (f)): a reply its copies write faster than the sibling
+    /// would (40 ms a token on a 52 ms step, the sibling's ~35) earns the read
+    /// slowly, one written as plain steps earns it at a third of the time, and
+    /// one already faster than the sibling never buys it.
+    #[test]
+    fn a_reply_its_copies_write_fast_earns_the_siblings_read_slowly() {
+        let rate = Some(2.4);
+        let backlog = 965; // 2.3 s to read
+        let written = |ms_a_token: f64, tokens: usize| Decoded {
+            ms: ms_a_token * tokens as f64,
+            tokens,
+            step_ms: Some(52.0),
+        };
+        assert!(
+            sibling_may_start(backlog, rate, written(52.0, 140)),
+            "plain steps: a third of 7.3 s covers 2.3 s"
+        );
+        assert!(
+            !sibling_may_start(backlog, rate, written(40.0, 215)),
+            "the copies at 40 ms: 1.1 s saved of 2.3"
+        );
+        assert!(
+            !sibling_may_start(backlog, rate, written(24.0, 5_000)),
+            "faster than the sibling already: never"
+        );
     }
 }

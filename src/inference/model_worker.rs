@@ -5135,7 +5135,9 @@ fn sibling_attached(
 /// the last guess, and the round's check says how many of those were right
 /// ([`Self::settle`]); the next call cuts it back there and reads only what is
 /// new. A round guessed by anything else needs no call: the next reads
-/// everything since. Any failure stops it for the reply.
+/// everything since. Between replies it keeps what the next prompt shares
+/// with the last conversation (`SiblingDrafter::start_a_reply`). Any failure
+/// stops it for the reply.
 struct SiblingGuesses {
     /// How many leading positions of the drafter's cache hold the reply's
     /// sequence (`LocalSpec::ctx`).
@@ -5143,8 +5145,9 @@ struct SiblingGuesses {
     /// The last call while its check is pending: the sequence length it read
     /// to, and how many guesses it made.
     open: Option<(usize, usize)>,
-    /// The request's key in the drafter's store.
-    request: String,
+    /// Has it read this reply's sequence yet — its first call made? Until
+    /// then the read waits to be paid for (`Self::may_start`).
+    read_once: bool,
     prefill_chunk_tokens: usize,
     /// When the reply's decode began: what it has run since prices the first
     /// guess's catch-up read (`split::sibling_may_start`).
@@ -5171,24 +5174,28 @@ impl SiblingGuesses {
     /// Guesses before a check has been timed — llama.cpp's default draft.
     const FIRST_GUESSES: usize = 3;
 
-    /// For a reply of `model` where a sibling drafter is attached; its store
-    /// begins empty for the reply (`SiblingDrafter::start_a_reply`).
+    /// For a reply of `model` over `prompt` where a sibling drafter is
+    /// attached; its store keeps what its last conversation shares with the
+    /// prompt (`SiblingDrafter::start_a_reply`), under its one key
+    /// (`split::SIBLING_CONVERSATION`), marked the owner's as this reply is.
     fn for_model(
         model: &mut SplitModel,
         kv_store: &KvCacheStore,
         req_id_str: &str,
+        prompt: &[u32],
         prefill_chunk_tokens: usize,
         prompt_ms_per_position: Option<f64>,
     ) -> Option<Self> {
         let drafter = model.sibling_drafter_mut()?;
-        drafter.start_a_reply();
-        if kv_store.serves_the_owner(req_id_str) {
-            drafter.kv.mark_owner_request(req_id_str);
-        }
+        let kept = drafter.start_a_reply(prompt);
+        drafter.kv.set_owner_request(
+            crate::inference::split::SIBLING_CONVERSATION,
+            kv_store.serves_the_owner(req_id_str),
+        );
         Some(Self {
-            valid: 0,
+            valid: kept,
             open: None,
-            request: req_id_str.to_string(),
+            read_once: false,
             prefill_chunk_tokens,
             decode_began: std::time::Instant::now(),
             prompt_ms_per_position,
@@ -5218,11 +5225,17 @@ impl SiblingGuesses {
 
     /// May it guess now, its store holding `self.valid` of a sequence of
     /// `ctx_len`? Once it has read the reply's sequence, always; before, only
-    /// once the reply has run long enough to pay for that read
-    /// (`split::sibling_may_start`), priced at the drafter's own timed rate,
-    /// else at a share of the target's prompt pass.
-    fn may_start(&self, model: &SplitModel, ctx_len: usize) -> bool {
-        if self.valid > 0 || self.open.is_some() {
+    /// once the reply has run long enough to pay for reading what its store
+    /// lacks (`split::sibling_may_start`), priced at the drafter's own timed
+    /// rate, else at a share of the target's prompt pass.
+    fn may_start(
+        &self,
+        model: &SplitModel,
+        ctx_len: usize,
+        written: usize,
+        step_ms: Option<f64>,
+    ) -> bool {
+        if self.read_once || self.open.is_some() {
             return true;
         }
         let rate = model
@@ -5232,9 +5245,13 @@ impl SiblingGuesses {
                 .prompt_ms_per_position
                 .map(|t| t * crate::inference::split::SIBLING_PRIOR_READ_SHARE));
         crate::inference::split::sibling_may_start(
-            ctx_len,
+            ctx_len.saturating_sub(self.valid),
             rate,
-            self.decode_began.elapsed().as_secs_f64() * 1000.0,
+            crate::inference::split::Decoded {
+                ms: self.decode_began.elapsed().as_secs_f64() * 1000.0,
+                tokens: written,
+                step_ms,
+            },
         )
     }
 
@@ -5272,10 +5289,17 @@ impl SiblingGuesses {
                 "the reply holds a token the drafter's vocabulary has no row for".into(),
             ));
         }
+        // What the store will hold once this read is done: the sequence to
+        // `ctx`'s end (guesses past it are not the conversation's). Taken out
+        // while the read runs, so a failed one leaves nothing to trust
+        // (`SiblingDrafter::held`).
+        let mut held = std::mem::take(&mut drafter.held);
+        held.truncate(self.valid);
+        held.extend_from_slice(ctx.get(held.len()..).unwrap_or(&[]));
         let read = std::time::Instant::now();
         let guesses = drafter.model.draft_after(
             &drafter.kv,
-            &self.request,
+            crate::inference::split::SIBLING_CONVERSATION,
             self.valid,
             append,
             gamma,
@@ -5285,12 +5309,15 @@ impl SiblingGuesses {
             self.prefill_chunk_tokens,
             crate::inference::pipeline::draft_confidence_floor(),
         )?;
+        drafter.held = held;
         // The reply's first read — the one `may_start` prices — times the
         // drafter's rate for the next reply's (a later catch-up can be single
         // steps on a card, `SplitModel::read_after`).
-        if self.valid == 0 {
+        if !self.read_once {
+            self.read_once = true;
             let read_ms = read.elapsed().as_secs_f64() * 1000.0;
             tracing::debug!(
+                kept = self.valid,
                 positions = append.len(),
                 read_ms = read_ms as u64,
                 after_decoding_ms = read.duration_since(self.decode_began).as_millis() as u64,
@@ -5312,6 +5339,40 @@ impl SiblingGuesses {
             self.valid = read_to + kept.min(guessed.saturating_sub(1));
         }
     }
+}
+
+/// Does a guesser at `(acceptance, ms a guess, most guesses)` write faster
+/// than a run of copies at `(acceptance, length)`, whose guesses cost nothing
+/// — each at the count that writes fastest beside a step of `step_ms` and the
+/// check line (`dsd_controller::rated_beside_a_step_per_guess`)? `None` until
+/// the step, the check and a guess have been timed
+/// (`LocalSpec::sibling_writes_faster_than`, #541 (h)).
+fn guesser_writes_faster_than_copies(
+    step_ms: Option<f64>,
+    check: &crate::inference::dsd_controller::CheckCost,
+    (alpha, guess_ms, most): (f64, Option<f64>, usize),
+    (copies_alpha, run): (f64, usize),
+) -> Option<bool> {
+    let step = crate::inference::dsd_controller::Step::Here(step_ms?);
+    let rate = |alpha: f64, most: usize, each: f64| {
+        crate::inference::dsd_controller::rated_beside_a_step_per_guess(
+            |g| crate::inference::dsd_controller::expected_tokens_per_round(alpha, g),
+            Some(step),
+            check,
+            u32::try_from(most).unwrap_or(u32::MAX),
+            each,
+        )
+        .map(|(_, per_ms)| per_ms)
+    };
+    Some(rate(alpha, most, guess_ms?)? > rate(copies_alpha, run, 0.0)?)
+}
+
+/// Whether the sibling takes a round from the conversation's copies by the
+/// rate each writes at (`LocalSpec::sibling_writes_faster_than`);
+/// `SWARMLLM_SIBLING_ROUNDS=acceptance` gives it to the higher acceptance.
+fn sibling_rounds_by_rate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_ROUNDS").as_deref() != Ok("acceptance"))
 }
 
 /// The model's own guess head (#425): the file's next-token-prediction block
@@ -7877,6 +7938,7 @@ impl LocalSpec {
                 model,
                 kv_store,
                 req_id_str,
+                &self.ctx,
                 prefill_chunk_tokens,
                 prompt_ms_per_position,
             );
@@ -8017,6 +8079,36 @@ impl LocalSpec {
             sibling.guess_ms.median().unwrap_or(0.0),
         )
         .map_or(SiblingGuesses::FIRST_GUESSES.min(room), |g| g as usize)
+    }
+
+    /// Does the sibling, priced as its count is ([`Self::sibling_guess_count`]),
+    /// write faster than the conversation's `run` of copies found this round,
+    /// priced the same way at the copies' acceptance with their guesses free
+    /// (#541 (h), 2026-12-03)? The rule it replaced gave the round to the higher
+    /// acceptance whatever the guesses cost: on the processor a 0.5B's guess
+    /// costs a third of a 3B's step, and in a chat's second turn — tests for
+    /// the code it had just written, which the copies quote — the sibling took
+    /// the copies' rounds and wrote at 36 ms a token where the copies alone
+    /// wrote at 24 (`~/swarmllm-gate/e2e541c/run541k_cpu.out`). Unpriced (no
+    /// step, check or guess timed yet): acceptance, as before. The head and a
+    /// block drafter keep acceptance — a head's guess costs about a layer, a
+    /// block drafter is held to a plain step (`delivers_less`). A/B
+    /// `SWARMLLM_SIBLING_ROUNDS=acceptance`.
+    fn sibling_writes_faster_than(&self, run: usize, room: usize) -> bool {
+        let Some(s) = self.sibling.as_ref() else {
+            return false;
+        };
+        let by_acceptance = s.acceptance.alpha() > self.acceptance.alpha();
+        if !sibling_rounds_by_rate() {
+            return by_acceptance;
+        }
+        guesser_writes_faster_than_copies(
+            self.step_ms.median(),
+            &self.check,
+            (s.acceptance.alpha(), s.guess_ms.median(), room),
+            (self.acceptance.alpha(), run),
+        )
+        .unwrap_or(by_acceptance)
     }
 
     /// How many guesses the block drafter makes this round ([`BlockGuesses`]):
@@ -8517,8 +8609,13 @@ impl LocalSpec {
                 s.active()
                     && (found.is_empty()
                         || worth == 0
-                        || s.acceptance.alpha() > self.acceptance.alpha())
-                    && s.may_start(model, self.ctx.len())
+                        || self.sibling_writes_faster_than(found.len(), room))
+                    && s.may_start(
+                        model,
+                        self.ctx.len(),
+                        self.ctx.len().saturating_sub(self.prompt_len),
+                        self.step_ms.median(),
+                    )
             });
         #[cfg(test)]
         let sibling_due = sibling_due && self.script.is_none();
@@ -18080,5 +18177,53 @@ mod sibling_state_tests {
             );
         }
         assert!(!src.contains(concat!("sibling_drafter", ": model")));
+    }
+}
+
+#[cfg(test)]
+mod sibling_round_tests {
+    use super::guesser_writes_faster_than_copies;
+    use crate::inference::dsd_controller::CheckCost;
+
+    fn line(fixed: f64, slope: f64) -> CheckCost {
+        let mut check = CheckCost::default();
+        for positions in [2u32, 4, 8, 16] {
+            check.record(positions, fixed + slope * f64::from(positions));
+        }
+        check
+    }
+
+    /// **What it is for** (#541 (h)): a run of copies, whose guesses cost
+    /// nothing, keeps its round from a sibling whose guesses cost a third of a
+    /// step (a 0.5B beside a 3B on the processor), though the sibling's are
+    /// kept more often; on a card, where its guess is a fifth of a step and the
+    /// copies offer little, the sibling takes it. Unpriced: no answer.
+    #[test]
+    fn a_sibling_takes_the_copies_round_only_where_it_writes_faster() {
+        let processor = line(50.0, 3.0);
+        assert_eq!(
+            guesser_writes_faster_than_copies(
+                Some(52.0),
+                &processor,
+                (0.95, Some(18.0), 16),
+                (0.8, 12)
+            ),
+            Some(false),
+            "free copies beat costly guesses kept more often"
+        );
+        let card = line(16.0, 0.5);
+        assert_eq!(
+            guesser_writes_faster_than_copies(Some(16.0), &card, (0.85, Some(3.5), 16), (0.5, 3)),
+            Some(true),
+            "a cheap sibling beats a short, unsure run"
+        );
+        assert_eq!(
+            guesser_writes_faster_than_copies(Some(52.0), &processor, (0.95, None, 16), (0.8, 12)),
+            None
+        );
+        assert_eq!(
+            guesser_writes_faster_than_copies(None, &processor, (0.95, Some(18.0), 16), (0.8, 12)),
+            None
+        );
     }
 }

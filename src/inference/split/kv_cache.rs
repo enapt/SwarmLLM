@@ -1999,6 +1999,17 @@ impl KvCacheStore {
             .insert(request_id.to_string(), std::time::Instant::now());
     }
 
+    /// Mark `request_id` the owner's, or not: for a store keeping one
+    /// conversation under one key across requests
+    /// (`split::SIBLING_CONVERSATION`), where the mark follows each reply.
+    pub(crate) fn set_owner_request(&self, request_id: &str, owner: bool) {
+        if owner {
+            self.mark_owner_request(request_id);
+        } else {
+            self.owner_requests.remove(request_id);
+        }
+    }
+
     /// Is `request_id` the owner's own request? `false` for anything not
     /// marked — work for the swarm. Marked by the worker at a `Generate`
     /// carrying `for_the_owner`, and at a `Forward` carrying it (the owner's
