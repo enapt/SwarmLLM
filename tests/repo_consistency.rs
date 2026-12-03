@@ -9578,6 +9578,7 @@ const WORKER_MAP_READERS_THAT_SEND_NO_WORK: &[&str] = &[
     "context_fits",
     "card_split_of",
     "others_on_card_when_placed_mb",
+    "card_room_for_a_sibling",
     "charge_what_its_guessers_hold",
 ];
 
