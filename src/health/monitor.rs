@@ -429,6 +429,9 @@ fn advertised_features(shared: &SharedState) -> u64 {
     if crate::inference::layers::kv_half_on_card_enabled() {
         bits |= features::KV_HALF_ON_CARD;
     }
+    if crate::inference::layers::kv_half_on_processor_enabled() {
+        bits |= features::KV_HALF_ON_PROCESSOR;
+    }
     if crate::inference::split::kv_budget::windows_advertised(
         cfg.inference.prefill_chunk_tokens as usize,
     ) {

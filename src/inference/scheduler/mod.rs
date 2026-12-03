@@ -1350,9 +1350,10 @@ fn cold_load_rooms(
 /// (`kv_budget::kv_bytes_per_token` over `standard_kv_elems`), so the
 /// coordinator's bound and the peer's refusal agree about the shape. A card
 /// keeps the half cache (FUTURE_WORK #194) where its build says so
-/// (`features::KV_HALF_ON_CARD`); one that does not keeps f32 plus an f16
-/// mirror of a GQA model's cache for the flash kernel, the same elements again
-/// at half the width — 295 KB per position over Gemma-2's 24 middle layers,
+/// (`features::KV_HALF_ON_CARD`), a processor where it says so
+/// (`features::KV_HALF_ON_PROCESSOR`, #174); a card that does not keeps f32
+/// plus an f16 mirror of a GQA model's cache for the flash kernel, the same
+/// elements again at half the width — 295 KB per position over Gemma-2's 24 middle layers,
 /// mirror included, which is the figure the #447 worker ran out of memory
 /// against. `layers::kv_storage_as_advertised` is the rule.
 /// DeepSeek-style MLA caches wider decompressed heads and is priced LOW here;
@@ -1414,7 +1415,7 @@ fn prompt_kv_bytes_per_layer(
 }
 
 /// Where a node keeps a model's KV cache, as far as pricing it goes: on its
-/// card or not, whether that card keeps the half cache, and whether its
+/// card or not, whether it keeps the half cache THERE, and whether its
 /// sliding-window layers keep only their window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KvDevice {
@@ -1434,11 +1435,23 @@ impl KvDevice {
 
     /// What `capability` says — the processor when it says nothing.
     fn advertised(capability: Option<&swarmllm_types::NodeCapability>) -> Self {
-        use swarmllm_types::features::{supports, KV_HALF_ON_CARD, KV_WINDOW_SLIDES};
-        capability.map_or(Self::PROCESSOR, |c| Self {
-            on_card: c.models_run_on_card(),
-            keeps_half: supports(c.features, KV_HALF_ON_CARD),
-            slides_windows: supports(c.features, KV_WINDOW_SLIDES),
+        use swarmllm_types::features::{
+            supports, KV_HALF_ON_CARD, KV_HALF_ON_PROCESSOR, KV_WINDOW_SLIDES,
+        };
+        capability.map_or(Self::PROCESSOR, |c| {
+            let on_card = c.models_run_on_card();
+            Self {
+                on_card,
+                keeps_half: supports(
+                    c.features,
+                    if on_card {
+                        KV_HALF_ON_CARD
+                    } else {
+                        KV_HALF_ON_PROCESSOR
+                    },
+                ),
+                slides_windows: supports(c.features, KV_WINDOW_SLIDES),
+            }
         })
     }
 }

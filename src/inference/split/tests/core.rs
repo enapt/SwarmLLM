@@ -1669,10 +1669,13 @@ fn a_refused_request_gives_back_the_cache_it_had_taken() {
     let store = KvCacheStore::new(std::time::Duration::from_secs(600));
     let dev = candle_core::Device::Cpu;
 
-    model.kv_growth = crate::inference::split::kv_budget::KvGrowth::flat(1024);
+    // 2 layers × K and V × 64 elements a position: 1 KB at f32, half that in
+    // the processor's half cache (#174).
+    let el = crate::inference::layers::processor_kv_element_bytes();
+    model.kv_growth = crate::inference::split::kv_budget::KvGrowth::flat(256 * el);
     // Room for one 512-position quantum and very little else, so the first
     // chunk is admitted and the growth the second one needs is not.
-    model.kv_budget_bytes = Some(1024 * 600);
+    model.kv_budget_bytes = Some(600 * 256 * el);
 
     let first = candle_core::Tensor::zeros((1, 8, 64), candle_core::DType::F32, &dev).unwrap();
     let req = "refused-request";
@@ -2242,7 +2245,15 @@ fn a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer() {
     let device = Device::Cpu;
     let hidden = 128;
     let chunk = PROMPT_ON_CARD_MIN_TOKENS + 8;
-    let flat = |t: &Tensor| -> Vec<f32> { t.flatten_all().unwrap().to_vec1().unwrap() };
+    // Widened: a processor cache keeps f16 (#174).
+    let flat = |t: &Tensor| -> Vec<f32> {
+        t.flatten_all()
+            .unwrap()
+            .to_dtype(candle_core::DType::F32)
+            .unwrap()
+            .to_vec1()
+            .unwrap()
+    };
     let mut model = make_test_split_model(2, hidden);
     model.layer_devices = vec![device.clone(); 2];
     let store = KvCacheStore::new(std::time::Duration::from_secs(600));

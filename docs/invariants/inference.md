@@ -5852,7 +5852,7 @@ cache" — where both of the card's attention kernels read it in place: flash (a
 speculative check) through a `transpose(1, 2)` VIEW of the buffer, no copy, and the decode kernel
 (`kernels/decode_attn.cu`, `decode_attn_f16kv`), which widens each element to f32 as it reads and
 sums in f32 as before. **`layers::kv_storage`** is the one rule (`KvStorage::{F32, F32Mirrored,
-F16}`): the processor keeps f32; a card keeps the half cache when the flash kernel is built in and
+F16}`): the processor keeps f32 (until #174 — § "The processor keeps its KV cache as f16"); a card keeps the half cache when the flash kernel is built in and
 `decode_attn::card_kernel_covers` the head geometry (d a multiple of 32 up to 256, at most 16 query
 heads per KV head); anywhere else the layout before it (f32, plus the f16 flash mirror for a GQA
 model). MLA is always f32.
@@ -5974,6 +5974,73 @@ move copies goes through the one `MoveOnce`.
 From the rules file (moved 2026-11-29):
 
 **`layers::kv_storage`** says how a layer keeps its cache (`KvStorage::{F32, F32Mirrored, F16}`; its `KvAttention` argument is REQUIRED — MLA is f32 everywhere) for the cache as built AND every estimate of its cost: loader budget, split planner, admission (all via `kv_budget::KvLayout`, per layer), a peer (`kv_storage_as_advertised` + `features::KV_HALF_ON_CARD`). **F16 alone** where both kernels read it in place — flash and the decode kernel (`decode_attn::card_kernel_covers`). Every forward writes through **`layers::append_to_cache`** (`LayerKv::conform_to` corrects a hydrated cache, and moves a held one to the device of the rows written — the device is REQUIRED, #513: a cache outlives its placement); f32 → f16 is ONE launch (`kv_write::write_into`). A/B `SWARMLLM_KV_F16=0`, `SWARMLLM_KV_WRITE=compose`.
+
+## The processor keeps its KV cache as f16 (2026-12-03, FUTURE_WORK #174)
+
+**What.** Off a card too, a layer's KV cache is f16 BHSD, the half cache (`KvStorage::F16`) — `layers::kv_storage`
+answers it for the processor wherever `kv_half_on_processor_enabled()`: both processor attention kernels on
+(`SWARMLLM_DECODE_ATTN`, `SWARMLLM_PREFILL_ATTN` not `standard` — with either forced to the matmul path every call
+would widen the whole history), a processor that widens f16 in hardware (F16C on x86-64, FP16 on 64-bit ARM —
+`widens_half_in_hardware`; a pre-2013 x86 keeps f32), and `SWARMLLM_KV_F16_PROCESSOR` not `0`. MLA keeps f32.
+
+**How the kernels read it.** `attn_rows::chunk_partials_of` takes a group's keys and values as the cache stores them
+(`attn_rows::Plane::{F32, F16}`, from `decode_attn::kv_planes`); for the half cache, `chunk_partials_half` widens the
+CHUNK's rows `c0..c1` of K and V into a per-thread f32 scratch (`half`'s `convert_to_f32_slice` — F16C
+`vcvtph2ps`, ARM `fcvtl`) and runs `chunk_partials_at` — the f32 arithmetic, unchanged, over keys held from `first =
+c0`. Every row of every forward reads the same widened values, so #179's bit-identity holds per storage type:
+`decode_attn::tests::the_half_cache_reads_as_its_widened_values_bit_for_bit` (a decode step and a prompt chunk,
+one chunk and several, keys starting past 0, sinks and a softcap) — the half cache changes what is stored, never
+the arithmetic. The matmul fallback widens the whole history first (`standard_attention`), never on a default path.
+A processor layer's prompt read on the card (`LayerOnTheCard`) uploads the f16 history as the card's own half
+cache — half the bytes it moved before — and `history_beside_queries` no longer widens a card's history for a
+processor layer.
+
+**Prior art.** llama.cpp's processor cache is f16 by default (`common/common.h` `cache_type_k = GGML_TYPE_F16`);
+its one-chunk flash path rounds Q to f16 for the K·Q dot and accumulates V in f16 (`ggml-cpu/ops.cpp`,
+`ggml_vec_mad_f16`); its tiled path widens K to f32 tiles. Ours keeps Q and every sum f32 and widens only storage.
+
+**Pricing.** Every estimate asks `kv_storage` (`kv_budget::KvLayout`), so admission, the loader's budget and the
+split planner charge a processor cache 2 bytes an element. A peer says so with `features::KV_HALF_ON_PROCESSOR`
+(bit 52, NOT in `ALL`, ORed in by the health monitor); `scheduler::KvDevice::advertised` reads it for a node whose
+models run off its card, `layers::kv_storage_as_advertised` prices it — a peer without it as f32, as before.
+
+**Measured** (Ryzen 7 5800H, 15 GB, the 12-03 21:28Z CUDA release build run on the processor, live node stopped, A/B
+inside ONE binary via `SWARMLLM_KV_F16_PROCESSOR=0`, `~/swarmllm-gate/e2e541c/kvab.sh` and `attn_bench`):
+
+| | f32 cache | half cache |
+|---|---|---|
+| Qwen2.5-3B cache at 920 / 4,120 positions (the bench's own line; the 8,024 half run was stopped by the heat stop) | 70 / 306 MB | 35 / 153 MB |
+| `attn_bench` `SWARM_ATTN_DECODE`, the 3B's geometry × 36 layers, 1,024 / 4,096 / 8,192 keys | 8.6 / 11.3 / 22.1 ms | 8.7 / 10.3 / 18.3 ms |
+| the same, cost of 1,000 more keys | 2.6 ms | 1.95 ms |
+| Qwen2.5-3B `prefill_bench` decode at ~4,120 cached, ms a token (f32, half, f32, half) | 68.6, 67.1 | 69.6, 68.9 |
+| its attention bucket at ~4,120 (`SWARMLLM_PROFILE=1`) | 9.5-10.5 ms | 8.8-9.4 ms |
+| its prompt pass of 4,096 tokens | 66.6, 70.5 tok/s | 70.5, 70.8 tok/s |
+
+So the half cache HALVES what a processor conversation holds, and reads it a quarter faster, not twice: widening is
+cheap (0.056 ns an element, the `half` crate and a hand F16C loop alike, `attn_bench`), and what remains is the
+kernel's own arithmetic and dispatch — at 4K keys a decode step's attention is level within the run's noise, at 8K
+17% faster. The 2.1 ms per 1,000 positions measured before (§ FUTURE_WORK #174) was read as the box's bandwidth;
+halving the bytes showed it is only partly that. **Trap met measuring it**: back-to-back 8,000-token prompt passes
+held the thermal zone at 93-96 °C for 300 s and the safety kit stopped the run (21:35Z); `kvab.sh`'s bench is not a
+`swarmllm` process, so the kit's kill missed it — a bench rig sets `SAFETY_KILL_MATCH` and cools between runs.
+
+**Replies** (`~/swarmllm-gate/e2e541c/kvreplies.sh` + `kvscore.sh`, 12-03 21:46-22:42Z): greedy, 400 tokens, after
+one 2.7-3.6K-token prompt (a Rust file to rewrite in Python), 8 families on the processor, each arm its own probe node.
+Identical in both arms: Llama-3.2-3B, Gemma-2-2B, Phi-4-mini, Qwen2.5-Coder-7B. Parting at a near tie, scored
+teacher-forced through llama.cpp on the whole GGUF (`score_against_reference.py`), rank-1 tokens of 400:
+
+| | f32 cache | half cache |
+|---|---|---|
+| Qwen3-1.7B (reasoning) | 392, worst rank 2 | 390, worst rank 2 |
+| Phi-3.5-mini | 396 | 398 |
+| Mistral-7B v0.3 | 392, worst rank 2 | 392, worst rank 2 |
+| GLM-4-9B | 395 | 397 |
+
+Phi-3.5's and GLM's first token rank 19 and 6 in BOTH arms (the reply's opening, not the cache). Mistral's half reply
+shows a 6.48 gap on its LAST token, and that is the reply path, not the cache: it ended on `([`, one token, and
+`inference::trim_trailing_partial_stop` took the `[` off as the start of the template's `[INST]` stop, so the scorer
+reads `(` where the model wrote `([` (FUTURE_WORK #542). **Read a large gap on a capped reply's last token as that
+first.**
 
 ## A decode step's graph is recorded in groups, launched as it is recorded (2026-09-30)
 

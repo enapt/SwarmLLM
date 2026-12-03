@@ -1784,8 +1784,9 @@ mod tests {
         let meta = super::super::GgufTensorMeta::from_content(&ct).unwrap();
         let context = 32_768;
         let layout = KvLayout::read(&ct, &meta, context).unwrap();
-        // f32 K and V, a position, per layer.
-        let (windowed, global) = (2 * 8 * 256 * 4u64, 2 * 512 * 4u64);
+        // K and V, a position, per layer, at the processor's element (#174).
+        let el = crate::inference::layers::processor_kv_element_bytes();
+        let (windowed, global) = (2 * 8 * 256 * el, 2 * 512 * el);
         let growth = layout.growth(0, 48, false);
         assert_eq!(growth.per_position(), 40 * windowed + 8 * global);
         // A range is its own layers: 6..12 holds five windowed and one global.
@@ -1823,7 +1824,8 @@ mod tests {
         );
         let before = flat.processor.bytes_for(4096);
         assert_eq!(before, 48 * windowed * 4096);
-        assert_eq!(read_in(128).bytes_for(4096), 1_182_138_368);
-        assert_eq!(before, 3 << 30);
+        // 1.1 GiB against 3 GiB at f32; half each in the half cache (#174).
+        assert_eq!(read_in(128).bytes_for(4096), 1_182_138_368 * el / 4);
+        assert_eq!(before, (3 << 30) * el / 4);
     }
 }

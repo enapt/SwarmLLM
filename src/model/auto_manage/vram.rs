@@ -2597,11 +2597,15 @@ mod footprint_tests {
         let kv =
             |i: &VramFootprintInputs| resident_footprint(i, true, ADMISSION_KV_CONTEXT).kv_bytes;
         assert_eq!(kv(&qwen35) * 4, kv(&dense));
-        // 24 recurrent layers × K and V × 4 heads × 256 × 4,096 positions × f32:
-        // 805 MB no longer charged.
+        // 24 recurrent layers × K and V × 4 heads × 256 × 4,096 positions at
+        // the processor's element: 403 MB no longer charged (805 MB at f32).
         assert_eq!(
             kv(&dense) - kv(&qwen35),
-            24 * 2 * 4 * 256 * ADMISSION_KV_CONTEXT * 4
+            24 * 2
+                * 4
+                * 256
+                * ADMISSION_KV_CONTEXT
+                * crate::inference::layers::processor_kv_element_bytes()
         );
     }
 
@@ -2841,9 +2845,11 @@ mod footprint_tests {
             "131k context must not change CPU admission by more than the RoPE table: {short} -> {full}"
         );
         // The ceiling is still computable, for the refusal message to report.
+        // 8.6 GB at f32, 4.3 GB in the half cache (#174).
         let ceiling = resident_footprint(&long, true, long.effective_context);
         assert!(
-            ceiling.kv_bytes / (1024 * 1024) > 7_000,
+            ceiling.kv_bytes / (1024 * 1024)
+                > 7_000 * crate::inference::layers::processor_kv_element_bytes() / 4,
             "the whole-ceiling KV figure must still be available on request"
         );
     }
@@ -2911,18 +2917,23 @@ mod footprint_tests {
         // worker really does use ~90 MB less on this model (125 MB f16 table
         // against 35 MB quantized), so holding it to this constant would be
         // holding it to a figure for different behaviour.
+        //
+        // The worker measured kept an f32 cache; the processor's half cache
+        // (#174) keeps the same elements at half the width, so the figure the
+        // estimate is held to drops by what that saves.
         let i = tinyllama();
-        let est = resident_footprint(&i, false, i.effective_context)
-            .total_bytes()
-            .saturating_add(CUDA_PROCESS_OVERHEAD_BYTES)
-            / (1024 * 1024);
+        let f = resident_footprint(&i, false, i.effective_context);
+        let saved =
+            f.kv_bytes * 4 / crate::inference::layers::processor_kv_element_bytes() - f.kv_bytes;
+        let est = f.total_bytes().saturating_add(CUDA_PROCESS_OVERHEAD_BYTES) / (1024 * 1024);
+        let measured = MEASURED - saved / (1024 * 1024);
         assert!(
-            est >= MEASURED,
-            "must not under-estimate ({est} < {MEASURED})"
+            est >= measured,
+            "must not under-estimate ({est} < {measured})"
         );
         assert!(
-            est < MEASURED * 2,
-            "must not be more than 2x over ({est} vs {MEASURED})"
+            est < measured * 2,
+            "must not be more than 2x over ({est} vs {measured})"
         );
     }
 
@@ -3268,7 +3279,12 @@ mod footprint_tests {
         assert_eq!(f.kv_context, ADMISSION_KV_CONTEXT);
         assert_eq!(
             f.kv_bytes / (1024 * 1024),
-            32 * 2 * 32 * 96 * ADMISSION_KV_CONTEXT * 4 / (1024 * 1024)
+            32 * 2
+                * 32
+                * 96
+                * ADMISSION_KV_CONTEXT
+                * crate::inference::layers::processor_kv_element_bytes()
+                / (1024 * 1024)
         );
         let total_mb = (f.total_bytes() + CPU_PROCESS_OVERHEAD_BYTES) / (1024 * 1024);
         assert!(
@@ -3303,8 +3319,12 @@ mod footprint_tests {
             "the override is no longer what stops the model fitting: {msg}"
         );
         // What the old message priced — the whole ceiling — and why it read as 10x.
+        // 24,576 MB at f32, half that in the processor's half cache (#174).
         let ceiling = resident_footprint(&i, true, 32768);
-        assert_eq!(ceiling.kv_bytes / (1024 * 1024), 24576);
+        assert_eq!(
+            ceiling.kv_bytes / (1024 * 1024),
+            24576 * crate::inference::layers::processor_kv_element_bytes() / 4
+        );
     }
 
     /// Experts kept in RAM beside the card (#138 (3)) are refused saying what

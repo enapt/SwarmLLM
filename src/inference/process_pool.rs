@@ -19562,8 +19562,10 @@ mod tests {
         let pool = pool_with("/tmp/swarmllm-guest-reply");
         let typical_mb = pool.estimate_cpu_footprint_mb(&drafter, Some(range), KvCharge::Typical);
         let short_mb = pool.estimate_cpu_footprint_mb(&drafter, Some(range), short);
-        // 28 layers × 2 × 8 heads × 128 × 4 bytes = 224 KB a position.
-        assert_eq!(typical_mb - short_mb, (4_096 - 1_024) * 224 / 1024);
+        // 28 layers × 2 × 8 heads × 128 = 56 K elements a position: 112 KB in
+        // the processor's half cache (#174), 224 KB at f32.
+        let el = crate::inference::layers::processor_kv_element_bytes();
+        assert_eq!(typical_mb - short_mb, (4_096 - 1_024) * 56 * el / 1024);
 
         let beside = |kv| {
             pool.max_hostable_layers_beside_guest(&target, Requester::Swarm, &drafter, range, kv)
@@ -19634,7 +19636,12 @@ mod tests {
         }
         let ((typical_committed, typical_grant), (reply_committed, reply_grant)) =
             (grants[0], grants[1]);
-        assert_eq!(typical_committed - reply_committed, 672, "{grants:?}");
+        // (4,096 - 1,024) positions × 56 K elements.
+        assert_eq!(
+            typical_committed - reply_committed,
+            168 * crate::inference::layers::processor_kv_element_bytes(),
+            "{grants:?}"
+        );
         assert!(
             typical_grant.abs_diff(reply_grant) <= 1,
             "the worker may grow its cache as far either way: {grants:?}"
@@ -24568,8 +24575,9 @@ mod tests {
 
         let (whole, positions, context) = kv_bytes(None);
         assert_eq!(positions, 4096, "admission's context");
-        // f32 K and V of 2 heads of 16, a position, per layer.
-        let per_layer = 2 * 2 * 16 * 4;
+        // K and V of 2 heads of 16, a position, per layer, at the processor's
+        // element (#174).
+        let per_layer = 2 * 2 * 16 * crate::inference::layers::processor_kv_element_bytes();
         let held = crate::inference::split::kv_cache::most_positions_a_window_holds(
             32,
             crate::inference::layers::kv_growth_quantum(context as usize),

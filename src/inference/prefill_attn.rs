@@ -37,7 +37,7 @@ use candle_core::{CpuStorage, Device, Layout, Result, Storage, Tensor};
 use rayon::prelude::*;
 
 use crate::inference::attn_rows;
-use crate::inference::decode_attn::f32_planes;
+use crate::inference::decode_attn::{cache_dtypes_read, kv_planes};
 
 /// `SWARMLLM_PREFILL_ATTN=standard` → never use the kernel (A/B switch).
 pub fn prefill_kernel_enabled() -> bool {
@@ -145,8 +145,8 @@ struct Task<'a> {
     /// The block's first row within the group's `n_rep * q_len`.
     r0: usize,
     q_block: &'a [f32],
-    k_plane: &'a [f32],
-    v_plane: &'a [f32],
+    k_plane: attn_rows::Plane<'a>,
+    v_plane: attn_rows::Plane<'a>,
     row_seen: Vec<std::ops::Range<usize>>,
     chunks: std::ops::Range<usize>,
 }
@@ -173,10 +173,7 @@ pub fn gqa_prefill_attention_cpu(
     if !prefill_kernel_enabled() || !matches!(q.device(), Device::Cpu) {
         return Ok(None);
     }
-    if q.dtype() != candle_core::DType::F32
-        || k.dtype() != candle_core::DType::F32
-        || v.dtype() != candle_core::DType::F32
-    {
+    if !cache_dtypes_read(q, k, v) {
         return Ok(None);
     }
     let (b, n_head, q_len, d) = q.dims4()?;
@@ -215,10 +212,10 @@ pub fn gqa_prefill_attention_cpu(
     let qv = q.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
     let (k_storage, k_layout) = k.storage_and_layout();
     let (v_storage, v_layout) = v.storage_and_layout();
-    let Some(kp) = f32_planes(&k_storage, k_layout) else {
+    let Some(kp) = kv_planes(&k_storage, k_layout) else {
         return Ok(None);
     };
-    let Some(vp) = f32_planes(&v_storage, v_layout) else {
+    let Some(vp) = kv_planes(&v_storage, v_layout) else {
         return Ok(None);
     };
 
@@ -241,8 +238,6 @@ pub fn gqa_prefill_attention_cpu(
             let (bi, g) = (ga / n_kv_head, ga % n_kv_head);
             let r0 = blk * ROWS_PER_TASK;
             let nr = (rows - r0).min(ROWS_PER_TASK);
-            let k_base = kp.offset + bi * kp.strides[0] + g * kp.strides[1];
-            let v_base = vp.offset + bi * vp.strides[0] + g * vp.strides[1];
             let row_seen: Vec<_> = (0..nr).map(|r| seen[(r0 + r) % q_len].clone()).collect();
             // The chunks any of these rows reads; the others would only give
             // partials the merge skips.
@@ -260,15 +255,15 @@ pub fn gqa_prefill_attention_cpu(
                 g,
                 r0,
                 q_block: &qv[((bi * n_head + g * n_rep) * q_len + r0) * d..][..nr * d],
-                k_plane: &kp.data[k_base..k_base + s_len * d],
-                v_plane: &vp.data[v_base..v_base + s_len * d],
+                k_plane: kp.group(bi, g, s_len, d),
+                v_plane: vp.group(bi, g, s_len, d),
                 row_seen,
                 chunks,
             }
         })
         .collect();
     let partials_of = |t: &Task, c: usize, scores: &mut [f32], part: &mut [f32]| {
-        attn_rows::chunk_partials(
+        attn_rows::chunk_partials_of(
             t.q_block,
             &t.row_seen,
             t.k_plane,

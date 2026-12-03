@@ -5375,7 +5375,8 @@ pub(crate) fn shared_history(
 /// reading a cache on the card (a model whose layers share caches never gets
 /// a middle processor run: `hybrid::card_may_guess`): that history crosses each
 /// forward — as llama.cpp's scheduler copies an input held by another backend
-/// — and arrives at f32, the storage a processor cache keeps ([`kv_storage`]).
+/// — and arrives as the source stores it: the processor's kernels read the half
+/// cache in place as they read an f32 one (#174, [`kv_storage`]).
 /// A view is copied out first (`to_device` on a view moves its whole buffer);
 /// the source's f16 mirror stays on the source's device. History already
 /// beside its queries — every layer's own — is handed back as it is.
@@ -5387,15 +5388,55 @@ fn history_beside_queries(
     if k.device().same_device(queries) {
         return Ok((k, v, mirror));
     }
-    let moved = |t: &Tensor| -> CandleResult<Tensor> {
-        let t = t.force_contiguous()?.to_device(queries)?;
-        if queries.is_cpu() && t.dtype() != DType::F32 {
-            t.to_dtype(DType::F32)
-        } else {
-            Ok(t)
-        }
-    };
+    let moved = |t: &Tensor| -> CandleResult<Tensor> { t.force_contiguous()?.to_device(queries) };
     Ok((moved(&k)?, moved(&v)?, None))
+}
+
+/// Does a processor cache keep the half cache (#174, [`kv_storage`])? Both
+/// processor kernels must read it in place — with either forced to the matmul
+/// path (`SWARMLLM_DECODE_ATTN=standard`, `SWARMLLM_PREFILL_ATTN=standard`)
+/// every call would widen the whole history — and
+/// `SWARMLLM_KV_F16_PROCESSOR=0` keeps f32, for A/B inside one binary.
+pub(crate) fn kv_half_on_processor_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::inference::decode_attn::decode_kernel_enabled()
+        && crate::inference::prefill_attn::prefill_kernel_enabled()
+        && *ENABLED.get_or_init(|| {
+            widens_half_in_hardware()
+                && !matches!(
+                    std::env::var("SWARMLLM_KV_F16_PROCESSOR").as_deref(),
+                    Ok("0") | Ok("off") | Ok("false")
+                )
+        })
+}
+
+/// Does this processor widen f16 to f32 in hardware — F16C on x86-64, FP16 on
+/// 64-bit ARM, the instructions the `half` crate's slice conversion uses
+/// (`attn_rows::chunk_partials_half`)? Without them it widens element by
+/// element in software, and a half cache would cost more to read than the
+/// bytes it saves: an x86 processor from before 2013 (the `-baseline` build's
+/// audience) keeps f32.
+fn widens_half_in_hardware() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("f16c")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("fp16")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// Bytes one cached element costs a processor cache in this process: 2 with
+/// the half cache (#174), 4 under `SWARMLLM_KV_F16_PROCESSOR=0` — what a test
+/// pricing one states instead of a literal.
+#[cfg(test)]
+pub(crate) fn processor_kv_element_bytes() -> u64 {
+    kv_storage(false, KvAttention::Standard, 1, 1, 128).bytes_per_element()
 }
 
 /// Is the half KV cache on for this binary and process — a card build with
@@ -5453,8 +5494,14 @@ impl KvAttention {
 /// coordinator holds a peer to (`scheduler`). A second copy of the rule is a
 /// budget that disagrees with the cache it budgets for (FUTURE_WORK #194).
 ///
-/// - **Processor: f32**, always. Its kernels read f32 (`decode_attn`,
-///   `prefill_attn`), and its memory is the machine's.
+/// - **Processor: the half cache too** (#174, 2026-12-03), where its kernels
+///   read it in place (`decode_attn`, `prefill_attn` widen a chunk at a time,
+///   `attn_rows::chunk_partials_half`): attention over an f32 cache was 19-25%
+///   of a decode step at 4-8K positions, read at the box's bandwidth, and a
+///   conversation held twice llama.cpp's memory, whose processor cache is f16
+///   by default. f32 under `SWARMLLM_KV_F16_PROCESSOR=0`, with either kernel
+///   switched off, or on a processor that cannot widen f16 in hardware
+///   ([`kv_half_on_processor_enabled`]); MLA keeps f32.
 /// - **Card, the half cache: f16 only** — where the flash kernel is built in
 ///   and the card's decode kernel covers the geometry
 ///   (`decode_attn::card_kernel_covers`), which together are every attention
@@ -5475,7 +5522,17 @@ pub(crate) fn kv_storage(
     n_kv_head: usize,
     head_dim: usize,
 ) -> KvStorage {
-    if !on_card || !flash_layout_built() || attention == KvAttention::Mla {
+    if attention == KvAttention::Mla {
+        return KvStorage::F32;
+    }
+    if !on_card {
+        return if kv_half_on_processor_enabled() {
+            KvStorage::F16
+        } else {
+            KvStorage::F32
+        };
+    }
+    if !flash_layout_built() {
         return KvStorage::F32;
     }
     if kv_half_on_card_enabled()
@@ -5534,7 +5591,8 @@ impl Drop for WithoutFlashLayout {
 
 /// [`kv_storage`] for ANOTHER node, from what it advertises: whether its
 /// models run on its card (`NodeCapability::models_run_on_card`) and whether
-/// it keeps the half cache there (`features::KV_HALF_ON_CARD`). What a
+/// it keeps the half cache there (`features::KV_HALF_ON_CARD`, or
+/// `features::KV_HALF_ON_PROCESSOR` off a card, #174). What a
 /// coordinator charges a peer for a prompt's cache (`scheduler`), so a peer is
 /// planned the conversation its own budget will admit — the half cache's
 /// third where it keeps one, the f32 cache and its mirror where it does not
@@ -5547,8 +5605,15 @@ pub(crate) fn kv_storage_as_advertised(
     n_kv_head: usize,
     head_dim: usize,
 ) -> KvStorage {
-    if !on_card || attention == KvAttention::Mla {
+    if attention == KvAttention::Mla {
         return KvStorage::F32;
+    }
+    if !on_card {
+        return if keeps_half {
+            KvStorage::F16
+        } else {
+            KvStorage::F32
+        };
     }
     if keeps_half
         && crate::inference::decode_attn::card_kernel_geometry(n_head, n_kv_head, head_dim)
@@ -5817,20 +5882,8 @@ pub(crate) fn standard_attention(
             return Ok(out);
         }
     }
-    // Everything below reads an f32 cache. A half cache reaches it only where
-    // the card's kernels did not take the call — forced-standard attention
-    // (SWIFT, `SWARMLLM_FORCE_STANDARD_ATTN`), a decode step with a mask — and
-    // is widened here: the whole history, on every such call. `kv_storage`
-    // keeps the half cache to geometries the decode kernel covers, so the
-    // default paths never come here with one.
-    let (k_wide, v_wide);
-    let (k, v) = if k.dtype() == DType::F32 && v.dtype() == DType::F32 {
-        (k, v)
-    } else {
-        k_wide = k.to_dtype(DType::F32)?;
-        v_wide = v.to_dtype(DType::F32)?;
-        (&k_wide, &v_wide)
-    };
+    // The processor's kernels read an f32 cache or the half one (#174) in
+    // place, a chunk widened at a time.
     if q.dim(2)? == 1 && q.device().is_cpu() {
         if let Some(out) = crate::inference::decode_attn::gqa_decode_attention_cpu(
             q,
@@ -5864,6 +5917,21 @@ pub(crate) fn standard_attention(
             return Ok(out);
         }
     }
+    // The matmul paths read an f32 cache. A half cache reaches them only
+    // where the kernels did not take the call — forced-standard attention
+    // (SWIFT, `SWARMLLM_FORCE_STANDARD_ATTN`), a card's decode step with a
+    // mask, a processor call the kernels' scope does not describe — and is
+    // widened here: the whole history, on every such call. `kv_storage` keeps
+    // the half cache to geometries the kernels cover, so the default paths
+    // never come here with one.
+    let (k_wide, v_wide);
+    let (k, v) = if k.dtype() == DType::F32 && v.dtype() == DType::F32 {
+        (k, v)
+    } else {
+        k_wide = k.to_dtype(DType::F32)?;
+        v_wide = v.to_dtype(DType::F32)?;
+        (&k_wide, &v_wide)
+    };
     matmul_attention(
         q,
         k,
@@ -9386,16 +9454,21 @@ mod cuda_attention_routing {
         assert!(!cuda_decode_prefers_standard(2, 32, 32), "MHA prefill");
     }
 
-    /// The half cache (FUTURE_WORK #194) is a CARD's, and only where both of
-    /// the card's attention kernels read it: a build with the flash kernel, a
-    /// geometry the decode kernel covers. Everywhere else the layout before it.
+    /// The half cache (FUTURE_WORK #194) is a card's only where both of the
+    /// card's attention kernels read it: a build with the flash kernel, a
+    /// geometry the decode kernel covers. Everywhere else the layout before
+    /// it. A processor's is half wherever its kernels are on (#174).
     #[test]
     fn only_a_card_with_both_kernels_keeps_the_half_cache() {
         for (n_head, n_kv_head) in [MHA, GQA] {
             assert_eq!(
                 kv_storage(false, KvAttention::Standard, n_head, n_kv_head, 128),
-                KvStorage::F32,
-                "the processor keeps f32"
+                if kv_half_on_processor_enabled() {
+                    KvStorage::F16
+                } else {
+                    KvStorage::F32
+                },
+                "the processor keeps the half cache unless switched off"
             );
         }
         let half = cfg!(feature = "flash-attn")
@@ -9431,7 +9504,13 @@ mod cuda_attention_routing {
         );
         assert_eq!(
             kv_storage_as_advertised(false, true, KvAttention::Standard, GQA.0, GQA.1, 128),
-            KvStorage::F32
+            KvStorage::F16,
+            "a processor that advertises the half cache keeps it (#174)"
+        );
+        assert_eq!(
+            kv_storage_as_advertised(false, false, KvAttention::Standard, GQA.0, GQA.1, 128),
+            KvStorage::F32,
+            "a processor that does not, keeps f32"
         );
         assert_ne!(
             kv_storage_as_advertised(true, false, KvAttention::Standard, GQA.0, GQA.1, 128),
@@ -9447,6 +9526,10 @@ mod cuda_attention_routing {
         );
         assert_eq!(
             kv_storage_as_advertised(true, true, KvAttention::Mla, 16, 16, 192),
+            KvStorage::F32
+        );
+        assert_eq!(
+            kv_storage_as_advertised(false, true, KvAttention::Mla, 16, 16, 192),
             KvStorage::F32
         );
     }

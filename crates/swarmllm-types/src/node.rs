@@ -549,11 +549,22 @@ pub mod features {
     /// card ranges on).
     pub const PROCESSOR_RUNS: u64 = 1 << 51;
 
+    /// Keeps its KV cache on the processor as f16, the half cache
+    /// (FUTURE_WORK #174), where an older build kept f32: half the memory per
+    /// cached token, as llama.cpp keeps it. NOT in [`ALL`] — like
+    /// [`KV_HALF_ON_CARD`], a statement a node makes only where its settings
+    /// make it true (`SWARMLLM_KV_F16_PROCESSOR=0`, either processor
+    /// attention kernel switched off, or a processor without hardware f16
+    /// widening keeps f32). A coordinator charges such a
+    /// peer's processor layers the half cache; a peer without it is priced as
+    /// before.
+    pub const KV_HALF_ON_PROCESSOR: u64 = 1 << 52;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
-    /// [`FLOW_LIVE_ROWS`], [`CARD_RANGES_BY_USE`] and [`PROCESSOR_RUNS`] beside
-    /// it where they apply.
+    /// [`FLOW_LIVE_ROWS`], [`CARD_RANGES_BY_USE`], [`PROCESSOR_RUNS`] and
+    /// [`KV_HALF_ON_PROCESSOR`] beside it where they apply.
     pub const ALL: u64 = RELAY
         | TENSOR_RELAY
         | PIPELINE_CHAIN

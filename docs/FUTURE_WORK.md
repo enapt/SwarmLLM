@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #542**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #543**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -5174,57 +5174,6 @@ most 5 rows, so it never meets this. Next: add widths 9, 10, 11 to `a_checks_row
 tails compared against width 1 (`SWARMLLM_ROW_TEST_AT=2`), then keep row 0's hidden state per
 layer at width 1 and 11 (`forward_keeping`) to find the first layer that differs.
 
-#### #174 — Processor attention reads its keys and values as f32
-`P2` · perf-local · **OPEN (narrowed 2026-11-07; measured and designed 2026-12-03)** — 2026-08-22 · history: archive § "CPU decode attention: the kernel sits 2x above the DRAM floor"
-
-**Built 2026-11-07 — a check's keys split into jobs.** A speculative check of 4-16 rows had one
-task per KV group (2-4 on Qwen2.5, 8 on Llama 3), each walking every 256-key chunk in turn, so at
-a long context most threads sat idle. Where the blocks are fewer than the pool's threads, each
-(block, chunk) is now a job and each row's chunks are folded afterwards in chunk order — the same
-bits (`prefill_attn::splits_keys`; A/B `SWARMLLM_PREFILL_SPLIT_KEYS=0`). Qwen2.5-7B's attention in
-an 8-16-row check at 4-16K: 1.6-1.9× faster; a Qwen2.5 drafter's 2-group shape 2.1-3.3×; 8-group
-models unchanged (not split — splitting them was 10-25% slower). Whole 7B check forward at ~4K
-cached: a check costs 1.16× one step at width 4 (was 1.22-1.24×), 1.89-2.02× at 8 (2.08×), 3.75-3.91× at 16 (3.94-4.05×). Prior art: Flash-Decoding's split-K, llama.cpp's processor flash path; the
-fold order is #179's. `docs/invariants/inference.md` § "A check of a few rows splits its blocks'
-keys into jobs". It never fires on the release gate's split arm (Qwen2.5-14B: 8 KV groups, so 8
-blocks against an 8-thread check pool — `splits_keys` needs fewer blocks than threads); v0.3.278's
-three re-times of that arm (0.93x, 0.94x, 1.04x with the switch off) were its run-to-run swing — each
-reply's tokens a round, 2.2-5, set its speed. **At a short context it gains too** (2026-11-08,
-`SWARM_ATTN_CHECK=1024,2048,4096 RAYON_NUM_THREADS=8 attn_bench`, off/on/off/on, best of two):
-Qwen2.5-7B's check attention 1.50-1.72× faster at 1K keys, 1.67-1.84× at 2K; the 0.5B's 1.89-2.47× and
-2.43-3.00×; the 4K control 1.74-1.82× (7B), as measured when it landed.
-
-**Residual — the decode row's BYTES.** After the 09-26 fix the 3B's decode growth was +8.2 ms for
-1,536 positions at 4 threads, ~43 GB/s — the floor for f32 keys and values. What is left is the
-bytes themselves: an f16 cache on the processor (half the reads; every processor kernel reads f32
-today, and `attn_rows`' arithmetic would widen on load so #179's bits hold per storage type).
-**Measured 2026-12-03** (`SWARMLLM_PROFILE=1 prefill_bench`, the 11-30 build, processor only, Ryzen 7 5800H, live
-node stopped, `~/swarmllm-gate/e2e541c/kvshare.sh`; decode ms a token, the attention bucket's share):
-
-| model | ~920 cached | ~4,120 | ~8,020 |
-|---|---|---|---|
-| Qwen2.5-3B Q4_K_M (2 KV heads, 74 KB a position) | 58.2 (2.7 = 4.7%) | 64.6 (9.6 = 15%) | 73.3 (18.3 = 24.6%) |
-| Llama-3.1-8B Q4_K_M (8 KV heads, 262 KB a position) | 138.0 (8.1 = 5.6%) | 161.7 (29.8 = 19.3%) | (this 15 GB box ran out) |
-
-Attention grows 2.1 ms (3B) and 6.8 ms (8B) per 1,000 positions — 35-38 GB/s over the f32 cache, the box's
-bandwidth. So an f16 cache would save ~12% of a 3B step at 8K, ~15% of an 8B's (attention ~30% there), more on an
-agent's 16-40K prompts — AND halve every processor conversation's memory (the 8B at 8K: 2.1 → 1.05 GB), which is
-what decides whether a sibling drafter attaches beside a processor model (#541 (c)) and how many conversations a
-processor node holds. **Prior art**: llama.cpp's processor cache is f16 by default (`common/common.h:342`
-`cache_type_k = GGML_TYPE_F16`); its one-chunk flash path rounds Q to f16 for the K·Q dot and accumulates V in f16
-(`ggml/src/ggml-cpu/ops.cpp:8732`, `ggml_vec_mad_f16` at `:8778`), its tiled path widens K to f32 tiles for a GEMM
-(`:9037`). Our card already keeps f16 (`layers::kv_storage`, § "A card keeps its KV cache as f16").
-**Design**: `kv_storage` answers F16 off the card too, where a processor kernel covers the layer
-(`cpu_kernel_covers`, as `card_kernel_covers`); `attn_rows::chunk_partials` takes each group's chunk of keys and
-values WIDENED into a CHUNK × d f32 scratch (F16C `_mm256_cvtph_ps` on x86-64-v3, `fcvtl` on ARM — the `half`
-crate's `convert_to_f32_slice`), gathered from the half cache's key-major layout on the way, then runs the f32
-kernels unchanged — DRAM bytes halve, the scratch stays in L2 (256 × 128 × 2 × 4 B = 256 KB), and every kernel
-reads the same widened values, so #179's bits hold per storage type. Every processor path that falls back to a
-matmul widens first (or keeps f32 for that layer). Pricing follows `kv_storage` (`kv_budget::KvLayout`); what peers
-believe of us (`kv_storage_as_advertised`, off the card F32) stays conservative until a feature bit says otherwise.
-Verify: replies scored against llama.cpp (`score_against_reference.py`) per family, a decode A/B at 1K/4K/8K behind
-`SWARMLLM_KV_F16_PROCESSOR=0`, and the conversations-per-node figure.
-
 #### #173 — A request that joins a busy worker never speculates
 `P3` · perf-local · **OPEN** — 2026-08-23 · history: archive § "Speculation inside the batched decode scheduler"
 
@@ -8832,6 +8781,23 @@ decide whether a node holding many whole models should give one up for a wanted 
 
 ### API surface
 
+#### #542 — A reply that ends on the first characters of a stop marker loses them
+`P3` · api · **OPEN** — 2026-12-03 · found scoring #174's replies
+
+**What the user sees:** a reply cut off by `max_tokens` that happens to end on `[` (Mistral, Llama 2: the
+template's `[INST]`) or `<` / `<|` (ChatML, Llama 3, Phi: `<|im_end|>`, `<|eot_id|>`, `</s>`) comes back without those
+characters. Measured on 2026-12-03: Mistral-7B v0.3 wrote `self.probs.extend([` as its 400th token (`([` is one token)
+and the reply read `self.probs.extend(`. **Cause:** `finalize_reply_text` step 3,
+`inference::trim_trailing_partial_stop`, drops ANY proper prefix of ANY stop at the very end, one character
+included — built so a cut-off marker (`<|user`) does not leak. **Prior art:** vLLM holds back a possible stop only
+WHILE STREAMING and returns it at finish (`IncrementalDetokenizer`: the hold-back length is `0 if finished`);
+llama.cpp's non-streamed `content` is the whole generated text, only a COMPLETE stop removed. Neither trims a partial
+at the end. **Fix to weigh:** trim only a prefix long enough to be a marker and nothing else (`<|`+, `[I`+, never one
+character), or none on `finish_reason: "length"`; check the streamed paths' hold-back flushes the same way (scope
+unread). One choke point, so one change covers every surface. Low impact: at most a few characters of a reply that
+was cut off anyway — but it misleads a reply scorer (the last token reads as a 6.48 gap, `docs/invariants/inference.md`
+§ "The processor keeps its KV cache as f16").
+
 #### #336 — Tool calls, and `response_format` on a split, are checked only after they are written
 `P2` · api · **PARTIAL** — 2026-10-24 (narrowed 2026-10-30) · history: `docs/plans/faster_than_local.md` § 7.1
 
@@ -9974,6 +9940,21 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-03** (#174)
+- #174 — `P2` — **Processor attention reads its keys and values as f32 — CLOSED: the processor keeps the half cache.**
+  The residual was the decode row's bytes: an f32 cache, 4 bytes an element, twice llama.cpp's processor default. Now
+  `layers::kv_storage` answers f16 off the card too wherever `kv_half_on_processor_enabled()` (both processor kernels
+  on, F16C / ARM FP16 to widen in hardware, `SWARMLLM_KV_F16_PROCESSOR` not `0`); both kernels read it through
+  `attn_rows::chunk_partials_of`, widening a chunk of keys and values into scratch and running the f32 arithmetic
+  unchanged (bit for bit the f32 kernel over the widened values,
+  `the_half_cache_reads_as_its_widened_values_bit_for_bit`); a peer advertises `features::KV_HALF_ON_PROCESSOR` (bit
+  52) and is priced so. Measured (Ryzen 7 5800H, one binary): a processor conversation's cache HALVES (Qwen2.5-3B at
+  4,120 positions 306 → 153 MB); attention a quarter cheaper per 1,000 keys, not half (2.6 → 1.95 ms, `attn_bench` —
+  the kernel's own arithmetic and dispatch remain), so a decode step is level at 4K and 17% faster in attention at 8K;
+  prompt reading level. Replies (greedy, 400 tokens after a 2.7-3.6K-token prompt, 8 families on the processor, teacher-forced through llama.cpp): 4 identical to the f32 cache's, 4 part at a near tie and stay as close to llama.cpp (rank 1 on 390-398 of 400 either way, every other token rank 2). The 2026-11-07 key-splitting work stays as built; the entry as it stood is word for word in
+  `FUTURE_WORK_ARCHIVE.md` § "#174 — closed 2026-12-03". `docs/invariants/inference.md` § "The processor keeps its KV
+  cache as f16".
 
 **Closed 2026-12-02** (#536, #535, #539)
 - #536 — `P3` — **A split whose layers here cannot move elsewhere guesses on the processor — CLOSED, measured: the

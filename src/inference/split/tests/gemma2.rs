@@ -774,6 +774,8 @@ fn a_prompts_positions_outlive_its_reply_only_where_no_cache_slides() {
             let dim = layer.k_cache().dim();
             for t in [layer.k().unwrap().unwrap(), layer.v().unwrap().unwrap()] {
                 let t = t.narrow(dim, 0, n - layer.held_from()).unwrap();
+                // Widened: a processor cache keeps f16 (#174).
+                let t = t.to_dtype(candle_core::DType::F32).unwrap();
                 out.push(t.flatten_all().unwrap().to_vec1::<f32>().unwrap());
             }
         }

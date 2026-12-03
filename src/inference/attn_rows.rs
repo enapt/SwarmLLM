@@ -120,14 +120,150 @@ pub(crate) fn chunk_partials<'m>(
     scores: &mut [f32],
     part: &mut [f32],
 ) {
-    let nr = seen.len();
-    let w = partial_len(d);
     let s_len = k.len() / d;
-    assert!(q.len() >= nr * d && v.len() >= s_len * d);
-    assert!(scores.len() >= nr * CHUNK && part.len() >= nr * w);
-    // This chunk's keys, as indices into `k`: `c0..c1`.
+    let keys = KeysFrom {
+        k,
+        v,
+        first: 0,
+        s_len,
+    };
+    chunk_partials_at(
+        q, seen, keys, d, key_origin, ac, mask, scale, softcap, scores, part,
+    );
+}
+
+/// The keys `0..s_len` of a group as [`chunk_partials_at`] reads them: `k` and
+/// `v` hold rows `first..` of them, at least to the chunk's last key.
+#[derive(Clone, Copy)]
+pub(crate) struct KeysFrom<'a> {
+    pub(crate) k: &'a [f32],
+    pub(crate) v: &'a [f32],
+    pub(crate) first: usize,
+    pub(crate) s_len: usize,
+}
+
+/// The keys of chunk `ac` of a group of `s_len` keys whose first is at
+/// absolute position `key_origin`, as indices into the group: `c0..c1`.
+pub(crate) fn chunk_keys(key_origin: usize, s_len: usize, ac: usize) -> Range<usize> {
     let c0 = (ac * CHUNK).max(key_origin) - key_origin;
     let c1 = ((ac + 1) * CHUNK).min(key_origin + s_len) - key_origin;
+    c0..c1
+}
+
+/// [`chunk_partials`] over a half cache (#174): the chunk's keys and values
+/// widened to f32 in this thread's scratch, then the f32 arithmetic unchanged
+/// — every row reads the same widened values whichever forward it is in, so
+/// #179's bits hold for a half cache as for an f32 one. The cache is read from
+/// memory at half the bytes; the scratch (a chunk of keys and of values, 256 KB
+/// at `d = 128`) stays in the core's cache. llama.cpp's processor path keeps
+/// the half cache too and rounds Q to f16 for the dot (`ggml-cpu/ops.cpp`,
+/// `q_to_vec_dot`); here Q stays f32.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chunk_partials_half<'m>(
+    q: &[f32],
+    seen: &[Range<usize>],
+    k: &[half::f16],
+    v: &[half::f16],
+    d: usize,
+    key_origin: usize,
+    ac: usize,
+    mask: &dyn Fn(usize) -> Option<&'m [f32]>,
+    scale: f32,
+    softcap: Option<f32>,
+    scores: &mut [f32],
+    part: &mut [f32],
+) {
+    use half::slice::HalfFloatSliceExt;
+    let s_len = k.len() / d;
+    assert!(v.len() >= s_len * d);
+    let c = chunk_keys(key_origin, s_len, ac);
+    let n = c.len() * d;
+    WIDE.with(|wide| {
+        let (k32, v32) = &mut *wide.borrow_mut();
+        if k32.len() < n {
+            k32.resize(n, 0.0);
+            v32.resize(n, 0.0);
+        }
+        k[c.start * d..c.end * d].convert_to_f32_slice(&mut k32[..n]);
+        v[c.start * d..c.end * d].convert_to_f32_slice(&mut v32[..n]);
+        let keys = KeysFrom {
+            k: &k32[..n],
+            v: &v32[..n],
+            first: c.start,
+            s_len,
+        };
+        chunk_partials_at(
+            q, seen, keys, d, key_origin, ac, mask, scale, softcap, scores, part,
+        );
+    });
+}
+
+/// One group's keys or values as the cache stores them: f32, or the half
+/// cache (#174).
+#[derive(Clone, Copy)]
+pub(crate) enum Plane<'a> {
+    F32(&'a [f32]),
+    F16(&'a [half::f16]),
+}
+
+/// [`chunk_partials`] or [`chunk_partials_half`], as `k` and `v` are stored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chunk_partials_of<'m>(
+    q: &[f32],
+    seen: &[Range<usize>],
+    k: Plane<'_>,
+    v: Plane<'_>,
+    d: usize,
+    key_origin: usize,
+    ac: usize,
+    mask: &dyn Fn(usize) -> Option<&'m [f32]>,
+    scale: f32,
+    softcap: Option<f32>,
+    scores: &mut [f32],
+    part: &mut [f32],
+) {
+    match (k, v) {
+        (Plane::F32(k), Plane::F32(v)) => chunk_partials(
+            q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
+        ),
+        (Plane::F16(k), Plane::F16(v)) => chunk_partials_half(
+            q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
+        ),
+        _ => unreachable!("a layer's keys and values are kept in one storage"),
+    }
+}
+
+thread_local! {
+    /// [`chunk_partials_half`]'s widened keys and values, kept for the thread's
+    /// next chunk: grown once, never zeroed again.
+    static WIDE: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// [`chunk_partials`] over keys held from `keys.first` on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chunk_partials_at<'m>(
+    q: &[f32],
+    seen: &[Range<usize>],
+    keys_from: KeysFrom<'_>,
+    d: usize,
+    key_origin: usize,
+    ac: usize,
+    mask: &dyn Fn(usize) -> Option<&'m [f32]>,
+    scale: f32,
+    softcap: Option<f32>,
+    scores: &mut [f32],
+    part: &mut [f32],
+) {
+    let KeysFrom { k, v, first, s_len } = keys_from;
+    let nr = seen.len();
+    let w = partial_len(d);
+    // This chunk's keys, as indices into the group: `c0..c1`; `k` and `v`
+    // hold them from `first`.
+    let Range { start: c0, end: c1 } = chunk_keys(key_origin, s_len, ac);
+    assert!(first <= c0 && q.len() >= nr * d);
+    assert!(k.len() >= (c1 - first) * d && v.len() >= (c1 - first) * d);
+    assert!(scores.len() >= nr * CHUNK && part.len() >= nr * w);
     // The keys of this chunk row `r` reads, as indices into `k`; empty for a
     // row that sees none of them or (below) whose every one is masked.
     let mut keys: Vec<Range<usize>> = seen
@@ -166,7 +302,7 @@ pub(crate) fn chunk_partials<'m>(
                     qk_rows(
                         &q[rr * d..(rr + rb) * d],
                         rb,
-                        &k[from * d..to * d],
+                        &k[(from - first) * d..(to - first) * d],
                         to - from,
                         d,
                         &mut scores[rr * CHUNK + from - c0..],
@@ -225,7 +361,7 @@ pub(crate) fn chunk_partials<'m>(
         // value row is read once, in order, straight from memory, for every
         // row that sees it — the cache streams through once.
         for j in span {
-            let vj = &v[j * d..(j + 1) * d];
+            let vj = &v[(j - first) * d..(j - first + 1) * d];
             for (i, rk) in keys.iter().enumerate() {
                 if rk.contains(&j) {
                     axpy(
@@ -253,7 +389,7 @@ pub(crate) fn chunk_partials<'m>(
                 pv_rows(
                     &scores[r * CHUNK + a - c0..],
                     rb,
-                    &v[a * d..b * d],
+                    &v[(a - first) * d..(b - first) * d],
                     b - a,
                     d,
                     &mut part[r * w + 2..],
@@ -263,7 +399,11 @@ pub(crate) fn chunk_partials<'m>(
                 for (i, rk) in (r..r + rb).zip(block) {
                     let o = &mut part[i * w + 2..(i + 1) * w];
                     for j in a.max(rk.start)..b.min(rk.end) {
-                        axpy(scores[i * CHUNK + j - c0], &v[j * d..(j + 1) * d], o);
+                        axpy(
+                            scores[i * CHUNK + j - c0],
+                            &v[(j - first) * d..(j - first + 1) * d],
+                            o,
+                        );
                     }
                 }
             }

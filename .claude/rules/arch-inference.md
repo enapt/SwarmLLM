@@ -109,11 +109,11 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 → `docs/invariants/inference.md` § "A decoded token's attention on a card is one kernel"
 
-## A card keeps its KV cache as f16 — `layers::kv_storage` is the one answer
+## Card and processor keep the KV cache as f16 — `layers::kv_storage` is the one answer
 
-**`layers::kv_storage`** (its `KvAttention` argument REQUIRED) says how a layer keeps its cache, for the cache as built AND every estimate of its cost (`kv_budget::KvLayout`). Every forward writes through `layers::append_to_cache`. A/B `SWARMLLM_KV_F16=0`.
+**`layers::kv_storage`** (`KvAttention` REQUIRED) says how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); every forward writes via `layers::append_to_cache`. The processor's kernels widen a chunk at a time (`attn_rows::chunk_partials_of`, #174). A/B `SWARMLLM_KV_F16=0`, `SWARMLLM_KV_F16_PROCESSOR=0`.
 
-→ `docs/invariants/inference.md` § "A card keeps its KV cache as f16"
+→ `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16"
 
 ## A speculative check is captured too, and a layout is uploaded once
 
@@ -183,7 +183,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it for the reply, never fails one; a head or block drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`) LENDS room (#541 (c)): `SplitModel::sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer, and a path refusing room calls `give_back_the_sibling` first (A/B `SWARMLLM_SIBLING_LENDS=0`). It keeps its conversation across replies, buys its first read once the reply's own pace has paid for it, and takes the copies' round only where it writes faster (#541 (f)-(h); A/B `…_KEEPS=0`, `…_START=at-once`, `…_RENT=step`, `…_ROUNDS=acceptance`).
+Each takes committed positions only; a failure stops it, never fails the reply; a head or block drafter loads only where a whole-context conversation fits. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), lends room (#541 (c)): `SplitModel::sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (A/B `…_LENDS=0`). It keeps its conversation, reads once the reply's pace paid, takes a round only where it writes faster (#541 (f)-(h); A/B `…_KEEPS=0`, `…_START=at-once`, `…_RENT=step`, `…_ROUNDS=acceptance`).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 

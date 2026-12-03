@@ -58,6 +58,15 @@ pub(crate) fn tree_kernel_enabled() -> bool {
     })
 }
 
+/// Does a processor kernel read these: f32 queries over an f32 cache or the
+/// half cache (#174), keys and values alike.
+pub(crate) fn cache_dtypes_read(q: &Tensor, k: &Tensor, v: &Tensor) -> bool {
+    use candle_core::DType;
+    q.dtype() == DType::F32
+        && k.dtype() == v.dtype()
+        && matches!(k.dtype(), DType::F32 | DType::F16)
+}
+
 /// `SWARMLLM_DECODE_ATTN=standard` → never use the kernel (A/B switch).
 pub fn decode_kernel_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -69,19 +78,53 @@ pub fn decode_kernel_enabled() -> bool {
     })
 }
 
-/// A borrowed f32 plane view: `base[offset + i*stride_i + j*stride_j + ...]`.
-pub(crate) struct Planes<'a> {
-    pub(crate) data: &'a [f32],
+/// A borrowed plane view: `base[offset + i*stride_i + j*stride_j + ...]`.
+pub(crate) struct Planes<'a, T = f32> {
+    pub(crate) data: &'a [T],
     pub(crate) offset: usize,
     /// strides for (b, h, s, d)
     pub(crate) strides: [usize; 4],
 }
 
-pub(crate) fn f32_planes<'a>(storage: &'a Storage, layout: &Layout) -> Option<Planes<'a>> {
-    let data = match storage {
-        Storage::Cpu(CpuStorage::F32(v)) => v.as_slice(),
-        _ => return None,
-    };
+/// A cache's planes as it stores them: f32, or the half cache (#174).
+pub(crate) enum KvPlanes<'a> {
+    F32(Planes<'a, f32>),
+    F16(Planes<'a, half::f16>),
+}
+
+impl<'a> KvPlanes<'a> {
+    /// Batch `bi`, KV head `h`: its `s_len × d` plane.
+    pub(crate) fn group(
+        &self,
+        bi: usize,
+        h: usize,
+        s_len: usize,
+        d: usize,
+    ) -> attn_rows::Plane<'a> {
+        match self {
+            Self::F32(p) => {
+                let at = p.offset + bi * p.strides[0] + h * p.strides[1];
+                attn_rows::Plane::F32(&p.data[at..at + s_len * d])
+            }
+            Self::F16(p) => {
+                let at = p.offset + bi * p.strides[0] + h * p.strides[1];
+                attn_rows::Plane::F16(&p.data[at..at + s_len * d])
+            }
+        }
+    }
+}
+
+/// A processor cache's planes, f32 or half; `None` for any other storage or
+/// a layout whose `(S, d)` planes are not dense.
+pub(crate) fn kv_planes<'a>(storage: &'a Storage, layout: &Layout) -> Option<KvPlanes<'a>> {
+    match storage {
+        Storage::Cpu(CpuStorage::F32(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::F32),
+        Storage::Cpu(CpuStorage::F16(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::F16),
+        _ => None,
+    }
+}
+
+fn dense_planes<'a, T>(data: &'a [T], layout: &Layout) -> Option<Planes<'a, T>> {
     let dims = layout.dims();
     let strides = layout.stride();
     if dims.len() != 4 || strides.len() != 4 {
@@ -122,10 +165,7 @@ pub fn gqa_decode_attention_cpu(
     if !decode_kernel_enabled() || !matches!(q.device(), Device::Cpu) {
         return Ok(None);
     }
-    if q.dtype() != candle_core::DType::F32
-        || k.dtype() != candle_core::DType::F32
-        || v.dtype() != candle_core::DType::F32
-    {
+    if !cache_dtypes_read(q, k, v) {
         return Ok(None);
     }
     let (b, n_head, q_len, d) = q.dims4()?;
@@ -170,10 +210,10 @@ pub fn gqa_decode_attention_cpu(
     let qv = q.flatten_all()?.to_vec1::<f32>()?; // b * n_head * d
     let (k_storage, k_layout) = k.storage_and_layout();
     let (v_storage, v_layout) = v.storage_and_layout();
-    let Some(kp) = f32_planes(&k_storage, k_layout) else {
+    let Some(kp) = kv_planes(&k_storage, k_layout) else {
         return Ok(None);
     };
-    let Some(vp) = f32_planes(&v_storage, v_layout) else {
+    let Some(vp) = kv_planes(&v_storage, v_layout) else {
         return Ok(None);
     };
 
@@ -193,15 +233,13 @@ pub fn gqa_decode_attention_cpu(
         .for_each(|(t, part)| {
             let g = t / n_chunks;
             let (bi, h) = (g / n_kv_head, g % n_kv_head);
-            let k_base = kp.offset + bi * kp.strides[0] + h * kp.strides[1];
-            let v_base = vp.offset + bi * vp.strides[0] + h * vp.strides[1];
             let q0 = (bi * n_head + h * n_rep) * d;
             let mut scores = vec![0f32; n_rep * CHUNK];
-            attn_rows::chunk_partials(
+            attn_rows::chunk_partials_of(
                 &qv[q0..q0 + n_rep * d],
                 &seen,
-                &kp.data[k_base..k_base + s_len * d],
-                &vp.data[v_base..v_base + s_len * d],
+                kp.group(bi, h, s_len, d),
+                vp.group(bi, h, s_len, d),
                 d,
                 key_origin,
                 chunks.start + t % n_chunks,
@@ -1610,6 +1648,90 @@ pub(crate) fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::Device;
+
+    /// **The half cache reads as its widened values, bit for bit** (#174):
+    /// both processor kernels over an f16 cache give exactly what they give
+    /// over the same cache widened to f32 — a decode step and a prompt chunk,
+    /// one chunk of keys and several, a windowed layer's keys starting past
+    /// position 0, with and without sinks and a softcap. The half cache
+    /// changes what is stored, never the arithmetic (#179's bits hold per
+    /// storage type).
+    #[test]
+    fn the_half_cache_reads_as_its_widened_values_bit_for_bit() {
+        use crate::inference::prefill_attn::gqa_prefill_attention_cpu;
+        use candle_core::DType;
+        let dev = Device::Cpu;
+        let (n_head, n_kv, d) = (8usize, 2usize, 64usize);
+        let bits = |t: Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        let half = |s_len: usize| {
+            Tensor::randn(0f32, 1.0, (1, n_kv, s_len, d), &dev)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap()
+        };
+        let sinks = [0.5f32, -1.0, 2.0, 0.0, 0.3, -0.2, 1.0, 0.0];
+        for (s_len, key_origin) in [(37usize, 0usize), (700, 0), (600, 300)] {
+            let (k16, v16) = (half(s_len), half(s_len));
+            let k32 = k16.to_dtype(DType::F32).unwrap();
+            let v32 = v16.to_dtype(DType::F32).unwrap();
+            for (sink, softcap) in [(None, None), (Some(&sinks[..]), Some(30.0f32))] {
+                let q = Tensor::randn(0f32, 1.0, (1, n_head, 1, d), &dev).unwrap();
+                let step = |k: &Tensor, v: &Tensor| {
+                    gqa_decode_attention_cpu(&q, k, v, None, 0.125, softcap, key_origin, sink)
+                        .unwrap()
+                        .expect("the decode kernel reads either cache")
+                };
+                assert_eq!(
+                    bits(step(&k16, &v16)),
+                    bits(step(&k32, &v32)),
+                    "a decode step over {s_len} keys from {key_origin}"
+                );
+
+                let q_len = 5;
+                let q = Tensor::randn(0f32, 1.0, (1, n_head, q_len, d), &dev).unwrap();
+                let mask: Vec<f32> = (0..q_len)
+                    .flat_map(|i| {
+                        (0..s_len).map(move |j| {
+                            if j <= s_len - q_len + i {
+                                0.0
+                            } else {
+                                f32::NEG_INFINITY
+                            }
+                        })
+                    })
+                    .collect();
+                let mask = Tensor::from_vec(mask, (q_len, s_len), &dev).unwrap();
+                let chunk = |k: &Tensor, v: &Tensor| {
+                    gqa_prefill_attention_cpu(
+                        &q,
+                        k,
+                        v,
+                        Some(&mask),
+                        0.125,
+                        softcap,
+                        key_origin,
+                        sink,
+                    )
+                    .unwrap()
+                    .expect("the prompt kernel reads either cache")
+                };
+                assert_eq!(
+                    bits(chunk(&k16, &v16)),
+                    bits(chunk(&k32, &v32)),
+                    "a prompt chunk over {s_len} keys from {key_origin}"
+                );
+            }
+        }
+    }
 
     /// The largest gap, NaN if any gap is: `f32::max` drops a NaN, so a kernel
     /// answering NaN would pass a tolerance folded with it (gotcha #882).

@@ -276,7 +276,119 @@ fn time_ms<T>(f: impl Fn() -> T) -> f64 {
     best
 }
 
+/// One decode step's attention over an f32 cache and over the half cache
+/// (#174), at a model's KV geometry, for each cache length in `kv_lens`, a
+/// layer at a time `layers` times — what a processor decode step spends on
+/// attention. Then the half cache's widening alone: the `half` crate's slice
+/// conversion against a plain F16C loop, over one chunk of keys and values.
+/// `SWARM_ATTN_DECODE=4096,8192` (Qwen2.5-3B: 16 heads, 2 KV heads, d 128,
+/// 36 layers; `SWARM_ATTN_GEOM=32,8,128,32` for Llama-3.1-8B).
+fn decode_half_cache(kv_lens: &str) {
+    use swarmllm::inference::decode_attn::gqa_decode_attention_cpu;
+    let geom: Vec<usize> = std::env::var("SWARM_ATTN_GEOM")
+        .unwrap_or_else(|_| "16,2,128,36".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let (n_head, n_kv, d, layers) = (geom[0], geom[1], geom[2], geom[3]);
+    let dev = Device::Cpu;
+    println!(
+        "decode step attention: {n_head} heads, {n_kv} KV heads, d={d}, {layers} layers, threads={}\n",
+        rayon::current_num_threads()
+    );
+    for kv in kv_lens
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+    {
+        // One cache per layer, as a step reads them: a layer's planes are
+        // not in the core's cache when its turn comes.
+        let caches: Vec<(Tensor, Tensor)> = (0..layers)
+            .map(|_| {
+                let k = Tensor::randn(0f32, 1., (1, n_kv, kv + 256, d), &dev).unwrap();
+                let v = Tensor::randn(0f32, 1., (1, n_kv, kv + 256, d), &dev).unwrap();
+                (k, v)
+            })
+            .collect();
+        let half: Vec<(Tensor, Tensor)> = caches
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_dtype(DType::F16).unwrap(),
+                    v.to_dtype(DType::F16).unwrap(),
+                )
+            })
+            .collect();
+        let q = Tensor::randn(0f32, 1., (1, n_head, 1, d), &dev).unwrap();
+        let step = |cs: &[(Tensor, Tensor)]| -> candle_core::Result<Tensor> {
+            let mut last = None;
+            for (k, v) in cs {
+                let (k, v) = (k.narrow(2, 0, kv)?, v.narrow(2, 0, kv)?);
+                last = gqa_decode_attention_cpu(&q, &k, &v, None, 0.088, None, 0, None)?;
+            }
+            Ok(last.expect("the kernel reads the cache"))
+        };
+        let macs = (layers * n_head * kv * d * 2) as f64;
+        println!("  {kv} positions:");
+        bench("f32 cache", macs, || step(&caches));
+        bench("half cache", macs, || step(&half));
+    }
+    // The widening alone: one chunk of keys (256 x d).
+    let n = 256 * d;
+    let src: Vec<half::f16> = (0..n)
+        .map(|i| half::f16::from_f32((i % 97) as f32 * 0.01))
+        .collect();
+    let mut dst = vec![0f32; n];
+    let reps = 20_000usize;
+    let t = std::time::Instant::now();
+    for _ in 0..reps {
+        use half::slice::HalfFloatSliceExt;
+        src.convert_to_f32_slice(&mut dst);
+        std::hint::black_box(&mut dst);
+    }
+    let crate_ns = t.elapsed().as_secs_f64() * 1e9 / (reps * n) as f64;
+    let t = std::time::Instant::now();
+    for _ in 0..reps {
+        widen_f16c(&src, &mut dst);
+        std::hint::black_box(&mut dst);
+    }
+    let loop_ns = t.elapsed().as_secs_f64() * 1e9 / (reps * n) as f64;
+    println!(
+        "\n  widening {n} elements: half crate {:.3} ns/element, F16C loop {:.3} ns/element",
+        crate_ns, loop_ns
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn widen_f16c(src: &[half::f16], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    assert!(is_x86_feature_detected!("f16c") && is_x86_feature_detected!("avx"));
+    let n8 = src.len() / 8 * 8;
+    // SAFETY: f16c and avx detected above; every load and store is in bounds.
+    unsafe {
+        let (s, d) = (src.as_ptr() as *const u16, dst.as_mut_ptr());
+        let mut i = 0;
+        while i < n8 {
+            let h = _mm_loadu_si128(s.add(i) as *const __m128i);
+            _mm256_storeu_ps(d.add(i), _mm256_cvtph_ps(h));
+            i += 8;
+        }
+    }
+    for i in n8..src.len() {
+        dst[i] = src[i].to_f32();
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn widen_f16c(src: &[half::f16], dst: &mut [f32]) {
+    use half::slice::HalfFloatSliceExt;
+    src.convert_to_f32_slice(dst);
+}
+
 fn main() {
+    if let Ok(kv) = std::env::var("SWARM_ATTN_DECODE") {
+        decode_half_cache(&kv);
+        return;
+    }
     if let Ok(kv) = std::env::var("SWARM_ATTN_CHECK") {
         check_long_context(&kv);
         return;
