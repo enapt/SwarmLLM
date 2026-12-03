@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #543**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #544**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3384,6 +3384,29 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #543 — A card's step recordings carry their own memory allocations, so enough of them run the card out of address room
+`P2` · perf-card · **OPEN (designed, not built)** — 2026-12-03 · history: gotcha #1235, `docs/invariants/inference.md`
+§ "A capture the card refuses memory sheds the coldest shapes"
+
+**What it costs:** a decode step's CUDA graph is captured while its tensors are allocated stream-ordered, so every graph
+holds memory-allocation nodes; at ~460 instantiated graphs (18,173 allocation nodes) the card refused further captures
+"out of memory" with 1.3 GB free, and every step after ran uncaptured (8-13% slower, the .327 re-cut). .327 sheds the
+coldest shapes (`DecodeGraph::after_running_out`) and .328 keeps one exec per group across shapes (462 → 53, `c0549c319`)
+— both stay under the ceiling; neither removes it. **Prior art (12-03, sources in the research note
+`memory/archive/overnight_1203.md`):** PyTorch's default allocator routes a capture's allocations to a PRIVATE POOL of
+blocks it `cudaMalloc`'d in relaxed capture mode (`CUDAGraph::capture_begin` → `beginAllocateToPool`), so its graphs hold
+kernel nodes only, and frees nothing a live graph baked; graphs may share one pool if they replay in capture order.
+llama.cpp's VMM pool reserves a large virtual range up front (`cuMemAddressReserve`, grown with `cuMemMap`) and captures
+in relaxed mode, so its graphs hold no allocation nodes either; it drops its graphs when the legacy pool flushes. vLLM
+and SGLang capture every batch size against ONE shared pool, largest first, into static input buffers. NVIDIA documents
+no cap on allocation nodes; virtual addresses are fixed when the node is created, which fits "out of memory" with
+memory free (inferred, not documented). **Design to weigh:** an arena reserved before the first capture (a VMM range
+grown by mapping, as llama.cpp), every allocation made under capture handed out from it at a fixed address, an
+unavoidable `cudaMalloc` in relaxed mode, nothing in it freed or reused while a graph that baked the address may replay
+(one stream, capture order — what keeping one exec per group already gives). Needs candle's CUDA allocations routed
+through the arena while capturing (`vendor/candle`, `cuda_pool`). Measure first: allocation nodes per graph
+(`SWARMLLM_COUNT_KERNELS=1`) and whether the 53 execs of .328 still meet the ceiling on a long day.
 
 #### #541 — A whole model on one computer guesses with nothing but n-grams where its family has a small sibling
 `P1` · perf-local · **ON MAIN** (the processor and the card) — 2026-12-03 · evidence: `docs/invariants/inference.md` § "A whole model guesses with a small sibling"
@@ -8798,7 +8821,18 @@ the worker withholds only the token that completes the match, so `<|im_end|` is 
 `a_stop_ending_in_a_multibyte_character_neither_panics_nor_over_trims`) — while after `finish_reason: "length"` no stop
 matched and the tail is the model's text. So `finalize_reply_text` takes how generation ended as a REQUIRED argument
 (six paths reach it, `docs/invariants/api-surfaces.md` § "A reply is finalised on the coordinator") and trims only
-after a stop; check the streamed paths' hold-back releases the same way (scope unread). Low impact: at most a few characters of a reply that
+after a stop. **The streamed paths are the other half (scoped 12-03, file:line from a code search; reproduce before
+building):** they hold back nothing that could start a STOP (`StreamingToolText` holds only tool and reasoning markers,
+`api/tool_parse.rs` `releasable_len` / `partial_marker_overlap`) and flush the whole tail at the end
+(`api/openai/streaming.rs` `emit_openai_tool_calls` → `pending_all`; Anthropic's `emit_anthropic_tool_blocks` the
+same; Responses re-encodes chat). And a generator sends each piece BEFORE the next stop check — only the token that
+COMPLETES a stop is withheld (`executor.rs` around `find_stop_sequence`, checked by hand; `model_worker.rs` the same) —
+so a STREAMED reply ending on a multi-token marker has already sent `<|im_end|`, the leak the unstreamed trim was built
+for, and a streamed capped reply keeps the `([` the unstreamed one loses: the two disagree both ways. **Design (vLLM's
+`IncrementalDetokenizer`):** hold back up to the longest stop's length − 1 while streaming, inside the one buffer both
+encoders share; drop it when a stop completes, release it at any other finish; the unstreamed finaliser takes the same
+ending as a REQUIRED argument; one test feeds a reply through both (`streamed_and_unstreamed_replies_strip_the_same_scratchpad`
+is the shape). Low impact: at most a few characters of a reply that
 was cut off anyway — but it misleads a reply scorer (the last token reads as a 6.48 gap, `docs/invariants/inference.md`
 § "The processor keeps its KV cache as f16").
 
