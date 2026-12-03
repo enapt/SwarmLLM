@@ -3412,7 +3412,14 @@ section.
   1.00-1.05x (the payoff declines most rounds; one reply parts at a near tie, 0.037 logits). A/B
   `SWARMLLM_SIBLING_ON_CARD=0`. Prior art: llama.cpp places a draft on the target's devices unless told otherwise
   (`--spec-draft-device`); vLLM's EAGLE drafter runs on the target's device and stream; SGLang captures its draft's
-  CUDA graphs at start-up beside the target's. **Left**: on an 8 GB card the 7B's conversation budget (1,550 MB)
+  CUDA graphs at start-up beside the target's. **The release check found two defects** (12-03, the first cut):
+  recorded as a target's shapes are (26, widest first), the sibling put the process past what the card would
+  capture, and the document prompt ran at 0.87-0.92x the release before. Underneath, captures the card refused "out
+  of memory" with 1.1-1.3 GB free were tried at every step and counted one-offs, so the payoff never learned a
+  check's cost. Fixed: only the sibling's one-position step is recorded, at attach (`record_sibling_step`); a memory
+  refusal sheds the coldest shapes' graphs process-wide and rests a shape only at a third refusal in 8 tries, or at once once shedding has had its turn
+  (`DecodeGraph::after_running_out`; the graphs' address room, not memory, ran out — evidence § "A capture the card
+  refuses memory sheds the coldest shapes"; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`). **Left**: on an 8 GB card the 7B's conversation budget (1,550 MB)
   holds the sibling (830 MB) or one conversation of the default 8,192 positions (896 MB), not both, so it attaches
   there only at a shorter context (measured at 4,096); Llama-3.1-8B + 3.2-1B (1,252 MB) not at all. Whether a card's
   sibling may hold room the longest conversation would need — given back when a prompt needs it — is (c)'s question

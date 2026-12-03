@@ -41,6 +41,11 @@ pub(crate) struct SiblingDrafter {
     pub(crate) reads: u32,
     /// What it took of the target's conversation budget.
     takes: u64,
+    /// Times its step's graph was tried on the card and not made
+    /// (`model_worker::record_sibling_step`): tried again — the card's refusal
+    /// is answered by its target shedding graphs before the next try — up to
+    /// `model_worker::SIBLING_STEP_TRIES`, never at every idle moment.
+    pub(crate) step_tries: u8,
 }
 
 impl SiblingDrafter {
@@ -148,7 +153,18 @@ impl SplitModel {
         self.sibling_drafter.as_ref().map(|s| &s.model_id)
     }
 
+    /// The attached sibling, for anything that runs it. Every use of it comes
+    /// through here, so this model first sheds its own coldest graphs where the
+    /// card has refused a capture memory and the process holds more than it
+    /// keeps (`cuda_graph::DecodeGraph::shed_for_the_process`): the sibling holds
+    /// one shape, so the room its next guess needs can only come from here.
     pub(crate) fn sibling_drafter_mut(&mut self) -> Option<&mut SiblingDrafter> {
+        if self.sibling_drafter.is_some() {
+            if let crate::inference::cuda_graph::DecodeGraphSlot::On(graph) = &mut self.decode_graph
+            {
+                graph.shed_for_the_process();
+            }
+        }
         self.sibling_drafter.as_deref_mut()
     }
 
@@ -210,6 +226,7 @@ impl SplitModel {
             model_id,
             reads,
             takes,
+            step_tries: 0,
         }));
         SiblingAttach::Attached
     }

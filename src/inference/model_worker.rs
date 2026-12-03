@@ -4913,6 +4913,13 @@ fn card_stand_in_on() -> bool {
 /// drafter never fails a reply. What it found is the model's
 /// (`SplitModel::note_sibling_state`), told on a `Speculated` frame only
 /// (`HowGuessed::sibling_drafter`).
+///
+/// On a card its step's graph is recorded here, before its first guess
+/// ([`record_sibling_step`]): left to the idle recording, a worker asked back
+/// to back never recorded it and every guess ran uncaptured — 7.3-7.8 ms a
+/// guess against 3.6-5.4, and the release check's document bench wrote 61-62
+/// tokens a second against 66-74 without a sibling (Qwen2.5-Coder-7B + 0.5B,
+/// RTX 3070, 2026-12-03).
 fn attach_sibling_drafter(
     model: &mut SplitModel,
     data_dir: &std::path::Path,
@@ -4920,8 +4927,62 @@ fn attach_sibling_drafter(
 ) -> crate::types::SiblingState {
     let state = sibling_attached(model, data_dir, ask);
     model.note_sibling_state(state);
+    if state == crate::types::SiblingState::Attached {
+        if let Some(sibling) = model.sibling_drafter_mut() {
+            record_sibling_step(sibling, &|| true);
+        }
+    }
     state
 }
+
+/// Record the one shape a sibling drafter runs on a card, a single position
+/// (`SplitModel::draft_after` reads a short catch-up as single steps), and no
+/// other: `true` where a graph was made. Its 26 shapes recorded widest first,
+/// as a whole model's are, had run the card out (`CUDA_ERROR_OUT_OF_MEMORY`
+/// inside the capture) by width 11 beside a 7B's 32, so the one it uses was
+/// never made (the RTX 3070, 2026-12-03). Its other shapes are never made:
+/// nothing marks its widths recorded, so a reply leaves them uncaptured
+/// (`cuda_graph::DecodeGraph::may_make_graph`). Prior art: SGLang's
+/// `EAGLEDraftCudaGraphRunner` captures only the shapes its draft model runs.
+fn record_sibling_step(
+    sibling: &mut crate::inference::split::SiblingDrafter,
+    keep_going: &dyn Fn() -> bool,
+) -> bool {
+    let step = crate::inference::cuda_graph::StepShape::chain(1);
+    if sibling.step_tries >= SIBLING_STEP_TRIES || !sibling.model.widths_to_record().contains(&step)
+    {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let shapes = [step];
+    let model = &mut sibling.model;
+    let kv_store = &sibling.kv;
+    let recorded =
+        tokio::task::block_in_place(|| record_check_widths(model, kv_store, &shapes, keep_going));
+    match recorded {
+        Ok(false) => return false,
+        Ok(true) => tracing::info!(
+            recorded = model.has_step_graph(step),
+            took_ms = started.elapsed().as_millis() as u64,
+            "DIAG: a sibling drafter's step recorded on the card"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "sibling drafter: its step not recorded; its guesses run uncaptured"
+        ),
+    }
+    let recorded = model.has_step_graph(step);
+    if !recorded {
+        sibling.step_tries = sibling.step_tries.saturating_add(1);
+    }
+    recorded
+}
+
+/// Tries [`record_sibling_step`] makes at a sibling's step before it leaves the
+/// step uncaptured for the load: a card that refused a capture memory has its
+/// target shed graphs before the next (`SplitModel::sibling_drafter_mut`), so a
+/// later try may find room the first did not.
+const SIBLING_STEP_TRIES: u8 = 3;
 
 /// [`attach_sibling_drafter`]'s work, and what it found.
 fn sibling_attached(
@@ -7299,16 +7360,13 @@ fn warm_check_widths(
         if !keep_going() {
             break;
         }
-        any |= record_one_ahead(model, kv_store, keep_going, false);
-        // Its sibling's steps too, in the sibling's own cache (#541 (a)): a
-        // card's sibling leaves every shape's first graph to this recording
-        // like any whole model on a card, but sits inside its target, outside
-        // `models` — unrecorded, its guesses ran uncaptured for good: 8.0-10.6
-        // ms a guess beside a 7B's 16.9 ms step (the RTX 3070, 2026-12-03).
-        // Prior art: SGLang captures its draft model's graphs at start-up beside the target's (`EAGLEDraftCudaGraphRunner`).
+        any |= record_one_ahead(model, kv_store, keep_going);
+        // Its sibling's step too, in the sibling's own cache (#541 (a)), where
+        // its attach could not record it: it sits inside its target, outside
+        // `models`.
         if let Some(sibling) = model.sibling_drafter_mut() {
             if keep_going() {
-                any |= record_one_ahead(&mut sibling.model, &sibling.kv, keep_going, true);
+                any |= record_sibling_step(sibling, keep_going);
             }
         }
     }
@@ -7320,7 +7378,6 @@ fn record_one_ahead(
     model: &mut SplitModel,
     kv_store: &KvCacheStore,
     keep_going: &dyn Fn() -> bool,
-    sibling: bool,
 ) -> bool {
     let widths = model.widths_to_record();
     if widths.is_empty() {
@@ -7338,7 +7395,6 @@ fn record_one_ahead(
                 recorded,
                 layers = %format_args!("{}..{}", model.layer_start, model.layer_end),
                 ends_the_model = model.is_last(),
-                sibling,
                 took_ms = started.elapsed().as_millis() as u64,
                 "DIAG: the card's check widths recorded before any reply needs them"
             );
@@ -7350,7 +7406,6 @@ fn record_one_ahead(
             model.note_widths_recorded();
             tracing::warn!(
                 error = %e,
-                sibling,
                 "card check widths: not recorded ahead; replies record them as they come"
             );
         }
@@ -7377,9 +7432,9 @@ pub fn record_step_shapes_ahead(
     kv_store: &KvCacheStore,
 ) -> Result<usize, SwarmError> {
     let mut recorded = record_shapes_of(model, kv_store)?;
-    // An attached sibling's too, as `warm_check_widths` records them (#541 (a)).
+    // An attached sibling's one step, as its attach records it (#541 (a)).
     if let Some(sibling) = model.sibling_drafter_mut() {
-        recorded += record_shapes_of(&mut sibling.model, &sibling.kv)?;
+        recorded += usize::from(record_sibling_step(sibling, &|| true));
     }
     Ok(recorded)
 }
@@ -14749,6 +14804,26 @@ mod local_speculation_tests {
             assert!(
                 model.device().is_cuda(),
                 "fixture: the target is on the card"
+            );
+            // The sibling's one step was recorded at its attach, and no shape
+            // it never runs: recorded widest first beside the 7B's 32, its 26
+            // ran the card out by width 11 and the step was never made.
+            let step = crate::inference::cuda_graph::StepShape::chain(1);
+            let sibling = &model.sibling_drafter_mut().unwrap().model;
+            assert!(
+                sibling.has_step_graph(step),
+                "the sibling's step is captured before its first guess"
+            );
+            assert!(
+                !sibling.has_step_graph(crate::inference::cuda_graph::StepShape::chain(2)),
+                "the sibling records no shape it never runs"
+            );
+            // A capture the card refuses is a one-off every round, and a price
+            // never learned: 94 of 94 rounds when the card ran out (2026-12-03).
+            assert!(
+                spec.one_offs * 4 < spec.rounds,
+                "the target's checks run as recorded graphs beside the sibling: {}",
+                spec.summary()
             );
             // A reply parts from the one written a token at a time only
             // where the card barely decides, judged as the other card tests

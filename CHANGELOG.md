@@ -19,6 +19,17 @@ guesses that do not pay are declined. The small model sits beside one full conve
 so an 8 GB card running a 7B at the default context has no room for it and nothing changes there
 (`SWARMLLM_SIBLING_ON_CARD=0` keeps the old behaviour).
 
+**A graphics card keeps recording its steps through a long reply.** A model on a card hands each step to the card
+as a few pre-recorded batches of work (CUDA graphs), which is what makes card replies fast. Once a model had
+recorded every step shape it might need, the card could refuse to record another — "out of memory" with over a
+gigabyte free — and from then on every step of every reply ran unrecorded and slower, the small guessing model's
+too: 10-13 refusals in a run of six document replies on an RTX 3070 laptop card; the previous release met them too.
+What runs out is the room the recordings themselves hold, not the card's memory, so the card now drops the
+recordings no reply has used, widest first, and carries on; a step shape is rested only if the card refuses it
+again and again. The same six replies now see one refusal and run at 72 tokens a second against 67 for a 7B on that
+card, and with the small guessing model beside it at 70-74, level with it off on a document where it had been 6%
+behind (`SWARMLLM_CUDA_GRAPH_SHED=0` keeps the old behaviour).
+
 **A computer fetches the small model by itself.** Each model a computer runs whole is recorded, and the download pass
 fetches the small model of its family it would guess with — through the usual part system, at most 2 GiB, only a model
 the computer trusts, and on a graphics card only one whose weights and conversation room fit what the card has left —

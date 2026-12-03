@@ -6958,6 +6958,49 @@ and every model's reply was the same on every arm. The first old Gemma 3 4B run'
 nothing visible (78.7) and the second's took the rate to 51.1: what a rebuild costs varies from
 run to run, which is the open question above.
 
+**A capture the card refuses memory sheds the coldest shapes (2026-12-03, #541 (a)).** The release check's card
+bench (Qwen2.5-Coder-7B Q4_K_M on the RTX 3070 laptop card under WSL2, the document prompt) showed captures failing
+inside the forward with `CUDA_ERROR_OUT_OF_MEMORY` — 1-2 a run in the release check, the release before included,
+and 10-13 a run in a back-to-back A/B, the small sibling drafter on or off — while the driver read 1.1-1.3 GB free and graph memory held 32 MB mapped
+(`memory_at_refusal`, said in the refusal's detail). Two defects compounded. **(1) Each refusal was tried again at
+the next step** and counted the step a one-off, so a reply's guessing never learned what a check costs: 94 of 94
+rounds one-offs in one run. **(2) What ran out was the room the graphs hold, not memory.** The refusal's detail now
+counts the graph execs alive and their allocation nodes: 460 execs holding 18,173 allocation nodes at every refusal,
+the whole of the idle recording (33 shapes × 14 groups of 2 layers), and with one graph a step
+(`SWARMLLM_CUDA_GRAPH_GROUP=0`, 33 execs) the same card test was never refused (0 against 8; one graph a step
+decodes at 54 tok/s against 61, so it is no answer). CUDA gives each graph its own addresses for the allocations
+captured into it — "CUDA assigns virtual addresses for the graph allocation at node creation time", "different
+graphs can map the same physical memory to their unique virtual addresses" (CUDA Programming Guide § Graph Memory
+Nodes) — so 2-layer groups hold ~14× the address room of one graph a step, and since every step captures afresh,
+once one capture is refused every later one is: every shape, the sibling's guesses too (9-21 ms uncaptured against
+4). Two graphs a group by topology (#524) were not the cause (one a group: the same 460, the same refusal).
+
+So (`DecodeGraph::after_running_out`): the refusal records the execs alive (`ALIVE_AT_REFUSAL`), the model sheds
+its coldest shapes' graphs — those no reply has launched first, widest first, then the oldest launch; never the
+refused shape, never one launched within `HOT_LAUNCHES` — until the process holds `KEEP_AFTER_REFUSAL` (3/4) of
+that, and every model of the process does the same before its next capture (`shed_before_capture`: a sibling holds
+one shape, so its refusal is answered by its target's). The refused shape captures again at its next step; only one
+refused twice in a row with no launch between rests (`rest_after_running_out`, `REST_STEPS` doubling, its rest not
+ended by the weighing: a graph's speed says nothing of the card's room). A shed shape is made again by the next
+reply that needs it, a capture's cost once. Prior art: PyTorch's caching allocator answers a refusal by freeing
+what it caches and asking once more (`CUDACachingAllocator.cpp`); llama.cpp (`ggml-cuda.cu`: a VMM pool grown
+outside any capture) and PyTorch (a private pool) capture over memory allocated BEFORE the capture, so their
+graphs hold no allocation nodes — the structural answer, which would mean candle allocating from an arena while
+capturing; shedding is what fits without it. A/B `SWARMLLM_CUDA_GRAPH_SHED=0` (rest at once, keep every graph).
+The refused shape rests at once where the process already held no more than it keeps (shedding had its turn:
+the card is short of memory itself), else at its third memory refusal in its last 8 tries, launches between or
+not (`rests_after_a_memory_refusal`) — so a real shortage never retries every step. A sibling holds one shape, so
+its target sheds for it before its next guess (`SplitModel::sibling_drafter_mut`, which every use of the sibling
+goes through, calls `shed_for_the_process`); its step's recording tries up to `SIBLING_STEP_TRIES` (3). Prior art
+beside the above: llama.cpp keeps a graph per key and evicts any unused for 10 s
+(`ggml_backend_cuda_context::cuda_graph`). Tests `a_shape_the_card_refused_memory_rests_at_its_third_refusal`
+(red with the switch off), `a_memory_refusal_under_the_keep_rests_at_once`,
+`the_coldest_shapes_are_shed_first_and_hot_ones_never`. **Measured** (the release check's card bench in one binary:
+Coder-7B Q4_K_M, the ~1,810-token document, 128 tokens, six replies back to back, RTX 3070 laptop, live node
+stopped, arms ABBA; shedding as first built, before the third-refusal rule): refusals 10-13 a run → 1, none
+rested; the sibling off 67.0 / 66.2 → **72.5 / 71.7** tok/s median; the sibling on 62.7 / 63.1 → **73.7 / 70.2**
+(best 76.3 / 80.0) — level with it off (0.998x median, 1.08x best), where it had lost 6%.
+
 ## A header and its tensor table describe one upload — compared before a tensor is read (2026-10-03, #156)
 
 **The defect.** A node loading from parts has two descriptions of one file: the
@@ -11056,9 +11099,10 @@ line made the arms write different replies; `stream_bench.py` now says so when i
   call sites; the worker attaches only where `SplitModel::may_hold_a_sibling_drafter` (every layer on ONE device —
   the processor, or a card with the sibling on that card — no recurrent state, no head or block drafter of its own).
 - On a card the sibling loads on its target's device (`split::SiblingJoinsCard`, held around the load and asked by
-  `loader::load_device`), is counted in the card charge (`guessers_card_bytes`), and its step shapes are recorded
-  with its target's (`model_worker::warm_check_widths`, `record_step_shapes_ahead`) — it sits inside its target,
-  outside the worker's `models`, so nothing else records it.
+  `loader::load_device`), is counted in the card charge (`guessers_card_bytes`), and the graph of its one-position
+  step — the only shape it runs on a card — is made at attach (`model_worker::record_sibling_step`; tried again by
+  `warm_check_widths` and `record_step_shapes_ahead` only if it could not be) — it sits inside its target, outside
+  the worker's `models`, so nothing else records it.
 - The drafter is charged its weights and its cache to `SIBLING_MOST_POSITIONS` against the target's conversation
   budget, only while one conversation of the target still fits — and its weights are weighed BEFORE it is read in
   (`room_for_a_sibling_drafter`).
@@ -11111,7 +11155,14 @@ device to `same_device`, and the attach answered `NotThisPlacement`. It now join
 (`split::SiblingJoinsCard`, the lent output head's way, #458) — one stream, one pool, one set of loaded kernels.
 **(2) Its graphs.** A card's whole model leaves each step shape's first graph to the idle recording
 (`DecodeGraph::may_make_graph`, #357 (d)), and the recording walked only the worker's `models`: the sibling's guesses
-ran uncaptured, 8.0-10.6 ms each (code 1.31x, prose 1.02x). Recorded with its target's: 3.6-5.4 ms.
+ran uncaptured, 8.0-10.6 ms each (code 1.31x, prose 1.02x). Recorded with its target's: 3.6-5.4 ms. **But recorded
+as a target's are — every check width, widest first — it lost on the release check** (12-03, the first cut of the
+release that carried it): the sibling's 26 shapes beside its target's 33 put the process past what the card would
+capture, the card refused captures with memory to spare, and the document prompt ran at 0.87-0.92x the release
+before. A sibling only ever runs one-position steps on a card (`draft_after` / `read_after` run a longer read
+uncaptured, `SINGLE_STEP_READ_MAX`), so only that step's graph is made, at attach (`record_sibling_step`, never
+`note_widths_recorded`, so nothing records the rest). The burst of refusals underneath, which hit the plain model as
+well, is § "A rest is weighed on the card's timeline" → **A capture the card refuses memory**.
 
 Measured (release build of the lib test, `SWARMLLM_GUESS_TEST_DEVICE=card`, Coder-7B Q4_K_M + Coder-0.5B Q8_0 from
 their parts, both models at a 4,096 context, 96 tokens, min of 2 passes, two runs, live node stopped, under the safety

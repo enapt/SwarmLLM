@@ -272,6 +272,51 @@ const SAMPLES_TO_JUDGE: usize = 5;
 /// than [`CHURN_WINDOW`], which only says when to weigh.
 const SHARE_WINDOW: u32 = 64;
 
+/// The share of the graphs alive at the card's last memory refusal the
+/// process keeps from then on ([`DecodeGraph::shed_cold_shapes`]): a quarter
+/// left for the captures every step makes, each of which holds the address
+/// room of its group's allocations until its graph is destroyed.
+const KEEP_AFTER_REFUSAL: (usize, usize) = (3, 4);
+
+/// Memory refusals among a shape's last [`CHURN_WINDOW`] captures that rest it
+/// whatever the counts say ([`rests_after_a_memory_refusal`]): one leaves
+/// room for its own model to shed, a second for the model it guesses for.
+const MEMORY_REFUSALS_TO_REST: u32 = 3;
+
+/// A shape launched within this many of the process's last graph launches is
+/// never shed: a sibling's guessing round launches ~5 (four guesses and the
+/// check), so this keeps every shape of the last six rounds.
+const HOT_LAUNCHES: u64 = 32;
+
+/// Graph launches in this process so far — the clock a shape's last launch is
+/// stamped on ([`DecodeGraph::launched_at`]): one per process, because the
+/// card's room is the PROCESS's, shared by a model and the sibling guessing for it.
+static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Graph execs alive when the card last refused a capture memory, 0 if it
+/// never has: every model of the process keeps its graphs under
+/// [`KEEP_AFTER_REFUSAL`] of it from then on.
+static ALIVE_AT_REFUSAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Graph execs alive in this process (`cuda::LIVE`); 0 without CUDA.
+fn graphs_alive() -> usize {
+    #[cfg(feature = "candle-cuda")]
+    {
+        cuda::LIVE[0].load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "candle-cuda"))]
+    {
+        0
+    }
+}
+
+/// How many graphs the process keeps once the card has refused a capture
+/// memory, or `None` while it never has.
+fn graphs_to_keep() -> Option<usize> {
+    let at = ALIVE_AT_REFUSAL.load(std::sync::atomic::Ordering::Relaxed);
+    (at > 0).then(|| at * KEEP_AFTER_REFUSAL.0 / KEEP_AFTER_REFUSAL.1)
+}
+
 /// Whether a captured step's token ids are made u32 BEFORE the capture (the
 /// default) or left to the embedding's own cast inside it, as v0.3.230 did —
 /// `SWARMLLM_CUDA_GRAPH_ID_CAST=inside`, the A/B inside one binary. Ids arrive
@@ -290,6 +335,15 @@ pub(crate) fn cast_ids_before_capture() -> bool {
 fn rest_weighs_cost() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_CUDA_GRAPH_REST").as_deref() != Ok("count"))
+}
+
+/// Whether a capture the card refused memory sheds the least recently launched
+/// shapes' graphs (the default, [`DecodeGraph::after_running_out`]), or rests
+/// the refused shape at once with every graph kept:
+/// `SWARMLLM_CUDA_GRAPH_SHED=0`, the A/B inside one binary. Read once.
+fn shed_after_running_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_CUDA_GRAPH_SHED").as_deref() != Ok("0"))
 }
 
 /// Whether an idle worker records every check width before a reply needs it
@@ -515,6 +569,13 @@ struct Churn {
     rebuilt_ms: RecentMedian,
     /// Said once: rebuilt often, and still faster as a graph.
     told_still_pays: bool,
+    /// The rest is the card refusing a capture memory
+    /// ([`DecodeGraph::rest_after_running_out`]): its timings cannot end it,
+    /// since a graph's speed says nothing of whether the card has the room.
+    out_of_memory: bool,
+    /// The last [`CHURN_WINDOW`] captures tried, newest in the lowest bit: 1
+    /// where the card refused it memory ([`rests_after_a_memory_refusal`]).
+    refused_memory: u8,
 }
 
 /// What a graph of one number of positions measurably costs a step, rebuilds
@@ -610,6 +671,9 @@ struct Stats {
     rested: u64,
     /// Rests the shape's measured costs declined, or ended early.
     rests_declined: u64,
+    /// Shapes whose graphs were destroyed to keep the process under what the
+    /// card refused a capture at ([`DecodeGraph::shed_cold_shapes`]).
+    shed: u64,
     /// Ordinary steps of a shape with no graph yet, which a reply left to the
     /// idle recording ([`DecodeGraph::may_make_graph`]).
     left_to_the_recording: u64,
@@ -672,6 +736,10 @@ pub(crate) struct DecodeGraph {
     recording: bool,
     /// Shapes a reply has left to the recording, each said once.
     left_shapes: std::collections::HashSet<StepShape>,
+    /// Each shape's last launch on the process's clock ([`LAUNCHES`]): the
+    /// shapes [`Self::shed_cold_shapes`] gives up first are those launched
+    /// longest ago, and one recorded ahead and never launched before those.
+    launched_at: HashMap<StepShape, u64>,
     /// Times steps on the card (`cuda::StepClock`); made at the first step, never
     /// again once the driver would not make its events.
     #[cfg(feature = "candle-cuda")]
@@ -974,7 +1042,9 @@ impl DecodeGraph {
         if let Some(churn) = self.churn.get_mut(&shape) {
             if churn.rest_left > 0 {
                 churn.rest_left -= 1;
-                let weighed = (rest_weighs_cost() && churn.ordinary_ms.len() >= SAMPLES_TO_JUDGE)
+                let weighed = (rest_weighs_cost()
+                    && !churn.out_of_memory
+                    && churn.ordinary_ms.len() >= SAMPLES_TO_JUDGE)
                     .then(|| churn.weighed())
                     .flatten()
                     .filter(Weighed::graph_pays);
@@ -1007,6 +1077,8 @@ impl DecodeGraph {
         churn.recent = (((u16::from(churn.recent) << 1) | u16::from(rebuilt)) & window) as u8;
         churn.share_bits = (churn.share_bits << 1) | u64::from(rebuilt);
         churn.share_seen = churn.share_seen.saturating_add(1).min(SHARE_WINDOW);
+        churn.out_of_memory = false;
+        churn.refused_memory = ((u16::from(churn.refused_memory) << 1) & window) as u8;
         if !rebuilt {
             churn.clean_in_a_row += 1;
             if churn.clean_in_a_row >= CLEAN_LAUNCHES_TO_FORGET {
@@ -1090,6 +1162,7 @@ impl DecodeGraph {
         forward: impl FnOnce(&mut Cutter<'_>) -> Result<(), SwarmError>,
     ) -> Result<(), Refusal> {
         let started = Instant::now();
+        self.shed_before_capture(shape);
         #[cfg(feature = "candle-cuda")]
         let outcome = match device {
             Device::Cuda(dev) => {
@@ -1126,6 +1199,14 @@ impl DecodeGraph {
             Ok((all_updated, refused_updates)) => {
                 self.stats.launched += 1;
                 self.stats.recording += started.elapsed();
+                // The idle recording's launches stamp nothing: a shape only it
+                // launched is one no reply has asked for yet, shed first.
+                if !self.recording {
+                    self.launched_at.insert(
+                        shape,
+                        LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                    );
+                }
                 if *all_updated {
                     self.stats.updated += 1;
                 } else {
@@ -1142,35 +1223,247 @@ impl DecodeGraph {
                 }
                 self.note_launched(shape, refused_updates);
             }
-            Err(refusal) => {
-                self.stats.refused += 1;
-                one_off(shape, None, refusal.kind);
-                if refusal.kind != FORWARD_FAILED {
-                    let defects = self.defects.entry(shape).or_insert(0);
-                    *defects += 1;
-                    if *defects == DEFECTS_BEFORE_GIVING_UP {
-                        tracing::warn!(
-                            positions = %shape,
-                            refused = self.stats.refused,
-                            kinds = ?self.stats.reasons_seen,
-                            last = refusal.kind,
-                            "decode graph: this model's forwards of this shape kept \
-                             being refused — they run the ordinary way from now on"
-                        );
-                    }
-                }
-                if self.stats.reasons_seen.contains(&refusal.kind) {
-                    tracing::debug!(kind = refusal.kind, detail = %refusal.detail,
-                        "DIAG: decode graph capture refused — step ran uncaptured");
-                } else {
-                    self.stats.reasons_seen.push(refusal.kind);
-                    tracing::info!(kind = refusal.kind, detail = %refusal.detail,
-                        "DIAG: decode graph capture refused — step ran uncaptured (first of this kind)");
-                }
-            }
+            Err(refusal) => self.note_refused(shape, refusal),
         }
         self.report();
         outcome.map(|_| ())
+    }
+
+    /// A capture refused (`capture`'s error): counted a one-off, a refusal the
+    /// card made for memory sheds graphs ([`Self::after_running_out`]), one of
+    /// the program's making counts towards giving the shape up
+    /// ([`DEFECTS_BEFORE_GIVING_UP`]), and each kind is said once at info.
+    fn note_refused(&mut self, shape: StepShape, refusal: &Refusal) {
+        self.stats.refused += 1;
+        one_off(shape, None, refusal.kind);
+        if refusal.kind == FORWARD_FAILED && refusal.detail.contains("OUT_OF_MEMORY") {
+            self.after_running_out(shape);
+        } else if refusal.kind != FORWARD_FAILED {
+            let defects = self.defects.entry(shape).or_insert(0);
+            *defects += 1;
+            if *defects == DEFECTS_BEFORE_GIVING_UP {
+                tracing::warn!(
+                    positions = %shape,
+                    refused = self.stats.refused,
+                    kinds = ?self.stats.reasons_seen,
+                    last = refusal.kind,
+                    "decode graph: this model's forwards of this shape kept \
+                     being refused — they run the ordinary way from now on"
+                );
+            }
+        }
+        if self.stats.reasons_seen.contains(&refusal.kind) {
+            tracing::debug!(kind = refusal.kind, detail = %refusal.detail,
+                "DIAG: decode graph capture refused — step ran uncaptured");
+        } else {
+            self.stats.reasons_seen.push(refusal.kind);
+            tracing::info!(kind = refusal.kind, detail = %refusal.detail,
+                "DIAG: decode graph capture refused — step ran uncaptured (first of this kind)");
+        }
+    }
+
+    /// A capture the card refused memory for (`CUDA_ERROR_OUT_OF_MEMORY` inside
+    /// it). What runs out is the room the process's GRAPHS hold, not the
+    /// card's memory: CUDA gives each graph its own addresses for the
+    /// allocations captured into it, held while the graph lives ("CUDA assigns
+    /// virtual addresses for the graph allocation at node creation time"; "different
+    /// graphs can map the same physical memory to their unique virtual
+    /// addresses", CUDA Programming Guide § Graph Memory Nodes). On the RTX 3070
+    /// under WSL2 a Qwen2.5-7B's recording left 460 graphs alive holding 18,173
+    /// allocation nodes, and the next capture was refused with 1,323 MB free and
+    /// 32 MB of graph memory mapped; one graph a step (33 alive) was never
+    /// refused (2026-12-03). And every step captures afresh, so once one is
+    /// refused they all are — every shape, the sibling's guesses too: 10-13 a
+    /// reply set on the release check's document prompt.
+    ///
+    /// So the process keeps fewer graphs: [`ALIVE_AT_REFUSAL`] takes the count
+    /// alive now, this model sheds its coldest shapes below
+    /// [`KEEP_AFTER_REFUSAL`] of it ([`Self::shed_cold_shapes`]) and every model
+    /// of the process does the same before its next capture
+    /// ([`Self::shed_before_capture`]) — a sibling's refusal is answered by
+    /// the shapes of the model it guesses for, before its next guess
+    /// ([`Self::shed_for_the_process`]). The refused shape captures again at
+    /// its next step; it rests ([`Self::rest_after_running_out`]) only as
+    /// [`rests_after_a_memory_refusal`] says — refused while the process
+    /// already held no more than it keeps, or a third time in its last
+    /// [`CHURN_WINDOW`] tries. llama.cpp likewise drops graphs unused for 10 s
+    /// (`ggml_backend_cuda_context::cuda_graph`). Prior art: PyTorch's caching allocator
+    /// answers a refusal by freeing what it caches and asking once more
+    /// (`CUDACachingAllocator.cpp`); llama.cpp and PyTorch capture over memory
+    /// allocated before the capture, so their graphs hold no allocation of
+    /// their own. A/B `SWARMLLM_CUDA_GRAPH_SHED=0`: rest at once, keep every graph.
+    fn after_running_out(&mut self, shape: StepShape) {
+        if !shed_after_running_out() {
+            self.rest_after_running_out(shape);
+            return;
+        }
+        let alive = graphs_alive();
+        let keep = graphs_to_keep();
+        let window = (1u16 << CHURN_WINDOW) - 1;
+        let churn = self.churn.entry(shape).or_default();
+        churn.refused_memory = (((u16::from(churn.refused_memory) << 1) | 1) & window) as u8;
+        let rests = rests_after_a_memory_refusal(churn.refused_memory, alive, keep);
+        // Refused above what the process keeps: the graphs' room is what ran
+        // out, so the count alive now is the one to keep under.
+        let over = keep.map_or(alive > 0, |keep| alive > keep);
+        let shed = if over {
+            ALIVE_AT_REFUSAL.store(alive, std::sync::atomic::Ordering::Relaxed);
+            graphs_to_keep().map_or(0, |keep| self.shed_cold_shapes(keep, Some(shape)))
+        } else {
+            0
+        };
+        if rests {
+            self.rest_after_running_out(shape);
+        }
+        tracing::debug!(
+            positions = %shape,
+            graphs_alive_at_refusal = alive,
+            shapes_shed = shed,
+            graphs_alive_now = graphs_alive(),
+            rests,
+            "DIAG: decode graph: the card refused a capture memory — the coldest shapes' \
+             graphs shed"
+        );
+    }
+
+    /// Once the card has refused a capture memory, shed this model's coldest
+    /// shapes until the process holds no more than [`graphs_to_keep`] — asked
+    /// for a model by the one that captures inside it: the sibling guessing
+    /// for it holds one shape, so its refusals are answered by its target's
+    /// (`SplitModel::sibling_drafter_mut`, which every use of the sibling goes
+    /// through).
+    pub(crate) fn shed_for_the_process(&mut self) {
+        let Some(keep) = graphs_to_keep().filter(|_| shed_after_running_out()) else {
+            return;
+        };
+        if graphs_alive() > keep {
+            let shed = self.shed_cold_shapes(keep, None);
+            if shed > 0 {
+                tracing::debug!(
+                    shapes_shed = shed,
+                    graphs_alive_now = graphs_alive(),
+                    keep,
+                    "DIAG: decode graph: the coldest shapes' graphs shed for a model inside this one"
+                );
+            }
+        }
+    }
+
+    /// Before a capture, once the card has refused one memory: shed this
+    /// model's coldest shapes until the process holds no more than
+    /// [`graphs_to_keep`], counting the groups a shape with no graph yet is
+    /// about to make. Without it, only the model that met the refusal would
+    /// shed — and the sibling guessing for a model holds one shape.
+    fn shed_before_capture(&mut self, shape: StepShape) {
+        let Some(keep) = graphs_to_keep().filter(|_| shed_after_running_out()) else {
+            return;
+        };
+        let making = if self.has_graph(shape) {
+            0
+        } else {
+            self.groups_a_shape()
+        };
+        if graphs_alive() + making > keep {
+            let shed = self.shed_cold_shapes(keep.saturating_sub(making), Some(shape));
+            if shed > 0 {
+                tracing::debug!(
+                    positions = %shape,
+                    shapes_shed = shed,
+                    graphs_alive_now = graphs_alive(),
+                    keep,
+                    "DIAG: decode graph: the coldest shapes' graphs shed before a capture"
+                );
+            }
+        }
+    }
+
+    /// Graphs one shape of this model holds: one a layer group.
+    fn groups_a_shape(&self) -> usize {
+        #[cfg(feature = "candle-cuda")]
+        {
+            self.execs.values().map(Vec::len).max().unwrap_or(0)
+        }
+        #[cfg(not(feature = "candle-cuda"))]
+        {
+            0
+        }
+    }
+
+    /// Destroy the graphs of this model's coldest shapes ([`shed_order`]) until
+    /// the process holds `keep` or fewer; answers how many shapes were shed.
+    /// A shed shape is made again by the next capture that needs it — a
+    /// capture's cost once, against a refusal at every step.
+    fn shed_cold_shapes(&mut self, keep: usize, spare: Option<StepShape>) -> usize {
+        let now = LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let order = shed_order(self.shapes_held(), &self.launched_at, spare, now);
+        let mut shed = 0;
+        for shape in order {
+            if graphs_alive() <= keep {
+                break;
+            }
+            shed += usize::from(self.drop_graphs(shape));
+        }
+        self.stats.shed += shed as u64;
+        shed
+    }
+
+    /// The shapes this model holds at least one graph of.
+    fn shapes_held(&self) -> Vec<StepShape> {
+        #[cfg(feature = "candle-cuda")]
+        {
+            self.execs
+                .iter()
+                .filter(|(_, groups)| groups.iter().any(|kept| !kept.is_empty()))
+                .map(|(shape, _)| *shape)
+                .collect()
+        }
+        #[cfg(not(feature = "candle-cuda"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Destroy every graph of `shape`; one still running is freed by the
+    /// driver when it finishes (`cuGraphExecDestroy`).
+    fn drop_graphs(&mut self, shape: StepShape) -> bool {
+        #[cfg(feature = "candle-cuda")]
+        {
+            self.execs.remove(&shape).is_some()
+        }
+        #[cfg(not(feature = "candle-cuda"))]
+        {
+            let _ = shape;
+            false
+        }
+    }
+
+    /// A capture the card refused memory for that shedding does not answer
+    /// ([`rests_after_a_memory_refusal`]; at once under
+    /// `SWARMLLM_CUDA_GRAPH_SHED=0`): forwards of `shape` rest as a churning
+    /// shape's do — the ordinary way for [`REST_STEPS`], doubled at each rest,
+    /// then capture is tried again — and the rest runs its length
+    /// ([`Churn::out_of_memory`]). Tried every step instead, each refusal cost
+    /// a capture and counted the step a one-off, so a reply's guessing never
+    /// learned what a check costs and declined nothing: 94 of 94 rounds
+    /// one-offs, the sibling's guesses kept where they lost (Qwen2.5-7B + 0.5B,
+    /// RTX 3070 under WSL2, 2026-12-03). llama.cpp's CUDA backend likewise
+    /// turns graphs off after repeated failures to update one
+    /// (`ggml_backend_cuda_graph_compute`).
+    fn rest_after_running_out(&mut self, shape: StepShape) {
+        let churn = self.churn.entry(shape).or_default();
+        churn.out_of_memory = true;
+        churn.recent = 0;
+        churn.clean_in_a_row = 0;
+        churn.rest_left = REST_STEPS << churn.rests.min(4);
+        churn.rests += 1;
+        self.stats.rested += 1;
+        tracing::debug!(
+            positions = %shape,
+            rest_steps = churn.rest_left,
+            rests = churn.rests,
+            "DIAG: decode graph: the card refused a capture memory again — forwards of \
+             this shape run the ordinary way for a while, then capture is tried again"
+        );
     }
 
     fn report(&mut self) {
@@ -1197,6 +1490,7 @@ impl DecodeGraph {
             rebuilt = s.rebuilt,
             rested = s.rested,
             rests_declined = s.rests_declined,
+            shed = s.shed,
             uncaptured = s.uncaptured,
             left_to_the_recording = s.left_to_the_recording,
             not_ready = s.not_ready,
@@ -1204,6 +1498,47 @@ impl DecodeGraph {
             "DIAG: decode graph"
         );
     }
+}
+
+/// The order a model's shapes are shed in ([`DecodeGraph::shed_cold_shapes`]):
+/// those no reply has launched first, widest first (the recording makes every
+/// check width a reply MAY ask for), then by the oldest last launch. Never
+/// `spare` — the shape about to be captured — and never one launched within
+/// [`HOT_LAUNCHES`] of `now`.
+fn shed_order(
+    held: Vec<StepShape>,
+    launched_at: &HashMap<StepShape, u64>,
+    spare: Option<StepShape>,
+    now: u64,
+) -> Vec<StepShape> {
+    let mut cold: Vec<(u64, std::cmp::Reverse<usize>, bool, StepShape)> = held
+        .into_iter()
+        .filter(|shape| Some(*shape) != spare)
+        .filter_map(|shape| {
+            let at = launched_at.get(&shape).copied().unwrap_or(0);
+            (at == 0 || now.saturating_sub(at) >= HOT_LAUNCHES).then_some((
+                at,
+                std::cmp::Reverse(shape.positions),
+                shape.tree,
+                shape,
+            ))
+        })
+        .collect();
+    cold.sort_by_key(|&(at, widest, tree, _)| (at, widest, tree));
+    cold.into_iter().map(|(.., shape)| shape).collect()
+}
+
+/// Whether a shape the card has just refused a capture memory rests
+/// ([`DecodeGraph::after_running_out`]): at once where the process already
+/// held no more than it keeps (`alive` ≤ `keep`) — shedding had its turn, so
+/// the card is short of memory itself, or of room for this shape — and
+/// otherwise at the [`MEMORY_REFUSALS_TO_REST`]th refusal among the shape's
+/// last [`CHURN_WINDOW`] captures (`refused_memory`), launched ones between
+/// them or not: retried at every step, refusals had made 94 of 94 rounds
+/// one-offs. Before that, shedding — this model's, or its target's before a
+/// sibling's next guess — gets the room back.
+fn rests_after_a_memory_refusal(refused_memory: u8, alive: usize, keep: Option<usize>) -> bool {
+    keep.is_some_and(|keep| alive <= keep) || refused_memory.count_ones() >= MEMORY_REFUSALS_TO_REST
 }
 
 /// One forward that cost more than its shape will from now on
@@ -1237,6 +1572,8 @@ mod cuda {
     pub(super) struct Exec {
         raw: sys::CUgraphExec,
         census: String,
+        /// Its graph's allocation nodes, counted into [`LIVE`] while it lives.
+        alloc_nodes: usize,
         /// The captured graph's [`topology_of`]: which kept graph a later
         /// capture of the group is an update of.
         topology: Topology,
@@ -1284,10 +1621,24 @@ mod cuda {
     // ever driven through `&mut self`, one forward at a time.
     unsafe impl Send for Exec {}
 
+    /// Graph execs alive in this process, and the allocation nodes their
+    /// graphs hold — said beside a capture the card refused memory for: the
+    /// RTX 3070 under WSL2 refused one with 1,157 MB free and 32 MB of graph
+    /// memory, once a 7B's ~460 execs were made (one graph per shape: none).
+    pub(super) static LIVE: [std::sync::atomic::AtomicUsize; 2] = [
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+    ];
+
     impl Drop for Exec {
         fn drop(&mut self) {
             // SAFETY: made by `cuGraphInstantiateWithFlags`, destroyed only here.
-            let _ = unsafe { result::graph::exec_destroy(self.raw) };
+            // One the driver would not destroy keeps what it holds, so it stays
+            // counted.
+            if unsafe { result::graph::exec_destroy(self.raw) }.is_ok() {
+                LIVE[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                LIVE[1].fetch_sub(self.alloc_nodes, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -1821,18 +2172,58 @@ mod cuda {
     }
 
     pub(super) fn graph_reserved(device: sys::CUdevice) -> Option<u64> {
+        graph_attribute(
+            device,
+            sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+        )
+    }
+
+    /// One of the device's graph-memory figures, in bytes.
+    fn graph_attribute(device: sys::CUdevice, attr: sys::CUgraphMem_attribute) -> Option<u64> {
         let mut value: u64 = 0;
-        // SAFETY: RESERVED_MEM_CURRENT is a `cuuint64_t`.
+        // SAFETY: every `CU_GRAPH_MEM_ATTR_*` is a `cuuint64_t`.
         unsafe {
             sys::cuDeviceGetGraphMemAttribute(
                 device,
-                sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+                attr,
                 (&mut value as *mut u64).cast::<core::ffi::c_void>(),
             )
         }
         .result()
         .ok()
         .map(|()| value)
+    }
+
+    /// The card's memory as a refused capture met it: the driver's free
+    /// memory, and what graph allocations hold reserved and mapped (now and at
+    /// their highest).
+    pub(super) fn memory_at_refusal(dev: &candle_core::CudaDevice) -> String {
+        use sys::CUgraphMem_attribute as A;
+        let stream = dev.cuda_stream();
+        let ctx = stream.context();
+        let device = ctx.cu_device();
+        let mb = |v: Option<u64>| v.map_or_else(|| "?".to_string(), |b| (b >> 20).to_string());
+        let free = ctx.mem_get_info().ok().map(|(free, _)| free as u64);
+        format!(
+            "driver free {} MB; graphs reserved {} MB (high {}), mapped {} MB (high {}); \
+             {} graph execs alive, holding {} allocation nodes",
+            mb(free),
+            mb(graph_attribute(
+                device,
+                A::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT
+            )),
+            mb(graph_attribute(
+                device,
+                A::CU_GRAPH_MEM_ATTR_RESERVED_MEM_HIGH
+            )),
+            mb(graph_attribute(
+                device,
+                A::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT
+            )),
+            mb(graph_attribute(device, A::CU_GRAPH_MEM_ATTR_USED_MEM_HIGH)),
+            LIVE[0].load(std::sync::atomic::Ordering::Relaxed),
+            LIVE[1].load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub(super) fn trim_graph_memory(dev: &candle_core::CudaDevice) -> Option<(u64, u64)> {
@@ -2035,11 +2426,20 @@ mod cuda {
                 unsafe { sys::cuGraphInstantiateWithFlags(&mut raw, graph.0, 0) }
                     .result()
                     .map_err(|e| refused("could not instantiate the graph", e))?;
+                let census = node_census(graph.0);
+                let alloc_nodes = census
+                    .split(", ")
+                    .find_map(|kind| kind.strip_prefix("MEM_ALLOC "))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0);
+                LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                LIVE[1].fetch_add(alloc_nodes, std::sync::atomic::Ordering::Relaxed);
                 kept.insert(
                     0,
                     Exec {
                         raw,
-                        census: node_census(graph.0),
+                        census,
+                        alloc_nodes,
                         topology,
                         launches: None,
                     },
@@ -2128,6 +2528,16 @@ mod cuda {
         }
         if let Err(e) = ran {
             session.abandon();
+            // What ran out, said beside it: the driver's free memory alone did
+            // not answer it — 1,413 MB free at a sibling's refused capture
+            // (#541 (a), the RTX 3070 under WSL2, 2026-12-03).
+            let e = e.to_string();
+            if e.contains("OUT_OF_MEMORY") {
+                return Err(refused(
+                    super::FORWARD_FAILED,
+                    format!("{e} [{}]", memory_at_refusal(dev)),
+                ));
+            }
             return Err(refused(super::FORWARD_FAILED, e));
         }
         session.end_and_launch(false)?;
@@ -2590,6 +3000,152 @@ mod tests {
         );
         ordinary(&mut graph, 5, 20.0);
         assert!(!graph.declines(StepShape::chain(5)));
+    }
+
+    /// A capture the card refused memory for sheds graphs, and the shape
+    /// captures again at its next step — a second time too, a launch between
+    /// or not. The third refusal in its last [`CHURN_WINDOW`] tries rests it
+    /// [`REST_STEPS`], and a faster graph does not end that rest (the card's
+    /// room is not a graph's speed); refused at the try after a rest, twice as
+    /// long; once its last tries were all launched, a refusal is a first again;
+    /// a forward that failed for another reason is no rest.
+    #[test]
+    fn a_shape_the_card_refused_memory_rests_at_its_third_refusal() {
+        let mut graph = DecodeGraph::default();
+        let step = StepShape::chain(1);
+        let out_of_memory = || Refusal {
+            kind: FORWARD_FAILED,
+            detail: "Internal error: attn_norm: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \
+                     \"out of memory\") [driver free 1323 MB; graphs reserved 32 MB; \
+                     460 graph execs alive, holding 18173 allocation nodes]"
+                .into(),
+        };
+        let ordinary = |graph: &mut DecodeGraph, ms: f64| {
+            let out = Tensor::zeros((1, 1, 4), DType::F32, &Device::Cpu).unwrap();
+            graph.record_step_ms(step, StepRan::Ordinary, ms);
+            let began = graph.begin_step(&Device::Cpu, step);
+            graph.note_uncaptured(false, step, &out, began, true);
+        };
+        // A graph at 3 ms a step (rebuilt once, at 6), the ordinary way at 12: a
+        // churn rest would end after SAMPLES_TO_JUDGE ordinary steps.
+        graph.record_step_ms(step, StepRan::Rebuilt, 6.0);
+        for _ in 0..4 {
+            graph.record_step_ms(step, StepRan::Updated, 3.0);
+            graph.note_launched(step, &[]);
+        }
+        graph.note_refused(step, &out_of_memory());
+        assert!(
+            !graph.declines(step),
+            "refused memory once: graphs are shed and the shape captures again"
+        );
+        assert_eq!(graph.one_off_forwards(), 1, "the refused step is a one-off");
+        ordinary(&mut graph, 12.0);
+        graph.note_refused(step, &out_of_memory());
+        assert!(
+            !graph.declines(step),
+            "a second refusal leaves room for the model it guesses for to shed"
+        );
+        graph.note_launched(step, &[]);
+        graph.note_refused(step, &out_of_memory());
+        assert!(
+            graph.declines(step),
+            "a third in its last tries rests it, a launch between or not"
+        );
+        for _ in 0..REST_STEPS - 1 {
+            ordinary(&mut graph, 12.0);
+        }
+        assert!(
+            graph.declines(step),
+            "a faster graph does not end a rest the card's room began"
+        );
+        assert_eq!(
+            graph.one_off_forwards(),
+            4,
+            "the rest's steps are priced, not one-offs (three refusals and the first of its shape)"
+        );
+        ordinary(&mut graph, 12.0);
+        assert!(!graph.declines(step), "then capture is tried again");
+        graph.note_refused(step, &out_of_memory());
+        for _ in 0..2 * REST_STEPS - 1 {
+            ordinary(&mut graph, 12.0);
+        }
+        assert!(
+            graph.declines(step),
+            "refused at the try after a rest: twice as long"
+        );
+        ordinary(&mut graph, 12.0);
+        assert!(!graph.declines(step));
+        for _ in 0..CHURN_WINDOW {
+            graph.note_launched(step, &[]);
+        }
+        graph.note_refused(step, &out_of_memory());
+        assert!(
+            !graph.declines(step),
+            "its last tries all launched: the next refusal is a first again"
+        );
+        // A forward that failed on its own is neither a rest nor a defect.
+        let other = StepShape::chain(4);
+        graph.note_refused(
+            other,
+            &Refusal {
+                kind: FORWARD_FAILED,
+                detail: "request cancelled".into(),
+            },
+        );
+        assert!(!graph.declines(other));
+    }
+
+    /// A refusal while the process already held no more than it keeps rests
+    /// at once — shedding had its turn — and otherwise the third among the
+    /// last tries does.
+    #[test]
+    fn a_memory_refusal_under_the_keep_rests_at_once() {
+        assert!(rests_after_a_memory_refusal(0b1, 300, Some(345)));
+        assert!(rests_after_a_memory_refusal(0b1, 345, Some(345)));
+        assert!(!rests_after_a_memory_refusal(0b1, 400, Some(345)));
+        assert!(!rests_after_a_memory_refusal(0b101, 400, Some(345)));
+        assert!(rests_after_a_memory_refusal(0b1_0101, 400, Some(345)));
+        assert!(!rests_after_a_memory_refusal(0b11, 0, None));
+        assert!(rests_after_a_memory_refusal(0b111, 0, None));
+    }
+
+    /// Shapes no reply has launched are shed first, widest first (a chain
+    /// before a tree of as many rows), then the longest since a launch; never
+    /// the shape about to be captured, never one launched within
+    /// [`HOT_LAUNCHES`].
+    #[test]
+    fn the_coldest_shapes_are_shed_first_and_hot_ones_never() {
+        let (chain, tree) = (StepShape::chain, StepShape::tree);
+        let held = vec![
+            chain(1),
+            chain(2),
+            chain(3),
+            chain(4),
+            chain(5),
+            chain(16),
+            tree(8),
+            tree(16),
+        ];
+        let now = 100;
+        let launched_at: HashMap<StepShape, u64> = [
+            (chain(1), now),
+            (chain(4), now - 10),
+            (chain(5), now - (HOT_LAUNCHES - 1)),
+            (chain(3), now - HOT_LAUNCHES),
+            (chain(2), 50),
+            (tree(8), 60),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            shed_order(held.clone(), &launched_at, Some(tree(8)), now),
+            vec![chain(16), tree(16), chain(2), chain(3)],
+        );
+        assert_eq!(
+            shed_order(held, &launched_at, None, now),
+            vec![chain(16), tree(16), chain(2), tree(8), chain(3)],
+            "shed for a model inside this one: nothing is about to be captured"
+        );
     }
 
     /// The switch is off unless asked for, and a model that is not on a card

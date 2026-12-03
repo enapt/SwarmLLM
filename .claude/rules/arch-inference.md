@@ -92,37 +92,37 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 → `docs/invariants/inference.md` § "Every prompt pass is cut at the chunk ceiling"
 
-## A decode step goes to the card as CUDA graphs — ON by default since 2026-09-30
+## A decode step goes to the card as CUDA graphs
 
-`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (make it before, `executor::Prepared`), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps one graph per topology (`cuda::GroupGraphs`, #524; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`).
+`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps one graph per topology (`cuda::GroupGraphs`, #524; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`). A card's memory refusal sheds cold shapes (`after_running_out`; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`).
 
 → `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", § "A graph pays only when it is updated", § "A layer group keeps a graph per topology" and § "A rest is weighed on the card's timeline, and a step's ids are one type", § "Qwen 3.5's decode steps are captured too", § "A mixture-of-experts layer stacked on the card is captured too"
 
-## A head width reaches the card only after the flash kernel is checked at it (2026-10-16)
+## A head width reaches the card only after the flash kernel is checked at it
 
 Run `examples/flash_reference_check.rs` at every head width a family uses before claiming a new width (guard `every_vendored_flash_block_is_a_whole_number_of_warps_tall`).
 
 → `docs/invariants/inference.md` § "The flash kernel is checked at every head width it is handed"
 
-## A decoded token's attention on a card is ONE kernel, and never keeps the mirror in step (2026-09-29)
+## A decoded token's attention on a card is ONE kernel, and never keeps the mirror in step
 
 **`decode_attn::gqa_decode_attention_cuda`** answers a one-position attention (A/B `SWARMLLM_DECODE_ATTN=standard`). Chunk by cache length and head layout, never the card (`decode_attn::chunk_for`); the staged merge equals the serial merge bit for bit (`the_staged_merge_is_the_serial_one_bit_for_bit`).
 
 → `docs/invariants/inference.md` § "A decoded token's attention on a card is one kernel"
 
-## A card keeps its KV cache as f16 — `layers::kv_storage` is the one answer (2026-10-09)
+## A card keeps its KV cache as f16 — `layers::kv_storage` is the one answer
 
 **`layers::kv_storage`** (its `KvAttention` argument REQUIRED) says how a layer keeps its cache, for the cache as built AND every estimate of its cost (`kv_budget::KvLayout`). Every forward writes through `layers::append_to_cache`. A/B `SWARMLLM_KV_F16=0`.
 
 → `docs/invariants/inference.md` § "A card keeps its KV cache as f16"
 
-## A speculative check is captured too, and a layout is uploaded once (2026-09-30)
+## A speculative check is captured too, and a layout is uploaded once
 
 A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no causal mask is read (`SplitModel::mask_is_read`), a dense model's to 16 (`wide_check_may_be_captured`). An idle worker records every shape ahead (`model_worker::warm_check_widths`) and a reply makes no graph before that (`DecodeGraph::may_make_graph`). A/B `SWARMLLM_CUDA_GRAPH_WARM=0`, `SWARMLLM_CHECK_GRAPH_WIDE=0`.
 
 → `docs/invariants/inference.md` § "A speculative check is captured too, and a layout is uploaded once", § "A dense check of 9-16 rows is captured"
 
-## A tree of guesses is read through ONE wrapper, each row at its own depth (2026-10-20, #134; on a card 2026-10-22)
+## A tree of guesses is read through ONE wrapper, each row at its own depth (#134)
 
 **`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with everything outside a kernel made before the capture. A/B `SWARMLLM_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
 
@@ -184,7 +184,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it for the reply, never fails one; a drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`), held where `SplitModel::may_hold_a_sibling_drafter`, on a card on its target's device (`SiblingJoinsCard`) and graphs (A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`).
+Each takes committed positions only; a failure stops it for the reply, never fails one; a drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`), held where `SplitModel::may_hold_a_sibling_drafter`, on its target's card (`SiblingJoinsCard`), its step's graph made at attach (`record_sibling_step`) (A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 
