@@ -24,13 +24,22 @@
 //! link, and a node that fetched the 1.5B under 0.3.248's quarter rule guessed
 //! with it for good. The held one stays kept while the larger one comes, and
 //! goes only once that one is held and chosen (`DrafterToAcquire::keeps`).
+//!
+//! A whole model run on this node's processor wants one too — a small sibling
+//! in its own worker (#541: Qwen2.5-14B with the 0.5B wrote 2.03x on code) —
+//! recorded in `siblings_wanted` and answered by
+//! `engine_drafter::sibling_to_acquire`, whose rule weighs what a guess reads
+//! against a step, not a split's size rule. The same pass fetches it and
+//! prune keeps it ([`WantedFor`]).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-use crate::inference::pipeline::{drafter_to_acquire, DrafterToAcquire, DRAFTER_WANTED_FOR};
+use crate::inference::pipeline::{
+    drafter_to_acquire, sibling_to_acquire, DrafterToAcquire, DRAFTER_WANTED_FOR,
+};
 use crate::types::{ModelId, ModelManifest, ModelTrustLevel, ShardId, MMPROJ_SHARD_INDEX};
 
 use super::super::AutoShardManager;
@@ -39,44 +48,66 @@ use super::super::AutoShardManager;
 /// and the inputs move on gossip's minutes.
 const ANSWERS_FOR: Duration = Duration::from_secs(60);
 
-/// What the drafter fetch remembers between asks: each target's answer.
+/// What a target wants a drafter for: its splits driven from here
+/// (`drafters_wanted`, `drafter_to_acquire`), or its whole runs on this node's
+/// processor (`siblings_wanted`, `sibling_to_acquire`, #541 (b)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::model::auto_manage) enum WantedFor {
+    Split,
+    WholeHere,
+}
+
+/// What the drafter fetch remembers between asks: each want's answer.
 #[derive(Default)]
 pub(in crate::model::auto_manage) struct DrafterBook {
-    answers: DashMap<ModelId, (Instant, DrafterToAcquire)>,
+    answers: DashMap<(ModelId, WantedFor), (Instant, DrafterToAcquire)>,
 }
 
 impl AutoShardManager {
-    /// The targets a split here ran without a drafter within
-    /// [`DRAFTER_WANTED_FOR`].
-    fn targets_wanting_a_drafter(&self) -> Vec<ModelId> {
-        let now = Instant::now();
-        self.shared_state
-            .models
-            .drafters_wanted
-            .iter()
-            .filter(|e| now.duration_since(*e.value()) < DRAFTER_WANTED_FOR)
-            .map(|e| e.key().clone())
-            .collect()
+    /// Is any target wanting a drafter recorded at all — the cheap test
+    /// before the per-part questions.
+    fn any_drafter_wanted(&self) -> bool {
+        let models = &self.shared_state.models;
+        !models.drafters_wanted.is_empty() || !models.siblings_wanted.is_empty()
     }
 
-    /// `target`'s answer, as last computed within [`ANSWERS_FOR`].
-    fn drafter_answer(&self, target: &ModelId) -> DrafterToAcquire {
+    /// The targets a split here, or a whole run on this processor, guessed
+    /// for (with a drafter or without) within [`DRAFTER_WANTED_FOR`].
+    fn targets_wanting_a_drafter(&self) -> Vec<(ModelId, WantedFor)> {
+        let now = Instant::now();
+        let models = &self.shared_state.models;
+        let recent = |map: &DashMap<ModelId, Instant>, kind: WantedFor| {
+            map.iter()
+                .filter(|e| now.duration_since(*e.value()) < DRAFTER_WANTED_FOR)
+                .map(|e| (e.key().clone(), kind))
+                .collect::<Vec<_>>()
+        };
+        let mut wants = recent(&models.drafters_wanted, WantedFor::Split);
+        wants.extend(recent(&models.siblings_wanted, WantedFor::WholeHere));
+        wants
+    }
+
+    /// `want`'s answer, as last computed within [`ANSWERS_FOR`].
+    fn drafter_answer(&self, want: &(ModelId, WantedFor)) -> DrafterToAcquire {
         let now = Instant::now();
         if let Some(answer) = self
             .drafter_book
             .answers
-            .get(target)
+            .get(want)
             .filter(|a| now < a.0)
             .map(|a| a.1.clone())
         {
             return answer;
         }
-        let answer = drafter_to_acquire(&self.shared_state, target, |m| {
-            self.may_fetch_as_a_drafter(m)
-        });
+        let (target, kind) = want;
+        let may_fetch = |m: &ModelManifest| self.may_fetch_as_a_drafter(m);
+        let answer = match kind {
+            WantedFor::Split => drafter_to_acquire(&self.shared_state, target, may_fetch),
+            WantedFor::WholeHere => sibling_to_acquire(&self.shared_state, target, may_fetch),
+        };
         self.drafter_book
             .answers
-            .insert(target.clone(), (now + ANSWERS_FOR, answer.clone()));
+            .insert(want.clone(), (now + ANSWERS_FOR, answer.clone()));
         answer
     }
 
@@ -131,13 +162,13 @@ impl AutoShardManager {
                 .is_some_and(|until| Instant::now() < *until)
     }
 
-    /// The drafters to fetch now, one per target wanting one, each with the
-    /// drafter held here it would replace (#331), if any.
+    /// The drafters to fetch now, one per want, each with the drafter held
+    /// here it would replace (#331), if any.
     fn drafters_to_fetch(&self) -> HashMap<ModelId, Option<ModelId>> {
         self.targets_wanting_a_drafter()
             .iter()
-            .filter_map(|target| {
-                let answer = self.drafter_answer(target);
+            .filter_map(|want| {
+                let answer = self.drafter_answer(want);
                 let fetch = answer.fetching()?.clone();
                 Some((fetch, answer.held))
             })
@@ -154,7 +185,7 @@ impl AutoShardManager {
         &self,
         manifest: &ModelManifest,
     ) -> (HashSet<u32>, Option<ModelId>) {
-        if self.shared_state.models.drafters_wanted.is_empty() {
+        if !self.any_drafter_wanted() {
             return (HashSet::new(), None);
         }
         let Some(replacing) = self.drafters_to_fetch().remove(&manifest.id) else {
@@ -193,24 +224,25 @@ impl AutoShardManager {
         shard_id.index != MMPROJ_SHARD_INDEX && self.drafts_for_a_split(&shard_id.model_id)
     }
 
-    /// Is `model` the drafter of a split this computer runs, or the one it is
+    /// Is `model` the drafter of a split this computer runs — or the sibling
+    /// a whole model on its processor guesses with (#541) — or the one it is
     /// fetching to? A drafter's use counts toward the model it drafts for, so
     /// the model-level answer is asked too (`AutoShardManager::unused_verdict`, #389 (d)).
     pub(in crate::model::auto_manage) fn drafts_for_a_split(&self, model: &ModelId) -> bool {
-        if self.shared_state.models.drafters_wanted.is_empty() {
+        if !self.any_drafter_wanted() {
             return false;
         }
         // The cached answer only: prune asks of every part it holds.
         self.targets_wanting_a_drafter()
             .iter()
-            .any(|target| self.drafter_answer(target).keeps(model))
+            .any(|want| self.drafter_answer(want).keeps(model))
     }
 
     /// Learn the headers [`drafter_to_acquire`] names before it chooses — a
     /// few MB each. Not offline, not on a metered connection.
     pub(in crate::model::auto_manage) async fn learn_headers_drafters_need(&self) {
-        let targets = self.targets_wanting_a_drafter();
-        if targets.is_empty()
+        let wants = self.targets_wanting_a_drafter();
+        if wants.is_empty()
             || self
                 .shared_state
                 .credits
@@ -220,8 +252,8 @@ impl AutoShardManager {
             return;
         }
         let mut wanted: Vec<ModelId> = Vec::new();
-        for target in &targets {
-            wanted.extend_from_slice(self.drafter_answer(target).headers_to_learn());
+        for want in &wants {
+            wanted.extend_from_slice(self.drafter_answer(want).headers_to_learn());
         }
         wanted.sort_by(|a, b| a.0.cmp(&b.0));
         wanted.dedup();
@@ -231,8 +263,8 @@ impl AutoShardManager {
         for model in wanted {
             self.shared_state.ensure_model_geometry(&model).await;
         }
-        for target in &targets {
-            self.drafter_book.answers.remove(target);
+        for want in &wants {
+            self.drafter_book.answers.remove(want);
         }
     }
 }
@@ -246,6 +278,7 @@ mod tests {
         fetched, holds, make_test_manager_with_config, offered, peer_with_disk,
         register_manifest_with_sized_shards,
     };
+    use super::WantedFor;
     use crate::config::Config;
     use crate::inference::pipeline::{
         drafter_to_acquire, note_split_wanting_a_drafter, DrafterStep, DrafterToAcquire,
@@ -294,7 +327,7 @@ mod tests {
         trusted(&state, &drafter);
         let planted = || {
             manager.drafter_book.answers.insert(
-                target.clone(),
+                (target.clone(), WantedFor::Split),
                 (
                     Instant::now() + Duration::from_secs(3600),
                     DrafterToAcquire {
@@ -340,6 +373,80 @@ mod tests {
             "an urgent disk takes it"
         );
         state.models.drafters_wanted.clear();
+        assert!(
+            manager.would_shed_copy(&part, &three, 0.9, &[]),
+            "control: nothing wants it any more"
+        );
+    }
+
+    /// The sibling a whole model on this processor lacked is fetched and kept
+    /// as a split's drafter is (#541 (b)) — through its own record
+    /// (`siblings_wanted`) and its own answer; with neither want recorded it
+    /// is neither fetched nor kept (the null control, both ways). Which model
+    /// is the sibling comes from `engine_drafter::sibling_to_acquire` (tested
+    /// there); here its answer is planted.
+    #[test]
+    fn the_sibling_a_whole_model_lacked_is_fetched_and_kept() {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 1;
+        let (state, manager) = make_test_manager_with_config(config);
+        state.models.auto_manage_default_model_cap.store(0, Relaxed);
+        let target =
+            register_manifest_with_sized_shards(&state, "big-14b", 48, &[(0, 48)], 1900 * MIB);
+        let sibling = register_manifest_with_sized_shards(
+            &state,
+            "small-0.5b",
+            24,
+            &[(0, 8), (8, 16), (16, 24)],
+            500 * MIB,
+        );
+        let peer = peer_with_disk(&state, 2, None, 100_000);
+        let other = peer_with_disk(&state, 3, None, 100_000);
+        holds(&state, &sibling, &peer, &[0, 1, 2]);
+        holds(&state, &sibling, &other, &[0, 1, 2]);
+        trusted(&state, &sibling);
+        manager.drafter_book.answers.insert(
+            (target.clone(), WantedFor::WholeHere),
+            (
+                Instant::now() + Duration::from_secs(3600),
+                DrafterToAcquire {
+                    held: None,
+                    next: DrafterStep::Fetch(sibling.clone()),
+                },
+            ),
+        );
+        assert!(
+            offered(&manager, &state).is_empty(),
+            "control: no whole run wanted a sibling, and the replica target is met"
+        );
+        state
+            .models
+            .drafters_wanted
+            .insert(target.clone(), Instant::now());
+        assert!(
+            offered(&manager, &state).is_empty(),
+            "control: a split's want is answered by the split's rule, not this one"
+        );
+        state.models.drafters_wanted.clear();
+
+        state
+            .models
+            .siblings_wanted
+            .insert(target.clone(), Instant::now());
+        assert_eq!(offered(&manager, &state), vec![0, 1, 2]);
+
+        let local = state.identity.node_id().clone();
+        holds(&state, &sibling, &local, &[1]);
+        let part = ShardId {
+            model_id: sibling.clone(),
+            index: 1,
+        };
+        let three = [local.clone(), peer.clone(), other.clone()];
+        assert!(
+            !manager.would_shed_copy(&part, &three, 0.9, &[]),
+            "a copy too many by the count — kept: a whole model here guesses with it"
+        );
+        state.models.siblings_wanted.clear();
         assert!(
             manager.would_shed_copy(&part, &three, 0.9, &[]),
             "control: nothing wants it any more"
@@ -550,7 +657,7 @@ mod tests {
         holds(&state, &better, &local, &[1]);
         let plant = |answer: DrafterToAcquire| {
             manager.drafter_book.answers.insert(
-                target.clone(),
+                (target.clone(), WantedFor::Split),
                 (Instant::now() + Duration::from_secs(3600), answer),
             );
         };

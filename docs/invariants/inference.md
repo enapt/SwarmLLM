@@ -11049,6 +11049,10 @@ threads spin before they sleep (vendored `rayon-core`) and take cores the check 
   budget, only while one conversation of the target still fits — and its weights are weighed BEFORE it is read in
   (`room_for_a_sibling_drafter`).
 - Its cache is a store of its own, renewed each reply (`SiblingDrafter::start_a_reply`).
+- A node without one fetches it: `beside_a_whole_model` records each target the processor serves whole
+  (`siblings_wanted`), and the download pass fetches what `sibling_beside` would pick were every likely model held
+  (`sibling_to_acquire`) — the split's size rule (a quarter of the target) would fetch a 3B for a 14B, whose guess
+  reads a third of a step on one processor.
 - The pool charges it: the worker reports its bytes (`WorkerMsg::CardBeside::machine_guessers_bytes`) and
   `ModelProcessPool::charge_what_its_guessers_hold` folds them into the processor worker's `ram_reserved_mb` — the
   budget's owner sees it (`arch-worker-memory.md` § "A budget is charged by whatever owns the resource"), where the

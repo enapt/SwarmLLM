@@ -314,8 +314,11 @@ pub(super) async fn handle_remote_generate_request(
     // node that does nothing but serve (caught by soak, 2026-07-28).
     let serving_guard = crate::daemon::state::ServingGuard::new(&shared_state, model_id.clone());
     // Run whole here, it guesses with a small sibling held here (#541).
-    let sibling_drafter =
-        crate::inference::pipeline::beside_a_whole_model(&shared_state, &model_id);
+    let sibling_drafter = crate::inference::pipeline::beside_a_whole_model(
+        &shared_state,
+        &model_id,
+        crate::inference::process_pool::Requester::Swarm,
+    );
     let gen_fut = tokio::spawn(async move {
         let _serving_guard = serving_guard;
         let _progress_reported = progress_reported;

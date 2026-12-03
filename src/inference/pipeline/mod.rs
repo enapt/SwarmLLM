@@ -17,7 +17,7 @@ pub(crate) mod handoff_prompt_cache;
 pub(crate) use engine_drafter::note_split_wanting_a_drafter;
 pub(crate) use engine_drafter::{
     beside_a_whole_model, draft_confidence_floor, drafter_to_acquire, drafter_to_leave_room_for,
-    DrafterToAcquire, DRAFTER_WANTED_FOR,
+    sibling_to_acquire, DrafterToAcquire, DRAFTER_WANTED_FOR,
 };
 #[cfg(test)]
 pub(crate) use engine_drafter::{plant_vocabulary_match, DrafterStep};

@@ -591,10 +591,34 @@ fn next_drafter_step(
             None => return DrafterStep::Nothing,
         },
     };
-    let registry = &state.model_registry;
-    let Some(target_manifest) = registry.get_manifest(target) else {
+    let Some(likely) = likely_drafters(state, target, may_fetch) else {
         return DrafterStep::Nothing;
     };
+    acquisition_among(
+        likely,
+        |m| state.gguf_meta_for(m).is_some(),
+        || size_proxy(state, target).map(|s| s.size),
+        &target_line,
+        small_drafter_fraction(state),
+        to_beat,
+        |m| size_proxy(state, m),
+        |m| could_draft(state, target, m, using),
+    )
+}
+
+/// The models the swarm knows that might draft for `target` and that this node
+/// may fetch: of the target's family (the manifest's architecture — the
+/// vocabulary check on the header is the final word), no larger on disk than
+/// the target or [`MOST_DRAFTER_BYTES_TO_FETCH`], not held whole here, and
+/// accepted by `may_fetch` — largest on disk first. `None` with no manifest
+/// for the target.
+fn likely_drafters(
+    state: &SharedState,
+    target: &ModelId,
+    may_fetch: impl Fn(&crate::types::ModelManifest) -> bool,
+) -> Option<Vec<ModelId>> {
+    let registry = &state.model_registry;
+    let target_manifest = registry.get_manifest(target)?;
     let family = std::mem::discriminant(&target_manifest.architecture);
     let mut likely: Vec<crate::types::ModelManifest> = registry
         .models()
@@ -613,16 +637,7 @@ fn next_drafter_step(
             .cmp(&a.total_size_bytes)
             .then_with(|| a.id.0.cmp(&b.id.0))
     });
-    acquisition_among(
-        likely.into_iter().map(|m| m.id).collect(),
-        |m| state.gguf_meta_for(m).is_some(),
-        || size_proxy(state, target).map(|s| s.size),
-        &target_line,
-        small_drafter_fraction(state),
-        to_beat,
-        |m| size_proxy(state, m),
-        |m| could_draft(state, target, m, using),
-    )
+    Some(likely.into_iter().map(|m| m.id).collect())
 }
 
 /// The drafter held here, as a fetch must beat it.
@@ -732,13 +747,17 @@ fn held_whole_sized(state: &SharedState) -> Vec<(DrafterSize, ModelId)> {
 
 /// The small model a WHOLE model run in this node's worker guesses with, in
 /// that worker (#541, `model_worker::SiblingGuesses`) — the one answer, a
-/// REQUIRED argument of `ModelProcessPool::generate`: the named drafter
-/// (`inference.draft_model`), else a model held whole here of the target's
-/// vocabulary chosen by what its guess reads against a step of the target
-/// ([`sibling_beside`]). `None` for a recurrent target — its family guesses
-/// with its own head (#425) and block drafter (#428), and a chain of guesses
-/// into recurrent state is taken back only by replay — and where
+/// REQUIRED argument of `ModelProcessPool::generate`: [`sibling_held_for`].
+/// `None` for a recurrent target — its family guesses with its own head
+/// (#425) and block drafter (#428), and a chain of guesses into recurrent
+/// state is taken back only by replay — and where
 /// `SWARMLLM_SIBLING_DRAFTER=0`.
+///
+/// Where the processor serves the reply (`ModelProcessPool::serves_on_cpu`,
+/// for `requester` — the one placement a worker holds a sibling in) and the
+/// owner named no drafter, the target is recorded for the download pass
+/// ([`note_whole_wanting_a_sibling`]) — found or not, so prune keeps the one
+/// it guesses with and a better one may be fetched ([`sibling_to_acquire`]).
 ///
 /// Prior art: llama.cpp's server loads its `--model-draft` into the target's
 /// process; vLLM runs a draft model in the target's worker; Leviathan et al.
@@ -746,11 +765,30 @@ fn held_whole_sized(state: &SharedState) -> Vec<(DrafterSize, ModelId)> {
 pub(crate) fn beside_a_whole_model(
     state: &SharedState,
     target: &ModelId,
+    requester: Requester,
 ) -> Option<crate::inference::worker_ipc::SiblingDrafterAsk> {
     if !sibling_drafter_on() || DrafterUse::for_target(state, target)? != DrafterUse::Anywhere {
         return None;
     }
-    let spec = match state.cfg().inference.draft_model.clone() {
+    let spec = sibling_held_for(state, target);
+    if state.cfg().inference.draft_model.is_none()
+        && state.model_process_pool.serves_on_cpu(target, requester)
+    {
+        note_whole_wanting_a_sibling(state, target, spec.is_some());
+    }
+    let spec = spec?;
+    Some(crate::inference::worker_ipc::SiblingDrafterAsk {
+        model_id: spec.model_id,
+        reads: spec.reads,
+    })
+}
+
+/// The sibling a whole `target` guesses with here: the named drafter
+/// (`inference.draft_model`), else a model held whole here of the target's
+/// vocabulary chosen by what its guess reads against a step of the target
+/// ([`sibling_beside`]).
+fn sibling_held_for(state: &SharedState, target: &ModelId) -> Option<DrafterSpec> {
+    match state.cfg().inference.draft_model.clone() {
         Some(named) => spec_for(state, target, ModelId(named), DrafterUse::Anywhere),
         None => sibling_beside(
             &release_line(target),
@@ -758,11 +796,123 @@ pub(crate) fn beside_a_whole_model(
             held_whole_sized(state),
             |m| spec_for(state, target, m, DrafterUse::Anywhere),
         ),
-    }?;
-    Some(crate::inference::worker_ipc::SiblingDrafterAsk {
-        model_id: spec.model_id,
-        reads: spec.reads,
-    })
+    }
+}
+
+/// A whole `target` ran on this node's processor, with the sibling
+/// [`beside_a_whole_model`] found or with none: recorded for the download pass
+/// (`ModelMgmt::siblings_wanted`) as a split's want is
+/// ([`note_split_wanting_a_drafter`]) — with none, the pass is woken now, at
+/// most every [`NOTE_AGAIN_AFTER`].
+fn note_whole_wanting_a_sibling(state: &SharedState, target: &ModelId, found: bool) {
+    let now = std::time::Instant::now();
+    let before = state.models.siblings_wanted.insert(target.clone(), now);
+    if found {
+        return;
+    }
+    if before.is_none_or(|at| now.duration_since(at) > NOTE_AGAIN_AFTER) {
+        tracing::info!(
+            target_model = %target,
+            "DIAG: a whole model ran on this computer's processor with no small model here \
+             to guess for it — the download pass looks for one (#541)"
+        );
+        state.models.auto_manage_notify.notify_one();
+    }
+}
+
+/// What the download pass does so a whole `target` run on this node's
+/// processor guesses with a small sibling (#541 (b)) — [`drafter_to_acquire`]'s
+/// counterpart, read by the same pass and prune: `held` is the sibling
+/// [`sibling_held_for`] picks, and the step fetches the model
+/// [`sibling_beside`] would pick were every likely one held
+/// ([`likely_drafters`]: the family, a small model only), where that is not the
+/// held one — headers first. The split's rule (the largest within a quarter
+/// of the target) would fetch a 3B for a 14B whose guesses cost a third of a
+/// step on one processor; a split hides a guess in its round trip, a whole
+/// model on one computer does not. Nothing where the owner named the drafter.
+///
+/// Prior art: llama.cpp's server fetches the draft model its owner names
+/// (`--hf-repo-draft`, `common/arg.cpp`); none picks one on its own — here the
+/// swarm's catalogue is the source, as for a split's drafter (#134).
+pub(crate) fn sibling_to_acquire(
+    state: &SharedState,
+    target: &ModelId,
+    may_fetch: impl Fn(&crate::types::ModelManifest) -> bool,
+) -> DrafterToAcquire {
+    let held = sibling_held_for(state, target).map(|spec| spec.model_id);
+    let next = if state.cfg().inference.draft_model.is_none()
+        && sibling_drafter_on()
+        && DrafterUse::for_target(state, target) == Some(DrafterUse::Anywhere)
+    {
+        match likely_drafters(state, target, may_fetch) {
+            Some(likely) => sibling_acquisition_among(
+                likely,
+                |m| state.gguf_meta_for(m).is_some(),
+                &release_line(target),
+                size_proxy(state, target).map(|s| s.reads),
+                held_whole_sized(state),
+                |m| size_proxy(state, m),
+                |m, fetched| {
+                    if fetched {
+                        could_draft(state, target, m, DrafterUse::Anywhere)
+                    } else {
+                        spec_for(state, target, m, DrafterUse::Anywhere)
+                    }
+                },
+            ),
+            None => DrafterStep::Nothing,
+        }
+    } else {
+        DrafterStep::Nothing
+    };
+    DrafterToAcquire { held, next }
+}
+
+/// [`sibling_to_acquire`]'s decision: `likely`'s missing headers first
+/// ([`MOST_DRAFTER_HEADERS_A_PASS`] of them), then [`sibling_beside`] over the
+/// models held whole here and `likely` together — a fetch only where it picks
+/// one of `likely`, and never one sized and reading as one held (another copy
+/// of it, as [`HeldDrafter::beaten_by`] refuses for a split). `can_draft` is
+/// told whether the model would be fetched.
+fn sibling_acquisition_among(
+    likely: Vec<ModelId>,
+    has_header: impl Fn(&ModelId) -> bool,
+    target_line: &str,
+    target_reads: Option<u64>,
+    held: Vec<(DrafterSize, ModelId)>,
+    size: impl Fn(&ModelId) -> Option<DrafterSize>,
+    mut can_draft: impl FnMut(ModelId, bool) -> Option<DrafterSpec>,
+) -> DrafterStep {
+    let headerless: Vec<ModelId> = likely
+        .iter()
+        .filter(|m| !has_header(m))
+        .take(MOST_DRAFTER_HEADERS_A_PASS)
+        .cloned()
+        .collect();
+    if !headerless.is_empty() {
+        return DrafterStep::LearnHeaders(headerless);
+    }
+    let Some(target_reads) = target_reads else {
+        return DrafterStep::Nothing;
+    };
+    let fetchable: std::collections::HashSet<ModelId> = likely.iter().cloned().collect();
+    let held_figures: Vec<(u64, u64)> = held.iter().map(|(d, _)| (d.size, d.reads)).collect();
+    let candidates: Vec<(DrafterSize, ModelId)> = held
+        .into_iter()
+        .chain(
+            likely
+                .into_iter()
+                .filter_map(|m| size(&m).map(|s| (s, m)))
+                .filter(|(d, _)| !held_figures.contains(&(d.size, d.reads))),
+        )
+        .collect();
+    match sibling_beside(target_line, target_reads, candidates, |m| {
+        let fetched = fetchable.contains(&m);
+        can_draft(m, fetched)
+    }) {
+        Some(spec) if fetchable.contains(&spec.model_id) => DrafterStep::Fetch(spec.model_id),
+        _ => DrafterStep::Nothing,
+    }
 }
 
 /// A guess beside a whole model that reads at most this fraction of what a
@@ -2095,6 +2245,86 @@ mod tests {
             .as_deref(),
             Some("q-1.5b-q8"),
             "one that cannot draft for the target gives way to the next"
+        );
+    }
+
+    /// A whole model on the processor fetches the sibling the chooser would
+    /// take were it held (#541 (b)): the cheap 0.5B for a 14B, beside a held
+    /// 1.5B the chooser ranks below it — never a 3B the split's quarter rule
+    /// would fetch; nothing where the held one is the pick; headers first.
+    #[test]
+    fn a_whole_model_fetches_the_sibling_its_chooser_would_take() {
+        const GB: u64 = 1_000_000_000;
+        let sized = |size, reads| DrafterSize { size, reads };
+        let size_of = |m: &ModelId| match m.0.as_str() {
+            "q-0.5b-q4" => Some(sized(19, 25 * GB / 100)),
+            "q-3b-q4" => Some(sized(151, 19 * GB / 10)),
+            _ => None,
+        };
+        let held = || vec![(sized(66, 16 * GB / 10), ModelId("q-1.5b-q8".into()))];
+        let likely = || vec![ModelId("q-3b-q4".into()), ModelId("q-0.5b-q4".into())];
+        let step = |held: Vec<(DrafterSize, ModelId)>, reads: Option<u64>| {
+            sibling_acquisition_among(
+                likely(),
+                |_| true,
+                "",
+                reads,
+                held,
+                size_of,
+                |m, _| Some(spec(&m.0)),
+            )
+        };
+        // Qwen2.5-14B Q4_K_M reads ~8 GB a step.
+        assert_eq!(
+            step(held(), Some(8 * GB)),
+            DrafterStep::Fetch(ModelId("q-0.5b-q4".into()))
+        );
+        assert_eq!(
+            step(
+                vec![(sized(19, 25 * GB / 100), ModelId("q-0.5b-q4-held".into()))],
+                Some(8 * GB)
+            ),
+            DrafterStep::Nothing,
+            "another copy of the held one (same size, same reads) is never worth a fetch"
+        );
+        assert_eq!(
+            step(
+                vec![(sized(19, 2 * GB / 10), ModelId("q-0.5b-q3".into()))],
+                Some(8 * GB)
+            ),
+            DrafterStep::Nothing,
+            "the held one is the pick: nothing to fetch"
+        );
+        assert_eq!(
+            step(held(), None),
+            DrafterStep::Nothing,
+            "no step size: nothing"
+        );
+        assert_eq!(
+            sibling_acquisition_among(
+                likely(),
+                |m| m.0 != "q-0.5b-q4",
+                "",
+                Some(8 * GB),
+                held(),
+                size_of,
+                |m, _| Some(spec(&m.0)),
+            ),
+            DrafterStep::LearnHeaders(vec![ModelId("q-0.5b-q4".into())]),
+            "a likely one's header first"
+        );
+        assert_eq!(
+            sibling_acquisition_among(
+                likely(),
+                |_| true,
+                "",
+                Some(8 * GB),
+                held(),
+                size_of,
+                |m, fetched| (!fetched).then(|| spec(&m.0)),
+            ),
+            DrafterStep::Nothing,
+            "a fetch that could not draft gives way to the held one"
         );
     }
 

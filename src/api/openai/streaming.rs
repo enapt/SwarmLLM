@@ -600,8 +600,11 @@ pub fn spawn_split_stream(
     let router_tx = state.router_tx.clone();
     let shared = state.shared_state.clone();
     // Run whole here, it guesses with a small sibling held here (#541).
-    let sibling_drafter =
-        crate::inference::pipeline::beside_a_whole_model(&state.shared_state, &model_id);
+    let sibling_drafter = crate::inference::pipeline::beside_a_whole_model(
+        &state.shared_state,
+        &model_id,
+        crate::inference::process_pool::Requester::Owner,
+    );
     tokio::spawn(async move {
         let _trace_guard = trace_guard;
         let generate = pool.generate(
@@ -859,7 +862,11 @@ pub async fn run_split_generate(
             opened,
             // Read off the same tools the prompt was built with (#522).
             crate::inference::worker_ipc::AfterTheReply::for_tools(tools),
-            crate::inference::pipeline::beside_a_whole_model(&state.shared_state, model_id),
+            crate::inference::pipeline::beside_a_whole_model(
+                &state.shared_state,
+                model_id,
+                crate::inference::process_pool::Requester::Owner,
+            ),
         )
         .await;
     let mut output = match generated {

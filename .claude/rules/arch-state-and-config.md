@@ -58,7 +58,7 @@ Models (`state.models.*`):
 - `removed_by_user` — only via helpers in `daemon/state/removed_shards.rs` (`mark_shard_removed_by_user`, `shard_removed_by_user`, `clear_shard_removed_by_user`, `clear_removed_by_user_for_model`); never write the map or tree directly.
 - `model_trust`'s `pinned_by_user` — set only by `owner_fetches`, cleared only by `let_use_decide`. → `docs/invariants/memory.md` § "Stop keeping it for me"
 - `shards_needing_repair`, `shards_pending_verification`, `ModelRegistry::origin_verified`, `AckRttEstimator`, `can_fetch_shard_from_origin`, `observed_inbound_connection`, `model_is_in_use` (the answer to "may I delete this model's files?"), and a KV-budget refusal releasing what the request took — see the evidence file.
-- `drafters_wanted` — written only by `engine_drafter::note_split_wanting_a_drafter`. → `docs/invariants/memory.md` § "A split with no drafter fetches one"
+- `drafters_wanted` — written only by `engine_drafter::note_split_wanting_a_drafter`; `siblings_wanted` (a whole processor model's sibling, #541) only by `engine_drafter::beside_a_whole_model`. → `docs/invariants/memory.md` § "A split with no drafter fetches one"
 - `own_shard_announce` — written only by `shard_announce_round`; never build a second parts list. → `docs/invariants/network.md` § "Gossip says what CHANGED"
 - `kept_on_this_computer` — write only `keep_on_this_computer`; routing asks `pool::scope::request_scope`; "may it run here" is `parts_missing_here`.
 - `heal_verdicts` / `heal_pass_times` — written only by `canonical::note_verdict` / `canonical::pass`.

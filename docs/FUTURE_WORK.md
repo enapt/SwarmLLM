@@ -3401,10 +3401,14 @@ section.
 **Open**:
 - (a) **A card's whole model** (`may_hold_a_sibling_drafter` refuses it): its step is ~10-25 ms where a 0.5B's on
   the processor is ~16 ms, so the sibling must sit on the card too — a placement of its own, charged to the card.
-- (b) **Fetching a sibling for a model served whole**: the download pass fetches drafters for splits only
-  (`drafter_to_acquire`, the split's size rule — up to a quarter of the target on the processor, where
-  `sibling_beside` takes a tenth, else a third). A node serving a 14B whole with no 0.5B on disk guesses with
-  n-grams as before. Make the pass ask `sibling_beside`'s rule for a model this node serves whole.
+- (b) ✅ **A sibling is fetched for a model served whole** (2026-12-03): `engine_drafter::beside_a_whole_model` records
+  each target the processor serves whole (`ModelMgmt::siblings_wanted`, found or not), and the download pass answers
+  it with `engine_drafter::sibling_to_acquire` — the model `sibling_beside` would pick were every likely one held
+  (the family, ≤ 2 GiB, trusted), never another copy of the held one — fetched and kept by prune as a split's drafter
+  is (`coverage::drafter::WantedFor`). Tests `a_whole_model_fetches_the_sibling_its_chooser_would_take`,
+  `the_sibling_a_whole_model_lacked_is_fetched_and_kept` (red without the wiring). Not yet seen in the field: a
+  processor peer on the next release lists the 0.5B's parts beside a whole 7B/14B. Prior art: llama.cpp's server
+  fetches only the draft model its owner names (`--hf-repo-draft`); none picks one itself.
 - (c) **Room in the field**: the rule is the block drafter's — one conversation of the whole context (8,192
   positions by default) beside the sibling. This node's processor workers were granted 1.0-5.8 GB (`CPU worker KV
   budget`, 12-02/03) and one 14B conversation is ~1.6 GB, so it attaches in some placements and not others; the

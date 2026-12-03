@@ -85,6 +85,12 @@ pub struct ModelMgmt {
     /// each (where one is held, only a larger one, #331), and prune keeps the
     /// held one and the one being fetched (`auto_manage::coverage::drafter`).
     pub drafters_wanted: DashMap<crate::types::ModelId, std::time::Instant>,
+    /// Targets run WHOLE on this node's processor that guessed with a small
+    /// sibling, or would have with one here (#541 (b)), and when one last ran.
+    /// Written ONLY by `pipeline::engine_drafter::beside_a_whole_model`; the
+    /// download pass fetches the sibling `engine_drafter::sibling_to_acquire`
+    /// names and prune keeps the held one, as for `drafters_wanted`.
+    pub siblings_wanted: DashMap<crate::types::ModelId, std::time::Instant>,
     /// The owner's earlier replies, per model, for a flow's copied runs
     /// (#337): memory only, never shared or saved. Reached ONLY through
     /// `OwnerReplies::for_the_owner` (the owner's request, the split's peers),
@@ -1469,6 +1475,7 @@ mod tests {
             hf_probe_cache: DashMap::new(),
             peer_shard_downloads: DashMap::new(),
             drafters_wanted: DashMap::new(),
+            siblings_wanted: DashMap::new(),
             owner_replies: Arc::default(),
             download_cancel_flags: DashMap::new(),
             model_trust: DashMap::new(),
