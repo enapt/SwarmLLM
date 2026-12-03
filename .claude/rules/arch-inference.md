@@ -93,7 +93,7 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 ## A decode step goes to the card as CUDA graphs
 
-`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps one graph per topology (`cuda::GroupGraphs`, #524; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`). A card's memory refusal sheds cold shapes (`after_running_out`; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`).
+`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps a graph per topology, for every shape (`cuda::GroupGraphs`; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`, `SWARMLLM_GRAPH_EXECS=per-shape`). A memory refusal sheds (`after_running_out`; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`).
 
 → `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", § "A graph pays only when it is updated", § "A layer group keeps a graph per topology" and § "A rest is weighed on the card's timeline, and a step's ids are one type", § "Qwen 3.5's decode steps are captured too", § "A mixture-of-experts layer stacked on the card is captured too"
 

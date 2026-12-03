@@ -364,11 +364,35 @@ pub(crate) fn record_widths_ahead() -> bool {
 pub(crate) fn topologies_a_group() -> usize {
     static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *KEPT.get_or_init(|| {
+        let (kept, most) = if execs_across_shapes() {
+            (8, 16)
+        } else {
+            (2, 4)
+        };
         std::env::var("SWARMLLM_GRAPH_TOPOLOGIES")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map_or(2, |n| n.clamp(1, 4))
+            .map_or(kept, |n| n.clamp(1, most))
     })
+}
+
+/// A layer group keeps ONE list of graphs, matched by topology whatever
+/// shape captured them, up to `topologies_a_group` (8), not a list per
+/// shape (2026-12-03). Every step is captured afresh and updated into a kept
+/// graph anyway, and an update may change a kernel's function, grid and
+/// arguments, and the sizes of what the capture allocates
+/// (`docs/invariants/inference.md`, the 2026-10-05 growth probe) — only the
+/// graph's structure must match. Kept per shape, a 7B held ~460 graphs and
+/// their ~18,000 allocation nodes, the room the card ran out of (gotcha
+/// #1235); across shapes it holds ~50, instantiated 4 times instead of 33.
+/// Prior art: llama.cpp keys a graph by its split's first node
+/// (`ggml_cuda_graph_get_key` → `cgraph->nodes[0]`, `common.cuh`'s
+/// `cuda_graphs`), one exec per split across every batch shape, updated in
+/// place and instantiated again only when the topology changes. A/B
+/// `SWARMLLM_GRAPH_EXECS=per-shape`.
+pub(crate) fn execs_across_shapes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_GRAPH_EXECS").as_deref() != Ok("per-shape"))
 }
 
 /// The A/B of [`DecodeGraph::may_make_graph`]: `SWARMLLM_CUDA_GRAPH_MADE=in-replies`
@@ -701,6 +725,12 @@ pub(crate) struct DecodeGraph {
     /// (`cuda::GroupGraphs`, #524).
     #[cfg(feature = "candle-cuda")]
     execs: HashMap<StepShape, Vec<cuda::GroupGraphs>>,
+    /// Every shape's graphs in ONE list a group, where [`execs_across_shapes`]
+    /// (then `execs` stays empty).
+    #[cfg(feature = "candle-cuda")]
+    across_shapes: Vec<cuda::GroupGraphs>,
+    /// The shapes captured into `across_shapes` at least once.
+    made_across: std::collections::HashSet<StepShape>,
     /// Where the residual stream crosses from one group's graph to the next,
     /// per number of positions: made OUTSIDE every capture and reused every
     /// token (two, alternating, so a group never writes the buffer its own
@@ -801,7 +831,16 @@ impl DecodeGraph {
         let Device::Cuda(dev) = device else {
             return Err("not on a card".into());
         };
-        let execs = self.execs.get(&shape).ok_or("no graph of this shape")?;
+        // Across shapes each group's first graph is the one the last capture
+        // updated — this shape's, right after its capture.
+        let execs = if execs_across_shapes() {
+            self.made_across
+                .contains(&shape)
+                .then_some(&self.across_shapes)
+        } else {
+            self.execs.get(&shape)
+        }
+        .ok_or("no graph of this shape")?;
         cuda::relaunch(dev, execs, times)
     }
 
@@ -824,9 +863,13 @@ impl DecodeGraph {
     pub(crate) fn has_graph(&self, shape: StepShape) -> bool {
         #[cfg(feature = "candle-cuda")]
         {
-            self.execs.get(&shape).is_some_and(|groups| {
+            let made = |groups: &Vec<cuda::GroupGraphs>| {
                 !groups.is_empty() && groups.iter().all(|kept| !kept.is_empty())
-            })
+            };
+            if execs_across_shapes() {
+                return self.made_across.contains(&shape) && made(&self.across_shapes);
+            }
+            self.execs.get(&shape).is_some_and(made)
         }
         #[cfg(not(feature = "candle-cuda"))]
         {
@@ -1166,7 +1209,12 @@ impl DecodeGraph {
         #[cfg(feature = "candle-cuda")]
         let outcome = match device {
             Device::Cuda(dev) => {
-                cuda::capture_in_groups(dev, self.execs.entry(shape).or_default(), forward)
+                let groups = if execs_across_shapes() {
+                    &mut self.across_shapes
+                } else {
+                    self.execs.entry(shape).or_default()
+                };
+                cuda::capture_in_groups(dev, groups, forward)
             }
             _ => Err(Refusal {
                 kind: "not on a graphics card",
@@ -1197,6 +1245,9 @@ impl DecodeGraph {
         self.end_step(began, shape, ran);
         match &outcome {
             Ok((all_updated, refused_updates)) => {
+                if execs_across_shapes() {
+                    self.made_across.insert(shape);
+                }
                 self.stats.launched += 1;
                 self.stats.recording += started.elapsed();
                 // The idle recording's launches stamp nothing: a shape only it
@@ -1381,6 +1432,9 @@ impl DecodeGraph {
     fn groups_a_shape(&self) -> usize {
         #[cfg(feature = "candle-cuda")]
         {
+            if execs_across_shapes() {
+                return self.across_shapes.len();
+            }
             self.execs.values().map(Vec::len).max().unwrap_or(0)
         }
         #[cfg(not(feature = "candle-cuda"))]
@@ -1394,6 +1448,12 @@ impl DecodeGraph {
     /// A shed shape is made again by the next capture that needs it — a
     /// capture's cost once, against a refusal at every step.
     fn shed_cold_shapes(&mut self, keep: usize, spare: Option<StepShape>) -> usize {
+        #[cfg(feature = "candle-cuda")]
+        if execs_across_shapes() {
+            let shed = self.shed_across_shapes(keep);
+            self.stats.shed += shed as u64;
+            return shed;
+        }
         let now = LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
         let order = shed_order(self.shapes_held(), &self.launched_at, spare, now);
         let mut shed = 0;
@@ -1407,10 +1467,37 @@ impl DecodeGraph {
         shed
     }
 
+    /// [`Self::shed_cold_shapes`] where a group's graphs serve every shape
+    /// ([`execs_across_shapes`]): no shape owns a graph, so forgetting shapes
+    /// would free nothing until the last went — and the shape about to be
+    /// captured is spared. Each group keeps only the graph its last capture
+    /// updated; if the process still holds more than `keep`, every graph goes
+    /// and the next capture makes one a group again. Answers the shapes
+    /// forgotten where every graph went, else 1 where the trim destroyed a
+    /// graph and 0 where it destroyed none (the callers log a nonzero answer).
+    #[cfg(feature = "candle-cuda")]
+    fn shed_across_shapes(&mut self, keep: usize) -> usize {
+        let held = |groups: &[cuda::GroupGraphs]| groups.iter().map(Vec::len).sum::<usize>();
+        let before = held(&self.across_shapes);
+        for kept in &mut self.across_shapes {
+            kept.truncate(1);
+        }
+        if graphs_alive() > keep {
+            let forgotten = self.made_across.len();
+            self.across_shapes.clear();
+            self.made_across.clear();
+            return forgotten;
+        }
+        usize::from(held(&self.across_shapes) < before)
+    }
+
     /// The shapes this model holds at least one graph of.
     fn shapes_held(&self) -> Vec<StepShape> {
         #[cfg(feature = "candle-cuda")]
         {
+            if execs_across_shapes() {
+                return self.made_across.iter().copied().collect();
+            }
             self.execs
                 .iter()
                 .filter(|(_, groups)| groups.iter().any(|kept| !kept.is_empty()))
@@ -1428,6 +1515,15 @@ impl DecodeGraph {
     fn drop_graphs(&mut self, shape: StepShape) -> bool {
         #[cfg(feature = "candle-cuda")]
         {
+            // Across shapes a graph serves every shape of its topology: the
+            // shape is forgotten, and the graphs go with the last of them.
+            if execs_across_shapes() {
+                let had = self.made_across.remove(&shape);
+                if self.made_across.is_empty() {
+                    self.across_shapes.clear();
+                }
+                return had;
+            }
             self.execs.remove(&shape).is_some()
         }
         #[cfg(not(feature = "candle-cuda"))]
@@ -1495,6 +1591,7 @@ impl DecodeGraph {
             left_to_the_recording = s.left_to_the_recording,
             not_ready = s.not_ready,
             refused = s.refused,
+            graph_execs_alive = graphs_alive(),
             "DIAG: decode graph"
         );
     }

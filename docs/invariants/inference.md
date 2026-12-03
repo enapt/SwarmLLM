@@ -6586,6 +6586,33 @@ makes on first use) and runs op by op that once.
 **What a change must keep**: a capture is updated only into the kept graph of its own topology; a refused update
 replaces that graph, never launches it; a launch failure drops the graph it launched.
 
+**Every shape shares a group's graphs (2026-12-03).** Kept per `StepShape`, a 7B's idle recording made 33 shapes ×
+14 groups: 460 execs holding ~18,000 allocation nodes, the address room the RTX 3070 ran out of with a gigabyte free
+(gotcha #1235, the shed below). Nothing needed them per shape: every step is captured afresh and updated into a kept
+graph, an update takes a new kernel, grid, arguments and allocation sizes (the 2026-10-05 growth probe above), and the
+driver refuses one whose structure differs (`TOPOLOGY_CHANGED`, which rebuilds — a node-count collision costs a
+rebuild, never a wrong launch). So `cuda_graph::execs_across_shapes`: ONE list a group (`DecodeGraph::across_shapes`),
+matched by topology whatever shape captured it, up to 8 topologies (at most 16; `made_across` names the shapes captured
+into it). A shed there trims each group to the graph its last capture updated, and drops all of them if the process
+still holds more than it keeps (`shed_across_shapes`: forgetting shapes would free nothing, and the shape about to be
+captured is spared). Prior art: llama.cpp keys a graph by its split's first node (`ggml_cuda_graph_get_key` →
+`cgraph->nodes[0]`, `ggml-cuda/common.cuh`'s `cuda_graphs`): one exec a split across every batch size, updated in place,
+instantiated again only on a changed topology. A/B `SWARMLLM_GRAPH_EXECS=per-shape`. **Measured** (Coder-7B Q4_K_M, RTX
+3070 laptop, live node stopped, one binary): a fresh node's code questions and a 4,608-token rewrite (`~/swarmllm-gate/
+graphx/eq/run_eq.sh`, per-shape / across / per-shape) — graph execs alive 462 → **53**, instantiated 33 → **4**,
+recording 10.1 / 8.0 → **4.2** ms a launch, rebuilt 0 in both; the release check's card bench ABBA (`placement_ab.sh`,
+`graphx-ab-card-1604`, `-1653`) — per-shape arms reached 502-512 execs within 13 s of the start and shed to ~376 over
+and over, across-shapes arms shed nothing; decode best 81.9 / 87.5 / 83.1 / 84.7 against 82.4 / 84.1 / 81.0 / 84.8
+tok/s, and the card held **182 MB less** after the bench (6,523 against 6,705 MiB, both pairs). Their medians wobble
+with the unique prompts, so the update itself was timed on ONE prompt asked 8 times an arm (`run_prof.sh`,
+`SWARMLLM_PROFILE=1`, per-shape / across ×2): a step's update 0.4 ms and launch 0.3 ms (medians) in every arm — an
+update across shapes costs nothing more — decode 68.6 / 67.6 against 69.7 / 68.4 tok/s, and more forwards ran as
+graphs (459-519 against 277-343: fewer shapes wait for the idle recording). The 14B split and the 30B-A3B placements
+make no graph here and read level. Replies are not
+byte-stable between two per-shape arms either (near-tie flips), so they were judged against llama.cpp
+(`score_against_reference.py`): every token rank 1 or a rank-2 near-tie in all three arms — 379-389 of 381-391 code
+tokens, 1,799 of 1,800 in the rewrite (largest gap 0.04-0.11 logits).
+
 ## A tree level's rows are ranked on the card in two launches (2026-10-22, #134 (b))
 
 **What it replaced.** After each level the drafter ranks its rows — each row's log-sum-exp and its

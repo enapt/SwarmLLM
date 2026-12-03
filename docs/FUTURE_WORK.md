@@ -3422,7 +3422,10 @@ section.
   check's cost. Fixed: only the sibling's one-position step is recorded, at attach (`record_sibling_step`); a memory
   refusal sheds the coldest shapes' graphs process-wide and rests a shape only at a third refusal in 8 tries, or at once once shedding has had its turn
   (`DecodeGraph::after_running_out`; the graphs' address room, not memory, ran out — evidence § "A capture the card
-  refuses memory sheds the coldest shapes"; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`). **Left**: on an 8 GB card the 7B's conversation budget (1,550 MB)
+  refuses memory sheds the coldest shapes"; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`). **Then the count itself** (12-03): a
+  group's graphs are kept across shapes, as llama.cpp keys them (`cuda_graph::execs_across_shapes`, A/B
+  `SWARMLLM_GRAPH_EXECS=per-shape`) — the 7B's execs 462 → 53, instantiations 33 → 4, the ceiling never reached,
+  182 MB of the card back, decode level; the shed stays as the backstop (evidence § "A layer group keeps a graph per topology"). **Left**: on an 8 GB card the 7B's conversation budget (1,550 MB)
   holds the sibling (830 MB) or one conversation of the default 8,192 positions (896 MB), not both, so it attaches
   there only at a shorter context (measured at 4,096); Llama-3.1-8B + 3.2-1B (1,252 MB) not at all. Whether a card's
   sibling may hold room the longest conversation would need — given back when a prompt needs it — is (c)'s question
