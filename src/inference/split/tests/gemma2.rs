@@ -1070,6 +1070,48 @@ fn a_reply_growing_past_its_reserve_takes_back_the_room_a_sibling_lends() {
     );
 }
 
+/// **Under `SWARMLLM_SIBLING_LENDS=0` a sibling gives nothing back** (#541 (c), the
+/// pre-release review of 0.3.328): that arm holds a sibling to one conversation of the
+/// whole context and refuses a prompt that does not fit as before lending — a give-back
+/// left on would make it neither arm. Run once with the switch at 0 to see it bite.
+#[test]
+fn a_sibling_gives_its_room_back_only_while_lending_is_switched_on() {
+    use crate::inference::split::kv_budget::KvGrowth;
+    use crate::inference::split::sibling_drafter::lending_switched_on;
+    use crate::inference::split::{ConversationsHold, SiblingAttach};
+    let mut model =
+        whole_windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), u64::MAX / 4);
+    let drafter = windowed_model_with_budget(8192, &[None, None], KvGrowth::flat(1), u64::MAX / 4);
+    let room = model.sibling_beside(ConversationsHold::default());
+    assert_eq!(
+        model.attach_sibling_drafter(
+            drafter,
+            crate::types::ModelId("sibling".into()),
+            u32::MAX,
+            0,
+            room,
+        ),
+        SiblingAttach::Attached,
+        "a budget this large holds the whole context beside it either way"
+    );
+    let home = model.kv_home();
+    let lent = model.room_the_sibling_lends_in(home);
+    let given = model.give_back_the_sibling();
+    if lending_switched_on() {
+        assert!(
+            lent > 0 && given == Some(lent),
+            "lent {lent}, given {given:?}"
+        );
+        assert!(model.sibling_drafter_mut().is_none());
+    } else {
+        assert_eq!((lent, given), (0, None));
+        assert!(
+            model.sibling_drafter_mut().is_some(),
+            "kept, as before #541 (c)"
+        );
+    }
+}
+
 /// **A sibling keeps what its last conversation shares with the next prompt**
 /// (#541 (g), `SiblingDrafter::start_a_reply`): a chat's next turn re-sends
 /// the history, and the drafter reads only past what its store still holds of

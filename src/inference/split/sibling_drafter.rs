@@ -394,10 +394,10 @@ impl SplitModel {
     /// The room the attached sibling holds in `home` and would give back
     /// ([`Self::give_back_the_sibling`]) — what a peer's question counts as
     /// free (`model_worker::admit_prompt_in`, `Admitting::OnlyWeigh`). It sits
-    /// where its target's caches do.
+    /// where its target's caches do. Nothing under `SWARMLLM_SIBLING_LENDS=0`.
     pub(crate) fn room_the_sibling_lends_in(&self, home: super::kv_cache::KvHome) -> u64 {
         match &self.sibling_drafter {
-            Some(s) if home == self.kv_home() => s.takes,
+            Some(s) if home == self.kv_home() && lending_switched_on() => s.takes,
             _ => 0,
         }
     }
@@ -407,7 +407,18 @@ impl SplitModel {
     /// (`model_worker::admit_this_prompt`), which then weighs it again. The
     /// bytes given back, `None` where no sibling was attached. The next reply
     /// it fits beside attaches it again (`model_worker::sibling_attached`).
+    ///
+    /// Gives back beside a model serving runs of itself too (attached under
+    /// the whole-context rule, two conversations can still be refused), but
+    /// never under `SWARMLLM_SIBLING_LENDS=0`, whose arm refuses such a
+    /// prompt as before #541 (c) — the pre-release review of 0.3.328 found the
+    /// switch held only the attach rule. Prior art: none needed beyond the
+    /// lending's own (Nightjar, PyTorch's caching allocator); an A/B arm
+    /// restores the whole old behaviour, as every switch here does.
     pub(crate) fn give_back_the_sibling(&mut self) -> Option<u64> {
+        if !lending_switched_on() {
+            return None;
+        }
         let takes = self.sibling_drafter.as_ref()?.takes;
         self.detach_sibling_drafter();
         self.note_sibling_state(swarmllm_types::SiblingState::NoRoom);
@@ -598,11 +609,16 @@ pub(super) fn card_a_sibling_joins() -> Option<candle_core::Device> {
 /// `SWARMLLM_SIBLING_LENDS=0` — held to one conversation of the whole context
 /// beside it, as before, for A/B inside one binary (read once).
 fn sibling_lends(serving_runs: bool) -> bool {
+    !serving_runs && lending_switched_on()
+}
+
+/// Whether `SWARMLLM_SIBLING_LENDS=0` is unset: the attach rule
+/// ([`sibling_lends`]) and both give-backs
+/// ([`SplitModel::give_back_the_sibling`],
+/// [`SplitModel::room_the_sibling_lends_in`]) read it. Read once.
+pub(crate) fn lending_switched_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !serving_runs
-        && *ON.get_or_init(|| {
-            std::env::var("SWARMLLM_SIBLING_LENDS").map_or(true, |v| v.trim() != "0")
-        })
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_LENDS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SWARMLLM_SIBLING_ON_CARD=0`: a whole model on a card guesses without a

@@ -3467,7 +3467,9 @@ section.
   and writes nothing), and so does a reply growing past its reserve (`claim_room_for_forward`, before its refusal
   clears the cache — the reserve is a reply's first quantum); the next reply it fits beside attaches it again. A request arriving mid-reply waits: a reply
   holds its model `&mut` to the end. A view cannot reach its root's sibling, so a lending root gives it back before a
-  view is made and keeps the whole-context rule while it serves runs of itself. A/B `SWARMLLM_SIBLING_LENDS=0`. An 8 GB
+  view is made and keeps the whole-context rule while it serves runs of itself. A/B `SWARMLLM_SIBLING_LENDS=0` — which
+gives nothing back too since the 0.3.328 pre-release review found it held only the attach rule (`lending_switched_on`,
+test `a_sibling_gives_its_room_back_only_while_lending_is_switched_on`). An 8 GB
   card's Coder-7B at the default 8,192 now attaches its 0.5B (830 MB beside 1,550 MB less 448). Prior art: Nightjar
   (arXiv 2512.22420) takes the draft model off the card under load for the cache; PyTorch's caching allocator frees and
   asks again; SGLang retracts requests. **Measured on the card** (12-03, evidence § "A sibling lends its room"): at
