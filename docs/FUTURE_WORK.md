@@ -3413,7 +3413,10 @@ section.
   holds the sibling (830 MB) or one conversation of the default 8,192 positions (896 MB), not both, so it attaches
   there only at a shorter context (measured at 4,096); Llama-3.1-8B + 3.2-1B (1,252 MB) not at all. Whether a card's
   sibling may hold room the longest conversation would need — given back when a prompt needs it — is (c)'s question
-  on a card.
+  on a card. And a card node fetches none yet: the download pass notes a want only where the processor
+  serves the whole model (`beside_a_whole_model` → `serves_on_cpu`); widened as it stands it would fetch a dead copy
+  for every 8 GB card running a 7B. Next: the worker reports its room beside one conversation on the card
+  (`WorkerMsg::CardBeside`), and the pass fetches only a sibling whose weights and cache fit it.
 - (b) ✅ **A sibling is fetched for a model served whole** (2026-12-03): `engine_drafter::beside_a_whole_model` records
   each target the processor serves whole (`ModelMgmt::siblings_wanted`, found or not), and the download pass answers
   it with `engine_drafter::sibling_to_acquire` — the model `sibling_beside` would pick were every likely one held
