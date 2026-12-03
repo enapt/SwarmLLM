@@ -2901,7 +2901,10 @@ restore, from the first fresh arm's saved place, chased two early round-trip spi
 predictions by minute 3, because a sample from a node at the maximum error moves it by nearly its whole weight
 (`w = e_i/(e_i+e_j)` ≈ 0.83). Nothing between the arms beats run-to-run noise, the bad arm is the trap Serf's #487
 describes, and a stored LOW error would make it stick. So restarts re-converge, as Serf's do; the patch is kept in
-`memory/archive/coord_restore_91_2k_1101.patch`. **What building it found, fixed**: a starting node's coordinate
+`memory/archive/coord_restore_91_2k_1101.patch`. Seen again 2026-12-03 (a sampler of the live node's
+`/api/admin/peers`, `~/swarmllm-gate/coordwatch`): after each rig restart the predicted round trip to every far peer
+moved 60-90 ms together for 20+ minutes — this residual as described, not new evidence against the verdict (one
+node, three restarts, no arms); re-opening it needs a rig that beats the 11-01 arms' noise. **What building it found, fixed**: a starting node's coordinate
 became usable (error under 0.5) on a sample that moved it less than the threshold, so it was published unusable —
 routed around — until its first window filled (~16 min); now a change of usability is news to the start-up filter
 and to `capability_news` (`a_node_starting_up_is_published_usable_as_soon_as_it_is`: usable after 4 samples,
@@ -3471,7 +3474,19 @@ section.
   1,129 MB beside the 7B, lending attaches the 0.5B where the whole-context rule refused it — code 1.66-2.01×, a long
   rewrite 1.41× — and both give-backs fired on a real node, every reply finished. **Left**: a short PROSE reply over a
   long prompt read 22.3 against 18.4 ms a token with it — the sibling's pricing (`SiblingGuesses`, its probing) should
-  decline it there; measure over more prose replies before changing it.
+  decline it there; measure over more prose replies before changing it. **A window of the prompt measured and NOT
+  shipped (2026-12-03)**: the sibling's store starts empty each reply, so its first guess reads the whole prompt (~0.3 s
+  for 5,000 positions on the card, ~3 ms a token of a 90-token reply). Reading only the last 512-2,048 positions
+  afresh (StreamingLLM's sink argument for a fresh read; TriForce, arXiv 2404.11912) was built behind
+  `SWARMLLM_SIBLING_READS_BACK` and run on the card (Coder-7B + 0.5B, six probe arms, `~/swarmllm-gate/e2e541c/
+  run541w_card.out`): a 1,540-token rewrite over a 3,907-token prompt LOST 15-30% with every window (8.7 / 9.4 ms a
+  token whole against 10.8-12.2; ~1,260 guesses kept against 910-1,040 — the reply copies from text the window
+  dropped), and the 90-token reply over 5,027 did not clearly gain (whole 19.3 / 17.9 against 1,024's 15.8 / 18.7).
+  Reading whole stays, as llama.cpp's draft model reads the whole prompt beside its target (`common/speculative.cpp`).
+  What could still pay, unbuilt: rent-or-buy (ski rental, Karlin et al. 1988) — guess with the n-gram until what the
+  sibling would have saved so far reaches the catch-up read's cost, then read it — within twice the better choice in
+  hindsight whatever the reply's length, and a short reply never pays the read; worth ~0.3 s a short reply over a
+  long prompt on the card, so behind the levers that move every reply.
 - (d) **The Mac and ARM processors**: measured on x86 only; the guess is the drafter's own decode step, so it
   goes wherever the target's does (`neon.rs` paths), but the ratio of a check to a step there is unmeasured.
 - (e) ✅ **The pool charges the sibling** (2026-12-03): the worker reports what its guessers keep in the machine's
