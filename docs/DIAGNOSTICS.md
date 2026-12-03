@@ -2831,6 +2831,17 @@ call **`model_worker::record_step_shapes_ahead`** after loading — the worker's
 step shape(s) ahead`; `SWARM_BENCH_RECORD_AHEAD=0` times uncaptured steps (what a fusion saves without graphs). A
 new program that times a `SplitModel` on a card calls it too.
 
+### The processor's decode at a long context, against llama.cpp (2026-12-03)
+
+Decode at DEPTH, not at an empty cache: ours is `examples/prefill_bench.rs` (`SWARM_BENCH_PROMPT=8000
+SWARM_BENCH_DECODE=48`, run on the processor), llama.cpp is `llama-bench -t <same> -ngl 0 -p 0 -n 32 -d 8000 -o json`
+(its depth fill is not timed). Both keep an f16 cache since #174. **Read llama-bench's `samples_ns`, never its table
+alone**: build `4b1a27f` printed `0.00 ± 0.00` at exactly `-n 32 -d 512` on two of three tries (`-d 511`, `-n 8` and
+`-ub 256` all timed) — a run that timed nothing reads like a very slow one. Llama-3.2-3B Q4_K_M, 10 threads, Ryzen 7
+5800H, two rounds, ms a token: at ~536 positions ours 61.0-62.0, llama.cpp 63.3-68.6; at ~8,000 ours 92.0-98.2,
+llama.cpp 133.3-167.4. Rig: `~/swarmllm-gate/e2e541c/vsllama8k.sh` (cools the processor under 75 °C before each run —
+back-to-back 8,000-token passes reach the safety kit's heat stop).
+
 ### One model's decode rate on this machine, against llama.cpp (2026-10-19)
 
 `swarmllm test-split --gpu-layers 99 --model <file.gguf> --max-tokens 160 --prompt "…"`
