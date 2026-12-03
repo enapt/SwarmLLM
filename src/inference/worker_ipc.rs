@@ -923,6 +923,22 @@ pub struct IpcGenerate {
     /// (`clock_hold::ClockHold`). Built only by [`IpcGenerate::new`].
     #[serde(default)]
     pub after_the_reply: AfterTheReply,
+    /// The small model held whole on this node that guesses for this whole
+    /// model in its worker (#541, `engine_drafter::beside_a_whole_model`);
+    /// `None` guesses without one. Built only by [`IpcGenerate::new`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_drafter: Option<SiblingDrafterAsk>,
+}
+
+/// The drafter a whole model's worker loads beside it (#541): a model held
+/// whole on this node, of the target's vocabulary.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SiblingDrafterAsk {
+    pub model_id: ModelId,
+    /// Token ids below this are the drafter's own
+    /// (`engine_drafter::DrafterSpec::reads`): a reply holding one past it
+    /// ends the drafter's guesses for that reply.
+    pub reads: u32,
 }
 
 /// What a local reply's request says comes after it (#522) — read off the
@@ -969,6 +985,7 @@ impl IpcGenerate {
         keep_here: bool,
         reads_owner_replies: bool,
         after_the_reply: AfterTheReply,
+        sibling_drafter: Option<SiblingDrafterAsk>,
     ) -> Self {
         let grammar = sampling.reply_grammar.as_deref().cloned();
         Self {
@@ -984,6 +1001,7 @@ impl IpcGenerate {
             grammar,
             others_in_flight: 0,
             after_the_reply,
+            sibling_drafter,
         }
     }
 
@@ -1511,6 +1529,10 @@ mod tests {
             false,
             true,
             AfterTheReply::NextTurnSoon,
+            Some(SiblingDrafterAsk {
+                model_id: ModelId("small".into()),
+                reads: 151_936,
+            }),
         );
         let mut got: IpcGenerate =
             serde_json::from_slice(&serde_json::to_vec(&sent).unwrap()).unwrap();
@@ -1528,6 +1550,13 @@ mod tests {
             got.after_the_reply,
             AfterTheReply::NextTurnSoon,
             "what follows the reply crosses too (#522)"
+        );
+        assert_eq!(
+            got.sibling_drafter
+                .as_ref()
+                .map(|s| (s.model_id.0.as_str(), s.reads)),
+            Some(("small", 151_936)),
+            "the drafter the worker loads beside the model crosses too (#541)"
         );
     }
 

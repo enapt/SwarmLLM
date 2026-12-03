@@ -1753,7 +1753,11 @@ pub(crate) fn charged_beside_a_first_segment(dir: &Path, head_bytes: u64) -> Opt
 /// Only while one conversation of the model's whole context
 /// (`one_conversation`) still fits in what is left; an unknown budget refuses
 /// nothing ([`SplitModel::attach_block_drafter`]).
-fn fits_beside_one_conversation(budget: Option<u64>, takes: u64, one_conversation: u64) -> bool {
+pub(super) fn fits_beside_one_conversation(
+    budget: Option<u64>,
+    takes: u64,
+    one_conversation: u64,
+) -> bool {
     budget.is_none_or(|b| takes.saturating_add(one_conversation) <= b)
 }
 

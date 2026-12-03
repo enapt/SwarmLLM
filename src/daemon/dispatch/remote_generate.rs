@@ -313,6 +313,9 @@ pub(super) async fn handle_remote_generate_request(
     // this node ORIGINATED — and will happily kill the worker mid-answer on a
     // node that does nothing but serve (caught by soak, 2026-07-28).
     let serving_guard = crate::daemon::state::ServingGuard::new(&shared_state, model_id.clone());
+    // Run whole here, it guesses with a small sibling held here (#541).
+    let sibling_drafter =
+        crate::inference::pipeline::beside_a_whole_model(&shared_state, &model_id);
     let gen_fut = tokio::spawn(async move {
         let _serving_guard = serving_guard;
         let _progress_reported = progress_reported;
@@ -338,6 +341,7 @@ pub(super) async fn handle_remote_generate_request(
             // A peer's prompt arrives rendered, its tools inside it: nothing
             // says its next turn comes back here, so the card rests (#522).
             crate::inference::worker_ipc::AfterTheReply::Rest,
+            sibling_drafter,
         )
         .await
     });

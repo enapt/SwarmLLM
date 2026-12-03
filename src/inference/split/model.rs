@@ -59,6 +59,10 @@ pub struct SplitModel {
     /// What [`Self::attach_block_drafter`] made of the drafter: attached, or
     /// why not (`Unknown` until it is asked).
     pub(super) block_drafter_state: swarmllm_types::BlockDrafterState,
+    /// A small model of this one's family, held whole beside it in the same
+    /// worker and guessing for it (#541, `SplitModel::attach_sibling_drafter`):
+    /// only beside a whole model on the processor; never shared with a view.
+    pub(super) sibling_drafter: Option<Box<super::sibling_drafter::SiblingDrafter>>,
     /// The model's output head, read for a block drafter beside a FIRST
     /// segment that does not end the model (#428): the drafter's block is
     /// read through it, never a forward of this segment — `output` stays

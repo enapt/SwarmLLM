@@ -182,17 +182,11 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 → `docs/invariants/inference.md` § "A recurrent state is taken back into its last check by replaying the rows it kept"
 
-## A file's own guess head drafts where the n-gram has nothing (2026-11-07, #425)
+## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-**`split::mtp`** loads a next-token block only for a whole-model segment (`block_to_load`); `model_worker::MtpGuesses` takes committed positions only, and a failure stops it for the reply, never fails one. A/B `SWARMLLM_MTP=0`.
+Each takes committed positions only; a failure stops it for the reply, never fails one; a drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`), held where `SplitModel::may_hold_a_sibling_drafter` (A/B `SWARMLLM_SIBLING_DRAFTER=0`).
 
-→ `docs/invariants/inference.md` § "A file's own guess head"
-
-## A block drafter guesses a whole block in one forward, from the model's own layers (2026-11-08, #428)
-
-**`split::block_drafter`** loads a DFlash drafter only while one conversation of the whole context still fits beside it; `model_worker::BlockGuesses` feeds it committed positions only. A/B `SWARMLLM_BLOCK_DRAFTER=0`. See `arch-scheduling.md` § "Speculation that does not pay".
-
-→ `docs/invariants/inference.md` § "A block drafter"
+→ `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model on the processor guesses with a small sibling"
 
 ## Qwen 3.5's delta rule is ONE op per layer (2026-10-11)
 

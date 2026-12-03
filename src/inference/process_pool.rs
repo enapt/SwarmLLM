@@ -14912,6 +14912,9 @@ impl ModelProcessPool {
         // What the request says follows the reply (#522): REQUIRED, read on
         // every surface by `AfterTheReply::for_tools`.
         after_the_reply: crate::inference::worker_ipc::AfterTheReply,
+        // The small model the worker guesses with beside this whole model
+        // (#541): REQUIRED, `engine_drafter::beside_a_whole_model`'s answer.
+        sibling_drafter: Option<crate::inference::worker_ipc::SiblingDrafterAsk>,
     ) -> Result<crate::inference::router::InferenceOutput, SwarmError> {
         if let Some(tx) = &token_tx {
             tx.note_prompt_opened(opened);
@@ -14946,6 +14949,7 @@ impl ModelProcessPool {
                 token_tx.clone(),
                 opened,
                 after_the_reply,
+                sibling_drafter.clone(),
                 &emitted,
                 &room_made,
             )
@@ -14977,6 +14981,7 @@ impl ModelProcessPool {
                     token_tx,
                     opened,
                     after_the_reply,
+                    sibling_drafter.clone(),
                     &std::sync::atomic::AtomicBool::new(false),
                     &std::sync::atomic::AtomicBool::new(false),
                 )
@@ -15013,6 +15018,7 @@ impl ModelProcessPool {
                         token_tx,
                         opened,
                         after_the_reply,
+                        sibling_drafter,
                         &emitted_retry,
                         &std::sync::atomic::AtomicBool::new(false),
                     )
@@ -15039,6 +15045,7 @@ impl ModelProcessPool {
         token_tx: Option<crate::inference::router::StreamingTokenTx>,
         opened: crate::inference::PromptOpened,
         after_the_reply: crate::inference::worker_ipc::AfterTheReply,
+        sibling_drafter: Option<crate::inference::worker_ipc::SiblingDrafterAsk>,
         emitted: &std::sync::atomic::AtomicBool,
         room_made: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::inference::router::InferenceOutput, SwarmError> {
@@ -15073,6 +15080,7 @@ impl ModelProcessPool {
             keep.is_kept(),
             crate::inference::owner_replies::the_owner_asked(requested_by, requester),
             after_the_reply,
+            sibling_drafter,
         );
 
         if handle.dead.load(Ordering::Acquire) {

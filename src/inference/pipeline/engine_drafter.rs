@@ -702,6 +702,19 @@ fn chosen(
         return spec_for(state, target, ModelId(named), using).filter(|s| keep(s).is_some());
     }
     let target_size = size_proxy(state, target)?.size;
+    let sized = held_whole_sized(state);
+    largest_that_can_draft(
+        &release_line(target),
+        target_size,
+        small_drafter_fraction(state),
+        sized,
+        |m| spec_for(state, target, m, using).and_then(|s| keep(&s).map(|place| (s, place))),
+    )
+}
+
+/// Every model held whole here, with what choosing a drafter weighs of it
+/// ([`size_proxy`]), in name order.
+fn held_whole_sized(state: &SharedState) -> Vec<(DrafterSize, ModelId)> {
     // Collected first: `spec_for` reads the same map, and a read nested inside
     // an iteration of a DashMap can wait on a writer queued between the two.
     let mut held: Vec<ModelId> = state
@@ -712,17 +725,104 @@ fn chosen(
         .collect();
     held.sort_by(|a, b| a.0.cmp(&b.0));
     held.dedup();
-    let sized: Vec<(DrafterSize, ModelId)> = held
-        .into_iter()
+    held.into_iter()
         .filter_map(|m| size_proxy(state, &m).map(|size| (size, m)))
-        .collect();
-    largest_that_can_draft(
-        &release_line(target),
-        target_size,
-        small_drafter_fraction(state),
-        sized,
-        |m| spec_for(state, target, m, using).and_then(|s| keep(&s).map(|place| (s, place))),
-    )
+        .collect()
+}
+
+/// The small model a WHOLE model run in this node's worker guesses with, in
+/// that worker (#541, `model_worker::SiblingGuesses`) — the one answer, a
+/// REQUIRED argument of `ModelProcessPool::generate`: the named drafter
+/// (`inference.draft_model`), else a model held whole here of the target's
+/// vocabulary chosen by what its guess reads against a step of the target
+/// ([`sibling_beside`]). `None` for a recurrent target — its family guesses
+/// with its own head (#425) and block drafter (#428), and a chain of guesses
+/// into recurrent state is taken back only by replay — and where
+/// `SWARMLLM_SIBLING_DRAFTER=0`.
+///
+/// Prior art: llama.cpp's server loads its `--model-draft` into the target's
+/// process; vLLM runs a draft model in the target's worker; Leviathan et al.
+/// 2023 drafted with models ~1/10-1/20 of the target.
+pub(crate) fn beside_a_whole_model(
+    state: &SharedState,
+    target: &ModelId,
+) -> Option<crate::inference::worker_ipc::SiblingDrafterAsk> {
+    if !sibling_drafter_on() || DrafterUse::for_target(state, target)? != DrafterUse::Anywhere {
+        return None;
+    }
+    let spec = match state.cfg().inference.draft_model.clone() {
+        Some(named) => spec_for(state, target, ModelId(named), DrafterUse::Anywhere),
+        None => sibling_beside(
+            &release_line(target),
+            size_proxy(state, target)?.reads,
+            held_whole_sized(state),
+            |m| spec_for(state, target, m, DrafterUse::Anywhere),
+        ),
+    }?;
+    Some(crate::inference::worker_ipc::SiblingDrafterAsk {
+        model_id: spec.model_id,
+        reads: spec.reads,
+    })
+}
+
+/// A guess beside a whole model that reads at most this fraction of what a
+/// step of the model reads is cheap: the largest such is taken. On one
+/// computer a guess costs its own read of the drafter's weights while the
+/// target waits — no round trip to hide it in, as a split's has. Measured on
+/// this laptop's processor (Ryzen 7 5800H, release build, greedy, 96 tokens,
+/// 2026-12-03, #541): Qwen2.5-14B Q4_K_M with the 0.5B Q8_0, a guess 0.076 of
+/// a step, wrote 2.03x one token at a time on code and 1.72x on prose.
+const CHEAP_GUESS_FRACTION: u64 = 10;
+
+/// The most a guess beside a whole model may read, as a fraction of a step:
+/// where the family has nothing reading under [`CHEAP_GUESS_FRACTION`], the
+/// smallest under this is taken. The guess count charges each guess's time
+/// (`best_gamma_beside_a_step`) and may choose none, so a dearer drafter loses
+/// nothing where it does not pay. Measured with it (as above): Llama-3.1-8B
+/// Q4_K_M with Llama-3.2-1B Q8_0, a guess 0.31 of a step and 88-90% kept,
+/// wrote 1.62x on code and 1.65x on prose.
+const MOST_GUESS_FRACTION: u64 = 3;
+
+/// [`beside_a_whole_model`]'s choice among `candidates` (an unknown figure on
+/// either side drafts nothing): of those whose guess reads at most
+/// 1/[`CHEAP_GUESS_FRACTION`] of `target_reads`, the largest; where none does,
+/// the smallest reading at most 1/[`MOST_GUESS_FRACTION`]. Ties by
+/// [`line_rank`], then the fewer bytes a guess reads.
+fn sibling_beside(
+    target_line: &str,
+    target_reads: u64,
+    mut candidates: Vec<(DrafterSize, ModelId)>,
+    mut can_draft: impl FnMut(ModelId) -> Option<DrafterSpec>,
+) -> Option<DrafterSpec> {
+    if target_reads == u64::MAX {
+        return None;
+    }
+    let under = |reads: u64, fraction: u64| reads.saturating_mul(fraction) <= target_reads;
+    candidates.retain(|(d, _)| d.reads != u64::MAX && under(d.reads, MOST_GUESS_FRACTION));
+    let (mut cheap, mut dear): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|(d, _)| under(d.reads, CHEAP_GUESS_FRACTION));
+    cheap.sort_by_cached_key(|(d, m)| {
+        (
+            std::cmp::Reverse(d.size),
+            line_rank(m, target_line),
+            d.reads,
+            m.0.clone(),
+        )
+    });
+    dear.sort_by_cached_key(|(d, m)| (d.reads, line_rank(m, target_line), d.size, m.0.clone()));
+    cheap
+        .into_iter()
+        .chain(dear)
+        .find_map(|(_, m)| can_draft(m))
+}
+
+/// `SWARMLLM_SIBLING_DRAFTER=0`: a whole model run here guesses without a
+/// small model beside it (#541), as before — for A/B inside one binary. Read
+/// once.
+fn sibling_drafter_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_DRAFTER").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Where a drafter [`admitted`] would guess — ranked before its size by
@@ -1159,7 +1259,7 @@ pub(super) struct EngineDrafter {
 /// (`SplitModel::draft_after`): 0.4, Hugging Face's assisted-generation choice
 /// for the same rule. `SWARMLLM_DRAFT_CONFIDENCE=<p>` sets it for an A/B inside
 /// one binary; 0 guesses every token the round asks for. Read once.
-pub(super) fn draft_confidence_floor() -> Option<f32> {
+pub(crate) fn draft_confidence_floor() -> Option<f32> {
     static F: OnceLock<Option<f32>> = OnceLock::new();
     *F.get_or_init(|| confidence_floor_from(std::env::var("SWARMLLM_DRAFT_CONFIDENCE").ok(), 0.4))
 }
@@ -1892,6 +1992,110 @@ mod tests {
             Some(DrafterUse::OnlyInAFlow)
         );
         assert_eq!(DrafterUse::for_target_given(true, false), None);
+    }
+
+    /// #541: beside a whole model a guess is charged its own read of the
+    /// drafter, so the choice weighs what a guess reads against a step — not
+    /// a split's size fraction, which handed Qwen2.5-14B its 3B.
+    #[test]
+    fn a_whole_model_guesses_with_its_largest_cheap_sibling_else_the_smallest_within_a_third() {
+        const GB: u64 = 1_000_000_000;
+        // Qwen2.5 siblings: size is layers × width², reads a guess's bytes.
+        let held = || {
+            vec![
+                (
+                    DrafterSize {
+                        size: 19,
+                        reads: 4 * GB / 10,
+                    },
+                    ModelId("q-0.5b-q8".into()),
+                ),
+                (
+                    DrafterSize {
+                        size: 19,
+                        reads: 25 * GB / 100,
+                    },
+                    ModelId("q-0.5b-q4".into()),
+                ),
+                (
+                    DrafterSize {
+                        size: 66,
+                        reads: 16 * GB / 10,
+                    },
+                    ModelId("q-1.5b-q8".into()),
+                ),
+                (
+                    DrafterSize {
+                        size: 151,
+                        reads: 16 * GB / 10,
+                    },
+                    ModelId("q-3b-q4".into()),
+                ),
+            ]
+        };
+        let chosen = |target_reads: u64| {
+            sibling_beside("", target_reads, held(), |m| Some(spec(&m.0))).map(|s| s.model_id.0)
+        };
+        assert_eq!(
+            chosen(8 * GB).as_deref(),
+            Some("q-0.5b-q4"),
+            "a 14B (~8 GB a step): the 0.5B, the fewer bytes of its two copies; \
+             the 1.5B and 3B read a fifth of a step"
+        );
+        assert_eq!(
+            chosen(40 * GB).as_deref(),
+            Some("q-3b-q4"),
+            "a 70B (~40 GB a step): the largest within a tenth"
+        );
+        assert_eq!(
+            chosen(2 * GB).as_deref(),
+            Some("q-0.5b-q4"),
+            "a 3B: nothing reads a tenth of it, so the smallest within a third"
+        );
+        assert_eq!(
+            chosen(GB / 2),
+            None,
+            "a 0.5B target: nothing reads a third of it"
+        );
+        assert_eq!(chosen(u64::MAX), None, "an unknown step drafts nothing");
+        // Llama 3.x: the family's smallest is the 1B, ~a quarter of an 8B's step
+        // — measured 1.62-1.65x on the processor (#541).
+        let llama = vec![
+            (
+                DrafterSize {
+                    size: 16,
+                    reads: GB,
+                },
+                ModelId("l-1b-q8".into()),
+            ),
+            (
+                DrafterSize {
+                    size: 84,
+                    reads: 16 * GB / 10,
+                },
+                ModelId("l-3b-q4".into()),
+            ),
+        ];
+        assert_eq!(
+            sibling_beside("", 39 * GB / 10, llama.clone(), |m| Some(spec(&m.0)))
+                .map(|s| s.model_id.0)
+                .as_deref(),
+            Some("l-1b-q8"),
+            "an 8B: the 1B, the smallest within a third; the 3B reads 41%"
+        );
+        assert_eq!(
+            sibling_beside("", 2 * GB, llama, |m| Some(spec(&m.0))),
+            None,
+            "a 3B: the 1B reads half of its step"
+        );
+        assert_eq!(
+            sibling_beside("", 40 * GB, held(), |m| (m.0 != "q-3b-q4")
+                .then(|| spec(&m.0)))
+            .map(|s| s.model_id.0)
+            .as_deref(),
+            Some("q-1.5b-q8"),
+            "one that cannot draft for the target gives way to the next"
+        );
     }
 
     #[test]

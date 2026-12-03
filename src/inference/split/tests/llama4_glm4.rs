@@ -474,6 +474,7 @@ fn test_llama4_moe_layer_forward() {
         mtp: None,
         block_drafter: None,
         block_drafter_state: swarmllm_types::BlockDrafterState::Unknown,
+        sibling_drafter: None,
         drafter_head: None,
         drafter_head_bytes: 0,
         mtp_card_bytes: 0,

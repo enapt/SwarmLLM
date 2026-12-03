@@ -4723,6 +4723,9 @@ struct LocalSpec {
     /// A block drafter beside the model (#428); where one is attached the
     /// head above is not used.
     block: Option<BlockGuesses>,
+    /// A small model of the family beside a whole model on the processor
+    /// (#541); `None` elsewhere.
+    sibling: Option<SiblingGuesses>,
     /// The owner's earlier replies, looked in where the conversation has no
     /// match (#337) — `None` unless the owner asked
     /// (`OwnerReplies::in_this_process`). Read as shown to no peer: the
@@ -4888,6 +4891,211 @@ fn card_guesses_on() -> bool {
 fn card_stand_in_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_CARD_GUESS_STAND_IN").as_deref() != Ok("none"))
+}
+
+/// Load the small model the daemon chose (#541, `IpcGenerate::sibling_drafter`)
+/// beside `model`, from its own parts: once — a reply naming the drafter
+/// already attached changes nothing, another replaces it, and a reply naming
+/// none lets it go. A drafter whose weights would not leave one conversation
+/// room is never read in (`SplitModel::room_for_a_sibling_drafter`). Any
+/// failure leaves the model without one and the reply guessing as before: a
+/// drafter never fails a reply.
+fn attach_sibling_drafter(
+    model: &mut SplitModel,
+    data_dir: &std::path::Path,
+    ask: Option<&crate::inference::worker_ipc::SiblingDrafterAsk>,
+) {
+    let Some(ask) = ask.filter(|_| model.may_hold_a_sibling_drafter()) else {
+        model.detach_sibling_drafter();
+        return;
+    };
+    if model.sibling_drafter_id() == Some(&ask.model_id) {
+        return;
+    }
+    let loaded = (|| -> Result<Option<(SplitModel, u64)>, SwarmError> {
+        use crate::model::manifest::ModelManifestExt;
+        let dir = crate::model::shard::model_dir(data_dir, &ask.model_id.0);
+        let manifest = crate::types::ModelManifest::load_from_dir(&dir)?;
+        let store = crate::model::shard::ShardStore::new(data_dir);
+        let parts = store.scan_local_shards(&ask.model_id, manifest.shard_count);
+        if parts.len() < manifest.shard_count as usize {
+            return Err(SwarmError::ModelNotAvailable(ask.model_id.clone()));
+        }
+        let weight_bytes: u64 = parts
+            .iter()
+            .filter_map(|(_, path)| std::fs::metadata(path).ok())
+            .map(|m| m.len())
+            .sum();
+        if !model.room_for_a_sibling_drafter(weight_bytes) {
+            tracing::info!(
+                drafter = %ask.model_id,
+                mb = weight_bytes >> 20,
+                "sibling drafter not loaded: it would not leave one conversation of this \
+                 model room (#541)"
+            );
+            return Ok(None);
+        }
+        let drafter = crate::daemon::shard_loader::load_model_range(
+            &crate::daemon::shard_loader::ShardLoadParams {
+                model_dir: &dir,
+                shard_store: &store,
+                model_id: &ask.model_id,
+                layer_start: 0,
+                layer_end: manifest.num_layers as usize,
+                is_first: true,
+                is_last: true,
+                manifest: &manifest,
+                force_cpu: true,
+            },
+        )?;
+        Ok(Some((drafter, weight_bytes)))
+    })();
+    match loaded {
+        Ok(Some((drafter, weight_bytes))) => {
+            model.attach_sibling_drafter(drafter, ask.model_id.clone(), ask.reads, weight_bytes);
+        }
+        Ok(None) => model.detach_sibling_drafter(),
+        Err(e) => {
+            model.detach_sibling_drafter();
+            tracing::warn!(drafter = %ask.model_id, error = %e, "sibling drafter not loaded (#541)");
+        }
+    }
+}
+
+/// A small model of the family guessing for a whole model on the processor
+/// (#541, `split::SiblingDrafter`), where the conversation offers nothing worth
+/// checking or its guesses have been kept more often than the copies'. Its
+/// cache is kept between rounds as `engine_drafter::EngineDrafter` keeps a
+/// split's drafter's: after a call it holds the sequence it read and all but
+/// the last guess, and the round's check says how many of those were right
+/// ([`Self::settle`]); the next call cuts it back there and reads only what is
+/// new. A round guessed by anything else needs no call: the next reads
+/// everything since. Any failure stops it for the reply.
+struct SiblingGuesses {
+    /// How many leading positions of the drafter's cache hold the reply's
+    /// sequence (`LocalSpec::ctx`).
+    valid: usize,
+    /// The last call while its check is pending: the sequence length it read
+    /// to, and how many guesses it made.
+    open: Option<(usize, usize)>,
+    /// The request's key in the drafter's store.
+    request: String,
+    prefill_chunk_tokens: usize,
+    acceptance: crate::inference::dsd_controller::AcceptanceEstimate,
+    /// One guess's time, its share of the call's catch-up read included.
+    guess_ms: crate::inference::dsd_controller::RecentMedian,
+    /// What its rounds have written a millisecond.
+    delivered: crate::inference::dsd_controller::Delivered,
+    /// Rounds declined, and the guesses made anyway ([`Probing`]).
+    probing: Probing,
+    rounds: u64,
+    proposed: u64,
+    accepted: u64,
+    declined: u64,
+    stopped: Option<String>,
+}
+
+impl SiblingGuesses {
+    /// Guesses before a check has been timed — llama.cpp's default draft.
+    const FIRST_GUESSES: usize = 3;
+
+    /// For a reply of `model` where a sibling drafter is attached; its store
+    /// begins empty for the reply (`SiblingDrafter::start_a_reply`).
+    fn for_model(
+        model: &mut SplitModel,
+        kv_store: &KvCacheStore,
+        req_id_str: &str,
+        prefill_chunk_tokens: usize,
+    ) -> Option<Self> {
+        let drafter = model.sibling_drafter_mut()?;
+        drafter.start_a_reply();
+        if kv_store.serves_the_owner(req_id_str) {
+            drafter.kv.mark_owner_request(req_id_str);
+        }
+        Some(Self {
+            valid: 0,
+            open: None,
+            request: req_id_str.to_string(),
+            prefill_chunk_tokens,
+            acceptance: crate::inference::dsd_controller::AcceptanceEstimate::recent(),
+            guess_ms: Default::default(),
+            delivered: Default::default(),
+            probing: Probing::default(),
+            rounds: 0,
+            proposed: 0,
+            accepted: 0,
+            declined: 0,
+            stopped: None,
+        })
+    }
+
+    fn active(&self) -> bool {
+        self.stopped.is_none()
+    }
+
+    fn stop(&mut self, why: String) {
+        if self.stopped.is_none() {
+            tracing::warn!(reason = %why, "sibling drafter: no more guesses for this reply");
+            self.stopped = Some(why);
+            self.open = None;
+        }
+    }
+
+    /// Up to `gamma` guesses following `ctx` — the prompt, then the reply,
+    /// ending with the token they follow — greedy, stopping after one the
+    /// drafter gives less than `engine_drafter::draft_confidence_floor`.
+    fn guesses(
+        &mut self,
+        model: &mut SplitModel,
+        ctx: &[u32],
+        gamma: usize,
+        sampling: &crate::types::SamplingParams,
+        history: &[u32],
+    ) -> Result<Vec<u32>, SwarmError> {
+        let drafter = model
+            .sibling_drafter_mut()
+            .ok_or_else(|| SwarmError::Internal("sibling drafter: none attached".into()))?;
+        if ctx.len().saturating_add(gamma) > crate::inference::split::SIBLING_MOST_POSITIONS {
+            return Err(SwarmError::Inference(format!(
+                "the conversation is past the {} positions the drafter's cache was charged for",
+                crate::inference::split::SIBLING_MOST_POSITIONS
+            )));
+        }
+        let append = ctx.get(self.valid..).unwrap_or(&[]);
+        if append.is_empty() {
+            return Err(SwarmError::Internal(
+                "sibling drafter: nothing new to read".into(),
+            ));
+        }
+        if append.iter().any(|&t| t >= drafter.reads) {
+            return Err(SwarmError::Inference(
+                "the reply holds a token the drafter's vocabulary has no row for".into(),
+            ));
+        }
+        let guesses = drafter.model.draft_after(
+            &drafter.kv,
+            &self.request,
+            self.valid,
+            append,
+            gamma,
+            sampling,
+            history,
+            None,
+            self.prefill_chunk_tokens,
+            crate::inference::pipeline::draft_confidence_floor(),
+        )?;
+        self.open = Some((ctx.len(), guesses.len()));
+        Ok(guesses)
+    }
+
+    /// The pending call's check kept `kept` of its guesses: the drafter read
+    /// every guess but the last, so that many of the kept ones stay in its
+    /// cache; the rest are cut by the next call.
+    fn settle(&mut self, kept: usize) {
+        if let Some((read_to, guessed)) = self.open.take() {
+            self.valid = read_to + kept.min(guessed.saturating_sub(1));
+        }
+    }
 }
 
 /// The model's own guess head (#425): the file's next-token-prediction block
@@ -7299,6 +7507,7 @@ impl LocalSpec {
             card: (!fixed).then(|| CardGuesses::for_model(model)).flatten(),
             mtp: None,
             block: None,
+            sibling: None,
             earlier: None,
             from_earlier: 0,
             #[cfg(test)]
@@ -7409,6 +7618,22 @@ impl LocalSpec {
             prompt_ids,
             rows.map(|r| (r, first)),
         )
+    }
+
+    /// Guess with the small sibling attached beside the model (#541), where
+    /// one is — not where every guess is checked as before (`fixed`).
+    fn with_sibling(
+        mut self,
+        model: &mut crate::inference::split::SplitModel,
+        kv_store: &crate::inference::split::KvCacheStore,
+        req_id_str: &str,
+        prefill_chunk_tokens: usize,
+    ) -> Self {
+        if !self.fixed {
+            self.sibling =
+                SiblingGuesses::for_model(model, kv_store, req_id_str, prefill_chunk_tokens);
+        }
+        self
     }
 
     /// Look in the owner's earlier replies where the conversation has no
@@ -7523,6 +7748,27 @@ impl LocalSpec {
             mtp.guess_ms.median().unwrap_or(0.0),
         )
         .map_or(MtpGuesses::FIRST_GUESSES.min(room), |g| g as usize)
+    }
+
+    /// How many guesses the sibling drafter makes this round
+    /// ([`SiblingGuesses`]): none before a plain step has been timed,
+    /// [`SiblingGuesses::FIRST_GUESSES`] before a check has, then the count
+    /// that pays with each guess's time charged — zero included.
+    fn sibling_guess_count(&self, room: usize) -> usize {
+        let Some(sibling) = self.sibling.as_ref().filter(|s| s.active()) else {
+            return 0;
+        };
+        let Some(step) = self.step_ms.median() else {
+            return 0;
+        };
+        crate::inference::dsd_controller::best_gamma_beside_a_step(
+            sibling.acceptance.alpha(),
+            Some(step),
+            &self.check,
+            u32::try_from(room).unwrap_or(u32::MAX),
+            sibling.guess_ms.median().unwrap_or(0.0),
+        )
+        .map_or(SiblingGuesses::FIRST_GUESSES.min(room), |g| g as usize)
     }
 
     /// How many guesses the block drafter makes this round ([`BlockGuesses`]):
@@ -7709,8 +7955,29 @@ impl LocalSpec {
                     .map_or(String::new(), |why| format!(" stopped ({why})")),
             )
         });
+        let sibling = self.sibling.as_ref().map_or(String::new(), |s| {
+            format!(
+                " sibling rounds {} guessed {} kept {} declined {} probes {} guess {} ms alpha {:.2} writes {}/s next {}{}",
+                s.rounds,
+                s.proposed,
+                s.accepted,
+                s.declined,
+                s.probing.probes,
+                s.guess_ms
+                    .median()
+                    .map_or("-".to_string(), |ms| format!("{ms:.1}")),
+                s.acceptance.alpha(),
+                s.delivered
+                    .per_ms()
+                    .map_or("-".to_string(), |r| format!("{:.0}", r * 1000.0)),
+                self.sibling_guess_count(self.room()),
+                s.stopped
+                    .as_ref()
+                    .map_or(String::new(), |why| format!(" stopped ({why})")),
+            )
+        });
         format!(
-            "rounds {} accepted {} rejected {} declined {} probes {} one-off {} earlier {} step {step} ms rest {plain_rest} ms check {fit} ms widths {widths} started over {started_over} alpha {:.2} next {}{card}{mtp}{block}",
+            "rounds {} accepted {} rejected {} declined {} probes {} one-off {} earlier {} step {step} ms rest {plain_rest} ms check {fit} ms widths {widths} started over {started_over} alpha {:.2} next {}{card}{mtp}{block}{sibling}",
             self.rounds,
             self.accepted,
             self.rejected,
@@ -7974,6 +8241,59 @@ impl LocalSpec {
                 mtp_declined = priced;
             }
         }
+        // A small sibling guesses on the head's terms where neither the block
+        // nor the head did (#541).
+        let mut sibling_round = false;
+        let mut sibling_declined = false;
+        let mut sibling_guessed = 0;
+        let mut sibling_probe = false;
+        let sibling_due = !plain_now
+            && room > 0
+            && !block_round
+            && !mtp_round
+            && self.sibling.as_ref().is_some_and(|s| {
+                s.active()
+                    && (found.is_empty()
+                        || worth == 0
+                        || s.acceptance.alpha() > self.acceptance.alpha())
+            });
+        #[cfg(test)]
+        let sibling_due = sibling_due && self.script.is_none();
+        if sibling_due {
+            let mut gamma = self.sibling_guess_count(room);
+            let priced = self.step_ms.median().is_some() && self.check.fit().is_some();
+            if let Some(sibling) = self.sibling.as_mut() {
+                if gamma > 0 {
+                    sibling.probing.guessed();
+                } else if priced && sibling.probing.declined() {
+                    (gamma, sibling_probe) = (SiblingGuesses::FIRST_GUESSES.min(room), true);
+                }
+            }
+            let ctx = &self.ctx;
+            if let Some(sibling) = self.sibling.as_mut().filter(|_| gamma > 0) {
+                let started = std::time::Instant::now();
+                let guessed = tokio::task::block_in_place(|| {
+                    let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
+                    sibling.guesses(model, ctx, gamma, sampling, generated)
+                });
+                match guessed {
+                    Ok(guesses) if !guesses.is_empty() => {
+                        sibling.guess_ms.record(
+                            started.elapsed().as_secs_f64() * 1000.0 / guesses.len() as f64,
+                        );
+                        sibling_guessed = guesses.len();
+                        found = guesses;
+                        worth = found.len();
+                        probe = false;
+                        sibling_round = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => sibling.stop(e.to_string()),
+                }
+            } else {
+                sibling_declined = priced;
+            }
+        }
         let one_offs_before = model.one_off_forwards();
         #[cfg(test)]
         let began_at = *index_pos;
@@ -7981,8 +8301,12 @@ impl LocalSpec {
         let mut card_round = false;
         let mut card_declined = false;
         let mut card_probe = false;
-        let card_due =
-            found.is_empty() && !mtp_round && !block_round && self.card.is_some() && !plain_now;
+        let card_due = found.is_empty()
+            && !mtp_round
+            && !block_round
+            && !sibling_round
+            && self.card.is_some()
+            && !plain_now;
         #[cfg(test)]
         let card_due = card_due && self.script.is_none();
         if card_due {
@@ -8041,6 +8365,7 @@ impl LocalSpec {
             card_round &= worth > 0;
             mtp_round &= worth > 0;
             block_round &= worth > 0;
+            sibling_round &= worth > 0;
         }
         // The rows the head, the block drafter and the card's stand-in read,
         // kept by the check.
@@ -8079,6 +8404,10 @@ impl LocalSpec {
             .chain(round.produced.iter().copied())
             .take(round.committed)
             .collect();
+        // The drafter's open call, if this round's guesses were its own.
+        if let Some(sibling) = self.sibling.as_mut() {
+            sibling.settle(round.accepted);
+        }
         if let Some(mtp) = self.mtp.as_mut().filter(|m| m.active()) {
             if let Err(e) = mtp.take_the_round(model, *index_pos, &committed, round.caught.as_ref())
             {
@@ -8192,6 +8521,30 @@ impl LocalSpec {
                 mtp.acceptance.fade();
             }
         }
+        if let Some(sibling) = self.sibling.as_mut() {
+            if sibling_round {
+                sibling.rounds += 1;
+                sibling.proposed += round.proposed as u64;
+                sibling.accepted += round.accepted as u64;
+                sibling
+                    .acceptance
+                    .record(round.accepted as u32, round.proposed as u32);
+                let guesses = sibling.guess_ms.median().unwrap_or(0.0) * sibling_guessed as f64;
+                if let Some(price) = check_price {
+                    sibling
+                        .delivered
+                        .record(round.produced.len(), price + guesses);
+                }
+                if sibling_probe {
+                    sibling.probing.judged(
+                        check_price.is_none_or(|price| paid(round.produced.len(), price + guesses)),
+                    );
+                }
+            } else if sibling_declined {
+                sibling.declined += 1;
+                sibling.acceptance.fade();
+            }
+        }
         if let Some(block) = self.block.as_mut() {
             if block_round {
                 block.rounds += 1;
@@ -8273,7 +8626,7 @@ impl LocalSpec {
                 card.declined += 1;
                 card.acceptance.fade();
             }
-        } else if round.proposed > 0 && !mtp_round && !block_round {
+        } else if round.proposed > 0 && !mtp_round && !block_round && !sibling_round {
             self.backoff.record(round.accepted > 0);
             self.acceptance
                 .record(round.accepted as u32, round.proposed as u32);
@@ -10442,6 +10795,7 @@ async fn handle_generate(
     pending_fetches: &PrefixFetchWaiterMap,
     cancelled: &CancelledSet,
     prompt_progress: &PromptProgressOut,
+    prefill_chunk_tokens: usize,
 ) -> Result<(), SwarmError> {
     let _ = max_seq_len_override; // applied at worker startup (process-global)
     let request_id = gen.request_id;
@@ -10592,6 +10946,13 @@ async fn handle_generate(
     // the conditions, and the admission gate asks it the same question, so
     // the two cannot disagree about which requests get here.
     let speculating = ngram_spec_eligible(&gen.sampling, ngram_cfg, swift_cfg) && !swift_active;
+    // A small sibling the daemon chose guesses beside a whole model on the
+    // processor (#541): loaded once, before the prompt pass.
+    if speculating {
+        tokio::task::block_in_place(|| {
+            attach_sibling_drafter(model, data_dir, gen.sibling_drafter.as_ref())
+        });
+    }
     // The card's stand-in for the run its guesses skip is fitted from the
     // prompt's last positions first (`CardGuesses`).
     let mut stand_in = card_stand_in_for(model, speculating);
@@ -10836,6 +11197,7 @@ async fn handle_generate(
                     .with_remembered_step(model, kv_store.serves_the_owner(&req_id_str))
                     .with_stand_in(stand_in.take(), prompt_caught.take())
                     .with_guessers(model, kv_store, &req_id_str, &prompt_ids, guess_prompt)
+                    .with_sibling(model, kv_store, &req_id_str, prefill_chunk_tokens)
                     .with_earlier(earlier.clone())
             });
 
@@ -13154,6 +13516,7 @@ async fn handle_daemon_msg(
                     pending_fetches,
                     cancelled,
                     prompt_progress,
+                    options.prefill_chunk_tokens as usize,
                 )
                 .await
                 {
@@ -14108,6 +14471,154 @@ mod local_speculation_tests {
             ..NgramLookupConfig::default()
         };
         assert!(!ngram_spec_eligible(&greedy(), &off, &swift_off()));
+    }
+
+    /// #541: a whole model guessing with a small sibling beside it writes
+    /// exactly the reply it writes one token at a time (greedy, on the
+    /// processor, where each row of a check is computed as a lone step
+    /// computes it — see the test below), and the sibling's guesses were
+    /// checked, or the test proved nothing. Three arms a pass, in one
+    /// process: one token at a time, the n-gram alone (the sibling set aside),
+    /// the n-gram and the sibling; each arm's fastest pass printed. Two models
+    /// on the processor, either two files — `SWARMLLM_GUESS_TEST_GGUF` (the
+    /// target) and `SWARMLLM_GUESS_TEST_SIBLING_GGUF` — or two models kept as
+    /// parts in a node's data folder (`SWARMLLM_GUESS_TEST_DATA_DIR`, its
+    /// `models/<id>/`), named by `SWARMLLM_GUESS_TEST_MODEL_ID` and
+    /// `SWARMLLM_GUESS_TEST_SIBLING_ID`: read as a worker reads them
+    /// (`load_model_range`, the worker's own [`attach_sibling_drafter`]). Never
+    /// a file under `~/swarmllm-ref/vocab/` — those are sparse copies whose
+    /// every reply is token 0 (gotcha #1016). A chat prompt in
+    /// `SWARMLLM_GUESS_TEST_PROMPT` for a reply that is not a continuation;
+    /// `SWARMLLM_GUESS_TEST_PASSES` (default 2). Speed is read off
+    /// `cargo test --release` on an idle machine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs two models: SWARMLLM_GUESS_TEST_GGUF + _SIBLING_GGUF, or _DATA_DIR + _MODEL_ID + _SIBLING_ID"]
+    async fn a_reply_guessed_by_a_sibling_is_the_reply_read_one_token_at_a_time() {
+        let mut model = if let Ok(data_dir) = std::env::var("SWARMLLM_GUESS_TEST_DATA_DIR") {
+            let data_dir = std::path::PathBuf::from(data_dir);
+            let id = |var: &str| crate::types::ModelId(std::env::var(var).expect(var));
+            let target = id("SWARMLLM_GUESS_TEST_MODEL_ID");
+            let mut model = {
+                use crate::model::manifest::ModelManifestExt;
+                let dir = crate::model::shard::model_dir(&data_dir, &target.0);
+                let manifest = crate::types::ModelManifest::load_from_dir(&dir).unwrap();
+                let store = crate::model::shard::ShardStore::new(&data_dir);
+                crate::daemon::shard_loader::load_model_range(
+                    &crate::daemon::shard_loader::ShardLoadParams {
+                        model_dir: &dir,
+                        shard_store: &store,
+                        model_id: &target,
+                        layer_start: 0,
+                        layer_end: manifest.num_layers as usize,
+                        is_first: true,
+                        is_last: true,
+                        manifest: &manifest,
+                        force_cpu: true,
+                    },
+                )
+                .unwrap()
+            };
+            // Every id the daemon's choice would allow: the guard against a row
+            // the drafter lacks is the daemon's figure, not this test's.
+            let ask = crate::inference::worker_ipc::SiblingDrafterAsk {
+                model_id: id("SWARMLLM_GUESS_TEST_SIBLING_ID"),
+                reads: u32::MAX,
+            };
+            attach_sibling_drafter(&mut model, &data_dir, Some(&ask));
+            model
+        } else {
+            let Ok(sibling) = std::env::var("SWARMLLM_GUESS_TEST_SIBLING_GGUF") else {
+                eprintln!("SWARMLLM_GUESS_TEST_SIBLING_GGUF not set — skipped");
+                return;
+            };
+            let Some(mut model) = guess_test_model() else {
+                return;
+            };
+            let path = std::path::Path::new(&sibling);
+            let drafter = SplitModel::load_from_gguf(path, 0, 999, true, true, true).unwrap();
+            let reads = drafter.vocab().map_or(u32::MAX, |v| v.len() as u32);
+            let bytes = std::fs::metadata(path).unwrap().len();
+            let attached = model.attach_sibling_drafter(
+                drafter,
+                crate::types::ModelId("sibling".into()),
+                reads,
+                bytes,
+            );
+            eprintln!("attached: {attached:?}");
+            model
+        };
+        assert!(model.sibling_drafter_id().is_some(), "the sibling attached");
+        let asked = std::env::var("SWARMLLM_GUESS_TEST_PROMPT").ok();
+        let prompt = model.encode_ids(asked.as_deref().unwrap_or(GUESS_TEST_CODE));
+        let passes: usize = std::env::var("SWARMLLM_GUESS_TEST_PASSES")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(2);
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        let fastest = |best: &mut f64, secs: f64| *best = best.min(secs);
+        let (mut plain, mut ngram, mut both) = (Vec::new(), None, None);
+        let (mut plain_s, mut ngram_s, mut both_s) = (f64::MAX, f64::MAX, f64::MAX);
+        for pass in 0..passes.max(1) {
+            let (ids, secs, _) = guessed_reply(
+                &mut model,
+                &kv,
+                &prompt,
+                &format!("plain-{pass}"),
+                None,
+                None,
+            );
+            fastest(&mut plain_s, secs);
+            plain = ids;
+            let aside = model.sibling_drafter_aside();
+            let alone = guessed_reply(
+                &mut model,
+                &kv,
+                &prompt,
+                &format!("ngram-{pass}"),
+                Some(false),
+                None,
+            );
+            model.sibling_drafter_back(aside);
+            fastest(&mut ngram_s, alone.1);
+            ngram = Some(alone);
+            let guessed = guessed_reply(
+                &mut model,
+                &kv,
+                &prompt,
+                &format!("sibling-{pass}"),
+                Some(false),
+                None,
+            );
+            fastest(&mut both_s, guessed.1);
+            both = Some(guessed);
+        }
+        let speed = |secs: f64| GUESSED_REPLY_STEPS as f64 / secs;
+        eprintln!(
+            "one token at a time {:.2} tok/s, the n-gram alone {:.2} tok/s, with the sibling {:.2} tok/s",
+            speed(plain_s),
+            speed(ngram_s),
+            speed(both_s)
+        );
+        let (ngram, both) = (ngram.unwrap(), both.unwrap());
+        let spec = both.2.as_ref().unwrap();
+        eprintln!("n-gram alone: {}", ngram.2.as_ref().unwrap().summary());
+        eprintln!("with the sibling: {}", spec.summary());
+        let mut carry = Vec::new();
+        let text: String = plain
+            .iter()
+            .map(|&t| decode_token(&model, t, &mut carry))
+            .collect();
+        eprintln!("reply {text:?}");
+        assert!(
+            plain.iter().collect::<std::collections::HashSet<_>>().len() > 1,
+            "one token over and over is a file of zeros (gotcha #1016), not a reply to time"
+        );
+        assert!(
+            spec.sibling.as_ref().is_some_and(|s| s.rounds > 0),
+            "the mechanism fired: the sibling's guesses were checked"
+        );
+        assert_eq!(both.0, plain, "the sibling's reply is the reply");
+        assert_eq!(ngram.0, plain, "the n-gram's reply is the reply");
     }
 
     /// A reply guessed ahead is the reply written one token at a time — and,
@@ -15643,6 +16154,7 @@ mod local_speculation_tests {
             LocalSpec::new(cfg, prompt, model, fixed)
                 .with_remembered_step(model, kv.serves_the_owner(request))
                 .with_guessers(model, kv, request, prompt, head_prompt.take())
+                .with_sibling(model, kv, request, 512)
                 .with_earlier(earlier)
         });
         // `SWARMLLM_GUESS_TEST_SCRIPT=3,0,7,…`: the guesses each round of the

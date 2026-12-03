@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #541**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #542**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3378,6 +3378,45 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #541 — A whole model on one computer guesses with nothing but n-grams where its family has a small sibling
+`P1` · perf-local · **STAGE 1 ON MAIN** (the processor) — 2026-12-03 · evidence: `docs/invariants/inference.md` § "A whole model on the processor guesses with a small sibling"
+
+A whole model run here (`local_generate`, and a hand-off a peer gave this node) guessed in the worker's loop
+(`model_worker::LocalSpec`) with the conversation's n-grams, the owner's earlier replies, and — only for files that
+carry one — the model's own guess head (#425) or a DFlash block drafter (#428). A small model of the family drafted
+only for a SPLIT. So Qwen2.5, Qwen3, Llama 3.x, Gemma and Mistral wrote one token a step where their text was new.
+
+**Stage 1, built (the processor)**: `engine_drafter::beside_a_whole_model` chooses a sibling held whole here
+(`sibling_beside`: the largest whose guess reads at most a tenth of a step, else the smallest within a third), a
+REQUIRED argument of `ModelProcessPool::generate`; the worker loads it beside a whole model run on the processor
+alone (`model_worker::attach_sibling_drafter`, `SplitModel::attach_sibling_drafter`), charged to the conversation
+budget while one conversation still fits; `model_worker::SiblingGuesses` guesses where the n-gram has nothing worth
+checking, counted by `best_gamma_beside_a_step`. A/B `SWARMLLM_SIBLING_DRAFTER=0`. **Measured** (release build,
+5800H, greedy, every reply id-for-id the plain one): Qwen2.5-14B + 0.5B **2.03x** code / **1.72x** prose
+(4.46 → 9.06, 4.55 → 7.82 tok/s); Coder-7B + Coder-0.5B 1.98x / 1.40x; Llama-3.1-8B + 3.2-1B 1.62x / 1.65x —
+where llama.cpp's fixed draft of 3 on the 7B pair wrote 1.11x / 0.85x. Prior art and the table: the evidence
+section.
+
+**Open**:
+- (a) **A card's whole model** (`may_hold_a_sibling_drafter` refuses it): its step is ~10-25 ms where a 0.5B's on
+  the processor is ~16 ms, so the sibling must sit on the card too — a placement of its own, charged to the card.
+- (b) **Fetching a sibling for a model served whole**: the download pass fetches drafters for splits only
+  (`drafter_to_acquire`, the split's size rule — up to a quarter of the target on the processor, where
+  `sibling_beside` takes a tenth, else a third). A node serving a 14B whole with no 0.5B on disk guesses with
+  n-grams as before. Make the pass ask `sibling_beside`'s rule for a model this node serves whole.
+- (c) **Room in the field**: the rule is the block drafter's — one conversation of the whole context (8,192
+  positions by default) beside the sibling. This node's processor workers were granted 1.0-5.8 GB (`CPU worker KV
+  budget`, 12-02/03) and one 14B conversation is ~1.6 GB, so it attaches in some placements and not others; the
+  attach line (`sibling drafter (#541)`: `mb`, `budget_mb`, `one_conversation_mb`, `attached`) says which.
+- (d) **The Mac and ARM processors**: measured on x86 only; the guess is the drafter's own decode step, so it
+  goes wherever the target's does (`neon.rs` paths), but the ratio of a check to a step there is unmeasured.
+- (e) **The pool does not charge the sibling**: its weights come off the worker's conversation budget (the grant's
+  uncommitted headroom), so `ModelProcessPool`'s committed figure leaves them out and a later admission may count
+  that room free — over by the sibling (0.4-1.3 GB). The worker's own conversations still shrink to the machine's
+  free memory at use (`budget_reconciled_with_device`), so nothing swaps, but the budget's owner should see it
+  (`arch-worker-memory.md` § "A budget is charged by whatever owns the resource"): the daemon chose the sibling and
+  knows its size — reserve it with the target's placement.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)

@@ -833,6 +833,9 @@ model as a guess head: its weights, its per-request cache, its forward),
 `block_drafter.rs` (a DFlash block drafter, `block_drafter.gguf` beside a whole
 model or a split's first segment: reads the model's own layer outputs, guesses a
 whole block in ONE forward through the model's token table and output head, #428),
+`sibling_drafter.rs` (a small model of the family held whole beside a whole model
+on the processor, in the same worker, guessing for it — charged to the target's
+conversation budget, with a cache store of its own, #541),
 `view.rs` (a run of layers inside a loaded range, served from that copy's own
 weights as a `SplitModel` of its own — its own KV key, graphs and masks — so a
 loaded model serves any part of itself without a second load, #449).

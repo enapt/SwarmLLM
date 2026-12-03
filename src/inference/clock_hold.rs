@@ -620,6 +620,7 @@ mod tests {
             false,
             false,
             after,
+            None,
         ))
     }
 

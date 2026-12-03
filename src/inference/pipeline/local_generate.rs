@@ -95,6 +95,7 @@ impl PipelineExecutor {
                 crate::inference::worker_ipc::AfterTheReply::for_tools(
                     self.request.tools.as_deref(),
                 ),
+                super::beside_a_whole_model(&self.shared_state, &model_id),
             ),
             self.request.cancel.as_ref(),
         )

@@ -11026,6 +11026,60 @@ so is a rope scaling it would turn otherwise (`rope_scaling_refusal`); the YaRN 
 reads (checked off the files, 12-02), so none is refused. Released in v0.3.326. gpt-oss's drafter is NOT pinned: on an 8 GB card
 it made no reply faster (a check of 8 positions 223 ms, each waking its own experts on the processor; FUTURE_WORK #428).
 
+## A whole model on the processor guesses with a small sibling (2026-12-03, FUTURE_WORK #541)
+
+**Why.** A whole model run here guessed with the conversation's n-grams, and with its own guess head (#425) or a
+block drafter (#428) only for files that carry one. Qwen2.5, Qwen3, Llama 3.x, Gemma and Mistral run whole with no
+guesser where their text is new: one token a step. A small model of the family drafted only for a split.
+
+**Prior art, read before building.** llama.cpp's server loads its `--model-draft` into the target's process with a
+context of its own; its draft-simple loop cuts the draft's cache back to the last committed position each round
+(`common/speculative.cpp`, `llama_memory_seq_rm(ctx_dft, seq, pos, -1)`) and stops a draft at an unsure guess
+(`p_min`). vLLM runs a draft model in the target's worker; Hugging Face's assisted generation stops at
+`assistant_confidence_threshold` 0.4, the floor `engine_drafter::draft_confidence_floor` takes. Taken: the drafter
+in the target's own worker, its cache kept between rounds and cut to what the check kept
+(`SiblingGuesses::settle`, as `EngineDrafter` does for a split). Not taken: a second worker process — its pool's
+threads spin before they sleep (vendored `rayon-core`) and take cores the check needs.
+
+**What a change must keep.**
+- `engine_drafter::beside_a_whole_model` is the one choice, REQUIRED by `ModelProcessPool::generate` at all four
+  call sites; the worker attaches only where `SplitModel::may_hold_a_sibling_drafter` (every layer on the
+  processor, no recurrent state, no head or block drafter of its own).
+- The drafter is charged its weights and its cache to `SIBLING_MOST_POSITIONS` against the target's conversation
+  budget, only while one conversation of the target still fits — and its weights are weighed BEFORE it is read in
+  (`room_for_a_sibling_drafter`).
+- Its cache is a store of its own, renewed each reply (`SiblingDrafter::start_a_reply`).
+- A failure stops it for the reply and never fails one.
+
+**Measured** on this laptop's processor (Ryzen 7 5800H, release build of the lib test
+`a_reply_guessed_by_a_sibling_is_the_reply_read_one_token_at_a_time`, greedy, 96 tokens, three arms in one process,
+min of 2 passes, live node stopped; models read from their parts as a worker reads them, the 7B from its file):
+
+| target + sibling | text | one token at a time | n-gram alone | n-gram + sibling | kept | a guess / a step |
+|---|---|---|---|---|---|---|
+| Qwen2.5-14B Q4_K_M + 0.5B Q8_0 | code | 4.46 tok/s | 4.82 | **9.06 (2.03x)** | 65/95 | 16.9 / 221 ms |
+| Qwen2.5-14B Q4_K_M + 0.5B Q8_0 | prose | 4.55 | 4.46 | **7.82 (1.72x)** | 56/106 | 16.5 / 224 ms |
+| Qwen2.5-Coder-7B Q4_K_M + Coder-0.5B Q8_0 | code | 8.80 | 9.10 | **17.46 (1.98x)** | 60/80 | 16.4 / 111 ms |
+| Qwen2.5-Coder-7B Q4_K_M + Coder-0.5B Q8_0 | prose | 8.80 | 8.73 | **12.33 (1.40x)** | 43/84 | 17.3 / 113 ms |
+| Llama-3.1-8B Q4_K_M + Llama-3.2-1B Q8_0 | code | 8.28 | 9.87 | **13.40 (1.62x)** | 66/73 | 37.0 / 120 ms |
+| Llama-3.1-8B Q4_K_M + Llama-3.2-1B Q8_0 | prose | 8.37 | 8.25 | **13.81 (1.65x)** | 77/89 | 37.1 / 119 ms |
+
+Every guessed reply equals the reply written one token at a time, id for id. llama.cpp 4b1a27f on the same 7B pair
+(`llama-speculative-simple`, draft 3 fixed) wrote 1.11x on code and 0.85x on prose: a fixed draft length loses
+where the drafter agrees less, where the count here (`best_gamma_beside_a_step`, each guess's time charged) went
+to ~2. A 4-row check costs ~1.1 steps on the processor, so a round of three kept guesses writes four tokens for
+little more than one step.
+
+**The chooser** (`engine_drafter::sibling_beside`): the largest sibling whose guess reads at most a tenth of a step
+(the 0.5B for a 14B, a guess 0.076 of a step), else the smallest reading at most a third (Llama 3.x's smallest is
+the 1B, 0.31 of an 8B's step, 88-90% kept). The guess count may choose none, so a dearer sibling costs memory, not
+speed.
+
+**Trap met on the way** (gotcha #1016, recurred): the first rig and the llama.cpp check both read
+`~/swarmllm-ref/vocab/`'s 14B — a sparse copy whose every tensor is zeros. The reply was token 0 for ever, the
+drafter learned to guess it, and llama.cpp reported 85% kept. The test now refuses a reply of one token over and
+over.
+
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 
 **What it replaced.** Nothing: a worker serving a split's segment sat idle between forwards, and the card's own

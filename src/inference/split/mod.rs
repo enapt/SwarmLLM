@@ -21,6 +21,7 @@ mod per_layer;
 mod prefix_cache;
 mod rope;
 mod shard_reader;
+mod sibling_drafter;
 mod stand_in;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -91,6 +92,7 @@ pub use self::prefix_cache::{
     KV_SNAPSHOT_VERSION,
 };
 pub use self::shard_reader::{resolve_sidecars, SidecarTensor};
+pub(crate) use self::sibling_drafter::SIBLING_MOST_POSITIONS;
 pub use self::stand_in::{
     PriorFit, RunStandIn, StandInPrior, PRIOR_ROWS, STAND_IN_CARRY, STAND_IN_CARRY_POSITIONS,
     STAND_IN_WINDOW,
