@@ -7227,6 +7227,21 @@ tok/s above. If Australia still refuses, the 16-19 MB read is low and the state 
 forced route — Australia held 55 layers):** it STILL refuses, at 32 live rows: "339 MB of KV cache already in use,
 budget 346 MB, this step asked 43 MB more"; the hold then sent the run to the n-gram loop (no pace line yet). So the
 load-time room does not cover a 55-layer part there either, and the next number to move is the state count, as above.
+**What the 43 MB is (read 12-03 from the code, `layers/mod.rs` `bytes_a_flowing_forward_may_add`, `qwen35.rs`
+`FlowRows::advance_to`):** a flowing forward claims the walk's new PAIR (the anchor and the state before it, two
+states) less what only the last forward's rollback copy (`SsmState::flow_begun`) holds — two states after a walk that
+moved two rows or more, one after a walk of one row (`before_anchor` is then the old anchor, shared), none after a
+walk that did not move. 43 MB is one state over Australia's ~30 recurrent card layers: the last walk moved one row,
+and the card holds four states a layer (a start, the pair, one rollback state) but not the fifth a walk of two
+needs. Two levers, neither built: (i) claim what THIS forward makes — 0, 1 or 2 states by how far its walk moves
+(`advance_to`'s path; it needs the layer's local walk at the claim, `ServeRows::local_walk` / `RowPositions::for_tree_walked`,
+so an exact claim repeats that translation before the forward — a claim under what is made is the 11-22 security
+finding) — which spares the forwards that make ≤ 1 state but not a walk of two after a walk of one; (ii) a recurrent
+flow keeps no rollback pair: the pair exists only so `put_back_where_the_step_began` can rerun a forward the card
+refused part-way, and `advance_to` never touches the starts, so a part-way failure could fail the flow and cut back to
+its start as a room refusal does — the peak falls from five states a layer to four (one walk: three), which is
+Australia's case. (ii) trades a rerun for a flow failure on a card out-of-memory; measure it on `flow530_1201`'s rig
+(the ballast set so four states fit and five do not) before building.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
