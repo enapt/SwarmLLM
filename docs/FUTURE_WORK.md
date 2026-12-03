@@ -3380,7 +3380,7 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 ### Speed on one computer
 
 #### #541 — A whole model on one computer guesses with nothing but n-grams where its family has a small sibling
-`P1` · perf-local · **STAGE 1 ON MAIN** (the processor) — 2026-12-03 · evidence: `docs/invariants/inference.md` § "A whole model on the processor guesses with a small sibling"
+`P1` · perf-local · **ON MAIN** (the processor and the card) — 2026-12-03 · evidence: `docs/invariants/inference.md` § "A whole model guesses with a small sibling"
 
 A whole model run here (`local_generate`, and a hand-off a peer gave this node) guessed in the worker's loop
 (`model_worker::LocalSpec`) with the conversation's n-grams, the owner's earlier replies, and — only for files that
@@ -3399,8 +3399,21 @@ where llama.cpp's fixed draft of 3 on the 7B pair wrote 1.11x / 0.85x. Prior art
 section.
 
 **Open**:
-- (a) **A card's whole model** (`may_hold_a_sibling_drafter` refuses it): its step is ~10-25 ms where a 0.5B's on
-  the processor is ~16 ms, so the sibling must sit on the card too — a placement of its own, charged to the card.
+- (a) ✅ **A card's whole model** (2026-12-03): the sibling sits on its target's card — the same device, stream and
+  memory pool (`split::SiblingJoinsCard`, asked by `loader::load_device` as a lent output head is; a load otherwise
+  builds a device of its own, which the attach refused as another device) — counted in the card charge
+  (`SplitModel::guessers_card_bytes`), its step shapes recorded with its target's (`warm_check_widths`,
+  `record_step_shapes_ahead`: unrecorded, a 0.5B guess ran uncaptured at 8.0-10.6 ms beside a 7B's 16 ms step;
+  recorded, 3.6-5.4). **Measured** (RTX 3070 laptop 8 GB, Coder-7B Q4_K_M + Coder-0.5B Q8_0, release build, 96
+  tokens, min of 2, two runs): code 62.4 → 88.2-102.0 tok/s (**1.41-1.63x**; the n-gram alone 1.03x), prose
+  1.00-1.05x (the payoff declines most rounds; one reply parts at a near tie, 0.037 logits). A/B
+  `SWARMLLM_SIBLING_ON_CARD=0`. Prior art: llama.cpp places a draft on the target's devices unless told otherwise
+  (`--spec-draft-device`); vLLM's EAGLE drafter runs on the target's device and stream; SGLang captures its draft's
+  CUDA graphs at start-up beside the target's. **Left**: on an 8 GB card the 7B's conversation budget (1,550 MB)
+  holds the sibling (830 MB) or one conversation of the default 8,192 positions (896 MB), not both, so it attaches
+  there only at a shorter context (measured at 4,096); Llama-3.1-8B + 3.2-1B (1,252 MB) not at all. Whether a card's
+  sibling may hold room the longest conversation would need — given back when a prompt needs it — is (c)'s question
+  on a card.
 - (b) ✅ **A sibling is fetched for a model served whole** (2026-12-03): `engine_drafter::beside_a_whole_model` records
   each target the processor serves whole (`ModelMgmt::siblings_wanted`, found or not), and the download pass answers
   it with `engine_drafter::sibling_to_acquire` — the model `sibling_beside` would pick were every likely one held

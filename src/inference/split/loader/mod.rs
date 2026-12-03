@@ -1126,8 +1126,11 @@ pub(super) fn load_device(force_cpu: bool) -> Device {
         return Device::Cpu;
     }
     // A load borrowing a card-held head runs where the head lives — the
-    // lender's device and stream, already set up by its own load (#458).
-    if let Some(device) = super::device_of_the_lent_head() {
+    // lender's device and stream, already set up by its own load (#458); a
+    // sibling drafter's, on its target's (#541 (a)).
+    if let Some(device) =
+        super::device_of_the_lent_head().or_else(super::sibling_drafter::card_a_sibling_joins)
+    {
         return device;
     }
     let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);

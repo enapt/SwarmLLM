@@ -4958,6 +4958,9 @@ fn sibling_attached(
             );
             return Ok(None);
         }
+        // On the model's own device and stream (#541 (a)): the attach
+        // refuses a sibling the loader placed anywhere else.
+        let _joins = crate::inference::split::SiblingJoinsCard::of(model.device());
         let drafter = crate::daemon::shard_loader::load_model_range(
             &crate::daemon::shard_loader::ShardLoadParams {
                 model_dir: &dir,
@@ -4968,7 +4971,7 @@ fn sibling_attached(
                 is_first: true,
                 is_last: true,
                 manifest: &manifest,
-                force_cpu: true,
+                force_cpu: model.device().is_cpu(),
             },
         )?;
         Ok(Some((drafter, weight_bytes)))
@@ -7290,41 +7293,63 @@ fn warm_check_widths(
         if !keep_going() {
             break;
         }
-        let widths = model.widths_to_record();
-        if widths.is_empty() {
-            continue;
-        }
-        any = true;
-        let started = std::time::Instant::now();
-        match tokio::task::block_in_place(|| {
-            record_check_widths(model, kv_store, &widths, keep_going)
-        }) {
-            Ok(true) => {
-                model.note_widths_recorded();
-                let recorded = widths.iter().filter(|&&w| model.has_step_graph(w)).count();
-                tracing::info!(
-                    widths = widths.len(),
-                    trees = widths.iter().filter(|w| w.tree).count(),
-                    recorded,
-                    layers = %format_args!("{}..{}", model.layer_start, model.layer_end),
-                    ends_the_model = model.is_last(),
-                    took_ms = started.elapsed().as_millis() as u64,
-                    "DIAG: the card's check widths recorded before any reply needs them"
-                );
-            }
-            Ok(false) => tracing::debug!(
-                "card check widths: a message came first; the rest wait for the next idle moment"
-            ),
-            Err(e) => {
-                model.note_widths_recorded();
-                tracing::warn!(
-                    error = %e,
-                    "card check widths: not recorded ahead; replies record them as they come"
-                );
+        any |= record_one_ahead(model, kv_store, keep_going, false);
+        // Its sibling's steps too, in the sibling's own cache (#541 (a)): a
+        // card's sibling leaves every shape's first graph to this recording
+        // like any whole model on a card, but sits inside its target, outside
+        // `models` — unrecorded, its guesses ran uncaptured for good: 8.0-10.6
+        // ms a guess beside a 7B's 16.9 ms step (the RTX 3070, 2026-12-03).
+        // Prior art: SGLang captures its draft model's graphs at start-up beside the target's (`EAGLEDraftCudaGraphRunner`).
+        if let Some(sibling) = model.sibling_drafter_mut() {
+            if keep_going() {
+                any |= record_one_ahead(&mut sibling.model, &sibling.kv, keep_going, true);
             }
         }
     }
     any
+}
+
+/// [`warm_check_widths`] for one model: `false` where it has nothing to record.
+fn record_one_ahead(
+    model: &mut SplitModel,
+    kv_store: &KvCacheStore,
+    keep_going: &dyn Fn() -> bool,
+    sibling: bool,
+) -> bool {
+    let widths = model.widths_to_record();
+    if widths.is_empty() {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    match tokio::task::block_in_place(|| record_check_widths(model, kv_store, &widths, keep_going))
+    {
+        Ok(true) => {
+            model.note_widths_recorded();
+            let recorded = widths.iter().filter(|&&w| model.has_step_graph(w)).count();
+            tracing::info!(
+                widths = widths.len(),
+                trees = widths.iter().filter(|w| w.tree).count(),
+                recorded,
+                layers = %format_args!("{}..{}", model.layer_start, model.layer_end),
+                ends_the_model = model.is_last(),
+                sibling,
+                took_ms = started.elapsed().as_millis() as u64,
+                "DIAG: the card's check widths recorded before any reply needs them"
+            );
+        }
+        Ok(false) => tracing::debug!(
+            "card check widths: a message came first; the rest wait for the next idle moment"
+        ),
+        Err(e) => {
+            model.note_widths_recorded();
+            tracing::warn!(
+                error = %e,
+                sibling,
+                "card check widths: not recorded ahead; replies record them as they come"
+            );
+        }
+    }
+    true
 }
 
 /// Record `model`'s step shapes as an idle worker does (`warm_check_widths`),
@@ -7345,6 +7370,16 @@ pub fn record_step_shapes_ahead(
     model: &mut SplitModel,
     kv_store: &KvCacheStore,
 ) -> Result<usize, SwarmError> {
+    let mut recorded = record_shapes_of(model, kv_store)?;
+    // An attached sibling's too, as `warm_check_widths` records them (#541 (a)).
+    if let Some(sibling) = model.sibling_drafter_mut() {
+        recorded += record_shapes_of(&mut sibling.model, &sibling.kv)?;
+    }
+    Ok(recorded)
+}
+
+/// [`record_step_shapes_ahead`] for one model.
+fn record_shapes_of(model: &mut SplitModel, kv_store: &KvCacheStore) -> Result<usize, SwarmError> {
     let widths = model.widths_to_record();
     if widths.is_empty() {
         return Ok(0);
@@ -14548,6 +14583,29 @@ mod local_speculation_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs two models: SWARMLLM_GUESS_TEST_GGUF + _SIBLING_GGUF, or _DATA_DIR + _MODEL_ID + _SIBLING_ID"]
     async fn a_reply_guessed_by_a_sibling_is_the_reply_read_one_token_at_a_time() {
+        // `SWARMLLM_GUESS_TEST_DEVICE=card` (parts only, a card build): the
+        // target and its sibling on the card (#541 (a)). A card's check rows
+        // are not computed as its lone steps are, so there the replies are
+        // compared, not required equal — judged against llama.cpp instead.
+        let on_card = std::env::var("SWARMLLM_GUESS_TEST_DEVICE").as_deref() == Ok("card");
+        if let Ok(filter) = std::env::var("SWARMLLM_GUESS_TEST_LOG") {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+        // `SWARMLLM_GUESS_TEST_CONTEXT`: the context both models load with, as
+        // `inference.max_seq_len_override` sets it — the room rule charges one
+        // conversation of it, so a card short of room beside the default 8,192
+        // can still measure what the sibling buys there.
+        // Prior art: llama.cpp gives its draft the target's context (`cparams.n_ctx = llama_n_ctx(ctx_tgt)`, common/speculative.cpp), so `-c` sets both.
+        let context = std::env::var("SWARMLLM_GUESS_TEST_CONTEXT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        if let Some(cap) = context {
+            crate::inference::split::MAX_SEQ_LEN_OVERRIDE
+                .store(cap, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut model = if let Ok(data_dir) = std::env::var("SWARMLLM_GUESS_TEST_DATA_DIR") {
             let data_dir = std::path::PathBuf::from(data_dir);
             let id = |var: &str| crate::types::ModelId(std::env::var(var).expect(var));
@@ -14567,7 +14625,7 @@ mod local_speculation_tests {
                         is_first: true,
                         is_last: true,
                         manifest: &manifest,
-                        force_cpu: true,
+                        force_cpu: !on_card,
                     },
                 )
                 .unwrap()
@@ -14602,6 +14660,10 @@ mod local_speculation_tests {
             eprintln!("attached: {attached:?}");
             model
         };
+        if context.is_some() {
+            crate::inference::split::MAX_SEQ_LEN_OVERRIDE
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         assert!(model.sibling_drafter_id().is_some(), "the sibling attached");
         let asked = std::env::var("SWARMLLM_GUESS_TEST_PROMPT").ok();
         let prompt = model.encode_ids(asked.as_deref().unwrap_or(GUESS_TEST_CODE));
@@ -14610,6 +14672,11 @@ mod local_speculation_tests {
             .and_then(|p| p.parse().ok())
             .unwrap_or(2);
         let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        // As an idle worker records them before a reply needs them
+        // (`warm_check_widths`): on a card, the target's step shapes and its
+        // sibling's are captured ahead; nothing on the processor.
+        let recorded = record_step_shapes_ahead(&mut model, &kv).unwrap();
+        eprintln!("step shapes recorded ahead: {recorded}");
         let fastest = |best: &mut f64, secs: f64| *best = best.min(secs);
         let (mut plain, mut ngram, mut both) = (Vec::new(), None, None);
         let (mut plain_s, mut ngram_s, mut both_s) = (f64::MAX, f64::MAX, f64::MAX);
@@ -14672,6 +14739,43 @@ mod local_speculation_tests {
             spec.sibling.as_ref().is_some_and(|s| s.rounds > 0),
             "the mechanism fired: the sibling's guesses were checked"
         );
+        if on_card {
+            assert!(
+                model.device().is_cuda(),
+                "fixture: the target is on the card"
+            );
+            // A reply parts from the one written a token at a time only
+            // where the card barely decides, judged as the other card tests
+            // judge it (`CARD_NEAR_TIE_LOGITS`).
+            for (arm, reply) in [("sibling", &both.0), ("n-gram", &ngram.0)] {
+                let Some(at) = plain.iter().zip(reply).position(|(a, b)| a != b) else {
+                    eprintln!("on the card: the {arm}'s reply is the reply");
+                    continue;
+                };
+                let stepped = logits_after(
+                    &mut model,
+                    &kv,
+                    &prompt,
+                    &plain[..at],
+                    &format!("why-{arm}"),
+                    true,
+                );
+                let (wrote, guessed) = (plain[at] as usize, reply[at] as usize);
+                eprintln!(
+                    "on the card: the {arm}'s reply parts at {at}: one at a time {wrote} ({:.3}), \
+                     guessed {guessed} ({:.3}), top two {:?}",
+                    stepped[wrote],
+                    stepped[guessed],
+                    top_two(&stepped)
+                );
+                assert!(
+                    top_two(&stepped)[0].0 as usize == wrote
+                        && stepped[wrote] - stepped[guessed] < CARD_NEAR_TIE_LOGITS,
+                    "the {arm}'s reply parts from the reply at {at}, not at a near tie"
+                );
+            }
+            return;
+        }
         assert_eq!(both.0, plain, "the sibling's reply is the reply");
         assert_eq!(ngram.0, plain, "the n-gram's reply is the reply");
     }

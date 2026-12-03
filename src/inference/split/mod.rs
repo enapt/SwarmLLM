@@ -92,7 +92,7 @@ pub use self::prefix_cache::{
     KV_SNAPSHOT_VERSION,
 };
 pub use self::shard_reader::{resolve_sidecars, SidecarTensor};
-pub(crate) use self::sibling_drafter::{SiblingAttach, SIBLING_MOST_POSITIONS};
+pub(crate) use self::sibling_drafter::{SiblingAttach, SiblingJoinsCard, SIBLING_MOST_POSITIONS};
 pub use self::stand_in::{
     PriorFit, RunStandIn, StandInPrior, PRIOR_ROWS, STAND_IN_CARRY, STAND_IN_CARRY_POSITIONS,
     STAND_IN_WINDOW,

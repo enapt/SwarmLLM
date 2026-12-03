@@ -11026,7 +11026,7 @@ so is a rope scaling it would turn otherwise (`rope_scaling_refusal`); the YaRN 
 reads (checked off the files, 12-02), so none is refused. Released in v0.3.326. gpt-oss's drafter is NOT pinned: on an 8 GB card
 it made no reply faster (a check of 8 positions 223 ms, each waking its own experts on the processor; FUTURE_WORK #428).
 
-## A whole model on the processor guesses with a small sibling (2026-12-03, FUTURE_WORK #541)
+## A whole model guesses with a small sibling (2026-12-03, FUTURE_WORK #541)
 
 **Why.** A whole model run here guessed with the conversation's n-grams, and with its own guess head (#425) or a
 block drafter (#428) only for files that carry one. Qwen2.5, Qwen3, Llama 3.x, Gemma and Mistral run whole with no
@@ -11043,8 +11043,12 @@ threads spin before they sleep (vendored `rayon-core`) and take cores the check 
 
 **What a change must keep.**
 - `engine_drafter::beside_a_whole_model` is the one choice, REQUIRED by `ModelProcessPool::generate` at all four
-  call sites; the worker attaches only where `SplitModel::may_hold_a_sibling_drafter` (every layer on the
-  processor, no recurrent state, no head or block drafter of its own).
+  call sites; the worker attaches only where `SplitModel::may_hold_a_sibling_drafter` (every layer on ONE device —
+  the processor, or a card with the sibling on that card — no recurrent state, no head or block drafter of its own).
+- On a card the sibling loads on its target's device (`split::SiblingJoinsCard`, held around the load and asked by
+  `loader::load_device`), is counted in the card charge (`guessers_card_bytes`), and its step shapes are recorded
+  with its target's (`model_worker::warm_check_widths`, `record_step_shapes_ahead`) — it sits inside its target,
+  outside the worker's `models`, so nothing else records it.
 - The drafter is charged its weights and its cache to `SIBLING_MOST_POSITIONS` against the target's conversation
   budget, only while one conversation of the target still fits — and its weights are weighed BEFORE it is read in
   (`room_for_a_sibling_drafter`).
@@ -11088,6 +11092,33 @@ speed.
 drafter learned to guess it, and llama.cpp reported 85% kept. The test now refuses a reply of one token over and
 over.
 
+
+**On a card (2026-12-03, #541 (a)).** A card's whole model steps in ~16 ms (Coder-7B on the RTX 3070 laptop), and a
+0.5B's step on the processor costs as much, so the sibling sits on the card. Two things stood in the way, each found by
+the first card run. **(1) Its device.** Every load in a worker builds a device of its own (`loader::load_device`), and
+vendored candle gives each a fresh `DeviceId`, stream, pool and cuBLAS handle: the sibling read that way was another
+device to `same_device`, and the attach answered `NotThisPlacement`. It now joins its target's device for the load
+(`split::SiblingJoinsCard`, the lent output head's way, #458) — one stream, one pool, one set of loaded kernels.
+**(2) Its graphs.** A card's whole model leaves each step shape's first graph to the idle recording
+(`DecodeGraph::may_make_graph`, #357 (d)), and the recording walked only the worker's `models`: the sibling's guesses
+ran uncaptured, 8.0-10.6 ms each (code 1.31x, prose 1.02x). Recorded with its target's: 3.6-5.4 ms.
+
+Measured (release build of the lib test, `SWARMLLM_GUESS_TEST_DEVICE=card`, Coder-7B Q4_K_M + Coder-0.5B Q8_0 from
+their parts, both models at a 4,096 context, 96 tokens, min of 2 passes, two runs, live node stopped, under the safety
+kit):
+
+| text | one token at a time | n-gram alone | n-gram + sibling | a guess / a step |
+|---|---|---|---|---|
+| code | 62.40-62.52 tok/s | 64.18-64.53 | **88.16-101.98 (1.41-1.63x)** | 3.6-3.8 / 15.5-15.8 ms |
+| prose | 61.68-61.90 | 62.24-62.49 | 61.77-64.75 (1.00-1.05x) | 5.4-7.7 / 15.7 ms |
+
+A check of 2-7 rows costs 1.2-1.6 steps on the card (0.95-1.1 on the processor), so a guess must be kept more often to
+pay: on prose the payoff declined 34-77 rounds of ~90. The code replies equal the replies written one token at a time;
+one prose reply parts at token 4, a near tie (22.013 against 21.976), judged by `CARD_NEAR_TIE_LOGITS` as the other card
+tests judge it. **Room**: at the default 8,192 context the 7B's conversation budget on this 8 GB card (1,550 MB) holds
+the sibling (830 MB: 639 MB of parts, its cache to `SIBLING_MOST_POSITIONS`) or one conversation (896 MB), not both, so
+it is `NoRoom` there; Llama-3.1-8B + 3.2-1B (1,252 MB) is `NoRoom` even at 4,096. A 12 GB card holds both. A/B
+`SWARMLLM_SIBLING_ON_CARD=0`.
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 
 **What it replaced.** Nothing: a worker serving a split's segment sat idle between forwards, and the card's own

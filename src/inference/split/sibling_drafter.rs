@@ -65,26 +65,50 @@ pub(crate) enum SiblingAttach {
 }
 
 impl SplitModel {
-    /// May a sibling drafter sit beside this model (#541)? A whole model,
-    /// every layer on the processor, no recurrent state (a refused guess is
-    /// taken back by cutting the cache), and no guess head or block drafter of
-    /// its own, which guess where a sibling would.
+    /// May a sibling drafter sit beside this model (#541)? A whole model, not
+    /// a view, every layer on ONE device — the processor, or a card
+    /// ([`sibling_on_card_on`]), where the sibling sits too: a card's step is
+    /// ~10-25 ms, a 0.5B's on the processor ~16 ms — no recurrent state (a
+    /// refused guess is taken back by cutting the cache), and no guess head or
+    /// block drafter of its own, which guess where a sibling would. Never a
+    /// card/processor split. Prior art: llama.cpp puts its draft model on the
+    /// target's devices unless told otherwise (`--spec-draft-device`,
+    /// `-ngld`).
     pub(crate) fn may_hold_a_sibling_drafter(&self) -> bool {
         self.layer_start == 0
             && self.layer_end == self.total_layers
             && self.output.is_some()
-            && self.device.is_cpu()
-            && self.layer_devices.iter().all(|d| d.is_cpu())
+            && self.viewed_from().is_none()
+            && (self.device.is_cpu() || sibling_on_card_on())
+            && self.runs_whole_on(&self.device)
             && !self.carries_recurrent_state()
             && self.mtp.is_none()
             && self.block_drafter.is_none()
     }
 
+    /// Does every layer of this model run on `device`?
+    fn runs_whole_on(&self, device: &candle_core::Device) -> bool {
+        self.device.same_device(device) && self.layer_devices.iter().all(|d| d.same_device(device))
+    }
+
     /// What the attached sibling drafter takes of the machine's memory — its
-    /// weights and its cache's charge — reported to the daemon, which folds it
-    /// into the worker's RAM charge (`WorkerMsg::CardBeside`).
+    /// weights and its cache's charge, where it sits on the processor —
+    /// reported to the daemon, which folds it into the worker's RAM charge
+    /// (`WorkerMsg::CardBeside`).
     pub(crate) fn guessers_machine_bytes(&self) -> u64 {
-        self.sibling_drafter.as_ref().map_or(0, |s| s.takes)
+        self.sibling_drafter
+            .as_ref()
+            .filter(|s| s.model.device().is_cpu())
+            .map_or(0, |s| s.takes)
+    }
+
+    /// The same where it sits on a card: part of
+    /// [`SplitModel::guessers_card_bytes`], the card charge.
+    pub(super) fn sibling_card_bytes(&self) -> u64 {
+        self.sibling_drafter
+            .as_ref()
+            .filter(|s| s.model.device().is_cuda())
+            .map_or(0, |s| s.takes)
     }
 
     /// The sibling beside this model, or why there is none, as the last
@@ -136,7 +160,10 @@ impl SplitModel {
         reads: u32,
         weight_bytes: u64,
     ) -> SiblingAttach {
-        if !self.may_hold_a_sibling_drafter() {
+        // Beside a whole model on one device, on that device: a sibling the
+        // loader placed elsewhere — a card's limit short of its layers — is
+        // not kept.
+        if !self.may_hold_a_sibling_drafter() || !drafter.runs_whole_on(&self.device) {
             return SiblingAttach::NotThisModel;
         }
         let takes =
@@ -196,4 +223,57 @@ impl SplitModel {
         let given_back = self.sibling_drafter.as_ref().map_or(0, |s| s.takes);
         self.kv_budget_bytes.map(|b| b.saturating_add(given_back))
     }
+}
+
+/// The card a sibling drafter's load joins (#541 (a)): its target's own
+/// device — the same `DeviceId`, stream, memory pool and loaded kernels. A
+/// load otherwise builds a device of its own (`loader::load_device`), and
+/// vendored candle gives each its own stream, pool and cuBLAS handle: a
+/// sibling read that way is on another device by `same_device`, which the
+/// attach refuses (the first card run, 2026-12-03: `NotThisPlacement` for a
+/// 7B beside a 0.5B both on one card), and if kept would hold a second pool
+/// and kernel set nobody prices. Prior art: vLLM's EAGLE drafter runs on the
+/// target's device and stream; [`super::OutputHeadLent`] joins a load to its
+/// lender the same way (#458).
+static SIBLING_JOINS: std::sync::Mutex<Option<candle_core::Device>> = std::sync::Mutex::new(None);
+
+fn sibling_joins_slot() -> std::sync::MutexGuard<'static, Option<candle_core::Device>> {
+    SIBLING_JOINS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One sibling load on its target's card ([`SIBLING_JOINS`]); dropped, the
+/// next load builds its own device again.
+#[must_use = "the load joins the card only while this is held"]
+pub(crate) struct SiblingJoinsCard(());
+
+impl SiblingJoinsCard {
+    /// Join the next load to `target` — `None` (nothing to join) for a target
+    /// on the processor.
+    pub(crate) fn of(target: &candle_core::Device) -> Option<Self> {
+        if !target.is_cuda() {
+            return None;
+        }
+        *sibling_joins_slot() = Some(target.clone());
+        Some(Self(()))
+    }
+}
+
+impl Drop for SiblingJoinsCard {
+    fn drop(&mut self) {
+        *sibling_joins_slot() = None;
+    }
+}
+
+/// The card a sibling's load runs on while [`SiblingJoinsCard`] is held.
+pub(super) fn card_a_sibling_joins() -> Option<candle_core::Device> {
+    sibling_joins_slot().clone()
+}
+
+/// `SWARMLLM_SIBLING_ON_CARD=0`: a whole model on a card guesses without a
+/// sibling, as before (#541 (a)) — for A/B inside one binary. Read once.
+pub(crate) fn sibling_on_card_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_ON_CARD").map_or(true, |v| v.trim() != "0"))
 }

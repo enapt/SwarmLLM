@@ -184,9 +184,9 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it for the reply, never fails one; a drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`), held where `SplitModel::may_hold_a_sibling_drafter` (A/B `SWARMLLM_SIBLING_DRAFTER=0`).
+Each takes committed positions only; a failure stops it for the reply, never fails one; a drafter loads only while one conversation of the whole context fits beside it. `split::mtp` (whole segment only, `block_to_load`; A/B `SWARMLLM_MTP=0`); `split::block_drafter` (A/B `SWARMLLM_BLOCK_DRAFTER=0`); a sibling chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`), held where `SplitModel::may_hold_a_sibling_drafter`, on a card on its target's device (`SiblingJoinsCard`) and graphs (A/B `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`).
 
-→ `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model on the processor guesses with a small sibling"
+→ `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 
 ## Qwen 3.5's delta rule is ONE op per layer (2026-10-11)
 

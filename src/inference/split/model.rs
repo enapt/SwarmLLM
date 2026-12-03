@@ -360,7 +360,8 @@ impl SplitModel {
     /// next-token block placed on the card, the output head a first segment
     /// borrowed for its guess head or block drafter (`drafter_head_bytes`, 0
     /// where it is the head a range ending the model lent, #458), a block
-    /// drafter on the card — which no estimate of its range counts: the daemon
+    /// drafter or a small sibling (#541) on the card — which no estimate of its
+    /// range counts: the daemon
     /// charges a range its layers and tables (`process_pool::segment_weights`,
     /// layers below the end), and a block drafter is a file of its own. Each
     /// took it off the model's own conversation budget, so the worker reports
@@ -388,7 +389,9 @@ impl SplitModel {
             .as_ref()
             .filter(|d| d.device().is_cuda())
             .map_or(0, |d| d.bytes);
-        mtp.saturating_add(head).saturating_add(drafter)
+        mtp.saturating_add(head)
+            .saturating_add(drafter)
+            .saturating_add(self.sibling_card_bytes())
     }
 
     /// The bytes of the quantized output head this model holds ON A CARD
