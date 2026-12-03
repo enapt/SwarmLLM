@@ -3469,7 +3469,8 @@ section.
   holds its model `&mut` to the end. A view cannot reach its root's sibling, so a lending root gives it back before a
   view is made and keeps the whole-context rule while it serves runs of itself. A/B `SWARMLLM_SIBLING_LENDS=0` — which
 gives nothing back too since the 0.3.328 pre-release review found it held only the attach rule (`lending_switched_on`,
-test `a_sibling_gives_its_room_back_only_while_lending_is_switched_on`). An 8 GB
+test `a_sibling_gives_its_room_back_only_while_lending_is_switched_on`), and counts a model's lent room once however
+many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   card's Coder-7B at the default 8,192 now attaches its 0.5B (830 MB beside 1,550 MB less 448). Prior art: Nightjar
   (arXiv 2512.22420) takes the draft model off the card under load for the cache; PyTorch's caching allocator frees and
   asks again; SGLang retracts requests. **Measured on the card** (12-03, evidence § "A sibling lends its room"): at
@@ -5174,7 +5175,7 @@ tails compared against width 1 (`SWARMLLM_ROW_TEST_AT=2`), then keep row 0's hid
 layer at width 1 and 11 (`forward_keeping`) to find the first layer that differs.
 
 #### #174 — Processor attention reads its keys and values as f32
-`P3` · perf-local · **OPEN (narrowed 2026-11-07)** — 2026-08-22 · history: archive § "CPU decode attention: the kernel sits 2x above the DRAM floor"
+`P2` · perf-local · **OPEN (narrowed 2026-11-07; measured and designed 2026-12-03)** — 2026-08-22 · history: archive § "CPU decode attention: the kernel sits 2x above the DRAM floor"
 
 **Built 2026-11-07 — a check's keys split into jobs.** A speculative check of 4-16 rows had one
 task per KV group (2-4 on Qwen2.5, 8 on Llama 3), each walking every 256-key chunk in turn, so at
@@ -5197,8 +5198,32 @@ Qwen2.5-7B's check attention 1.50-1.72× faster at 1K keys, 1.67-1.84× at 2K; t
 1,536 positions at 4 threads, ~43 GB/s — the floor for f32 keys and values. What is left is the
 bytes themselves: an f16 cache on the processor (half the reads; every processor kernel reads f32
 today, and `attn_rows`' arithmetic would widen on load so #179's bits hold per storage type).
-Measure the share first: `SWARMLLM_PROFILE=1 prefill_bench`'s attention bucket at 4K and 16K on a
-processor-only node.
+**Measured 2026-12-03** (`SWARMLLM_PROFILE=1 prefill_bench`, the 11-30 build, processor only, Ryzen 7 5800H, live
+node stopped, `~/swarmllm-gate/e2e541c/kvshare.sh`; decode ms a token, the attention bucket's share):
+
+| model | ~920 cached | ~4,120 | ~8,020 |
+|---|---|---|---|
+| Qwen2.5-3B Q4_K_M (2 KV heads, 74 KB a position) | 58.2 (2.7 = 4.7%) | 64.6 (9.6 = 15%) | 73.3 (18.3 = 24.6%) |
+| Llama-3.1-8B Q4_K_M (8 KV heads, 262 KB a position) | 138.0 (8.1 = 5.6%) | 161.7 (29.8 = 19.3%) | (this 15 GB box ran out) |
+
+Attention grows 2.1 ms (3B) and 6.8 ms (8B) per 1,000 positions — 35-38 GB/s over the f32 cache, the box's
+bandwidth. So an f16 cache would save ~12% of a 3B step at 8K, ~15% of an 8B's (attention ~30% there), more on an
+agent's 16-40K prompts — AND halve every processor conversation's memory (the 8B at 8K: 2.1 → 1.05 GB), which is
+what decides whether a sibling drafter attaches beside a processor model (#541 (c)) and how many conversations a
+processor node holds. **Prior art**: llama.cpp's processor cache is f16 by default (`common/common.h:342`
+`cache_type_k = GGML_TYPE_F16`); its one-chunk flash path rounds Q to f16 for the K·Q dot and accumulates V in f16
+(`ggml/src/ggml-cpu/ops.cpp:8732`, `ggml_vec_mad_f16` at `:8778`), its tiled path widens K to f32 tiles for a GEMM
+(`:9037`). Our card already keeps f16 (`layers::kv_storage`, § "A card keeps its KV cache as f16").
+**Design**: `kv_storage` answers F16 off the card too, where a processor kernel covers the layer
+(`cpu_kernel_covers`, as `card_kernel_covers`); `attn_rows::chunk_partials` takes each group's chunk of keys and
+values WIDENED into a CHUNK × d f32 scratch (F16C `_mm256_cvtph_ps` on x86-64-v3, `fcvtl` on ARM — the `half`
+crate's `convert_to_f32_slice`), gathered from the half cache's key-major layout on the way, then runs the f32
+kernels unchanged — DRAM bytes halve, the scratch stays in L2 (256 × 128 × 2 × 4 B = 256 KB), and every kernel
+reads the same widened values, so #179's bits hold per storage type. Every processor path that falls back to a
+matmul widens first (or keeps f32 for that layer). Pricing follows `kv_storage` (`kv_budget::KvLayout`); what peers
+believe of us (`kv_storage_as_advertised`, off the card F32) stays conservative until a feature bit says otherwise.
+Verify: replies scored against llama.cpp (`score_against_reference.py`) per family, a decode A/B at 1K/4K/8K behind
+`SWARMLLM_KV_F16_PROCESSOR=0`, and the conversations-per-node figure.
 
 #### #173 — A request that joins a busy worker never speculates
 `P3` · perf-local · **OPEN** — 2026-08-23 · history: archive § "Speculation inside the batched decode scheduler"
