@@ -11014,6 +11014,18 @@ A DFlash drafter (`block_drafter.gguf` beside a WHOLE model) is loaded by **`spl
 
 - **Fetched by a PIN** (stage 6, `model::huggingface::block_drafter`): `general.name` folded, architecture and width → one repo, file, size, SHA-256 (`pinned_for`), never a name search; ≤ `MOST_DRAFTER_BYTES` (2 GiB), after `metered_hold` and the disk reserve; only when NEITHER end is held (`Ends::Gone`).
 
+### A drafter file the loader does not wholly read is refused by name (gpt-oss, 2026-12-02)
+
+gpt-oss's DFlash drafter (z-lab's `gpt-oss-20b-DFlash`, the GGUF EntityDeletr converted, 598,561,600 bytes Q5_K_M)
+has no sinks and no windowed layers whatever its target has; what it needs beyond the Qwen 3 drafters is attention
+biases on q, k, v and o (added inside the projection, before the q/k norm) and its target's YaRN (factor 32 over 4,096,
+ramps 32 and 1). The loader before would have run that file wrong in silence: the biases skipped, the rotation plain.
+So a drafter file carrying a tensor the loader does not read is REFUSED by name (`block_drafter::unread_tensors`), and
+so is a rope scaling it would turn otherwise (`rope_scaling_refusal`); the YaRN table is the model layers' own
+(`split::rope::tables_for`, one builder for both). The three drafters pinned before it carry only tensors the loader
+reads (checked off the files, 12-02), so none is refused. Released in v0.3.326. gpt-oss's drafter is NOT pinned: on an 8 GB card
+it made no reply faster (a check of 8 positions 223 ms, each waking its own experts on the processor; FUTURE_WORK #428).
+
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 
 **What it replaced.** Nothing: a worker serving a split's segment sat idle between forwards, and the card's own
