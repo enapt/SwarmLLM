@@ -10185,6 +10185,24 @@ fn admit_prompt_over(
     Ok(Admitted::Recorded)
 }
 
+/// The room the siblings of `models` lend in `home`, each model counted once
+/// however many of a plan's ranges it holds (#541 (c); the 0.3.328
+/// pre-release review: two ranges inside one loaded model named it twice and
+/// a peer was told of room nobody would give back).
+fn lent_once<'a>(models: impl Iterator<Item = &'a SplitModel>, home: KvHome) -> u64 {
+    let mut seen: Vec<*const SplitModel> = Vec::new();
+    models
+        .filter(|m| {
+            let at = std::ptr::from_ref(*m);
+            !seen.contains(&at) && {
+                seen.push(at);
+                true
+            }
+        })
+        .map(|m| m.room_the_sibling_lends_in(home))
+        .fold(0, u64::saturating_add)
+}
+
 /// [`admit_prompt_over`]'s decision in ONE memory: the room there, else the
 /// refusal.
 #[allow(clippy::too_many_arguments)]
@@ -10292,10 +10310,7 @@ fn admit_prompt_in(
             // back for the pass (#541 (c), `admit_this_prompt`).
             // The lent room is not in `live` (the sibling's charge came off
             // the budget), so it is given back to the budget.
-            let lent: u64 = ranges
-                .iter()
-                .map(|(m, _)| m.room_the_sibling_lends_in(home))
-                .fold(0, u64::saturating_add);
+            let lent = lent_once(ranges.iter().map(|(m, _)| *m), home);
             let would_free = kv_store.finished_conversations_bytes_in(home, idle, request_id);
             if would_free > 0 || lent > 0 {
                 live = live.saturating_sub(would_free);
@@ -10504,6 +10519,10 @@ fn admit_prompt_up_front(
         Err(refused) => {
             // A sibling lending room gives it back and the prompt is weighed
             // again; with none left to give, the next refusal is the answer.
+            // Two of the plan's ranges inside one loaded model name it twice:
+            // its sibling lends once (the 0.3.328 pre-release review).
+            holders.sort_unstable();
+            holders.dedup();
             let lent: u64 = holders
                 .iter()
                 .filter_map(|key| models.get(key))
@@ -17933,6 +17952,57 @@ mod up_front_admission_tests {
             ask(true),
             (true, true),
             "a question: it would fit, nothing given"
+        );
+    }
+
+    /// **A sibling's lent room is counted once however many of a plan's ranges
+    /// its model holds** (#541 (c), the 0.3.328 pre-release review): two
+    /// ranges inside one loaded model named it twice, so a peer's question was
+    /// told of room nobody would give back, and an admission gave the sibling
+    /// back for a prompt it could never fit.
+    #[test]
+    fn a_siblings_lent_room_is_counted_once_however_many_ranges_its_model_holds() {
+        use crate::inference::worker_ipc::IpcAdmitPrompt;
+        let ask = |prompt_tokens: u32, in_two: bool, only_weigh: bool| {
+            let (model, _) = whole_model_beside_a_lending_sibling(1000, 2 << 20, 4096);
+            let (s, e) = (model.layer_start as u32, model.layer_end as u32);
+            assert!(e >= s + 2, "fixture: two layers to split");
+            let layer_ranges = if in_two {
+                vec![(s, s + 1), (s + 1, e)]
+            } else {
+                vec![(s, e)]
+            };
+            let admit = IpcAdmitPrompt {
+                request_id: Uuid::new_v4(),
+                model_id: crate::types::ModelId("m".into()),
+                layer_ranges,
+                prompt_tokens,
+                only_weigh,
+                weighs_for: None,
+            };
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let key = (s as usize, e as usize, 0, 1);
+            let mut models = HashMap::new();
+            models.insert(key, model);
+            let fits = admit_prompt_up_front(&mut models, &kv, &pc, &admit).is_ok();
+            (fits, models[&key].sibling_drafter_id().is_some())
+        };
+        // The shortest prompt a question refuses over the whole model, even
+        // counting the sibling's room as given back.
+        let too_long = (4096..8192)
+            .step_by(16)
+            .find(|&p| !ask(p, false, true).0)
+            .expect("fixture: some prompt does not fit");
+        assert_eq!(
+            ask(too_long, true, true),
+            (false, true),
+            "over two ranges of the one model: refused too, nothing given"
+        );
+        assert_eq!(
+            ask(too_long, true, false),
+            (false, true),
+            "admitted up front: the sibling kept, since its room would not make it fit"
         );
     }
 
