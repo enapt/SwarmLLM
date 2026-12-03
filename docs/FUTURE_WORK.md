@@ -3422,7 +3422,11 @@ section.
   reported, and the chooser and the pass take only a sibling whose weights and cache fit it (`sibling_fits_beside`,
   `sibling_card_bytes`) — an 8 GB card's 7B at 8,192 reports 654 MB, under the 0.5B's 830, so nothing is fetched
   there. Tests `a_card_wants_a_sibling_only_within_the_room_its_worker_reported`,
-  `a_sibling_for_a_card_must_fit_the_room_its_worker_reported`.
+  `a_sibling_for_a_card_must_fit_the_room_its_worker_reported`. **Residual** (pre-release review, 12-03): a want recorded while a
+  card target reported room stays for `DRAFTER_WANTED_FOR`; if that worker later reports none (or is gone),
+  `card_room_for_a_sibling` reads `None`, which `fits_the_room` takes as a processor target's "any" — a sibling that
+  no longer fits may still be fetched (≤ 2 GiB of disk; the worker refuses it at attach, `NoRoom`). Fix: a card
+  worker's zero room is `Some(0)`, not `None`, at the fetch filter only.
 - (b) ✅ **A sibling is fetched for a model served whole** (2026-12-03): `engine_drafter::beside_a_whole_model` records
   each target the processor serves whole (`ModelMgmt::siblings_wanted`, found or not), and the download pass answers
   it with `engine_drafter::sibling_to_acquire` — the model `sibling_beside` would pick were every likely one held
