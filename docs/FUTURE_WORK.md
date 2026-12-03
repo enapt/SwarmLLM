@@ -7242,6 +7242,16 @@ refused part-way, and `advance_to` never touches the starts, so a part-way failu
 its start as a room refusal does — the peak falls from five states a layer to four (one walk: three), which is
 Australia's case. (ii) trades a rerun for a flow failure on a card out-of-memory; measure it on `flow530_1201`'s rig
 (the ballast set so four states fit and five do not) before building.
+**(ii) goes further than four** (same reading): without the rollback copy nothing else holds the walk's old pair
+while `advance_to` makes the new one — the old `before_anchor` is never read by the replay (it starts from the old
+anchor), and the old anchor is not read once the new `before` exists — so each could be let go before its successor
+is made, and a layer would hold a start and the pair THROUGH a forward: three states, the claim for states ~0 (only
+the store's rows), and `FLOW_STATES_RESERVED` 5 → 3 at load (more of a part's layers on its card). Open before
+building: no tensor may be freed inside a CUDA graph capture (gotcha #1165 — `advance_to` also runs from
+`stage_flowing_level`); what else reads `can_rewind_to(begun.at)` (a re-sent forward?); and the price — the rollback
+is the cuda pool's rerun after a refused allocation, common on a tight card (#367 (d)), so each such refusal would
+fail the flow to its rounds instead. Build behind an A/B (`SWARMLLM_FLOW_ROLLBACK=keep`), measure replies, refusals
+and the far card's in-use on the rig, then on Australia.
 
 **Live check (12-01 15:36-16:06Z, `~/swarmllm-gate/split27g_1201/`, main's CUDA build here, Australia on v0.3.323,
 the same forced route):** the cut fires as built. In both arms, C (defaults) and D (block drafter off), Australia
