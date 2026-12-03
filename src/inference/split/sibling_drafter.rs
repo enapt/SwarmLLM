@@ -80,6 +80,13 @@ impl SplitModel {
             && self.block_drafter.is_none()
     }
 
+    /// What the attached sibling drafter takes of the machine's memory — its
+    /// weights and its cache's charge — reported to the daemon, which folds it
+    /// into the worker's RAM charge (`WorkerMsg::CardBeside`).
+    pub(crate) fn guessers_machine_bytes(&self) -> u64 {
+        self.sibling_drafter.as_ref().map_or(0, |s| s.takes)
+    }
+
     /// The model the attached sibling drafter is, if one is.
     pub(crate) fn sibling_drafter_id(&self) -> Option<&ModelId> {
         self.sibling_drafter.as_ref().map(|s| &s.model_id)

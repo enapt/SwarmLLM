@@ -11049,6 +11049,10 @@ threads spin before they sleep (vendored `rayon-core`) and take cores the check 
   budget, only while one conversation of the target still fits — and its weights are weighed BEFORE it is read in
   (`room_for_a_sibling_drafter`).
 - Its cache is a store of its own, renewed each reply (`SiblingDrafter::start_a_reply`).
+- The pool charges it: the worker reports its bytes (`WorkerMsg::CardBeside::machine_guessers_bytes`) and
+  `ModelProcessPool::charge_what_its_guessers_hold` folds them into the processor worker's `ram_reserved_mb` — the
+  budget's owner sees it (`arch-worker-memory.md` § "A budget is charged by whatever owns the resource"), where the
+  worker's conversation grant alone left its headroom counted free by a later admission.
 - A failure stops it for the reply and never fails one.
 
 **Measured** on this laptop's processor (Ryzen 7 5800H, release build of the lib test

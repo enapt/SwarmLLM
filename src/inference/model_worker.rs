@@ -491,7 +491,7 @@ pub async fn run_worker(
         std::env::var_os(crate::inference::worker_ipc::DAEMON_READS_CARD_BESIDE).as_deref(),
     );
     // The `WorkerMsg::CardBeside` figures last sent (`None` = never sent).
-    let mut card_beside_sent: Option<(u64, u64)> = None;
+    let mut card_beside_sent: Option<(u64, u64, u64)> = None;
     // The `WorkerMsg::ContextFits` figure last sent (`None` = never sent), the
     // loaded ranges it was read for, and when.
     let mut context_fits_sent: Option<Option<u32>> = None;
@@ -758,6 +758,7 @@ pub async fn run_worker(
                     let msg = WorkerMsg::CardBeside {
                         guessers_bytes: beside.0,
                         lends_head_bytes: beside.1,
+                        machine_guessers_bytes: beside.2,
                     };
                     match send_worker(&mut writer, &msg, &[]).await {
                         Ok(()) => card_beside_sent = Some(beside),
@@ -959,10 +960,14 @@ fn give_back_what_the_load_freed(device: &candle_core::Device) {
 /// a later range ending the model would borrow — the one
 /// `split::OutputHeadLent::of` lends, held by a single-rank range
 /// (`SplitModel::output_head_card_bytes`).
-fn card_beside(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> (u64, u64) {
+fn card_beside(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> (u64, u64, u64) {
     let guessers = models
         .values()
         .map(SplitModel::guessers_card_bytes)
+        .fold(0, u64::saturating_add);
+    let machine = models
+        .values()
+        .map(SplitModel::guessers_machine_bytes)
         .fold(0, u64::saturating_add);
     let lends = models
         .iter()
@@ -970,7 +975,7 @@ fn card_beside(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> (u
         .map(|(_, m)| m.output_head_card_bytes())
         .max()
         .unwrap_or(0);
-    (guessers, lends)
+    (guessers, lends, machine)
 }
 
 fn hand_back_idle_card_memory(models: &HashMap<(usize, usize, usize, usize), SplitModel>) {

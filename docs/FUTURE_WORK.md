@@ -3411,12 +3411,12 @@ section.
   attach line (`sibling drafter (#541)`: `mb`, `budget_mb`, `one_conversation_mb`, `attached`) says which.
 - (d) **The Mac and ARM processors**: measured on x86 only; the guess is the drafter's own decode step, so it
   goes wherever the target's does (`neon.rs` paths), but the ratio of a check to a step there is unmeasured.
-- (e) **The pool does not charge the sibling**: its weights come off the worker's conversation budget (the grant's
-  uncommitted headroom), so `ModelProcessPool`'s committed figure leaves them out and a later admission may count
-  that room free — over by the sibling (0.4-1.3 GB). The worker's own conversations still shrink to the machine's
-  free memory at use (`budget_reconciled_with_device`), so nothing swaps, but the budget's owner should see it
-  (`arch-worker-memory.md` § "A budget is charged by whatever owns the resource"): the daemon chose the sibling and
-  knows its size — reserve it with the target's placement.
+- (e) ✅ **The pool charges the sibling** (2026-12-03): the worker reports what its guessers keep in the machine's
+  memory beside its ranges (`WorkerMsg::CardBeside::machine_guessers_bytes`, `SplitModel::guessers_machine_bytes`),
+  and `ModelProcessPool::charge_what_its_guessers_hold` folds it into a processor worker's `ram_reserved_mb` and
+  `charged_mb` as it folds a card worker's guessers into `vram_reserved_mb` — once, and back out when the sibling
+  goes. Before, it came out of the worker's conversation grant alone, whose headroom a later admission also counted
+  free. Test `a_workers_charge_counts_what_its_guessers_keep_on_the_card` (red without it).
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)

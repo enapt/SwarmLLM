@@ -376,9 +376,18 @@ pub enum WorkerMsg {
     ///
     /// ⚠ Sent only when the daemon said it reads it
     /// ([`DAEMON_READS_CARD_BESIDE`]) — see `CardAllocationProbe`.
+    ///
+    /// `machine_guessers_bytes`: what the held models' guessers keep in the
+    /// machine's memory beyond the worker's charge — a sibling drafter beside a
+    /// whole model on the processor (#541) — folded into a processor worker's
+    /// RAM charge the same way. Prior art: vLLM's `determine_available_memory`
+    /// profiles a worker after everything it loads, a draft model in the same
+    /// worker included, so the drafter is in the instance's own figure.
     CardBeside {
         guessers_bytes: u64,
         lends_head_bytes: u64,
+        #[serde(default)]
+        machine_guessers_bytes: u64,
     },
     /// Error for a specific request.
     ///
@@ -1678,6 +1687,7 @@ mod tests {
             WorkerMsg::CardBeside {
                 guessers_bytes: 994 << 20,
                 lends_head_bytes: 994 << 20,
+                machine_guessers_bytes: 644 << 20,
             },
             WorkerMsg::Drafted {
                 request_id: Uuid::nil(),

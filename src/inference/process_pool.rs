@@ -2182,13 +2182,16 @@ async fn reader_actor(
                 if let WorkerMsg::CardBeside {
                     guessers_bytes,
                     lends_head_bytes,
+                    machine_guessers_bytes,
                 } = msg
                 {
                     card_beside.note_report(guessers_bytes, lends_head_bytes);
+                    card_beside.note_machine(machine_guessers_bytes);
                     tracing::debug!(
                         model = %model_id,
                         guessers_mb = guessers_bytes >> 20,
                         lends_head_mb = lends_head_bytes >> 20,
+                        machine_guessers_mb = machine_guessers_bytes >> 20,
                         "DIAG: what the worker's guessers keep on the card"
                     );
                     continue;
@@ -4006,6 +4009,11 @@ pub(crate) struct CardBeside {
     reported_mb: AtomicU64,
     lends_head_mb: AtomicU64,
     charged_mb: AtomicU64,
+    /// What its guessers keep in the MACHINE's memory — a sibling drafter
+    /// beside a whole model on the processor (#541) — as reported, and as
+    /// folded into a processor worker's RAM charge.
+    machine_reported_mb: AtomicU64,
+    machine_charged_mb: AtomicU64,
 }
 
 impl CardBeside {
@@ -4016,6 +4024,13 @@ impl CardBeside {
         // Rounded down: a growth is never priced below what it loads.
         self.lends_head_mb
             .store(lends_head_bytes / MIB, Ordering::Release);
+    }
+
+    fn note_machine(&self, machine_guessers_bytes: u64) {
+        self.machine_reported_mb.store(
+            machine_guessers_bytes.div_ceil(1024 * 1024),
+            Ordering::Release,
+        );
     }
 
     /// The card-held output head the worker lends, MB.
@@ -9098,13 +9113,14 @@ impl ModelProcessPool {
         }
     }
 
-    /// Fold what `handle`'s guessers keep on the card ([`CardBeside`], as the
-    /// worker last reported it) into its charge: the worker's `charged_mb` and
-    /// the model's `vram_reserved_mb` move by the difference from what was
-    /// folded in before. A card worker only — a processor worker's guessers
-    /// sit in machine memory its RAM charge already grants as conversation
-    /// room (`record_cpu_kv_budget`). The caller holds `spawn_lock`, the lock
-    /// every other change to a live worker's charge runs under.
+    /// Fold what `handle`'s guessers keep beyond its ranges ([`CardBeside`],
+    /// as the worker last reported it) into its charge: the worker's
+    /// `charged_mb` and the model's reservation move by the difference from
+    /// what was folded in before — on a card worker what they keep on the card
+    /// into `vram_reserved_mb`, on a processor worker what they keep in the
+    /// machine's memory (a sibling drafter, #541) into `ram_reserved_mb`. The
+    /// caller holds `spawn_lock`, the lock every other change to a live
+    /// worker's charge runs under.
     ///
     /// Without it the ledger's figure for a worker was its ranges alone:
     /// Qwen3.8-27B's first range here kept the 994 MB output head for its guess
@@ -9115,7 +9131,10 @@ impl ModelProcessPool {
     /// committed is the card's free memory less the reserve); what changes is
     /// that no reader takes our own memory for someone else's, and that under
     /// the owner's card cap (`max_gpu_vram_mb`, `min(cap, usable)`) our
-    /// guessers count against it. A/B `SWARMLLM_CHARGE_GUESSERS=0`.
+    /// guessers count against it. On the processor a sibling (0.4-1.3 GB) came
+    /// out of the worker's conversation grant alone — the grant's uncommitted
+    /// headroom, which a later admission also counted free. A/B
+    /// `SWARMLLM_CHARGE_GUESSERS=0`.
     ///
     /// Prior art: vLLM's `determine_available_memory` profiles what its OWN
     /// instance holds after the load (a `MemorySnapshot` baseline before it),
@@ -9128,25 +9147,37 @@ impl ModelProcessPool {
                 .workers
                 .get(model_id)
                 .is_some_and(|w| Arc::ptr_eq(w.value(), handle));
-        if !live
-            || !handle.holds_gpu_memory()
-            || std::env::var("SWARMLLM_CHARGE_GUESSERS").as_deref() == Ok("0")
-        {
+        if !live || std::env::var("SWARMLLM_CHARGE_GUESSERS").as_deref() == Ok("0") {
             return;
         }
         let beside = &handle.card_beside;
-        let reported = beside.reported_mb.load(Ordering::Acquire);
-        let was = beside.charged_mb.swap(reported, Ordering::AcqRel);
+        let on_card = handle.holds_gpu_memory();
+        let (reported, charged) = if on_card {
+            (&beside.reported_mb, &beside.charged_mb)
+        } else {
+            (&beside.machine_reported_mb, &beside.machine_charged_mb)
+        };
+        let reported = reported.load(Ordering::Acquire);
+        let was = charged.swap(reported, Ordering::AcqRel);
         if reported == was {
             return;
         }
+        let reserved = if on_card {
+            &self.vram_reserved_mb
+        } else {
+            &self.ram_reserved_mb
+        };
         if reported > was {
             let more = reported - was;
-            add_reserved(&self.vram_reserved_mb, model_id, more);
+            add_reserved(reserved, model_id, more);
             handle.charged_mb.fetch_add(more, Ordering::AcqRel);
         } else {
             let less = was - reported;
-            self.release_vram_charge(model_id, less);
+            if on_card {
+                self.release_vram_charge(model_id, less);
+            } else {
+                self.release_ram_charge(model_id, less);
+            }
             // Under `spawn_lock`, where every other writer of it runs.
             let current = handle.charged_mb.load(Ordering::Acquire);
             handle
@@ -9155,10 +9186,11 @@ impl ModelProcessPool {
         }
         tracing::info!(
             model = %model_id,
+            on_card,
             guessers_mb = reported,
             was_mb = was,
             worker_charged_mb = handle.charged_mb.load(Ordering::Acquire),
-            "DIAG: the worker's charge now counts what its guessers keep on the card (#481 (5))"
+            "DIAG: the worker's charge now counts what its guessers keep beside its ranges (#481 (5), #541)"
         );
     }
 
@@ -9168,7 +9200,7 @@ impl ModelProcessPool {
     /// and only where `spawn_lock` is free: it is held for a whole load, and a
     /// tick that waited for one would stall the unloads behind it; the next
     /// tick folds what this one skipped.
-    pub fn charge_what_guessers_hold_on_every_card(&self) {
+    pub fn charge_what_guessers_hold_on_every_worker(&self) {
         let Ok(_guard) = self.spawn_lock.try_lock() else {
             return;
         };
@@ -23429,8 +23461,9 @@ mod tests {
     /// reported, once, and leaves it when they go (#481 (5)), so the ledger
     /// never reads our own memory as another program's. Qwen3.8-27B's first
     /// range kept a 994 MB head beside a 4,732 MB charge (2026-11-19). A
-    /// processor worker's report moves no card charge, nor does a worker no
-    /// longer its model's live one.
+    /// processor worker's report moves no card charge — its sibling drafter
+    /// joins its RAM charge instead (#541) — and a worker no longer its
+    /// model's live one is not charged.
     #[tokio::test]
     async fn a_workers_charge_counts_what_its_guessers_keep_on_the_card() {
         const MIB: u64 = 1024 * 1024;
@@ -23441,23 +23474,36 @@ mod tests {
         add_reserved(&p.vram_reserved_mb, &model, 4_732);
         p.workers.insert(model.clone(), h.clone());
         h.card_beside.note_report(994 * MIB, 994 * MIB);
-        p.charge_what_guessers_hold_on_every_card();
+        p.charge_what_guessers_hold_on_every_worker();
         assert_eq!(p.vram_committed_mb(), 4_732 + 994);
         assert_eq!(h.charged_mb.load(Ordering::Acquire), 4_732 + 994);
         assert_eq!(h.card_beside.lends_head_mb(), 994);
-        p.charge_what_guessers_hold_on_every_card();
+        p.charge_what_guessers_hold_on_every_worker();
         assert_eq!(p.vram_committed_mb(), 4_732 + 994, "folded once");
         h.card_beside.note_report(227 * MIB, 0);
-        p.charge_what_guessers_hold_on_every_card();
+        p.charge_what_guessers_hold_on_every_worker();
         assert_eq!(p.vram_committed_mb(), 4_732 + 227);
         assert_eq!(h.charged_mb.load(Ordering::Acquire), 4_732 + 227);
-        // A processor worker's guessers sit in memory its RAM charge grants.
+        // A processor worker's card figure moves no card charge; what its
+        // guessers keep in the machine's memory (a sibling, #541) joins its
+        // RAM charge, once, and leaves it when the sibling goes.
         let c = fake_worker_handle_on(false, Some(CpuReason::Configured), true).await;
-        p.workers
-            .insert(ModelId("on-the-processor".into()), c.clone());
+        let on_cpu = ModelId("on-the-processor".into());
+        c.charged_mb.store(9_000, Ordering::Release);
+        add_reserved(&p.ram_reserved_mb, &on_cpu, 9_000);
+        p.workers.insert(on_cpu.clone(), c.clone());
         c.card_beside.note_report(500 * MIB, 0);
-        p.charge_what_guessers_hold_on_every_card();
+        c.card_beside.note_machine(644 * MIB);
+        p.charge_what_guessers_hold_on_every_worker();
         assert_eq!(p.vram_committed_mb(), 4_732 + 227);
+        assert_eq!(p.ram_committed_mb(), 9_000 + 644);
+        assert_eq!(c.charged_mb.load(Ordering::Acquire), 9_000 + 644);
+        p.charge_what_guessers_hold_on_every_worker();
+        assert_eq!(p.ram_committed_mb(), 9_000 + 644, "folded once");
+        c.card_beside.note_machine(0);
+        p.charge_what_guessers_hold_on_every_worker();
+        assert_eq!(p.ram_committed_mb(), 9_000);
+        assert_eq!(c.charged_mb.load(Ordering::Acquire), 9_000);
         // A worker replaced under its model is not the one charged.
         let replaced = fake_worker_handle_on(false, None, false).await;
         replaced.card_beside.note_report(800 * MIB, 0);
@@ -23497,6 +23543,7 @@ mod tests {
             &WorkerMsg::CardBeside {
                 guessers_bytes: 994 << 20,
                 lends_head_bytes: (994 << 20) + 5,
+                machine_guessers_bytes: 0,
             },
             &[],
         )
@@ -23620,6 +23667,7 @@ mod tests {
         let marker = WorkerMsg::CardBeside {
             guessers_bytes: 7 << 20,
             lends_head_bytes: 0,
+            machine_guessers_bytes: 0,
         };
         send_worker(&mut worker_end, &marker, &[])
             .await
