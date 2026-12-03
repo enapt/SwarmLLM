@@ -61,6 +61,15 @@ The `flap` scenario runs each policy four ways, for the two fixes of the loop:
             window's maximum, #876);
   and both, and neither.
 
+The `region` policy (docs/plans/regional_chains.md § 5 step 2) and its baseline `506` (today's card
+ranges) run on a LAYER grid with their own cases: `fleet1202` (the five machines of § 2),
+`fleet1202x` (plus the other two peers of peers_2252.json) and a SYNTHETIC `metro` (18 machines in
+3 metro areas, defined in `metro_case`; NOT the 60-machine `metro` of the part policies above):
+  python3 examples/placement_sim.py --policy region,506 --scenario fleet1202,fleet1202x,metro --seeds 3
+Variants: 506 | region (30 min grace, 24 h hold, quiet coordinates) | region-noise (each pair's
+round trip x U[0.8,1.7] every measurement round) | region-bare (no grace, no hold: the loop is
+visible) | region-nofloor (without the per-country last-copy floor).  `--selftest` prints § 2's C2.
+
 Usage:  python3 examples/placement_sim.py [--scenario city,fleet,lonely,line,metro,flap]
             [--policy none,greedy,greedy+inflight,carrier,carrier+inflight,plan,plan+groups]
             [--seeds N] [--radius MS]
@@ -69,6 +78,7 @@ A scenario takes seconds per policy and seed; `metro` (60 machines) ~15-35 s.
 
 import argparse
 import hashlib
+import itertools
 import math
 import random
 import statistics
@@ -614,13 +624,866 @@ def scenario(name, policy, seed, **kw):
     return sim.run(48 * 60)
 
 
+# ===========================================================================
+# The `region` policy: docs/plans/regional_chains.md § 5 step 2.
+#
+# Two policies, run on a LAYER grid (not the part grid above: a region's cap is 2/3 of the layers):
+#   506     today's card ranges (#506): one global staggered cover, `copies` runs a layer, no
+#           distance term, a peer's holdings dropped the moment it disconnects, no hold.
+#   region  regional_chains.md § 1: regions formed per model by capacity (complete linkage on the
+#           PREDICTED round trip, reach 200 ms), one contiguous chain a region planned with the
+#           chain planner (priced as a ring the head leads; no segment past 2/3 of the layers that
+#           its machine does not already hold; spread wins a near tie), a peer's holdings counting
+#           30 min after it leaves, a named part kept 24 h; card ranges stand down while a Region
+#           chain is planned and run regionally (target 1) where none is.
+# ===========================================================================
+REF_GB_LAYER = 0.3875  # qwen3-30b-a3b Q4_K_M: 18.6 GB / 48 layers; the speeds in the doc are for it
+# (name, layers, GB a layer). Layers and sizes are the usual Q4_K_M figures, an ASSUMPTION for the
+# 14B and the 70B; the 30B is the design's.
+REGION_MODELS = [("qwen3-14b", 40, 0.225), ("qwen3-30b-a3b", 48, 0.3875), ("llama-3.3-70b", 80, 0.53)]
+REGION_REACH_MS = 200.0
+NEAR_TIE = 1.0 / 16  # "chains priced within 1/16 of the cheapest" (regional_chains.md § 1 (c))
+EXTRA_SEGMENTS = 1  # near_chain.rs EXTRA_SEGMENTS
+MOST_MACHINES = 6  # the real planner takes 10; 6 keeps the exact search affordable in Python
+NEAR_GRACE_MIN = 30
+NAMED_PART_HOLD_MIN = 24 * 60
+MOVE_AT_MOST = (3, 4)  # near_chain.rs worth_moving
+INF = 1e18
+
+
+def _np():
+    import numpy as np
+    return np
+
+
+class HW:
+    """One machine of a regional case. Speeds are microseconds a layer of the 30B and scale with
+    the model's bytes a layer."""
+
+    def __init__(self, name, country, mem_gb, card_gb, card_us, proc_us, holds30=()):
+        self.name, self.country = name, country
+        self.mem_gb, self.card_gb, self.card_us, self.proc_us = mem_gb, card_gb, card_us, proc_us
+        self.holds30 = [x for (a, b) in holds30 for x in range(a, b)]
+
+
+class Case:
+    def __init__(self, name, hw, pred, truth, flaps=(), random_holds=False):
+        self.name, self.hw, self.pred, self.truth = name, hw, pred, truth
+        self.flaps = flaps  # (machine index, start min, every min, down min)
+        self.random_holds = random_holds
+
+
+def _matrix(names, pairs):
+    np = _np()
+    n = len(names)
+    ix = {m: i for i, m in enumerate(names)}
+    pred, truth = np.zeros((n, n)), np.zeros((n, n))
+    for (a, b), (p, t) in pairs.items():
+        for (x, y) in ((ix[a], ix[b]), (ix[b], ix[a])):
+            pred[x, y], truth[x, y] = p, t
+    return pred, truth
+
+
+def fleet_case(extended):
+    """The 12-02 fleet. The five machines of regional_chains.md § 2 (ceilings 33/10/48/30/27 and
+    the card widths 16/-/24 for the 30B come out of `mem_gb`/`card_gb` at 0.3875 GB a layer), with
+    the holdings of FUTURE_WORK #170/#540. `extended` adds the two other peers of peers_2252.json
+    (IT, DE); their hardware is NOT in that file, so 8 GB of processor at 1500 us a layer is an
+    ASSUMPTION.
+
+    Round trips are the laptop's own reading of peers_2252.json (predicted / measured minimum).
+    Pairs the laptop cannot read are ASSUMED: AU<->EU ~290-300 (the doc: AU<->BE ~290), EU<->EU
+    15-25, the LAN box 1 ms from the laptop."""
+    hw = [HW("laptop", "TH", 12.9, 6.3, 162, 1589, [(27, 32), (40, 44)]),
+          HW("lan", "TH", 3.9, 0, 0, 1818, [(38, 42)]),
+          HW("au", "AU", 18.7, 9.4, 201, 1374, [(0, 27), (32, 38), (40, 45), (47, 48)]),
+          HW("be", "BE", 11.7, 0, 0, 1285, [(0, 48)]),
+          HW("fr", "FR", 10.5, 0, 0, 1141, [(47, 48)])]
+    laptop = {"lan": (3.5, 1.0), "au": (145.5, 126.0), "be": (200.9, 197.0), "fr": (275.4, 315.0)}
+    pairs = {("au", "be"): (290, 290), ("au", "fr"): (300, 300), ("be", "fr"): (20, 20)}
+    if extended:
+        hw += [HW("it", "IT", 8.0, 0, 0, 1500), HW("de", "DE", 8.0, 0, 0, 1500)]
+        laptop.update({"it": (242.5, 200.0), "de": (220.3, 222.0)})
+        pairs.update({("au", "it"): (290, 290), ("au", "de"): (295, 295), ("be", "it"): (25, 25),
+                      ("be", "de"): (15, 15), ("fr", "it"): (25, 25), ("fr", "de"): (20, 20),
+                      ("it", "de"): (20, 20)})
+    for m, (p, t) in laptop.items():
+        pairs[("laptop", m)] = (p, t)
+        if m != "lan":
+            pairs[("lan", m)] = (p + 1, t + 1)  # the LAN box sits 1 ms from the laptop
+    names = [h.name for h in hw]
+    pred, truth = _matrix(names, pairs)
+    return Case("fleet1202x" if extended else "fleet1202", hw, pred, truth,
+                flaps=((1, 60, 180, 15),))  # the LAN box drops 15 min every 3 h, as `flap`
+
+
+def metro_case(seed):
+    """SYNTHETIC `metro` (defined here, not read off any fleet): 18 machines in 3 metro areas of 6,
+    every machine within a few ms of its area-mates (one-way positions within +-1.5 ms, 1-4 ms of
+    access each: area round trips about 6-16 ms). Area 0 and area 1 are 55 ms apart one-way (round
+    trips ~110-125 ms, inside the 200 ms reach, like TH-AU); area 2 is ~130 ms away (RTT > 260,
+    outside it). Per area the six machines have 10/8/6/6/4/3 GB to run a model with, the first two
+    on a card of half that; card 200 us a layer, processor 1400 (the 30B's, scaled by bytes).
+    Each starts with 0-3 random layers of each model. One machine of area 0 drops 15 min every 3 h."""
+    rng = random.Random(seed)
+    hw, pos, acc = [], [], []
+    for a, (cx, cy) in enumerate([(0.0, 0.0), (55.0, 0.0), (30.0, 130.0)]):
+        for k, mem in enumerate([10, 8, 6, 6, 4, 3]):
+            card = mem / 2 if k < 2 else 0
+            hw.append(HW(f"m{a}{k}", f"M{a}", float(mem), float(card), 200 if card else 0,
+                         1400 + 30 * k))
+            pos.append((cx + rng.uniform(-1.5, 1.5), cy + rng.uniform(-1.5, 1.5)))
+            acc.append(rng.uniform(1, 4))
+    np = _np()
+    n = len(hw)
+    m = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                m[i, j] = 2 * math.dist(pos[i], pos[j]) + acc[i] + acc[j]
+    return Case("metro", hw, m, m.copy(), flaps=((3, 60, 180, 15),), random_holds=True)
+
+
+# ---- the chain planner ------------------------------------------------------
+class Chain:
+    def __init__(self, segs, price_cs, proc_layers, slowest_cs, fetch):
+        self.segs = segs  # [(machine index, a, b)]
+        self.price_cs = price_cs  # centi-milliseconds a token
+        self.proc_layers, self.slowest_cs, self.fetch = proc_layers, slowest_cs, fetch
+        self.maxseg = max(b - a for (_, a, b) in segs)
+
+    @property
+    def price_ms(self):
+        return self.price_cs / 100.0
+
+    def key(self):
+        return tuple(self.segs)
+
+
+def worth_moving(held, best):
+    """near_chain.rs worth_moving: onto cards, cheaper, and the slowest machine at most 3/4 as slow."""
+    return (best.proc_layers < held.proc_layers and best.price_cs < held.price_cs
+            and best.slowest_cs * MOVE_AT_MOST[1] <= held.slowest_cs * MOVE_AT_MOST[0])
+
+
+def best_chain(L, capL, mach, hop_s, allow_fetch, sizes, cap_rule=True, tie=NEAR_TIE):
+    """Ring-priced chain over `mach` = [(id, ceiling, card layers, card_us, proc_us, view, fetchable)].
+    hop_s(i, j) = one-way hop between machines in S units. S = centi-ms * 256 + parts to fetch, so a
+    plain minimum is 'cheapest, then fetches least'. Rule (c) of § 1: of the chains priced within
+    `tie` of the cheapest, the shortest longest segment (binary search on a ceiling M for a
+    segment), then the least fetch. Returns a Chain or None. APPROXIMATION: rule (c)'s last step
+    takes the least fetch among each tuple's cheapest boundaries, not among every boundary set
+    within the tolerance."""
+    np = _np()
+    n = len(mach)
+    if n == 0:
+        return None
+    a_ = np.arange(L + 1)[:, None]
+    b_ = np.arange(L + 1)[None, :]
+    width = b_ - a_
+    Cs, comp_cs = [], []
+    for (_, c, kc, cu, pu, view, fetchable) in mach:
+        pm = np.concatenate([[0], np.cumsum([0 if x in view else 1 for x in range(L)])])
+        miss = pm[b_] - pm[a_]
+        s = np.clip(width, 0, None)
+        comp = np.rint((np.minimum(s, kc) * cu + np.maximum(s - kc, 0) * pu) / 1000.0 * 100)
+        ok = (width >= 1) & (width <= c)
+        if allow_fetch and fetchable:
+            ok &= (miss == 0) | ((width <= capL) if cap_rule else True)
+        else:
+            ok &= miss == 0
+        Cs.append(np.where(ok, comp * 256 + miss, INF))
+        comp_cs.append(comp)
+    hops = [[hop_s(mach[i][0], mach[j][0]) for j in range(n)] for i in range(n)]
+    caps = sorted((m[1] for m in mach), reverse=True)
+    useful = [k for k in range(n) if (Cs[k] < INF / 2).any()]  # one that can take no segment is no use
+    tuples = []
+    for k in sizes:
+        if k <= len(useful):
+            tuples += list(itertools.permutations(useful, k))
+    if not tuples:
+        return None
+    ar = np.arange(L + 1)
+
+    def run(order, Pm, path=False):
+        dp = np.full(L + 1, INF)
+        dp[0] = 0.0
+        bps = []
+        for j, m in enumerate(order):
+            if j:
+                dp = dp + hops[order[j - 1]][m]
+            M = dp[:, None] + Cs[m] + Pm
+            if path:
+                arg = M.argmin(0)
+                bps.append(arg)
+                dp = M[arg, ar]
+            else:
+                dp = M.min(0)
+        tot = dp[L] + (hops[order[-1]][order[0]] if len(order) > 1 else 0.0)
+        return tot, bps
+
+    zero = np.zeros((L + 1, L + 1))
+
+    sizeset = set(sizes)
+    maxk = max(sizes)
+
+    def best_for(Mlim):
+        """Every ordered tuple of `sizes` machines, by depth-first search so a prefix's DP is shared."""
+        Pm = zero if Mlim >= L else np.where(width <= Mlim, 0.0, INF)
+        out = []
+        start = np.full(L + 1, INF)
+        start[0] = 0.0
+
+        def dfs(order, dp):
+            if len(order) in sizeset:
+                tot = dp[L] + (hops[order[-1]][order[0]] if len(order) > 1 else 0.0)
+                if tot < INF / 2:
+                    out.append((tot, tuple(order)))
+            if len(order) >= maxk:
+                return
+            for m in useful:
+                if m in order:
+                    continue
+                d = dp + hops[order[-1]][m] if order else dp
+                nd = (d[:, None] + Cs[m] + Pm).min(0)
+                if nd.min() < INF / 2:
+                    dfs(order + [m], nd)
+
+        dfs([], start)
+        return out
+
+    full = best_for(L)
+    if not full:
+        return None
+    cheapest = min(t for t, _ in full) // 256
+    budget = math.floor(cheapest * (1 + tie))
+    if cap_rule:
+        lo, hi = max(1, -(-L // max(len(o) for o in tuples))), L
+        while lo < hi:
+            mid = (lo + hi) // 2
+            res = best_for(mid)
+            if res and min(t for t, _ in res) // 256 <= budget:
+                hi = mid
+            else:
+                lo = mid + 1
+        Mstar = lo
+    else:
+        Mstar = L
+    res = [(t, o) for (t, o) in best_for(Mstar) if t // 256 <= budget]
+    res.sort(key=lambda r: (r[0] % 256, r[0] // 256, r[1]))
+    tot, order = res[0]
+    Pm = zero if Mstar >= L else np.where(width <= Mstar, 0.0, INF)
+    _, bps = run(order, Pm, path=True)
+    segs, pos = [], L
+    for j in range(len(order) - 1, -1, -1):
+        a = int(bps[j][pos])
+        segs.append((mach[order[j]][0], a, pos))
+        pos = a
+    segs.reverse()
+    proc, slow, fetch = 0, 0, 0
+    for (i, a, b) in segs:
+        m = next(x for x in mach if x[0] == i)
+        s = b - a
+        proc += max(0, s - m[2])
+        slow = max(slow, int(round((min(s, m[2]) * m[3] + max(s - m[2], 0) * m[4]) / 1000.0 * 100)))
+        fetch += sum(1 for x in range(a, b) if x not in m[5])
+    return Chain(segs, int(tot // 256), proc, slow, fetch)
+
+
+# ---- today's card ranges (#506) ---------------------------------------------
+def longest_run(held, width, L):
+    """The longest contiguous run `held` has, at most `width` layers (its first `width` where longer)."""
+    best, x = None, 0
+    while x < L:
+        if x in held:
+            e = x
+            while e < L and e in held:
+                e += 1
+            e2 = min(e, x + width)
+            if best is None or e2 - x > best[1] - best[0]:
+                best = (x, e2)
+            x = e
+        else:
+            x += 1
+    return best
+
+
+def cr_plan(idxs, L, copies, card_w, proc_w, view, order):
+    """card_ranges.rs plan_card_ranges, reduced: settled cards (a held run of at least half their
+    width) first, the shortest first; the other cards in rendezvous order take the window of their
+    width whose layers are on fewest cards (most layers on none, then on one, ...), unplanned if it
+    lifts none below `copies`; then the processors, over the layers still short, the window
+    trimmed to the layers it lifts or holds. Returns {machine: (a, b)}."""
+    cnt = [0] * L
+    plan = {}
+
+    def window(i, w, trim):
+        w = min(w, L)
+        best = None
+        for s in range(0, L - w + 1):
+            lay = range(s, s + w)
+            key = tuple(-sum(1 for x in lay if cnt[x] == k) for k in range(copies))
+            key += (-sum(1 for x in lay if x in view[i]), s)
+            if best is None or key < best[0]:
+                best = (key, s)
+        s = best[1]
+        lifted = [x for x in range(s, s + w) if cnt[x] < copies]
+        if not lifted:
+            return None
+        if trim:
+            keep = [x for x in range(s, s + w) if cnt[x] < copies or x in view[i]]
+            return (min(keep), max(keep) + 1)
+        return (s, s + w)
+
+    cards = [i for i in idxs if card_w[i] > 0]
+    procs = [i for i in idxs if card_w[i] == 0 and proc_w[i] > 0]
+
+    def settle(i, w):
+        """A held run of at least half the width: the window of that width laid over it."""
+        run = longest_run(view[i], w, L)
+        if run and (run[1] - run[0]) * 2 >= w:
+            s = min(run[0], L - min(w, L))
+            return run, (s, s + min(w, L))
+        return None, None
+
+    def mark(i, w):
+        plan[i] = w
+        for x in range(*w):
+            cnt[x] += 1
+
+    settled, others = [], []
+    for i in cards:
+        run, win = settle(i, card_w[i])
+        if run:
+            settled.append((run[1] - run[0], -order(i), i, win))
+        else:
+            others.append(i)
+    for (_, _, i, win) in sorted(settled):
+        mark(i, win)
+    for i in sorted(others, key=order, reverse=True):
+        w = window(i, card_w[i], False)
+        if w:
+            mark(i, w)
+    # processors: a settled one's held run first, then the rest over the layers still short
+    psettled, pothers = [], []
+    for i in procs:
+        run, win = settle(i, proc_w[i])
+        if run:
+            psettled.append((run[1] - run[0], -order(i), i, win))
+        else:
+            pothers.append(i)
+    for (_, _, i, win) in sorted(psettled):
+        keep = [x for x in range(*win) if cnt[x] < copies or x in view[i]]
+        if keep and any(cnt[x] < copies for x in range(*win)):
+            mark(i, (min(keep), max(keep) + 1))
+    for i in sorted(pothers, key=order, reverse=True):
+        w = window(i, proc_w[i], True)
+        if w:
+            mark(i, w)
+    return plan
+
+
+# ---- regions ----------------------------------------------------------------
+def region_groups(ids, L, capL, ceil, kcard, R, reach, order):
+    """regional_chains.md § 1 `region_of`: every machine a group; a group merges with its nearest
+    group (complete linkage on `R`, at most `reach`) while it cannot run the model as a chain of
+    two or more machines none past 2/3 of the layers, or while its cards cannot cover L and the
+    group it merges with adds a card. Deterministic in rendezvous order."""
+    groups = [[i] for i in sorted(ids, key=order, reverse=True)]
+
+    def feasible(g):
+        return len(g) >= 2 and sum(min(ceil[i], capL) for i in g) >= L
+
+    def ncards(g):
+        return sum(kcard[i] for i in g)
+
+    def link(g, h):
+        return max(R[i, j] for i in g for j in h)
+
+    while True:
+        for g in groups:
+            cand = [h for h in groups if h is not g and link(g, h) <= reach]
+            if not feasible(g):
+                pass
+            elif ncards(g) < L:
+                cand = [h for h in cand if ncards(h) > 0]
+            else:
+                continue
+            if not cand:
+                continue
+            h = min(cand, key=lambda h: (link(g, h), -max(order(i) for i in h)))
+            groups.remove(h)
+            g.extend(h)
+            g.sort(key=order, reverse=True)
+            groups.sort(key=lambda g: -max(order(i) for i in g))
+            break
+        else:
+            return groups
+
+
+# ---- the run ----------------------------------------------------------------
+class RunModel:
+    def __init__(self, case, model, policy, seed, grace=0, hold=0, noise=False, noise_round=5,
+                 hours=48, reach=REGION_REACH_MS, floor=True, copies=None):
+        np = _np()
+        self.case, self.policy, self.seed = case, policy, seed
+        self.name, self.L, self.gbl = model
+        self.hw = case.hw
+        N = self.N = len(self.hw)
+        self.grace, self.hold, self.noise, self.noise_round = grace, hold, noise, noise_round
+        self.hours, self.reach, self.floor = hours, reach, floor
+        scale = self.gbl / REF_GB_LAYER
+        self.ceil = [min(self.L, int(h.mem_gb / self.gbl + 1e-9)) for h in self.hw]
+        self.kc = [min(self.ceil[i], int(h.card_gb / self.gbl + 1e-9)) if h.card_gb else 0
+                   for i, h in enumerate(self.hw)]
+        self.card_us = [h.card_us * scale for h in self.hw]
+        self.proc_us = [h.proc_us * scale for h in self.hw]
+        self.capL = -(-2 * self.L // 3)
+        self.copies = copies or max(1, round(math.log2(N)))
+        self.rng = random.Random(f"{seed}|{self.name}|{case.name}")
+        self.held = []
+        for i, h in enumerate(self.hw):
+            if case.random_holds:
+                r = random.Random(f"{seed}|{self.name}|{i}")
+                held = set(r.sample(range(self.L), r.randint(0, 3)))
+            elif self.name.startswith("qwen3-30b"):
+                held = set(h.holds30)
+            else:
+                held = set()
+            self.held.append(held)
+        self.initial = [set(h) for h in self.held]
+        self.fetching = [dict() for _ in range(N)]
+        self.seen_held = [set(h) for h in self.held]
+        self.seen_fetch = [set() for _ in range(N)]
+        self.pending = [[] for _ in range(N)]
+        self.online = [True] * N
+        self.offline_since = [None] * N
+        self.phase = [rendezvous("phase", h.name) % 5 for h in self.hw]
+        self.named = [dict() for _ in range(N)]  # layer -> minute until which prune keeps it
+        self.layer_role = [dict() for _ in range(N)]
+        self.shed_role = [dict() for _ in range(N)]
+        self.target = {}
+        self.role = {}
+        self.group_of = {}
+        self.standdown = set()
+        self.partition = None
+        self.cache = {}
+        self.Rt = case.pred
+        self.rkey = 0
+        # counters
+        self.fetched = 0
+        self.refetched = 0
+        self.refetch_cross = 0
+        self.sheds = 0
+        self.partition_changes = 0
+        self.machine_flips = [0] * N
+        self.comembers = None
+        self.max_share = 0.0
+        self.rounds = 0
+        self.chain_rounds = 0
+        self.chain_changes = 0
+        self.last_chain = {}
+
+    # -- order / views
+    def order(self, i):
+        return rendezvous(f"region|{self.name}", self.hw[i].name)
+
+    def scope(self, t):
+        g = self.grace if self.policy == "region" else 0
+        return [i for i in range(self.N) if self.online[i] or
+                (g and self.offline_since[i] is not None and t - self.offline_since[i] < g)]
+
+    def view(self, i):
+        return self.seen_held[i] | self.seen_fetch[i]
+
+    def noisy(self, rnd):
+        np = _np()
+        rs = np.random.RandomState((self.seed * 7919 + rnd) % (2 ** 31))
+        U = rs.uniform(0.8, 1.7, (self.N, self.N))
+        F = np.triu(U, 1)
+        F = F + F.T
+        np.fill_diagonal(F, 0.0)
+        return self.case.truth * F
+
+    # -- planning
+    def hop_s(self, i, j):
+        return int(round(self.Rt[i, j] * 50)) * 256
+
+    def mach(self, i, view):
+        return (i, min(self.ceil[i], self.L), self.kc[i], self.card_us[i], self.proc_us[i], view[i],
+                self.online[i])
+
+    def chain_for(self, g, view):
+        cands = sorted(g, key=lambda i: (-len(view[i]), -self.ceil[i], -self.order(i)))[:MOST_MACHINES]
+        key = ("chain", self.rkey, tuple(cands), tuple(frozenset(view[i]) for i in cands),
+               tuple(self.online[i] for i in cands))
+        if key in self.cache:
+            return self.cache[key]
+        mach = [self.mach(i, view) for i in cands]
+        caps = sorted((m[1] for m in mach), reverse=True)
+        tot, smin = 0, None
+        for k, c in enumerate(caps):
+            tot += min(c, self.capL)
+            if tot >= self.L:
+                smin = k + 1
+                break
+        res = None
+        if smin is not None:
+            sizes = range(max(2, smin), min(len(mach), smin + EXTRA_SEGMENTS) + 1)
+            new = best_chain(self.L, self.capL, mach, self.hop_s, True, sizes)
+            held = best_chain(self.L, self.capL, mach, self.hop_s, False,
+                              range(1, min(len(mach), 6) + 1), cap_rule=False)
+            if held is not None and (new is None or not worth_moving(held, new)):
+                res = held
+            else:
+                res = new
+        self.cache[key] = res
+        return res
+
+    def plan(self, t):
+        N, L = self.N, self.L
+        self.target, self.role, self.group_of, self.standdown = {}, {}, {}, set()
+        scope = self.scope(t)
+        view = [self.view(i) for i in range(N)]
+        if self.policy == "506":
+            ids = [i for i in scope if self.online[i]]
+            p = cr_plan(ids, L, self.copies, self.kc,
+                        [min(c, L) for c in self.ceil], view, self.order)
+            for i, (a, b) in p.items():
+                self.target[i] = set(range(a, b))
+                self.role[i] = "run"
+            self.partition = None
+            return
+        groups = region_groups(scope, L, self.capL, self.ceil, self.kc, self.Rt, self.reach,
+                               self.order)
+        part = frozenset(frozenset(g) for g in groups)
+        if self.partition is not None and part != self.partition:
+            self.partition_changes += 1
+        co = {i: frozenset(g) for g in groups for i in g}
+        if self.comembers is not None:
+            for i in range(N):
+                if co.get(i) != self.comembers.get(i) and i in co and i in self.comembers:
+                    self.machine_flips[i] += 1
+        self.partition, self.comembers = part, co
+        self.rounds += 1
+        for g in groups:
+            for i in g:
+                self.group_of[i] = g
+            if any(self.ceil[i] >= L and len(self.seen_held[i]) >= L for i in g):
+                self.standdown.update(g)  # a machine runs it whole and holds it all: no chain
+                continue
+            ch = None
+            if len(g) >= 2 and sum(min(self.ceil[i], self.capL) for i in g) >= L:
+                ch = self.chain_for(g, view)
+            if ch is not None:
+                self.chain_rounds += 1
+                if self.last_chain.get(tuple(sorted(g))) != ch.key():
+                    self.chain_changes += 1
+                self.last_chain[tuple(sorted(g))] = ch.key()
+                for (i, a, b) in ch.segs:
+                    self.target[i] = set(range(a, b))
+                    self.role[i] = "chain"
+                    if self.hold:
+                        for x in range(a, b):
+                            self.named[i][x] = t + self.hold
+            else:
+                p = cr_plan(g, L, 1, self.kc, [min(c, L) for c in self.ceil], view, self.order)
+                for i, (a, b) in p.items():
+                    self.target[i] = set(range(a, b))
+                    self.role[i] = "run"
+
+    # -- the world
+    def announce(self, i, t):
+        self.pending[i].append((t + 1, set(self.held[i]), set(self.fetching[i])))
+
+    def counts_as_holder(self, j, t):
+        if self.online[j]:
+            return True
+        g = self.grace if self.policy == "region" else 0
+        return bool(g) and self.offline_since[j] is not None and t - self.offline_since[j] < g
+
+    def prune(self, i, t):
+        L = self.L
+        tgt = self.target.get(i, set())
+        if i in self.standdown:
+            return
+        for x in sorted(self.held[i]):
+            if x in tgt or x in self.fetching[i]:
+                continue
+            if self.hold and self.named[i].get(x, -1) > t:
+                continue
+            if self.policy == "506":
+                if len(self.held[i]) >= L:
+                    continue  # never a model held whole here
+                n = sum(1 for j in range(self.N) if j != i and self.online[j]
+                        and x in self.target.get(j, ()) and x in self.held[j])
+                if n < self.copies:
+                    continue
+            else:
+                g = self.group_of.get(i)
+                if g is None:
+                    continue
+                if not any(j != i and x in self.held[j] and self.counts_as_holder(j, t) for j in g):
+                    continue
+            if self.floor and not any(
+                    j != i and self.hw[j].country == self.hw[i].country and x in self.held[j]
+                    and self.counts_as_holder(j, t) for j in range(self.N)):
+                continue
+            self.held[i].discard(x)
+            self.sheds += 1
+            self.shed_role[i][x] = self.layer_role[i].get(x)
+            self.announce(i, t)
+
+    def step(self, t):
+        for (i, start, every, down) in self.case.flaps:
+            if t >= start and (t - start) % every == 0:
+                self.online[i], self.offline_since[i] = False, t
+            if t >= start and (t - start) % every == down:
+                self.online[i], self.offline_since[i] = True, None
+        for i in range(self.N):
+            landed = [x for x, eta in self.fetching[i].items() if eta <= t]
+            for x in landed:
+                del self.fetching[i][x]
+                self.held[i].add(x)
+                self.fetched += 1
+            if landed:
+                self.announce(i, t)
+            while self.pending[i] and self.pending[i][0][0] <= t:
+                _, h, f = self.pending[i].pop(0)
+                self.seen_held[i], self.seen_fetch[i] = h, f
+        if t % self.noise_round == 0:
+            rnd = t // self.noise_round
+            if self.noise:
+                self.Rt, self.rkey = self.noisy(rnd), rnd
+            self.plan(t)
+            self.max_share = max(self.max_share, max(len(h) for h in self.held) / self.L)
+        per_cycle = 2
+        scale = self.gbl / REF_GB_LAYER
+        for i in range(self.N):
+            if not self.online[i] or (t - self.phase[i]) % 5 != 0:
+                continue
+            started = 0
+            if i not in self.standdown:
+                for x in sorted(self.target.get(i, ())):
+                    if started >= per_cycle:
+                        break
+                    if x in self.held[i] or x in self.fetching[i]:
+                        continue
+                    self.fetching[i][x] = t + max(1, round(self.rng.randint(2, 6) * scale))
+                    role = self.role.get(i)
+                    if x in self.shed_role[i]:
+                        self.refetched += 1
+                        was = self.shed_role[i].pop(x)
+                        if was and role and was != role:
+                            self.refetch_cross += 1
+                    self.layer_role[i][x] = role
+                    started += 1
+                if started:
+                    self.announce(i, t)
+            self.prune(i, t)
+
+    def run(self):
+        for t in range(self.hours * 60):
+            self.step(t)
+        return self.report()
+
+    # -- what the asker pays: the cheapest complete chain the held layers make
+    def asker_price(self, a):
+        """The cheapest complete chain the HELD layers make among the machines within 300 ms of the
+        asker (the 7 holding most), ring-priced on the published (quiet) coordinates, any machine
+        used once, at most 5 segments (6 for a model past 48 layers). `ttft` is the asker's round
+        trip to the nearest member (0 if it is one): a chain its head leads charges the asker that
+        once, not a token."""
+        self.Rt = self.case.pred
+        cand = [j for j in range(self.N) if self.online[j] and self.held[j]
+                and (j == a or self.case.pred[a, j] <= 300)]
+        cand = sorted(cand, key=lambda j: (-len(self.held[j]), j))[:7]
+        key = ("price", tuple(cand), tuple(frozenset(self.held[j]) for j in cand))
+        if key not in self.cache:
+            mach = [(j, min(self.ceil[j], self.L), self.kc[j], self.card_us[j], self.proc_us[j],
+                     self.held[j], False) for j in cand]
+            self.cache[key] = best_chain(self.L, self.capL, mach, self.hop_s, False,
+                                         range(1, min(len(mach), 6 if self.L > 48 else 5) + 1),
+                                         cap_rule=False)
+        ch = self.cache[key]
+        if ch is None:
+            return None
+        members = [i for (i, _, _) in ch.segs]
+        ttft = 0.0 if a in members else float(min(self.case.pred[a, j] for j in members))
+        return ch.price_ms, ttft, len(ch.segs)
+
+    def report(self):
+        prices = [self.asker_price(a) for a in range(self.N)]
+        ok = [p for p in prices if p]
+        return {
+            "model": self.name, "L": self.L, "gbl": self.gbl,
+            "fetched_layers": self.fetched, "fetched_gb": self.fetched * self.gbl,
+            "refetched": self.refetched, "refetch_cross": self.refetch_cross, "sheds": self.sheds,
+            "held": [len(h) for h in self.held], "held_initial": [len(h) for h in self.initial],
+            "max_share_final": max(len(h) for h in self.held) / self.L,
+            "max_share_time": self.max_share,
+            "price_ms": [p[0] if p else None for p in prices],
+            "ttft_ms": [p[1] if p else None for p in prices],
+            "no_chain_askers": sum(1 for p in prices if not p),
+            "partition_changes": self.partition_changes, "rounds": self.rounds,
+            "machine_flips": list(self.machine_flips),
+            "chain_changes": self.chain_changes, "chain_rounds": self.chain_rounds,
+            "chain": {self.hw[i].name: (a, b) for (i, a, b) in
+                      (next(iter(self.last_chain.values())) if self.last_chain else ())},
+            "names": [h.name for h in self.hw],
+        }
+
+
+def run_one(args):
+    (case_name, variant, seed, hours, noise_round, reach) = args
+    case = fleet_case(False) if case_name == "fleet1202" else fleet_case(True) \
+        if case_name == "fleet1202x" else metro_case(seed)
+    kw = dict(hours=hours, noise_round=noise_round, reach=reach)
+    if variant == "506":
+        kw.update(policy="506")
+    elif variant == "region":
+        kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN)
+    elif variant == "region-noise":
+        kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, noise=True)
+    elif variant == "region-bare":  # mechanism check: no grace, no hold
+        kw.update(policy="region")
+    elif variant == "region-nofloor":  # the country floor off (see the report)
+        kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, floor=False)
+    elif variant == "region-bare-nofloor":  # neither protection, no country floor: can the loop run?
+        kw.update(policy="region", floor=False)
+    else:
+        raise SystemExit(f"unknown variant {variant}")
+    out = []
+    for m in REGION_MODELS:
+        out.append(RunModel(case, m, seed=seed, **kw).run())
+    return (case_name, variant, seed, out)
+
+
+def selftest():
+    """Reproduce § 2's C2 by hand-checkable arithmetic: AU [0,24) card -> laptop [24,48) (card 24-40,
+    processor 40-48), a 129 ms ring (the measured TH-AU round trip the doc prices at)."""
+    np = _np()
+    case = fleet_case(False)
+    run = RunModel(case, REGION_MODELS[1], "region", 1, hours=1)
+    R = np.array(case.pred, dtype=float)
+    R[0, 2] = R[2, 0] = 129.0
+    run.Rt = R
+    view = [set(h.holds30) for h in case.hw]
+    # the two-machine region of the doc's table: laptop + AU, no LAN box
+    mach = [run.mach(i, view) for i in (0, 2)]
+    ch = best_chain(48, 32, mach, run.hop_s, True, [2])
+    print("selftest two machines (laptop, au) at 129 ms:",
+          [(case.hw[i].name, a, b) for (i, a, b) in ch.segs], f"{ch.price_ms:.2f} ms/token",
+          f"proc layers {ch.proc_layers}, fetch {ch.fetch}")
+    for order in ([(2, 0, 24), (0, 24, 48)], [(0, 0, 16), (2, 16, 48)]):
+        tot = 0.0
+        for (i, a, b) in order:
+            s = b - a
+            tot += (min(s, run.kc[i]) * run.card_us[i] + max(0, s - run.kc[i]) * run.proc_us[i]) / 1000
+        tot += 2 * 129.0 / 2
+        print("  by hand", [(case.hw[i].name, a, b) for (i, a, b) in order], f"{tot:.3f} ms")
+    mach = [run.mach(i, view) for i in (0, 1, 2)]
+    ch = best_chain(48, 32, mach, run.hop_s, True, [2, 3])
+    print("selftest with the LAN box (1 ms from the laptop) at 129 ms:",
+          [(case.hw[i].name, a, b) for (i, a, b) in ch.segs], f"{ch.price_ms:.2f} ms/token",
+          f"longest {ch.maxseg}, proc layers {ch.proc_layers}, fetch {ch.fetch}")
+
+
+def _agg(rows, f):
+    vals = [f(r) for r in rows if f(r) is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
+def region_main(args):
+    import concurrent.futures
+    cases = [c for c in args.scenario.split(",") if c in ("fleet1202", "fleet1202x", "metro")] \
+        if args.scenario != "all" else ["fleet1202", "fleet1202x", "metro"]
+    variants = ["506", "region", "region-noise", "region-bare", "region-nofloor",
+                "region-bare-nofloor"]
+    if args.policy not in ("all",):
+        want = args.policy.split(",")
+        variants = [v for v in variants if v.split("-")[0] in want]
+    tasks = [(c, v, s, args.hours, args.noise_round, args.reach)
+             for c in cases for v in variants for s in range(1, args.seeds + 1)]
+    results = {}
+    with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
+        for (c, v, s, out) in ex.map(run_one, tasks):
+            results[(c, v, s)] = out
+            print(f"done {c} {v} seed={s}", file=sys.stderr, flush=True)
+    seeds = range(1, args.seeds + 1)
+    for c in cases:
+        print(f"\n=== case {c}  ({args.hours} h, {args.seeds} seeds, reach {args.reach} ms, "
+              f"noise rounds every {args.noise_round} min) ===")
+        for v in variants:
+            runs = [results[(c, v, s)] for s in seeds]
+            names = runs[0][0]["names"]
+            print(f"\n-- variant {v}")
+            for mi, m in enumerate(REGION_MODELS):
+                rs = [r[mi] for r in runs]
+                held = [sum(r["held"][i] for r in rs) / len(rs) for i in range(len(names))]
+                price = [_agg([{"p": r["price_ms"][i]} for r in rs], lambda d: d["p"])
+                         for i in range(len(names))]
+                pr = [p for p in price if p is not None]
+                print(f"  {m[0]:14s} L={m[1]:2d} refetch={_agg(rs, lambda r: r['refetched']):.1f} "
+                      f"(cross-role {_agg(rs, lambda r: r['refetch_cross']):.1f}) "
+                      f"fetched={_agg(rs, lambda r: r['fetched_gb']):.1f} GB "
+                      f"max_share final={max(r['max_share_final'] for r in rs):.2f} "
+                      f"over-time={max(r['max_share_time'] for r in rs):.2f} "
+                      f"price/asker med={statistics.median(pr) if pr else float('nan'):.1f} "
+                      f"max={max(pr) if pr else float('nan'):.1f} ms "
+                      f"(no chain for {_agg(rs, lambda r: r['no_chain_askers']):.1f} askers) "
+                      f"flips={_agg(rs, lambda r: r['partition_changes']) / (args.hours):.2f}/h "
+                      f"chainchg={_agg(rs, lambda r: r['chain_changes']):.1f}")
+                print("     held/node: " + " ".join(f"{n}={h:.1f}" for n, h in zip(names, held)))
+                if len(names) <= 7:
+                    print("     price/asker ms: " + " ".join(
+                        f"{n}={'-' if p is None else format(p, '.0f')}" for n, p in zip(names, price)))
+                    print("     last chain: " + str(rs[0]["chain"]))
+        # versus #506: held layers per node, same case, same seeds
+        print("\n-- held layers per node vs 506 (mean over seeds; rise = region minus 506)")
+        for v in [v for v in variants if v.startswith("region")]:
+            for mi, m in enumerate(REGION_MODELS):
+                rises = []
+                for i in range(len(runs[0][0]["names"])):
+                    a = sum(results[(c, v, s)][mi]["held"][i] for s in seeds) / len(list(seeds))
+                    b = sum(results[(c, "506", s)][mi]["held"][i] for s in seeds) / len(list(seeds))
+                    rises.append((a - b, runs[0][0]["names"][i], a, b))
+                worst = max(rises)
+                up = [r for r in rises if r[0] > 1e-9]
+                print(f"  {v:15s} {m[0]:14s} total region={sum(r[2] for r in rises):.1f} "
+                      f"506={sum(r[3] for r in rises):.1f}  nodes rising={len(up)}  "
+                      f"worst rise={worst[0]:+.1f} ({worst[1]}: {worst[2]:.1f} vs {worst[3]:.1f})")
+        # per-machine flips under noise
+        if "region-noise" in variants:
+            print("\n-- region membership changes per hour under 0.8-1.7x noise (partition changes of a model)")
+            for mi, m in enumerate(REGION_MODELS):
+                rs = [results[(c, "region-noise", s)][mi] for s in seeds]
+                mf = [max(r["machine_flips"]) / args.hours for r in rs]
+                print(f"  {m[0]:14s} partition changes/h={_agg(rs, lambda r: r['partition_changes']) / args.hours:.2f} "
+                      f"worst machine flips/h={max(mf):.2f}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scenario", default="all")
     ap.add_argument("--policy", default="all")
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--radius", type=float, default=50.0)
+    ap.add_argument("--hours", type=int, default=48)
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--noise-round", type=int, default=5,
+                    help="region policies: minutes between coordinate measurement rounds")
+    ap.add_argument("--reach", type=float, default=REGION_REACH_MS)
+    ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
+    if args.selftest:
+        selftest()
+        return
+    if set(args.policy.split(",")) & {"region", "506"}:
+        if args.scenario in ("all", "city,fleet,lonely,line,metro,flap"):
+            args.scenario = "fleet1202,fleet1202x,metro"
+        region_main(args)
+        return
     scenarios = ["city", "fleet", "lonely", "line", "metro", "flap"] \
         if args.scenario == "all" else args.scenario.split(",")
     policies = ["none", "greedy", "greedy+inflight", "carrier", "carrier+inflight", "plan",

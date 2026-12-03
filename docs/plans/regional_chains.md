@@ -274,6 +274,23 @@ with a coordinate-formed region of two or more machines change.
    - **Stop** if region membership flips more than once an hour under coordinate noise of 0.8-1.7×
      (regional_pipelines.md:276-278). That last case sends the design to phase 2 first: published per-pair measured
      minima, Pharos' second tier.
+   - **Run 2026-12-03** (`python3 examples/placement_sim.py --policy region,506 --scenario fleet1202,fleet1202x,metro
+     --seeds 3 --jobs 6`, 48 h; raw output and the sensitivity runs: `memory/archive/regional_1203/sim_step2_out.txt`;
+     `--selftest` prices C2 at 149.12 ms, 149.128 by hand). `fleet1202x` adds IT and DE with assumed hardware; `metro`
+     is 18 machines in 3 areas of 6 (~15 ms inside an area, 110-125 ms between two, > 260 ms to the third); AU↔EU
+     290-300 ms and EU↔EU 15-25 ms are assumed. **Stop 1 PASSES on quiet coordinates** (0 re-fetches in every case;
+     158 on the metro 70B with no grace or hold, so the sim sees the loop) and fails under noise (65-71 layers on the
+     30B, 180 on the metro 70B) — the churn below. **Stop 2 fires as written** (the laptop 21 layers against 16, FR 20
+     against 0) while totals fall in 5 of 9 rows and tie in 3; § 3 itself expects TH at 24, so the condition must
+     read totals or each region's share. **Stop 3 FIRES**: 4.3-4.8 membership changes an hour in the fleet at 5-min
+     coordinate rounds (4.7-9.8 with IT/DE), 2.5 in `metro`; 0.68 at 30-min rounds, 0.33 at 60, 0.08 at reach 250.
+     **So, by this step's own rule, phase 2 comes first**: membership from published per-pair measured minima (or at
+     the least a slow-moving reading of them) before any live A/B. Two design gaps it found: (a) § 4's country floor
+     (`would_eliminate_region`) keeps AU at 39 layers and BE at 48 — no give-back, against step 3's "AU falls toward
+     24"; with it off AU falls to 21, BE to 24; (b) a lone machine joins a region even for a model it runs whole — a
+     14B forced into a split at 20.7 ms a token against 4.7 under #506; the stand-down must hold for any machine able
+     to run the model whole, not only one already holding it. Not modelled: the Near pass, the global `copies` key
+     for regional card ranges (the 70B's 7 askers with no chain in `fleet1202x`, 444 ms under #506).
 3. **Live A/B**, after the parts land: ABBA in one binary with `SWARMLLM_REGIONAL_CHAINS=0` against on, on an idle
    box, one request at a time. Qwen3-30B-A3B from the laptop, then from AU via `swarm_route`; six new prompts, 160
    greedy tokens, `SWARMLLM_FLOW_COPY_STORE=0`.
