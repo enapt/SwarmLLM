@@ -2831,16 +2831,21 @@ call **`model_worker::record_step_shapes_ahead`** after loading — the worker's
 step shape(s) ahead`; `SWARM_BENCH_RECORD_AHEAD=0` times uncaptured steps (what a fusion saves without graphs). A
 new program that times a `SplitModel` on a card calls it too.
 
-### The processor's decode at a long context, against llama.cpp (2026-12-03)
+### The processor's decode at a long context — and a llama-bench that times work it never did (2026-12-03)
 
-Decode at DEPTH, not at an empty cache: ours is `examples/prefill_bench.rs` (`SWARM_BENCH_PROMPT=8000
-SWARM_BENCH_DECODE=48`, run on the processor), llama.cpp is `llama-bench -t <same> -ngl 0 -p 0 -n 32 -d 8000 -o json`
-(its depth fill is not timed). Both keep an f16 cache since #174. **Read llama-bench's `samples_ns`, never its table
-alone**: build `4b1a27f` printed `0.00 ± 0.00` at exactly `-n 32 -d 512` on two of three tries (`-d 511`, `-n 8` and
-`-ub 256` all timed) — a run that timed nothing reads like a very slow one. Llama-3.2-3B Q4_K_M, 10 threads, Ryzen 7
-5800H, two rounds, ms a token: at ~536 positions ours 61.0-62.0, llama.cpp 63.3-68.6; at ~8,000 ours 92.0-98.2,
-llama.cpp 133.3-167.4. Rig: `~/swarmllm-gate/e2e541c/vsllama8k.sh` (cools the processor under 75 °C before each run —
-back-to-back 8,000-token passes reach the safety kit's heat stop).
+Ours at DEPTH is `examples/prefill_bench.rs` (`SWARM_BENCH_PROMPT=8000 SWARM_BENCH_DECODE=48`, run on the processor):
+Ryzen 7 5800H, 10 threads, the #174 half cache, ms a token — Llama-3.2-3B Q4_K_M 61.0-62.0 at ~536 positions,
+92.0-98.2 at ~8,000 (two rounds); Qwen2.5-Coder-7B Q4_K_M 128.3-128.5 at ~536, 148.1-158.1 at ~8,000 (three rounds).
+Rig: `~/swarmllm-gate/e2e541c/vsllama8k.sh` (cools the processor under 75 °C before each run — back-to-back
+8,000-token passes reach the safety kit's heat stop).
+
+**The llama.cpp side of that sitting is NOT a reference.** `llama-bench -p 0 -n 32 -d <depth> -r 1` (build `4b1a27f`)
+gave, for the 7B, 132.0 / 129.5 / **37.7** ms a token at depth 512 and 112.9 / 205.9 / 259.4 at depth 8,000 — and
+`0.00` for the 3B at `-d 512`. 37.7 ms is faster than this box can read the 7B's 4.4 GB of weights once (~110 ms at its
+~40 GB/s): the run counted tokens it never computed. A figure from it once read "SwarmLLM 1.4-1.7x faster at 8,000
+tokens" (commit `550fe5685`) and was withdrawn the same night. **Check a reference against the memory floor before
+comparing to it** — weights + cache bytes ÷ the box's bandwidth is the fastest a decode step can be; a run under it is
+broken, whichever program it is.
 
 ### One model's decode rate on this machine, against llama.cpp (2026-10-19)
 
