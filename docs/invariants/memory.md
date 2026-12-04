@@ -1110,6 +1110,22 @@ that part — and the others chosen the same cycle — would leave behind
 Guards: `fetch_what_prune_keeps::*` in `auto_manage/scoring.rs` (each fails
 with its half of the fix switched off, checked 2026-10-06).
 
+**What "asked for" reads survives a restart** (2026-12-04, #491). `coverage::asked_for` and `demand_for` read
+`region_demand`, `local_region_demand` and the two counters not yet folded in, all in memory. A node restarts into
+every release's update, so an ask's repair stopped at the next one. Measured on this node on 12-04: five asks of
+Qwen3.6-35B-A3B (layers 10-39 held by nobody) at 18:42Z. It fetched ten missing parts by 19:25 (from HuggingFace,
+making room by giving back spare copies), was restarted by a rig at 19:19, and fetched none after. The model was
+"asked for now" in prune's use report at 19:10:59 and not at 19:22:14. `auto_manage::demand_kept` writes the figures
+at each decay tick, when the manager stops and just before an update's `exec` (`update_restart::restart_into` stops no
+task), under `measured_here`/`demand_rates`. It reads them back when the manager is built, each decayed by the time
+down as the missed ticks would have: only this node's own view (re-filed under its region now) and what it publishes,
+never another region's demand it only heard. An entry gossip wrote first is kept. Read back, an entry decays at every
+tick: `decay_request_counts` walks every entry filed under this node's region, not only those with a counter (a
+review caught that a restored ask, with no counter, never decayed and held its model for good).
+The `target_hold` pattern (#286) and Redis's LFU counter in its snapshot (`RDB_OPCODE_FREQ`). Guard:
+`demand_kept::tests::an_ask_is_still_an_ask_after_a_restart` (red with the restore off, checked 2026-12-04). A/B
+`SWARMLLM_DEMAND_KEPT=0`.
+
 **The download pass was not the only way in (found the same day, on v0.3.228,
 gotcha #797).** `complete_pending_shard_fetches` finishes fetches a peer
 transfer could not prove intact, from `shard_p2p_failed`, and asked nobody.

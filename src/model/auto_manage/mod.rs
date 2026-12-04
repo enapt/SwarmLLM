@@ -6,6 +6,7 @@
 
 pub mod canonical;
 mod coverage;
+pub(crate) mod demand_kept;
 mod download;
 pub(crate) use download::ORIGIN_FIRST_BELOW_MBPS;
 pub(crate) mod nvml;

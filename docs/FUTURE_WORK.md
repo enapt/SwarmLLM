@@ -177,9 +177,9 @@ the top track (`docs/plans/large_model_splits.md`).
    accounting (trimmed at idle, its idle counted), then the field's 27B conversation after a release. (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
 6a. **#491** — RAISED 2026-12-04: Qwen3.6-35B-A3B (parts 10-39) and Gemma 4 31B (19-59) have been held by
    nobody for two weeks, so two of the five models between answer every ask "no reachable node holds".
-   A model nobody can serve is used by nobody, so no demand is published and no computer with room fetches
-   its holes. **Next**: count a request nobody could serve as published demand, guarded so one computer's
-   asks cannot make others download.
+   The node asked for them DOES fetch the holes, making room from spare copies (ten 35B parts on 12-04), but a
+   restart forgot the ask; fixed the same night (`demand_kept`). **Next**: a computer asked for a model it has
+   no room for, whose ask no other computer hears — a bounded hint acted on only into free room.
 7. **#412** (conceptual) — a busy far card is busy with our own forwards: run its backlog as one
    (`faster_than_local.md` § 13; an answer's delay rises ~30 ms a forward queued ahead past ~5;
    no published system merges one request's queued forwards). Replayed in the schedule model:
@@ -1023,6 +1023,24 @@ closed on itself: a model no computer can serve is used by nobody, so no demand 
 computer with room fetches the holes. Two of the five models between (#427) have been unusable from here for two
 weeks. The repair has to count a request nobody could serve as demand — published, so a computer with room acts on
 it — without letting one computer's asks make the others download (the same caution as #389 (a)'s).
+**⚠ Correction, the same night: this node COULD fetch, and did, until a restart forgot the ask.** The sweep's five
+asks (18:42Z) made the 35B "asked for now", and this node fetched ten of its missing parts by 19:25. They came from
+HuggingFace, with room made by giving back spare copies of over-held models (`qwen3-30b-a3b` at four holders). Gemma
+4 31B got one part. Then a rig restarted the node at 19:19 and the repair stopped: both models were "asked for now"
+in prune's use report at 19:10:59 and not at 19:22:14. The asks lived only in memory, and a node restarts into every
+release's update. The holes themselves formed by design: from 11-23 to 11-25 this node gave back 52 copies of the 35B
+as a COOLED model's (`the_cooled_copy=true`), each for room a part of a model people asked for needed. The 11-15 rule
+lets a cooled model leave the swarm part by part where an origin can give it back, and nobody ran it from 11-24 to
+12-04. So the read above ("cannot fetch … every part kept by a rule") was wrong for this node: the prune warning
+named the copies it kept, not that it could make no room.
+**Fixed in part (12-04): the asks survive a restart** (`auto_manage::demand_kept`: the demand figures written at each
+decay tick, at stop and before an update's `exec`, read back decayed by the time down, and decayed at every tick after;
+A/B `SWARMLLM_DEMAND_KEPT=0`; prior art: Redis keeps its LFU counters in its snapshot). An asked node now finishes the repair its owner's asks started across release
+restarts. **Open**: a computer asked for a model it has no room for (every copy kept by a rule, or under the
+free-disk floor, as on 11-22) still repairs nothing, and no other computer hears the ask. Prior art for that half
+(sonnet, 12-04): none of Freenet, Swarm, IPFS, BitTorrent, HDFS or Ceph treats an unserved request as demand; each
+repairs from an authoritative count, and HDFS never needs a read. A bounded hint is the candidate: k distinct askers,
+acted on only into FREE room (as #537 already lets a card-range computer try an unasked model), with a per-day cap.
 
 ### Routing and placement
 

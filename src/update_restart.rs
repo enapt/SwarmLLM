@@ -449,6 +449,10 @@ pub async fn restart_into(
     if stop_asked(state) {
         return NotRestarted::StopAsked;
     }
+    // `exec` stops no task, so the auto-manager never writes its demand
+    // figures at a stop here: write them now, or the asks of the last ten
+    // minutes are lost to every update (#491).
+    crate::model::auto_manage::demand_kept::keep_now(state);
     NotRestarted::Failed(exec_into(exe))
 }
 

@@ -11,7 +11,7 @@ use super::vram::global_pool_vram_mb;
 
 /// Interval between per-model request-count resets. Keeps the popularity window
 /// tight enough that a burst of demand on a stale model doesn't dominate.
-const AUTO_MANAGE_REQUEST_RESET_INTERVAL_SECS: u64 = 600;
+pub(super) const AUTO_MANAGE_REQUEST_RESET_INTERVAL_SECS: u64 = 600;
 /// Minimum gap between notify-triggered evaluations. Prevents cascading
 /// re-evaluations when peers broadcast shard progress in bursts.
 const AUTO_MANAGE_NOTIFY_COOLDOWN_SECS: u64 = 60;
@@ -20,11 +20,24 @@ const AUTO_MANAGE_NOTIFY_COOLDOWN_SECS: u64 = 60;
 const AUTO_MANAGE_NOTIFY_SETTLE_SECS: u64 = 15;
 /// EMA decay weight for model request popularity scoring.
 /// A spike of 100 requests persists ~30min and drops to noise after ~2h.
-const EMA_DECAY_WEIGHT: f64 = 0.85;
-const EMA_FRESH_WEIGHT: f64 = 0.15;
+pub(super) const EMA_DECAY_WEIGHT: f64 = 0.85;
+pub(super) const EMA_FRESH_WEIGHT: f64 = 0.15;
+/// A demand rate the decay takes under this is forgotten (the entry removed).
+pub(super) const DEMAND_FORGOTTEN_UNDER: f64 = 0.001;
 /// Minimum auto-manage scan interval. Prevents pathological config values from
 /// starving other tasks with sub-10s ticks.
 const MIN_AUTO_MANAGE_INTERVAL_SECS: u64 = 10;
+
+/// [`AutoShardManager::our_region`], for a caller without a manager.
+fn our_region_of(state: &SharedState) -> Option<String> {
+    state.effective_region_sync().map(|r| r.to_uppercase())
+}
+
+/// [`AutoShardManager::demand_region`], for a caller without a manager (the
+/// demand figures' last write before an update's restart, #491).
+pub(super) fn demand_region_of(state: &SharedState) -> String {
+    our_region_of(state).unwrap_or_else(|| "??".to_string())
+}
 
 /// Read pool shard pins via a non-blocking try_read on `pool_state`.
 /// Returns an empty Vec on lock contention or when the node isn't in a pool.
@@ -414,6 +427,15 @@ impl AutoShardManager {
             .max(1);
         let download_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
         let targets_seen = super::target_hold::TargetsSeen::restore(&shared_state.db);
+        // The demand an earlier run measured, so a restart does not end the
+        // repairs and keeps it had asked for (#491).
+        if super::demand_kept::restores() {
+            super::demand_kept::DemandFigures::of(&shared_state).restore(
+                &shared_state.db,
+                &demand_region_of(&shared_state),
+                chrono::Utc::now().timestamp(),
+            );
+        }
         Self {
             shared_state,
             network_tx,
@@ -641,6 +663,7 @@ impl AutoShardManager {
                 _ = self.shutdown_rx.changed() => {
                     if *self.shutdown_rx.borrow() {
                         tracing::info!("AutoShardManager shutting down");
+                        self.keep_demand_figures();
                         break;
                     }
                 }
@@ -785,6 +808,7 @@ impl AutoShardManager {
                 }
                 _ = request_reset_interval.tick() => {
                     self.decay_request_counts();
+                    self.keep_demand_figures();
                     self.update_model_trust();
                 }
                 _ = config_watch_rx.changed() => {
@@ -1435,10 +1459,34 @@ impl AutoShardManager {
     pub(super) fn decay_request_counts(&self) {
         let our_region = self.demand_region();
 
-        for entry in self.shared_state.models.model_request_counts.iter() {
-            let model_id = entry.key().clone();
-            let fresh = entry.value().swap(0, std::sync::atomic::Ordering::Relaxed);
+        // Every model this node's own view files under its region decays, not
+        // only those with a counter: a counter is made by a request routed
+        // here, so an entry read back across a restart (`demand_kept`, #491)
+        // or left by a deleted model's had none, and never decayed.
+        let mut fresh_routed: std::collections::HashMap<crate::types::ModelId, u64> = self
+            .shared_state
+            .models
+            .model_request_counts
+            .iter()
+            .map(|e| {
+                (
+                    e.key().clone(),
+                    e.value().swap(0, std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+            .collect();
+        let filed: Vec<crate::types::ModelId> = self
+            .shared_state
+            .region_demand
+            .iter()
+            .filter(|e| e.key().1 == our_region)
+            .map(|e| e.key().0.clone())
+            .collect();
+        for model_id in filed {
+            fresh_routed.entry(model_id).or_insert(0);
+        }
 
+        for (model_id, fresh) in fresh_routed {
             let key = (model_id, our_region.clone());
             let old = self
                 .shared_state
@@ -1456,7 +1504,7 @@ impl AutoShardManager {
             // as 0.0 so the bad entry self-heals on the next decay tick.
             let old = if old.is_finite() { old } else { 0.0 };
             let new_rate = old * EMA_DECAY_WEIGHT + fresh as f64 * EMA_FRESH_WEIGHT;
-            if new_rate > 0.001 {
+            if new_rate > DEMAND_FORGOTTEN_UNDER {
                 self.shared_state.region_demand.insert(key, new_rate);
             } else {
                 // Clean up negligible entries
@@ -1505,7 +1553,7 @@ impl AutoShardManager {
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0);
             let own_rate = own_old * EMA_DECAY_WEIGHT + fresh as f64 * EMA_FRESH_WEIGHT;
-            if own_rate > 0.001 {
+            if own_rate > DEMAND_FORGOTTEN_UNDER {
                 self.shared_state
                     .local_region_demand
                     .insert(model_id, own_rate);
@@ -1513,6 +1561,12 @@ impl AutoShardManager {
                 self.shared_state.local_region_demand.remove(&model_id);
             }
         }
+    }
+
+    /// Write the demand figures, so a restart reads them back
+    /// (`demand_kept`, #491): at each decay tick and when the manager stops.
+    pub(super) fn keep_demand_figures(&self) {
+        super::demand_kept::keep_now(&self.shared_state);
     }
 
     /// Update model trust levels: promote popular models, decay inactive ones.
@@ -1650,9 +1704,7 @@ impl AutoShardManager {
     /// Get our detected/configured region as uppercase ISO code. Canonical
     /// resolver (configured wins, else IP-detected), shared with the scheduler.
     pub(super) fn our_region(&self) -> Option<String> {
-        self.shared_state
-            .effective_region_sync()
-            .map(|r| r.to_uppercase())
+        our_region_of(&self.shared_state)
     }
 
     /// **The region this node's demand is filed under in `region_demand`** —
@@ -1669,7 +1721,7 @@ impl AutoShardManager {
     /// building the gotcha #795 rig, whose nodes have no region; nothing in
     /// gotchas, closed findings or the sweep log had it).
     pub(super) fn demand_region(&self) -> String {
-        self.our_region().unwrap_or_else(|| "??".to_string())
+        demand_region_of(&self.shared_state)
     }
 
     /// Count shard holders that are in the same region as us.
