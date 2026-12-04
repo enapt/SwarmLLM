@@ -4135,7 +4135,12 @@ A/B `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`.
 on success, and fails only the slots at a batch of one — never the process (`server.cpp`, "retrying with smaller
 batch", PRs #6637 and #13746); fairseq's trainer catches an out-of-memory in one step and goes on ("attempting to
 recover from OOM"); PyTorch's out-of-memory message names the card's total and free, what the allocator holds and what
-it keeps reserved but unused — the figures `what_the_card_held` sends.
+it keeps reserved but unused — the figures `what_the_card_held` sends. **Since 2026-12-04 the pool's whole holding, its in-use part (the
+caches and the saved prompts on the card named) and what the card holds outside the pool and the graphs are sent
+too** (`kv_budget::CardThen`): the 27B's far end in Australia ran out with 69 MB free beside 1,310 MB idle in its pool
+(FUTURE_WORK #367 (d)'s field read), and the old clause could not say whether that idle memory was pieces the trim
+cannot give back or the room another program had taken. PyTorch's message names fragmentation where the reserved part
+is large and points to `expandable_segments`.
 
 ## A flow's rollback copy is taken after the walk, so a recurrent layer holds the walk's pair once (2026-12-03, FUTURE_WORK #530)
 

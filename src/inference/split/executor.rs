@@ -4813,11 +4813,17 @@ mod forward_rerun_tests {
     fn a_flows_refusal_for_room_narrows_the_flow_and_recycles_no_worker() {
         use crate::inference::worker_ipc::{permanent_gpu_failure, worker_error_is_fatal};
         let card = crate::inference::split::kv_budget::card_when_it_ran_out(
-            64 << 20,
-            12_288 << 20,
-            1_300 << 20,
-            Some(32),
-            410 << 20,
+            crate::inference::split::kv_budget::CardThen {
+                driver_free: 64 << 20,
+                total: 12_288 << 20,
+                pool: Some(crate::inference::cuda_pool::PoolUsage {
+                    reserved: 11_000 << 20,
+                    used: 10_590 << 20,
+                }),
+                caches: 1_300 << 20,
+                saved_prompts: 200 << 20,
+                graphs_mb: Some(32),
+            },
         );
         for clause in ["", card.as_str()] {
             let refusal = super::a_flows_refusal_for_room(clause);

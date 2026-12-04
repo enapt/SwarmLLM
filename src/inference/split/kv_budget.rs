@@ -773,10 +773,16 @@ pub(crate) fn device_free_and_total_bytes(device: &candle_core::Device) -> Optio
 ///
 /// The driver's free memory and the pool's idle bytes are said APART: their
 /// sum is the budget's room, and #385's out-of-memory came from the driver's
-/// term running dry under a comfortable sum (gotcha #1004). Prior art:
-/// PyTorch's out-of-memory message (`c10/cuda/CUDACachingAllocator.cpp`: the
-/// card's total and free, what the allocator holds allocated and what it keeps
-/// reserved but unallocated) — the same facts but the size asked, which
+/// term running dry under a comfortable sum (gotcha #1004). The pool's whole
+/// holding and what lies outside it are said too, so a reader can tell a pool
+/// whose idle memory sits in pieces it cannot give back (the reading above
+/// trims what it can) from another program holding the card — the question
+/// the 27B's far end in Australia left open on 2026-12-04, 69 MB free beside
+/// 1,310 MB idle (FUTURE_WORK #367 (d)). Prior art: PyTorch's out-of-memory
+/// message (`c10/cuda/CUDACachingAllocator.cpp`: the card's total and free,
+/// what the allocator holds allocated and what it keeps "reserved but
+/// unallocated", the process's whole use, and, where the reserved part is
+/// large, fragmentation named) — the same facts but the size asked, which
 /// candle's `DriverError` does not keep.
 pub(crate) fn what_the_card_held(
     card: &candle_core::Device,
@@ -786,39 +792,79 @@ pub(crate) fn what_the_card_held(
         return None;
     }
     let (room, total) = device_free_and_total_bytes(card)?;
-    let pool = crate::inference::cuda_pool::reusable_bytes(card);
-    Some(card_when_it_ran_out(
-        room.saturating_sub(pool),
+    let pool = crate::inference::cuda_pool::usage(card);
+    let idle = pool.map_or(0, crate::inference::cuda_pool::PoolUsage::reusable);
+    let held = kv_store.occupancy();
+    Some(card_when_it_ran_out(CardThen {
+        driver_free: room.saturating_sub(idle),
         total,
-        kv_store
-            .occupancy()
-            .allocated_in(super::kv_cache::KvHome::Card),
-        crate::inference::cuda_graph::graph_memory_reserved_mb(card),
         pool,
-    ))
+        caches: held.allocated_in(super::kv_cache::KvHome::Card),
+        saved_prompts: held.external_in(super::kv_cache::KvHome::Card),
+        graphs_mb: crate::inference::cuda_graph::graph_memory_reserved_mb(card),
+    }))
+}
+
+/// What a card held when a step on it ran out of memory, term by term
+/// ([`what_the_card_held`]). Bytes, but `graphs_mb`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CardThen {
+    /// The driver's own free memory, the pool's idle bytes not in it.
+    pub(crate) driver_free: u64,
+    /// The card's whole memory.
+    pub(crate) total: u64,
+    /// This worker's memory pool, `None` where it could not be read.
+    pub(crate) pool: Option<crate::inference::cuda_pool::PoolUsage>,
+    /// The live caches on the card (`KvOccupancy::allocated_in`).
+    pub(crate) caches: u64,
+    /// The saved prompts kept on the card (`KvOccupancy::external_in`).
+    pub(crate) saved_prompts: u64,
+    /// The graphs' reserve, `None` where unread.
+    pub(crate) graphs_mb: Option<u64>,
 }
 
 /// [`what_the_card_held`]'s clause: the driver's free memory and the card's
-/// total, and of what this worker holds, its caches on the card, its graphs'
-/// reserve and what its memory pool keeps freed to hand out again. No word in
-/// it is one `worker_ipc::worker_error_is_fatal` reads, so it changes no
-/// reading of the error it is added to.
-pub(crate) fn card_when_it_ran_out(
-    driver_free: u64,
-    total: u64,
-    caches: u64,
-    graphs_mb: Option<u64>,
-    pool: u64,
-) -> String {
+/// total; this worker's pool whole, what of it is in use (its caches and saved
+/// prompts named) and what it keeps freed to hand out again; its graphs'
+/// reserve; and what the card holds outside the pool and the graphs (the
+/// driver's context, loaded kernels, other programs). No word in it is one
+/// `worker_ipc::worker_error_is_fatal` reads, so it changes no reading of the
+/// error it is added to.
+pub(crate) fn card_when_it_ran_out(card: CardThen) -> String {
     let mb = |bytes: u64| bytes >> 20;
-    let graphs = graphs_mb.map_or_else(|| "unknown".to_string(), |g| format!("{g} MB"));
+    let graphs = card
+        .graphs_mb
+        .map_or_else(|| "unknown".to_string(), |g| format!("{g} MB"));
+    let pool = card.pool.map_or_else(
+        || "pool unread".to_string(),
+        |p| {
+            format!(
+                "pool holding {} MB, {} MB of it in use (caches {} MB, saved prompts {} MB) and {} MB \
+                 kept to hand out again",
+                mb(p.reserved),
+                mb(p.used),
+                mb(card.caches),
+                mb(card.saved_prompts),
+                mb(p.reusable())
+            )
+        },
+    );
+    let outside = card.pool.map_or_else(
+        || "unknown".to_string(),
+        |p| {
+            let graphs = card.graphs_mb.unwrap_or(0) << 20;
+            let accounted = card
+                .driver_free
+                .saturating_add(p.reserved)
+                .saturating_add(graphs);
+            format!("{} MB", mb(card.total.saturating_sub(accounted)))
+        },
+    );
     format!(
-        " [the card then: {} MB free of {} MB; this worker's caches {} MB, its graphs {graphs}, \
-         its pool keeping {} MB to hand out again]",
-        mb(driver_free),
-        mb(total),
-        mb(caches),
-        mb(pool)
+        " [the card then: {} MB free of {} MB; this worker's {pool}; its graphs {graphs}; outside \
+         them {outside} (the driver's context, loaded kernels, other programs)]",
+        mb(card.driver_free),
+        mb(card.total),
     )
 }
 

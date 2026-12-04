@@ -1196,7 +1196,7 @@ fn with_the_card_if_it_ran_out(
 #[cfg(test)]
 mod card_when_it_ran_out_tests {
     use super::*;
-    use crate::inference::split::kv_budget::card_when_it_ran_out;
+    use crate::inference::split::kv_budget::{card_when_it_ran_out, CardThen};
     use crate::inference::worker_ipc::{
         permanent_gpu_failure, worker_error_is_fatal, PermanentGpuFailure,
     };
@@ -1204,18 +1204,41 @@ mod card_when_it_ran_out_tests {
     const OOM: &str = "Forward speculative verify (pre-embedded): Internal error: output_proj: \
                        DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")";
 
+    /// A card as the 27B's far end in Australia read on 2026-12-04: 69 MB
+    /// free, the pool keeping 1,310 MB idle.
+    fn australia() -> CardThen {
+        let mb = 1u64 << 20;
+        CardThen {
+            driver_free: 69 * mb,
+            total: 11_902 * mb,
+            pool: Some(crate::inference::cuda_pool::PoolUsage {
+                reserved: 11_310 * mb,
+                used: 10_000 * mb,
+            }),
+            caches: 0,
+            saved_prompts: 180 * mb,
+            graphs_mb: Some(0),
+        }
+    }
+
     /// The clause names each term apart — the driver's free beside the pool's
-    /// idle bytes, never their sum (gotcha #1004) — and an unread graph
-    /// figure as unknown, never 0.
+    /// idle bytes, never their sum (gotcha #1004); the pool's whole holding,
+    /// what of it is in use and what lies outside it, so fragmentation reads
+    /// apart from another program on the card — and an unread figure as
+    /// unknown, never 0.
     #[test]
     fn the_card_is_described_term_by_term() {
-        let mb = 1u64 << 20;
         assert_eq!(
-            card_when_it_ran_out(64 * mb, 12_288 * mb, 1_300 * mb, Some(32), 410 * mb),
-            " [the card then: 64 MB free of 12288 MB; this worker's caches 1300 MB, its graphs \
-             32 MB, its pool keeping 410 MB to hand out again]"
+            card_when_it_ran_out(australia()),
+            " [the card then: 69 MB free of 11902 MB; this worker's pool holding 11310 MB, \
+             10000 MB of it in use (caches 0 MB, saved prompts 180 MB) and 1310 MB kept to hand out \
+             again; its graphs 0 MB; outside them 523 MB (the driver's context, loaded kernels, \
+             other programs)]"
         );
-        assert!(card_when_it_ran_out(0, 0, 0, None, 0).contains("its graphs unknown"));
+        let unread = card_when_it_ran_out(CardThen::default());
+        assert!(unread.contains("its graphs unknown"), "{unread}");
+        assert!(unread.contains("pool unread"), "{unread}");
+        assert!(unread.contains("outside them unknown"), "{unread}");
     }
 
     /// What is appended leaves the message as every reader classes it: still
@@ -1223,7 +1246,7 @@ mod card_when_it_ran_out_tests {
     /// neither a card too old nor the loader's no-room marker.
     #[test]
     fn the_clause_changes_no_reading_of_the_error() {
-        let with = format!("{OOM}{}", card_when_it_ran_out(1, 2, 3, Some(4), 5));
+        let with = format!("{OOM}{}", card_when_it_ran_out(australia()));
         assert!(worker_error_is_fatal(&with));
         assert!(matches!(
             permanent_gpu_failure(&with),
