@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #548**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #549**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3386,6 +3386,27 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #548 — A processor's tensor-parallel step dispatches its parallel work from outside the thread pool
+`P3` · perf-local · **OPEN (measured, not built)** — 2026-12-04 · found measuring #547 · evidence: `docs/DIAGNOSTICS.md`
+(`attn_bench`'s row), `docs/invariants/inference.md` § "The processor keeps its KV cache as f16"
+
+**What it costs:** a rayon parallel call made from a thread outside the pool that runs it waits ~30 µs to be picked
+up; from one of the pool's own threads, 2-5 µs (a micro-test on an 8-thread Ryzen 7 5800H: 2.4 µs for 16 tasks, 4.4
+for 64, ~32 µs from outside). A node's decode runs inside a pool (`cpu_pools::in_phase_pool`, wrapping
+`SplitModel::forward_once` and `forward_batch_once`), but `SplitModel::forward_tp_phase` (a tensor-parallel group's
+half-layer, called from `model_worker`'s TP arm on a tokio `block_in_place` thread) runs `forward_attn` and the FFN
+with no pool: on a processor rank every matmul, the attention's two passes and each activation pay the outside
+wait, twice a layer — an estimated ~10 calls × 30 µs a layer, several ms a word-piece. Tensor parallelism is opt-in
+(`inference.tensor_parallel`, default false), so only an owner who turned it on with processor computers on a LAN pays
+it. Smaller, measured negligible: prompt chunks over 32 positions that are not the owner's (`in_phase_pool` returns
+`f()` on the caller — a few ms against seconds of reading) and a processor guess head's scoring (`mtp_score_table`,
+`block_drafter::block_logits`: one or two calls a step).
+**Fix:** wrap `forward_tp_phase_unpaced`'s processor work in `cpu_pools::in_phase_pool` as `forward_once` is.
+**Verify:** a two-node LAN rig on processors with `tensor_parallel = true` (none exists yet), word-pieces a second
+before and after inside one binary, and the mechanism — the TP arm's step time against a pool-wrapped A/B.
+**Prior art:** rayon's own documentation of `ThreadPool::install` (work submitted from outside a pool is injected and
+the caller blocks; from inside it is pushed to the local deque) — none needed beyond that.
 
 #### #543 — A card's step recordings carry their own memory allocations, so enough of them run the card out of address room
 `P2` · perf-card · **OPEN (designed, not built)** — 2026-12-03 · history: gotcha #1235, `docs/invariants/inference.md`
