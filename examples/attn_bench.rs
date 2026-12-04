@@ -386,7 +386,22 @@ fn widen_f16c(src: &[half::f16], dst: &mut [f32]) {
 
 fn main() {
     if let Ok(kv) = std::env::var("SWARM_ATTN_DECODE") {
-        decode_half_cache(&kv);
+        // A node's forward runs inside a pool (`cpu_pools::in_phase_pool`'s
+        // `install`), so each kernel's parallel pass is dispatched from one of
+        // the pool's own threads: ~2-5 us on 8 threads. Called from this main
+        // thread, every pass waits ~30 us for the pool to pick it up — two a
+        // layer, ~2.2 ms of an 11 ms Qwen2.5-3B step at 8,192 positions that a
+        // node never pays (2026-12-04). `SWARM_ATTN_CALLER=outside` keeps the
+        // old shape, to compare with figures measured before.
+        if std::env::var("SWARM_ATTN_CALLER").as_deref() == Ok("outside") {
+            decode_half_cache(&kv);
+        } else {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(rayon::current_num_threads())
+                .build()
+                .expect("a pool for the step")
+                .install(|| decode_half_cache(&kv));
+        }
         return;
     }
     if let Ok(kv) = std::env::var("SWARM_ATTN_CHECK") {

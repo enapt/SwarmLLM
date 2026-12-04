@@ -52,9 +52,8 @@ order the work goes in now.
    pace choice's field check (a run the flow wins keeps flowing, one loop reply a 20 min).
 3. **#428**: a block drafter at the split's far end. gpt-oss's drafter loads (v0.3.326) but on an 8 GB card cannot pay
    (measured 12-02); it waits for a card that holds gpt-oss whole (a peer's, ≥ 16 GB).
-4. Every night, a speed lever that does not depend on the model (**#547**'s residual — a processor's attention on
-   Qwen shapes deep into a conversation, its in-register half built 2026-12-04; **#367**, the head's launch count),
-   checked on processor computers and the Mac too.
+4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count; #547 closed
+   2026-12-04), checked on processor computers and the Mac too.
 5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
@@ -3387,42 +3386,6 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
-
-#### #547 — A processor's attention deep into a conversation reads at ~60% of the box's rate on shapes with many query rows a KV head
-`P2` · perf-local · **PARTIAL** — 2026-12-04 (the in-register half built the same night) · evidence:
-`docs/invariants/inference.md` § "The processor keeps its KV cache as f16" (How the kernels read it), memory
-`perf_cpu_1130_vs_llamacpp.md` § depth
-
-**Done 2026-12-04:** the kernels read the half cache themselves and widen it where it is loaded (`attn_rows::CacheElem`:
-F16C `vcvtph2ps` on x86-64-v3 and native builds; NEON `fcvtl` on 64-bit ARM, which also got a NEON score kernel), and
-while a key tile's scores are computed its values are fetched into L2 (`attn_rows::prefetch_l2`). Without the prefetch
-the in-register path LOST ~15% on Llama-3.2-3B's shape: the value sum walks a 32-key sub-block sixteen lanes at a
-time, a stride the hardware prefetcher does not follow out of memory, where the scratch had streamed the chunk in.
-Bit-identical to the scratch path (`the_kernels_read_halves_as_their_widened_copies_exactly`,
-`a_half_chunk_read_in_registers_is_the_widened_chunk_exactly`, both red under a mutated load). A/B
-`SWARMLLM_HALF_ATTN=widen` (the scratch, still what a pre-F16C build runs), `SWARMLLM_ATTN_PREFETCH=0`. Measured with
-`attn_bench` (one binary, 8,192 positions, Ryzen 7 5800H with 8 cores / 16 threads, live node stopped, the kit; rigs
-`~/swarmllm-gate/f16reg547/abattn{,2,3}.sh`), ms a step, in registers against the scratch:
-
-| threads | Qwen2.5-3B shape (8 rows a KV head) | Llama-3.2-3B shape (3 rows) |
-|---|---|---|
-| 1 | 41.1-42.1 vs 41.7-45.9 | 62.9-70.6 vs 82.3-84.2 |
-| 8 | 11.0-11.6 vs 13.9-14.3 | 25.9-26.9 vs 24.9-26.2 |
-| 16 (the bench's default) | 10.8-13.0 vs 12.7-13.5 | 27.9-31.6 vs 24.7-32.8 |
-
-Qwen2.5-7B's shape at 16 threads: 15.3-15.4 vs 17.1-18.6. The node decodes on at most its physical cores
-(`ResourceConfig::inference_cpu_threads`), so the 8-thread row is the one that applies. The next key tile prefetched as
-well: no gain (11.9-13.4 / 29.0-30.4), dropped. ARM is compile-checked for `aarch64-apple-darwin` and its tests run in
-CI's macOS job; its speed is unmeasured. A whole reply was not timed: attention is ~10% of a 7B's decode token at
-8,000 positions, so ~2% is the most to expect there.
-
-**What remains:** the design's "up to ~1.75x" assumed reading and arithmetic would overlap fully; per core they do
-(Llama's shape 20% faster on one thread), but at 8 threads Llama's shape reads ~36 GB/s, this box's streaming rate —
-nothing left there — while Qwen's reads ~27 GB/s: 11 ms against a 7.2 ms read floor with ~5.8 ms of arithmetic.
-**Next step:** time where a Qwen-shaped step's last ~4 ms go before designing anything — the 36 per-step fork-joins,
-the softmax's `exp` per chunk, the merge — with a per-phase timer inside one task (`attn_bench`, one binary).
-**Prior art** for the thread width, checked: llama.cpp threads on physical cores only ("hyperthreading isn't useful
-for linear algebra", `common_cpu_get_num_math`), as the node already does.
 
 #### #543 — A card's step recordings carry their own memory allocations, so enough of them run the card out of address room
 `P2` · perf-card · **OPEN (designed, not built)** — 2026-12-03 · history: gotcha #1235, `docs/invariants/inference.md`
@@ -9976,7 +9939,13 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-04** (#544, #546, #451)
+**Closed 2026-12-04** (#544, #546, #451, #547)
+- #547 — `P2` — **A processor's attention reads the half-width cache in registers — CLOSED: built, measured end to
+  end.** `attn_rows::CacheElem` (F16C on x86-64-v3, NEON `fcvtl` on 64-bit ARM) and an L2 fetch of each tile's values
+  (`attn_rows::prefetch_l2`); A/B `SWARMLLM_HALF_ATTN=widen`, `SWARMLLM_ATTN_PREFETCH=0`. Decode at ~8,000 positions
+  3-5% a token faster on Llama-3.2-3B (76.0-76.3 against 78.0-81.4 ms) and Qwen2.5-Coder-7B (125.2-128.3 against
+  132.0), prompt reading level. The entry as it stood is word for word in `FUTURE_WORK_ARCHIVE.md` § "#547 — closed
+  2026-12-04".
 - #451 — `P2` — **A block drafter in system memory beside a card with no room for it — CLOSED: built, measured ON,
   field-checked.** `block_drafter::drafter_home` (A/B `SWARMLLM_BLOCK_DRAFTER_IN_RAM=0`), one charge
   (`block_drafter::charged`); Qwen3.5-9B at 25 of 32 card layers 20.9 → 30.4 tok/s on code; on a card/processor hybrid

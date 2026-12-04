@@ -17582,3 +17582,54 @@ across nodes rather than gpu and cpu"). Kept ON — it costs nothing measurable 
 card holds most of the model (the 9B's 30.4 against 20.9). The
 per-round rule (`best_gamma_beside_a_step_per_round`) sets the block aside where a processor draft
 costs more than it writes — read its share there.
+
+### #547 — closed 2026-12-04 (the entry as it stood when closed, word for word)
+
+#547 — A processor reads a long conversation's half-width cache and then computes on it, never both at once
+`P2` · perf-local · **CLOSED** — 2026-12-04 (built and measured the same night) · evidence:
+`docs/invariants/inference.md` § "The processor keeps its KV cache as f16" (How the kernels read it), memory
+`perf_cpu_1130_vs_llamacpp.md` § depth
+
+**Done 2026-12-04:** the kernels read the half cache themselves and widen it where it is loaded (`attn_rows::CacheElem`:
+F16C `vcvtph2ps` on x86-64-v3 and native builds; NEON `fcvtl` on 64-bit ARM, which also got a NEON score kernel), and
+while a key tile's scores are computed its values are fetched into L2 (`attn_rows::prefetch_l2`). Without the prefetch
+the in-register path LOST ~15% on Llama-3.2-3B's shape: the value sum walks a 32-key sub-block sixteen lanes at a
+time, a stride the hardware prefetcher does not follow out of memory, where the scratch had streamed the chunk in.
+Bit-identical to the scratch path (`the_kernels_read_halves_as_their_widened_copies_exactly`,
+`a_half_chunk_read_in_registers_is_the_widened_chunk_exactly`, both red under a mutated load). A/B
+`SWARMLLM_HALF_ATTN=widen` (the scratch, still what a pre-F16C build runs), `SWARMLLM_ATTN_PREFETCH=0`. Measured with
+`attn_bench` (one binary, 8,192 positions, Ryzen 7 5800H with 8 cores / 16 threads, live node stopped, the kit; rigs
+`~/swarmllm-gate/f16reg547/abattn{,2,3}.sh`), ms a step, in registers against the scratch:
+
+| threads | Qwen2.5-3B shape (8 rows a KV head) | Llama-3.2-3B shape (3 rows) |
+|---|---|---|
+| 1 | 41.1-42.1 vs 41.7-45.9 | 62.9-70.6 vs 82.3-84.2 |
+| 8 | 11.0-11.6 vs 13.9-14.3 | 25.9-26.9 vs 24.9-26.2 |
+| 16 (the bench's default) | 10.8-13.0 vs 12.7-13.5 | 27.9-31.6 vs 24.7-32.8 |
+
+Qwen2.5-7B's shape at 16 threads: 15.3-15.4 vs 17.1-18.6. The node decodes on at most its physical cores
+(`ResourceConfig::inference_cpu_threads`), so the 8-thread row is the one that applies. The next key tile prefetched as
+well: no gain (11.9-13.4 / 29.0-30.4), dropped. ARM is compile-checked for `aarch64-apple-darwin` and its tests run in
+CI's macOS job; its speed is unmeasured.
+
+**Corrected the same night — the bench called from outside its pool, and the forward is what counts.** Every
+figure above was taken with `attn_bench` calling the kernel from its main thread, where each parallel pass waits ~30 µs
+for rayon to pick it up; a node's forward runs inside a pool (`cpu_pools::in_phase_pool`), where a pass is dispatched in
+2-5 µs (a micro-test, 8 threads: 2.4 µs for 16 tasks, 4.4 for 64, ~32 µs from outside). Two passes a layer: ~2.2 ms
+of Qwen's 11 ms step was the bench's, so the "Qwen reads at ~60% of the box" residual was mostly that. The bench now
+calls from inside a pool (`SWARM_ATTN_CALLER=outside` the old way). Isolated that way (8 threads, 8,192 positions),
+in registers vs the scratch: Qwen2.5-3B 9.3-9.4 vs 10.9-11.1 ms, Qwen2.5-7B 13.3-13.4 vs 15.2-16.3, Qwen3-14B 37.3-38.6
+vs 38.3, but Llama-3.1-8B 29.1-29.9 vs 28.3-29.4 and Llama-3.2-3B 24.7-25.0 vs 23.3-24.4 — the scratch ahead on the
+few-row shapes, which `8354aad99` had called level. A rule reading in registers only from 6 rows a task was built on
+that and **dropped after the forward**: `prefill_bench` (one binary, an 8,000-token prompt then 32 tokens, 10
+threads, arms alternated twice) wrote Llama-3.2-3B at 76.0-76.3 ms a token in registers against 78.0-81.4 through the
+scratch, Qwen2.5-Coder-7B at 125.2-128.3 against 132.0 — 3-5% a token on both, prompt reading level (71.5-72.7,
+35.0-35.4 tok/s in every arm). An isolated call reads at the memory ceiling with nothing else in the caches; a forward
+does not. A one-task-per-row fold of pass 2 (Flash-Decoding's per-head reduction) was built and measured level —
+pass 2's ~30 µs a layer was the same dispatch wait, not the fold (timer: 31.2 µs as row tasks, 30.2 as group tasks)
+— dropped.
+
+**Closed 2026-12-04.** Nothing measured is left to build on x86. The Mac (Apple Silicon) runs the same kernels,
+tested in CI's macOS job; its speed is unmeasured and is timed with the Mac's other items. **Prior art** for the
+thread width, checked: llama.cpp threads on physical cores only ("hyperthreading isn't useful for linear algebra",
+`common_cpu_get_num_math`), as the node already does.

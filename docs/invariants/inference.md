@@ -6052,11 +6052,18 @@ the one the f32 kernels make from the widened copy, in the same order
 `a_half_chunk_read_in_registers_is_the_widened_chunk_exactly`, both red under a mutated load). A build
 without the vector kernels (the pre-2013 baseline) and the A/B `SWARMLLM_HALF_ATTN=widen` widen the CHUNK's rows
 `c0..c1` of K and V into a per-thread f32 scratch first, as before #547 (`chunk_partials_widened`, `half`'s
-`convert_to_f32_slice`); `SWARMLLM_ATTN_PREFETCH=0` drops the prefetch. Measured (`attn_bench`, one binary, 16
-threads, 8,192 positions, Ryzen 7 5800H, live node stopped): Qwen2.5-3B's shape 10.8-13.0 ms against the scratch's
-12.7-13.5, Qwen2.5-7B's 15.3-15.4 against 17.1-18.6, Llama-3.2-3B's level (the machine's spread is wider than any
-gap); FUTURE_WORK #547 keeps the residual. Every row of every forward reads the same widened values, so #179's
-bit-identity holds per storage type:
+`convert_to_f32_slice`); `SWARMLLM_ATTN_PREFETCH=0` drops the prefetch. **Measured end to end** (`prefill_bench`, one
+binary, an 8,000-token prompt then 32 tokens, 10 threads, Ryzen 7 5800H, live node stopped, arms alternated twice):
+decode at ~8,016 positions Llama-3.2-3B 76.0-76.3 ms a token against the scratch's 78.0-81.4, Qwen2.5-Coder-7B
+125.2-128.3 against 132.0 (both arms) — 3-5% a token; prompt reading level (71.5-72.7 and 35.0-35.4 tok/s in every
+arm). `attn_bench` alone disagreed on the few-row shapes: called as a node calls it, at 8 threads, the scratch was 3-5%
+faster on Llama-3.2-3B's (3 rows a KV head) and Llama-3.1-8B's (4) — an isolated call reads at the memory ceiling
+with nothing else in the caches, a forward does not; the forward is the one that counts (DIAGNOSTICS, `attn_bench`'s
+row). Isolated, Qwen2.5-3B's shape (8 rows) 9.3-9.4 ms a step against 10.9-11.1, Qwen2.5-7B's (7) 13.3-13.4
+against 15.2-16.3. ⚠ `attn_bench` before 2026-12-04 called from its main thread, where each of a layer's two parallel
+passes waits ~30 µs for the pool (2-5 µs from inside it): ~2.2 ms of a 36-layer step that a node never pays
+(`SWARM_ATTN_CALLER=outside` keeps that shape to compare with older figures). Every row of every forward reads the same
+widened values, so #179's bit-identity holds per storage type:
 `decode_attn::tests::the_half_cache_reads_as_its_widened_values_bit_for_bit` (a decode step and a prompt chunk,
 one chunk and several, keys starting past 0, sinks and a softcap) — the half cache changes what is stored, never
 the arithmetic. The matmul fallback widens the whole history first (`standard_attention`), never on a default path.
