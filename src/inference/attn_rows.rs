@@ -1199,9 +1199,8 @@ mod neon {
                 }
             }
         }
-        for r in 0..R {
-            for c in 0..C {
-                let a = acc[r][c];
+        for (r, acc_r) in acc.iter().enumerate() {
+            for (c, a) in acc_r.iter().enumerate() {
                 let pairs = vpaddq_f32(a[0], a[1]);
                 let quads = vpaddq_f32(pairs, pairs);
                 let tree = vgetq_lane_f32::<0>(quads) + vgetq_lane_f32::<1>(quads);
