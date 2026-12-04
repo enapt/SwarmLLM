@@ -1041,6 +1041,20 @@ free-disk floor, as on 11-22) still repairs nothing, and no other computer hears
 (sonnet, 12-04): none of Freenet, Swarm, IPFS, BitTorrent, HDFS or Ceph treats an unserved request as demand; each
 repairs from an authoritative count, and HDFS never needs a read. A bounded hint is the candidate: k distinct askers,
 acted on only into FREE room (as #537 already lets a card-range computer try an unasked model), with a per-day cap.
+**Design note (12-04 night, not built):** publishing an unserved ask runs into #389 (a) twice. It is an abuse lever,
+and it is a PRIVACY leak: on a computer one person uses, it names the model they wanted to every peer. And k ≥ 2
+askers is never met on such a computer. So key the repair on a PUBLIC count instead (HDFS's shape): a part held by
+nobody, of a model people run outside the swarm (`SharedState::popular_outside_the_swarm`, the HuggingFace reading
+every computer makes alike). Fetch it into FREE room only, never by giving a copy back, at most a few parts a computer
+a day. Two mechanisms already lean this way: `worth_trying` (popular outside AND `the_cards_could_run`) has card
+ranges plan an unasked model into free room (#537), and the use rule reads it. Why neither repaired these two: the
+35B (~20 GB) and Gemma 4 31B pass `worth_trying` only if the swarm's cards could run them, and a hole-filler would
+want the processor's room too. To check before building:
+- whether `fills_a_hole` should take `worth_trying` without the card clause, beside `assembling_an_asked_model`;
+- that a model the cooled rule let leave the swarm part by part (11-15) is not then refetched part by part into free
+  room and given back again: a cycle, unless the cooled rule never takes a copy of a popular-outside model's LAST
+  holder;
+- which computers have free room at all (12-03: AU 22.6 GB, DE 12.5 GB).
 
 ### Routing and placement
 
