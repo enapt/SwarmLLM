@@ -127,6 +127,11 @@ SWARMLLM_NODE_DATA_DIR=/tmp/swarm_b ./target/release/swarmllm run \
 until curl -s http://localhost:8900/healthz >/dev/null; do sleep 0.2; done
 ```
 
+Sharing prompt caches with peers is off by default: before starting each
+node, add `share_prefix_cache_with_peers = true` under `[inference]` in
+`/tmp/swarm_a/config.toml` and `/tmp/swarm_b/config.toml`, or the fetch in
+step 5 never fires.
+
 Both daemons should connect within a few seconds. Verify via
 `curl http://localhost:8800/api/admin/peers | jq` — you should see
 node-B in node-A's peer list (and vice versa).
@@ -211,14 +216,15 @@ DIAG: served PrefixKvFetch ticket=<uuid> age_ms=<ms> hit=true
 
 ### 6. Control measurement: disable cross-node fetch
 
-To isolate the win vs. full local prefill, re-run step 5 with the probe
-disabled. Easiest way: set the trust threshold above 1.0 so every peer
-is gated out:
+To isolate the win vs. full local prefill, re-run step 5 with the fetch
+disabled. A trust threshold above 1.0 no longer works — the config check
+refuses any `cross_node_prefix_trust_min` outside 0.0-1.0 and node B will
+not start. Turn sharing off on node A instead:
 
 ```bash
-# Edit /tmp/swarm_b/config.toml, add under [inference]:
-#   cross_node_prefix_trust_min = 2.0
-# Then restart node B and re-run step 5.
+# Edit /tmp/swarm_a/config.toml, under [inference]:
+#   share_prefix_cache_with_peers = false
+# Then restart node A, warm it again (step 3) and re-run step 5.
 ```
 
 Save TTFT distribution to `/tmp/bench_b_control.json`.

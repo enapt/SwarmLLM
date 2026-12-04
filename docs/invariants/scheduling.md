@@ -7579,7 +7579,7 @@ From the rules file (moved 2026-11-29):
   rounds take over are read too (`dsd_flow::refusal_for_room`, one conversion with `take_answer`); one in six failures
   had been read as "the stream arrived out of order" and held the run instead of cutting it. The refusal's words carry
   what the step asked for ("this step asked N MB more"): they are all a coordinator learns of a peer's room. Prior art:
-  a report names the first cause, as `router::peer_error_from_result` takes a peer's stated reason. Prior art: TCP halves what it keeps in flight on a loss (RFC 5681 § 3.1, AIMD) rather than stop
+  a report names the first cause, as `pipeline::peer_error_from_result` takes a peer's stated reason. Prior art: TCP halves what it keeps in flight on a loss (RFC 5681 § 3.1, AIMD) rather than stop
   sending; llama.cpp's server sizes each draft to its slot's room (`get_n_draft_max`). Tests
   `a_refusal_for_room_halves_the_runs_live_rows_down_to_the_least`, `a_refusal_for_room_is_told_from_the_refusals_it_causes`,
   `a_drained_refusal_for_room_is_read_from_either_side_of_the_wire`.

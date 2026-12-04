@@ -1,26 +1,35 @@
 # Findings of examples/docs_drift.py judged legitimate or already fixed; written by --accept.
 diag	docs/DIAGNOSTICS.md	DIAG: a chain of machines is planned for a model no card among them holds whole	fields the call does not log: ['Far', 'Near', 'false'] (it logs ['model', 'reach', 'complete', 'price_ms', 'processor_layers', 'plan'])	@src/model/auto_manage/coverage/near_chain.rs
 diag	docs/DIAGNOSTICS.md	DIAG: a part asks for room and prune gave none back	fields the call does not log: ['kept_by_rank', 'not_spare_for_room'] (it logs ['for_model', 'why', 'room_mb', 'floor', 'candidates', 'disk_pressure', 'kept'])	@src/model/auto_manage/prune.rs
+diag	docs/DIAGNOSTICS.md	DIAG: a part this computer needs to use the swarm comes from HuggingFace — no holder can send it faster	fields the call does not log: ['None'] (it logs ['model', 'shard', 'most_upload_kbps'])	@src/model/auto_manage/download.rs
+diag	docs/DIAGNOSTICS.md	DIAG: decode graph: the card refused a capture memory — the coldest shapes' graphs shed	level: doc DEBUG, code INFO	@src/inference/cuda_graph.rs
 diag	docs/DIAGNOSTICS.md	DIAG: fetching a model to guess ahead for splits here (#134)	fields the call does not log: ['none'] (it logs ['model', 'parts', 'replacing'])	@src/model/auto_manage/scoring.rs
 diag	docs/DIAGNOSTICS.md	DIAG: storage is full and a part the swarm is short of wants a place here	fields the call does not log: ['RoomFor'] (it logs ['model', 'shard', 'holders', 'lacks_mb', 'why'])	@src/model/auto_manage/manager.rs
+names	.claude/rules/arch-inference.md	_ON_CARD	`…_ON_CARD=0`
 names	.claude/rules/workflow.md	user_bug_report_	`user_bug_report_*.txt`
 names	CLAUDE.md	CLAUDE_CODE_EXPERIMENTAL_CODE_MODE	`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`
 names	docs/ARCHITECTURE.md	broadcast_pipeline_error	`broadcast_pipeline_error`
 names	docs/ARCHITECTURE.md	verify_dht_value	`verify_dht_value`
 names	docs/ARCHITECTURE.md	vl_merger	`qwen2.5vl_merger`
+names	docs/DIAGNOSTICS.md	AR_aarch64_unknown_linux_musl	`AR_aarch64_unknown_linux_musl`
 names	docs/DIAGNOSTICS.md	AnonHugePages	`AnonHugePages`
+names	docs/DIAGNOSTICS.md	CAND_BIN	`CAND_BIN`
+names	docs/DIAGNOSTICS.md	CC_aarch64_unknown_linux_musl	`CC_aarch64_unknown_linux_musl`
 names	docs/DIAGNOSTICS.md	CuptiUseRawGpuTimestamps	`CuptiUseRawGpuTimestamps=false`
 names	docs/DIAGNOSTICS.md	CurrentControlSet	`HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm`
 names	docs/DIAGNOSTICS.md	EnableDebugInterface	`EnableDebugInterface`
 names	docs/DIAGNOSTICS.md	EnableInterface	`EnableInterface`
+names	docs/DIAGNOSTICS.md	PREV_BIN	`PREV_BIN=<wrapper>`
 names	docs/DIAGNOSTICS.md	SPIN_US	`SPIN_US=2000`
 names	docs/DIAGNOSTICS.md	_cost_ms	`_cost_ms`
 names	docs/DIAGNOSTICS.md	_slowest_ms	`*_slowest_ms`
 names	docs/DIAGNOSTICS.md	avg_ts	`avg_ts`
 names	docs/DIAGNOSTICS.md	disk_limit	`disk_limit`
 names	docs/DIAGNOSTICS.md	free_disk	`free_disk`
+names	docs/DIAGNOSTICS.md	llama_server	`llama_server`
 names	docs/DIAGNOSTICS.md	make_cpu_buft_list	`make_cpu_buft_list`
 names	docs/DIAGNOSTICS.md	none_set	`none_set`
+names	docs/DIAGNOSTICS.md	onig_sys	`onig_sys`
 names	docs/DIAGNOSTICS.md	peers_seen	`peers_seen.jsonl`
 names	docs/DIAGNOSTICS.md	segN_from	`segN_from=disk…`
 names	docs/DIAGNOSTICS.md	segN_load_ms	`segN_load_ms`
@@ -35,6 +44,9 @@ names	docs/DIAGNOSTICS.md	tinyllama_lora	`tinyllama_lora.safetensors`
 names	docs/FUTURE_WORK.md	ARM_GAP_S	`ARM_GAP_S=130`
 names	docs/FUTURE_WORK.md	ASK_JSON	`ASK_JSON`
 names	docs/FUTURE_WORK.md	AnonHugePages	`AnonHugePages`
+names	docs/FUTURE_WORK.md	AppImage	`swarmllm-linux-x86_64.AppImage`
+names	docs/FUTURE_WORK.md	AppImageUpdater	`AppImageUpdater`
+names	docs/FUTURE_WORK.md	AppRun	`AppRun`
 names	docs/FUTURE_WORK.md	ApplicationState	`ApplicationState`
 names	docs/FUTURE_WORK.md	CUDA_CACHE_DISABLE	`CUDA_CACHE_DISABLE=1`
 names	docs/FUTURE_WORK.md	CUDA_MODULE_LOADING	`CUDA_MODULE_LOADING=LAZY`
@@ -55,13 +67,16 @@ names	docs/FUTURE_WORK.md	IN_USE	`NOT_IN_USE→IN_USE`
 names	docs/FUTURE_WORK.md	KAD_	`network::behaviour::KAD_*`
 names	docs/FUTURE_WORK.md	KeepReply	`KeepReply`
 names	docs/FUTURE_WORK.md	LevelChoice	`LevelChoice`
+names	docs/FUTURE_WORK.md	LoneRun	`LoneRun::NeverFetchesWhole`
 names	docs/FUTURE_WORK.md	MAX_CHAIN_POSITIONS	`cuda_graph::MAX_CHAIN_POSITIONS`
 names	docs/FUTURE_WORK.md	MIMALLOC_ALLOW_LARGE_OS_PAGES	`MIMALLOC_ALLOW_LARGE_OS_PAGES=1`
 names	docs/FUTURE_WORK.md	MIMALLOC_ALLOW_THP	`MIMALLOC_ALLOW_THP=0`
 names	docs/FUTURE_WORK.md	MIMALLOC_PURGE_DELAY	`MIMALLOC_PURGE_DELAY=30000`
 names	docs/FUTURE_WORK.md	MUL_MAT_ID	`MUL_MAT_ID`
+names	docs/FUTURE_WORK.md	MayFetchWhole	`MayFetchWhole`
 names	docs/FUTURE_WORK.md	NOT_IN_USE	`NOT_IN_USE→IN_USE`
 names	docs/FUTURE_WORK.md	N_THREADS	`N_THREADS`
+names	docs/FUTURE_WORK.md	NeverFetchesWhole	`LoneRun::NeverFetchesWhole`
 names	docs/FUTURE_WORK.md	POSIX_MADV_WILLNEED	`POSIX_MADV_WILLNEED`
 names	docs/FUTURE_WORK.md	Q_in_reg	`Q_in_reg`
 names	docs/FUTURE_WORK.md	RESOURCE_UNAVAILABLE	`RESOURCE_UNAVAILABLE`
@@ -71,6 +86,7 @@ names	docs/FUTURE_WORK.md	SequenceManager	`SequenceManager`
 names	docs/FUTURE_WORK.md	ServerInfo	`ServerInfo.cache_tokens_left`
 names	docs/FUTURE_WORK.md	StructTag	`StructTag`
 names	docs/FUTURE_WORK.md	SwitchQueue	`SwitchQueue`
+names	docs/FUTURE_WORK.md	TOPOLOGY_CHANGED	`TOPOLOGY_CHANGED`
 names	docs/FUTURE_WORK.md	TotalBuildTimes	`TotalBuildTimes`
 names	docs/FUTURE_WORK.md	VLLM_ENGINE_ITERATION_TIMEOUT_S	`VLLM_ENGINE_ITERATION_TIMEOUT_S`
 names	docs/FUTURE_WORK.md	WSA_FLAG_NO_HANDLE_INHERIT	`WSA_FLAG_NO_HANDLE_INHERIT`
@@ -82,12 +98,14 @@ names	docs/FUTURE_WORK.md	_hf_cancel_flag	`_hf_cancel_flag`
 names	docs/FUTURE_WORK.md	_iterate_inference_steps	`_iterate_inference_steps`
 names	docs/FUTURE_WORK.md	_mm256_dpbusd_avx_epi32	`_mm256_dpbusd_avx_epi32`
 names	docs/FUTURE_WORK.md	_mm256_dpbusd_epi32	`_mm256_dpbusd_epi32`
+names	docs/FUTURE_WORK.md	_q6k_q8k	`_q6k_q8k`
 names	docs/FUTURE_WORK.md	_raw_input_embeddings	`_raw_input_embeddings`
 names	docs/FUTURE_WORK.md	_two_holders_richer_	`…_two_holders_richer_…`
 names	docs/FUTURE_WORK.md	a_drafter_of_the_targets_line_is_fetched_beside_one_the_same_size_of_another	`a_drafter_of_the_targets_line_is_fetched_beside_one_the_same_size_of_another`
 names	docs/FUTURE_WORK.md	a_full_node_gives_back_a_copy_three_holders_richer_for_a_part_one_computer_holds	`a_full_node_gives_back_a_copy_three_holders_richer_for_a_part_one_computer_holds`
 names	docs/FUTURE_WORK.md	a_peer_shares_what_its_card_cannot_hold	`scheduler::a_peer_shares_what_its_card_cannot_hold`
 names	docs/FUTURE_WORK.md	a_split_whose_rounds_carry_three_tokens_	`a_split_whose_rounds_carry_three_tokens_…`
+names	docs/FUTURE_WORK.md	a_whole_run_nobody_would_fetch_does_not_stand_a_chain_down	`a_whole_run_nobody_would_fetch_does_not_stand_a_chain_down`
 names	docs/FUTURE_WORK.md	alloc_delay	`alloc_delay`
 names	docs/FUTURE_WORK.md	allocating_long_lived	`allocating_long_lived`
 names	docs/FUTURE_WORK.md	attached_in_system_memory	`attached_in_system_memory`
@@ -99,6 +117,8 @@ names	docs/FUTURE_WORK.md	block_q8_Kx4	`block_q8_Kx4`
 names	docs/FUTURE_WORK.md	broadcast_drafts	`broadcast_drafts`
 names	docs/FUTURE_WORK.md	cache_finished_req	`cache_finished_req`
 names	docs/FUTURE_WORK.md	can_merge_pools	`can_merge_pools`
+names	docs/FUTURE_WORK.md	capture_begin	`CUDAGraph::capture_begin`
+names	docs/FUTURE_WORK.md	carrying_acts	`carrying_acts`
 names	docs/FUTURE_WORK.md	check_decode_mem	`check_decode_mem`
 names	docs/FUTURE_WORK.md	clean_spaces	`clean_spaces`
 names	docs/FUTURE_WORK.md	clocks_arm	`clocks_arm*.csv`
@@ -109,6 +129,7 @@ names	docs/FUTURE_WORK.md	cudarc_free_hook	`cudarc_free_hook.patch`
 names	docs/FUTURE_WORK.md	decode_attn_mma_f16kv_d	`decode_attn_mma_f16kv_d{64,128}`
 names	docs/FUTURE_WORK.md	delta_rule_flow	`delta_rule_flow`
 names	docs/FUTURE_WORK.md	dxgprocess_close_adapter	`dxgprocess_close_adapter`
+names	docs/FUTURE_WORK.md	find_stop_sequence	`sampling::find_stop_sequence`
 names	docs/FUTURE_WORK.md	flash_attn_ext_f16	`flash_attn_ext_f16<128,128,1,8>`
 names	docs/FUTURE_WORK.md	flash_attn_stream_k_fixup_uniform	`flash_attn_stream_k_fixup_uniform`
 names	docs/FUTURE_WORK.md	flowing_levels_pace	`flowing_levels_pace`
@@ -128,6 +149,7 @@ names	docs/FUTURE_WORK.md	ggml_cuda_try_fuse	`ggml_cuda_try_fuse`
 names	docs/FUTURE_WORK.md	ggml_gemm_q4_K_8x8_q8_K	`ggml_gemm_q4_K_8x8_q8_K`
 names	docs/FUTURE_WORK.md	ggml_vec_dot_q4_K_q8_K	`ggml_vec_dot_q4_K_q8_K`
 names	docs/FUTURE_WORK.md	ggml_vec_dot_q6_K_q8_K	`ggml_vec_dot_q6_K_q8_K`
+names	docs/FUTURE_WORK.md	ggml_vec_mad	`ggml_vec_mad`
 names	docs/FUTURE_WORK.md	hf_filename	`MmprojInfo::hf_filename`
 names	docs/FUTURE_WORK.md	holds_whole_model_counting	`holds_whole_model_counting`
 names	docs/FUTURE_WORK.md	image_gc_manager	`image_gc_manager.go`
@@ -136,6 +158,7 @@ names	docs/FUTURE_WORK.md	key_length_mla	`key_length_mla`
 names	docs/FUTURE_WORK.md	layers_offered	`layers_offered`
 names	docs/FUTURE_WORK.md	layers_offered_at	`layers_offered_at`
 names	docs/FUTURE_WORK.md	llama_memory_breakdown	`llama_memory_breakdown`
+names	docs/FUTURE_WORK.md	llama_server	`llama_server`
 names	docs/FUTURE_WORK.md	memory_info	`memory_info`
 names	docs/FUTURE_WORK.md	mmproj_filename	`mmproj_filename`
 names	docs/FUTURE_WORK.md	mul_mat_q4_k_rows_tc_	`mul_mat_q4_k_rows_tc_{8,16,24}`
@@ -145,8 +168,10 @@ names	docs/FUTURE_WORK.md	mul_mat_vec_q4_K	`mul_mat_vec_q4_K`
 names	docs/FUTURE_WORK.md	mul_mat_vec_q8_0_q8_1	`mul_mat_vec_q8_0_q8_1`
 names	docs/FUTURE_WORK.md	mullo_epi32	`mullo_epi32`
 names	docs/FUTURE_WORK.md	n314r_au_poll	`n314r_au_poll.txt`
+names	docs/FUTURE_WORK.md	never_cut_from_the_count	`…never_cut_from_the_count`
 names	docs/FUTURE_WORK.md	note_piece_timed	`note_piece_timed`
 names	docs/FUTURE_WORK.md	num_ctx	`num_ctx`
+names	docs/FUTURE_WORK.md	num_splits_heuristic	`num_splits_heuristic`
 names	docs/FUTURE_WORK.md	nvidia_smi	`vram::nvidia_smi`
 names	docs/FUTURE_WORK.md	observed_prefill_ms_per_layer_byte	`observed_prefill_ms_per_layer_byte`
 names	docs/FUTURE_WORK.md	of_two_drafters_the_same_size_the_one_of_the_targets_line_drafts	`of_two_drafters_the_same_size_the_one_of_the_targets_line_drafts`
@@ -156,6 +181,7 @@ names	docs/FUTURE_WORK.md	parse_card_target	`parse_card_target`
 names	docs/FUTURE_WORK.md	parts_for_the_capability	`parts_for_the_capability`
 names	docs/FUTURE_WORK.md	peers_loaded	`peers_loaded`
 names	docs/FUTURE_WORK.md	prefix_length	`prefix_length`
+names	docs/FUTURE_WORK.md	probe_540_the_30b_fleet	`probe_540_the_30b_fleet`
 names	docs/FUTURE_WORK.md	prompt_ms_per_layer_byte	`prompt_ms_per_layer_byte`
 names	docs/FUTURE_WORK.md	q4_K_8x8_q8_K	`q4_K_8x8_q8_K`
 names	docs/FUTURE_WORK.md	real_link_ab489c	`real_link_ab489c`
@@ -163,18 +189,26 @@ names	docs/FUTURE_WORK.md	real_link_bal292	`real_link_bal292`
 names	docs/FUTURE_WORK.md	real_link_j1drafter	`real_link_j1drafter`
 names	docs/FUTURE_WORK.md	real_link_line292	`real_link_line292`
 names	docs/FUTURE_WORK.md	real_link_readme291	`real_link_readme291`
+names	docs/FUTURE_WORK.md	relaxed_sampled_c7d05	`relaxed_sampled_c7d05-T07{,b}.{log,json}`
 names	docs/FUTURE_WORK.md	run_pair500c	`run_pair500c.out`
 names	docs/FUTURE_WORK.md	run_stage2	`run_stage2.console`
 names	docs/FUTURE_WORK.md	score_bias	`.decision.score_bias.*`
 names	docs/FUTURE_WORK.md	seg1_from	`seg1_from=copy`
 names	docs/FUTURE_WORK.md	session_timeout	`session_timeout`
+names	docs/FUTURE_WORK.md	spare_for_placed_mb	`spare_for_placed_mb`
 names	docs/FUTURE_WORK.md	spark2_5	`spark2_5`
+names	docs/FUTURE_WORK.md	split27_1201	`split27_1201`
+names	docs/FUTURE_WORK.md	split27o_1202	`split27o_1202`
 names	docs/FUTURE_WORK.md	split_head_peek_hit	`split_head_peek_hit`
 names	docs/FUTURE_WORK.md	ssm_conv_silu_tree	`ssm_conv_silu_tree`
 names	docs/FUTURE_WORK.md	step_timeout	`step_timeout`
+names	docs/FUTURE_WORK.md	still_joins_a_chain_of_cards	`…still_joins_a_chain_of_cards`
+names	docs/FUTURE_WORK.md	stop_buffer_length	`stop_buffer_length`
+names	docs/FUTURE_WORK.md	string_find_partial_stop	`string_find_partial_stop`
 names	docs/FUTURE_WORK.md	swap_in	`CacheEngine.swap_in`
 names	docs/FUTURE_WORK.md	the_pipelined_kernels_are_the_serial_ones_bit_for_bit	`the_pipelined_kernels_are_the_serial_ones_bit_for_bit`
 names	docs/FUTURE_WORK.md	threads_fresh303	`threads_fresh303.txt`
+names	docs/FUTURE_WORK.md	tier27_1130	`tier27_1130`
 names	docs/FUTURE_WORK.md	tier_1119m	`tier_1119m`
 names	docs/FUTURE_WORK.md	tier_1119n	`tier_1119n`
 names	docs/FUTURE_WORK.md	tier_1119p	`tier_1119p`
@@ -182,6 +216,9 @@ names	docs/FUTURE_WORK.md	tier_1119q	`tier_1119q`
 names	docs/FUTURE_WORK.md	tier_1119r	`tier_1119r`
 names	docs/FUTURE_WORK.md	tier_1120a	`tier_1120a`
 names	docs/FUTURE_WORK.md	tier_1120c	`tier_1120c`
+names	docs/FUTURE_WORK.md	tiers_1201	`tiers_1201`
+names	docs/FUTURE_WORK.md	tiers_1201b	`tiers_1201b`
+names	docs/FUTURE_WORK.md	tiers_1201c	`tiers_1201c`
 names	docs/FUTURE_WORK.md	tok_cases	`tok_cases`
 names	docs/FUTURE_WORK.md	ttft_trace_1129	`ttft_trace_1129`
 names	docs/FUTURE_WORK.md	use_odirect	`use_odirect`
@@ -226,6 +263,7 @@ names	docs/invariants/api-surfaces.md	stream_iter	`stream_iter.__anext__()`
 names	docs/invariants/api-surfaces.md	template_expects_system	`template_expects_system`
 names	docs/invariants/api-surfaces.md	tier_1120a	`tier_1120a`
 names	docs/invariants/api-surfaces.md	to_chat_messages	`ChatCompletionRequest::to_chat_messages`
+names	docs/invariants/api-surfaces.md	trim_trailing_partial_stop	`trim_trailing_partial_stop`
 names	docs/invariants/api-surfaces.md	trusted_proxies	`trusted_proxies`
 names	docs/invariants/api-surfaces.md	update_draft_token_ids	`update_draft_token_ids`
 names	docs/invariants/inference.md	CUDA_CACHE_PATH	`CUDA_CACHE_PATH`
@@ -238,7 +276,9 @@ names	docs/invariants/inference.md	LayerEndHook	`LayerEndHook`
 names	docs/invariants/inference.md	MIMALLOC_ALLOW_THP	`MIMALLOC_ALLOW_THP=0`
 names	docs/invariants/inference.md	MIMALLOC_PURGE_DELAY	`MIMALLOC_PURGE_DELAY=30000`
 names	docs/invariants/inference.md	MUL_MAT_ID	`MUL_MAT_ID`
+names	docs/invariants/inference.md	PREV_BIN	`PREV_BIN`
 names	docs/invariants/inference.md	REUSE_FOLLOW_EVENT_DEPENDENCIES	`REUSE_FOLLOW_EVENT_DEPENDENCIES`
+names	docs/invariants/inference.md	SAFETY_KILL_MATCH	`SAFETY_KILL_MATCH`
 names	docs/invariants/inference.md	TOPOLOGY_CHANGED	`TOPOLOGY_CHANGED`
 names	docs/invariants/inference.md	WARM_IDLE	`WARM_IDLE=20`
 names	docs/invariants/inference.md	_FEW_ROWS_BYTES	`…_FEW_ROWS_BYTES=0`
@@ -285,6 +325,7 @@ names	docs/invariants/inference.md	mtmd_helper_decode_image_chunk	`mtmd_helper_d
 names	docs/invariants/inference.md	mul_add_epi8	`mul_add_epi8`
 names	docs/invariants/inference.md	mul_mat_vec_q8_0_q8_1	`mul_mat_vec_q8_0_q8_1`
 names	docs/invariants/inference.md	norm_shift	`norm_shift`
+names	docs/invariants/inference.md	num_splits_heuristic	`num_splits_heuristic`
 names	docs/invariants/inference.md	offload_op	`offload_op`
 names	docs/invariants/inference.md	op_offload_min_batch_size	`op_offload_min_batch_size`
 names	docs/invariants/inference.md	print_info	`print_info`
@@ -306,10 +347,13 @@ names	docs/invariants/inference.md	seq_rm	`seq_rm`
 names	docs/invariants/inference.md	set_input_kq_mask	`llama_kv_cache::set_input_kq_mask`
 names	docs/invariants/inference.md	set_mirror_wanted	`set_mirror_wanted`
 names	docs/invariants/inference.md	src1_q8_1	`src1_q8_1`
+names	docs/invariants/inference.md	state_read_data	`state_read_data`
 names	docs/invariants/inference.md	test_deepseek_arch_supported	`test_deepseek_arch_supported`
 names	docs/invariants/inference.md	thp_fault_fallback	`thp_fault_fallback`
 names	docs/invariants/inference.md	tied_output	`tied_output`
 names	docs/invariants/inference.md	tok_cases	`tok_cases`
+names	docs/invariants/inference.md	trim_trailing_partial_stop	`inference::trim_trailing_partial_stop`
+names	docs/invariants/inference.md	unary_gated_op_kernel	`unary_gated_op_kernel`
 names	docs/invariants/inference.md	usage_usec	`usage_usec`
 names	docs/invariants/inference.md	vec_dot_rows_	`vec_dot_rows_*`
 names	docs/invariants/inference.md	vl_merger	`qwen2.5vl_merger`
@@ -346,6 +390,7 @@ names	docs/invariants/memory.md	real_link_share458b	`real_link_share458b`
 names	docs/invariants/memory.md	room_a_hole_lacks	`room_a_hole_lacks`
 names	docs/invariants/memory.md	room_for_holes	`room_for_holes`
 names	docs/invariants/memory.md	spare_for_a_hole	`spare_for_a_hole`
+names	docs/invariants/memory.md	spare_for_placed_mb	`spare_for_placed_mb`
 names	docs/invariants/memory.md	step_timeout	`step_timeout`
 names	docs/invariants/memory.md	use_window_secs	`unused::use_window_secs(disk_pressure)`
 names	docs/invariants/network.md	AddSingle	`AddSingle`
@@ -407,6 +452,7 @@ names	docs/invariants/scheduling.md	WaitUntilRunning	`WaitUntilRunning`
 names	docs/invariants/scheduling.md	_SIDE_ROWS	`_SIDE_ROWS`
 names	docs/invariants/scheduling.md	_build_inference_graph	`_build_inference_graph`
 names	docs/invariants/scheduling.md	copy_edit_prompt	`copy_edit_prompt.txt`
+names	docs/invariants/scheduling.md	find_stop_sequence	`sampling::find_stop_sequence`
 names	docs/invariants/scheduling.md	flowline_copy	`flowline_copy.out`
 names	docs/invariants/scheduling.md	layers_offered_at	`layers_offered_at`
 names	docs/invariants/scheduling.md	next_pings	`next_pings`
@@ -420,6 +466,8 @@ names	docs/invariants/scheduling.md	row_positions_on	`row_positions_on`
 names	docs/invariants/scheduling.md	score_notes	`score_notes.out`
 names	docs/invariants/scheduling.md	score_open	`score_open.out`
 names	docs/invariants/scheduling.md	score_trees	`score_trees.out`
+names	docs/invariants/scheduling.md	split27g_1201	`split27g_1201`
+names	docs/invariants/scheduling.md	split27j_1202	`split27j_1202`
 names	docs/invariants/scheduling.md	tier_1119p	`tier_1119p`
 names	docs/invariants/scheduling.md	tier_1119q	`tier_1119q`
 names	docs/invariants/scheduling.md	tier_1119r	`tier_1119r`
@@ -470,6 +518,16 @@ names	docs/plans/qwen35_support.md	build_norm_gated	`build_norm_gated`
 names	docs/plans/qwen35_support.md	build_recurrent_attn	`build_recurrent_attn`
 names	docs/plans/qwen35_support.md	qkv_mixed	`qkv_mixed`
 names	docs/plans/qwen35_support.md	wqkv_gate	`wqkv_gate`
+names	docs/plans/regional_chains.md	BY_USE	`BY_USE`
+names	docs/plans/regional_chains.md	LoneRun	`LoneRun::NeverFetchesWhole`
+names	docs/plans/regional_chains.md	NetworkTopologyStrategy	`NetworkTopologyStrategy`
+names	docs/plans/regional_chains.md	NeverFetchesWhole	`LoneRun::NeverFetchesWhole`
+names	docs/plans/regional_chains.md	REGIONAL_CHAINS	`REGIONAL_CHAINS`
+names	docs/plans/regional_chains.md	REGION_MOST_SHARE	`REGION_MOST_SHARE`
+names	docs/plans/regional_chains.md	_make_sequence_with_min_latency	`_make_sequence_with_min_latency`
+names	docs/plans/regional_chains.md	next_pings	`next_pings`
+names	docs/plans/regional_chains.md	probe_540_the_30b_fleet	`probe_540_the_30b_fleet`
+names	docs/plans/regional_chains.md	region_wants	`region_wants`
 names	docs/plans/regional_pipelines.md	region_shard_summaries	`region_shard_summaries`
 names	docs/plans/split_speculation.md	GammaController	`GammaController`
 names	docs/plans/split_speculation.md	LLM_ARCH_EAGLE3	`LLM_ARCH_EAGLE3`
@@ -481,8 +539,10 @@ names	memory/code-map-backend.md	_CHUNK_TOKENS	`_CHUNK_TOKENS`
 names	memory/code-map-backend.md	_measured_here	`SharedState::{persist,restore}_measured_here`
 names	memory/code-map-backend.md	_with_config	`make_test_manager{,_with_config}`
 names	memory/code-map-backend.md	anthropic_split_	`anthropic_split_*`
+names	memory/code-map-backend.md	f32_planes	`f32_planes`
 names	memory/code-map-backend.md	forward_verify_with_hedge	`forward_verify_with_hedge`
 names	memory/code-map-backend.md	q8_0_byte_len	`q8_0_byte_len()`
+names	memory/code-map-backend.md	trim_trailing_partial_stop	`trim_trailing_partial_stop`
 names	memory/code-map-frontend.md	ACTIVE_SESSION	`ACTIVE_SESSION`
 names	memory/code-map-frontend.md	CHAT_HISTORY	`CHAT_HISTORY`
 names	memory/code-map-frontend.md	COMPARE_HISTORY	`COMPARE_HISTORY`
@@ -499,7 +559,25 @@ names	memory/code-map-frontend.md	SETUP_SKIPPED	`SETUP_SKIPPED`
 names	memory/code-map-frontend.md	SHARD_VIEW	`SHARD_VIEW`
 names	memory/code-map-frontend.md	SWARM_ANIM	`SWARM_ANIM`
 names	memory/code-map-frontend.md	WELCOME_SEEN	`WELCOME_SEEN`
+names	memory/next_up.md	CAND_BIN	`CAND_BIN`
+names	memory/next_up.md	MAX_MIB	`MAX_MIB=1150`
+names	memory/next_up.md	NODE_ARGS	`NODE_ARGS=-v`
+names	memory/next_up.md	PREV_BIN	`PREV_BIN`
+names	memory/next_up.md	PagedAttentionKrnl	`PagedAttentionKrnl.cpp`
+names	memory/next_up.md	_MM_HINT_T1	`_MM_HINT_T1`
+names	memory/next_up.md	_mm512_cvtph_ps	`_mm512_cvtph_ps`
+names	memory/next_up.md	_reduce_head	`_reduce_head`
 names	memory/next_up.md	flash_fwd	`flash_fwd`
+names	memory/next_up.md	ggml_vec_mad_f16_f32	`ggml_vec_mad_f16_f32`
+names	memory/next_up.md	kq_vec_dot	`kq_vec_dot`
+names	memory/next_up.md	the_vector_kernels_are_	`the_vector_kernels_are_…`
+names	memory/next_up.md	vcvt_f32_f16	`vcvt_f32_f16`
+names	memory/open_cautions.md	CAND_BIN	`CAND_BIN`
+names	memory/open_cautions.md	IP_MULTICAST_IF	`IP_MULTICAST_IF`
+names	memory/open_cautions.md	InternetGatewayDevice	`InternetGatewayDevice`
+names	memory/open_cautions.md	NetConnectionProfile	`Get-NetConnectionProfile`
+names	memory/open_cautions.md	NetRoute	`Get-NetRoute`
+names	memory/open_cautions.md	PREV_BIN	`PREV_BIN`
 names	memory/open_cautions.md	SAFETY_CARD_WAIT	`SAFETY_CARD_WAIT`
 names	memory/open_cautions.md	SAFETY_KILL_MATCH	`SAFETY_KILL_MATCH='[r]ustc|[c]argo'`
 names	memory/open_cautions.md	SAFETY_PROCESSOR_ONLY	`SAFETY_PROCESSOR_ONLY=1`
@@ -517,7 +595,10 @@ names	memory/open_cautions.md	segN_from	`segN_from`
 names	memory/open_cautions.md	thermal_check_once	`thermal_check_once.ps1`
 names	memory/open_cautions.md	tier_1120a	`tier_1120a`
 names	memory/open_cautions.md	user_idle	`user_idle.ps1`
+names	memory/release_gate.md	CAND_BIN	`CAND_BIN`
 names	memory/release_gate.md	NODE_ARGS	`NODE_ARGS=-v`
+names	memory/release_gate.md	PREV_BIN	`PREV_BIN`
+names	memory/release_gate.md	llama_server	`llama_server`
 names	memory/testing_techniques.md	ARM_BIN	`ARM_BIN=`
 names	memory/testing_techniques.md	ASK_JSON	`ASK_JSON=<file>`
 names	memory/testing_techniques.md	ASK_LONG_CHARS	`ASK_LONG_CHARS=16000`
@@ -525,12 +606,15 @@ names	memory/testing_techniques.md	GPU_PEER	`GPU_PEER`
 names	memory/testing_techniques.md	GPU_PEER2	`GPU_PEER2`
 names	memory/testing_techniques.md	LIBRARY_PATH	`LIBRARY_PATH`
 names	memory/testing_techniques.md	MOCK_HELD_BEFORE	`MOCK_HELD_BEFORE=1`
+names	memory/testing_techniques.md	MON_PROBE	`MON_PROBE=1`
 names	memory/testing_techniques.md	ONLY_PEERS	`ONLY_PEERS=`
 names	memory/testing_techniques.md	PEERS_SPEC	`PEERS_SPEC`
 names	memory/testing_techniques.md	SETTLE_S	`SETTLE_S`
 names	memory/testing_techniques.md	SWARM_ROUTE	`SWARM_ROUTE=`
 names	memory/testing_techniques.md	_MIN_BYTES	`…_MIN_BYTES=<b>`
 names	memory/testing_techniques.md	pids_of	`pids_of`
+names	memory/testing_techniques.md	plan_chain_with	`plan_chain_with`
+names	memory/testing_techniques.md	probe_540_the_30b_fleet	`probe_540_the_30b_fleet`
 names	memory/testing_techniques.md	through_every_peer	`through_every_peer`
 names	memory/testing_techniques.md	worker_rss	`worker_rss`
 paths	SECURITY.md	Utc::now	defined under ['model::auto_manage', 'model::auto_manage::prune', 'network::manager::loop_stall']
@@ -565,6 +649,7 @@ paths	docs/invariants/inference.md	QTensor::data	defined under ['api::mcp::types
 paths	docs/invariants/inference.md	QuantizedRows::gather	defined under ['inference::layers::qwen35']
 paths	docs/invariants/inference.md	Tensor::argmax	defined under ['inference::sampling', 'inference::split::tests::kv_refresh']
 paths	docs/invariants/inference.md	Tensor::id	defined under ['api::admin_models::adapters', 'api::anthropic::types', 'api::claude_session::manager']
+paths	docs/invariants/inference.md	VramFootprintInputs::attention	defined under ['inference::layers', 'inference::split::kv_budget']
 paths	docs/invariants/inference.md	VramFootprintInputs::attention	defined under ['inference::split::kv_budget']
 paths	docs/invariants/memory.md	BatchSchedulerMsg::Forward::requester	defined under ['inference::pipeline::engine_drafter', 'inference::pipeline::requester_guesses', 'inference::process_pool']
 paths	docs/invariants/memory.md	Command::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']

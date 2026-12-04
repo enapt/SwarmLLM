@@ -357,8 +357,8 @@ Key DIAG kinds:
 - `DIAG: served PrefixKvFetch ... hit=true` — this node served a
   cross-node fetch
 - `DIAG: BatchGenerate` — batched-prefill slot table activity
-- `DIAG: chunk fused batch_size=N` — fused prefill chunks (Phase 4)
-- `DIAG: Parallax` — Parallax scheduler decisions
+- `DIAG: BatchGenerate prefill chunk fused` — fused prefill chunks (Phase 4; `batch_size` is a field of the line)
+- `DIAG: parallax routing` — Parallax scheduler decisions
 
 For the full DIAG taxonomy and what each line means, see
 [`docs/DIAGNOSTICS.md`](https://github.com/enapt/SwarmLLM/blob/main/docs/DIAGNOSTICS.md).

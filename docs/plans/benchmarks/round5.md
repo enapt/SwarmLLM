@@ -198,7 +198,8 @@ grep "prefill chunk fused" /tmp/swarm.log
   `max_seq_len_override` reduced to fit VRAM (e.g. 2048 instead of
   8192).
 - End-to-end TTFT A/B via a dedicated `batched_prefill_forward` flag
-  (toggles Phase 4 in isolation from Phases 1+2). Not yet wired.
+  (toggles Phase 4 in isolation from Phases 1+2). Since wired:
+  `inference.batched_prefill_forward` (default `true`) is the A/B switch.
 
 ## Reading the numbers alongside round 4
 

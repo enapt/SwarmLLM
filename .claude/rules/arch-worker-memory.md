@@ -231,7 +231,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 ## The owner is told when fresh card memory has become slow (2026-10-01)
 
-**`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step that waits on other computers is `NotJudged`. A/B `SWARMLLM_CARD_STALL_MS=0`.
+**`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step that waits on other computers is `NotJudged`. To watch it fire: `SWARMLLM_CARD_STALL_MS=0` (every judged step a stall).
 
 → `docs/invariants/memory.md` § "The owner is told when the card has become slow to hand out memory (2026-10-01)", § "… and when its short steps stall (2026-11-21, #146 (4))"
 

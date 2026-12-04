@@ -17545,3 +17545,40 @@ matmul widens first (or keeps f32 for that layer). Pricing follows `kv_storage` 
 believe of us (`kv_storage_as_advertised`, off the card F32) stays conservative until a feature bit says otherwise.
 Verify: replies scored against llama.cpp (`score_against_reference.py`) per family, a decode A/B at 1K/4K/8K behind
 `SWARMLLM_KV_F16_PROCESSOR=0`, and the conversations-per-node figure.
+
+### #451 — closed 2026-12-04 (the entry as it stood when closed, word for word)
+
+#451 — A block drafter in system memory beside a card that has no room for it: ON — field-checked, no gain on a hybrid
+`P2` · perf-local · **ON (measured)** — 2026-11-15 · models between (27B/35B on a 12 GB card)
+
+A whole model split between a card and the processor attached no block drafter where the card had no
+room beside one conversation (`BlockDrafterState::NoRoom`): a 27B on a 12 GB card holds ~27 of 64
+layers and its 1.85 GB drafter (field report v0.3.280). The 27B handed to the Australian computer ran
+at ~6.4 tok/s (11-14) — whether its drafter was there is what the hand-off's guess record
+(`GenerateUsage::how_guessed`, `55bb2d8c`) will say once it ships. **Built**
+(A/B `SWARMLLM_BLOCK_DRAFTER_IN_RAM=0`): `block_drafter::drafter_home` puts it in system memory where the
+card refuses and the split's processor-side budget is KNOWN and holds it beside one conversation of
+the processor-held layers (vLLM's rule, as on the card); charged there; the block's rows go to it
+(`context_rows` already moved them to its device) and its output (guesses × hidden) goes up to the
+card's head per draft. Reported `attached_in_system_memory`. Prior art: llama.cpp places a draft model
+on devices of its own (`--spec-draft-device none`, `--spec-draft-ngl auto`, `common/arg.cpp`).
+**The first probe found it never fired** (11-14, Qwen3.5-9B at 25 of 32 card layers, 1,715 MB of card budget):
+the check before the load weighed the weights alone (1,309 MB fitted), the one after added the
+384 MB cache and refused — so the drafter was loaded on the card, dropped, and system memory never
+offered. Fixed: ONE charge, `block_drafter::charged`, weighed before the load and kept by it
+(`docs/invariants/inference.md` § "Weighed whole").
+**Measured and ON** (11-14 evening, ONE CUDA build, idle machine, Qwen3.5-9B at 25 of 32 card layers,
+12 runs a prompt): code 30.4 against 20.9 tok/s at the median, prose 21.2 against 20.8, a story 21.6
+against 20.8; replies part at near ties only (llama.cpp parts from itself at the first one) —
+`docs/invariants/inference.md` § "Measured, then defaulted ON".
+**The field check (2026-11-15 ~14:20Z, v0.3.291, this node's live `swarm_route` to the Australian RTX 3060
+only, Qwen3.6-27B, 160-token replies)**: ATTACHED in system memory; 2.96-3.62 tokens a round, the block's
+guesses ~45% kept — and 5.5-6.5 tok/s, no gain on the ~6.4 it ran without (11-14). A round there cost
+~3.5× a plain step (0.52-0.56 s against ~0.16): the processor-held layers check rows about linearly, and
+the drafter drafts on the processor too. So on a card/processor HYBRID the drafter writes more tokens a
+round and no more a second; what pays is the processor's layers on another computer's CARD
+(`scheduler::a_peer_shares_what_its_card_cannot_hold`, § #3; user, 11-15: "lean towards utilizing the gpu
+across nodes rather than gpu and cpu"). Kept ON — it costs nothing measurable there and pays where the
+card holds most of the model (the 9B's 30.4 against 20.9). The
+per-round rule (`best_gamma_beside_a_step_per_round`) sets the block aside where a processor draft
+costs more than it writes — read its share there.
