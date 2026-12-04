@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #549**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #550**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -4182,9 +4182,14 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   flat" above was the forward pool alone; the second pool was read nowhere. The pinning moved with the buffers: the
   caches, reallocated at each growth step, fragment a pool of their own beside buffers that are never freed, and the
   per-turn growth is the same (+25 vs +26 MB over three turns). **A pool of their own is not the fix as built.**
-**Next**: the buffers that GROW must stop moving — a conversation's cache reserved ahead in steps (or in fixed blocks,
-vLLM's paged cache, which never reallocates), the never-freed ones (`DecodeGraph::boundaries`, `layout_params`) packed
-apart from it — then this rig again with both pools read. Judged by the stuck figure, refusals and speed here, then by
+**Next**: the buffers that GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
+`Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
+beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
+EVERY layer's K and V as ONE backend buffer when the context is made ("KV buffer size = … MiB") and never moves it;
+vLLM pages the cache in fixed blocks. Candidate: one backing buffer a conversation (each layer's K and V a view of it),
+reserved to the admitted size (prompt + `reply_reserve_positions`) and grown by a factor, so a growth frees ONE block;
+the never-freed buffers (`DecodeGraph::boundaries`, `layout_params`) packed apart from it — then this rig again with
+both pools read. Judged by the stuck figure, refusals and speed here, then by
 the 27B conversation through Australia after a release carrying it.
 
 #### #411 — Where the flow's line ends under 110 ms
@@ -9037,6 +9042,28 @@ dashboard's final usage event has them. If a client asks: an extra field in the 
 chunk, without breaking the OpenAI/Anthropic wire shapes.
 
 ### Dashboard and first-hour experience
+
+#### #549 — A request handed to another computer reads "Contacting the other computers…" for its whole wait, even while that computer's peers load the model for minutes
+`P2` · first-hour · **OPEN** — 2026-12-04 · history: none (a new user's first asks, checked in code the same night)
+
+A new user's first two asks (2026-12-04, Llama 3.3 70B from a processor laptop) were handed to this node to lead a split
+(`HandOff::DelegatedSplit`), and its peers had to load their layers first — over two minutes. The asking computer's chat
+line is built from ITS OWN trace (`RequestTrace::live_status`, `inference/trace.rs`): with a segment elsewhere and no
+token yet it reads `contacting_nodes` until the first token arrives — no "Loading the model…", no percent, no estimate.
+Two facts that would change it already reach the asker and stop short:
+- the leader's `SwarmMessage::PromptProgress` (#430) arrives (`daemon/dispatch/mod.rs`, its arm) and is noted only for
+  the first-token deadline (`ProgressSeen::note`), never `RequestTrace::set_progress` — so a long prompt read far away
+  shows no percent either (a chain's report counts pieces the LAST segment answered, so none come while a peer loads);
+- the asker's own `LoadAllowance::for_segments` over every segment of a delegated plan (`pipeline/remote_generate.rs`,
+  "Whom the first token waits behind") already counts the cold peer segments, and only lengthens the wait.
+The leader's knowledge of its peers loading never crosses the wire (none found; whether a peer's reply says "loading"
+is untraced).
+
+**Next**: (a) the `PromptProgress` arm also sets the request's trace (`prefill`, processed / total — the sink needs the
+trace's handle), so the line reads "Reading your message — N%"; (b) while the asker's allowance counts a cold segment and
+no progress has come, the phase is `loading_model` ("Loading the model…" — the key exists in all 21 locales, nothing to
+translate). Verified by a delegated request through a cold peer, judged on the keep-alive lines the chat reads, before
+and after. Prior art: none searched yet — how Petals' client reports a server still loading its blocks.
 
 #### #517 — A new computer's first two parts come from ONE peer at 1.25 MB/s, so it cannot use the swarm for minutes
 `P2` · first-hour · **PARTIAL** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)
