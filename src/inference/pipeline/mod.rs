@@ -1205,22 +1205,86 @@ struct PartialReplyState {
     prompt_tokens: u32,
     /// Bytes of a character not yet completed by the tokens emitted so far.
     utf8_carry: Vec<u8>,
+    /// The stop the reply reached (#544), set by the token that completed it.
+    /// Nothing after that token is taken into the reply.
+    ended_at: Option<String>,
 }
 
 impl PartialReply {
-    /// The text the client should be shown for the next emitted token, decoded
-    /// through this reply's UTF-8 carry. Empty while a character is still
-    /// arriving; every consumer of a streamed event already skips empty text.
-    fn decode_next(&self, decoder: &prompt::CachedDecoder, token: u32) -> String {
+    /// Take the next tokens of the reply, in order: each is decoded ONCE
+    /// through the UTF-8 carry and recorded, and the text is searched for
+    /// `stops` (the executor's `reply_stops`) as it grows (#544). `batch` is
+    /// cut after the token that completes a stop — the tokens past it are not
+    /// the reply's — and the text shown for that token is only what precedes
+    /// the stop. Returns the text to show for each kept token that is not an
+    /// end-of-turn id (empty while a character is still arriving).
+    ///
+    /// End-of-turn ids are kept among the ids, so the count matches what the
+    /// decode produced, and add no text: they are control tokens, not reply.
+    ///
+    /// Searched where a stop could have been completed — the new piece and
+    /// the stop's length before it — since an earlier stop would have ended
+    /// the reply then (vLLM's `check_stop_strings` window); the stop chosen
+    /// is the first in list order present, `finalize_reply_text`'s rule, so a
+    /// reply streamed through here ends where its unstreamed twin does.
+    fn take_tokens(
+        &self,
+        decoder: &prompt::CachedDecoder,
+        batch: &mut Vec<u32>,
+        eos: &std::collections::HashSet<u32>,
+        stops: &[String],
+    ) -> Vec<String> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        decoder.decode_tokens_streaming(&[token], &mut state.utf8_carry)
+        if state.ended_at.is_some() {
+            // The reply already ended at a stop; nothing more is its.
+            batch.clear();
+            return Vec::new();
+        }
+        let longest_stop = stops.iter().map(String::len).max().unwrap_or(0);
+        let mut shown = Vec::with_capacity(batch.len());
+        for (i, &token) in batch.iter().enumerate() {
+            state.ids.push(token);
+            if eos.contains(&token) {
+                continue;
+            }
+            let piece = decoder.decode_tokens_streaming(&[token], &mut state.utf8_carry);
+            let before = state.text.len();
+            state.text.push_str(&piece);
+            let mut from = before.saturating_sub(longest_stop.saturating_sub(1));
+            while !state.text.is_char_boundary(from) {
+                from -= 1;
+            }
+            let found = stops.iter().find_map(|stop| {
+                state.text[from..]
+                    .find(stop.as_str())
+                    .map(|at| (from + at, stop))
+            });
+            if let Some((at, stop)) = found {
+                // What precedes the stop goes out; the stop and anything the
+                // piece carried after it do not. A stop that began in text
+                // already shown leaves this token nothing to show — the
+                // surfaces drop those pieces at the finish (#542).
+                let end = at.max(before);
+                state.text.truncate(end);
+                shown.push(piece[..end - before].to_string());
+                state.ended_at = Some(stop.clone());
+                batch.truncate(i + 1);
+                break;
+            }
+            shown.push(piece);
+        }
+        shown
     }
 
-    /// Add an emitted batch. `text` is what the client was shown for it.
-    fn record(&self, text: &str, ids: &[u32]) {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.text.push_str(text);
-        state.ids.extend_from_slice(ids);
+    /// The stop the reply ended at, if one did — what a coordinator's finish
+    /// event names (`emit_finish`), so a surface drops the stop's leading
+    /// pieces it held back (#542) and Anthropic's reports `stop_sequence`.
+    fn ended_at(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ended_at
+            .clone()
     }
 
     /// How many positions the prompt occupied, for the salvage's usage figure.
@@ -1252,18 +1316,23 @@ impl PartialReply {
     }
 }
 
-/// Send a single token's decoded text down the streaming channel,
-/// ignoring any send error (matches the "first-token" pattern that
-/// fires before the per-round loop). Used by speculative / DSD /
-/// ngram-only-spec where the first token is always emitted
-/// fire-and-forget — disconnection at this point is fine, the per-round
-/// loop will detect it on the next emit.
+/// Send the reply's first token down the streaming channel, ignoring a send
+/// error: the per-round loop detects a reader who left at its next emit.
+/// Used by speculative / DSD / ngram-only-spec, whose `generated` already
+/// holds the token.
+///
+/// Taken through [`PartialReply::take_tokens`] like every later token, so a
+/// stop it completes ends the reply here too (#544): `finish_reason` becomes
+/// `stop` and the coordinator's loop does not start. `stops` is REQUIRED —
+/// the executor's `reply_stops` — for the reason `eos` is.
 pub(in crate::inference::pipeline) async fn emit_first_streaming_token(
     partial: &PartialReply,
     token_tx: &Option<StreamingTokenTx>,
     decoder: &prompt::CachedDecoder,
     token: u32,
     eos: &std::collections::HashSet<u32>,
+    stops: &[String],
+    finish_reason: &mut String,
 ) {
     // `eos` is REQUIRED, with no convenience wrapper that omits it, because
     // every one of these call sites emitted the token BEFORE testing whether
@@ -1271,73 +1340,85 @@ pub(in crate::inference::pipeline) async fn emit_first_streaming_token(
     if eos.contains(&token) {
         return;
     }
-    let text = partial.decode_next(decoder, token);
-    // Recorded BEFORE the streaming check, and whatever the channel does with
+    // Taken BEFORE the streaming check, and whatever the channel does with
     // it: a salvage is for the NON-streamed request, so the one case that
-    // needs this is the one where `token_tx` is `None` and the old code
-    // returned here having done nothing.
-    partial.record(&text, &[token]);
+    // needs the record is the one where `token_tx` is `None`.
+    let mut one = vec![token];
+    let shown = partial.take_tokens(decoder, &mut one, eos, stops);
+    if partial.ended_at().is_some() {
+        *finish_reason = "stop".to_string();
+    }
     if let Some(tx) = token_tx {
-        let _ = tx
-            .send(crate::inference::router::StreamingTokenEvent {
-                text,
-                finish_reason: None,
-                matched_stop_sequence: None,
-            })
-            .await;
+        for text in shown {
+            let _ = tx
+                .send(crate::inference::router::StreamingTokenEvent {
+                    text,
+                    finish_reason: None,
+                    matched_stop_sequence: None,
+                })
+                .await;
+        }
     }
 }
 
-/// Emit a slice of accepted tokens to the streaming channel. On a
-/// channel-closed error (client disconnect), stamp `finish_reason =
-/// "stop"` and break. Returns whether a disconnect happened so the
-/// caller can bail out of further bookkeeping. Shared by
-/// speculative / DSD / ngram-only-spec.
+/// Take a round's tokens into the reply: record them, add them to
+/// `generated`, and stream them. Shared by speculative / DSD / ngram-only-spec
+/// and the stream and flow under DSD.
+///
+/// **Where a round ends the reply at a stop (#544)**, `batch` is cut after
+/// the token that completed it (vLLM drops the tokens past it the same way),
+/// only what precedes the stop is streamed, and `finish_reason` becomes
+/// `stop`. Every coordinator ended only at an end-of-turn id and matched a
+/// caller's `stop` (or a template marker the model wrote as text) only once
+/// the reply was over, in `finish_speculative` — so a streamed reply showed
+/// the stop and everything after it, and generation ran on to the end of the
+/// turn or `max_tokens`.
+///
+/// `generated` is extended HERE, before anything can end the round: a
+/// coordinator that bails on a non-empty `finish_reason` before adding the
+/// round would lose the reply's last tokens up to the stop from its
+/// unstreamed text. On a channel-closed error (the reader left) it stamps
+/// `finish_reason = "stop"` and returns `true`, so a caller can skip the
+/// round's bookkeeping.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::inference::pipeline) async fn emit_streaming_batch(
     partial: &PartialReply,
     token_tx: &Option<StreamingTokenTx>,
     decoder: &prompt::CachedDecoder,
-    tokens: &[u32],
+    batch: &mut Vec<u32>,
     eos: &std::collections::HashSet<u32>,
+    stops: &[String],
+    generated: &mut Vec<u32>,
     finish_reason: &mut String,
 ) -> bool {
-    // Recorded for every caller, before the streaming check below returns:
-    // a non-streamed request is exactly the one a salvage exists for, and it
-    // is the one that used to leave here having recorded nothing. EOS is
-    // dropped from the text for the same reason it is dropped from the wire,
-    // and kept among the ids so the count matches what the decode produced.
+    // Taken for every caller, before the streaming check below returns: a
+    // non-streamed request is exactly the one a salvage exists for, and the
+    // stop ends it just the same.
+    //
+    // End-of-turn is a CONTROL token: it ends the reply, it is not part of it.
+    // Every caller keeps it in its own batch so the decode loop still stops on
+    // it, and every caller passed that batch straight here — so all three
+    // speculative coordinators streamed `<|eot_id|>` to the client as reply
+    // text, while `finish_speculative` filtered it out of the non-streaming
+    // content. The same answer therefore differed by transport (gotcha #414,
+    // measured on the live swarm 2026-08-30). `take_tokens` gives it no text,
+    // HERE rather than at the call sites: the R105 fix truncated each caller's
+    // vector to `eos_at + 1` and was copied into all three files, so the
+    // defect was copied with it.
     //
     // Each kept token is decoded ONCE, through the reply's UTF-8 carry, and
     // the same pieces are both recorded and streamed — a character split
     // across tokens (or across two batches) arrives whole in either.
-    let pieces: Vec<String> = tokens
-        .iter()
-        .filter(|t| !eos.contains(t))
-        .map(|&t| partial.decode_next(decoder, t))
-        .collect();
-    partial.record(&pieces.concat(), tokens);
+    let shown = partial.take_tokens(decoder, batch, eos, stops);
+    generated.extend_from_slice(batch);
+    if partial.ended_at().is_some() {
+        *finish_reason = "stop".to_string();
+    }
     let tx = match token_tx {
         Some(tx) => tx,
         None => return false,
     };
-    let mut pieces = pieces.into_iter();
-    for &t in tokens {
-        // End-of-turn is a CONTROL token: it ends the reply, it is not part of
-        // it. Every caller keeps it in its own `emitted` vector so the decode
-        // loop still stops on it, and every caller passed that vector straight
-        // here — so all three speculative coordinators streamed `<|eot_id|>` to
-        // the client as reply text, while `finish_speculative` filtered it out
-        // of the non-streaming content. The same answer therefore differed by
-        // transport (gotcha #414, measured on the live swarm 2026-08-30).
-        //
-        // Filtering HERE rather than at the call sites is deliberate: the
-        // R105 fix truncated each caller's vector to `eos_at + 1` — stopping
-        // post-EOS junk but keeping EOS itself — and was copied into all three
-        // files, so the defect was copied with it.
-        if eos.contains(&t) {
-            continue;
-        }
-        let text = pieces.next().unwrap_or_default();
+    for text in shown {
         if tx
             .send(crate::inference::router::StreamingTokenEvent {
                 text,
@@ -1352,6 +1433,27 @@ pub(in crate::inference::pipeline) async fn emit_streaming_batch(
         }
     }
     false
+}
+
+/// A speculative coordinator's last streamed event: how the reply ended, and
+/// the stop it ended at (#544) — the stop a surface reads to drop the pieces
+/// of it that went out before it completed (#542), and the one Anthropic's
+/// `stop_sequence` names. Every coordinator ends its stream here; without a
+/// finish event the API layer re-sends the whole reply as one delta.
+pub(in crate::inference::pipeline) async fn emit_finish(
+    partial: &PartialReply,
+    token_tx: &Option<StreamingTokenTx>,
+    finish_reason: &str,
+) {
+    if let Some(tx) = token_tx {
+        let _ = tx
+            .send(crate::inference::router::StreamingTokenEvent {
+                text: String::new(),
+                finish_reason: Some(finish_reason.to_string()),
+                matched_stop_sequence: partial.ended_at(),
+            })
+            .await;
+    }
 }
 
 /// Request-level disqualifiers shared by every "fast path" coordinator:
@@ -3843,12 +3945,27 @@ mod tests {
         let eos = std::collections::HashSet::new();
         let mut finish = String::new();
         // " Party", then the emoji's first two bytes | its last two.
+        let mut generated = Vec::new();
         for batch in [&[1u32, 2, 3][..], &[4, 5][..]] {
             assert!(
-                !emit_streaming_batch(&partial, &token_tx, &decoder, batch, &eos, &mut finish)
-                    .await
+                !emit_streaming_batch(
+                    &partial,
+                    &token_tx,
+                    &decoder,
+                    &mut batch.to_vec(),
+                    &eos,
+                    &[],
+                    &mut generated,
+                    &mut finish,
+                )
+                .await
             );
         }
+        assert_eq!(
+            generated,
+            vec![1, 2, 3, 4, 5],
+            "every round joins the reply"
+        );
         drop(token_tx);
         let mut streamed = String::new();
         while let Some(ev) = rx.recv().await {
@@ -3864,8 +3981,17 @@ mod tests {
         let (tx, _rx) = crate::inference::router::StreamingTokenTx::channel(16);
         let token_tx = Some(tx);
         assert!(
-            !emit_streaming_batch(&partial, &token_tx, &decoder, &[1, 2, 3], &eos, &mut finish)
-                .await
+            !emit_streaming_batch(
+                &partial,
+                &token_tx,
+                &decoder,
+                &mut vec![1, 2, 3],
+                &eos,
+                &[],
+                &mut Vec::new(),
+                &mut finish,
+            )
+            .await
         );
         let (recorded, ids, _) = partial.taken().expect("recorded");
         assert_eq!(

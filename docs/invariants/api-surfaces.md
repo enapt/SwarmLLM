@@ -262,16 +262,18 @@ stop the finish event names (`StreamingTokenEvent::matched_stop_sequence`).
 **What a change must keep.**
 - Only the FIRST finalise over raw text passes the generator's ending; a second
   pass, a peer's already-finalised reply (`remote_generate`), a continuation's
-  re-finalise and the guessing paths' `finish_speculative` (whose loops match no
-  stop while generating, FUTURE_WORK #544) pass `Otherwise` — or a reply that
+  re-finalise and the guessing paths' `finish_speculative` (whose text holds the
+  stop WHOLE since #544: the loop ends at the token completing it, and step 2
+  finds it) pass `Otherwise` — or a reply that
   happens to end on the start of a stop loses it to the second pass
   (`a_second_pass_over_finalised_text_changes_nothing`).
 - No trim after a stop step 2 found WHOLE in the text: the text then ends where
   that stop began (`a_stop_found_whole_is_not_trimmed_again`; the old trim took
   `xa` to `x` for the stop `ab`).
-- A finish event carries the stop its generator matched. Two did not and do now:
-  `router::local_exec`'s stream (a template stop matched in its closure) and the
-  coordinator's worker-reported finish (`distributed.rs`); every stream reads it
+- A finish event carries the stop its generator matched. Three did not and do now:
+  `router::local_exec`'s stream (a template stop matched in its closure), the
+  coordinator's worker-reported finish (`distributed.rs`) and the guessing
+  coordinators' (`pipeline::emit_finish`, #544); every stream reads it
   into `ReplyEnded::of`. The OpenAI fallback's synthetic finish
   (`streaming.rs`, a route with no finish event) still sends `None`: the text it
   carries is the FINALISED reply, and `Otherwise` is the right ending for it.

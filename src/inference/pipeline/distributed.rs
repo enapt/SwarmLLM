@@ -3703,14 +3703,24 @@ mod salvage_tests {
         let decoder = verbatim_decoder(&["Half ", "an ", "answer"]);
         let eos = std::collections::HashSet::new();
         let mut finish = String::new();
-        super::super::emit_first_streaming_token(&exec.partial_reply, &None, &decoder, 0, &eos)
-            .await;
+        super::super::emit_first_streaming_token(
+            &exec.partial_reply,
+            &None,
+            &decoder,
+            0,
+            &eos,
+            &[],
+            &mut finish,
+        )
+        .await;
         super::super::emit_streaming_batch(
             &exec.partial_reply,
             &None,
             &decoder,
-            &[1, 2],
+            &mut vec![1, 2],
             &eos,
+            &[],
+            &mut Vec::new(),
             &mut finish,
         )
         .await;

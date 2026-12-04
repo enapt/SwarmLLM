@@ -46,7 +46,7 @@ use std::sync::Arc;
 
 use crate::daemon::SharedState;
 use crate::error::SwarmError;
-use crate::inference::router::{InferenceOutput, StreamingTokenEvent, StreamingTokenTx};
+use crate::inference::router::{InferenceOutput, StreamingTokenTx};
 use crate::inference::sampling::argmax;
 use crate::types::{LayerForward, LayerResult, NetworkCommand, NetworkFinishReason, TensorFormat};
 use tokio::sync::mpsc;
@@ -288,6 +288,10 @@ impl PipelineExecutor {
         let mut expected_kv_len: u32 = prompt_token_count as u32;
         let mut pending_truncate: Option<u32> = None;
 
+        // Every stop that ends this reply, matched as it is written (#544).
+        let stops = self.reply_stops().await.to_vec();
+        let mut finish_reason = String::new();
+
         // Stream the first token if we have a streaming channel.
         super::emit_first_streaming_token(
             &self.partial_reply,
@@ -295,12 +299,13 @@ impl PipelineExecutor {
             &decoder,
             first_token,
             &eos_tokens,
+            &stops,
+            &mut finish_reason,
         )
         .await;
 
         let mut acceptance_proposed: u32 = 0;
         let mut acceptance_accepted: u32 = 0;
-        let mut finish_reason = String::new();
 
         if eos_tokens.contains(&first_token) {
             finish_reason = "stop".to_string();
@@ -519,20 +524,23 @@ impl PipelineExecutor {
             // an EOS in a multi-token speculative round (e.g. [a, EOS, b, c])
             // were streamed to the client and appended to `generated`. And at
             // the room `max_tokens` leaves — one helper for every path.
-            let emitted = super::round_tokens_for_reply(
+            let mut emitted = super::round_tokens_for_reply(
                 &accepted,
                 bonus,
                 &eos_tokens,
                 (max_tokens as usize).saturating_sub(generated.len()),
             );
 
-            // Streaming per token.
+            // Streaming per token; `emitted` is cut at a stop it completes and
+            // joins `generated` inside (#544).
             super::emit_streaming_batch(
                 &self.partial_reply,
                 &token_tx,
                 &decoder,
-                &emitted,
+                &mut emitted,
                 &eos_tokens,
+                &stops,
+                &mut generated,
                 &mut finish_reason,
             )
             .await;
@@ -546,8 +554,6 @@ impl PipelineExecutor {
             if !finish_reason.is_empty() {
                 break;
             }
-
-            generated.extend(&emitted);
 
             // Track KV state.
             // Target KV grew by verify_tokens.len() entries, but we only want
@@ -589,15 +595,8 @@ impl PipelineExecutor {
         }
 
         // Send final SSE event.
-        if let Some(ref tx) = token_tx {
-            let _ = tx
-                .send(StreamingTokenEvent {
-                    text: String::new(),
-                    finish_reason: Some(finish_reason.clone()),
-                    matched_stop_sequence: None,
-                })
-                .await;
-        }
+        // Names the stop the reply ended at, if one did (#544).
+        super::emit_finish(&self.partial_reply, &token_tx, &finish_reason).await;
 
         if let Some(store) = &earlier {
             peers_changed |= self.exposure_of_a_check().seen != seen_at_start;
@@ -1284,6 +1283,7 @@ mod sampled_accept_reject_tests {
 mod finalisation_tests {
     use super::CachedDecoder;
     use super::PipelineExecutor;
+    use crate::inference::router::{InferenceOutput, StreamingTokenEvent, StreamingTokenTx};
     use crate::types::{
         ChatMessage, InferenceRequest, ModelId, NetworkCommand, PipelineAssignment, PriorityTier,
         Role, SamplingParams, ShardId,
@@ -1426,6 +1426,154 @@ mod finalisation_tests {
     /// never read `sampling_params.stop` at all, so `stop: ["\n\nHuman:"]`
     /// was ignored on every distributed request — this is the half that made
     /// it one answer for both loops.
+    /// A reply as a guessing coordinator writes it: the first token, then each
+    /// round until one ends the reply, the finish event, and the finaliser —
+    /// streamed or not. Returns what the stream carried, the ids generated,
+    /// the finish reason and the finalised reply.
+    async fn as_a_coordinator_writes(
+        stops: &[&str],
+        vocab: &[&str],
+        first: u32,
+        rounds: &[&[u32]],
+        streamed: bool,
+    ) -> (Vec<StreamingTokenEvent>, Vec<u32>, String, InferenceOutput) {
+        let exec = executor_with(stops.iter().map(|s| s.to_string()).collect());
+        let decoder = verbatim_decoder(vocab);
+        let reply_stops = exec.reply_stops().await.to_vec();
+        let eos = HashSet::new();
+        let (tx, mut rx) = StreamingTokenTx::channel(64);
+        let token_tx = streamed.then_some(tx);
+        let mut generated = vec![first];
+        let mut finish = String::new();
+        crate::inference::pipeline::emit_first_streaming_token(
+            &exec.partial_reply,
+            &token_tx,
+            &decoder,
+            first,
+            &eos,
+            &reply_stops,
+            &mut finish,
+        )
+        .await;
+        for round in rounds {
+            if !finish.is_empty() {
+                break;
+            }
+            crate::inference::pipeline::emit_streaming_batch(
+                &exec.partial_reply,
+                &token_tx,
+                &decoder,
+                &mut round.to_vec(),
+                &eos,
+                &reply_stops,
+                &mut generated,
+                &mut finish,
+            )
+            .await;
+        }
+        if finish.is_empty() {
+            finish = "length".to_string();
+        }
+        crate::inference::pipeline::emit_finish(&exec.partial_reply, &token_tx, &finish).await;
+        drop(token_tx);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let out = exec
+            .finish_speculative(
+                exec.request.id,
+                generated.clone(),
+                &decoder,
+                &eos,
+                7,
+                finish.clone(),
+            )
+            .await;
+        (events, generated, finish, out)
+    }
+
+    fn text_of(events: &[StreamingTokenEvent]) -> String {
+        events.iter().map(|ev| ev.text.as_str()).collect()
+    }
+
+    /// **#544.** A stop completed inside a round ends the reply THERE: the
+    /// round's tokens past it are not the reply's, the stream shows only what
+    /// precedes the stop — of that token's own text too — and the finish names
+    /// the stop. The guessing paths matched a stop only in `finish_speculative`,
+    /// so the stream carried the stop and everything after it, and the loop
+    /// generated on to the end of the turn.
+    #[tokio::test]
+    async fn a_stop_completed_inside_a_round_ends_the_reply_there() {
+        let vocab = ["One ", "Two Three", " Four", " Five"];
+        let (events, generated, finish, out) =
+            as_a_coordinator_writes(&["Three"], &vocab, 0, &[&[1, 2], &[3]], true).await;
+        assert_eq!(
+            generated,
+            vec![0, 1],
+            "the round is cut after the stop's token"
+        );
+        assert_eq!(finish, "stop");
+        assert_eq!(
+            text_of(&events),
+            "One Two ",
+            "nothing of the stop or past it streams"
+        );
+        let last = events.last().expect("a finish event");
+        assert_eq!(last.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(last.matched_stop_sequence.as_deref(), Some("Three"));
+        assert_eq!(
+            out.content, "One Two ",
+            "the unstreamed reply ends where the stream did"
+        );
+        assert_eq!(out.matched_stop_sequence.as_deref(), Some("Three"));
+
+        let (events, generated, finish, unstreamed) =
+            as_a_coordinator_writes(&["Three"], &vocab, 0, &[&[1, 2], &[3]], false).await;
+        assert!(events.is_empty());
+        assert_eq!(
+            generated,
+            vec![0, 1],
+            "an unstreamed reply stops generating too"
+        );
+        assert_eq!(finish, "stop");
+        assert_eq!(unstreamed.content, out.content);
+    }
+
+    /// A stop written over two rounds: its first piece went out with the round
+    /// before, so the finish names it and the surface drops that piece
+    /// (`ReplyEnded::partial_left_behind`, #542) — ending where the
+    /// unstreamed reply does. A stop completed by the FIRST token ends the
+    /// reply before any round runs.
+    #[tokio::test]
+    async fn a_stop_written_over_two_rounds_ends_the_stream_where_the_reply_ends() {
+        let vocab = ["x = [1, ", "2", ", 3", ", 4]"];
+        let (events, generated, finish, out) =
+            as_a_coordinator_writes(&["2, 3"], &vocab, 0, &[&[1], &[2, 3], &[3]], true).await;
+        assert_eq!(generated, vec![0, 1, 2]);
+        assert_eq!(finish, "stop");
+        let streamed = text_of(&events);
+        assert_eq!(streamed, "x = [1, 2", "the stop's first piece had gone out");
+        let stop = events
+            .last()
+            .and_then(|ev| ev.matched_stop_sequence.as_deref());
+        assert_eq!(stop, Some("2, 3"));
+        let dropped = crate::inference::ReplyEnded::of(stop).partial_left_behind(&streamed);
+        assert_eq!(&streamed[..streamed.len() - dropped], out.content);
+        assert_eq!(out.content, "x = [1, ");
+
+        let (events, generated, finish, out) =
+            as_a_coordinator_writes(&["x = "], &vocab, 0, &[&[1]], true).await;
+        assert_eq!(
+            generated,
+            vec![0],
+            "no round runs after the first token's stop"
+        );
+        assert_eq!(finish, "stop");
+        assert_eq!(text_of(&events), "");
+        assert_eq!(out.content, "");
+    }
+
     #[tokio::test]
     async fn the_reply_stop_set_carries_the_callers_own_stops() {
         let exec = executor_with(vec!["\n\nHuman:".to_string()]);

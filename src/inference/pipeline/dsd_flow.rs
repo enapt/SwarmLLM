@@ -3720,19 +3720,21 @@ impl FlowRun<'_, '_> {
             reply_tokens.truncate(at + 1);
         }
         reply_tokens.truncate(room.max(1));
+        // Cut at a stop it completes; joins `generated` inside (#544).
         super::emit_streaming_batch(
             &self.exec.partial_reply,
             self.io.token_tx,
             self.io.decoder,
-            &reply_tokens,
+            &mut reply_tokens,
             self.io.eos,
+            self.io.stops,
+            self.reply.generated,
             self.reply.finish_reason,
         )
         .await;
         if !self.reply.finish_reason.is_empty() {
             return Ok(Taken::Done);
         }
-        self.reply.generated.extend_from_slice(&reply_tokens);
         self.drafter.push(&reply_tokens);
         let last = *reply_tokens
             .last()

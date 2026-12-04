@@ -307,6 +307,12 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers`, `stan
 
 → `docs/invariants/scheduling.md` § "A reply a PEER generated is finalised here, not taken as it arrives"
 
+## A guessing coordinator ends at a stop as it writes it (2026-12-04, #544)
+
+**`pipeline::PartialReply::take_tokens`** (in both emit helpers, `stops` REQUIRED) cuts a round after the token completing a stop; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop.
+
+→ `docs/invariants/scheduling.md` § "A guessing coordinator ends at a stop as it writes it"
+
 ## A prompt longer than ONE peer serves is that peer's limit, not the request's (2026-09-25)
 
 **`error::longer_than_served` writes the refusal and `error::served_context_refusal` reads it**; the coordinator bars that peer and fails over (`SwarmError::LongerThanPeerServes`).

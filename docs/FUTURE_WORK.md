@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #545**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #546**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -8804,22 +8804,21 @@ decide whether a node holding many whole models should give one up for a wanted 
 
 ### API surface
 
-#### #544 — The guessing paths match no stop string while they generate, so a streamed reply carries the stop and what follows
-`P2` · api · **OPEN** — 2026-12-04 · found fixing #542
+#### #545 — A stop's boundary is lost between the generator and the surface: the token completing it is dropped whole, and a surface trims by the stop's name
+`P3` · inference/api · **OPEN** — 2026-12-04 · found fixing #544
 
-**What the user sees:** a reply streamed through a split's guessing loop — `ngram_only_spec` (the default
-distributed path), `dsd`, draft-model `speculative` — runs past a caller's `stop` (and past a template marker a
-model writes as text) to its end-of-turn token or `max_tokens`, and the stream shows the stop and everything after
-it; the same request unstreamed is truncated at the stop by `finish_speculative`'s `finalize_reply_text`. **Cause
-(checked 2026-12-04 by search):** `find_stop_sequence` is called on the pipeline paths only in `distributed.rs`'s
-standard loop; the three guessing coordinators stream through `pipeline::emit_streaming_batch`, which ends a reply
-only at an EOS id, and their finish events carry no matched stop. **Design:** the choke point is
-`emit_streaming_batch` — every guessing coordinator streams through it — so the stop check goes there: decode the
-committed tokens into the running text, `find_stop_sequence` against `reply_stops`, send only up to the stop,
-report it on the finish event (so #542's `StreamingToolText::reply_ended` drops its leading pieces) and end the
-loop as an EOS does. Generation past a stop is wasted card work too. Prior art: the coordinator's own standard
-loop (`distributed.rs` ~446) and vLLM's per-step `check_stop_strings`. Reproduce first: a streamed reply with a
-caller's stop over a route that takes `try_ngram_only_distributed`.
+**What the user sees (by reading the code; reproduce first):** (a) under a caller's `stop: ["\n\n"]`, a reply whose
+last token is `.\n\n` (one token in Llama 3's vocabulary) ends without its `.` on the single-token paths — the local
+worker (`model_worker` ~11690), the llama executor (`executor.rs` ~650), the standard split loop (`distributed.rs`
+~446) and `router::local_exec`'s closure each drop the WHOLE piece of the token that completes a stop, the text it
+wrote before the stop with it. Since #544 the guessing loops send that text (`pipeline::PartialReply::take_tokens`),
+so the same request can end differently by route. (b) A surface drops a stop's leading pieces by the stop's NAME
+(`ReplyEnded::partial_left_behind`, #542), so text before a stop that itself begins like the stop (`xa` before the
+stop `ab`, a `<` just before `</s>`) is dropped too — streamed and unstreamed alike, and rare. **Design:** one shared
+cut — `take_tokens`' rule as the one answer to where a stop began in a piece — used by every generator, which then
+sends the piece's text before the stop; and the finish says how many of the stop's bytes had already gone out
+(`ReplyEnded::AtStop` carries it), so (b)'s trim is exact rather than inferred. Prior art: vLLM's `check_stop_strings`
+returns the offset to cut at with the stop, and its detokenizer cuts there — it never infers the cut from the name.
 
 #### #336 — Tool calls, and `response_format` on a split, are checked only after they are written
 `P2` · api · **PARTIAL** — 2026-10-24 (narrowed 2026-10-30) · history: `docs/plans/faster_than_local.md` § 7.1
@@ -9963,6 +9962,24 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-04** (#544)
+- #544 — `P2` — **The guessing paths matched no stop string while they generated — CLOSED: they end at a stop as they
+  write it.** `pipeline::PartialReply::take_tokens`, inside both shared emit helpers (`stops` REQUIRED, the executor's
+  `reply_stops`), searches the text as each token is taken (vLLM's `check_stop_strings` window), cuts the round after
+  the token completing a stop (vLLM drops those past it too), shows only the text before the stop, and sets `stop`;
+  `emit_streaming_batch` adds the round to `generated` itself, so a coordinator bailing on the finish reason keeps the
+  reply's last tokens. Every guessing coordinator finishes through `emit_finish`, which names the stop so a surface
+  drops its leading pieces (#542); guard `a_streaming_pipeline_path_sends_its_terminal_finish_event` (planted
+  violation caught). Tests `a_stop_completed_inside_a_round_ends_the_reply_there`,
+  `a_stop_written_over_two_rounds_ends_the_stream_where_the_reply_ends` (both red with the search off). Reproduced
+  first on a real split (`split_rig.sh split`, TinyLlama, A part 0 → B, A's n-gram loop logged; a reply copying a
+  list from the prompt, caller's stop `" zeta"`): v0.3.328 streamed `…epsilon zeta eta theta … mu\n\nRepeat this list…`
+  ending `length` and generated 40 tokens for both; the fix ends both at `Alpha beta gamma delta epsilon`, `stop`,
+  9 tokens. What this
+  left — the single-token paths drop the stop-completing token's own text, and a trim by the stop's name — is #545.
+  The entry as it stood is word for word in `FUTURE_WORK_ARCHIVE.md` § "#544 — closed 2026-12-04".
+  `docs/invariants/scheduling.md` § "A guessing coordinator ends at a stop as it writes it".
 
 **Closed 2026-12-04** (#542)
 - #542 — `P3` — **A reply that ends on the first characters of a stop marker loses them — CLOSED: a reply ends alike,

@@ -3132,6 +3132,66 @@ the accumulated text has been through no scrub at all.
 
 → `docs/invariants/scheduling.md`
 
+## A guessing coordinator ends at a stop as it writes it (2026-12-04, FUTURE_WORK #544)
+
+**The rule.** `pipeline::PartialReply::take_tokens` is where every guessing
+coordinator's tokens become reply text — called by `emit_first_streaming_token`
+and `emit_streaming_batch`, whose `stops` (the executor's `reply_stops`) are
+REQUIRED. As each token is taken it searches the text for a stop, cuts the round
+after the token that completed one, shows only the text before it, and sets the
+finish reason to `stop`. `emit_streaming_batch` adds the round to `generated`
+itself. Every coordinator that owns a reply's stream finishes through
+`emit_finish`, which names the stop.
+
+**What it replaced.** The n-gram loop (the default split path), DSD with its
+stream and flow, and the draft-model loop ended only at an end-of-turn id. A
+caller's `stop`, or a template marker the model wrote as text, was matched once,
+in `finish_speculative`, after the reply was over. So a streamed reply showed
+the stop and everything after it, an unstreamed one was cut correctly, and both
+generated on to the end of the turn or `max_tokens` — card work past the stop on
+every computer of the split. The standard split loop matches stops per token;
+the guessing loops, which most split replies take (the n-gram loop is the
+default), never did.
+
+**Prior art.** vLLM v1's detokenizer (`check_stop_strings`) searches only a
+window ending at the newly added text — `find(stop, 1 - new_chars - len(stop))`,
+since an earlier stop would already have ended the reply — and drops "tokens
+generated after the one completing the stop string (possible when multiple
+tokens are appended in one step)". Both are taken here. One difference is
+deliberate: vLLM picks the stop that completes earliest, while `take_tokens`
+picks the first in list order, `finalize_reply_text`'s rule, so a stream ends
+where its unstreamed twin does.
+
+**What a change must keep.**
+- `generated` is extended inside `emit_streaming_batch`, before anything can end
+  the round. The draft-model loop, DSD and the stream/flow bail on a non-empty
+  finish reason BEFORE their own extend; with the stop setting it, the round's
+  tokens up to the stop would have been lost from the unstreamed text.
+- A round is cut AFTER the token that completes a stop, never before it: the
+  finaliser then finds the stop whole and cuts the text where the stream ended.
+- The text a stop-completing token wrote before the stop goes out. The
+  single-token generators drop it today (FUTURE_WORK #545).
+- A coordinator's finish names the stop (`emit_finish`), or a surface releases
+  the stop's first pieces it held back (#542). Guard
+  `a_streaming_pipeline_path_sends_its_terminal_finish_event`: a file that calls
+  `emit_first_streaming_token` must call `emit_finish` (planted violation
+  caught 2026-12-04).
+
+**Tests.** `a_stop_completed_inside_a_round_ends_the_reply_there` (a round cut
+mid-way, the piece's own text before the stop shown, streamed and unstreamed
+alike) and `a_stop_written_over_two_rounds_ends_the_stream_where_the_reply_ends`
+(the stop's first piece went out a round earlier, and a stop completed by the
+first token ends the reply before any round) drive the helpers as a coordinator
+does, through `finish_speculative`. Both fail with the search switched off.
+
+**On a real split** (2026-12-04, `split_rig.sh split` in a private namespace:
+TinyLlama, A part 0 and B the rest on the processor, A's log naming the n-gram
+loop; a reply copying a list from its prompt, so the loop guessed; a caller's
+`stop: [" zeta"]`). v0.3.328 streamed `Alpha beta gamma delta epsilon zeta eta
+theta iota kappa lambda mu\n\nRepeat this list…` and finished `length`, and
+generated all 40 tokens for the unstreamed ask too (`generated_tokens=40`). The
+fix ends both at `Alpha beta gamma delta epsilon` with `stop`, after 9 tokens.
+
 ## A peer that must load the model is weighed as its spawn weighs it
 
 **Rule (2026-11-20, FUTURE_WORK #483 (b) D1).** A Cold candidate — a peer

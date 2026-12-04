@@ -7188,20 +7188,37 @@ fn a_streaming_pipeline_path_sends_its_terminal_finish_event() {
             .collect::<Vec<_>>()
             .join("\n");
         // Only files that actually stream tokens are in scope. `StreamingTokenEvent`
-        // is the one type used to push a token at a waiting client.
-        if !code.contains("StreamingTokenEvent") {
+        // is the one type used to push a token at a waiting client; a guessing
+        // coordinator pushes through the shared helpers instead, and the one
+        // that owns a reply's stream from its FIRST token is the one that must
+        // end it (`dsd_stream` / `dsd_flow` hand theirs back to `dsd.rs`).
+        // Read off production code: a test may call a helper on its own.
+        let through_the_helpers = production_code(&src).contains("emit_first_streaming_token(");
+        if !code.contains("StreamingTokenEvent") && !through_the_helpers {
             continue;
         }
         // `mod.rs` holds the shared emit helpers (`emit_streaming_batch`,
-        // `emit_first_streaming_token`). They push content tokens by design;
-        // ending the stream is the COORDINATOR's job, because only it knows
-        // why generation stopped. Excluded on that basis, not to make the
-        // scan pass.
+        // `emit_first_streaming_token`, `emit_finish`). They push content
+        // tokens by design; ending the stream is the COORDINATOR's job,
+        // because only it knows why generation stopped. Excluded on that
+        // basis, not to make the scan pass.
         if path.file_name().and_then(|f| f.to_str()) == Some("mod.rs") {
             continue;
         }
         checked += 1;
-        if !code.contains("finish_reason: Some(") {
+        // A coordinator streaming through the shared helpers finishes through
+        // `emit_finish`, which names the stop the reply ended at (#544); a
+        // finish built by hand there names none, and the surfaces release the
+        // stop's first pieces they held back (#542).
+        if through_the_helpers && !code.contains("emit_finish(") {
+            offenders.push(format!(
+                "{} streams through the shared emit helpers but does not finish \
+                 through `emit_finish` — its finish event names no stop",
+                path.display()
+            ));
+            continue;
+        }
+        if !through_the_helpers && !code.contains("finish_reason: Some(") {
             offenders.push(format!(
                 "{} streams tokens but never sends a terminal finish event — the SSE \
                  encoder will re-emit the whole reply on top of the streamed tokens",

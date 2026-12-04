@@ -55,7 +55,6 @@
 //! or a systematic drift, not one token in a long reply.
 
 use crate::error::SwarmError;
-use crate::inference::router::StreamingTokenEvent;
 use crate::inference::router::{InferenceOutput, StreamingTokenTx};
 
 use super::engine_drafter::{engine_drafter_for, DrafterUse, EngineDrafter, TargetHere};
@@ -500,12 +499,17 @@ impl PipelineExecutor {
         let mut expected_kv_len: u32 = prompt_token_count as u32;
         let mut pending_truncate: Option<u32> = None;
 
+        // Every stop that ends this reply, matched as it is written (#544).
+        let stops = self.reply_stops().await.to_vec();
+        let mut finish_reason = String::new();
         super::emit_first_streaming_token(
             &self.partial_reply,
             &token_tx,
             &decoder,
             first_token,
             &eos_set,
+            &stops,
+            &mut finish_reason,
         )
         .await;
 
@@ -523,7 +527,6 @@ impl PipelineExecutor {
 
         let mut acceptance_proposed: u32 = 0;
         let mut acceptance_accepted: u32 = 0;
-        let mut finish_reason = String::new();
         // Set when the drafter fails: the reply is finished with rounds that
         // guess nothing — a check of the one token already sampled, which is a
         // plain decode step through the same path — rather than ended where the
@@ -679,6 +682,7 @@ impl PipelineExecutor {
                             token_tx: &token_tx,
                             decoder: &decoder,
                             eos: &eos_set,
+                            stops: &stops,
                             noise,
                             max_tokens,
                         },
@@ -809,6 +813,7 @@ impl PipelineExecutor {
                             token_tx: &token_tx,
                             decoder: &decoder,
                             eos: &eos_set,
+                            stops: &stops,
                             noise,
                             max_tokens,
                         },
@@ -1079,25 +1084,27 @@ impl PipelineExecutor {
                 acceptance_proposed += tree_check.guesses.len() as u32;
                 acceptance_accepted += outcome.kept.len() as u32;
 
-                let emitted = super::round_tokens_for_reply(
+                let mut emitted = super::round_tokens_for_reply(
                     &outcome.kept,
                     outcome.next,
                     &eos_set,
                     (max_tokens as usize).saturating_sub(generated.len()),
                 );
+                // Cut at a stop it completes; joins `generated` inside (#544).
                 super::emit_streaming_batch(
                     &self.partial_reply,
                     &token_tx,
                     &decoder,
-                    &emitted,
+                    &mut emitted,
                     &eos_set,
+                    &stops,
+                    &mut generated,
                     &mut finish_reason,
                 )
                 .await;
                 if !finish_reason.is_empty() {
                     break;
                 }
-                generated.extend(&emitted);
 
                 // Every segment's cache holds the rows before the guesses and
                 // the kept path's rows that sit in place after them; the rest
@@ -1313,19 +1320,22 @@ impl PipelineExecutor {
 
             // Cut at the first EOS (R105) and at the room left — one helper
             // for every speculative path.
-            let emitted = super::round_tokens_for_reply(
+            let mut emitted = super::round_tokens_for_reply(
                 &accepted,
                 bonus,
                 &eos_set,
                 (max_tokens as usize).saturating_sub(generated.len()),
             );
 
+            // Cut at a stop it completes; joins `generated` inside (#544).
             super::emit_streaming_batch(
                 &self.partial_reply,
                 &token_tx,
                 &decoder,
-                &emitted,
+                &mut emitted,
                 &eos_set,
+                &stops,
+                &mut generated,
                 &mut finish_reason,
             )
             .await;
@@ -1338,8 +1348,6 @@ impl PipelineExecutor {
             if !finish_reason.is_empty() {
                 break;
             }
-
-            generated.extend(&emitted);
 
             // After this round, every remote KV grew by verify_tokens.len()
             // entries. Only (accepted.len() + 1) of those are valid (the
@@ -1402,15 +1410,8 @@ impl PipelineExecutor {
             };
         }
 
-        if let Some(ref tx) = token_tx {
-            let _ = tx
-                .send(StreamingTokenEvent {
-                    text: String::new(),
-                    finish_reason: Some(finish_reason.clone()),
-                    matched_stop_sequence: None,
-                })
-                .await;
-        }
+        // Names the stop the reply ended at, if one did (#544).
+        super::emit_finish(&self.partial_reply, &token_tx, &finish_reason).await;
 
         if let Some(store) = &earlier {
             peers_changed |= self.exposure_of_a_check().seen != seen_at_start;

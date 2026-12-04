@@ -17441,6 +17441,25 @@ trusting the link window's cuts.
 once a placement that saturates one side is seen on a real chain — today `plan_chain` fills each
 machine to its ceiling in turn, and a flow is priced by `split_rounds::round_trips_waited` (#3 (d)).
 
+### #544 — closed 2026-12-04 (the entry as it stood when closed, word for word)
+
+#### #544 — The guessing paths match no stop string while they generate, so a streamed reply carries the stop and what follows
+`P2` · api · **OPEN** — 2026-12-04 · found fixing #542
+
+**What the user sees:** a reply streamed through a split's guessing loop — `ngram_only_spec` (the default
+distributed path), `dsd`, draft-model `speculative` — runs past a caller's `stop` (and past a template marker a
+model writes as text) to its end-of-turn token or `max_tokens`, and the stream shows the stop and everything after
+it; the same request unstreamed is truncated at the stop by `finish_speculative`'s `finalize_reply_text`. **Cause
+(checked 2026-12-04 by search):** `find_stop_sequence` is called on the pipeline paths only in `distributed.rs`'s
+standard loop; the three guessing coordinators stream through `pipeline::emit_streaming_batch`, which ends a reply
+only at an EOS id, and their finish events carry no matched stop. **Design:** the choke point is
+`emit_streaming_batch` — every guessing coordinator streams through it — so the stop check goes there: decode the
+committed tokens into the running text, `find_stop_sequence` against `reply_stops`, send only up to the stop,
+report it on the finish event (so #542's `StreamingToolText::reply_ended` drops its leading pieces) and end the
+loop as an EOS does. Generation past a stop is wasted card work too. Prior art: the coordinator's own standard
+loop (`distributed.rs` ~446) and vLLM's per-step `check_stop_strings`. Reproduce first: a streamed reply with a
+caller's stop over a route that takes `try_ngram_only_distributed`.
+
 ### #542 — closed 2026-12-04 (the entry as it stood when closed, word for word)
 
 #### #542 — A reply that ends on the first characters of a stop marker loses them

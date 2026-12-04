@@ -49,7 +49,7 @@
 //! workload that never hits from paying that to such a peer indefinitely.
 
 use crate::error::SwarmError;
-use crate::inference::router::{InferenceOutput, StreamingTokenEvent, StreamingTokenTx};
+use crate::inference::router::{InferenceOutput, StreamingTokenTx};
 
 use super::PipelineExecutor;
 use crate::daemon::state::requester_guesses::GuessSlot;
@@ -773,6 +773,8 @@ impl PipelineExecutor {
         let mut current_pos = prompt_token_count;
         let mut last_token = first_token;
         let mut finish_reason = String::new();
+        // Every stop that ends this reply, matched as it is written (#544).
+        let stops = self.reply_stops().await.to_vec();
         let mut ngram_rounds: u32 = 0;
         let mut fallback_rounds: u32 = 0;
         // Rounds that checked the requester's guesses, the guesses they
@@ -793,6 +795,8 @@ impl PipelineExecutor {
             &decoder,
             first_token,
             &eos_tokens,
+            &stops,
+            &mut finish_reason,
         )
         .await;
         if eos_tokens.contains(&first_token) {
@@ -1108,25 +1112,27 @@ impl PipelineExecutor {
                 if let Some(slot) = &guess_slot {
                     slot.record(generated.len(), &[bonus]);
                 }
-                generated.push(bonus);
+                // Through the shared helper rather than a direct send, so this
+                // arm inherits the end-of-turn filter like every other emission
+                // point. A hand-rolled send here is exactly how a control token
+                // reaches a client (gotcha #414). It adds the token to
+                // `generated` and ends the reply at a stop it completes (#544).
+                super::emit_streaming_batch(
+                    &self.partial_reply,
+                    &token_tx,
+                    &decoder,
+                    &mut vec![bonus],
+                    &eos_tokens,
+                    &stops,
+                    &mut generated,
+                    &mut finish_reason,
+                )
+                .await;
                 if let Some(b) = block.as_mut() {
                     b.reply_committed(current_pos + 1, &[bonus], generated.len());
                 }
                 self.block_drafter_set_aside(&mut block, generated.len());
                 current_pos += 1;
-                // Through the shared helper rather than a direct send, so this
-                // arm inherits the end-of-turn filter like every other emission
-                // point. A hand-rolled send here is exactly how a control token
-                // reaches a client (gotcha #414).
-                super::emit_streaming_batch(
-                    &self.partial_reply,
-                    &token_tx,
-                    &decoder,
-                    &[bonus],
-                    &eos_tokens,
-                    &mut finish_reason,
-                )
-                .await;
                 if eos_tokens.contains(&bonus) {
                     finish_reason = "stop".into();
                     break;
@@ -1278,7 +1284,7 @@ impl PipelineExecutor {
                     }
                 },
             };
-            let emitted = super::round_tokens_for_reply(
+            let mut emitted = super::round_tokens_for_reply(
                 &accepted,
                 bonus,
                 &eos_tokens,
@@ -1338,23 +1344,23 @@ impl PipelineExecutor {
             }
 
             // Emit (stream + accumulate). The EOS token stays in `emitted` so
-            // the accumulator below still sees it and stops; `emit_streaming_batch`
-            // is what keeps it off the wire, for every path at once.
+            // the check below still sees it and stops; `emit_streaming_batch`
+            // is what keeps it off the wire, for every path at once. It adds
+            // the round to `generated`, cut after a stop it completes (#544).
             super::emit_streaming_batch(
                 &self.partial_reply,
                 &token_tx,
                 &decoder,
-                &emitted,
+                &mut emitted,
                 &eos_tokens,
+                &stops,
+                &mut generated,
                 &mut finish_reason,
             )
             .await;
-            for &t in &emitted {
-                generated.push(t);
-                if eos_tokens.contains(&t) {
-                    finish_reason = "stop".into();
-                    break;
-                }
+            // `round_tokens_for_reply` cut the round after its first EOS.
+            if emitted.last().is_some_and(|t| eos_tokens.contains(t)) {
+                finish_reason = "stop".into();
             }
             if let Some(b) = block.as_mut() {
                 b.reply_committed(current_pos + 1, &emitted, generated.len());
@@ -1506,15 +1512,8 @@ impl PipelineExecutor {
         // WHOLE reply again as one delta — on top of the tokens already sent.
         // Measured on the live swarm 2026-08-30: "1\n2\n3" came back as
         // "1\n2\n3<|eot_id|>1\n2\n3".
-        if let Some(ref tx) = token_tx {
-            let _ = tx
-                .send(StreamingTokenEvent {
-                    text: String::new(),
-                    finish_reason: Some(finish_reason.clone()),
-                    matched_stop_sequence: None,
-                })
-                .await;
-        }
+        // Names the stop the reply ended at, if one did (#544).
+        super::emit_finish(&self.partial_reply, &token_tx, &finish_reason).await;
 
         Ok(Some(
             self.finish_speculative(

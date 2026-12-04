@@ -988,6 +988,9 @@ pub(super) struct StreamIo<'a> {
     pub token_tx: &'a Option<StreamingTokenTx>,
     pub decoder: &'a prompt::CachedDecoder,
     pub eos: &'a HashSet<u32>,
+    /// Every stop that ends the reply (`reply_stops`), matched as it is
+    /// written (#544).
+    pub stops: &'a [String],
     pub noise: Option<CoupledNoise>,
     pub max_tokens: u32,
 }
@@ -2463,25 +2466,27 @@ impl StreamRun<'_, '_> {
 
         // Nothing past the first end-of-reply token reaches anyone (R105), and
         // nothing past the budget.
-        let emitted = super::round_tokens_for_reply(
+        let mut emitted = super::round_tokens_for_reply(
             &kept,
             next,
             self.io.eos,
             (self.io.max_tokens as usize).saturating_sub(self.reply.generated.len()),
         );
+        // Cut at a stop it completes; joins `generated` inside (#544).
         super::emit_streaming_batch(
             &self.exec.partial_reply,
             self.io.token_tx,
             self.io.decoder,
-            &emitted,
+            &mut emitted,
             self.io.eos,
+            self.io.stops,
+            self.reply.generated,
             self.reply.finish_reason,
         )
         .await;
         if !self.reply.finish_reason.is_empty() {
             return Ok(Taken::Done);
         }
-        self.reply.generated.extend_from_slice(&emitted);
         let last = *emitted.last().expect("a check answers at least one token");
         if self.io.eos.contains(&last) {
             *self.reply.finish_reason = "stop".to_string();
