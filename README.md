@@ -209,6 +209,19 @@ On the card SwarmLLM writes about a quarter faster and reads the document at
 about the same speed. On the processor it reads the document about a seventh
 faster and writes about a tenth faster.
 <!-- measured on: both programs in one sitting, 11-29 21:22-21:34Z (~/swarmllm-gate-common/vs_llamacpp.sh, ~/swarmllm-gate/deep/vsllama-1130-2125/): SwarmLLM the published v0.3.319 as the release check runs it (its own 1,812-token document, 128 tokens written, the reply store off, two runs of two replies, range across all four); on the card llama.cpp 4b1a27f's llama-server (-ngl 99, flash attention on, no prompt cache) asked by the SAME client, nonces and warm-up (reading 2,162-2,172, writing 64.4-64.9) — llama-bench reads back to back and never meets the card's clock drop after ~2 s idle (it read 2,515-2,527 and wrote 66.4-69.2 the same sitting); on the processor llama.cpp's CPU-only build in llama-bench, 8 threads (4: reading 51.3-51.4, writing 11.5-14.1). 0 driver events. -->
+
+**Deep into a conversation.** With about 8,000 tokens of conversation already
+read, on the processor only, each program timed by its own benchmark tool:
+
+| Model | Writing: SwarmLLM | Writing: llama.cpp | Reading: SwarmLLM | Reading: llama.cpp |
+|---|---|---|---|---|
+| Llama 3.2 3B | 12.1–12.4 | 8.0–8.1 | 69–70 | 62–63 |
+| Qwen2.5 Coder 7B | 7.2–7.3 | 5.3–5.4 | 33–34 | 32 |
+
+That far into a conversation SwarmLLM writes about half as fast again as
+llama.cpp on the 3B and about a third faster on the 7B, and reads a little
+faster.
+<!-- measured on: v0.3.329 — the processor decode change it ships (#546), timed on main `d0fb5dff8` (the same code) in one sitting 2026-12-04 07:30-07:56Z, live node stopped, 10 threads, no card, arms llama.cpp/ours/ours/llama.cpp per model (~/swarmllm-gate/pv546/depth.sh): ours `prefill_bench` PROMPT=8000 DECODE=32 (decode 80.7/82.5 and 137.4/139.2 ms a token at ~8,016 positions; prefill 69.1/69.5 and 33.7/33.3 tok/s), llama.cpp `llama-batched-bench` 4b1a27f `-c 8200 -npp 8000 -ntg 32 -npl 1 -t 10 -ngl 0` (S_TG 8.03/8.06 and 5.28/5.40, S_PP 62.96/61.83 and 31.89/32.01). Evidence: docs/invariants/inference.md § #179 (#546 paragraph). -->
 <!-- speeds:end -->
 
 ## Help build the swarm
