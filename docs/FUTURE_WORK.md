@@ -4202,9 +4202,16 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   either, so this rig cannot show the field's failure: it reproduces neither a SPLIT segment holding its conversation
   between forwards nor saved prompts kept on the card (native Linux; here `SWARMLLM_PREFIX_CACHE_HOME=card`), which is
   what Australia's 3060 ran. A third holder, the worker's `PrefixCache`, is not yet compacted.
-**Next**: reproduce the field's shape here before building further — a 27B-or-14B split with this card holding a
-segment, its saved prompts on the card (`SWARMLLM_PREFIX_CACHE_HOME=card`), a conversation long enough that the
-released build's stuck memory grows; then the branch with the prefix cache compacted too, against it. The buffers that
+- **The growth reproduced here: saved prompts kept on the card** (`ab_long_card.sh`, the same 24 turns with
+  `SWARMLLM_PREFIX_CACHE_HOME=card` — native Linux's default — same binary): with one pool the memory a full trim cannot
+  give back climbs **59 → 109 → 198 → 189 MB** as the saved prompt grows (in use 5,157 → 5,283 MB); with the branch's
+  two pools and its cache packing **123 → 141 → 198 → 221 MB** — its long-lived pool 128 → 352 MB with 52-177 MB in use,
+  the trim between the packing's two passes freeing nothing: the saved prompts' segments (#367 (e)), made one turn at a
+  time, pin every chunk, and the packing does not move them yet. So the growing holder is the card-kept saved prompt,
+  and this computer now has a test bed for the field's failure.
+**Next**: on the test bed above (`ab_long_card.sh`, one pool against the branch), pack the card-kept saved prompts too
+— the prefix cache's `BesideLive` segments re-made with the caches, or kept as one buffer an entry — and read whether
+the climb stops; then a split segment's held conversation (the field's other holder). The buffers that
 GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
 `Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
 beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
