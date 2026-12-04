@@ -2847,6 +2847,21 @@ tokens" (commit `550fe5685`) and was withdrawn the same night. **Check a referen
 comparing to it** — weights + cache bytes ÷ the box's bandwidth is the fastest a decode step can be; a run under it is
 broken, whichever program it is.
 
+### The release check's speed step cannot read a 5% change (2026-12-04)
+
+`examples/release_gate.sh` step 7 times each placement A/B/B/A with 2 replies an arm, so a ratio rests on 4 samples a
+side; on this laptop one reply of the same build on the card ranges 68-84 tok/s. At v0.3.328 it read the card's decode
+0.96x (AB 1.00, BA 0.92) and the split's 0.95x; 12 samples a side after the publish read the card **1.03x** (no
+regression — the gate's figure was .327 reaching 84 once) and the split **0.96x**, which the switches below then
+divided into graphs 1.00x and the half cache 0.98x — no single cause, so nothing was reverted. A 0.92-0.96x
+gate ratio is read again before the gate's `dl/` and `prev-swarmllm/` are deleted, never acted on: `placement_ab.sh
+<tag>` with `REPS=6`, then `SWAP=1` (the candidate in the outer slots — the middle two run up to ~7% slower here, gotcha
+#1086), judged on the geometric mean of every sample, not one run's best. To find WHICH change moved a placement, run
+the candidate against itself with one A/B switch set: `PREV_BIN=<wrapper>` where the wrapper is
+`exec env SWARMLLM_<SWITCH>=<old> <candidate binary> "$@"` (`CAND_BIN` likewise) — the arms then differ by that switch
+alone, and the switch's own mark in the log (a card's memory after, a `DIAG` line) shows it fired. At .328 that put
+the graphs-across-shapes change at 1.00x on both placements in one 15-minute run.
+
 ### One model's decode rate on this machine, against llama.cpp (2026-10-19)
 
 `swarmllm test-split --gpu-layers 99 --model <file.gguf> --max-tokens 160 --prompt "…"`

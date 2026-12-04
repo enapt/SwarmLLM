@@ -6031,7 +6031,13 @@ cheap (0.056 ns an element, the `half` crate and a hand F16C loop alike, `attn_b
 kernel's own arithmetic and dispatch. Inside the model the gain is smaller still: at ~8K positions the 3B's attention
 bucket falls ~7% (the microbench's 17% is attention alone), and a decode step is level within the runs' noise at 4K and
 at 8K. **What #174 buys is memory, not speed.** The 2.1 ms per 1,000 positions measured before (§ FUTURE_WORK #174) was read as the box's bandwidth;
-halving the bytes showed it is only partly that. **Trap met measuring it**: back-to-back 8,000-token prompt passes
+halving the bytes showed it is only partly that. **On a card/processor split** (12-04, after the v0.3.328 release
+check read the split's decode 0.95x): Qwen2.5-14B with 22 of its 48 layers on the processor, the gate's ~1,800-token
+prompt (each step reads 1,816-1,935 positions), the release binary against itself with `SWARMLLM_KV_F16_PROCESSOR=0`
+(`placement_ab.sh` `PREV_BIN` wrapper, 12 replies a side in each slot order; the switch fired: `typical_kv_mb=400` vs
+`800`): half/f32 decode 0.958 with the half cache in the middle slots, 1.000 in the outer ones, **0.98x over both** —
+at most ~2%, inside this laptop's slot effect (gotcha #1086). The gate's processor-only placement (Llama-3.2-3B, the
+same prompt) read 0.99x. **Trap met measuring it**: back-to-back 8,000-token prompt passes
 held the thermal zone at 93-96 °C for 300 s and the safety kit stopped the run (21:35Z); `kvab.sh`'s bench is not a
 `swarmllm` process, so the kit's kill missed it — a bench rig sets `SAFETY_KILL_MATCH` and cools between runs.
 
