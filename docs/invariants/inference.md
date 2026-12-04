@@ -4591,6 +4591,20 @@ worker inheriting the switch; greedy, a ~9 KB document to summarise): Qwen2.5-3B
 prompt, 117 tokens) and Llama-3.2-3B (2,222-token prompt, 160 tokens) wrote the same text
 under both loops.
 
+Against llama.cpp at depth, after the change (2026-12-04, the live node stopped, the safety
+kit, 10 threads, no card; arms llama.cpp / ours / ours / llama.cpp): an 8,000-token prompt,
+then 32 tokens written. llama.cpp `4b1a27f`'s `llama-batched-bench -npp 8000 -ntg 32 -npl 1`
+(flash attention auto, f16 cache) — the reference `llama-bench -d` could not give — against
+`examples/prefill_bench` (`SWARM_BENCH_PROMPT=8000`, `SWARM_BENCH_DECODE=32`):
+
+| model | llama.cpp writes | ours writes | llama.cpp reads | ours reads |
+|---|---|---|---|---|
+| Llama-3.2-3B Q4_K_M | 8.03-8.06 tok/s | 12.12-12.40 tok/s | 61.8-63.0 tok/s | 69.1-69.5 tok/s |
+| Qwen2.5-Coder-7B Q4_K_M | 5.28-5.40 tok/s | 7.18-7.28 tok/s | 31.9-32.0 tok/s | 33.3-33.7 tok/s |
+
+Before the change, the same benchmark read 92.0-98.2 ms a token (3B) and 148.1-158.1 (7B) at
+~8,000 positions (12-03); now 80.7-82.5 and 137.4-139.2.
+
 **What a change must keep.** The fold order: a new parallel shape computes partials anywhere
 but folds a row's chunks in chunk order through `merge_into`. The path choice may read the
 pool; nothing that changes a bit may.
