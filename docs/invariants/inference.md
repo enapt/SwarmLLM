@@ -6043,7 +6043,10 @@ would widen the whole history), a processor that widens f16 in hardware (F16C on
 (`attn_rows::Plane::{F32, F16}`, from `decode_attn::kv_planes`). For the half cache the kernels read the halves
 themselves (#547, 2026-12-04): every kernel is generic over `attn_rows::CacheElem` (f32 or `half::f16`), which widens a
 vector where it is loaded — F16C `vcvtph2ps` on x86-64-v3 and native builds, NEON `fcvtl` on 64-bit ARM (which also
-got a NEON score kernel, `neon::qk`, keeping `portable::dot`'s lane tree with two `faddp`) — and while a key tile's
+got a NEON score kernel, `neon::qk`, keeping `portable::dot`'s lane tree with two `faddp`, and a NEON `neon::axpy` for
+the value sum of a sub-block whose rows end inside it — a prompt's causal edge, a check's rows — which otherwise fell
+to one `half::f16::to_f32` call per element, found by the release's review and closed the same night; `portable` is
+not compiled on 64-bit ARM outside tests) — and while a key tile's
 scores are computed its VALUES are fetched into L2 (`attn_rows::prefetch_l2`) for the value sum, which walks a
 32-key sub-block sixteen lanes at a time: a stride the hardware prefetcher does not follow out of memory (without
 the prefetch the in-register path lost ~15% on Llama-3.2-3B's shape). Widening is exact, so each product and sum is

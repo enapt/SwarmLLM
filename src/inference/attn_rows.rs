@@ -798,10 +798,18 @@ pub(crate) fn axpy<T: CacheElem>(a: f32, x: &[T], y: &mut [f32]) {
     unsafe {
         avx::axpy(a, x.as_ptr(), y.as_mut_ptr(), n)
     }
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        target_feature = "fma"
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: both slices hold `n` elements.
+    unsafe {
+        neon::axpy(a, x.as_ptr(), y.as_mut_ptr(), n)
+    }
+    #[cfg(not(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ),
+        target_arch = "aarch64"
     )))]
     portable::axpy(a, &x[..n], &mut y[..n])
 }
@@ -919,14 +927,18 @@ fn pv_rows<T: CacheElem>(
     }
 }
 
-/// The arithmetic in plain Rust: what every build without AVX2 + FMA runs,
-/// and what the vector kernels are checked against bit for bit.
+/// The arithmetic in plain Rust: what every build without AVX2 + FMA or
+/// 64-bit ARM runs, and what the vector kernels are checked against bit for
+/// bit.
 #[cfg(any(
     test,
-    not(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        target_feature = "fma"
+    not(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ),
+        target_arch = "aarch64"
     ))
 ))]
 mod portable {
@@ -951,7 +963,6 @@ mod portable {
     /// `i, i + 8, …` in order, the lanes are added as a tree, then the
     /// dimensions past the last eight, in order. 64-bit ARM runs `neon::qk`
     /// instead; tests compare the two.
-    #[cfg(any(test, not(target_arch = "aarch64")))]
     pub(super) fn dot<T: CacheElem>(q: &[f32], k: &[T]) -> f32 {
         let d = q.len().min(k.len());
         let lanes = d / 8;
@@ -968,13 +979,13 @@ mod portable {
         ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail
     }
 
+    /// 64-bit ARM runs `neon::axpy` instead; tests compare the two.
     pub(super) fn axpy<T: CacheElem>(a: f32, x: &[T], y: &mut [f32]) {
         for (yi, &xi) in y.iter_mut().zip(x) {
             *yi = madd(a, xi.widen(), *yi);
         }
     }
 
-    #[cfg(any(test, not(target_arch = "aarch64")))]
     pub(super) fn qk<T: CacheElem, const R: usize, const C: usize>(
         q: &[f32],
         k: &[T],
@@ -989,7 +1000,6 @@ mod portable {
     }
 
     /// 64-bit ARM runs `neon::pv` instead; tests compare the two.
-    #[cfg(any(test, not(target_arch = "aarch64")))]
     pub(super) fn pv<T: CacheElem, const R: usize>(
         p: &[f32],
         v: &[T],
@@ -1170,6 +1180,30 @@ mod avx {
 mod neon {
     use super::{CacheElem, CHUNK};
     use std::arch::aarch64::*;
+
+    /// `y += a · x` over `n` elements — `portable::axpy`'s fused
+    /// multiply-add per element, four lanes at a time, a half widened by
+    /// FCVTL as it is read. The value sum of a sub-block whose rows end
+    /// inside it (a prompt's causal edge, a check's rows) comes here, so it
+    /// does not fall back to one `half::f16::to_f32` call per element (#547).
+    /// Prior art: llama.cpp's `ggml_vec_mad_f16` (`vec.h`), `vfmaq_f32` over
+    /// halves widened as loaded.
+    #[inline(always)]
+    pub(super) unsafe fn axpy<T: CacheElem>(a: f32, x: *const T, y: *mut f32, n: usize) {
+        let av = vdupq_n_f32(a);
+        let mut i = 0;
+        while i + 4 <= n {
+            vst1q_f32(
+                y.add(i),
+                vfmaq_f32(vld1q_f32(y.add(i)), av, T::load4(x.add(i))),
+            );
+            i += 4;
+        }
+        while i < n {
+            *y.add(i) = a.mul_add((*x.add(i)).widen(), *y.add(i));
+            i += 1;
+        }
+    }
 
     /// `R × C` scores, `R · C ≤ 8`: `out[r * CHUNK + c] = dot(q_r, k_c)`.
     /// Lanes 0-3 and 4-7 of `portable::dot` are two vectors; `FADDP` twice
