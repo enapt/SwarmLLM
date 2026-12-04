@@ -8960,6 +8960,14 @@ already gone out — `StopReached` knows it (`piece_from - at`) — carried by `
 keeps the trim by name). Prior art: llama.cpp's server holds a possible stop start back AT THE GENERATOR
 (`string_find_partial_stop`, `send_text = false`) and vLLM's detokenizer holds `stop_buffer_length` characters — neither
 infers the cut from the stop's name.
+**Reproduction tried 2026-12-04 night: NOT reproduced on the local whole-model path** (`~/swarmllm-gate/stops/probe545.sh`; dev build at `e9483044c`, processor, Qwen2.5-1.5B-Instruct Q8, temperature 0,
+`/v1/chat/completions` streamed and not). "Reply with exactly this text … 3 <</end> done" with `stop: ["</end>"]` came
+back `3 <` both ways, equal to the reply without the stop cut at its first `</end>`. The reason: `finalize_reply_text`
+trims by name only when the text it is handed LACKS the stop (`matched.is_none()`); on this path the text still holds
+`</end>` and is cut where the stop begins. So the over-trim needs a path that hands over text already cut short of the
+stop, with the stop's first pieces at its end. The candidates are the speculative loop (`pipeline/speculative.rs`
+~1604, which trims what it streamed) and the tool-call parser (`api/tool_parse.rs` ~836). Reproduce on one of those
+before building the wire field.
 
 #### #336 — Tool calls, and `response_format` on a split, are checked only after they are written
 `P2` · api · **PARTIAL** — 2026-10-24 (narrowed 2026-10-30) · history: `docs/plans/faster_than_local.md` § 7.1
