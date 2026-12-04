@@ -1121,7 +1121,11 @@ task), under `measured_here`/`demand_rates`. It reads them back when the manager
 down as the missed ticks would have: only this node's own view (re-filed under its region now) and what it publishes,
 never another region's demand it only heard. An entry gossip wrote first is kept. Read back, an entry decays at every
 tick: `decay_request_counts` walks every entry filed under this node's region, not only those with a counter (a
-review caught that a restored ask, with no counter, never decayed and held its model for good).
+review caught that a restored ask, with no counter, never decayed and held its model for good). What is read back is
+usually filed under `NO_REGION` ("??"), as the region is looked up after the manager is built; the first tick that
+knows the region re-files it there (a second review: filed under "??" it never faded). Only this node's own demand is
+ever under "??": a node with no region publishes none. Checked on a dev probe node: one ask, SIGTERM 7 s after the start
+(inside the manager's first-pass offset, whose stop now writes too), next start logs `read back the demand … restored=1`.
 The `target_hold` pattern (#286) and Redis's LFU counter in its snapshot (`RDB_OPCODE_FREQ`). Guard:
 `demand_kept::tests::an_ask_is_still_an_ask_after_a_restart` (red with the restore off, checked 2026-12-04). A/B
 `SWARMLLM_DEMAND_KEPT=0`.

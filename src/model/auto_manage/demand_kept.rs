@@ -26,8 +26,9 @@
 //! present when they are read back (gossip heard since the start) is newer
 //! and kept. Read back, an entry decays at each tick like any other
 //! (`decay_request_counts` walks every entry filed under this node's region,
-//! not only those with a counter). A/B `SWARMLLM_DEMAND_KEPT=0`: start with
-//! no demand, as before.
+//! not only those with a counter; what was filed before the region was known,
+//! as what is read back usually is, joins that region's entry once it is).
+//! A/B `SWARMLLM_DEMAND_KEPT=0`: start with no demand, as before.
 //!
 //! Prior art: Redis (since 4.0) writes each key's LFU counter and LRU idle
 //! time into its snapshot (`RDB_OPCODE_FREQ`, `RDB_OPCODE_IDLE`), so its
@@ -379,6 +380,31 @@ mod tests {
         assert!(
             restarted.asked_for(&mid),
             "the ask is read back at start, so the repair it started goes on"
+        );
+
+        // Read back before the region is looked up, it is filed under none;
+        // once the region is known the tick files it there, where the replica
+        // target reads it and the decay reaches it (the second review of
+        // 2026-12-04: filed under none, it never faded).
+        assert!(
+            state
+                .region_demand
+                .contains_key(&(mid.clone(), super::super::manager::NO_REGION.to_string())),
+            "fixture: read back under no region"
+        );
+        *state.detected_region.try_write().unwrap() = Some("DE".into());
+        restarted.decay_request_counts();
+        assert!(
+            state
+                .region_demand
+                .contains_key(&(mid.clone(), "DE".to_string())),
+            "filed under the region once it is known"
+        );
+        assert!(
+            !state
+                .region_demand
+                .contains_key(&(mid.clone(), super::super::manager::NO_REGION.to_string())),
+            "and no longer under none"
         );
 
         // And it is forgotten as a running node forgets it: read back with no

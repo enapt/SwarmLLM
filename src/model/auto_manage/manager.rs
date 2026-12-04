@@ -28,6 +28,11 @@ pub(super) const DEMAND_FORGOTTEN_UNDER: f64 = 0.001;
 /// starving other tasks with sub-10s ticks.
 const MIN_AUTO_MANAGE_INTERVAL_SECS: u64 = 10;
 
+/// What this node files its own demand under before it knows its region. Only
+/// this node's own: a node with no region publishes no demand
+/// (`broadcast_region_demand`), so no peer's is ever filed under it.
+pub(super) const NO_REGION: &str = "??";
+
 /// [`AutoShardManager::our_region`], for a caller without a manager.
 fn our_region_of(state: &SharedState) -> Option<String> {
     state.effective_region_sync().map(|r| r.to_uppercase())
@@ -36,7 +41,7 @@ fn our_region_of(state: &SharedState) -> Option<String> {
 /// [`AutoShardManager::demand_region`], for a caller without a manager (the
 /// demand figures' last write before an update's restart, #491).
 pub(super) fn demand_region_of(state: &SharedState) -> String {
-    our_region_of(state).unwrap_or_else(|| "??".to_string())
+    our_region_of(state).unwrap_or_else(|| NO_REGION.to_string())
 }
 
 /// Read pool shard pins via a non-blocking try_read on `pool_state`.
@@ -617,6 +622,9 @@ impl AutoShardManager {
                 tokio::select! {
                     _ = self.shutdown_rx.changed() => {
                         if *self.shutdown_rx.borrow() {
+                            // A stop in the first minutes after a start keeps
+                            // the asks made since, as a stop later does (#491).
+                            self.keep_demand_figures();
                             return;
                         }
                     }
@@ -1458,6 +1466,34 @@ impl AutoShardManager {
     /// #389 (a)).
     pub(super) fn decay_request_counts(&self) {
         let our_region = self.demand_region();
+
+        // What was filed before the region was known is this node's own, so
+        // once it is known it joins that region's entry: the demand read back
+        // at start (`demand_kept`, #491) is filed under `NO_REGION`, as the
+        // region is looked up after the manager is built, and filed there it
+        // would neither fade (the walk below reads one region) nor reach the
+        // replica target (which reads that region too).
+        if our_region != NO_REGION {
+            let unfiled: Vec<(crate::types::ModelId, f64)> = self
+                .shared_state
+                .region_demand
+                .iter()
+                .filter(|e| e.key().1 == NO_REGION)
+                .map(|e| (e.key().0.clone(), *e.value()))
+                .collect();
+            for (model_id, rate) in unfiled {
+                self.shared_state
+                    .region_demand
+                    .remove(&(model_id.clone(), NO_REGION.to_string()));
+                if rate.is_finite() && rate > 0.0 {
+                    *self
+                        .shared_state
+                        .region_demand
+                        .entry((model_id, our_region.clone()))
+                        .or_insert(0.0) += rate;
+                }
+            }
+        }
 
         // Every model this node's own view files under its region decays, not
         // only those with a counter: a counter is made by a request routed
