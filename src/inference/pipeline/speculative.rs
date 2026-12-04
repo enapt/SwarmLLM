@@ -1437,6 +1437,19 @@ mod finalisation_tests {
         rounds: &[&[u32]],
         streamed: bool,
     ) -> (Vec<StreamingTokenEvent>, Vec<u32>, String, InferenceOutput) {
+        within_a_budget(stops, vocab, first, rounds, streamed, u32::MAX).await
+    }
+
+    /// [`as_a_coordinator_writes`] with a token budget, applied after each
+    /// round as the n-gram loop applies it.
+    async fn within_a_budget(
+        stops: &[&str],
+        vocab: &[&str],
+        first: u32,
+        rounds: &[&[u32]],
+        streamed: bool,
+        max_tokens: u32,
+    ) -> (Vec<StreamingTokenEvent>, Vec<u32>, String, InferenceOutput) {
         let exec = executor_with(stops.iter().map(|s| s.to_string()).collect());
         let decoder = verbatim_decoder(vocab);
         let reply_stops = exec.reply_stops().await.to_vec();
@@ -1470,6 +1483,7 @@ mod finalisation_tests {
                 &mut finish,
             )
             .await;
+            crate::inference::pipeline::note_budget_spent(&mut finish, generated.len(), max_tokens);
         }
         if finish.is_empty() {
             finish = "length".to_string();
@@ -1538,6 +1552,35 @@ mod finalisation_tests {
         );
         assert_eq!(finish, "stop");
         assert_eq!(unstreamed.content, out.content);
+    }
+
+    /// A stop completed by the budget's LAST token ends the reply `stop`,
+    /// streamed and not: the budget never overwrites a reason the round gave.
+    /// The n-gram loop set `length` after the round whenever the budget was
+    /// spent, so its stream finished `length` beside the matched stop while
+    /// the unstreamed reply said `stop` (v0.3.329 pre-release review). A reply
+    /// that simply runs out still finishes `length`.
+    #[tokio::test]
+    async fn a_stop_on_the_budget_s_last_token_still_ends_the_reply_stop() {
+        let vocab = ["One ", "Two Three", " Four"];
+        for streamed in [true, false] {
+            let (events, generated, finish, out) =
+                within_a_budget(&["Three"], &vocab, 0, &[&[1]], streamed, 2).await;
+            assert_eq!(generated, vec![0, 1], "the budget is spent");
+            assert_eq!(finish, "stop", "streamed={streamed}");
+            assert_eq!(out.finish_reason, "stop");
+            assert_eq!(out.matched_stop_sequence.as_deref(), Some("Three"));
+            if streamed {
+                let last = events.last().expect("a finish event");
+                assert_eq!(last.finish_reason.as_deref(), Some("stop"));
+                assert_eq!(last.matched_stop_sequence.as_deref(), Some("Three"));
+            }
+        }
+        let (_, generated, finish, out) =
+            within_a_budget(&["Five"], &vocab, 0, &[&[1], &[2]], true, 2).await;
+        assert_eq!(generated, vec![0, 1], "no round past the budget");
+        assert_eq!(finish, "length");
+        assert_eq!(out.finish_reason, "length");
     }
 
     /// A stop written over two rounds: its first piece went out with the round

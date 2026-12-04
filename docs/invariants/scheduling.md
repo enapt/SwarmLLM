@@ -3192,6 +3192,19 @@ theta iota kappa lambda mu\n\nRepeat this list…` and finished `length`, and
 generated all 40 tokens for the unstreamed ask too (`generated_tokens=40`). The
 fix ends both at `Alpha beta gamma delta epsilon` with `stop`, after 9 tokens.
 
+**The budget never overwrites a stop** (2026-12-04, the v0.3.329 pre-release
+review). After each round the n-gram loop set `length` whenever the token budget
+was spent, overwriting the `stop` the round had just set — so a stop (or an
+end-of-turn token) completed by the budget's LAST token streamed a finish of
+`length` beside `matched_stop_sequence`, while the unstreamed reply said `stop`.
+The other coordinators (`dsd`, `speculative`, the standard loop) already guarded
+their budget finish with `finish_reason.is_empty()`; the n-gram loop's two sites
+now go through `pipeline::note_budget_spent`, which a new coordinator calls
+too. llama.cpp's server orders it the same way: `STOP_TYPE_LIMIT` only while the
+slot still `has_next_token`. Test
+`a_stop_on_the_budget_s_last_token_still_ends_the_reply_stop` (red with the guard
+removed).
+
 ## Every generator ends at a stop where the stop begins (2026-12-04, FUTURE_WORK #545)
 
 **The rule.** `inference::stop_reached(text, piece_from, stops)` is the one

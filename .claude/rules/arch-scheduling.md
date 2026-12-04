@@ -309,7 +309,7 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers`, `stan
 
 ## Every generator ends at a stop as it writes it, where the stop begins (2026-12-04, #544, #545)
 
-**`inference::stop_reached`** is the one answer, asked as each piece is appended, by every generator; the completing token gives out its text before the stop. The guessing coordinators ask it in **`pipeline::PartialReply::take_tokens`** (both emit helpers, `stops` REQUIRED), which cuts the round after that token; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop.
+**`inference::stop_reached`** is the one answer, asked as each piece is appended, by every generator; the completing token gives out its text before the stop. The guessing coordinators ask it in **`pipeline::PartialReply::take_tokens`** (both emit helpers, `stops` REQUIRED), which cuts the round after that token; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop; a spent budget never overwrites it (`pipeline::note_budget_spent`).
 
 → `docs/invariants/scheduling.md` § "A guessing coordinator ends at a stop as it writes it", § "Every generator ends at a stop where the stop begins"
 

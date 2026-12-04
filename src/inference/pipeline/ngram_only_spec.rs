@@ -1381,9 +1381,7 @@ impl PipelineExecutor {
                 pending_truncate = (in_cache < kv_after).then_some(in_cache as u32);
                 current_pos += emitted.len();
                 last_token = *emitted.last().unwrap_or(&last_token);
-                if (generated.len() as u32) >= max_tokens {
-                    finish_reason = "length".into();
-                }
+                super::note_budget_spent(&mut finish_reason, generated.len(), max_tokens);
                 continue;
             }
             // Remote KV grew by verify_tokens.len() positions. If we
@@ -1403,10 +1401,7 @@ impl PipelineExecutor {
                 current_pos = valid_kv_len;
             }
             last_token = *emitted.last().unwrap_or(&last_token);
-
-            if (generated.len() as u32) >= max_tokens {
-                finish_reason = "length".into();
-            }
+            super::note_budget_spent(&mut finish_reason, generated.len(), max_tokens);
         }
 
         if finish_reason.is_empty() {

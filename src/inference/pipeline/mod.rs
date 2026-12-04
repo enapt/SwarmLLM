@@ -1422,6 +1422,27 @@ pub(in crate::inference::pipeline) async fn emit_streaming_batch(
     false
 }
 
+/// A reply that has used its token budget ends `length` — unless it already
+/// ended for a reason of its own. A round that completes a stop or writes an
+/// end-of-turn token on the budget's last token sets `stop` first, and the
+/// budget must not overwrite it: the n-gram loop did, so a streamed reply
+/// finished `length` beside `matched_stop_sequence`, while the same reply
+/// unstreamed finished `stop` (the v0.3.329 pre-release review). The other
+/// coordinators guard their budget finish the same way.
+///
+/// Prior art: llama.cpp's server sets `STOP_TYPE_LIMIT` only while the slot
+/// still `has_next_token` (`server-context.cpp`), so a stop word found on the
+/// same token wins.
+pub(in crate::inference::pipeline) fn note_budget_spent(
+    finish_reason: &mut String,
+    generated: usize,
+    max_tokens: u32,
+) {
+    if finish_reason.is_empty() && generated as u64 >= u64::from(max_tokens) {
+        *finish_reason = "length".into();
+    }
+}
+
 /// A speculative coordinator's last streamed event: how the reply ended, and
 /// the stop it ended at (#544) — the stop a surface reads to drop the pieces
 /// of it that went out before it completed (#542), and the one Anthropic's
