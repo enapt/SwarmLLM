@@ -141,6 +141,10 @@ the top track (`docs/plans/large_model_splits.md`).
    experts (`matmul_many` → `matmul_rows`) take the column pairs too since 2026-11-30; on x86 that hands Q8_0
    experts to the AVX2 two-column kernel, not yet priced on an expert layer. The M4 also has SME, which
    llama.cpp reaches through KleidiAI (no K-quant kernels there).
+   **Deep in a conversation, 2026-12-04 night** (v0.3.329, before #547's ARM half; Llama 3.2 3B Q4_K_M handed whole,
+   rig `~/swarmllm-gate/mac547/`): the M4 reads an 8,124-token prompt warm at **37 tok/s** (220 s; this Ryzen 7 5800H
+   reads 8,000 at 71.5) and writes at **11.9-12.0 tok/s** at that depth (1.01 a round, so no guessing in it). The
+   same script after the release reaches it (`run.sh after`) is #547's ARM figure.
 4. **#220** — WATCH: a worker's card faulted once (illegal memory access, 2026-10-04) and the driver
    took 14 minutes to reset; the kernel is still unknown. Every planned run is done (memcheck clean
    over ~27 min on two boots, FECS shown with no SwarmLLM code at 48 h, the drafter-in-one-process
