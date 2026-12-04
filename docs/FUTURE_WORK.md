@@ -47,7 +47,9 @@ order the work goes in now.
    Simulated 12-04: on measured minima membership never changed (0.00 an hour, every case), so that is phase 2's
    input; the one re-fetch left comes from a chain re-chosen inside the tie before anything is held — the chain
    last named should win the tie. It also found two design gaps — the country floor stops AU giving anything back, and a lone machine able to run a
-   model whole is pulled into a split — both in the plan's step 2. The live A/B waits for those and for room.
+   model whole is pulled into a split. All three closed in simulation the same night (re-fetches 0 in both fleets, the
+   14B back to 4.7 ms on AU's card, AU 39 → 22 layers of the 30B; plan step 2). The build waits for room and the wire
+   field's security review.
 2. **#530** residual: WHY the far card ran dry — v0.3.326's out-of-memory clause names the term in the field; and the
    pace choice's field check (a run the flow wins keeps flowing, one loop reply a 20 min).
 3. **#428**: a block drafter at the split's far end. gpt-oss's drafter loads (v0.3.326) but on an 8 GB card cannot pay

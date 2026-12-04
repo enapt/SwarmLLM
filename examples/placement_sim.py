@@ -71,7 +71,9 @@ round trip x U[0.8,1.7] every measurement round) | region-bare (no grace, no hol
 visible) | region-nofloor (without the per-country last-copy floor) | region-measured (phase 2: each
 pair's PUBLISHED measured minimum, truth x U[1,1.06] every round) | region-measured-sticky (and a pair
 already together stays together to reach x 1.1) | region-noise-sticky (coordinates with that
-hysteresis only).  `--selftest` prints § 2's C2.
+hysteresis only) | region-measured-keep (measured, and the chain last named wins the tie) |
+region-phase2 (that, the country floor off, and a machine whose card holds the model whole standing
+its region down for #506).  `--policy` takes a variant name too.  `--selftest` prints § 2's C2.
 
 Usage:  python3 examples/placement_sim.py [--scenario city,fleet,lonely,line,metro,flap]
             [--policy none,greedy,greedy+inflight,carrier,carrier+inflight,plan,plan+groups]
@@ -1046,7 +1048,7 @@ def region_groups(ids, L, capL, ceil, kcard, R, reach, order, prev=None, sticky=
 class RunModel:
     def __init__(self, case, model, policy, seed, grace=0, hold=0, noise=False, noise_round=5,
                  hours=48, reach=REGION_REACH_MS, floor=True, copies=None, measured=0.0,
-                 sticky=0.0):
+                 sticky=0.0, keep_named=False, stand_down_able=False):
         np = _np()
         self.case, self.policy, self.seed = case, policy, seed
         self.name, self.L, self.gbl = model
@@ -1058,6 +1060,12 @@ class RunModel:
         # U[1, 1 + measured] per round, instead of a coordinate's 0.8-1.7x; `sticky` is the
         # membership hysteresis (`region_groups`).
         self.measured, self.sticky = measured, sticky
+        # Phase 2's design gaps (regional_chains.md § 5 step 2): `keep_named` — within the tie a
+        # region keeps the chain it last named (re-priced now) rather than re-choosing;
+        # `stand_down_able` — a region holding a machine whose CARD holds the model whole stands
+        # down for it (#506 places it), not only one already holding every layer.
+        self.keep_named, self.stand_down_able = keep_named, stand_down_able
+        self.last_named = {}
         scale = self.gbl / REF_GB_LAYER
         self.ceil = [min(self.L, int(h.mem_gb / self.gbl + 1e-9)) for h in self.hw]
         self.kc = [min(self.ceil[i], int(h.card_gb / self.gbl + 1e-9)) if h.card_gb else 0
@@ -1136,6 +1144,21 @@ class RunModel:
     def hop_s(self, i, j):
         return int(round(self.Rt[i, j] * 50)) * 256
 
+    def price_of(self, segs):
+        """`best_chain`'s price of a fixed chain under the round trips read now, centi-ms."""
+        np = _np()
+        tot = 0
+        for (i, a, b) in segs:
+            s, kc = b - a, self.kc[i]
+            tot += int(np.rint((min(s, kc) * self.card_us[i] + max(s - kc, 0) * self.proc_us[i])
+                               / 1000.0 * 100))
+        order = [i for (i, _, _) in segs]
+        for x, y in zip(order, order[1:]):
+            tot += self.hop_s(x, y) // 256
+        if len(order) > 1:
+            tot += self.hop_s(order[-1], order[0]) // 256
+        return tot
+
     def mach(self, i, view):
         return (i, min(self.ceil[i], self.L), self.kc[i], self.card_us[i], self.proc_us[i], view[i],
                 self.online[i])
@@ -1199,9 +1222,24 @@ class RunModel:
             if any(self.ceil[i] >= L and len(self.seen_held[i]) >= L for i in g):
                 self.standdown.update(g)  # a machine runs it whole and holds it all: no chain
                 continue
+            if self.stand_down_able and any(self.online[i] and self.kc[i] >= L for i in g):
+                # A card that holds the model whole: #506's card run, never a split (gap (b)).
+                p = cr_plan(g, L, 1, self.kc, [min(c, L) for c in self.ceil], view, self.order)
+                for i, (a, b) in p.items():
+                    self.target[i] = set(range(a, b))
+                    self.role[i] = "run"
+                continue
             ch = None
             if len(g) >= 2 and sum(min(self.ceil[i], self.capL) for i in g) >= L:
                 ch = self.chain_for(g, view)
+            gk = tuple(sorted(g))
+            prev = self.last_named.get(gk)
+            if (ch is not None and self.keep_named and prev is not None and prev.key() != ch.key()
+                    and all(self.online[i] for (i, _, _) in prev.segs)
+                    and self.price_of(prev.segs) <= math.floor(ch.price_cs * (1 + NEAR_TIE))):
+                ch = prev  # the chain last named wins the tie (gap (c))
+            if ch is not None:
+                self.last_named[gk] = ch
             if ch is not None:
                 self.chain_rounds += 1
                 if self.last_chain.get(tuple(sorted(g))) != ch.key():
@@ -1372,11 +1410,20 @@ def run_one(args):
         kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN)
     elif variant == "region-noise":
         kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, noise=True)
+    elif variant == "region-measured-keep":
+        kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, noise=True,
+                  measured=MEASURED_JITTER, keep_named=True)
     elif variant.startswith("region-measured") or variant == "region-noise-sticky":
         # Phase 2: published measured minima (± MEASURED_JITTER) and/or sticky membership.
         kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, noise=True,
                   measured=MEASURED_JITTER if "measured" in variant else 0.0,
                   sticky=STICKY if "sticky" in variant else 0.0)
+    elif variant == "region-phase2":
+        # Phase 2 with its three design gaps closed: measured minima, the chain last named wins
+        # the tie, the last-copy floor counted by region (the prune's own region check — the
+        # country floor off), and a machine whose card holds the model whole stands its region down.
+        kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, noise=True,
+                  measured=MEASURED_JITTER, floor=False, keep_named=True, stand_down_able=True)
     elif variant == "region-bare":  # mechanism check: no grace, no hold
         kw.update(policy="region")
     elif variant == "region-nofloor":  # the country floor off (see the report)
@@ -1432,10 +1479,10 @@ def region_main(args):
         if args.scenario != "all" else ["fleet1202", "fleet1202x", "metro"]
     variants = ["506", "region", "region-noise", "region-bare", "region-nofloor",
                 "region-bare-nofloor", "region-measured", "region-measured-sticky",
-                "region-noise-sticky"]
+                "region-noise-sticky", "region-measured-keep", "region-phase2"]
     if args.policy not in ("all",):
         want = args.policy.split(",")
-        variants = [v for v in variants if v.split("-")[0] in want]
+        variants = [v for v in variants if v in want or v.split("-")[0] in want]
     tasks = [(c, v, s, args.hours, args.noise_round, args.reach)
              for c in cases for v in variants for s in range(1, args.seeds + 1)]
     results = {}
@@ -1488,7 +1535,7 @@ def region_main(args):
                       f"worst rise={worst[0]:+.1f} ({worst[1]}: {worst[2]:.1f} vs {worst[3]:.1f})")
         # per-machine flips under noise
         for nv in [v for v in variants if v.startswith("region-noise") or
-                   v.startswith("region-measured")]:
+                   v.startswith("region-measured") or v == "region-phase2"]:
             print(f"\n-- region membership changes per hour, {nv} (partition changes of a model)")
             for mi, m in enumerate(REGION_MODELS):
                 rs = [results[(c, nv, s)][mi] for s in seeds]

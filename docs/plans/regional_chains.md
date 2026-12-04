@@ -308,6 +308,21 @@ with a coordinate-formed region of two or more machines change.
      (step 1), and the published minima are a wire field (`NodeCapability`, gated on a feature bit,
      `#[serde(default)]`; the closest shape is `observed_latencies`, bounded 32 sent / 256 received, kept out of
      `capability_news` so it never forces a broadcast) for the security review.
+   - **Phase 2 with its three gaps closed, run 2026-12-04 night** (same command; variants `region-measured-keep`,
+     `region-phase2`; raw output `memory/archive/regional_1204/sim_phase2c_out.txt`). (c) **The chain last named wins
+     the tie** (`keep_named`: re-priced under this round's minima, kept while it costs ≤ the new best × 1 + 1/16 and
+     every member is online): the 30B's re-fetches 1.3 → **0** in `fleet1202` and `fleet1202x`, chain changes
+     70.7-74.7 → 3 in 48 h; `metro` unchanged at 0. (b) **A machine whose CARD holds the model whole stands its region
+     down** for #506's card run (`stand_down_able`): the 14B is back to 4.7 ms a token in both fleets (20.7 without),
+     AU holding it whole on its 12 GB card. (a) **The country floor off** (`floor=False`; the prune's own check — another
+     holder inside the region — stays): AU falls from 39 layers of the 30B to 21.7, BE from 48 to 24, at no re-fetch in
+     either fleet; in `metro` it costs 0.7 re-fetches in 48 h for the 14B and the 70B (one seed of three, 2 layers).
+     Traced (`memory/archive/regional_1204/trace_metro.py`): a machine OUTSIDE the named chain gave a layer back while
+     only the other metro held it, and a later chain named it in. Measured against what the floor costs — 17 layers
+     (~6.6 GB) held on AU for good, to save ~0.4 GB re-fetched once in two days in a synthetic case — **the build drops
+     the country floor** (`would_eliminate_region` stays only where no region exists, i.e. under #506). Membership
+     0.00 changes an hour in every case, as before. **All three gaps closed in simulation; the build still waits on
+     step 1's storage room and the wire field's review.**
 3. **Live A/B**, after the parts land: ABBA in one binary with `SWARMLLM_REGIONAL_CHAINS=0` against on, on an idle
    box, one request at a time. Qwen3-30B-A3B from the laptop, then from AU via `swarm_route`; six new prompts, 160
    greedy tokens, `SWARMLLM_FLOW_COPY_STORE=0`.
