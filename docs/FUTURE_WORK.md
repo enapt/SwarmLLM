@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #547**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #548**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -50,8 +50,9 @@ order the work goes in now.
    pace choice's field check (a run the flow wins keeps flowing, one loop reply a 20 min).
 3. **#428**: a block drafter at the split's far end. gpt-oss's drafter loads (v0.3.326) but on an 8 GB card cannot pay
    (measured 12-02); it waits for a card that holds gpt-oss whole (a peer's, ≥ 16 GB).
-4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count), checked on
-   processor computers and the Mac too.
+4. Every night, a speed lever that does not depend on the model (**#547** next — a processor's attention deep into a
+   conversation reads and computes at once, designed after #546 shipped in v0.3.329; **#367**, the head's launch
+   count), checked on processor computers and the Mac too.
 5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
@@ -3384,6 +3385,29 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #547 — A processor reads a long conversation's half-width cache and then computes on it, never both at once
+`P2` · perf-local · **OPEN (designed, not built)** — 2026-12-04 · evidence: `docs/invariants/inference.md` § #179 (the #546
+paragraph), memory `perf_cpu_1130_vs_llamacpp.md` § depth
+
+**What it costs:** after #546 a decode step's attention on the processor reads the half (f16) cache at the box's
+streaming rate for Llama shapes (Llama-3.2-3B ~37 GB/s, Llama-3.1-8B ~35, of ~42 this laptop streams) but not for shapes
+with many query rows per KV head: Qwen2.5-3B (8 rows a group) ~24 GB/s, Qwen2.5-7B ~28 — 12.7 ms at 8,192 positions
+against a 7.2 ms read floor. Each chunk widens its K and V rows into an f32 scratch in one burst
+(`attn_rows::chunk_partials_half`), then computes on the scratch: compute alone (~5.8 ms at 8 cores) plus read alone is
+the measured time, so reading and arithmetic never overlap. At one thread the widening itself costs ~nothing (f32 63.5 ms
+≈ 27.7 read + ~36 arithmetic; half 47.1 ≈ 13.9 + ~33): overlap is the lever, up to ~1.75x on Qwen shapes at 8 threads.
+**Prior art:** no shipped engine widens a chunk into scratch first. IPEX (`PagedAttentionKrnl.cpp` `_reduce_head`:
+`_mm512_cvtph_ps` straight into the FMA, one task = all query heads of a KV head over 128 keys) and llama.cpp
+(`kq_vec_dot` on the f16 row, `ggml_vec_mad_f16_f32`) convert in registers where each row is used, so loads interleave
+with multiply-adds; only vLLM v0.6.0's CPU backend prefetches (`_MM_HINT_T1` one slab ahead, unmeasured there).
+**Design:** f16 variants of `qk::<R,C>` and `pv::<R>` (F16C `_mm256_cvtph_ps` on x86-64-v3; NEON `vcvt_f32_f16` on
+ARM) that take the half planes directly; `chunk_partials_half` passes them in. Widening is exact, so every product and
+sum is the one the scratch path makes, in the same order — #179's bits hold (assert it in `attn_rows`' tests, both
+kernels). Keep the scratch path for the A/B switch and the baseline (pre-F16C) build. Prefetch only if a gap remains.
+**Verify:** `attn_bench` (Qwen2.5-3B, Llama-3.2-3B shapes, 8,192 positions) inside one binary, then
+`~/swarmllm-gate/pv546/depth.sh` against llama.cpp at ~8,000 positions; the macOS CI job for the NEON half; laptop
+all-core clocks confound a pure-compute reading, so A/B inside one binary, min-of-N.
 
 #### #543 — A card's step recordings carry their own memory allocations, so enough of them run the card out of address room
 `P2` · perf-card · **OPEN (designed, not built)** — 2026-12-03 · history: gotcha #1235, `docs/invariants/inference.md`
