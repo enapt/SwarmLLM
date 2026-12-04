@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.329-alpha] — 2026-12-04
+
+**A computer without a graphics card writes faster when the conversation is long.** At every word-piece a reply reads
+back the whole conversation so far, and on a processor that read was slower than it needed to be: it added up what it
+read one position at a time and wrote its running total back to memory after every step, so the processor spent its
+time storing rather than computing. It now adds up a block of positions at a time with the totals held in the
+processor's registers, the way it already read a prompt, doing the same arithmetic in the same order — every reply is
+word for word what it was (checked on Qwen2.5-3B and Llama-3.2-3B with ~2,200-token prompts). On a Ryzen 7 5800H,
+reading an 8,000-position conversation got 1.15-1.5x faster across Qwen2.5-3B, Llama-3.2-3B, Qwen2.5-7B and
+Llama-3.1-8B shapes, and Qwen2.5-3B with ~8,000 positions of context now writes 14.1-15.6 word-pieces a second instead
+of 12.8-13.0. At that depth a processor now writes 1.35-1.5x as fast as llama.cpp on the same computer (Llama-3.2-3B
+12.1-12.4 word-pieces a second against 8.0-8.1, Qwen2.5-Coder-7B 7.2-7.3 against 5.3-5.4). Apple Silicon and other
+64-bit ARM computers get the same change (`SWARMLLM_DECODE_PV=keys` keeps the old loop; #546).
+
+**A reply cut at a stop sequence now ends in the same place however it is produced.** Three ways it could come out
+differently, each fixed and reproduced on a real node first:
+
+- **The text just before a stop is kept.** In Llama 3's vocabulary `.` and a blank line are one word-piece, so under a
+  stop of `"\n\n"` a paragraph could end "…and unrelenting force" without its full stop, streamed and not. The
+  word-piece that completes a stop now still gives out what it wrote before the stop, on every route (#545).
+- **A split reply that guesses ahead stops at the stop.** On a split across computers, the guessing loops applied a
+  caller's `stop` only after the reply was over: a streamed reply showed the stop and everything after it, and every
+  computer kept generating to `max_tokens`. On a real two-computer split a reply that should have ended after 9
+  word-pieces streamed 40; it now ends at the stop, finished `stop`, streamed or not — also when the stop lands on
+  the last word-piece `max_tokens` allows (#544).
+- **Streamed and unstreamed replies end alike.** A reply cut off by `max_tokens` on `<` or `[` lost that character when
+  it was not streamed and kept it when it was; a stop the model wrote in several pieces had its first pieces reach a
+  streamed reply. Both now end the same way (#542).
+
 ## [0.3.328-alpha] — 2026-12-04
 
 **The small guessing model now helps chats and long documents, not only fresh questions.** 0.3.327 let a model run
