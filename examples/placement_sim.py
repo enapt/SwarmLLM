@@ -68,7 +68,10 @@ ranges) run on a LAYER grid with their own cases: `fleet1202` (the five machines
   python3 examples/placement_sim.py --policy region,506 --scenario fleet1202,fleet1202x,metro --seeds 3
 Variants: 506 | region (30 min grace, 24 h hold, quiet coordinates) | region-noise (each pair's
 round trip x U[0.8,1.7] every measurement round) | region-bare (no grace, no hold: the loop is
-visible) | region-nofloor (without the per-country last-copy floor).  `--selftest` prints § 2's C2.
+visible) | region-nofloor (without the per-country last-copy floor) | region-measured (phase 2: each
+pair's PUBLISHED measured minimum, truth x U[1,1.06] every round) | region-measured-sticky (and a pair
+already together stays together to reach x 1.1) | region-noise-sticky (coordinates with that
+hysteresis only).  `--selftest` prints § 2's C2.
 
 Usage:  python3 examples/placement_sim.py [--scenario city,fleet,lonely,line,metro,flap]
             [--policy none,greedy,greedy+inflight,carrier,carrier+inflight,plan,plan+groups]
@@ -642,6 +645,12 @@ REF_GB_LAYER = 0.3875  # qwen3-30b-a3b Q4_K_M: 18.6 GB / 48 layers; the speeds i
 # 14B and the 70B; the 30B is the design's.
 REGION_MODELS = [("qwen3-14b", 40, 0.225), ("qwen3-30b-a3b", 48, 0.3875), ("llama-3.3-70b", 80, 0.53)]
 REGION_REACH_MS = 200.0
+# Phase 2 (regional_chains.md § 5 step 2): a published measured minimum's spread round to round —
+# the windowed minimum of the measured round trip sits on its floor; 6% covers a route change
+# inside the window. Pessimistic: drawn independently each round.
+MEASURED_JITTER = 0.06
+# Membership hysteresis: a pair already in one region stays together up to reach x 1.1.
+STICKY = 0.10
 NEAR_TIE = 1.0 / 16  # "chains priced within 1/16 of the cheapest" (regional_chains.md § 1 (c))
 EXTRA_SEGMENTS = 1  # near_chain.rs EXTRA_SEGMENTS
 MOST_MACHINES = 6  # the real planner takes 10; 6 keeps the exact search affordable in Python
@@ -984,12 +993,21 @@ def cr_plan(idxs, L, copies, card_w, proc_w, view, order):
 
 
 # ---- regions ----------------------------------------------------------------
-def region_groups(ids, L, capL, ceil, kcard, R, reach, order):
+def region_groups(ids, L, capL, ceil, kcard, R, reach, order, prev=None, sticky=0.0):
     """regional_chains.md § 1 `region_of`: every machine a group; a group merges with its nearest
     group (complete linkage on `R`, at most `reach`) while it cannot run the model as a chain of
     two or more machines none past 2/3 of the layers, or while its cards cannot cover L and the
-    group it merges with adds a card. Deterministic in rendezvous order."""
+    group it merges with adds a card. Deterministic in rendezvous order.
+
+    Phase 2 (§ 5 step 2's third stop): `prev` (machine -> its co-members last round) with
+    `sticky` > 0 lets a pair that WAS in one region stay together up to `reach * (1 + sticky)` —
+    hysteresis, so a pair measured on the line does not flip with every reading."""
     groups = [[i] for i in sorted(ids, key=order, reverse=True)]
+
+    def lim(i, j):
+        if sticky and prev is not None and j in prev.get(i, ()):
+            return reach * (1.0 + sticky)
+        return reach
 
     def feasible(g):
         return len(g) >= 2 and sum(min(ceil[i], capL) for i in g) >= L
@@ -1000,9 +1018,12 @@ def region_groups(ids, L, capL, ceil, kcard, R, reach, order):
     def link(g, h):
         return max(R[i, j] for i in g for j in h)
 
+    def within(g, h):
+        return all(R[i, j] <= lim(i, j) for i in g for j in h)
+
     while True:
         for g in groups:
-            cand = [h for h in groups if h is not g and link(g, h) <= reach]
+            cand = [h for h in groups if h is not g and within(g, h)]
             if not feasible(g):
                 pass
             elif ncards(g) < L:
@@ -1024,7 +1045,8 @@ def region_groups(ids, L, capL, ceil, kcard, R, reach, order):
 # ---- the run ----------------------------------------------------------------
 class RunModel:
     def __init__(self, case, model, policy, seed, grace=0, hold=0, noise=False, noise_round=5,
-                 hours=48, reach=REGION_REACH_MS, floor=True, copies=None):
+                 hours=48, reach=REGION_REACH_MS, floor=True, copies=None, measured=0.0,
+                 sticky=0.0):
         np = _np()
         self.case, self.policy, self.seed = case, policy, seed
         self.name, self.L, self.gbl = model
@@ -1032,6 +1054,10 @@ class RunModel:
         N = self.N = len(self.hw)
         self.grace, self.hold, self.noise, self.noise_round = grace, hold, noise, noise_round
         self.hours, self.reach, self.floor = hours, reach, floor
+        # Phase 2: `measured` > 0 reads each pair's published measured minimum, truth x
+        # U[1, 1 + measured] per round, instead of a coordinate's 0.8-1.7x; `sticky` is the
+        # membership hysteresis (`region_groups`).
+        self.measured, self.sticky = measured, sticky
         scale = self.gbl / REF_GB_LAYER
         self.ceil = [min(self.L, int(h.mem_gb / self.gbl + 1e-9)) for h in self.hw]
         self.kc = [min(self.ceil[i], int(h.card_gb / self.gbl + 1e-9)) if h.card_gb else 0
@@ -1099,7 +1125,8 @@ class RunModel:
     def noisy(self, rnd):
         np = _np()
         rs = np.random.RandomState((self.seed * 7919 + rnd) % (2 ** 31))
-        U = rs.uniform(0.8, 1.7, (self.N, self.N))
+        lo, hi = (1.0, 1.0 + self.measured) if self.measured else (0.8, 1.7)
+        U = rs.uniform(lo, hi, (self.N, self.N))
         F = np.triu(U, 1)
         F = F + F.T
         np.fill_diagonal(F, 0.0)
@@ -1155,7 +1182,7 @@ class RunModel:
             self.partition = None
             return
         groups = region_groups(scope, L, self.capL, self.ceil, self.kc, self.Rt, self.reach,
-                               self.order)
+                               self.order, prev=self.comembers, sticky=self.sticky)
         part = frozenset(frozenset(g) for g in groups)
         if self.partition is not None and part != self.partition:
             self.partition_changes += 1
@@ -1345,6 +1372,11 @@ def run_one(args):
         kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN)
     elif variant == "region-noise":
         kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, noise=True)
+    elif variant.startswith("region-measured") or variant == "region-noise-sticky":
+        # Phase 2: published measured minima (± MEASURED_JITTER) and/or sticky membership.
+        kw.update(policy="region", grace=NEAR_GRACE_MIN, hold=NAMED_PART_HOLD_MIN, noise=True,
+                  measured=MEASURED_JITTER if "measured" in variant else 0.0,
+                  sticky=STICKY if "sticky" in variant else 0.0)
     elif variant == "region-bare":  # mechanism check: no grace, no hold
         kw.update(policy="region")
     elif variant == "region-nofloor":  # the country floor off (see the report)
@@ -1399,7 +1431,8 @@ def region_main(args):
     cases = [c for c in args.scenario.split(",") if c in ("fleet1202", "fleet1202x", "metro")] \
         if args.scenario != "all" else ["fleet1202", "fleet1202x", "metro"]
     variants = ["506", "region", "region-noise", "region-bare", "region-nofloor",
-                "region-bare-nofloor"]
+                "region-bare-nofloor", "region-measured", "region-measured-sticky",
+                "region-noise-sticky"]
     if args.policy not in ("all",):
         want = args.policy.split(",")
         variants = [v for v in variants if v.split("-")[0] in want]
@@ -1454,13 +1487,15 @@ def region_main(args):
                       f"506={sum(r[3] for r in rises):.1f}  nodes rising={len(up)}  "
                       f"worst rise={worst[0]:+.1f} ({worst[1]}: {worst[2]:.1f} vs {worst[3]:.1f})")
         # per-machine flips under noise
-        if "region-noise" in variants:
-            print("\n-- region membership changes per hour under 0.8-1.7x noise (partition changes of a model)")
+        for nv in [v for v in variants if v.startswith("region-noise") or
+                   v.startswith("region-measured")]:
+            print(f"\n-- region membership changes per hour, {nv} (partition changes of a model)")
             for mi, m in enumerate(REGION_MODELS):
-                rs = [results[(c, "region-noise", s)][mi] for s in seeds]
+                rs = [results[(c, nv, s)][mi] for s in seeds]
                 mf = [max(r["machine_flips"]) / args.hours for r in rs]
                 print(f"  {m[0]:14s} partition changes/h={_agg(rs, lambda r: r['partition_changes']) / args.hours:.2f} "
-                      f"worst machine flips/h={max(mf):.2f}")
+                      f"worst machine flips/h={max(mf):.2f} "
+                      f"refetch={_agg(rs, lambda r: r['refetched']):.1f}")
 
 
 def main():

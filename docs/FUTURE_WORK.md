@@ -44,7 +44,9 @@ order the work goes in now.
    room to fetch parts, and on 2026-12-03 only one real user's computer (AU) had any. Its simulator (step 2, 12-03)
    kept re-fetches at 0 on quiet coordinates, but region membership changed 2.5-9.8 times an hour under coordinate
    noise against a stop line of once, so phase 2 comes first: membership from published per-pair measured minima.
-   It also found two design gaps — the country floor stops AU giving anything back, and a lone machine able to run a
+   Simulated 12-04: on measured minima membership never changed (0.00 an hour, every case), so that is phase 2's
+   input; the one re-fetch left comes from a chain re-chosen inside the tie before anything is held — the chain
+   last named should win the tie. It also found two design gaps — the country floor stops AU giving anything back, and a lone machine able to run a
    model whole is pulled into a split — both in the plan's step 2. The live A/B waits for those and for room.
 2. **#530** residual: WHY the far card ran dry — v0.3.326's out-of-memory clause names the term in the field; and the
    pace choice's field check (a run the flow wins keeps flowing, one loop reply a 20 min).

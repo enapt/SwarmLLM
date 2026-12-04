@@ -291,6 +291,23 @@ with a coordinate-formed region of two or more machines change.
      14B forced into a split at 20.7 ms a token against 4.7 under #506; the stand-down must hold for any machine able
      to run the model whole, not only one already holding it. Not modelled: the Near pass, the global `copies` key
      for regional card ranges (the 70B's 7 askers with no chain in `fleet1202x`, 444 ms under #506).
+   - **Phase 2, run 2026-12-04** (same command; variants `region-measured`, `region-measured-sticky`,
+     `region-noise-sticky`; raw output `memory/archive/regional_1204/sim_phase2_out.txt`). Membership read from each
+     pair's PUBLISHED measured minimum, drawn per round at truth × U[1, 1.06]: **0.00 membership changes an hour in
+     every case and model** (against 2.5-9.8 on coordinates) — **stop 3 passes**. Hysteresis alone does not rescue
+     coordinates: a pair already together kept to reach × 1.1 still flips the `fleet1202x` 14B 8.2 times an hour (the
+     30B 0.65, `fleet1202` 0.01, `metro` 0); on measured minima it adds nothing. **So phase 2's input is the measured
+     minimum, published; coordinates stay a pre-filter.** Residual against stop 1: the 30B re-fetches 1.3 layers in
+     48 h (all three seeds' mean; 0 in `metro`), not from membership. Traced
+     (`memory/archive/regional_1204/trace_refetch.py`): inside a stable region the chain re-chooses each 5-min round —
+     seed 2 flips 195 times between AU [0,27) → laptop and AU [0,27) → LAN [27,28) → laptop, within the 1/16 tie, at
+     no re-fetch (the 24 h hold keeps the LAN's layer); seed 3 moves its boundaries 20-23 in the first 35 minutes,
+     before anything is held, and re-fetches 2 layers there. `worth_moving` keeps a HELD chain; nothing keeps a NAMED
+     one. The fix to carry into the build: within the tie, the chain last named wins (the TinyLFU rule #534 already
+     applies to copies) — before the live A/B. **Not built 2026-12-04**: the Region pass waits on storage room
+     (step 1), and the published minima are a wire field (`NodeCapability`, gated on a feature bit,
+     `#[serde(default)]`; the closest shape is `observed_latencies`, bounded 32 sent / 256 received, kept out of
+     `capability_news` so it never forces a broadcast) for the security review.
 3. **Live A/B**, after the parts land: ABBA in one binary with `SWARMLLM_REGIONAL_CHAINS=0` against on, on an idle
    box, one request at a time. Qwen3-30B-A3B from the laptop, then from AU via `swarm_route`; six new prompts, 160
    greedy tokens, `SWARMLLM_FLOW_COPY_STORE=0`.
