@@ -168,10 +168,17 @@ the top track (`docs/plans/large_model_splits.md`).
    without it the worker ended at turn 9); (3c) a batched step refused puts its caches back and
    runs again, then in halves, built and checked the same day (two chats, 15 of 15 batched steps
    run again, both chats on the card to the end; without it the worker ended 1 min in). All three
-   were released in v0.3.275, with two fixes from its pre-release review. **Next**:
-   the field's shape on native Linux (a Linux card peer through `swarm_route`, or the next field export's
-   `cuda_pool` DIAG lines and the new "refused memory" line). (#403 CLOSED 2026-11-04, released in
-   v0.3.272 — § "Closed".)
+   were released in v0.3.275, with two fixes from its pre-release review. **The field's shape on native
+   Linux, read 2026-12-04**: a growing conversation through the 27B split ended Australia's RTX 3060
+   worker in 3 of 3 tries (69 MB free at the driver beside 1,310 MB its pool kept and the trim could not
+   give back). **Next**: find which long-lived buffers a forward makes among its transients (a per-site
+   tally in the vendored allocator), then give them a pool of their own and the rest a per-forward arena
+   (the entry's research note, 2026-12-04). (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
+6a. **#491** — RAISED 2026-12-04: Qwen3.6-35B-A3B (parts 10-39) and Gemma 4 31B (19-59) have been held by
+   nobody for two weeks, so two of the five models between answer every ask "no reachable node holds".
+   A model nobody can serve is used by nobody, so no demand is published and no computer with room fetches
+   its holes. **Next**: count a request nobody could serve as published demand, guarded so one computer's
+   asks cannot make others download.
 7. **#412** (conceptual) — a busy far card is busy with our own forwards: run its backlog as one
    (`faster_than_local.md` § 13; an answer's delay rises ~30 ms a forward queued ahead past ~5;
    no published system merges one request's queued forwards). Replayed in the schedule model:
@@ -988,7 +995,7 @@ new message behind a feature bit. Prior art: a BitTorrent client fetches the met
 `ut_metadata`) from the peers that hold the pieces, before it can use them.
 
 #### #491 — A model with holes is refilled only by a computer someone asks, and only if it has room
-`P2` · reliability · **OPEN** — 2026-11-22 · seen: Qwen3.6-35B-A3B, parts 10-39 held by nobody
+`P1` (raised 2026-12-04: two of the five models between unusable for two weeks) · reliability · **OPEN** — 2026-11-22 · seen: Qwen3.6-35B-A3B, parts 10-39 held by nobody; Gemma 4 31B, 19-59
 
 A part no computer holds is fetched first (`scoring::fills_a_hole`) — but only where the model is
 asked for (`coverage::asked_for`: requests routed here, or demand gossiped by others). Gossiped demand
@@ -1005,6 +1012,16 @@ timeout, so a restart is not a loss); Ceph recovers a placement group to its rep
 repair would have to key on what is PUBLIC — a model a connected holder advertises as served within
 the use window (`NodeCapability::models_served`) and now short of a whole copy — never on the
 owner's ask. Weigh it against the use rule's give-back (#389 (d), #452) before building.
+**Field read 2026-12-04 night — the holes came back, and stay** (`~/swarmllm-gate/tiers427_1204/`, #427's sweep,
+every peer on v0.3.329, all 7 connected, natural routes): every ask of Qwen3.6-35B-A3B answered "No reachable node holds
+layers 10-39" and every ask of Gemma 4 31B "… layers 19-59" (5 of 5 each). This node's log has the 35B's last route on
+11-20 and its first such failure on 11-22, Gemma's last route on 11-19. This node was asked each time and cannot
+fetch: its owner's `max_storage_mb = 100000` with 96.7 GB held, every part kept by a rule (the prune warning). So
+holes of this kind DO form again — the copies were given back (the use rule) rather than miscounted — and the loop is
+closed on itself: a model no computer can serve is used by nobody, so no demand for it is ever published and no
+computer with room fetches the holes. Two of the five models between (#427) have been unusable from here for two
+weeks. The repair has to count a request nobody could serve as demand — published, so a computer with room acts on
+it — without letting one computer's asks make the others download (the same caution as #389 (a)'s).
 
 ### Routing and placement
 
@@ -4071,7 +4088,10 @@ conversation (`~/swarmllm-gate/conv367_1204/`, 64 tokens a turn, greedy, the oth
 conversations failed on a later turn's PROMPT pass on Australia (turns 2, 2 and 5; 125-400 prompt tokens) —
 `q35_deltanet: DriverError(CUDA_ERROR_OUT_OF_MEMORY)` after (3a)'s ask-again and (3b)'s rerun, with the clause
 **`the card then: 69 MB free of 11902 MB; this worker's caches 0 MB, its graphs 0 MB, its pool keeping 1310 MB to
-hand out again`** (135 MB free at the third). The worker ended (fatal), the request answered 503 (no standby, the
+hand out again`** (135 MB free at the third). The clause's own reading trims the pool to the driver's margin first
+(`device_free_and_total_bytes` → `hold_driver_margin`), so the 1,310 MB is what that trim could not give back. What it
+could not say is what else held the card; since 2026-12-04 it says the pool's whole holding, its in-use part with the
+caches and saved prompts named, and what lies outside the pool (`kv_budget::CardThen`). The worker ended (fatal), the request answered 503 (no standby, the
 others excluded), and the next conversation's first turn took 50.7 s against 15.4 (the part reloading). Six single
 asks an hour earlier, each a first turn, all ran (7.6-11.3 tok/s). So on a native card the field's failure is the
 pool's idle memory — 19x what the driver had free — sitting in pieces the trim cannot give back (blocks beside live
@@ -4082,6 +4102,24 @@ serving) or PyTorch's `expandable_segments` (segments grown by mapping more page
 tail is reusable at any size); #543's design (graphs without allocation nodes) wants the same pool. Verify on the
 field's shape only (a native card; WSL2 lends host memory instead of failing): the same conversation through
 Australia after a release carrying it, the clause's pool figure and the turn count to the first failure.
+**What this node's own log says** (2026-12-04 night, `node.log`'s `DIAG: card memory pool handed its unused memory back
+after idle`, the FULL trim after 60 s idle, nothing in flight): over 1,247 trims since 09-26 the memory the trim could
+not give back (`reserved_after − in_use`) was 3-617 MB, median 64, p90 314; with the same 5,957 MB in use (the 27B's near
+part, its caches released) it read 155, 411, 219, 219, 443, 411 MB between trims an hour apart. The live set did not
+change and the stuck memory did, so it is not the load's layout alone: forwards leave it (where their long-lived
+buffers — a held conversation's caches, grown by `Tensor::cat` inside the forward, lazily kept buffers — land among
+their transients). **Prior art read for the design** (2026-12-04): PyTorch's `expandable_segments` (one VA reservation
+per pool and stream, `cuMemCreate`/`cuMemMap` in 2 MiB/20 MiB pages, lowest-address fit, empty pages unmapped on OOM;
+`c10/cuda/CUDACachingAllocator.cpp`, `struct ExpandableSegment`) says in its own design comment that it does NOT fix
+interleaved long- and short-lived blocks — so the sentence above overstates it; llama.cpp's `ggml_cuda_pool_vmm` is a
+strict-LIFO bump arena over a 32 GB reservation serving only per-op scratch, weights and KV cache being separate backend
+buffers; vLLM's `CuMemAllocator` (`vllm/device_allocator/cumem.py`) tags weights, KV cache and graphs and maps each
+apart. NVIDIA documents no chunk size and no fragmentation behaviour for stream-ordered pools; the VMM calls are
+supported under WSL2 (an NVIDIA forum reply), not checked here. **So the design's first question is which long-lived
+buffers a forward makes**, measured before anything is built: per allocation site, the bytes that outlive the forward
+that made them (a `track_caller` tally in the vendored allocator, the way `count_htod_copy` counts copies); then the
+stuck figure above with those sites moved to a pool of their own (11-04's `allocating_long_lived` scope, aimed at what
+the tally names rather than at the caches alone); then a per-forward bump arena for what is left (llama.cpp's shape).
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
@@ -5794,6 +5832,16 @@ it: "the head's first token came without ids" on all three asks, AU guessing its
 hops**, here 0-25 → AU 25-80 (13 of its 55 on its card, 9,764 MB free at load), 3.6 / 2.9 (.323: 2.8 / 2.3 over three
 hops; first token 5.0-5.5 s warm, 208 s for the cold warm-up). At or over the 20 tok/s line: the 12B and Qwen2.5-14B;
 Qwen3-14B and gpt-oss just under it. Below it, by how far: the 70B (~3), the 30B-A3B split (~3-5), the 27B (5-9).
+**On v0.3.329 (2026-12-04 18:26-19:02Z, all 7 peers on v0.3.329 and connected, natural routes;
+`~/swarmllm-gate/tiers427_1204/`, the same asks, 160 tokens each):** Qwen3-14B AU whole **29.6-33.8** (first token 2.6-2.7 s
+warm; .324: 17.9 / 16.6) — over the line now. The 27B a split, this laptop 0-21 + 63-64 → AU 21-63 (41 of 42 on its
+card): code 9.6-9.8 / prose 6.5-8.1, first token 1.2-3.1 s warm; its first plan found the 14B's worker still holding
+AU's room ("another model's worker … gives no way yet", #484's line, once). Llama 3.3 70B here 0-22 → AU 22-80 (15 of 58
+on its card): 3.6-4.2 code / 2.5-3.0 prose, first token 4.0-4.4 s warm (one 13.4 s) and **108.8 s** for the warm-up
+asked right after the 27B. **Qwen3.6-35B-A3B and Gemma 4 31B could not be asked at all** — every ask answered "No
+reachable node holds layers 10-39" / "… 19-59": holes nobody has refilled since 11-20 / 11-19 (#491, raised to P1).
+At or over the 20 tok/s line: Qwen3-14B. Below it: the 27B (6.5-9.8), the 70B (2.5-4.2); unusable: the 35B-A3B and
+Gemma 4 31B.
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
