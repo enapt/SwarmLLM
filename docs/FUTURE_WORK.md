@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #546**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #547**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -9972,7 +9972,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-04** (#544)
+**Closed 2026-12-04** (#544, #546)
+- #546 — `P2` — **A processor's decode attention summed its values one key at a time, bound by storing its
+  accumulators — CLOSED: a decode step's rows take the prompt's blocked loop.** Opened and closed the same day from
+  #174's follow-up (the half cache's slope with depth was not its widening). `attn_rows::chunk_partials_at` sends
+  decode rows through `pv_rows` (four rows' outputs in registers over 32-key sub-blocks; same multiply-adds, same key
+  order, same bits); 64-bit ARM gets the blocked kernel too (`neon::pv`). A/B `SWARMLLM_DECODE_PV=keys`. Measured in
+  one binary: decode attention 1.15-1.5× faster across four 3-8B geometries at 8,192 positions; Qwen2.5-3B on the
+  processor at ~8,024 positions 12.8-13.0 → 14.1-15.6 tok/s. Prior art (llama.cpp's per-key `ggml_vec_mad`,
+  FlashAttention-2's on-chip `O += P·V`), tests and figures: `docs/invariants/inference.md` § "A row's attention on
+  the processor does not depend on the forward it is in".
 - #544 — `P2` — **The guessing paths matched no stop string while they generated — CLOSED: they end at a stop as they
   write it.** `pipeline::PartialReply::take_tokens`, inside both shared emit helpers (`stops` REQUIRED, the executor's
   `reply_stops`), searches the text as each token is taken (vLLM's `check_stop_strings` window), cuts the round after

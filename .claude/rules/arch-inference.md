@@ -135,9 +135,9 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (2026-10-19, #179)
 
-**`inference::attn_rows`** computes a row for both processor kernels; `key_origin` is REQUIRED. A new processor attention path calls it; a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant.
+**`inference::attn_rows`** computes a row for both processor kernels; `key_origin` is REQUIRED. A new processor attention path calls it; a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt (#546; A/B `SWARMLLM_DECODE_PV=keys`).
 
-→ `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in" (supersedes § "Several query positions on the processor: tiled over the keys")
+→ `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
 
 ## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact (2026-11-19)
 

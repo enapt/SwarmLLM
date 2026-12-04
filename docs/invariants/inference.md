@@ -4549,6 +4549,42 @@ so absolute times drifted 149-168 ms at width 4 between arms; the ratio inside a
 A 3-7% cheaper check on a 4-group model at 4K; more at longer contexts, where attention is a
 larger share.
 
+**A decode step's value sum is blocked like a prompt's (2026-12-04, #546).** A decode step's
+few rows (≤ 8, one per query head of the group) used to add each value row into each output
+row in memory, one key at a time (`axpy`): a load and a store of the accumulator for every
+multiply-add, so a core ran at most one store a cycle — about half its multiply-add rate. On
+the half cache (#174) that left decode attention bound by its own arithmetic: one core
+~17 GMAC/s, ten threads moving ~20 GB/s of a ~45 GB/s box at 8,192 positions — the slope of
+~57 µs a layer per 1,000 positions that #174's widening (0.047-0.056 ns an element) did not
+explain. Decode rows now take the prompt's loop (`pv_rows`: 32-key sub-blocks, four rows'
+outputs held in registers), which adds the same fused multiply-adds into each element in the
+same key order, so the bits are unchanged — the decode and prompt forms of a row were already
+held equal by the guard above, and now run the same loop. 64-bit ARM gets the blocked kernel
+too (`neon::pv`, `vfmaq_f32` = `portable::madd`), where the portable loop was the per-key
+shape; CI's macOS job runs `the_vector_kernels_are_the_portable_arithmetic_exactly` against it.
+
+Prior art: llama.cpp's processor decode adds values one key at a time (`ggml_vec_mad_f16`,
+`ops.cpp` `_one_chunk`; NEON `ggml_vec_mad_f32` is `vfmaq_f32` with the accumulator loaded and
+stored per key) — the shape this replaced; FlashAttention-2 holds the output accumulator on
+chip across a key block (`O += P·V`) — the shape taken.
+
+Measured inside ONE binary (`SWARMLLM_DECODE_PV=keys` = the old loop), arms keys / blocked /
+blocked / keys, best of 5×5 steps each, `examples/attn_bench` `SWARM_ATTN_DECODE=1024,8192`,
+half cache, 8,192 positions (ms a step, all layers):
+
+| geometry (heads, KV groups, d, layers) | 10 threads keys → blocked | 1 thread keys → blocked |
+|---|---|---|
+| Qwen2.5-3B (16, 2, 128, 36) | 15.4-16.0 → 13.1-13.3 | 69.9-70.9 → 46.0-46.2 |
+| Llama-3.2-3B (24, 8, 128, 28) | 28.5-29.0 → 25.2-26.6 | 112.9-113.1 → 83.3-85.3 |
+| Qwen2.5-7B (28, 4, 128, 28) | 21.1 → 16.5-17.1 | 97.4-100.6 → 67.2-67.3 |
+| Llama-3.1-8B (32, 8, 128, 32) | 35.1-36.5 → 30.9-33.1 | 150.6-151.8 → 104.2-105.1 |
+
+In the model (`examples/prefill_bench` on the processor, Qwen2.5-3B Q4_K_M, the live node
+stopped, the safety kit; arms keys / blocked / blocked / keys, one rep each): the profiled
+attention bucket fell 17.3-19.0 → 10.5-14.2 ms a token at ~8,024 positions and 8.2-12.4 →
+6.3-9.1 ms at ~4,120; decode 77.0-78.1 → 64.2-71.1 ms a token at ~8,024 (12.8-13.0 →
+14.1-15.6 tok/s) and 62.9-64.6 → 57.9-63.8 ms at ~4,120.
+
 **What a change must keep.** The fold order: a new parallel shape computes partials anywhere
 but folds a row's chunks in chunk order through `merge_into`. The path choice may read the
 pool; nothing that changes a bit may.

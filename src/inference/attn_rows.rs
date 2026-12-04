@@ -356,10 +356,9 @@ pub(crate) fn chunk_partials_at<'m>(
 
     // 3. o_r = Σ_j p_rj · v_j in key order.
     let span = keys_read(&keys, c0);
-    if nr <= KEYS_OUTER_MAX_ROWS {
-        // A decode step's few rows (one per query head of the group): each
-        // value row is read once, in order, straight from memory, for every
-        // row that sees it — the cache streams through once.
+    if nr <= KEYS_OUTER_MAX_ROWS && decode_sums_key_by_key() {
+        // The old decode loop, kept for the A/B: each value row read once, in
+        // order, and added into every row that sees it in memory.
         for j in span {
             let vj = &v[(j - first) * d..(j - first + 1) * d];
             for (i, rk) in keys.iter().enumerate() {
@@ -374,10 +373,11 @@ pub(crate) fn chunk_partials_at<'m>(
         }
         return;
     }
-    // A prompt's rows: keys in sub-blocks small enough to stay in L1 while
-    // every row of the task is accumulated over them, four rows at a time with
-    // their outputs held in registers. A sub-block every row of the four reads
-    // in full goes through the blocked loop; one at a row's edge, row by row.
+    // Every task's rows, a decode step's too (#546): keys in sub-blocks small
+    // enough to stay in L1 while every row of the task is accumulated over
+    // them, four rows at a time with their outputs held in registers. A
+    // sub-block every row of the four reads in full goes through the blocked
+    // loop; one at a row's edge, row by row.
     let mut a = span.start;
     while a < span.end {
         let b = (a + KEY_SUB).min(span.end);
@@ -420,8 +420,32 @@ const KEY_TILE: usize = 16;
 /// Keys per sub-block of a prompt's `Σ p·v` loop: 32 value rows, 16 KB at
 /// `d = 128`.
 const KEY_SUB: usize = 32;
-/// Up to this many rows a chunk's `Σ p·v` walks the keys in order instead.
+/// Up to this many rows a chunk's `Σ p·v` walks the keys in order instead —
+/// only under `SWARMLLM_DECODE_PV=keys` ([`decode_sums_key_by_key`]).
 const KEYS_OUTER_MAX_ROWS: usize = 8;
+
+/// Whether a decode step's few rows sum their values one key at a time — an
+/// [`axpy`] per key per row into the row's output in memory — instead of the
+/// blocked loop a prompt's rows take ([`pv_rows`]: four rows' outputs held in
+/// registers over 32-key sub-blocks). Off by default (#546).
+///
+/// The per-key loop loads and stores its accumulator on every multiply-add,
+/// so it runs at most one store a cycle — half the multiply-add rate — and
+/// left a processor's half-cache decode attention bound by its own arithmetic
+/// (one core 17 GMAC/s; ten threads moving ~20 GB/s of a ~45 GB/s box at
+/// 8,192 positions, `attn_bench`). Both loops add each value into each output
+/// element by the same fused multiply-adds in the same key order, so a row
+/// reads the same bits either way — #179's guards already hold the decode
+/// and prompt forms of a row equal, and the prompt form IS the blocked loop.
+///
+/// Prior art: llama.cpp's processor decode adds values one key at a time
+/// (`ggml_vec_mad_f16` in `ops.cpp`'s `_one_chunk`), the per-key shape;
+/// FlashAttention-2's forward adds a block of keys' values with the output
+/// accumulator held on chip (`O += P·V` per key block), the blocked shape.
+fn decode_sums_key_by_key() -> bool {
+    static KEYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEYS.get_or_init(|| std::env::var("SWARMLLM_DECODE_PV").as_deref() == Ok("keys"))
+}
 
 /// The largest of `xs` (`-inf` for none) — exact whatever the order, so it
 /// is taken eight lanes at a time.
@@ -627,10 +651,19 @@ fn pv_rows(p: &[f32], rb: usize, v: &[f32], keys: usize, d: usize, o: &mut [f32]
             unsafe {
                 avx::pv::<$r>(p.as_ptr(), v.as_ptr(), keys, d, o.as_mut_ptr(), o_stride)
             }
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx2",
-                target_feature = "fma"
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is part of every aarch64 target; the asserts
+            // above bound every read and write.
+            unsafe {
+                neon::pv::<$r>(p.as_ptr(), v.as_ptr(), keys, d, o.as_mut_ptr(), o_stride)
+            }
+            #[cfg(not(any(
+                all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "fma"
+                ),
+                target_arch = "aarch64"
             )))]
             portable::pv::<$r>(p, v, keys, d, o, o_stride)
         }};
@@ -709,6 +742,8 @@ mod portable {
         }
     }
 
+    /// 64-bit ARM runs `neon::pv` instead; tests compare the two.
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     pub(super) fn pv<const R: usize>(
         p: &[f32],
         v: &[f32],
@@ -872,6 +907,90 @@ mod avx {
     }
 }
 
+/// `portable::pv`'s arithmetic on 64-bit ARM, four lanes at a time, with
+/// the rows' outputs held in registers across a sub-block's keys (#546) —
+/// the blocking the x86 kernel has, so a decode step's `Σ p·v` on a Mac is
+/// not bound by storing its accumulators. `vfmaq_f32(a, b, c)` is `a + b·c`
+/// rounded once, `portable::madd`'s fused multiply-add on this architecture,
+/// so each element takes the same operations in the same key order.
+///
+/// Prior art: llama.cpp's NEON value add (`ggml_vec_mad_f32`, `vec.h`) is
+/// `vfmaq_f32` sixteen floats a step, loading and storing the accumulator for
+/// every key — the per-key shape this replaces.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::CHUNK;
+    use std::arch::aarch64::*;
+
+    /// `o[r] += Σ_j p[r][j] · v[j]` for `R` rows over `keys` keys.
+    #[inline(always)]
+    pub(super) unsafe fn pv<const R: usize>(
+        p: *const f32,
+        v: *const f32,
+        keys: usize,
+        d: usize,
+        o: *mut f32,
+        o_stride: usize,
+    ) {
+        let mut x = 0;
+        while x + 16 <= d {
+            let mut acc = [[vdupq_n_f32(0.0); 4]; R];
+            for (r, a) in acc.iter_mut().enumerate() {
+                for (l, al) in a.iter_mut().enumerate() {
+                    *al = vld1q_f32(o.add(r * o_stride + x + 4 * l));
+                }
+            }
+            for j in 0..keys {
+                let at = v.add(j * d + x);
+                let vj = [
+                    vld1q_f32(at),
+                    vld1q_f32(at.add(4)),
+                    vld1q_f32(at.add(8)),
+                    vld1q_f32(at.add(12)),
+                ];
+                for (r, a) in acc.iter_mut().enumerate() {
+                    let pr = vdupq_n_f32(*p.add(r * CHUNK + j));
+                    for (al, vl) in a.iter_mut().zip(&vj) {
+                        *al = vfmaq_f32(*al, pr, *vl);
+                    }
+                }
+            }
+            for (r, a) in acc.iter().enumerate() {
+                for (l, al) in a.iter().enumerate() {
+                    vst1q_f32(o.add(r * o_stride + x + 4 * l), *al);
+                }
+            }
+            x += 16;
+        }
+        while x + 4 <= d {
+            let mut acc = [vdupq_n_f32(0.0); R];
+            for (r, a) in acc.iter_mut().enumerate() {
+                *a = vld1q_f32(o.add(r * o_stride + x));
+            }
+            for j in 0..keys {
+                let vj = vld1q_f32(v.add(j * d + x));
+                for (r, a) in acc.iter_mut().enumerate() {
+                    *a = vfmaq_f32(*a, vdupq_n_f32(*p.add(r * CHUNK + j)), vj);
+                }
+            }
+            for (r, a) in acc.iter().enumerate() {
+                vst1q_f32(o.add(r * o_stride + x), *a);
+            }
+            x += 4;
+        }
+        while x < d {
+            for r in 0..R {
+                let mut y = *o.add(r * o_stride + x);
+                for j in 0..keys {
+                    y = (*p.add(r * CHUNK + j)).mul_add(*v.add(j * d + x), y);
+                }
+                *o.add(r * o_stride + x) = y;
+            }
+            x += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,7 +1017,8 @@ mod tests {
     /// vector kernels against the portable arithmetic.
     #[test]
     fn the_vector_kernels_are_the_portable_arithmetic_exactly() {
-        for d in [64usize, 80, 100, 128, 256] {
+        // 70: a head width with a tail past the last whole vector of four.
+        for d in [64usize, 70, 80, 100, 128, 256] {
             let q = noise(4 * d, d as u32);
             let k = noise(8 * d, 7 + d as u32);
             let want = |r: usize, c: usize| {
