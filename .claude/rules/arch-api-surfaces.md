@@ -91,6 +91,12 @@ No default system prompt, ever — HF's `apply_chat_template`, llama.cpp, vLLM a
 
 → `docs/invariants/api-surfaces.md` § "A tool-carrying reply streams the part that cannot be a tool call"
 
+## A reply ends alike, streamed or not (2026-12-04, #542)
+
+**`inference::ReplyEnded`** (only via `ReplyEnded::of(matched stop)`) is REQUIRED by `finalize_reply_text` and by the flush helpers, which call `StreamingToolText::reply_ended`: the start of a stop is dropped only where that stop ended generation. The stream holds that start back meanwhile (`inference::partial_stop_len` over the caller's stops + `chat_template::every_stop_a_template_adds`). Only the first finalise over raw text passes the generator's ending; every later pass `Otherwise`. A finish event carries the stop its generator matched.
+
+→ `docs/invariants/api-surfaces.md` § "A reply ends alike, streamed or not"
+
 ## A ticker merged into a response stream is a termination condition
 
 `api::sse::progress_ticker` is the ONE keep-alive ticker for both SSE encoders (`watch` finish signal, comments from `api::sse::keep_alive_lines`). A surface passes a REQUIRED `Option<api::sse::IdleKeepAlive>`: a comment keeps a chunk-counting client alive for nothing. A status is DERIVED from `RequestTrace::live_status`, never cycled on a timer.

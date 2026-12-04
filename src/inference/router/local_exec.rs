@@ -157,7 +157,9 @@ pub(super) async fn execute_local_batch(
                 let session_id = request.session_id.clone();
                 let mut accumulated = String::new();
                 let stop_strings = local_stop_strings.clone();
-                let mut hit_stop = false;
+                // The template stop the closure matched, if any — carried on
+                // the finish event like the executor's own (#542).
+                let mut hit_stop: Option<String> = None;
                 match crate::inference::executor::without_starving_the_runtime(|| {
                     executor.generate_stream(
                         &prompt,
@@ -173,7 +175,7 @@ pub(super) async fn execute_local_batch(
                                 if let Some(pos) = accumulated.find(stop.as_str()) {
                                     accumulated.truncate(pos);
                                 }
-                                hit_stop = true;
+                                hit_stop = Some(stop.clone());
                                 return false; // Signal to stop generation
                             }
                             let event = StreamingTokenEvent {
@@ -190,7 +192,7 @@ pub(super) async fn execute_local_batch(
                     )
                 }) {
                     Ok(gen_result) => {
-                        let finish = if hit_stop {
+                        let finish = if hit_stop.is_some() {
                             "stop".to_string()
                         } else {
                             gen_result.finish_reason.as_str().to_string()
@@ -199,7 +201,10 @@ pub(super) async fn execute_local_batch(
                         let done_event = StreamingTokenEvent {
                             text: String::new(),
                             finish_reason: Some(finish.clone()),
-                            matched_stop_sequence: gen_result.matched_stop_sequence.clone(),
+                            matched_stop_sequence: gen_result
+                                .matched_stop_sequence
+                                .clone()
+                                .or(hit_stop),
                         };
                         // The terminal event must not be dropped on a full
                         // buffer: the OpenAI encoder reads "no finish event
@@ -239,6 +244,7 @@ pub(super) async fn execute_local_batch(
                             &local_stop_strings,
                             // Already read as the prompt opened it, above.
                             crate::inference::PromptOpened::Nothing,
+                            crate::inference::ReplyEnded::Otherwise,
                         )
                         .stop
                         .is_some()

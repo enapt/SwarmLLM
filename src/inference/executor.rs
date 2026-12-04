@@ -748,8 +748,13 @@ impl ModelExecutor {
         // Reply text is finalised in exactly one place — see
         // `finalize_reply_text`.
         let mut result = result;
-        result.reasoning =
-            crate::inference::finalize_reply_text(&mut output, &params.stop, opened).reasoning;
+        result.reasoning = crate::inference::finalize_reply_text(
+            &mut output,
+            &params.stop,
+            opened,
+            crate::inference::ReplyEnded::of(result.matched_stop_sequence.as_deref()),
+        )
+        .reasoning;
         Ok((output, result))
     }
 

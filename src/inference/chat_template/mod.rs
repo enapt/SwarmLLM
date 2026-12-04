@@ -235,19 +235,65 @@ fn raise_exception(msg: String) -> Result<String, minijinja::Error> {
 /// (code, XML), whereas these cannot. `<|end|>` is also deliberately absent —
 /// it is template-gated with an exclusion, because for harmony / solar-open
 /// models it separates messages inside a reply that is still being written.
+const ALWAYS_UNSAFE_MARKERS: [&str; 7] = [
+    "<|im_end|>",
+    "<|im_start|>",
+    "<|eot_id|>",
+    "<|eom_id|>",
+    "<|start_header_id|>",
+    "<|endoftext|>",
+    "<end_of_turn>",
+];
+
 fn always_unsafe_markers() -> Vec<String> {
-    [
-        "<|im_end|>",
-        "<|im_start|>",
-        "<|eot_id|>",
-        "<|eom_id|>",
-        "<|start_header_id|>",
-        "<|endoftext|>",
-        "<end_of_turn>",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    ALWAYS_UNSAFE_MARKERS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Turn markers a reply stops at when the model's own template uses them —
+/// read by [`extract_stop_strings`]. The rationale per family is there.
+const TEMPLATE_TURN_MARKERS: [&str; 11] = [
+    // ChatML (Qwen, Hermes, many finetunes)
+    "<|im_end|>",
+    "<|im_start|>",
+    // Zephyr / TinyLlama style
+    "<|user|>",
+    "<|system|>",
+    // Llama 2 / Mistral
+    "[INST]",
+    "</s>",
+    // Llama 3.x — `eot` ends a turn, `eom` ends a message (tool calls), and
+    // a header marker mid-stream is the model opening a turn it shouldn't.
+    "<|eot_id|>",
+    "<|eom_id|>",
+    "<|start_header_id|>",
+    // Gemma
+    "<end_of_turn>",
+    // GPT-2 style vocabularies (Qwen base, several small models)
+    "<|endoftext|>",
+];
+
+/// Phi-3/3.5/4's turn end, stopped at unless `<|end|>` separates messages.
+const PHI_TURN_END: &str = "<|end|>";
+
+/// A Zephyr-style model re-opening the assistant's turn.
+const ZEPHYR_ASSISTANT_TURN: &str = "<|assistant|>";
+
+/// Every stop [`extract_stop_strings`] can add, for ANY template — the stops a
+/// streamed reply holds back the start of where it cannot know the template
+/// (#542: the router renders the prompt after the stream exists, often on
+/// another computer). Holding back more than the template adds costs only a
+/// token's delay on a reply that ends on `<` or `[`; what is DROPPED at the end
+/// is only the stop generation actually ended at. Guard:
+/// `every_stop_a_template_adds_is_listed`.
+pub(crate) fn every_stop_a_template_adds() -> impl Iterator<Item = &'static str> {
+    ALWAYS_UNSAFE_MARKERS
+        .iter()
+        .chain(TEMPLATE_TURN_MARKERS.iter())
+        .copied()
+        .chain([PHI_TURN_END, ZEPHYR_ASSISTANT_TURN])
 }
 
 /// Extract stop strings from a chat template.
@@ -285,26 +331,7 @@ pub fn extract_stop_strings(template: Option<&str>) -> Vec<String> {
     // Llama 3.1+ uses `<|eom_id|>` ("end of message") when it believes it is
     // making a tool call, and neither the header markers nor `<|eom_id|>` were
     // being caught.
-    for marker in &[
-        // ChatML (Qwen, Hermes, many finetunes)
-        "<|im_end|>",
-        "<|im_start|>",
-        // Zephyr / TinyLlama style
-        "<|user|>",
-        "<|system|>",
-        // Llama 2 / Mistral
-        "[INST]",
-        "</s>",
-        // Llama 3.x — `eot` ends a turn, `eom` ends a message (tool calls), and
-        // a header marker mid-stream is the model opening a turn it shouldn't.
-        "<|eot_id|>",
-        "<|eom_id|>",
-        "<|start_header_id|>",
-        // Gemma
-        "<end_of_turn>",
-        // GPT-2 style vocabularies (Qwen base, several small models)
-        "<|endoftext|>",
-    ] {
+    for marker in TEMPLATE_TURN_MARKERS {
         if tmpl.contains(marker) && !stops.iter().any(|s| s == marker) {
             stops.push(marker.to_string());
         }
@@ -326,17 +353,19 @@ pub fn extract_stop_strings(template: Option<&str>) -> Vec<String> {
     let end_separates_messages = ["<|return|>", "<|call|>", "<|calls|>", "<|flush|>"]
         .iter()
         .any(|m| tmpl.contains(m));
-    if tmpl.contains("<|end|>") && !end_separates_messages && !stops.iter().any(|s| s == "<|end|>")
+    if tmpl.contains(PHI_TURN_END)
+        && !end_separates_messages
+        && !stops.iter().any(|s| s == PHI_TURN_END)
     {
-        stops.push("<|end|>".to_string());
+        stops.push(PHI_TURN_END.to_string());
     }
 
     // For Zephyr-style templates, `<|assistant|>` in the middle of generation
     // means the model is hallucinating a new assistant turn after ending its own.
-    if tmpl.contains("<|assistant|>") && tmpl.contains("<|user|>") {
+    if tmpl.contains(ZEPHYR_ASSISTANT_TURN) && tmpl.contains("<|user|>") {
         // Already have <|user|>, also stop on <|assistant|> if model re-emits it
-        if !stops.contains(&"<|assistant|>".to_string()) {
-            stops.push("<|assistant|>".to_string());
+        if !stops.iter().any(|s| s == ZEPHYR_ASSISTANT_TURN) {
+            stops.push(ZEPHYR_ASSISTANT_TURN.to_string());
         }
     }
 

@@ -1833,8 +1833,13 @@ impl InferenceRouter {
                         .map_or(crate::inference::PromptOpened::Nothing, |tx| {
                             tx.prompt_opened()
                         });
-                    whole.reasoning =
-                        crate::inference::finalize_reply_text(&mut text, &[], opened).reasoning;
+                    whole.reasoning = crate::inference::finalize_reply_text(
+                        &mut text,
+                        &[],
+                        opened,
+                        crate::inference::ReplyEnded::Otherwise,
+                    )
+                    .reasoning;
                     whole.content = text;
                     whole.completion_tokens = streamed.tokens.max(whole.completion_tokens);
                     whole.prompt_tokens = whole.prompt_tokens.saturating_sub(resume.tokens);

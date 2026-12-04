@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #544**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #545**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -8804,37 +8804,22 @@ decide whether a node holding many whole models should give one up for a wanted 
 
 ### API surface
 
-#### #542 — A reply that ends on the first characters of a stop marker loses them
-`P3` · api · **OPEN** — 2026-12-03 · found scoring #174's replies
+#### #544 — The guessing paths match no stop string while they generate, so a streamed reply carries the stop and what follows
+`P2` · api · **OPEN** — 2026-12-04 · found fixing #542
 
-**What the user sees:** a reply cut off by `max_tokens` that happens to end on `[` (Mistral, Llama 2: the
-template's `[INST]`) or `<` / `<|` (ChatML, Llama 3, Phi: `<|im_end|>`, `<|eot_id|>`, `</s>`) comes back without those
-characters. Measured on 2026-12-03: Mistral-7B v0.3 wrote `self.probs.extend([` as its 400th token (`([` is one token)
-and the reply read `self.probs.extend(`. **Cause:** `finalize_reply_text` step 3,
-`inference::trim_trailing_partial_stop`, drops ANY proper prefix of ANY stop at the very end, one character
-included — built so a cut-off marker (`<|user`) does not leak. **Prior art:** vLLM holds back a possible stop only
-WHILE STREAMING and returns it at finish (`IncrementalDetokenizer`: the hold-back length is `0 if finished`);
-llama.cpp's non-streamed `content` is the whole generated text, only a COMPLETE stop removed. Neither trims a partial
-at the end. **The fix is by finish reason, not prefix length:** the trim is load-bearing where a stop COMPLETED —
-the worker withholds only the token that completes the match, so `<|im_end|` is left behind
-(`trims_a_partial_marker_left_by_multi_token_decoding`; a caller's `"\n用户"` leaves a lone `"\n"`, pinned by
-`a_stop_ending_in_a_multibyte_character_neither_panics_nor_over_trims`) — while after `finish_reason: "length"` no stop
-matched and the tail is the model's text. So `finalize_reply_text` takes how generation ended as a REQUIRED argument
-(six paths reach it, `docs/invariants/api-surfaces.md` § "A reply is finalised on the coordinator") and trims only
-after a stop. **The streamed paths are the other half (scoped 12-03, file:line from a code search; reproduce before
-building):** they hold back nothing that could start a STOP (`StreamingToolText` holds only tool and reasoning markers,
-`api/tool_parse.rs` `releasable_len` / `partial_marker_overlap`) and flush the whole tail at the end
-(`api/openai/streaming.rs` `emit_openai_tool_calls` → `pending_all`; Anthropic's `emit_anthropic_tool_blocks` the
-same; Responses re-encodes chat). And a generator sends each piece BEFORE the next stop check — only the token that
-COMPLETES a stop is withheld (`executor.rs` around `find_stop_sequence`, checked by hand; `model_worker.rs` the same) —
-so a STREAMED reply ending on a multi-token marker has already sent `<|im_end|`, the leak the unstreamed trim was built
-for, and a streamed capped reply keeps the `([` the unstreamed one loses: the two disagree both ways. **Design (vLLM's
-`IncrementalDetokenizer`):** hold back up to the longest stop's length − 1 while streaming, inside the one buffer both
-encoders share; drop it when a stop completes, release it at any other finish; the unstreamed finaliser takes the same
-ending as a REQUIRED argument; one test feeds a reply through both (`streamed_and_unstreamed_replies_strip_the_same_scratchpad`
-is the shape). Low impact: at most a few characters of a reply that
-was cut off anyway — but it misleads a reply scorer (the last token reads as a 6.48 gap, `docs/invariants/inference.md`
-§ "The processor keeps its KV cache as f16").
+**What the user sees:** a reply streamed through a split's guessing loop — `ngram_only_spec` (the default
+distributed path), `dsd`, draft-model `speculative` — runs past a caller's `stop` (and past a template marker a
+model writes as text) to its end-of-turn token or `max_tokens`, and the stream shows the stop and everything after
+it; the same request unstreamed is truncated at the stop by `finish_speculative`'s `finalize_reply_text`. **Cause
+(checked 2026-12-04 by search):** `find_stop_sequence` is called on the pipeline paths only in `distributed.rs`'s
+standard loop; the three guessing coordinators stream through `pipeline::emit_streaming_batch`, which ends a reply
+only at an EOS id, and their finish events carry no matched stop. **Design:** the choke point is
+`emit_streaming_batch` — every guessing coordinator streams through it — so the stop check goes there: decode the
+committed tokens into the running text, `find_stop_sequence` against `reply_stops`, send only up to the stop,
+report it on the finish event (so #542's `StreamingToolText::reply_ended` drops its leading pieces) and end the
+loop as an EOS does. Generation past a stop is wasted card work too. Prior art: the coordinator's own standard
+loop (`distributed.rs` ~446) and vLLM's per-step `check_stop_strings`. Reproduce first: a streamed reply with a
+caller's stop over a route that takes `try_ngram_only_distributed`.
 
 #### #336 — Tool calls, and `response_format` on a split, are checked only after they are written
 `P2` · api · **PARTIAL** — 2026-10-24 (narrowed 2026-10-30) · history: `docs/plans/faster_than_local.md` § 7.1
@@ -9978,6 +9963,18 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-04** (#542)
+- #542 — `P3` — **A reply that ends on the first characters of a stop marker loses them — CLOSED: a reply ends alike,
+  streamed or not.** `inference::ReplyEnded` (the stop the generator matched, or any other ending) is REQUIRED by
+  `finalize_reply_text`, which trims a stop's leading pieces only after that stop and only where step 2 found none
+  whole; the streamed buffer holds back a tail that could start a stop (the caller's, and every stop a template can
+  add) and its flush helpers settle it by the finish event's matched stop (`StreamingToolText::reply_ended`). Two finish
+  events now carry their stop (`router::local_exec`'s stream, the coordinator's worker-reported finish). Reproduced on
+  the live node first (Llama 3.2 3B, local): capped at two tokens `"3 "` unstreamed / `"3 <"` streamed; the caller's
+  stop `"2, 3"` `x = [1, ` / `x = [1, 2, `. The guessing paths' stop matching is #544. The entry as it stood is word
+  for word in `FUTURE_WORK_ARCHIVE.md` § "#542 — closed 2026-12-04". `docs/invariants/api-surfaces.md` § "A reply ends
+  alike, streamed or not".
 
 **Closed 2026-12-03** (#174)
 - #174 — `P2` — **Processor attention reads its keys and values as f32 — CLOSED: the processor keeps the half cache.**

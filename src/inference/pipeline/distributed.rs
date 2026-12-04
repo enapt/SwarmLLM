@@ -562,13 +562,15 @@ impl PipelineExecutor {
                                 return Err(err);
                             }
                         }
-                        // Send finish event on streaming channel
+                        // Send finish event on streaming channel — with the
+                        // stop a worker reported, which the stream's reader
+                        // needs to drop that stop's leading pieces (#542).
                         if let Some(ref tx) = token_tx {
                             let _ = tx
                                 .send(StreamingTokenEvent {
                                     text: String::new(),
                                     finish_reason: Some(finish_reason.clone()),
-                                    matched_stop_sequence: None,
+                                    matched_stop_sequence: matched_stop_seq.clone(),
                                 })
                                 .await;
                         }
@@ -694,6 +696,9 @@ impl PipelineExecutor {
             &mut generated_text,
             &stop_strings,
             self.prompt_opened().await,
+            // The stop the loop above matched, which withheld the token that
+            // completed it (#542).
+            crate::inference::ReplyEnded::of(matched_stop_seq.as_deref()),
         );
 
         // Batch credit write — one DB persist for the entire request instead of per-token.
@@ -3491,6 +3496,7 @@ impl PipelineExecutor {
                     &mut content,
                     self.reply_stops().await,
                     self.prompt_opened().await,
+                    crate::inference::ReplyEnded::Otherwise,
                 );
                 tracing::info!(
                     request_id = %request_id,
@@ -3538,6 +3544,7 @@ impl PipelineExecutor {
             &mut content,
             self.reply_stops().await,
             self.prompt_opened().await,
+            crate::inference::ReplyEnded::Otherwise,
         );
         tracing::info!(
             request_id = %request_id,

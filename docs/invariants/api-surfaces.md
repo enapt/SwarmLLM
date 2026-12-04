@@ -217,6 +217,73 @@ span — because the first version of the exemption looked for the attribute
 inside the function body, where it never is, and reported four fixtures as
 offenders.
 
+## A reply ends alike, streamed or not (2026-12-04, FUTURE_WORK #542)
+
+**The rule.** How generation ended decides whether the end of a reply is the
+start of a stop: `inference::ReplyEnded` (`AtStop(the matched stop)` /
+`Otherwise`, built only by `ReplyEnded::of(matched_stop_sequence)`) is a
+REQUIRED argument of `finalize_reply_text` and of the streamed buffer's
+`StreamingToolText::reply_ended`, which both flush helpers
+(`emit_openai_tool_calls`, `emit_anthropic_tool_blocks`) call with their own
+REQUIRED `ended`. One arithmetic, `inference::partial_stop_len`, says how much
+of a text's end could start a stop, for both halves.
+
+**What it replaced, and what each half got wrong.** A generator checks its stops
+against the text so far and withholds only the token that COMPLETES a match, so
+a stop decoded in pieces has its first pieces out already. The unstreamed
+finaliser trimmed any proper prefix of any stop from the end, whatever the
+ending (`trim_trailing_partial_stop`) — right after a stop, wrong after a cut:
+Mistral-7B's 400th token `([` came back `(` (2026-12-03, a scored reply), and
+Llama 3.2 3B capped at two tokens returned `"3 "` for `"3 <"` (live, 2026-12-04,
+`route=local`). The streamed buffer held nothing back for a stop and flushed its
+whole tail at the end, so it was wrong the other way: the same Llama asked with
+the caller's stop `"2, 3"` streamed `x = [1, 2, ` while the unstreamed reply read
+`x = [1, `. Reproduced both ways on the live node before the change
+(`repro542.py`, scratch).
+
+**Prior art.** vLLM holds back `max(len(stop)) - 1` characters while streaming and
+releases them at any finish (`BaseIncrementalDetokenizer.get_next_output_text`:
+`buffer_length = 0 if finished else self.stop_buffer_length`; read 2026-12-04 from
+`vllm/v1/engine/detokenizer.py`); a matched stop truncates the text at its start.
+llama.cpp's server holds back only a tail that could still be a stop
+(`find_partial_stop_string`, the earliest position over every stop word) and
+removes only a COMPLETE stop. Taken: llama.cpp's precise hold-back (a token's wait
+only where a reply ends on `<` or `[`, never a fixed length), vLLM's release at
+any other finish.
+
+**What the stream holds back.** The caller's stops (REQUIRED by
+`StreamingToolText::new`) and every stop a template can add
+(`chat_template::every_stop_a_template_adds`, guard
+`every_stop_a_template_adds_is_listed`) — the router renders the prompt after
+the stream exists, often on another computer, so the template is unknown there.
+A superset costs only that token's wait; what is DROPPED is only the start of the
+stop the finish event names (`StreamingTokenEvent::matched_stop_sequence`).
+
+**What a change must keep.**
+- Only the FIRST finalise over raw text passes the generator's ending; a second
+  pass, a peer's already-finalised reply (`remote_generate`), a continuation's
+  re-finalise and the guessing paths' `finish_speculative` (whose loops match no
+  stop while generating, FUTURE_WORK #544) pass `Otherwise` — or a reply that
+  happens to end on the start of a stop loses it to the second pass
+  (`a_second_pass_over_finalised_text_changes_nothing`).
+- No trim after a stop step 2 found WHOLE in the text: the text then ends where
+  that stop began (`a_stop_found_whole_is_not_trimmed_again`; the old trim took
+  `xa` to `x` for the stop `ab`).
+- A finish event carries the stop its generator matched. Two did not and do now:
+  `router::local_exec`'s stream (a template stop matched in its closure) and the
+  coordinator's worker-reported finish (`distributed.rs`); every stream reads it
+  into `ReplyEnded::of`. The OpenAI fallback's synthetic finish
+  (`streaming.rs`, a route with no finish event) still sends `None`: the text it
+  carries is the FINALISED reply, and `Otherwise` is the right ending for it.
+- A control marker in pieces after any ending is still the scrub's
+  (`strip_control_token_artifacts` reads `<|im_end|`, `<|eot_id` by name); the
+  ending only decides the start of a STOP.
+
+Test: `streamed_and_unstreamed_replies_end_alike_at_a_stop_and_at_a_cut` feeds
+seven replies through both halves, in both `detect_tools` modes, against the
+finaliser itself; `the_start_of_a_stop_is_not_sent_before_the_reply_ends` pins
+the hold-back while it streams.
+
 ## A reply budget the caller did not choose is a ceiling, not a demand
 
 **`inference::model_worker::resolve_max_new_tokens` is the single answer to "how

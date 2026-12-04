@@ -667,6 +667,7 @@ impl PipelineExecutor {
             &mut content,
             self.reply_stops().await,
             self.prompt_opened().await,
+            crate::inference::ReplyEnded::Otherwise,
         );
         let matched = finished.stop;
         InferenceOutput {

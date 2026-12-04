@@ -17441,6 +17441,40 @@ trusting the link window's cuts.
 once a placement that saturates one side is seen on a real chain — today `plan_chain` fills each
 machine to its ceiling in turn, and a flow is priced by `split_rounds::round_trips_waited` (#3 (d)).
 
+### #542 — closed 2026-12-04 (the entry as it stood when closed, word for word)
+
+#### #542 — A reply that ends on the first characters of a stop marker loses them
+`P3` · api · **OPEN** — 2026-12-03 · found scoring #174's replies
+
+**What the user sees:** a reply cut off by `max_tokens` that happens to end on `[` (Mistral, Llama 2: the
+template's `[INST]`) or `<` / `<|` (ChatML, Llama 3, Phi: `<|im_end|>`, `<|eot_id|>`, `</s>`) comes back without those
+characters. Measured on 2026-12-03: Mistral-7B v0.3 wrote `self.probs.extend([` as its 400th token (`([` is one token)
+and the reply read `self.probs.extend(`. **Cause:** `finalize_reply_text` step 3,
+`inference::trim_trailing_partial_stop`, drops ANY proper prefix of ANY stop at the very end, one character
+included — built so a cut-off marker (`<|user`) does not leak. **Prior art:** vLLM holds back a possible stop only
+WHILE STREAMING and returns it at finish (`IncrementalDetokenizer`: the hold-back length is `0 if finished`);
+llama.cpp's non-streamed `content` is the whole generated text, only a COMPLETE stop removed. Neither trims a partial
+at the end. **The fix is by finish reason, not prefix length:** the trim is load-bearing where a stop COMPLETED —
+the worker withholds only the token that completes the match, so `<|im_end|` is left behind
+(`trims_a_partial_marker_left_by_multi_token_decoding`; a caller's `"\n用户"` leaves a lone `"\n"`, pinned by
+`a_stop_ending_in_a_multibyte_character_neither_panics_nor_over_trims`) — while after `finish_reason: "length"` no stop
+matched and the tail is the model's text. So `finalize_reply_text` takes how generation ended as a REQUIRED argument
+(six paths reach it, `docs/invariants/api-surfaces.md` § "A reply is finalised on the coordinator") and trims only
+after a stop. **The streamed paths are the other half (scoped 12-03, file:line from a code search; reproduce before
+building):** they hold back nothing that could start a STOP (`StreamingToolText` holds only tool and reasoning markers,
+`api/tool_parse.rs` `releasable_len` / `partial_marker_overlap`) and flush the whole tail at the end
+(`api/openai/streaming.rs` `emit_openai_tool_calls` → `pending_all`; Anthropic's `emit_anthropic_tool_blocks` the
+same; Responses re-encodes chat). And a generator sends each piece BEFORE the next stop check — only the token that
+COMPLETES a stop is withheld (`executor.rs` around `find_stop_sequence`, checked by hand; `model_worker.rs` the same) —
+so a STREAMED reply ending on a multi-token marker has already sent `<|im_end|`, the leak the unstreamed trim was built
+for, and a streamed capped reply keeps the `([` the unstreamed one loses: the two disagree both ways. **Design (vLLM's
+`IncrementalDetokenizer`):** hold back up to the longest stop's length − 1 while streaming, inside the one buffer both
+encoders share; drop it when a stop completes, release it at any other finish; the unstreamed finaliser takes the same
+ending as a REQUIRED argument; one test feeds a reply through both (`streamed_and_unstreamed_replies_strip_the_same_scratchpad`
+is the shape). Low impact: at most a few characters of a reply that
+was cut off anyway — but it misleads a reply scorer (the last token reads as a 6.48 gap, `docs/invariants/inference.md`
+§ "The processor keeps its KV cache as f16").
+
 ### #174 — closed 2026-12-03 (the entry as it stood when closed, word for word)
 
 `P2` · perf-local · **OPEN (narrowed 2026-11-07; measured and designed 2026-12-03)** — 2026-08-22 · history: archive § "CPU decode attention: the kernel sits 2x above the DRAM floor"

@@ -317,6 +317,7 @@ impl PipelineExecutor {
                     &mut content,
                     &self.request.sampling_params.stop,
                     self.prompt_opened().await,
+                    crate::inference::ReplyEnded::of(gen_result.matched_stop_sequence.as_deref()),
                 )
                 .reasoning;
                 return Ok(InferenceOutput::from_gen_result(

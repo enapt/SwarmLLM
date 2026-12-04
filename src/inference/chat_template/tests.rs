@@ -3172,3 +3172,47 @@ fn gpt_oss_renders_as_jinja2_renders_it() {
         format!("{}<|end|>{tail}", head("high"))
     );
 }
+
+/// A streamed reply holds back the start of every stop a template can add,
+/// because the stream exists before the prompt is rendered (#542). A marker
+/// [`extract_stop_strings`] adds and that list lacks would leak its first
+/// pieces again on a stream. Every template it reads is checked: none, the
+/// shipped ones, and one naming every marker the scan knows.
+#[test]
+fn every_stop_a_template_adds_is_listed() {
+    let listed: Vec<&str> = every_stop_a_template_adds().collect();
+    let every_marker = format!(
+        "{} <|user|> <|assistant|> <|end|>",
+        TEMPLATE_TURN_MARKERS.join(" ")
+    );
+    let templates = [
+        None,
+        Some(every_marker.as_str()),
+        Some(include_str!("fixtures/gemma4_gguf_shipped.jinja")),
+        Some(include_str!("fixtures/glm4_gguf_shipped.jinja")),
+        Some(include_str!("fixtures/gptoss_gguf_shipped.jinja")),
+        Some(include_str!("fixtures/granite42_gguf_shipped.jinja")),
+        Some(include_str!("fixtures/llama3_official.jinja")),
+        Some(include_str!("fixtures/qwen35_4b_gguf_shipped.jinja")),
+        Some(include_str!("fixtures/qwen35_gguf_shipped.jinja")),
+        Some(include_str!("fixtures/qwen3_gguf_shipped.jinja")),
+        Some(include_str!("fixtures/qwen3_official.jinja")),
+    ];
+    for template in templates {
+        for stop in extract_stop_strings(template) {
+            assert!(
+                listed.contains(&stop.as_str()),
+                "{stop:?} is added for a template but missing from every_stop_a_template_adds"
+            );
+        }
+    }
+    // The template naming every marker gets all of them, so the list is not
+    // merely a superset of nothing.
+    assert_eq!(
+        extract_stop_strings(Some(&every_marker)).len(),
+        listed
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    );
+}

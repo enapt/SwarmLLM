@@ -6054,10 +6054,11 @@ teacher-forced through llama.cpp on the whole GGUF (`score_against_reference.py`
 | GLM-4-9B | 395 | 397 |
 
 Phi-3.5's and GLM's first token rank 19 and 6 in BOTH arms (the reply's opening, not the cache). Mistral's half reply
-shows a 6.48 gap on its LAST token, and that is the reply path, not the cache: it ended on `([`, one token, and
-`inference::trim_trailing_partial_stop` took the `[` off as the start of the template's `[INST]` stop, so the scorer
-reads `(` where the model wrote `([` (FUTURE_WORK #542). **Read a large gap on a capped reply's last token as that
-first.**
+shows a 6.48 gap on its LAST token, and that is the reply path, not the cache: it ended on `([`, one token, and the
+finaliser of the time (`inference::trim_trailing_partial_stop`) took the `[` off as the start of the template's `[INST]`
+stop, so the scorer read `(` where the model wrote `([`. Fixed 2026-12-04 (#542, `docs/invariants/api-surfaces.md`
+§ "A reply ends alike, streamed or not"): a capped reply now keeps the start of a stop. **On a reply scored before
+then, read a large gap on a capped reply's last token as that first.**
 
 ## A decode step's graph is recorded in groups, launched as it is recorded (2026-09-30)
 

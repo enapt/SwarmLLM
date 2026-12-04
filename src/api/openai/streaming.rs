@@ -1022,10 +1022,15 @@ async fn push_and_send(
     }
 }
 
+/// `ended` — how the generator ended the reply, off the stream's finish event
+/// — is REQUIRED: it decides whether the start of a stop the buffer held back
+/// is dropped or released (#542, `StreamingToolText::reply_ended`).
 async fn emit_openai_tool_calls(
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
     buffered: &mut crate::api::tool_parse::StreamingToolText,
+    ended: crate::inference::ReplyEnded<'_>,
 ) -> bool {
+    buffered.reply_ended(ended);
     // A reply that never asked for tools is not searched for one: the buffer
     // still holds text back (a reasoning preamble it is part-way through), so
     // this must run — but parsing prose for a call could only ever produce a
@@ -1106,11 +1111,15 @@ async fn router_inference_stream(
     // any client (gotcha #445).
     let cancel =
         cancel.unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let params = req.to_sampling_params();
+    // The caller's stops, for the stream's buffer to hold back their start
+    // (#542); the template's are added there.
+    let callers_stops = params.stop.clone();
     let (result_rx, mut token_rx, traced_id) = submit_stream_to_router(
         &router_tx,
         ModelId(req.model.clone()),
         messages,
-        req.to_sampling_params(),
+        params,
         req.session_id.clone(),
         req.lora_adapter.clone(),
         Some(cancel.clone()),
@@ -1169,6 +1178,7 @@ async fn router_inference_stream(
             reply_tools,
             crate::api::tool_parse::ReasoningOut::Separate,
             token_rx.prompt_opened(),
+            &callers_stops,
         );
         let mut client_disconnected = false;
         loop {
@@ -1216,7 +1226,11 @@ async fn router_inference_stream(
                 // Unconditional: the buffer withholds text whether or not
                 // tools were asked for, and the flush helper declines to look
                 // for a call when they were not.
-                if !buffered.is_empty() && emit_openai_tool_calls(&sse_tx, &mut buffered).await {
+                let ended =
+                    crate::inference::ReplyEnded::of(event.matched_stop_sequence.as_deref());
+                if !buffered.is_empty()
+                    && emit_openai_tool_calls(&sse_tx, &mut buffered, ended).await
+                {
                     reason = "tool_calls".to_string();
                 }
                 // The route of the trace the router attached to the token
@@ -1508,6 +1522,8 @@ pub(super) async fn split_stream_response(
             return;
         }
 
+        // The caller's stops, for the buffer to hold back their start (#542).
+        let callers_stops = params.stop.clone();
         // Spawn split-model generation and get token receiver
         let (mut token_rx, failure, usage_slot) = match spawn_split_stream(
             &state,
@@ -1544,7 +1560,10 @@ pub(super) async fn split_stream_response(
             reply_tools,
             crate::api::tool_parse::ReasoningOut::Separate,
             token_rx.prompt_opened(),
+            &callers_stops,
         );
+        // The stop the generator ended at, off its finish event (#542).
+        let mut ended_at: Option<String> = None;
         loop {
             let event = tokio::select! {
                 biased;
@@ -1568,6 +1587,7 @@ pub(super) async fn split_stream_response(
             };
             if let Some(fr) = &event.finish_reason {
                 finish = fr.clone();
+                ended_at = event.matched_stop_sequence.clone();
                 // Not `break` yet. The producer writes the token counts to the
                 // usage slot only after its `generate` returns — which is AFTER
                 // it sent this event — and the channel closes when that task
@@ -1607,7 +1627,8 @@ pub(super) async fn split_stream_response(
         // or the text unchanged if it turned out to be an ordinary answer (a
         // model given tools is free to just reply).
         // Unconditional — see the sibling flush in the router path.
-        if !buffered.is_empty() && emit_openai_tool_calls(&tx, &mut buffered).await {
+        let ended = crate::inference::ReplyEnded::of(ended_at.as_deref());
+        if !buffered.is_empty() && emit_openai_tool_calls(&tx, &mut buffered, ended).await {
             finish = "tool_calls".to_string();
         }
 

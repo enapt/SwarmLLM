@@ -155,10 +155,16 @@ fn is_anthropic_server_tool(kind: &str) -> bool {
 ///
 /// Owns BOTH outcomes so no caller can flush one and forget the other — the
 /// same shape as the OpenAI sibling, and for the same reason.
+///
+/// `ended` — how the generator ended the reply, off the stream's finish event
+/// — is REQUIRED: it decides whether the start of a stop the buffer held back
+/// is dropped or released (#542, `StreamingToolText::reply_ended`).
 async fn emit_anthropic_tool_blocks(
     sse_tx: &tokio::sync::mpsc::Sender<AnthropicSseEvent>,
     buffered: &mut crate::api::tool_parse::StreamingToolText,
+    ended: crate::inference::ReplyEnded<'_>,
 ) -> bool {
+    buffered.reply_ended(ended);
     // A reply that never asked for tools is not searched for one: the buffer
     // still holds text back (a reasoning preamble it is part-way through), so
     // this must run — but parsing prose for a call could only ever produce a
@@ -288,6 +294,9 @@ pub(super) async fn anthropic_stream(
     // client leaving during the prompt pass stops the work instead of being
     // noticed at the next token (gotcha #445).
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The caller's stops, for the stream's buffer to hold back their start
+    // (#542); the template's are added there.
+    let callers_stops = params.stop.clone();
     let (result_rx, mut token_rx, traced_id) = crate::api::openai::submit_stream_to_router(
         &router_tx,
         ModelId(model.clone()),
@@ -327,6 +336,7 @@ pub(super) async fn anthropic_stream(
             reply_tools,
             crate::api::tool_parse::ReasoningOut::Withheld,
             token_rx.prompt_opened(),
+            &callers_stops,
         );
         loop {
             let event = tokio::select! {
@@ -424,6 +434,9 @@ pub(super) async fn anthropic_stream(
         if got_finish {
             let (output_tokens, matched_from_result, prompt_tokens) =
                 stream_usage_from_result(&result, streamed_token_count);
+            // How the STREAM ended, for its buffer (#542): only the stream's
+            // own event describes the text it carried.
+            let ended_at = finish_matched_stop.clone();
             // Stream event takes precedence; result.matched_stop_sequence is
             // the authoritative fallback when the token stream didn't carry
             // it (e.g. distributed pipeline with no stop-string plumbing).
@@ -431,7 +444,10 @@ pub(super) async fn anthropic_stream(
             let mut finish_stop_reason = finish_stop_reason;
             let mut text_block = TextBlock::Open;
             // Unconditional — see the sibling flush above.
-            if !buffered.is_empty() && emit_anthropic_tool_blocks(&sse_tx, &mut buffered).await {
+            let ended = crate::inference::ReplyEnded::of(ended_at.as_deref());
+            if !buffered.is_empty()
+                && emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await
+            {
                 finish_stop_reason = "tool_use".to_string();
                 text_block = TextBlock::AlreadyClosed;
             }
@@ -627,6 +643,8 @@ pub(super) async fn anthropic_split_stream(
             stream_trace.clone(),
         );
         stream_trace.mark_dequeued();
+        // The caller's stops, for the buffer to hold back their start (#542).
+        let callers_stops = params.stop.clone();
         let (mut token_rx, failure, usage) = match crate::api::openai::spawn_split_stream(
             &state,
             &requested_mid,
@@ -657,6 +675,7 @@ pub(super) async fn anthropic_split_stream(
             reply_tools,
             crate::api::tool_parse::ReasoningOut::Withheld,
             token_rx.prompt_opened(),
+            &callers_stops,
         );
 
         loop {
@@ -728,7 +747,8 @@ pub(super) async fn anthropic_split_stream(
         // input_json_delta, close it. A client concatenating input_json_delta
         // fragments handles a single complete fragment correctly.
         // Unconditional — see the sibling flush above.
-        if !buffered.is_empty() && emit_anthropic_tool_blocks(&sse_tx, &mut buffered).await {
+        let ended = crate::inference::ReplyEnded::of(matched_stop_sequence.as_deref());
+        if !buffered.is_empty() && emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await {
             stop_reason = "tool_use".to_string();
             text_block = TextBlock::AlreadyClosed;
         }

@@ -664,6 +664,15 @@ pub struct StreamingToolText {
     /// every later piece goes through it before anything here reads it, as
     /// `finalize_reply_text` rewrites a whole reply.
     harmony: HarmonyRead,
+    /// The stops whose start is held back at the end of the text (#542): the
+    /// caller's, and every stop a template can add
+    /// (`chat_template::every_stop_a_template_adds`) — the template is often
+    /// rendered after this buffer exists, on another computer. A generator
+    /// withholds only the token that COMPLETES a stop, so the pieces before it
+    /// arrive here first; held, they are dropped if that stop ends the reply
+    /// ([`StreamingToolText::reply_ended`]) and released at any other end.
+    /// Emptied once the reply has ended.
+    stops: Vec<String>,
 }
 
 /// Whether a streamed reply is read through [`harmony::Reply`].
@@ -741,11 +750,24 @@ impl StreamingToolText {
     /// itself, and a buffer that looked only at the reply streamed the whole
     /// scratchpad as the answer. It is read when the reply's first non-blank
     /// character arrives, since the prompt is rendered after the stream exists.
+    ///
+    /// `callers_stops` — the request's own `stop` sequences — is REQUIRED for
+    /// the same reason: the start of a stop must not reach the caller before
+    /// the generator has decided whether it IS the stop (#542). A streamed
+    /// reply sent `2, ` for a caller's `"2, 3"` while the unstreamed one ended
+    /// cleanly. The template's stops are added here, never by the caller.
     pub(crate) fn new(
         tools: RequestTools,
         reasoning_out: ReasoningOut,
         prompt_opened: PromptOpenedSlot,
+        callers_stops: &[String],
     ) -> Self {
+        let mut stops: Vec<String> = callers_stops.to_vec();
+        for stop in crate::inference::chat_template::every_stop_a_template_adds() {
+            if !stops.iter().any(|s| s == stop) {
+                stops.push(stop.to_string());
+            }
+        }
         Self {
             text: String::new(),
             emitted: 0,
@@ -759,6 +781,7 @@ impl StreamingToolText {
             block: REASONING_BLOCKS[0],
             prompt_opened: Some(prompt_opened),
             harmony: HarmonyRead::Undecided,
+            stops,
         }
     }
 
@@ -785,9 +808,11 @@ impl StreamingToolText {
     }
 
     /// The reply has ended: what the harmony rewriter still held (a call's
-    /// closing, a closed scratchpad's `</think>`) joins the text. Every
-    /// end-of-stream method calls it first, so no surface can forget it; a
-    /// second call adds nothing.
+    /// closing, a closed scratchpad's `</think>`) joins the text, and nothing
+    /// more is held back for a stop — reached without [`Self::reply_ended`],
+    /// that is the release `ReplyEnded::Otherwise` makes. Every end-of-stream
+    /// method calls it first, so no surface can forget it; a second call adds
+    /// nothing.
     fn end_of_reply(&mut self) {
         if let HarmonyRead::On(reply) = &mut self.harmony {
             let rest = reply.finish();
@@ -796,6 +821,30 @@ impl StreamingToolText {
                 self.withholding_reasoning();
             }
         }
+        self.stops.clear();
+    }
+
+    /// The reply has ended, and how (#542): where generation ended at a stop,
+    /// that stop's leading pieces — held back by [`Self::push`] — are dropped,
+    /// as `finalize_reply_text` drops them from an unstreamed reply; after any
+    /// other ending they are the model's own text and go out with the rest.
+    /// Called by both flush helpers (`emit_openai_tool_calls`,
+    /// `emit_anthropic_tool_blocks`), whose `ended` is REQUIRED, before any
+    /// end-of-stream method.
+    pub(crate) fn reply_ended(&mut self, ended: crate::inference::ReplyEnded<'_>) {
+        self.end_of_reply();
+        let left_behind = ended.partial_left_behind(&self.text);
+        // Never into what has already gone out, nor into a scratchpad's markers.
+        let floor = self
+            .emitted
+            .max(self.content_from)
+            .max(self.reasoning_released)
+            .max(
+                self.reasoning_to
+                    .map_or(0, |at| at + self.block.close.len()),
+            );
+        let keep = (self.text.len() - left_behind).max(floor);
+        self.text.truncate(keep);
     }
 
     /// Is this buffer inspecting the reply for tool calls? Read by the flush
@@ -818,21 +867,31 @@ impl StreamingToolText {
     /// How much of the buffer is safe to release now.
     ///
     /// With tool detection on, that is the part that cannot still be the start
-    /// of a tool call. With it off there is nothing to hold back for, so a
-    /// token is released as soon as the reasoning filter is done with it —
-    /// ordinary chat keeps streaming at exactly the rate it always did.
+    /// of a tool call. With it off only the start of a stop is held back, so a
+    /// token is released as soon as the reasoning filter is done with it and
+    /// nothing at its end could begin a stop — ordinary chat streams at the rate
+    /// it always did, a token late only where one ends on `<` or `[`.
     fn releasable_len(&self) -> usize {
-        if self.tools.requested() {
+        let safe = if self.tools.requested() {
             // Searched from where the reply proper begins, never from the top:
             // a closed scratchpad is not a place a call can start, and a `{` in
             // it — a model thinking about code writes them constantly — sat
             // behind everything already released and held the whole answer
             // back to the end of the stream.
             let from = self.content_from;
-            (from + content_prefix_len(&self.text[from..])).max(self.emitted)
+            from + content_prefix_len(&self.text[from..])
         } else {
             self.text.len()
-        }
+        };
+        // Never the start of a stop: it is not known yet whether it IS one
+        // (#542). Usually one token's wait, on a tail of `<` or `[`.
+        safe.min(self.text.len() - self.stop_start_held())
+            .max(self.emitted)
+    }
+
+    /// How many bytes at the end of the text could be the start of a stop.
+    fn stop_start_held(&self) -> usize {
+        crate::inference::partial_stop_len(&self.text, &self.stops)
     }
 
     /// Advance the reasoning state, consuming a completed preamble.
@@ -1000,7 +1059,12 @@ impl StreamingToolText {
         let limit = match (self.reasoning_to, self.reasoning_from) {
             (Some(end), _) => end,
             (None, Some(from)) if self.reasoning == Reasoning::Inside => {
-                let open = self.text.len() - partial_marker_overlap(&self.text, self.block.close);
+                let held = partial_marker_overlap(&self.text, self.block.close)
+                    .max(self.stop_start_held());
+                // Never before the scratchpad's start: a caller's stop can end
+                // in the opener's last characters (`"k>…"`), and the slice
+                // below would start past its end.
+                let open = (self.text.len() - held).max(from);
                 // With tools in play an unclosed block can end in a call
                 // instead of `</think>` (Qwen3 does it); its markup is not
                 // thinking. Held at the framed markers only — see
@@ -2132,6 +2196,7 @@ mod tests {
             super::RequestTools::untyped(true),
             super::ReasoningOut::Withheld,
             crate::inference::PromptOpenedSlot::default(),
+            &[],
         );
         let mut out = Vec::new();
         let chars: Vec<char> = reply.chars().collect();
@@ -3344,6 +3409,7 @@ mod streaming_reasoning_tests {
             super::RequestTools::untyped(detect_tools),
             mode,
             PromptOpenedSlot::known(opened),
+            &[],
         );
         let mut out = String::new();
         let mut reasoning = Vec::new();
@@ -3480,6 +3546,7 @@ mod streaming_reasoning_tests {
             &mut whole,
             &[],
             crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
         );
         assert_eq!(super::parse_untyped(&whole).map(|c| c.len()), Some(1));
         assert_eq!(super::leading_content(&whole), None);
@@ -3620,7 +3687,13 @@ mod streaming_reasoning_tests {
             // of it: comparing against the reasoning step alone let the opening
             // whitespace differ between the two halves unnoticed.
             let mut whole: String = chunks.concat();
-            let closed = crate::inference::finalize_reply_text(&mut whole, &[], opened).reasoning;
+            let closed = crate::inference::finalize_reply_text(
+                &mut whole,
+                &[],
+                opened,
+                crate::inference::ReplyEnded::Otherwise,
+            )
+            .reasoning;
 
             // BOTH ways round. A reply's content must not depend on whether the
             // caller asked to stream it, and it must not depend on whether the
@@ -3657,6 +3730,142 @@ mod streaming_reasoning_tests {
                 );
             }
         }
+    }
+
+    /// The reply a client receives for `chunks` from a generator that applied
+    /// `stops` and ended as `ended`: the deltas, then the flush every surface
+    /// runs — `reply_ended` first, as both flush helpers call it (#542).
+    fn streamed_with_stops(
+        chunks: &[&str],
+        callers_stops: &[&str],
+        ended: crate::inference::ReplyEnded<'_>,
+        detect_tools: bool,
+    ) -> String {
+        let stops: Vec<String> = callers_stops.iter().map(|s| s.to_string()).collect();
+        let mut b = StreamingToolText::new(
+            super::RequestTools::untyped(detect_tools),
+            ReasoningOut::Separate,
+            PromptOpenedSlot::default(),
+            &stops,
+        );
+        let mut out = String::new();
+        for c in chunks {
+            if let Some(s) = b.push(c) {
+                out.push_str(&s);
+            }
+        }
+        b.reply_ended(ended);
+        assert!(b.parsed_calls().is_none(), "no call in {chunks:?}");
+        out + &b.pending_all().unwrap_or_default()
+    }
+
+    /// **#542: a reply's ending does not depend on whether it was streamed.**
+    /// A generator withholds only the token that COMPLETES a stop, so a stop
+    /// decoded in pieces reached a streamed caller as its first pieces (`2, `
+    /// for a caller's `"2, 3"`, live on Llama 3.2 3B, 2026-12-04) while the
+    /// unstreamed finaliser trimmed them — and trimmed the start of ANY stop at
+    /// ANY ending, so a reply cut off by its budget on `<` lost it unstreamed
+    /// (`"3 "`) and kept it streamed (`"3 <"`). The stream now holds the start
+    /// of a stop back and drops it only where that stop ended the reply; the
+    /// finaliser trims only then. Each case is checked against the finaliser
+    /// itself, in both `detect_tools` modes.
+    #[test]
+    fn streamed_and_unstreamed_replies_end_alike_at_a_stop_and_at_a_cut() {
+        use crate::inference::ReplyEnded::{AtStop, Otherwise};
+        let template = ["[INST]", "</s>", "<|im_end|>", "<|eot_id|>"];
+        // (pieces, the caller's stops, how generation ended, the reply)
+        let cases: [(&[&str], &[&str], crate::inference::ReplyEnded<'_>, &str); 7] = [
+            // A caller's stop decoded as `2`, `,`, ` 3`: ` 3` was withheld.
+            (
+                &["x = [1, ", "2", ","],
+                &["2, 3"],
+                AtStop("2, 3"),
+                "x = [1, ",
+            ),
+            // Cut off by the budget on the start of a template stop: kept.
+            (&["3", " <"], &[], Otherwise, "3 <"),
+            (
+                &["self.probs.extend", "(["],
+                &[],
+                Otherwise,
+                "self.probs.extend([",
+            ),
+            // A template stop in pieces, the last withheld.
+            (
+                &["Hello", "<|im_", "end|"],
+                &[],
+                AtStop("<|im_end|>"),
+                "Hello",
+            ),
+            // A caller's stop in another script.
+            (&["回答", "\n"], &["\n用户"], AtStop("\n用户"), "回答"),
+            // Another stop ended it: the start of `[INST]` is the model's.
+            (&["a", " ["], &["\n\n"], AtStop("\n\n"), "a ["),
+            // Held back mid-reply, then the reply went on: nothing lost.
+            (&["a <", "b> c"], &[], Otherwise, "a <b> c"),
+        ];
+        for (chunks, callers, ended, want) in cases {
+            let mut stops: Vec<String> = callers.iter().map(|s| s.to_string()).collect();
+            stops.extend(template.iter().map(|s| s.to_string()));
+            let mut whole: String = chunks.concat();
+            let _ = crate::inference::finalize_reply_text(
+                &mut whole,
+                &stops,
+                PromptOpened::Nothing,
+                ended,
+            );
+            assert_eq!(whole, want, "unstreamed {chunks:?} ended {ended:?}");
+            for detect_tools in [false, true] {
+                assert_eq!(
+                    streamed_with_stops(chunks, callers, ended, detect_tools),
+                    want,
+                    "streamed {chunks:?} ended {ended:?} (detect_tools={detect_tools})"
+                );
+            }
+        }
+    }
+
+    /// The start of a stop is held back WHILE it streams — not merely trimmed
+    /// at the end, which would be too late: what went out cannot be taken back.
+    #[test]
+    fn the_start_of_a_stop_is_not_sent_before_the_reply_ends() {
+        let mut b = StreamingToolText::new(
+            super::RequestTools::untyped(false),
+            ReasoningOut::Separate,
+            PromptOpenedSlot::default(),
+            &["2, 3".to_string()],
+        );
+        assert_eq!(b.push("x = [1, ").as_deref(), Some("x = [1, "));
+        assert_eq!(b.push("2"), None, "`2` could start `2, 3`");
+        assert_eq!(b.push(","), None, "`2,` could start `2, 3`");
+        assert_eq!(
+            b.push("x").as_deref(),
+            Some("2,x"),
+            "released once it cannot"
+        );
+        assert_eq!(
+            b.push(" <"),
+            Some(" ".to_string()),
+            "`<` could start a template's stop"
+        );
+    }
+
+    /// A caller's stop is arbitrary text, and one can end in the reasoning
+    /// opener's last characters: held back over the WHOLE text, its start
+    /// reached behind the scratchpad's own start and the streamed reasoning's
+    /// slice began past its end — a panic in the stream's task.
+    #[test]
+    fn a_callers_stop_ending_inside_the_reasoning_opener_does_not_panic() {
+        let mut b = StreamingToolText::new(
+            super::RequestTools::untyped(true),
+            ReasoningOut::Separate,
+            PromptOpenedSlot::default(),
+            &["k>x".to_string()],
+        );
+        assert_eq!(b.push("<think>"), None);
+        assert_eq!(b.take_reasoning(), None);
+        assert_eq!(b.push("plan"), None);
+        assert_eq!(b.take_reasoning().as_deref(), Some("plan"));
     }
 
     /// **#392: Qwen 3.5's template opens the scratchpad in the PROMPT** — its
@@ -4013,6 +4222,7 @@ mod streaming_reasoning_tests {
             super::RequestTools::untyped(true),
             ReasoningOut::Withheld,
             crate::inference::PromptOpenedSlot::default(),
+            &[],
         );
         for c in ["<think>", "hmm", "</think>", "\n\n"] {
             assert_eq!(b.push(c), None, "nothing escapes while reasoning");
@@ -4029,6 +4239,7 @@ mod streaming_reasoning_tests {
             super::RequestTools::untyped(true),
             ReasoningOut::Separate,
             crate::inference::PromptOpenedSlot::default(),
+            &[],
         );
         assert_eq!(b.push("Hello").as_deref(), Some("Hello"));
         assert_eq!(b.push(" there").as_deref(), Some(" there"));
@@ -4327,6 +4538,7 @@ mod qwen_xml_tests {
             RequestTools::untyped(false),
             ReasoningOut::Separate,
             crate::inference::PromptOpenedSlot::known(harmony),
+            &[],
         );
         let (mut out, mut thought) = (String::new(), String::new());
         for piece in [
@@ -4352,6 +4564,7 @@ mod qwen_xml_tests {
             weather_tools(),
             ReasoningOut::Separate,
             crate::inference::PromptOpenedSlot::known(harmony),
+            &[],
         );
         let (mut out, mut thought) = (String::new(), String::new());
         let chars: Vec<char> = reply.chars().collect();
@@ -4379,6 +4592,7 @@ mod qwen_xml_tests {
             weather_tools(),
             ReasoningOut::Separate,
             crate::inference::PromptOpenedSlot::default(),
+            &[],
         );
         let mut out = String::new();
         let chars: Vec<char> = reply.chars().collect();
@@ -4413,6 +4627,7 @@ mod qwen_xml_tests {
             RequestTools::from_definitions(None),
             ReasoningOut::Separate,
             crate::inference::PromptOpenedSlot::default(),
+            &[],
         );
         let _ = buf.push(reply);
         assert!(buf.parsed_calls().is_none());

@@ -78,13 +78,16 @@ pub mod worker_ipc;
 /// "incomplete, cut off". See that function for why the catch-all is not enough.
 pub const FINISH_REASON_INTERRUPTED: &str = "error";
 
-/// Strip a trailing partial stop-string suffix from `text` in place.
+/// How many bytes at the end of `text` could be the START of one of `stops`:
+/// the longest proper prefix of any stop that `text` ends with, 0 for none.
 ///
-/// Token-by-token stop-string checking only catches complete matches, so a
-/// partial stop string at the very end of generation can leak into the output
-/// (e.g. "<|user" when the stop is "<|user|>"). This trims at most one such
-/// prefix — once a trim happens we return immediately so later stops can't
-/// cascade across the already-truncated text.
+/// The one arithmetic behind both halves of a reply's ending (#542): the
+/// finaliser trims what a stop left behind ([`ReplyEnded::partial_left_behind`])
+/// and a streamed reply holds back what a stop could still complete
+/// (`api::tool_parse::StreamingToolText`), so the two cannot disagree on what
+/// counts as the start of a stop. The longest over EVERY stop, as llama.cpp's
+/// server holds back a stream (`find_partial_stop_string`, the earliest
+/// position over all stop words).
 ///
 /// A prefix ends on a CHARACTER boundary, never a byte offset. The byte form
 /// panicked on any stop ending in a multi-byte character — `"。"`, `"\n用户"` —
@@ -92,16 +95,63 @@ pub const FINISH_REASON_INTERRUPTED: &str = "error";
 /// non-ASCII `stop` killed the request after its whole reply had been
 /// generated. A byte-level partial could not match anyway: `text` is valid
 /// UTF-8 and cannot end halfway through a character.
-pub(crate) fn trim_trailing_partial_stop(text: &mut String, stops: &[String]) {
-    for stop in stops {
-        // Byte lengths of every non-empty proper prefix, longest first: the
-        // start of each character after the first is where a prefix ends.
-        for end_len in stop.char_indices().map(|(i, _)| i).filter(|&i| i > 0).rev() {
-            let prefix = &stop[..end_len];
-            if text.ends_with(prefix) {
-                text.truncate(text.len() - end_len);
-                return;
-            }
+pub(crate) fn partial_stop_len<S: AsRef<str>>(text: &str, stops: &[S]) -> usize {
+    stops
+        .iter()
+        .filter_map(|stop| {
+            let stop = stop.as_ref();
+            // Byte lengths of every non-empty proper prefix, longest first: the
+            // start of each character after the first is where a prefix ends.
+            stop.char_indices()
+                .map(|(i, _)| i)
+                .filter(|&i| i > 0)
+                .rev()
+                .find(|&end| text.ends_with(&stop[..end]))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// How generation ended, for the one decision that depends on it: whether the
+/// end of the text is the leading pieces of a stop sequence (#542).
+///
+/// A generator checks its stops against the text so far and withholds only the
+/// token that COMPLETES a match, so a stop decoded across several tokens has
+/// its earlier pieces in the text already — `<|im_end|` before a withheld `>`,
+/// the `"\n"` of a caller's `"\n用户"`. Those pieces are removed, and only
+/// those: after any other ending no stop matched, and a reply cut off by its
+/// token budget on `[` or `<` ends on the model's own text. Trimming every
+/// stop's prefix whatever the ending cut Mistral's `self.probs.extend([` to
+/// `self.probs.extend(` (#542). vLLM releases what it held back at any finish
+/// but a stop (`BaseIncrementalDetokenizer.get_next_output_text`: the held
+/// length is `0 if finished`); llama.cpp removes only a COMPLETE stop.
+///
+/// REQUIRED by [`finalize_reply_text`] and by the streamed reply's
+/// `StreamingToolText::reply_ended`, so neither half can forget it. Built only
+/// through [`ReplyEnded::of`], from the stop string the generator reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyEnded<'a> {
+    /// The generator matched this stop string.
+    AtStop(&'a str),
+    /// Any other ending: the model's end-of-turn token, the token budget, the
+    /// context window, a failure part-way, a cancel — or text a finaliser has
+    /// already been over once (a peer's reply, a second pass), which must not
+    /// lose another stop-shaped tail.
+    Otherwise,
+}
+
+impl<'a> ReplyEnded<'a> {
+    /// The ending a generator reported: the stop string it matched, if any.
+    pub(crate) fn of(matched_stop: Option<&'a str>) -> Self {
+        matched_stop.map_or(Self::Otherwise, Self::AtStop)
+    }
+
+    /// How many bytes at the end of `text` are the stop's leading pieces —
+    /// 0 for any ending but a stop.
+    pub(crate) fn partial_left_behind(self, text: &str) -> usize {
+        match self {
+            Self::AtStop(stop) => partial_stop_len(text, &[stop]),
+            Self::Otherwise => 0,
         }
     }
 }
@@ -178,8 +228,11 @@ pub(crate) const REPLY_LEADING_WHITESPACE: [char; 3] = ['\n', '\r', ' '];
 ///    answer, turning a visible leak into an empty reply.
 /// 2. **Truncate at the first genuine stop sequence.** Only caller-supplied
 ///    stops, on what survived step 1.
-/// 3. **Trim a trailing partial stop.** A marker decodes across several tokens
-///    and the leading pieces match nothing, so they are already emitted.
+/// 3. **Trim what a stop left behind** — only where generation ended at a
+///    stop ([`ReplyEnded::AtStop`]) and step 2 found none in the text. A
+///    marker decodes across several tokens and the generator withholds only
+///    the one that completes it, so the leading pieces are in the text. After
+///    any other ending the tail is the model's own text, kept (#542).
 /// 4. **Drop the whitespace a reply opens with** — newlines stranded by a
 ///    marker removed in step 1, and the space a SentencePiece reply starts
 ///    with ([`REPLY_LEADING_WHITESPACE`]).
@@ -187,8 +240,8 @@ pub(crate) const REPLY_LEADING_WHITESPACE: [char; 3] = ['\n', '\r', ' '];
 /// Before this existed the three sources ran different subsets in different
 /// orders: the distributed path trimmed before scrubbing and never did step 4,
 /// so it could still return an answer-less reply after the scrub was
-/// "everywhere". Pass an empty `stops` slice when the caller has none — steps
-/// 2 and 3 then do nothing and the rest still applies.
+/// "everywhere". Pass an empty `stops` slice when the caller has none — step
+/// 2 then does nothing and the rest still applies; step 3 reads `ended`.
 ///
 /// Returns what it took out besides trimming ([`FinishedReply`]): the stop
 /// sequence that truncated the text, so a caller can set `finish_reason` from
@@ -204,10 +257,17 @@ pub(crate) const REPLY_LEADING_WHITESPACE: [char; 3] = ['\n', '\r', ' '];
 /// FIRST call on raw generated text passes the prompt's verdict; a second pass
 /// over text this already finalised passes [`PromptOpened::Nothing`], or the
 /// answer would be read as an unfinished scratchpad.
+///
+/// `ended` says how generation ended ([`ReplyEnded`], #542) — REQUIRED for the
+/// same reason, and with the same rule: only the first call over raw text
+/// passes the generator's ending; a second pass, or text a peer already
+/// finalised, passes [`ReplyEnded::Otherwise`], or a reply that happens to end
+/// on a stop's first character would lose it to the second pass.
 pub(crate) fn finalize_reply_text(
     text: &mut String,
     stops: &[String],
     opened: PromptOpened,
+    ended: ReplyEnded<'_>,
 ) -> FinishedReply {
     // Snapshot enough of the incoming text to identify it if the steps below
     // consume all of it. Costs one small allocation per completion — this runs
@@ -238,7 +298,12 @@ pub(crate) fn finalize_reply_text(
             break;
         }
     }
-    trim_trailing_partial_stop(text, stops);
+    // Not after a stop step 2 found: the text then ends where that stop began,
+    // and whatever precedes it is the model's own.
+    if matched.is_none() {
+        let left_behind = ended.partial_left_behind(text);
+        text.truncate(text.len() - left_behind);
+    }
     let start = text.len() - text.trim_start_matches(REPLY_LEADING_WHITESPACE).len();
     if start > 0 {
         text.drain(..start);
@@ -467,7 +532,7 @@ const EMPTIED_REPLY_LOG_CHARS: usize = 240;
 /// they arrive in.
 ///
 /// Stop-string matching handles the well-formed case, and
-/// [`trim_trailing_partial_stop`] handles a marker split across tokens. Neither
+/// [`ReplyEnded::partial_left_behind`] a marker a stop split across tokens. Neither
 /// helps when a model file's template disagrees with the weights it was
 /// quantised from: such a model emits another family's markers, and decoding
 /// them produces genuinely malformed spellings. Observed live 2026-07-25 on a
@@ -823,7 +888,22 @@ mod prompt_estimate_tests {
 
 #[cfg(test)]
 mod stop_trim_tests {
-    use super::trim_trailing_partial_stop;
+    use super::{finalize_reply_text, partial_stop_len, PromptOpened, ReplyEnded};
+
+    /// `text` with what the ending left behind removed — step 3 on its own.
+    fn trimmed(text: &str, ended: ReplyEnded<'_>) -> String {
+        let mut t = text.to_string();
+        t.truncate(t.len() - ended.partial_left_behind(&t));
+        t
+    }
+
+    /// `text` through the whole finaliser, as a source of reply text calls it.
+    fn finalised(text: &str, stops: &[&str], ended: ReplyEnded<'_>) -> String {
+        let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
+        let mut t = text.to_string();
+        let _ = finalize_reply_text(&mut t, &stops, PromptOpened::Nothing, ended);
+        t
+    }
 
     /// A marker decoded across several tokens leaks its earlier pieces: the
     /// worker withholds only the token that COMPLETES the match, so the
@@ -832,11 +912,13 @@ mod stop_trim_tests {
     /// ChatML markers (external report 2026-07-25).
     #[test]
     fn trims_a_partial_marker_left_by_multi_token_decoding() {
-        let stops = vec!["<|im_end|>".to_string()];
         for partial in ["<|im_end|", "<|im_end", "<|im_", "<|"] {
-            let mut text = format!("Hello{partial}");
-            trim_trailing_partial_stop(&mut text, &stops);
-            assert_eq!(text, "Hello", "failed to trim {partial:?}");
+            let text = format!("Hello{partial}");
+            assert_eq!(
+                trimmed(&text, ReplyEnded::AtStop("<|im_end|>")),
+                "Hello",
+                "failed to trim {partial:?}"
+            );
         }
     }
 
@@ -845,30 +927,28 @@ mod stop_trim_tests {
     /// reported (`content: "<|im_end|"`).
     #[test]
     fn a_reply_that_is_only_a_partial_marker_becomes_empty() {
-        let stops = vec!["<|im_end|>".to_string()];
-        let mut text = "<|im_end|".to_string();
-        trim_trailing_partial_stop(&mut text, &stops);
-        assert_eq!(text, "");
+        assert_eq!(trimmed("<|im_end|", ReplyEnded::AtStop("<|im_end|>")), "");
     }
 
     /// Ordinary text ending in characters that merely START a stop marker must
     /// not be over-trimmed beyond the marker prefix itself.
     #[test]
     fn does_not_touch_text_without_a_marker_prefix() {
-        let stops = vec!["<|im_end|>".to_string()];
         for keep in ["Hello there", "2 < 3", "a|b", ""] {
-            let mut text = keep.to_string();
-            trim_trailing_partial_stop(&mut text, &stops);
-            assert_eq!(text, keep, "over-trimmed {keep:?}");
+            assert_eq!(
+                trimmed(keep, ReplyEnded::AtStop("<|im_end|>")),
+                keep,
+                "over-trimmed {keep:?}"
+            );
         }
     }
 
-    /// No stop strings configured must be a no-op.
+    /// An ending that was not a stop leaves nothing behind to trim.
     #[test]
-    fn empty_stop_list_is_a_no_op() {
-        let mut text = "<|im_end|".to_string();
-        trim_trailing_partial_stop(&mut text, &[]);
-        assert_eq!(text, "<|im_end|");
+    fn an_ending_that_was_not_a_stop_is_a_no_op() {
+        assert_eq!(trimmed("<|im_end|", ReplyEnded::Otherwise), "<|im_end|");
+        assert_eq!(ReplyEnded::of(None), ReplyEnded::Otherwise);
+        assert_eq!(ReplyEnded::of(Some("</s>")), ReplyEnded::AtStop("</s>"));
     }
 
     /// A caller's stop in any script is trimmed as a partial by CHARACTERS,
@@ -877,18 +957,90 @@ mod stop_trim_tests {
     /// the whole reply had been generated.
     #[test]
     fn a_stop_ending_in_a_multibyte_character_neither_panics_nor_over_trims() {
-        let stops = vec!["\n用户".to_string(), "。".to_string(), "Ende💬".to_string()];
-        for (reply, want) in [
-            ("回答\n用", "回答"),
-            ("回答\n", "回答"),
-            ("Tschüss Ende", "Tschüss "),
-            ("回答完成", "回答完成"),
-            ("plain ascii", "plain ascii"),
+        for (reply, stop, want) in [
+            ("回答\n用", "\n用户", "回答"),
+            ("回答\n", "\n用户", "回答"),
+            ("Tschüss Ende", "Ende💬", "Tschüss "),
+            ("回答完成", "。", "回答完成"),
+            ("plain ascii", "\n用户", "plain ascii"),
         ] {
-            let mut text = reply.to_string();
-            trim_trailing_partial_stop(&mut text, &stops);
-            assert_eq!(text, want, "reply {reply:?}");
+            assert_eq!(
+                trimmed(reply, ReplyEnded::AtStop(stop)),
+                want,
+                "reply {reply:?}"
+            );
         }
+        assert_eq!(partial_stop_len("回答\n", &["\n用户", "。", "Ende💬"]), 1);
+    }
+
+    /// The held-back length is the longest over EVERY stop, not the first stop
+    /// that matches at all: a stream must hold `<|im` for `<|im_end|>` even when
+    /// a shorter stop listed earlier also matches its last character.
+    #[test]
+    fn the_start_of_a_stop_is_the_longest_over_every_stop() {
+        assert_eq!(partial_stop_len("a <|im", &["<x", "<|im_end|>"]), 4);
+        assert_eq!(partial_stop_len("a <", &["<x", "<|im_end|>"]), 1);
+        assert_eq!(partial_stop_len("a b", &["<x", "<|im_end|>"]), 0);
+        assert_eq!(
+            partial_stop_len("<|im_end|>", &["<|im_end|>"]),
+            0,
+            "a whole stop is no prefix"
+        );
+        assert_eq!(partial_stop_len::<&str>("abc", &[]), 0);
+    }
+
+    /// #542: a reply cut off by its token budget on the first characters of a
+    /// stop keeps them — no stop matched, the tail is the model's own text.
+    /// Mistral-7B wrote `self.probs.extend([` as its 400th token and the reply
+    /// read `self.probs.extend(` (2026-12-03); Llama 3.2 3B capped at two
+    /// tokens returned `"3 "` unstreamed and `"3 <"` streamed (2026-12-04).
+    #[test]
+    fn a_reply_cut_off_on_the_start_of_a_stop_keeps_it() {
+        let mistral = ["[INST]", "</s>", "<|im_end|>"];
+        assert_eq!(
+            finalised("self.probs.extend([", &mistral, ReplyEnded::Otherwise),
+            "self.probs.extend(["
+        );
+        assert_eq!(
+            finalised("3 <", &["<|eot_id|>"], ReplyEnded::Otherwise),
+            "3 <"
+        );
+        // The same text, ended BY the stop, loses the stop's first piece.
+        assert_eq!(
+            finalised("x = [", &mistral, ReplyEnded::AtStop("[INST]")),
+            "x = "
+        );
+        // A caller's multi-token stop: `"2, 3"` decoded as `2`, `,`, ` 3`.
+        assert_eq!(
+            finalised("x = [1, 2,", &["2, 3"], ReplyEnded::AtStop("2, 3")),
+            "x = [1, "
+        );
+    }
+
+    /// Only the stop generation ended at is trimmed — never another stop's
+    /// first character that happens to end the text.
+    #[test]
+    fn only_the_stop_that_ended_the_reply_is_trimmed() {
+        assert_eq!(
+            finalised("a [", &["[INST]", "\n\n"], ReplyEnded::AtStop("\n\n")),
+            "a ["
+        );
+    }
+
+    /// A stop found WHOLE in the text truncates there, and what precedes it is
+    /// the model's own: trimming again after the truncation took `xa` to `x`.
+    #[test]
+    fn a_stop_found_whole_is_not_trimmed_again() {
+        assert_eq!(finalised("xaab", &["ab"], ReplyEnded::AtStop("ab")), "xa");
+    }
+
+    /// A second pass over finalised text passes `Otherwise` and changes
+    /// nothing — the rule `finalize_reply_text` states for its callers.
+    #[test]
+    fn a_second_pass_over_finalised_text_changes_nothing() {
+        let once = finalised("a <x<", &["<x>"], ReplyEnded::AtStop("<x>"));
+        assert_eq!(once, "a <x");
+        assert_eq!(finalised(&once, &["<x>"], ReplyEnded::Otherwise), once);
     }
 }
 
@@ -1005,8 +1157,13 @@ mod finalize_reply_text_tests {
     #[test]
     fn marker_before_the_answer_keeps_the_answer() {
         let mut t = "<|im_end|>Red, blue and yellow.".to_string();
-        let matched =
-            finalize_reply_text(&mut t, &stops(), crate::inference::PromptOpened::Nothing).stop;
+        let matched = finalize_reply_text(
+            &mut t,
+            &stops(),
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        )
+        .stop;
         assert_eq!(t, "Red, blue and yellow.");
         assert_eq!(matched, None, "a scrubbed artifact is not a stop match");
     }
@@ -1026,7 +1183,12 @@ mod finalize_reply_text_tests {
         use std::sync::atomic::Ordering;
         let before = EMPTY_REPLIES_TOTAL.load(Ordering::Relaxed);
         let mut t = String::from("<|im_end|>");
-        let _ = finalize_reply_text(&mut t, &stops(), crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &stops(),
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert!(t.trim().is_empty(), "control: the reply was emptied");
         assert!(
             EMPTY_REPLIES_TOTAL.load(Ordering::Relaxed) > before,
@@ -1037,7 +1199,12 @@ mod finalize_reply_text_tests {
     #[test]
     fn a_reply_of_nothing_but_a_marker_finalises_to_empty() {
         let mut t = "<|im_end|>".to_string();
-        let _ = finalize_reply_text(&mut t, &stops(), crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &stops(),
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert!(t.trim().is_empty(), "expected the marker to leave nothing");
 
         // ...and a stop matching at position 0 does the same thing by a
@@ -1048,6 +1215,7 @@ mod finalize_reply_text_tests {
             &mut t,
             &["\nUser:".to_string()],
             crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
         );
         assert!(t.trim().is_empty());
     }
@@ -1175,7 +1343,12 @@ mod finalize_reply_text_tests {
         let mut t = "<|im_end|>".to_string();
         let before: String = t.chars().take(EMPTIED_REPLY_LOG_CHARS).collect();
         let had_content = !t.trim().is_empty();
-        let _ = finalize_reply_text(&mut t, &stops(), crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &stops(),
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert!(t.is_empty(), "the marker-only reply must finalise to empty");
         assert!(
             emptied_reply_evidence(had_content, &t, &before).is_some(),
@@ -1189,7 +1362,12 @@ mod finalize_reply_text_tests {
     #[test]
     fn finalising_multibyte_text_does_not_panic() {
         let mut t = "日本語のテキストです。".repeat(40);
-        let _ = finalize_reply_text(&mut t, &stops(), crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &stops(),
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert!(t.starts_with("日本語"), "content must survive untouched");
 
         let mut emoji = "🙂🙃".repeat(300);
@@ -1198,6 +1376,7 @@ mod finalize_reply_text_tests {
             &mut emoji,
             &stops(),
             crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
         );
         assert!(emoji.starts_with("🙂"));
     }
@@ -1212,12 +1391,23 @@ mod finalize_reply_text_tests {
         let s = vec!["\nUser:".to_string()];
         let mut t2 = "Answer.\nUser: next question".to_string();
         assert_eq!(
-            finalize_reply_text(&mut t2, &s, crate::inference::PromptOpened::Nothing).stop,
+            finalize_reply_text(
+                &mut t2,
+                &s,
+                crate::inference::PromptOpened::Nothing,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .stop,
             Some("\nUser:".to_string())
         );
         assert_eq!(t2, "Answer.");
         // The control-token form is scrubbed rather than truncated.
-        let _ = finalize_reply_text(&mut t, &stops(), crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &stops(),
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(t, "Answer.trailing");
     }
 
@@ -1226,7 +1416,12 @@ mod finalize_reply_text_tests {
     #[test]
     fn strands_no_leading_newlines() {
         let mut t = "<|im_end|>\n\nHello".to_string();
-        let _ = finalize_reply_text(&mut t, &stops(), crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &stops(),
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(t, "Hello");
     }
 
@@ -1235,12 +1430,18 @@ mod finalize_reply_text_tests {
     #[test]
     fn is_idempotent_across_repeated_calls() {
         let mut once = "<|im_end|>\nHi there".to_string();
-        let _ = finalize_reply_text(&mut once, &[], crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut once,
+            &[],
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         let mut twice = once.clone();
         let _ = finalize_reply_text(
             &mut twice,
             &stops(),
             crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
         );
         assert_eq!(once, twice);
         assert_eq!(twice, "Hi there");
@@ -1251,7 +1452,13 @@ mod finalize_reply_text_tests {
     fn empty_stops_still_scrubs() {
         let mut t = "<|eot_id|>\nAnswer".to_string();
         assert_eq!(
-            finalize_reply_text(&mut t, &[], crate::inference::PromptOpened::Nothing).stop,
+            finalize_reply_text(
+                &mut t,
+                &[],
+                crate::inference::PromptOpened::Nothing,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .stop,
             None
         );
         assert_eq!(t, "Answer");
@@ -2065,7 +2272,8 @@ mod reasoning_block_tests {
         let reply = "Thinking Process:\n\n1. 17 × 3 = 51.\n</think>\n\n51";
 
         let mut t = reply.to_string();
-        let finished = finalize_reply_text(&mut t, &[], think);
+        let finished =
+            finalize_reply_text(&mut t, &[], think, crate::inference::ReplyEnded::Otherwise);
         assert_eq!(t, "51");
         assert_eq!(
             finished.reasoning.as_deref(),
@@ -2076,7 +2284,16 @@ mod reasoning_block_tests {
         // own block and ran out — the opener is in front, so the surface with a
         // field shows it as reasoning and the answer as empty, as before #392.
         let mut cut = "Thinking Process:\n\n1. 17".to_string();
-        assert_eq!(finalize_reply_text(&mut cut, &[], think).reasoning, None);
+        assert_eq!(
+            finalize_reply_text(
+                &mut cut,
+                &[],
+                think,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .reasoning,
+            None
+        );
         assert_eq!(cut, "<think>Thinking Process:\n\n1. 17");
         assert_eq!(
             crate::api::tool_parse::split_unfinished_reasoning(cut),
@@ -2089,19 +2306,30 @@ mod reasoning_block_tests {
         // A reply of nothing stays nothing — an opener alone is no scratchpad.
         for blank in ["", " ", "\n\n"] {
             let mut t = blank.to_string();
-            let _ = finalize_reply_text(&mut t, &[], think);
+            let _ =
+                finalize_reply_text(&mut t, &[], think, crate::inference::ReplyEnded::Otherwise);
             assert_eq!(t, "", "{blank:?}");
         }
 
         // A second pass over a finalised reply passes `Nothing`, and keeps it.
         let mut t = reply.to_string();
-        let _ = finalize_reply_text(&mut t, &[], think);
-        let _ = finalize_reply_text(&mut t, &[], PromptOpened::Nothing);
+        let _ = finalize_reply_text(&mut t, &[], think, crate::inference::ReplyEnded::Otherwise);
+        let _ = finalize_reply_text(
+            &mut t,
+            &[],
+            PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(t, "51");
 
         // Gemma 4's thought channel, opened by the prompt the same way.
         let mut t = "\nweighing it\n<channel|>Sure.".to_string();
-        let finished = finalize_reply_text(&mut t, &[], PromptOpened::Inside(REASONING_BLOCKS[1]));
+        let finished = finalize_reply_text(
+            &mut t,
+            &[],
+            PromptOpened::Inside(REASONING_BLOCKS[1]),
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(
             (t.as_str(), finished.reasoning.as_deref()),
             ("Sure.", Some("weighing it"))
@@ -2120,7 +2348,12 @@ mod reasoning_block_tests {
         let mut t = "<|channel|>analysis<|message|>The user greets.<|end|>\
                      <|start|>assistant<|channel|>final<|message|>Hello!"
             .to_string();
-        let finished = finalize_reply_text(&mut t, &[], harmony);
+        let finished = finalize_reply_text(
+            &mut t,
+            &[],
+            harmony,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(t, "Hello!");
         assert_eq!(finished.reasoning.as_deref(), Some("The user greets."));
 
@@ -2128,7 +2361,12 @@ mod reasoning_block_tests {
                      <|channel|>commentary to=functions.get_weather <|constrain|>json\
                      <|message|>{\"city\":\"Paris\"}"
             .to_string();
-        let finished = finalize_reply_text(&mut t, &[], harmony);
+        let finished = finalize_reply_text(
+            &mut t,
+            &[],
+            harmony,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(finished.reasoning.as_deref(), Some("Need weather."));
         let tools = crate::api::tool_parse::RequestTools::untyped(true);
         let calls = crate::api::tool_parse::parse_tool_calls(&t, &tools).expect("a call");
@@ -2140,19 +2378,39 @@ mod reasoning_block_tests {
         let mut t = "<|channel|>analysis<|message|>Do not say STOP.<|end|>\
                      <|start|>assistant<|channel|>final<|message|>Fine."
             .to_string();
-        let finished = finalize_reply_text(&mut t, &["STOP".to_string()], harmony);
+        let finished = finalize_reply_text(
+            &mut t,
+            &["STOP".to_string()],
+            harmony,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!((t.as_str(), finished.stop), ("Fine.", None));
 
         // The same text from a prompt that was NOT a harmony turn is not read
         // as channels — only its markers are scrubbed, as before.
         let mut t = "<|channel|>final<|message|>Hello!".to_string();
-        let _ = finalize_reply_text(&mut t, &[], PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &[],
+            PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_ne!(t, "Hello!");
 
         // A second pass over a finalised reply passes `Nothing`, and keeps it.
         let mut t = "<|channel|>final<|message|>Hi.".to_string();
-        let _ = finalize_reply_text(&mut t, &[], harmony);
-        let _ = finalize_reply_text(&mut t, &[], PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &[],
+            harmony,
+            crate::inference::ReplyEnded::Otherwise,
+        );
+        let _ = finalize_reply_text(
+            &mut t,
+            &[],
+            PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(t, "Hi.");
     }
 
@@ -2212,6 +2470,7 @@ mod reasoning_block_tests {
             &mut t,
             &["STOP".to_string()],
             crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
         );
         let matched = finished.stop;
         assert_eq!(t, "The answer is 4.");
@@ -2232,28 +2491,50 @@ mod reasoning_block_tests {
     fn the_scratchpad_is_reported_once_and_a_blank_one_not_at_all() {
         let mut t = "<think>\n  weighing it  \n</think>\n\nYes.".to_string();
         assert_eq!(
-            finalize_reply_text(&mut t, &[], crate::inference::PromptOpened::Nothing)
-                .reasoning
-                .as_deref(),
+            finalize_reply_text(
+                &mut t,
+                &[],
+                crate::inference::PromptOpened::Nothing,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .reasoning
+            .as_deref(),
             Some("weighing it")
         );
         assert_eq!(
-            finalize_reply_text(&mut t, &[], crate::inference::PromptOpened::Nothing).reasoning,
+            finalize_reply_text(
+                &mut t,
+                &[],
+                crate::inference::PromptOpened::Nothing,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .reasoning,
             None
         );
         assert_eq!(t, "Yes.");
 
         let mut blank = "<think>\n\n</think>\n\nYes.".to_string();
         assert_eq!(
-            finalize_reply_text(&mut blank, &[], crate::inference::PromptOpened::Nothing).reasoning,
+            finalize_reply_text(
+                &mut blank,
+                &[],
+                crate::inference::PromptOpened::Nothing,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .reasoning,
             None
         );
         assert_eq!(blank, "Yes.");
 
         let mut unclosed = "<think>still going".to_string();
         assert_eq!(
-            finalize_reply_text(&mut unclosed, &[], crate::inference::PromptOpened::Nothing)
-                .reasoning,
+            finalize_reply_text(
+                &mut unclosed,
+                &[],
+                crate::inference::PromptOpened::Nothing,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .reasoning,
             None
         );
         assert_eq!(
@@ -2263,9 +2544,14 @@ mod reasoning_block_tests {
 
         let mut gemma = "<|channel>thought\nhmm\n<channel|>Sure.".to_string();
         assert_eq!(
-            finalize_reply_text(&mut gemma, &[], crate::inference::PromptOpened::Nothing)
-                .reasoning
-                .as_deref(),
+            finalize_reply_text(
+                &mut gemma,
+                &[],
+                crate::inference::PromptOpened::Nothing,
+                crate::inference::ReplyEnded::Otherwise
+            )
+            .reasoning
+            .as_deref(),
             Some("hmm")
         );
         assert_eq!(gemma, "Sure.");
@@ -2276,9 +2562,19 @@ mod reasoning_block_tests {
     #[test]
     fn running_it_twice_changes_nothing() {
         let mut t = "<think>\nreasoning\n</think>\n\nanswer".to_string();
-        let _ = finalize_reply_text(&mut t, &[], crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &[],
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         let once = t.clone();
-        let _ = finalize_reply_text(&mut t, &[], crate::inference::PromptOpened::Nothing);
+        let _ = finalize_reply_text(
+            &mut t,
+            &[],
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
         assert_eq!(t, once);
     }
 }
