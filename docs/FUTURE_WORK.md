@@ -4182,6 +4182,14 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   flat" above was the forward pool alone; the second pool was read nowhere. The pinning moved with the buffers: the
   caches, reallocated at each growth step, fragment a pool of their own beside buffers that are never freed, and the
   per-turn growth is the same (+25 vs +26 MB over three turns). **A pool of their own is not the fix as built.**
+- **What pins the long-lived pool** (nsys memory trace of that arm, `run_own.sh` + `analyse3.py`, per pool and 32 MB
+  granule, the same night): at the second trim its 21.7 MB live sit in FOUR granules (128 MB). The 48 cache buffers
+  (0.375 MB each, regrown at turn 8) are spread over three, 4.2-5.6 MB in each — each layer's larger buffer is made while
+  its old one lives, so it lands partly in the holes the layers before it left and partly past them; the decode graphs'
+  boundary pairs (k = 1-16, ~4 MB) and 37 cached layouts of 64-80 bytes, made across turns 0-8 and never freed, pin the
+  fourth. Packed, 21.7 MB needs one. The forward pool's 44 MB is the load's (weights beside the load's scratch; this run
+  loads at the first request), flat. In the one-pool trace two 64-byte layouts made at turns 6-7 held a whole 32 MB
+  granule on their own.
 **Next**: the buffers that GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
 `Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
 beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
@@ -9063,7 +9071,9 @@ is untraced).
 trace's handle), so the line reads "Reading your message — N%"; (b) while the asker's allowance counts a cold segment and
 no progress has come, the phase is `loading_model` ("Loading the model…" — the key exists in all 21 locales, nothing to
 translate). Verified by a delegated request through a cold peer, judged on the keep-alive lines the chat reads, before
-and after. Prior art: none searched yet — how Petals' client reports a server still loading its blocks.
+and after. ⚠ (b) must read a REPORTED fact: `LoadAllowance` rests on `peer_model_is_warm` (not seen warm for 15 min), a
+guess the chat's line may not show as fact (`chat.js::_waitingHtml`: everything there is what the daemon reported) — the
+peer's own advertised residency (`scheduler::PeerResidency`) is. Prior art: Petals announces each server's `ServerState` (OFFLINE / JOINING / ONLINE, `petals/data_structures.py`) and a server is JOINING while it loads its blocks, so its client plans around a load rather than waiting on it (the routing to ONLINE servers is from memory of `sequence_manager.py`, not re-read); we plan onto a cold peer on purpose and charge the load (`NodeCandidate::cold_load_ms`), so the wait has to be SHOWN — nothing to take but the state's name.
 
 #### #517 — A new computer's first two parts come from ONE peer at 1.25 MB/s, so it cannot use the swarm for minutes
 `P2` · first-hour · **PARTIAL** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)
