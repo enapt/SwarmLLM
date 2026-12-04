@@ -4561,7 +4561,8 @@ outputs held in registers), which adds the same fused multiply-adds into each el
 same key order, so the bits are unchanged — the decode and prompt forms of a row were already
 held equal by the guard above, and now run the same loop. 64-bit ARM gets the blocked kernel
 too (`neon::pv`, `vfmaq_f32` = `portable::madd`), where the portable loop was the per-key
-shape; CI's macOS job runs `the_vector_kernels_are_the_portable_arithmetic_exactly` against it.
+shape; CI's macOS job runs `the_vector_kernels_are_the_portable_arithmetic_exactly` against it
+(passed on `macos-15-arm64` at `d0fb5dff8`, run 47285308135).
 
 Prior art: llama.cpp's processor decode adds values one key at a time (`ggml_vec_mad_f16`,
 `ops.cpp` `_one_chunk`; NEON `ggml_vec_mad_f32` is `vfmaq_f32` with the accumulator loaded and
@@ -4584,6 +4585,11 @@ stopped, the safety kit; arms keys / blocked / blocked / keys, one rep each): th
 attention bucket fell 17.3-19.0 → 10.5-14.2 ms a token at ~8,024 positions and 8.2-12.4 →
 6.3-9.1 ms at ~4,120; decode 77.0-78.1 → 64.2-71.1 ms a token at ~8,024 (12.8-13.0 →
 14.1-15.6 tok/s) and 62.9-64.6 → 57.9-63.8 ms at ~4,120.
+
+Replies, end to end (a release build as an isolated processor-only node, once per arm, the
+worker inheriting the switch; greedy, a ~9 KB document to summarise): Qwen2.5-3B (2,269-token
+prompt, 117 tokens) and Llama-3.2-3B (2,222-token prompt, 160 tokens) wrote the same text
+under both loops.
 
 **What a change must keep.** The fold order: a new parallel shape computes partials anywhere
 but folds a row's chunks in chunk order through `merge_into`. The path choice may read the
