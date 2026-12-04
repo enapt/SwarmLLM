@@ -4190,7 +4190,22 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   fourth. Packed, 21.7 MB needs one. The forward pool's 44 MB is the load's (weights beside the load's scratch; this run
   loads at the first request), flat. In the one-pool trace two 64-byte layouts made at turns 6-7 held a whole 32 MB
   granule on their own.
-**Next**: the buffers that GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
+- **Packing the caches at idle, built and measured** (local branch, `c9fc0b97a`; `KvCacheStore::compact_card_caches`:
+  each card cache re-made in the forward pool, the long-lived pool trimmed, each re-made inside the long-lived scope —
+  `Tensor::copy` would not do, cudarc's clone ignores the scope; A/B `SWARMLLM_CUDA_CACHE_COMPACT=0`). Its first build
+  never fired: between replies a WHOLE model's own caches are released (its prompt saved to host RAM under WSL2), and
+  what the long-lived pool holds is the sibling drafter's kept conversation (#541, Qwen2.5-0.5B, 24 layers — the trace's
+  48 buffers) in that drafter's own store; every store is now passed at once. Then (`ab_comp2.sh`, `ab_long.sh`, the
+  same 7B, 12-18 MB moved out and back in 6-17 ms, repeated arms equal to the MB, replies after it coherent): the
+  long-lived pool 96 → 64 and 128-192 → 64 MB at each trim; stuck in all **95, 89, 89, 89 MB over 24 turns, against 63,
+  89, 89, 89 with one pool** — a tie from turn 12. ⚠ On this shape the released single pool does NOT grow past turn 12
+  either, so this rig cannot show the field's failure: it reproduces neither a SPLIT segment holding its conversation
+  between forwards nor saved prompts kept on the card (native Linux; here `SWARMLLM_PREFIX_CACHE_HOME=card`), which is
+  what Australia's 3060 ran. A third holder, the worker's `PrefixCache`, is not yet compacted.
+**Next**: reproduce the field's shape here before building further — a 27B-or-14B split with this card holding a
+segment, its saved prompts on the card (`SWARMLLM_PREFIX_CACHE_HOME=card`), a conversation long enough that the
+released build's stuck memory grows; then the branch with the prefix cache compacted too, against it. The buffers that
+GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
 `Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
 beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
 EVERY layer's K and V as ONE backend buffer when the context is made ("KV buffer size = … MiB") and never moves it;
