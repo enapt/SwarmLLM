@@ -172,9 +172,11 @@ the top track (`docs/plans/large_model_splits.md`).
    Linux, read 2026-12-04**: a growing conversation through the 27B split ended Australia's RTX 3060
    worker in 3 of 3 tries (69 MB free at the driver beside 1,310 MB its pool kept and the trim could not
    give back). Found the same night: the conversation's cache, the decode graphs' boundary buffers and
-   the cached layouts, made inside forwards, each pin a 32 MB chunk of freed scratch; moved to a pool of
-   their own (a local A/B), the stuck memory stopped growing (57-121 → 47 MB flat). **Next**: that pool's
-   accounting (trimmed at idle, its idle counted), then the field's 27B conversation after a release. (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
+   the cached layouts, made inside forwards, each pin a 32 MB chunk of freed scratch. Moved to a pool of
+   their own (a local A/B), the forward pool's stuck share stopped growing (47 MB flat) — but ⚠ with that
+   pool counted too (its accounting ported the same night) the total was LARGER, 127-153 MB against
+   63-89: the caches' growth fragments their own pool. **Next**: caches that grow without moving
+   (reserved ahead, or fixed blocks), then the field's 27B conversation after a release. (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
 6a. **#491** — RAISED 2026-12-04: Qwen3.6-35B-A3B (parts 10-39) and Gemma 4 31B (19-59) have been held by
    nobody for two weeks, so two of the five models between answer every ask "no reachable node holds".
    The node asked for them DOES fetch the holes, making room from spare copies (ten 35B parts on 12-04), but a
@@ -4153,8 +4155,8 @@ buffers a forward makes**, measured before anything is built: per allocation sit
 that made them (a `track_caller` tally in the vendored allocator, the way `count_htod_copy` counts copies); then the
 stuck figure above with those sites moved to a pool of their own (11-04's `allocating_long_lived` scope, aimed at what
 the tally names rather than at the caches alone); then a per-forward bump arena for what is left (llama.cpp's shape).
-**Measured the same night — the stuck memory IS long-lived buffers made inside forwards, and a pool of their own
-stops it growing** (`~/swarmllm-gate/deep/cg/stuck367_1204/`, released v0.3.329 and a local CUDA build, Qwen2.5-Coder-7B
+**Measured the same night — the stuck memory IS long-lived buffers made inside forwards; a pool of their own
+stops the FORWARD pool's share growing, and with both pools counted keeps more in all** (⚠ corrected below; `~/swarmllm-gate/deep/cg/stuck367_1204/`, released v0.3.329 and a local CUDA build, Qwen2.5-Coder-7B
 whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live node stopped, 0 driver events):
 - **nsys's memory trace** (`run.sh`, `analyse2.py`: every pool allocation and free, address and size, replayed to the
   two trims): the free space inside 32 MB chunks that hold a buffer made AFTER the load is **62.7 and 120.7 MB**; the
@@ -4172,12 +4174,18 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
 - ⚠ **Correction** to the 11-04 reading below ("So the regrowth is not two lifetimes sharing one pool"): that run
   measured hand-backs (the margin trims), which did not move; it never read the memory a full trim cannot give back,
   which is what ends a native card's worker. On that figure gotcha #1009 was right.
-**Not shippable as built**: the second pool is never trimmed and its idle memory is counted nowhere, so a finished
-conversation's cache would sit in it unseen. **Next**: 11-04's accounting (`cuda_pool.rs` in
-`~/swarmllm-gate/deep/cg/pool367_unshipped.patch`: both pools trimmed at idle, the second pool's idle counted as the
-caches' room) on the branch, then ask-again and (3b)'s rerun trimming BOTH pools, a card-held saved prompt and Qwen 3.5's
-state in the scope; judged by the stuck figure, refusals and speed here, then by the 27B conversation through Australia
-after a release carrying it.
+- ⚠ **Correction, measured with BOTH pools counted** (12-04 21:25-21:38Z, `ab_acct.sh`, the same rig and model; the
+  branch with 11-04's accounting ported — both pools trimmed at idle and read, ask-again and the margin hold over both,
+  Qwen 3.5's state and card-kept saved prompts in the scope; local commit `b3f998362`; arms one/own/own/one, 9 of 9 turns
+  each, the repeated arms equal to the MB): after the two trims the forward pool keeps 46 and 46 MB, **the long-lived
+  pool 81 and 107 MB (21 MB in use in 128 reserved) — 127 and 153 MB in all, against 63 and 89 with one pool**. "Stays
+  flat" above was the forward pool alone; the second pool was read nowhere. The pinning moved with the buffers: the
+  caches, reallocated at each growth step, fragment a pool of their own beside buffers that are never freed, and the
+  per-turn growth is the same (+25 vs +26 MB over three turns). **A pool of their own is not the fix as built.**
+**Next**: the buffers that GROW must stop moving — a conversation's cache reserved ahead in steps (or in fixed blocks,
+vLLM's paged cache, which never reallocates), the never-freed ones (`DecodeGraph::boundaries`, `layout_params`) packed
+apart from it — then this rig again with both pools read. Judged by the stuck figure, refusals and speed here, then by
+the 27B conversation through Australia after a release carrying it.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
