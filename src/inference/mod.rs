@@ -112,6 +112,76 @@ pub(crate) fn partial_stop_len<S: AsRef<str>>(text: &str, stops: &[S]) -> usize 
         .unwrap_or(0)
 }
 
+/// A stop the newest piece of a reply completed, and where the reply ends
+/// because of it ([`stop_reached`], #545).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StopReached<'a> {
+    /// The stop matched.
+    pub(crate) stop: &'a str,
+    /// Byte offset in the text where the stop begins.
+    at: usize,
+    /// Byte offset where the newest piece began.
+    piece_from: usize,
+}
+
+impl StopReached<'_> {
+    /// Where the reply's text ends: where the stop begins — or where the
+    /// newest piece began, when the stop began in text already given out
+    /// (those leading pieces are the surface's to drop, #542).
+    pub(crate) fn reply_ends_at(&self) -> usize {
+        self.at.max(self.piece_from)
+    }
+
+    /// The newest piece's text before the stop: what the generator still
+    /// gives out for the token that completed it. `text` is the one
+    /// [`stop_reached`] searched.
+    pub(crate) fn shown_of<'t>(&self, text: &'t str) -> &'t str {
+        &text[self.piece_from..self.reply_ends_at()]
+    }
+}
+
+/// Whether the newest piece of a reply completed one of `stops`, and where
+/// the reply ends if so — **the one answer for every generator** (#545).
+///
+/// `text` is the reply so far with its newest piece appended at
+/// `piece_from`, every earlier piece having been checked as it arrived — so
+/// only the piece and the longest stop's length before it are searched (an
+/// earlier stop would have ended the reply then). The stop chosen is the
+/// first in `stops`' order present, the rule [`finalize_reply_text`]
+/// truncates by, so a reply ends where its finalised twin does.
+///
+/// The token that completes a stop still gives out the text it wrote BEFORE
+/// the stop ([`StopReached::shown_of`]): `.\n\n` is one token in Llama 3's
+/// vocabulary, and under a caller's `"\n\n"` the single-token paths dropped
+/// the whole piece — Llama 3.2 3B's reply ended `…unrelenting force` with
+/// no `.`, streamed and not (2026-12-04) — while the guessing loops kept it.
+///
+/// Prior art: llama.cpp's server (`server-context.cpp`, `process_token`)
+/// erases its text from the stop's offset and sends what precedes it that
+/// was not yet sent, searching `word.size() + last_token_size` from the end;
+/// vLLM's `check_stop_strings` returns the offset to truncate to with the
+/// stop. Both cut at the stop's offset, never at the token boundary. Taken:
+/// the cut and the window. Not taken: llama.cpp's earliest-position choice
+/// among stops — ours is list order, so the finaliser agrees.
+pub(crate) fn stop_reached<'a>(
+    text: &str,
+    piece_from: usize,
+    stops: &'a [String],
+) -> Option<StopReached<'a>> {
+    let longest = stops.iter().map(String::len).max()?;
+    let mut from = piece_from.saturating_sub(longest.saturating_sub(1));
+    while !text.is_char_boundary(from) {
+        from -= 1;
+    }
+    stops.iter().find_map(|stop| {
+        text[from..].find(stop.as_str()).map(|at| StopReached {
+            stop: stop.as_str(),
+            at: from + at,
+            piece_from,
+        })
+    })
+}
+
 /// How generation ended, for the one decision that depends on it: whether the
 /// end of the text is the leading pieces of a stop sequence (#542).
 ///
@@ -883,6 +953,137 @@ mod prompt_estimate_tests {
             bare,
             "no tools and an empty list mean the same thing"
         );
+    }
+}
+
+#[cfg(test)]
+mod stop_reached_tests {
+    use super::{finalize_reply_text, stop_reached, PromptOpened, ReplyEnded};
+
+    fn owned(stops: &[&str]) -> Vec<String> {
+        stops.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// What a generator gives out for `pieces` and how it ends, written the
+    /// way every single-token path writes it: each piece appended, checked,
+    /// and on a stop only the piece's text before it sent.
+    fn generated(pieces: &[&str], stops: &[String]) -> (String, Option<String>) {
+        let (mut text, mut shown) = (String::new(), String::new());
+        for piece in pieces {
+            let piece_from = text.len();
+            text.push_str(piece);
+            if let Some(reached) = stop_reached(&text, piece_from, stops) {
+                shown.push_str(reached.shown_of(&text));
+                return (shown, Some(reached.stop.to_string()));
+            }
+            shown.push_str(piece);
+        }
+        (shown, None)
+    }
+
+    /// `generated`'s text through the finaliser, as a surface ends it.
+    fn ended(pieces: &[&str], stops: &[String]) -> String {
+        let (mut text, stop) = generated(pieces, stops);
+        let _ = finalize_reply_text(
+            &mut text,
+            stops,
+            PromptOpened::Nothing,
+            ReplyEnded::of(stop.as_deref()),
+        );
+        text
+    }
+
+    /// **#545.** `.\n\n` is one token in Llama 3's vocabulary: under a
+    /// caller's `"\n\n"` the token that completes the stop still gives out
+    /// the `.` it wrote before it. Every single-token path dropped the whole
+    /// piece, and Llama 3.2 3B's reply ended `…unrelenting force` (2026-12-04).
+    #[test]
+    fn the_token_completing_a_stop_gives_out_what_it_wrote_before_it() {
+        let stops = owned(&["\n\n"]);
+        let text = "unrelenting force.\n\n";
+        let reached = stop_reached(text, "unrelenting force".len(), &stops).expect("a stop");
+        assert_eq!(reached.stop, "\n\n");
+        assert_eq!(reached.shown_of(text), ".");
+        assert_eq!(reached.reply_ends_at(), "unrelenting force.".len());
+        assert_eq!(
+            ended(&["unrelenting", " force", ".\n\n", "Next"], &stops),
+            "unrelenting force."
+        );
+        // And what the piece carried PAST the stop is not the reply's.
+        assert_eq!(generated(&["a", "b.\n\nc"], &stops).0, "ab.");
+    }
+
+    /// A stop begun in a piece already given out leaves the completing piece
+    /// nothing to show; the surface drops the leading pieces at the finish.
+    #[test]
+    fn a_stop_begun_earlier_leaves_its_last_piece_nothing_to_show() {
+        let stops = owned(&["\n\n"]);
+        let text = "force.\n\n";
+        let reached = stop_reached(text, "force.\n".len(), &stops).expect("a stop");
+        assert_eq!(reached.shown_of(text), "");
+        assert_eq!(reached.reply_ends_at(), "force.\n".len());
+        assert_eq!(ended(&["force", ".\n", "\n"], &stops), "force.");
+    }
+
+    /// However a reply is cut into tokens, it ends where the same text,
+    /// finalised whole, ends — the property every path inherits by asking
+    /// `stop_reached`.
+    #[test]
+    fn a_reply_ends_at_the_same_character_however_it_is_cut_into_tokens() {
+        for (text, stops) in [
+            ("The sea is vast.\n\nNext paragraph.", &["\n\n"][..]),
+            ("Done.ENDtrailing", &["END", "\n\n"][..]),
+            ("回答完成。用户：再见", &["。用户"][..]),
+            ("x = [1, 2, 3, 4]", &["2, 3"][..]),
+        ] {
+            let stops = owned(stops);
+            let mut whole = text.to_string();
+            let _ = finalize_reply_text(
+                &mut whole,
+                &stops,
+                PromptOpened::Nothing,
+                ReplyEnded::Otherwise,
+            );
+            let cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).skip(1).collect();
+            for &a in &cuts {
+                for &b in cuts.iter().filter(|&&b| b > a) {
+                    let pieces = [&text[..a], &text[a..b], &text[b..]];
+                    assert_eq!(ended(&pieces, &stops), whole, "{text:?} cut at {a}, {b}");
+                }
+            }
+        }
+    }
+
+    /// The stop chosen is the first in list order present — the finaliser's
+    /// rule — not the earliest in the text, so both agree on where it ends.
+    #[test]
+    fn the_stop_chosen_is_the_first_listed_as_the_finaliser_chooses() {
+        let stops = owned(&["b", "a"]);
+        let reached = stop_reached("ab", 0, &stops).expect("a stop");
+        assert_eq!(reached.stop, "b");
+        assert_eq!(reached.shown_of("ab"), "a");
+        let mut whole = "ab".to_string();
+        let _ = finalize_reply_text(
+            &mut whole,
+            &stops,
+            PromptOpened::Nothing,
+            ReplyEnded::Otherwise,
+        );
+        assert_eq!(whole, "a");
+    }
+
+    /// The search window starts on a character boundary, never inside one,
+    /// and a reply with no stop — or no stops at all — reaches none.
+    #[test]
+    fn the_window_starts_on_a_character_and_no_stop_reaches_none() {
+        // `é` is two bytes: one stop's length back from `b` lands inside it.
+        assert_eq!(stop_reached("aéb", "aé".len(), &owned(&["xb"])), None);
+        let stops = owned(&["éb"]);
+        let reached = stop_reached("aéb", "aé".len(), &stops).expect("a stop");
+        assert_eq!(reached.shown_of("aéb"), "");
+        assert_eq!(reached.reply_ends_at(), "aé".len());
+        assert_eq!(stop_reached("plain", 2, &owned(&["\n\n"])), None);
+        assert_eq!(stop_reached("plain", 2, &[]), None);
     }
 }
 

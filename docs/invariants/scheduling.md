@@ -3169,8 +3169,8 @@ where its unstreamed twin does.
   tokens up to the stop would have been lost from the unstreamed text.
 - A round is cut AFTER the token that completes a stop, never before it: the
   finaliser then finds the stop whole and cuts the text where the stream ended.
-- The text a stop-completing token wrote before the stop goes out. The
-  single-token generators drop it today (FUTURE_WORK #545).
+- The text a stop-completing token wrote before the stop goes out — on every
+  generator since #545 (`inference::stop_reached`, the next section).
 - A coordinator's finish names the stop (`emit_finish`), or a surface releases
   the stop's first pieces it held back (#542). Guard
   `a_streaming_pipeline_path_sends_its_terminal_finish_event`: a file that calls
@@ -3191,6 +3191,49 @@ loop; a reply copying a list from its prompt, so the loop guessed; a caller's
 theta iota kappa lambda mu\n\nRepeat this list…` and finished `length`, and
 generated all 40 tokens for the unstreamed ask too (`generated_tokens=40`). The
 fix ends both at `Alpha beta gamma delta epsilon` with `stop`, after 9 tokens.
+
+## Every generator ends at a stop where the stop begins (2026-12-04, FUTURE_WORK #545)
+
+**The rule.** `inference::stop_reached(text, piece_from, stops)` is the one
+answer to "did the newest piece complete a stop, and where does the reply end".
+Every generator asks it as each token's text is appended: the worker's decode
+loop, SWIFT's `emit_token`, the batched slots, the llama executor, the standard
+split loop (`distributed.rs`), `router::local_exec`'s template-stop closure and
+the guessing coordinators' `PartialReply::take_tokens`. The token completing a
+stop gives out what it wrote BEFORE the stop (`StopReached::shown_of`) and is
+counted; the reply's text ends at `reply_ends_at`. `sampling::find_stop_sequence`
+(a whole-text `contains`) is deleted, so no path can go back to it.
+
+**What it replaced.** Each single-token path matched with `find_stop_sequence`
+and then dropped the WHOLE piece of the token that completed the stop — the
+text it wrote before the stop with it. `.\n\n` is one token in Llama 3's
+vocabulary: under a caller's `stop: ["\n\n"]`, v0.3.328's live node (Llama 3.2
+3B, local worker) ended "Write two short paragraphs about the sea…" with
+`…breathtaking beauty and unrelenting force`, no `.`, streamed and unstreamed
+alike. The standard split loop kept the `.` in its unstreamed text and dropped it
+from its stream, and since #544 the guessing loops kept it — so the same request
+ended differently by route and by transport.
+
+**Prior art.** llama.cpp's server (`server-context.cpp`, `process_token`)
+erases its text from the stop's offset and sends what precedes it not yet sent,
+searching `word.size() + last_token_size` from the end; vLLM's
+`check_stop_strings` returns the offset to truncate to. Both cut at the stop's
+offset, never at a token boundary. Not taken: llama.cpp's earliest-position
+choice among stops — ours is list order, the finaliser's rule.
+
+**What a change must keep.**
+- A new generator asks `stop_reached` after appending each piece; it never
+  searches the whole text, and never drops the completing piece.
+- The window rests on every earlier piece having been checked as it arrived.
+- What remains of #545: a surface still drops a stop's leading pieces by the
+  stop's NAME (`ReplyEnded::partial_left_behind`), so text before a stop that
+  begins like it (`xa` before `ab`) is dropped too.
+
+**Tests** (`inference::stop_reached_tests`):
+`the_token_completing_a_stop_gives_out_what_it_wrote_before_it`,
+`a_reply_ends_at_the_same_character_however_it_is_cut_into_tokens` (every
+three-way cut of four replies ends where the whole text, finalised, ends),
+`the_stop_chosen_is_the_first_listed_as_the_finaliser_chooses`.
 
 ## A peer that must load the model is weighed as its spawn weighs it
 

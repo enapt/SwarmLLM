@@ -436,32 +436,30 @@ impl PipelineExecutor {
                     let mut hit_stop_string = false;
                     for &tid in &result.token_ids {
                         if !eos.contains(&tid) {
-                            let text = match decoder {
+                            let mut text = match decoder {
                                 Some(d) => d.decode_tokens_streaming(&[tid], &mut utf8_carry),
                                 None => format!("[{tid}]"),
                             };
+                            let piece_from = accumulated_text.len();
                             accumulated_text.push_str(&text);
 
-                            // Check if accumulated text contains a stop string
-                            if let Some(stop) = crate::inference::sampling::find_stop_sequence(
+                            // Check whether this token completed a stop string.
+                            // It still streams what it wrote before the stop
+                            // (#545) — the unstreamed text kept it, the stream
+                            // did not, so the two replies ended differently.
+                            let reached = crate::inference::stop_reached(
                                 &accumulated_text,
+                                piece_from,
                                 &stop_strings,
-                            ) {
-                                matched_stop_seq = Some(stop.to_string());
-                                // Trim everything from the stop string onwards
-                                if let Some(pos) = accumulated_text.find(stop) {
-                                    accumulated_text.truncate(pos);
-                                    if let Some(ref mut st) = streamed_text {
-                                        // Remove the stop string from streamed text too
-                                        // Use find (not rfind) to match the first occurrence,
-                                        // consistent with accumulated_text truncation above.
-                                        if let Some(spos) = st.find(stop) {
-                                            st.truncate(spos);
-                                        }
-                                    }
-                                }
+                            );
+                            if let Some(reached) = reached {
+                                matched_stop_seq = Some(reached.stop.to_string());
+                                text = reached.shown_of(&accumulated_text).to_string();
+                                accumulated_text.truncate(reached.reply_ends_at());
                                 hit_stop_string = true;
-                                break;
+                                // Set here too: a reader leaving on this last
+                                // send must not skip the KV reset below.
+                                hit_stop_string_outer = true;
                             }
 
                             if let Some(ref tx) = token_tx {
@@ -486,6 +484,9 @@ impl PipelineExecutor {
                                     finish_reason = "stop".to_string();
                                     break;
                                 }
+                            }
+                            if hit_stop_string {
+                                break;
                             }
                         }
                     }
@@ -742,8 +743,8 @@ impl PipelineExecutor {
                 .unwrap_or_else(|e| e.into_inner())
                 .drain(..)
                 .collect(),
-            // Captured at the coordinator above when `find_stop_sequence`
-            // fired on the accumulated decoded text; honest source of the
+            // Captured at the coordinator above when `stop_reached` fired
+            // on the accumulated decoded text; honest source of the
             // user-provided string that triggered termination.
             matched_stop_sequence: matched_stop_seq,
             trace: None,

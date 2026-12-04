@@ -165,17 +165,24 @@ pub(super) async fn execute_local_batch(
                         &prompt,
                         &request.sampling_params,
                         |token: &str| -> bool {
+                            let piece_from = accumulated.len();
                             accumulated.push_str(token);
-                            // Check for chat template stop strings
-                            if let Some(stop) = stop_strings
-                                .iter()
-                                .find(|s| accumulated.contains(s.as_str()))
-                            {
-                                // Truncate accumulated text at the stop string
-                                if let Some(pos) = accumulated.find(stop.as_str()) {
-                                    accumulated.truncate(pos);
-                                }
-                                hit_stop = Some(stop.clone());
+                            // Check for chat template stop strings. The piece
+                            // that completes one still sends what it wrote
+                            // before the stop (#545).
+                            if let Some(reached) = crate::inference::stop_reached(
+                                &accumulated,
+                                piece_from,
+                                &stop_strings,
+                            ) {
+                                let text = reached.shown_of(&accumulated).to_string();
+                                hit_stop = Some(reached.stop.to_string());
+                                accumulated.truncate(reached.reply_ends_at());
+                                tx.send_live_blocking(StreamingTokenEvent {
+                                    text,
+                                    finish_reason: None,
+                                    matched_stop_sequence: None,
+                                });
                                 return false; // Signal to stop generation
                             }
                             let event = StreamingTokenEvent {

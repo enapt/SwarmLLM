@@ -645,13 +645,17 @@ impl ModelExecutor {
                 .token_to_piece(new_token, &mut decoder, true, None)
                 .map_err(|e| SwarmError::Inference(format!("Token to piece failed: {e}")))?;
 
+            let piece_from = accumulated_text.len();
             accumulated_text.push_str(&piece);
 
-            // Check user-provided stop sequences
-            if let Some(matched) =
-                crate::inference::sampling::find_stop_sequence(&accumulated_text, stop_sequences)
+            // Check user-provided stop sequences. The token that completes
+            // one still gives out what it wrote before the stop (#545).
+            if let Some(reached) =
+                crate::inference::stop_reached(&accumulated_text, piece_from, stop_sequences)
             {
-                matched_stop_sequence = Some(matched.to_string());
+                matched_stop_sequence = Some(reached.stop.to_string());
+                completion_tokens += 1;
+                callback(reached.shown_of(&accumulated_text));
                 break;
             }
 
@@ -677,7 +681,7 @@ impl ModelExecutor {
         Ok(GenerationResult {
             prompt_tokens,
             completion_tokens,
-            finish_reason: if completion_tokens >= max_gen {
+            finish_reason: if matched_stop_sequence.is_none() && completion_tokens >= max_gen {
                 FinishReason::MaxTokens
             } else {
                 FinishReason::Stop

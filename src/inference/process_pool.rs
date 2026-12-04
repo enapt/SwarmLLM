@@ -15365,9 +15365,9 @@ impl ModelProcessPool {
         // three releases that each claimed to fix it (external report
         // 2026-07-25).
         //
-        // Also trims a COMPLETE marker: `find_stop_sequence` uses `contains`,
-        // so a match can sit anywhere in the accumulated text, and the token
-        // that completed it is withheld rather than the marker being removed.
+        // Also truncates at a COMPLETE marker the worker was not asked to stop
+        // at. One it matched never arrives: the token that completed it sends
+        // only what it wrote before the stop (`inference::stop_reached`, #545).
         let finished = crate::inference::finalize_reply_text(
             &mut content,
             &stop_sequences,

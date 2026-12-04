@@ -11685,15 +11685,31 @@ async fn handle_generate(
                 }
 
                 let text = decode_token(model, next_token, &mut utf8_carry);
+                let piece_from = accumulated_text.len();
                 accumulated_text.push_str(&text);
 
-                // Check user-provided stop sequences
-                if let Some(matched) = crate::inference::sampling::find_stop_sequence(
-                    &accumulated_text,
-                    stop_sequences,
-                ) {
-                    matched_stop_sequence = Some(matched.to_string());
+                // Check user-provided stop sequences. The token that completes
+                // one still sends what it wrote before the stop (#545).
+                if let Some(reached) =
+                    crate::inference::stop_reached(&accumulated_text, piece_from, stop_sequences)
+                {
+                    matched_stop_sequence = Some(reached.stop.to_string());
                     finish_reason = "stop".to_string();
+                    let text = reached.shown_of(&accumulated_text).to_string();
+                    generated.push(next_token);
+                    send_worker(
+                        writer,
+                        &WorkerMsg::Token {
+                            request_id,
+                            token_id: next_token,
+                            text,
+                            is_eos: false,
+                            logprob: if use_logprobs { token_logprob } else { None },
+                        },
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| SwarmError::Internal(format!("send Token: {e}")))?;
                     break;
                 }
 
@@ -12599,12 +12615,14 @@ async fn swift_decode_loop(
         if generated.len() as u32 >= max_tokens {
             return Ok(EmitOutcome::Length);
         }
-        let text = decode_token(model, token, utf8_carry);
+        let piece_from = accumulated_text.len();
+        let mut text = decode_token(model, token, utf8_carry);
         accumulated_text.push_str(&text);
-        if let Some(matched) =
-            crate::inference::sampling::find_stop_sequence(accumulated_text, stop_sequences)
-        {
-            return Ok(EmitOutcome::StopMatch(matched.to_string()));
+        // The token that completes a stop still sends what it wrote before
+        // the stop (#545).
+        let reached = crate::inference::stop_reached(accumulated_text, piece_from, stop_sequences);
+        if let Some(reached) = reached {
+            text = reached.shown_of(accumulated_text).to_string();
         }
         generated.push(token);
         send_worker(
@@ -12620,7 +12638,10 @@ async fn swift_decode_loop(
         )
         .await
         .map_err(|e| SwarmError::Internal(format!("send Token: {e}")))?;
-        Ok(EmitOutcome::Continue)
+        Ok(match reached {
+            Some(reached) => EmitOutcome::StopMatch(reached.stop.to_string()),
+            None => EmitOutcome::Continue,
+        })
     }
 
     // Track logprob of the most recent committed token (we only have a real
@@ -13492,16 +13513,20 @@ async fn step_decode_pool(
                 slot.finish_stop();
                 continue;
             }
-            let text = decode_token(model, last_token, &mut slot.utf8_carry);
+            let piece_from = slot.accumulated_text.len();
+            let mut text = decode_token(model, last_token, &mut slot.utf8_carry);
             slot.accumulated_text.push_str(&text);
-            if let Some(matched) = crate::inference::sampling::find_stop_sequence(
+            // The token that completes a stop still sends what it wrote
+            // before the stop (#545), then the slot finishes.
+            let matched = crate::inference::stop_reached(
                 &slot.accumulated_text,
+                piece_from,
                 &slot.stop_sequences,
-            ) {
-                let matched = matched.to_string();
-                slot.finish_stop_with_match(matched);
-                continue;
-            }
+            )
+            .map(|reached| {
+                text = reached.shown_of(&slot.accumulated_text).to_string();
+                reached.stop.to_string()
+            });
             let logprob = if slot.use_logprobs {
                 last_logprob
             } else {
@@ -13526,6 +13551,9 @@ async fn step_decode_pool(
             } = &mut slot.state
             {
                 *generated_count += 1;
+            }
+            if let Some(matched) = matched {
+                slot.finish_stop_with_match(matched);
             }
         }
     }

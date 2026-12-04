@@ -8804,21 +8804,30 @@ decide whether a node holding many whole models should give one up for a wanted 
 
 ### API surface
 
-#### #545 — A stop's boundary is lost between the generator and the surface: the token completing it is dropped whole, and a surface trims by the stop's name
-`P3` · inference/api · **OPEN** — 2026-12-04 · found fixing #544
+#### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
+`P3` · inference/api · **PARTIAL** — 2026-12-04 (half (a) closed the same day) · found fixing #544
 
-**What the user sees (by reading the code; reproduce first):** (a) under a caller's `stop: ["\n\n"]`, a reply whose
-last token is `.\n\n` (one token in Llama 3's vocabulary) ends without its `.` on the single-token paths — the local
-worker (`model_worker` ~11690), the llama executor (`executor.rs` ~650), the standard split loop (`distributed.rs`
-~446) and `router::local_exec`'s closure each drop the WHOLE piece of the token that completes a stop, the text it
-wrote before the stop with it. Since #544 the guessing loops send that text (`pipeline::PartialReply::take_tokens`),
-so the same request can end differently by route. (b) A surface drops a stop's leading pieces by the stop's NAME
-(`ReplyEnded::partial_left_behind`, #542), so text before a stop that itself begins like the stop (`xa` before the
-stop `ab`, a `<` just before `</s>`) is dropped too — streamed and unstreamed alike, and rare. **Design:** one shared
-cut — `take_tokens`' rule as the one answer to where a stop began in a piece — used by every generator, which then
-sends the piece's text before the stop; and the finish says how many of the stop's bytes had already gone out
-(`ReplyEnded::AtStop` carries it), so (b)'s trim is exact rather than inferred. Prior art: vLLM's `check_stop_strings`
-returns the offset to cut at with the stop, and its detokenizer cuts there — it never infers the cut from the name.
+**Closed half (a), 2026-12-04:** the token that completes a stop now gives out the text it wrote before the stop on
+every generator. `inference::stop_reached` is the one answer to where a stop ends a reply, asked as each piece is
+appended by the worker's decode loop, SWIFT, the batched slots, the llama executor, the standard split loop,
+`router::local_exec`'s closure and `pipeline::PartialReply::take_tokens`; `sampling::find_stop_sequence` (a whole-text
+`contains`, after which each path dropped the completing piece whole) is deleted. Reproduced first on the live node
+(v0.3.328, Llama 3.2 3B local, `stop: ["\n\n"]`, "Write two short paragraphs about the sea. Separate them with a blank
+line."): streamed and unstreamed both ended `…breathtaking beauty and unrelenting force` with no `.` — `.\n\n` is one
+token in Llama 3's vocabulary. After the fix, on an isolated probe node (dev build, processor, local worker): both end
+`…both beautiful and terrifying.` — equal to the reply asked without a stop, cut at its first blank line. Tests
+`inference::stop_reached_tests` (five). Prior art: llama.cpp's server erases from the stop's offset and sends what
+precedes it; vLLM's `check_stop_strings` returns that offset. `docs/invariants/scheduling.md` § "Every generator ends
+at a stop where the stop begins".
+
+**What remains (b):** a surface drops a stop's leading pieces by the stop's NAME (`ReplyEnded::partial_left_behind`,
+#542), so text before a stop that itself begins like the stop (`xa` before the stop `ab`, a `<` just before `</s>`)
+is dropped too — streamed and unstreamed alike, and rare. **Design:** the finish says how many of the stop's bytes had
+already gone out — `StopReached` knows it (`piece_from - at`) — carried by `ReplyEnded::AtStop`, the worker's
+`GenerateDone`, `StreamingTokenEvent` and the hand-off's finish on the wire (a new optional field; an older peer's finish
+keeps the trim by name). Prior art: llama.cpp's server holds a possible stop start back AT THE GENERATOR
+(`string_find_partial_stop`, `send_text = false`) and vLLM's detokenizer holds `stop_buffer_length` characters — neither
+infers the cut from the stop's name.
 
 #### #336 — Tool calls, and `response_format` on a split, are checked only after they are written
 `P2` · api · **PARTIAL** — 2026-10-24 (narrowed 2026-10-30) · history: `docs/plans/faster_than_local.md` § 7.1

@@ -1222,11 +1222,9 @@ impl PartialReply {
     /// End-of-turn ids are kept among the ids, so the count matches what the
     /// decode produced, and add no text: they are control tokens, not reply.
     ///
-    /// Searched where a stop could have been completed — the new piece and
-    /// the stop's length before it — since an earlier stop would have ended
-    /// the reply then (vLLM's `check_stop_strings` window); the stop chosen
-    /// is the first in list order present, `finalize_reply_text`'s rule, so a
-    /// reply streamed through here ends where its unstreamed twin does.
+    /// Where a stop ends the reply is `inference::stop_reached`'s answer, the
+    /// one every single-token generator asks too (#545), so a request ends
+    /// at the same character whichever loop wrote it.
     fn take_tokens(
         &self,
         decoder: &prompt::CachedDecoder,
@@ -1240,7 +1238,6 @@ impl PartialReply {
             batch.clear();
             return Vec::new();
         }
-        let longest_stop = stops.iter().map(String::len).max().unwrap_or(0);
         let mut shown = Vec::with_capacity(batch.len());
         for (i, &token) in batch.iter().enumerate() {
             state.ids.push(token);
@@ -1250,24 +1247,14 @@ impl PartialReply {
             let piece = decoder.decode_tokens_streaming(&[token], &mut state.utf8_carry);
             let before = state.text.len();
             state.text.push_str(&piece);
-            let mut from = before.saturating_sub(longest_stop.saturating_sub(1));
-            while !state.text.is_char_boundary(from) {
-                from -= 1;
-            }
-            let found = stops.iter().find_map(|stop| {
-                state.text[from..]
-                    .find(stop.as_str())
-                    .map(|at| (from + at, stop))
-            });
-            if let Some((at, stop)) = found {
+            if let Some(reached) = crate::inference::stop_reached(&state.text, before, stops) {
                 // What precedes the stop goes out; the stop and anything the
                 // piece carried after it do not. A stop that began in text
                 // already shown leaves this token nothing to show — the
                 // surfaces drop those pieces at the finish (#542).
-                let end = at.max(before);
-                state.text.truncate(end);
-                shown.push(piece[..end - before].to_string());
-                state.ended_at = Some(stop.clone());
+                shown.push(reached.shown_of(&state.text).to_string());
+                state.ended_at = Some(reached.stop.to_string());
+                state.text.truncate(reached.reply_ends_at());
                 batch.truncate(i + 1);
                 break;
             }

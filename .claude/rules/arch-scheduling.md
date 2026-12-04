@@ -307,11 +307,11 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers`, `stan
 
 → `docs/invariants/scheduling.md` § "A reply a PEER generated is finalised here, not taken as it arrives"
 
-## A guessing coordinator ends at a stop as it writes it (2026-12-04, #544)
+## Every generator ends at a stop as it writes it, where the stop begins (2026-12-04, #544, #545)
 
-**`pipeline::PartialReply::take_tokens`** (in both emit helpers, `stops` REQUIRED) cuts a round after the token completing a stop; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop.
+**`inference::stop_reached`** is the one answer, asked as each piece is appended, by every generator; the completing token gives out its text before the stop. The guessing coordinators ask it in **`pipeline::PartialReply::take_tokens`** (both emit helpers, `stops` REQUIRED), which cuts the round after that token; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop.
 
-→ `docs/invariants/scheduling.md` § "A guessing coordinator ends at a stop as it writes it"
+→ `docs/invariants/scheduling.md` § "A guessing coordinator ends at a stop as it writes it", § "Every generator ends at a stop where the stop begins"
 
 ## A prompt longer than ONE peer serves is that peer's limit, not the request's (2026-09-25)
 
