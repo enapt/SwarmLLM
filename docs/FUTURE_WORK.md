@@ -4055,7 +4055,29 @@ of turns 3-8 152.8 ms mean against 181.4 (`docs/invariants/memory.md` § "A save
 lacks"). **Step 5 landed 2026-11-29**: a split's stored prompt saves the same way — `finish_chain_insert` takes the
 REQUIRED `Segmenting`, keeps the longest split entry it replaces cut to the blocks its chain proves equal
 (`chain.len() * chain_block`), and puts it back on a failed copy (`a_split_conversations_save_copies_only_the_blocks_past_its_last_one`).
-(e) is DONE; its split rig number is still to be taken on a real two-computer conversation.
+(e) is DONE. **Its split number on a real two-computer conversation** (2026-12-04 night, the 27B here ↔ Australia,
+`~/swarmllm-gate/conv367_1204/`, this node's `DIAG: prefix-cache stored a split's prompt`): turn 1 stored 192
+positions, copied whole in 2 ms; turn 2 kept those 192 and copied 64 in 1 ms — the mechanism fires on the split; at a
+conversation this short each copy is a millisecond either way. The whole-copy arm never reached a second save (its
+turn 2 failed on Australia's card, (d)'s field read below), so no A/B figure was taken.
+
+**Field read 2026-12-04 night — (d) still ends a worker on v0.3.329, and the clause names the pool.** The 27B split
+this laptop (layers 0-21 + 63-64) / Australia `aa3d1e66` (21-63; RTX 3060 12 GB, native, v0.3.329), a growing
+conversation (`~/swarmllm-gate/conv367_1204/`, 64 tokens a turn, greedy, the other peers excluded): 3 of 3
+conversations failed on a later turn's PROMPT pass on Australia (turns 2, 2 and 5; 125-400 prompt tokens) —
+`q35_deltanet: DriverError(CUDA_ERROR_OUT_OF_MEMORY)` after (3a)'s ask-again and (3b)'s rerun, with the clause
+**`the card then: 69 MB free of 11902 MB; this worker's caches 0 MB, its graphs 0 MB, its pool keeping 1310 MB to
+hand out again`** (135 MB free at the third). The worker ended (fatal), the request answered 503 (no standby, the
+others excluded), and the next conversation's first turn took 50.7 s against 15.4 (the part reloading). Six single
+asks an hour earlier, each a first turn, all ran (7.6-11.3 tok/s). So on a native card the field's failure is the
+pool's idle memory — 19x what the driver had free — sitting in pieces the trim cannot give back (blocks beside live
+buffers) and the forward cannot use: the regrowth mechanism traced above under WSL2, where it is only slow, here an
+error. **Next** (design, not a patch): one forward's transients from memory that cannot fragment — llama.cpp's
+`ggml_cuda_pool_vmm` (a bump allocator over one reserved virtual range, `cuMemMap` in granules, never unmapped while
+serving) or PyTorch's `expandable_segments` (segments grown by mapping more pages onto one virtual range, so a freed
+tail is reusable at any size); #543's design (graphs without allocation nodes) wants the same pool. Verify on the
+field's shape only (a native card; WSL2 lends host memory instead of failing): the same conversation through
+Australia after a release carrying it, the clause's pool figure and the turn count to the first failure.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
@@ -7273,6 +7295,16 @@ tok/s above. If Australia still refuses, the 16-19 MB read is low and the state 
 forced route — Australia held 55 layers):** it STILL refuses, at 32 live rows: "339 MB of KV cache already in use,
 budget 346 MB, this step asked 43 MB more"; the hold then sent the run to the n-gram loop (no pace line yet). So the
 load-time room does not cover a 55-layer part there either, and the next number to move is the state count, as above.
+**Field read 2026-12-04 night (both ends on the released v0.3.329; rig `~/swarmllm-gate/split27p_1204/`, defaults,
+six asks):** Australia had given back parts 5-9 and 30-31, so the NATURAL route is now this node 0-21 + 63-64 (the
+output head) and Australia 21-63 — a chain that starts and finishes here, which keeps the 300 ms line and does not flow.
+No flow ran, so nothing was refused for room and the pace choice was never asked; all six replies took the n-gram loop
+at **7.6-11.3 tok/s** (first token 1.2-2.6 s warm). The far-end flow this item's residual is about needs the forced
+route `here 0-4 / AU 5-31`, which would now make a tester's computer fetch ~3.5 GB of parts for a diagnostic — not
+done. **Why the far card runs dry — answered the same night** (#367 (d)'s field read, a conversation through the
+same route): Australia's 27B part ran out on a prompt pass with 69 MB free at the driver while its worker's pool kept
+1,310 MB idle in pieces it could not use — fragmentation, not the flow's rows or states. The far-end flow's own refusal
+(the pace choice's field check) is still to be read when a natural route ends on a far card again.
 **What the 43 MB is (read 12-03 from the code, `layers/mod.rs` `bytes_a_flowing_forward_may_add`, `qwen35.rs`
 `FlowRows::advance_to`):** a flowing forward claims the walk's new PAIR (the anchor and the state before it, two
 states) less what only the last forward's rollback copy (`SsmState::flow_begun`) holds — two states after a walk that
