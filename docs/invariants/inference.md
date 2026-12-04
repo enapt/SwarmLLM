@@ -6040,10 +6040,23 @@ would widen the whole history), a processor that widens f16 in hardware (F16C on
 `widens_half_in_hardware`; a pre-2013 x86 keeps f32), and `SWARMLLM_KV_F16_PROCESSOR` not `0`. MLA keeps f32.
 
 **How the kernels read it.** `attn_rows::chunk_partials_of` takes a group's keys and values as the cache stores them
-(`attn_rows::Plane::{F32, F16}`, from `decode_attn::kv_planes`); for the half cache, `chunk_partials_half` widens the
-CHUNK's rows `c0..c1` of K and V into a per-thread f32 scratch (`half`'s `convert_to_f32_slice` — F16C
-`vcvtph2ps`, ARM `fcvtl`) and runs `chunk_partials_at` — the f32 arithmetic, unchanged, over keys held from `first =
-c0`. Every row of every forward reads the same widened values, so #179's bit-identity holds per storage type:
+(`attn_rows::Plane::{F32, F16}`, from `decode_attn::kv_planes`). For the half cache the kernels read the halves
+themselves (#547, 2026-12-04): every kernel is generic over `attn_rows::CacheElem` (f32 or `half::f16`), which widens a
+vector where it is loaded — F16C `vcvtph2ps` on x86-64-v3 and native builds, NEON `fcvtl` on 64-bit ARM (which also
+got a NEON score kernel, `neon::qk`, keeping `portable::dot`'s lane tree with two `faddp`) — and while a key tile's
+scores are computed its VALUES are fetched into L2 (`attn_rows::prefetch_l2`) for the value sum, which walks a
+32-key sub-block sixteen lanes at a time: a stride the hardware prefetcher does not follow out of memory (without
+the prefetch the in-register path lost ~15% on Llama-3.2-3B's shape). Widening is exact, so each product and sum is
+the one the f32 kernels make from the widened copy, in the same order
+(`the_kernels_read_halves_as_their_widened_copies_exactly`,
+`a_half_chunk_read_in_registers_is_the_widened_chunk_exactly`, both red under a mutated load). A build
+without the vector kernels (the pre-2013 baseline) and the A/B `SWARMLLM_HALF_ATTN=widen` widen the CHUNK's rows
+`c0..c1` of K and V into a per-thread f32 scratch first, as before #547 (`chunk_partials_widened`, `half`'s
+`convert_to_f32_slice`); `SWARMLLM_ATTN_PREFETCH=0` drops the prefetch. Measured (`attn_bench`, one binary, 16
+threads, 8,192 positions, Ryzen 7 5800H, live node stopped): Qwen2.5-3B's shape 10.8-13.0 ms against the scratch's
+12.7-13.5, Qwen2.5-7B's 15.3-15.4 against 17.1-18.6, Llama-3.2-3B's level (the machine's spread is wider than any
+gap); FUTURE_WORK #547 keeps the residual. Every row of every forward reads the same widened values, so #179's
+bit-identity holds per storage type:
 `decode_attn::tests::the_half_cache_reads_as_its_widened_values_bit_for_bit` (a decode step and a prompt chunk,
 one chunk and several, keys starting past 0, sinks and a softcap) — the half cache changes what is stored, never
 the arithmetic. The matmul fallback widens the whole history first (`standard_attention`), never on a default path.

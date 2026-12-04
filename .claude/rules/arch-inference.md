@@ -111,7 +111,7 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## Card and processor keep the KV cache as f16 — `layers::kv_storage` is the one answer
 
-**`layers::kv_storage`** (`KvAttention` REQUIRED) says how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); every forward writes via `layers::append_to_cache`. The processor's kernels widen a chunk at a time (`attn_rows::chunk_partials_of`, #174). A/B `SWARMLLM_KV_F16=0`, `SWARMLLM_KV_F16_PROCESSOR=0`.
+**`layers::kv_storage`** (`KvAttention` REQUIRED) says how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); every forward writes via `layers::append_to_cache`. The processor's kernels read halves in registers (`attn_rows::chunk_partials_of`, #547). A/B `SWARMLLM_KV_F16=0`, `SWARMLLM_KV_F16_PROCESSOR=0`, `SWARMLLM_HALF_ATTN=widen`.
 
 → `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16"
 
@@ -301,7 +301,7 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 → `docs/invariants/inference.md` § "Qwen 3.5's prompt is saved short of its end, and restored whole"
 
-## Single-source-of-truth helpers — Inference kernels, caches and the tokenizer
+## Single-source-of-truth helpers
 
 Each names the ONE place a decision is made (`.claude/rules/architecture.md` § "One invariant, N paths"). Read the topic file before changing one.
 
