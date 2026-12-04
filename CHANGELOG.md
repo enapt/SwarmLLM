@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.3.328-alpha] — 2026-12-04
+
+**The small guessing model now helps chats and long documents, not only fresh questions.** 0.3.327 let a model run
+whole on one computer guess ahead with a small model of its own family. Three things held it back, each fixed and
+measured with the old behaviour kept as a switch:
+
+- **A short reply over a long document is no longer slowed down.** The small model read the whole conversation before
+  its first guess — about 14 s for a 5,000-token document on a processor — so a short summary of a long document got
+  slower than with no small model at all (69 → 305 ms a word-piece on a Ryzen 7 5800H with Qwen2.5-3B). It now
+  guesses from the conversation's own text until the reply has run long enough to pay for that read, then reads:
+  the summary is back to 69 ms, a long rewrite 70 → 53, and code from a short question keeps its gain
+  (`SWARMLLM_SIBLING_START=at-once` keeps the old behaviour).
+- **It keeps a chat's history between replies.** A chat app sends the whole conversation again with every message;
+  the big model reads only what is new, but the small one read all of it again — 1.3 s, then 2.4 s, on the second and
+  third turn of a short story. It now keeps what the new message shares with the last one, as llama.cpp's server does:
+  those reads are 41 and 33 word-pieces (`SWARMLLM_SIBLING_KEEPS=0`).
+- **It steps aside where the conversation's own text guesses faster.** When a reply quotes what is already in the
+  chat — tests for the code just written, the same file with type hints — copying from the conversation costs
+  nothing, and the small model was taking those turns at a third of a step a guess: a chat's second turn ran at 36-38
+  ms a word-piece against 24-25 without it. Each turn now goes to whichever writes faster, priced by what its guesses
+  really cost (`SWARMLLM_SIBLING_ROUNDS=acceptance`, `SWARMLLM_SIBLING_RENT=step`).
+
+On the processor every turn of those chats now writes as fast as without the small model, and code from a short
+question keeps its 1.2-1.4x.
+On an RTX 3070 laptop card with Qwen2.5-Coder-7B and its 0.5B sibling, code from a short question runs at 9.7 ms a
+word-piece against 16.3 without it, and every chat turn is faster too (the second 10.1 against 14-17).
+
+**An 8 GB graphics card running a 7B now has room for its small guessing model at the default context.** The small
+model had to leave one conversation of the whole 8,192-token context free beside it, which an 8 GB card running
+Qwen2.5-Coder-7B could not do once other programs held some of the card. It now lends its room: it leaves what the
+conversations hold or half the context, whichever is more, and gives its room back the moment a conversation needs
+it — a prompt that would be refused for room, or a reply growing past what it reserved — attaching again on the next
+reply it fits beside. Measured on an RTX 3070 laptop card partly held by other programs: it attaches where it was
+refused, code 1.66-2.01x faster and a long file rewrite 1.41x, and every reply finished
+(`SWARMLLM_SIBLING_LENDS=0`).
+
+**A graphics card keeps far fewer step recordings.** A layer group kept its own recording (CUDA graph) for every step
+shape it met, so a long reply on a 7B gathered ~460 of them — enough to reach the ceiling where the card refuses to
+record more. A group now keeps one list for every shape and updates the matching recording in place, as llama.cpp
+does: on an RTX 3070 laptop card with Qwen2.5-Coder-7B, 462 recordings → 53, 182 MB of the card's memory back, the
+time to record and launch a step 10.1 → 4.2 ms, the ceiling never reached, decode speed level
+(`SWARMLLM_GRAPH_EXECS=per-shape`).
+
+**A 27B Qwen 3.5-family split fits a tighter card at its far end.** A computer running the far half of a flowing split
+held two copies of each recurrent layer's state while it moved on to the next; it now frees each old state as it makes
+the new one, so the far card needs less room for the same split (`SWARMLLM_FLOW_ROLLBACK=before-walk`; #530).
+
+**A computer without a graphics card holds twice the conversation in the same memory.** A processor kept its memory of
+what a conversation has read (the KV cache) at full 4-byte precision, twice what llama.cpp keeps; it now keeps it at
+half width, as llama.cpp does and as graphics cards here already did, and widens each piece as it reads it, so the
+arithmetic is unchanged. On a Ryzen 7 5800H with Qwen2.5-3B a 4,000-token conversation holds 153 MB instead of 306 and
+an 8,000-token one 297 MB instead of 593, so a processor computer admits longer prompts and more conversations.
+Replies are written as fast as before, and they stay as they were: across eight model families, four came out word for
+word the same and the other four as close to llama.cpp's own choices as before (`SWARMLLM_KV_F16_PROCESSOR=0` keeps
+the old cache; #174).
+
 ## [0.3.327-alpha] — 2026-12-03
 
 **A model run whole on one computer now guesses ahead with a small model of its own family — replies 1.4-2x faster
