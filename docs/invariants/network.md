@@ -5658,6 +5658,38 @@ From the rules file (moved 2026-11-29):
 
 Every node drops a `ShardAnnounce` past **`swarmllm_types::MAX_SHARDS_PER_ANNOUNCE`** (512) unread, so a sender never sends one: **`network::manager::commands::pieces_if_too_long`** (asked by the gossip publish and the direct send, never at call sites) cuts it with **`ShardAnnounce::into_pieces`**, each model's parts, tags and flags in ONE piece. No wire change; never raise the bound. **Every list in it is bounded by ONE predicate on both sides** — `ShardAnnounce::fits_one_message`: parts, `origin_checked_models` AND `complete_for_models`; a new list joins it.
 
+
+## A peer says how its model workers ended (2026-12-05, #551)
+
+**What it replaced.** Nothing: a peer's model worker ending was invisible from every other computer. A coordinator saw
+only the symptom — a request that failed or a reply that took a reload's time — and `resident` going empty, then
+coming back with another card split. On 2026-12-05 Australia's RTX 3060 (`aa3d1e66`, 0.3.331) dropped its 14B within
+35 s of a conversation's first reply and loaded it three more times in three turns (32, 28, 40 card layers; 37
+before), and no field said whether it was stopped (idle, room, replaced) or died (crash, the system's out-of-memory
+killer, the card out of memory); on 12-04 a newcomer's request died on another peer's cold load the same way.
+
+**The rule.** A node publishes its last `MOST_WORKER_ENDS` (8) worker ends in its capability
+(`NodeCapability::worker_ends`: `model_id`, `at`, `ran_secs`, `how`), oldest first. Each is recorded at the pool's one
+epilogue, `ModelProcessPool::after_worker_gone_charge`, which every way out passes through (`unload_model`,
+`evict_worker_where`, `evict_this_worker`, the reap); the way out is typed (`WorkerGone`), so a new one names its kind
+where it is written, never by a phrase matched later. The kind is coarse on purpose — `stopped` / `exited` / `fatal` /
+`lost_contact`, `unknown` for one a newer build names (`#[serde(other)]`): no exit codes, which differ on Windows,
+macOS and Linux. **Shown, never planned by**: `/api/admin/peers`' `worker_ends`.
+
+**What a change must keep.** Additive: `#[serde(default)]`, omitted when empty, no feature bit (gossip is JSON and an
+older node reads past it). The list is the other computer's, so the reader bounds it at the door —
+`capability_as_kept` calls `keep_worker_ends_bounded` (the newest 8, none with a model id over 256 bytes) — before any
+reader sees it (`architecture.md` § "A size the other computer chose…"). The `at` stamp is the peer's clock and is
+display only. A new end republishes the capability (`capability_news` compares whole capabilities); ends are rare, and
+an entry never changes once written, so it adds no churn. Tests:
+`worker_ends_decode_on_either_release_and_a_reader_keeps_them_bounded` (types),
+`each_worker_end_is_kept_with_its_kind_the_last_eight_only`, `a_peers_worker_ends_are_kept_bounded_at_the_door` — both
+fail with their line removed (checked 2026-12-05).
+
+**Prior art.** Kubernetes keeps each container's `lastState.terminated` (`reason`: `OOMKilled` / `Error` /
+`Completed`, `exitCode`, `finishedAt`) on the pod status every reader sees; Petals servers publish their state on their
+DHT record. Taken: a typed reason, when, how long it ran, on the record peers already read. Not taken: the exit code.
+
 ## A peer's parts are read from its parts lists, never its capability (2026-11-18, #91 (2j))
 
 **What it replaced.** A capability carried its node's whole parts list beside the `ShardAnnounce` that already carried

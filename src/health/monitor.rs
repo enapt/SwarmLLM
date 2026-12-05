@@ -1728,6 +1728,9 @@ impl HealthMonitor {
             // node serve the model recently", which cannot say how much of it
             // is resident. See `NodeCapability::resident_layers`.
             resident_layers: self.shared_state.model_process_pool.resident_model_layers(),
+            // How its last model workers ended (#551): stopped here, or died —
+            // what no other computer could see. See `NodeCapability::worker_ends`.
+            worker_ends: self.shared_state.model_process_pool.recent_worker_ends(),
             // How long a conversation we serve, so a coordinator can skip us
             // for a prompt we would refuse instead of finding out minutes into
             // its prompt pass. See `NodeCapability::context_ceiling_tokens`.
@@ -3592,6 +3595,7 @@ pub(crate) mod tests {
             storage: None,
             models_served: None,
             resident_layers: Vec::new(),
+            worker_ends: Vec::new(),
             context_ceiling_tokens: Some(8192),
             model_load_ms_per_gib: Some(900),
             model_memory_ceiling_mb: Some(24_000),

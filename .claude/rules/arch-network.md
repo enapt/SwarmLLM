@@ -469,5 +469,6 @@ Each names the ONE place a decision is made; a second implementation is this cod
 - `model::manifest::is_backup_artifact_id`: copied-folder backup ids.
 - `pool::types::member_is_online`: pool liveness, never `PoolMembership::online`.
 - `ModelManifest::context_length`: declared context, outside `manifest_hash`.
+- `NodeCapability::keep_worker_ends_bounded` (in `capability_as_kept`): a peer's worker ends, shown, never planned by (#551).
 
 → `docs/invariants/network.md` § "Single-source-of-truth helpers — Network protocol, peers and the model registry"

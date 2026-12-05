@@ -4052,6 +4052,71 @@ impl CardBeside {
     }
 }
 
+/// How a worker left the pool: the words its log line says, and the kind
+/// this node publishes (`NodeCapability::worker_ends`, #551). Typed, so a new
+/// way to end a worker names its kind where it is written, never by a phrase
+/// matched later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerGone {
+    /// This node stopped it (`unload_model`): idle, for room, replaced.
+    Stopped,
+    /// Its process was found exited (the reap, `retire_dead_worker`).
+    ExitedUnexpectedly,
+    /// Its reader saw the connection close.
+    ClosedItsConnection,
+    /// A message to it could not be sent.
+    IpcSendFailed,
+    /// It reported an error it cannot go on from (`classify_worker_error`'s
+    /// fatal arm — the card out of memory, most often).
+    FatalError,
+}
+
+impl WorkerGone {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::ExitedUnexpectedly => "exited unexpectedly",
+            Self::ClosedItsConnection => "closed its connection",
+            Self::IpcSendFailed => "IPC send failed",
+            Self::FatalError => "fatal error",
+        }
+    }
+
+    fn kind(self) -> swarmllm_types::WorkerEndKind {
+        use swarmllm_types::WorkerEndKind as K;
+        match self {
+            Self::Stopped => K::Stopped,
+            Self::ExitedUnexpectedly => K::Exited,
+            Self::ClosedItsConnection | Self::IpcSendFailed => K::LostContact,
+            Self::FatalError => K::Fatal,
+        }
+    }
+}
+
+/// The last [`swarmllm_types::MOST_WORKER_ENDS`] worker ends, newest last
+/// (`ModelProcessPool::worker_ends`, #551).
+#[derive(Debug, Default)]
+struct WorkerEnds(parking_lot::Mutex<std::collections::VecDeque<swarmllm_types::WorkerEnd>>);
+
+impl WorkerEnds {
+    fn note(&self, model_id: &ModelId, how: WorkerGone, ran_secs: u64, at: i64) {
+        let mut ends = self.0.lock();
+        while ends.len() >= swarmllm_types::MOST_WORKER_ENDS {
+            ends.pop_front();
+        }
+        ends.push_back(swarmllm_types::WorkerEnd {
+            model_id: model_id.0.clone(),
+            at,
+            ran_secs,
+            how: how.kind(),
+        });
+    }
+
+    fn recent(&self) -> Vec<swarmllm_types::WorkerEnd> {
+        self.0.lock().iter().cloned().collect()
+    }
+}
+
 /// What a departing worker owed, read off its handle before it is dropped.
 ///
 /// Exists because `unload_model` waits for the subprocess to exit — which
@@ -4064,6 +4129,8 @@ struct DepartedWorker {
     host_share_mb: u64,
     /// `WorkerHandle::asked_to_load`: whether it may hold the share it was charged.
     asked_to_load: bool,
+    /// How long the worker ran, seconds — published with its end (#551).
+    ran_secs: u64,
 }
 
 impl From<&WorkerHandle> for DepartedWorker {
@@ -4084,6 +4151,7 @@ impl From<&WorkerHandle> for DepartedWorker {
             charged_against_ram: h.charged_against_ram,
             host_share_mb: h.host_share_mb.load(Ordering::Acquire),
             asked_to_load: h.asked_to_load.load(Ordering::Acquire),
+            ran_secs: h.spawned_at.elapsed().as_secs(),
         }
     }
 }
@@ -5478,6 +5546,9 @@ pub struct ModelProcessPool {
     /// is weighed again as it stands ([`CpuPins`], field report 2026-10-31 —
     /// the model that ran out was the card's only tenant).
     cpu_pins: CpuPins,
+    /// How the last workers ended, newest last (#551) — written only by
+    /// `after_worker_gone_charge`, read by `recent_worker_ends`.
+    worker_ends: WorkerEnds,
     /// GPU memory budget in MB, 0 = unset (no admission control).
     ///
     /// The LAST reading of the effective `resources` budget — re-read at every
@@ -5856,6 +5927,7 @@ impl ModelProcessPool {
             active_shard_windows: DashMap::new(),
             gpu_layers: std::sync::atomic::AtomicI32::new(-1),
             cpu_pins: CpuPins::default(),
+            worker_ends: WorkerEnds::default(),
             vram_budget_mb: std::sync::atomic::AtomicU64::new(0),
             vram_budget_source: std::sync::RwLock::new(None),
             vram_ceiling_source: std::sync::OnceLock::new(),
@@ -8138,7 +8210,7 @@ impl ModelProcessPool {
                 "superseded by a retry of the same request".into(),
             );
         }
-        self.evict_this_worker(model_id, handle, "closed its connection");
+        self.evict_this_worker(model_id, handle, WorkerGone::ClosedItsConnection);
         SwarmError::ServiceUnavailable(format!("worker closed connection {during}"))
     }
 
@@ -10645,6 +10717,12 @@ impl ModelProcessPool {
         cost_curve_of(&base, estimate)
     }
 
+    /// How this node's last model workers ended, oldest first, for its
+    /// capability (`NodeCapability::worker_ends`, #551).
+    pub fn recent_worker_ends(&self) -> Vec<swarmllm_types::WorkerEnd> {
+        self.worker_ends.recent()
+    }
+
     /// Layers of each loaded model this node currently holds in memory.
     ///
     /// Gossiped as `NodeCapability::resident_layers` so a peer pricing our
@@ -12097,7 +12175,7 @@ impl ModelProcessPool {
             let mut writer = handle.writer.lock().await;
             if let Err(e) = send_daemon(&mut *writer, &DaemonMsg::AdmitPrompt(admit), &[]).await {
                 drop(writer);
-                self.evict_this_worker(&model_id, &handle, "IPC send failed");
+                self.evict_this_worker(&model_id, &handle, WorkerGone::IpcSendFailed);
                 tracing::warn!(model = %model_id, error = %e, "Worker send failed — evicting dead worker");
                 guard.disarm();
                 return Err(SwarmError::ServiceUnavailable(format!(
@@ -12246,7 +12324,7 @@ impl ModelProcessPool {
         &self,
         model_id: &ModelId,
         pred: impl Fn(&Arc<WorkerHandle>) -> bool,
-        how: &str,
+        how: WorkerGone,
     ) -> bool {
         let Some((_, handle)) = self.workers.remove_if(model_id, |_, cur| pred(cur)) else {
             return false;
@@ -12256,7 +12334,7 @@ impl ModelProcessPool {
     }
 
     /// Evict the worker the caller was talking to, and only that one.
-    fn evict_this_worker(&self, model_id: &ModelId, handle: &Arc<WorkerHandle>, how: &str) {
+    fn evict_this_worker(&self, model_id: &ModelId, handle: &Arc<WorkerHandle>, how: WorkerGone) {
         self.evict_worker_where(model_id, |cur| Arc::ptr_eq(cur, handle), how);
     }
 
@@ -12266,7 +12344,7 @@ impl ModelProcessPool {
         self.evict_worker_where(
             model_id,
             |h| h.dead.load(Ordering::Acquire),
-            "exited unexpectedly",
+            WorkerGone::ExitedUnexpectedly,
         )
     }
 
@@ -14324,7 +14402,7 @@ impl ModelProcessPool {
                 send_daemon(&mut *writer, &DaemonMsg::Forward(ipc_fwd), &payload_buf).await
             {
                 drop(writer);
-                self.evict_this_worker(&model_id, &handle, "IPC send failed");
+                self.evict_this_worker(&model_id, &handle, WorkerGone::IpcSendFailed);
                 tracing::warn!(model = %model_id, error = %e, "Worker send failed — evicting dead worker");
                 // The worker never received the request; nothing to cancel.
                 guard.disarm();
@@ -14463,7 +14541,7 @@ impl ModelProcessPool {
             let mut writer = handle.writer.lock().await;
             if let Err(e) = send_daemon(&mut *writer, &DaemonMsg::Draft(d), &[]).await {
                 drop(writer);
-                self.evict_this_worker(&model_id, &handle, "IPC send failed");
+                self.evict_this_worker(&model_id, &handle, WorkerGone::IpcSendFailed);
                 guard.disarm();
                 return Err(SwarmError::ServiceUnavailable(format!("send Draft: {e}")));
             }
@@ -14570,7 +14648,7 @@ impl ModelProcessPool {
             let mut writer = handle.writer.lock().await;
             if let Err(e) = send_daemon(&mut *writer, &DaemonMsg::HeadGuess(g), &[]).await {
                 drop(writer);
-                self.evict_this_worker(&model_id, &handle, "IPC send failed");
+                self.evict_this_worker(&model_id, &handle, WorkerGone::IpcSendFailed);
                 guard.disarm();
                 return Err(SwarmError::ServiceUnavailable(format!(
                     "send HeadGuess: {e}"
@@ -14654,7 +14732,7 @@ impl ModelProcessPool {
             let mut writer = handle.writer.lock().await;
             if let Err(e) = send_daemon(&mut *writer, &DaemonMsg::BlockDraft(d), rows).await {
                 drop(writer);
-                self.evict_this_worker(&model_id, &handle, "IPC send failed");
+                self.evict_this_worker(&model_id, &handle, WorkerGone::IpcSendFailed);
                 guard.disarm();
                 return Err(SwarmError::ServiceUnavailable(format!(
                     "send BlockDraft: {e}"
@@ -14906,7 +14984,7 @@ impl ModelProcessPool {
             .await
             {
                 drop(writer);
-                self.evict_this_worker(&model_id, &handle, "IPC send failed");
+                self.evict_this_worker(&model_id, &handle, WorkerGone::IpcSendFailed);
                 tracing::warn!(model = %model_id, error = %e, "Worker send failed — evicting dead worker");
                 return Err(SwarmError::ServiceUnavailable(format!(
                     "send BatchForward: {e}"
@@ -15207,7 +15285,7 @@ impl ModelProcessPool {
             let mut writer = handle.writer.lock().await;
             if let Err(e) = send_daemon(&mut *writer, &DaemonMsg::Generate(gen), &[]).await {
                 drop(writer);
-                self.evict_this_worker(model_id, &handle, "IPC send failed");
+                self.evict_this_worker(model_id, &handle, WorkerGone::IpcSendFailed);
                 tracing::warn!(model = %model_id, error = %e, "Worker send failed — evicting dead worker");
                 // The worker never received the request; nothing to cancel.
                 guard.disarm();
@@ -15424,7 +15502,7 @@ impl ModelProcessPool {
             let ran_for = self.workers.get(model_id).map(|h| h.spawned_at.elapsed());
             // No handle in scope here, so this evicts whatever is under the key
             // — the behaviour it has always had. The release is the new part.
-            self.evict_worker_where(model_id, |_| true, "fatal error");
+            self.evict_worker_where(model_id, |_| true, WorkerGone::FatalError);
             tracing::warn!(
                 model = %model_id,
                 error = %message,
@@ -15950,7 +16028,7 @@ impl ModelProcessPool {
                     CardMemoryBack::Unread => {}
                 }
             }
-            self.after_worker_gone_charge(model_id, departed, "stopped");
+            self.after_worker_gone_charge(model_id, departed, WorkerGone::Stopped);
         }
     }
 
@@ -16033,14 +16111,19 @@ impl ModelProcessPool {
     /// prevent, reachable by a route that fix never covered. A crash frees the
     /// card exactly as a graceful unload does; the pin's own clearing condition
     /// ("GPU memory freed") does not care which happened.
-    fn after_worker_gone(&self, model_id: &ModelId, handle: &WorkerHandle, how: &str) {
+    fn after_worker_gone(&self, model_id: &ModelId, handle: &WorkerHandle, how: WorkerGone) {
         self.after_worker_gone_charge(model_id, DepartedWorker::from(handle), how);
     }
 
     /// As [`Self::after_worker_gone`], for a caller whose handle is already
     /// gone — `unload_model` waits for the process to exit, which outlives the
     /// handle, and the figures have to be read before the drop.
-    fn after_worker_gone_charge(&self, model_id: &ModelId, departed: DepartedWorker, how: &str) {
+    fn after_worker_gone_charge(
+        &self,
+        model_id: &ModelId,
+        departed: DepartedWorker,
+        how: WorkerGone,
+    ) {
         let DepartedWorker {
             freed_gpu_memory,
             charged_mb,
@@ -16048,7 +16131,10 @@ impl ModelProcessPool {
             host_share_mb,
             // Whether to WAIT for the card; the charge is released either way.
             asked_to_load: _,
+            ran_secs,
         } = departed;
+        self.worker_ends
+            .note(model_id, how, ran_secs, chrono::Utc::now().timestamp());
         // Exactly what THIS worker was charged, not the model's whole entry: a
         // replacement can already have been admitted under the same key while
         // this one was dying, and it must keep its own charge.
@@ -16069,7 +16155,8 @@ impl ModelProcessPool {
         tracing::info!(
             model_id = %model_id,
             device = if freed_gpu_memory { "gpu" } else { "cpu" },
-            how,
+            how = how.words(),
+            ran_secs,
             "Model worker stopped and its memory budget released"
         );
 
@@ -22739,7 +22826,7 @@ mod tests {
             "both charges stand while both exist"
         );
 
-        p.evict_this_worker(&m, &dead, "test");
+        p.evict_this_worker(&m, &dead, WorkerGone::Stopped);
 
         assert_eq!(
             p.ram_committed_mb(),
@@ -22927,7 +23014,7 @@ mod tests {
         let other = ModelId("in-ram".into());
         assert!(p.admit_to_cpu(&other, 5000, Requester::Swarm));
 
-        p.evict_this_worker(&m, &h, "test");
+        p.evict_this_worker(&m, &h, WorkerGone::Stopped);
 
         assert_eq!(p.vram_committed_mb(), 0, "the card's charge comes back");
         assert_eq!(
@@ -22999,7 +23086,7 @@ mod tests {
         p.workers.insert(m.clone(), live.clone());
         assert!(p.admit_to_cpu(&m, 3000, Requester::Swarm));
 
-        p.evict_this_worker(&m, &stale, "IPC send failed");
+        p.evict_this_worker(&m, &stale, WorkerGone::IpcSendFailed);
 
         assert!(
             p.workers.get(&m).is_some(),
@@ -25851,7 +25938,7 @@ mod admission_tests {
         );
 
         // A departure gives back both shares.
-        p.after_worker_gone_charge(&m, DepartedWorker::from(&*h), "test");
+        p.after_worker_gone_charge(&m, DepartedWorker::from(&*h), WorkerGone::Stopped);
         assert_eq!(p.ram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
         assert_eq!(p.vram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
     }
@@ -26094,7 +26181,7 @@ mod admission_tests {
         add_reserved(&p.vram_reserved_mb, &m, card_mb);
         assert_eq!(card_mb, share);
         assert!(p.vram_committed_mb() <= 6_600, "{}", p.vram_committed_mb());
-        p.after_worker_gone_charge(&m, DepartedWorker::from(&h), "test");
+        p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
         assert_eq!(p.vram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
         assert_eq!(p.ram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
 
@@ -26119,7 +26206,7 @@ mod admission_tests {
             assert_eq!(placement_told(&mut worker_end).await, None);
             assert_eq!(p.vram_reserved_mb.get(&m).map(|v| *v), Some(charged.0));
             assert_eq!(p.ram_reserved_mb.get(&m).map(|v| *v), Some(charged.1));
-            p.after_worker_gone_charge(&m, DepartedWorker::from(&h), "test");
+            p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
         }
     }
 
@@ -26182,7 +26269,7 @@ mod admission_tests {
                 noted,
                 "{left} MB left for a {per_layer} MB layer, plan noted: {noted}"
             );
-            p.after_worker_gone_charge(&m, DepartedWorker::from(&h), "test");
+            p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
         }
 
         // A plan with one range here, an old plan, and a spawn of a range the
@@ -26622,7 +26709,7 @@ mod admission_tests {
             "{at_full_context} at 8,192 tokens vs {on_card} at 4,096"
         );
 
-        p.after_worker_gone_charge(&m, DepartedWorker::from(&h), "test");
+        p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
         assert_eq!(p.vram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
         assert_eq!(p.ram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
     }
@@ -26655,7 +26742,7 @@ mod admission_tests {
                 0,
                 "{name}"
             );
-            p.after_worker_gone_charge(&m, DepartedWorker::from(&h), "test");
+            p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
         }
     }
 
@@ -26680,7 +26767,7 @@ mod admission_tests {
             p.workers.insert(m.clone(), h.clone());
             assert_eq!(p.others_on_card_when_placed_mb(&m), expected, "{name}");
             p.workers.remove(&m);
-            p.after_worker_gone_charge(&m, DepartedWorker::from(&*h), "test");
+            p.after_worker_gone_charge(&m, DepartedWorker::from(&*h), WorkerGone::Stopped);
         }
     }
 
@@ -26788,10 +26875,12 @@ mod admission_tests {
             ),
             KvCharge::Conversation(512)
         );
-        p.after_worker_gone_charge(&m, DepartedWorker::from(&h), "test");
-        typical
-            .0
-            .after_worker_gone_charge(&typical.1, DepartedWorker::from(&typical.2), "test");
+        p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
+        typical.0.after_worker_gone_charge(
+            &typical.1,
+            DepartedWorker::from(&typical.2),
+            WorkerGone::Stopped,
+        );
     }
 
     /// The room a long prompt asks for is a whole number of typical
@@ -27306,6 +27395,58 @@ mod admission_tests {
         assert_eq!(SpawnCharge::decided(true, 0, 3_000).host_share_mb, 0);
     }
 
+    /// #551: every way a worker leaves is published with its kind — this
+    /// node stopped it, it exited, it reported a fatal error, or contact was
+    /// lost — and how long it ran, newest last, the last eight only.
+    #[test]
+    fn each_worker_end_is_kept_with_its_kind_the_last_eight_only() {
+        let p = pool();
+        let gone = |model: &str, how: WorkerGone, ran_secs: u64| {
+            p.after_worker_gone_charge(
+                &ModelId(model.into()),
+                DepartedWorker {
+                    freed_gpu_memory: false,
+                    charged_mb: 0,
+                    charged_against_ram: true,
+                    host_share_mb: 0,
+                    asked_to_load: true,
+                    ran_secs,
+                },
+                how,
+            )
+        };
+        gone("qwen2.5-14b", WorkerGone::Stopped, 300);
+        gone("qwen2.5-14b", WorkerGone::FatalError, 41);
+        gone("llama-70b", WorkerGone::ExitedUnexpectedly, 7);
+        gone("llama-70b", WorkerGone::IpcSendFailed, 2);
+        let ends = p.recent_worker_ends();
+        use swarmllm_types::WorkerEndKind as K;
+        let read: Vec<_> = ends
+            .iter()
+            .map(|e| (e.model_id.as_str(), e.how, e.ran_secs))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("qwen2.5-14b", K::Stopped, 300),
+                ("qwen2.5-14b", K::Fatal, 41),
+                ("llama-70b", K::Exited, 7),
+                ("llama-70b", K::LostContact, 2),
+            ]
+        );
+        for i in 0..10 {
+            gone(&format!("m{i}"), WorkerGone::ClosedItsConnection, i);
+        }
+        let ends = p.recent_worker_ends();
+        assert_eq!(ends.len(), swarmllm_types::MOST_WORKER_ENDS);
+        assert_eq!(
+            ends.first().unwrap().model_id,
+            "m2",
+            "the oldest went first"
+        );
+        assert_eq!(ends.last().unwrap().model_id, "m9");
+    }
+
     /// A departing split gives BOTH charges back (#264): its card share to
     /// the card's budget and its processor share to the machine's.
     #[test]
@@ -27322,8 +27463,9 @@ mod admission_tests {
                 charged_against_ram: false,
                 host_share_mb: 3_000,
                 asked_to_load: true,
+                ran_secs: 0,
             },
-            "test",
+            WorkerGone::Stopped,
         );
         assert_eq!(p.vram_committed_mb(), 0);
         assert_eq!(
@@ -28221,6 +28363,7 @@ mod admission_tests {
             charged_against_ram: false,
             host_share_mb: 1_200,
             asked_to_load: true,
+            ran_secs: 0,
         };
         assert_eq!(card.card_mb_it_frees(), 4_300);
         let machine = DepartedWorker {
@@ -28229,6 +28372,7 @@ mod admission_tests {
             charged_against_ram: true,
             host_share_mb: 0,
             asked_to_load: true,
+            ran_secs: 0,
         };
         assert_eq!(machine.card_mb_it_frees(), 0);
     }

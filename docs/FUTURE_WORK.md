@@ -1720,6 +1720,14 @@ another — BitTorrent's "strict priority" finishes a piece it began before star
 whose prefix sits on one full computer and nowhere else give that prefix back when no other computer has room for
 the rest. Also fixed the same night: `/api/admin/models` called such a holder "complete" (`peers_complete`) — it
 measured against the parts anyone holds; it now counts the manifest's (`listing::with_the_manifests_parts`).
+**Root-cause read (2026-12-05 16:3xZ, code only, no log): UNDETERMINED.** `select_within_budget`'s rotation and the
+`spread_bonus` explain EQUAL counts per model, not the start at part 0: no fetch path anchors there (scoring's rarity
+gives an unheld part 20.0, above parts others hold; contiguity is 1.0 with nothing held; the per-(node, model, part)
+jitter spreads the start), `parts_at_the_ends` gives 0 plus the last one or two (Qwen3.8-27B's extra 0/30/31), prune's
+`room_order` sheds LOW parts first (leaves tails), and withholding is per model, never per part. The ~350 GB of
+non-part bytes (a whole download, or files `shard_file_is_whole` quarantined in place) would end fetching early but
+makes no prefix. **Next observable, from this node**: ask the Mac alone for part 10 of a model it lists 0-9 of — a
+`ShardNotFound` means never fetched, bytes mean on disk and unannounced.
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
@@ -4236,6 +4244,13 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   stayed valid in host RAM and came back at the next pause).
 **Next**: the field's 27B conversation on the tester's RTX 3060 (native Linux, saves on the card) after a release
 carrying both; the never-freed boundary pairs and layouts (112 MB stuck on a nearly full card).
+**Field read on 0.3.331 (2026-12-05 16:15-16:29Z, `~/swarmllm-gate/au367/probe.py`)**: one 16-turn conversation
+routed to Australia's RTX 3060 alone (Qwen2.5-14B Q4_K_M, 48 layers, temperature 0, 320-token replies, prompt
+49 → 5,208 tokens): **16 of 16 answered, none out of memory**, turns 11-17 s from turn 5 on; the card's advertised free
+memory 2,133 → 1,621-1,747 MB over turns 4-16 (read up to 30 s stale) — before .331 this card failed deep in such a
+conversation with 69 MB free and 1,310 MB in the pool (above). Not the field's 27B; a 14B fills the card less.
+Its worker did not stay put early: gone after turn 1's reply, back for turn 2 with 32 card layers, 28 at turn 3, 40
+from turn 4 (37 before turn 1) — whether stopped there or died is invisible from here, hence #551.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
@@ -10198,6 +10213,18 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-05** (#551)
+- #551 — `P2` — **How a peer's model workers ended was invisible from every other computer — CLOSED: built.** On
+  2026-12-05 Australia's 14B worker left its card within 35 s of a conversation's first reply and came back three times
+  with 32, 28 and 40 card layers; on 12-04 a newcomer's request died on another peer's cold load. A node now publishes
+  its last eight worker ends in its capability (`NodeCapability::worker_ends`: model, when, how long it ran, and
+  `stopped` by it / `exited` / `fatal` / `lost_contact`), recorded at the pool's one epilogue
+  (`ModelProcessPool::after_worker_gone_charge`, typed `WorkerGone`), kept bounded at the door
+  (`capability_as_kept` → `keep_worker_ends_bounded`) and shown on `/api/admin/peers` as `worker_ends`. Shown, never
+  planned by. Prior art: Kubernetes' `lastState.terminated` (`reason`, `finishedAt`). Evidence:
+  `docs/invariants/network.md` § "A peer says how its model workers ended". Field check: Australia's next
+  conversation once it runs the release.
 
 **Closed 2026-12-05** (#491)
 - #491 — `P1` — **A model with holes is refilled only by a computer someone asks, and only if it has room — CLOSED:

@@ -48,11 +48,14 @@ pub(crate) fn country_code(region: Option<&str>) -> Option<String> {
 /// not by each reader: the scheduler read a padded or made-up region as a
 /// FAR country (0.2) instead of an unknown one (0.7). Its build stamp is kept
 /// no further ahead than this node's clock allows
-/// (`swarm_use::issued_at_as_kept`, #402).
+/// (`swarm_use::issued_at_as_kept`, #402). Its worker ends are kept bounded
+/// (`NodeCapability::keep_worker_ends_bounded`, #551).
 pub(crate) fn capability_as_kept(
     mut cap: crate::types::NodeCapability,
 ) -> crate::types::NodeCapability {
     cap.region = country_code(cap.region.as_deref());
+    // A list the other computer sized, held to what a reader keeps (#551).
+    cap.keep_worker_ends_bounded();
     cap.issued_at_ms = crate::daemon::state::swarm_use::issued_at_as_kept(
         cap.issued_at_ms,
         u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
@@ -303,6 +306,11 @@ pub fn serialize_peer_to_json(
         "reports_how_served": peer.capability.as_ref().map(|c| {
             crate::types::features::supports(c.features, crate::types::features::HOW_SERVED)
         }),
+        // How its last model workers ended, oldest first, in its own word
+        // (`NodeCapability::worker_ends`, #551): `stopped` by it, or `exited`,
+        // `fatal` (most often its card out of memory) or `lost_contact`; `at`
+        // is its clock's Unix seconds, `ran_secs` how long the worker ran.
+        "worker_ends": peer.capability.as_ref().map(|c| &c.worker_ends),
     });
     if let Some(o) = obj.as_object_mut() {
         // WHY it takes no work, in its own word, beside `can_serve_inference`
@@ -3626,6 +3634,37 @@ mod tests {
             assert_eq!(cap.region.as_deref(), kept, "{sent}");
             assert_eq!(cap.version, "0.3.274-alpha", "nothing else changes");
         }
+    }
+
+    /// A peer's worker ends are kept bounded from the moment they arrive
+    /// (#551): a list the other computer sized is held to the newest
+    /// `MOST_WORKER_ENDS`, and an end naming an over-long model id is dropped.
+    #[test]
+    fn a_peers_worker_ends_are_kept_bounded_at_the_door() {
+        use serde_json::json;
+        let mut ends: Vec<serde_json::Value> = (0..40)
+            .map(|i| json!({"model_id": "m", "at": i, "ran_secs": 1, "how": "fatal"}))
+            .collect();
+        ends.push(json!({
+            "model_id": "x".repeat(crate::types::MOST_WORKER_END_MODEL_ID_BYTES + 1),
+            "at": 1000, "ran_secs": 1, "how": "exited",
+        }));
+        let cap: crate::types::NodeCapability = serde_json::from_value(json!({
+            "node_id": vec![7u8; 32],
+            "ram_total_mb": 0,
+            "ram_available_mb": 0,
+            "disk_available_mb": 0,
+            "bandwidth_mbps": 0.0,
+            "hosted_shards": [],
+            "max_contribution": "Moderate",
+            "uptime_seconds": 0,
+            "version": "0.3.332-alpha",
+            "worker_ends": ends,
+        }))
+        .expect("a capability as a peer sends it");
+        let kept = capability_as_kept(cap);
+        let at: Vec<i64> = kept.worker_ends.iter().map(|e| e.at).collect();
+        assert_eq!(at, (32..40).collect::<Vec<_>>());
     }
 
     /// This computer's own region is read from the LIVE config and as a

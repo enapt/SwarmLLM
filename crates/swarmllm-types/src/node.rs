@@ -940,6 +940,25 @@ pub struct NodeCapability {
     #[serde(default)]
     pub resident_layers: Vec<ResidentModelLayers>,
 
+    /// How this node's last model workers ENDED, oldest first, at most
+    /// [`MOST_WORKER_ENDS`] (#551): which model, when, after how long, and
+    /// whether this node stopped it or it died — exited, a fatal error (most
+    /// often the card out of memory) or lost. Shown, never planned by.
+    ///
+    /// Why: a peer's worker ending under a swarm load was invisible from every
+    /// other computer. On 2026-12-05 a peer's 14B left its card within 35 s of
+    /// answering a conversation's first turn and loaded again for the second
+    /// with a gigabyte less card free (37 → 32 layers on the card), and no
+    /// field said whether it was stopped or crashed; on 12-04 a newcomer's
+    /// request died on another peer's cold load the same way. Kubernetes keeps
+    /// each container's `lastState.terminated` (`reason`, `exitCode`,
+    /// `finishedAt`) on its status for the same need.
+    ///
+    /// `#[serde(default)]` (empty) for an older build; a reader keeps at most
+    /// [`MOST_WORKER_ENDS`] ([`NodeCapability::keep_worker_ends_bounded`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_ends: Vec<WorkerEnd>,
+
     /// The longest conversation this node serves for ANY model, before each
     /// model's own declared limit: its `inference.max_seq_len_override`, or the
     /// shipped default cap when that is unset. What it serves for a given model
@@ -1203,6 +1222,59 @@ impl ModelServed {
 /// is not a node that has said no. See the field's own documentation.
 fn serving_inference_unless_told_otherwise() -> bool {
     true
+}
+
+/// The most worker ends a node publishes, and a reader keeps
+/// ([`NodeCapability::worker_ends`]).
+pub const MOST_WORKER_ENDS: usize = 8;
+
+/// The longest model id a reader keeps in a [`WorkerEnd`] — the bound the
+/// parts lists hold model ids to.
+pub const MOST_WORKER_END_MODEL_ID_BYTES: usize = 256;
+
+/// One model worker's end on the node that ran it
+/// ([`NodeCapability::worker_ends`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WorkerEnd {
+    pub model_id: String,
+    /// When it ended, Unix seconds by that node's clock.
+    pub at: i64,
+    /// How long the worker had run, seconds.
+    pub ran_secs: u64,
+    pub how: WorkerEndKind,
+}
+
+/// How a model worker ended ([`WorkerEnd::how`]).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerEndKind {
+    /// Its node stopped it: idle, to give its memory to another model,
+    /// replaced by a worker of another shape, or by its owner.
+    Stopped,
+    /// Its process exited on its own — a crash, the system's out-of-memory
+    /// killer, or a person closing it.
+    Exited,
+    /// It reported an error it cannot go on from, most often the card out of
+    /// memory; its node ended it.
+    Fatal,
+    /// Its connection closed, or a message to it could not be sent.
+    LostContact,
+    /// A kind a newer build names.
+    #[serde(other)]
+    Unknown,
+}
+
+impl NodeCapability {
+    /// A peer's [`Self::worker_ends`] as a reader keeps them: the newest
+    /// [`MOST_WORKER_ENDS`], and none naming a model id longer than
+    /// [`MOST_WORKER_END_MODEL_ID_BYTES`] — every list here is one the other
+    /// computer sized.
+    pub fn keep_worker_ends_bounded(&mut self) {
+        self.worker_ends
+            .retain(|end| end.model_id.len() <= MOST_WORKER_END_MODEL_ID_BYTES);
+        let over = self.worker_ends.len().saturating_sub(MOST_WORKER_ENDS);
+        self.worker_ends.drain(..over);
+    }
 }
 
 /// How many layers of one model a node has resident. See
@@ -2043,6 +2115,70 @@ mod version_compat_tests {
             cap.memory_for_model_layers_mb("m"),
             2048,
             "the models load in RAM, so the RAM budget is what bounds them"
+        );
+    }
+
+    /// #551 (2026-12-05): a capability from before `worker_ends` decodes with
+    /// none, and ours reads back the same; a kind a newer build names reads as
+    /// `Unknown`, never a failed decode — a capability that fails to decode
+    /// loses the peer's whole announcement; a reader keeps the newest
+    /// `MOST_WORKER_ENDS` and none naming an over-long model id; and a node
+    /// with no ends sends no field at all.
+    #[test]
+    fn worker_ends_decode_on_either_release_and_a_reader_keeps_them_bounded() {
+        let old: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert!(old.worker_ends.is_empty());
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("worker_ends")
+                .is_none(),
+            "no ends, no field"
+        );
+        let end = |model: &str, at: i64, how: &str| serde_json::json!({"model_id": model, "at": at, "ran_secs": 40u64, "how": how});
+        let mut v = base_fields();
+        v.as_object_mut().unwrap().insert(
+            "worker_ends".into(),
+            serde_json::json!([
+                end("qwen2.5-14b", 1, "stopped"),
+                end("qwen2.5-14b", 2, "fatal"),
+                end("m", 3, "a_kind_from_a_newer_build"),
+            ]),
+        );
+        let cap: NodeCapability = serde_json::from_value(v).unwrap();
+        let kinds: Vec<_> = cap.worker_ends.iter().map(|e| e.how).collect();
+        assert_eq!(
+            kinds,
+            [
+                WorkerEndKind::Stopped,
+                WorkerEndKind::Fatal,
+                WorkerEndKind::Unknown
+            ]
+        );
+        let back: NodeCapability =
+            serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();
+        assert_eq!(back.worker_ends, cap.worker_ends);
+
+        let mut v = base_fields();
+        let mut many: Vec<serde_json::Value> = (0..20).map(|i| end("m", i, "exited")).collect();
+        many.insert(
+            5,
+            end(
+                &"x".repeat(MOST_WORKER_END_MODEL_ID_BYTES + 1),
+                99,
+                "exited",
+            ),
+        );
+        v.as_object_mut()
+            .unwrap()
+            .insert("worker_ends".into(), serde_json::Value::Array(many));
+        let mut cap: NodeCapability = serde_json::from_value(v).unwrap();
+        cap.keep_worker_ends_bounded();
+        let kept: Vec<i64> = cap.worker_ends.iter().map(|e| e.at).collect();
+        assert_eq!(
+            kept,
+            (12..20).collect::<Vec<_>>(),
+            "the newest eight, oldest first"
         );
     }
 
