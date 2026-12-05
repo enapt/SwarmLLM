@@ -151,6 +151,16 @@ the top track (`docs/plans/large_model_splits.md`).
    on a computer that also serves the swarm, nine hours apart, with no switch that reaches a peer. Before it is
    credited to #547's NEON half, time it inside ONE binary: `attn_bench` with `SWARMLLM_HALF_ATTN=widen` against the
    default on an aarch64 machine (CI's macOS runner or the Mac itself), or run `after` again on a quiet Mac.
+   **Timed inside one binary, 2026-12-05 21:5xZ** (CI's macos-15 runner: Apple M1, virtual, 3 threads; `attn_bench`
+   `SWARM_ATTN_DECODE=2048,8192` in Llama 3.2 3B's shape `24,8,128,28`, release build with no native CPU flags as
+   the Mac's binary, ABBA × 4, 8 samples an arm; a one-off workflow on a branch since deleted): the half-cache
+   attention of one decode step takes **25.0 ms (median 27.2) with #547's NEON kernels against 37.1 (40.9) widened
+   first at 8,192 positions — 1.48-1.50x — and 6.5 against 9.7 ms at 2,048 (1.49x)**; the f32-cache row, which
+   reads no switch, is level (1.00x). So the kernels are real on Apple Silicon and carry part of the M4's gain. Not
+   all of it is accounted for: 1.5x on attention closes the M4's 83 → 47 ms step only if attention was nearly the whole
+   step at 8K; the M4's own attention share (10 threads, ~120 GB/s) is unmeasured, and the rest may be the sitting.
+   Credit #547 for the attention speed-up on ARM; claim no end-to-end Mac figure until `run.sh after` repeats on a
+   quiet Mac.
 4. **#220** — WATCH: a worker's card faulted once (illegal memory access, 2026-10-04) and the driver
    took 14 minutes to reset; the kernel is still unknown. Every planned run is done (memcheck clean
    over ~27 min on two boots, FECS shown with no SwarmLLM code at 48 h, the drafter-in-one-process
