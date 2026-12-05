@@ -1527,7 +1527,7 @@ pub(crate) fn requester_for_override(
     route_override: Option<&crate::inference::route_override::RoutePlanOverride>,
 ) -> crate::inference::process_pool::Requester {
     if route_override.is_some_and(|o| o.lead_here) {
-        crate::inference::process_pool::Requester::Swarm
+        crate::inference::process_pool::Requester::Swarm(None)
     } else {
         crate::inference::process_pool::Requester::Owner
     }

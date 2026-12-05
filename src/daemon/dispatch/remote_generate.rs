@@ -313,12 +313,13 @@ pub(super) async fn handle_remote_generate_request(
     // this node ORIGINATED — and will happily kill the worker mid-answer on a
     // node that does nothing but serve (caught by soak, 2026-07-28).
     let serving_guard = crate::daemon::state::ServingGuard::new(&shared_state, model_id.clone());
+    // A peer's request: served within the contribution level, and the peer
+    // its connection proved — a model only it used a moment ago gives this one
+    // its card at once (#553).
+    let asked_by = crate::inference::process_pool::Requester::from_peer(requester.clone());
     // Run whole here, it guesses with a small sibling held here (#541).
-    let sibling_drafter = crate::inference::pipeline::beside_a_whole_model(
-        &shared_state,
-        &model_id,
-        crate::inference::process_pool::Requester::Swarm,
-    );
+    let sibling_drafter =
+        crate::inference::pipeline::beside_a_whole_model(&shared_state, &model_id, asked_by);
     let gen_fut = tokio::spawn(async move {
         let _serving_guard = serving_guard;
         let _progress_reported = progress_reported;
@@ -332,8 +333,7 @@ pub(super) async fn handle_remote_generate_request(
             req.prompt,
             req.sampling,
             request_id,
-            // A peer's request: served within the contribution level.
-            crate::inference::process_pool::Requester::Swarm,
+            asked_by,
             crate::types::RequestedBy::NotTheOwner,
             // A request its caller kept on THEIR computer never reaches this
             // one, so a peer's request carries no such instruction (#251 (2b)).

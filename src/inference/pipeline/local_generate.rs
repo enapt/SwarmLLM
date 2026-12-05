@@ -693,6 +693,6 @@ mod tests {
         });
         assert!(worker_requester(&request) == Requester::Owner);
         request.route_override = Some(RoutePlanOverride::lead_here());
-        assert!(worker_requester(&request) == Requester::Swarm);
+        assert!(worker_requester(&request).is_swarm());
     }
 }

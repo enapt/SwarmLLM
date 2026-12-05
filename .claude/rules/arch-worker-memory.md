@@ -15,8 +15,8 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Each heading is the rule; the text under it is what to do. The evidence lives in
-`docs/invariants/`: read the linked topic before changing code a rule names.
+Each heading is the rule, the text under it what to do; read the linked
+`docs/invariants/` topic before changing code a rule names.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -38,7 +38,7 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## The contribution level caps the SWARM's work, not the owner's prompt or memory (2026-09-26, #266)
 
-**`process_pool::Requester`** (`Owner` / `Swarm`) is a REQUIRED argument of `ModelProcessPool::generate` and `forward_for_request`, as is `ram_budget_now(requester)` wherever a RAM budget is read and `WorkerHandle::idle_secs_for(asking)` for every card reclaim. The owner's model budget is `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter is weighed as `process_pool::drafter_requester`.
+**`process_pool::Requester`** (`Owner` / `Swarm(Option<Asker>)`) is a REQUIRED argument of `ModelProcessPool::generate` and `forward_for_request`, as is `ram_budget_now(requester)` wherever a RAM budget is read and `WorkerHandle::idle_secs_for(asking)` for every card reclaim. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor gives way to the model's only recent user (`used_lately_only_by`, #553). The owner's model budget is `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter is weighed as `process_pool::drafter_requester`.
 
 → `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)"
 
@@ -60,7 +60,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A reply between two forwards is in use, and a lost conversation is refused"
 
-## A worker that cannot grow gets the spawn's ladder, not a refusal (2026-09-27)
+## A worker that cannot grow gets the spawn's ladder, not a refusal
 
 **`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' card memory, then the range across card and processor, then — only if `WorkerHandle::in_use` is false, never mid-conversation (#93) — retire it for `get_or_spawn` to place afresh. `WorkerHandle::step_aside_for` is the ONE answer to skipping the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
 
@@ -126,7 +126,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 → `docs/invariants/memory.md` § "A split's local segments are admitted together", § "A split's peers are asked about room before the pass too"
 
-## A model loaded for ANOTHER model's request is a guest (2026-09-28)
+## A model loaded for ANOTHER model's request is a guest
 
 **`process_pool::Tenancy` is a REQUIRED argument of `get_or_spawn`.** A `Guest` (the drafter) takes only memory that stands free: no reclaim, split, promotion, growth or notice. Whether it would load is asked without loading, through `ModelProcessPool::guest_fit`; `guest_fits_the_card` is the ONE card check. A/B `SWARMLLM_DRAFTER_ROOM_FIRST=average`.
 
@@ -138,13 +138,13 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 → `docs/invariants/memory.md` § "`ModelProcessPool::notify_every_worker` — a fan-out to every worker is bounded"
 
-## A conversation that is over gives its room to one that is not (2026-10-08)
+## A conversation that is over gives its room to one that is not
 
 **`KvCacheStore::release_finished_conversations`** runs before a prompt is refused and before a growth claim (`claim_room`, `claimant` REQUIRED). A worker settles cancels BEFORE the next message it handles (`model_worker::apply_cancels`; guard `a_worker_settles_the_cancels_before_each_message_it_handles`). A peer's question is never weighed against that request's own caches.
 
 → `docs/invariants/memory.md` § "A conversation that is over gives its room to one that is not"
 
-## A card's free memory is read after a synchronize (2026-09-26)
+## A card's free memory is read after a synchronize
 
 **`kv_budget::device_free_and_total_bytes`** synchronizes the stream before `mem_get_info`; every budget decision reaches the card through `SplitModel::kv_budget_now`. Guard: `the_cards_free_memory_is_read_after_a_synchronize`; A/B `SWARMLLM_KV_DEVICE_SYNC=0`. `reply_reserve_positions(max_tokens)` is a REQUIRED argument of `ensure_room_for_prompt`.
 
@@ -156,7 +156,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 → `docs/invariants/memory.md` § "A cache is charged to the memory it lives in"
 
-## A card's KV budget is kept whatever the context setting (2026-10-09)
+## A card's KV budget is kept whatever the context setting
 
 The loader records the card's KV budget with or without `inference.max_seq_len_override` (#440). A budget refuses one request that does not fit NOW; it never shortens a context.
 
@@ -168,7 +168,7 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**And a retired card worker's memory is waited for**)
 
-## The daemon holds no CUDA context — only workers do (2026-10-05)
+## The daemon holds no CUDA context — only workers do
 
 **`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never llama.cpp's device list or `Device::cuda_if_available` in the daemon.
 
@@ -180,19 +180,19 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 → `docs/invariants/memory.md` § "The card is read through one NVML session, bounded"
 
-## A card full of our own model is not pressure (2026-10-12, field report #035)
+## A card full of our own model is not pressure (2026-10-12, #035)
 
 Prune's soft-unload narrows only the largest model NOT in use, priced by its own charge, and only when our CHARGED memory exceeds `compute_vram_budget` — never a fraction of the card's total.
 
 → `docs/invariants/memory.md` § "A card full of our own model is not pressure"
 
-## A memory pin ends, and it ends in `cpu_reason` (2026-10-31)
+## A memory pin ends, and it ends in `cpu_reason`
 
 **`process_pool::CpuPins`**: a card that FAILED a model holds it on the processor for a doubling hold (`PIN_HOLD_FIRST`), then `cpu_reason` stops reporting it. Never end a pin in one path, nor wait for another worker to leave. `ArchitectureTooOld` never ends.
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**A memory pin ENDS**)
 
-## A card that stalls is given less work, not more (2026-09-28)
+## A card that stalls is given less work, not more
 
 **`inference::card_pace::CardPace` is the one answer to "may this worker start another generation on its card now"**; the gate sits in the `Generate` arm BEFORE the batched/sequential choice. A/B `SWARMLLM_CARD_PACE=0`.
 
@@ -204,13 +204,13 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 → `docs/invariants/memory.md` § "A hot computer's own work is slowed, never refused"
 
-## Machine memory is read in one place, under the cgroup's limit (2026-10-09)
+## Machine memory is read in one place, under the cgroup's limit
 
 **`daemon::machine_memory::machine_memory()`** is the only reading of how much memory this process may use. Guard: `machine_memory_is_read_in_one_place`.
 
 → `docs/invariants/memory.md` § "Machine memory is read in one place, and a container's limit counts"
 
-## A card's memory pool keeps what the worker frees, until the worker is idle (2026-09-28)
+## A card's memory pool keeps what the worker frees, until the worker is idle
 
 **`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" reading adds `cuda_pool::reusable_bytes`. Allocate the device's own buffers through vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's allocating calls. A refused step is put back by `executor::put_back_where_the_step_began` and reruns once (A/B `SWARMLLM_FORWARD_RERUN=0`).
 
@@ -230,19 +230,19 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 
 → `docs/invariants/memory.md` § "A save copies only what the entry it replaces lacks"
 
-## The owner is told when fresh card memory has become slow (2026-10-01)
+## The owner is told when fresh card memory has become slow
 
 **`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step that waits on other computers is `NotJudged`. To watch it fire: `SWARMLLM_CARD_STALL_MS=0` (every judged step a stall).
 
 → `docs/invariants/memory.md` § "The owner is told when the card has become slow to hand out memory (2026-10-01)", § "… and when its short steps stall (2026-11-21, #146 (4))"
 
-## A lone decode stream is never held for a batch (2026-09-29)
+## A lone decode stream is never held for a batch
 
 **`process_pool::collection_target`** waits for a batch only when ANOTHER request is decoding on the same model (`ActiveStreams`).
 
 → `docs/invariants/memory.md` § "A lone decode stream is never held for a batch (2026-09-29)"
 
-## The download pass fetches only what prune would keep (2026-10-06)
+## The download pass fetches only what prune would keep
 
 **`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching, through **`fetch_passes_over`** — selection, the pending fetches and the room a part asks prune for alike (#533). File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
@@ -260,7 +260,7 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 
-## A model is admitted against the card as it stands NOW (2026-09-29)
+## A model is admitted against the card as it stands NOW
 
 **`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion never serves a request answered as a slice (`segment` REQUIRED in `worker_should_return_to_gpu`) and needs no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `SWARMLLM_PROMOTION_FLOOR=swarm`.
 

@@ -605,9 +605,12 @@ mod tests {
     fn a_model_process_keeps_the_owners_replies_for_the_owner_alone() {
         use crate::inference::process_pool::Requester;
         assert!(the_owner_asked(RequestedBy::Owner, Requester::Owner));
-        assert!(!the_owner_asked(RequestedBy::Owner, Requester::Swarm));
+        assert!(!the_owner_asked(RequestedBy::Owner, Requester::Swarm(None)));
         assert!(!the_owner_asked(RequestedBy::NotTheOwner, Requester::Owner));
-        assert!(!the_owner_asked(RequestedBy::NotTheOwner, Requester::Swarm));
+        assert!(!the_owner_asked(
+            RequestedBy::NotTheOwner,
+            Requester::Swarm(None)
+        ));
 
         let model = "a-model-process-keeps-the-owners-replies";
         assert!(OwnerReplies::in_this_process(model, false).is_none());

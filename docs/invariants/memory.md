@@ -440,6 +440,32 @@ place every execution path (local, distributed, peer-served) passes through.
 headroom doing its job, and trusting the measured figure would admit a model and
 then OOM it.
 
+**The floor is waived for the peer that was the model's only recent user** (#553, 2026-12-05). The floor
+protects one asker's model in steady use from ANOTHER's request; a single peer switching models (asks X, then Y
+2 s later) met it against its own idle X, and Y loaded on the processor — rig `peer_promotion_rig.sh switch`
+(3070 Laptop, Qwen2.5-Coder-7B ↔ Llama 3.1 8B, card budget for one): Y's first ask 15.2 s at 8 tok/s, against 3.0 s
+with the floor at 0; with the waiver, same binary (`~/swarmllm-gate/switch553/ab1/`): 4.6 s at 57 tok/s against 15.3 s
+at 8.5 with it kept, six alternating asks 22.3 s against 36.6 s (X reloads at each switch back, 3.1-4.5 s against
+1.3-1.5 s — the floor's cost, outweighed here); on Australia's 3060 the switch's first token took 31-49 s (Qwen3-14B, the 27B, Qwen3-30B-A3B,
+Gemma 4 26B-A4B). Now `vram_reclaim_eligible` also admits a candidate whose
+`WorkerHandle::used_lately_only_by(asking)` holds: every use inside the floor's window is the new request's own
+asker. One other user inside the window — a second peer, the owner, a hop that proved no asker — keeps the floor
+for everyone, so a peer's small request after another's conversation cannot make itself the last user and take
+the card (a per-worker `recent_users` record, ≤ `RECENT_USERS_KEPT`, stamped with `last_used` in `mark_used_now`).
+**The asker is only ever the AUTHENTICATED sender** (`Requester::from_peer`): the hand-off's `sender_peer_bytes`,
+the split forward's `asked_by_itself` (the sender only when the body names no other coordinator — a chain's later hop
+proves no asker), the load-ahead's `PromptAdmissionAsk` sender; never `requester_node_id`, a body field. Every other
+path builds `Requester::Swarm(None)`, which keeps the floor. **And the waiver weighs what it evicts**
+(`reloads_cheaply_beside`): only a victim at most `WAIVER_VICTIM_RATIO` (2) times the placed model's whole card
+footprint (`estimated_gpu_mb`; unknown keeps the floor) — so an agent's small helper model beside its 70B runs on the
+processor, where a small model is quick, rather than evicting a share whose reload takes minutes on every turn. A
+size proxy until a reload is priced from measured load rates. The planner's ceilings and the reclaim read the one
+predicate through `vram_reclaim_candidates`, so they agree. Prior art: Ollama unloads an idle runner as soon as a new
+model needs its memory (`server/sched.go` `findRunnerToUnload`, no idle floor) and llama-swap swaps at once — both
+single-tenant; the floor stays for a node several peers share. A/B `SWARMLLM_FLOOR_FOR_THE_SAME_ASKER=keep`; tests
+`a_peer_that_switches_models_takes_its_own_last_models_card` (red with the waiver kept, and red with the size rule
+off), `only_a_worker_used_by_the_asker_alone_waives_the_floor`.
+
 ### A split takes idle models' card memory too (2026-10-26, #355)
 
 "Plan before destroying" was written when a model that did not fit went to the

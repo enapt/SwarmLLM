@@ -17733,3 +17733,62 @@ translate). Verified by a delegated request through a cold peer, judged on the k
 and after. ⚠ (b) must read a REPORTED fact: `LoadAllowance` rests on `peer_model_is_warm` (not seen warm for 15 min), a
 guess the chat's line may not show as fact (`chat.js::_waitingHtml`: everything there is what the daemon reported) — the
 peer's own advertised residency (`scheduler::PeerResidency`) is. Prior art: Petals announces each server's `ServerState` (OFFLINE / JOINING / ONLINE, `petals/data_structures.py`) and a server is JOINING while it loads its blocks, so its client plans around a load rather than waiting on it (the routing to ONLINE servers is from memory of `sequence_manager.py`, not re-read); we plan onto a cold peer on purpose and charge the load (`NodeCandidate::cold_load_ms`), so the wait has to be SHOWN — nothing to take but the state's name.
+
+### #553 — closed 2026-12-05 (the entry as it stood when closed, word for word)
+
+#553 — The first question after switching models on a computer waits 30-50 s for a processor load, then reloads onto the card
+`P2` · memory/placement · **OPEN — measured, not built** — 2026-12-05 · history: #552 (its follow-up asks), #484, the 5 s reclaim floor (`docs/invariants/memory.md` § "An idle floor")
+
+Seen in #427's tier run on v0.3.331 (`~/swarmllm-gate/tiers1205/`): each model asked of the Australian 3060 2 s after
+another model's last reply there loaded short of the card, because that idle worker was still inside the 5 s floor
+before a card reclaim may take it (`vram_reclaim_eligible`, `VRAM_MAKE_ROOM_MIN_IDLE_SECS`). The first ask's first token:
+Qwen3-14B 30.7 s (0 of 40 on the card), the 27B 43 s (29 of 64), Qwen3-30B-A3B 49 s (0 of 48), Gemma 4 26B-A4B 39 s (10
+of 30). Since #552 the NEXT ask moves it to the card — another load (Qwen3-14B: first token 8.0 s, then 28-30 tok/s on
+Australia). Loading on the card the first time, ~3 s later, would cost ~11 s once.
+**The trade-off** is the floor's own: two models asked in turn faster than they load would evict each other on every
+ask. Counted against today's load speeds the floor may no longer win even there — this card reloads Llama 3.1 8B in
+1.5 s (`split load timed`, `examples/peer_promotion_rig.sh`), where its processor writes 7.5 tok/s against 47-55 on the
+card, so a 200-token reply costs 27 s on the processor vs ~6 s with a reload — but a cold page cache, a slow disk, a
+large model's minutes-long load (#424 item 4) or a guest drafter beside its target turn it the other way. **Measure
+before building**, on `peer_promotion_rig.sh` grown a mode that asks X and Y in turn: (a) the switch (X once, then Y
+2 s later) and (b) alternation (X, Y, X, Y, each 2 s after the last), with the floor's wait vs today; per-ask first
+token and reply speed; and a 14B pair, where the load is ~8 s. Shapes to weigh: wait out the floor's remainder (≤ 5 s)
+only when the waiting model would land ENTIRELY off the card, or only when the idle worker's last request came from the
+SAME asker (it has moved on; nobody else is mid-conversation — #484's asker-side idea, minding its security review).
+Prior art: Ollama, when a new model does not fit beside the loaded ones, unloads one (`server/sched.go`,
+`findRunnerToUnload`; a busy runner is waited for through `unloadedCh`) before placing the new model — it does not
+put it on the processor beside an idle one, and has no idle floor; llama-swap swaps at once.
+**Measured 2026-12-05 18:47-18:54Z** (`examples/peer_promotion_rig.sh … switch|switch0`, `~/swarmllm-gate/switch553/`;
+RTX 3070 Laptop, X = Qwen2.5-Coder-7B, Y = Llama 3.1 8B, `CARD_MB` 6000 so one fits, a peer asking X warm then Y X Y X
+Y X, 64-token replies, the page cache warm). Total per ask:
+
+| | Y (the switch) | Y later | X later | six asks | spawns X/Y |
+|---|---|---|---|---|---|
+| 2 s gaps, floor 5 s (today) | 15.2 s (processor, 8 tok/s) | 8.5-8.6 s (processor) | 1.4 s (never left) | 36.5 s | 1/1 |
+| 6 s gaps (past the floor) | 5.0 s (card, 58 tok/s) | 3.7-5.1 s | 3.0-3.3 s | 23.1 s + the gaps | 4/3 |
+| 2 s gaps, floor 0 (`SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0`) | 3.0 s | 2.9-3.0 s | 3.0-3.1 s | 18.0 s | 4/3 |
+
+With the floor, alternation never moved Y to the card (#552's move waits for X's floor too). Without it each ask
+reloads (~1.9 s first token here) and there is no loop (one spawn per ask, none on the processor). **What the floor
+still guards is not this rig's case**: the race it once narrowed is closed in `unload_model` (`HAND_OUT_GRACE` + the
+drain, #483 (a) F2), so it is a cost policy only, and its cost side is (1) two DIFFERENT askers' conversations sharing
+one card — each eviction loses the other's saved prompt (#10 / the prefix cache), so long agent contexts would re-read
+on every turn — and (2) a reload that is slow (a cold page cache, a slow disk, a 14B+ at ~8 s, a 70B's minutes). This
+rig had neither. **Shape to build next**: waive the floor where the idle worker's last request came from the SAME asker
+as the new one (the asker moved on; nobody else's conversation is on the card) — needs the asker's identity on
+`WorkerHandle` (today only `Requester` Owner/Swarm and `owner_last_used`); for the owner it is already partly so
+(`idle_secs_for(Owner)` reads the owner's own use only, so the swarm's recent use does not hold the owner back). Then
+the AU field case (one asker switching models) would read ~10 s for the first answer instead of 31-49 s. Not in
+v0.3.332: measured at 18:54Z, too close to the cut for a placement change and its review.
+**The carrier (code map, 2026-12-05 19:0xZ)**: `Requester::Swarm(Option<Asker>)` with `Asker([u8; 32])` (`Copy`;
+`NodeId` is not), stamped as the handle's last asker in `mark_used_now` AND `ResponseGuard::used_until_now`; a
+`same_asker` flag on `VramReclaimCandidate` so the planner ceilings (`idle_vram_reclaimable_mb`, the split one) and
+the reclaim agree. The authenticated asker is at hand in `handle_remote_generate_request` (`node_id_of_peer_bytes(
+&sender_bytes)`), the layer forward (`asked_by_itself` — never `requester_node_id`, a cleartext body field) and
+`prompt_admission::on_ask` (whose `load_ahead_for_a_peer` reclaims too); `Swarm(None)` elsewhere keeps the floor.
+~20 production sites, ~40 test lines. **And the waiver must weigh the VICTIM's reload**: one asker pairing a large
+model with a small fast one (an agent's main + small model, both on this node) would otherwise evict the large one's
+whole card share at every small ask — a 70B reloads in minutes, where today the small model runs on the processor at a
+1-3B's fine speed. Waive only where the victim reloads cheaply against what the processor costs the asker
+(`cold_load_ms`-style pricing of the victim, the asking model's processor speed off `PeerSpeed`), never on identity
+alone.

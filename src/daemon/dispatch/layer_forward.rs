@@ -392,8 +392,17 @@ pub(super) async fn handle_layer_forward(
     // Read before the forward is handed to the worker.
     let walked_guesses = walk_to_judge(&forward, turn.is_some(), is_last);
 
-    // Route forward pass to subprocess via process pool
-    let result = shared_state.model_process_pool.forward(forward).await;
+    // Route forward pass to subprocess via process pool — the swarm's work,
+    // from the peer that asked for itself where its connection proved it
+    // (`asked_by_itself`; a chain's later hop proves no asker, #553).
+    let asked_by = crate::inference::process_pool::Requester::from_peer(asked_by_itself(
+        requester_node_id,
+        &sender_peer_bytes,
+    ));
+    let result = shared_state
+        .model_process_pool
+        .forward_for_request(forward, None, asked_by)
+        .await;
     if let (Some(turn), Some((guesses, lookahead)), Ok(answer)) = (&turn, walked_guesses, &result) {
         if let Some((kept, token)) = walk_refusal(guesses, lookahead, answer) {
             turn.refused_a_guess(kept, token);

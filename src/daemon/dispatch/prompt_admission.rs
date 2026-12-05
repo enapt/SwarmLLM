@@ -115,12 +115,14 @@ pub(super) fn on_ask(
                 &ask.layer_ranges,
             );
         let (model_id, ranges) = (ask.model_id.clone(), ask.layer_ranges.clone());
+        // The authenticated sender: the coordinator asking for itself (#553).
+        let asked_by = crate::inference::process_pool::Requester::from_peer(Some(asker.clone()));
         answer(network_tx, asker, asker_peer_bytes, ask, verdict).await;
         // After the answer, so the asker's wait never includes the load.
         if load_ahead {
             shared_state
                 .model_process_pool
-                .load_ahead_for_a_peer(&model_id, &ranges)
+                .load_ahead_for_a_peer(&model_id, &ranges, asked_by)
                 .await;
         }
     });

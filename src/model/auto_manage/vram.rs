@@ -828,7 +828,7 @@ impl RamBudget {
     /// live headroom is the machine's, the same for both (#266).
     pub fn judging(self, requester: crate::inference::process_pool::Requester) -> Self {
         match requester {
-            crate::inference::process_pool::Requester::Swarm => self,
+            crate::inference::process_pool::Requester::Swarm(_) => self,
             crate::inference::process_pool::Requester::Owner => Self {
                 cap_mb: self.owners_cap_mb.max(self.cap_mb),
                 judges_the_owner: true,
@@ -1634,7 +1634,10 @@ pub fn node_model_budget_mb(shared: &crate::daemon::SharedState) -> Option<u64> 
     if models_go_to_the_card(shared) {
         compute_vram_budget(shared)
     } else {
-        ram_room_now_mb(shared, crate::inference::process_pool::Requester::Swarm)
+        ram_room_now_mb(
+            shared,
+            crate::inference::process_pool::Requester::Swarm(None),
+        )
     }
 }
 
@@ -1725,7 +1728,10 @@ pub fn node_machine_room_beside_card_mb(shared: &crate::daemon::SharedState) -> 
     if !models_go_to_the_card(shared) || hybrid_offload_off() {
         return None;
     }
-    ram_room_now_mb(shared, crate::inference::process_pool::Requester::Swarm)
+    ram_room_now_mb(
+        shared,
+        crate::inference::process_pool::Requester::Swarm(None),
+    )
 }
 
 /// This machine's processor speed in 7B reference tokens a second — what its
@@ -3389,7 +3395,7 @@ mod footprint_tests {
     fn a_budget_judges_the_owner_against_the_owners_cap_and_the_machine_for_both() {
         use crate::inference::process_pool::Requester;
         let machine = RamBudget::from_machine(4997, 0, 15991, 13000).with_owners_cap(12792);
-        let swarm = machine.judging(Requester::Swarm);
+        let swarm = machine.judging(Requester::Swarm(None));
         let owner = machine.judging(Requester::Owner);
         assert!(
             !swarm.allows(0, 5213),

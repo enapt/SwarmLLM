@@ -441,6 +441,46 @@ struct VramReclaimCandidate {
     /// (`WorkerHandle::guesses_only_for`) — the one drafter a WHOLE placement
     /// may take ([`split_reclaim_eligible`], #442).
     guesses_only_for_the_placed: bool,
+    /// Only the peer asking for the room used it within the idle floor
+    /// ([`WorkerHandle::used_lately_only_by`], #553).
+    used_only_by_the_asker: bool,
+}
+
+/// May the same-asker waiver (#553) evict a model holding `victim_mb` of the
+/// card to place one whose whole card footprint is `placed_mb`? Only where the
+/// victim is at most [`WAIVER_VICTIM_RATIO`] times the placed model: its reload,
+/// should the asker come back to it, then costs about what the asker's own
+/// switch costs — while a model needing that much card runs several times
+/// slower on the processor (Llama 3.1 8B: 7.5 tok/s against 47-55 on a 3070
+/// Laptop). A small model beside a large one — an agent's helper beside its
+/// 70B — keeps the floor: the processor suits it, and the large model's
+/// reload would take minutes on every turn. An unknown footprint keeps it too.
+/// A proxy by size until a reload is priced from measured load rates.
+fn reloads_cheaply_beside(victim_mb: u64, placed_mb: Option<u64>) -> bool {
+    placed_mb.is_some_and(|placed| victim_mb <= placed.saturating_mul(WAIVER_VICTIM_RATIO))
+}
+
+/// See [`reloads_cheaply_beside`].
+const WAIVER_VICTIM_RATIO: u64 = 2;
+
+/// How many users [`WorkerHandle::used_lately_only_by`] remembers: two would
+/// do for its question (one other user keeps the floor), four keeps it exact
+/// when several ask within a second.
+const RECENT_USERS_KEPT: usize = 4;
+
+/// `SWARMLLM_FLOOR_FOR_THE_SAME_ASKER=keep` keeps the idle floor even for the
+/// peer that was a model's only recent user — the behaviour before #553, for
+/// an A/B inside one binary. Read once.
+fn floor_waived_for_the_same_asker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_FLOOR_FOR_THE_SAME_ASKER")
+                .ok()
+                .as_deref(),
+            Some("keep")
+        )
+    })
 }
 
 /// Choose which resident models to unload so `needed_mb` fits in `budget`.
@@ -539,7 +579,9 @@ fn plan_vram_reclaim_for_split(
 /// — a planner that credited memory admission would then refuse to reclaim
 /// would plan a segment the loader turns down.
 fn vram_reclaim_eligible(c: &VramReclaimCandidate) -> bool {
-    !c.busy && c.charge_mb > 0 && c.idle_secs >= vram_make_room_min_idle_secs()
+    !c.busy
+        && c.charge_mb > 0
+        && (c.idle_secs >= vram_make_room_min_idle_secs() || c.used_only_by_the_asker)
 }
 
 /// What a card/processor split is made for: the whole model here, or a part
@@ -1032,8 +1074,8 @@ fn promotion_keeps_what_it_holds(held: &[(u32, u32)], asked: (u32, u32)) -> bool
 /// request `floor` back — what it waited for before #552.
 fn promotion_idle_floor_secs(requester: Requester, swarm_waits: bool, floor: u64) -> u64 {
     match requester {
-        Requester::Swarm if swarm_waits => floor,
-        Requester::Swarm | Requester::Owner => 0,
+        Requester::Swarm(_) if swarm_waits => floor,
+        Requester::Swarm(_) | Requester::Owner => 0,
     }
 }
 
@@ -1480,6 +1522,11 @@ struct WorkerHandle {
     /// has no idle floor, so this keeps its card reading (one `nvidia-smi`,
     /// ~0.1 s) to one per [`vram_make_room_min_idle_secs`].
     promotion_refused_ms: AtomicU64,
+    /// Who used this worker within the card's idle floor and when each last
+    /// did, at most [`RECENT_USERS_KEPT`], stamped where `last_used` is
+    /// ([`Self::mark_used_now`]). The floor is waived for a peer only while it
+    /// is the ONE user here ([`Self::used_lately_only_by`], #553).
+    recent_users: std::sync::Mutex<Vec<(Requester, std::time::Instant)>>,
     /// Has this worker been given anything that loads weights — a request
     /// ([`Self::register_response`]), a load ahead (`DaemonMsg::LoadRange`) —
     /// or reported a load (`WorkerMsg::ModelLoadTimed`, by the reader)? Until
@@ -3328,6 +3375,43 @@ impl WorkerHandle {
         if user == Requester::Owner {
             self.owner_last_used.store(now, Ordering::Relaxed);
         }
+        let floor = std::time::Duration::from_secs(vram_make_room_min_idle_secs());
+        let mut users = self
+            .recent_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        users.retain(|(who, at)| *who != user && at.elapsed() < floor);
+        users.push((user, std::time::Instant::now()));
+        if users.len() > RECENT_USERS_KEPT {
+            // The oldest goes: it leaves the floor's window first, and the rest
+            // still name two users, so nothing is waived that should not be.
+            users.remove(0);
+        }
+    }
+
+    /// Has `asking` been the only user of this worker within the card's idle
+    /// floor (#553)? A peer that asked this model something seconds ago and
+    /// now asks for another may have the first's card at once: the floor exists
+    /// so one peer's model in steady use is not taken by ANOTHER's request, and
+    /// here no other request is in it. One other user inside the window — a
+    /// second peer, the owner, a hop that proved no asker — keeps the floor for
+    /// everyone, so a small request after a peer's conversation cannot make its
+    /// sender the model's last user and take the card at once. `false` where
+    /// nobody used it within the floor: the idle time already decides that.
+    fn used_lately_only_by(&self, asking: Requester) -> bool {
+        let Requester::Swarm(Some(_)) = asking else {
+            return false;
+        };
+        let floor = std::time::Duration::from_secs(vram_make_room_min_idle_secs());
+        let users = self
+            .recent_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut lately = users
+            .iter()
+            .filter(|(_, at)| at.elapsed() < floor)
+            .peekable();
+        lately.peek().is_some() && lately.all(|(who, _)| *who == asking)
     }
 
     fn millis_since_spawn(&self) -> u64 {
@@ -3434,7 +3518,7 @@ impl WorkerHandle {
     /// as [`Self::idle_secs`] reads one nobody used.
     fn idle_secs_for(&self, asking: Requester) -> u64 {
         match asking {
-            Requester::Swarm => self.idle_secs(),
+            Requester::Swarm(_) => self.idle_secs(),
             Requester::Owner => {
                 let residency = self.spawned_at.elapsed().as_secs();
                 match self.owner_last_used.load(Ordering::Relaxed) {
@@ -5489,7 +5573,7 @@ fn drafter_requester(requester: Requester) -> Requester {
     let swarm_always = *SWARM_ALWAYS
         .get_or_init(|| std::env::var("SWARMLLM_DRAFTER_CAP").is_ok_and(|v| v.trim() == "swarm"));
     if swarm_always {
-        Requester::Swarm
+        Requester::Swarm(None)
     } else {
         requester
     }
@@ -5523,9 +5607,34 @@ pub enum Requester {
     /// This machine's owner: a request made to this node's own API, whether it
     /// ran straight to the worker or through the router and came back here.
     Owner,
-    /// A peer's request this node serves for the swarm.
-    Swarm,
+    /// A peer's request this node serves for the swarm, and the peer that asked
+    /// where its connection PROVED it ([`Asker`]); `None` where nothing did —
+    /// a chain's later hop, planning, a drafter — and the card's idle floor is
+    /// then kept whole (#553).
+    Swarm(Option<Asker>),
 }
+
+impl Requester {
+    /// A peer's request, whoever asked.
+    pub fn is_swarm(self) -> bool {
+        matches!(self, Self::Swarm(_))
+    }
+
+    /// A peer's request, from the node its connection proved — the sender's
+    /// key (`node_id_of_peer_bytes`), never an id the request body names.
+    pub fn from_peer(sender: Option<crate::types::NodeId>) -> Self {
+        Self::Swarm(sender.map(|node| Asker(node.0)))
+    }
+}
+
+/// The peer a request came from, as its connection proved it: the node id
+/// of the authenticated sender, never a field of the request body (a body's
+/// `requester_node_id` is the requester's word). What the card's idle floor
+/// is waived for (#553): a model only THIS peer used within the floor gives
+/// its card to the next model this peer asks for
+/// ([`WorkerHandle::used_lately_only_by`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asker(pub [u8; 32]);
 
 /// A request's forwards keep the hidden states at its chain's far run while
 /// this lives ([`ModelProcessPool::learn_far_run`]); dropped, they stop.
@@ -8539,7 +8648,8 @@ impl ModelProcessPool {
         exclude: &ModelId,
         asking: Requester,
     ) -> Vec<VramReclaimCandidate> {
-        self.vram_reserved_mb
+        let mut candidates: Vec<VramReclaimCandidate> = self
+            .vram_reserved_mb
             .iter()
             .filter(|e| e.key() != exclude && *e.value() > 0)
             .filter_map(|e| {
@@ -8551,9 +8661,20 @@ impl ModelProcessPool {
                     busy: worker.in_use(self.conversation_window()),
                     drafts: worker.drafts_for_another_model.load(Ordering::Acquire),
                     guesses_only_for_the_placed: worker.guesses_only_for(exclude),
+                    used_only_by_the_asker: floor_waived_for_the_same_asker()
+                        && worker.used_lately_only_by(asking),
                 })
             })
-            .collect()
+            .collect();
+        // The waiver weighs what it evicts (#553): read with no map guard held,
+        // and only where some candidate could take it.
+        if candidates.iter().any(|c| c.used_only_by_the_asker) {
+            let placed_mb = self.estimated_gpu_mb(exclude);
+            for c in &mut candidates {
+                c.used_only_by_the_asker &= reloads_cheaply_beside(c.charge_mb, placed_mb);
+            }
+        }
+        candidates
     }
 
     /// The most graphics memory the pool would take back from idle models for
@@ -10626,14 +10747,14 @@ impl ModelProcessPool {
                 run,
                 &held,
                 run,
-                Requester::Swarm,
+                Requester::Swarm(None),
             ),
             self.held_layers_a_fresh_spawn_keeps_on_card(
                 model_id,
                 hull,
                 &held,
                 run,
-                Requester::Swarm,
+                Requester::Swarm(None),
             ),
         ) {
             (Some(kept), Some(kept_in_place)) => kept >= on_card_now.min(kept_in_place),
@@ -10890,7 +11011,7 @@ impl ModelProcessPool {
             }
         }
         let ram_total: u64 = each.iter().map(|(_, _, ram)| *ram).sum();
-        let machine_gain = match self.ram_budget_now(Requester::Swarm) {
+        let machine_gain = match self.ram_budget_now(Requester::Swarm(None)) {
             Some(budget) if ram_total > 0 => {
                 let committed = self.ram_committed_mb();
                 budget
@@ -11597,7 +11718,13 @@ impl ModelProcessPool {
         let worker = self.live_worker(model_id);
         let beside = Some(for_request);
         let takes = |run| {
-            self.forward_would_load(model_id, run, worker.as_deref(), Requester::Swarm, beside)
+            self.forward_would_load(
+                model_id,
+                run,
+                worker.as_deref(),
+                Requester::Swarm(None),
+                beside,
+            )
         };
         if takes((start, end)) {
             return None;
@@ -11625,7 +11752,7 @@ impl ModelProcessPool {
                 && self.a_fresh_spawn_fits_in_place_of_the_worker(
                     model_id,
                     (start, end),
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                 )
                 && !self.replacement_keeps_the_card(model_id, (start, end), h)
         }) {
@@ -11679,9 +11806,9 @@ impl ModelProcessPool {
             return Some((message, layers_that_fit));
         }
         // A peer's load: the swarm's spawn.
-        let needed_mb = self.fresh_spawn_machine_mb(model_id, (start, end), Requester::Swarm);
+        let needed_mb = self.fresh_spawn_machine_mb(model_id, (start, end), Requester::Swarm(None));
         let in_use = self.ram_committed_mb();
-        let budget = self.ram_budget_now(Requester::Swarm).map_or(
+        let budget = self.ram_budget_now(Requester::Swarm(None)).map_or(
             self.ram_budget_mb
                 .load(std::sync::atomic::Ordering::Relaxed),
             |b| b.limiting_figure(in_use, needed_mb).0,
@@ -11792,7 +11919,7 @@ impl ModelProcessPool {
             // requester on the card (its fixed terms are paid), so none is
             // asked for here.
             let growth = if part_of_a_model_too_big {
-                self.local_layers_leaving(model_id, true, Requester::Swarm, None)
+                self.local_layers_leaving(model_id, true, Requester::Swarm(None), None)
                     .unwrap_or(0)
             } else {
                 0
@@ -12040,7 +12167,7 @@ impl ModelProcessPool {
             }
         }
         let ask = peer_question(model_id, layer_ranges, prompt_tokens, for_request);
-        match self.send_admission(ask, Requester::Swarm, None).await {
+        match self.send_admission(ask, Requester::Swarm(None), None).await {
             Ok(Admission::Refused {
                 message,
                 layers_that_fit,
@@ -12071,9 +12198,13 @@ impl ModelProcessPool {
     /// behind that load and finds it done. Nothing is keyed by the asker's
     /// request id. A refusal is left to the forward, which meets it as it
     /// always has.
-    pub(crate) async fn load_ahead_for_a_peer(&self, model_id: &ModelId, ranges: &[(u32, u32)]) {
-        self.load_ranges_ahead(model_id, ranges, Requester::Swarm)
-            .await;
+    pub(crate) async fn load_ahead_for_a_peer(
+        &self,
+        model_id: &ModelId,
+        ranges: &[(u32, u32)],
+        asked_by: Requester,
+    ) {
+        self.load_ranges_ahead(model_id, ranges, asked_by).await;
     }
 
     /// Load the range the OWNER's next question would run here, before they
@@ -12823,7 +12954,7 @@ impl ModelProcessPool {
                 {
                     Growth::Grown(handle) => {
                         let (card_mb, machine_mb) = handle.card_and_machine_mb();
-                        if requester == Requester::Swarm {
+                        if requester.is_swarm() {
                             self.tell_the_owner_of_a_load_for_another_computer(
                                 model_id,
                                 segment,
@@ -13422,7 +13553,7 @@ impl ModelProcessPool {
                 // own admission, so the range is recorded at zero extra cost,
                 // placed by the spawn's own split.
                 handle.record_segment_placed_as_spawned(segment);
-                if requester == Requester::Swarm && !guest {
+                if requester.is_swarm() && !guest {
                     self.tell_the_owner_of_a_load_for_another_computer(
                         model_id,
                         segment,
@@ -14078,6 +14209,7 @@ impl ModelProcessPool {
             handed_out_ms: AtomicU64::new(0),
             promotion_refused_ms: AtomicU64::new(NEVER_USED),
             promotion_missed: false,
+            recent_users: std::sync::Mutex::new(Vec::new()),
             asked_to_load,
             kv_holders: std::sync::Mutex::new(std::collections::HashMap::new()),
             released: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -14126,7 +14258,7 @@ impl ModelProcessPool {
         &self,
         forward: crate::types::LayerForward,
     ) -> Result<crate::types::LayerResult, SwarmError> {
-        self.forward_for_request(forward, None, Requester::Swarm)
+        self.forward_for_request(forward, None, Requester::Swarm(None))
             .await
     }
 
@@ -14169,7 +14301,7 @@ impl ModelProcessPool {
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         requester: Requester,
     ) -> Result<crate::types::LayerResult, SwarmError> {
-        let decode_step = (requester == Requester::Swarm && forward_is_one_decode_step(&forward))
+        let decode_step = (requester.is_swarm() && forward_is_one_decode_step(&forward))
             .then(|| (forward.model_id.clone(), forward.layer_range));
         let started = std::time::Instant::now();
         let result = self.forward_to_worker(forward, cancel, requester).await;
@@ -14568,7 +14700,7 @@ impl ModelProcessPool {
         let guessing_for = if d.for_the_owner {
             Requester::Owner
         } else {
-            Requester::Swarm
+            Requester::Swarm(None)
         };
         let handle = self
             .get_or_spawn(
@@ -14890,7 +15022,7 @@ impl ModelProcessPool {
                 &model_id,
                 forwards[0].layer_range,
                 Tenancy::Tenant,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 // A batch never carries a tensor-parallel forward
                 // (`forward_is_schedulable`).
                 RunShape::Plain,
@@ -14902,7 +15034,7 @@ impl ModelProcessPool {
                 &model_id,
                 f.layer_range,
                 &handle,
-                Requester::Swarm,
+                Requester::Swarm(None),
             );
         }
         let handle = handle?;
@@ -16954,7 +17086,8 @@ mod tests {
         )
         .await;
         let owners = Arc::strong_count(&h);
-        let (guard, _) = h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm);
+        let (guard, _) =
+            h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm(None));
         assert_eq!(
             Arc::strong_count(&h),
             owners,
@@ -17201,7 +17334,7 @@ mod tests {
             weighs_for: None,
         };
         let started = std::time::Instant::now();
-        let answer = p.admit_prompt(admit, Requester::Swarm, None).await;
+        let answer = p.admit_prompt(admit, Requester::Swarm(None), None).await;
         let took = started.elapsed();
         assert!(answer.is_ok(), "{answer:?}");
         assert!(
@@ -17472,7 +17605,10 @@ mod tests {
             only_weigh: false,
             weighs_for: None,
         };
-        assert!(p.admit_prompt(admit, Requester::Swarm, None).await.is_ok());
+        assert!(p
+            .admit_prompt(admit, Requester::Swarm(None), None)
+            .await
+            .is_ok());
         assert_ne!(
             h.last_used.load(Ordering::Relaxed),
             LONG_AGO,
@@ -17491,7 +17627,7 @@ mod tests {
         dead_now: bool,
     ) -> Arc<WorkerHandle> {
         assert!(
-            p.admit_to_cpu(m, mb, Requester::Swarm),
+            p.admit_to_cpu(m, mb, Requester::Swarm(None)),
             "the model must be admitted"
         );
         let h = fake_worker_handle(dead_now).await;
@@ -17601,9 +17737,15 @@ mod tests {
         // and recorded at ZERO, exactly as `get_or_spawn` records it.
         let h = admit_and_insert_cpu_worker(pool, model, 250, false).await;
         h.record_charged_segment((0, 2), 0);
-        pool.charge_additional_segment(model, (14, 40), &h, Requester::Swarm, RunShape::Plain)
-            .await
-            .expect("26 more layers fit the budget");
+        pool.charge_additional_segment(
+            model,
+            (14, 40),
+            &h,
+            Requester::Swarm(None),
+            RunShape::Plain,
+        )
+        .await
+        .expect("26 more layers fit the budget");
         assert_eq!(pool.ram_committed_mb(), 2850, "fixture: 250 + 26 x 100");
         h
     }
@@ -17625,9 +17767,15 @@ mod tests {
         pool.set_ram_budget_mb(4300);
         let h = worker_holding_both_ends(&pool, &model).await;
 
-        pool.charge_additional_segment(&model, (0, 40), &h, Requester::Swarm, RunShape::Plain)
-            .await
-            .expect("the peak after the drop fits, so the range is admitted");
+        pool.charge_additional_segment(
+            &model,
+            (0, 40),
+            &h,
+            Requester::Swarm(None),
+            RunShape::Plain,
+        )
+        .await
+        .expect("the peak after the drop fits, so the range is admitted");
 
         // Charged ONCE: the pool took the net figure at admission, so the
         // released ranges must not come off it a second time. A double release
@@ -17670,9 +17818,15 @@ mod tests {
             !h.serves_segment((10, 20), RunShape::Plain),
             "a run reaching outside every charged range loads"
         );
-        pool.charge_additional_segment(&model, (20, 30), &h, Requester::Swarm, RunShape::Plain)
-            .await
-            .expect("nothing to add");
+        pool.charge_additional_segment(
+            &model,
+            (20, 30),
+            &h,
+            Requester::Swarm(None),
+            RunShape::Plain,
+        )
+        .await
+        .expect("nothing to add");
         assert_eq!(pool.ram_committed_mb(), before, "charged nothing");
         assert!(
             !h.segment_is_charged((20, 30)),
@@ -17701,7 +17855,7 @@ mod tests {
             &model,
             (20, 30),
             &h,
-            Requester::Swarm,
+            Requester::Swarm(None),
             RunShape::TensorParallel,
         )
         .await
@@ -17721,7 +17875,7 @@ mod tests {
         let h = worker_holding_both_ends(&pool, &model).await;
 
         let refused = pool
-            .charge_additional_segment(&model, (0, 40), &h, Requester::Swarm, RunShape::Plain)
+            .charge_additional_segment(&model, (0, 40), &h, Requester::Swarm(None), RunShape::Plain)
             .await
             .expect_err("2850 + 1400 > 4000");
         assert!(!refused.on_gpu, "weighed by the budget its spawn charged");
@@ -17779,13 +17933,16 @@ mod tests {
             admit_and_insert_gpu_worker(&p, &tenant, 3_138, std::time::Duration::from_secs(3600))
                 .await;
         // A peer's reply ended just now.
-        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm));
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm(None)));
         assert!(h.idle_secs() < vram_make_room_min_idle_secs());
 
-        assert_eq!(p.idle_vram_reclaimable_mb(&wanted, Requester::Swarm), 0);
+        assert_eq!(
+            p.idle_vram_reclaimable_mb(&wanted, Requester::Swarm(None)),
+            0
+        );
         assert_eq!(p.idle_vram_reclaimable_mb(&wanted, Requester::Owner), 3_138);
         assert_eq!(
-            p.fits_in_budget(&wanted, 4_000, 6_000, Requester::Swarm),
+            p.fits_in_budget(&wanted, 4_000, 6_000, Requester::Swarm(None)),
             Some(false)
         );
         assert_eq!(
@@ -17806,7 +17963,7 @@ mod tests {
 
         // The swarm's admission leaves it; the owner's takes it.
         assert_eq!(
-            p.free_vram_for_admission(&wanted, 4_000, Requester::Swarm)
+            p.free_vram_for_admission(&wanted, 4_000, Requester::Swarm(None))
                 .await,
             0
         );
@@ -17820,6 +17977,144 @@ mod tests {
             !p.workers.contains_key(&tenant),
             "the peer's model gave the card back"
         );
+    }
+
+    /// **A peer that switches models takes its own last model's card at once**
+    /// (#553): a model only peer A used a second ago gives the card to A's next
+    /// model — the plan's verdict and the admission's reclaim alike — while it
+    /// still keeps it from B, from a hop that proved no asker, and from A once
+    /// anyone else used it inside the floor. Rig `peer_promotion_rig.sh switch`
+    /// (12-05): Y's first ask after X ran on the processor, 15.2 s, against
+    /// 3.0 s with the floor off.
+    #[tokio::test]
+    async fn a_peer_that_switches_models_takes_its_own_last_models_card() {
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-553-switch"));
+        p.set_gpu_layers(-1);
+        p.set_vram_budget_mb(6_000);
+        let a = Requester::Swarm(Some(Asker([0xa; 32])));
+        let b = Requester::Swarm(Some(Asker([0xb; 32])));
+        let x = ModelId("peers-x".into());
+        let y = ModelId("peers-y".into());
+        // Y's footprint: an 8B's weights — X's 3,138 MB is well within twice it.
+        p.test_footprint_inputs
+            .insert(y.clone(), inputs_weighing(4_500, 32));
+        assert!(p.estimated_gpu_mb(&y).is_some_and(|mb| mb * 2 >= 3_138));
+        let h =
+            admit_and_insert_gpu_worker(&p, &x, 3_138, std::time::Duration::from_secs(3600)).await;
+        // A's reply on X ended just now.
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, a));
+        assert!(h.idle_secs() < vram_make_room_min_idle_secs());
+
+        assert_eq!(
+            p.idle_vram_reclaimable_mb(&y, a),
+            3_138,
+            "A's own last model"
+        );
+        assert_eq!(
+            p.idle_vram_reclaimable_mb(&y, b),
+            0,
+            "another peer's floor holds"
+        );
+        assert_eq!(
+            p.idle_vram_reclaimable_mb(&y, Requester::Swarm(None)),
+            0,
+            "a hop that proved no asker"
+        );
+        assert_eq!(p.fits_in_budget(&y, 4_000, 6_000, a), Some(true));
+        assert_eq!(p.fits_in_budget(&y, 4_000, 6_000, b), Some(false));
+        // A small model of A's — a helper beside its main one — keeps the floor:
+        // X's reload would cost more than the processor costs the helper.
+        let helper = ModelId("peers-helper".into());
+        p.test_footprint_inputs
+            .insert(helper.clone(), inputs_weighing(300, 16));
+        assert!(p.estimated_gpu_mb(&helper).is_some_and(|mb| mb * 2 < 3_138));
+        assert_eq!(
+            p.idle_vram_reclaimable_mb(&helper, a),
+            0,
+            "a helper keeps the floor"
+        );
+        // An unknown footprint keeps it too.
+        assert_eq!(p.idle_vram_reclaimable_mb(&ModelId("unread".into()), a), 0);
+
+        // B's small request after A's conversation: both used it inside the
+        // floor, so neither takes it at once — B cannot make itself the last.
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, b));
+        assert_eq!(p.idle_vram_reclaimable_mb(&y, a), 0);
+        assert_eq!(p.idle_vram_reclaimable_mb(&y, b), 0);
+        h.recent_users.lock().unwrap().clear();
+
+        // Mid-reply, nobody takes it — A included.
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, a));
+        let busy = Uuid::new_v4();
+        h.note_conversation(busy, HoldStamp::OpensAPass);
+        assert_eq!(p.idle_vram_reclaimable_mb(&y, a), 0);
+        h.forget_conversation(busy);
+
+        // B's admission leaves it; A's takes it.
+        assert_eq!(p.free_vram_for_admission(&y, 4_000, b).await, 0);
+        assert!(p.workers.contains_key(&x));
+        assert_eq!(p.free_vram_for_admission(&y, 4_000, a).await, 3_138);
+        assert!(
+            !p.workers.contains_key(&x),
+            "A's last model gave its card back"
+        );
+    }
+
+    /// A dense model of `weight_mb` of weights over `layers` layers, as its
+    /// header would describe it, for a test weighing its card footprint.
+    fn inputs_weighing(
+        weight_mb: u64,
+        layers: u64,
+    ) -> crate::model::auto_manage::vram::VramFootprintInputs {
+        crate::model::auto_manage::vram::VramFootprintInputs {
+            quantized_weight_bytes: weight_mb * 1024 * 1024,
+            segment_layers: layers,
+            kv: crate::inference::split::kv_budget::KvPrice::uniform(
+                layers,
+                8,
+                32,
+                128,
+                crate::inference::layers::KvAttention::Standard,
+            ),
+            ..seventy_b_inputs()
+        }
+    }
+
+    /// Who used a worker inside the idle floor, read both ways (#553).
+    #[tokio::test]
+    async fn only_a_worker_used_by_the_asker_alone_waives_the_floor() {
+        let a = Requester::Swarm(Some(Asker([1; 32])));
+        let b = Requester::Swarm(Some(Asker([2; 32])));
+        let h = fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await;
+        assert!(
+            !h.used_lately_only_by(a),
+            "nobody used it: the idle time decides"
+        );
+        h.mark_used_now(a);
+        h.mark_used_now(a);
+        assert!(h.used_lately_only_by(a));
+        assert!(!h.used_lately_only_by(b));
+        assert!(
+            !h.used_lately_only_by(Requester::Owner),
+            "never the owner's question"
+        );
+        assert!(!h.used_lately_only_by(Requester::Swarm(None)));
+        h.mark_used_now(Requester::Swarm(None));
+        assert!(
+            !h.used_lately_only_by(a),
+            "a use that proved no asker keeps the floor"
+        );
+        h.recent_users.lock().unwrap().clear();
+        h.mark_used_now(a);
+        h.mark_used_now(Requester::Owner);
+        assert!(!h.used_lately_only_by(a), "nor does the owner's");
+        // Many users inside the window: the record stays bounded, and still
+        // names more than one.
+        for n in 0..10u8 {
+            h.mark_used_now(Requester::Swarm(Some(Asker([n; 32]))));
+        }
+        assert!(h.recent_users.lock().unwrap().len() <= RECENT_USERS_KEPT);
+        assert!(!h.used_lately_only_by(Requester::Swarm(Some(Asker([9; 32])))));
     }
 
     /// A card with an idle 3B on it (3138 MB) and an 8B worker spawned for one
@@ -17887,7 +18182,7 @@ mod tests {
         let m = ModelId("seventy-b".into());
         p.test_footprint_inputs
             .insert(m.clone(), seventy_b_inputs());
-        let before = p.fresh_run_layers_for_planning(&m, Requester::Swarm);
+        let before = p.fresh_run_layers_for_planning(&m, Requester::Swarm(None));
 
         let card_mb = 6_000 - 19;
         let host_mb = 1_500;
@@ -17896,7 +18191,7 @@ mod tests {
             "fixture: its card share is admitted"
         );
         assert!(
-            p.admit_to_cpu(&m, host_mb, Requester::Swarm),
+            p.admit_to_cpu(&m, host_mb, Requester::Swarm(None)),
             "fixture: its processor share is admitted"
         );
         let h = fake_worker_handle_split(
@@ -17932,24 +18227,27 @@ mod tests {
             seventy_b_worker_filling_the_card("/tmp/swarmllm-350-fresh-run").await;
         let before = before.expect("fixture: with no worker, a fresh run is on offer");
         assert_eq!(
-            p.max_hostable_layers_for_planning(&m, Requester::Swarm),
+            p.max_hostable_layers_for_planning(&m, Requester::Swarm(None)),
             Some(0),
             "the card is full of the model's own layers: the running worker adds none"
         );
 
         let run = p
-            .fresh_run_layers_for_planning(&m, Requester::Swarm)
+            .fresh_run_layers_for_planning(&m, Requester::Swarm(None))
             .expect("an idle worker's memory is the run's: a fresh run is still on offer");
         assert_eq!(run, before, "the run its own memory makes room for");
         assert!(run > 13, "wider than the worker holds: {run}");
         assert!(
-            p.a_fresh_spawn_fits_in_place_of_the_worker(&m, (0, run), Requester::Swarm),
+            p.a_fresh_spawn_fits_in_place_of_the_worker(&m, (0, run), Requester::Swarm(None)),
             "and the gate the retirement asks admits it"
         );
 
         // In use, it cannot be replaced (#93): no fresh run.
         h.note_conversation(uuid::Uuid::new_v4(), HoldStamp::OpensAPass);
-        assert_eq!(p.fresh_run_layers_for_planning(&m, Requester::Swarm), None);
+        assert_eq!(
+            p.fresh_run_layers_for_planning(&m, Requester::Swarm(None)),
+            None
+        );
     }
 
     /// **The up-front admission leaves alone a worker its forward will
@@ -17966,7 +18264,7 @@ mod tests {
     async fn an_up_front_admission_leaves_alone_a_worker_its_forward_will_replace() {
         let (p, m, h, _) = seventy_b_worker_filling_the_card("/tmp/swarmllm-350-up-front").await;
         let run = p
-            .fresh_run_layers_for_planning(&m, Requester::Swarm)
+            .fresh_run_layers_for_planning(&m, Requester::Swarm(None))
             .expect("fixture: a fresh run is on offer");
         const LONG_AGO: u64 = 7;
         let admit = |layer_ranges: Vec<(u32, u32)>| IpcAdmitPrompt {
@@ -17981,7 +18279,7 @@ mod tests {
         h.last_used.store(LONG_AGO, Ordering::Relaxed);
         let started = std::time::Instant::now();
         let answer = p
-            .admit_prompt(admit(vec![(0, run)]), Requester::Swarm, None)
+            .admit_prompt(admit(vec![(0, run)]), Requester::Swarm(None), None)
             .await;
         assert!(answer.is_ok(), "{answer:?}");
         assert!(
@@ -17996,7 +18294,7 @@ mod tests {
 
         // Control: the range it holds is admitted on it, as before.
         assert!(p
-            .admit_prompt(admit(vec![(0, 13)]), Requester::Swarm, None)
+            .admit_prompt(admit(vec![(0, 13)]), Requester::Swarm(None), None)
             .await
             .is_ok());
         assert_ne!(
@@ -18009,7 +18307,7 @@ mod tests {
         h.last_used.store(LONG_AGO, Ordering::Relaxed);
         h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
         assert!(p
-            .admit_prompt(admit(vec![(0, run)]), Requester::Swarm, None)
+            .admit_prompt(admit(vec![(0, run)]), Requester::Swarm(None), None)
             .await
             .is_ok());
         assert_ne!(h.last_used.load(Ordering::Relaxed), LONG_AGO);
@@ -18046,27 +18344,27 @@ mod tests {
     async fn a_plan_counts_the_card_an_idle_model_gives_a_split() {
         let (p, m, _idle, h) = seventy_b_beside_an_idle_model("/tmp/swarmllm-355-plan").await;
         let (on_card, total) = p
-            .card_share_for_planning(&m, Requester::Swarm)
+            .card_share_for_planning(&m, Requester::Swarm(None))
             .expect("the 70B splits across the card and the processor");
         assert_eq!(total, 80);
         let run = p
-            .fresh_run_layers_for_planning(&m, Requester::Swarm)
+            .fresh_run_layers_for_planning(&m, Requester::Swarm(None))
             .expect("a run is on offer");
 
         // A drafter's memory is not the split's either.
         h.drafts_for_another_model.store(true, Ordering::Release);
         let (drafter_on_card, _) = p
-            .card_share_for_planning(&m, Requester::Swarm)
+            .card_share_for_planning(&m, Requester::Swarm(None))
             .expect("still a split, on the free 2,862 MB");
         h.drafts_for_another_model.store(false, Ordering::Release);
 
         h.note_conversation(uuid::Uuid::new_v4(), HoldStamp::OpensAPass);
         let (busy_on_card, _) = p
-            .card_share_for_planning(&m, Requester::Swarm)
+            .card_share_for_planning(&m, Requester::Swarm(None))
             .expect("still a split, on the free 2,862 MB");
         assert_eq!(drafter_on_card, busy_on_card);
         let busy_run = p
-            .fresh_run_layers_for_planning(&m, Requester::Swarm)
+            .fresh_run_layers_for_planning(&m, Requester::Swarm(None))
             .expect("still a run on offer");
         assert!(
             on_card > busy_on_card,
@@ -18117,7 +18415,7 @@ mod tests {
                 .free_vram_for_split(
                     &m,
                     p.split_for(&m, &[segment]),
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                     |extra_mb| p.spawn_split_on_card(&m, segment, estimated, extra_mb),
                 )
                 .await;
@@ -18149,11 +18447,11 @@ mod tests {
         let (p, m, _idle, h) = seventy_b_beside_an_idle_model("/tmp/swarmllm-442-plan").await;
         h.note_guessing_for(&m);
         assert_eq!(
-            p.idle_vram_reclaimable_for_split_mb(&m, SplitFor::Part, Requester::Swarm),
+            p.idle_vram_reclaimable_for_split_mb(&m, SplitFor::Part, Requester::Swarm(None)),
             0
         );
         assert_eq!(
-            p.idle_vram_reclaimable_for_split_mb(&m, SplitFor::Whole, Requester::Swarm),
+            p.idle_vram_reclaimable_for_split_mb(&m, SplitFor::Whole, Requester::Swarm(None)),
             3_138
         );
         assert_eq!(p.split_for(&m, &[(0, 80)]), SplitFor::Whole);
@@ -18282,42 +18580,51 @@ mod tests {
                 .await;
         Arc::get_mut(&mut h).expect("one owner").gpu_estimate_mb = 9_100;
         // The peer's last reply ended just now, and its next ask is here.
-        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm));
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm(None)));
         assert!(h.idle_secs() < vram_make_room_min_idle_secs());
 
         assert!(
-            pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm),
+            pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm(None)),
             "the peer's next ask moves it: the card has room"
         );
 
         // The card is held again: refused, and the refusal holds the next
         // reading off, for a peer's request as for the owner's.
         card.store(1_900, Ordering::Relaxed);
-        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm(None)));
         card.store(10_700, Ordering::Relaxed);
         let before = reads.load(Ordering::Relaxed);
-        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm(None)));
         assert_eq!(
             reads.load(Ordering::Relaxed),
             before,
             "no second reading inside the floor after a refusal"
         );
         h.promotion_refused_ms.store(0, Ordering::Relaxed);
-        assert!(pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+        assert!(pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm(None)));
 
         // Mid-reply, nobody moves it.
         h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
-        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm(None)));
 
         // The A/B arm: the swarm's request waits for the floor again; the
         // owner's never does.
         let floor = vram_make_room_min_idle_secs();
         assert_eq!(
-            promotion_idle_floor_secs(Requester::Swarm, true, floor),
+            promotion_idle_floor_secs(Requester::Swarm(None), true, floor),
+            floor
+        );
+        // A peer its connection proved waits as well: the arm is the swarm's,
+        // whoever asked (#553 gave peers an identity, not this floor).
+        assert_eq!(
+            promotion_idle_floor_secs(Requester::Swarm(Some(Asker([7; 32]))), true, floor),
             floor
         );
         assert_eq!(promotion_idle_floor_secs(Requester::Owner, true, floor), 0);
-        assert_eq!(promotion_idle_floor_secs(Requester::Swarm, false, floor), 0);
+        assert_eq!(
+            promotion_idle_floor_secs(Requester::Swarm(None), false, floor),
+            0
+        );
     }
 
     /// **The pool weighs a slice wholly on the processor by the spawn's own
@@ -18354,7 +18661,7 @@ mod tests {
         // 3 GB: the split would hold fewer than half its layers.
         let (on_card, of) = half(&pool, 3_000).expect("fixture: part of it fits");
         assert!(on_card * 2 < of, "fixture: {on_card} of {of}");
-        assert!(!pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm));
+        assert!(!pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm(None)));
 
         // 9.5 GB: at least half — it moves, though it never fits whole.
         card.store(9_500, Ordering::Relaxed);
@@ -18365,7 +18672,7 @@ mod tests {
             on_card * 2 >= of && on_card < of,
             "fixture: {on_card} of {of}"
         );
-        assert!(pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm));
+        assert!(pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm(None)));
 
         // Its spawn once landed on the processor all the same: not again.
         let Ok(mut missed) = Arc::try_unwrap(h) else {
@@ -18373,7 +18680,7 @@ mod tests {
         };
         missed.promotion_missed = true;
         let missed = Arc::new(missed);
-        assert!(!pool.promotion_weighed(&m, &missed, slice, false, Requester::Swarm));
+        assert!(!pool.promotion_weighed(&m, &missed, slice, false, Requester::Swarm(None)));
     }
 
     /// **The pool weighs a split with its own card share given back** (#461
@@ -18428,14 +18735,14 @@ mod tests {
             .find(|&b| moves(b + own_mb) && !moves(b))
             .expect("fixture: a card where only the worker's own share makes the move");
         assert!(
-            !pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm),
+            !pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm(None)),
             "3 GB: no move"
         );
         card.store(reading, Ordering::Relaxed);
         // Past the refusal's hold (#552: a peer's request has it too).
         h.promotion_refused_ms.store(0, Ordering::Relaxed);
         assert!(
-            pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm),
+            pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm(None)),
             "at {reading} MB the respawn — the share given back — holds at least half and \
              twice its card layers"
         );
@@ -18508,7 +18815,7 @@ mod tests {
                 .await;
         Arc::get_mut(&mut h).expect("one owner").gpu_estimate_mb = 5_005;
         assert!(
-            !pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
+            !pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm(None)),
             "the card is still held: stay"
         );
 
@@ -18516,7 +18823,7 @@ mod tests {
                                               // Past the refusal's hold (#552: a peer's request has it too).
         h.promotion_refused_ms.store(0, Ordering::Relaxed);
         assert!(
-            pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
+            pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm(None)),
             "7,958 MB stand free now: the stored 1,700 MB reading must not keep it on the processor"
         );
 
@@ -18531,9 +18838,9 @@ mod tests {
         .await;
         Arc::get_mut(&mut busy).expect("one owner").gpu_estimate_mb = 5_005;
         let _answering =
-            busy.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm);
+            busy.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm(None));
         let before = reads.load(Ordering::Relaxed);
-        assert!(!pool.promotion_weighed(&mistral, &busy, (0, 48), false, Requester::Swarm));
+        assert!(!pool.promotion_weighed(&mistral, &busy, (0, 48), false, Requester::Swarm(None)));
         assert_eq!(
             reads.load(Ordering::Relaxed),
             before,
@@ -18778,7 +19085,7 @@ mod tests {
 
         assert_eq!(pool.effective_gpu_layers(&qwen), 0, "pinned: the processor");
         assert!(
-            !pool.promotion_weighed(&qwen, &h, (0, 48), false, Requester::Swarm),
+            !pool.promotion_weighed(&qwen, &h, (0, 48), false, Requester::Swarm(None)),
             "inside its hold, an empty card is not weighed"
         );
 
@@ -18790,7 +19097,7 @@ mod tests {
             "a fresh spawn asks the card again"
         );
         assert!(
-            pool.promotion_weighed(&qwen, &h, (0, 48), false, Requester::Swarm),
+            pool.promotion_weighed(&qwen, &h, (0, 48), false, Requester::Swarm(None)),
             "the hold has run out and 11,000 MB stand free: back to the card"
         );
         assert!(
@@ -18849,7 +19156,7 @@ mod tests {
         // counts the card layers of every range held (`split_card_layers`).
         h.record_segment_placed_as_spawned((0, 32));
         assert!(
-            !pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
+            !pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm(None)),
             "Ollama still holds the card: stay split"
         );
 
@@ -18857,7 +19164,7 @@ mod tests {
                                               // Past the refusal's hold (#552: a peer's request has it too).
         h.promotion_refused_ms.store(0, Ordering::Relaxed);
         assert!(
-            pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
+            pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm(None)),
             "7,958 MB for a 5,005 MB model: the split must move whole"
         );
 
@@ -18865,13 +19172,13 @@ mod tests {
         // than twice the split's 12 layers: it moves for that split (#461 (3)).
         ceiling.store(5_004, Ordering::Relaxed);
         assert!(
-            pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
+            pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm(None)),
             "a card that could at least double the split's 12 layers moves it as a split"
         );
 
         ceiling.store(2_400, Ordering::Relaxed);
         let before = reads.load(Ordering::Relaxed);
-        assert!(!pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm));
+        assert!(!pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm(None)));
         assert_eq!(
             reads.load(Ordering::Relaxed),
             before,
@@ -18890,7 +19197,13 @@ mod tests {
 
         // The control: growth ALONE refuses — the live node's answer.
         let refused = pool
-            .charge_additional_segment(&wanted, (0, 32), &h, Requester::Swarm, RunShape::Plain)
+            .charge_additional_segment(
+                &wanted,
+                (0, 32),
+                &h,
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await
             .expect_err("3638 + 5440 > 6000 with the idle model still resident");
         assert!(refused.on_gpu);
@@ -18900,7 +19213,7 @@ mod tests {
                 &wanted,
                 (0, 32),
                 h.clone(),
-                Requester::Swarm,
+                Requester::Swarm(None),
                 RunShape::Plain,
             )
             .await
@@ -18964,7 +19277,13 @@ mod tests {
         // What the growth books for `[0..17)`, read off its refusal.
         pool.set_vram_budget_mb(base + idle_mb);
         let needed = pool
-            .charge_additional_segment(&wanted, (0, 17), &h, Requester::Swarm, RunShape::Plain)
+            .charge_additional_segment(
+                &wanted,
+                (0, 17),
+                &h,
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await
             .expect_err("fixture: no room for the range as booked")
             .needed_mb;
@@ -18982,7 +19301,7 @@ mod tests {
         );
 
         let outcome = pool
-            .grow_worker(&wanted, (0, 17), h, Requester::Swarm, RunShape::Plain)
+            .grow_worker(&wanted, (0, 17), h, Requester::Swarm(None), RunShape::Plain)
             .await
             .expect("the idle worker is replaced");
         assert!(matches!(outcome, Growth::Respawn), "replaced, not grown");
@@ -19009,7 +19328,7 @@ mod tests {
 
         assert!(
             !pool
-                .admit_to_gpu_as(&drafter, 3000, TYPICAL_GUEST, 0, Requester::Swarm)
+                .admit_to_gpu_as(&drafter, 3000, TYPICAL_GUEST, 0, Requester::Swarm(None))
                 .await
         );
         assert!(
@@ -19024,7 +19343,7 @@ mod tests {
 
         // The control: the same load as a tenant reclaims the idle model.
         assert!(
-            pool.admit_to_gpu_as(&drafter, 3000, Tenancy::Tenant, 0, Requester::Swarm)
+            pool.admit_to_gpu_as(&drafter, 3000, Tenancy::Tenant, 0, Requester::Swarm(None))
                 .await
         );
         assert!(pool.workers.get(&target).is_none());
@@ -19091,7 +19410,7 @@ mod tests {
                 p.guest_fits_the_card(guest_mb, 0),
                 "weighed alone it fits — the defect"
             );
-            let fit = p.guest_fit(&drafter, range, kv, Requester::Swarm, &target);
+            let fit = p.guest_fit(&drafter, range, kv, Requester::Swarm(None), &target);
             assert_eq!(
                 fit == GuestFit::OnCard,
                 on_card,
@@ -19105,7 +19424,7 @@ mod tests {
                 leaves_mb: p.room_a_guest_leaves_mb(&target),
             };
             assert_eq!(
-                p.admit_to_gpu_as(&drafter, guest_mb, spawn, 0, Requester::Swarm)
+                p.admit_to_gpu_as(&drafter, guest_mb, spawn, 0, Requester::Swarm(None))
                     .await,
                 on_card,
                 "the spawn's own admission agrees"
@@ -19173,14 +19492,14 @@ mod tests {
 
         assert!(
             !pool
-                .admit_to_cpu_as(&drafter, 3000, TYPICAL_GUEST, Requester::Swarm)
+                .admit_to_cpu_as(&drafter, 3000, TYPICAL_GUEST, Requester::Swarm(None))
                 .await
         );
         assert!(pool.workers.get(&target).is_some());
         assert_eq!(pool.ram_committed_mb(), 6000);
 
         assert!(
-            pool.admit_to_cpu_as(&drafter, 3000, Tenancy::Tenant, Requester::Swarm)
+            pool.admit_to_cpu_as(&drafter, 3000, Tenancy::Tenant, Requester::Swarm(None))
                 .await
         );
         assert!(pool.workers.get(&target).is_none());
@@ -19252,7 +19571,7 @@ mod tests {
                     &drafter,
                     range,
                     KvCharge::Typical,
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                     &unguessed_for()
                 )
                 .admitted(),
@@ -19261,7 +19580,7 @@ mod tests {
             );
             assert_eq!(pool.ram_committed_mb(), target_mb, "asking charged nothing");
             assert_eq!(
-                pool.admit_to_cpu_as(&drafter, wants, TYPICAL_GUEST, Requester::Swarm)
+                pool.admit_to_cpu_as(&drafter, wants, TYPICAL_GUEST, Requester::Swarm(None))
                     .await,
                 room,
                 "the spawn's guest admission agrees beside {target_mb} MB"
@@ -19317,7 +19636,7 @@ mod tests {
                     &drafter,
                     range,
                     KvCharge::Typical,
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                     &unguessed_for()
                 )
                 .admitted(),
@@ -19331,7 +19650,7 @@ mod tests {
                     &drafter,
                     wants,
                     TYPICAL_GUEST,
-                    drafter_requester(Requester::Swarm)
+                    drafter_requester(Requester::Swarm(None))
                 )
                 .await
         );
@@ -19366,12 +19685,12 @@ mod tests {
         };
         let pool = pool_with("/tmp/swarmllm-beside-guest");
         let alone = pool
-            .max_hostable_layers_for_planning(&target, Requester::Swarm)
+            .max_hostable_layers_for_planning(&target, Requester::Swarm(None))
             .expect("a bound");
         let beside = pool
             .max_hostable_layers_beside_guest(
                 &target,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &drafter,
                 range,
                 KvCharge::Typical,
@@ -19387,7 +19706,7 @@ mod tests {
                     &drafter,
                     range,
                     KvCharge::Typical,
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                     &unguessed_for()
                 )
                 .admitted(),
@@ -19402,7 +19721,7 @@ mod tests {
         assert_eq!(
             loaded.max_hostable_layers_beside_guest(
                 &target,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &drafter,
                 range,
                 KvCharge::Typical,
@@ -19448,7 +19767,7 @@ mod tests {
         let room = pool
             .max_hostable_layers_beside_guest(
                 &target,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &drafter,
                 range,
                 KvCharge::Typical,
@@ -19465,7 +19784,7 @@ mod tests {
                     &drafter,
                     range,
                     KvCharge::Typical,
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                     &unguessed_for()
                 )
                 .admitted(),
@@ -19491,14 +19810,14 @@ mod tests {
         pool.test_cost_curve
             .insert(target.clone(), (fixed, per_layer));
         assert!(
-            pool.planning_on_card(&target, Requester::Swarm),
+            pool.planning_on_card(&target, Requester::Swarm(None)),
             "fixture: a card plan"
         );
         let alone = pool
-            .max_hostable_layers_for_planning(&target, Requester::Swarm)
+            .max_hostable_layers_for_planning(&target, Requester::Swarm(None))
             .expect("a bound");
         let beside = pool
-            .max_hostable_layers_beside_bytes(&target, Requester::Swarm, 1_172)
+            .max_hostable_layers_beside_bytes(&target, Requester::Swarm(None), 1_172)
             .expect("room is left on the card");
         assert!(
             beside < alone,
@@ -19510,7 +19829,7 @@ mod tests {
             "the block drafter's whole charge is left free on the card"
         );
         assert_eq!(
-            pool.max_hostable_layers_beside_bytes(&target, Requester::Swarm, 0),
+            pool.max_hostable_layers_beside_bytes(&target, Requester::Swarm(None), 0),
             None,
             "nothing to leave room for"
         );
@@ -19543,18 +19862,18 @@ mod tests {
         };
         let pool = pool_with("/tmp/swarmllm-beside-guest-card");
         assert!(
-            pool.planning_on_card(&target, Requester::Swarm),
+            pool.planning_on_card(&target, Requester::Swarm(None)),
             "fixture: a card plan"
         );
         let guest_mb = pool.estimate_gpu_footprint_mb(&drafter, Some(range), KvCharge::Typical);
         assert!(guest_mb > 0, "fixture: the drafter is priced");
         let alone = pool
-            .max_hostable_layers_for_planning(&target, Requester::Swarm)
+            .max_hostable_layers_for_planning(&target, Requester::Swarm(None))
             .expect("a bound");
         let beside = pool
             .max_hostable_layers_beside_guest(
                 &target,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &drafter,
                 range,
                 KvCharge::Typical,
@@ -19592,7 +19911,7 @@ mod tests {
                 KvCharge::Typical,
                 &target,
                 &[(0, layers)],
-                Requester::Swarm,
+                Requester::Swarm(None),
             )
             .admitted()
         };
@@ -19619,7 +19938,7 @@ mod tests {
         assert_eq!(
             kept_off.max_hostable_layers_beside_guest(
                 &target,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &drafter,
                 range,
                 KvCharge::Typical,
@@ -19659,13 +19978,13 @@ mod tests {
         };
         let pool = pool_with("/tmp/swarmllm-beside-guest-leaves");
         assert!(
-            pool.planning_on_card(&target, Requester::Swarm),
+            pool.planning_on_card(&target, Requester::Swarm(None)),
             "fixture: a card plan"
         );
         let beside = pool
             .max_hostable_layers_beside_guest(
                 &target,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &drafter,
                 range,
                 KvCharge::Typical,
@@ -19713,7 +20032,7 @@ mod tests {
                     &drafter,
                     range,
                     KvCharge::Typical,
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                     &target
                 ) == GuestFit::OnCard,
                 on_card,
@@ -19745,7 +20064,7 @@ mod tests {
             p
         };
         let bound = |p: &ModelProcessPool| {
-            p.max_hostable_layers_for_planning(&target, Requester::Swarm)
+            p.max_hostable_layers_for_planning(&target, Requester::Swarm(None))
                 .expect("a bound")
         };
         let pool = pool_with_idle("/tmp/swarmllm-idle-ram-bound");
@@ -19760,7 +20079,7 @@ mod tests {
         let beside = pool
             .max_hostable_layers_beside_guest(
                 &target,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &drafter,
                 range,
                 KvCharge::Typical,
@@ -19776,7 +20095,7 @@ mod tests {
                     &drafter,
                     range,
                     KvCharge::Typical,
-                    Requester::Swarm,
+                    Requester::Swarm(None),
                     &unguessed_for()
                 )
                 .admitted(),
@@ -19815,7 +20134,7 @@ mod tests {
                 &drafter,
                 range,
                 KvCharge::Typical,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &unguessed_for(),
             )
             .admitted()
@@ -19836,7 +20155,7 @@ mod tests {
                 &crashed,
                 (0, 24),
                 KvCharge::Typical,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 &unguessed_for()
             )
             .admitted());
@@ -19876,8 +20195,14 @@ mod tests {
         assert_eq!(typical_mb - short_mb, (4_096 - 1_024) * 56 * el / 1024);
 
         let beside = |kv| {
-            pool.max_hostable_layers_beside_guest(&target, Requester::Swarm, &drafter, range, kv)
-                .expect("room is left")
+            pool.max_hostable_layers_beside_guest(
+                &target,
+                Requester::Swarm(None),
+                &drafter,
+                range,
+                kv,
+            )
+            .expect("room is left")
         };
         let (typical, for_the_reply) = (beside(KvCharge::Typical), beside(short));
         assert!(
@@ -19889,8 +20214,14 @@ mod tests {
             let p = pool_with("/tmp/swarmllm-guest-reply-load");
             admit_and_insert_cpu_worker(&p, &target, 300 + 249 * layers as u64, false).await;
             assert_eq!(
-                p.guest_fit(&drafter, range, short, Requester::Swarm, &unguessed_for())
-                    .admitted(),
+                p.guest_fit(
+                    &drafter,
+                    range,
+                    short,
+                    Requester::Swarm(None),
+                    &unguessed_for()
+                )
+                .admitted(),
                 admitted,
                 "the reply's drafter beside {layers} layers"
             );
@@ -19900,7 +20231,7 @@ mod tests {
             };
             let wants = p.estimate_cpu_footprint_mb(&drafter, Some(range), spawn.kv_charge());
             assert_eq!(
-                p.admit_to_cpu_as(&drafter, wants, spawn, Requester::Swarm)
+                p.admit_to_cpu_as(&drafter, wants, spawn, Requester::Swarm(None))
                     .await,
                 admitted,
                 "the spawn's own charge agrees beside {layers} layers"
@@ -19932,10 +20263,15 @@ mod tests {
             };
             let wants = pool.estimate_cpu_footprint_mb(&drafter, Some(range), spawn.kv_charge());
             assert!(
-                pool.admit_to_cpu_as(&drafter, wants, spawn, Requester::Swarm)
+                pool.admit_to_cpu_as(&drafter, wants, spawn, Requester::Swarm(None))
                     .await
             );
-            pool.record_cpu_kv_budget(&drafter, Some(range), Requester::Swarm, spawn.kv_charge());
+            pool.record_cpu_kv_budget(
+                &drafter,
+                Some(range),
+                Requester::Swarm(None),
+                spawn.kv_charge(),
+            );
             let grant = *pool
                 .cpu_kv_budget_bytes
                 .get(&drafter)
@@ -20059,7 +20395,7 @@ mod tests {
         pool.test_footprint_inputs
             .insert(small.clone(), qwen3_1_7b());
         let plan = [(0u32, 27u32)];
-        let plan_mb = pool.machine_mb_a_plan_adds(&target, &plan, &[], Requester::Swarm);
+        let plan_mb = pool.machine_mb_a_plan_adds(&target, &plan, &[], Requester::Swarm(None));
         assert!(
             (6_000..12_000).contains(&plan_mb),
             "fixture: the split of [0..27) puts most of it in system memory: {plan_mb} MB"
@@ -20164,11 +20500,17 @@ mod tests {
         // A cold start: nothing of the target is loaded yet.
         let cold = pool_with("/tmp/swarmllm-guest-plan-cold");
         let room = cold
-            .max_hostable_layers_beside_guest(&target, Requester::Swarm, &drafter, range, kv)
+            .max_hostable_layers_beside_guest(&target, Requester::Swarm(None), &drafter, range, kv)
             .expect("room is left");
         assert!(
-            cold.guest_fit(&drafter, range, kv, Requester::Swarm, &unguessed_for())
-                .admitted(),
+            cold.guest_fit(
+                &drafter,
+                range,
+                kv,
+                Requester::Swarm(None),
+                &unguessed_for()
+            )
+            .admitted(),
             "beside nothing loaded, the drafter would load now"
         );
         for (layers, after_the_load) in [(room, true), (room + 1, false)] {
@@ -20179,7 +20521,7 @@ mod tests {
                     kv,
                     &target,
                     &[(0, layers)],
-                    Requester::Swarm
+                    Requester::Swarm(None)
                 )
                 .admitted(),
                 after_the_load,
@@ -20189,7 +20531,13 @@ mod tests {
             admit_and_insert_cpu_worker(&loaded, &target, 300 + 249 * layers as u64, false).await;
             assert_eq!(
                 loaded
-                    .guest_fit(&drafter, range, kv, Requester::Swarm, &unguessed_for())
+                    .guest_fit(
+                        &drafter,
+                        range,
+                        kv,
+                        Requester::Swarm(None),
+                        &unguessed_for()
+                    )
                     .admitted(),
                 after_the_load,
                 "its spawn after those {layers} layers load agrees"
@@ -20203,7 +20551,7 @@ mod tests {
         let h = admit_and_insert_cpu_worker(&warm, &target, 249 * 14, false).await;
         h.record_charged_segment((0, 14), 0);
         let more = warm
-            .max_hostable_layers_beside_guest(&target, Requester::Swarm, &drafter, range, kv)
+            .max_hostable_layers_beside_guest(&target, Requester::Swarm(None), &drafter, range, kv)
             .expect("room is left");
         for (ranges, fits) in [
             (vec![(0, 14)], true),
@@ -20211,8 +20559,15 @@ mod tests {
             (vec![(0, 14), (14, 15 + more)], false),
         ] {
             assert_eq!(
-                warm.guest_fit_beside(&drafter, range, kv, &target, &ranges, Requester::Swarm)
-                    .admitted(),
+                warm.guest_fit_beside(
+                    &drafter,
+                    range,
+                    kv,
+                    &target,
+                    &ranges,
+                    Requester::Swarm(None)
+                )
+                .admitted(),
                 fits,
                 "beside 14 held layers, a plan of {ranges:?}"
             );
@@ -20239,7 +20594,7 @@ mod tests {
         admit_and_insert_cpu_worker(&pool, &on_cpu, 6000, false).await;
 
         assert!(
-            pool.admit_to_cpu_as(&incoming, 5000, Tenancy::Tenant, Requester::Swarm)
+            pool.admit_to_cpu_as(&incoming, 5000, Tenancy::Tenant, Requester::Swarm(None))
                 .await,
             "unloading the idle processor model makes room"
         );
@@ -20291,7 +20646,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let (tx, _rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
-        let (_later, displaced) = h.register_response(id, tx, false, Requester::Swarm);
+        let (_later, displaced) = h.register_response(id, tx, false, Requester::Swarm(None));
         assert!(
             displaced.is_some(),
             "the later call took the first one's place"
@@ -20322,7 +20677,13 @@ mod tests {
         h.record_charged_segment((0, 1), 0);
 
         let held = pool
-            .get_or_spawn(&m, (0, 1), TYPICAL_GUEST, Requester::Swarm, RunShape::Plain)
+            .get_or_spawn(
+                &m,
+                (0, 1),
+                TYPICAL_GUEST,
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await;
         assert!(
             held.is_ok_and(|g| Arc::ptr_eq(&g, &h)),
@@ -20333,7 +20694,7 @@ mod tests {
                 &m,
                 (0, 24),
                 TYPICAL_GUEST,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 RunShape::Plain,
             )
             .await;
@@ -20350,7 +20711,7 @@ mod tests {
                 &m,
                 (0, 24),
                 Tenancy::Tenant,
-                Requester::Swarm,
+                Requester::Swarm(None),
                 RunShape::Plain,
             )
             .await
@@ -20370,7 +20731,7 @@ mod tests {
         let (_idle, wanted, h) = card_with_an_idle_model_and_a_one_layer_worker(&pool, 190).await;
 
         let outcome = pool
-            .grow_worker(&wanted, (0, 32), h, Requester::Swarm, RunShape::Plain)
+            .grow_worker(&wanted, (0, 32), h, Requester::Swarm(None), RunShape::Plain)
             .await
             .expect("an idle worker is replaced rather than refusing the request");
         assert!(matches!(outcome, Growth::Respawn));
@@ -20400,8 +20761,8 @@ mod tests {
             (p, data_dir)
         };
         let (probe, probe_dir) = setup("probe");
-        let held_mb = probe.fresh_spawn_machine_mb(&model, held, Requester::Swarm);
-        let asked_mb = probe.fresh_spawn_machine_mb(&model, asked, Requester::Swarm);
+        let held_mb = probe.fresh_spawn_machine_mb(&model, held, Requester::Swarm(None));
+        let asked_mb = probe.fresh_spawn_machine_mb(&model, asked, Requester::Swarm(None));
         let (_, per_layer_mb) = probe
             .segment_cost_curve(&model, false)
             .expect("fixture: a readable header");
@@ -20418,7 +20779,7 @@ mod tests {
         assert!(held_mb + growth_mb > asked_mb, "fixture: growth is refused");
         let h = cpu_worker_holding(&p, &model, held, held_mb).await;
         let outcome = p
-            .grow_worker(&model, asked, h, Requester::Swarm, RunShape::Plain)
+            .grow_worker(&model, asked, h, Requester::Swarm(None), RunShape::Plain)
             .await
             .expect("an idle worker is replaced rather than refusing a range that would load");
         assert!(matches!(outcome, Growth::Respawn));
@@ -20430,7 +20791,13 @@ mod tests {
         p.set_ram_budget_mb(asked_mb - 1);
         let h = cpu_worker_holding(&p, &model, held, held_mb).await;
         let refused = p
-            .grow_worker(&model, asked, h.clone(), Requester::Swarm, RunShape::Plain)
+            .grow_worker(
+                &model,
+                asked,
+                h.clone(),
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await;
         assert!(matches!(
             refused,
@@ -20448,7 +20815,13 @@ mod tests {
         let h = cpu_worker_holding(&p, &model, held, held_mb).await;
         h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
         let refused = p
-            .grow_worker(&model, asked, h.clone(), Requester::Swarm, RunShape::Plain)
+            .grow_worker(
+                &model,
+                asked,
+                h.clone(),
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await;
         assert!(matches!(
             refused,
@@ -20475,9 +20848,9 @@ mod tests {
         };
         let (probe, probe_dir) = setup("probe");
         let (held_mb, three_mb, asked_mb) = (
-            probe.fresh_spawn_machine_mb(&model, held, Requester::Swarm),
-            probe.fresh_spawn_machine_mb(&model, (3, 6), Requester::Swarm),
-            probe.fresh_spawn_machine_mb(&model, asked, Requester::Swarm),
+            probe.fresh_spawn_machine_mb(&model, held, Requester::Swarm(None)),
+            probe.fresh_spawn_machine_mb(&model, (3, 6), Requester::Swarm(None)),
+            probe.fresh_spawn_machine_mb(&model, asked, Requester::Swarm(None)),
         );
         let (_, per_layer_mb) = probe
             .segment_cost_curve(&model, false)
@@ -20611,8 +20984,8 @@ mod tests {
         let (held, asked) = ((1, 4), (3, 7));
         let data_dir = header_only_seventy_b("straggler", &model, false);
         let p = ModelProcessPool::new(data_dir.clone());
-        let held_mb = p.fresh_spawn_machine_mb(&model, held, Requester::Swarm);
-        let asked_mb = p.fresh_spawn_machine_mb(&model, asked, Requester::Swarm);
+        let held_mb = p.fresh_spawn_machine_mb(&model, held, Requester::Swarm(None));
+        let asked_mb = p.fresh_spawn_machine_mb(&model, asked, Requester::Swarm(None));
         p.set_ram_budget_mb(asked_mb);
         let h = cpu_worker_holding(&p, &model, held, held_mb).await;
         let flow = Uuid::new_v4();
@@ -20737,16 +21110,22 @@ mod tests {
             .await;
         h.record_charged_segment(held, 750);
         assert!(
-            !p.growth_would_be_admitted(&model, asked, &h, Requester::Swarm),
+            !p.growth_would_be_admitted(&model, asked, &h, Requester::Swarm(None)),
             "fixture: the card cannot take the range beside the held one"
         );
         assert!(
-            !p.a_fresh_spawn_fits_in_place_of_the_worker(&model, asked, Requester::Swarm),
+            !p.a_fresh_spawn_fits_in_place_of_the_worker(&model, asked, Requester::Swarm(None)),
             "fixture: nor would a fresh spawn's share of the machine fit"
         );
 
         let refused = p
-            .grow_worker(&model, asked, h.clone(), Requester::Swarm, RunShape::Plain)
+            .grow_worker(
+                &model,
+                asked,
+                h.clone(),
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await;
         assert!(
             matches!(refused, Err(SwarmError::LocalMemoryUnavailable(_))),
@@ -20803,7 +21182,7 @@ mod tests {
             "fixture: every held layer on the card"
         );
         assert!(
-            p.a_fresh_spawn_fits_in_place_of_the_worker(&model, asked, Requester::Swarm),
+            p.a_fresh_spawn_fits_in_place_of_the_worker(&model, asked, Requester::Swarm(None)),
             "fixture: the replacement would load — the fit alone would retire the worker"
         );
         let kept = p
@@ -20812,7 +21191,7 @@ mod tests {
                 asked,
                 &[held],
                 asked,
-                Requester::Swarm,
+                Requester::Swarm(None),
             )
             .expect("priced from the header");
         assert!(
@@ -20825,7 +21204,7 @@ mod tests {
                 held,
                 &[held],
                 asked,
-                Requester::Swarm
+                Requester::Swarm(None)
             ),
             Some(3),
             "fixture: a spawn of just what it holds would keep all three there"
@@ -20833,7 +21212,7 @@ mod tests {
 
         assert!(!p.replacement_keeps_the_card(&model, asked, &h));
         assert!(
-            !p.forward_would_load(&model, asked, Some(&h), Requester::Swarm, None),
+            !p.forward_would_load(&model, asked, Some(&h), Requester::Swarm(None), None),
             "up front: a peer is told no, and held to what would load"
         );
         let (message, _) = p
@@ -20855,7 +21234,7 @@ mod tests {
                 partial,
                 &[held],
                 partial,
-                Requester::Swarm,
+                Requester::Swarm(None),
             )
             .expect("priced from the header");
         assert!(
@@ -20875,7 +21254,7 @@ mod tests {
                 asked,
                 &[held],
                 asked,
-                Requester::Swarm
+                Requester::Swarm(None)
             ),
             Some(3)
         );
@@ -20884,11 +21263,17 @@ mod tests {
         // At the forward, unasked: served as before, never refused.
         p.set_vram_budget_mb(held_mb + 1);
         assert!(
-            p.forward_replaces_the_worker(&model, asked, &h, Requester::Swarm, None),
+            p.forward_replaces_the_worker(&model, asked, &h, Requester::Swarm(None), None),
             "the up-front admission's prediction of the forward"
         );
         let outcome = p
-            .grow_worker(&model, asked, h.clone(), Requester::Swarm, RunShape::Plain)
+            .grow_worker(
+                &model,
+                asked,
+                h.clone(),
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await
             .expect("a forward that arrives unasked is served as before");
         assert!(matches!(outcome, Growth::Respawn));
@@ -21018,14 +21403,14 @@ mod tests {
                 asked,
                 &[held],
                 asked,
-                Requester::Swarm
+                Requester::Swarm(None)
             ),
             Some(3),
             "the replacement's card takes the range's end — every held layer"
         );
         assert!(p.replacement_keeps_the_card(&model, asked, &h));
         assert!(
-            p.forward_would_load(&model, asked, Some(&h), Requester::Swarm, None),
+            p.forward_would_load(&model, asked, Some(&h), Requester::Swarm(None), None),
             "up front: a peer is told yes"
         );
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -21062,7 +21447,7 @@ mod tests {
         let idle = setup("idle");
         admit_and_insert_gpu_worker(&idle, &other, 3138, hour).await;
         assert_eq!(
-            idle.max_local_hostable_layers(&wanted, true, Requester::Swarm),
+            idle.max_local_hostable_layers(&wanted, true, Requester::Swarm(None)),
             with_the_card_free,
             "idle for an hour: admission would take it back, so the planner may count it"
         );
@@ -21071,14 +21456,14 @@ mod tests {
         let h = admit_and_insert_gpu_worker(&busy, &other, 3138, hour).await;
         h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
         assert_eq!(
-            busy.max_local_hostable_layers(&wanted, true, Requester::Swarm),
+            busy.max_local_hostable_layers(&wanted, true, Requester::Swarm(None)),
             with_it_resident
         );
 
         let recent = setup("recent");
         admit_and_insert_gpu_worker(&recent, &other, 3138, std::time::Duration::ZERO).await;
         assert_eq!(
-            recent.max_local_hostable_layers(&wanted, true, Requester::Swarm),
+            recent.max_local_hostable_layers(&wanted, true, Requester::Swarm(None)),
             with_it_resident
         );
     }
@@ -21190,16 +21575,16 @@ mod tests {
         let (p, _) = setup("idle");
         admit_and_insert_gpu_worker(&p, &idle, 2000, hour).await;
         assert_eq!(
-            p.would_fit_on_gpu(&wanted, Requester::Swarm),
+            p.would_fit_on_gpu(&wanted, Requester::Swarm(None)),
             Some(true),
             "idle for an hour: admission frees it, so the 7B fits"
         );
         assert!(
-            !p.serves_on_cpu(&wanted, Requester::Swarm),
+            !p.serves_on_cpu(&wanted, Requester::Swarm(None)),
             "and the speed answer is the card's"
         );
         assert_eq!(
-            p.gpu_estimate_and_fit(&wanted, Requester::Swarm).1,
+            p.gpu_estimate_and_fit(&wanted, Requester::Swarm(None)).1,
             Some(true),
             "the listing agrees"
         );
@@ -21208,16 +21593,16 @@ mod tests {
         let h = admit_and_insert_gpu_worker(&busy, &idle, 2000, hour).await;
         h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
         assert_eq!(
-            busy.would_fit_on_gpu(&wanted, Requester::Swarm),
+            busy.would_fit_on_gpu(&wanted, Requester::Swarm(None)),
             Some(false),
             "a model in use keeps the card"
         );
-        assert!(busy.serves_on_cpu(&wanted, Requester::Swarm));
+        assert!(busy.serves_on_cpu(&wanted, Requester::Swarm(None)));
 
         let (recent, _) = setup("recent");
         admit_and_insert_gpu_worker(&recent, &idle, 2000, std::time::Duration::ZERO).await;
         assert_eq!(
-            recent.would_fit_on_gpu(&wanted, Requester::Swarm),
+            recent.would_fit_on_gpu(&wanted, Requester::Swarm(None)),
             Some(false),
             "used moments ago: the idle floor protects it"
         );
@@ -21275,29 +21660,29 @@ mod tests {
         let h = admit_and_insert_gpu_worker(&p, &m, 1500, std::time::Duration::ZERO).await;
         h.record_charged_segment((20, 28), 0);
         assert_eq!(
-            p.would_fit_on_gpu(&m, Requester::Swarm),
+            p.would_fit_on_gpu(&m, Requester::Swarm(None)),
             Some(false),
             "layers 20-28 on the card are not the whole model on it"
         );
         assert_eq!(
-            p.gpu_estimate_and_fit(&m, Requester::Swarm).1,
+            p.gpu_estimate_and_fit(&m, Requester::Swarm(None)).1,
             Some(false),
             "the listing agrees"
         );
         assert!(
-            p.serves_on_cpu(&m, Requester::Swarm),
+            p.serves_on_cpu(&m, Requester::Swarm(None)),
             "and the speed answer is not the card's"
         );
 
         // The same worker grown to cover every layer: already paid for.
         h.record_charged_segment((0, 20), 0);
         assert_eq!(
-            p.would_fit_on_gpu(&m, Requester::Swarm),
+            p.would_fit_on_gpu(&m, Requester::Swarm(None)),
             Some(true),
             "every layer on the card is the whole model, whatever the budget reads"
         );
         assert_eq!(
-            p.gpu_estimate_and_fit(&m, Requester::Swarm).1,
+            p.gpu_estimate_and_fit(&m, Requester::Swarm(None)).1,
             Some(true),
             "the listing agrees"
         );
@@ -21310,12 +21695,12 @@ mod tests {
         let h = admit_and_insert_gpu_worker(&q, &m, 1500, std::time::Duration::ZERO).await;
         h.record_charged_segment((20, 28), 0);
         assert_eq!(
-            q.would_fit_on_gpu(&m, Requester::Swarm),
+            q.would_fit_on_gpu(&m, Requester::Swarm(None)),
             Some(true),
             "the memory the segment holds goes to the whole model"
         );
         assert_eq!(
-            q.gpu_estimate_and_fit(&m, Requester::Swarm).1,
+            q.gpu_estimate_and_fit(&m, Requester::Swarm(None)).1,
             Some(true),
             "the listing agrees"
         );
@@ -21341,17 +21726,17 @@ mod tests {
         s.workers.insert(m.clone(), h.clone());
         h.record_charged_segment((0, 28), 0);
         assert_eq!(
-            s.would_fit_on_gpu(&m, Requester::Swarm),
+            s.would_fit_on_gpu(&m, Requester::Swarm(None)),
             Some(false),
             "every layer held, eight on the processor: the model does not fit the card"
         );
         assert_eq!(
-            s.gpu_estimate_and_fit(&m, Requester::Swarm).1,
+            s.gpu_estimate_and_fit(&m, Requester::Swarm(None)).1,
             Some(false),
             "the listing agrees"
         );
         assert!(
-            s.serves_on_cpu(&m, Requester::Swarm),
+            s.serves_on_cpu(&m, Requester::Swarm(None)),
             "and the priced search may compete with running it here"
         );
     }
@@ -21367,7 +21752,13 @@ mod tests {
         let pool = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-grow-raced"));
         let (_idle, wanted, h) = card_with_an_idle_model_and_a_one_layer_worker(&pool, 190).await;
         let refused = pool
-            .charge_additional_segment(&wanted, (0, 32), &h, Requester::Swarm, RunShape::Plain)
+            .charge_additional_segment(
+                &wanted,
+                (0, 32),
+                &h,
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
             .await
             .expect_err("32 x 190 is more than the whole budget");
         assert_eq!(
@@ -21376,9 +21767,15 @@ mod tests {
             "the control: idle and untouched since it refused, it may be replaced"
         );
 
-        pool.charge_additional_segment(&wanted, (1, 2), &h, Requester::Swarm, RunShape::Plain)
-            .await
-            .expect("another request's one layer fits");
+        pool.charge_additional_segment(
+            &wanted,
+            (1, 2),
+            &h,
+            Requester::Swarm(None),
+            RunShape::Plain,
+        )
+        .await
+        .expect("another request's one layer fits");
         assert_eq!(
             pool.retirement_decision(&wanted, &h, &refused),
             Retirement::Keep,
@@ -21408,7 +21805,7 @@ mod tests {
                 &wanted,
                 (0, 32),
                 h.clone(),
-                Requester::Swarm,
+                Requester::Swarm(None),
                 RunShape::Plain,
             )
             .await
@@ -21656,7 +22053,7 @@ mod tests {
 
         // No worker: a spawn pays the 60 MB of fixed terms, 1240 / 100 = 12.
         assert_eq!(
-            pool.max_local_hostable_layers(&model, false, Requester::Swarm),
+            pool.max_local_hostable_layers(&model, false, Requester::Swarm(None)),
             Some(12)
         );
 
@@ -21664,7 +22061,7 @@ mod tests {
         h.record_charged_segment((0, 2), 0);
         // 1050 left beside it, all of it for layers: 10, not (1050 - 60) / 100 = 9.
         assert_eq!(
-            pool.max_local_hostable_layers(&model, false, Requester::Swarm),
+            pool.max_local_hostable_layers(&model, false, Requester::Swarm(None)),
             Some(10)
         );
     }
@@ -21687,7 +22084,7 @@ mod tests {
         pool.test_cost_curve.insert(thirty_b.clone(), (200, 100));
         let owners_room = machine().live_headroom_mb.min(12792);
         assert_eq!(
-            pool.max_local_hostable_layers(&thirty_b, false, Requester::Swarm),
+            pool.max_local_hostable_layers(&thirty_b, false, Requester::Swarm(None)),
             Some((4997 - 200) / 100)
         );
         assert_eq!(
@@ -21698,7 +22095,7 @@ mod tests {
         // The spawn's admission, asked as `get_or_spawn` asks it.
         assert!(
             !pool
-                .admit_to_cpu_as(&thirty_b, 5213, Tenancy::Tenant, Requester::Swarm)
+                .admit_to_cpu_as(&thirty_b, 5213, Tenancy::Tenant, Requester::Swarm(None))
                 .await,
             "the swarm's work stays within the contribution level"
         );
@@ -21710,7 +22107,7 @@ mod tests {
         assert_eq!(pool.ram_committed_mb(), 5213);
         // Past the swarm's cap now, the swarm adds nothing; the owner can.
         let small = ModelId("small".into());
-        assert!(!pool.admit_to_cpu(&small, 100, Requester::Swarm));
+        assert!(!pool.admit_to_cpu(&small, 100, Requester::Swarm(None)));
         assert!(pool.admit_to_cpu(&small, 100, Requester::Owner));
     }
 
@@ -22188,7 +22585,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let ms = std::time::Duration::from_millis;
         let (guess, _) =
-            drafter.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm);
+            drafter.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm(None));
         assert_eq!(
             p.tell_cards_who_is_busy(t0).await,
             None,
@@ -22252,7 +22649,8 @@ mod tests {
         use futures::FutureExt;
         let h = fake_worker_handle_split(false, None, false, std::time::Instant::now(), None).await;
         let wake = h.card_work_changed.clone();
-        let (guard, _) = h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm);
+        let (guard, _) =
+            h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm(None));
         let on = crate::inference::clock_hold::enabled();
         assert_eq!(wake.notified().now_or_never().is_some(), on, "opened");
         drop(guard);
@@ -22282,7 +22680,7 @@ mod tests {
             "spawned and charged, never asked to load"
         );
         let (tx, _rx) = mpsc::channel(1);
-        let _guard = h.register_response(Uuid::new_v4(), tx, false, Requester::Swarm);
+        let _guard = h.register_response(Uuid::new_v4(), tx, false, Requester::Swarm(None));
         assert_eq!(
             DepartedWorker::from(&*h).card_mb_it_frees(),
             4_300,
@@ -22399,6 +22797,7 @@ mod tests {
             handed_out_ms: AtomicU64::new(0),
             promotion_refused_ms: AtomicU64::new(NEVER_USED),
             promotion_missed: false,
+            recent_users: std::sync::Mutex::new(Vec::new()),
             asked_to_load: Arc::new(AtomicBool::new(false)),
             kv_holders: std::sync::Mutex::new(std::collections::HashMap::new()),
             released: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -22452,14 +22851,17 @@ mod tests {
         h.record_segment_placed_as_spawned((0, 28));
         p.workers.insert(split.clone(), h);
         assert_eq!(
-            p.card_share_for_planning(&split, Requester::Swarm),
+            p.card_share_for_planning(&split, Requester::Swarm(None)),
             Some((13, 28))
         );
         let whole = ModelId("whole-on-card".into());
         let h = fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await;
         h.record_segment_placed_as_spawned((0, 28));
         p.workers.insert(whole.clone(), h);
-        assert_eq!(p.card_share_for_planning(&whole, Requester::Swarm), None);
+        assert_eq!(
+            p.card_share_for_planning(&whole, Requester::Swarm(None)),
+            None
+        );
 
         // Experts kept in RAM (#138 (3)): every layer is on the card, which
         // the summary says, and the planner is given the layers whose experts
@@ -22480,7 +22882,7 @@ mod tests {
         h.record_segment_placed_as_spawned((0, 48));
         p.workers.insert(moe.clone(), h);
         assert_eq!(
-            p.card_share_for_planning(&moe, Requester::Swarm),
+            p.card_share_for_planning(&moe, Requester::Swarm(None)),
             Some((25, 48))
         );
         let summary = p
@@ -22541,7 +22943,7 @@ mod tests {
         assert_eq!(h.split_card_layers(), Some((19, 40)));
         p.workers.insert(m.clone(), h);
         assert_eq!(
-            p.card_share_for_planning(&m, Requester::Swarm),
+            p.card_share_for_planning(&m, Requester::Swarm(None)),
             Some((19, 40))
         );
         let told = p.resident_model_layers();
@@ -22563,7 +22965,7 @@ mod tests {
         h.record_segment_placed_as_spawned((0, 28));
         assert_eq!(h.layers_on_card(), 0);
         q.workers.insert(m.clone(), h);
-        assert_eq!(q.card_share_for_planning(&m, Requester::Swarm), None);
+        assert_eq!(q.card_share_for_planning(&m, Requester::Swarm(None)), None);
         assert_eq!(q.resident_model_layers()[0].card_layers, Some(0));
         assert_eq!(
             q.resident_model_layers()[0].card_free_at_load_mb,
@@ -22681,28 +23083,28 @@ mod tests {
         };
         let (p, m) = pool(4_400, (14, 28)).await;
         assert_eq!(
-            p.would_fit_on_gpu(&m, Requester::Swarm),
+            p.would_fit_on_gpu(&m, Requester::Swarm(None)),
             Some(false),
             "fixture: too big whole"
         );
         let growth = p
-            .max_hostable_layers_for_planning(&m, Requester::Swarm)
+            .max_hostable_layers_for_planning(&m, Requester::Swarm(None))
             .expect("a bound on the card");
         assert!(
             growth > 0 && growth < 14,
             "fixture: room for some layers more, not the whole model: {growth}"
         );
         assert_eq!(
-            p.card_share_for_planning(&m, Requester::Swarm),
+            p.card_share_for_planning(&m, Requester::Swarm(None)),
             Some((14 + growth as usize, 28)),
             "every layer a plan may give it within its bound runs on the card"
         );
         // A model the card holds whole: its layers run on the card wherever.
         let (p, m) = pool(900, (14, 28)).await;
-        assert_eq!(p.card_share_for_planning(&m, Requester::Swarm), None);
+        assert_eq!(p.card_share_for_planning(&m, Requester::Swarm(None)), None);
         // Every layer held, all on the card: one device.
         let (p, m) = pool(4_400, (0, 28)).await;
-        assert_eq!(p.card_share_for_planning(&m, Requester::Swarm), None);
+        assert_eq!(p.card_share_for_planning(&m, Requester::Swarm(None)), None);
     }
 
     /// A split asks whether this node's part runs whole on the card before it
@@ -22795,7 +23197,7 @@ mod tests {
             },
         );
         let room = p
-            .max_hostable_layers_for_planning(&m, Requester::Swarm)
+            .max_hostable_layers_for_planning(&m, Requester::Swarm(None))
             .expect("fixture: a bound on the card");
         assert!(
             room > 0 && room < 28,
@@ -22806,14 +23208,14 @@ mod tests {
             "fixture: no worker, so the live reading says no"
         );
         assert!(
-            p.runs_whole_on_the_card_for_a_plan(&m, &[(0, room)], Requester::Swarm),
+            p.runs_whole_on_the_card_for_a_plan(&m, &[(0, room)], Requester::Swarm(None)),
             "the layers the planner gave the card run on it"
         );
         assert!(
-            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, room + 1)], Requester::Swarm),
+            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, room + 1)], Requester::Swarm(None)),
             "one more and the spawn puts some on the processor"
         );
-        assert!(!p.runs_whole_on_the_card_for_a_plan(&m, &[], Requester::Swarm));
+        assert!(!p.runs_whole_on_the_card_for_a_plan(&m, &[], Requester::Swarm(None)));
 
         // A live worker answers for itself, for the ranges the plan gives it.
         let now = std::time::Instant::now();
@@ -22824,7 +23226,7 @@ mod tests {
         let worker = fake_worker_handle_split(false, None, false, now, Some(split)).await;
         p.workers.insert(m.clone(), Arc::clone(&worker));
         assert!(
-            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, 1)], Requester::Swarm),
+            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, 1)], Requester::Swarm(None)),
             "a live card/processor split holding no range the plan names"
         );
         // Holding [0, 28) with 13 layers on the card, a slice clear of its
@@ -22843,19 +23245,19 @@ mod tests {
             (run_end, 28)
         };
         assert!(
-            p.runs_whole_on_the_card_for_a_plan(&m, &[on_card], Requester::Swarm),
+            p.runs_whole_on_the_card_for_a_plan(&m, &[on_card], Requester::Swarm(None)),
             "the slice {on_card:?} the card runs, beside the processor run [{run_start}, {run_end})"
         );
         assert!(
             !p.runs_whole_on_the_card_for_a_plan(
                 &m,
                 &[(run_start, run_start + 1)],
-                Requester::Swarm
+                Requester::Swarm(None)
             ),
             "a slice reaching into the processor run"
         );
         assert!(
-            !p.runs_whole_on_the_card_for_a_plan(&m, &[on_card, (0, 28)], Requester::Swarm),
+            !p.runs_whole_on_the_card_for_a_plan(&m, &[on_card, (0, 28)], Requester::Swarm(None)),
             "every range, not any"
         );
         assert!(
@@ -22885,15 +23287,15 @@ mod tests {
             (run_end, 28)
         };
         assert!(
-            p.runs_whole_on_the_card_for_a_plan(&m, &[on_card], Requester::Swarm),
+            p.runs_whole_on_the_card_for_a_plan(&m, &[on_card], Requester::Swarm(None)),
             "the slice {on_card:?} the card runs, beside the processor run [{run_start}, {run_end})"
         );
         assert!(
-            !p.runs_whole_on_the_card_for_a_plan(&m, &[(14, 28)], Requester::Swarm),
+            !p.runs_whole_on_the_card_for_a_plan(&m, &[(14, 28)], Requester::Swarm(None)),
             "the whole held range reaches its processor run"
         );
         assert!(
-            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, 14)], Requester::Swarm),
+            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, 14)], Requester::Swarm(None)),
             "a range the worker does not hold"
         );
         p.workers.remove(&m);
@@ -22908,18 +23310,18 @@ mod tests {
         p.workers.insert(m.clone(), Arc::clone(&worker));
         worker.record_segment_placed_as_spawned((0, 28));
         assert!(
-            p.runs_whole_on_the_card_for_a_plan(&m, &[(4, 16)], Requester::Swarm),
+            p.runs_whole_on_the_card_for_a_plan(&m, &[(4, 16)], Requester::Swarm(None)),
             "a slice past the layers whose experts stay in system memory"
         );
         assert!(
-            !p.runs_whole_on_the_card_for_a_plan(&m, &[(3, 16)], Requester::Swarm),
+            !p.runs_whole_on_the_card_for_a_plan(&m, &[(3, 16)], Requester::Swarm(None)),
             "a slice reaching one of them"
         );
         p.workers.remove(&m);
 
         p.test_card_in_play.store(false, Ordering::Relaxed);
         assert!(
-            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, room)], Requester::Swarm),
+            !p.runs_whole_on_the_card_for_a_plan(&m, &[(0, room)], Requester::Swarm(None)),
             "no card in play"
         );
     }
@@ -22937,7 +23339,7 @@ mod tests {
         let m = ModelId("abandoned".into());
 
         assert!(
-            p.admit_to_cpu(&m, 5000, Requester::Swarm),
+            p.admit_to_cpu(&m, 5000, Requester::Swarm(None)),
             "precondition: the budget admits it"
         );
         assert_eq!(p.ram_committed_mb(), 5000);
@@ -22967,7 +23369,7 @@ mod tests {
         let p = test_pool();
         p.set_ram_budget_mb(8000);
         let m = ModelId("returned".into());
-        assert!(p.admit_to_cpu(&m, 5000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&m, 5000, Requester::Swarm(None)));
 
         {
             let charge = PendingSpawnCharge {
@@ -23008,7 +23410,7 @@ mod tests {
         );
         assert!(p.workers.get(&m).is_none());
         // And the budget is genuinely usable again.
-        assert!(p.admit_to_cpu(&ModelId("next".into()), 5000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&ModelId("next".into()), 5000, Requester::Swarm(None)));
     }
 
     /// A replacement admitted while the corpse is still in the map keeps its
@@ -23035,7 +23437,7 @@ mod tests {
 
         // The replacement is admitted under the same key, and is still loading
         // — so `workers` still holds the corpse.
-        assert!(p.admit_to_cpu(&m, 3000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&m, 3000, Requester::Swarm(None)));
         assert_eq!(
             p.ram_committed_mb(),
             8000,
@@ -23060,13 +23462,13 @@ mod tests {
         let p = test_pool();
         p.set_ram_budget_mb(6000);
         let m = ModelId("m".into());
-        assert!(p.admit_to_cpu(&m, 1000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&m, 1000, Requester::Swarm(None)));
 
         p.release_ram_charge(&m, 9_999_999);
 
         assert_eq!(p.ram_committed_mb(), 0);
         assert!(
-            !p.admit_to_cpu(&ModelId("huge".into()), 7000, Requester::Swarm),
+            !p.admit_to_cpu(&ModelId("huge".into()), 7000, Requester::Swarm(None)),
             "the budget must still refuse what does not fit"
         );
     }
@@ -23132,7 +23534,7 @@ mod tests {
             .insert(m.clone(), fake_worker_handle_on(false, None, true).await);
 
         assert_eq!(
-            p.would_fit_on_gpu(&m, Requester::Swarm),
+            p.would_fit_on_gpu(&m, Requester::Swarm(None)),
             None,
             "there is no card and no budget, so there is nothing to fit into. \
              Before this the resident check read placement and answered Some(true)"
@@ -23228,7 +23630,7 @@ mod tests {
 
         // An unrelated model holds RAM at the same time.
         let other = ModelId("in-ram".into());
-        assert!(p.admit_to_cpu(&other, 5000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&other, 5000, Requester::Swarm(None)));
 
         p.evict_this_worker(&m, &h, WorkerGone::Stopped);
 
@@ -23248,7 +23650,7 @@ mod tests {
         let p = test_pool();
         p.set_ram_budget_mb(8000);
         let m = ModelId("live-one".into());
-        assert!(p.admit_to_cpu(&m, 5000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&m, 5000, Requester::Swarm(None)));
         p.workers.insert(m.clone(), fake_worker_handle(false).await);
 
         assert!(
@@ -23291,7 +23693,7 @@ mod tests {
             "and its charge is released — the reap cannot do it afterwards, \
              because the entry is already gone from `workers`"
         );
-        assert!(p.admit_to_cpu(&ModelId("next".into()), 6000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&ModelId("next".into()), 6000, Requester::Swarm(None)));
     }
 
     /// A caller holding a handle that has already been replaced must not evict
@@ -23305,7 +23707,7 @@ mod tests {
         let stale = fake_worker_handle(true).await;
         let live = fake_worker_handle(false).await;
         p.workers.insert(m.clone(), live.clone());
-        assert!(p.admit_to_cpu(&m, 3000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&m, 3000, Requester::Swarm(None)));
 
         p.evict_this_worker(&m, &stale, WorkerGone::IpcSendFailed);
 
@@ -23381,13 +23783,13 @@ mod tests {
 
         // A DIFFERENT model is refused while the corpse holds the budget.
         assert!(
-            !p.admit_to_cpu(&ModelId("small".into()), 2000, Requester::Swarm),
+            !p.admit_to_cpu(&ModelId("small".into()), 2000, Requester::Swarm(None)),
             "the dead worker's charge blocks an unrelated model"
         );
 
         assert_eq!(p.reap_dead_workers().await, 1);
         assert_eq!(p.ram_committed_mb(), 0);
-        assert!(p.admit_to_cpu(&ModelId("small".into()), 2000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&ModelId("small".into()), 2000, Requester::Swarm(None)));
     }
 
     #[test]
@@ -23520,12 +23922,12 @@ mod tests {
         }));
         let m = ModelId("llama-8b".into());
         assert!(
-            !p.admit_to_cpu(&m, 13149, Requester::Swarm),
+            !p.admit_to_cpu(&m, 13149, Requester::Swarm(None)),
             "10341 MB of headroom cannot take 13149 MB"
         );
         free.store(26000, std::sync::atomic::Ordering::Relaxed);
         assert!(
-            p.admit_to_cpu(&m, 13149, Requester::Swarm),
+            p.admit_to_cpu(&m, 13149, Requester::Swarm(None)),
             "18200 MB of headroom can"
         );
         p.release_ram_charge(&m, 13149);
@@ -23535,13 +23937,13 @@ mod tests {
     fn ram_admission_refuses_once_the_budget_is_committed() {
         let p = test_pool();
         p.set_ram_budget_mb(6000);
-        assert!(p.admit_to_cpu(&ModelId("first".into()), 4000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&ModelId("first".into()), 4000, Requester::Swarm(None)));
         assert!(
-            !p.admit_to_cpu(&ModelId("second".into()), 2500, Requester::Swarm),
+            !p.admit_to_cpu(&ModelId("second".into()), 2500, Requester::Swarm(None)),
             "4000 + 2500 exceeds 6000 — must refuse rather than swap"
         );
         // Something that does fit in the remainder is still admitted.
-        assert!(p.admit_to_cpu(&ModelId("small".into()), 1500, Requester::Swarm));
+        assert!(p.admit_to_cpu(&ModelId("small".into()), 1500, Requester::Swarm(None)));
     }
 
     /// A worker loads the layer range it is asked for, not the whole model, and
@@ -24984,11 +25386,11 @@ mod tests {
         p.set_ram_budget_mb(6000);
         let m = ModelId("boomerang".into());
         assert!(
-            p.admit_to_cpu(&m, 4000, Requester::Swarm),
+            p.admit_to_cpu(&m, 4000, Requester::Swarm(None)),
             "the first segment fits"
         );
         assert!(
-            p.admit_to_cpu(&m, 1500, Requester::Swarm),
+            p.admit_to_cpu(&m, 1500, Requester::Swarm(None)),
             "and so does the second"
         );
         assert_eq!(
@@ -24997,12 +25399,12 @@ mod tests {
             "both segments are charged; an overwrite would report 1500"
         );
         assert!(
-            !p.admit_to_cpu(&ModelId("other".into()), 1000, Requester::Swarm),
+            !p.admit_to_cpu(&ModelId("other".into()), 1000, Requester::Swarm(None)),
             "5500 + 1000 exceeds 6000 — the second segment must still be visible"
         );
         p.release_ram_charge(&m, p.ram_committed_mb());
         assert_eq!(p.ram_committed_mb(), 0, "releasing frees every segment");
-        assert!(p.admit_to_cpu(&ModelId("other".into()), 1000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&ModelId("other".into()), 1000, Requester::Swarm(None)));
     }
 
     /// A range is charged the first time it is asked for and not again — the
@@ -25039,7 +25441,11 @@ mod tests {
         let p = test_pool();
         p.set_ram_budget_mb(6000);
         assert_eq!(
-            p.max_local_hostable_layers(&ModelId("no-such-model".into()), false, Requester::Swarm),
+            p.max_local_hostable_layers(
+                &ModelId("no-such-model".into()),
+                false,
+                Requester::Swarm(None)
+            ),
             None
         );
     }
@@ -25050,11 +25456,11 @@ mod tests {
         let p = test_pool();
         p.set_ram_budget_mb(6000);
         let a = ModelId("a".into());
-        assert!(p.admit_to_cpu(&a, 5000, Requester::Swarm));
-        assert!(!p.admit_to_cpu(&ModelId("b".into()), 2000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&a, 5000, Requester::Swarm(None)));
+        assert!(!p.admit_to_cpu(&ModelId("b".into()), 2000, Requester::Swarm(None)));
         p.release_ram_charge(&a, 5000);
         assert!(
-            p.admit_to_cpu(&ModelId("b".into()), 2000, Requester::Swarm),
+            p.admit_to_cpu(&ModelId("b".into()), 2000, Requester::Swarm(None)),
             "the freed charge must be usable again"
         );
     }
@@ -25066,12 +25472,12 @@ mod tests {
     fn ram_admission_does_not_judge_what_it_cannot_measure() {
         let p = test_pool();
         // Budget unset.
-        assert!(p.admit_to_cpu(&ModelId("nobudget".into()), 99_999, Requester::Swarm));
+        assert!(p.admit_to_cpu(&ModelId("nobudget".into()), 99_999, Requester::Swarm(None)));
 
         let p2 = test_pool();
         p2.set_ram_budget_mb(1);
         assert!(
-            p2.admit_to_cpu(&ModelId("mystery".into()), 0, Requester::Swarm),
+            p2.admit_to_cpu(&ModelId("mystery".into()), 0, Requester::Swarm(None)),
             "an unreadable model must not be refused on a guess"
         );
     }
@@ -25700,7 +26106,7 @@ mod admission_tests {
         );
         // The planner prices it by the layers whose experts run on the card.
         assert_eq!(
-            p.card_share_for_planning(&m, Requester::Swarm),
+            p.card_share_for_planning(&m, Requester::Swarm(None)),
             Some((48 - in_ram, 48))
         );
     }
@@ -25819,18 +26225,18 @@ mod admission_tests {
         // The planner: the card holds every layer — while the machine would
         // take the table.
         assert!(p
-            .max_local_hostable_layers(&m, true, Requester::Swarm)
+            .max_local_hostable_layers(&m, true, Requester::Swarm(None))
             .is_some_and(|layers| layers >= 35));
         p.set_ram_budget_mb(1_000);
         assert_eq!(
-            p.max_local_hostable_layers(&m, true, Requester::Swarm),
+            p.max_local_hostable_layers(&m, true, Requester::Swarm(None)),
             Some(0),
             "a spawn there would be refused the table"
         );
         control.set_ram_budget_mb(1_000);
         assert!(
             control
-                .max_local_hostable_layers(&cm, true, Requester::Swarm)
+                .max_local_hostable_layers(&cm, true, Requester::Swarm(None))
                 .is_some_and(|layers| layers > 0),
             "a model with nothing to keep in the machine is not held to its memory"
         );
@@ -25846,7 +26252,7 @@ mod admission_tests {
         let charge = p.machine_charge(&m, whole, false, Some(split), KvCharge::Typical);
         assert_eq!(charge.beside_card_mb, 1_927);
         p.set_ram_budget_mb(charge.share_mb + 1_000);
-        let narrower = p.fresh_run_layers_for_planning(&m, Requester::Swarm);
+        let narrower = p.fresh_run_layers_for_planning(&m, Requester::Swarm(None));
         assert!(
             narrower.is_none_or(|run| run < 35),
             "room for the whole run but not the table: at most a narrower run, \
@@ -25854,13 +26260,13 @@ mod admission_tests {
         );
         p.set_ram_budget_mb(1_926);
         assert_eq!(
-            p.fresh_run_layers_for_planning(&m, Requester::Swarm),
+            p.fresh_run_layers_for_planning(&m, Requester::Swarm(None)),
             None,
             "no room for the table: no run starting at the first layer is taken"
         );
         p.set_ram_budget_mb(charge.mb());
         assert_eq!(
-            p.fresh_run_layers_for_planning(&m, Requester::Swarm),
+            p.fresh_run_layers_for_planning(&m, Requester::Swarm(None)),
             Some(35)
         );
     }
@@ -25888,25 +26294,25 @@ mod admission_tests {
         };
 
         let (p, m) = on_a_card();
-        assert!(p.admit_to_cpu(&m, 3_600, Requester::Swarm));
+        assert!(p.admit_to_cpu(&m, 3_600, Requester::Swarm(None)));
         let h = super::tests::fake_worker_handle(false).await;
         h.charged_mb.store(3_600, Ordering::Release);
         p.workers.insert(m.clone(), h);
         assert!(
-            p.max_local_hostable_layers(&m, true, Requester::Swarm)
+            p.max_local_hostable_layers(&m, true, Requester::Swarm(None))
                 .is_some_and(|layers| layers >= 35),
             "its own worker gives back more than the table needs"
         );
 
         let (q, m) = on_a_card();
         let other = ModelId("another-model".into());
-        assert!(q.admit_to_cpu(&other, 3_600, Requester::Swarm));
+        assert!(q.admit_to_cpu(&other, 3_600, Requester::Swarm(None)));
         let h = super::tests::fake_worker_handle(false).await;
         h.charged_mb.store(3_600, Ordering::Release);
         h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
         q.workers.insert(other, h);
         assert_eq!(
-            q.max_local_hostable_layers(&m, true, Requester::Swarm),
+            q.max_local_hostable_layers(&m, true, Requester::Swarm(None)),
             Some(0),
             "another model's worker is not room"
         );
@@ -25971,7 +26377,7 @@ mod admission_tests {
             "a fresh worker would place all 28 — part on the card, the rest on the processor"
         );
         assert_eq!(
-            p.max_local_hostable_layers(&m, true, Requester::Swarm),
+            p.max_local_hostable_layers(&m, true, Requester::Swarm(None)),
             Some(on_card_alone),
             "but a worker growing into a further range has only the card"
         );
@@ -25984,7 +26390,7 @@ mod admission_tests {
         });
         assert_eq!(q.fresh_run_layers_for_planning(&m, Requester::Owner), None);
         assert_eq!(
-            q.max_local_hostable_layers(&m, true, Requester::Swarm),
+            q.max_local_hostable_layers(&m, true, Requester::Swarm(None)),
             Some(on_card_alone)
         );
     }
@@ -26542,7 +26948,7 @@ mod admission_tests {
         p.set_vram_budget_mb(6_511);
         let m = ModelId("whole-first-range".into());
         assert!(
-            !p.admit_to_gpu_as(&m, 6_351, Tenancy::Tenant, 261, Requester::Swarm)
+            !p.admit_to_gpu_as(&m, 6_351, Tenancy::Tenant, 261, Requester::Swarm(None))
                 .await,
             "6,351 + 261 > 6,511: not whole"
         );
@@ -26553,14 +26959,14 @@ mod admission_tests {
         );
         assert!(p.fits_whole_leaving(6_351, 0), "control: whole alone fits");
         assert!(
-            p.admit_to_gpu_as(&m, 6_351, Tenancy::Tenant, 0, Requester::Swarm)
+            p.admit_to_gpu_as(&m, 6_351, Tenancy::Tenant, 0, Requester::Swarm(None))
                 .await,
             "nothing to leave: admitted whole, as before"
         );
         assert_eq!(p.vram_committed_mb(), 6_351, "charged its own share only");
         let other = ModelId("whole-first-range-room".into());
         assert!(
-            p.admit_to_gpu_as(&other, 100, Tenancy::Tenant, 50, Requester::Swarm)
+            p.admit_to_gpu_as(&other, 100, Tenancy::Tenant, 50, Requester::Swarm(None))
                 .await,
             "6,351 + 100 + 50 <= 6,511: whole, and the room is weighed, not charged"
         );
@@ -27229,7 +27635,7 @@ mod admission_tests {
         let (h, _end) = worker_sized_for(Some(KvCharge::Typical)).await;
         p.workers.insert(other.clone(), h.clone());
         let (tx, _rx) = mpsc::channel(1);
-        let (_busy, _) = h.register_response(Uuid::new_v4(), tx, false, Requester::Swarm);
+        let (_busy, _) = h.register_response(Uuid::new_v4(), tx, false, Requester::Swarm(None));
         assert!(
             !p.make_room_for_a_longer_prompt(&other, h, rid, segment, 8_000)
                 .await
@@ -27377,7 +27783,7 @@ mod admission_tests {
             "the card holds none of it now: no fresh split to plan"
         );
         assert!(
-            !p.planning_on_card(&m, Requester::Swarm),
+            !p.planning_on_card(&m, Requester::Swarm(None)),
             "its layers are weighed on the processor"
         );
         assert_eq!(p.vram_budget_mb(), Some(100), "and the reading is kept");
@@ -27440,11 +27846,11 @@ mod admission_tests {
         let host_mb = q.estimate_cpu_footprint_mb(&d, Some(rest), KvCharge::Typical);
         q.set_ram_budget_mb(host_mb);
         assert_eq!(
-            q.fresh_run_layers_for_planning(&d, Requester::Swarm),
+            q.fresh_run_layers_for_planning(&d, Requester::Swarm(None)),
             Some(48)
         );
         q.set_ram_budget_mb(host_mb - 1);
-        let narrower = q.fresh_run_layers_for_planning(&d, Requester::Swarm);
+        let narrower = q.fresh_run_layers_for_planning(&d, Requester::Swarm(None));
         assert!(
             narrower.is_none_or(|run| run < 48),
             "never the whole split one MB short, got {narrower:?}"
@@ -27469,7 +27875,7 @@ mod admission_tests {
         let host_mb = p.experts_in_ram_mb(&m, (0, 48), in_ram);
         p.set_ram_budget_mb(host_mb);
         let other = ModelId("idle-in-ram".into());
-        assert!(p.admit_to_cpu(&other, 2_000, Requester::Swarm));
+        assert!(p.admit_to_cpu(&other, 2_000, Requester::Swarm(None)));
         let h = super::tests::fake_worker_handle(false).await;
         h.charged_mb.store(2_000, Ordering::Release);
         p.workers.insert(other, h.clone());
@@ -27740,19 +28146,19 @@ mod admission_tests {
         let rid = Uuid::new_v4();
         let refused: Result<(), SwarmError> =
             Err(SwarmError::LocalMemoryUnavailable("8 layers 19..27".into()));
-        p.note_load_refusal(rid, &m, (19, 27), &refused, Requester::Swarm);
+        p.note_load_refusal(rid, &m, (19, 27), &refused, Requester::Swarm(None));
         let smaller: Result<(), SwarmError> =
             Err(SwarmError::LocalMemoryUnavailable("5 layers 43..48".into()));
-        p.note_load_refusal(rid, &m, (43, 48), &smaller, Requester::Swarm);
+        p.note_load_refusal(rid, &m, (43, 48), &smaller, Requester::Swarm(None));
         let other = Uuid::new_v4();
         let dead: Result<(), SwarmError> = Err(SwarmError::ServiceUnavailable("dead".into()));
-        p.note_load_refusal(other, &m, (0, 48), &dead, Requester::Swarm);
+        p.note_load_refusal(other, &m, (0, 48), &dead, Requester::Swarm(None));
         p.note_load_refusal(
             other,
             &m,
             (0, 48),
             &Ok::<(), SwarmError>(()),
-            Requester::Swarm,
+            Requester::Swarm(None),
         );
 
         assert_eq!(p.take_layers_refused(rid), Some(5));
@@ -27777,7 +28183,10 @@ mod admission_tests {
             only_weigh: false,
             weighs_for: None,
         };
-        assert!(p.admit_prompt(admit, Requester::Swarm, None).await.is_ok());
+        assert!(p
+            .admit_prompt(admit, Requester::Swarm(None), None)
+            .await
+            .is_ok());
         assert_eq!(p.take_layers_fitting(rid), None, "nothing refused");
 
         p.note_layers_fitting(rid, 15);
@@ -27801,20 +28210,23 @@ mod admission_tests {
         let m = ModelId("no-such-model".into());
         // No geometry to read: both must say "unknowable", not "no".
         assert_eq!(
-            p.gpu_estimate_and_fit(&m, Requester::Swarm),
+            p.gpu_estimate_and_fit(&m, Requester::Swarm(None)),
             (
                 p.estimated_gpu_mb(&m),
-                p.would_fit_on_gpu(&m, Requester::Swarm)
+                p.would_fit_on_gpu(&m, Requester::Swarm(None))
             )
         );
-        assert_eq!(p.gpu_estimate_and_fit(&m, Requester::Swarm), (None, None));
+        assert_eq!(
+            p.gpu_estimate_and_fit(&m, Requester::Swarm(None)),
+            (None, None)
+        );
         // A budget alone does not make an unreadable model judgeable.
         p.set_vram_budget_mb(6000);
         assert_eq!(
-            p.gpu_estimate_and_fit(&m, Requester::Swarm),
+            p.gpu_estimate_and_fit(&m, Requester::Swarm(None)),
             (
                 p.estimated_gpu_mb(&m),
-                p.would_fit_on_gpu(&m, Requester::Swarm)
+                p.would_fit_on_gpu(&m, Requester::Swarm(None))
             )
         );
     }
@@ -27826,25 +28238,25 @@ mod admission_tests {
         let p = pool();
         let m = ModelId("asked-for".into());
         assert_eq!(
-            p.fits_in_budget(&m, 0, 6000, Requester::Swarm),
+            p.fits_in_budget(&m, 0, 6000, Requester::Swarm(None)),
             None,
             "no geometry is unknowable"
         );
         assert_eq!(
-            p.fits_in_budget(&m, 4000, 0, Requester::Swarm),
+            p.fits_in_budget(&m, 4000, 0, Requester::Swarm(None)),
             None,
             "no budget is unknowable"
         );
         assert_eq!(
-            p.fits_in_budget(&m, 4000, 6000, Requester::Swarm),
+            p.fits_in_budget(&m, 4000, 6000, Requester::Swarm(None)),
             Some(true)
         );
         assert_eq!(
-            p.fits_in_budget(&m, 6001, 6000, Requester::Swarm),
+            p.fits_in_budget(&m, 6001, 6000, Requester::Swarm(None)),
             Some(false)
         );
         assert_eq!(
-            p.fits_in_budget(&m, 6000, 6000, Requester::Swarm),
+            p.fits_in_budget(&m, 6000, 6000, Requester::Swarm(None)),
             Some(true),
             "exactly full fits"
         );
@@ -27852,11 +28264,11 @@ mod admission_tests {
         // with no live worker behind it (a spawn under way) is never reclaimable.
         assert!(p.admit_to_gpu(&ModelId("resident".into()), 4000));
         assert_eq!(
-            p.fits_in_budget(&m, 2500, 6000, Requester::Swarm),
+            p.fits_in_budget(&m, 2500, 6000, Requester::Swarm(None)),
             Some(false)
         );
         assert_eq!(
-            p.fits_in_budget(&m, 2000, 6000, Requester::Swarm),
+            p.fits_in_budget(&m, 2000, 6000, Requester::Swarm(None)),
             Some(true)
         );
     }
@@ -27911,6 +28323,7 @@ mod admission_tests {
             busy: false,
             drafts: false,
             guesses_only_for_the_placed: false,
+            used_only_by_the_asker: false,
         }
     }
 
@@ -28709,14 +29122,14 @@ mod admission_tests {
         let model = ModelId("m".into());
         pool.set_gpu_detected(false);
         assert!(
-            pool.serves_on_cpu(&model, Requester::Swarm),
+            pool.serves_on_cpu(&model, Requester::Swarm(None)),
             "no card detected"
         );
         pool.set_gpu_detected(true);
         pool.gpu_layers
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(
-            pool.serves_on_cpu(&model, Requester::Swarm),
+            pool.serves_on_cpu(&model, Requester::Swarm(None)),
             "told to use the processor"
         );
         pool.gpu_layers
@@ -28724,7 +29137,7 @@ mod admission_tests {
         // A build without CUDA runs everything on the processor; with CUDA, a
         // card that is present and not known to be too small is not degraded.
         assert_eq!(
-            pool.serves_on_cpu(&model, Requester::Swarm),
+            pool.serves_on_cpu(&model, Requester::Swarm(None)),
             !cfg!(feature = "candle-cuda")
         );
     }

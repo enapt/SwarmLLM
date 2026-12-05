@@ -26,9 +26,12 @@
 # placed short of the card), 6 s is past it (what waiting the floor out would
 # give, plus the wait). Each ask is streamed and timed to its first token; the
 # server's spawns per model count the reloads alternation costs. `switch0`
-# runs the 2 s gaps with the floor at 0 (`SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0`).
+# runs the 2 s gaps with the floor at 0 (`SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0`);
+# `switchkeep` runs them with the floor kept even for the peer that was the
+# model's only recent user (`SWARMLLM_FLOOR_FOR_THE_SAME_ASKER=keep`, the rule
+# before #553) — the A/B for #553 is `SWITCH_GAPS=2 … switch` against it.
 #
-# usage: examples/peer_promotion_rig.sh <server-binary (card build)> <client-binary> [fix|floor|both|switch|switch0]
+# usage: examples/peer_promotion_rig.sh <server-binary (card build)> <client-binary> [fix|floor|both|switch|switch0|switchkeep]
 set -u
 SERVER_BIN="${1:?server binary (a card build)}"
 CLIENT_BIN="${2:?client binary}"
@@ -192,7 +195,14 @@ print(f"{code} first={ttft} total={t1 - t0:.1f}s chunks={n} write={rate:.1f}/s{e
 PY
 }
 run_switch() { # gap [server env...]
-  local gap="$1" arm="switch-gap$1${2:+-floor0}" m model
+  local gap="$1" arm tag m model
+  case "${2:-}" in
+    "") tag="" ;;
+    SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0) tag="-floor0" ;;
+    SWARMLLM_FLOOR_FOR_THE_SAME_ASKER=keep) tag="-keep" ;;
+    *) tag="-env" ;;
+  esac
+  arm="switch-gap$1$tag"
   shift
   echo "=== ARM $arm (sequence: X then ${SEQUENCE:-Y X Y X Y X}, ${gap} s after each reply) $* ==="
   start_server "$arm" "$@"; start_client "$arm"
@@ -213,4 +223,5 @@ case "$ARMS" in
   both) run_arm floor SWARMLLM_PROMOTION_FLOOR=swarm; run_arm fix ;;
   switch) for g in ${SWITCH_GAPS:-2 6}; do run_switch "$g"; done ;;
   switch0) run_switch 2 SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0 ;;
+  switchkeep) run_switch 2 SWARMLLM_FLOOR_FOR_THE_SAME_ASKER=keep ;;
 esac

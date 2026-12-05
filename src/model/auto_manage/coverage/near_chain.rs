@@ -1549,7 +1549,7 @@ impl AutoShardManager {
             // swarm's spawn places them.
             .held_layer_ranges_for_planning(
                 model_id,
-                crate::inference::process_pool::Requester::Swarm,
+                crate::inference::process_pool::Requester::Swarm(None),
             )
             .iter()
             .map(|held| held.range)
