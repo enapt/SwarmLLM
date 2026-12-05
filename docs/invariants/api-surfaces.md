@@ -1244,6 +1244,13 @@ all: its reply ended inside the first 15 s tick, as the 14B did on the build (th
 the load; we plan onto a cold peer on purpose and charge the load (`NodeCandidate::cold_load_ms`), so the wait has to be
 SHOWN. llama.cpp's server streams `prompt_progress` while it reads, the shape #430 took.
 
+**Nothing sets progress after the first token** (pre-release review, 12-05). A hand-off's read reports travel apart
+from its tokens, so the last can land after the first token; a continuation (#236) can go to a peer with none of the
+model loaded mid-reply. Either set a progress the first token's clear had already run past, and the active-requests
+list and the stream's keep-alive comment read "reading prompt" for the rest of the reply. `RequestTrace::set_progress`,
+the one writer, ignores a write once the first token is stamped, read under the lock the clear takes. Test
+`trace::tests::progress_that_lands_after_the_first_token_is_not_kept`.
+
 ## A generation loop that blocks its thread must be told to, and a full buffer is not a departed client
 
 (2026-09-11, gotchas #555/#556, FUTURE_WORK #45.) Field-reported on v0.3.172:

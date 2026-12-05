@@ -1751,7 +1751,15 @@ origin could give it back; the download pass fetches such a hole into FREE room 
 `RoomFor`), at most `coverage::HOLE_REPAIR_BYTES_A_DAY` (4 GiB) a computer a day — HDFS's
 `replication.max-streams` and Ceph's `osd_max_backfills` bound the same work. #452 holds: what
 people run outside the swarm still fetches no FURTHER copy, and a model nobody else holds a part of
-still leaves whole. Tests: `scoring::tests::a_popular_models_last_copy_stays_while_others_hold_the_rest`,
+still leaves whole. **A hole is read off the registry, on both sides** (pre-release review, 12-05): the keep rule,
+asked of a part not held here, once counted CONNECTED holders while the allowance read the registry — a part whose
+holder this computer was not connected to (met through gossip, or restarting into an update) was fetched by every
+computer with room outside the allowance, and shed again when its holder was back. Both ask
+`coverage::nobody_else_holds_or_fetches` (registry holders and peers' downloads, scope-filtered); a holder this
+computer loses leaves the registry at the disconnect or the stale sweep — HDFS re-replicates a block only once its
+DataNode is declared dead. Prune's own copies still count live holders: there an absent one keeps MORE. The
+allowance is charged once per part a day (`HoleRepairs::take`): selection runs before the metered check and any
+transfer, and charged per choice a metered day or one failed fetch spent it. Tests: `scoring::tests::a_popular_models_last_copy_stays_while_others_hold_the_rest`,
 `a_hole_in_a_popular_model_is_fetched_within_the_days_allowance`,
 `coverage::tests::the_days_hole_repairs_stop_at_the_allowance`.
 

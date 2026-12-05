@@ -431,6 +431,41 @@ impl AutoShardManager {
             })
     }
 
+    /// Is `part` a HOLE — no computer but `node` holds it or is fetching it,
+    /// as the registry knows them (scope-filtered)? The ONE answer for #491's
+    /// two sides: prune's keep rule, asked by the download pass of a part not
+    /// held here (`prune::popular_models_last_copy_kept_because`), and the
+    /// day's allowance ([`Self::repairs_a_hole_in_a_popular_model`]).
+    ///
+    /// The registry, not the CONNECTED holders prune counts for a copy it
+    /// holds: there, an absent holder keeps more; here it would FETCH more.
+    /// Counted by connections, a part whose holder this computer is not
+    /// connected to — a peer met only through gossip, or one restarting into
+    /// an update — read as a hole to the keep rule while the allowance, reading
+    /// the registry, saw a holder, so every computer with room fetched it
+    /// uncapped, and shed it again when the holder was back (pre-release
+    /// review 2026-12-05). A holder this computer loses contact with leaves
+    /// the registry at the disconnect (`connections.rs`) or the stale sweep
+    /// (`health::monitor`). Prior art: HDFS re-replicates a block only once
+    /// its DataNode is declared dead, never on one missed heartbeat.
+    pub(super) fn nobody_else_holds_or_fetches(&self, part: &ShardId, node: &NodeId) -> bool {
+        let state = &self.shared_state;
+        let allowed = crate::pool::scope::allowed_node_set(state);
+        let in_scope = |n: &NodeId| n != node && allowed.as_ref().is_none_or(|a| a.contains(n));
+        let held = crate::pool::scope::filter_allowed_holders(
+            state.model_registry.shard_holders(part),
+            &allowed,
+        )
+        .iter()
+        .any(|h| h != node);
+        let fetched = state
+            .models
+            .peer_shard_downloads
+            .get(part)
+            .is_some_and(|fetching| fetching.iter().any(|(n, _)| in_scope(n)));
+        !held && !fetched
+    }
+
     /// Does fetching `candidate` repair a HOLE in a model people run outside
     /// the swarm (#491)? A part no computer holds or is fetching, that asks no
     /// room (nobody asked for its model: an asked model's hole is
@@ -456,8 +491,12 @@ impl AutoShardManager {
         &self,
         candidate: &super::manager::ShardCandidate,
     ) -> bool {
+        let part = ShardId {
+            model_id: candidate.model_id.clone(),
+            index: candidate.shard_index,
+        };
         candidate.asks_room.is_none()
-            && candidate.holder_count == 0
+            && self.nobody_else_holds_or_fetches(&part, self.shared_state.identity.node_id())
             && self
                 .shared_state
                 .popular_outside_the_swarm(&candidate.model_id)
@@ -976,22 +1015,34 @@ pub(super) const HOLE_REPAIR_BYTES_A_DAY: u64 = 4 << 30;
 /// ([`HOLE_REPAIR_BYTES_A_DAY`]). In memory only: a restart — at most a few a
 /// day, each release's update — opens a fresh day, which bounds the repair as
 /// well as the per-cycle cap bounds the rest.
+///
+/// Charged once per PART a day: selection runs every cycle, before the
+/// metered check and before any transfer, so a part held back by a metered
+/// connection or chosen again after a failed fetch is the same repair, not a
+/// new one (pre-release review 2026-12-05: charged per choice, a metered
+/// day or one failed 3 GiB part spent the allowance and repaired nothing).
+/// HDFS counts a scheduled copy toward its block (`PendingReconstructionBlocks`)
+/// so the same block is not scheduled twice.
 #[derive(Debug, Default)]
 pub(super) struct HoleRepairs {
-    taken: std::collections::VecDeque<(i64, u64)>,
+    taken: std::collections::VecDeque<(i64, ShardId, u64)>,
 }
 
 impl HoleRepairs {
-    /// Take `bytes` of the day's allowance at `now` (Unix seconds): `false`,
-    /// taking nothing, where it would pass the allowance.
-    pub(super) fn take(&mut self, bytes: u64, now: i64) -> bool {
+    /// Take `bytes` of the day's allowance at `now` (Unix seconds) for
+    /// `part`: `true` at no charge where the part was taken already today,
+    /// `false`, taking nothing, where it would pass the allowance.
+    pub(super) fn take(&mut self, part: &ShardId, bytes: u64, now: i64) -> bool {
         self.taken
-            .retain(|(at, _)| now.saturating_sub(*at) < 86_400);
-        let spent: u64 = self.taken.iter().map(|(_, b)| *b).sum();
+            .retain(|(at, _, _)| now.saturating_sub(*at) < 86_400);
+        if self.taken.iter().any(|(_, taken, _)| taken == part) {
+            return true;
+        }
+        let spent: u64 = self.taken.iter().map(|(_, _, b)| *b).sum();
         if spent > 0 && spent.saturating_add(bytes) > HOLE_REPAIR_BYTES_A_DAY {
             return false;
         }
-        self.taken.push_back((now, bytes));
+        self.taken.push_back((now, part.clone(), bytes));
         true
     }
 }
@@ -1570,19 +1621,35 @@ mod tests {
     fn the_days_hole_repairs_stop_at_the_allowance() {
         use super::{HoleRepairs, HOLE_REPAIR_BYTES_A_DAY};
         const GIB: u64 = 1 << 30;
+        let part = |index| ShardId {
+            model_id: ModelId("popular-q4".into()),
+            index,
+        };
         let mut day = HoleRepairs::default();
         let t0 = 1_800_000_000;
-        assert!(day.take(GIB, t0) && day.take(GIB, t0 + 10) && day.take(2 * GIB, t0 + 20));
-        assert!(!day.take(1, t0 + 30), "4 GiB taken: nothing more today");
         assert!(
-            day.take(GIB, t0 + 86_400),
+            day.take(&part(0), GIB, t0)
+                && day.take(&part(1), GIB, t0 + 10)
+                && day.take(&part(2), 2 * GIB, t0 + 20)
+        );
+        assert!(
+            !day.take(&part(3), 1, t0 + 30),
+            "4 GiB taken: nothing more today"
+        );
+        assert!(
+            day.take(&part(2), 2 * GIB, t0 + 40),
+            "a part taken today is the same repair chosen again (held back by a metered \
+             connection, or its fetch failed): no second charge"
+        );
+        assert!(
+            day.take(&part(3), GIB, t0 + 86_400),
             "the first part's day is over: its gibibyte is free again"
         );
         let mut empty = HoleRepairs::default();
         assert!(
-            empty.take(HOLE_REPAIR_BYTES_A_DAY + 1, t0),
+            empty.take(&part(0), HOLE_REPAIR_BYTES_A_DAY + 1, t0),
             "a part larger than the allowance, on a day nothing else was taken"
         );
-        assert!(!empty.take(1, t0 + 1));
+        assert!(!empty.take(&part(1), 1, t0 + 1));
     }
 }

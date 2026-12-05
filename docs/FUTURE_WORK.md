@@ -10259,7 +10259,10 @@ grep `^| N |`).
   peer the first token waits behind that says it has none of the model loaded shows "Loading the model…" until its
   read reports or a token comes (`scheduler::peer_says_none_of_it_is_loaded`, the peer's own capability, never the
   15-min warm guess; `remote_generate::LoadingShown`, taken down on every way the attempt ends). No wire change: a
-  computer two releases behind is cut off, so every peer publishes its resident list. Evidence:
+  computer two releases behind is cut off, so every peer publishes its resident list. Pre-release review (12-05): a
+  read report landing after the first token, or a continuation's load notice mid-reply, set progress nothing cleared
+  ("reading prompt" in the active-requests list for the rest of the reply) — `RequestTrace::set_progress` now ignores
+  both once the first token is stamped. Evidence:
   `docs/invariants/api-surfaces.md` § "A hand-off's line says what the far side reported". The entry as it stood is
   word for word in `FUTURE_WORK_ARCHIVE.md` § "#549 — closed 2026-12-05".
 - #551 — `P2` — **How a peer's model workers ended was invisible from every other computer — CLOSED: built.** On
@@ -10286,6 +10289,13 @@ grep `^| N |`).
   #452 holds: no FURTHER copy for popularity, and a model nobody else holds a part of still leaves whole. The asks
   surviving a restart (`demand_kept`) shipped in v0.3.330. **Field check**: after the release, Gemma 4 31B's 19-58 and
   Qwen3.6 35B-A3B's 21-22 (12-05 10:13Z) refilled by computers with room (`DIAG: fetching a part no computer holds`).
+  **Pre-release review (12-05 evening)**: the keep rule read a part not held here as a hole by CONNECTED holders while
+  the allowance read the registry, so a part whose holder this computer was not connected to (met through gossip, or
+  restarting into an update) was fetched by every computer with room, uncapped, and shed again when it was back; both
+  now ask `coverage::nobody_else_holds_or_fetches` (registry + peers' downloads, scope-filtered — HDFS re-replicates
+  only once a DataNode is declared dead). The allowance is charged once per part a day (a metered day or a failed
+  fetch re-chose the same part and spent it). Left as is: several computers with room may take the same hole in one
+  cycle before either's download is announced — one part each, the extras shed by the keep rule's ranking.
   Evidence: `docs/invariants/memory.md` § "A model nobody runs is given back" (the #491 paragraph). The entry as it
   stood is word for word in `FUTURE_WORK_ARCHIVE.md` § "#491 — closed 2026-12-05".
 

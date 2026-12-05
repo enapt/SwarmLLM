@@ -2495,10 +2495,14 @@ impl AutoShardManager {
             return None;
         }
         let local = state.identity.node_id();
+        // Held here: the first-ranked of its live holders keeps it. Not held
+        // (the download pass asking): only a part nobody else holds or is
+        // fetching, read as the day's allowance reads it
+        // (`coverage::nobody_else_holds_or_fetches`) — never by connections.
         let the_parts_one_copy = if state.model_registry.shard_holders(shard_id).contains(local) {
             super::coverage::keeps_the_first_cooled_copy(&shard_id.model_id, holders, local)
         } else {
-            holders.iter().all(|h| h == local)
+            self.nobody_else_holds_or_fetches(shard_id, local)
         };
         if !the_parts_one_copy
             || !self.held_in_part_elsewhere(&shard_id.model_id, shard_id.index, local)

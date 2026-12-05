@@ -484,9 +484,21 @@ impl RequestTrace {
     /// the first update establishes only a baseline and yields no ETA — one
     /// sample cannot separate "slow machine" from "long prompt", and a
     /// confidently wrong first estimate is worse than none.
+    ///
+    /// Ignored once the first token is stamped, read under the lock
+    /// [`Self::mark_first_token`]'s clear takes: a hand-off's last read report
+    /// travels apart from its tokens and can land after them, and a
+    /// continuation's "Loading the model…" can start mid-reply (#549 (a)/(b),
+    /// pre-release review 2026-12-05). Set then, it outlived the clear and showed
+    /// "reading prompt" in the active-requests list and the stream's keep-alive
+    /// comments for the rest of the reply. This is the one writer, so every
+    /// source is covered.
     pub fn set_progress(&self, phase: &'static str, done: u32, total: u32) {
         let now = Instant::now();
         let mut inner = self.lock();
+        if self.ttft_us.load(Ordering::Relaxed) != 0 {
+            return;
+        }
 
         // A phase change restarts the measurement: ms-per-token during prefill
         // says nothing about how long loading weights will take.
@@ -1599,6 +1611,22 @@ mod tests {
         let p = t.progress().unwrap();
         assert!(p.eta_ms.is_some(), "a second sample establishes a rate");
         assert_eq!(p.percent, Some(25));
+    }
+
+    /// #549 review: a read report or a load notice that lands after the first
+    /// token (a hand-off's report travels apart from its tokens; a
+    /// continuation's load starts mid-reply) sets nothing — nothing else
+    /// would clear it, and the active-requests list read it for the rest of
+    /// the reply.
+    #[test]
+    fn progress_that_lands_after_the_first_token_is_not_kept() {
+        let t = RequestTrace::new(uuid::Uuid::new_v4(), "m", "chat");
+        t.set_progress("prefill", 100, 512);
+        t.mark_first_token();
+        t.set_progress("prefill", 512, 512);
+        assert!(t.progress().is_none(), "a late read report");
+        t.set_progress("loading_model", 0, 0);
+        assert!(t.progress().is_none(), "a continuation's load notice");
     }
 
     #[test]

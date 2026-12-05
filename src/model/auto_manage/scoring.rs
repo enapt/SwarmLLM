@@ -1090,10 +1090,13 @@ impl AutoShardManager {
                             // allowance only (`coverage::HOLE_REPAIR_BYTES_A_DAY`).
                             if self.repairs_a_hole_in_a_popular_model(candidate) {
                                 let now = chrono::Utc::now().timestamp();
-                                let taken = self
-                                    .hole_repairs
-                                    .lock()
-                                    .is_ok_and(|mut day| day.take(candidate.shard_size_bytes, now));
+                                let part = ShardId {
+                                    model_id: candidate.model_id.clone(),
+                                    index: candidate.shard_index,
+                                };
+                                let taken = self.hole_repairs.lock().is_ok_and(|mut day| {
+                                    day.take(&part, candidate.shard_size_bytes, now)
+                                });
                                 if !taken {
                                     tracing::debug!(
                                         model = %candidate.model_id,
@@ -2763,14 +2766,45 @@ mod fetch_what_prune_keeps {
         reading_names(&state, &["popular-31b-q4"], chrono::Utc::now().timestamp());
         assert!(!shed(0, alone), "named: the part's one copy here stays");
         assert!(
+            shed(1, &[local.clone(), NodeId([7; 32])]),
+            "never a further copy of a part another computer holds"
+        );
+        // Part 1 a hole: its two holders gone from the registry.
+        let (seven, eight) = (NodeId([7; 32]), NodeId([8; 32]));
+        state.model_registry.remove_shard_holder(&part(1), &seven);
+        state.model_registry.remove_shard_holder(&part(1), &eight);
+        assert!(
             !shed(1, alone),
             "and a part nobody holds may be fetched: the download pass asking, alone among \
              its holders"
         );
+        // Pre-release review 2026-12-05: a holder the registry lists that this
+        // computer is not connected to — met only through gossip, or
+        // restarting into an update — is no hole; fetched, every computer
+        // with room took it outside the day's allowance.
+        let out_of_touch = NodeId([5; 32]);
+        state
+            .model_registry
+            .record_shard_holder(part(1), out_of_touch.clone());
         assert!(
-            shed(1, &[local.clone(), NodeId([7; 32])]),
-            "never a further copy of a part another computer holds"
+            !state.connected_node_ids.contains(&out_of_touch),
+            "the test's premise"
         );
+        assert!(
+            shed(1, alone),
+            "a part a computer out of touch holds is no hole: not fetched"
+        );
+        state
+            .model_registry
+            .remove_shard_holder(&part(1), &out_of_touch);
+        state
+            .models
+            .peer_shard_downloads
+            .insert(part(1), vec![(NodeId([6; 32]), 40)]);
+        assert!(shed(1, alone), "nor one another computer is fetching");
+        state.models.peer_shard_downloads.remove(&part(1));
+        state.model_registry.record_shard_holder(part(1), seven);
+        state.model_registry.record_shard_holder(part(1), eight);
 
         let ranked = |above: bool| {
             (0u32..)
@@ -2873,10 +2907,45 @@ mod fetch_what_prune_keeps {
             "control: the swarm held it and nobody ran it — the use rule fetches none of it"
         );
         reading_names(&state, &["popular-35b-q4"], now);
+        // Pre-release review 2026-12-05: a part the registry lists a holder
+        // of that this computer is not connected to is no hole — counted by
+        // connections, it was fetched outside the allowance (its holder count
+        // 1 skipped the charge).
+        let out_of_touch = (
+            ShardId {
+                model_id: mid.clone(),
+                index: 3,
+            },
+            NodeId([5; 32]),
+        );
+        state
+            .model_registry
+            .record_shard_holder(out_of_touch.0.clone(), out_of_touch.1.clone());
+        assert!(
+            manager
+                .select_within_budget(
+                    vec![ShardCandidate {
+                        holder_count: 1,
+                        ..hole(3)
+                    }],
+                    &report_holding(1_000),
+                )
+                .is_empty(),
+            "a part a computer out of touch holds: not fetched, with the day's allowance open"
+        );
+        state
+            .model_registry
+            .remove_shard_holder(&out_of_touch.0, &out_of_touch.1);
         assert_eq!(
             chosen(2),
             vec![2],
             "people run it outside the swarm: the hole is fetched"
+        );
+        assert_eq!(
+            chosen(2),
+            vec![2],
+            "chosen again (a metered connection held it back, or its fetch failed): the \
+             same repair, charged once"
         );
         assert!(
             chosen(3).is_empty(),
