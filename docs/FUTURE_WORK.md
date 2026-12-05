@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #553**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #554**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1298,6 +1298,29 @@ planner fixes the positions only after this bound. **Measured on the 14B**
 24.1) and code 49.0-51.9 tok/s; on the card (two arms) prose 19.6-26.2 (22.2 / 23.4) and code 43.7-49.1
 (46.0 / 48.5) — at the same cut a wash to slightly faster at home (no reply went wrong); arm 1 (home) is
 not counted: its head's worker was a `[0, 26)` card/processor split and refused the flow (#508).
+
+#### #553 — The first question after switching models on a computer waits 30-50 s for a processor load, then reloads onto the card
+`P2` · memory/placement · **OPEN — measured, not built** — 2026-12-05 · history: #552 (its follow-up asks), #484, the 5 s reclaim floor (`docs/invariants/memory.md` § "An idle floor")
+
+Seen in #427's tier run on v0.3.331 (`~/swarmllm-gate/tiers1205/`): each model asked of the Australian 3060 2 s after
+another model's last reply there loaded short of the card, because that idle worker was still inside the 5 s floor
+before a card reclaim may take it (`vram_reclaim_eligible`, `VRAM_MAKE_ROOM_MIN_IDLE_SECS`). The first ask's first token:
+Qwen3-14B 30.7 s (0 of 40 on the card), the 27B 43 s (29 of 64), Qwen3-30B-A3B 49 s (0 of 48), Gemma 4 26B-A4B 39 s (10
+of 30). Since #552 the NEXT ask moves it to the card — another load (Qwen3-14B: first token 8.0 s, then 28-30 tok/s on
+Australia). Loading on the card the first time, ~3 s later, would cost ~11 s once.
+**The trade-off** is the floor's own: two models asked in turn faster than they load would evict each other on every
+ask. Counted against today's load speeds the floor may no longer win even there — this card reloads Llama 3.1 8B in
+1.5 s (`split load timed`, `examples/peer_promotion_rig.sh`), where its processor writes 7.5 tok/s against 47-55 on the
+card, so a 200-token reply costs 27 s on the processor vs ~6 s with a reload — but a cold page cache, a slow disk, a
+large model's minutes-long load (#424 item 4) or a guest drafter beside its target turn it the other way. **Measure
+before building**, on `peer_promotion_rig.sh` grown a mode that asks X and Y in turn: (a) the switch (X once, then Y
+2 s later) and (b) alternation (X, Y, X, Y, each 2 s after the last), with the floor's wait vs today; per-ask first
+token and reply speed; and a 14B pair, where the load is ~8 s. Shapes to weigh: wait out the floor's remainder (≤ 5 s)
+only when the waiting model would land ENTIRELY off the card, or only when the idle worker's last request came from the
+SAME asker (it has moved on; nobody else is mid-conversation — #484's asker-side idea, minding its security review).
+Prior art: Ollama, when a new model does not fit beside the loaded ones, unloads one (`server/sched.go`,
+`findRunnerToUnload`; a busy runner is waited for through `unloadedCh`) before placing the new model — it does not
+put it on the processor beside an idle one, and has no idle floor; llama-swap swaps at once.
 
 #### #484 — For up to a minute after a peer's last reply of one model, the next model's plan prices that peer's room as still held
 `P2` · routing · **OPEN** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is)
