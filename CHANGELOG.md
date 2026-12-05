@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.331-alpha] — 2026-12-05
+
+**Long conversations on a graphics card no longer slowly lose card memory.** A conversation's memory, and the
+prompts a computer saves so it can answer the next turn sooner, used to be made in among each step's scratch memory.
+A card can only hand memory back in large blocks, so every piece that outlived its step kept a block of freed scratch
+from going back, and the memory a computer could not give back grew turn after turn — a tester's RTX 3060 ran out
+with 1,310 MB held this way. A model's weights, its conversations and its saved prompts now get a memory pool of their
+own, which the computer packs back together whenever it pauses: after a minute with nothing to do, and also two
+seconds after a turn where saved prompts are kept on the card (Linux), so an agent sending turn after turn is covered
+too. Measured on an RTX 3070 with Qwen2.5-Coder-7B: the memory that could not be handed back after each idle minute
+over 24 turns went from 59, 109, 198, 189 MB to 91, 45, 38, 93 MB, and over an agent's 36 turns sent 4 seconds apart
+from 269 MB to 46 MB. One share of a split model stays level with before; with another program holding most of the
+card, 240 MB at the end became 144 MB. Every turn answered as fast as before. A packing takes 0.1-0.35 s of a pause and
+stops the moment a request arrives; the first minute of a conversation reads about 32 MB higher than before.
+`SWARMLLM_CUDA_CACHE_POOL=0` keeps one pool as before; `SWARMLLM_CUDA_CACHE_COMPACT=0` and
+`SWARMLLM_CUDA_CACHE_PACK_GAP=0` turn the packing off (#367).
+
 ## [0.3.330-alpha] — 2026-12-05
 
 **A computer without a graphics card writes a little faster again deep into a long conversation.** On a processor a
