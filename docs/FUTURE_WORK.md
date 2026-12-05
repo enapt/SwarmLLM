@@ -1792,7 +1792,13 @@ jitter spreads the start), `parts_at_the_ends` gives 0 plus the last one or two 
 `room_order` sheds LOW parts first (leaves tails), and withholding is per model, never per part. The ~350 GB of
 non-part bytes (a whole download, or files `shard_file_is_whole` quarantined in place) would end fetching early but
 makes no prefix. **Next observable, from this node**: ask the Mac alone for part 10 of a model it lists 0-9 of — a
-`ShardNotFound` means never fetched, bytes mean on disk and unannounced.
+`ShardNotFound` means never fetched, bytes mean on disk and unannounced (no admin path asks ONE named peer for a part
+the registry says it lacks: `admin_models/shards.rs` picks the target from the registry's holders).
+**Ruled out 2026-12-05 20:3xZ (this node's log, .331):** the lists are not cut in transit. The Mac sends its whole list
+as two pieces every ~5 min, 512 + 5 = 517 parts (`Received shard announce from peer node_id=99aafc41… shards=512` /
+`shards=5`), every piece whole models (`ShardAnnounce::into_pieces_of`); the receiver records every part additively
+and retracts only within a model a piece lists complete (`dispatch` ~1822-1870). So the Mac's OWN list names parts
+0-9 of those models: what it holds on disk beyond them is a question for its log alone.
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
