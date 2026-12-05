@@ -1343,6 +1343,18 @@ as the new one (the asker moved on; nobody else's conversation is on the card) �
 (`idle_secs_for(Owner)` reads the owner's own use only, so the swarm's recent use does not hold the owner back). Then
 the AU field case (one asker switching models) would read ~10 s for the first answer instead of 31-49 s. Not in
 v0.3.332: measured at 18:54Z, too close to the cut for a placement change and its review.
+**The carrier (code map, 2026-12-05 19:0xZ)**: `Requester::Swarm(Option<Asker>)` with `Asker([u8; 32])` (`Copy`;
+`NodeId` is not), stamped as the handle's last asker in `mark_used_now` AND `ResponseGuard::used_until_now`; a
+`same_asker` flag on `VramReclaimCandidate` so the planner ceilings (`idle_vram_reclaimable_mb`, the split one) and
+the reclaim agree. The authenticated asker is at hand in `handle_remote_generate_request` (`node_id_of_peer_bytes(
+&sender_bytes)`), the layer forward (`asked_by_itself` — never `requester_node_id`, a cleartext body field) and
+`prompt_admission::on_ask` (whose `load_ahead_for_a_peer` reclaims too); `Swarm(None)` elsewhere keeps the floor.
+~20 production sites, ~40 test lines. **And the waiver must weigh the VICTIM's reload**: one asker pairing a large
+model with a small fast one (an agent's main + small model, both on this node) would otherwise evict the large one's
+whole card share at every small ask — a 70B reloads in minutes, where today the small model runs on the processor at a
+1-3B's fine speed. Waive only where the victim reloads cheaply against what the processor costs the asker
+(`cold_load_ms`-style pricing of the victim, the asking model's processor speed off `PeerSpeed`), never on identity
+alone.
 
 #### #484 — For up to a minute after a peer's last reply of one model, the next model's plan prices that peer's room as still held
 `P2` · routing · **OPEN** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is)
@@ -10316,7 +10328,9 @@ grep `^| N |`).
   restarting into an update) was fetched by every computer with room, uncapped, and shed again when it was back; both
   now ask `coverage::nobody_else_holds_or_fetches` (registry + peers' downloads, scope-filtered — HDFS re-replicates
   only once a DataNode is declared dead). The allowance is charged once per part a day (a metered day or a failed
-  fetch re-chose the same part and spent it). Left as is: several computers with room may take the same hole in one
+  fetch re-chose the same part and spent it). A holder that left but is still listed (its disconnect came mid-pipeline)
+  delays a repair by at most `STALE_HOLDER_AFTER` (2.5 h, `ModelRegistry::age_out_holders`), never forever (second
+  review). Left as is: several computers with room may take the same hole in one
   cycle before either's download is announced — one part each, the extras shed by the keep rule's ranking.
   Evidence: `docs/invariants/memory.md` § "A model nobody runs is given back" (the #491 paragraph). The entry as it
   stood is word for word in `FUTURE_WORK_ARCHIVE.md` § "#491 — closed 2026-12-05".
