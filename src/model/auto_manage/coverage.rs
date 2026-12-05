@@ -397,6 +397,78 @@ impl AutoShardManager {
                 .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) > 0)
     }
 
+    /// Does a computer other than `node` hold — connected, in scope — a part
+    /// of `model` other than `except` (#491)? A part nobody holds of such a
+    /// model is a HOLE in a model the swarm holds the rest of; of a model
+    /// nobody else holds, giving the part back is the model leaving the swarm
+    /// whole, as the use rule means it to (#452).
+    pub(super) fn held_in_part_elsewhere(
+        &self,
+        model: &ModelId,
+        except: u32,
+        node: &NodeId,
+    ) -> bool {
+        let state = &self.shared_state;
+        let Some(manifest) = state.model_registry.get_manifest(model) else {
+            return false;
+        };
+        let allowed = crate::pool::scope::allowed_node_set(state);
+        manifest
+            .shards
+            .iter()
+            .filter(|s| s.index != except)
+            .any(|s| {
+                let part = ShardId {
+                    model_id: model.clone(),
+                    index: s.index,
+                };
+                crate::pool::scope::filter_allowed_holders(
+                    state.model_registry.shard_holders(&part),
+                    &allowed,
+                )
+                .iter()
+                .any(|h| h != node && state.connected_node_ids.contains(h))
+            })
+    }
+
+    /// Does fetching `candidate` repair a HOLE in a model people run outside
+    /// the swarm (#491)? A part no computer holds or is fetching, that asks no
+    /// room (nobody asked for its model: an asked model's hole is
+    /// `scoring::fills_a_hole`, which may take room), of a model the day's
+    /// reading names (`SharedState::popular_outside_the_swarm` — PUBLIC, read
+    /// alike by every computer, never one owner's asks: #389 (a)) and that
+    /// other computers hold the rest of ([`Self::held_in_part_elsewhere`]).
+    /// No card clause, unlike `unused::worth_trying`: the models between
+    /// (Qwen3.6 35B-A3B, Gemma 4 31B) are past the swarm's cards, and a part
+    /// fetched into FREE room takes nobody's place, which is what the card
+    /// clause guards. Prune keeps such a part once it lands
+    /// (`prune::popular_models_last_copy_kept_because`), and the download
+    /// pass takes [`HOLE_REPAIR_BYTES_A_DAY`] of them at most.
+    ///
+    /// Without it the loop closes on itself: a model with a hole runs nowhere,
+    /// so nobody runs it, so the use rule fetches none of it — two of the five
+    /// models between answered "no reachable node holds" for two weeks
+    /// (2026-11-22 → 12-05). Prior art: HDFS re-replicates a block on the
+    /// NameNode's count alone, a block with no live replica first, whoever
+    /// reads it; Ceph recovers a placement group to its count — a PUBLIC count
+    /// decides, never a reader's ask.
+    pub(super) fn repairs_a_hole_in_a_popular_model(
+        &self,
+        candidate: &super::manager::ShardCandidate,
+    ) -> bool {
+        candidate.asks_room.is_none()
+            && candidate.holder_count == 0
+            && self
+                .shared_state
+                .popular_outside_the_swarm(&candidate.model_id)
+                == Some(true)
+            && self.held_in_part_elsewhere(
+                &candidate.model_id,
+                candidate.shard_index,
+                self.shared_state.identity.node_id(),
+            )
+    }
+
     /// HOW MUCH this model is asked for — every region's demand this node has
     /// heard, summed (the decayed rate per tick that [`Self::asked_for`] reads
     /// as a yes), plus the requests routed here since the last decay. Both
@@ -885,6 +957,43 @@ pub(super) fn keeps_the_first_cooled_copy(
     node: &NodeId,
 ) -> bool {
     holders_ranked_above(model, holders, node) == 0
+}
+
+/// The bytes of holes in models people run outside the swarm one computer
+/// fetches in a day (#491, `AutoShardManager::repairs_a_hole_in_a_popular_model`).
+/// Into free room only, so it takes nobody's place; the allowance bounds what
+/// else it costs — the owner's connection, and free room the swarm fills with
+/// a model too large to run well (the 122B and 397B parts tried on popularity,
+/// 2026-11-08). 4 GiB is ~13 parts of Gemma 4 31B or ~8 of Qwen3.6 35B-A3B a
+/// computer a day: their holes of 2026-12-05 close in a day or two over the
+/// computers with room. One part larger than the whole allowance is still
+/// taken on a day nothing else was. Prior art: HDFS bounds each DataNode's
+/// re-replication work (`dfs.namenode.replication.max-streams`), Ceph each
+/// OSD's recovery (`osd_max_backfills`, `osd_recovery_max_active`).
+pub(super) const HOLE_REPAIR_BYTES_A_DAY: u64 = 4 << 30;
+
+/// The holes this computer chose to fetch over the last day
+/// ([`HOLE_REPAIR_BYTES_A_DAY`]). In memory only: a restart — at most a few a
+/// day, each release's update — opens a fresh day, which bounds the repair as
+/// well as the per-cycle cap bounds the rest.
+#[derive(Debug, Default)]
+pub(super) struct HoleRepairs {
+    taken: std::collections::VecDeque<(i64, u64)>,
+}
+
+impl HoleRepairs {
+    /// Take `bytes` of the day's allowance at `now` (Unix seconds): `false`,
+    /// taking nothing, where it would pass the allowance.
+    pub(super) fn take(&mut self, bytes: u64, now: i64) -> bool {
+        self.taken
+            .retain(|(at, _)| now.saturating_sub(*at) < 86_400);
+        let spent: u64 = self.taken.iter().map(|(_, b)| *b).sum();
+        if spent > 0 && spent.saturating_add(bytes) > HOLE_REPAIR_BYTES_A_DAY {
+            return false;
+        }
+        self.taken.push_back((now, bytes));
+        true
+    }
 }
 
 /// How many distinct `holders` rank above `node` for `model` ([`rendezvous`]).
@@ -1452,5 +1561,28 @@ mod tests {
             manager.takes_ring_places(&big),
             "room under its limit: its places"
         );
+    }
+
+    /// #491: the day's allowance for holes in popular models — taken up to
+    /// `HOLE_REPAIR_BYTES_A_DAY`, refused past it, open again a day later; one
+    /// part larger than it is taken on a day nothing else was.
+    #[test]
+    fn the_days_hole_repairs_stop_at_the_allowance() {
+        use super::{HoleRepairs, HOLE_REPAIR_BYTES_A_DAY};
+        const GIB: u64 = 1 << 30;
+        let mut day = HoleRepairs::default();
+        let t0 = 1_800_000_000;
+        assert!(day.take(GIB, t0) && day.take(GIB, t0 + 10) && day.take(2 * GIB, t0 + 20));
+        assert!(!day.take(1, t0 + 30), "4 GiB taken: nothing more today");
+        assert!(
+            day.take(GIB, t0 + 86_400),
+            "the first part's day is over: its gibibyte is free again"
+        );
+        let mut empty = HoleRepairs::default();
+        assert!(
+            empty.take(HOLE_REPAIR_BYTES_A_DAY + 1, t0),
+            "a part larger than the allowance, on a day nothing else was taken"
+        );
+        assert!(!empty.take(1, t0 + 1));
     }
 }

@@ -1735,6 +1735,26 @@ use is never deleted under it. Tests (`scoring::tests`):
 `a_held_model_is_watched_from_its_first_part_and_forgotten_with_its_last`,
 `an_uncensored_model_is_hosted_like_any_other`; `unused::tests::*` for the window.
 
+**The use rule never leaves a HOLE in a model people run outside the swarm (2026-12-05, #491).**
+A cooled model leaves the swarm part by part, for the room others ask; a model one computer holds
+alone leaves whole, but one spread over several left holes behind — Qwen3.6 35B-A3B's 10-39 and
+Gemma 4 31B's 19-59 from 11-20 on — and a model with a hole runs nowhere, so nobody ran it, so the
+use rule fetched none of it again: two of the five models between answered "no reachable node
+holds" for two weeks. An unserved ask could not be the repair's signal: published, it names a
+model one owner wanted to every peer and is an abuse lever (#389 (a)). So the repair keys on a
+PUBLIC count, as HDFS re-replicates on the NameNode's count whoever reads: a part no computer holds
+of a model the day's reading names (`popular_outside_the_swarm`, no card clause) whose other parts
+other computers hold (`coverage::held_in_part_elsewhere`). Prune keeps that part's one copy past
+the use rule (`prune::popular_models_last_copy_kept_because` — the holder ranked first for the
+model, so two never let go in the same minute) and gives it for another model's room where an
+origin could give it back; the download pass fetches such a hole into FREE room only (no
+`RoomFor`), at most `coverage::HOLE_REPAIR_BYTES_A_DAY` (4 GiB) a computer a day — HDFS's
+`replication.max-streams` and Ceph's `osd_max_backfills` bound the same work. #452 holds: what
+people run outside the swarm still fetches no FURTHER copy, and a model nobody else holds a part of
+still leaves whole. Tests: `scoring::tests::a_popular_models_last_copy_stays_while_others_hold_the_rest`,
+`a_hole_in_a_popular_model_is_fetched_within_the_days_allowance`,
+`coverage::tests::the_days_hole_repairs_stop_at_the_allowance`.
+
 ### What people run is read from outside the swarm, every day (2026-11-01, #389 (b))
 
 The HuggingFace watcher adopted from `library=gguf&sort=downloads&limit=100`, whose top on

@@ -262,6 +262,12 @@ const KEPT_NO_ORIGIN: &str =
 /// keeps a copy of each part until nobody has run it for the week.
 const KEPT_AS_THE_FIRST_COOLED_COPY: &str =
     "nobody ran its model lately, and this is the copy of the part the swarm keeps for the week";
+/// The one copy the swarm keeps of a part of a model people run outside it,
+/// whose other parts other computers hold
+/// (`AutoShardManager::popular_models_last_copy_kept_because`, #491): giving it
+/// back for the use rule would leave a hole nobody repairs.
+const KEPT_AS_A_POPULAR_MODELS_LAST_COPY: &str =
+    "people run its model outside the swarm, other computers hold its other parts, and this is the part's one copy";
 /// A part of a computer sharing no more than it needs to use the swarm
 /// (`SharedState::shares_only_what_it_needs_to_use_the_swarm`, #518): given
 /// back, it would cost the owner every model the swarm runs for them — and the
@@ -2233,15 +2239,25 @@ impl AutoShardManager {
         // the room this computer advertises: the verdict reads this owner's
         // use (`model_use`), which no other computer may learn (#389 (a)) —
         // that room asks `cools_whoever_asked` below.
+        //
+        // Neither gives back the one copy of a part of a model people run
+        // outside the swarm whose other parts other computers hold, nor
+        // leaves such a part unfetched (`popular_models_last_copy_kept_because`,
+        // #491): that would leave a hole the use rule then never repairs.
         if !room.is_some_and(|r| r.advertised) {
-            match self.unused_verdict(&shard_id.model_id, pressure) {
+            let kept = match self.unused_verdict(&shard_id.model_id, pressure) {
                 super::unused::Verdict::Unused => {
-                    return self.unused_copy_kept_because(shard_id, holders);
+                    Some(self.unused_copy_kept_because(shard_id, holders))
                 }
                 super::unused::Verdict::Cooled => {
-                    return self.cooled_copy_kept_because(shard_id, holders, room);
+                    Some(self.cooled_copy_kept_because(shard_id, holders, room))
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(kept) = kept {
+                return kept.or_else(|| {
+                    self.popular_models_last_copy_kept_because(shard_id, holders, room)
+                });
             }
         }
         // Prompt privacy needs BOTH ends of the model on this node, so
@@ -2447,6 +2463,54 @@ impl AutoShardManager {
             .then_some(KEPT_NO_ORIGIN);
         }
         Some(KEPT_AS_A_COOLED_COPY)
+    }
+
+    /// [`Self::copy_kept_because`] for a copy the use rule would give back, or
+    /// a part it would leave unfetched (#491): kept where it is the ONE copy
+    /// the swarm keeps of a part of a model people run outside the swarm
+    /// (`SharedState::popular_outside_the_swarm`) whose other parts other
+    /// computers hold (`coverage::held_in_part_elsewhere`) — held here and
+    /// ranked first among the part's holders for the model
+    /// (`coverage::keeps_the_first_cooled_copy`, so two holders judging in the
+    /// same minute never both let go), or not held anywhere (the download pass
+    /// asking: a hole, `coverage::repairs_a_hole_in_a_popular_model`). Given
+    /// back for the room a part of ANOTHER model asks, where an origin could
+    /// give it back: a computer with free room then repairs the hole.
+    ///
+    /// The use rule lets a cooled model leave the swarm part by part, for the
+    /// room others ask (`cooled_copy_kept_because`); every part of a model one
+    /// computer holds alone leaves together (#452), but parts spread over
+    /// several left holes behind: Qwen3.6 35B-A3B's 10-39 and Gemma 4 31B's
+    /// 19-59 from 11-20 on, and with a hole nobody runs the model, so nobody
+    /// fetched them again. HDFS deletes a block's excess replicas down to its
+    /// minimum, never the last.
+    fn popular_models_last_copy_kept_because(
+        &self,
+        shard_id: &ShardId,
+        holders: &[NodeId],
+        room: Option<&RoomAsk<'_>>,
+    ) -> Option<&'static str> {
+        let state = &self.shared_state;
+        if state.popular_outside_the_swarm(&shard_id.model_id) != Some(true) {
+            return None;
+        }
+        let local = state.identity.node_id();
+        let the_parts_one_copy = if state.model_registry.shard_holders(shard_id).contains(local) {
+            super::coverage::keeps_the_first_cooled_copy(&shard_id.model_id, holders, local)
+        } else {
+            holders.iter().all(|h| h == local)
+        };
+        if !the_parts_one_copy
+            || !self.held_in_part_elsewhere(&shard_id.model_id, shard_id.index, local)
+        {
+            return None;
+        }
+        if room.is_some_and(|r| r.model != Some(&shard_id.model_id))
+            && state.can_fetch_shard_from_origin(&shard_id.model_id)
+        {
+            return None;
+        }
+        Some(KEPT_AS_A_POPULAR_MODELS_LAST_COPY)
     }
 
     /// [`Self::copy_kept_because`] for a copy of a model nobody runs

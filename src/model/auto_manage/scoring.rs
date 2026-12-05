@@ -1085,6 +1085,33 @@ impl AutoShardManager {
                                 );
                                 continue;
                             }
+                            // A hole in a model people run outside the swarm
+                            // that nobody asked for (#491): within the day's
+                            // allowance only (`coverage::HOLE_REPAIR_BYTES_A_DAY`).
+                            if self.repairs_a_hole_in_a_popular_model(candidate) {
+                                let now = chrono::Utc::now().timestamp();
+                                let taken = self
+                                    .hole_repairs
+                                    .lock()
+                                    .is_ok_and(|mut day| day.take(candidate.shard_size_bytes, now));
+                                if !taken {
+                                    tracing::debug!(
+                                        model = %candidate.model_id,
+                                        shard = candidate.shard_index,
+                                        "Not fetching a hole in a model people run outside \
+                                         the swarm: the day's allowance is spent (#491)"
+                                    );
+                                    continue;
+                                }
+                                tracing::info!(
+                                    model = %candidate.model_id,
+                                    shard = candidate.shard_index,
+                                    bytes = candidate.shard_size_bytes,
+                                    "DIAG: fetching a part no computer holds of a model people \
+                                     run outside the swarm, whose other parts other computers \
+                                     hold (#491)"
+                                );
+                            }
                             if short_of_the_swarm > 0 {
                                 short_of_the_swarm -= 1;
                                 tracing::info!(
@@ -1721,6 +1748,7 @@ mod fetch_what_prune_keeps {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::Arc;
 
+    use super::super::manager::{RoomFor, RoomWanted, ShardCandidate};
     use super::super::test_support::{
         make_test_manager_with_config, newcomer_with_config, register_manifest_with_sized_shards,
         write_sparse_shards,
@@ -2293,8 +2321,19 @@ mod fetch_what_prune_keeps {
         let now = chrono::Utc::now().timestamp();
         reading_names(&state, &["old-coder-q4"], now);
         assert!(
-            shed(),
-            "people run it outside the swarm, nobody in it: given back all the same (#452)"
+            !shed(),
+            "people run it outside the swarm and other computers hold its other parts: the \
+             part's one copy stays, or it leaves a hole nobody repairs (#491)"
+        );
+        assert!(
+            manager.would_shed_copy(
+                &part(1),
+                &[local.clone(), NodeId([7; 32]), NodeId([8; 32])],
+                0.0,
+                &[]
+            ),
+            "but what people run outside the swarm fetches no further copy of a part others \
+             hold (#452)"
         );
         reading_names(&state, &["someone-else-q4"], now - 4 * 86_400);
         assert!(
@@ -2696,6 +2735,153 @@ mod fetch_what_prune_keeps {
         });
         assert!(shed(&second), "the second copy goes for the room");
         assert!(!shed(&first), "the first stays for the week");
+    }
+
+    /// #491: the use rule never leaves a HOLE in a model people run outside the
+    /// swarm whose other parts other computers hold — the part's one copy stays
+    /// (held here and ranked first for the model, or a part nobody holds the
+    /// download pass may fill) — but it still goes where another holder ranks
+    /// first, for the room another model's part asks, and where the model
+    /// leaves the swarm whole (#452).
+    #[test]
+    fn a_popular_models_last_copy_stays_while_others_hold_the_rest() {
+        use crate::model::auto_manage::coverage::keeps_the_first_cooled_copy;
+        let (state, manager) = manager_with(Config::default());
+        let mid = model_nobody_runs(&state, &manager, "popular-31b-q4", 15);
+        let local = state.identity.node_id().clone();
+        let part = |index| ShardId {
+            model_id: mid.clone(),
+            index,
+        };
+        let shed =
+            |index, holders: &[NodeId]| manager.would_shed_copy(&part(index), holders, 0.0, &[]);
+        let alone = std::slice::from_ref(&local);
+        assert!(
+            shed(0, alone),
+            "control: no reading names it, so the use rule gives its copy back"
+        );
+        reading_names(&state, &["popular-31b-q4"], chrono::Utc::now().timestamp());
+        assert!(!shed(0, alone), "named: the part's one copy here stays");
+        assert!(
+            !shed(1, alone),
+            "and a part nobody holds may be fetched: the download pass asking, alone among \
+             its holders"
+        );
+        assert!(
+            shed(1, &[local.clone(), NodeId([7; 32])]),
+            "never a further copy of a part another computer holds"
+        );
+
+        let ranked = |above: bool| {
+            (0u32..)
+                .map(|i| NodeId(*blake3::hash(&i.to_le_bytes()).as_bytes()))
+                .find(|id| {
+                    keeps_the_first_cooled_copy(&mid, &[local.clone(), id.clone()], &local) != above
+                })
+                .unwrap()
+        };
+        assert!(
+            shed(0, &[local.clone(), ranked(true)]),
+            "a holder ranked first for the model keeps the part's copy: this one goes"
+        );
+        assert!(
+            !shed(0, &[local.clone(), ranked(false)]),
+            "ranked first, this one keeps it"
+        );
+
+        *manager.room_wanted.lock().unwrap() = Some(RoomWanted {
+            bytes: 1,
+            floor: 2,
+            model: ModelId("wanted-q4".into()),
+            demand: 1.0,
+            why: RoomFor::Hole,
+            noted: std::time::Instant::now(),
+        });
+        assert!(
+            shed(0, alone),
+            "another model's room takes it where an origin could give it back"
+        );
+        *manager.room_wanted.lock().unwrap() = None;
+        assert!(!shed(0, alone), "control: no room asked");
+
+        for (index, bytes) in [(1u32, &[7u8, 8][..]), (2, &[7, 8, 9][..])] {
+            for byte in bytes {
+                state
+                    .model_registry
+                    .remove_shard_holder(&part(index), &NodeId([*byte; 32]));
+            }
+        }
+        assert!(
+            shed(0, alone),
+            "nobody else holds a part of it: the model leaves the swarm whole (#452)"
+        );
+    }
+
+    /// #491: a hole in a model people run outside the swarm, asked for by
+    /// nobody, is fetched into free room — where the use rule fetched none of
+    /// it before — and within the day's allowance only
+    /// (`coverage::HOLE_REPAIR_BYTES_A_DAY`).
+    #[test]
+    fn a_hole_in_a_popular_model_is_fetched_within_the_days_allowance() {
+        let (state, manager) = manager_with(Config::default());
+        let mid = register_manifest_with_sized_shards(
+            &state,
+            "popular-35b-q4",
+            32,
+            &[(0, 8), (8, 16), (16, 24), (24, 32)],
+            PART,
+        );
+        // Parts 0 and 1 on two computers that held them 40 days and served
+        // them for nobody; 2 and 3 on none.
+        close_peer_holding(&state, 7, &mid, 0);
+        close_peer_holding(&state, 8, &mid, 1);
+        let now = chrono::Utc::now().timestamp();
+        swarm_says(
+            &state,
+            &[
+                (7, holder_entry(&mid, now - 40 * 86_400, 0)),
+                (8, holder_entry(&mid, now - 40 * 86_400, 0)),
+            ],
+        );
+        state.models.hf_sources.insert(
+            mid.clone(),
+            crate::daemon::state::HfSource {
+                repo_id: "test/origin".into(),
+                filename: "popular-35b-q4.gguf".into(),
+            },
+        );
+        let hole = |index| ShardCandidate {
+            model_id: mid.clone(),
+            model_name: mid.0.clone(),
+            shard_index: index,
+            shard_size_bytes: 3 << 30,
+            holder_count: 0,
+            score: 1.0,
+            asks_room: None,
+            to_use_the_swarm: false,
+        };
+        let chosen = |index| {
+            manager
+                .select_within_budget(vec![hole(index)], &report_holding(1_000))
+                .iter()
+                .map(|c| c.shard_index)
+                .collect::<Vec<_>>()
+        };
+        reading_names(&state, &["someone-else-q4"], now);
+        assert!(
+            chosen(2).is_empty(),
+            "control: the swarm held it and nobody ran it — the use rule fetches none of it"
+        );
+        reading_names(&state, &["popular-35b-q4"], now);
+        assert_eq!(
+            chosen(2),
+            vec![2],
+            "people run it outside the swarm: the hole is fetched"
+        );
+        assert!(
+            chosen(3).is_empty(),
+            "a second 3 GiB the same day passes the 4 GiB allowance"
+        );
     }
 
     /// A part in the range the operator configured (`--shards`) is their

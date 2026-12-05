@@ -240,6 +240,11 @@ pub struct AutoShardManager {
     /// then. What a model is tried on is held to it (`unused::the_cards_could_run`,
     /// #452).
     pub(super) swarm_card_mb: std::sync::atomic::AtomicU64,
+    /// The bytes of holes in models people run outside the swarm this computer
+    /// chose to fetch over the last day (`coverage::HoleRepairs`, #491): taken
+    /// only by `select_within_budget`, for a part
+    /// `repairs_a_hole_in_a_popular_model` names.
+    pub(super) hole_repairs: std::sync::Mutex<super::coverage::HoleRepairs>,
 }
 
 /// Why a part may ask a node with no storage left to give back a spare copy
@@ -462,6 +467,7 @@ impl AutoShardManager {
             room_wanted: std::sync::Mutex::new(None),
             placed_room_unmet: Default::default(),
             swarm_card_mb: std::sync::atomic::AtomicU64::new(0),
+            hole_repairs: Default::default(),
         }
     }
 
