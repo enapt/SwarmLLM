@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.3.330-alpha] — 2026-12-05
+
+**A computer without a graphics card writes a little faster again deep into a long conversation.** On a processor a
+conversation's memory is kept at half width to save room, and every word-piece reads all of it back. Until now each
+block was first copied out at full width and then read; the processor now reads the half-width numbers straight into
+its registers, and starts fetching the next block's values while it is still scoring this one. The arithmetic and its
+order are unchanged, so every reply is word for word what it was. Measured end to end on a Ryzen 7 5800H with an
+8,000-token conversation: Llama-3.2-3B writes a word-piece in 76 ms instead of 78-81, Qwen2.5-Coder-7B in 125-128 ms
+instead of 132 — 3-5% faster; reading a prompt is unchanged. Apple Silicon computers run the same change on their own
+instructions. `SWARMLLM_HALF_ATTN=widen` restores the old reading for comparison (#547).
+
+**A model you asked for that the network had lost pieces of keeps being repaired after your computer restarts.**
+When a model's pieces have left the network, a computer asked for it fetches the missing ones itself, from the
+model's original upload, making room by giving back spare copies of models other computers hold plenty of. How much a
+model was asked for was kept in memory only, so the restart into every update forgot the ask and the repair stopped
+halfway. On 12-04 a computer asked for Qwen3.6-35B-A3B had fetched ten of its missing pieces in 40 minutes when it was
+restarted, and it fetched none after. That figure is now saved every ten minutes, when the computer stops and just
+before an update restarts it, then read back at the next start, reduced for the time it was off as if it had kept
+running, and it fades as before. `SWARMLLM_DEMAND_KEPT=0`
+starts with none, as before (#491).
+
+**A computer that runs out of graphics memory while serving a share of someone's model now says more about why.**
+When another computer's step runs out of card memory, its error already carried the card's free memory and what the
+worker held. It now also carries how much the worker's memory pool holds in total, how much of that is in use (with
+conversations and saved prompts named), and how much of the card lies outside the pool. A field read of the 27B split
+showed a far card with 69 MB free while its pool kept 1,310 MB idle. The new figures tell whether that idle memory
+is stuck in pieces or whether another program held the card (#367).
+
 ## [0.3.329-alpha] — 2026-12-04
 
 **A computer without a graphics card writes faster when the conversation is long.** At every word-piece a reply reads
