@@ -2017,7 +2017,8 @@ pub(crate) async fn dispatch_network_messages(
                                     // leading our split, has read its prompt (#430): kept
                                     // only from the peer serving that attempt, only where
                                     // the attempt asked — it can only lengthen that
-                                    // attempt's first-token wait.
+                                    // attempt's first-token wait, and shows in the asking
+                                    // request's chat line (#549).
                                     SwarmMessage::PromptProgress(progress) => {
                                         if transport == crate::types::MessageTransport::Direct {
                                             if let Some(from) = authenticated_sender.as_ref() {
@@ -2026,21 +2027,20 @@ pub(crate) async fn dispatch_network_messages(
                                                     .get(&progress.request_id)
                                                     .filter(|sink| &sink.expected_peer == from)
                                                 {
-                                                    if let Some(seen) = sink.prompt_progress.as_ref() {
-                                                        let moved = seen.note(
-                                                            progress.processed,
-                                                            progress.total,
-                                                            std::time::Instant::now(),
-                                                        );
-                                                        tracing::debug!(
-                                                            request_id = %progress.request_id,
-                                                            peer = %from,
-                                                            processed = progress.processed,
-                                                            total = progress.total,
-                                                            moved,
-                                                            "DIAG: a peer reported its read of our prompt"
-                                                        );
-                                                    }
+                                                    let moved = crate::daemon::state::prompt_progress::note_report(
+                                                        &sink,
+                                                        progress.processed,
+                                                        progress.total,
+                                                        std::time::Instant::now(),
+                                                    );
+                                                    tracing::debug!(
+                                                        request_id = %progress.request_id,
+                                                        peer = %from,
+                                                        processed = progress.processed,
+                                                        total = progress.total,
+                                                        moved,
+                                                        "DIAG: a peer reported its read of our prompt"
+                                                    );
                                                 }
                                             }
                                         }

@@ -614,6 +614,13 @@ pub struct StreamingTokenSink {
     /// written by dispatch's `PromptProgress` arm for `expected_peer` only,
     /// read by the first-token wait.
     pub prompt_progress: Option<Arc<prompt_progress::ProgressSeen>>,
+    /// The asking request's own trace, where the attempt asked for those
+    /// reports (#549): the same arm sets its progress from each report, so
+    /// the chat reads how far the far side has read ("Reading your message —
+    /// N%") instead of "Contacting the other computers…" for the whole wait.
+    /// Carried here because a delegated split's wire id is its attempt's own,
+    /// never the request id `active_traces` is keyed by.
+    pub trace: Option<Arc<crate::inference::trace::RequestTrace>>,
 }
 
 /// How many split-model metadata entries this node keeps cached.
@@ -7935,6 +7942,7 @@ mod pending_layer_result_tests {
             tx,
             expected_peer: serving.clone(),
             prompt_progress: None,
+            trace: None,
         };
 
         let accepts = |sender: Option<&NodeId>| sender.is_some_and(|s| s == &sink.expected_peer);

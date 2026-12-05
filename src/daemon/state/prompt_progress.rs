@@ -301,6 +301,31 @@ impl ProgressSeen {
     }
 }
 
+/// A report from the peer serving an attempt (#430), at dispatch's
+/// `PromptProgress` arm: kept where it advances ([`ProgressSeen::note`]) — it
+/// lengthens only that attempt's first-token wait — and then set on the asking
+/// request's trace (`StreamingTokenSink::trace`, #549), so its chat line reads
+/// how far the far side has read rather than "Contacting the other computers…"
+/// through a wait of minutes. A report that does not advance shows nothing: the
+/// trace says only what the wait believed. Answers whether it advanced.
+pub(crate) fn note_report(
+    sink: &super::StreamingTokenSink,
+    processed: u32,
+    total: u32,
+    now: Instant,
+) -> bool {
+    let moved = sink
+        .prompt_progress
+        .as_ref()
+        .is_some_and(|seen| seen.note(processed, total, now));
+    if moved {
+        if let Some(trace) = sink.trace.as_ref() {
+            trace.set_progress("prefill", processed, total);
+        }
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +523,54 @@ mod tests {
             seen.last_advance(),
             Some(advance(t0 + EVERY * 7, 40, EVERY * 5)),
             "the longest gap is kept"
+        );
+    }
+
+    /// #549: a peer's report of its read reaches the asking request's chat
+    /// line — "reading your message", with a percent — only where it advances,
+    /// as the first-token wait keeps it.
+    #[test]
+    fn a_peers_report_of_its_read_shows_on_the_asking_requests_trace() {
+        use crate::inference::trace::{LivePhase, RequestTrace};
+        let trace = Arc::new(RequestTrace::new(uuid::Uuid::new_v4(), "m", "chat"));
+        let mut far =
+            crate::inference::trace::local_segment(&crate::types::NodeId([7; 32]), (0, 32));
+        far[0].is_local = false;
+        trace.mark_assembled(crate::inference::trace::Route::Distributed, far, 0);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sink = super::super::StreamingTokenSink {
+            tx,
+            expected_peer: crate::types::NodeId([7; 32]),
+            prompt_progress: Some(Arc::new(ProgressSeen::default())),
+            trace: Some(Arc::clone(&trace)),
+        };
+        assert_eq!(
+            trace.live_status().phase,
+            LivePhase::ContactingNodes,
+            "fixture: a plan naming another computer, nothing heard"
+        );
+        let now = Instant::now();
+        assert!(
+            !note_report(&sink, 0, 8, now),
+            "nothing read yet: not an advance"
+        );
+        assert_eq!(trace.live_status().phase, LivePhase::ContactingNodes);
+        assert!(note_report(&sink, 2, 8, now));
+        let status = trace.live_status();
+        assert_eq!(status.phase, LivePhase::ReadingPrompt);
+        assert_eq!(status.percent, Some(25));
+        assert!(
+            !note_report(&sink, 4, 9, now),
+            "a report of another read is not this one's"
+        );
+        assert_eq!(trace.live_status().percent, Some(25));
+        let without = super::super::StreamingTokenSink {
+            trace: None,
+            ..sink
+        };
+        assert!(
+            note_report(&without, 6, 8, now),
+            "no trace: the wait still keeps it"
         );
     }
 }

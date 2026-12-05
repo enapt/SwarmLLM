@@ -1324,6 +1324,14 @@ impl PipelineExecutor {
                 // A retry keeps the request id, so the peer is what
                 // distinguishes this attempt from the one it replaced.
                 expected_peer: segment.node_id.clone(),
+                // The request's trace takes the reports too (#549), keyed by
+                // the request id, never the attempt's `wire_id`.
+                trace: prompt_progress.as_ref().and_then(|_| {
+                    self.shared_state
+                        .active_traces
+                        .get(&self.request.id)
+                        .map(|t| std::sync::Arc::clone(t.value()))
+                }),
                 prompt_progress: prompt_progress.clone(),
             },
         );
