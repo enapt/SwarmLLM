@@ -212,6 +212,25 @@ pub fn allocations_asked_again() -> (u64, u64) {
     (refused + granted, granted)
 }
 
+/// SwarmLLM patch (FUTURE_WORK #434): the allocations of the device's own
+/// buffers the card refused for good — `[the last one's bytes, how many]` —
+/// after the pool gave back its idle memory and the second ask was refused
+/// too, or where no second ask could be made
+/// (`CudaDevice::ask_again_after_a_refusal`). A refusal's report names the
+/// request, as PyTorch's out-of-memory message names the size it "Tried to
+/// allocate" beside the allocator's state: a forward's 12 MB product reads
+/// apart from a whole weight's 356 MB f16 copy. Never a decision.
+static REFUSED_FOR_GOOD: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// SwarmLLM patch (FUTURE_WORK #434): the bytes of the last allocation this
+/// process's card refused for good, and how many it has refused so —
+/// `(0, 0)` before the first ([`REFUSED_FOR_GOOD`]).
+pub fn allocations_refused_for_good() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (REFUSED_FOR_GOOD[0].load(Relaxed), REFUSED_FOR_GOOD[1].load(Relaxed))
+}
+
 fn zero_fully_overwritten_buffers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -603,7 +622,7 @@ impl CudaDevice {
         } else {
             ask()
         };
-        match first {
+        let out = match first {
             Err(e)
                 if e.0 == CUDA_ERROR_OUT_OF_MEMORY
                     && asks_again_after_a_refusal()
@@ -615,7 +634,13 @@ impl CudaDevice {
                 again
             }
             other => other,
+        };
+        if matches!(&out, Err(e) if e.0 == CUDA_ERROR_OUT_OF_MEMORY) {
+            use std::sync::atomic::Ordering::Relaxed;
+            REFUSED_FOR_GOOD[0].store(bytes as u64, Relaxed);
+            REFUSED_FOR_GOOD[1].fetch_add(1, Relaxed);
         }
+        out
     }
 
     /// Synchronize the device's stream and trim its pool to what live buffers

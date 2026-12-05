@@ -9918,7 +9918,36 @@ embedding model (`LocalEmbedder` holds only the token table and is NOT one — t
 `openai::embeddings` says why), and the 8192 default context wants a decision (#189 helps).
 
 #### #434 — Two peers' 27B requests ran on the processor after the card ran out (card_mb=0)
-`P3` · memory · **PARKED: needs the node.log lines** — 2026-11-08 · history: #367 (d), field report 2026-11-08
+`P2` · memory · **OPEN — the next refusal names what it was asked for (v0.3.332)** — 2026-11-08 · history: #367 (d), field report 2026-11-08, AU 2026-12-05
+
+**Seen again from this node, 2026-12-05 19:03Z** (`~/swarmllm-gate/chain27/`, a pinned Qwen3.8-27B chain: this card
+layers 0-21, AU's 3060 21-64, both on .331): AU's freshly spawned worker for 21-64 ended on its FIRST forward, an
+88-token prompt pass — "worker fatal error: … q35_ffn: DriverError(CUDA_ERROR_OUT_OF_MEMORY) [the card then: 88 MB free
+of 11902 MB; this worker's pool holding 10240 MB, 8735 MB of it in use (caches 16 MB, saved prompts 0 MB) and 1504 MB
+kept to hand out again; its graphs 0 MB; outside them 1574 MB]" — and the model was pinned to its processor: the next
+asks of AU alone read 3.3-3.8 tok/s and a 47.6 s first token, where the same route read 8.7 tok/s at 17:28Z (bench
+stopped so the pin would not keep doubling for AU's users). **What the text rules out**: (3b)'s rerun had no saved
+prompts to let go; a processor-held projection whose copy to the card is refused already runs on the processor
+(`layers::note_projection_stayed_on_the_processor`), so the copies (#138) did not end it; the graphs held nothing.
+**What it cannot say**: which request was refused. On a 3060 every product of ≥ 9 rows goes to MMQ (#325), whose
+buffers are small (an 88-row product's output is 12 MB); one that finds no room falls through to the older kernels,
+and at ≥ 64 rows that is `mul_mat_via_f16_cublas`, which asks for the WHOLE weight as f16 (356 MB for this 27B's
+merged gate|up) — the likeliest refused request, as an MMQ refusal is swallowed and this error came through. But
+the 1504 MB idle may be what the failed forward freed while unwinding, and the q8_1 kernel's buffers are MMQ's size,
+so "answer MMQ's no-room with q8_1, never the f16 copy" is a rescue only if the f16 copy was what the card refused.
+**Built for v0.3.332**: the report names it — "the last request turned down for good in this worker's life X MB (n
+so); asked again …: n, granted: n; products MMQ found no room for: n" (vendored `allocations_refused_for_good`,
+`cuda_pool::refusals_so_far`, `kv_budget::card_when_it_ran_out`; counted where the device's own buffers are asked for —
+a cuDNN workspace or a copy between two cards is not, so "in this worker's life" says when), and the text reaches the
+asking node in the segment's error, as tonight's did. Checked on this card with the fault switch (DIAGNOSTICS §
+"Which request the card turned down"): MMQ's 22 MB output refused, the older kernels' own output refused, the worker
+ended and the model went to the processor — the field's chain — and the report read "22.0 MB (3 so) … MMQ found no
+room for: 1". **Next**: AU's next refusal on .332. ~356 MB after MMQ short of room → answer
+`MmqFailure::NoRoom` with `mul_mat_via_q8_1` and a refused f16 copy likewise (prior art: PyTorch's cuDNN convolution,
+`aten/src/ATen/native/cudnn/Conv_v7.cpp` `AlgoIterator::try_all`, catches `c10::OutOfMemoryError` on one algorithm's
+workspace and tries the next — never a smaller workspace for the same one); a product-sized request with no MMQ refusal → the forward's
+working set outgrew the room a hybrid segment's admission left it (`prime_pool_for_prompt` predicts a FIRST forward
+from its activations alone), and the fix is there.
 
 A tester's node (RTX 3060 12 GB, v0.3.278, its own 14B run recovering every refusal: asked_again 32, granted 26, 7
 forward reruns, no pin) still loaded two peers' requests with `card_mb=0` earlier that day — qwen3.8-27b at 01:01Z and

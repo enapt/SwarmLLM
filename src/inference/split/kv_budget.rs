@@ -817,6 +817,7 @@ pub(crate) fn what_the_card_held(
         caches: held.allocated_in(super::kv_cache::KvHome::Card),
         saved_prompts: held.external_in(super::kv_cache::KvHome::Card),
         graphs_mb: crate::inference::cuda_graph::graph_memory_reserved_mb(card),
+        refusals: crate::inference::cuda_pool::refusals_so_far(),
     }))
 }
 
@@ -836,15 +837,21 @@ pub(crate) struct CardThen {
     pub(crate) saved_prompts: u64,
     /// The graphs' reserve, `None` where unread.
     pub(crate) graphs_mb: Option<u64>,
+    /// What the card refused this worker so far — the last request by size
+    /// (FUTURE_WORK #434) — `None` where unread.
+    pub(crate) refusals: Option<crate::inference::cuda_pool::Refusals>,
 }
 
 /// [`what_the_card_held`]'s clause: the driver's free memory and the card's
 /// total; this worker's pool whole, what of it is in use (its caches and saved
 /// prompts named) and what it keeps freed to hand out again; its graphs'
-/// reserve; and what the card holds outside the pool and the graphs (the
-/// driver's context, loaded kernels, other programs). No word in it is one
-/// `worker_ipc::worker_error_is_fatal` reads, so it changes no reading of the
-/// error it is added to.
+/// reserve; what the card holds outside the pool and the graphs (the
+/// driver's context, loaded kernels, other programs); and the request it
+/// turned down last, with the counts beside it (FUTURE_WORK #434: a 27B's far
+/// end ran out with 1.5 GB idle in its pool, and nothing said whether a 12 MB
+/// product or a 356 MB copy of a weight had been asked for). No word in it is
+/// one `worker_ipc::worker_error_is_fatal` reads, so it changes no reading of
+/// the error it is added to.
 pub(crate) fn card_when_it_ran_out(card: CardThen) -> String {
     let mb = |bytes: u64| bytes >> 20;
     let graphs = card
@@ -875,9 +882,32 @@ pub(crate) fn card_when_it_ran_out(card: CardThen) -> String {
             format!("{} MB", mb(card.total.saturating_sub(accounted)))
         },
     );
+    // Counted where the device's own buffers are asked for
+    // (`CudaDevice::ask_again_after_a_refusal`): a step that ended on memory
+    // asked for elsewhere — a cuDNN workspace, a copy between two cards —
+    // reads the last request counted, so the clause says when it was counted.
+    let asked = card.refusals.map_or_else(
+        || "what it turned down unread".to_string(),
+        |r| {
+            let last = if r.for_good == 0 {
+                "nothing turned down for good in this worker's life".to_string()
+            } else {
+                format!(
+                    "the last request turned down for good in this worker's life {:.1} MB ({} so)",
+                    r.last_bytes as f64 / f64::from(1u32 << 20),
+                    r.for_good
+                )
+            };
+            format!(
+                "{last}; asked again after the pool gave back its idle memory: {}, granted: {}; \
+                 products MMQ found no room for: {}",
+                r.asked_again, r.granted, r.mmq_short_of_room
+            )
+        },
+    );
     format!(
         " [the card then: {} MB free of {} MB; this worker's {pool}; its graphs {graphs}; outside \
-         them {outside} (the driver's context, loaded kernels, other programs)]",
+         them {outside} (the driver's context, loaded kernels, other programs); {asked}]",
         mb(card.driver_free),
         mb(card.total),
     )

@@ -1527,13 +1527,21 @@ mod card_when_it_ran_out_tests {
             caches: 0,
             saved_prompts: 180 * mb,
             graphs_mb: Some(0),
+            refusals: Some(crate::inference::cuda_pool::Refusals {
+                last_bytes: 356 * mb + mb / 2,
+                for_good: 2,
+                asked_again: 3,
+                granted: 1,
+                mmq_short_of_room: 1,
+            }),
         }
     }
 
     /// The clause names each term apart — the driver's free beside the pool's
     /// idle bytes, never their sum (gotcha #1004); the pool's whole holding,
     /// what of it is in use and what lies outside it, so fragmentation reads
-    /// apart from another program on the card — and an unread figure as
+    /// apart from another program on the card; the request the card turned
+    /// down last, by size, beside the counts (#434) — and an unread figure as
     /// unknown, never 0.
     #[test]
     fn the_card_is_described_term_by_term() {
@@ -1542,9 +1550,20 @@ mod card_when_it_ran_out_tests {
             " [the card then: 69 MB free of 11902 MB; this worker's pool holding 11310 MB, \
              10000 MB of it in use (caches 0 MB, saved prompts 180 MB) and 1310 MB kept to hand out \
              again; its graphs 0 MB; outside them 523 MB (the driver's context, loaded kernels, \
-             other programs)]"
+             other programs); the last request turned down for good in this worker's life 356.5 MB \
+             (2 so); asked again after the pool gave back its idle memory: 3, granted: 1; products \
+             MMQ found no room for: 1]"
         );
         let unread = card_when_it_ran_out(CardThen::default());
+        assert!(unread.contains("what it turned down unread"), "{unread}");
+        let none = card_when_it_ran_out(CardThen {
+            refusals: Some(crate::inference::cuda_pool::Refusals::default()),
+            ..australia()
+        });
+        assert!(
+            none.contains("nothing turned down for good in this worker's life;"),
+            "a worker that refused nothing names no size: {none}"
+        );
         assert!(unread.contains("its graphs unknown"), "{unread}");
         assert!(unread.contains("pool unread"), "{unread}");
         assert!(unread.contains("outside them unknown"), "{unread}");

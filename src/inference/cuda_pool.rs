@@ -814,6 +814,44 @@ pub(crate) fn report_allocations_asked_again() {
     }
 }
 
+/// What this worker's card has refused so far, for a refusal's report
+/// (`kv_budget::card_when_it_ran_out`, FUTURE_WORK #434): the request it
+/// refused last, and the counts beside it. Never a decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Refusals {
+    /// Bytes of the last allocation the card refused for good (after its
+    /// pool gave back what it held idle and the second ask was refused too).
+    pub(crate) last_bytes: u64,
+    /// How many allocations it refused for good.
+    pub(crate) for_good: u64,
+    /// Refusals asked again after the pool gave back its idle memory, and
+    /// how many of those the second ask was granted.
+    pub(crate) asked_again: u64,
+    pub(crate) granted: u64,
+    /// Products whose llama.cpp MMQ buffers found no room, which went to the
+    /// older kernels — at 64 rows and more, a copy of the whole weight as
+    /// f16 (vendored `quantized/cuda.rs`, `dequantize_matmul`).
+    pub(crate) mmq_short_of_room: u64,
+}
+
+/// [`Refusals`] in this process so far; `None` in a build without a card.
+pub(crate) fn refusals_so_far() -> Option<Refusals> {
+    #[cfg(feature = "candle-cuda")]
+    {
+        let (last_bytes, for_good) = candle_core::cuda_backend::allocations_refused_for_good();
+        let (asked_again, granted) = candle_core::cuda_backend::allocations_asked_again();
+        Some(Refusals {
+            last_bytes,
+            for_good,
+            asked_again,
+            granted,
+            mmq_short_of_room: candle_core::quantized::cuda::mmq_mma_no_room() as u64,
+        })
+    }
+    #[cfg(not(feature = "candle-cuda"))]
+    None
+}
+
 /// Whether the probe runs (on unless `SWARMLLM_CARD_PROBE=0`).
 #[cfg(feature = "candle-cuda")]
 fn probe_enabled() -> bool {

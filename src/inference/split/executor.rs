@@ -4823,6 +4823,13 @@ mod forward_rerun_tests {
                 caches: 1_300 << 20,
                 saved_prompts: 200 << 20,
                 graphs_mb: Some(32),
+                refusals: Some(crate::inference::cuda_pool::Refusals {
+                    last_bytes: 12 << 20,
+                    for_good: 1,
+                    asked_again: 1,
+                    granted: 0,
+                    mmq_short_of_room: 1,
+                }),
             },
         );
         for clause in ["", card.as_str()] {

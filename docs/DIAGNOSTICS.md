@@ -2528,6 +2528,19 @@ stand and `SWARMLLM_FORWARD_RERUN=0` turns the rerun off (the behaviour before e
 three, the field's failure appears on this laptop within a minute; `SWARMLLM_PREFIX_CACHE_HOME=card`
 keeps saved prompts on the card under WSL2, so (3b) has something to let go.
 
+**Which request the card turned down (FUTURE_WORK #434).** The error's `[the card then: …]` clause ends
+with `the last request turned down for good in this worker's life X MB (n so); asked again …: n,
+granted: n; products MMQ found no room for: n` — read X against the step's buffers: a product's output
+is `rows × weight rows × 4` bytes (22.0 MB for 512 rows of TinyLlama's merged gate|up), the f16 copy the
+older kernels make of a whole weight `weight rows × columns × 2` (356 MB for the 27B's gate|up); a
+non-zero MMQ count says MMQ's buffers found no room and the older kernels took the product. Counted
+only where the device's own buffers are asked for — a cuDNN workspace or a copy between two cards is
+not. To see the whole chain here: `SWARMLLM_FAULT_CARD_OOM=2 SWARMLLM_FAULT_CARD_OOM_MIN_BYTES=20971520
+SWARMLLM_CUDA_ASK_AGAIN=0`, TinyLlama whole on the card, a ~1,800-token prompt — MMQ's 22 MB output is
+refused, the older kernels take the product and their own output is refused, the worker ends and the
+model goes to the processor (`~/swarmllm-gate/refused434/run.sh`, 2026-12-05: "22.0 MB (3 so) … MMQ found
+no room for: 1"); every 3rd ask instead leaves every refusal on MMQ's buffers, which it absorbs.
+
 ## The card's clocks, forward by forward
 
 A card drops to a low power state within ~30-60 ms of going idle and does NOT ramp up inside a short
