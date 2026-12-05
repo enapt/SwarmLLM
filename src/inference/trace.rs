@@ -615,6 +615,20 @@ impl RequestTrace {
         inner.progress_base_done = 0;
     }
 
+    /// Drop progress only while it still shows `phase` — for a phase one
+    /// party put up that another may already have replaced (a hand-off's
+    /// "Loading the model…", #549 (b): the peer's read report that took its
+    /// place is kept). One lock, so a report landing between a look and a
+    /// clear is never the one cleared.
+    pub fn clear_progress_in(&self, phase: &'static str) {
+        let mut inner = self.lock();
+        if inner.progress.as_ref().is_some_and(|p| p.phase == phase) {
+            inner.progress = None;
+            inner.progress_started = None;
+            inner.progress_base_done = 0;
+        }
+    }
+
     /// Pipeline assembled. Records the route and the segment layout in one
     /// call so the two can never disagree.
     ///

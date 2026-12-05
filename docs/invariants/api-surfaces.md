@@ -1207,6 +1207,43 @@ are facts, not plausible-sounding filler. A label that advances whether or not
 anything is happening looks like information and cannot be told from a hang,
 which is the problem it would be there to solve.
 
+
+## A hand-off's line says what the far side reported (2026-12-05, #549)
+
+**What it replaced.** A request handed to another computer — a whole model, or a split it leads — read "Contacting the
+other computers…" from the plan until its first token: the asking computer's line comes from ITS OWN trace
+(`RequestTrace::live_status`), and nothing from the far side reached it. A new user's first two asks (2026-12-04,
+Llama 3.3 70B from a processor laptop) waited 140 s and 116 s on a peer's 68-layer cold load with that line.
+
+**The rule.** The line shows only what a computer REPORTED:
+- the far side's read of the prompt: its `PromptProgress` reports (#430) set the asking request's trace in dispatch's
+  arm through `prompt_progress::note_report` — only a report that advances; the trace rides on
+  `StreamingTokenSink::trace`, since a delegated split's wire id is its attempt's own, never the request id;
+- a peer's load: a peer the first token waits behind (`waited_on`: the one peer of a whole model, every peer segment of a
+  delegated plan) whose own last capability names none of the model's layers resident
+  (`scheduler::peer_says_none_of_it_is_loaded`) puts up `loading_model` ("Loading the model…", a key all 21 locales
+  had, unused until then) for the attempt (`remote_generate::LoadingShown`). The read report or the first token
+  replaces it; the attempt's end takes it down only while it still shows (`RequestTrace::clear_progress_in`, one lock),
+  so a failover to a warm peer never inherits it.
+
+**What a change must keep.** Never the 15-min warm guess (`peer_model_is_warm`, which `LoadAllowance` sizes the wait by):
+the chat line (`chat.js::_waitingHtml`) shows only what the daemon was told. The residency reading is the chat line's,
+never the planner's: a model a peer loaded since its last capability (≤ ~30 s) is missing from it — on the line that
+costs a moment's "Loading" before a report replaces it; in pricing it would route around the best-placed machine, so
+`PeerResidency` keeps its recency fallback. It is not silence: every computer still in contact publishes the list (since
+2026-09-11; two releases behind is cut off), and no capability at all is never shown as a load. Tests:
+`a_peers_report_of_its_read_shows_on_the_asking_requests_trace`, `a_peer_is_said_to_load_only_on_its_own_word`,
+`a_hand_off_to_a_peer_loading_the_model_reads_loading_until_its_read_reports`.
+
+**Measured live (2026-12-05 17:19Z, a v0.3.331 build with the change, `~/swarmllm-gate/check549/`).** Qwen3.8-27B asked
+of Australia with none of it loaded: the stream's status comment read `"phase":"loading_model"` at 15, 30, 45, 60 and
+75 s, and the reply's words followed (the whole ask took 88 s). The v0.3.331 release, asked the same way for an 8B, carried no status at
+all: its reply ended inside the first 15 s tick, as the 14B did on the build (that load took under 11 s).
+
+**Prior art.** Petals announces each server's `ServerState` (JOINING while it loads its blocks) so a client plans around
+the load; we plan onto a cold peer on purpose and charge the load (`NodeCandidate::cold_load_ms`), so the wait has to be
+SHOWN. llama.cpp's server streams `prompt_progress` while it reads, the shape #430 took.
+
 ## A generation loop that blocks its thread must be told to, and a full buffer is not a departed client
 
 (2026-09-11, gotchas #555/#556, FUTURE_WORK #45.) Field-reported on v0.3.172:

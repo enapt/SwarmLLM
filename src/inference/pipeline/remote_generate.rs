@@ -1336,6 +1336,38 @@ impl PipelineExecutor {
             },
         );
 
+        // A peer the first token waits behind that says it has none of the
+        // model loaded loads it before it reads: the chat line says so until
+        // its read reports or a token comes, never "Contacting" for minutes
+        // (#549 (b)) — its own word (`peer_says_none_of_it_is_loaded`), never
+        // the 15-min warm guess `LoadAllowance` sizes the wait by. Taken down
+        // on every way this attempt ends.
+        let peers_load_first = {
+            let local = self.shared_state.identity.node_id();
+            waited_on.iter().filter(|s| s.node_id != *local).any(|s| {
+                let peer = self.shared_state.peer_registry.get(&s.node_id);
+                crate::inference::scheduler::peer_says_none_of_it_is_loaded(
+                    peer.as_ref().and_then(|p| p.capability.as_ref()),
+                    &self.request.model_id.0,
+                )
+            })
+        };
+        if peers_load_first {
+            tracing::debug!(
+                request_id = %self.request.id,
+                model_id = %self.request.model_id,
+                hand_off = ?hand_off,
+                "DIAG: a peer this hand-off waits on says it has none of the model loaded — the line reads Loading the model"
+            );
+        }
+        let _loading_shown = LoadingShown::start(
+            self.shared_state
+                .active_traces
+                .get(&self.request.id)
+                .map(|t| std::sync::Arc::clone(t.value())),
+            peers_load_first,
+        );
+
         // Send the RemoteGenerateRequest. A delegated split names the WHOLE
         // model and carries the conversation itself: the delegate renders it
         // through its own router, so every path it can choose builds the
@@ -2273,6 +2305,115 @@ fn how_guessed_words(how: Option<&swarmllm_types::HowGuessed>) -> String {
         }
     }
     words
+}
+
+/// The progress phase a hand-off puts up while a peer it waits on loads.
+const LOADING_PHASE: &str = "loading_model";
+
+/// "Loading the model…" on the asking request's line while a peer its first
+/// token waits behind says it has none of the model loaded (#549 (b)). The
+/// peer's first read report (`prompt_progress::note_report`) or first token
+/// replaces it; the attempt's end takes it down if nothing did, on every way
+/// it ends — a failover to a warm peer must not inherit it.
+struct LoadingShown(Option<std::sync::Arc<crate::inference::trace::RequestTrace>>);
+
+impl LoadingShown {
+    fn start(
+        trace: Option<std::sync::Arc<crate::inference::trace::RequestTrace>>,
+        peers_load_first: bool,
+    ) -> Self {
+        let shown = trace.filter(|_| peers_load_first);
+        if let Some(trace) = shown.as_ref() {
+            trace.set_progress(LOADING_PHASE, 0, 0);
+        }
+        Self(shown)
+    }
+}
+
+impl Drop for LoadingShown {
+    fn drop(&mut self) {
+        if let Some(trace) = self.0.as_ref() {
+            trace.clear_progress_in(LOADING_PHASE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod loading_line_tests {
+    use super::*;
+    use crate::inference::trace::{LivePhase, RequestTrace};
+    use std::sync::Arc;
+
+    fn waiting_on_a_peer() -> Arc<RequestTrace> {
+        let trace = Arc::new(RequestTrace::new(uuid::Uuid::new_v4(), "m", "chat"));
+        let mut far =
+            crate::inference::trace::local_segment(&crate::types::NodeId([7; 32]), (0, 32));
+        far[0].is_local = false;
+        trace.mark_assembled(crate::inference::trace::Route::Distributed, far, 0);
+        trace
+    }
+
+    fn capability(resident: serde_json::Value) -> crate::types::NodeCapability {
+        serde_json::from_value(serde_json::json!({
+            "node_id": vec![7u8; 32],
+            "ram_total_mb": 0,
+            "ram_available_mb": 0,
+            "disk_available_mb": 0,
+            "bandwidth_mbps": 0.0,
+            "hosted_shards": [],
+            "max_contribution": "Moderate",
+            "uptime_seconds": 0,
+            "version": "0.3.332-alpha",
+            "resident_layers": resident,
+        }))
+        .expect("a capability as a peer sends it")
+    }
+
+    /// #549 (b): a peer's own capability is read for the line — loaded is a
+    /// model it names with layers; another model's layers, none at all, or a
+    /// named model with none is nothing loaded; no capability is unknown and
+    /// never shown as a load.
+    #[test]
+    fn a_peer_is_said_to_load_only_on_its_own_word() {
+        use crate::inference::scheduler::peer_says_none_of_it_is_loaded as says;
+        let holds = |m: &str, layers: u32| serde_json::json!([{"model_id": m, "layers": layers}]);
+        assert!(!says(Some(&capability(holds("m", 48))), "m"));
+        assert!(says(Some(&capability(holds("other", 48))), "m"));
+        assert!(says(Some(&capability(serde_json::json!([]))), "m"));
+        assert!(says(Some(&capability(holds("m", 0))), "m"));
+        assert!(!says(None, "m"), "no capability: unknown, not a load");
+    }
+
+    /// #549 (b): while a peer loads, the line reads "Loading the model…"; the
+    /// peer's read report replaces it and is kept past the attempt's end; an
+    /// attempt that ends with the load still showing takes it down; a peer
+    /// with the model loaded leaves the line as it was.
+    #[test]
+    fn a_hand_off_to_a_peer_loading_the_model_reads_loading_until_its_read_reports() {
+        let trace = waiting_on_a_peer();
+        {
+            let _shown = LoadingShown::start(Some(Arc::clone(&trace)), true);
+            assert_eq!(trace.live_status().phase, LivePhase::LoadingModel);
+        }
+        assert_eq!(
+            trace.live_status().phase,
+            LivePhase::ContactingNodes,
+            "the attempt's end takes it down"
+        );
+        {
+            let _shown = LoadingShown::start(Some(Arc::clone(&trace)), true);
+            trace.set_progress("prefill", 2, 8);
+            assert_eq!(trace.live_status().phase, LivePhase::ReadingPrompt);
+        }
+        assert_eq!(
+            trace.live_status().phase,
+            LivePhase::ReadingPrompt,
+            "the read that replaced it is kept"
+        );
+        let warm = waiting_on_a_peer();
+        let _shown = LoadingShown::start(Some(Arc::clone(&warm)), false);
+        assert_eq!(warm.live_status().phase, LivePhase::ContactingNodes);
+    }
 }
 
 #[cfg(test)]

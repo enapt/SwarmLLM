@@ -99,9 +99,9 @@ No default system prompt, ever — HF's `apply_chat_template`, llama.cpp, vLLM a
 
 ## A ticker merged into a response stream is a termination condition
 
-`api::sse::progress_ticker` is the ONE keep-alive ticker for both SSE encoders (`watch` finish signal, comments from `api::sse::keep_alive_lines`). A surface passes a REQUIRED `Option<api::sse::IdleKeepAlive>`: a comment keeps a chunk-counting client alive for nothing. A status is DERIVED from `RequestTrace::live_status`, never cycled on a timer.
+`api::sse::progress_ticker` is the ONE keep-alive ticker for both SSE encoders (`watch` finish signal, comments from `api::sse::keep_alive_lines`). A surface passes a REQUIRED `Option<api::sse::IdleKeepAlive>`: a comment keeps a chunk-counting client alive for nothing. A status is DERIVED from `RequestTrace::live_status`, never cycled on a timer. A hand-off's line shows only what the far side REPORTED: its read (`prompt_progress::note_report`) and a waited-on peer's own word that it has none of the model loaded (`scheduler::peer_says_none_of_it_is_loaded`, `remote_generate::LoadingShown`), never the warm guess (#549).
 
-→ `docs/invariants/api-surfaces.md` § "A ticker merged into a response stream is a termination condition"
+→ `docs/invariants/api-surfaces.md` § "A ticker merged into a response stream is a termination condition", § "A hand-off's line says what the far side reported"
 
 ## Active-Pipeline Guard on Manual Mutations
 

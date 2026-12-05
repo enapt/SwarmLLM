@@ -1098,6 +1098,28 @@ enum PeerResidency {
     Cold,
 }
 
+/// Whether a peer's own last capability says it has NOTHING of `model_id`
+/// loaded — it names no resident layers of it (#549 (b)). The chat line's
+/// reading ("Loading the model…" while a hand-off waits on such a peer),
+/// never the planner's: a model the peer loaded since its last capability
+/// (up to ~30 s ago) is missing from it, and pricing that as cold would route
+/// around the best-placed machine, so [`PeerResidency`] keeps the recency
+/// fallback. On the chat line the same lag costs a moment's "Loading" before
+/// the peer's read report or first token replaces it. Not silence: every
+/// computer this node still talks to publishes the list (it dates from
+/// 2026-09-11, and a build two releases behind is cut off,
+/// `SharedState::cut_off_for`); no capability at all answers `false`.
+pub(crate) fn peer_says_none_of_it_is_loaded(
+    capability: Option<&swarmllm_types::NodeCapability>,
+    model_id: &str,
+) -> bool {
+    capability.is_some_and(|cap| {
+        !cap.resident_layers
+            .iter()
+            .any(|r| r.model_id == model_id && r.layers > 0)
+    })
+}
+
 /// How many layers of a model a peer could plausibly hold, from the free
 /// memory it last advertised — GPU first, else RAM.
 ///

@@ -17702,3 +17702,34 @@ pass 2's ~30 µs a layer was the same dispatch wait, not the fold (timer: 31.2 �
 tested in CI's macOS job; its speed is unmeasured and is timed with the Mac's other items. **Prior art** for the
 thread width, checked: llama.cpp threads on physical cores only ("hyperthreading isn't useful for linear algebra",
 `common_cpu_get_num_math`), as the node already does.
+
+### #549 — closed 2026-12-05 (the entry as it stood when closed, word for word)
+
+#549 — A request handed to another computer reads "Contacting the other computers…" for its whole wait, even while that computer's peers load the model for minutes
+`P2` · first-hour · **PARTIAL — 2026-12-05: the far side's read shows ("Reading your message — N%"); a cold load still reads "Contacting"** — 2026-12-04 · history: none (a new user's first asks, checked in code the same night)
+
+A new user's first two asks (2026-12-04, Llama 3.3 70B from a processor laptop) were handed to this node to lead a split
+(`HandOff::DelegatedSplit`), and its peers had to load their layers first — over two minutes. The asking computer's chat
+line is built from ITS OWN trace (`RequestTrace::live_status`, `inference/trace.rs`): with a segment elsewhere and no
+token yet it reads `contacting_nodes` until the first token arrives — no "Loading the model…", no percent, no estimate.
+Two facts that would change it already reach the asker and stop short:
+- the leader's `SwarmMessage::PromptProgress` (#430) arrives (`daemon/dispatch/mod.rs`, its arm) and is noted only for
+  the first-token deadline (`ProgressSeen::note`), never `RequestTrace::set_progress` — so a long prompt read far away
+  shows no percent either (a chain's report counts pieces the LAST segment answered, so none come while a peer loads);
+- the asker's own `LoadAllowance::for_segments` over every segment of a delegated plan (`pipeline/remote_generate.rs`,
+  "Whom the first token waits behind") already counts the cold peer segments, and only lengthens the wait.
+The leader's knowledge of its peers loading never crosses the wire (none found; whether a peer's reply says "loading"
+is untraced).
+
+**(a) DONE 2026-12-05**: the `PromptProgress` arm sets the asking request's trace through
+`prompt_progress::note_report` (only a report that advances; the trace rides on `StreamingTokenSink::trace`, since a
+delegated split's wire id is its attempt's own), so the line reads "Reading your message — N%" once the far side reads
+(test `a_peers_report_of_its_read_shows_on_the_asking_requests_trace`). **(b) open — needs a REPORTED fact that does not
+exist yet**: `NodeCapability::resident_layers` is ambiguous on purpose (an absent model is "said nothing", an older build
+or nothing loaded, `node.rs` doc), so the asker cannot tell a cold peer from a quiet one; the leader would have to report
+its peers' loading (a new, feature-gated report) before the chat may say "Loading the model…". Was: (b) while the asker's allowance counts a cold segment and
+no progress has come, the phase is `loading_model` ("Loading the model…" — the key exists in all 21 locales, nothing to
+translate). Verified by a delegated request through a cold peer, judged on the keep-alive lines the chat reads, before
+and after. ⚠ (b) must read a REPORTED fact: `LoadAllowance` rests on `peer_model_is_warm` (not seen warm for 15 min), a
+guess the chat's line may not show as fact (`chat.js::_waitingHtml`: everything there is what the daemon reported) — the
+peer's own advertised residency (`scheduler::PeerResidency`) is. Prior art: Petals announces each server's `ServerState` (OFFLINE / JOINING / ONLINE, `petals/data_structures.py`) and a server is JOINING while it loads its blocks, so its client plans around a load rather than waiting on it (the routing to ONLINE servers is from memory of `sequence_manager.py`, not re-read); we plan onto a cold peer on purpose and charge the load (`NodeCandidate::cold_load_ms`), so the wait has to be SHOWN — nothing to take but the state's name.

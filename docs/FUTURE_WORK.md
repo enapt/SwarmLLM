@@ -9103,35 +9103,6 @@ chunk, without breaking the OpenAI/Anthropic wire shapes.
 
 ### Dashboard and first-hour experience
 
-#### #549 — A request handed to another computer reads "Contacting the other computers…" for its whole wait, even while that computer's peers load the model for minutes
-`P2` · first-hour · **PARTIAL — 2026-12-05: the far side's read shows ("Reading your message — N%"); a cold load still reads "Contacting"** — 2026-12-04 · history: none (a new user's first asks, checked in code the same night)
-
-A new user's first two asks (2026-12-04, Llama 3.3 70B from a processor laptop) were handed to this node to lead a split
-(`HandOff::DelegatedSplit`), and its peers had to load their layers first — over two minutes. The asking computer's chat
-line is built from ITS OWN trace (`RequestTrace::live_status`, `inference/trace.rs`): with a segment elsewhere and no
-token yet it reads `contacting_nodes` until the first token arrives — no "Loading the model…", no percent, no estimate.
-Two facts that would change it already reach the asker and stop short:
-- the leader's `SwarmMessage::PromptProgress` (#430) arrives (`daemon/dispatch/mod.rs`, its arm) and is noted only for
-  the first-token deadline (`ProgressSeen::note`), never `RequestTrace::set_progress` — so a long prompt read far away
-  shows no percent either (a chain's report counts pieces the LAST segment answered, so none come while a peer loads);
-- the asker's own `LoadAllowance::for_segments` over every segment of a delegated plan (`pipeline/remote_generate.rs`,
-  "Whom the first token waits behind") already counts the cold peer segments, and only lengthens the wait.
-The leader's knowledge of its peers loading never crosses the wire (none found; whether a peer's reply says "loading"
-is untraced).
-
-**(a) DONE 2026-12-05**: the `PromptProgress` arm sets the asking request's trace through
-`prompt_progress::note_report` (only a report that advances; the trace rides on `StreamingTokenSink::trace`, since a
-delegated split's wire id is its attempt's own), so the line reads "Reading your message — N%" once the far side reads
-(test `a_peers_report_of_its_read_shows_on_the_asking_requests_trace`). **(b) open — needs a REPORTED fact that does not
-exist yet**: `NodeCapability::resident_layers` is ambiguous on purpose (an absent model is "said nothing", an older build
-or nothing loaded, `node.rs` doc), so the asker cannot tell a cold peer from a quiet one; the leader would have to report
-its peers' loading (a new, feature-gated report) before the chat may say "Loading the model…". Was: (b) while the asker's allowance counts a cold segment and
-no progress has come, the phase is `loading_model` ("Loading the model…" — the key exists in all 21 locales, nothing to
-translate). Verified by a delegated request through a cold peer, judged on the keep-alive lines the chat reads, before
-and after. ⚠ (b) must read a REPORTED fact: `LoadAllowance` rests on `peer_model_is_warm` (not seen warm for 15 min), a
-guess the chat's line may not show as fact (`chat.js::_waitingHtml`: everything there is what the daemon reported) — the
-peer's own advertised residency (`scheduler::PeerResidency`) is. Prior art: Petals announces each server's `ServerState` (OFFLINE / JOINING / ONLINE, `petals/data_structures.py`) and a server is JOINING while it loads its blocks, so its client plans around a load rather than waiting on it (the routing to ONLINE servers is from memory of `sequence_manager.py`, not re-read); we plan onto a cold peer on purpose and charge the load (`NodeCandidate::cold_load_ms`), so the wait has to be SHOWN — nothing to take but the state's name.
-
 #### #517 — A new computer's first two parts come from ONE peer at 1.25 MB/s, so it cannot use the swarm for minutes
 `P2` · first-hour · **PARTIAL** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)
 
@@ -9903,6 +9874,14 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   pass reusing per-layer placement (`hybrid.rs`), measured at 14k tokens with
   `examples/prefill_bench.rs`; decode streaming pays only with wide speculation (#194's f16
   card cache, its prerequisite, shipped in v0.3.232).
+  **What chunk-major costs today (2026-12-05, the v0.3.331 README rebench against v0.3.330's release check; an ABBA
+  the same afternoon had both releases level):** Qwen2.5-14B on this 8 GB card and the processor, a 1,812-token prompt.
+  With 23-26 layers on the card the prompt went in chunks of 1,124 tokens (card room 1,255 MB): two chunks, read at
+  740-780 tok/s. With 25-28 on the card, chunks of 621 (room 1,061 MB): three, 600-610 tok/s, while writing rose
+  15.3 → 17.1 tok/s. Every chunk reads the 20-22 processor-held layers on the card
+  (`DIAG: processor-held layers read a prompt on the card`), so the third chunk cost ~0.6 s, about 3.5 GB of weights
+  over the bus. Per chunk, the upload is paid again: the more of the model the card holds, the slower a hybrid reads
+  its prompt, and a long prompt pays it once per ~600 tokens. A layer-major pass pays it once a layer.
 - **#210 — A quantized matrix-matrix kernel (tinyBLAS-style)** (archive § "Why the quantized
   matmul plateaus at ~1.5x…"). Batching plateaus at ~1.5× because there is no quantized GEMM;
   dequantize-once measured 11.8× worse. A hand-written SIMD kernel per format and instruction
@@ -10215,6 +10194,15 @@ retired before the 2026-09-09 index existed. The history of each is in the archi
 grep `^| N |`).
 
 **Closed 2026-12-05** (#551)
+- #549 — `P2` — **A request handed to another computer read "Contacting the other computers…" for its whole wait —
+  CLOSED: built, both halves.** (a) the far side's read shows ("Reading your message — N%"): the `PromptProgress` arm
+  sets the asking request's trace (`prompt_progress::note_report`, the trace on `StreamingTokenSink::trace`). (b) a
+  peer the first token waits behind that says it has none of the model loaded shows "Loading the model…" until its
+  read reports or a token comes (`scheduler::peer_says_none_of_it_is_loaded`, the peer's own capability, never the
+  15-min warm guess; `remote_generate::LoadingShown`, taken down on every way the attempt ends). No wire change: a
+  computer two releases behind is cut off, so every peer publishes its resident list. Evidence:
+  `docs/invariants/api-surfaces.md` § "A hand-off's line says what the far side reported". The entry as it stood is
+  word for word in `FUTURE_WORK_ARCHIVE.md` § "#549 — closed 2026-12-05".
 - #551 — `P2` — **How a peer's model workers ended was invisible from every other computer — CLOSED: built.** On
   2026-12-05 Australia's 14B worker left its card within 35 s of a conversation's first reply and came back three times
   with 32, 28 and 40 card layers; on 12-04 a newcomer's request died on another peer's cold load. A node now publishes
