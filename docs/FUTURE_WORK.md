@@ -145,6 +145,12 @@ the top track (`docs/plans/large_model_splits.md`).
    rig `~/swarmllm-gate/mac547/`): the M4 reads an 8,124-token prompt warm at **37 tok/s** (220 s; this Ryzen 7 5800H
    reads 8,000 at 71.5) and writes at **11.9-12.0 tok/s** at that depth (1.01 a round, so no guessing in it). The
    same script after the release reaches it (`run.sh after`) is #547's ARM figure.
+   **After, on v0.3.330 (2026-12-05 03:04-03:07Z, the same script and prompt):** the M4 writes at **20.9-23.0 tok/s**
+   at that depth (warm asks 20.9 and 21.2; before 11.9-13.0), reads the prompt cold in 114 s (before 237), and the warm
+   first token is level (2.2-2.4 s against 2.5-3.1). ⚠ That is ~1.75x where x86 gained 3-5%, from one sitting a release
+   on a computer that also serves the swarm, nine hours apart, with no switch that reaches a peer. Before it is
+   credited to #547's NEON half, time it inside ONE binary: `attn_bench` with `SWARMLLM_HALF_ATTN=widen` against the
+   default on an aarch64 machine (CI's macOS runner or the Mac itself), or run `after` again on a quiet Mac.
 4. **#220** — WATCH: a worker's card faulted once (illegal memory access, 2026-10-04) and the driver
    took 14 minutes to reset; the kernel is still unknown. Every planned run is done (memcheck clean
    over ~27 min on two boots, FECS shown with no SwarmLLM code at 48 h, the drafter-in-one-process
