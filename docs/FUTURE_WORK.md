@@ -4209,9 +4209,20 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   the trim between the packing's two passes freeing nothing: the saved prompts' segments (#367 (e)), made one turn at a
   time, pin every chunk, and the packing does not move them yet. So the growing holder is the card-kept saved prompt,
   and this computer now has a test bed for the field's failure.
-**Next**: on the test bed above (`ab_long_card.sh`, one pool against the branch), pack the card-kept saved prompts too
-— the prefix cache's `BesideLive` segments re-made with the caches, or kept as one buffer an entry — and read whether
-the climb stops; then a split segment's held conversation (the field's other holder). The buffers that
+- **Packing the saved prompts too stops the growth on that test bed** (local branch `a1960ff20`:
+  `PrefixCache::remake_card_copies` re-makes each card-held run of a saved prompt with the caches, a run two entries
+  share kept shared — its unit test goes red without that; `ab_long_card2.sh`, `ab_long_card3.sh`): stuck in all
+  **91, 109, 70, 61 MB at turns 6-24, against 59, 109, 198, 189 with one pool** — both arms repeated equal to the MB.
+  At turn 24 the long-lived pool holds 177 MB in use in 192 reserved; the rest (~46 MB) is the forward pool's share
+  from the load, flat. The packing moved 48-174 MB in 24-82 ms of idle time; the replies after each are sound and
+  every turn's time matches the one-pool arm's (372 vs 365 ms at turn 24), so prompt reuse still hits after a move.
+  ⚠ Not yet for main: its first pass copies everything the long-lived pool holds into the forward pool at once, so
+  for a moment it needs that much free memory again; a card as full as the field's 3060 (69 MB free) would refuse
+  it. It is safe when refused, since each cache and entry is swapped only once its copy is whole, but then it does nothing.
+**Next**: make the packing's first pass need no free card memory: move through host RAM, or a bounded number of
+chunks at a time as llama.cpp's defrag bounds its moves per pass. Then run it on the test bed on a nearly full card,
+and against a split segment's held conversation (the field's other holder), before it goes to main behind
+`SWARMLLM_CUDA_CACHE_POOL` / `SWARMLLM_CUDA_CACHE_COMPACT`. The buffers that
 GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
 `Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
 beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
