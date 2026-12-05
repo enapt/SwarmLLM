@@ -64,16 +64,33 @@ impl ModelPeerCounts {
     }
 }
 
+/// Adds to each model's known parts every part its manifest names, where
+/// `manifest_parts` knows the model — the denominator of [`complete_holders`].
+/// A model with no manifest keeps the parts the registry knows.
+fn with_the_manifests_parts(
+    all_parts: &mut std::collections::HashMap<String, std::collections::HashSet<u32>>,
+    manifest_parts: impl Fn(&str) -> Option<Vec<u32>>,
+) {
+    for (model, parts) in all_parts.iter_mut() {
+        if let Some(named) = manifest_parts(model) {
+            parts.extend(named);
+        }
+    }
+}
+
 /// Which peers hold EVERY part of each model, from what each peer holds and
 /// what parts the model is known to have.
 ///
-/// The denominator is what the registry knows rather than a manifest's
-/// `shard_count`, because this listing includes models this node holds no
-/// manifest for at all — and a figure that goes absent for exactly the models a
-/// user cannot check any other way is worse than one that is merely
-/// conservative. Where the two differ the registry's is the smaller, so this
-/// can over-report completeness for a model whose later parts nobody has
-/// announced yet. **It cannot invent a holder**, which is the direction that
+/// The denominator is every part the registry knows of AND every part the
+/// model's manifest names where this node knows it
+/// ([`with_the_manifests_parts`]). The registry alone is the fallback, because
+/// this listing includes models this node holds no manifest for at all — and
+/// a figure that goes absent for exactly the models a user cannot check any
+/// other way is worse than one that is merely conservative. Without a manifest
+/// this can over-report completeness for a model whose later parts nobody has
+/// announced yet; with one it never does (2026-12-05: a peer holding parts 0-9
+/// of twenty models of 15-61 parts each read "complete" for all twenty, the
+/// rest held by nobody). **It cannot invent a holder**, which is the direction that
 /// matters: the count exists to stop a model looking better replicated than it
 /// is.
 ///
@@ -191,6 +208,16 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
     // second copy of its parts, without build tags, until a later release sent
     // it empty — the parts its parts lists recorded are what is listed here.
 
+    // Every part a model's manifest names counts too, where this node knows the
+    // manifest: a peer holding the first 10 of 33 parts is not "complete"
+    // because nobody has announced the other 23 (`with_the_manifests_parts`).
+    with_the_manifests_parts(&mut model_all_parts, |model| {
+        state
+            .shared_state
+            .model_registry
+            .get_manifest(&crate::types::ModelId(model.to_string()))
+            .map(|m| m.shards.iter().map(|s| s.index).collect())
+    });
     // Derived after the walk, from the same admissions as the count beside it.
     let model_peers_complete = complete_holders(&model_peer_parts, &model_all_parts);
 
@@ -1579,7 +1606,7 @@ mod pipeline_plan_tests {
 
 #[cfg(test)]
 mod complete_holder_tests {
-    use super::complete_holders;
+    use super::{complete_holders, with_the_manifests_parts};
     use std::collections::{HashMap, HashSet};
 
     fn parts(idx: &[u32]) -> HashSet<u32> {
@@ -1671,6 +1698,36 @@ mod complete_holder_tests {
         assert!(
             complete_holders(&peer_parts, &all_parts)[&model].is_empty(),
             "an unknown denominator yields nobody, never everybody"
+        );
+    }
+
+    /// 2026-12-05, the live swarm: one peer held parts 0-9 of a 33-part 27B and
+    /// nobody held the rest, and it read "complete" — the registry knew of no
+    /// other part. Where the manifest is known, its parts are the denominator;
+    /// a model without one keeps the registry's.
+    #[test]
+    fn a_peer_holding_the_first_parts_nobody_else_has_is_not_complete() {
+        let first_ten: Vec<u32> = (0..10).collect();
+        let mut per_peer = HashMap::new();
+        per_peer.insert("99aafc41".to_string(), parts(&first_ten));
+        let mut peer_parts = HashMap::new();
+        peer_parts.insert("known-27b".to_string(), per_peer.clone());
+        peer_parts.insert("no-manifest".to_string(), per_peer);
+        let mut all_parts = HashMap::new();
+        all_parts.insert("known-27b".to_string(), parts(&first_ten));
+        all_parts.insert("no-manifest".to_string(), parts(&first_ten));
+        with_the_manifests_parts(&mut all_parts, |model| {
+            (model == "known-27b").then(|| (0..33).collect())
+        });
+        let complete = complete_holders(&peer_parts, &all_parts);
+        assert!(
+            complete["known-27b"].is_empty(),
+            "ten parts of a 33-part model is not the whole model"
+        );
+        assert_eq!(
+            complete["no-manifest"].len(),
+            1,
+            "without a manifest the registry's parts stay the denominator"
         );
     }
 

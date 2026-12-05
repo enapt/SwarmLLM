@@ -1700,6 +1700,27 @@ asks answered — 32-token warm 9.0 tok/s, 160 tokens code 5.7 / 7.2, prose 5.3 
 > `[63,64)` forward would release the hold of its `[0,21)`): the fix needs the ATTEMPT told apart (a re-plan keeps its
 > id, #448), e.g. an attempt number on the forward.
 
+#### #550 — A full computer holds the first ten parts of twenty models, and the swarm can run none of them
+`P2` · placement · **OPEN** — 2026-12-05 · history: none (a live-swarm read the night of 12-05)
+
+Read from this node at 16:0xZ 12-05 (`/api/admin/models` + `/api/admin/peers`, every peer on .331): the Mac mini
+`99aafc41` (auto-manage on, 750 GB limit, 554 MB spare) holds EXACTLY parts 0-9 of about twenty models of 15-61 parts
+(Qwen3.6 27B 10/33, both Qwen3.6 35B-A3B uploads, Gemma 4 26B and 31B, gpt-oss-20b, Qwen3-30B-A3B, Ornith 35B/122B/397B,
+the 14Bs), and of most of them nobody holds the rest: the swarm lists 11 models "aspirational" (incomplete), among them
+the popular models this round is about. Its parts lists name 461-472 parts, 309 GB, against a `held_mb` of 661 GB —
+`held_disk_bytes` counts every file under a model's folder, so ~350 GB there is not parts (a whole download by its
+owner, partial files: unknown from here). No constant caps a node at ten parts (searched 12-05: `VIRTUAL_SLOTS` is
+the hash ring's, `hf_download_shards` has no default); the likely shape is `select_within_budget`'s one-part-per-model
+round-robin from part 0 (contiguity bonuses) running every unasked model forward in step until the disk filled —
+breadth where a model is worth nothing until some computer set holds all of it. **Not established**: read the Mac's
+log for the cycles that fetched them before building. Holes first (`fills_a_hole`) and #491 (a popular model's hole,
+into free room, 4 GiB a day) fill the rest only where something asks or a peer has room — on 12-05 only AU had any
+(11 GB). Questions: should an unasked fetch finish one model (with the parts other computers hold) before it starts
+another — BitTorrent's "strict priority" finishes a piece it began before starting the next; and should a model
+whose prefix sits on one full computer and nowhere else give that prefix back when no other computer has room for
+the rest. Also fixed the same night: `/api/admin/models` called such a holder "complete" (`peers_complete`) — it
+measured against the parts anyone holds; it now counts the manifest's (`listing::with_the_manifests_parts`).
+
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
 
