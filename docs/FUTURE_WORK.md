@@ -1043,6 +1043,12 @@ free-disk floor, as on 11-22) still repairs nothing, and no other computer hears
 (sonnet, 12-04): none of Freenet, Swarm, IPFS, BitTorrent, HDFS or Ceph treats an unserved request as demand; each
 repairs from an authoritative count, and HDFS never needs a read. A bounded hint is the candidate: k distinct askers,
 acted on only into FREE room (as #537 already lets a card-range computer try an unasked model), with a per-day cap.
+**And the asked node's own repair has run out of room** (12-04 20:01Z → 12-05 00:20Z, its asks renewed after every
+restart): 15 parts asked for room and prune made none, `candidates=0` with ~510 MB free and `disk_pressure=1.00`
+under the owner's `max_storage_mb = 100000`. Every copy it holds is kept by a rule (holders that keep theirs, the
+week's copy, the owner's pin, the only chain), so the 35B stayed at 17 parts and Gemma 4 31B at 1. The spare copies it
+could give back were spent on the first ten parts, so `demand_kept` alone does not finish this repair; the public-count
+design below is the half that can.
 **Design note (12-04 night, not built):** publishing an unserved ask runs into #389 (a) twice. It is an abuse lever,
 and it is a PRIVACY leak: on a computer one person uses, it names the model they wanted to every peer. And k ≥ 2
 askers is never met on such a computer. So key the repair on a PUBLIC count instead (HDFS's shape): a part held by
@@ -4219,10 +4225,19 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   ⚠ Not yet for main: its first pass copies everything the long-lived pool holds into the forward pool at once, so
   for a moment it needs that much free memory again; a card as full as the field's 3060 (69 MB free) would refuse
   it. It is safe when refused, since each cache and entry is swapped only once its copy is whole, but then it does nothing.
-**Next**: make the packing's first pass need no free card memory: move through host RAM, or a bounded number of
-chunks at a time as llama.cpp's defrag bounds its moves per pass. Then run it on the test bed on a nearly full card,
-and against a split segment's held conversation (the field's other holder), before it goes to main behind
-`SWARMLLM_CUDA_CACHE_POOL` / `SWARMLLM_CUDA_CACHE_COMPACT`. The buffers that
+- **Made safe on a full card** (local branch `ee02a2452`): the saved prompts now go out by way of host RAM. That is
+  the form WSL2 keeps them in, valid to look up and restore as it stands (`PrefixCache::park_card_copies_on_host`;
+  `bring_back_parked_copies` runs in the long-lived scope and only where `SnapshotHome::for_device` keeps them beside
+  the live caches, and a move the card refuses leaves the rest valid in host RAM). The caches still move card to
+  card, but only where the card holds twice them (`card_room`, the free memory plus what the pools hold idle).
+  `ab_long_card4.sh`: the memory stuck in all is the same to the MB, **91, 109, 70, 61**. Saved prompts of 36-156 MB
+  were parked and brought back, and the caches moved 12-18 MB. The packing took 92-349 ms of idle time (24-82 card to card):
+  for those milliseconds a request arriving waits behind it.
+**Next**: run the branch against a split segment's held conversation (the field's other holder), and on a card
+nearly full (another program holding the rest), then take it to main behind `SWARMLLM_CUDA_CACHE_POOL` /
+`SWARMLLM_CUDA_CACHE_COMPACT` with a card test of the moved contents. The packing's idle cost grows with the saved
+prompt (~2 ms a MB through host RAM here): bound it, or pack only when the pool's slack passes a threshold
+(llama.cpp's `defrag_thold`). The buffers that
 GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
 `Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
 beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
