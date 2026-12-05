@@ -357,6 +357,9 @@ enum Admission {
         handle: Arc<WorkerHandle>,
     },
     Refused {
+        /// The worker that refused — the one `classify_worker_error` may
+        /// recycle when its words are a device fault.
+        handle: Arc<WorkerHandle>,
         message: String,
         layers_that_fit: u32,
     },
@@ -11961,6 +11964,7 @@ impl ModelProcessPool {
                 Ok(())
             }
             Admission::Refused {
+                handle,
                 message,
                 layers_that_fit,
             } => {
@@ -11973,7 +11977,7 @@ impl ModelProcessPool {
                      re-plan holds this node to the layers that fit"
                 );
                 self.note_layers_fitting(request_id, layers_that_fit);
-                Err(self.classify_worker_error(&model_id, message, false, true))
+                Err(self.classify_worker_error(&model_id, &handle, message, false, true))
             }
         }
     }
@@ -12040,6 +12044,7 @@ impl ModelProcessPool {
             Ok(Admission::Refused {
                 message,
                 layers_that_fit,
+                ..
             }) => PeerPromptWeight::DoesNotFit {
                 message,
                 layers_that_fit,
@@ -12244,6 +12249,7 @@ impl ModelProcessPool {
                         } if rid == request_id => {
                             guard.disarm();
                             return Ok(Admission::Refused {
+                                handle: handle.clone(),
                                 message,
                                 layers_that_fit,
                             });
@@ -12257,6 +12263,7 @@ impl ModelProcessPool {
                             guard.disarm();
                             return Err(self.classify_worker_error(
                                 &model_id,
+                                &handle,
                                 message,
                                 fatal,
                                 local_memory_refusal,
@@ -14508,6 +14515,7 @@ impl ModelProcessPool {
                             guard.disarm();
                             return Err(self.classify_worker_error(
                                 &model_id,
+                                &handle,
                                 message,
                                 fatal,
                                 local_memory_refusal,
@@ -14623,6 +14631,7 @@ impl ModelProcessPool {
                         guard.disarm();
                         return Err(self.classify_worker_error(
                             &model_id,
+                            &handle,
                             message,
                             fatal,
                             local_memory_refusal,
@@ -14725,6 +14734,7 @@ impl ModelProcessPool {
                         guard.disarm();
                         return Err(self.classify_worker_error(
                             &model_id,
+                            &handle,
                             message,
                             fatal,
                             local_memory_refusal,
@@ -14815,6 +14825,7 @@ impl ModelProcessPool {
                     guard.disarm();
                     return Err(self.classify_worker_error(
                         &model_id,
+                        &handle,
                         message,
                         fatal,
                         local_memory_refusal,
@@ -15079,6 +15090,7 @@ impl ModelProcessPool {
                     )) if err_rid == rid => {
                         return Err(self.classify_worker_error(
                             &model_id,
+                            &handle,
                             message,
                             fatal,
                             local_memory_refusal,
@@ -15450,9 +15462,15 @@ impl ModelProcessPool {
                             )
                             .await;
                         room_made.store(made, std::sync::atomic::Ordering::Relaxed);
+                        // A refusal for room the worker made itself, answered
+                        // by retiring it for a longer one: no device fault to
+                        // recycle it for (re-reading its words as one could
+                        // only evict the worker that replaced it).
+                        return Err(self.classify_worker_message(message, local_memory_refusal));
                     }
                     return Err(self.classify_worker_error(
                         model_id,
+                        &handle,
                         message,
                         fatal,
                         local_memory_refusal,
@@ -15533,6 +15551,7 @@ impl ModelProcessPool {
     fn classify_worker_error(
         &self,
         model_id: &ModelId,
+        worker: &Arc<WorkerHandle>,
         message: String,
         fatal_flag: bool,
         local_memory_refusal: bool,
@@ -15541,22 +15560,36 @@ impl ModelProcessPool {
         // well: a worker binary older than the `fatal` field always sends
         // `false`, and a stranded worker is much worse than a needless respawn.
         if fatal_flag || crate::inference::worker_ipc::worker_error_is_fatal(&message) {
-            // How long it ran, read before it goes: a pin after a long run on
+            // How long the worker that failed ran: a pin after a long run on
             // the card starts its hold over (`PIN_CLEAN_RUN`).
-            let ran_for = self.workers.get(model_id).map(|h| h.spawned_at.elapsed());
-            // No handle in scope here, so this evicts whatever is under the key
-            // — the behaviour it has always had. The release is the new part.
-            self.evict_worker_where(model_id, |_| true, WorkerGone::FatalError);
+            let ran_for = Some(worker.spawned_at.elapsed());
+            // Another worker under the key means this one was already retired
+            // and replaced — an unload whose reply outlived its drain, a
+            // promotion (#552) — and its failure says nothing about the worker
+            // serving now: that one is neither evicted nor pinned for it. An
+            // EMPTY key is not a replacement (another path removed this worker
+            // first), so the pin below still answers its failure.
+            let replaced = self
+                .workers
+                .get(model_id)
+                .is_some_and(|current| !Arc::ptr_eq(current.value(), worker));
+            // Exactly the worker that failed (`evict_this_worker` compares
+            // identity, gotcha on #461's six sites).
+            self.evict_this_worker(model_id, worker, WorkerGone::FatalError);
             tracing::warn!(
                 model = %model_id,
                 error = %message,
+                replaced,
                 "Fatal worker error — killing worker to reclaim its device memory"
             );
 
             // Some GPU failures repeat verbatim on the respawn — same model,
             // same device, same outcome — so retrying on the GPU just burns
             // another load. Pin the model to the CPU: slower, but it answers.
-            let was_on_gpu = self.effective_gpu_layers(model_id) != 0;
+            // A pin this failure already took reads here as the processor, so
+            // the worker's other replies for it (one per request in a batched
+            // step) take no second pin.
+            let was_on_gpu = !replaced && self.effective_gpu_layers(model_id) != 0;
             let permanent = crate::inference::worker_ipc::permanent_gpu_failure(&message);
             if let (true, Some(kind)) = (was_on_gpu, permanent) {
                 use crate::inference::worker_ipc::PermanentGpuFailure;
@@ -15627,7 +15660,16 @@ impl ModelProcessPool {
             // this server can't serve right now, but it isn't a code bug.
             return SwarmError::ServiceUnavailable(format!("worker fatal error: {message}"));
         }
+        self.classify_worker_message(message, local_memory_refusal)
+    }
 
+    /// What a worker's non-fatal error means for the caller, read off its words
+    /// and its own `local_memory_refusal` — no worker is recycled for it. The
+    /// half of [`Self::classify_worker_error`] after its fatal check; called
+    /// alone only where the worker refused room for itself and was already
+    /// handed to `make_room_for_a_longer_prompt` (a deliberate refusal, never a
+    /// device fault, and the handle went with the retirement).
+    fn classify_worker_message(&self, message: String, local_memory_refusal: bool) -> SwarmError {
         // A worker-side VALIDATION failure is the caller's input, not our bug.
         //
         // The worker raises a real `SwarmError::Validation` for things like a
@@ -18615,11 +18657,9 @@ mod tests {
         let m = ModelId("creeps".into());
         let oom = || "Forward: Cuda(DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"))";
 
-        pool.workers.insert(
-            m.clone(),
-            fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await,
-        );
-        pool.classify_worker_error(&m, oom().into(), true, false);
+        let w = fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await;
+        pool.workers.insert(m.clone(), w.clone());
+        pool.classify_worker_error(&m, &w, oom().into(), true, false);
         assert_eq!(
             pool.cpu_pins.pins.get(&m).map(|p| p.hold),
             Some(PIN_HOLD_FIRST)
@@ -18631,11 +18671,9 @@ mod tests {
         let ran_long = std::time::Instant::now()
             .checked_sub(PIN_CLEAN_RUN)
             .expect("the machine has been up longer than PIN_CLEAN_RUN");
-        pool.workers.insert(
-            m.clone(),
-            fake_worker_handle_spawned(false, None, false, ran_long).await,
-        );
-        pool.classify_worker_error(&m, oom().into(), true, false);
+        let w = fake_worker_handle_spawned(false, None, false, ran_long).await;
+        pool.workers.insert(m.clone(), w.clone());
+        pool.classify_worker_error(&m, &w, oom().into(), true, false);
         assert!(pool.workers.get(&m).is_none(), "the worker is evicted");
         assert_eq!(
             pool.cpu_pins.pins.get(&m).map(|p| p.hold),
@@ -18644,15 +18682,74 @@ mod tests {
         );
         pool.cpu_pins.run_out(&m);
 
-        pool.workers.insert(
-            m.clone(),
-            fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await,
-        );
-        pool.classify_worker_error(&m, oom().into(), true, false);
+        let w = fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await;
+        pool.workers.insert(m.clone(), w.clone());
+        pool.classify_worker_error(&m, &w, oom().into(), true, false);
         assert_eq!(
             pool.cpu_pins.pins.get(&m).map(|p| p.hold),
             Some(PIN_HOLD_FIRST * 2),
             "one that failed soon after its spawn doubles it"
+        );
+    }
+
+    /// A card's failure is answered on the worker that failed, never on the one
+    /// that replaced it: a worker already retired and replaced (an unload whose
+    /// reply outlived its drain, a promotion) that reports a fatal error leaves
+    /// the live worker in place and the model unpinned — before, the eviction
+    /// took whatever was under the key and the pin followed it (the v0.3.332
+    /// pre-release review). The worker that IS current is still evicted and
+    /// pinned for it, as is a failure whose worker another path removed first.
+    #[tokio::test]
+    async fn a_retired_workers_failure_leaves_the_worker_that_replaced_it() {
+        let pool = test_pool();
+        let m = ModelId("replaced".into());
+        let oom = || "Forward: Cuda(DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"))";
+        let retired =
+            fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await;
+        let live = fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await;
+        pool.workers.insert(m.clone(), live.clone());
+
+        let err = pool.classify_worker_error(&m, &retired, oom().into(), true, false);
+        assert!(matches!(err, SwarmError::ServiceUnavailable(_)));
+        assert!(
+            pool.workers
+                .get(&m)
+                .is_some_and(|h| Arc::ptr_eq(h.value(), &live)),
+            "the live worker stays"
+        );
+        assert!(
+            !pool.is_cpu_pinned(&m),
+            "and the model is not pinned for another worker's failure"
+        );
+
+        pool.classify_worker_error(&m, &live, oom().into(), true, false);
+        assert!(
+            pool.workers.get(&m).is_none(),
+            "the worker that failed is evicted"
+        );
+        assert!(pool.is_cpu_pinned(&m), "and the model pinned for it");
+        pool.cpu_pins.run_out(&m);
+
+        // Removed first by another path (a failed send): the key is empty, and
+        // the failure is still answered with the pin.
+        let removed =
+            fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await;
+        pool.classify_worker_error(&m, &removed, oom().into(), true, false);
+        assert_eq!(
+            pool.cpu_pins.pins.get(&m).map(|p| p.hold),
+            Some(PIN_HOLD_FIRST * 2),
+            "an empty key is not a replacement (and a worker that failed soon after \
+             its spawn doubles the hold, as before)"
+        );
+        // That worker's other in-flight requests report the same failure: one
+        // failure is one pin, not one per request in its batch (the pin it took
+        // reads as the processor, so `was_on_gpu` is false for the rest).
+        pool.classify_worker_error(&m, &removed, oom().into(), true, false);
+        pool.classify_worker_error(&m, &removed, oom().into(), true, false);
+        assert_eq!(
+            pool.cpu_pins.pins.get(&m).map(|p| p.hold),
+            Some(PIN_HOLD_FIRST * 2),
+            "the same worker's later replies leave the hold where its first put it"
         );
     }
 
@@ -23178,8 +23275,13 @@ mod tests {
         p.set_ram_budget_mb(8000);
         let m = ModelId("oomed".into());
         admit_and_insert_cpu_worker(&p, &m, 6000, false).await;
+        let w = p
+            .workers
+            .get(&m)
+            .map(|h| h.value().clone())
+            .expect("inserted");
 
-        let err = p.classify_worker_error(&m, "CUDA_ERROR_OUT_OF_MEMORY".into(), true, false);
+        let err = p.classify_worker_error(&m, &w, "CUDA_ERROR_OUT_OF_MEMORY".into(), true, false);
         assert!(matches!(err, SwarmError::ServiceUnavailable(_)));
 
         assert!(p.workers.get(&m).is_none(), "the worker is evicted");
@@ -24992,6 +25094,12 @@ mod tests {
         assert_eq!(pool.cpu_pinned_model_ids(), vec!["zeta"]);
     }
 
+    /// A worker that is no model's current one: the classification tests
+    /// below ask about its words, never about which worker it was.
+    async fn a_worker() -> Arc<WorkerHandle> {
+        fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await
+    }
+
     /// The full classification, not just the string helper: a GPU with no room
     /// left must come back as `ServiceUnavailable` so the router can hand the
     /// request to a peer. As `Inference` it was HTTP 500, which a coordinator
@@ -25000,12 +25108,13 @@ mod tests {
     ///
     /// Not marked fatal: the worker is fine, the GPU is merely full, so it must
     /// keep its worker rather than being evicted and reloaded.
-    #[test]
-    fn a_full_gpu_is_classified_as_service_unavailable_not_an_inference_fault() {
+    #[tokio::test]
+    async fn a_full_gpu_is_classified_as_service_unavailable_not_an_inference_fault() {
         let pool = test_pool();
         let model = ModelId("m".into());
         let err = pool.classify_worker_error(
             &model,
+            &a_worker().await,
             "prefill forward: Service unavailable: Not enough free GPU memory to continue \
              this conversation (168 MB of KV cache already in use, budget 323 MB)."
                 .into(),
@@ -25018,12 +25127,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fatal_error_evicts_worker_and_returns_service_unavailable() {
+    #[tokio::test]
+    async fn fatal_error_evicts_worker_and_returns_service_unavailable() {
         let pool = test_pool();
         let model = ModelId("m".into());
         let err = pool.classify_worker_error(
             &model,
+            &a_worker().await,
             "Forward: Cuda(DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"))".into(),
             true,
             false,
@@ -25033,11 +25143,17 @@ mod tests {
         assert!(pool.is_cpu_pinned(&model));
     }
 
-    #[test]
-    fn non_fatal_error_stays_inference_and_leaves_model_gpu_eligible() {
+    #[tokio::test]
+    async fn non_fatal_error_stays_inference_and_leaves_model_gpu_eligible() {
         let pool = test_pool();
         let model = ModelId("m".into());
-        let err = pool.classify_worker_error(&model, "Tokenize: bad prompt".into(), false, false);
+        let err = pool.classify_worker_error(
+            &model,
+            &a_worker().await,
+            "Tokenize: bad prompt".into(),
+            false,
+            false,
+        );
         assert!(matches!(err, SwarmError::Inference(_)));
         assert!(!pool.is_cpu_pinned(&model));
     }
@@ -25053,12 +25169,13 @@ mod tests {
     /// refusing for memory keeps being treated as a peer refusing. It travels
     /// as a flag from the worker that raised it, which is the only party that
     /// knows the budget was ours.
-    #[test]
-    fn our_own_workers_memory_refusal_is_the_variant_the_router_re_plans() {
+    #[tokio::test]
+    async fn our_own_workers_memory_refusal_is_the_variant_the_router_re_plans() {
         let pool = test_pool();
         let model = ModelId("m".into());
         let err = pool.classify_worker_error(
             &model,
+            &a_worker().await,
             "Service unavailable: Not enough free memory on this node for a 1378-token \
              prompt (2472 MB of conversation memory in use, 2551 MB available for \
              conversations once this model's weights are accounted for, short by 689 MB)."
@@ -25087,12 +25204,13 @@ mod tests {
     /// The two tests above could not see it: both pass the prefixed string in
     /// and assert on the VARIANT, which was always right. Assert on what the
     /// user is shown.
-    #[test]
-    fn a_memory_refusal_names_itself_once_not_twice() {
+    #[tokio::test]
+    async fn a_memory_refusal_names_itself_once_not_twice() {
         let pool = test_pool();
         let model = ModelId("m".into());
         let err = pool.classify_worker_error(
             &model,
+            &a_worker().await,
             "Service unavailable: Not enough free memory on this node for a 4042-token \
              prompt (0 MB of conversation memory in use, 814 MB available, short by 697 MB)."
                 .into(),
@@ -25113,12 +25231,13 @@ mod tests {
     /// The identical message from a PEER must NOT become the local variant.
     /// The wording is shared on purpose; only the flag separates them, and a
     /// peer's refusal has no flag to set.
-    #[test]
-    fn the_same_words_from_a_peer_stay_an_ordinary_refusal() {
+    #[tokio::test]
+    async fn the_same_words_from_a_peer_stay_an_ordinary_refusal() {
         let pool = test_pool();
         let model = ModelId("m".into());
         let err = pool.classify_worker_error(
             &model,
+            &a_worker().await,
             "Service unavailable: Not enough free memory on this node for a 1378-token prompt."
                 .into(),
             false,
@@ -25130,14 +25249,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fatal_non_oom_error_does_not_pin_to_cpu() {
+    #[tokio::test]
+    async fn fatal_non_oom_error_does_not_pin_to_cpu() {
         // An illegal memory access is fatal to the worker but is not evidence
         // that the GPU is too small — retrying on the GPU is right here.
         let pool = test_pool();
         let model = ModelId("m".into());
         let err = pool.classify_worker_error(
             &model,
+            &a_worker().await,
             "cuda error: an illegal memory access was encountered".into(),
             true,
             false,

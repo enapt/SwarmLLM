@@ -798,6 +798,15 @@ than 3 min that then fails costs at most one load per `PIN_HOLD_FIRST`, never on
 per request. Tests `a_pin_after_a_long_run_on_the_card_starts_its_hold_over`,
 `the_worker_a_card_failed_is_timed_before_it_is_evicted` (red with the rule
 always doubling, and with `classify_worker_error` passing no run).
+**The failure is answered on the worker that failed** (v0.3.332 pre-release review): `classify_worker_error`
+takes the failing worker's handle (REQUIRED), reads ITS age, evicts exactly it (`evict_this_worker`, by identity —
+the hazard #461's rework closed at six other sites) and pins only when no OTHER worker holds the key: a worker already
+retired and replaced (an unload whose reply outlived its drain, a promotion, #552) that reports a fatal error leaves the
+live worker and the model's placement alone, where it used to evict whatever was under the key and pin the model for
+it. An empty key still pins (another path removed the failing worker first). A refusal for room the worker made itself
+and handed to `make_room_for_a_longer_prompt` is classified by its words alone (`classify_worker_message`): no device
+fault, and its handle went with the retirement. Test `a_retired_workers_failure_leaves_the_worker_that_replaced_it`
+(red with the eviction by key, and red with the pin unconditional).
 ⚠ **Under traffic with no 5 s gap the promotion still waits** (its idle floor
 keeps a request from dying with the worker it was about to use); the creep that
 caused the out-of-memory is fixed separately — the driver keeps its margin
