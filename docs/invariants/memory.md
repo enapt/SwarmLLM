@@ -3450,9 +3450,10 @@ apart — an agent's loop, a nightly's four. `promotion_is_worth_weighing`
 required the worker's own idle ≥ `vram_make_room_min_idle_secs()`. The floor
 stood in for a race: a request handed the worker just before the retirement,
 registering its reply just after the drain looked, dies with the worker. That
-race is closed at the funnel, so the floor now applies to the swarm's requests
+race is closed at the funnel, so the floor then applied to the swarm's requests
 only (`PromotionInputs::idle_floor_secs`; a peer's request is not charged a cold
-load under continuous load). How the race is closed:
+load under continuous load) — until #552 took it from those too (below). How the
+race is closed:
 - every hand-out is stamped under the `workers` map's read guard
   (`WorkerHandle::handed_out_ms`: `live_worker`, `get_existing`,
   `get_or_spawn_once`'s two reads);
@@ -3483,6 +3484,42 @@ Tests:
 owner's request is placed as before and promoted at a later ask once the tenant
 is between replies. Draining the tenant (Ollama) and preempting it (vLLM) were
 not taken.
+
+**And a peer's request (2026-12-05, #552).** The floor kept for the swarm's
+requests did to a peer what F2 fixed for the owner. Measured on the live swarm
+(`~/swarmllm-gate/tiers1205/`, the #427 tier run, v0.3.331 on both ends): this
+computer asked the Australian 3060 `aa3d1e66` for Qwen2.5-14B four times (whole
+there, 46 of 48 layers on its card, 26-31 tokens a second), then for Qwen3-14B
+two seconds after the last. Qwen3-14B loaded beside the idle 14B with none of
+its 40 layers on the card (`on_processor_because: not_enough_vram`, its own
+capability) and wrote 6.1-6.8 tokens a second for all four asks: each came
+within a second of the last reply, so the worker never sat idle the 5 s the
+swarm's promotion waited for, while the 14B beside it was reclaimable from its
+fifth idle second on. **The floor alone held it** (`~/swarmllm-gate/promo552/au/`, 17:49-17:51Z, the same two
+models, Australia still on the old rule): Qwen2.5-14B asked twice (27.1 tok/s on its card), Qwen3-14B 2 s after —
+loaded with 0 of 40 layers on the card — then twice more back to back: 5.95, 6.45, 6.45 tokens a second. After an
+8 s gap the next ask reloaded it onto the card (first token 8.0 s) and wrote 28.2; the one after, 30.0 (first token
+0.3 s). **And the fix, on this machine's card** (`examples/peer_promotion_rig.sh`, the same binary both arms):
+Qwen2.5-Coder-7B asked once, then Llama 3.1 8B four times back to back under a 6,000 MB card budget — the old rule
+(`SWARMLLM_PROMOTION_FLOOR=swarm`) left the 8B on the processor at 7.4-7.5 tokens a second for every ask, no move;
+the fix moved it ONCE, at the second ask (17.3 over the ask, the card load included), and it wrote 54.6 and 46.7.
+"A peer's request is not charged a cold load under
+continuous load" priced one load against nothing: the load is paid once, the
+processor's quarter speed on every reply after. Now the floor is gone for both
+requesters (`promotion_idle_floor_secs`); the refusal hold reads the card at
+most once per 5 s for a peer's requests too, and the in-use guard is unchanged
+— a reply in flight, or a split's cache held between forwards, is never moved.
+The reclaim of ANOTHER model's worker keeps its floor (`vram_reclaim_eligible`):
+that floor protects someone else's model from thrash; this one protected only
+the slow placement. A/B `SWARMLLM_PROMOTION_FLOOR=swarm`. A promotion's reload
+fits every wait the asker holds: a hand-off's first token waits at least 120 s
+(`FIRST_TOKEN_TIMEOUT`), a split's forward at least 30 s
+(`SEGMENT_TIMEOUT_MIN_SECS`) — the same budgets a promotion already met when a
+peer's gap happened to pass 5 s. Prior art: Ollama expires a runner that must be
+reloaded as soon as its in-flight count reaches zero, no idle timer
+(`server/sched.go`, `processPending` → `sessionDuration = 0`,
+`processCompleted` → `expiredCh` at `refCount <= 0`). Test:
+`a_peers_back_to_back_asks_move_a_model_placed_short_of_the_card`.
 
 Test: `the_owners_request_takes_the_card_from_a_model_only_the_swarm_used`
 (fails with `idle_secs_for` reading `idle_secs` for the owner: 0 MB reclaimable

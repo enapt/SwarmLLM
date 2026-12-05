@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #550**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #553**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1331,6 +1331,14 @@ that worker's last requests and has none in flight, and a capability that ARRIVE
 today (`issued_at_ms` is the sender's own sequence, never a time; `last_seen` is any message), so it needs that
 too. The planner could then count that room from the model's own header, leaving the peer's up-front check
 (refused out loud, re-planned) as the last word.
+**Seen on v0.3.331 (2026-12-05 17:24-17:49Z, #427's tier run `~/swarmllm-gate/tiers1205/`):** the DIAG fired at every
+switch onto Australia — 11 plans, each naming the model asked just before (a 27B planned against a 14B's worker the
+capability had not yet dropped). Every plan still chose Australia; the cost landed on ITS placement: the switched-to
+model arrived 2 s after the last reply, inside Australia's own 5 s reclaim floor, and loaded short of the card
+(Qwen3-14B 0 of 40, Qwen3-30B-A3B 0 of 48, the 27B 29 of 64, Gemma 4 26B-A4B 10 of 30; first token 31-49 s on the
+processor load). The asks after the first stayed there until #552 (closed 2026-12-05) let a peer's next ask move it.
+The first ask's processor load remains: waiting out the other model's floor instead would make two models asked in
+turn evict each other on every ask — the thrash the floor exists for.
 
 #### #483 — A tester's nightly on 0.3.300: the owner's 14B at a quarter speed beside a peer's model on the card, and two error names new to it
 `P2` · field report · **OPEN** — 2026-11-20 · history: field report 2026-11-20 (a tester's RTX 3060 12 GB node, 0.3.300, 7 peers)
@@ -1364,14 +1372,14 @@ user is active); vLLM's priority preemption (recompute later — it has nowhere 
 in-flight protection and the owner's precedence; not taken: preemption. Test
 `the_owners_request_takes_the_card_from_a_model_only_the_swarm_used` (fails with the owner's view switched off).
 Evidence: `docs/invariants/memory.md` § "The card too". **(a) F2 FIXED 2026-11-20 — the owner's back-to-back asks move a model placed short of the card back onto it.** The
-promotion's 5 s idle floor (`promotion_is_worth_weighing`) now applies to the swarm's requests only
-(`PromotionInputs::idle_floor_secs`): after one ask was placed partly on the processor, the owner's next asks (an agent's
+promotion's 5 s idle floor (`promotion_is_worth_weighing`) then applied to the swarm's requests only — and from
+2026-12-05 to none (#552, a peer's run of asks; `promotion_idle_floor_secs`): after one ask was placed partly on the processor, the owner's next asks (an agent's
 loop, a nightly's four) never left a 5 s gap, so the model stayed split for all of them. The floor stood in for a race —
 a request handed the worker just before the retirement and registering just after the drain looked — and that race is
 now closed for EVERY retirement, at the funnel: a hand-out is stamped under the `workers` map's read guard
 (`WorkerHandle::handed_out_ms`: `live_worker`, `get_existing`, `get_or_spawn_once`), and `unload_model` waits
-`HAND_OUT_GRACE` (250 ms) past the last before its drain. After a refusal, the owner's card reading is held off for 5 s
-(`promotion_refused_ms`). Prior art: HikariCP's `ConcurrentBag` makes a borrow and an idle eviction contend on one
+`HAND_OUT_GRACE` (250 ms) past the last before its drain. After a refusal, the card reading is held off for 5 s
+(`promotion_refused_ms`; the owner's, and since #552 a peer's too). Prior art: HikariCP's `ConcurrentBag` makes a borrow and an idle eviction contend on one
 compare-and-set (`NOT_IN_USE→IN_USE` vs `NOT_IN_USE→RESERVED`), so the evictor never closes a connection a borrower just
 took; here the map's lock is that one point. Ollama never re-places a loaded runner (`needsReload`). Tests
 `the_owners_back_to_back_asks_move_a_split_model_to_the_card`,
@@ -5973,6 +5981,19 @@ asked right after the 27B. **Qwen3.6-35B-A3B and Gemma 4 31B could not be asked 
 reachable node holds layers 10-39" / "… 19-59": holes nobody has refilled since 11-20 / 11-19 (#491, raised to P1).
 At or over the 20 tok/s line: Qwen3-14B. Below it: the 27B (6.5-9.8), the 70B (2.5-4.2); unusable: the 35B-A3B and
 Gemma 4 31B.
+**On v0.3.331 (2026-12-05 17:24-17:49Z, `~/swarmllm-gate/tiers1205/`, the same asks, one after another as a user
+switching models makes them):** Qwen2.5-14B AU whole, 46 of 48 on its card: code 29.3-31.0 / prose 26.2-26.6. Qwen3-14B
+AU whole, asked 2 s after it: **0 of 40 on the card, 6.1-6.8** (.329: 29.6-33.8, nothing just before it). The 27B AU
+whole, 29 of 64 on its card: code 8.5-8.8 / prose 5.2-6.1. Qwen3-30B-A3B AU whole, asked right after the 27B: **0 of 48
+on the card, 17.3-17.8**. Gemma 4 26B-A4B AU whole, 10 of 30 on its card: code 36.8-48.0 / prose 30.7-31.6. gpt-oss-20b
+a three-way split, Italy (13 layers) → AU (8, all on its card) → the Proxmox processor node (3): 1.1-1.7, first token
+6.9-11.8 s. Llama 3.3 70B here 0-27 → AU 27-80 (15 of 53 on its card): code 4.3 / prose 2.5, warm-up first token 175 s.
+Qwen3.6-35B-A3B (the `-ud-` upload) and Gemma 4 31B still unaskable ("No reachable node holds layers 10-39" / "… 19-58";
+#491 and the `peers_complete` fix are on main). **Every model that followed another onto Australia's card and was
+asked back to back stayed where it first landed** — #552, found here: a peer's promotion waited for a 5 s gap the asks
+never left (confirmed on Australia: the same Qwen3-14B moved to the card at the first ask after an 8 s gap, 28-30 tok/s;
+fixed on main 2026-12-05). At or over the 20 tok/s line: Qwen2.5-14B, Gemma 4 26B-A4B, and Qwen3-14B once on its card;
+below: the 27B (5-9), the 30B-A3B held off its card (17-18), the 70B (2.5-4.3), gpt-oss's three-way split (1-2).
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
@@ -10192,6 +10213,21 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-05** (#552)
+- #552 — `P1` — **A model a peer's computer started short of its card stayed there for as long as the peer's asks came
+  back to back — CLOSED: built, measured, found and fixed the same night.** The promotion moved a demoted worker for the
+  swarm's request only after it sat idle 5 s (`promotion_is_worth_weighing`'s floor, waived for the owner by #483 (a)
+  F2 and kept for peers); a run of asks never leaves 5 s. Measured on v0.3.331 (#427's tier run): Qwen3-14B asked of the
+  Australian 3060 2 s after Qwen2.5-14B loaded with 0 of 40 layers on the card and wrote 5.95-6.8 tokens a second for
+  every back-to-back ask; after an 8 s gap the next ask moved it to the card, 28.2 and 30.0 (`~/swarmllm-gate/promo552/au/`).
+  Qwen3-30B-A3B (0 of 48 on the card) and Gemma 4 26B-A4B (10 of 30) were held the same way that night. Now no
+  requester's promotion waits for a gap (`promotion_idle_floor_secs`); the in-use guard, the 5 s refusal hold and the
+  other model's reclaim floor stay. A/B `SWARMLLM_PROMOTION_FLOOR=swarm`; rig `examples/peer_promotion_rig.sh` (this card, same
+  binary: the old rule held the 8B at 7.4-7.5 tok/s for every back-to-back ask, the fix moved it once at the second ask
+  and it wrote 46.7-54.6); test
+  `a_peers_back_to_back_asks_move_a_model_placed_short_of_the_card`; evidence `docs/invariants/memory.md` § F2, "And a
+  peer's request". Prior art: Ollama expires a runner that must reload at in-flight count zero, no idle timer.
 
 **Closed 2026-12-05** (#551)
 - #549 — `P2` — **A request handed to another computer read "Contacting the other computers…" for its whole wait —

@@ -777,13 +777,13 @@ struct PromotionInputs {
     /// between two forwards ([`WorkerHandle::in_use`]).
     busy: bool,
     idle_secs: u64,
-    /// The idle time the asker waits for before the worker is weighed: the
-    /// swarm's request waits [`vram_make_room_min_idle_secs`] — a gap in the
-    /// traffic, as before — and the owner's none (#483 (a) F2): the owner's
-    /// back-to-back asks (an agent's loop, a nightly's four) never left one,
-    /// so a model placed short of the card once stayed there for all of
-    /// them. A retirement waits for the request it was last handed to
-    /// ([`HAND_OUT_GRACE`]), which is what the floor stood in for.
+    /// The idle time the asker waits for before the worker is weighed:
+    /// [`promotion_idle_floor_secs`] — none, for the owner (#483 (a) F2) and
+    /// the swarm (#552) alike: back-to-back asks (an agent's loop, a nightly's
+    /// four, a peer's run of questions) never left one, so a model placed
+    /// short of the card once stayed there for all of them. A retirement waits
+    /// for the request it was last handed to ([`HAND_OUT_GRACE`]), which is
+    /// what the floor stood in for.
     idle_floor_secs: u64,
     /// A card reading refused it within the last
     /// [`vram_make_room_min_idle_secs`] — set only where there is no floor,
@@ -886,19 +886,26 @@ struct PromotionInputs {
 ///   This bullet was written long before it was checked: the function used to
 ///   ask only whether the estimate fit, so a model still pinned was retired,
 ///   respawned on the processor by that same pin, and retired again.
-/// - **Never a worker in use, and for the swarm's request not one used inside
-///   [`vram_make_room_min_idle_secs`].** Unloading kills the subprocess, and a
-///   request that arrives between the check and the kill would die with it.
-///   The retirement itself closes that window: it waits [`HAND_OUT_GRACE`] past
-///   the worker's last hand-out and then for every reply in flight
-///   ([`ModelProcessPool::unload_model`]). The idle floor stays for the swarm's
-///   request — a model under a peer's continuous load waits for a gap in the
-///   traffic rather than charge a peer's request a cold load — and is waived
-///   for the owner's (#483 (a) F2): back-to-back asks never leave a gap, so a
-///   model placed short of the card once stayed there for all of them. "In
+/// - **Never a worker in use — and no wait for a gap in the traffic.**
+///   Unloading kills the subprocess, and a request that arrives between the
+///   check and the kill would die with it. The retirement itself closes that
+///   window: it waits [`HAND_OUT_GRACE`] past the worker's last hand-out and
+///   then for every reply in flight ([`ModelProcessPool::unload_model`]). "In
 ///   use" includes a reply holding its cache between two forwards
 ///   ([`WorkerHandle::in_use`]): the gap between tokens is not a gap in the
-///   traffic.
+///   traffic. The idle floor ([`vram_make_room_min_idle_secs`]) went for the
+///   owner's request first (#483 (a) F2) and for the swarm's on 2026-12-05
+///   (#552): back-to-back asks never leave a 5 s gap, so a model placed short
+///   of the card once stayed there for all of them — a peer's Qwen3-14B on
+///   the Australian 3060 wrote 6.1-6.8 tokens a second on its processor for a
+///   whole run of asks while a 14B beside it sat idle on the card, where it
+///   writes 26-31. One cold load once, against a quarter of the speed for
+///   every reply after: the floor charged the peer more than the load does.
+///   Prior art: Ollama's scheduler expires a runner that must be reloaded the
+///   moment its in-flight count reaches zero (`processPending` sets
+///   `sessionDuration = 0`; `processCompleted` sends it to `expiredCh` at
+///   `refCount <= 0`), with no idle timer. `SWARMLLM_PROMOTION_FLOOR=swarm`
+///   puts the floor back for the swarm's requests, for A/B.
 /// - **Cost the move before making it.** Retiring a worker and then failing
 ///   admission costs a cold start and buys nothing, so the model must fit the
 ///   budget as it stands *now*. An unreadable estimate (0) or an unset budget
@@ -1014,6 +1021,30 @@ fn hybrid_offload_on() -> bool {
 fn promotion_keeps_what_it_holds(held: &[(u32, u32)], asked: (u32, u32)) -> bool {
     held.iter()
         .all(|&(start, end)| start >= end || (asked.0 <= start && end <= asked.1))
+}
+
+/// How long a demoted worker must have been idle before `requester`'s request
+/// may move it to the card ([`PromotionInputs::idle_floor_secs`]): none, unless
+/// `swarm_waits` ([`swarm_promotion_waits`], the A/B arm) gives the swarm's
+/// request `floor` back — what it waited for before #552.
+fn promotion_idle_floor_secs(requester: Requester, swarm_waits: bool, floor: u64) -> u64 {
+    match requester {
+        Requester::Swarm if swarm_waits => floor,
+        Requester::Swarm | Requester::Owner => 0,
+    }
+}
+
+/// `SWARMLLM_PROMOTION_FLOOR=swarm`: a peer's request moves a worker placed
+/// short of the card only after it sat idle [`vram_make_room_min_idle_secs`]
+/// — the rule before #552, for A/B inside one binary.
+fn swarm_promotion_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("SWARMLLM_PROMOTION_FLOOR").ok().as_deref(),
+            Some("swarm")
+        )
+    })
 }
 
 /// The guards of [`should_return_to_gpu`] that need no reading of the card —
@@ -8401,10 +8432,8 @@ impl ModelProcessPool {
         requester: Requester,
     ) -> bool {
         let floor = vram_make_room_min_idle_secs();
-        let (idle_floor_secs, refused_lately) = match requester {
-            Requester::Swarm => (floor, false),
-            Requester::Owner => (0, handle.promotion_refused_within(floor)),
-        };
+        let idle_floor_secs = promotion_idle_floor_secs(requester, swarm_promotion_waits(), floor);
+        let refused_lately = idle_floor_secs == 0 && handle.promotion_refused_within(floor);
         let mut inputs = PromotionInputs {
             short_of_the_card: handle.short_of_the_card(),
             permanently_cpu_bound,
@@ -18122,11 +18151,11 @@ mod tests {
     }
 
     /// **The owner's back-to-back asks move a model placed short of the card
-    /// back onto it; the swarm's wait for a gap in the traffic** (#483 (a)
-    /// F2). A tester's nightly asked its 14B four times in a row; the first
-    /// was split across the card and the processor, and the promotion's 5 s
-    /// idle floor kept all four there. A refusal holds the owner's next
-    /// reading off for the floor's length, so the card is not read per ask.
+    /// back onto it** (#483 (a) F2). A tester's nightly asked its 14B four
+    /// times in a row; the first was split across the card and the processor,
+    /// and the promotion's 5 s idle floor kept all four there. A refusal holds
+    /// the owner's next reading off for the floor's length, so the card is not
+    /// read per ask. A peer's asks: the test below.
     #[tokio::test]
     async fn the_owners_back_to_back_asks_move_a_split_model_to_the_card() {
         use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -18154,10 +18183,6 @@ mod tests {
         assert!(h.idle_secs() < vram_make_room_min_idle_secs());
 
         assert!(
-            !pool.promotion_weighed(&fourteen_b, &h, (0, 48), false, Requester::Swarm),
-            "a peer's request waits for a gap in the traffic"
-        );
-        assert!(
             pool.promotion_weighed(&fourteen_b, &h, (0, 48), false, Requester::Owner),
             "the owner's next ask moves it: the card has room"
         );
@@ -18182,6 +18207,75 @@ mod tests {
         let busy = Uuid::new_v4();
         h.note_conversation(busy, HoldStamp::OpensAPass);
         assert!(!pool.promotion_weighed(&fourteen_b, &h, (0, 48), false, Requester::Owner));
+    }
+
+    /// **A peer's back-to-back asks move a model placed short of the card
+    /// back onto it too** (#552). Measured 2026-12-05 on the live swarm: a
+    /// peer asked the Australian 3060 for Qwen3-14B two seconds after another
+    /// 14B's reply there; it loaded on the processor beside that idle model and
+    /// wrote 6.1-6.8 tokens a second for the whole run of asks, none of which
+    /// left the 5 s gap the swarm's promotion waited for. The refusal hold and
+    /// the in-use guard apply to a peer's request as to the owner's; the A/B
+    /// arm puts the old floor back.
+    #[tokio::test]
+    async fn a_peers_back_to_back_asks_move_a_model_placed_short_of_the_card() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        let pool = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-552"));
+        pool.set_gpu_layers(-1);
+        let card = Arc::new(AtomicU64::new(10_700));
+        let reads = Arc::new(AtomicUsize::new(0));
+        {
+            let (card, reads) = (card.clone(), reads.clone());
+            pool.set_vram_budget_source(Box::new(move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Some(card.load(Ordering::Relaxed))
+            }));
+        }
+        let qwen3_14b = ModelId("peers-qwen3-14b".into());
+        let a_minute_ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .expect("a clock old enough to express the idle time");
+        let mut h =
+            fake_worker_handle_spawned(false, Some(CpuReason::NotEnoughVram), true, a_minute_ago)
+                .await;
+        Arc::get_mut(&mut h).expect("one owner").gpu_estimate_mb = 9_100;
+        // The peer's last reply ended just now, and its next ask is here.
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm));
+        assert!(h.idle_secs() < vram_make_room_min_idle_secs());
+
+        assert!(
+            pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm),
+            "the peer's next ask moves it: the card has room"
+        );
+
+        // The card is held again: refused, and the refusal holds the next
+        // reading off, for a peer's request as for the owner's.
+        card.store(1_900, Ordering::Relaxed);
+        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+        card.store(10_700, Ordering::Relaxed);
+        let before = reads.load(Ordering::Relaxed);
+        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            before,
+            "no second reading inside the floor after a refusal"
+        );
+        h.promotion_refused_ms.store(0, Ordering::Relaxed);
+        assert!(pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+
+        // Mid-reply, nobody moves it.
+        h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
+        assert!(!pool.promotion_weighed(&qwen3_14b, &h, (0, 40), false, Requester::Swarm));
+
+        // The A/B arm: the swarm's request waits for the floor again; the
+        // owner's never does.
+        let floor = vram_make_room_min_idle_secs();
+        assert_eq!(
+            promotion_idle_floor_secs(Requester::Swarm, true, floor),
+            floor
+        );
+        assert_eq!(promotion_idle_floor_secs(Requester::Owner, true, floor), 0);
+        assert_eq!(promotion_idle_floor_secs(Requester::Swarm, false, floor), 0);
     }
 
     /// **The pool weighs a slice wholly on the processor by the spawn's own
@@ -18222,6 +18316,8 @@ mod tests {
 
         // 9.5 GB: at least half — it moves, though it never fits whole.
         card.store(9_500, Ordering::Relaxed);
+        // Past the refusal's hold (#552: a peer's request has it too).
+        h.promotion_refused_ms.store(0, Ordering::Relaxed);
         let (on_card, of) = half(&pool, 9_500).expect("fixture: part of it fits");
         assert!(
             on_card * 2 >= of && on_card < of,
@@ -18294,6 +18390,8 @@ mod tests {
             "3 GB: no move"
         );
         card.store(reading, Ordering::Relaxed);
+        // Past the refusal's hold (#552: a peer's request has it too).
+        h.promotion_refused_ms.store(0, Ordering::Relaxed);
         assert!(
             pool.promotion_weighed(&m, &h, slice, false, Requester::Swarm),
             "at {reading} MB the respawn — the share given back — holds at least half and \
@@ -18373,6 +18471,8 @@ mod tests {
         );
 
         card.store(7_958, Ordering::Relaxed); // `ollama stop`
+                                              // Past the refusal's hold (#552: a peer's request has it too).
+        h.promotion_refused_ms.store(0, Ordering::Relaxed);
         assert!(
             pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
             "7,958 MB stand free now: the stored 1,700 MB reading must not keep it on the processor"
@@ -18388,6 +18488,8 @@ mod tests {
         )
         .await;
         Arc::get_mut(&mut busy).expect("one owner").gpu_estimate_mb = 5_005;
+        let _answering =
+            busy.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Swarm);
         let before = reads.load(Ordering::Relaxed);
         assert!(!pool.promotion_weighed(&mistral, &busy, (0, 48), false, Requester::Swarm));
         assert_eq!(
@@ -18655,6 +18757,8 @@ mod tests {
         );
 
         card.store(7_958, Ordering::Relaxed); // `ollama stop`
+                                              // Past the refusal's hold (#552: a peer's request has it too).
+        h.promotion_refused_ms.store(0, Ordering::Relaxed);
         assert!(
             pool.promotion_weighed(&mistral, &h, (0, 48), false, Requester::Swarm),
             "7,958 MB for a 5,005 MB model: the split must move whole"

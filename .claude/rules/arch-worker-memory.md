@@ -62,7 +62,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 ## A worker that cannot grow gets the spawn's ladder, not a refusal (2026-09-27)
 
-**`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' graphics memory, then the range across card and processor, then — only if `WorkerHandle::in_use` is false — retire it for `get_or_spawn` to place afresh. Never retire one mid-conversation (#93). `WorkerHandle::step_aside_for` is the ONE answer to skipping the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
+**`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' card memory, then the range across card and processor, then — only if `WorkerHandle::in_use` is false, never mid-conversation (#93) — retire it for `get_or_spawn` to place afresh. `WorkerHandle::step_aside_for` is the ONE answer to skipping the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
 
 → `docs/invariants/memory.md` § "A worker that cannot grow gets the spawn's ladder (2026-09-27)"
 
@@ -262,7 +262,7 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 
 ## A model is admitted against the card as it stands NOW (2026-09-29)
 
-**`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` weighs a model against, re-read at admission, and what promotion weighs (`promotion_weighed`). Promotion never serves a request answered as a slice (`segment` REQUIRED in `worker_should_return_to_gpu`). A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`.
+**`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion never serves a request answered as a slice (`segment` REQUIRED in `worker_should_return_to_gpu`) and needs no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `SWARMLLM_PROMOTION_FLOOR=swarm`.
 
 → `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW (2026-09-29)"
 
