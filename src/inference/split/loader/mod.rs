@@ -1117,6 +1117,8 @@ fn suppressed_logits_row(
 /// `docs/FUTURE_WORK.md` #146) — a model that reached the card any other way
 /// would run with a pool that hands memory back to the driver at every
 /// synchronize. Guard: `every_split_model_reaches_the_card_through_load_device`.
+/// The card is given its second pool here too, the one conversations' caches
+/// come from (`cuda_pool::give_caches_their_own_pool`, #367 (d)).
 ///
 /// And where the worker's one allocation probe runs (`cuda_pool::probe_once`),
 /// before the model's weights take the memory — so every worker that uses the
@@ -1135,6 +1137,7 @@ pub(super) fn load_device(force_cpu: bool) -> Device {
     }
     let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
     crate::inference::cuda_pool::keep_freed_memory(&device);
+    crate::inference::cuda_pool::give_caches_their_own_pool(&device);
     crate::inference::cuda_pool::probe_once(&device);
     device
 }
@@ -1257,7 +1260,31 @@ impl SplitModel {
     ///
     /// Parses GGUF metadata, loads tensors by architecture, extracts tokenizer/
     /// vocabulary/chat template, and constructs the SplitModel.
+    ///
+    /// On a card the whole load allocates from the long-lived pool
+    /// (`candle_core::long_lived::allocating_long_lived`, #367 (d)): weights
+    /// outlive every forward, and the gaps a load leaves among them are filled
+    /// by the conversations' caches, which share that pool — loaded into the
+    /// forwards' pool, the gaps stayed there for the worker's life (~100 MB a
+    /// trim could not give back on a split segment of the 7B, 2026-12-05),
+    /// with nothing long-lived to fill them. The forwards' pool keeps only
+    /// what a forward frees whole. Prior art: vLLM loads weights inside
+    /// `CuMemAllocator`'s `tag="weights"` pool and the KV cache in
+    /// `tag="kv_cache"`, both apart from the activations' allocator
+    /// (`gpu_worker.py`: `load_model`, `initialize_from_config`); its cache is
+    /// made once, ours grows, so here one pool holds both.
     fn load_model_from_content<R: std::io::Read + std::io::Seek>(
+        ct: gguf_file::Content,
+        file: &mut R,
+        device: Device,
+        opts: SplitLoadOptions<'_>,
+    ) -> Result<Self, SwarmError> {
+        candle_core::long_lived::allocating_long_lived(|| {
+            Self::read_model_from_content(ct, file, device, opts)
+        })
+    }
+
+    fn read_model_from_content<R: std::io::Read + std::io::Seek>(
         ct: gguf_file::Content,
         mut file: &mut R,
         device: Device,

@@ -720,7 +720,7 @@ pub(crate) fn device_free_and_total_bytes(device: &candle_core::Device) -> Optio
             // existed — conservative, never larger than the truth.
             let _ = stream.synchronize();
         }
-        let mut pool = crate::inference::cuda_pool::usage(device);
+        let mut pools = crate::inference::cuda_pool::pools(device);
         let mut reading = stream
             .context()
             .mem_get_info()
@@ -729,28 +729,40 @@ pub(crate) fn device_free_and_total_bytes(device: &candle_core::Device) -> Optio
         // The driver's own free memory is held at the margin too: idle pool
         // bytes count as room here, and without this the pool's slow growth
         // ran the driver dry while that sum still read as plenty (#385).
-        if let (Some(p), Some((free, total))) = (pool, reading) {
+        if let (Some(p), Some((free, total))) = (pools, reading) {
             if let Some((after, free_after)) = crate::inference::cuda_pool::hold_driver_margin(
                 device,
                 p,
                 free,
                 device_free_margin_bytes(total),
             ) {
-                pool = Some(after);
+                pools = Some(after);
                 reading = Some((free_after, total));
             }
         }
-        if let (Some(p), Some((free, _))) = (pool, reading) {
+        if let (Some(p), Some((free, _))) = (pools, reading) {
+            // `pool_*` is both pools together, as it was when the long-lived
+            // buffers shared the forward pool; the cache pool's own figures
+            // beside it (#367 (d)).
+            let all = p.total();
+            let cache = p.cache.unwrap_or(crate::inference::cuda_pool::PoolUsage {
+                reserved: 0,
+                used: 0,
+            });
             tracing::debug!(
                 device_free_mb = free >> 20,
-                pool_reserved_mb = p.reserved >> 20,
-                pool_used_mb = p.used >> 20,
-                pool_reusable_mb = p.reusable() >> 20,
+                pool_reserved_mb = all.reserved >> 20,
+                pool_used_mb = all.used >> 20,
+                pool_reusable_mb = all.reusable() >> 20,
+                forward_pool_reserved_mb = p.forward.reserved >> 20,
+                forward_pool_used_mb = p.forward.used >> 20,
+                cache_pool_reserved_mb = cache.reserved >> 20,
+                cache_pool_used_mb = cache.used >> 20,
                 "DIAG: card memory reading"
             );
         }
         crate::inference::cuda_pool::report_allocations_asked_again();
-        let kept = pool.map_or(0, crate::inference::cuda_pool::PoolUsage::reusable);
+        let kept = pools.map_or(0, crate::inference::cuda_pool::CardPools::reusable);
         return reading.map(|(free, total)| (free.saturating_add(kept).min(total), total));
     }
     if matches!(device, candle_core::Device::Cpu) {
@@ -792,7 +804,10 @@ pub(crate) fn what_the_card_held(
         return None;
     }
     let (room, total) = device_free_and_total_bytes(card)?;
-    let pool = crate::inference::cuda_pool::usage(card);
+    // Both pools as one: the caches live in a pool of their own where the card
+    // has one (#367 (d)), and the clause names the worker's whole holding.
+    let pool =
+        crate::inference::cuda_pool::pools(card).map(crate::inference::cuda_pool::CardPools::total);
     let idle = pool.map_or(0, crate::inference::cuda_pool::PoolUsage::reusable);
     let held = kv_store.occupancy();
     Some(card_when_it_ran_out(CardThen {

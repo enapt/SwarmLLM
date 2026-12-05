@@ -3787,10 +3787,14 @@ impl SsmState {
                 // Room for any check a captured step carries, so a capture
                 // never finds too few.
                 let rows = positions.max(crate::inference::cuda_graph::MAX_POSITIONS);
+                // Kept for the conversation: the caches' own pool on a card
+                // (#367 (d)).
                 let room = |t: &Tensor| {
                     let mut dims = t.dims().to_vec();
                     dims[1] = rows;
-                    Tensor::zeros(dims, t.dtype(), t.device())
+                    candle_core::long_lived::allocating_long_lived(|| {
+                        Tensor::zeros(dims, t.dtype(), t.device())
+                    })
                 };
                 SsmRows {
                     mixed: room(&step.mixed)?,

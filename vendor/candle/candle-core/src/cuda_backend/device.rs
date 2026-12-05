@@ -241,7 +241,39 @@ pub struct CudaDevice {
     /// SwarmLLM patch: see [`CudaDevice::clone_htod_beside`]. Made on first
     /// use; `None` when it could not be.
     copy_side: Arc<std::sync::OnceLock<Option<CopySide>>>,
+    /// SwarmLLM patch (#367 (d)): the second memory pool, see
+    /// [`CudaDevice::give_long_lived_pool`] — one per card for the process,
+    /// shared with every other device made on it. Empty until given.
+    long_lived: Arc<std::sync::OnceLock<Arc<LongLivedPool>>>,
 }
+
+/// SwarmLLM patch (#367 (d)): the long-lived pool of each card this process
+/// has given one, by ordinal — so every `CudaDevice` made on a card shares
+/// one, as they share the card's default pool.
+static LONG_LIVED_POOLS: Mutex<Vec<(usize, Arc<LongLivedPool>)>> = Mutex::new(Vec::new());
+
+/// SwarmLLM patch (#367 (d)): the memory pool a device's long-lived buffers
+/// come from inside [`crate::long_lived::allocating_long_lived`].
+struct LongLivedPool {
+    pool: cudarc::driver::sys::CUmemoryPool,
+    context: Arc<cudarc::driver::CudaContext>,
+}
+
+// SAFETY: a pool handle is a driver object any thread bound to its context may
+// use; nothing here is thread-affine.
+unsafe impl Send for LongLivedPool {}
+unsafe impl Sync for LongLivedPool {}
+
+impl Drop for LongLivedPool {
+    fn drop(&mut self) {
+        if self.context.bind_to_thread().is_ok() {
+            // SAFETY: made by `cuMemPoolCreate`, destroyed once, here.
+            let _ = unsafe { cudarc::driver::result::mem_pool::destroy(self.pool) };
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<cudarc::driver::sys::CUmemLocation>() >= 8);
 
 /// SwarmLLM patch: the stream copies beside the device's run on, and the ring
 /// they land in — see [`CudaDevice::clone_htod_beside`].
@@ -369,11 +401,17 @@ impl CudaDevice {
                 return Ok(hit.clone());
             }
         }
-        let uploaded = Arc::new(self.clone_htod(values)?);
         let capturing = !matches!(
             self.stream.capture_status(),
             Ok(cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
         );
+        // A cached layout lives as long as the device and is uploaded in the
+        // middle of a forward: from the second pool (#367 (d)), never in a
+        // chunk between the forward's temporaries, which it would pin.
+        let uploaded = Arc::new({
+            let _long_lived = (!capturing).then(crate::long_lived::enter);
+            self.clone_htod(values)?
+        });
         if !capturing {
             if let Ok(mut map) = self.layout_params.lock() {
                 if map.len() < LAYOUT_PARAMS_CAP {
@@ -389,16 +427,140 @@ impl CudaDevice {
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
+        if let Some(slice) = self.alloc_long_lived::<T>(len)? {
+            return Ok(slice);
+        }
         self.ask_again_after_a_refusal(len * std::mem::size_of::<T>(), || unsafe {
             self.stream.alloc::<T>(len)
         })
         .w()
     }
 
+    /// SwarmLLM patch (#367 (d)): give this device a SECOND memory pool, which
+    /// every buffer allocated inside [`crate::long_lived::allocating_long_lived`]
+    /// comes from. `Ok(true)` when this call made the pool.
+    ///
+    /// **One pool per card for the whole process.** A worker makes a
+    /// `CudaDevice` per range it loads and per reading a load takes
+    /// (SwarmLLM's `loader::load_device`, gotcha #1118), each with its own
+    /// stream; the card's default pool, which their forwards share, is one
+    /// for all of them. A pool per device left a worker holding two ranges
+    /// with two cache pools — the idle trim, the packing and every room
+    /// reading saw only the first — and made and destroyed a pool at every
+    /// load-time reading (review, 2026-12-05). A device made on a card that
+    /// already has one shares it (`Ok(false)`). Several streams using one
+    /// pool is what the default pool already does, and the driver keeps it
+    /// correct: memory freed on one stream is reused on another only after a
+    /// dependency that already exists, a free that has completed, or one the
+    /// driver inserts (the pool's `CU_MEMPOOL_ATTR_REUSE_*`, all on by
+    /// default). Prior art: `cuda.h`'s `cuMemPoolSetAttribute` notes on those
+    /// three; vLLM's `CuMemAllocator` keeps one pool per tag for the whole
+    /// process, never per stream.
+    pub fn give_long_lived_pool(&self, release_threshold: u64) -> Result<bool> {
+        use cudarc::driver::{result, sys};
+        if !self.context.has_async_alloc() || self.long_lived.get().is_some() {
+            return Ok(false);
+        }
+        let mut pools = LONG_LIVED_POOLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let card = self.context.ordinal();
+        if let Some((_, shared)) = pools.iter().find(|(o, _)| *o == card) {
+            let _ = self.long_lived.set(shared.clone());
+            return Ok(false);
+        }
+        self.context.bind_to_thread().w()?;
+        let ordinal = i32::try_from(self.context.ordinal())
+            .map_err(|_| crate::Error::Msg("card ordinal past i32".into()))?;
+        // SAFETY: an all-zero `CUmemPoolProps` is the documented starting
+        // point; the device's id goes in the second word of its location.
+        let props = unsafe {
+            let mut props: sys::CUmemPoolProps = std::mem::zeroed();
+            props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+            props.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
+            props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+            std::ptr::addr_of_mut!(props.location)
+                .cast::<i32>()
+                .add(1)
+                .write(ordinal);
+            props
+        };
+        // SAFETY: `props` is a valid, fully initialised description.
+        let pool = unsafe { result::mem_pool::create(&props) }.w()?;
+        let made = Arc::new(LongLivedPool {
+            pool,
+            context: self.context.clone(),
+        });
+        let mut threshold = release_threshold;
+        // SAFETY: the release threshold is a `cuuint64_t`.
+        unsafe {
+            result::mem_pool::set_attribute(
+                pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                (&mut threshold as *mut u64).cast::<core::ffi::c_void>(),
+            )
+        }
+        .w()?;
+        pools.push((card, made.clone()));
+        Ok(self.long_lived.set(made).is_ok())
+    }
+
+    /// SwarmLLM patch: the device's second pool, `None` until given one.
+    pub fn long_lived_pool(&self) -> Option<cudarc::driver::sys::CUmemoryPool> {
+        self.long_lived.get().map(|p| p.pool)
+    }
+
+    /// SwarmLLM patch: `len` elements from the second pool when this thread is
+    /// inside [`crate::long_lived::allocating_long_lived`], the device has one
+    /// and its stream is not being captured. `Ok(None)`: allocate as before.
+    unsafe fn alloc_long_lived<T: cudarc::driver::DeviceRepr>(
+        &self,
+        len: usize,
+    ) -> Result<Option<cudarc::driver::CudaSlice<T>>> {
+        if len == 0 || !crate::long_lived::in_long_lived_scope() {
+            return Ok(None);
+        }
+        let Some(pool) = self.long_lived_pool() else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.stream.capture_status(),
+            Ok(cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        ) {
+            return Ok(None);
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| crate::Error::Msg(format!("{len} elements overflow a card buffer")))?;
+        self.context.bind_to_thread().w()?;
+        // A refusal is asked again after both pools give back what they hold
+        // idle, as the device's own buffers are ([`Self::ask_again_after_a_refusal`]).
+        let ptr = self
+            .ask_again_after_a_refusal(bytes, || {
+                // SAFETY: a live pool of this device's context, bound above;
+                // the buffer is handed to a `CudaSlice` that frees it on the
+                // same stream.
+                unsafe {
+                    cudarc::driver::result::mem_pool::alloc_async(
+                        pool,
+                        bytes,
+                        self.stream.cu_stream(),
+                    )
+                }
+            })
+            .w()?;
+        Ok(Some(self.stream.upgrade_device_ptr::<T>(ptr, len)))
+    }
+
     pub fn alloc_zeros<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
+        // SAFETY: zeroed below before anything can read it.
+        if let Some(mut slice) = unsafe { self.alloc_long_lived::<T>(len)? } {
+            self.stream.memset_zeros(&mut slice).w()?;
+            return Ok(slice);
+        }
         self.ask_again_after_a_refusal(len * std::mem::size_of::<T>(), || {
             self.stream.alloc_zeros::<T>(len)
         })
@@ -427,7 +589,9 @@ impl CudaDevice {
     /// never an 8-byte token upload the pool serves from a chunk it holds).
     /// PyTorch trims the device's DEFAULT pool; this trims its CURRENT one,
     /// the pool `cuMemAllocAsync` takes from (the same pool here: SwarmLLM
-    /// sets no other). A/B `SWARMLLM_CUDA_ASK_AGAIN=0`: a refusal stands.
+    /// sets no other), and the long-lived buffers' pool where the device has
+    /// one (#367 (d)): the driver finds memory for either pool only in what
+    /// both give back. A/B `SWARMLLM_CUDA_ASK_AGAIN=0`: a refusal stands.
     fn ask_again_after_a_refusal<R>(
         &self,
         bytes: usize,
@@ -472,10 +636,18 @@ impl CudaDevice {
         }
         // SAFETY: `cu_device` comes from the live context the stream belongs
         // to; a trim releases only memory no live buffer holds.
-        match unsafe { result::device::get_mem_pool(ctx.cu_device()) } {
+        let forward = match unsafe { result::device::get_mem_pool(ctx.cu_device()) } {
             Ok(pool) => unsafe { result::mem_pool::trim_to(pool, 0) }.is_ok(),
             Err(_) => false,
-        }
+        };
+        // SwarmLLM patch (#367 (d)): a finished conversation's cache is idle
+        // in the long-lived buffers' pool; given back too.
+        let long_lived = match self.long_lived_pool() {
+            // SAFETY: a live pool of this context; as above.
+            Some(pool) => unsafe { result::mem_pool::trim_to(pool, 0) }.is_ok(),
+            None => false,
+        };
+        forward || long_lived
     }
 
     /// `SWARMLLM_FAULT_CARD_OOM=<n>`: whether this first ask of `bytes` is
@@ -1004,6 +1176,7 @@ impl CudaDevice {
             seed_value: Arc::new(RwLock::new(299792458)),
             layout_params: Arc::new(Mutex::new(HashMap::new())),
             copy_side: Arc::new(std::sync::OnceLock::new()),
+            long_lived: Arc::new(std::sync::OnceLock::new()),
         })
     }
 }
@@ -1128,6 +1301,7 @@ impl BackendDevice for CudaDevice {
             seed_value: Arc::new(RwLock::new(299792458)),
             layout_params: Arc::new(Mutex::new(HashMap::new())),
             copy_side: Arc::new(std::sync::OnceLock::new()),
+            long_lived: Arc::new(std::sync::OnceLock::new()),
         })
     }
 

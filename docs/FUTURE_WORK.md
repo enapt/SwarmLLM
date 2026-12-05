@@ -181,8 +181,10 @@ the top track (`docs/plans/large_model_splits.md`).
    the cached layouts, made inside forwards, each pin a 32 MB chunk of freed scratch. Moved to a pool of
    their own (a local A/B), the forward pool's stuck share stopped growing (47 MB flat) — but ⚠ with that
    pool counted too (its accounting ported the same night) the total was LARGER, 127-153 MB against
-   63-89: the caches' growth fragments their own pool. **Next**: caches that grow without moving
-   (reserved ahead, or fixed blocks), then the field's 27B conversation after a release. (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
+   63-89: the caches' growth fragments their own pool. **On main 12-05**: weights and caches in that
+   pool, packed back together at idle past a threshold — 59, 109, 198, 189 MB stuck → 91, 45, 38, 93 on the
+   whole 7B, a split segment level with one pool, a nearly full card 256 → 192, 240 → 144. **Next**: caches
+   that grow without moving (reserved ahead, or fixed blocks), then the field's 27B conversation after a release. (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
 6a. **#491** — RAISED 2026-12-04: Qwen3.6-35B-A3B (parts 10-39) and Gemma 4 31B (19-59) have been held by
    nobody for two weeks, so two of the five models between answer every ask "no reachable node holds".
    The node asked for them DOES fetch the holes, making room from spare copies (ten 35B parts on 12-04), but a
@@ -4239,12 +4241,36 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
   `ab_long_card4.sh`: the memory stuck in all is the same to the MB, **91, 109, 70, 61**. Saved prompts of 36-156 MB
   were parked and brought back, and the caches moved 12-18 MB. The packing took 92-349 ms of idle time (24-82 card to card):
   for those milliseconds a request arriving waits behind it.
-**Next**: run the branch against a split segment's held conversation (the field's other holder), and on a card
-nearly full (another program holding the rest), then take it to main behind `SWARMLLM_CUDA_CACHE_POOL` /
-`SWARMLLM_CUDA_CACHE_COMPACT` with a card test of the moved contents. The packing's idle cost grows with the saved
-prompt (~2 ms a MB through host RAM here): bound it, or pack only when the pool's slack passes a threshold
-(llama.cpp's `defrag_thold`). The buffers that
-GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
+- **On main, ON by default (2026-12-05)** (A/B `SWARMLLM_CUDA_CACHE_POOL=0` one pool, `SWARMLLM_CUDA_CACHE_COMPACT=0`
+  never packed, `=always` every idle; evidence `docs/invariants/memory.md` § "A buffer that outlives its forward has a
+  pool of its own"). What changed on the way, each checked on the card:
+  - **The packing runs only past a threshold, yields, and brings back only what it parked.** After the trim, only
+    where the long-lived pool still holds ≥ 64 MB it could not give back, ≥ 10 % of what the pass would copy and a
+    32 MB chunk more than the last packing left (`cuda_pool::worth_packing`; Redis active defrag's
+    `active-defrag-ignore-bytes` / `-threshold-lower`). The worker's queue is asked between conversations and runs:
+    a request stops the pass, caches that went out come straight back. A saved prompt comes back only if the packing
+    parked it (`Entry::parked`, never a save the card had no room for), a model's entries together, into the room
+    above the margin less what admitted prompts have yet to allocate, retried at every idle.
+  - **From the pre-merge review (Sonnet):** the second pool is ONE per card for the process (a `CudaDevice` per
+    range made one each, gotcha #1118); a cut view moves as its own copy; a history `conform_to` moves and a split's
+    base cut come from the long-lived pool; the pass runs under `block_in_place`.
+  - **The weights load into the long-lived pool too** (`load_model_from_content`; vLLM's `tag="weights"`). On a
+    split segment the caches' pool beside weights loaded as before kept ~100 MB stuck in the forwards' pool from the
+    first idle (131 → 116 MB in all against 35 → 20 with one pool): the gaps a load leaves among its weights, which
+    the caches used to fill. Scoping the split's base cut changed nothing; moving the weights did.
+  - **Measured** (one binary a shape, live node stopped, safety kit, `~/swarmllm-gate/deep/cg/stuck367_1204/`
+    `ab_long_card8.sh`, `split_card4.sh`, `full_card2.sh`; memory a full trim could not give back, one pool →
+    packing): Qwen2.5-Coder-7B whole, saves on the card, idles at turns 6/12/18/24: **59, 109, 198, 189 → 91, 45,
+    38, 93 MB**; a split segment (parts 2-7 on the card, 12 turns, 75 s apart, every turn resumed from its saved
+    prompt): 35 → 20 MB against 67 → 52, its long-lived pool the one-pool figures to the MB; a card left ~450 MB by
+    another program (the sibling drafter gave its 734 MB back at turn 7 in both arms): **59, 256, 249, 240 → 91,
+    192, 185, 144 MB**. Every turn answered, turn times equal; a pass took 99-343 ms of idle time.
+  - ⚠ Left: with the weights out of it the forwards' pool reads one 32 MB chunk reserved with nothing in use after
+    every full trim (cause UNDETERMINED; not the graphs' memory, trimmed first in a run that changed nothing) — the
+    +32 MB at a first idle and on the split. On the full card 112 MB stays stuck in the long-lived pool after a pass:
+    the decode graphs' boundary pairs and cached layouts, never freed, spread over chunks the packing does not move.
+    `CudaStorage::transfer_to_device` (card to card) ignores the scope.
+**Next**: the buffers that GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
 `Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
 beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
 EVERY layer's K and V as ONE backend buffer when the context is made ("KV buffer size = … MiB") and never moves it;

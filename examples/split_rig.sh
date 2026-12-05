@@ -261,7 +261,8 @@
 #          TURNS=<n> (#433): an n-turn conversation instead; PASS = every turn
 #          past the first resumed from ALL the whole blocks the turn before
 #          held (a turn adding under a block resumes where the last one did),
-#          B hit each time.
+#          B hit each time. TURN_GAP=<s> waits s seconds before each later turn
+#          (75 lets B's card trim and pack at idle between turns, #367 (d)).
 #   remote  A holds NONE of the model (the header only) and REMOTE_NODES (2,
 #          default, or 3) other nodes hold it between them in contiguous parts
 #          — B the first, then C (and D) — the shape a user who stores nothing
@@ -2430,6 +2431,10 @@ PY
     # a turn read from 0 is the field's first token growing with the conversation.
     : > "$OUT/turn_from.txt"
     for i in $(seq 1 "$TURNS"); do
+      # TURN_GAP=S: S seconds idle before each turn past the first — past the
+      # card pool's 60 s idle trim, B's worker trims (and packs, #367 (d))
+      # between turns as a reader's pause would let it.
+      [ "$i" -gt 1 ] && [ -n "${TURN_GAP:-}" ] && sleep "$TURN_GAP"
       echo "$(wc -l < "$BASE/A/node.log") $(wc -l < "$BASE/B/node.log")" >> "$OUT/turn_from.txt"
       ask_turn "turn$i"
     done

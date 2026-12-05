@@ -15,8 +15,7 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Each heading is the rule; the text under it is what to do. The evidence — what
-the rule replaced, what it was measured at, what a change must keep — lives in
+Each heading is the rule; the text under it is what to do. The evidence lives in
 `docs/invariants/`: read the linked topic before changing code a rule names.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
@@ -45,7 +44,7 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## A worker's stream has ONE writer at a time (2026-11-12, #430)
 
-The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exists for ONE use, `model_worker::PromptProgressOut::open`. Two writers interleave frames. A forward reports through `KvCacheStore::note_prompt_progress`.
+The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exists for ONE use, `model_worker::PromptProgressOut::open`. A forward reports through `KvCacheStore::note_prompt_progress`.
 
 → `docs/invariants/network.md` § "A hand-off's prompt read is reported while it runs"
 
@@ -171,7 +170,7 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 ## The daemon holds no CUDA context — only workers do (2026-10-05)
 
-**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never llama.cpp's device list or `Device::cuda_if_available` in the daemon (each leaves a 137 MiB context).
+**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never llama.cpp's device list or `Device::cuda_if_available` in the daemon.
 
 → `docs/invariants/memory.md` § "The daemon holds no CUDA context (2026-10-05)"
 
@@ -215,7 +214,9 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 **`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" reading adds `cuda_pool::reusable_bytes`. Allocate the device's own buffers through vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's allocating calls. A refused step is put back by `executor::put_back_where_the_step_began` and reruns once (A/B `SWARMLLM_FORWARD_RERUN=0`).
 
-→ `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees (2026-09-28)"
+A buffer outliving its forward (weights, caches, saves) is made inside vendored `long_lived::allocating_long_lived` (a second pool). Idle packing runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `SWARMLLM_CUDA_CACHE_COMPACT=0|always`).
+
+→ `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees (2026-09-28)", § "A buffer that outlives its forward has a pool of its own"
 
 ## Under WSL2 a card's saved prompts live in host RAM (2026-10-13, #257)
 
@@ -246,7 +247,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 **`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching, through **`fetch_passes_over`** — selection, the pending fetches and the room a part asks prune for alike (#533). File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
 - A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas`, the pass reads the target as it is.
-- A room ask takes a copy only through **`prune::not_spare_for_room`**; a copy PLACED here (chain part, card run) goes to a part only placed too only for a model asked for MORE (#534, TinyLFU: a tie keeps the incumbent); a placed ask prune made no room for steps aside 30 min (`note_placed_room_unmet`).
+- A room ask takes a copy only through **`prune::not_spare_for_room`**; a copy PLACED here (chain part, card run) goes to a part only placed too only for a model asked for MORE (#534); a placed ask prune made no room for steps aside 30 min (`note_placed_room_unmet`).
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
 - An unused model is judged by `AutoShardManager::unused_verdict` — the swarm's use decides what is kept (`unused::models_served`), never the owner's; a model nobody holds answers `ModelIncompleteInSwarm` (`SharedState::no_route_error`).
 - The owner's choice holds a copy only through **`AutoShardManager::owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`) — the use rule and prune's per-part pin alike; the advertised room reads `owner_chose` whole (#389 (a), #531).
@@ -274,7 +275,7 @@ A second implementation of any of these is this codebase's most-repeated defect 
 - `model::auto_manage::vram::ADMISSION_KV_CONTEXT`; `ModelProcessPool::footprint_inputs` reads WEIGHTS from the model's header, never this node's shards (#803); `kv_budget::KvLayout` → `KvGrowth` / `KvPrice` is the ONE price of a conversation's caches (→ `docs/invariants/inference.md` § "A windowed layer is charged as its window").
 - `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim` (never from a drafter); `should_return_to_gpu` + `worker_should_return_to_gpu` asked in `get_or_spawn`, not on a timer. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.
 - Graphics memory has ONE owner, `ModelProcessPool`; a worker's growth is weighed by `WorkerHandle::holds_gpu_memory`.
-- `model::auto_manage::storage_budget` / `held_disk_bytes` for shard storage; `prune::effective_idle_secs`.
+- `model::auto_manage::storage_budget` / `held_disk_bytes` for shard storage.
 - An admitted prompt is RECORDED (`forget_request_bookkeeping`); `kv_budget::admit_prompt` + `PrefixCache::release` make ONE decision per prompt (`SWARMLLM_KV_RESERVE=0`).
 - `process_pool::worker_socket_path` builds the IPC socket path; a new spawn path calls `process_pool::end_with_this_daemon` (#153) and pipes through `logging::forward_worker_output`.
 

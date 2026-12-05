@@ -262,6 +262,8 @@ pub(crate) struct MeasuredPrompt {
     /// not on the forward — a reserved request's first chunk allocates every
     /// position it was admitted for and its later chunks none (#292), so a
     /// take counting it charged each later chunk the whole reservation again.
+    /// Where the cache has a pool of its own (#367 (d)) the pool read holds
+    /// none of it, and nothing is taken off.
     pub(crate) took_bytes: u64,
 }
 
@@ -699,40 +701,63 @@ impl SplitModel {
             kept: 0,
             ..self.prompt_bytes_per_token_on_card()
         };
-        let want = baseline
-            .predicted_bytes(per, seq_len, index_pos)
-            .saturating_add(cache_adds);
+        let scratch = baseline.predicted_bytes(per, seq_len, index_pos);
+        // Each pool is primed for what lands in it: the caches' new buffers
+        // come from a pool of their own where the card has one (#367 (d),
+        // `cuda_pool::give_caches_their_own_pool`).
+        use crate::inference::cuda_pool::{self, PoolKind};
+        let wants = if cuda_pool::caches_have_their_own_pool(card) {
+            [(PoolKind::Forward, scratch), (PoolKind::Cache, cache_adds)]
+        } else {
+            [
+                (PoolKind::Forward, scratch.saturating_add(cache_adds)),
+                (PoolKind::Cache, 0),
+            ]
+        };
         let Some((room, total)) = super::kv_budget::device_free_and_total_bytes(card) else {
             return;
         };
-        let budget = room.saturating_sub(super::kv_budget::device_free_margin_bytes(total));
-        let bytes = (want + want / 4).min(budget);
-        let pool_free = crate::inference::cuda_pool::reusable_bytes(card);
-        if pool_free >= bytes {
-            tracing::debug!(
-                mb = bytes >> 20,
-                pool_free_mb = pool_free >> 20,
-                seq_len,
-                index_pos,
-                "card pool already holds a prompt forward's memory"
-            );
-            return;
-        }
-        let grow = if bytes <= budget.saturating_sub(pool_free) {
-            bytes
-        } else {
-            bytes - pool_free
-        };
-        if let Some(took) = crate::inference::cuda_pool::prime(card, grow) {
-            tracing::debug!(
-                mb = grow >> 20,
-                cache_mb = cache_adds >> 20,
-                pool_free_mb = pool_free >> 20,
-                took_ms = took.as_millis() as u64,
-                seq_len,
-                index_pos,
-                "card pool primed for a prompt forward"
-            );
+        let mut budget = room.saturating_sub(super::kv_budget::device_free_margin_bytes(total));
+        for (kind, want) in wants {
+            if want == 0 {
+                continue;
+            }
+            let bytes = (want + want / 4).min(budget);
+            // Both pools' memory goes to the forward, so each is charged the
+            // room whether it grows or already holds its share.
+            budget -= bytes;
+            let pool_free = cuda_pool::reusable_in(card, kind);
+            if pool_free >= bytes {
+                tracing::debug!(
+                    mb = bytes >> 20,
+                    pool_free_mb = pool_free >> 20,
+                    pool = ?kind,
+                    seq_len,
+                    index_pos,
+                    "card pool already holds a prompt forward's memory"
+                );
+                continue;
+            }
+            // `budget` is now the room left beside this pool's share: the
+            // whole block where it also covers the pieces the pool holds,
+            // else the shortfall only.
+            let grow = if budget >= pool_free {
+                bytes
+            } else {
+                bytes - pool_free
+            };
+            if let Some(took) = cuda_pool::prime(card, kind, grow) {
+                tracing::debug!(
+                    mb = grow >> 20,
+                    cache_mb = cache_adds >> 20,
+                    pool_free_mb = pool_free >> 20,
+                    pool = ?kind,
+                    took_ms = took.as_millis() as u64,
+                    seq_len,
+                    index_pos,
+                    "card pool primed for a prompt forward"
+                );
+            }
         }
     }
 
@@ -749,12 +774,21 @@ impl SplitModel {
         let Some(began) = began else {
             return;
         };
-        let Some(peak) = self.card().and_then(crate::inference::cuda_pool::peak_use) else {
+        let Some(card) = self.card() else {
             return;
         };
-        let cache_added = store
-            .allocated_bytes_of(cache_key, KvHome::Card)
-            .saturating_sub(began.cache_bytes);
+        let Some(peak) = crate::inference::cuda_pool::peak_use(card) else {
+            return;
+        };
+        // The peak is the forward pool's; a cache in a pool of its own is in
+        // none of it (#367 (d)).
+        let cache_added = if crate::inference::cuda_pool::caches_have_their_own_pool(card) {
+            0
+        } else {
+            store
+                .allocated_bytes_of(cache_key, KvHome::Card)
+                .saturating_sub(began.cache_bytes)
+        };
         self.prompt_room.last = Some(MeasuredPrompt {
             tokens: seq_len,
             index_pos,

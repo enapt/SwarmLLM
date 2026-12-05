@@ -229,6 +229,124 @@ impl SnapshotSegment {
     }
 }
 
+/// Runs already moved for one model's entries in a pass of the idle packing
+/// (#367 (d)): old run → its moved copy. The old run is held until the
+/// entries are swapped, so no address is reused while it is a key.
+type Moved = HashMap<*const SnapshotSegment, (Arc<SnapshotSegment>, Arc<SnapshotSegment>)>;
+
+/// What [`PrefixCache::bring_back_parked_copies`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BroughtBack {
+    /// Bytes moved back to their cards.
+    pub moved: u64,
+    /// Bytes still parked in host RAM: no room above the card's margin, or a
+    /// request came first. Asked again at the next idle.
+    pub left: u64,
+}
+
+/// Bytes the runs and recurrent states of `snapshots` hold, a run two of them
+/// share counted once — what moving them all copies.
+fn bytes_held_once<'a>(snapshots: impl Iterator<Item = &'a KvSnapshot>) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0u64;
+    for s in snapshots {
+        let runs = s
+            .segments
+            .iter()
+            .filter(|seg| seen.insert(Arc::as_ptr(seg)))
+            .flat_map(|seg| seg.layers.iter());
+        for (a, b) in runs.chain(s.ssm.iter()).flatten() {
+            bytes += pair_bytes(a, b) as u64;
+        }
+    }
+    bytes
+}
+
+/// Every tensor of layer `i` of a snapshot: its K and V in each run, or its
+/// recurrent state.
+fn layer_tensors(s: &KvSnapshot, i: usize) -> impl Iterator<Item = &Tensor> {
+    s.segments
+        .iter()
+        .filter_map(move |seg| seg.layers.get(i).and_then(Option::as_ref))
+        .chain(s.ssm.get(i).and_then(Option::as_ref))
+        .flat_map(|(a, b)| [a, b])
+}
+
+/// `s` with each layer `to` names moved to that device (`to_device`: on a
+/// card, allocated where the caller's pool scope says) and `restore_to` as
+/// given — the moves of the idle packing. A run already moved for the same
+/// model is shared, not moved twice. `None` once `keep_going` says stop,
+/// asked before each run: a request has come, and what was copied is let go.
+fn moved_snapshot(
+    s: &KvSnapshot,
+    to: &[Option<Device>],
+    restore_to: Vec<Option<Device>>,
+    made: &mut Moved,
+    bytes: &mut u64,
+    keep_going: &dyn Fn() -> bool,
+) -> candle_core::Result<Option<KvSnapshot>> {
+    // A run a cut left as a view of a longer buffer (`narrow_snapshot`) moves
+    // as its own copy first: candle's `to_device` copies the whole buffer it
+    // reads (docs/invariants/inference.md, "uploads the WHOLE storage it
+    // views"; PyTorch's `.to()` copies only a view's elements), so the far
+    // side would hold more than `bytes` counts, and two entries sharing that
+    // buffer would each come back with a whole copy (review, 2026-12-05).
+    let moved = |t: &Tensor, dev: &Device| -> candle_core::Result<Tensor> {
+        if reads_part_of_its_buffer(t) {
+            t.force_contiguous()?.to_device(dev)
+        } else {
+            t.to_device(dev)
+        }
+    };
+    let mut move_pair = |i: usize, pair: &Option<(Tensor, Tensor)>| -> candle_core::Result<_> {
+        Ok(match (pair, to.get(i).and_then(Option::as_ref)) {
+            (Some((a, b)), Some(dev)) => {
+                *bytes += pair_bytes(a, b) as u64;
+                Some((moved(a, dev)?, moved(b, dev)?))
+            }
+            (other, _) => other.clone(),
+        })
+    };
+    let mut segments = Vec::with_capacity(s.segments.len());
+    for seg in &s.segments {
+        let key = Arc::as_ptr(seg);
+        if let Some((_, new)) = made.get(&key) {
+            segments.push(new.clone());
+            continue;
+        }
+        if !keep_going() {
+            return Ok(None);
+        }
+        let mut layers = Vec::with_capacity(seg.layers.len());
+        for (i, pair) in seg.layers.iter().enumerate() {
+            layers.push(move_pair(i, pair)?);
+        }
+        let new = Arc::new(SnapshotSegment {
+            layers,
+            end: seg.end,
+        });
+        made.insert(key, (seg.clone(), new.clone()));
+        segments.push(new);
+    }
+    if !s.ssm.is_empty() && !keep_going() {
+        return Ok(None);
+    }
+    let mut ssm = Vec::with_capacity(s.ssm.len());
+    for (i, pair) in s.ssm.iter().enumerate() {
+        ssm.push(move_pair(i, pair)?);
+    }
+    Ok(Some(KvSnapshot {
+        token_count: s.token_count,
+        segments,
+        dim: s.dim,
+        max_seq_len: s.max_seq_len,
+        restore_to,
+        held_from: s.held_from.clone(),
+        serves_from: s.serves_from,
+        ssm,
+    }))
+}
+
 /// How a save copies a prompt that extends the entry it replaces (#367 (e)) —
 /// REQUIRED at [`PrefixCache::insert_from_kv`], chosen by
 /// [`Segmenting::for_model`].
@@ -507,6 +625,32 @@ impl KvSnapshot {
 
 /// Bytes of one layer's pair of tensors (K and V, or a recurrent layer's two
 /// states).
+/// Whether `t` reads only part of the buffer it sits on — a view. Contiguity
+/// alone cannot say: a one-key/value-head cache narrowed along its positions
+/// from 0 is contiguous at offset 0 and still sits on the longer buffer, so
+/// the buffer's own length is compared. A type or device this cannot read
+/// answers `true`: a needless copy, never a whole buffer moved.
+fn reads_part_of_its_buffer(t: &Tensor) -> bool {
+    use candle_core::{DType, Storage};
+    if !t.is_contiguous() || t.layout().start_offset() != 0 {
+        return true;
+    }
+    let (storage, _) = t.storage_and_layout();
+    let held = match (&*storage, t.dtype()) {
+        (Storage::Cpu(c), DType::F16) => c.as_slice::<half::f16>().map(<[_]>::len),
+        (Storage::Cpu(c), DType::BF16) => c.as_slice::<half::bf16>().map(<[_]>::len),
+        (Storage::Cpu(c), DType::F32) => c.as_slice::<f32>().map(<[_]>::len),
+        #[cfg(feature = "candle-cuda")]
+        (Storage::Cuda(c), DType::F16) => c.as_cuda_slice::<half::f16>().map(|s| s.len()),
+        #[cfg(feature = "candle-cuda")]
+        (Storage::Cuda(c), DType::BF16) => c.as_cuda_slice::<half::bf16>().map(|s| s.len()),
+        #[cfg(feature = "candle-cuda")]
+        (Storage::Cuda(c), DType::F32) => c.as_cuda_slice::<f32>().map(|s| s.len()),
+        _ => return true,
+    };
+    held.map_or(true, |n| n != t.elem_count())
+}
+
 fn pair_bytes(a: &Tensor, b: &Tensor) -> usize {
     a.elem_count() * a.dtype().size_in_bytes() + b.elem_count() * b.dtype().size_in_bytes()
 }
@@ -745,6 +889,12 @@ struct Entry {
     /// — `manifest` is empty for it, and `export_snapshot_bytes` finds an
     /// entry only through `manifest`.
     kept_here: bool,
+    /// Moved to host RAM by the idle packing (#367 (d),
+    /// [`PrefixCache::park_card_copies_on_host`]), to go back to its card when
+    /// there is room. Never set on an entry its save put in host RAM: a card
+    /// short of room sends one there (`SnapshotHome::may_leave_the_card`),
+    /// and the packing must not undo that decision.
+    parked: bool,
 }
 
 impl Entry {
@@ -1345,6 +1495,7 @@ impl PrefixCache {
             snapshot: snap,
             last_hit: AtomicU64::new(tick),
             kept_here,
+            parked: false,
         });
         self.evict_over_caps(model_key, bucket);
 
@@ -1557,6 +1708,145 @@ impl PrefixCache {
         }
         bucket.push(entry);
         self.evict_over_caps(model_key, bucket);
+    }
+
+    /// Parks every saved prompt kept on a card in host RAM — the form WSL2
+    /// keeps them in (`SnapshotHome::HostRam`, each moved layer's card in
+    /// `restore_to`), valid to look up and restore as it stands. The first
+    /// half of the idle packing (#367 (d)): it needs no free card memory, and
+    /// leaves the chunks its runs held empty for the trim. Returns the bytes
+    /// moved.
+    ///
+    /// One model's entries are swapped together or not at all, so a run two
+    /// of them share stays one run: parked apart, it would come back as two
+    /// copies. `keep_going` is asked before each run; once it says stop (a
+    /// request has come) the model being moved keeps its entries where they
+    /// were, and the pass ends.
+    pub(crate) fn park_card_copies_on_host(
+        &self,
+        keep_going: &dyn Fn() -> bool,
+    ) -> candle_core::Result<u64> {
+        self.park_copies_where(|t| t.device().is_cuda(), &Device::Cpu, keep_going)
+    }
+
+    /// Brings parked saved prompts back to their cards, packed — the second
+    /// half, run inside the long-lived scope, and asked again at every idle
+    /// while any is parked, so one the card refused or a request interrupted
+    /// is not left in host RAM for good. Only into `room` (the card's free
+    /// memory above its margin): a model whose parked entries need more stays
+    /// in host RAM, valid there — on a card that full, keeping them off it is
+    /// what the save itself would have chosen (`SnapshotHome::may_leave_the_card`).
+    /// One model's entries move together, as in the park.
+    pub(crate) fn bring_back_parked_copies(
+        &self,
+        room: u64,
+        keep_going: &dyn Fn() -> bool,
+    ) -> candle_core::Result<BroughtBack> {
+        let Ok(mut inner) = self.inner.write() else {
+            return Ok(BroughtBack::default());
+        };
+        let mut done = BroughtBack::default();
+        let mut room = room;
+        for bucket in inner.per_model.values_mut() {
+            let need = bytes_held_once(
+                bucket
+                    .iter()
+                    .filter(|e| e.parked)
+                    .map(|e| e.snapshot.as_ref()),
+            );
+            if need == 0 {
+                continue;
+            }
+            if need > room || !keep_going() {
+                done.left += need;
+                continue;
+            }
+            let mut made = Moved::default();
+            let mut moved = 0u64;
+            let mut swaps = Vec::new();
+            for (at, entry) in bucket.iter().enumerate().filter(|(_, e)| e.parked) {
+                let s = &entry.snapshot;
+                match moved_snapshot(
+                    s,
+                    &s.restore_to,
+                    Vec::new(),
+                    &mut made,
+                    &mut moved,
+                    keep_going,
+                )? {
+                    Some(back) => swaps.push((at, back)),
+                    None => break,
+                }
+            }
+            if swaps.len() < bucket.iter().filter(|e| e.parked).count() {
+                done.left += need;
+                continue;
+            }
+            for (at, back) in swaps {
+                bucket[at].snapshot = Arc::new(back);
+                bucket[at].parked = false;
+            }
+            room = room.saturating_sub(need);
+            done.moved += moved;
+        }
+        Ok(done)
+    }
+
+    /// Whether any saved prompt is parked in host RAM by the idle packing.
+    pub(crate) fn holds_parked(&self) -> bool {
+        self.inner
+            .read()
+            .is_ok_and(|inner| inner.per_model.values().flatten().any(|e| e.parked))
+    }
+
+    /// [`Self::park_card_copies_on_host`] over the layers `on_card` picks,
+    /// into `host` — a test parks processor copies.
+    fn park_copies_where(
+        &self,
+        on_card: impl Fn(&Tensor) -> bool,
+        host: &Device,
+        keep_going: &dyn Fn() -> bool,
+    ) -> candle_core::Result<u64> {
+        let Ok(mut inner) = self.inner.write() else {
+            return Ok(0);
+        };
+        let mut bytes = 0u64;
+        for bucket in inner.per_model.values_mut() {
+            let mut made = Moved::default();
+            let mut moved = 0u64;
+            let mut swaps = Vec::new();
+            for (at, entry) in bucket.iter().enumerate() {
+                let s = &entry.snapshot;
+                if s.home() != SnapshotHome::BesideLive {
+                    continue;
+                }
+                // Each layer's card, where that layer is held on one.
+                let cards: Vec<Option<Device>> = (0..s.layer_count())
+                    .map(|i| {
+                        layer_tensors(s, i)
+                            .find(|t| on_card(t))
+                            .map(|t| t.device().clone())
+                    })
+                    .collect();
+                if cards.iter().all(Option::is_none) {
+                    continue;
+                }
+                let to: Vec<Option<Device>> = cards
+                    .iter()
+                    .map(|c| c.as_ref().map(|_| host.clone()))
+                    .collect();
+                match moved_snapshot(s, &to, cards, &mut made, &mut moved, keep_going)? {
+                    Some(parked) => swaps.push((at, parked)),
+                    None => return Ok(bytes),
+                }
+            }
+            for (at, parked) in swaps {
+                bucket[at].snapshot = Arc::new(parked);
+                bucket[at].parked = true;
+            }
+            bytes += moved;
+        }
+        Ok(bytes)
     }
 
     /// Evict LRU entries of one model until both caps hold.
@@ -1827,11 +2117,18 @@ impl PrefixCache {
             let candidate = &replaced[i];
             let proven = (candidate.chain.len() * candidate.chain_block as usize)
                 .min(candidate.snapshot.token_count);
-            let verdict = narrow_snapshot(&candidate.snapshot, proven)
-                .map_err(|_| "its proven blocks cannot be cut out of it")
-                .and_then(|cut| {
-                    base_extends(&cut, &entry.layers, &[], positions, dim, room.home).map(|()| cut)
-                });
+            // The run the cut falls inside is copied on the card, and the
+            // copy lives on in the new entry: from the caches' own pool, as a
+            // card-kept save is (`snapshot_copy`), never among the scratch the
+            // forward just freed (#367 (d): a split segment's forward pool kept
+            // ~100 MB a trim could not give back, 2026-12-05).
+            let verdict = candle_core::long_lived::allocating_long_lived(|| {
+                narrow_snapshot(&candidate.snapshot, proven)
+            })
+            .map_err(|_| "its proven blocks cannot be cut out of it")
+            .and_then(|cut| {
+                base_extends(&cut, &entry.layers, &[], positions, dim, room.home).map(|()| cut)
+            });
             match verdict {
                 Ok(cut) => Some((replaced.swap_remove(i), cut)),
                 Err(why) => {
@@ -1896,6 +2193,7 @@ impl PrefixCache {
             // never announced or exported whatever this says; and a request
             // kept here has no segment on another computer to store one for.
             kept_here: false,
+            parked: false,
         });
         self.evict_over_caps(model_key, bucket);
         // Held only if the eviction kept it.
@@ -2161,9 +2459,13 @@ impl PrefixCache {
                 continue;
             };
             let card = snapshot.restore_to.get(i).and_then(Option::as_ref);
-            let copy = |t: &Tensor| match card {
-                Some(card) => t.to_device(card),
-                None => t.force_contiguous(),
+            // The live state from here on: the long-lived buffers' own pool
+            // on a card (#367 (d)).
+            let copy = |t: &Tensor| {
+                candle_core::long_lived::allocating_long_lived(|| match card {
+                    Some(card) => t.to_device(card),
+                    None => t.force_contiguous(),
+                })
             };
             let slot = copy(conv)
                 .and_then(|conv_state| {
@@ -2604,6 +2906,19 @@ fn serves_from(layers: &[Option<LayerKv>]) -> usize {
         .unwrap_or(0)
 }
 
+/// A snapshot's copy of `t`, made for a snapshot kept in `home`. One that stays
+/// on the card lives as long as the saved prompt, so it comes from the
+/// long-lived buffers' own pool (#367 (d), `cuda_pool::give_caches_their_own_pool`)
+/// — never between a forward's temporaries; one on its way to host RAM is a
+/// temporary itself.
+fn snapshot_copy(t: &Tensor, home: SnapshotHome) -> candle_core::Result<Tensor> {
+    if home == SnapshotHome::BesideLive {
+        candle_core::long_lived::allocating_long_lived(|| t.force_contiguous())
+    } else {
+        t.force_contiguous()
+    }
+}
+
 /// Copy positions `0..pos` of every layer's cache into a snapshot kept in
 /// `home` — from where a sliding-window layer's slid cache starts, for that
 /// layer (FUTURE_WORK #281). For `HostRam` each card layer is narrowed on the
@@ -2620,6 +2935,9 @@ fn serves_from(layers: &[Option<LayerKv>]) -> usize {
 /// With a `base` ([`base_extends`] said yes), only the positions past it are
 /// copied, as one more run after the base's own, which are kept by `Arc`
 /// (#367 (e)).
+///
+/// A copy kept on the card lives as long as the saved prompt, so it comes
+/// from the long-lived buffers' own pool ([`snapshot_copy`], #367 (d)).
 fn snapshot_at(
     layers: &[Option<LayerKv>],
     ssm_states: &[Option<SsmState>],
@@ -2648,7 +2966,7 @@ fn snapshot_at(
     // A COPY kept in `home`: on a card the live pair is written into in place
     // two steps later (`SsmState`), and `force_contiguous` always copies.
     let keep = |t: &Tensor| -> candle_core::Result<(Tensor, Option<Device>)> {
-        let copy = t.force_contiguous()?;
+        let copy = snapshot_copy(t, home)?;
         let card = copy.device().clone();
         if home == SnapshotHome::HostRam && !card.is_cpu() {
             Ok((copy.to_device(&Device::Cpu)?, Some(card)))
@@ -2716,11 +3034,11 @@ fn snapshot_at(
         let first = start.max(from);
         let k_snap = k_src
             .narrow(dim, first - from, pos - first)
-            .and_then(|t| t.force_contiguous())
+            .and_then(|t| snapshot_copy(&t, home))
             .map_err(|e| SwarmError::Internal(format!("snapshot k narrow: {e}")))?;
         let v_snap = v_src
             .narrow(dim, first - from, pos - first)
-            .and_then(|t| t.force_contiguous())
+            .and_then(|t| snapshot_copy(&t, home))
             .map_err(|e| SwarmError::Internal(format!("snapshot v narrow: {e}")))?;
         let card = k_snap.device().clone();
         let on_card = !card.is_cpu();
@@ -3073,10 +3391,15 @@ pub fn deserialize_snapshot_full(
             })
             .collect();
         cursor += v_bytes;
-        let k_tensor = Tensor::from_vec(k_vec, meta.k_shape.as_slice(), device)
-            .map_err(|e| SwarmError::Internal(format!("snapshot k rebuild: {e}")))?;
-        let v_tensor = Tensor::from_vec(v_vec, meta.v_shape.as_slice(), device)
-            .map_err(|e| SwarmError::Internal(format!("snapshot v rebuild: {e}")))?;
+        // Kept as a saved prompt: the long-lived buffers' own pool on a card
+        // (#367 (d), `snapshot_copy`).
+        let (k_tensor, v_tensor) = candle_core::long_lived::allocating_long_lived(|| {
+            let k = Tensor::from_vec(k_vec, meta.k_shape.as_slice(), device)
+                .map_err(|e| SwarmError::Internal(format!("snapshot k rebuild: {e}")))?;
+            let v = Tensor::from_vec(v_vec, meta.v_shape.as_slice(), device)
+                .map_err(|e| SwarmError::Internal(format!("snapshot v rebuild: {e}")))?;
+            Ok::<_, SwarmError>((k, v))
+        })?;
         layers.push(Some((k_tensor, v_tensor)));
     }
     let snap = KvSnapshot {
@@ -6190,5 +6513,323 @@ mod tests {
         let hit = pc.lookup_chain("m", 64, &keys, 384).unwrap();
         assert_eq!(hit.token_count, 384);
         assert!(hit.held_from[0] > 0);
+    }
+
+    /// #367 (d): a run a cut left as a view of a longer buffer is seen as one
+    /// — a one-head cache narrowed from 0 too, which is contiguous at offset 0
+    /// — and the packing moves only its own positions, as a buffer of its own.
+    #[test]
+    fn a_cut_run_moves_only_its_own_positions() {
+        let dev = Device::Cpu;
+        let whole = Tensor::arange(0f32, 32.0, &dev)
+            .unwrap()
+            .to_dtype(candle_core::DType::F16)
+            .unwrap()
+            .reshape((1usize, 1, 8, 4))
+            .unwrap();
+        let cut = whole.narrow(2, 0, 4).unwrap();
+        assert!(cut.is_contiguous() && cut.layout().start_offset() == 0);
+        assert!(!reads_part_of_its_buffer(&whole));
+        assert!(
+            reads_part_of_its_buffer(&cut),
+            "a cut from 0 reads part of its buffer"
+        );
+        assert!(reads_part_of_its_buffer(&whole.narrow(2, 4, 4).unwrap()));
+        assert!(reads_part_of_its_buffer(&whole.transpose(2, 3).unwrap()));
+        assert!(!reads_part_of_its_buffer(&cut.force_contiguous().unwrap()));
+
+        let snap = KvSnapshot {
+            token_count: 4,
+            segments: vec![Arc::new(SnapshotSegment {
+                layers: vec![Some((cut.clone(), cut.clone()))],
+                end: 4,
+            })],
+            dim: 2,
+            max_seq_len: 4096,
+            restore_to: Vec::new(),
+            held_from: Vec::new(),
+            serves_from: 0,
+            ssm: Vec::new(),
+        };
+        let mut bytes = 0;
+        let moved = moved_snapshot(
+            &snap,
+            &[Some(dev.clone())],
+            Vec::new(),
+            &mut Moved::new(),
+            &mut bytes,
+            &|| true,
+        )
+        .unwrap()
+        .unwrap();
+        let (k, v) = moved.segments[0].layers[0].as_ref().unwrap();
+        assert_eq!(bytes, 2 * 16 * 2, "the cut's own positions are counted");
+        assert!(!reads_part_of_its_buffer(k) && !reads_part_of_its_buffer(v));
+        assert_eq!(
+            k.flatten_all().unwrap().to_vec1::<half::f16>().unwrap(),
+            cut.flatten_all().unwrap().to_vec1::<half::f16>().unwrap()
+        );
+    }
+
+    /// #367 (d): the idle packing parks the saved prompts in host RAM — each
+    /// moved layer's card in `restore_to`, so the entry is a valid host-RAM
+    /// snapshot — and brings them back beside the live caches. Both moves keep
+    /// what each run held, count a run two entries share once, and keep it
+    /// shared: a second copy of a shared run would grow the card. A move a
+    /// request interrupts swaps nothing; a bring-back without room leaves the
+    /// entries parked; an entry its own save put in host RAM stays there.
+    #[test]
+    fn a_parked_saved_prompt_comes_back_holding_what_it_held_with_shared_runs_shared() {
+        let dev = Device::Cpu;
+        let pair = |from: f32| {
+            let k = Tensor::arange(from, from + 16.0, &dev)
+                .unwrap()
+                .reshape((1usize, 2, 2, 4))
+                .unwrap();
+            let v = (&k + 1000.0).unwrap();
+            (k, v)
+        };
+        let shared = Arc::new(SnapshotSegment {
+            layers: vec![Some(pair(0.0))],
+            end: 2,
+        });
+        let own = Arc::new(SnapshotSegment {
+            layers: vec![Some(pair(100.0))],
+            end: 4,
+        });
+        let snap = |segments: Vec<Arc<SnapshotSegment>>, n: usize| {
+            Arc::new(KvSnapshot {
+                token_count: n,
+                segments,
+                dim: 2,
+                max_seq_len: 4096,
+                restore_to: Vec::new(),
+                held_from: Vec::new(),
+                serves_from: 0,
+                ssm: Vec::new(),
+            })
+        };
+        let entry = |tokens: Vec<u32>, snapshot: Arc<KvSnapshot>| Entry {
+            tokens,
+            chain: Vec::new(),
+            chain_block: 0,
+            snapshot,
+            last_hit: AtomicU64::new(0),
+            kept_here: false,
+            parked: false,
+        };
+        let pc = PrefixCache::new(true, 8, 4, 2, 8192, 0);
+        pc.inner.write().unwrap().per_model.insert(
+            "m".into(),
+            vec![
+                entry(vec![1, 2], snap(vec![shared.clone()], 2)),
+                entry(vec![1, 2, 3, 4], snap(vec![shared.clone(), own.clone()], 4)),
+            ],
+        );
+        let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+
+        let check = |pc: &PrefixCache, home: SnapshotHome, restore_to: Vec<Option<Device>>| {
+            let inner = pc.inner.read().unwrap();
+            let bucket = &inner.per_model["m"];
+            let (a, b) = (&bucket[0].snapshot, &bucket[1].snapshot);
+            assert!(
+                Arc::ptr_eq(&a.segments[0], &b.segments[0]),
+                "the shared run stays shared"
+            );
+            for s in [a, b] {
+                assert_eq!(s.home(), home);
+                assert_eq!(s.restore_to.len(), restore_to.len());
+            }
+            for (new, old) in [(&b.segments[0], &shared), (&b.segments[1], &own)] {
+                let (nk, nv) = new.layers[0].as_ref().unwrap();
+                let (ok, ov) = old.layers[0].as_ref().unwrap();
+                assert_eq!((flat(nk), flat(nv)), (flat(ok), flat(ov)));
+                assert_eq!(new.end, old.end);
+            }
+        };
+        // Two distinct runs, each a K and a V of 16 f32.
+        let runs = 2 * 2 * 16 * 4;
+        let always = || true;
+        // A request arriving after the first run: nothing is swapped, so the
+        // shared run is not parked for one entry and kept on the card for
+        // the other (two copies once brought back).
+        let calls = std::cell::Cell::new(0);
+        let once = || {
+            calls.set(calls.get() + 1);
+            calls.get() <= 1
+        };
+        assert_eq!(
+            pc.park_copies_where(|_| true, &Device::Cpu, &once).unwrap(),
+            0
+        );
+        check(&pc, SnapshotHome::BesideLive, Vec::new());
+        assert!(!pc.holds_parked());
+
+        assert_eq!(
+            pc.park_copies_where(|_| true, &Device::Cpu, &always)
+                .unwrap(),
+            runs
+        );
+        check(&pc, SnapshotHome::HostRam, vec![Some(Device::Cpu)]);
+        assert!(pc.holds_parked());
+        // Nothing parked a second time.
+        assert_eq!(
+            pc.park_copies_where(|_| true, &Device::Cpu, &always)
+                .unwrap(),
+            0
+        );
+        // No room above the margin for both runs: both stay parked, valid.
+        let short = pc.bring_back_parked_copies(runs - 1, &always).unwrap();
+        assert_eq!(
+            short,
+            BroughtBack {
+                moved: 0,
+                left: runs
+            }
+        );
+        check(&pc, SnapshotHome::HostRam, vec![Some(Device::Cpu)]);
+        // Interrupted part way: nothing swapped, both still parked together.
+        calls.set(0);
+        let cut = pc.bring_back_parked_copies(runs, &once).unwrap();
+        assert_eq!(
+            cut,
+            BroughtBack {
+                moved: 0,
+                left: runs
+            }
+        );
+        check(&pc, SnapshotHome::HostRam, vec![Some(Device::Cpu)]);
+        // Asked again with room: back, the shared run once.
+        let back = pc.bring_back_parked_copies(runs, &always).unwrap();
+        assert_eq!(
+            back,
+            BroughtBack {
+                moved: runs,
+                left: 0
+            }
+        );
+        check(&pc, SnapshotHome::BesideLive, Vec::new());
+        assert!(!pc.holds_parked());
+        // An entry its save put in host RAM is never brought to the card.
+        pc.park_copies_where(|_| true, &Device::Cpu, &always)
+            .unwrap();
+        for e in pc.inner.write().unwrap().per_model.values_mut().flatten() {
+            e.parked = false;
+        }
+        let none = pc.bring_back_parked_copies(u64::MAX, &always).unwrap();
+        assert_eq!(none, BroughtBack::default());
+        check(&pc, SnapshotHome::HostRam, vec![Some(Device::Cpu)]);
+    }
+
+    /// #367 (d) on a card: a saved prompt parked off the card is a valid
+    /// host-RAM snapshot (its card in `restore_to`), and brought back inside
+    /// the long-lived scope it lands in the cache pool — the copy to the card
+    /// honours the scope — holding what it held, bit for bit. ⚠ Gated:
+    /// `cargo test --release --features cuda --lib parked_off_the_card`, and
+    /// look for the SKIPPED line before believing a pass.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_saved_prompt_parked_off_the_card_comes_back_to_the_cache_pool_holding_what_it_held() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let card = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED parked_off_the_card: no CUDA device ({e})");
+                return;
+            }
+        };
+        crate::inference::cuda_pool::give_caches_their_own_pool(&card);
+        if !crate::inference::cuda_pool::caches_have_their_own_pool(&card) {
+            eprintln!(
+                "SKIPPED parked_off_the_card: no second pool (no memory pools, or switched off)"
+            );
+            return;
+        }
+        let cache_used = || {
+            card.synchronize().unwrap();
+            crate::inference::cuda_pool::pools(&card)
+                .and_then(|p| p.cache)
+                .map_or(0, |c| c.used)
+        };
+        let half = |seed: f32| {
+            Tensor::randn(seed, 1.0, (1usize, 8, 512, 128), &card)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap()
+        };
+        let bits = |t: &Tensor| {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<half::f16>()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let (k, v) = (half(0.0), half(5.0));
+        let (k_bits, v_bits) = (bits(&k), bits(&v));
+        let pc = PrefixCache::new(true, 8, 4, 2, 8192, 0);
+        pc.inner.write().unwrap().per_model.insert(
+            "m".into(),
+            vec![Entry {
+                tokens: (0..512).collect(),
+                chain: Vec::new(),
+                chain_block: 0,
+                snapshot: Arc::new(KvSnapshot {
+                    token_count: 512,
+                    segments: vec![Arc::new(SnapshotSegment {
+                        layers: vec![Some((k, v))],
+                        end: 512,
+                    })],
+                    dim: 2,
+                    max_seq_len: 4096,
+                    restore_to: Vec::new(),
+                    held_from: Vec::new(),
+                    serves_from: 0,
+                    ssm: Vec::new(),
+                }),
+                last_hit: AtomicU64::new(0),
+                kept_here: false,
+                parked: false,
+            }],
+        );
+        let bytes = 2 * 8 * 512 * 128 * 2;
+        let held = |pc: &PrefixCache| {
+            let inner = pc.inner.read().unwrap();
+            let s = inner.per_model["m"][0].snapshot.clone();
+            let (k, v) = s.segments[0].layers[0].clone().unwrap();
+            (s.home(), s.restore_to.clone(), k, v)
+        };
+
+        assert_eq!(pc.park_card_copies_on_host(&|| true).unwrap(), bytes);
+        let (home, restore_to, k, v) = held(&pc);
+        assert_eq!(home, SnapshotHome::HostRam);
+        assert!(restore_to[0].as_ref().is_some_and(|d| d.same_device(&card)));
+        assert!(k.device().is_cpu() && v.device().is_cpu());
+        assert_eq!((bits(&k), bits(&v)), (k_bits.clone(), v_bits.clone()));
+
+        let before = cache_used();
+        let back = candle_core::long_lived::allocating_long_lived(|| {
+            pc.bring_back_parked_copies(u64::MAX, &|| true)
+        })
+        .unwrap();
+        assert_eq!(
+            back,
+            BroughtBack {
+                moved: bytes,
+                left: 0
+            }
+        );
+        let (home, restore_to, k, v) = held(&pc);
+        assert_eq!(home, SnapshotHome::BesideLive);
+        assert!(restore_to.is_empty());
+        assert!(k.device().same_device(&card) && v.device().same_device(&card));
+        assert_eq!((bits(&k), bits(&v)), (k_bits, v_bits));
+        assert!(
+            cache_used() >= before + bytes,
+            "brought back into the cache pool ({} bytes in use there, {before} before)",
+            cache_used()
+        );
+        assert!(!pc.holds_parked());
     }
 }

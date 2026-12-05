@@ -195,13 +195,36 @@ impl SeqCache {
         self.current_seq_len = self.current_seq_len.min(len).max(self.start);
     }
 
+    /// The idle compaction's one step (#367 (d), [`KvCacheStore::compact_card_caches`]):
+    /// this buffer re-made in a fresh allocation — from whichever card pool the
+    /// caller's scope names — its contents copied over and the old one let go.
+    /// Positions, capacity and dtype are unchanged. Returns the bytes re-made.
+    fn remake(&mut self) -> candle_core::Result<u64> {
+        let Some(ad) = self.all_data.as_mut() else {
+            return Ok(0);
+        };
+        let made = Tensor::zeros(ad.dims(), ad.dtype(), ad.device())?;
+        super::kv_write::write_into(&made, ad, self.dim, 0)?;
+        *ad = made;
+        Ok((ad.elem_count() * ad.dtype().size_in_bytes()) as u64)
+    }
+
+    fn on_card(&self) -> bool {
+        self.all_data.as_ref().is_some_and(|t| t.device().is_cuda())
+    }
+
     pub(crate) fn append(&mut self, src: &Tensor) -> candle_core::Result<()> {
         let seq_len = src.dim(self.dim)?;
         let dtype = self.dtype().unwrap_or(src.dtype());
+        // The buffer lives as long as the conversation: on a card it comes
+        // from the caches' own pool, never between a forward's temporaries
+        // (#367 (d), `cuda_pool::give_caches_their_own_pool`).
         if self.all_data.is_none() {
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.max_seq_len;
-            self.all_data = Some(Tensor::zeros(shape, dtype, src.device())?);
+            self.all_data = Some(candle_core::long_lived::allocating_long_lived(|| {
+                Tensor::zeros(shape, dtype, src.device())
+            })?);
         }
         let ad = self
             .all_data
@@ -226,8 +249,10 @@ impl SeqCache {
             let step = growth_step(self.keep, self.grow_by, self.max_seq_len, needed);
             let mut shape = src.dims().to_vec();
             shape[self.dim] = step;
-            let next_ad = Tensor::zeros(shape, dtype, src.device())?;
-            *ad = Tensor::cat(&[&*ad, &next_ad], self.dim)?;
+            *ad = candle_core::long_lived::allocating_long_lived(|| {
+                let next_ad = Tensor::zeros(shape, dtype, src.device())?;
+                Tensor::cat(&[&*ad, &next_ad], self.dim)
+            })?;
             self.max_seq_len += step;
             KV_GROWTH_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -472,6 +497,17 @@ impl KvPair {
         })
     }
 
+    /// See [`SeqCache::remake`]; only buffers on a card.
+    fn remake_on_card(&mut self) -> candle_core::Result<u64> {
+        let mut bytes = 0;
+        for cache in [&mut self.k, &mut self.v] {
+            if cache.on_card() {
+                bytes += cache.remake()?;
+            }
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn k_cache(&self) -> &SeqCache {
         &self.k
     }
@@ -652,6 +688,15 @@ impl LayerKv {
         })
     }
 
+    /// See [`SeqCache::remake`]: the cache and its mirror, where on a card.
+    fn remake_on_card(&mut self) -> candle_core::Result<u64> {
+        let mut bytes = self.main.remake_on_card()?;
+        if let Some(shadow) = self.shadow.as_mut() {
+            bytes += shadow.remake_on_card()?;
+        }
+        Ok(bytes)
+    }
+
     /// Let a sliding-window layer's cache keep only what its queries can
     /// still read ([`positions_kept_for_window`], FUTURE_WORK #281), or every
     /// position (`None`). Asked by every forward (`layers::append_to_cache`),
@@ -812,7 +857,9 @@ impl LayerKv {
         storage: KvStorage,
         device: &Device,
     ) -> candle_core::Result<()> {
-        match storage {
+        // The history it moves is the cache's own, so it comes from the cache
+        // pool as a fresh one does (#367 (d); review, 2026-12-05).
+        candle_core::long_lived::allocating_long_lived(|| match storage {
             KvStorage::F16 => {
                 self.mirrorable = false;
                 self.shadow = None;
@@ -824,7 +871,7 @@ impl LayerKv {
                 self.convert_main(DType::F32, device)
             }
             KvStorage::F32Mirrored => self.convert_main(DType::F32, device),
-        }
+        })
     }
 
     /// Hold `dtype` on `device` from now on, converting — and moving — the
@@ -1471,6 +1518,25 @@ pub enum KvHome {
     Host,
 }
 
+/// What one idle packing moved (#367 (d), `KvCacheStore::compact_card_caches`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Packed {
+    /// Bytes of conversation caches held on the card.
+    pub caches_held: u64,
+    /// Cache bytes re-made out of the long-lived pool, and back into it — 0
+    /// both where the card lacked the room to move them.
+    pub caches_out: u64,
+    pub caches_back: u64,
+    /// Saved-prompt bytes parked in host RAM, brought back to the card, and
+    /// left in host RAM — no room above the card's margin, or a request came
+    /// first; asked again at the next idle.
+    pub saved_out: u64,
+    pub saved_back: u64,
+    pub saved_left: u64,
+    /// A request came while it ran, and the packing stopped where it was.
+    pub stopped: bool,
+}
+
 impl KvHome {
     /// Where a cache allocated on `device` lives.
     pub(crate) fn of(device: &candle_core::Device) -> Self {
@@ -1846,6 +1912,126 @@ impl KvCacheStore {
             prompt_pass_hold: PROMPT_PASS_HOLD,
             flow_room_lease: std::sync::Mutex::new([None, None]),
         }
+    }
+
+    /// Packs every conversation cache held on a card back together while the
+    /// worker is idle (#367 (d)). Each layer's K and V regrow one after another,
+    /// each new buffer made while its old one still lives, so a regrown cache
+    /// ends up spread over the long-lived pool's 32 MB chunks beside holes
+    /// nothing else can use: a memory trace held 21.7 MB of buffers in 128 MB.
+    /// Every card buffer is first re-made OUTSIDE the long-lived scope (in the
+    /// forward pool), which leaves the chunks the caches held empty; `between`
+    /// then trims and answers the card's room above its margin, and the
+    /// buffers are re-made inside the scope, packed. The contents never leave
+    /// the card and a failure leaves each cache whole, wherever it is.
+    ///
+    /// Prior art: llama.cpp no longer moves its cache at all (`defrag_thold`
+    /// is DEPRECATED, `~/llama.cpp-ref` 2026-09): it is ONE buffer made at
+    /// load whose free cells take any position, so a hole is never stranded —
+    /// the lasting fix here too (FUTURE_WORK #367 (d), "the buffers that GROW
+    /// must stop moving"); this packing is what holds until then. PyTorch's
+    /// caching allocator never moves a tensor and lives with the
+    /// fragmentation. Redis's active defrag moves live values at runtime, as
+    /// this does, and is the model for when it runs: only past a waste
+    /// threshold (the caller asks `cuda_pool::worth_packing`), in steps that
+    /// yield. A conversation's cache is ours to move between forwards: a
+    /// growth step moves it already, and decode graphs take the new addresses
+    /// on their next update.
+    ///
+    /// Every store the worker holds is passed at once — its own and each
+    /// attached sibling drafter's, whose kept conversation is what a whole
+    /// model's card holds between replies (#541 (f)) — and the worker's saved
+    /// prompts where they are kept on the card (native Linux's default, #257):
+    /// copied one turn at a time (#367 (e)), they spread over the chunks the
+    /// same way, and on one computer they were what kept growing. One trim
+    /// serves all.
+    ///
+    /// The saved prompts go out by way of host RAM, a form they are valid in
+    /// (`PrefixCache::park_card_copies_on_host`), so the largest holder needs
+    /// no free card memory to move, and come back only into the room
+    /// `between` answers; the caches go out card to card, and only where
+    /// `card_room` (the card's free memory, the pools' idle bytes counted)
+    /// holds twice them — otherwise they stay where they are.
+    ///
+    /// `keep_going` is asked between conversations and between saved-prompt
+    /// runs: once a request has come the packing stops where it is — caches
+    /// that went out come straight back into the cache pool (tens of ms),
+    /// every entry is whole wherever it stands, and what is still parked goes
+    /// back at the next idle (`PrefixCache::bring_back_parked_copies`).
+    /// Idle time measured 92-349 ms for 36-156 MB of saved prompts
+    /// (2026-12-04), which a request arriving would otherwise wait out.
+    pub(crate) fn compact_card_caches(
+        stores: &[&KvCacheStore],
+        saved: &super::prefix_cache::PrefixCache,
+        card_room: u64,
+        keep_going: &dyn Fn() -> bool,
+        between: impl FnOnce() -> u64,
+    ) -> candle_core::Result<Packed> {
+        let caches_held: u64 = stores
+            .iter()
+            .map(|s| s.occupancy().allocated_in(KvHome::Card))
+            .sum();
+        let caches_move = caches_held > 0 && caches_held.saturating_mul(2) <= card_room;
+        let remake_caches = |keep_going: &dyn Fn() -> bool| -> candle_core::Result<u64> {
+            let mut bytes = 0;
+            for store in stores {
+                bytes += store.remake_card_buffers(keep_going)?;
+            }
+            Ok(bytes)
+        };
+        let mut packed = Packed {
+            caches_held,
+            ..Packed::default()
+        };
+        packed.caches_out = if caches_move {
+            remake_caches(keep_going)?
+        } else {
+            0
+        };
+        if keep_going() {
+            packed.saved_out = saved.park_card_copies_on_host(keep_going)?;
+        }
+        let goes_on =
+            keep_going() && (packed.caches_out > 0 || packed.saved_out > 0 || saved.holds_parked());
+        if packed.caches_out == 0 && !goes_on {
+            packed.stopped = !keep_going();
+            return Ok(packed);
+        }
+        // The trim between the halves only where the pass goes on; with a
+        // request waiting the caches go straight back.
+        let room = if goes_on { between() } else { 0 };
+        candle_core::long_lived::allocating_long_lived(|| -> candle_core::Result<()> {
+            // Back in every case, a request waiting or not: a cache left in
+            // the forward pool sits among a forward's scratch again — what
+            // this exists to end — and nothing would move it back before its
+            // next growth (review, 2026-12-05). Card to card, tens of ms.
+            if packed.caches_out > 0 {
+                packed.caches_back = remake_caches(&|| true)?;
+            }
+            if goes_on {
+                let back = saved.bring_back_parked_copies(room, keep_going)?;
+                packed.saved_back = back.moved;
+                packed.saved_left = back.left;
+            }
+            Ok(())
+        })?;
+        packed.stopped = !keep_going();
+        Ok(packed)
+    }
+
+    /// Every card-held cache buffer re-made where the caller's scope
+    /// allocates, a conversation at a time while `keep_going` says so.
+    fn remake_card_buffers(&self, keep_going: &dyn Fn() -> bool) -> candle_core::Result<u64> {
+        let mut bytes = 0;
+        for mut entry in self.caches.iter_mut() {
+            if !keep_going() {
+                break;
+            }
+            for layer in entry.value_mut().layers.iter_mut().flatten() {
+                bytes += layer.remake_on_card()?;
+            }
+        }
+        Ok(bytes)
     }
 
     /// The budget a flowing level whose forward newly holds nothing but
@@ -2866,6 +3052,153 @@ fn conversation_has_ended(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The idle compaction's step (#367 (d)) re-makes a cache's buffer with the
+    /// same positions, capacity and contents, in a NEW allocation, and the cache
+    /// goes on taking positions after it.
+    #[test]
+    fn a_remade_cache_holds_what_it_held_in_a_new_buffer_and_keeps_growing() {
+        let dev = Device::Cpu;
+        let mut cache = SeqCache::with_capacity(2, 4, 4);
+        let first = Tensor::arange(0f32, 12., &dev)
+            .unwrap()
+            .reshape((1, 2, 3, 2))
+            .unwrap();
+        cache.append(&first).unwrap();
+        let held = cache
+            .current_data()
+            .unwrap()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let old = cache.all_data.clone().unwrap();
+        let bytes = cache.remake().unwrap();
+        assert_eq!(
+            bytes,
+            (2 * 4 * 2 * 4) as u64, // heads × capacity × width × 4 bytes
+            "the whole buffer, capacity included"
+        );
+        let at = |t: &Tensor| match &*t.storage_and_layout().0 {
+            candle_core::Storage::Cpu(s) => s.as_slice::<f32>().unwrap().as_ptr() as usize,
+            _ => unreachable!("a processor test"),
+        };
+        assert_ne!(
+            at(&old),
+            at(cache.all_data.as_ref().unwrap()),
+            "a new allocation, so the old one can be let go"
+        );
+        assert_eq!(cache.current_seq_len, 3);
+        assert_eq!(cache.max_seq_len, 4);
+        let now = cache
+            .current_data()
+            .unwrap()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(now, held, "the same contents");
+        let more = Tensor::full(9f32, (1, 2, 3, 2), &dev).unwrap();
+        cache.append(&more).unwrap();
+        assert_eq!(
+            cache.current_seq_len, 6,
+            "it grows past its old capacity as before"
+        );
+        let row = cache
+            .current_data()
+            .unwrap()
+            .unwrap()
+            .narrow(2, 0, 3)
+            .unwrap();
+        assert_eq!(
+            row.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            held,
+            "and keeps what it held"
+        );
+    }
+
+    /// #367 (d) on a card: the idle packing's two moves — out of the cache
+    /// pool, then back in inside the long-lived scope — keep the contents bit
+    /// for bit, and the second really lands in the cache pool (its in-use
+    /// figure grows by the buffer). ⚠ Gated, so no default build runs it:
+    /// `cargo test --release --features cuda --lib remade_on_the_card`, and look
+    /// for the SKIPPED line before believing a pass.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_cache_remade_on_the_card_holds_what_it_held_and_comes_back_to_the_cache_pool() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let card = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED remade_on_the_card: no CUDA device ({e})");
+                return;
+            }
+        };
+        crate::inference::cuda_pool::give_caches_their_own_pool(&card);
+        if !crate::inference::cuda_pool::caches_have_their_own_pool(&card) {
+            eprintln!(
+                "SKIPPED remade_on_the_card: no second pool (no memory pools, or switched off)"
+            );
+            return;
+        }
+        let cache_used = || {
+            card.synchronize().unwrap();
+            crate::inference::cuda_pool::pools(&card)
+                .and_then(|p| p.cache)
+                .map_or(0, |c| c.used)
+        };
+        // 8 heads × 1,024 positions × 128 wide in f16: a 2 MB buffer.
+        let mut cache = SeqCache::with_capacity(2, 1024, 256);
+        let first = Tensor::randn(0f32, 1.0, (1usize, 8, 700, 128), &card)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let before_any = cache_used();
+        cache.append(&first).unwrap();
+        let held_bytes = cache_used() - before_any;
+        let bits = |c: &SeqCache| {
+            c.current_data()
+                .unwrap()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<half::f16>()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let held = bits(&cache);
+        let bytes = (8 * 1024 * 128 * 2) as u64;
+        assert!(
+            held_bytes >= bytes,
+            "the first buffer comes from the cache pool ({held_bytes} bytes in use there)"
+        );
+        // Out: re-made where a plain forward allocates.
+        assert_eq!(cache.remake().unwrap(), bytes);
+        assert_eq!(bits(&cache), held, "the same contents once moved out");
+        let out = cache_used();
+        // A cached layout (64 bytes) the copy made lands in the cache pool
+        // too, as the device's layouts always do — never the buffer.
+        assert!(
+            out + bytes <= before_any + held_bytes + 4096,
+            "the cache pool let the buffer go ({out} in use)"
+        );
+        // Back: inside the scope, into the cache pool.
+        let back = candle_core::long_lived::allocating_long_lived(|| cache.remake()).unwrap();
+        assert_eq!(back, bytes);
+        assert_eq!(bits(&cache), held, "the same contents once brought back");
+        assert!(
+            cache_used() >= out + bytes,
+            "the buffer is in the cache pool again"
+        );
+        // And it goes on taking positions.
+        let more = Tensor::ones((1usize, 8, 10, 128), DType::F16, &card).unwrap();
+        cache.append(&more).unwrap();
+        assert_eq!(cache.current_seq_len, 710);
+    }
 
     /// A flowing level reuses the budget a level of no smaller a claim read
     /// within the lease, per memory — and reads again for a larger claim (the

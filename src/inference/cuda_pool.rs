@@ -85,6 +85,196 @@ impl PoolUsage {
     }
 }
 
+/// Which of a card's memory pools (FUTURE_WORK #367 (d)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolKind {
+    /// The device's own pool: the weights and every forward's scratch.
+    Forward,
+    /// The pool long-lived buffers made inside a forward come from — a
+    /// conversation's cache, a decode graph's boundary pair, a cached layout
+    /// — where the card was given one ([`give_caches_their_own_pool`]).
+    Cache,
+}
+
+/// A card's pools, read together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CardPools {
+    pub(crate) forward: PoolUsage,
+    /// `None` where the long-lived buffers share the forward pool.
+    pub(crate) cache: Option<PoolUsage>,
+}
+
+impl CardPools {
+    /// Both pools as one: what this process holds of the card, and what its
+    /// live buffers occupy.
+    pub(crate) fn total(self) -> PoolUsage {
+        let cache = self.cache.unwrap_or(PoolUsage {
+            reserved: 0,
+            used: 0,
+        });
+        PoolUsage {
+            reserved: self.forward.reserved.saturating_add(cache.reserved),
+            used: self.forward.used.saturating_add(cache.used),
+        }
+    }
+
+    /// What this process can allocate without the driver finding it more
+    /// memory — each pool's idle memory counts for the other: a fresh
+    /// allocation "can make CUDA free unused memory from any pool on the
+    /// device in the same process" (NVIDIA, "Using the CUDA Stream-Ordered
+    /// Memory Allocator", part 1).
+    pub(crate) fn reusable(self) -> u64 {
+        self.total().reusable()
+    }
+
+    /// The figures of `kind`'s pool (`None`: the card has no such pool).
+    pub(crate) fn of(self, kind: PoolKind) -> Option<PoolUsage> {
+        match kind {
+            PoolKind::Forward => Some(self.forward),
+            PoolKind::Cache => self.cache,
+        }
+    }
+}
+
+/// Whether long-lived card buffers come from a pool of their own (on unless
+/// `SWARMLLM_CUDA_CACHE_POOL=0`, the A/B inside one binary).
+#[cfg(feature = "candle-cuda")]
+fn cache_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| keep_enabled_for(std::env::var("SWARMLLM_CUDA_CACHE_POOL").ok().as_deref()))
+}
+
+/// Give `device` the second memory pool that buffers made inside a forward
+/// but outliving it are allocated from (FUTURE_WORK #367 (d)), keeping what it
+/// frees as the device's own pool does ([`keep_freed_memory`]; all of it
+/// unless `SWARMLLM_CUDA_POOL_KEEP=0`). Called beside it by the split loader's
+/// device choice, the one place a worker picks the card. A no-op on the
+/// processor, on a card without memory pools and under
+/// `SWARMLLM_CUDA_CACHE_POOL=0`.
+///
+/// **Why.** A conversation's cache grows INSIDE a forward, one buffer per
+/// layer between the forward's temporaries (`SeqCache::append`); a decode
+/// graph's boundary pair and the device's cached layouts are made there too.
+/// Out of one pool, each such buffer pins the 32 MB chunk it landed in, and
+/// the temporaries freed around it are pieces the pool can neither hand back —
+/// `cuMemPoolTrimTo` "cannot release OS allocations that back outstanding
+/// asynchronous allocations" — nor fit a forward into: measured, the memory a
+/// full trim could not give back grew with the conversation, 63 → 121 MB, and
+/// with these buffers in a pool of their own stayed at 47 MB (2026-12-04,
+/// `~/swarmllm-gate/deep/cg/stuck367_1204/`). vLLM keeps its cache in a pool of
+/// its own the same way (`CuMemAllocator.use_memory_pool`); llama.cpp
+/// allocates its cache as a buffer of its own and reserves the graph's
+/// scratch once (`ggml_gallocr_reserve`).
+pub(crate) fn give_caches_their_own_pool(device: &Device) {
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        if !cache_pool_enabled() {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                tracing::info!(
+                    "DIAG: card caches share the forwards' memory pool (SWARMLLM_CUDA_CACHE_POOL=0)"
+                )
+            });
+            return;
+        }
+        let keep = if keep_enabled() { u64::MAX } else { 0 };
+        match dev.give_long_lived_pool(keep) {
+            Ok(true) => tracing::info!(
+                "DIAG: card caches have a memory pool of their own — each forward's scratch \
+                 is freed whole into the device's pool (#367 (d))"
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                "card memory: could not give the caches a pool of their own — they share \
+                 the forwards' pool, as before"
+            ),
+        }
+    }
+    let _ = device;
+}
+
+/// Whether an idle worker packs its card caches back together after it trims
+/// (`KvCacheStore::compact_card_caches`): only where they have a pool of their
+/// own, on unless `SWARMLLM_CUDA_CACHE_COMPACT=0` (the A/B inside one binary).
+pub(crate) fn compacts_caches_at_idle(device: &Device) -> bool {
+    caches_have_their_own_pool(device) && compact_setting() != Some(false)
+}
+
+/// `SWARMLLM_CUDA_CACHE_COMPACT`, read once: `Some(false)` off, `Some(true)`
+/// under `=always` (every idle, whatever [`worth_packing`] says — the arm a
+/// rig measures the packing itself with), `None` the default.
+fn compact_setting() -> Option<bool> {
+    static SETTING: OnceLock<Option<bool>> = OnceLock::new();
+    *SETTING.get_or_init(
+        || match std::env::var("SWARMLLM_CUDA_CACHE_COMPACT").ok().as_deref() {
+            Some("always") => Some(true),
+            v if !keep_enabled_for(v) => Some(false),
+            _ => None,
+        },
+    )
+}
+
+/// The least memory the cache pool must hold that a full trim could not give
+/// back before the idle packing runs: two of the pool's 32 MB chunks, so a
+/// packing can always free at least one (#367 (d)).
+pub(crate) const PACK_STUCK_MIN_BYTES: u64 = 64 << 20;
+
+/// The least share of what a pass would copy (the card-held caches and the
+/// card-kept saved prompts) that must be stuck — below it the packing copies
+/// much to free little, and a request arriving waits behind the copy. Redis's
+/// active defrag starts at the same 10% (`active-defrag-threshold-lower`),
+/// beside a floor in bytes (`active-defrag-ignore-bytes`, here
+/// [`PACK_STUCK_MIN_BYTES`]). Measured against what moves, never against the
+/// pool: the pool holds the weights too, which never move.
+pub(crate) const PACK_STUCK_MIN_PCT: u64 = 10;
+
+/// One of the cache pool's chunks — what a packing must be able to free to
+/// be worth running again (`left_by_the_last` in [`worth_packing`]).
+pub(crate) const POOL_CHUNK_BYTES: u64 = 32 << 20;
+
+/// Whether the cache pool, read right after a full trim, holds enough memory
+/// it could not give back for the idle packing to be worth its time: at least
+/// [`PACK_STUCK_MIN_BYTES`] and [`PACK_STUCK_MIN_PCT`] of `moves` (what the
+/// pass would copy), and
+/// a chunk more than the last packing left (`left_by_the_last`, 0 before the
+/// first). Packed, the stuck memory falls under one chunk, so it runs again
+/// only once the caches' regrowth has spread them out again; where buffers
+/// that never move hold more than that (a decode graph's boundary pairs, the
+/// cached layouts), the third condition keeps it from moving everything at
+/// every pause for nothing. `SWARMLLM_CUDA_CACHE_COMPACT=always` packs
+/// whenever anything is stuck.
+pub(crate) fn worth_packing(cache: PoolUsage, left_by_the_last: u64, moves: u64) -> bool {
+    worth_packing_with(
+        cache,
+        left_by_the_last,
+        moves,
+        compact_setting() == Some(true),
+    )
+}
+
+fn worth_packing_with(cache: PoolUsage, left_by_the_last: u64, moves: u64, always: bool) -> bool {
+    let stuck = cache.reusable();
+    if always {
+        return stuck > 0;
+    }
+    stuck >= PACK_STUCK_MIN_BYTES
+        && stuck.saturating_mul(100) >= moves.saturating_mul(PACK_STUCK_MIN_PCT)
+        && stuck >= left_by_the_last.saturating_add(POOL_CHUNK_BYTES)
+}
+
+/// Whether `device`'s long-lived buffers come from a pool of their own — a
+/// forward's take on the device's pool then holds none of them. No driver
+/// call, so it is safe beside a capture.
+pub(crate) fn caches_have_their_own_pool(device: &Device) -> bool {
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        return dev.long_lived_pool().is_some();
+    }
+    let _ = device;
+    false
+}
+
 /// Whether the pool keeps what it frees (on unless `SWARMLLM_CUDA_POOL_KEEP=0`).
 pub(crate) fn keep_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -137,12 +327,23 @@ pub(crate) fn keep_freed_memory(device: &Device) {
     let _ = device;
 }
 
-/// The pool's figures for `device`, or `None` on the processor, on a card
-/// without memory pools, or when the driver will not say.
+/// The figures of `device`'s own pool — the forwards', [`PoolKind::Forward`]
+/// — or `None` on the processor, on a card without memory pools, or when the
+/// driver will not say. Both pools: [`pools`].
 pub(crate) fn usage(device: &Device) -> Option<PoolUsage> {
     #[cfg(feature = "candle-cuda")]
     if let Device::Cuda(dev) = device {
         return cuda::usage(dev).ok().flatten();
+    }
+    let _ = device;
+    None
+}
+
+/// Every pool of `device`, read together — `None` where [`usage`] is.
+pub(crate) fn pools(device: &Device) -> Option<CardPools> {
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        return cuda::pools(dev).ok().flatten();
     }
     let _ = device;
     None
@@ -176,15 +377,25 @@ pub(crate) fn peak_use(device: &Device) -> Option<u64> {
 /// Bytes this process may allocate on `device` from memory its pool already
 /// holds — added to `cuMemGetInfo`'s free figure wherever this process asks
 /// "how much room do I have". Zero when unknown: conservative, never larger
-/// than the truth.
+/// than the truth. Every pool's ([`CardPools::reusable`]).
 pub(crate) fn reusable_bytes(device: &Device) -> u64 {
-    usage(device).map_or(0, PoolUsage::reusable)
+    pools(device).map_or(0, CardPools::reusable)
 }
 
-/// Make `device`'s pool hold one free block of `bytes` — one growth at most,
-/// none when it already holds one — so the forward that follows allocates from
-/// memory the pool has. Called before a prompt forward that sends RAM-held
-/// weights to the card (`SplitModel::begin_prompt_measure`, FUTURE_WORK #292).
+/// [`reusable_bytes`] of one pool: what an allocation there finds without
+/// growing it. 0 for a pool `device` does not have.
+pub(crate) fn reusable_in(device: &Device, kind: PoolKind) -> u64 {
+    pools(device)
+        .and_then(|p| p.of(kind))
+        .map_or(0, PoolUsage::reusable)
+}
+
+/// Make `kind`'s pool on `device` hold one free block of `bytes` — one growth
+/// at most, none when it already holds one — so the forward that follows
+/// allocates from memory the pool has. Called before a prompt forward that
+/// sends RAM-held weights to the card (`SplitModel::begin_prompt_measure`,
+/// FUTURE_WORK #292): the forward pool for its scratch, the cache pool for the
+/// cache it adds.
 ///
 /// **Why.** Under WSL2, once a process has sent pageable copies to the card,
 /// growing the pool stalls the calling thread for 0.2-9 s at a time, the card
@@ -200,9 +411,9 @@ pub(crate) fn reusable_bytes(device: &Device) -> u64 {
 /// RMM's pool takes its initial size up front. The pool keeps the block
 /// ([`keep_freed_memory`]) and counts it as this process's room
 /// ([`reusable_bytes`]), so no budget reading moves. Returns how long it took,
-/// `None` when nothing was done: the processor, no pool, a capture under way,
-/// `SWARMLLM_PROMPT_POOL_PRIME=0` (the A/B), or the driver refused.
-pub(crate) fn prime(device: &Device, bytes: u64) -> Option<Duration> {
+/// `None` when nothing was done: the processor, no such pool, a capture under
+/// way, `SWARMLLM_PROMPT_POOL_PRIME=0` (the A/B), or the driver refused.
+pub(crate) fn prime(device: &Device, kind: PoolKind, bytes: u64) -> Option<Duration> {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("SWARMLLM_PROMPT_POOL_PRIME").as_deref() != Ok("0"));
     if !on || bytes == 0 {
@@ -211,23 +422,23 @@ pub(crate) fn prime(device: &Device, bytes: u64) -> Option<Duration> {
     #[cfg(feature = "candle-cuda")]
     if let Device::Cuda(dev) = device {
         let started = Instant::now();
-        return match cuda::prime(dev, bytes as usize) {
+        return match cuda::prime(dev, kind, bytes as usize) {
             Ok(true) => Some(started.elapsed()),
             Ok(false) => None,
             Err(e) => {
-                tracing::debug!(error = %e, bytes, "card pool: could not be primed");
+                tracing::debug!(error = %e, bytes, pool = ?kind, "card pool: could not be primed");
                 None
             }
         };
     }
-    let _ = device;
+    let _ = (device, kind);
     None
 }
 
-/// Hand what the pool holds unused back to the driver, after synchronizing so
-/// buffers freed on the stream count as unused. Returns the figures before
+/// Hand what every pool holds unused back to the driver, after synchronizing
+/// so buffers freed on the stream count as unused. Returns the figures before
 /// and after, or `None` where there is nothing to trim or it could not be read.
-pub(crate) fn trim(device: &Device) -> Option<(PoolUsage, PoolUsage)> {
+pub(crate) fn trim(device: &Device) -> Option<(CardPools, CardPools)> {
     #[cfg(feature = "candle-cuda")]
     if let Device::Cuda(dev) = device {
         return cuda::trim(dev).ok().flatten();
@@ -287,41 +498,87 @@ pub(crate) fn bytes_to_keep_for_margin(
 /// worth, so the memory the pool reuses turn after turn stays with it (#146).
 /// `cuMemPoolTrimTo` releases only blocks no live buffer touches; what it
 /// cannot release stays counted as before.
+///
+/// **The cache pool gives first** (#367 (d)): what it holds idle is what a
+/// finished conversation's cache let go and the room a growth left behind,
+/// where the forward pool's idle memory is the scratch the next forward takes
+/// again — trimmed, it is fetched fresh at that forward ([`prime`] grows it
+/// back in one block). The forward pool gives only the shortfall left.
 #[cfg(any(feature = "candle-cuda", test))]
 pub(crate) fn hold_driver_margin(
     device: &Device,
-    pool: PoolUsage,
+    pools: CardPools,
     driver_free: u64,
     margin: u64,
-) -> Option<(PoolUsage, u64)> {
+) -> Option<(CardPools, u64)> {
     if !margin_held() || !keep_enabled() {
         return None;
     }
-    let keep = bytes_to_keep_for_margin(pool, driver_free, margin)?;
     #[cfg(feature = "candle-cuda")]
     if let Device::Cuda(dev) = device {
-        return match cuda::trim_keeping(dev, keep) {
-            Ok(Some((after, free))) if after.reserved < pool.reserved => {
-                tracing::debug!(
-                    released_mb = (pool.reserved - after.reserved) >> 20,
-                    driver_free_mb = driver_free >> 20,
-                    driver_free_after_mb = free >> 20,
-                    margin_mb = margin >> 20,
-                    pool_reserved_mb = after.reserved >> 20,
-                    pool_used_mb = after.used >> 20,
-                    "DIAG: card pool handed idle memory back to keep the driver's margin"
-                );
-                Some((after, free))
+        let given = give_back_for_margin(pools, driver_free, margin, |kind, keep| {
+            match cuda::trim_keeping(dev, kind, keep) {
+                Ok(read) => read,
+                Err(e) => {
+                    tracing::debug!(error = %e, pool = ?kind, "card pool: could not hand idle memory back");
+                    None
+                }
             }
-            Ok(_) => None,
-            Err(e) => {
-                tracing::debug!(error = %e, "card pool: could not hand idle memory back");
-                None
-            }
-        };
+        });
+        if let Some((after, free)) = given {
+            let (before_total, after_total) = (pools.total(), after.total());
+            tracing::debug!(
+                released_mb = before_total.reserved.saturating_sub(after_total.reserved) >> 20,
+                cache_released_mb = pools
+                    .cache
+                    .zip(after.cache)
+                    .map_or(0, |(b, a)| b.reserved.saturating_sub(a.reserved) >> 20),
+                driver_free_mb = driver_free >> 20,
+                driver_free_after_mb = free >> 20,
+                margin_mb = margin >> 20,
+                pool_reserved_mb = after_total.reserved >> 20,
+                pool_used_mb = after_total.used >> 20,
+                "DIAG: card pool handed idle memory back to keep the driver's margin"
+            );
+        }
+        return given;
     }
-    let _ = (device, keep);
+    let _ = (device, pools, driver_free, margin);
     None
+}
+
+/// [`hold_driver_margin`]'s order, apart from the driver: the cache pool's
+/// shortfall first, then — on the driver's free memory as that left it — the
+/// forward pool's. `trim(kind, keep)` trims one pool to `keep` bytes and
+/// answers its figures and the driver's free memory after, `None` where it
+/// could not. `Some` only when something was released.
+#[cfg(any(feature = "candle-cuda", test))]
+fn give_back_for_margin(
+    pools: CardPools,
+    driver_free: u64,
+    margin: u64,
+    mut trim: impl FnMut(PoolKind, u64) -> Option<(PoolUsage, u64)>,
+) -> Option<(CardPools, u64)> {
+    let mut now = pools;
+    let mut free = driver_free;
+    let mut released = false;
+    for kind in [PoolKind::Cache, PoolKind::Forward] {
+        let Some(pool) = now.of(kind) else {
+            continue;
+        };
+        let Some(keep) = bytes_to_keep_for_margin(pool, free, margin) else {
+            continue;
+        };
+        if let Some((after, free_after)) = trim(kind, keep) {
+            released |= after.reserved < pool.reserved;
+            match kind {
+                PoolKind::Cache => now.cache = Some(after),
+                PoolKind::Forward => now.forward = after,
+            }
+            free = free_after;
+        }
+    }
+    released.then_some((now, free))
 }
 
 /// Fresh allocations [`probe_once`] times, each [`PROBE_BYTES_EACH`]: 64 MB
@@ -606,7 +863,7 @@ impl SlowCardNotice {
 
 #[cfg(feature = "candle-cuda")]
 mod cuda {
-    use super::PoolUsage;
+    use super::{CardPools, PoolKind, PoolUsage};
     use candle_core::cuda_backend::cudarc::driver::{result, sys, DriverError};
 
     /// [`super::PROBE_ALLOCATIONS`] allocations straight from the driver
@@ -734,18 +991,50 @@ mod cuda {
         Ok(Some(peak))
     }
 
-    /// One block of `bytes` from the device's pool, freed at once on its
-    /// stream, then synchronized: the pool keeps it. `Ok(false)` without a
-    /// pool, or while the stream is captured ([`current_pool`]).
-    pub(super) fn prime(dev: &candle_core::CudaDevice, bytes: usize) -> Result<bool, DriverError> {
-        if current_pool(dev)?.is_none() {
+    /// `kind`'s pool: the device's current one, or the second pool the
+    /// long-lived buffers come from (`CudaDevice::give_long_lived_pool`).
+    /// `None` where [`current_pool`] answers none — no pools, or a capture
+    /// under way — and for the cache pool of a card that was not given one.
+    fn pool_of(
+        dev: &candle_core::CudaDevice,
+        kind: PoolKind,
+    ) -> Result<Option<sys::CUmemoryPool>, DriverError> {
+        let Some(forward) = current_pool(dev)? else {
+            return Ok(None);
+        };
+        Ok(match kind {
+            PoolKind::Forward => Some(forward),
+            PoolKind::Cache => dev.long_lived_pool(),
+        })
+    }
+
+    /// Both pools' figures; `None` where [`current_pool`] is.
+    pub(super) fn pools(dev: &candle_core::CudaDevice) -> Result<Option<CardPools>, DriverError> {
+        let Some(forward) = current_pool(dev)? else {
+            return Ok(None);
+        };
+        Ok(Some(CardPools {
+            forward: read(forward)?,
+            cache: dev.long_lived_pool().map(read).transpose()?,
+        }))
+    }
+
+    /// One block of `bytes` from `kind`'s pool, freed at once on the device's
+    /// stream, then synchronized: the pool keeps it. `Ok(false)` without such
+    /// a pool, or while the stream is captured ([`current_pool`]).
+    pub(super) fn prime(
+        dev: &candle_core::CudaDevice,
+        kind: PoolKind,
+        bytes: usize,
+    ) -> Result<bool, DriverError> {
+        let Some(pool) = pool_of(dev, kind)? else {
             return Ok(false);
-        }
+        };
         let stream = dev.cuda_stream();
         // SAFETY: a bound context (`current_pool`); the block is never read or
         // written, and freed exactly once, on the stream it came from.
         unsafe {
-            let block = result::malloc_async(stream.cu_stream(), bytes)?;
+            let block = result::mem_pool::alloc_async(pool, bytes, stream.cu_stream())?;
             result::free_async(block, stream.cu_stream())?;
         }
         stream.synchronize()?;
@@ -779,15 +1068,16 @@ mod cuda {
         }
     }
 
-    /// Release what the pool holds idle until it keeps `keep` bytes, then
-    /// read it and the driver's free memory again. The caller has just
+    /// Release what `kind`'s pool holds idle until it keeps `keep` bytes,
+    /// then read it and the driver's free memory again. The caller has just
     /// synchronized (the budget reading), so freed buffers already count as
-    /// idle. `Ok(None)` without a pool or while the stream is captured.
+    /// idle. `Ok(None)` without such a pool or while the stream is captured.
     pub(super) fn trim_keeping(
         dev: &candle_core::CudaDevice,
+        kind: PoolKind,
         keep: u64,
     ) -> Result<Option<(PoolUsage, u64)>, DriverError> {
-        let Some(pool) = current_pool(dev)? else {
+        let Some(pool) = pool_of(dev, kind)? else {
             return Ok(None);
         };
         let keep = usize::try_from(keep).unwrap_or(usize::MAX);
@@ -799,27 +1089,67 @@ mod cuda {
 
     pub(super) fn trim(
         dev: &candle_core::CudaDevice,
-    ) -> Result<Option<(PoolUsage, PoolUsage)>, DriverError> {
-        let Some(pool) = current_pool(dev)? else {
+    ) -> Result<Option<(CardPools, CardPools)>, DriverError> {
+        let Some(forward) = current_pool(dev)? else {
             return Ok(None);
         };
         dev.cuda_stream().synchronize()?;
-        let before = read(pool)?;
+        let Some(before) = pools(dev)? else {
+            return Ok(None);
+        };
         // The ring a split's prompt copies land in (#138 (1d)) is this pool's
         // memory in use while it exists; given back first, the trim below
         // releases it with the rest. Failing leaves it where it was.
         if let Err(e) = dev.trim_copies() {
             tracing::debug!(error = %e, "card copy ring: could not give it back");
         }
-        // SAFETY: a valid pool; only memory no live buffer holds is released.
-        unsafe { result::mem_pool::trim_to(pool, 0)? };
-        Ok(Some((before, read(pool)?)))
+        // SAFETY: valid pools; only memory no live buffer holds is released.
+        unsafe {
+            result::mem_pool::trim_to(forward, 0)?;
+            if let Some(cache) = dev.long_lived_pool() {
+                result::mem_pool::trim_to(cache, 0)?;
+            }
+        }
+        Ok(pools(dev)?.map(|after| (before, after)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #367 (d): the idle packing runs only where the cache pool holds both
+    /// enough memory it cannot give back and enough of a share of what the
+    /// pass would copy — never on the shape a packing leaves, so it does not
+    /// run at every idle.
+    #[test]
+    fn the_idle_packing_runs_only_past_both_thresholds() {
+        const MB: u64 = 1 << 20;
+        let pool = |reserved: u64, used: u64| PoolUsage {
+            reserved: reserved * MB,
+            used: used * MB,
+        };
+        // What a packing left at turn 24 on 12-04: 15 MB stuck.
+        assert!(!worth_packing_with(pool(192, 177), 0, 174 * MB, false));
+        // 63 MB stuck: at most one chunk to win.
+        assert!(!worth_packing_with(pool(128, 65), 0, 18 * MB, false));
+        assert!(worth_packing_with(pool(128, 64), 0, 18 * MB, false));
+        // The one-pool turn-24 shape: 189 MB stuck, 174 MB to move.
+        assert!(worth_packing_with(pool(352, 163), 0, 174 * MB, false));
+        // With the weights in the pool the share is of what MOVES: 100 MB
+        // stuck beside 5 GB of weights and 200 MB of caches is worth it, the
+        // same 100 MB beside 2 GB of saved prompts is not.
+        assert!(worth_packing_with(pool(5400, 5300), 0, 200 * MB, false));
+        assert!(!worth_packing_with(pool(5400, 5300), 0, 2048 * MB, false));
+        assert!(worth_packing_with(pool(5500, 5300), 0, 2000 * MB, false));
+        // The last packing left 70 MB it could not move: not again until a
+        // chunk more is stuck.
+        assert!(!worth_packing_with(pool(160, 90), 70 * MB, 18 * MB, false));
+        assert!(worth_packing_with(pool(192, 90), 70 * MB, 18 * MB, false));
+        // `=always`: whatever is stuck, nothing when nothing is.
+        assert!(worth_packing_with(pool(192, 177), 70 * MB, 2048 * MB, true));
+        assert!(!worth_packing_with(pool(64, 64), 0, 0, true));
+    }
 
     #[test]
     fn the_pool_keeps_freed_memory_unless_switched_off() {
@@ -880,7 +1210,95 @@ mod tests {
         };
         assert_eq!(bytes_to_keep_for_margin(full, 0, 409 * MB), None);
         // The processor has no pool: nothing is done.
-        assert_eq!(hold_driver_margin(&Device::Cpu, pool, 0, 409 * MB), None);
+        let one = CardPools {
+            forward: pool,
+            cache: None,
+        };
+        assert_eq!(hold_driver_margin(&Device::Cpu, one, 0, 409 * MB), None);
+    }
+
+    /// The vendored candle's scope (#367 (d)): a card buffer allocated inside
+    /// it comes from the long-lived buffers' pool. It nests, ends with its
+    /// closure — a panic included, or a cache built after one would land in
+    /// the wrong pool for the rest of the thread — and marks only its own
+    /// thread.
+    #[test]
+    fn the_cache_pool_scope_nests_and_ends_with_its_closure_even_on_a_panic() {
+        use candle_core::long_lived::{allocating_long_lived, in_long_lived_scope};
+        assert!(!in_long_lived_scope());
+        allocating_long_lived(|| {
+            assert!(in_long_lived_scope());
+            allocating_long_lived(|| assert!(in_long_lived_scope()));
+            assert!(in_long_lived_scope());
+            assert!(!std::thread::spawn(in_long_lived_scope).join().unwrap());
+        });
+        assert!(!in_long_lived_scope());
+        let caught = std::panic::catch_unwind(|| allocating_long_lived(|| panic!("inside")));
+        assert!(caught.is_err());
+        assert!(!in_long_lived_scope());
+    }
+
+    /// **The cache pool gives first** (#367 (d)): the forward pool's idle
+    /// memory is the next forward's scratch, so it is trimmed only for the
+    /// shortfall the cache pool's idle memory did not cover — read off the
+    /// driver's free memory as the first trim left it.
+    #[test]
+    fn the_cache_pool_gives_back_first_and_the_forward_pool_only_what_is_still_short() {
+        const MB: u64 = 1 << 20;
+        let forward = PoolUsage {
+            reserved: 5600 * MB,
+            used: 5000 * MB,
+        };
+        let pools = |cache_idle: u64| CardPools {
+            forward,
+            cache: Some(PoolUsage {
+                reserved: (900 + cache_idle) * MB,
+                used: 900 * MB,
+            }),
+        };
+        // A trim releasing exactly what it is asked, the driver gaining it.
+        let run = |p: CardPools, free: u64| {
+            let mut asked = Vec::new();
+            let mut driver = free;
+            let out = give_back_for_margin(p, free, 409 * MB, |kind, keep| {
+                let before = p.of(kind).unwrap();
+                driver += before.reserved - keep;
+                asked.push((kind, (before.reserved - keep) / MB));
+                Some((
+                    PoolUsage {
+                        reserved: keep,
+                        used: before.used,
+                    },
+                    driver,
+                ))
+            });
+            (out, asked)
+        };
+        // Enough idle in the cache pool: the forward pool is left whole.
+        let (out, asked) = run(pools(300), 137 * MB);
+        assert_eq!(asked, vec![(PoolKind::Cache, 272)]);
+        let (after, free) = out.unwrap();
+        assert_eq!((after.forward, free), (forward, 409 * MB));
+        // Too little: the cache pool gives all it holds idle, the forward pool
+        // the rest.
+        let (out, asked) = run(pools(100), 137 * MB);
+        assert_eq!(
+            asked,
+            vec![(PoolKind::Cache, 100), (PoolKind::Forward, 172)]
+        );
+        assert_eq!(out.unwrap().1, 409 * MB);
+        // The caches share the forward pool: it gives as before.
+        let shared = CardPools {
+            forward,
+            cache: None,
+        };
+        let (_, asked) = run(shared, 137 * MB);
+        assert_eq!(asked, vec![(PoolKind::Forward, 272)]);
+        // The driver has its margin: nothing is asked.
+        let (out, asked) = run(pools(300), 500 * MB);
+        assert!(out.is_none() && asked.is_empty());
+        // Every pool's idle memory is this process's room.
+        assert_eq!(pools(300).reusable(), 900 * MB);
     }
 
     #[test]

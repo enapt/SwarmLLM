@@ -67,6 +67,8 @@ mod dummy_metal_backend;
 pub mod error;
 mod indexer;
 pub mod layout;
+// SwarmLLM patch (#367 (d)): a scope whose card buffers come from a second pool.
+pub mod long_lived;
 #[cfg(feature = "metal")]
 pub mod metal_backend;
 #[cfg(feature = "mkl")]

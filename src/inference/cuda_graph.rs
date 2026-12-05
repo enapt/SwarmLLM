@@ -1038,8 +1038,14 @@ impl DecodeGraph {
         positions: usize,
         hidden: usize,
     ) -> Result<[Tensor; 2], SwarmError> {
+        // Kept for the model's life and first made inside a forward: from the
+        // caches' own pool on a card (#367 (d)), so they pin no chunk of the
+        // forward's freed scratch.
         let make = || {
-            Tensor::zeros((1, positions, hidden), DType::F32, device).map_err(SwarmError::internal)
+            candle_core::long_lived::allocating_long_lived(|| {
+                Tensor::zeros((1, positions, hidden), DType::F32, device)
+            })
+            .map_err(SwarmError::internal)
         };
         match self.boundaries.entry(positions) {
             std::collections::hash_map::Entry::Occupied(e) => Ok(e.get().clone()),

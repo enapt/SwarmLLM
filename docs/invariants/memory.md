@@ -5104,6 +5104,85 @@ From the rules file (moved 2026-11-29):
 
 - **A forward still refused runs ONCE more after the saved prompts go** (#367 (d) (3b)): `forward_inner_impl` → `forward_once`; where **`executor::worth_running_again`** holds (a card, `permanent_gpu_failure` → `OutOfMemory`, caches in place: `KvCacheStore::positions_in_place`) **`KvCacheStore::let_saved_prompts_go`** (0 → no rerun) and `forward_once` again. Never a loop, never a conversation's cache.
 
+### A buffer that outlives its forward has a pool of its own, packed back together at idle (2026-12-05, FUTURE_WORK #367 (d))
+
+**What it replaced.** One stream-ordered pool per card held everything: each forward's scratch,
+freed whole, and the buffers that outlive the forward that made them — a conversation's KV cache
+(re-made larger at each growth step, inside a forward), a saved prompt kept on the card (native
+Linux's default; #367 (e)'s segments, made a turn at a time), the decode graphs' boundary pairs and
+the device's cached layouts. A pool gives memory back to the driver only in whole 32 MB chunks — a
+trim cannot release a chunk with a live buffer in it — so each long-lived buffer made inside a
+forward pinned a chunk of freed scratch. nsys's memory trace matched the worker's own stuck figure
+to the MB (62.7 / 120.7 against 63 / 121, 12-04). On this 8 GB card with the saved prompts on the
+card, the memory a full trim could not give back climbed with the conversation; a tester's RTX 3060
+worker ended with 1,310 MB stuck beside 69 MB free at the driver (12-04).
+
+**What it does.**
+- Vendored `candle_core::long_lived::allocating_long_lived` sends every card allocation on the
+  calling thread to a second pool — ONE per card for the whole process
+  (`CudaDevice::give_long_lived_pool`; a worker makes a `CudaDevice` per range, gotcha #1118, and a
+  pool per device left a second range's pool untrimmed and unread). Inside a capture it allocates as
+  before. A model's whole load (`load_model_from_content`), the caches' growth, a card-kept save
+  (`snapshot_copy`) and a split's base cut, a history `LayerKv::conform_to` moves, the boundaries and
+  the layouts go there.
+- **The weights go there too.** Loaded into the forwards' pool, a load leaves gaps among its weights
+  (its own temporaries, freed) that a trim cannot give back; with one pool the caches were made into
+  them, with the caches moved out nothing long-lived filled them — a split segment of the 7B kept
+  ~100 MB stuck in the forwards' pool from its first idle (35 → 20 MB with one pool, 131 → 116 with
+  the caches' pool beside weights loaded as before, 12-05). Loaded into the long-lived pool, the
+  caches fill the gaps again and the forwards' pool holds only what a forward frees whole: that
+  segment's long-lived pool read 35, 32, 29 … 23 MB stuck, the one-pool figures to the MB. vLLM
+  does the same (`load_model` inside `CuMemAllocator`'s `tag="weights"` pool).
+- ⚠ With the weights out of it, the forwards' pool still reads ONE 32 MB chunk reserved with
+  nothing in use after a full trim, at every idle, on both shapes; cause UNDETERMINED (not the
+  graphs' memory: trimming that first changed nothing, 12-05). Constant, it never grows.
+- A pool of their own alone was NOT the fix: with both pools counted, more was stuck (127-153
+  against 63-89 MB) — the caches, re-made at each growth step beside buffers never freed, fragment
+  their own pool just as they fragmented the shared one.
+- So an idle worker packs it (`KvCacheStore::compact_card_caches`, from
+  `model_worker::hand_back_idle_card_memory`). After the trim, only where the cache pool still holds
+  ≥ 64 MB that the trim could not give back, that is ≥ 10 % of what the pass would copy (the caches
+  and card-kept saves — never of the pool, which holds the weights), and a chunk more than the last
+  packing left (`cuda_pool::worth_packing`): each card cache is re-made in the forward pool
+  (only where the card holds twice them), the saved prompts are parked in host RAM — the form WSL2
+  keeps them in, valid to look up and restore as they stand
+  (`PrefixCache::park_card_copies_on_host`) — the pools are trimmed, and both are re-made inside the
+  scope. A saved prompt comes back only if the packing parked it (`Entry::parked`; a save the card
+  had no room for stays in host RAM), a model's entries together so a run two entries share is
+  never doubled, into the room above the card's margin less what admitted prompts have yet to
+  allocate (`KvCacheStore::outstanding_admission_bytes`); what does not fit is tried at every idle
+  (`PrefixCache::bring_back_parked_copies`). A run a cut left as a view moves as its own copy
+  (`to_device` copies a view's whole buffer).
+- The worker's queue is asked between conversations and between runs: a request stops the pass, the
+  caches that went out come straight back (tens of ms), and every entry stays whole wherever it
+  stands. The pass runs under `block_in_place`, as the worker's other idle work does.
+
+**Measured** (this RTX 3070 Laptop 8 GB under WSL2, Qwen2.5-Coder-7B whole, 24 turns as four of
+6 turns + 75 s idle, `SWARMLLM_PREFIX_CACHE_HOME=card`, one binary, live node stopped, safety kit,
+`~/swarmllm-gate/deep/cg/stuck367_1204/ab_long_card5.sh`): the memory stuck after each idle trim
+**59, 109, 198, 189 MB with one pool (`SWARMLLM_CUDA_CACHE_POOL=0`), 91, 109, 70, 61 with the
+packing** — both reproduced to the MB from the 12-04 runs. Each pass moved 12-18 MB of caches and
+36-156 MB of saved prompts in 99-256 ms of idle time; every turn answered.
+
+**What a change must keep.**
+- The card tests `a_cache_remade_on_the_card_holds_what_it_held_and_comes_back_to_the_cache_pool`
+  and `a_saved_prompt_parked_off_the_card_comes_back_to_the_cache_pool_holding_what_it_held` (bits
+  and pool after each move); `a_parked_saved_prompt_comes_back_holding_what_it_held_with_shared_runs_shared`
+  (an interrupted move swaps nothing, a shared run stays shared — red without either),
+  `a_cut_run_moves_only_its_own_positions`, `the_idle_packing_runs_only_past_both_thresholds`.
+- A/B `SWARMLLM_CUDA_CACHE_POOL=0` (one pool, as before), `SWARMLLM_CUDA_CACHE_COMPACT=0` (a pool
+  of their own, never packed) or `=always` (every idle, past no threshold). DIAG lines `card caches
+  packed back together at idle`, `saved prompts an earlier idle packing parked are back on the card`.
+- Not moved yet: the boundary pairs and layouts (never freed, they pin a chunk of their own);
+  `CudaStorage::transfer_to_device` (between two devices) ignores the scope.
+
+Prior art: llama.cpp DEPRECATED its `--defrag-thold` — its cache is one buffer per context whose
+cells any position reuses, so it never fragments; PyTorch's caching allocator never moves a tensor
+and splits blocks instead; Redis's active defrag moves live allocations in bounded cycles that yield,
+only past `active-defrag-ignore-bytes` (100 MB) and `active-defrag-threshold-lower` (10 %) — the
+shape taken here. The lasting fix is llama.cpp's: buffers that grow without moving (FUTURE_WORK
+#367 (d) § Next).
+
 
 ## The daemon holds no CUDA context (2026-10-05)
 

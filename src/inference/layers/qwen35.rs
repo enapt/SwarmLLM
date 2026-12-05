@@ -469,17 +469,19 @@ impl DeltaNetWeights {
             ),
             _ if index_pos == 0 => {
                 let channels = mixed.dim(2)?;
-                *ssm_state = Some(SsmState::new(
-                    SsmSlot {
+                // The conversation's state: from the long-lived buffers' own
+                // pool on a card (#367 (d)), as every layer's KV cache is.
+                let slot = candle_core::long_lived::allocating_long_lived(|| {
+                    Ok::<_, candle_core::Error>(SsmSlot {
                         conv_state: Tensor::zeros(
                             (b_sz, channels, self.conv_kernel - 1),
                             mixed.dtype(),
                             device,
                         )?,
                         recurrent_state: Tensor::zeros((b_sz, nv, vd, kd), DType::F32, device)?,
-                    },
-                    0,
-                ));
+                    })
+                })?;
+                *ssm_state = Some(SsmState::new(slot, 0));
             }
             at => candle_core::bail!(
                 "a DeltaNet layer's state describes {:?} positions, the step starts at {index_pos}",
@@ -495,10 +497,14 @@ impl DeltaNetWeights {
         let target = if into_spare {
             Some(match held.take_spare() {
                 Some(spare) if spare.recurrent_state.dims() == read.recurrent_state.dims() => spare,
-                _ => SsmSlot {
-                    conv_state: read.conv_state.zeros_like()?,
-                    recurrent_state: read.recurrent_state.zeros_like()?,
-                },
+                // Written step after step for the conversation: the
+                // long-lived buffers' pool on a card (#367 (d)).
+                _ => candle_core::long_lived::allocating_long_lived(|| {
+                    Ok::<_, candle_core::Error>(SsmSlot {
+                        conv_state: read.conv_state.zeros_like()?,
+                        recurrent_state: read.recurrent_state.zeros_like()?,
+                    })
+                })?,
             })
         } else {
             None

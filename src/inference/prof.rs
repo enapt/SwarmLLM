@@ -280,14 +280,24 @@ pub(crate) fn dump_and_reset(tag: &str, total_ms: f64, card: Option<&candle_core
         unattributed / total_ns * 100.0
     );
     if let Some(card) = card {
-        if let Some(u) = crate::inference::cuda_pool::usage(card) {
+        if let Some(p) = crate::inference::cuda_pool::pools(card) {
             let peak = crate::inference::cuda_pool::take_peak_use(card).unwrap_or(0);
             eprintln!(
                 "  card pool: {} MB reserved, {} MB in use, peak {} MB",
-                u.reserved >> 20,
-                u.used >> 20,
+                p.forward.reserved >> 20,
+                p.forward.used >> 20,
                 peak >> 20
             );
+            // The long-lived buffers' own pool (#367 (d)): it grows with the
+            // conversation, where the pool above holds what one forward frees
+            // whole.
+            if let Some(c) = p.cache {
+                eprintln!(
+                    "  card cache pool: {} MB reserved, {} MB in use",
+                    c.reserved >> 20,
+                    c.used >> 20
+                );
+            }
         }
     }
 }

@@ -502,6 +502,9 @@ pub async fn run_worker(
     // set by any message or tick, cleared by `cuda_pool::trim` once the worker
     // has had nothing to do for `cuda_pool::IDLE_TRIM` (#146).
     let mut pool_may_hold_freed = false;
+    // What the last idle packing left stuck in the card's cache pool (#367 (d),
+    // `cuda_pool::worth_packing`).
+    let mut packing_left = 0u64;
     // The cancel MARKS whose caches this loop has already released (each by
     // the moment it was made), so the release runs once per cancel rather
     // than on every tick the mark is retained ([`release_caches_of_cancelled`]).
@@ -559,7 +562,17 @@ pub async fn run_worker(
                     Ok(m) => m,
                     Err(_idle) => {
                         pool_may_hold_freed = false;
-                        hand_back_idle_card_memory(&models);
+                        // Copies and driver calls, seconds at worst: off the
+                        // runtime's thread, as the other idle work is.
+                        tokio::task::block_in_place(|| {
+                            hand_back_idle_card_memory(
+                                &models,
+                                &kv_store,
+                                &prefix_cache,
+                                &mut packing_left,
+                                &|| ipc_rx.is_empty(),
+                            )
+                        });
                         continue;
                     }
                 }
@@ -938,6 +951,7 @@ fn give_back_what_the_load_freed(device: &candle_core::Device) {
     }
     let started = std::time::Instant::now();
     if let Some((before, after)) = crate::inference::cuda_pool::trim(device) {
+        let (before, after) = (before.total(), after.total());
         if before.reserved > after.reserved {
             tracing::info!(
                 reserved_before_mb = before.reserved >> 20,
@@ -950,11 +964,6 @@ fn give_back_what_the_load_freed(device: &candle_core::Device) {
     }
 }
 
-/// Hand the card memory this worker's pool keeps unused back to the driver,
-/// once it has been idle for `cuda_pool::IDLE_TRIM` — so another worker, or a
-/// model the daemon wants to load, sees the room (`docs/FUTURE_WORK.md` #146).
-/// The pool is the device's, shared by every model this process holds on the
-/// card, so one trim covers them all.
 /// `WorkerMsg::CardBeside`'s two figures, in bytes: what the held models'
 /// guessers keep on the card that no charge of their ranges counts
 /// (`SplitModel::guessers_card_bytes`, summed), and the card-held output head
@@ -984,7 +993,27 @@ fn card_beside(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> (u
     (guessers, lends, machine, sibling_room)
 }
 
-fn hand_back_idle_card_memory(models: &HashMap<(usize, usize, usize, usize), SplitModel>) {
+/// Hand the card memory this worker's pools keep unused back to the driver,
+/// once it has been idle for `cuda_pool::IDLE_TRIM` — so another worker, or a
+/// model the daemon wants to load, sees the room (`docs/FUTURE_WORK.md` #146).
+/// Both pools are the card's, shared by every model this process holds on it
+/// (the second one too, `CudaDevice::give_long_lived_pool`), so one trim
+/// covers them all.
+///
+/// Then, where the cache pool still holds enough the trim could not give
+/// back (`cuda_pool::worth_packing`), the held caches and saved prompts are
+/// packed back together and the pools trimmed again (#367 (d)) — else any
+/// saved prompt an earlier packing left in host RAM is brought back.
+/// `keep_going` says no request is waiting: the packing stops the moment one
+/// is. `packing_left` is what the last packing left stuck in the cache pool,
+/// kept by the worker.
+fn hand_back_idle_card_memory(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    packing_left: &mut u64,
+    keep_going: &dyn Fn() -> bool,
+) {
     let Some(device) = models
         .values()
         .map(SplitModel::device)
@@ -993,11 +1022,44 @@ fn hand_back_idle_card_memory(models: &HashMap<(usize, usize, usize, usize), Spl
         return;
     };
     let started = std::time::Instant::now();
-    if let Some((before, after)) = crate::inference::cuda_pool::trim(device) {
+    let first = crate::inference::cuda_pool::trim(device);
+    let mut trimmed = first;
+    let mut packed = false;
+    if crate::inference::cuda_pool::compacts_caches_at_idle(device) && keep_going() {
+        let cache = first.and_then(|(_, after)| after.cache);
+        // Stuck memory the caches' end gave back lowers the mark.
+        if let Some(c) = cache {
+            *packing_left = (*packing_left).min(c.reusable());
+        }
+        // What a pass would copy: every card-held cache and card-kept save.
+        let moves = card_cache_stores(models, kv_store)
+            .iter()
+            .map(|s| s.occupancy().allocated_in(KvHome::Card))
+            .fold(
+                prefix_cache.bytes_on(KvHome::Card) as u64,
+                u64::saturating_add,
+            );
+        let worth =
+            cache.filter(|c| crate::inference::cuda_pool::worth_packing(*c, *packing_left, moves));
+        if pack_card_caches(device, models, kv_store, prefix_cache, worth, keep_going) {
+            packed = true;
+            if let (Some((before, _)), Some((_, after))) =
+                (first, crate::inference::cuda_pool::trim(device))
+            {
+                trimmed = Some((before, after));
+                *packing_left = after.cache.map_or(0, |c| c.reusable());
+            }
+        }
+    }
+    if let Some((before, after)) = trimmed {
+        let (before_all, after_all) = (before.total(), after.total());
         tracing::info!(
-            reserved_before_mb = before.reserved >> 20,
-            reserved_after_mb = after.reserved >> 20,
-            in_use_mb = after.used >> 20,
+            reserved_before_mb = before_all.reserved >> 20,
+            reserved_after_mb = after_all.reserved >> 20,
+            in_use_mb = after_all.used >> 20,
+            cache_reserved_after_mb = after.cache.map_or(0, |c| c.reserved >> 20),
+            cache_in_use_mb = after.cache.map_or(0, |c| c.used >> 20),
+            packed,
             took_ms = started.elapsed().as_millis() as u64,
             idle_secs = crate::inference::cuda_pool::IDLE_TRIM.as_secs(),
             "DIAG: card memory pool handed its unused memory back after idle"
@@ -1012,6 +1074,120 @@ fn hand_back_idle_card_memory(models: &HashMap<(usize, usize, usize, usize), Spl
                 after_mb,
                 "DIAG: CUDA graphs handed their idle card memory back"
             );
+        }
+    }
+}
+
+/// Every store holding this worker's caches: its own and each sibling
+/// drafter's (#541), whose kept conversation is what a whole model holds
+/// between replies.
+fn card_cache_stores<'a>(
+    models: &'a HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &'a KvCacheStore,
+) -> Vec<&'a KvCacheStore> {
+    std::iter::once(kv_store)
+        .chain(
+            models
+                .values()
+                .filter_map(SplitModel::sibling_drafter)
+                .map(|s| &s.kv),
+        )
+        .collect()
+}
+
+/// The idle packing's half of [`hand_back_idle_card_memory`] (#367 (d)):
+/// `worth` is the cache pool as the first trim read it, where
+/// [`crate::inference::cuda_pool::worth_packing`] says its stuck memory is
+/// worth the copy — then it packs; `None`, it only brings back saved prompts
+/// an earlier pass left parked, into the room above the card's margin.
+/// Returns whether it moved anything out, so the pools are trimmed again.
+fn pack_card_caches(
+    device: &candle_core::Device,
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    worth: Option<crate::inference::cuda_pool::PoolUsage>,
+    keep_going: &dyn Fn() -> bool,
+) -> bool {
+    use crate::inference::split::kv_budget;
+    let started = std::time::Instant::now();
+    let stores = card_cache_stores(models, kv_store);
+    // What a parked saved prompt may come back into: the card's free memory,
+    // the pools' idle bytes counted, above the margin every budget keeps —
+    // less what a prompt already admitted has yet to allocate
+    // (`KvCacheStore::outstanding_admission_bytes`): a split admitted before
+    // its first step arrives would find its room taken (review, 2026-12-05).
+    let room_above_margin = || {
+        let owed = stores
+            .iter()
+            .map(|s| s.outstanding_admission_bytes(KvHome::Card))
+            .fold(0, u64::saturating_add);
+        kv_budget::device_free_and_total_bytes(device).map_or(0, |(free, total)| {
+            free.saturating_sub(kv_budget::device_free_margin_bytes(total))
+                .saturating_sub(owed)
+        })
+    };
+    let Some(cache) = worth else {
+        if prefix_cache.holds_parked() {
+            let room = room_above_margin();
+            match candle_core::long_lived::allocating_long_lived(|| {
+                prefix_cache.bring_back_parked_copies(room, keep_going)
+            }) {
+                Ok(b) if b.moved == 0 => tracing::debug!(
+                    saved_left_mb = b.left >> 20,
+                    room_mb = room >> 20,
+                    "card caches: parked saved prompts stay in host RAM this idle"
+                ),
+                Ok(b) => tracing::info!(
+                    saved_back_mb = b.moved >> 20,
+                    saved_left_mb = b.left >> 20,
+                    room_mb = room >> 20,
+                    took_ms = started.elapsed().as_millis() as u64,
+                    "DIAG: saved prompts an earlier idle packing parked are back on the card"
+                ),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "card caches: could not bring parked saved prompts back — they stay in \
+                     host RAM, valid there, and are asked again at the next idle"
+                ),
+            }
+        }
+        return false;
+    };
+    // What the caches could move into without the card refusing: its free
+    // memory and the forward pool's idle bytes — the reading adds both pools'
+    // (`device_free_and_total_bytes`), and the cache pool's are the stuck
+    // pieces a buffer made outside its scope cannot use.
+    let card_room = kv_budget::device_free_and_total_bytes(device)
+        .map_or(0, |(free, _)| free)
+        .saturating_sub(cache.reusable());
+    match KvCacheStore::compact_card_caches(&stores, prefix_cache, card_room, keep_going, || {
+        crate::inference::cuda_pool::trim(device);
+        room_above_margin()
+    }) {
+        Ok(p) => {
+            tracing::info!(
+                stuck_before_mb = cache.reusable() >> 20,
+                cache_reserved_before_mb = cache.reserved >> 20,
+                caches_held_mb = p.caches_held >> 20,
+                caches_moved_mb = p.caches_out >> 20,
+                caches_back_mb = p.caches_back >> 20,
+                saved_parked_mb = p.saved_out >> 20,
+                saved_back_mb = p.saved_back >> 20,
+                saved_left_mb = p.saved_left >> 20,
+                card_room_mb = card_room >> 20,
+                stopped_for_a_request = p.stopped,
+                took_ms = started.elapsed().as_millis() as u64,
+                "DIAG: card caches packed back together at idle"
+            );
+            p.caches_out > 0 || p.saved_out > 0
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "card caches: could not pack them back together — each stays whole where it is"
+            );
+            true
         }
     }
 }
