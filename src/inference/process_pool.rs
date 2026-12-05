@@ -4112,10 +4112,25 @@ impl WorkerEnds {
         });
     }
 
-    fn recent(&self) -> Vec<swarmllm_types::WorkerEnd> {
-        self.0.lock().iter().cloned().collect()
+    /// The ends of the last [`WORKER_END_SHOWN_FOR_SECS`] as of `now` (Unix
+    /// seconds), oldest first.
+    fn recent(&self, now: i64) -> Vec<swarmllm_types::WorkerEnd> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|end| now.saturating_sub(end.at) < WORKER_END_SHOWN_FOR_SECS)
+            .cloned()
+            .collect()
     }
 }
+
+/// How long a worker end stays in this node's capability (#551): a day, long
+/// enough to read a night's field failure the next morning. Kept for ever (the
+/// first build), a model this computer ran once a month ago stayed named, with
+/// when and for how long, for anyone on the gossip topic until eight more
+/// workers ended — on a one-model computer, indefinitely (security review,
+/// 2026-12-05, low).
+const WORKER_END_SHOWN_FOR_SECS: i64 = 24 * 60 * 60;
 
 /// What a departing worker owed, read off its handle before it is dropped.
 ///
@@ -10720,7 +10735,7 @@ impl ModelProcessPool {
     /// How this node's last model workers ended, oldest first, for its
     /// capability (`NodeCapability::worker_ends`, #551).
     pub fn recent_worker_ends(&self) -> Vec<swarmllm_types::WorkerEnd> {
-        self.worker_ends.recent()
+        self.worker_ends.recent(chrono::Utc::now().timestamp())
     }
 
     /// Layers of each loaded model this node currently holds in memory.
@@ -27445,6 +27460,21 @@ mod admission_tests {
             "the oldest went first"
         );
         assert_eq!(ends.last().unwrap().model_id, "m9");
+
+        // An end older than a day is no longer published.
+        let now = chrono::Utc::now().timestamp();
+        p.worker_ends.note(
+            &ModelId("ran-a-month-ago".into()),
+            WorkerGone::Stopped,
+            5,
+            now - WORKER_END_SHOWN_FOR_SECS - 1,
+        );
+        let ends = p.recent_worker_ends();
+        assert!(
+            ends.iter().all(|e| e.model_id != "ran-a-month-ago"),
+            "a day-old end is not published"
+        );
+        assert_eq!(ends.len(), swarmllm_types::MOST_WORKER_ENDS - 1);
     }
 
     /// A departing split gives BOTH charges back (#264): its card share to

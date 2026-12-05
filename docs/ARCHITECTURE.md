@@ -3007,7 +3007,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   — `ResidentModelLayers`, the plan's input, not what a request did: that is
   each answer's `how_served`), and `serves_slices` / `reports_how_served` its
   #449 and `HOW_SERVED` bits (2026-11-13). `worker_ends` is how its last eight
-  model workers ended, oldest first (`model_id`, `at` in its clock's Unix
+  model workers ended in the past day, oldest first (`model_id`, `at` in its clock's Unix
   seconds, `ran_secs`, `how`: `stopped` / `exited` / `fatal` / `lost_contact` /
   `unknown`; empty from a release before 0.3.332, #551) — shown, never planned by. The WebSocket `peer_list`
   carries the same record without `addresses` / `last_seen`

@@ -940,8 +940,8 @@ pub struct NodeCapability {
     #[serde(default)]
     pub resident_layers: Vec<ResidentModelLayers>,
 
-    /// How this node's last model workers ENDED, oldest first, at most
-    /// [`MOST_WORKER_ENDS`] (#551): which model, when, after how long, and
+    /// How this node's last model workers ENDED in the last day, oldest
+    /// first, at most [`MOST_WORKER_ENDS`] (#551): which model, when, after how long, and
     /// whether this node stopped it or it died — exited, a fatal error (most
     /// often the card out of memory) or lost. Shown, never planned by.
     ///

@@ -5674,7 +5674,11 @@ epilogue, `ModelProcessPool::after_worker_gone_charge`, which every way out pass
 `evict_worker_where`, `evict_this_worker`, the reap); the way out is typed (`WorkerGone`), so a new one names its kind
 where it is written, never by a phrase matched later. The kind is coarse on purpose — `stopped` / `exited` / `fatal` /
 `lost_contact`, `unknown` for one a newer build names (`#[serde(other)]`): no exit codes, which differ on Windows,
-macOS and Linux. **Shown, never planned by**: `/api/admin/peers`' `worker_ends`.
+macOS and Linux. **Shown, never planned by**: `/api/admin/peers`' `worker_ends`. **Published for a day**
+(`WORKER_END_SHOWN_FOR_SECS`): kept until eight more ended, a model a computer ran once a month ago stayed named, with
+when and for how long, for anyone on the gossip topic (security review 2026-12-05, low; the review's other low — a
+worker crash-looping inside one 30 s tick now republishes each tick — is bounded by the tick like any changing field,
+and left).
 
 **What a change must keep.** Additive: `#[serde(default)]`, omitted when empty, no feature bit (gossip is JSON and an
 older node reads past it). The list is the other computer's, so the reader bounds it at the door —
