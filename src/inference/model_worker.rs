@@ -505,6 +505,9 @@ pub async fn run_worker(
     // What the last idle packing left stuck in the card's cache pool (#367 (d),
     // `cuda_pool::worth_packing`).
     let mut packing_left = 0u64;
+    // Whether a message came since the last pause between turns, which then
+    // packs the card caches (`pack_between_turns`, #367 (d)).
+    let mut pack_due = false;
     // The cancel MARKS whose caches this loop has already released (each by
     // the moment it was made), so the release runs once per cancel rather
     // than on every tick the mark is retained ([`release_caches_of_cancelled`]).
@@ -550,10 +553,30 @@ pub async fn run_worker(
                     )
                 })
                 .flatten();
+            let pause = pack_due
+                .then(crate::inference::cuda_pool::pack_gap)
+                .flatten();
             if let Some(wait) = piece {
                 match tokio::time::timeout(wait, ipc_rx.recv()).await {
                     Ok(m) => m,
                     Err(_next_piece) => continue,
+                }
+            } else if let Some(pause) = pause {
+                match tokio::time::timeout(pause, ipc_rx.recv()).await {
+                    Ok(m) => m,
+                    Err(_between_turns) => {
+                        pack_due = false;
+                        tokio::task::block_in_place(|| {
+                            pack_between_turns(
+                                &models,
+                                &kv_store,
+                                &prefix_cache,
+                                &mut packing_left,
+                                &|| ipc_rx.is_empty(),
+                            )
+                        });
+                        continue;
+                    }
                 }
             } else if pool_may_hold_freed && crate::inference::cuda_pool::keep_enabled() {
                 match tokio::time::timeout(crate::inference::cuda_pool::IDLE_TRIM, ipc_rx.recv())
@@ -590,6 +613,7 @@ pub async fn run_worker(
         let mut shutdown = false;
         if let Some((msg, payload)) = next_msg {
             pool_may_hold_freed = true;
+            pack_due = true;
             // A cancel that arrived before this message ends its request
             // before the message is weighed (`apply_cancels`).
             apply_cancels(
@@ -1031,17 +1055,18 @@ fn hand_back_idle_card_memory(
         if let Some(c) = cache {
             *packing_left = (*packing_left).min(c.reusable());
         }
-        // What a pass would copy: every card-held cache and card-kept save.
-        let moves = card_cache_stores(models, kv_store)
-            .iter()
-            .map(|s| s.occupancy().allocated_in(KvHome::Card))
-            .fold(
-                prefix_cache.bytes_on(KvHome::Card) as u64,
-                u64::saturating_add,
-            );
+        let moves = bytes_a_packing_moves(models, kv_store, prefix_cache);
         let worth =
             cache.filter(|c| crate::inference::cuda_pool::worth_packing(*c, *packing_left, moves));
-        if pack_card_caches(device, models, kv_store, prefix_cache, worth, keep_going) {
+        if pack_card_caches(
+            device,
+            models,
+            kv_store,
+            prefix_cache,
+            worth,
+            Packing::AtIdle,
+            keep_going,
+        ) {
             packed = true;
             if let (Some((before, _)), Some((_, after))) =
                 (first, crate::inference::cuda_pool::trim(device))
@@ -1078,6 +1103,99 @@ fn hand_back_idle_card_memory(
     }
 }
 
+/// Pack the card caches back together in a pause between turns, once the
+/// worker has had nothing to do for `cuda_pool::pack_gap` (#367 (d)): the
+/// idle step's packing waits a minute, and an agent sending its next turn
+/// seconds after each reply never gives it one, while saved prompts kept on
+/// the card strand the cache pool turn after turn (59 → 157 MB over 24 turns,
+/// 12-05; kept in host RAM, 63 → 89 MB and flat). So only where a card keeps
+/// them beside the live caches (`SnapshotHome::for_device`), and without the
+/// idle step's trim of the forwards' pool, which the next turn takes again.
+///
+/// What the cache pool holds stuck is learned with a trim that keeps the
+/// packing's own line idle (`cuda_pool::cache_stuck_past`), so a pause with
+/// nothing worth packing gives back no chunk the next turn's caches take
+/// again. Past the line, it packs as the idle step does — stopping the moment
+/// a request arrives (`keep_going`) — and trims the cache pool again.
+fn pack_between_turns(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    packing_left: &mut u64,
+    keep_going: &dyn Fn() -> bool,
+) {
+    use crate::inference::cuda_pool;
+    let Some(device) = models
+        .values()
+        .map(SplitModel::device)
+        .find(|d| d.is_cuda())
+    else {
+        return;
+    };
+    if !cuda_pool::compacts_caches_at_idle(device)
+        || SnapshotHome::for_device(device) != SnapshotHome::BesideLive
+    {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let moves = bytes_a_packing_moves(models, kv_store, prefix_cache);
+    let line = cuda_pool::packing_line(*packing_left, moves);
+    let Some(cache) = cuda_pool::cache_stuck_past(device, line) else {
+        return;
+    };
+    if !keep_going()
+        || !pack_card_caches(
+            device,
+            models,
+            kv_store,
+            prefix_cache,
+            Some(cache),
+            Packing::BetweenTurns,
+            keep_going,
+        )
+    {
+        return;
+    }
+    if let Some(after) = cuda_pool::trim_cache_pool(device) {
+        *packing_left = after.reusable();
+        tracing::info!(
+            stuck_before_mb = cache.reusable() >> 20,
+            stuck_after_mb = after.reusable() >> 20,
+            cache_reserved_after_mb = after.reserved >> 20,
+            cache_in_use_mb = after.used >> 20,
+            line_mb = line >> 20,
+            took_ms = started.elapsed().as_millis() as u64,
+            "DIAG: card cache pool handed its stuck memory back between turns"
+        );
+    }
+}
+
+/// What a packing pass would copy: every card-held cache — the worker's and
+/// each sibling drafter's — and every card-kept saved prompt. What
+/// `cuda_pool::worth_packing` measures the stuck memory against.
+fn bytes_a_packing_moves(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+) -> u64 {
+    card_cache_stores(models, kv_store)
+        .iter()
+        .map(|s| s.occupancy().allocated_in(KvHome::Card))
+        .fold(
+            prefix_cache.bytes_on(KvHome::Card) as u64,
+            u64::saturating_add,
+        )
+}
+
+/// When a packing pass runs, which decides what it trims while the caches are
+/// out: both pools at idle, the cache pool alone between turns (the next turn
+/// takes the forwards' pool again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Packing {
+    AtIdle,
+    BetweenTurns,
+}
+
 /// Every store holding this worker's caches: its own and each sibling
 /// drafter's (#541), whose kept conversation is what a whole model holds
 /// between replies.
@@ -1095,7 +1213,7 @@ fn card_cache_stores<'a>(
         .collect()
 }
 
-/// The idle packing's half of [`hand_back_idle_card_memory`] (#367 (d)):
+/// The packing half of [`hand_back_idle_card_memory`] and [`pack_between_turns`] (#367 (d)):
 /// `worth` is the cache pool as the first trim read it, where
 /// [`crate::inference::cuda_pool::worth_packing`] says its stuck memory is
 /// worth the copy — then it packs; `None`, it only brings back saved prompts
@@ -1107,6 +1225,7 @@ fn pack_card_caches(
     kv_store: &KvCacheStore,
     prefix_cache: &PrefixCache,
     worth: Option<crate::inference::cuda_pool::PoolUsage>,
+    packing: Packing,
     keep_going: &dyn Fn() -> bool,
 ) -> bool {
     use crate::inference::split::kv_budget;
@@ -1162,7 +1281,14 @@ fn pack_card_caches(
         .map_or(0, |(free, _)| free)
         .saturating_sub(cache.reusable());
     match KvCacheStore::compact_card_caches(&stores, prefix_cache, card_room, keep_going, || {
-        crate::inference::cuda_pool::trim(device);
+        match packing {
+            Packing::AtIdle => {
+                crate::inference::cuda_pool::trim(device);
+            }
+            Packing::BetweenTurns => {
+                crate::inference::cuda_pool::trim_cache_pool(device);
+            }
+        }
         room_above_margin()
     }) {
         Ok(p) => {
@@ -1178,7 +1304,8 @@ fn pack_card_caches(
                 card_room_mb = card_room >> 20,
                 stopped_for_a_request = p.stopped,
                 took_ms = started.elapsed().as_millis() as u64,
-                "DIAG: card caches packed back together at idle"
+                between_turns = packing == Packing::BetweenTurns,
+                "DIAG: card caches packed back together"
             );
             p.caches_out > 0 || p.saved_out > 0
         }

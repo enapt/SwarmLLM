@@ -5156,6 +5156,15 @@ worker ended with 1,310 MB stuck beside 69 MB free at the driver (12-04).
 - The worker's queue is asked between conversations and between runs: a request stops the pass, the
   caches that went out come straight back (tens of ms), and every entry stays whole wherever it
   stands. The pass runs under `block_in_place`, as the worker's other idle work does.
+- **And between turns** (`model_worker::pack_between_turns`, after `cuda_pool::pack_gap`, 2 s): an
+  agent sending its next turn seconds after each reply never gives the idle step its minute. Only
+  where a card keeps saved prompts beside the live caches, for they are what strands the pool: with
+  no packing, 24 turns stranded the cache pool 59 → 157 MB with the saves on the card and 63 → 89 MB,
+  flat, with them in host RAM (`ab_long_card9.sh`, 12-05) — growing the caches in place, the plan
+  until then, would have fixed buffers that strand nothing. The pass trims only the cache pool,
+  first keeping the packing's own line (`cuda_pool::packing_line`) idle past what is in use
+  (`cuda_pool::cache_stuck_past`), so a pause with nothing worth packing gives back no chunk the next
+  turn takes again. Redis's active defrag runs its bounded cycles while serving for the same reason.
 
 **Measured** (this RTX 3070 Laptop 8 GB under WSL2, Qwen2.5-Coder-7B whole, 24 turns as four of
 6 turns + 75 s idle, `SWARMLLM_PREFIX_CACHE_HOME=card`, one binary, live node stopped, safety kit,
@@ -5163,16 +5172,23 @@ worker ended with 1,310 MB stuck beside 69 MB free at the driver (12-04).
 **59, 109, 198, 189 MB with one pool (`SWARMLLM_CUDA_CACHE_POOL=0`), 91, 109, 70, 61 with the
 packing** — both reproduced to the MB from the 12-04 runs. Each pass moved 12-18 MB of caches and
 36-156 MB of saved prompts in 99-256 ms of idle time; every turn answered.
+Between turns (`ab_gap1.sh`: 36 turns 4 s apart, saves on the card, `SWARMLLM_CUDA_CACHE_PACK_GAP=0`
+against the default): **269 MB stranded by the end with the idle packing alone; with the pass, 64-90 MB
+before each of its 8 runs and 2-32 after (42-228 ms each), 46 MB at the end**; turns 649 / 826 ms
+(median / mean) against 661 / 831.
 
 **What a change must keep.**
 - The card tests `a_cache_remade_on_the_card_holds_what_it_held_and_comes_back_to_the_cache_pool`
   and `a_saved_prompt_parked_off_the_card_comes_back_to_the_cache_pool_holding_what_it_held` (bits
   and pool after each move); `a_parked_saved_prompt_comes_back_holding_what_it_held_with_shared_runs_shared`
   (an interrupted move swaps nothing, a shared run stays shared — red without either),
-  `a_cut_run_moves_only_its_own_positions`, `the_idle_packing_runs_only_past_both_thresholds`.
+  `a_cut_run_moves_only_its_own_positions`, `the_idle_packing_runs_only_past_both_thresholds`,
+  `the_packing_line_is_where_the_threshold_says_yes` (the probe's line IS the threshold).
 - A/B `SWARMLLM_CUDA_CACHE_POOL=0` (one pool, as before), `SWARMLLM_CUDA_CACHE_COMPACT=0` (a pool
-  of their own, never packed) or `=always` (every idle, past no threshold). DIAG lines `card caches
-  packed back together at idle`, `saved prompts an earlier idle packing parked are back on the card`.
+  of their own, never packed) or `=always` (every idle, past no threshold);
+  `SWARMLLM_CUDA_CACHE_PACK_GAP=0` (idle only) or `=<seconds>`. DIAG lines `card caches packed back
+  together` (`between_turns`), `card cache pool handed its stuck memory back between turns`, `saved
+  prompts an earlier idle packing parked are back on the card`.
 - Not moved yet: the boundary pairs and layouts (never freed, they pin a chunk of their own);
   `CudaStorage::transfer_to_device` (between two devices) ignores the scope.
 

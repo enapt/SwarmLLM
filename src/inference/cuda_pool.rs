@@ -255,12 +255,100 @@ pub(crate) fn worth_packing(cache: PoolUsage, left_by_the_last: u64, moves: u64)
 
 fn worth_packing_with(cache: PoolUsage, left_by_the_last: u64, moves: u64, always: bool) -> bool {
     let stuck = cache.reusable();
+    stuck > 0 && stuck >= packing_line_with(left_by_the_last, moves, always)
+}
+
+/// The stuck memory at and past which [`worth_packing`] says yes — the one
+/// statement of its three conditions, which the pass between turns reads to
+/// learn whether a trim is worth making at all ([`cache_stuck_past`]). 0 under
+/// `SWARMLLM_CUDA_CACHE_COMPACT=always`.
+pub(crate) fn packing_line(left_by_the_last: u64, moves: u64) -> u64 {
+    packing_line_with(left_by_the_last, moves, compact_setting() == Some(true))
+}
+
+fn packing_line_with(left_by_the_last: u64, moves: u64, always: bool) -> u64 {
     if always {
-        return stuck > 0;
+        return 0;
     }
-    stuck >= PACK_STUCK_MIN_BYTES
-        && stuck.saturating_mul(100) >= moves.saturating_mul(PACK_STUCK_MIN_PCT)
-        && stuck >= left_by_the_last.saturating_add(POOL_CHUNK_BYTES)
+    PACK_STUCK_MIN_BYTES
+        .max(moves.saturating_mul(PACK_STUCK_MIN_PCT).div_ceil(100))
+        .max(left_by_the_last.saturating_add(POOL_CHUNK_BYTES))
+}
+
+/// How long a worker waits after a message before it packs its card caches in
+/// the pause between turns (#367 (d), `model_worker::pack_between_turns`).
+/// The idle packing waits [`IDLE_TRIM`], and an agent sending its next turn
+/// within seconds of each reply never gives it one: saved prompts kept on the
+/// card stranded the cache pool 59 → 157 MB over 24 turns with no packing
+/// (12-05). Redis's active defrag runs its bounded cycles while it serves for
+/// the same reason. Two seconds: past a client's immediate follow-up, inside
+/// an agent's tool run.
+const PACK_GAP_DEFAULT: Duration = Duration::from_secs(2);
+
+/// `SWARMLLM_CUDA_CACHE_PACK_GAP`, read once: whole seconds, `0` (or an off
+/// word) for no packing between turns, unset for [`PACK_GAP_DEFAULT`]. Never
+/// [`IDLE_TRIM`] or longer — the idle step packs by then.
+pub(crate) fn pack_gap() -> Option<Duration> {
+    static GAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        pack_gap_for(
+            std::env::var("SWARMLLM_CUDA_CACHE_PACK_GAP")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn pack_gap_for(value: Option<&str>) -> Option<Duration> {
+    let gap = match value.map(str::trim) {
+        None | Some("") => PACK_GAP_DEFAULT,
+        Some(v) => match v.parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) if keep_enabled_for(Some(v)) => PACK_GAP_DEFAULT,
+            Err(_) => return None,
+        },
+    };
+    (!gap.is_zero() && gap < IDLE_TRIM).then_some(gap)
+}
+
+/// The cache pool read after a full trim, where at least `line` of it is
+/// stuck — memory no trim gives back — and something is (#367 (d), the pass
+/// between turns). Learned without emptying the pool when it is not: a first
+/// trim keeps `line` idle past what is in use, so the chunks the next turn's
+/// caches take again stay with the pool, and only where that leaves `line`
+/// idle all the same is the rest trimmed and read. `None` under the line, off
+/// a card, without a cache pool, or where the driver would not say.
+pub(crate) fn cache_stuck_past(device: &Device, line: u64) -> Option<PoolUsage> {
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        return match cuda::cache_stuck_past(dev, line) {
+            Ok(read) => read,
+            Err(e) => {
+                tracing::debug!(error = %e, "card cache pool: could not read what it holds stuck");
+                None
+            }
+        };
+    }
+    let _ = (device, line);
+    None
+}
+
+/// Hand what the cache pool alone holds idle back to the driver and read it —
+/// the pass between turns' trim, which leaves the forwards' pool to the next
+/// turn. `None` off a card or without a cache pool.
+pub(crate) fn trim_cache_pool(device: &Device) -> Option<PoolUsage> {
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        return match cuda::trim_cache_pool(dev) {
+            Ok(read) => read,
+            Err(e) => {
+                tracing::debug!(error = %e, "card cache pool: could not hand idle memory back");
+                None
+            }
+        };
+    }
+    let _ = device;
+    None
 }
 
 /// Whether `device`'s long-lived buffers come from a pool of their own — a
@@ -1087,6 +1175,45 @@ mod cuda {
         Ok(Some((read(pool)?, free as u64)))
     }
 
+    /// See [`super::cache_stuck_past`].
+    pub(super) fn cache_stuck_past(
+        dev: &candle_core::CudaDevice,
+        line: u64,
+    ) -> Result<Option<PoolUsage>, DriverError> {
+        let Some(pool) = pool_of(dev, PoolKind::Cache)? else {
+            return Ok(None);
+        };
+        let past = |usage: PoolUsage| usage.reusable() > 0 && usage.reusable() >= line;
+        dev.cuda_stream().synchronize()?;
+        let idle = read(pool)?;
+        if !past(idle) {
+            return Ok(None);
+        }
+        let keep = usize::try_from(idle.used.saturating_add(line)).unwrap_or(usize::MAX);
+        // SAFETY: a valid pool; only memory no live buffer holds is released.
+        unsafe { result::mem_pool::trim_to(pool, keep)? };
+        if !past(read(pool)?) {
+            return Ok(None);
+        }
+        // SAFETY: as above.
+        unsafe { result::mem_pool::trim_to(pool, 0)? };
+        let stuck = read(pool)?;
+        Ok(past(stuck).then_some(stuck))
+    }
+
+    /// See [`super::trim_cache_pool`].
+    pub(super) fn trim_cache_pool(
+        dev: &candle_core::CudaDevice,
+    ) -> Result<Option<PoolUsage>, DriverError> {
+        let Some(pool) = pool_of(dev, PoolKind::Cache)? else {
+            return Ok(None);
+        };
+        dev.cuda_stream().synchronize()?;
+        // SAFETY: a valid pool; only memory no live buffer holds is released.
+        unsafe { result::mem_pool::trim_to(pool, 0)? };
+        read(pool).map(Some)
+    }
+
     pub(super) fn trim(
         dev: &candle_core::CudaDevice,
     ) -> Result<Option<(CardPools, CardPools)>, DriverError> {
@@ -1149,6 +1276,41 @@ mod tests {
         // `=always`: whatever is stuck, nothing when nothing is.
         assert!(worth_packing_with(pool(192, 177), 70 * MB, 2048 * MB, true));
         assert!(!worth_packing_with(pool(64, 64), 0, 0, true));
+    }
+
+    /// The line the pass between turns probes with is the threshold itself:
+    /// at it a pass packs, a byte under it does not — whichever condition binds.
+    #[test]
+    fn the_packing_line_is_where_the_threshold_says_yes() {
+        const MB: u64 = 1 << 20;
+        for (left, moves, binds) in [
+            (0, 18 * MB, PACK_STUCK_MIN_BYTES),
+            (0, 2000 * MB, 200 * MB),
+            (0, 2048 * MB, (2048 * MB * PACK_STUCK_MIN_PCT).div_ceil(100)),
+            (70 * MB, 18 * MB, 102 * MB),
+        ] {
+            let line = packing_line_with(left, moves, false);
+            assert_eq!(line, binds, "left {left} moves {moves}");
+            let stuck = |s: u64| PoolUsage {
+                reserved: 6000 * MB + s,
+                used: 6000 * MB,
+            };
+            assert!(worth_packing_with(stuck(line), left, moves, false));
+            assert!(!worth_packing_with(stuck(line - 1), left, moves, false));
+        }
+        assert_eq!(packing_line_with(70 * MB, 2048 * MB, true), 0);
+    }
+
+    #[test]
+    fn the_pause_before_packing_between_turns_is_read_in_seconds_and_switched_off() {
+        assert_eq!(pack_gap_for(None), Some(PACK_GAP_DEFAULT));
+        assert_eq!(pack_gap_for(Some("")), Some(PACK_GAP_DEFAULT));
+        assert_eq!(pack_gap_for(Some("5")), Some(Duration::from_secs(5)));
+        assert_eq!(pack_gap_for(Some("0")), None);
+        assert_eq!(pack_gap_for(Some("off")), None);
+        // Never as long as the idle step, which packs by then.
+        assert_eq!(pack_gap_for(Some("60")), None);
+        assert!(PACK_GAP_DEFAULT < IDLE_TRIM);
     }
 
     #[test]

@@ -183,8 +183,9 @@ the top track (`docs/plans/large_model_splits.md`).
    pool counted too (its accounting ported the same night) the total was LARGER, 127-153 MB against
    63-89: the caches' growth fragments their own pool. **On main 12-05**: weights and caches in that
    pool, packed back together at idle past a threshold — 59, 109, 198, 189 MB stuck → 91, 45, 38, 93 on the
-   whole 7B, a split segment level with one pool, a nearly full card 256 → 192, 240 → 144. **Next**: caches
-   that grow without moving (reserved ahead, or fixed blocks), then the field's 27B conversation after a release. (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
+   whole 7B, a split segment level with one pool, a nearly full card 256 → 192, 240 → 144; and between turns
+   (the saves on the card strand the pool, not the caches): an agent's 36 turns 269 → 46 MB, turn times equal.
+   **Next**: the field's 27B conversation after a release. (#403 CLOSED 2026-11-04, released in v0.3.272 — § "Closed".)
 6a. **#491** — RAISED 2026-12-04: Qwen3.6-35B-A3B (parts 10-39) and Gemma 4 31B (19-59) have been held by
    nobody for two weeks, so two of the five models between answer every ask "no reachable node holds".
    The node asked for them DOES fetch the holes, making room from spare copies (ten 35B parts on 12-04), but a
@@ -4270,15 +4271,22 @@ whole on this 8 GB card, a 9-turn conversation with two 60 s idle trims, live no
     +32 MB at a first idle and on the split. On the full card 112 MB stays stuck in the long-lived pool after a pass:
     the decode graphs' boundary pairs and cached layouts, never freed, spread over chunks the packing does not move.
     `CudaStorage::transfer_to_device` (card to card) ignores the scope.
-**Next**: the buffers that GROW must stop moving. Today each layer's K and V grow by a fixed `grow_by` through
-`Tensor::cat` (`split/kv_cache.rs`, `SeqCache::append`, `growth_step`): ~56 buffers a conversation, each reallocated
-beside the others, so a freed one sits between live ones and never joins a free run. Prior art: llama.cpp allocates
-EVERY layer's K and V as ONE backend buffer when the context is made ("KV buffer size = … MiB") and never moves it;
-vLLM pages the cache in fixed blocks. Candidate: one backing buffer a conversation (each layer's K and V a view of it),
-reserved to the admitted size (prompt + `reply_reserve_positions`) and grown by a factor, so a growth frees ONE block;
-the never-freed buffers (`DecodeGraph::boundaries`, `layout_params`) packed apart from it — then this rig again with
-both pools read. Judged by the stuck figure, refusals and speed here, then by
-the 27B conversation through Australia after a release carrying it.
+- **Growing the caches in place is DROPPED (12-05 ~09:30Z): the saved prompts strand the pool, not the caches.**
+  With no packing (`SWARMLLM_CUDA_CACHE_COMPACT=0`), 24 turns stranded the cache pool 59 → 157 MB with the saves on
+  the card and 63 → 89 MB, flat, with them in host RAM (`ab_long_card9.sh`). The plan here until then — one
+  backing buffer a conversation, llama.cpp's shape — would have fixed buffers that strand nothing.
+- **So the packing runs between turns too** (`model_worker::pack_between_turns`, 2 s after a message,
+  `SWARMLLM_CUDA_CACHE_PACK_GAP`): an agent sends its next turn seconds after each reply and never gives the idle
+  step its minute. Only where a card keeps saves beside the live caches (native Linux; WSL2 keeps them in host RAM),
+  trimming only the cache pool, first keeping the packing's own line idle (`cuda_pool::cache_stuck_past`) so a pause
+  with nothing worth packing gives back no chunk the next turn takes again. Prior art: Redis's active defrag runs its
+  bounded cycles while serving, not only at idle. Measured (36 turns, saves on the card, idle packing alone vs the
+  pass too, same pauses): 4 s apart (`ab_gap1.sh`), **269 MB stranded by the end vs 64-90 MB before each of 8 passes
+  and 46 MB at the end**, turns 649 / 826 ms (median / mean) vs 661 / 831; 2.3 s apart (`ab_gap2.sh`, turns landing
+  mid-pass), the same 269 vs 46 MB, turns 568 / 783 vs 566 / 781 ms, one pass stopped by a turn (its 149 MB of saves
+  stayed valid in host RAM and came back at the next pause).
+**Next**: the field's 27B conversation on the tester's RTX 3060 (native Linux, saves on the card) after a release
+carrying both; the never-freed boundary pairs and layouts (112 MB stuck on a nearly full card).
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)

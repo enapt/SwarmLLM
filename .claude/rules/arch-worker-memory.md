@@ -214,7 +214,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 **`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" reading adds `cuda_pool::reusable_bytes`. Allocate the device's own buffers through vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's allocating calls. A refused step is put back by `executor::put_back_where_the_step_began` and reruns once (A/B `SWARMLLM_FORWARD_RERUN=0`).
 
-A buffer outliving its forward (weights, caches, saves) is made inside vendored `long_lived::allocating_long_lived` (a second pool). Idle packing runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `SWARMLLM_CUDA_CACHE_COMPACT=0|always`).
+A buffer outliving its forward (weights, caches, saves) is made inside vendored `long_lived::allocating_long_lived` (a second pool). Packing — at idle, and between turns where saves stay on the card (`model_worker::pack_between_turns`) — runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `…_COMPACT=0|always`, `…_PACK_GAP=0`).
 
 → `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees (2026-09-28)", § "A buffer that outlives its forward has a pool of its own"
 
@@ -267,8 +267,6 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 → `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW (2026-09-29)"
 
 ## Single-source-of-truth helpers — Worker memory: graphics, RAM and the KV cache
-
-A second implementation of any of these is this codebase's most-repeated defect (`architecture.md` § "One invariant, N paths").
 
 - `DaemonMsg::ReleaseRequestKv` (a finished request releases its cache); `ModelProcessPool::reply_channel_closed`; `inference::worker_ipc::worker_error_is_fatal`; `api::process_memory::resident_bytes`.
 - `daemon::shard_loader::force_cpu_for`; `daemon::gpu_support::MIN_COMPUTE_CAP` + `local_gpu_is_supported`.
