@@ -1321,6 +1321,28 @@ SAME asker (it has moved on; nobody else is mid-conversation — #484's asker-si
 Prior art: Ollama, when a new model does not fit beside the loaded ones, unloads one (`server/sched.go`,
 `findRunnerToUnload`; a busy runner is waited for through `unloadedCh`) before placing the new model — it does not
 put it on the processor beside an idle one, and has no idle floor; llama-swap swaps at once.
+**Measured 2026-12-05 18:47-18:54Z** (`examples/peer_promotion_rig.sh … switch|switch0`, `~/swarmllm-gate/switch553/`;
+RTX 3070 Laptop, X = Qwen2.5-Coder-7B, Y = Llama 3.1 8B, `CARD_MB` 6000 so one fits, a peer asking X warm then Y X Y X
+Y X, 64-token replies, the page cache warm). Total per ask:
+
+| | Y (the switch) | Y later | X later | six asks | spawns X/Y |
+|---|---|---|---|---|---|
+| 2 s gaps, floor 5 s (today) | 15.2 s (processor, 8 tok/s) | 8.5-8.6 s (processor) | 1.4 s (never left) | 36.5 s | 1/1 |
+| 6 s gaps (past the floor) | 5.0 s (card, 58 tok/s) | 3.7-5.1 s | 3.0-3.3 s | 23.1 s + the gaps | 4/3 |
+| 2 s gaps, floor 0 (`SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0`) | 3.0 s | 2.9-3.0 s | 3.0-3.1 s | 18.0 s | 4/3 |
+
+With the floor, alternation never moved Y to the card (#552's move waits for X's floor too). Without it each ask
+reloads (~1.9 s first token here) and there is no loop (one spawn per ask, none on the processor). **What the floor
+still guards is not this rig's case**: the race it once narrowed is closed in `unload_model` (`HAND_OUT_GRACE` + the
+drain, #483 (a) F2), so it is a cost policy only, and its cost side is (1) two DIFFERENT askers' conversations sharing
+one card — each eviction loses the other's saved prompt (#10 / the prefix cache), so long agent contexts would re-read
+on every turn — and (2) a reload that is slow (a cold page cache, a slow disk, a 14B+ at ~8 s, a 70B's minutes). This
+rig had neither. **Shape to build next**: waive the floor where the idle worker's last request came from the SAME asker
+as the new one (the asker moved on; nobody else's conversation is on the card) — needs the asker's identity on
+`WorkerHandle` (today only `Requester` Owner/Swarm and `owner_last_used`); for the owner it is already partly so
+(`idle_secs_for(Owner)` reads the owner's own use only, so the swarm's recent use does not hold the owner back). Then
+the AU field case (one asker switching models) would read ~10 s for the first answer instead of 31-49 s. Not in
+v0.3.332: measured at 18:54Z, too close to the cut for a placement change and its review.
 
 #### #484 — For up to a minute after a peer's last reply of one model, the next model's plan prices that peer's room as still held
 `P2` · routing · **OPEN** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is)

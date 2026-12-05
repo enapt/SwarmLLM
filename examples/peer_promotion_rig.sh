@@ -19,7 +19,16 @@
 # a wrapper that restores a live node starts it through `safety_live_env`
 # (gotcha #1001).
 #
-# usage: examples/peer_promotion_rig.sh <server-binary (card build)> <client-binary> [fix|floor|both]
+# A third mode, `switch` (FUTURE_WORK #553), weighs the 5 s floor before the
+# other model's card memory may be taken: X warm on the card, then the asks in
+# SEQUENCE (default "Y X Y X Y X"), each SWITCH_GAPS seconds (default "2 6")
+# after the last reply ended — 2 s is inside the floor (today's switch: Y
+# placed short of the card), 6 s is past it (what waiting the floor out would
+# give, plus the wait). Each ask is streamed and timed to its first token; the
+# server's spawns per model count the reloads alternation costs. `switch0`
+# runs the 2 s gaps with the floor at 0 (`SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0`).
+#
+# usage: examples/peer_promotion_rig.sh <server-binary (card build)> <client-binary> [fix|floor|both|switch|switch0]
 set -u
 SERVER_BIN="${1:?server binary (a card build)}"
 CLIENT_BIN="${2:?client binary}"
@@ -147,8 +156,61 @@ run_arm() { # arm env...
   echo "--- server: Y moved to the card $(grep -a "Graphics memory has freed up" "$S/log" | grep -ac "$Y") time(s)"
   stop_all
 }
+ask_timed() { # model -> "http first=… total=… chunks=… write=…/s", streamed
+  python3 -I - "$1" "$CK" "$CP" "$TOKENS" <<'PY'
+import json, sys, time, urllib.request
+model, key, port, toks = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+body = json.dumps({"model": model, "stream": True, "temperature": 0, "max_tokens": toks,
+                   "messages": [{"role": "user", "content": "Write a short paragraph about lighthouses."}]}).encode()
+req = urllib.request.Request(f"http://localhost:{port}/v1/chat/completions", data=body,
+                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+t0, first, n, code, err = time.time(), None, 0, 0, ""
+try:
+    with urllib.request.urlopen(req, timeout=600) as r:
+        code = r.status
+        for line in r:
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            try:
+                d = json.loads(data)
+            except ValueError:
+                continue
+            for c in d.get("choices") or []:
+                if (c.get("delta") or {}).get("content"):
+                    n += 1
+                    first = first or time.time()
+except Exception as e:  # report, never hide, a failed ask
+    err = f" error={type(e).__name__}"
+t1 = time.time()
+ttft = f"{first - t0:.1f}s" if first else "none"
+rate = (n - 1) / (t1 - first) if first and n > 1 and t1 > first else 0.0
+print(f"{code} first={ttft} total={t1 - t0:.1f}s chunks={n} write={rate:.1f}/s{err}")
+PY
+}
+run_switch() { # gap [server env...]
+  local gap="$1" arm="switch-gap$1${2:+-floor0}" m model
+  shift
+  echo "=== ARM $arm (sequence: X then ${SEQUENCE:-Y X Y X Y X}, ${gap} s after each reply) $* ==="
+  start_server "$arm" "$@"; start_client "$arm"
+  echo "X warm: $(ask_timed "$X")"
+  for m in ${SEQUENCE:-Y X Y X Y X}; do
+    sleep "$gap"
+    if [ "$m" = X ]; then model="$X"; else model="$Y"; fi
+    echo "$m: $(ask_timed "$model")"
+  done
+  echo "--- server: spawns X $(grep -a "spawning worker" "$S/log" | grep -ac "$X"), Y $(grep -a "spawning worker" "$S/log" | grep -ac "$Y"); on the processor $(grep -a "Model will run on the CPU" "$S/log" | grep -acE "$X|$Y"); moved to the card $(grep -ac "Graphics memory has freed up" "$S/log")"
+  grep -aE "spawning worker|Model will run on the CPU|Graphics memory has freed up" "$S/log" \
+    | sed -E 's/^([^ ]+) +[A-Z]+ +[^ ]+: /\1 /' | cut -c1-180 | tail -14
+  stop_all
+}
 case "$ARMS" in
   fix) run_arm fix ;;
   floor) run_arm floor SWARMLLM_PROMOTION_FLOOR=swarm ;;
   both) run_arm floor SWARMLLM_PROMOTION_FLOOR=swarm; run_arm fix ;;
+  switch) for g in ${SWITCH_GAPS:-2 6}; do run_switch "$g"; done ;;
+  switch0) run_switch 2 SWARMLLM_VRAM_SWAP_MIN_IDLE_SECS=0 ;;
 esac
