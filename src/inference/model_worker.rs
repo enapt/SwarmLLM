@@ -1143,17 +1143,23 @@ fn pack_between_turns(
     let Some(cache) = cuda_pool::cache_stuck_past(device, line) else {
         return;
     };
-    if !keep_going()
-        || !pack_card_caches(
-            device,
-            models,
-            kv_store,
-            prefix_cache,
-            Some(cache),
-            Packing::BetweenTurns,
-            keep_going,
-        )
-    {
+    if !keep_going() {
+        return;
+    }
+    if !pack_card_caches(
+        device,
+        models,
+        kv_store,
+        prefix_cache,
+        Some(cache),
+        Packing::BetweenTurns,
+        keep_going,
+    ) {
+        // Past the line, and nothing would move — no saved prompt on the
+        // card, no room to re-make the caches: what is stuck is held where
+        // no pass reaches. The line rises above it, as after a pass, or every
+        // pause would trim the pool for nothing (pre-release review, 12-05).
+        *packing_left = cache.reusable();
         return;
     }
     if let Some(after) = cuda_pool::trim_cache_pool(device) {
