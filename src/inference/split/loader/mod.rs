@@ -1155,9 +1155,9 @@ pub(super) fn load_device(force_cpu: bool) -> Device {
 /// whichever another test left.
 static MAY_REPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// This process's processor Q4_K weights may be repacked four rows at a time
-/// (FUTURE_WORK #559: 0.64-0.76× the time for 2-512 activation rows, level for
-/// one) — from its next load on the processor. `SWARMLLM_CPU_REPACK=0` is the
+/// This process's processor Q4_K and Q6_K weights may be repacked four rows at
+/// a time (FUTURE_WORK #559: a Q4_K_M file's prompt 1.44-1.63× as fast, one
+/// decoded row 1-4% slower) — from its next load on the processor. `SWARMLLM_CPU_REPACK=0` is the
 /// A/B: the plain layout, as before; `=q4k` repacks Q4_K weights alone (the A/B
 /// of the Q6_K kernel).
 pub fn repack_processor_weights_here() {
@@ -4876,5 +4876,150 @@ mod weight_read_tests {
             candle_core::quantized::pinned_load_chunks() - before >= 14,
             "the reads went through the pageable staging, not the pinned pair"
         );
+    }
+}
+
+/// The repacked processor kernels this loader opts into (`repack_processor_weights_here`,
+/// FUTURE_WORK #559), run where `cargo test` runs — CI's macOS job on Apple Silicon included,
+/// the one place the NEON kernels meet real hardware before a release; the vendored crate's own
+/// tests are run on this machine only (x86, and ARM under QEMU). Built from `Repacked::new`,
+/// never the process-wide switch (`MAY_REPACK`'s note).
+/// Prior art: llama.cpp's `tests/test-backend-ops.cpp` runs each op on a backend and compares
+/// it against the CPU backend on the machine running the test; this compares the repacked
+/// kernels against the plain ones the same way.
+#[cfg(test)]
+mod repacked_kernel_tests {
+    use candle_core::quantized::k_quants::{matmul, BlockQ4K, BlockQ6K, GgmlType};
+    use candle_core::quantized::repack::{Kind, KindQ4K, KindQ6K, Repacked};
+    use candle_core::quantized::QuantizedType;
+
+    fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    fn uniform(seed: u64) -> impl FnMut() -> f32 {
+        let mut r = xorshift(seed);
+        move || ((r() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+    }
+
+    fn weight<T: GgmlType>(rows: usize, k: usize, seed: u64) -> Vec<T> {
+        let mut r = uniform(seed);
+        let f: Vec<f32> = (0..rows * k).map(|_| r() * 0.05).collect();
+        let mut q = vec![T::zeros(); rows * k / 256];
+        for (o, i) in q.chunks_mut(k / 256).zip(f.chunks(k)) {
+            T::from_float(i, o);
+        }
+        q
+    }
+
+    /// Blocks of random bytes — every 6- or 8-bit scale, every quant — with the f16 scales
+    /// at `scale_at` overwritten by small positive values, so no product overflows.
+    fn random_blocks<T: GgmlType>(n: usize, seed: u64, scale_at: &[usize]) -> Vec<T> {
+        let mut r = xorshift(seed);
+        let size = std::mem::size_of::<T>();
+        (0..n)
+            .map(|_| {
+                let mut b: Vec<u8> = (0..size).map(|_| (r() >> 32) as u8).collect();
+                for &at in scale_at {
+                    let jitter = ((r() >> 32) as u8) as f32 / 64.0;
+                    let d = half::f16::from_f32(1e-3 * (1.0 + jitter)).to_le_bytes();
+                    b[at..at + 2].copy_from_slice(&d);
+                }
+                // SAFETY: BlockQ4K and BlockQ6K are repr(C) u8 arrays and f16s with no
+                // padding, so every bit pattern of `size` bytes is a valid block.
+                unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) }
+            })
+            .collect()
+    }
+
+    /// Close to the plain product at every width, and one row alone gives the same bits
+    /// as that row inside any wider product — what a speculative check relies on.
+    fn same_bits_at_every_width<K: Kind>(q: &[K::Plain], n: usize, k: usize) {
+        let r = Repacked::<K>::new(n, k / 256, q);
+        let mut rnd = uniform(3);
+        for m in [1usize, 2, 3, 5, 8, 9, 17] {
+            let lhs: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
+            let mut plain = vec![0f32; m * n];
+            matmul((m, k, n), &lhs, q, &mut plain).unwrap();
+            let mut got = vec![0f32; m * n];
+            r.matmul_t((m, k, n), &lhs, &mut got).unwrap();
+            let scale = plain.iter().fold(0f32, |a, v| a.max(v.abs()));
+            for (a, b) in plain.iter().zip(&got) {
+                assert!(
+                    (a - b).abs() <= 1e-5 * scale,
+                    "{:?} m={m}: plain {a}, repacked {b}",
+                    K::DTYPE
+                );
+            }
+            for row in 0..m {
+                let mut one = vec![0f32; n];
+                r.matmul_t((1, k, n), &lhs[row * k..(row + 1) * k], &mut one)
+                    .unwrap();
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&one),
+                    bits(&got[row * n..(row + 1) * n]),
+                    "{:?} m={m} row {row}",
+                    K::DTYPE
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width() {
+        let k = 1024;
+        for n in [24usize, 28] {
+            same_bits_at_every_width::<KindQ4K>(&weight::<BlockQ4K>(n, k, 11), n, k);
+            same_bits_at_every_width::<KindQ6K>(&weight::<BlockQ6K>(n, k, 11), n, k);
+        }
+        // BlockQ4K: d at byte 0, dmin at 2; BlockQ6K: d at 208.
+        same_bits_at_every_width::<KindQ4K>(&random_blocks::<BlockQ4K>(24 * 4, 12, &[0, 2]), 24, k);
+        same_bits_at_every_width::<KindQ6K>(&random_blocks::<BlockQ6K>(24 * 4, 12, &[208]), 24, k);
+    }
+
+    /// `matmul_rows` (a check's few columns of the head) is `matmul_t` read column-major.
+    fn rows_column_major<K: Kind>() {
+        let (k, n, m) = (512, 16, 11);
+        let q = weight::<K::Plain>(n, k, 5);
+        let r = Repacked::<K>::new(n, k / 256, &q);
+        let mut rnd = uniform(9);
+        let lhs: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
+        let mut want = vec![0f32; m * n];
+        r.matmul_t((m, k, n), &lhs, &mut want).unwrap();
+        let qrows = r.quantize_rows(&lhs, k);
+        let (first, width, rows) = (4usize, 8usize, 2..9usize);
+        let mut dst = vec![0f32; width * rows.len()];
+        r.matmul_rows(k, qrows.as_any(), rows.clone(), first, &mut dst)
+            .unwrap();
+        for j in 0..width {
+            for (i, row) in rows.clone().enumerate() {
+                assert_eq!(
+                    dst[j * rows.len() + i].to_bits(),
+                    want[row * n + first + j].to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repacked_matmul_rows_is_matmul_t_column_major() {
+        rows_column_major::<KindQ4K>();
+        rows_column_major::<KindQ6K>();
+    }
+
+    /// The Mac download is built for `aarch64-apple-darwin`, whose default target has
+    /// `dotprod`: without it the NEON kernels are not compiled and nothing is repacked
+    /// (`repack::KERNEL`), and the release's processor speed-up would silently miss the Mac.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn an_apple_silicon_build_has_the_repacked_kernels() {
+        assert!(candle_core::quantized::repack::KERNEL);
     }
 }
