@@ -654,7 +654,13 @@ mod tests {
         assert!(reader.still_not_answering(minute));
         lock(&reader.running).since = since;
 
-        std::thread::sleep(ms(450));
+        // The slow answer returns 400 ms after it was asked. A loaded runner can
+        // wake the reader well after that (CI's macOS job, 12-06: still stuck at
+        // 450 ms), so wait for the answer rather than a guess at its time.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while reader.still_not_answering(Duration::ZERO) && Instant::now() < deadline {
+            std::thread::sleep(ms(10));
+        }
         assert!(!reader.still_not_answering(Duration::ZERO), "it answered");
         assert_eq!(reader.ask(|_| Some(3)), Some(3));
     }

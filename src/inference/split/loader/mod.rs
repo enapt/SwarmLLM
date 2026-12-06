@@ -5017,9 +5017,10 @@ mod repacked_kernel_tests {
     /// The Mac download is built for `aarch64-apple-darwin`, whose default target has
     /// `dotprod`: without it the NEON kernels are not compiled and nothing is repacked
     /// (`repack::KERNEL`), and the release's processor speed-up would silently miss the Mac.
+    /// Checked as the tests compile (a constant: clippy refuses it as a test's `assert!`).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn an_apple_silicon_build_has_the_repacked_kernels() {
-        assert!(candle_core::quantized::repack::KERNEL);
-    }
+    const _: () = assert!(
+        candle_core::quantized::repack::KERNEL,
+        "this Apple Silicon build has no repacked processor kernels (dotprod off?)"
+    );
 }
