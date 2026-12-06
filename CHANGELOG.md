@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.3.333-alpha] — 2026-12-06
+
+**Linux gets a one-file download.** Each release now carries an AppImage for Linux: download it, mark it
+executable and double-click it, with no terminal and no package manager. There are two, one for any computer (about
+28 MB) and one for NVIDIA graphics cards (about 750 MB). An AppImage updates itself as the other downloads do, by
+replacing its own file and starting again (#538).
+
+**Starting SwarmLLM again while it runs opens the one already running.** Double-clicking SwarmLLM, its AppImage or a
+shortcut while it was already running started a second copy that stopped at once, unseen: a double-click has no
+window to show the error in. Now that start opens the running node's dashboard in your browser, once the running node
+proves it keeps its data in the same folder. If opening the browser on start is turned off, it stops with a message
+giving the dashboard's address. Any other reason the data cannot be opened (damaged, unreadable, a full disk) still
+stops with its own error.
+
+**A large model asked right after another one is no longer spread over extra computers.** When you asked one model and
+then a much larger one a few seconds later, your computer counted the first model's memory on another computer as
+taken for up to a minute, because that computer's own report had not caught up, even when the only one using it was
+you. Your computer now counts what it knows of its own use: in a test on the live swarm, Llama 3.3 70B asked 12 seconds
+after gpt-oss 20B ran on two computers at 3.6 tokens a second, where without this change it ran on four at 2.9. The
+other computer still checks its memory before it loads, and says so if the room is not there (#484).
+
+**No other program on your computer can stand in for the dashboard.** The dashboard opens at `localhost`, and a
+browser may try the IPv6 address behind it (`[::1]`) first. SwarmLLM listened only on the IPv4 one, so another program
+on the same computer could take the IPv6 address and be the page your browser showed. It could not read your key, but
+it could ask you for it. SwarmLLM now holds both addresses (#556).
+
+**Each computer shares how near its peers are.** Each computer now publishes the shortest round trip it has measured
+to each of up to 32 of its nearest peers, rounded up to 5 ms, shown on `/api/admin/peers` (`rtt_minima`, and
+`both_ends_ms` where both computers have said). The distance between two other computers counts only where both
+published it, at the larger figure, so a computer that misreports can only leave itself out. In private mode nothing
+is shared about pool members or computers on your own network. This is the groundwork for keeping a split model
+inside one region of the world; nothing plans routes from it yet (#540).
+
+- Dependency updates, among them zstd 1.6.0 with its security fixes. Computers on either version still read each
+  other's compressed parts and messages.
+
 ## [0.3.332-alpha] — 2026-12-06
 
 **Switching models on a computer you use across the swarm puts the new model on its graphics card.** When you asked

@@ -149,7 +149,7 @@ idea, applied to running AI instead of sharing files.)
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.332-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.333-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
@@ -167,6 +167,7 @@ tokens about it.
 | Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 27.9–28.0 | 240–250 |
 | Llama 3.2 3B | the processor only | 20.1–20.5 | 90–100 |
 <!-- release-check:end -->
+<!-- release-check:skipped v0.3.332 — its speed step ran with the processor at 93-95 C (the processor arms 18.4-19.6 against 20.1-20.5 idle, one card-and-processor sample 0.73x, level 0.99x when re-read cool at REPS=6), so the v0.3.331 re-run stands -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
 computer in Australia with a 12 GB RTX 3060 card, about 115-135 ms there and back.
@@ -437,7 +438,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5095 lib tests + 80 integration tests) before it ships, and regular
+(5110 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 
