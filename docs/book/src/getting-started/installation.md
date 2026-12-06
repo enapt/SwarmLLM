@@ -10,8 +10,8 @@ Download the right file for your system from the [GitHub Releases page](https://
 | **Windows** (AMD or Intel graphics, no graphics card, or not sure) | `swarmllm-windows-x86_64-cpu.zip` |
 | **Mac** (Apple chip — M1 or newer) | `swarmllm-macos-aarch64.tar.gz` (runs on the processor; no graphics acceleration yet) |
 | **Mac** (Intel chip) | Not supported yet — build from source (best-effort) |
-| **Linux** (most distros) | `swarmllm-linux-x86_64.tar.gz` |
-| **Linux** (NVIDIA GPU) | `swarmllm-linux-x86_64-cuda.tar.gz` |
+| **Linux** (most distros) | `swarmllm-linux-x86_64.AppImage` (or `swarmllm-linux-x86_64.tar.gz` for a terminal) |
+| **Linux** (NVIDIA GPU) | `swarmllm-linux-x86_64-cuda.AppImage` (or `swarmllm-linux-x86_64-cuda.tar.gz`) |
 | **Linux** (processor from before 2013) | `swarmllm-linux-x86_64-baseline.tar.gz` |
 | **Windows** (processor from before 2013) | `swarmllm-windows-x86_64-baseline.zip` |
 
@@ -44,7 +44,7 @@ Download the right file for your system from the [GitHub Releases page](https://
 
 ## Check the download (optional, one command)
 
-The single-file downloads — `swarmllm-linux-x86_64`,
+The single-file downloads — `swarmllm-linux-x86_64`, the two `.AppImage` files,
 `swarmllm-windows-x86_64-gpu.exe` and the like, plus the `.deb` and `.rpm` —
 each have a `.sha256` file beside them on the release page. (The `.zip` and
 `.tar.gz` archives don't.) Put both files in the same folder and run one
@@ -104,7 +104,25 @@ cd ~/swarmllm
 
 ### Linux
 
-The archive has no folder of its own, so unpack it into one (use
+**The AppImage** is one file that runs on most distributions, with nothing to
+install (use `swarmllm-linux-x86_64-cuda.AppImage` for an NVIDIA RTX 30-series
+card or newer):
+
+1. Make it runnable: right-click it, **Properties → Permissions**, tick
+   **Allow executing file as program** — or in a terminal,
+   `chmod +x ~/Downloads/swarmllm-linux-x86_64.AppImage`.
+2. Double-click it. It opens no window of its own: the dashboard opens in
+   your browser, and its **Stop** button switches SwarmLLM off. Run it from a
+   terminal instead to watch its log there.
+3. Leave the file in a folder you can write to (Downloads is fine): it
+   updates itself by replacing the file and starting again.
+
+> **It will not start, and says something about FUSE?** Some minimal
+> systems and containers have no FUSE to mount the image with. Start it as
+> `./swarmllm-linux-x86_64.AppImage --appimage-extract-and-run` instead.
+
+**The archive** holds the same program for use from a terminal. It has no
+folder of its own, so unpack it into one (use
 `swarmllm-linux-x86_64-cuda.tar.gz` for an NVIDIA RTX 30-series card or newer):
 
 ```bash
@@ -114,8 +132,8 @@ cd ~/swarmllm
 ./swarmllm run
 ```
 
-> **The NVIDIA download needs NVIDIA's CUDA 12 libraries** (cuBLAS, cuRAND
-> and NVRTC); unlike the Windows download it does not carry them. On Ubuntu
+> **The NVIDIA downloads need NVIDIA's CUDA 12 libraries** (cuBLAS, cuRAND
+> and NVRTC); unlike the Windows download they do not carry them. On Ubuntu
 > or Debian (multiverse / non-free):
 >
 > ```bash

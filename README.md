@@ -42,8 +42,8 @@ Pick the download for your computer from the
 | Windows with an NVIDIA RTX 30-series card or newer | `swarmllm-windows-x86_64-gpu.zip` | the graphics card and the processor |
 | Windows, any other (AMD or Intel graphics, no card, not sure) | `swarmllm-windows-x86_64-cpu.zip` | the processor |
 | Mac with an Apple chip (M1 or newer) | `swarmllm-macos-aarch64.tar.gz` | the processor, for now |
-| Linux with an NVIDIA RTX 30-series card or newer | `swarmllm-linux-x86_64-cuda.tar.gz` | the graphics card and the processor |
-| Linux, any other | `swarmllm-linux-x86_64.tar.gz` | the processor |
+| Linux with an NVIDIA RTX 30-series card or newer | `swarmllm-linux-x86_64-cuda.AppImage` | the graphics card and the processor |
+| Linux, any other | `swarmllm-linux-x86_64.AppImage` | the processor |
 
 Macs with an Intel chip aren't supported yet. A processor from before 2013
 needs the download with `-baseline` in its name, which runs on the processor
@@ -71,7 +71,18 @@ only.
 3. A Terminal window opens — that's SwarmLLM running, so leave it open. The
    app appears in your web browser.
 
-**Linux** — unpack the download and run `./swarmllm run`.
+**Linux**
+
+1. Make the download runnable: right-click it, choose **Properties →
+   Permissions** and tick **Allow executing file as program** (or run
+   `chmod +x` on it in a terminal).
+2. Double-click it. It has no window of its own: the app opens in your web
+   browser by itself, and its **Stop** button switches SwarmLLM off. Keep the
+   file where you can change it, such as **Downloads**: it updates itself by
+   replacing that file.
+
+Rather use a terminal? The `.tar.gz` downloads hold the same program: unpack
+one and run `./swarmllm run`.
 
 **Then pick a model and start chatting.** The app shows which models fit your
 computer. Your first one is a one-time download of a few gigabytes. If the
