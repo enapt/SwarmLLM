@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #559**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #560**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -40,8 +40,9 @@ one-region ring, but none has a card, so a dense 27B there runs at processor spe
 dense 27B's 20-30 bar needs ~3 cards within ~20 ms of each other, which the fleet does not have. Tensor parallelism
 over a WAN was worked through and closed (`docs/plans/wan_parallel.md` § 9). What clears the bar on processors is a
 mixture-of-experts model on a ring of them (`docs/plans/processor_moe_ring.md`): predicted ~22 prose / 42-49 code for
-a 30B-A3B over 3-4 processors 10 ms apart; kill test 1 passed the same night. It goes beside #540, whose region pass
-is what places such a ring.
+a 30B-A3B over 3-4 processors 10 ms apart; kill tests 1 and 2 passed the same night. It goes beside #540, whose region
+pass is what places such a ring. The same measurement found the next model-independent processor lever, **#559**:
+ik_llama.cpp's repacked kernels read prompts ~35 % faster than ours on this laptop, dense and mixture-of-experts alike.
 
 **2026-12-03: the order after v0.3.326** (it shipped #530's pace choice — a recurrent split keeps whichever of the
 flow and the n-gram loop wrote faster on its route — and the far flow step's out-of-memory refusal, #428's gpt-oss
@@ -6804,7 +6805,7 @@ predicted kind of reply. Left: (1) capture the tree check on the card (would let
 (here [0,8) ↔ AU, `~/swarmllm-gate/field428_1119/run.sh` pattern).
 
 #### #558 — Computers without a graphics card cannot serve a ~30B model fast together: a dense model's every row reads all its weights
-`P1` · perf-split · **OPEN (designed; kill test 1 passed)** — 2026-12-06 · plan: `docs/plans/processor_moe_ring.md` · draws on #134, #504, #540
+`P1` · perf-split · **OPEN (designed; kill tests 1-2 passed)** — 2026-12-06 · plan: `docs/plans/processor_moe_ring.md` · draws on #134, #504, #540, #559
 
 Six of the swarm's eight computers have no card, and a split cuts no latency: a reply is bounded by E ÷ (L + E·τ), and
 on processors L holds one row's read of the whole model — a dense 27B ~400 ms, so a ring of them tops out near 7
@@ -6814,13 +6815,44 @@ mixture-of-experts model reads ~1.6 GB a row instead of ~16.5 (Qwen3-30B-A3B Q4_
 ~6 GB: ~22 prose / 42-49 code tok/s. **Kill test 1 PASSED 2026-12-06** (`prefill_bench` on the model's own parts,
 Ryzen 7 5800H, 4 threads): one row 43-44 ms at Q2_K (~70 % of the memory bandwidth; ~56-63 ms scaled to Q4_K_M,
 kill line 85), 2 rows 1.37-1.56× one (kill line 1.8), 4 rows 2.35×, 8 rows 3.85× — so a one-row trunk, 1-2 rows a
-level. Next: (2) the drafter's agreement offline (Qwen3-1.7B on the 30B-A3B; the first dump read a mis-rebuilt file,
-gotcha #1258), (3) a real ring here (laptop card + processor + the LAN i5, netem 0 / 10 / 20 ms; predicted 22.5 / 19.6
+level. **Kill test 2 PASSED the same night**: Qwen3-1.7B's first choice is the 30B-A3B's pick 68.9 % of the time (T 0.7,
+1,200 positions; kill line 0.55), within its top 8 94.4 %. Next: (3) a real ring here (laptop card + processor + the LAN i5, netem 0 / 10 / 20 ms; predicted 22.5 / 19.6
 / 16.9 prose), (4) the EU ring. Then the code (plan § 5): row cost by stage type in the flow's shape, slices sized by
 pace, a ring priced by its cycle, the drafter beside the tail. **Prior art:** SpecPipe (arXiv 2504.04104), FlowSpec
 (2507.02620) and PipeInfer (2407.11798) flow speculation through a pipeline, none on processors with a mixture-of-experts
 model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_llama.cpp's fused experts are the
-processor kernel reference.
+processor kernel reference (#559).
+
+#### #559 — A processor reads prompts ~35 % slower than ik_llama.cpp, and decodes a mixture-of-experts model ~15 % slower
+`P2` · perf-local · **OPEN (measured, not built)** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1
+
+Six of the swarm's eight computers run on their processor only, and every prompt they read pays this. Ryzen 7
+5800H, 4 threads each, one sitting (`~/swarmllm-gate/n1206/moe_cpu2.sh`, live node stopped, 0 driver events):
+Qwen3-30B-A3B Q2_K — ik_llama.cpp (`-fmoe 1 -rtr 1`) reads a 512-token prompt at 61.6-63.8 tok/s against our
+45.5-46.9 (llama.cpp mainline 34.7-35.4) and decodes at 25.8-26.0 tok/s (~38.6 ms) against our 44-54 ms by context
+(mainline 21.5-22.2); Qwen2.5-Coder-7B Q4_K_M — ik reads 32.8-34.1 against our 24.2-25.4 and decodes level (9.0 tok/s,
+~110 ms both, bandwidth-bound). Our MoE token (`SWARMLLM_PROFILE`): the expert products take 19-21 ms for ~0.6 GB
+(~14.5 ms at 41 GB/s) while the attention projections and output head already run at bandwidth — so the gap is the
+k-quant dot product's ARITHMETIC on small expert matrices and on many prompt rows, not bandwidth, and more threads do
+not close it (4 → 8: 2 %). **Lever:** weights repacked at load into rows interleaved 4 or 8 at a time, so one pass of
+the vector units dots several weight rows against the same quantized activations. **Not a re-run of #137's refuted
+lead:** there (10-14) llama.cpp's own Q4_K repack bought dense DECODE nothing (117-122 ms at 4 threads, bandwidth-bound)
+— as ik's dense decode is level with ours here; the gaps are prompts (arithmetic-bound) and small expert matrices.
+**Prior art, read 2026-12-06 in ik_llama.cpp d6960b3 (`~/ik_llama.cpp`):** `-rtr` repacks at load (`src/llama.cpp:5810`,
+`iqk_repack_tensor`, `ggml/src/iqk/iqk_quantize.cpp:9766`, table `get_repack_info` 9718-9742): Q4_K → Q4_K_R4, Q2_K →
+Q2_K_R4, Q6_K → Q6_K_R4 (4 rows), Q8_0 → Q8_0_R8 (8). `block_q4_k_r4` (`ggml-common.h:391`): 4 rows' d and dmin, their
+6-bit scales split low/high, the 4 rows' nibbles interleaved 4 bytes at a time per 32-weight group, so one 256-bit load
+holds 8 bytes of each row in `maddubs` order. The AVX2 kernel (`iqk_gemm_kquants.cpp:1496-1561`,
+`mul_mat_q4_k_r4_q8_k<nrc_y>`) runs 4 weight rows × 1-8 activation rows a pass — decode too — the scales applied in int32
+over the whole 256-block and ONE float multiply-add per block per row; from 32 activation rows (`iqk_mul_mat.cpp:287`)
+it converts the repacked rows to int8 rows on the fly (`iqk_convert_q4_k_r4_q8_k_r16`) and runs an int8 GEMM — the
+prompt path. Its results are NOT bit-identical to the plain `vec_dot` (summation order; Q8_K32's per-32 float sums).
+Constraints here: our `vec_dot_rows` contract (bit-identical one row vs several) holds only if every width runs the
+repacked kernel — a new contract, stated where the old one is; the NEON path (`neon.rs`, the Mac — every processor
+speed-up reaches it, user 11-29); repack in place at load (same bytes), never a second copy. First step: a
+`qmatmul_bench` arm, Q4_K_R4 against our Q4_K kernel at 1/4/8/32/512 rows, before any loader change. Verify with
+`prefill_bench` against ik in one sitting, and a reply checked against llama.cpp (`score_against_reference.py`), never
+byte-equality.
 
 #### #318 — A large model split across machines is too slow to use
 `P2` · perf-split · **OPEN** — 2026-10-20 · plan: `docs/plans/large_model_splits.md` · draws on #134, #145, #148, #149, #192

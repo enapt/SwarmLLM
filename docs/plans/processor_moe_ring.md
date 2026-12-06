@@ -1,6 +1,6 @@
 # A ring of processors serving a mixture-of-experts model
 
-**Status: design, 2026-12-06 — NOT built.** Kill test 1 passed on this laptop; tests 2-4 below are open. Every
+**Status: design, 2026-12-06 — NOT built.** Kill tests 1 and 2 passed on this laptop; 3 and 4 below are open. Every
 tokens-a-second figure in § 3 is a PREDICTION from the flow law fitted on the 14B card pair, never measured on a
 processor ring. Tracked as `docs/FUTURE_WORK.md` #558.
 
@@ -63,9 +63,18 @@ Reference: the 35B-A3B whole on one RTX 3060 writes 34-37 tok/s (measured); a de
    row over 85 ms or 2 rows over 1.8×. Four and eight rows cost more than the bytes predicted (2.0 / 2.9×), so the
    trunk stays at one or two rows a level. The same night's dense Qwen2.5-Coder-7B Q4_K_M: 110 ms a token, 2 rows
    1.09×, 8 rows 2.8×, level with llama.cpp (8.7-8.9 tok/s, 24 tok/s prompt).
-2. **How often the drafter agrees** (offline, `~/swarmllm-ref/spec/gumbeldump.py`, the 30B-A3B as target,
-   Qwen3-1.7B as drafter, six prompts, T 0.7). Kill the prose claim if first-choice agreement is under 0.55
-   (metro prose ~15). The first attempt read a mis-rebuilt file (gotcha #1258) and is void; re-run pending.
+   **Against both references on the correctly rebuilt file** (re-run 16:47-17:15Z, 4 threads each, a reply checked
+   sane first): llama.cpp decodes the 30B-A3B at 21.5-22.2 tok/s and reads 34.7-35.4 — level with us on decode
+   (44-54 ms by context), behind on prompts (ours 45.5-46.9); **ik_llama.cpp (`-fmoe -rtr`, its rows repacked at load)
+   decodes at 25.8-26.0 (~38.6 ms) and reads 61.6-63.8** — ~15 % and ~35 % ahead of us; on the dense 7B it reads
+   32.8-34.1 against our 24.2-25.4 and decodes level (9.0). Our MoE token (`SWARMLLM_PROFILE`, ~42 ms at 175
+   positions): expert products 19-21 ms for ~0.6 GB (~14.5 ms at the box's bandwidth), output head ~6 ms and the
+   attention projections ~10 ms at bandwidth already. Eight threads in place of four: 2 % (ours), within the
+   calibration's 5 % widening margin, so nothing to change there. The processor kernel gap is FUTURE_WORK #559.
+2. **How often the drafter agrees — PASSED 2026-12-06** (offline, `~/swarmllm-ref/spec/gumbeldump.py`, the 30B-A3B
+   Q2_K as target, Qwen3-1.7B Q8_0 as drafter, six prompts × 200 tokens, T 0.7, 1,200 positions): the target's pick is
+   the drafter's first choice 68.9 % of the time (68.8 % for the sampled pick), its second 13.2 %, within its top 8
+   94.4 %. Kill line: first choice under 0.55. The first attempt read a mis-rebuilt file (gotcha #1258) and is void.
 3. **A real ring, here**: this laptop's card + processor + the LAN i5, the 30B-A3B Q4_K_M, a 1.5B-class drafter on
    the card, one row a level with 2-4 levels a forward on the processor stages, 0 / 10 / 20 ms added each way (netem),
    ABBA. Predicted 22.5 / 19.6 / 16.9 prose. Kill if the 0 ms arm reads under 15, or the slope against added delay is
@@ -99,5 +108,6 @@ Reference: the 35B-A3B whole on one RTX 3060 writes 34-37 tok/s (measured); a de
 SpecPipe (arXiv 2504.04104), FlowSpec (2507.02620) and PipeInfer (2407.11798) flow speculation through a pipeline —
 our flow already does; none targets processors with a mixture-of-experts model. distributed-llama measured tensor
 parallelism at 2.3× on 4 Macs over sub-millisecond links; prima.cpp ~150 ms an all-reduce on Wi-Fi. ik_llama.cpp's
-fused expert path is the processor reference (its comparison is in test 2's re-run). The design memo with the
+fused experts and run-time repacked rows are the processor reference (§ 4.1: ~15 % ahead on a mixture-of-experts
+token, ~35 % on prompts). The design memo with the
 simulations: `~/swarmllm-gate/n1206/fable_wan_design.md`, `fable_wan_sim.py`, `fable_tree_E.py` (outside the repo).
