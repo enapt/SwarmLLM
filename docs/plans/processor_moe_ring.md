@@ -1,0 +1,103 @@
+# A ring of processors serving a mixture-of-experts model
+
+**Status: design, 2026-12-06 — NOT built.** Kill test 1 passed on this laptop; tests 2-4 below are open. Every
+tokens-a-second figure in § 3 is a PREDICTION from the flow law fitted on the 14B card pair, never measured on a
+processor ring. Tracked as `docs/FUTURE_WORK.md` #558.
+
+## 1. Why the model class, not the parallelism, is the lever on processors
+
+Six of the swarm's eight computers have no graphics card. A split cuts no latency: every token passes every
+machine in order, so a reply is bounded by `tok/s ≤ E ÷ (L + E·τ)` (E tokens kept per verdict, L one row through
+the whole ring plus its hops, τ the time per tree level — the flow law of `faster_than_local.md` in another form).
+On processors L holds one row's read of the WHOLE model at memory bandwidth:
+
+| model | bytes a row (Q4_K_M) | one row on a 41 GB/s processor | best a ring of processors can do (prose / code) |
+|---|---|---|---|
+| dense 27B | ~16.5 GB | ~400 ms | ~7 / ~20, even 16 machines in one city |
+| Qwen3-30B-A3B (48 layers, 8 of 128 experts) | ~1.6 GB | ~40 ms (56 at 70 % efficiency) | ~22 / ~42-49, 3-4 machines 10 ms apart |
+
+Tensor parallelism would split L, but over a WAN it pays a round trip per sync on the critical path — closed in
+`wan_parallel.md` § 9. A mixture-of-experts model divides L by ~8 instead, and the swarm already hosts one: on
+2026-12-06 Belgium, France, Vietnam, Italy and Australia held part or all of a 30B-A3B or 35B-A3B upload.
+
+## 2. The ring
+
+| role | holds | does |
+|---|---|---|
+| asker | nothing of the model | sends token ids, receives text; its distance adds only first-token delay |
+| stage 1..K (processors) | a contiguous slice sized by its memory BANDWIDTH, so every stage's forward takes the same time | forwards back to back, each carrying 2-4 levels of a one-row trunk (a second child only where the drafter is unsure) |
+| tail = stage K | the last slice + output head | draws with the shared noise, walks the trunk, sends the verdict ids to stage 1 |
+| drafter | a 0.5-1.7B of the family | on the tail's machine when it has bandwidth to spare, else within ~5 ms of it — never across a WAN leg, which would land in L |
+
+- **Wire**: a 2,048-wide row is ~2.1 KB at Q8; ~3.5 chain rows a prose token → ~7.5 KB a token a hop, ~1.3 Mbit/s
+  at 22 tok/s. A residential uplink carries it.
+- **Per node (K = 3)**: ~6 GB of the model. One reply keeps every stage's memory bandwidth busy, so capacity grows
+  with the number of rings, not with the stages in one.
+- **Tree shape by stage type**: a processor stage pays for every extra row (§ 4), a card stage barely does. An
+  all-processor ring checks a one-row trunk; a ring whose stages are cards keeps today's 8 rows a level; mixed, the
+  narrowest stage decides.
+- **K**: 3-4 inside a metro; 2 across 35-60 ms links. More stages shorten τ and lengthen L.
+
+## 3. Predicted speeds (Qwen3-30B-A3B Q4_K_M, 1.5B-class drafter ranks, 56 ms a row)
+
+| ring | prose | code |
+|---|---|---|
+| 2 processors on one LAN | 21.5 | 34 |
+| 3 processors, 10 ms one-way hops | 21.9 | 42 |
+| 4 processors, 10 ms | 22.2 | 49 |
+| 3 processors, 20 ms | 18.6 | 39 |
+| 3 processors, 45 ms | 13.4 | 33 |
+| this laptop's card + its processor + the LAN i5 | 22.5 | 36 |
+| Belgium (a third) + the Italian M4 (two thirds), 0.5B drafter on the M4 | 17.9 | 30 |
+
+Reference: the 35B-A3B whole on one RTX 3060 writes 34-37 tok/s (measured); a dense 27B on the same processors
+5-10. Faster memory moves everything: 3 machines at 20 ms read 11 prose at 20 GB/s, 29 at 90 GB/s.
+
+## 4. Kill tests, in order
+
+1. **One row and a few rows on a processor — PASSED 2026-12-06** (`prefill_bench` on the model's own parts,
+   Ryzen 7 5800H, 4 threads, two rounds, live node stopped, `~/swarmllm-gate/n1206/moe_cpu.sh`): Qwen3-30B-A3B
+   Q2_K one row 43.2-44.1 ms, decode 46.6-48.8 ms a token at ~528 positions, a 512-token prompt 49.4-49.9 tok/s;
+   2 / 4 / 8 rows cost 1.37-1.56 / 2.34-2.36 / 3.75-3.94× one row. Q2_K reads ~1.26 GB a row → ~70 % of the box's
+   41 GB/s, the efficiency § 3 assumed; a Q4_K_M row scales to ~56-63 ms by bytes. Kill lines were a Q4-equivalent
+   row over 85 ms or 2 rows over 1.8×. Four and eight rows cost more than the bytes predicted (2.0 / 2.9×), so the
+   trunk stays at one or two rows a level. The same night's dense Qwen2.5-Coder-7B Q4_K_M: 110 ms a token, 2 rows
+   1.09×, 8 rows 2.8×, level with llama.cpp (8.7-8.9 tok/s, 24 tok/s prompt).
+2. **How often the drafter agrees** (offline, `~/swarmllm-ref/spec/gumbeldump.py`, the 30B-A3B as target,
+   Qwen3-1.7B as drafter, six prompts, T 0.7). Kill the prose claim if first-choice agreement is under 0.55
+   (metro prose ~15). The first attempt read a mis-rebuilt file (gotcha #1258) and is void; re-run pending.
+3. **A real ring, here**: this laptop's card + processor + the LAN i5, the 30B-A3B Q4_K_M, a 1.5B-class drafter on
+   the card, one row a level with 2-4 levels a forward on the processor stages, 0 / 10 / 20 ms added each way (netem),
+   ABBA. Predicted 22.5 / 19.6 / 16.9 prose. Kill if the 0 ms arm reads under 15, or the slope against added delay is
+   steeper than twice the model's. Verify the mechanism: rows a forward ≈ levels on processor stages, `verdict_ms` ≈
+   hops + stage forwards.
+4. **The EU ring** (Belgium + the M4) only after 1-3.
+
+## 5. What changes in the code (none built)
+
+1. **Row cost by stage type** in the flow's shape choice: a processor stage's measured ms for 1 / 2 / 4 / 8 rows,
+   an additive `NodeCapability` field (`#[serde(default)]`) behind a feature bit; the head picks rows a level and
+   levels a forward to maximise E ÷ (L + E·τ). Today `dsd_flow::WIDTH_LEAST` is 2 and the width is tuned on cards.
+2. **Slices sized by pace across machines** — each stage's share in proportion to its measured bytes a second
+   (`cut_for_the_flow` moves one cut on one machine today).
+3. **A ring priced by its cycle**, tail drafter and asker outside it.
+4. **The drafter on or beside the tail**, refused across a WAN leg.
+5. **A ring-busy signal**, so a second asker goes to another ring instead of halving this one.
+
+## 6. Failure modes
+
+- The drafter is the hidden bound on a processor ring: a 1.5B on a processor at ~40 ms a level drops the Belgium +
+  M4 ring from 17.9 to 13.5 prose.
+- A slow member (a 20 GB/s machine) sets τ; the planner must be free to leave it out or give it a sliver.
+- One reply saturates the ring; a second halves both.
+- A prompt row reads its own experts: prompt reading is ~50 tok/s a machine (§ 4.1), so a 4K prompt is still
+  ~20-40 s on a ring; long agent prompts stay a card workload.
+- A 30B-A3B is not a dense 27B: routing to it is a model choice the user makes, never a silent substitution.
+
+## 7. Prior art
+
+SpecPipe (arXiv 2504.04104), FlowSpec (2507.02620) and PipeInfer (2407.11798) flow speculation through a pipeline —
+our flow already does; none targets processors with a mixture-of-experts model. distributed-llama measured tensor
+parallelism at 2.3× on 4 Macs over sub-millisecond links; prima.cpp ~150 ms an all-reduce on Wi-Fi. ik_llama.cpp's
+fused expert path is the processor reference (its comparison is in test 2's re-run). The design memo with the
+simulations: `~/swarmllm-gate/n1206/fable_wan_design.md`, `fable_wan_sim.py`, `fable_tree_E.py` (outside the repo).

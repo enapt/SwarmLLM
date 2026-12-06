@@ -259,3 +259,34 @@ where a reply decomposes (reasoning with workers, list-shaped answers, agents).
 5. ✅ **The delegated coordinator** (#143) — shipped in v0.3.219-.221 for a requester
    holding none of the model. Regional placement (Stage 3) is still open
    (`docs/FUTURE_WORK.md` #192).
+
+## 9. Tensor parallelism over a WAN — closed (2026-12-06)
+
+Asked again by the user ("try to break the limitations of tensor parallelism over WAN … go far far beyond them");
+worked through by a design agent from first principles and checked here. Memo and simulations outside the repo:
+`~/swarmllm-gate/n1206/fable_wan_design.md`, `fable_wan_sim.py`, `fable_tree_E.py`.
+
+- **A pipeline is tensor parallelism with the fewest syncs.** Each block needs the complete output of the one
+  before it, so any assignment of weights other than contiguous runs of layers adds messages to one row's critical
+  path. Splitting a layer across N machines pays only when `t_layer × (1 − 1/N) > syncs × RTT`: under ~1.6-3.6 ms of
+  round trip for a 27B layer on a processor, ~0.3 ms on a card. The swarm's shortest WAN pair is 35 ms. A LAN pair
+  qualifies (distributed-llama: 2.3× on 4 Macs over sub-millisecond links).
+- **The 128 round trips a token are a DELAY, not a period.** Pipelining the all-reduces across tree levels hides
+  them from throughput, but the verdict still waits for them: ceiling ~1.4 prose / ~4.9 code tok/s at 40 ms.
+- **The one exact reduction**: all of a layer's attention on one machine and only the feed-forward shared — one sync
+  a layer instead of two. LAN only, ~+11 % on a dense model's processor sliver.
+- **Everything else fails**: a sync per K layers, parallel attention + FFN, stale residuals (not the pretrained
+  function; Ladder Residual gains +29-30 % only after retraining); a split by sequence or by expert (an exchange a
+  layer); low-rank or quantized payloads (bandwidth is not the cost — a row is ~10-20 KB).
+- **A middle verifier helps only if `m2/m1 < 1 − L1/L2`** (m the miss rate of drafter and middle, L their verdict
+  delays). Nothing measured reaches it — the model's own 3-bit copy (m2 0.10 against m1 0.25 at L1/L2 0.75), a 14B
+  under a 27B, a stand-in for 44 % of the layers, a half-depth exit — which is why value prediction, express rings,
+  parareal-in-depth, scouts and early exits each fell when measured (11-25 → 11-30).
+- **Past the prior art, each died on arithmetic or replay**: a far node starting on a PREDICTED hidden state (exact
+  needs a bit-equal guess; as an early verdict it fails the inequality above); spare holders computing several
+  futures at once (+14 % E, +9 % tok/s for twice the machines); experts sharded across nodes (384 specific experts a
+  row, each missing one a round trip); routing predicted ahead (nothing to start early); streaming text before its
+  verdict and retracting it (committed text still moves at E/L).
+
+What survives is a choice of MODEL CLASS per hardware class: a mixture-of-experts model on a ring of processors
+(`processor_moe_ring.md`, #558), and for a dense 27B-70B a core of cards within ~20 ms of each other in one region.

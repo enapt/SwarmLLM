@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #555**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #559**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -32,6 +32,16 @@ Status is **OPEN** (nothing material done) or **PARTIAL** (part shipped; the ent
 residual).
 
 ## ▶ PRIORITIES — read this first
+
+**2026-12-06: the swarm's processors get a model class they can serve fast together (#558, new P1).** The live
+peer table that day held two cards (this laptop's 8 GB, Australia's 12 GB, ~130 ms apart) and six processor-only
+computers. The EU four sit 35-60 ms apart (`~/swarmllm-gate/field333/rtt_matrix_1206.txt`), close enough for #540's
+one-region ring, but none has a card, so a dense 27B there runs at processor speed (5-10 tok/s at best); the
+dense 27B's 20-30 bar needs ~3 cards within ~20 ms of each other, which the fleet does not have. Tensor parallelism
+over a WAN was worked through and closed (`docs/plans/wan_parallel.md` § 9). What clears the bar on processors is a
+mixture-of-experts model on a ring of them (`docs/plans/processor_moe_ring.md`): predicted ~22 prose / 42-49 code for
+a 30B-A3B over 3-4 processors 10 ms apart; kill test 1 passed the same night. It goes beside #540, whose region pass
+is what places such a ring.
 
 **2026-12-03: the order after v0.3.326** (it shipped #530's pace choice — a recurrent split keeps whichever of the
 flow and the n-gram loop wrote faster on its route — and the far flow step's out-of-memory refusal, #428's gpt-oss
@@ -6792,6 +6802,25 @@ reply; INFO `DIAG: the block drafter's guesses go as a tree only for a reply rea
 drafter's confidence; arXiv 2604.14682 finds acceptance differs by task — no system found chooses tree or chain by a
 predicted kind of reply. Left: (1) capture the tree check on the card (would let code take a tree); then the field
 (here [0,8) ↔ AU, `~/swarmllm-gate/field428_1119/run.sh` pattern).
+
+#### #558 — Computers without a graphics card cannot serve a ~30B model fast together: a dense model's every row reads all its weights
+`P1` · perf-split · **OPEN (designed; kill test 1 passed)** — 2026-12-06 · plan: `docs/plans/processor_moe_ring.md` · draws on #134, #504, #540
+
+Six of the swarm's eight computers have no card, and a split cuts no latency: a reply is bounded by E ÷ (L + E·τ), and
+on processors L holds one row's read of the whole model — a dense 27B ~400 ms, so a ring of them tops out near 7
+prose / 20 code tok/s however many join (`wan_parallel.md` § 9: tensor parallelism over a WAN is closed). A
+mixture-of-experts model reads ~1.6 GB a row instead of ~16.5 (Qwen3-30B-A3B Q4_K_M), and the swarm already hosts
+30B-A3B / 35B-A3B uploads on five computers. Predicted for a 30B-A3B over 3-4 processors 10 ms apart, each holding
+~6 GB: ~22 prose / 42-49 code tok/s. **Kill test 1 PASSED 2026-12-06** (`prefill_bench` on the model's own parts,
+Ryzen 7 5800H, 4 threads): one row 43-44 ms at Q2_K (~70 % of the memory bandwidth; ~56-63 ms scaled to Q4_K_M,
+kill line 85), 2 rows 1.37-1.56× one (kill line 1.8), 4 rows 2.35×, 8 rows 3.85× — so a one-row trunk, 1-2 rows a
+level. Next: (2) the drafter's agreement offline (Qwen3-1.7B on the 30B-A3B; the first dump read a mis-rebuilt file,
+gotcha #1258), (3) a real ring here (laptop card + processor + the LAN i5, netem 0 / 10 / 20 ms; predicted 22.5 / 19.6
+/ 16.9 prose), (4) the EU ring. Then the code (plan § 5): row cost by stage type in the flow's shape, slices sized by
+pace, a ring priced by its cycle, the drafter beside the tail. **Prior art:** SpecPipe (arXiv 2504.04104), FlowSpec
+(2507.02620) and PipeInfer (2407.11798) flow speculation through a pipeline, none on processors with a mixture-of-experts
+model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_llama.cpp's fused experts are the
+processor kernel reference.
 
 #### #318 — A large model split across machines is too slow to use
 `P2` · perf-split · **OPEN** — 2026-10-20 · plan: `docs/plans/large_model_splits.md` · draws on #134, #145, #148, #149, #192
