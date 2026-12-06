@@ -3441,7 +3441,11 @@ lagging view (`AssumePod`), starts their expiry only once the bind finishes
 TR98-20, after Mitzenmacher's "How useful is old information?") reads a load
 report by its age. Test `a_peers_room_held_by_this_nodes_own_last_use_is_counted_once_its_floor_has_passed`
 (the whole planning path: 17 → more layers, red with `SWARMLLM_OWN_USE_ROOM=0`
-and with the stale offer left standing). A/B `SWARMLLM_OWN_USE_ROOM=0`.
+and with the stale offer left standing). A/B `SWARMLLM_OWN_USE_ROOM=0`. Measured
+on the live swarm in one binary (2026-12-06, `~/swarmllm-gate/field484/`):
+gpt-oss-20b whole on Australia, the 70B 12 s later — credited, two computers
+(here 0-27 → Australia 27-80, 3.6 tok/s, the DIAG naming gpt-oss `GivesWay`); off,
+four (Australia 27-73, then Thailand and Italy for the last 7 layers, 2.9 tok/s).
 
 ## A hand-off is priced as the shape it will be given, not as the whole model
 

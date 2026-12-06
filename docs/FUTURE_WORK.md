@@ -1309,70 +1309,6 @@ planner fixes the positions only after this bound. **Measured on the 14B**
 (46.0 / 48.5) — at the same cut a wash to slightly faster at home (no reply went wrong); arm 1 (home) is
 not counted: its head's worker was a `[0, 26)` card/processor split and refused the flow (#508).
 
-#### #484 — For up to a minute after a peer's last reply of one model, the next model's plan prices that peer's room as still held
-`P2` · routing · **BUILT 2026-12-06 (on main), field check pending** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is), #554 (absorbed 2026-12-06)
-
-**BUILT 2026-12-06 — the asker's answer below.** The planner reads every room figure of a peer from ONE copy of its
-capability as THIS node knows it (`PipelineScheduler::capability_as_this_node_knows_it`, `daemon::state::peer_worker_use`):
-a worker this node is using, or stopped using under the peer's 5 s floor (+1 s), gives no way whatever the capability
-says (a stale `gives_way` is struck); one idle past the floor since this node's use, whose capability was heard
-before 25 s of that idle, gives back what its header weighs (card layers' weights on the card, 70% of the rest's in
-the machine) until 70 s after the use. Uses are recorded at `PipelineExecutor::execute` (the one way an attempt
-reaches a peer), arrivals at the dispatcher's capability arms. `room_held_by_other_models` still reads the peer's own
-word, so a refusal of a credited plan stays the holders' moment (#479). Prior art (beyond Ollama's, below): Kubernetes'
-scheduler cache overlays its own placements on the API server's lagging view (`AssumePod`), starts their expiry once
-the bind finishes (`FinishBinding`), drops them after a TTL; Dahlin's load interpretation (UT TR98-20, after
-Mitzenmacher 2000) reads a load report by its age. Test `a_peers_room_held_by_this_nodes_own_last_use_is_counted_once_its_floor_has_passed`
-(the whole planning path; red with `SWARMLLM_OWN_USE_ROOM=0` and with the stale offer left standing). The DIAG
-`this node's own use of a peer's worker read past its capability` names what it changed. **Next**: a field check — one
-model then another on Australia 10-20 s apart from a probe node, the DIAG fired and the second plan pricing Australia
-at its idle figure.
-
-Seen at `~/swarmllm-gate/tier_1119p` (v0.3.300 on every node, 2026-11-19 20:22-20:59Z), re-read 2026-11-20.
-Qwen3.6-35B-A3B ran WHOLE on the Australian RTX 3060 `aa3d1e66` (27-34 tok/s on the two 160-token replies); 19 s
-after the last, the rig asked Qwen3.8-27B. The first plan priced Australia at room for 42 of its 64 layers, 4 on the
-card (`max_hostable_layers=Some(42)`, `max_hostable_layers_at_ceiling=Some(64)`, `card_layers=Some(4)`, cost
-17,754 ms), and gave it `[21,61)` of a four-way split (here `[0,21)`, Proxmox `[61,63)`, here `[63,64)`). On
-arrival Australia did take the card: its own hop report held those 40 layers at 53 ms a step (1.3 ms a layer). At
-`tier_1119n` (no restart) the 27B came 2.3 min after the 35B, which had run as a split there (Australia `[14,40)`);
-Australia was priced at all 64 layers, 26 on the card (12,235 ms). ⚠ **The two 160-token asks that followed at `p` (1.2
-tok/s) are NOT this item**: each went through five plans — this node 261 MB short for its tail `[63,64)`, then
-Australia refusing to widen beside its copy "running for a conversation", which was the same request's first attempt
-— and ended with a Mac mini ~340 ms away holding `[61,64)`. That is #481 (5)'s failure on 0.3.300, fixed in 0.3.301
-(`busy_beside`, `give_back_what_the_load_freed`).
-Likely why the first plan priced the room as held (a hypothesis — the peer's advertisement was not logged): a peer
-says an idle worker of another model gives way (`ResidentModelLayers::gives_way`) only after
-`GIVES_WAY_AFTER_IDLE_SECS` (30 s) idle, at its next capability round (every 30 s), so up to a minute after the last
-reply, while its own admission reclaims the worker after 5 s (`VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT`). What it costs
-is unmeasured: the split gave the peer fewer layers than its card took, so more hops. Every rig that asks models back
-to back pays it at each switch. **Logged on main 2026-11-20**: `DIAG: another model's worker holds room on this
-candidate and gives no way yet` names each such model, its layers, card layers and `gives_way`. Next: re-run `p`'s
-order (the 35B whole on Australia, then the 27B within 20 s) on a build carrying it.
-Prior art: Ollama's scheduler unloads an idle runner (no request in flight) the moment a new model needs the memory
-(`server/sched.go`, `findRunnerToUnload`); llama-swap swaps the running model for the one a request names. Neither
-waits on a timer, and neither has a second party to tell. ⚠ The peer side stays as it is: its give-way ignores who
-used the worker last (security review 2026-11-12). A possible answer is the ASKER's: this node knows it alone sent
-that worker's last requests and has none in flight, and a capability that ARRIVED here within
-`GIVES_WAY_AFTER_IDLE_SECS` and one round of that use says nothing about it. Nothing keeps when a capability arrived
-today (`issued_at_ms` is the sender's own sequence, never a time; `last_seen` is any message), so it needs that
-too. The planner could then count that room from the model's own header, leaving the peer's up-front check
-(refused out loud, re-planned) as the last word.
-**Seen on v0.3.331 (2026-12-05 17:24-17:49Z, #427's tier run `~/swarmllm-gate/tiers1205/`):** the DIAG fired at every
-switch onto Australia — 11 plans, each naming the model asked just before (a 27B planned against a 14B's worker the
-capability had not yet dropped). Every plan still chose Australia; the cost landed on ITS placement: the switched-to
-model arrived 2 s after the last reply, inside Australia's own 5 s reclaim floor, and loaded short of the card
-(Qwen3-14B 0 of 40, Qwen3-30B-A3B 0 of 48, the 27B 29 of 64, Gemma 4 26B-A4B 10 of 30; first token 31-49 s on the
-processor load). The asks after the first stayed there until #552 (closed 2026-12-05) let a peer's next ask move it.
-The first ask's processor load remains: waiting out the other model's floor instead would make two models asked in
-turn evict each other on every ask — the thrash the floor exists for.
-**Seen on v0.3.332 (2026-12-06 03:41-03:45Z, `~/swarmllm-gate/field332/r70b/`), and what it costs a ROUTE:** the
-70B asked with Australia idle ran on two computers (here 0-26 → Australia 26-80, code 4.13 tok/s warm); asked 17 s
-after a gpt-oss-20b reply on Australia it ran on THREE — here 0-26 → the Mac in Italy (317 ms) for ONE layer, 26-27 →
-Australia 27-80 (3.88; the tier run's prose 1.9 against 2.5) — because the plan priced Australia one layer short (54
-→ 53) for gpt-oss's still-advertised worker. Filed as #554 the same morning and merged here: the same cause, its cost
-landing on the route instead of the placement. The asker's answer above covers both (this node sent that worker's
-last request and has none in flight).
-
 #### #483 — A tester's nightly on 0.3.300: the owner's 14B at a quarter speed beside a peer's model on the card, and two error names new to it
 `P2` · field report · **OPEN** — 2026-11-20 · history: field report 2026-11-20 (a tester's RTX 3060 12 GB node, 0.3.300, 7 peers)
 
@@ -10374,6 +10310,24 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-06** (#484)
+- #484 — `P2` — **For up to a minute after a peer's last reply of one model, the next model's plan priced that peer's
+  room as still held — CLOSED: built, measured on the live swarm.** A peer says an idle worker gives way only 30 s into
+  its idle, at its next 30 s round, while its admission reclaims it after 5 s: a 27B planned 19 s after a 35B's reply
+  on Australia got 42 of its 64 layers there (v0.3.300); a 70B asked 17 s after gpt-oss ran on three computers (#554,
+  merged). Now the planner reads every room figure of a peer from ONE copy of its capability as THIS node knows it
+  (`PipelineScheduler::capability_as_this_node_knows_it`, `daemon::state::peer_worker_use`): a worker this node uses,
+  or stopped using inside the peer's floor, gives no way whatever the capability says; one idle past the floor since
+  this node's use, whose capability was heard before 25 s of that idle, gives back what its header weighs, until 70 s
+  after. Field, one binary, 2026-12-06 06:42-06:49Z (`~/swarmllm-gate/field484/`): gpt-oss-20b whole on Australia,
+  the 70B 12 s later — credited, TWO computers (here 0-27 → Australia 27-80, 3.6 tok/s) and the DIAG
+  `read_past=[("gpt-oss-20b-q4-k-m", GivesWay)]`; `SWARMLLM_OWN_USE_ROOM=0`, FOUR (here → Australia 27-73 → Thailand
+  73-77 → Italy 77-80, 2.9 tok/s). Test `a_peers_room_held_by_this_nodes_own_last_use_is_counted_once_its_floor_has_passed`
+  (red with the switch off and with a stale offer left standing); evidence `docs/invariants/scheduling.md` § "A peer
+  advertises the memory it will HONOUR". Prior art: Kubernetes' scheduler cache (`AssumePod`, expiry after the bind),
+  Dahlin's load interpretation (UT TR98-20). Left: a switch inside the peer's 5 s floor is #553's (the peer waives it
+  for its only recent asker); the plan still prices that room held, by design (the thrash protection).
 
 **Merged 2026-12-06** (#554)
 - #554 — `P3` — A split fills a one-layer gap with a computer 300 ms away while a peer's just-used worker holds the room — **MERGED into #484** the day it was filed: the same cause (a peer's room priced as held after another model's last reply); its 70B measurement is #484's v0.3.332 paragraph.
