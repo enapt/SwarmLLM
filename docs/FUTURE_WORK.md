@@ -6840,7 +6840,7 @@ microbench streaming one cold 76 MB weight at 2/4/8 threads, plain vs repacked, 
 there (0.99-1.01x); and in the node the gap is +0.5-1.7% after a 64-token prompt, +2.2-4.7% after 512 — the plain
 layout decodes 2-3 ms faster after a long prompt pass and the repacked one does not (the invariants section). Next:
 what that pass leaves behind for the plain stream; and the repacked weights' placement — glibc's mmap threshold
-fixed at 32 MB made them 7-8% slower while the file's layout did not move: allocate them 64-byte aligned and A/B. **Residual 2:** Q6_K BUILT the same night (ik's
+fixed at 32 MB made them 7-8% slower while the file's layout did not move (cache-line alignment measured: NOT it). **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
 cheaper — the invariants section). Q2_K/Q3_K (the 30B-A3B Q2_K file's experts) and Q8_0 (the drafters) still run the
 plain kernels — each a third `Kind`, ik's `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card

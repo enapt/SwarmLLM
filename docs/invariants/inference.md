@@ -735,8 +735,10 @@ ms. Forced the other way (64 KB: every buffer mapped, per call too) the file's o
 noisy to read. A repacked Q4_K block is 576 bytes, nine cache lines, so every block shares its buffer's offset: its
 quants start 64 bytes in, and a buffer starting 16 or 48 bytes into a line (a mapped glibc chunk starts 16 into its
 page) splits every other 32-byte load across two lines, one starting at 0 or 32 none — a plain 144-byte block cycles
-through every offset whatever the start. A hypothesis, not yet measured: the r4cold microbench's joined weight
-started 16 bytes in and was level. Next: allocate repacked weights at a 64-byte (or page) boundary and A/B that.
+through every offset whatever the start. **Measured and REFUTED** (`n1206/align_ab.sh`, `BlockQ4KR4` as
+`repr(C, align(64))` — ggml's `TENSOR_ALIGNMENT` is 32 — against the build without, two binaries, the file's layout
+as the control in each, 4 threads, 512-token prompt): one decoded token 113.0-114.0 ms aligned, 112.7-113.3 not; the
+controls 108.9 and 109.8. Reverted. The placement effect is real; its mechanism is not the cache-line offset.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
