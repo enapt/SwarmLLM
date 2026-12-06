@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #554**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #555**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -6010,6 +6010,27 @@ asked back to back stayed where it first landed** — #552, found here: a peer's
 never left (confirmed on Australia: the same Qwen3-14B moved to the card at the first ask after an 8 s gap, 28-30 tok/s;
 fixed on main 2026-12-05). At or over the 20 tok/s line: Qwen2.5-14B, Gemma 4 26B-A4B, and Qwen3-14B once on its card;
 below: the 27B (5-9), the 30B-A3B held off its card (17-18), the 70B (2.5-4.3), gpt-oss's three-way split (1-2).
+**On v0.3.332 (2026-12-06 02:2x-02:46Z, `~/swarmllm-gate/tiers1206/`, every peer on v0.3.332, the same asks):** Qwen3-14B
+AU whole, on its card from the first ask (#553): code 29.3 / prose 30.4 (.331: 6.7 / 6.2). gpt-oss-20b AU whole: 44 —
+Australia now holds all 24 layers, not the release. Qwen2.5-14B 28.2 (same route); the 27B, the 30B-A3B and Gemma 4 26B
+level; Qwen3.6-35B-A3B and Gemma 4 31B still unaskable. The 27B with thinking OFF (`field332/readme332/`, 02:58-03:00Z,
+AU whole, 29 of 64 on its card): code 11.9 / 11.1, prose 4.9 / 4.9. **The 70B ran on THREE computers** (here 0-22 → AU
+22-77 → the Mac in Italy 77-80, 3.9 / 1.9 against .331's two at 4.3 / 2.5) — **not the release**: with Australia idle
+it is two again (03:41-03:43Z, `field332/r70b/`: here 0-26 → AU 26-80, 15 of 54 on its card, code 4.13 warm), and
+asking gpt-oss-20b on Australia just before it brings the third back (03:44Z: here 0-26 → the Mac 26-27, ONE layer →
+AU 27-80, 3.88) — gpt-oss's worker, still resident, cost Australia one layer of room, and tiers.sh asks gpt-oss just
+before the 70B. That one-layer hop is #554.
+
+#### #554 — A split fills a one-layer gap with a computer 300 ms away while a peer's just-used worker holds the room
+`P3` · inference-routing · **OPEN** (found 2026-12-06, not designed) · history: #427 (the .332 tier read), #553
+A user who asks one model on a peer and then a bigger one gets, for the ≤ 300 s the first one's worker stays resident
+(`idle_unload_secs`), a route whose every round crosses to a third continent for one layer: the 70B here 0-26 → the
+Mac in Italy (317 ms) 26-27 → Australia 27-80, because gpt-oss-20b's worker cost Australia one layer (54 → 53). Code
+3.88 against 4.13 on the two-computer route; prose 1.9 against 2.5 in the tier run. The coordinator plans from each
+peer's advertised room, which counts that worker as held — while #553 lets the PEER evict a card worker only its
+own asker used seconds before. **Next**: decide whether room held by the asker's own recently used worker on a peer is
+plannable (the same asker, #553's rule on the planning side — needs the peer to name who its resident workers serve),
+or whether a segment that adds a far hop for under N layers is priced out. Measure first how often a switch lands here.
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
