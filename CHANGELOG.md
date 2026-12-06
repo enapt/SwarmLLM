@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.3.332-alpha] — 2026-12-06
+
+**Switching models on a computer you use across the swarm puts the new model on its graphics card.** When you asked
+one model and then another a moment later, the computer serving you kept the first model's card memory for five
+seconds in case its user came back — even though that user was you — so the second model started on its processor: in
+a test on one card, its first answer took 15 seconds where it now takes under 5, and a computer in Australia took
+31-49 seconds over the first answer of four mid-sized models. Now a model that only you used in the last few
+seconds gives its card to your next model at once; a model someone else is using keeps it as before, and a small
+model asked beside a much larger one still runs on the processor rather than push the large one off the card (#553).
+And a model that did start on the processor no longer stays there for as long as your questions keep coming within
+five seconds of each other — an agent's loop, or a chat answered quickly: asked of a computer in Australia, Qwen3-14B
+wrote 6-7 tokens a second on its processor for a whole run of questions while the card beside it sat idle, and 28-30
+once on the card. Now the next question moves it to the card as soon as no reply is under way, as your own computer
+already did for your own models (#552).
+
+**Popular models the swarm had let fall apart are put back together.** A model nobody in the swarm had run lately gave
+its parts back one at a time, for room. Where its parts were spread over several computers, that left gaps — Qwen3.6
+35B-A3B and Gemma 4 31B each lost a run of layers in the middle — and with a gap nobody could run the model, so nobody
+asked for it, and no computer ever fetched the missing parts again. Now, for a model people run outside the swarm
+(HuggingFace's public count) whose other parts other computers still hold, the swarm keeps one copy of every part, and a
+computer with free disk room fetches a part nobody holds — at most 4 GiB a day each, and never by deleting something
+to make room. A model only one computer holds still leaves whole, and being popular fetches no extra copies (#491).
+
+**A question handed to another computer shows how far that computer has read it.** When your question is handed to
+another computer — to run a model you do not hold, or to lead a split — the chat line said "Contacting the other
+computers…" for the whole wait, which can be minutes on a long message. It now reads "Reading your message — N%" as the
+other computer reads it, and "Loading the model…" while a computer it waits on has said it has none of the model
+loaded yet (#549).
+
+The model list no longer counts a computer holding only a model's first parts as holding all of it (`peers_complete`
+in `/api/admin/models`), which had called about twenty models complete on the live swarm that could not run.
+
+**A computer now says how its model workers ended.** When another computer's copy of a model stopped — to make room,
+or because it crashed or ran its graphics card out of memory — nothing on your side could tell which; a request just
+waited for a reload or failed. Each computer now shares how its last eight model workers ended in the past day
+(stopped by it, exited, a fatal error, or lost contact), shown per peer on `/api/admin/peers` as `worker_ends` (#551).
+
+- **When a graphics card runs out of memory in the middle of a reply, the report now says how much was asked for.**
+  A computer in Australia ran out of card memory on the first question its share of a 27B model was asked, with
+  1.5 GB sitting idle in its own memory pool, and had to move the model to its processor — but its report could not
+  say whether the card had turned down a small piece or a whole layer's worth. It now names the size of the request
+  it turned down and how often that has happened, so the next one tells us which fix it needs (#434).
+
+- **A graphics card failure is answered on the copy of the model that failed.** When a computer had already replaced
+  a model's copy — moved it back to the card, or reloaded it for a longer conversation — and a late reply from the old
+  copy reported that the card had run out of memory, the computer shut down the NEW copy too and moved the model to its
+  processor for a while, though the new copy was running fine. Now only the copy that failed is shut down, and the
+  model is moved to the processor only when the copy that failed was the one in use.
+
 ## [0.3.331-alpha] — 2026-12-05
 
 **Long conversations on a graphics card no longer slowly lose card memory.** A conversation's memory, and the
