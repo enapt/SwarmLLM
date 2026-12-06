@@ -9386,7 +9386,7 @@ key proof, and never on a start an update made (a predecessor that outlived its 
 quiet exit). **Security review 2026-12-06** (no exploitable path; two Low): only a folder redb reports HELD reaches the
 second start (`storage::db::OpenFailure`, by the error's kind — a corrupt or unreadable database keeps its error), and
 a folder with no key file proves no node (`is_the_node_of`); tests `a_database_that_cannot_be_read_is_not_a_second_launch`
-and the keyless case of `a_second_start_recognises_only_its_own_folders_node`. The other finding, pre-existing, is #556.
+and the keyless case of `a_second_start_recognises_only_its_own_folders_node`. The other finding, pre-existing, is #556 (closed the same day).
 
 **What Linux gets today**: a bare binary (CPU 72 MB, baseline 71 MB, CUDA **1.24 GB**, each with a `.tar.gz`; CUDA
 747 MB), a `.deb`, an `.rpm` (CPU only, 18-19 MB) and an AUR `PKGBUILD`. Every one needs a terminal or a package
@@ -9519,21 +9519,6 @@ endpoints. `candle-*` stays on 0.10 deliberately (§ "Decided").
 Credits are DORMANT — they gate nothing, and `credits_stay_dormant` fails the build if one
 starts. Read `docs/CREDITS_DESIGN.md` before touching them; the credit items below are
 preconditions for ever switching enforcement on, not work for now.
-
-#### #556 — The browser is sent to `localhost`, and the dashboard listens on IPv4 only
-`P3` · security · **OPEN** — 2026-12-06 · from the security review of #538's AppImage and second-start commits
-
-Found by the security review of `dba419680` / `d791d6a14` (2026-12-06), pre-existing: `spawn_browser_open` (and the
-second start, `open_the_running_nodes_dashboard`, plus its error text in `cli/run.rs`) opens
-`http://localhost:<port>`, while `api::server::api_bind_addr` binds `127.0.0.1` or `0.0.0.0`, never `[::1]`. Any
-local account can listen on `[::1]:<port>`; a browser that resolves `localhost` to `::1` first lands on that
-program's page at the dashboard's own address. It gets no key (the CORS layer does not allow `x-dashboard-nonce`
-cross-origin, the WebSocket needs a ticket from an authenticated POST), only a credible page to ask for one, after a
-double-click that the AppImage makes the usual way to start. Direction: ALSO listen on `[::1]:<port>` (loopback only,
-both bind modes; a host without IPv6 skips it), as Jupyter's tornado binds every address `localhost` resolves to.
-Not by opening `127.0.0.1` instead (Syncthing's way): the dashboard keeps its session, theme and setup state in the
-browser per ORIGIN (46 `localStorage` reads and writes), so a new address would reset every user's. Check after:
-`RequestOrigin::is_this_machine` reads `::1` as loopback (`ip.is_loopback()`), and the `Host` check takes `[::1]`.
 
 #### #512 — A far computer's cache for a request is keyed by the request id alone, not by who sent it
 `P3` · security · **NARROWED 2026-11-28: confirmed; the CANCEL half fixed (`daemon::state::request_owners`, RELEASED v0.3.318), the FORWARD half open** — 2026-11-28 · from the security review of #510's rebase change
@@ -10310,6 +10295,18 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-06** (#556)
+- #556 — `P3` — **The browser was sent to `localhost` while the dashboard listened on IPv4 only — CLOSED: built,
+  checked.** From the security review of #538's commits (pre-existing): any local account could listen on `[::1]:<port>`,
+  and a browser resolving `localhost` to `::1` first landed on that program's page at the dashboard's own address (no
+  key — the CORS layer and the WebSocket ticket hold — but a credible page to ask for one). The node now holds the port on
+  the IPv6 loopback too (`api::server::bind_api_listeners`, loopback only in both bind modes; the same routes, probes and
+  shutdown; a start an update made retries a held `::1` for 10 s; anything else holding it is warned of; a machine
+  without IPv6 serves as before). Not by opening `127.0.0.1` (Syncthing's way): the dashboard keeps its session, theme
+  and setup state in the browser per origin. Prior art: Jupyter's server binds every address `localhost` resolves to.
+  Test `the_dashboard_port_is_held_on_the_ipv6_loopback_too` (red with the listener off); the dev binary answered
+  `/health` on `127.0.0.1` and `[::1]`, and a second bind of `[::1]:<port>` was refused while it ran.
 
 **Closed 2026-12-06** (#484)
 - #484 — `P2` — **For up to a minute after a peer's last reply of one model, the next model's plan priced that peer's

@@ -799,6 +799,73 @@ pub fn api_bind_addr(anchor: bool, port: u16) -> std::net::SocketAddr {
     std::net::SocketAddr::from((bind_ip, port))
 }
 
+/// The IPv6 loopback on the dashboard's port, which this node holds as well
+/// (FUTURE_WORK #556).
+pub fn api_loopback_v6_addr(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
+}
+
+/// Every listener the API server serves: [`api_bind_addr`]'s, and the IPv6
+/// loopback on the same port where the machine has one (#556).
+///
+/// The browser is sent to `http://localhost:<port>`, and a browser may try
+/// `::1` first. Left free, ANY local program could listen there and be the
+/// page at the dashboard's own address after a double-click (security review,
+/// 2026-12-06) — it gets no key, but a credible place to ask for one. Not by
+/// opening `127.0.0.1` instead: the dashboard keeps its session, theme and
+/// setup state per ORIGIN in the browser, so a new address would reset every
+/// user's. Prior art: Jupyter's server binds every address `localhost`
+/// resolves to (tornado `bind_sockets`). Loopback only, whatever the main
+/// address: never the IPv6 network.
+///
+/// A start an update made retries a held `::1` for 10 s — the version it
+/// replaced may hold it a moment longer, and the handoff waits only for the
+/// ports a machine without IPv6 could also free (`cli::run::ports_this_node_binds`).
+/// Anything else held there is warned of, not fatal; a machine with no IPv6
+/// loopback serves on the main address alone, as before.
+pub(crate) async fn bind_api_listeners(
+    anchor: bool,
+    port: u16,
+) -> anyhow::Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>)> {
+    let main = tokio::net::TcpListener::bind(api_bind_addr(anchor, port))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to bind API server to port {port}: {e}\n  Is another SwarmLLM instance already running? Try: swarmllm status\n  Or start on a different port: swarmllm run --port <N>"
+            )
+        })?;
+    // The port bound (a test asks for any, 0).
+    let port = main.local_addr()?.port();
+    let v6 = api_loopback_v6_addr(port);
+    let tries = if crate::update_restart::restarted_by_update() {
+        40
+    } else {
+        1
+    };
+    for attempt in 1..=tries {
+        match tokio::net::TcpListener::bind(v6).await {
+            Ok(listener) => return Ok((main, Some(listener))),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < tries => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tracing::warn!(
+                    address = %v6,
+                    "Another program listens on this computer's IPv6 address for port {port}: a \
+                     browser sent to http://localhost:{port} may reach it instead of this node's \
+                     dashboard. Stop that program, or open http://127.0.0.1:{port}."
+                );
+                return Ok((main, None));
+            }
+            Err(e) => {
+                tracing::debug!(address = %v6, error = %e, "No IPv6 loopback to listen on");
+                return Ok((main, None));
+            }
+        }
+    }
+    Ok((main, None))
+}
+
 pub async fn run_server_with_state(
     shared_state: Arc<SharedState>,
     router_tx: mpsc::Sender<RouterCommand>,
@@ -846,11 +913,7 @@ pub async fn run_server_with_state(
 
     tracing::debug!(%addr, "DIAG: server startup");
 
-    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to bind API server to port {port}: {e}\n  Is another SwarmLLM instance already running? Try: swarmllm status\n  Or start on a different port: swarmllm run --port <N>"
-        )
-    })?;
+    let (listener, loopback_v6) = bind_api_listeners(anchor, port).await?;
     // Ask the OS to tell us when a client has silently gone away.
     //
     // Disconnect detection previously relied entirely on the transport
@@ -872,15 +935,39 @@ pub async fn run_server_with_state(
         .with_interval(std::time::Duration::from_secs(HTTP_KEEPALIVE_INTERVAL_SECS));
     #[cfg(not(target_os = "windows"))]
     let keepalive = keepalive.with_retries(HTTP_KEEPALIVE_RETRIES);
-    let listener = {
-        use axum::serve::ListenerExt;
-        listener.tap_io(move |stream| {
+    let probes = move |keepalive: socket2::TcpKeepalive| {
+        move |stream: &mut tokio::net::TcpStream| {
             if let Err(e) = socket2::SockRef::from(&*stream).set_tcp_keepalive(&keepalive) {
                 // Not fatal: without probes we simply fall back to the previous
                 // behaviour of noticing only clean disconnects.
                 tracing::debug!(error = %e, "could not enable TCP keepalive on connection");
             }
-        })
+        }
+    };
+    // The IPv6 loopback (#556), served beside the main address with the same
+    // routes and probes; its failure is logged and never stops the main one.
+    if let Some(v6) = loopback_v6 {
+        use axum::serve::ListenerExt;
+        let v6 = v6.tap_io(probes(keepalive.clone()));
+        let app = app.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let served = axum::serve(
+                v6,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.wait_for(|v| *v).await;
+            })
+            .await;
+            if let Err(e) = served {
+                tracing::warn!(error = %e, "The API server stopped on the IPv6 loopback");
+            }
+        });
+    }
+    let listener = {
+        use axum::serve::ListenerExt;
+        listener.tap_io(probes(keepalive))
     };
     axum::serve(
         listener,
@@ -899,6 +986,33 @@ pub async fn run_server_with_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard's port is held on the IPv6 loopback too, so no other
+    /// program can listen where a browser sent to `localhost` may look first
+    /// (FUTURE_WORK #556). A machine with no IPv6 loopback has nothing to hold.
+    #[tokio::test]
+    async fn the_dashboard_port_is_held_on_the_ipv6_loopback_too() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            return;
+        }
+        // An any-port bind on 127.0.0.1 may land on a port some other program
+        // holds on `::1`; a fresh port in five tries rules that chance out.
+        let mut bound = None;
+        for _ in 0..5 {
+            let (main, v6) = bind_api_listeners(true, 0).await.expect("binds");
+            if let Some(v6) = v6 {
+                bound = Some((main, v6));
+                break;
+            }
+        }
+        let (main, v6) = bound.expect("the IPv6 loopback, on the same port");
+        let port = main.local_addr().unwrap().port();
+        assert_eq!(v6.local_addr().unwrap(), api_loopback_v6_addr(port));
+        assert!(
+            std::net::TcpListener::bind(api_loopback_v6_addr(port)).is_err(),
+            "nothing else may listen there now"
+        );
+    }
 
     #[test]
     fn nonce_round_trip_succeeds_within_ttl() {
