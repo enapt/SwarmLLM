@@ -1471,6 +1471,7 @@ mod tests {
             models_served: None,
             resident_layers: Vec::new(),
             worker_ends: Vec::new(),
+            rtt_minima: Vec::new(),
             context_ceiling_tokens: None,
             model_load_ms_per_gib: None,
             model_memory_ceiling_mb: None,

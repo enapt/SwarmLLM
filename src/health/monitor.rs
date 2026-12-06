@@ -494,6 +494,14 @@ fn capability_news(
     // A new stamp every round orders capabilities; it says nothing new (#402).
     now.issued_at_ms = sent.issued_at_ms;
     now.observed_latencies = sent.observed_latencies.clone();
+    // A round trip's window moves with every ping; the next round carries it
+    // (#540). Its FIRST figures are news, though, and its last going: an
+    // unchanged capability may wait 40 minutes to repeat, and a node's minima
+    // first fill some minutes after it starts — past the repeat its start set
+    // (a two-node rig, 2026-12-06: none had arrived 15 minutes in).
+    if sent.rtt_minima.is_empty() == now.rtt_minima.is_empty() {
+        now.rtt_minima = sent.rtt_minima.clone();
+    }
     // Free RAM is the host's reading, so it moves with every other program on
     // the machine; on the two-node rig (2026-10-10) it was the only field that
     // republished an idle capability before its heartbeat. Its one reader is `memory_for_model_layers_mb`, which takes it
@@ -1731,6 +1739,9 @@ impl HealthMonitor {
             // How its last model workers ended (#551): stopped here, or died —
             // what no other computer could see. See `NodeCapability::worker_ends`.
             worker_ends: self.shared_state.model_process_pool.recent_worker_ends(),
+            // Its measured minimum round trip to its nearest peers (#540), so a
+            // region can be read from measured pairs. See `NodeCapability::rtt_minima`.
+            rtt_minima: self.shared_state.published_rtt_minima(),
             // How long a conversation we serve, so a coordinator can skip us
             // for a prompt we would refuse instead of finding out minutes into
             // its prompt pass. See `NodeCapability::context_ceiling_tokens`.
@@ -3596,6 +3607,7 @@ pub(crate) mod tests {
             models_served: None,
             resident_layers: Vec::new(),
             worker_ends: Vec::new(),
+            rtt_minima: Vec::new(),
             context_ceiling_tokens: Some(8192),
             model_load_ms_per_gib: Some(900),
             model_memory_ceiling_mb: Some(24_000),
@@ -3640,6 +3652,27 @@ pub(crate) mod tests {
             .is_none(),
             "one round after the last publish, an unchanged capability stays quiet"
         );
+    }
+
+    /// #540: a node's round-trip minima are news only when the list FIRST fills
+    /// or empties — a figure moving, or a peer joining a list that already
+    /// says something, rides the next round. Without this a node's first
+    /// figures waited for a quiet repeat, up to 40 minutes.
+    #[test]
+    fn round_trip_minima_are_news_only_when_the_list_first_fills_or_empties() {
+        let minimum = |peer: u8, ms: f32| crate::types::RttMinimum {
+            peer: crate::types::NodeId([peer; 32]),
+            ms,
+            samples: 8,
+        };
+        let empty = capability_for_test();
+        let mut one = capability_for_test();
+        one.rtt_minima = vec![minimum(1, 60.0)];
+        assert_eq!(capability_news(&empty, &one), ["rtt_minima"]);
+        assert_eq!(capability_news(&one, &empty), ["rtt_minima"]);
+        let mut moved = one.clone();
+        moved.rtt_minima = vec![minimum(1, 65.0), minimum(2, 120.0)];
+        assert!(capability_news(&one, &moved).is_empty());
     }
 
     /// #400: the storage figures move with every part fetched or given back,

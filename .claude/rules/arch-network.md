@@ -23,7 +23,7 @@ paths:
 
 # Network protocol, peers, shards and the model registry
 
-Each heading is the rule; the text under it is what to edit by. Evidence (what a rule replaced, what it was measured at) is in `docs/invariants/network.md`: read the pointed section before changing code a rule names.
+Headings are the rules; read the pointed `docs/invariants/network.md` section before changing what a rule names.
 
 ## A disconnect retires a session key; it must not destroy it — and must not keep it
 
@@ -445,6 +445,7 @@ GossipSub's `sent_bytes` counts attempts; never assert `sum(topic.sent_bytes) <=
 ## Network coordinates: publish them rough, feed them a MINIMUM
 
 Feed the windowed MINIMUM, never a raw sample (**`SharedState::observe_network_coord`**); A/B `SWARMLLM_COORD_FILTER=0`.
+Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' word, the larger; #540).
 
 → `docs/invariants/network.md` § "A network coordinate must be published rough, and fed a MINIMUM"
 

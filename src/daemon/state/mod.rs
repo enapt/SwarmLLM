@@ -4740,6 +4740,99 @@ impl SharedState {
         Some(*self.metrics.network_coord.read().ok()?)
     }
 
+    /// The round-trip minima this node publishes (`NodeCapability::rtt_minima`,
+    /// FUTURE_WORK #540): the windowed minimum to each CONNECTED peer whose
+    /// window holds a minimum of something (`LATENCY_WINDOW_MIN_SAMPLES`), the
+    /// nearest [`crate::types::MOST_RTT_MINIMA_SENT`], each rounded up
+    /// (`RttMinimum::published_ms`). A peer gone from the connections is not
+    /// spoken for, whatever its window still holds. In private mode, nothing
+    /// about a pool member or a LAN peer: a ~5 ms pair named by node id tells
+    /// the public swarm which computers share a network (security review
+    /// 2026-12-06).
+    pub fn published_rtt_minima(&self) -> Vec<crate::types::RttMinimum> {
+        let me = self.identity.node_id();
+        let private = self
+            .credits
+            .private_mode
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let connected: Vec<NodeId> = self
+            .connected_node_ids
+            .iter()
+            .map(|n| n.clone())
+            .filter(|n| n != me)
+            .collect();
+        let connected: Vec<NodeId> = connected
+            .into_iter()
+            .filter(|n| {
+                !private
+                    || !(crate::pool::scope::is_pool_member(self, n)
+                        || self.peer_registry.get(n).is_some_and(|p| p.is_lan_peer))
+            })
+            .collect();
+        let mut minima: Vec<crate::types::RttMinimum> = connected
+            .into_iter()
+            .filter_map(|peer| {
+                let (ms, samples) = {
+                    let window = self.metrics.network_coord_samples.get(&peer)?;
+                    (window.min()?, window.len())
+                };
+                (samples >= swarmllm_types::netcoord::LATENCY_WINDOW_MIN_SAMPLES).then(|| {
+                    crate::types::RttMinimum {
+                        peer,
+                        ms: crate::types::RttMinimum::published_ms(ms),
+                        samples: u32::try_from(samples).unwrap_or(u32::MAX),
+                    }
+                })
+            })
+            .collect();
+        minima.sort_by(|a, b| a.ms.total_cmp(&b.ms).then_with(|| a.peer.0.cmp(&b.peer.0)));
+        minima.truncate(crate::types::MOST_RTT_MINIMA_SENT);
+        minima
+    }
+
+    /// The minimum round trip between `a` and `b` as a region reads it
+    /// (FUTURE_WORK #540): where this node is one end, its own window's
+    /// minimum while connected to the other (what it would publish, unrounded);
+    /// otherwise the LARGER of what `a` published for `b` and `b` for `a`, and
+    /// `None` unless both did. Each computer speaks only for pairs it is one
+    /// end of, and the larger figure wins, so a computer's lie can make its own
+    /// pairs read FARTHER — leaving it out of a region — never nearer than its
+    /// honest other end measured. Two colluding ends can say anything of their
+    /// own pair, so a region judges every pair of its members, never a chain;
+    /// `None` is UNKNOWN, never far. A published figure is as old as the
+    /// capability carrying it (a changed minimum is not news by itself); its
+    /// teller leaves the registry 90 s after it falls silent. The single answer
+    /// to "how far apart are these two"; never read one end's word alone.
+    pub fn pair_min_rtt_ms(&self, a: &NodeId, b: &NodeId) -> Option<f32> {
+        if a == b {
+            return Some(0.0);
+        }
+        let me = self.identity.node_id();
+        let own = |other: &NodeId| {
+            if !self.connected_node_ids.contains(other) {
+                return None;
+            }
+            self.metrics
+                .network_coord_samples
+                .get(other)
+                .and_then(|window| window.min())
+        };
+        if a == me {
+            return own(b);
+        }
+        if b == me {
+            return own(a);
+        }
+        let said = |by: &NodeId, of: &NodeId| {
+            self.peer_registry.get(by).and_then(|p| {
+                p.capability
+                    .as_ref()
+                    .and_then(|c| c.rtt_minima.iter().find(|m| &m.peer == of).map(|m| m.ms))
+            })
+        };
+        Some(said(a, b)?.max(said(b, a)?))
+    }
+
     /// This node's region for reporting/geo purposes: the explicitly configured
     /// `identity.region` if set, otherwise the IP-geolocated `detected_region`.
     ///
@@ -8538,5 +8631,181 @@ mod acquisition_cleanup_tests {
             !state.models.acquisition_progress.contains_key(&mid),
             "and is tidied away by the next caller once nothing is writing"
         );
+    }
+}
+
+/// FUTURE_WORK #540: the round-trip minima a node publishes, and how a pair of
+/// two other computers is read from them.
+#[cfg(test)]
+mod rtt_minima_tests {
+    use super::SharedState;
+    use crate::types::{NodeId, RttMinimum};
+
+    fn test_state() -> std::sync::Arc<SharedState> {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.keep();
+        let mut config = crate::config::Config::default();
+        config.node.data_dir = dir.clone();
+        let db = crate::storage::db::Database::open(&dir).unwrap();
+        let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        state
+    }
+
+    /// `samples` round trips of `ms` to `node` in this node's window.
+    fn measured(state: &SharedState, node: &NodeId, ms: f32, samples: u64) {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let mut window = state
+            .metrics
+            .network_coord_samples
+            .entry(node.clone())
+            .or_default();
+        for i in 0..samples {
+            window.observe(now_ms + i, ms);
+        }
+    }
+
+    /// `node` in the registry, publishing `said` as its minima.
+    fn publishes(state: &SharedState, node: &NodeId, said: &[(&NodeId, f32)]) {
+        let mut cap: crate::types::NodeCapability = serde_json::from_value(serde_json::json!({
+            "node_id": node.0.to_vec(),
+            "ram_total_mb": 0,
+            "ram_available_mb": 0,
+            "disk_available_mb": 0,
+            "bandwidth_mbps": 0.0,
+            "hosted_shards": [],
+            "max_contribution": "Moderate",
+            "uptime_seconds": 0,
+            "version": "0.3.332-alpha",
+        }))
+        .expect("a capability as a peer sends it");
+        cap.rtt_minima = said
+            .iter()
+            .map(|(peer, ms)| RttMinimum {
+                peer: (*peer).clone(),
+                ms: *ms,
+                samples: 9,
+            })
+            .collect();
+        state.peer_registry.insert(
+            node.clone(),
+            crate::types::PeerInfo {
+                node_id: node.clone(),
+                addresses: vec![],
+                capability: Some(crate::api::admin::capability_as_kept(cap)),
+                last_seen: chrono::Utc::now(),
+                latency_ms: None,
+                trust_score: 0.5,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+    }
+
+    /// A pair of two other computers reads as far as its FARTHER end says, and
+    /// only where both ends spoke: one end claiming to be near an honest far
+    /// peer does not make the pair near. Where this node is an end, its own
+    /// window answers, whatever the other end says.
+    #[test]
+    fn a_pair_reads_as_far_as_its_farther_end_says_and_only_where_both_spoke() {
+        let state = test_state();
+        let me = state.identity.node_id().clone();
+        let (a, b, c) = (NodeId([1; 32]), NodeId([2; 32]), NodeId([3; 32]));
+        // `a` claims 10 ms to `b`; `b` measured 130 ms.
+        publishes(&state, &a, &[(&b, 10.0), (&c, 20.0), (&me, 5.0)]);
+        publishes(&state, &b, &[(&a, 130.0)]);
+        assert_eq!(state.pair_min_rtt_ms(&a, &b), Some(130.0));
+        assert_eq!(state.pair_min_rtt_ms(&b, &a), Some(130.0));
+        assert_eq!(
+            state.pair_min_rtt_ms(&a, &c),
+            None,
+            "`c` never spoke, so `a`'s word alone is no pair"
+        );
+        assert_eq!(state.pair_min_rtt_ms(&a, &a), Some(0.0));
+        assert_eq!(
+            state.pair_min_rtt_ms(&me, &a),
+            None,
+            "this node measured nothing to `a`, and `a`'s word is not ours"
+        );
+        measured(&state, &a, 40.0, 8);
+        assert_eq!(
+            state.pair_min_rtt_ms(&me, &a),
+            None,
+            "not connected to `a`, so not what this node would publish"
+        );
+        state.connected_node_ids.insert(a.clone());
+        assert_eq!(state.pair_min_rtt_ms(&me, &a), Some(40.0));
+        assert_eq!(state.pair_min_rtt_ms(&a, &me), Some(40.0));
+    }
+
+    /// This node publishes its nearest connected peers whose window holds a
+    /// minimum of something, rounded up, at most `MOST_RTT_MINIMA_SENT` — never
+    /// a peer it is no longer connected to, nor one measured a few times.
+    #[test]
+    fn this_node_publishes_its_nearest_connected_peers_minima_rounded_up() {
+        let state = test_state();
+        let enough = swarmllm_types::netcoord::LATENCY_WINDOW_MIN_SAMPLES as u64;
+        for i in 0..40u8 {
+            let peer = NodeId([100 + i; 32]);
+            state.connected_node_ids.insert(peer.clone());
+            measured(&state, &peer, 1.2 + 10.0 * f32::from(39 - i), enough);
+        }
+        let barely = NodeId([7; 32]);
+        state.connected_node_ids.insert(barely.clone());
+        measured(&state, &barely, 0.5, enough - 1);
+        let gone = NodeId([8; 32]);
+        measured(&state, &gone, 0.5, enough);
+
+        let sent = state.published_rtt_minima();
+        assert_eq!(sent.len(), crate::types::MOST_RTT_MINIMA_SENT);
+        assert_eq!(sent[0].peer, NodeId([139; 32]), "the nearest first");
+        assert_eq!(sent[0].ms, 5.0, "1.2 ms rounded up");
+        assert_eq!(sent[1].ms, 15.0, "11.2 ms rounded up");
+        assert!(sent.windows(2).all(|w| w[0].ms <= w[1].ms));
+        assert!(sent.iter().all(|m| m.peer != barely && m.peer != gone));
+        assert!(sent.iter().all(|m| m.samples as u64 >= enough));
+    }
+
+    /// In private mode this node says nothing of a LAN peer — a ~5 ms pair
+    /// named by node id tells the public swarm which computers share a network
+    /// (security review 2026-12-06); out of it, the LAN peer is published.
+    #[test]
+    fn a_node_in_private_mode_publishes_nothing_about_its_lan_peers() {
+        let state = test_state();
+        let enough = swarmllm_types::netcoord::LATENCY_WINDOW_MIN_SAMPLES as u64;
+        let (lan, far) = (NodeId([1; 32]), NodeId([2; 32]));
+        for (peer, ms) in [(&lan, 1.0), (&far, 120.0)] {
+            publishes(&state, peer, &[]);
+            state.connected_node_ids.insert(peer.clone());
+            measured(&state, peer, ms, enough);
+        }
+        state.peer_registry.get_mut(&lan).unwrap().is_lan_peer = true;
+        let peers = |state: &SharedState| -> Vec<NodeId> {
+            state
+                .published_rtt_minima()
+                .into_iter()
+                .map(|m| m.peer)
+                .collect()
+        };
+        assert_eq!(peers(&state), [lan.clone(), far.clone()]);
+        state
+            .credits
+            .private_mode
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(peers(&state), [far]);
     }
 }

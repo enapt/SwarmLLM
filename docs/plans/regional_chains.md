@@ -305,9 +305,13 @@ with a coordinate-formed region of two or more machines change.
      before anything is held, and re-fetches 2 layers there. `worth_moving` keeps a HELD chain; nothing keeps a NAMED
      one. The fix to carry into the build: within the tie, the chain last named wins (the TinyLFU rule #534 already
      applies to copies) — before the live A/B. **Not built 2026-12-04**: the Region pass waits on storage room
-     (step 1), and the published minima are a wire field (`NodeCapability`, gated on a feature bit,
-     `#[serde(default)]`; the closest shape is `observed_latencies`, bounded 32 sent / 256 received, kept out of
-     `capability_news` so it never forces a broadcast) for the security review.
+     (step 1). **The published minima BUILT 2026-12-06** after their security review: `NodeCapability::rtt_minima`
+     (a `#[serde(default)]` field needs no feature bit — an older build ignores it), 32 sent / 64 kept / 256 decoded,
+     a moving figure kept out of `capability_news` (the list first filling is news); read only through `SharedState::pair_min_rtt_ms` (both ends, the larger). Two
+     constraints the review put on the Region pass: an absent pair is UNKNOWN, never far (a peer's list holds its 32
+     nearest, so 32 genuinely near computers could crowd an honest one's other pairs out); and a region judges EVERY
+     pair of its members (complete linkage), never a chain of pairs — two colluding ends can say anything of their
+     own pair.
    - **Phase 2 with its three gaps closed, run 2026-12-04 night** (same command; variants `region-measured-keep`,
      `region-phase2`; raw output `memory/archive/regional_1204/sim_phase2c_out.txt`). (c) **The chain last named wins
      the tie** (`keep_named`: re-priced under this round's minima, kept while it costs ≤ the new best × 1 + 1/16 and

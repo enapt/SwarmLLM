@@ -2025,7 +2025,23 @@ if [ "$MODE" = split ] && [ -n "${RIG_PROMPT:-}" ]; then
   # RIG_LINGER_S: keep the nodes up that long after the asks, for a step that
   # watches what a node does on its own afterwards (#448 (d): a coordinator
   # killed mid-pass, its peer's release of the pass).
-  [ -n "${RIG_LINGER_S:-}" ] && { echo "rig: lingering ${RIG_LINGER_S} s"; sleep "$RIG_LINGER_S"; }
+  # RIG_PEERS_EVERY_S: while lingering, save A's `/api/admin/peers` that
+  # often (`$OUT/peers_<seconds>.json`, and B's as `peers_b_<seconds>.json`)
+  # — what each has heard from the other over time, e.g. the round-trip
+  # minima each publishes (#540).
+  if [ -n "${RIG_LINGER_S:-}" ]; then
+    echo "rig: lingering ${RIG_LINGER_S} s"
+    if [ -n "${RIG_PEERS_EVERY_S:-}" ]; then
+      for t in $(seq "$RIG_PEERS_EVERY_S" "$RIG_PEERS_EVERY_S" "$RIG_LINGER_S"); do
+        sleep "$RIG_PEERS_EVERY_S"
+        curl -s -m 10 -H "Authorization: Bearer $KA" localhost:8900/api/admin/peers > "$OUT/peers_$t.json"
+        curl -s -m 10 -H "Authorization: Bearer $(cat "$BASE/B/api_key")" localhost:8920/api/admin/peers \
+          > "$OUT/peers_b_$t.json"
+      done
+    else
+      sleep "$RIG_LINGER_S"
+    fi
+  fi
   exit 0
 fi
 if [ "$MODE" = split ]; then

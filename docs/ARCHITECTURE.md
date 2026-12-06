@@ -3009,8 +3009,11 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   #449 and `HOW_SERVED` bits (2026-11-13). `worker_ends` is how its last eight
   model workers ended in the past day, oldest first (`model_id`, `at` in its clock's Unix
   seconds, `ran_secs`, `how`: `stopped` / `exited` / `fatal` / `lost_contact` /
-  `unknown`; empty from a release before 0.3.332, #551) — shown, never planned by. The WebSocket `peer_list`
-  carries the same record without `addresses` / `last_seen`
+  `unknown`; empty from a release before 0.3.332, #551) — shown, never planned by. `rtt_minima` is the minimum
+  round trip the peer published to each of its nearest peers (`peer`, `ms` rounded up to 5 ms, `samples`) with
+  `both_ends_ms`, the pair as a region reads it (`SharedState::pair_min_rtt_ms`: the larger of both ends' word, or
+  ours where we are the other end; `null` unless both spoke, #540). The WebSocket `peer_list`
+  carries the same record without `addresses` / `last_seen` / `rtt_minima`
 - `GET     /api/admin/diagnostics` — Plain-text support dump, **address-redacted unless `?full=1`** (it is written to be pasted into a bug report; `swarmllm diagnostics` is the CLI wrapper). Sections: **this machine** (CPU, GPU,
   measured memory bandwidth, and the advertised 7B tok/s every peer's
   scheduler ranks this node on — the answer to "why does nobody route work

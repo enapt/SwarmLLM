@@ -1014,7 +1014,7 @@ new message behind a feature bit. Prior art: a BitTorrent client fetches the met
 ### Routing and placement
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
-`P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
+`P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input built 12-06) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
 
 The chain pass (`coverage::near_chain::plan_over`) stands aside with `Planned::OneRunsItWhole` when one machine
 whose memory ceiling covers the model — beside its processor — prices at or under every chain, that machine priced
@@ -1096,6 +1096,15 @@ holds 52 GB of its owner's own downloads against a 30 GB setting (the owner's ch
 fetched there automatically). The anchor holds nothing by design; the LAN Proxmox peer (ours) is full at its 44 GB
 setting. So a region chain still cannot form on this fleet, and the simulator (step 2) fed today's fleet would
 re-state step 1. The design waits for computers with room to join; nothing to build until then.
+**Phase 2's input BUILT 2026-12-06 (on main, not in a release yet): each node publishes its measured round-trip
+minima** (`NodeCapability::rtt_minima`, its 32 nearest connected peers, rounded up to 5 ms, none of a pool or LAN
+peer in private mode), and two other computers' distance is read from both ends' word at the larger
+(`SharedState::pair_min_rtt_ms` — a pair with one honest end never reads nearer than it measured). Security-reviewed
+2026-12-06; its two constraints on the Region pass (an absent pair is unknown, never far; every pair of a region is
+judged, never a chain) are in the plan § 5. Shown per peer in `/api/admin/peers` (`rtt_minima`, `both_ends_ms`), so once peers run it the
+simulator can be fed the fleet's MEASURED pairs in place of the assumed AU↔EU 290-300 / EU↔EU 15-25 ms. Evidence
+`docs/invariants/network.md` § "A network coordinate must be published rough", the last paragraph. Left: the Region
+pass itself, still gated on room.
 
 #### #506 — Each card holds one contiguous run of a model, staggered for redundancy; a placed run is never moved to rebalance
 `P1` · placement · **PARTIAL** — 2026-11-27 · built `coverage/card_ranges.rs`; residual below

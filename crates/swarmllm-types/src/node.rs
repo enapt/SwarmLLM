@@ -786,6 +786,36 @@ pub struct NodeCapability {
     /// discount so low-trust senders can't poison routing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_latencies: Vec<LatencyObservation>,
+    /// This node's measured minimum round trip to each of its nearest
+    /// connected peers, at most [`MOST_RTT_MINIMA_SENT`], each rounded UP to
+    /// [`RTT_MINIMUM_STEP_MS`] (FUTURE_WORK #540, `docs/plans/regional_chains.md`
+    /// § 5 phase 2).
+    ///
+    /// Why: a region of computers must be read from MEASURED pair minima, not
+    /// network coordinates — simulated on the 12-02 fleet, coordinate noise
+    /// moved a computer in or out of its region 2.5-9.8 times an hour, measured
+    /// minima never. Only the two ends of a pair can measure it, so each
+    /// publishes its own; a third computer could not read Australia↔Belgium at all.
+    ///
+    /// A computer speaks only for pairs it is one end of, and a reader takes a
+    /// pair only where BOTH ends published it, at the LARGER of the two
+    /// (`SharedState::pair_min_rtt_ms`): a pair with one honest end never reads
+    /// nearer than that end measured. Two colluding computers can still say
+    /// anything of their OWN pair, so a region must judge every pair of its
+    /// members, never a chain of pairs; and an absent pair is unknown, never
+    /// far (security review 2026-12-06). Prior art: Veracity (Sherr, Loo, Blaze 2009)
+    /// verifies coordinates by peers' votes, and the frog-boiling attack
+    /// (Chan-Tin et al., TISSEC 2011) shows a consistent liar passes any
+    /// check that rejects only what does not fit — so nothing here is judged
+    /// by fit; each end's word is bounded by the other's. Pharos keeps a
+    /// second, local tier of measurements beside its global coordinates.
+    ///
+    /// A moving figure is not news (`capability_news`): it rides the next
+    /// round; the list first filling or emptying is. A
+    /// reader keeps at most [`MOST_RTT_MINIMA_KEPT`], finite and in range
+    /// ([`NodeCapability::keep_rtt_minima_bounded`]); an older build sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rtt_minima: Vec<RttMinimum>,
     /// NETWORKING_PLAN Phase 1 — this node will forward inference messages
     /// between two peers that cannot reach each other directly (it is
     /// publicly reachable and opted into relaying, e.g. an `--anchor`). Peers
@@ -1275,6 +1305,27 @@ impl NodeCapability {
         let over = self.worker_ends.len().saturating_sub(MOST_WORKER_ENDS);
         self.worker_ends.drain(..over);
     }
+
+    /// A peer's [`Self::rtt_minima`] as a reader keeps them: finite, above
+    /// zero and at most [`MOST_RTT_MINIMUM_MS`], never about the sender itself,
+    /// one per peer (the first), the first [`MOST_RTT_MINIMA_KEPT`], and each
+    /// rounded up as this build publishes ([`RttMinimum::published_ms`]) — no
+    /// sender's figure reads finer than ours.
+    pub fn keep_rtt_minima_bounded(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let sender = self.node_id.clone();
+        self.rtt_minima.retain(|m| {
+            m.ms.is_finite()
+                && m.ms > 0.0
+                && m.ms <= MOST_RTT_MINIMUM_MS
+                && m.peer != sender
+                && seen.insert(m.peer.clone())
+        });
+        self.rtt_minima.truncate(MOST_RTT_MINIMA_KEPT);
+        for m in &mut self.rtt_minima {
+            m.ms = RttMinimum::published_ms(m.ms);
+        }
+    }
 }
 
 /// How many layers of one model a node has resident. See
@@ -1595,6 +1646,46 @@ pub struct LatencyObservation {
     pub ms_per_layer: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_work: Option<f32>,
+}
+
+/// The most round-trip minima a node publishes: its nearest connected peers
+/// ([`NodeCapability::rtt_minima`]). A region needs only near pairs, and each
+/// entry is ~150 bytes of a capability, which a changed figure alone never
+/// republishes. Thirty-two, not fewer: a pair is read only where both ends
+/// list it, so a list this long is how many genuinely near computers it takes
+/// to crowd an honest one's other pairs out (security review 2026-12-06), and
+/// one more than it is the most members a region can be read with.
+pub const MOST_RTT_MINIMA_SENT: usize = 32;
+
+/// The most a reader keeps from one capability — room for a later build to
+/// send more without a reader of this one dropping the list.
+pub const MOST_RTT_MINIMA_KEPT: usize = 64;
+
+/// Published minima are rounded UP to this step: a region's reach is ~200 ms,
+/// and a coarse figure says less about where two computers sit. Up, so a
+/// rounded pair never reads nearer than it measured.
+pub const RTT_MINIMUM_STEP_MS: f32 = 5.0;
+
+/// A published minimum past this is no round trip on Earth; a reader drops it.
+pub const MOST_RTT_MINIMUM_MS: f32 = 10_000.0;
+
+/// One entry in [`NodeCapability::rtt_minima`]: the sender's smallest round
+/// trip to `peer` in its measuring window (`netcoord::LatencyFilter`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RttMinimum {
+    pub peer: NodeId,
+    /// Milliseconds, rounded up to [`RTT_MINIMUM_STEP_MS`].
+    pub ms: f32,
+    /// How many round trips the window held — a minimum of eight is not one
+    /// of sixty.
+    pub samples: u32,
+}
+
+impl RttMinimum {
+    /// `ms` as published: rounded UP to [`RTT_MINIMUM_STEP_MS`], at least one step.
+    pub fn published_ms(ms: f32) -> f32 {
+        (ms / RTT_MINIMUM_STEP_MS).ceil().max(1.0) * RTT_MINIMUM_STEP_MS
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2180,6 +2271,63 @@ mod version_compat_tests {
             (12..20).collect::<Vec<_>>(),
             "the newest eight, oldest first"
         );
+    }
+
+    /// #540 (2026-12-06): a capability from before `rtt_minima` decodes with
+    /// none and sends no field; a published figure is rounded UP, so it never
+    /// reads nearer than it measured; and a reader keeps only finite, in-range
+    /// figures, none about the sender itself, one per peer, at most
+    /// `MOST_RTT_MINIMA_KEPT` — every list here is one the other computer sized.
+    #[test]
+    fn rtt_minima_decode_on_either_release_round_up_and_a_reader_keeps_them_bounded() {
+        let old: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert!(old.rtt_minima.is_empty());
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("rtt_minima")
+            .is_none());
+
+        assert_eq!(RttMinimum::published_ms(0.4), 5.0);
+        assert_eq!(RttMinimum::published_ms(5.0), 5.0);
+        assert_eq!(RttMinimum::published_ms(5.1), 10.0);
+        assert_eq!(RttMinimum::published_ms(126.0), 130.0);
+
+        let entry = |peer: u8, ms: serde_json::Value| serde_json::json!({"peer": vec![peer; 32], "ms": ms, "samples": 9});
+        let mut list = vec![
+            entry(1, serde_json::json!(130.0)),
+            entry(0, serde_json::json!(5.0)), // the sender, about itself
+            entry(2, serde_json::json!(-5.0)),
+            entry(3, serde_json::json!(0.0)),
+            entry(4, serde_json::json!(MOST_RTT_MINIMUM_MS + 1.0)),
+            entry(1, serde_json::json!(10.0)), // a second word on the same peer
+            entry(5, serde_json::json!(0.3)),  // finer than any build publishes
+        ];
+        list.extend((10..100u8).map(|p| entry(p, serde_json::json!(20.0))));
+        let mut v = base_fields();
+        v.as_object_mut()
+            .unwrap()
+            .insert("rtt_minima".into(), serde_json::Value::Array(list));
+        let mut cap: NodeCapability = serde_json::from_value(v).unwrap();
+        let back: NodeCapability =
+            serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();
+        assert_eq!(back.rtt_minima, cap.rtt_minima, "ours reads back the same");
+        cap.keep_rtt_minima_bounded();
+        assert_eq!(cap.rtt_minima.len(), MOST_RTT_MINIMA_KEPT);
+        assert_eq!(cap.rtt_minima[0].peer, NodeId([1; 32]));
+        assert_eq!(
+            cap.rtt_minima[0].ms, 130.0,
+            "the first word on a peer stands"
+        );
+        assert_eq!(cap.rtt_minima[1].peer, NodeId([5; 32]));
+        assert_eq!(
+            cap.rtt_minima[1].ms, 5.0,
+            "rounded up as this build publishes"
+        );
+        assert_eq!(cap.rtt_minima[2].peer, NodeId([10; 32]));
+        assert!(cap
+            .rtt_minima
+            .iter()
+            .all(|m| m.peer != cap.node_id && m.ms > 0.0 && m.ms <= MOST_RTT_MINIMUM_MS));
     }
 
     /// #400 (2026-11-14): a capability from before `storage` decodes with none

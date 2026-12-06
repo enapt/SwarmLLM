@@ -56,6 +56,8 @@ pub(crate) fn capability_as_kept(
     cap.region = country_code(cap.region.as_deref());
     // A list the other computer sized, held to what a reader keeps (#551).
     cap.keep_worker_ends_bounded();
+    // Its round-trip minima too (#540): finite, in range, none about itself.
+    cap.keep_rtt_minima_bounded();
     cap.issued_at_ms = crate::daemon::state::swarm_use::issued_at_as_kept(
         cap.issued_at_ms,
         u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
@@ -328,6 +330,27 @@ pub fn serialize_peer_to_json(
     }
     if include_addresses {
         if let Some(o) = obj.as_object_mut() {
+            // The minimum round trip this peer published to each of its
+            // nearest peers (#540, `NodeCapability::rtt_minima`), and the pair
+            // as a region reads it: the larger of both ends' word, or ours
+            // where we are the other end (`SharedState::pair_min_rtt_ms`).
+            // REST only: no dashboard view reads it.
+            o.insert(
+                "rtt_minima".into(),
+                serde_json::json!(peer.capability.as_ref().map(|c| {
+                    c.rtt_minima
+                        .iter()
+                        .map(|m| {
+                            serde_json::json!({
+                                "peer": m.peer.to_string(),
+                                "ms": m.ms,
+                                "samples": m.samples,
+                                "both_ends_ms": state.pair_min_rtt_ms(&peer.node_id, &m.peer),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })),
+            );
             o.insert("addresses".into(), serde_json::json!(peer.addresses));
             o.insert(
                 "last_seen".into(),
@@ -2216,14 +2239,22 @@ pub async fn reload_config(
 
 /// GET /api/admin/peers — List connected peers.
 pub async fn list_peers(State(state): State<AppState>) -> Json<Vec<serde_json::Value>> {
-    let peers: Vec<serde_json::Value> = state
+    // Copied out first: a row reads the registry again for the OTHER end of
+    // each published round trip (`SharedState::pair_min_rtt_ms`, #540), and a
+    // DashMap read taken while the same map's iterator holds a shard is the
+    // nesting dashmap's own documentation warns may deadlock (gotcha #10).
+    let registry: Vec<crate::types::PeerInfo> = state
         .shared_state
         .peer_registry
         .iter()
-        .map(|entry| {
-            let mut row = serialize_peer_to_json(entry.value(), &state.shared_state, true);
+        .map(|entry| entry.value().clone())
+        .collect();
+    let peers: Vec<serde_json::Value> = registry
+        .iter()
+        .map(|peer| {
+            let mut row = serialize_peer_to_json(peer, &state.shared_state, true);
             if let Some(o) = row.as_object_mut() {
-                o.insert("models_served".into(), models_served_json(entry.value()));
+                o.insert("models_served".into(), models_served_json(peer));
             }
             row
         })

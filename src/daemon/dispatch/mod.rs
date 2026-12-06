@@ -3836,7 +3836,11 @@ pub(crate) fn capability_fits(cap: &crate::types::NodeCapability) -> bool {
     const MAX_OBSERVED_LATENCIES: usize = 256;
     const MAX_RESIDENT_MODELS_IN_CAP: usize = 256;
     const MAX_RESIDENT_RANGES_IN_CAP: usize = 1024;
+    // A reader keeps 32 (`keep_rtt_minima_bounded`, #540); a list past this
+    // is no build's and costs its decode.
+    const MAX_RTT_MINIMA_IN_CAP: usize = 256;
     cap.observed_latencies.len() <= MAX_OBSERVED_LATENCIES
+        && cap.rtt_minima.len() <= MAX_RTT_MINIMA_IN_CAP
         && cap.hosted_shards.arrived() <= MAX_HOSTED_SHARDS_IN_CAP
         && cap.resident_layers.len() <= MAX_RESIDENT_MODELS_IN_CAP
         && cap

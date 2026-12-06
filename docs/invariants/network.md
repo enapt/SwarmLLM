@@ -2573,6 +2573,44 @@ From the rules file (moved 2026-11-29):
 
 **Two coordinates (#91): the capability's MOVES only when the node has moved; the timed answer is the one as it stands.** `netcoord::UpdateFilter` (Ledlie et al.'s RELATIVE heuristic; change past 0.3 of the round trip to the nearest neighbour, floor `UPDATE_MIN_MOVE_MS`) is fed only by `observe_network_coord` and read only by `network_coord_for_publication`; a peer-exchange answer carries `network_coord_now` (`PeerExchangeResponse::coord`), preferred by the asker (REQUIRED `sent_with_it`). Never a fixed threshold on the raw coordinate; a restored coordinate is NOT shipped. A/B `SWARMLLM_COORD_FILTER=0`; DIAG `published network coordinate moved`.
 
+**Two OTHER computers' distance is read from BOTH ends' published minima, at the larger (2026-12-06, #540).**
+A region of computers (`docs/plans/regional_chains.md`) cannot be read from coordinates: simulated on the 12-02 fleet,
+coordinate noise moved a computer in or out of its region 2.5-9.8 times an hour; the pairs' measured minima, never
+(plan § 5 phase 2). Only a pair's two ends can measure it, so each node publishes its windowed minimum to its 32
+nearest CONNECTED peers whose window holds `LATENCY_WINDOW_MIN_SAMPLES` (`NodeCapability::rtt_minima`,
+`SharedState::published_rtt_minima`), rounded UP to 5 ms — a region's reach is ~200 ms, a coarse figure says less
+about where two computers sit, and rounding up never makes a pair nearer; a reader rounds a received figure the same
+way. In private mode it says nothing of a pool member or a LAN peer: a ~5 ms pair named by node id tells the public
+swarm which computers share a network. `SharedState::pair_min_rtt_ms` is the one reader: this node's own window where
+it is an end and still connected to the other; otherwise the LARGER of the two ends' words, `None` unless both spoke.
+A computer speaks only for pairs it is one end of, so a pair with one honest end never reads nearer than that end
+measured — a lie can only leave its teller out. **Two constraints on any reader (security review 2026-12-06):** two
+COLLUDING ends can say anything of their own pair, so a region judges every pair of its members (complete linkage),
+never a chain of pairs; and `None` is UNKNOWN, never far — a list holds its sender's 32 nearest, so 32 genuinely near
+computers could crowd an honest one's other pairs out of it. A figure is as old as the capability carrying it (a
+changed minimum is not news by itself — only the list first filling or emptying is, since an unchanged capability may
+wait 40 minutes to repeat and a node's minima fill minutes after it starts); its teller leaves the registry 90 s after
+it falls silent. The review found
+no path to plant a figure under another computer's id (gossip is signed and the capability arm drops a `node_id`
+that is not its sender; `NodeCapabilityUpdate` is not relayed). Prior art: Veracity (Sherr, Loo, Blaze, USENIX
+2009) votes on coordinates, and the frog-boiling attack (Chan-Tin, Heorhiadi, Hopper, Kim, TISSEC 2011) shows a
+consistent liar passes any check that rejects only what does not fit — so nothing here is judged by fit; Pharos keeps a
+local tier of measurements beside its global coordinates. Bounded at the door (`keep_rtt_minima_bounded`: finite,
+(0, 10 s], none about the sender, one per peer, 64 kept; `capability_fits` drops a capability listing over 256), and
+not news as it moves (`capability_news` holds it, like `observed_latencies`, but for the list first filling or
+emptying — `round_trip_minima_are_news_only_when_the_list_first_fills_or_empties`). Read today only by `/api/admin/peers`
+(`rtt_minima`, each with `both_ends_ms`); the Region pass is its planned reader. Tests:
+`a_pair_reads_as_far_as_its_farther_end_says_and_only_where_both_spoke` (red with the smaller taken, and without
+the connected check), `this_node_publishes_its_nearest_connected_peers_minima_rounded_up` (red without the sample
+floor), `a_node_in_private_mode_publishes_nothing_about_its_lan_peers` (red without the private filter), and the types
+crate's `rtt_minima_decode_on_either_release_round_up_and_a_reader_keeps_them_bounded` (red without the self filter).
+`list_peers` copies the registry out before serializing, since each row reads it again for a pair's other end
+(gotcha #10's class). **Seen crossing the wire** (2026-12-06, `RIG_NETNS=1 RIG_RTT_MS=60 RIG_LINGER_S=600
+RIG_PEERS_EVERY_S=60 examples/split_rig.sh split`, debug logs, `~/swarmllm-gate/rtt540/out3/`): A reached 8 samples of
+B at ~6 min and published (`why=rtt_minima`); B's `/api/admin/peers` then showed A's entry for B at 65 ms (61 measured,
+rounded up) with `both_ends_ms` 61 (B's own window). B samples A about half as often (6 samples at 10 min), so its list
+fills ~15 min in. A first run without the first-fill news rule showed nothing in 15 min.
+
 ## Gossip volume: what an idle node was actually saying (2026-09-21)
 
 `docs/FUTURE_WORK.md` #91 asked for the idle rate to be re-measured on a build
