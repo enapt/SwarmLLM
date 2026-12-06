@@ -9385,7 +9385,38 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
 ### Packaging, release and operations
 
 #### #538 — Linux has no download-and-double-click file: ship an AppImage that updates itself
-`P3` · packaging · **OPEN — specced, not built** — 2026-12-02 (asked for on Discord) · history: the Windows launcher (`src/bin/launcher.rs`), the asset matrix (`update::asset_name_for`)
+`P3` · packaging · **BUILT on main 2026-12-06 — not in a release yet; two field checks left** — 2026-12-02 (asked for on Discord) · history: the Windows launcher (`src/bin/launcher.rs`), the asset matrix (`update::asset_name_for`)
+
+**BUILT 2026-12-06.** `update::InstallTarget` is the one answer every update path reads (the swap, the asset, the
+staging file, the restart, the dashboard's Apply button): `$APPIMAGE` where `APPIMAGE` and `APPDIR` are both set and
+the program runs inside `APPDIR`, else the program file. `asset_name_for` takes `Packaging` as a required argument.
+`packaging/appimage/build.sh` builds `swarmllm-linux-x86_64.AppImage` and `swarmllm-linux-x86_64-cuda.AppImage` in the
+two Linux release cells (`matrix.appimage`), signed through `release_signed_assets.txt`. Tests:
+`an_appimage_updates_the_image_file_not_the_program_on_its_mount`,
+`a_program_outside_the_appimages_mount_updates_its_own_file` (red without the `APPDIR` check),
+`an_appimage_mounted_under_a_linked_temp_folder_still_updates_the_image` (red without resolving `APPDIR`),
+`an_appimage_install_replaces_the_image_and_restarts_into_it` (the image replaced, the program on the "mount" kept,
+the restart handed the image), the release-matrix cross-check reading `matrix.appimage`. A dev build packaged by the
+script and started through the runtime logs `Running from an AppImage … image=<the .AppImage>`. Measured on v0.3.332's
+published binaries: any computer 27.7 MB, NVIDIA 747 MB (the CUDA image builds in 25 s); both start through FUSE and
+`--appimage-extract-and-run`; a running node maps libssl, libcrypto and libgomp from the mount, libcuda and libstdc++
+from the host; with OpenSSL's built-in certificate folder hidden (Fedora's case) HTTPS still reached GitHub, and
+failed with `/etc/ssl` hidden too (evidence: `docs/invariants/network.md` § "`update::InstallTarget`"). Found on the
+way: the restart's exec handed the new image the runtime's keepalive pipe, so the OLD mount (and the replaced image's
+disk) outlived every update — an AppImage re-exec'ing itself left 2 mounts; now every descriptor but stdio closes at
+the exec (`update_restart::close_inherited_at_exec`, 1 mount).
+**Where the build left the design below, and why**: (a) no linuxdeploy — its excludelist (pkg2appimage's) lists
+libstdc++ and libgcc_s as the base system and does NOT list `libcuda.so.1`, so it would have bundled the host driver;
+the script bundles by name only what a glibc-2.35 distribution may lack (OpenSSL 3, libgomp) and sets RUNPATH with a
+pinned patchelf; libstdc++ stays the host's. (b) No permanent gate step (user, 2026-10-14: the gate never grows a
+per-fix step) — the two checks below are run once, by hand. (c) `Terminal=true` applies only where the AppImage is
+integrated into the menu (AppImageLauncher, Gear Lever); a double-click in a file manager starts it with no window —
+the dashboard opens in the browser and stops it.
+**Left**: (1) the first release that ships it: download the CUDA AppImage, start it as a node, one reply; the README
+and the book's installation page get rows for both files in that release's bump commit (never name a file the newest
+release lacks). (2) The release after: an AppImage of N updates itself to N+1 — the log names `$APPIMAGE` as the file
+replaced, its hash is N+1's, and `/proc/mounts` shows ONE `.mount_swarml`. (3) A second double-click while the node runs starts a second node that stops at the
+database lock and shows nothing; it should open the running node's dashboard (applies to every build).
 
 **What Linux gets today**: a bare binary (CPU 72 MB, baseline 71 MB, CUDA **1.24 GB**, each with a `.tar.gz`; CUDA
 747 MB), a `.deb`, an `.rpm` (CPU only, 18-19 MB) and an AUR `PKGBUILD`. Every one needs a terminal or a package

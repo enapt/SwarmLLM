@@ -302,13 +302,111 @@ pub struct RestartRequired {
 /// the README link is maintained separately — check both.
 pub const DISCORD_INVITE_URL: &str = "https://discord.gg/nq9be3u828";
 
+/// How the file a node runs from was delivered, as far as updating it goes:
+/// which release asset replaces it (#538).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packaging {
+    /// A program file of its own: the single-file download, a `.tar.gz`'s,
+    /// a `.deb`'s, the Mac and Windows downloads.
+    Bare,
+    /// A Linux AppImage: ONE file holding the program and the libraries it
+    /// needs, which the AppImage runtime mounts read-only while it runs.
+    AppImage,
+}
+
+/// The file the self-updater replaces, and how it was packaged — the ONE
+/// answer every update path reads: the swap, the asset asked for, the staging
+/// file beside it, the restart into it, and the dashboard's Apply button
+/// (`api::admin_providers::apply_update`).
+///
+/// **Inside an AppImage the running program is not the file to replace** (#538).
+/// `current_exe` there is `$APPDIR/usr/bin/swarmllm`, on the runtime's
+/// read-only mount, so swapping it fails every time; and a restart that exec'd
+/// that path would start the OLD image again. The file is `$APPIMAGE`, the image
+/// itself: replaced like a bare binary (one rename beside it), then exec'd, so
+/// the runtime mounts the new image. Worker processes keep spawning
+/// `current_exe` — the mount lives as long as the node, and it is the version
+/// running.
+///
+/// **Both variables, and the program inside `APPDIR`.** `APPIMAGE` alone is
+/// inherited: a bare binary started from a terminal that is itself an AppImage
+/// (a terminal emulator shipped as one) sees that program's `APPIMAGE`, and
+/// would replace THAT program's file with ours.
+///
+/// Prior art: electron-builder's `AppImageUpdater` (the updater Electron apps
+/// shipped as AppImages use) downloads the new image, replaces the file at
+/// `process.env.APPIMAGE` and relaunches it — the pattern taken here. The
+/// variables are the type2 runtime's (`runtime.c`: `APPIMAGE` the image's full
+/// path, `APPDIR` the mount point, or the extracted folder under
+/// `--appimage-extract-and-run`, where the same answer holds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallTarget {
+    /// The file replaced, and exec'd after the replacement.
+    pub file: PathBuf,
+    pub packaging: Packaging,
+}
+
+impl InstallTarget {
+    /// This process's: the AppImage it was started from, or else its own
+    /// program file. Fails only where `current_exe` does.
+    pub fn of_this_process() -> std::io::Result<Self> {
+        let exe = crate::current_exe_path()?;
+        if !cfg!(target_os = "linux") {
+            return Ok(Self::bare(exe));
+        }
+        Ok(Self::from_parts(
+            exe,
+            std::env::var_os("APPIMAGE"),
+            std::env::var_os("APPDIR"),
+        ))
+    }
+
+    /// A program file of its own.
+    pub fn bare(file: PathBuf) -> Self {
+        Self {
+            file,
+            packaging: Packaging::Bare,
+        }
+    }
+
+    /// The pure half of [`Self::of_this_process`]: the running program, and
+    /// the AppImage runtime's two variables as this process received them.
+    fn from_parts(
+        exe: PathBuf,
+        appimage: Option<std::ffi::OsString>,
+        appdir: Option<std::ffi::OsString>,
+    ) -> Self {
+        if let (Some(image), Some(dir)) = (appimage, appdir) {
+            let image = PathBuf::from(image);
+            let dir = PathBuf::from(dir);
+            // `exe` is the kernel's path, every link resolved; the runtime
+            // builds `APPDIR` from `TMPDIR` as given (`runtime.c`), so a TMPDIR
+            // that is a link never prefixes it. Resolve it the same way; a
+            // folder that is not there stays as named. (`APPIMAGE` is
+            // `readlink("/proc/self/exe")`, resolved already.)
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            // A mount point is an absolute folder below the root; `/` would
+            // hold every program on the machine.
+            let a_mount = dir.is_absolute() && dir.parent().is_some();
+            if image.is_absolute() && a_mount && exe.starts_with(&dir) {
+                return Self {
+                    file: image,
+                    packaging: Packaging::AppImage,
+                };
+            }
+        }
+        Self::bare(exe)
+    }
+}
+
 /// Performs update checks against the GitHub releases API.
 pub struct UpdateChecker {
     config: UpdateConfig,
     /// GitHub repo in "owner/repo" format (e.g. "enapt/SwarmLLM").
     repo: String,
-    /// Path to the running binary.
-    binary_path: PathBuf,
+    /// The file an update replaces and how it was packaged — never re-derived
+    /// from `current_exe` (`InstallTarget`).
+    target: InstallTarget,
     /// Shared update state.
     state: Arc<RwLock<UpdateState>>,
     /// Dashboard signal sender for update notifications.
@@ -733,17 +831,23 @@ impl UpdateChecker {
         // container runtimes, missing /proc/self/exe). The "swarmllm" fallback
         // resolves against CWD at apply-time, which is almost never the install
         // dir — log loudly so operators know auto-update will fail.
-        let binary_path = crate::current_exe_path().unwrap_or_else(|e| {
+        let target = InstallTarget::of_this_process().unwrap_or_else(|e| {
             tracing::warn!(
                 error = %e,
                 "current_exe() failed — auto-update disabled (binary path unknown)"
             );
-            PathBuf::from("swarmllm")
+            InstallTarget::bare(PathBuf::from("swarmllm"))
         });
+        if target.packaging == Packaging::AppImage {
+            tracing::info!(
+                image = %target.file.display(),
+                "Running from an AppImage: an update replaces this AppImage file and starts it again"
+            );
+        }
         Self {
             config,
             repo,
-            binary_path,
+            target,
             state,
             dashboard_tx,
             shared: None,
@@ -926,7 +1030,7 @@ impl UpdateChecker {
         //
         // Assets are built for x86-64-v3 (AVX2). A processor older than that
         // is redirected to the `-baseline` asset — see `host_asset_name`.
-        let default_asset = update_asset_name();
+        let default_asset = update_asset_name(self.target.packaging);
         let asset_name = host_asset_name(&default_asset);
         if asset_name != default_asset {
             tracing::warn!(
@@ -951,6 +1055,7 @@ impl UpdateChecker {
                 std::env::consts::ARCH,
                 variant_suffix_for(cfg!(windows), true),
                 cfg!(windows),
+                self.target.packaging,
             );
             tracing::warn!(
                 gpu = %gpu,
@@ -1067,7 +1172,13 @@ impl UpdateChecker {
     /// writable — same filesystem as the running binary, so the atomic
     /// rename in `apply_update` succeeds.
     pub fn preferred_tmp_path(&self) -> PathBuf {
-        self.binary_path.with_extension("update.tmp")
+        self.target.file.with_extension("update.tmp")
+    }
+
+    /// The file an update replaces, and the one a restart into it starts
+    /// ([`InstallTarget`]).
+    pub fn install_file(&self) -> &std::path::Path {
+        &self.target.file
     }
 
     /// Can this installation replace its own binary?
@@ -1098,7 +1209,7 @@ impl UpdateChecker {
     /// mini M4: `swarmllm update` downloaded the release and then failed with
     /// a bare "Permission denied" from the backup step).
     pub async fn self_update_blocker(&self) -> Option<SelfUpdateBlocker> {
-        let probe = self.binary_path.with_extension("update.probe");
+        let probe = self.target.file.with_extension("update.probe");
         match tokio::fs::File::create(&probe).await {
             Ok(_) => {
                 let _ = tokio::fs::remove_file(&probe).await;
@@ -1106,9 +1217,10 @@ impl UpdateChecker {
             }
             Err(e) => Some(SelfUpdateBlocker {
                 install_dir: self
-                    .binary_path
+                    .target
+                    .file
                     .parent()
-                    .unwrap_or(&self.binary_path)
+                    .unwrap_or(&self.target.file)
                     .to_path_buf(),
                 permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied,
                 packaged: looks_like_packaged_install(),
@@ -1139,11 +1251,17 @@ impl UpdateChecker {
     /// control where the staging file lives.
     #[cfg(test)]
     fn for_test(binary_path: PathBuf) -> Self {
+        Self::for_test_target(InstallTarget::bare(binary_path))
+    }
+
+    /// [`Self::for_test`] for any install target — an AppImage's included.
+    #[cfg(test)]
+    fn for_test_target(target: InstallTarget) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
         Self {
             config: UpdateConfig::default(),
             repo: "example/repo".to_string(),
-            binary_path,
+            target,
             state: Arc::new(RwLock::new(UpdateState::default())),
             dashboard_tx: tx,
             shared: None,
@@ -1210,7 +1328,7 @@ impl UpdateChecker {
         // the download still completes (apply_update will fail loudly with the
         // real permission error or EXDEV across filesystems — that's the user's
         // signal to update via their package manager instead).
-        let preferred_tmp = self.binary_path.with_extension("update.tmp");
+        let preferred_tmp = self.target.file.with_extension("update.tmp");
         let tmp_path = match tokio::fs::File::create(&preferred_tmp).await {
             Ok(f) => {
                 drop(f);
@@ -1220,7 +1338,7 @@ impl UpdateChecker {
                 let pid = std::process::id();
                 let fallback = std::env::temp_dir().join(format!("swarmllm-{pid}.update.tmp"));
                 tracing::warn!(
-                    install_dir = %self.binary_path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                    install_dir = %self.target.file.parent().map(|p| p.display().to_string()).unwrap_or_default(),
                     fallback = %fallback.display(),
                     "Install dir not writable for daemon user — staging update in temp dir. \
                      `apply_update` will likely fail; consider updating via your package manager (deb/rpm) instead."
@@ -1468,10 +1586,10 @@ impl UpdateChecker {
         // Put the new build at the canonical path, keeping the one it replaces
         // beside it. Which order that happens in is the only thing that differs
         // by platform, and it is settled inside `install_staged_binary`.
-        let backup_path = install_staged_binary(tmp_path, &self.binary_path)?;
+        let backup_path = install_staged_binary(tmp_path, &self.target.file)?;
 
         tracing::info!(
-            new = %self.binary_path.display(),
+            new = %self.target.file.display(),
             backup = %backup_path.display(),
             version = %latest_version,
             "Update applied — restart required to use new version"
@@ -1571,7 +1689,7 @@ impl UpdateChecker {
         }
         // A stop asked by now is honoured inside `restart_into`, which logs it.
         if let crate::update_restart::NotRestarted::Failed(err) =
-            crate::update_restart::restart_into(shared, &self.binary_path, &drained).await
+            crate::update_restart::restart_into(shared, &self.target.file, &drained).await
         {
             // exec only returns on failure. The binary IS updated at this point,
             // so the node keeps running the old image until something restarts
@@ -1742,7 +1860,7 @@ impl UpdateChecker {
                                 // on a different filesystem; apply will fail
                                 // with EXDEV. The dashboard "ready to apply"
                                 // banner would otherwise mislead the operator.
-                                let preferred = self.binary_path.with_extension("update.tmp");
+                                let preferred = self.target.file.with_extension("update.tmp");
                                 let appliable = path == preferred;
                                 info.downloaded = appliable;
                                 if appliable {
@@ -2261,10 +2379,24 @@ pub fn cpu_build_on_gpu_host() -> Option<String> {
     name
 }
 
-/// Compose a bare-binary release asset name. Pure so every published variant
-/// can be pinned by tests, not just the one this binary happens to be.
-fn asset_name_for(os: &str, arch: &str, variant: &str, windows: bool) -> String {
-    let ext = if windows { ".exe" } else { "" };
+/// Compose a release asset name. Pure so every published variant can be
+/// pinned by tests, not just the one this binary happens to be.
+///
+/// `packaging` is REQUIRED (#538): an AppImage that asked for the bare
+/// binary would write a program over the image that holds it — a file the
+/// AppImage runtime cannot start.
+fn asset_name_for(
+    os: &str,
+    arch: &str,
+    variant: &str,
+    windows: bool,
+    packaging: Packaging,
+) -> String {
+    let ext = match packaging {
+        Packaging::AppImage => ".AppImage",
+        Packaging::Bare if windows => ".exe",
+        Packaging::Bare => "",
+    };
     format!("swarmllm-{os}-{arch}{variant}{ext}")
 }
 
@@ -2356,14 +2488,15 @@ fn baseline_asset_name(default_name: &str) -> String {
     }
 }
 
-/// Name of the bare-binary release asset this build should update itself from.
-fn update_asset_name() -> String {
+/// Name of the release asset this build, packaged this way, updates itself from.
+fn update_asset_name(packaging: Packaging) -> String {
     let (os, arch) = platform_strings();
     asset_name_for(
         os,
         arch,
         build_variant_suffix(),
         cfg!(target_os = "windows"),
+        packaging,
     )
 }
 
@@ -2579,26 +2712,157 @@ mod tests {
     /// error, so nothing else would catch the drift.
     #[test]
     fn asset_names_match_the_published_release_matrix() {
-        for (os, arch, variant, windows, expected) in [
-            ("linux", "x86_64", "", false, "swarmllm-linux-x86_64"),
+        use Packaging::{AppImage, Bare};
+        for (os, arch, variant, windows, packaging, expected) in [
+            ("linux", "x86_64", "", false, Bare, "swarmllm-linux-x86_64"),
             (
                 "linux",
                 "x86_64",
                 "-cuda",
                 false,
+                Bare,
                 "swarmllm-linux-x86_64-cuda",
             ),
-            ("macos", "aarch64", "", false, "swarmllm-macos-aarch64"),
-            ("windows", "x86_64", "", true, "swarmllm-windows-x86_64.exe"),
+            (
+                "linux",
+                "x86_64",
+                "",
+                false,
+                AppImage,
+                "swarmllm-linux-x86_64.AppImage",
+            ),
+            (
+                "linux",
+                "x86_64",
+                "-cuda",
+                false,
+                AppImage,
+                "swarmllm-linux-x86_64-cuda.AppImage",
+            ),
+            (
+                "macos",
+                "aarch64",
+                "",
+                false,
+                Bare,
+                "swarmllm-macos-aarch64",
+            ),
+            (
+                "windows",
+                "x86_64",
+                "",
+                true,
+                Bare,
+                "swarmllm-windows-x86_64.exe",
+            ),
             (
                 "windows",
                 "x86_64",
                 "-gpu",
                 true,
+                Bare,
                 "swarmllm-windows-x86_64-gpu.exe",
             ),
         ] {
-            assert_eq!(asset_name_for(os, arch, variant, windows), expected);
+            assert_eq!(
+                asset_name_for(os, arch, variant, windows, packaging),
+                expected
+            );
+        }
+    }
+
+    /// Inside an AppImage the file an update replaces — and the restart
+    /// starts — is the image, never the program on its read-only mount; and
+    /// the asset that replaces it is the AppImage (#538).
+    #[test]
+    fn an_appimage_updates_the_image_file_not_the_program_on_its_mount() {
+        let target = InstallTarget::from_parts(
+            PathBuf::from("/tmp/.mount_swarmlAbC123/usr/bin/swarmllm"),
+            Some("/home/me/Apps/swarmllm-linux-x86_64-cuda.AppImage".into()),
+            Some("/tmp/.mount_swarmlAbC123".into()),
+        );
+        assert_eq!(
+            target,
+            InstallTarget {
+                file: PathBuf::from("/home/me/Apps/swarmllm-linux-x86_64-cuda.AppImage"),
+                packaging: Packaging::AppImage,
+            }
+        );
+        assert_eq!(
+            asset_name_for("linux", "x86_64", "-cuda", false, target.packaging),
+            "swarmllm-linux-x86_64-cuda.AppImage"
+        );
+        // `--appimage-extract-and-run`: APPDIR is the extracted folder, and the
+        // answer is the same.
+        let extracted = InstallTarget::from_parts(
+            PathBuf::from("/tmp/appimage_extracted_0f3c/usr/bin/swarmllm"),
+            Some("/home/me/swarmllm-linux-x86_64.AppImage".into()),
+            Some("/tmp/appimage_extracted_0f3c".into()),
+        );
+        assert_eq!(extracted.packaging, Packaging::AppImage);
+        assert_eq!(
+            extracted.file,
+            PathBuf::from("/home/me/swarmllm-linux-x86_64.AppImage")
+        );
+    }
+
+    /// A `TMPDIR` that is a link: the runtime names the mount through the
+    /// link, the kernel names the running program through the real folder. The
+    /// image is still the file an update replaces (#538).
+    #[cfg(unix)]
+    #[test]
+    fn an_appimage_mounted_under_a_linked_temp_folder_still_updates_the_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-tmp");
+        let mount = real.join(".mount_swarmlXyZ");
+        std::fs::create_dir_all(mount.join("usr/bin")).unwrap();
+        let linked = tmp.path().join("linked-tmp");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let exe = std::fs::canonicalize(mount.join("usr/bin"))
+            .unwrap()
+            .join("swarmllm");
+
+        let target = InstallTarget::from_parts(
+            exe,
+            Some("/home/me/swarmllm-linux-x86_64.AppImage".into()),
+            Some(linked.join(".mount_swarmlXyZ").into_os_string()),
+        );
+        assert_eq!(target.packaging, Packaging::AppImage);
+        assert_eq!(
+            target.file,
+            PathBuf::from("/home/me/swarmllm-linux-x86_64.AppImage")
+        );
+    }
+
+    /// `APPIMAGE` is inherited. A bare binary started from a terminal that is
+    /// itself an AppImage sees that program's variables — and must replace its
+    /// own file, never the terminal's (#538).
+    #[test]
+    fn a_program_outside_the_appimages_mount_updates_its_own_file() {
+        let exe = PathBuf::from("/home/me/bin/swarmllm");
+        for (appimage, appdir) in [
+            // A terminal shipped as an AppImage started this node.
+            (
+                Some("/home/me/Apps/Terminal.AppImage"),
+                Some("/tmp/.mount_TermiXyz"),
+            ),
+            // Half the pair, or a pair that is no mount.
+            (Some("/home/me/Apps/Terminal.AppImage"), None),
+            (None, Some("/tmp/.mount_TermiXyz")),
+            (Some("/home/me/Apps/Terminal.AppImage"), Some("/")),
+            (Some("/home/me/Apps/Terminal.AppImage"), Some("")),
+            (Some("relative.AppImage"), Some("/home/me")),
+        ] {
+            let target = InstallTarget::from_parts(
+                exe.clone(),
+                appimage.map(Into::into),
+                appdir.map(Into::into),
+            );
+            assert_eq!(
+                target,
+                InstallTarget::bare(exe.clone()),
+                "APPIMAGE={appimage:?} APPDIR={appdir:?}"
+            );
         }
     }
 
@@ -2656,12 +2920,12 @@ mod tests {
     /// A GPU build must never resolve to the CPU asset: same os/arch, no GPU.
     #[test]
     fn gpu_variants_do_not_collide_with_the_cpu_asset() {
-        let cpu = asset_name_for("linux", "x86_64", "", false);
-        let cuda = asset_name_for("linux", "x86_64", "-cuda", false);
+        let cpu = asset_name_for("linux", "x86_64", "", false, Packaging::Bare);
+        let cuda = asset_name_for("linux", "x86_64", "-cuda", false, Packaging::Bare);
         assert_ne!(cpu, cuda);
 
-        let win_cpu = asset_name_for("windows", "x86_64", "", true);
-        let win_gpu = asset_name_for("windows", "x86_64", "-gpu", true);
+        let win_cpu = asset_name_for("windows", "x86_64", "", true, Packaging::Bare);
+        let win_gpu = asset_name_for("windows", "x86_64", "-gpu", true, Packaging::Bare);
         assert_ne!(win_cpu, win_gpu);
     }
 
@@ -2676,7 +2940,7 @@ mod tests {
         assert_eq!(variant_suffix_for(true, false), "-gpu");
         assert_eq!(variant_suffix_for(false, true), "-cuda");
         assert_eq!(variant_suffix_for(false, false), "");
-        assert!(update_asset_name().starts_with("swarmllm-"));
+        assert!(update_asset_name(Packaging::Bare).starts_with("swarmllm-"));
     }
 
     /// Every build the release workflow publishes, with its features expanded
@@ -2712,13 +2976,13 @@ mod tests {
 
         let workflow =
             std::fs::read_to_string(format!("{root}/.github/workflows/release.yml")).unwrap();
-        // One matrix entry per `- name:`; the three keys this needs.
+        // One matrix entry per `- name:`; the four keys this needs.
         let mut builds: Vec<std::collections::HashMap<&str, String>> = Vec::new();
         for line in workflow.lines().map(str::trim) {
             if line.starts_with("- name:") {
                 builds.push(Default::default());
             }
-            for key in ["target", "bare_asset", "features"] {
+            for key in ["target", "bare_asset", "features", "appimage"] {
                 if let (Some(b), Some(v)) =
                     (builds.last_mut(), line.strip_prefix(&format!("{key}:")))
                 {
@@ -2734,6 +2998,7 @@ mod tests {
         );
 
         let mut checked_windows_gpu = false;
+        let mut appimages = 0;
         for b in &builds {
             let requested: Vec<String> = b
                 .get("features")
@@ -2757,7 +3022,18 @@ mod tests {
                 t if t.contains("apple") => ("macos", t.split('-').next().unwrap()),
                 t => panic!("release.yml builds for {t}, which this test does not know"),
             };
-            let name = asset_name_for(os, arch, variant, os == "windows");
+            // The AppImage a build also ships (#538) is what an AppImage of
+            // that build asks for.
+            if let Some(appimage) = b.get("appimage") {
+                let asked = asset_name_for(os, arch, variant, false, Packaging::AppImage);
+                assert_eq!(
+                    &asked, appimage,
+                    "the {target} AppImage with features {on:?} would ask for {asked}, but is \
+                     published as {appimage} — it would never find an update"
+                );
+                appimages += 1;
+            }
+            let name = asset_name_for(os, arch, variant, os == "windows", Packaging::Bare);
             let asked = if b["bare_asset"].contains("-baseline") {
                 baseline_asset_name(&name)
             } else {
@@ -2774,6 +3050,11 @@ mod tests {
         assert!(
             checked_windows_gpu,
             "the Windows GPU build was not found in release.yml"
+        );
+        assert_eq!(
+            appimages, 2,
+            "release.yml should ship two AppImages (any computer, NVIDIA) — the parse broke or \
+             one was dropped"
         );
     }
 
@@ -3207,6 +3488,37 @@ mod staged_reuse_tests {
             err.to_string().contains("predates signature checking"),
             "the refusal should tell the operator to re-check, got: {err}"
         );
+    }
+
+    /// The whole install, end to end on an AppImage's target: the update is
+    /// staged beside the image, replaces the image, leaves the program inside
+    /// the "mount" alone, and the file a restart is handed is the image (#538).
+    #[test]
+    fn an_appimage_install_replaces_the_image_and_restarts_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("swarmllm-linux-x86_64.AppImage");
+        std::fs::write(&image, b"old image").unwrap();
+        let mount = dir.path().join(".mount_swarmlQ1w2e3");
+        std::fs::create_dir_all(mount.join("usr/bin")).unwrap();
+        let program = mount.join("usr/bin/swarmllm");
+        std::fs::write(&program, b"old program").unwrap();
+
+        let target = InstallTarget::from_parts(
+            program.clone(),
+            Some(image.clone().into()),
+            Some(mount.clone().into()),
+        );
+        let checker = UpdateChecker::for_test_target(target);
+        let staged = checker.preferred_tmp_path();
+        assert_eq!(staged.parent(), image.parent(), "staged beside the image");
+        std::fs::write(&staged, b"pretend binary").unwrap();
+
+        let info = info_for(Some(sha256_hex(b"pretend binary")));
+        checker.apply_update(&staged, &info).expect("installs");
+
+        assert_eq!(std::fs::read(&image).unwrap(), b"pretend binary");
+        assert_eq!(std::fs::read(&program).unwrap(), b"old program");
+        assert_eq!(checker.install_file(), image.as_path());
     }
 }
 

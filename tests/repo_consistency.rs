@@ -4264,6 +4264,11 @@ fn an_asset_the_updater_can_ask_for_is_an_asset_we_sign() {
     // What every Windows GPU build up to v0.3.216 asked for (#768). An unsigned
     // copy would be refused, leaving those nodes exactly where they are.
     requestable.insert("swarmllm-windows-x86_64-cuda.exe".to_string());
+    // What a node started from a Linux AppImage asks for (#538): the image
+    // itself. No baseline AppImage: both are built for x86-64-v3, so a pre-AVX2
+    // processor cannot start one to ask.
+    requestable.insert("swarmllm-linux-x86_64.AppImage".to_string());
+    requestable.insert("swarmllm-linux-x86_64-cuda.AppImage".to_string());
 
     let unsigned: Vec<&String> = requestable.difference(&listed).collect();
     assert!(

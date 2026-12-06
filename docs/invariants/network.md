@@ -1133,6 +1133,47 @@ and `swarmllm update` used to fetch ~1 GB before discovering the answer.
 not on the binary's path — `/usr/local/bin` is equally a manual install, and
 the advice that follows is wrong for the other case.
 
+## `update::InstallTarget` — an update replaces the file the node was STARTED from
+
+(2026-12-06, FUTURE_WORK #538). The file an update replaces, the asset it asks
+for, the staging file beside it, the file a restart execs and the dashboard's
+Apply button all read ONE `InstallTarget` (`UpdateChecker::target`,
+`install_file()`), never `current_exe` again. **Why**: inside a Linux AppImage
+`current_exe` is `$APPDIR/usr/bin/swarmllm` on the runtime's read-only mount —
+a swap there fails every time, and a restart exec'ing it starts the OLD image.
+The file is `$APPIMAGE`; exec'ing it gives the runtime a fresh mount of the new
+one. **Both variables AND the program inside `APPDIR`**, because `APPIMAGE` is
+inherited: a bare binary started from an AppImage terminal would otherwise
+replace the terminal's file (`a_program_outside_the_appimages_mount_updates_its_own_file`).
+`APPDIR` is compared resolved: the runtime builds it from `TMPDIR` as given while
+the kernel's program path has every link resolved (`runtime.c`; `APPIMAGE` is
+`readlink("/proc/self/exe")`, resolved already) —
+`an_appimage_mounted_under_a_linked_temp_folder_still_updates_the_image`.
+`asset_name_for` takes `Packaging` as a REQUIRED argument, so no path can ask an
+AppImage's update for the bare binary. Workers keep spawning `current_exe`: the
+mount lives as long as the node. Prior art: electron-builder's
+`AppImageUpdater` (replace the file at `process.env.APPIMAGE`, relaunch it).
+**What the AppImage carries** (`packaging/appimage/build.sh`, measured on
+v0.3.332's published binaries, 2026-12-06): OpenSSL 3 and libgomp by RUNPATH
+(`$ORIGIN/../lib`, never `LD_LIBRARY_PATH`, which the browser and `nvidia-smi`
+would inherit); glibc, libstdc++ and libgcc_s from the host (AppImage's
+excludelist); never `libcuda.so.1` (the excludelist does not name it — the
+reason the script picks libraries by name instead of running linuxdeploy). A
+running node's `/proc/<pid>/maps`: libssl, libcrypto, libgomp from the mount,
+libcuda and libstdc++ from the host. A bundled OpenSSL finds the host's
+certificates through `openssl-probe` (native-tls): with OpenSSL's compiled-in
+folder hidden in a user namespace (Fedora has none) `swarmllm update
+--check-only` reached GitHub; with `/etc/ssl` hidden too it failed — the control.
+Sizes: any computer 27.7 MB (bare 72 MB), NVIDIA 747 MB (the `.tar.gz` 747 MB);
+the CUDA image builds in 25 s.
+**The restart's exec hands on no descriptor but stdio**
+(`update_restart::close_inherited_at_exec`). The runtime keeps its mount while
+any copy of its keepalive pipe's read end is open, and creates it with plain
+`pipe()` (no close-on-exec), so an exec into the new image kept the OLD mount —
+and the replaced image, ~750 MB on disk — for the node's life, one more per
+update. Reproduced with an AppImage that re-execs itself: 2 mounts; closing
+descriptors above 2 first: 1. Guard `a_restart_hands_the_new_image_no_inherited_descriptor`.
+
 ## `ModelRegistry::manifests_to_gossip`
 
 (2026-08-11) — the single answer to
@@ -5846,6 +5887,7 @@ Full evidence: `docs/invariants/network.md`
 - **`mem_bandwidth::remeasure_keeping_the_best`** — the memory-bandwidth figure a processor-only node advertises may RISE over its run and never fall.
 - **A peer's advertised version may bring the update check FORWARD and may do nothing else** — `update::PeerVersionWatch` on `state.events.peer_versions` wakes `UpdateChecker` through `state.events.update_nudge` (a `Notify`, not a third broadcast channel); it never decides the outcome. **A nudged check that finds nothing re-arms it** (`PeerVersionWatch::rearm`, from the loop; next check no sooner than `nudged_check_spacing`: 10, 20, then 40 min): on 2026-11-18 two test nodes running the v0.3.298 DRAFT reached four peers before the publish, their nudge fired, found nothing on GitHub and stayed spent for that version, and after the publish each waited for its hourly poll (up to an hour) while a fresh .297 probe updated in 43 s. Level-triggered, as Kubernetes controllers are: act on what the peers say NOW, the hourly poll as the resync. Tests `a_nudge_whose_check_found_nothing_is_armed_again` (red with `rearm` a no-op), `a_re_armed_nudge_waits_longer_each_time_it_finds_nothing`.
 - **`update::SelfUpdateBlocker` — "this node cannot update itself" carries WHY** — `UpdateChecker::self_update_blocker` returns the reason; `key()` is the stable string the dashboard translates across 21 locales, `advice()` the English one the daemon log and `swarmllm update` print.
+- **`update::InstallTarget` — an update replaces the file the node was STARTED from** — inside an AppImage that is `$APPIMAGE`, not the program on its read-only mount (#538); every update path and the Apply button read it.
 - **`ModelRegistry::manifests_to_gossip`** — the single answer to "which manifests should this node re-broadcast?": ones it published **and ones it holds a shard of**.
 - **`model::manifest::merge_known_shard_hashes`** — the rule that a shard hash may go from unknown to known but never back.
 - **`model::manifest::keep_known_hashes_over_contradicting_ones`** — the sibling rule: a hash we already hold is not replaced by a stranger's CONTRADICTING one when the two manifests describe the same shape. Shards this node HOLDS are exempt, because there the claim is testable. Without it the registry oscillated for ever between two peers.

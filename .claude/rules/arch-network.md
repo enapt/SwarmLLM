@@ -460,6 +460,7 @@ Each names the ONE place a decision is made; a second implementation is this cod
 - `mem_bandwidth::remeasure_keeping_the_best`: may rise, never fall.
 - `update::PeerVersionWatch`: a peer's version only brings the check forward.
 - `update::SelfUpdateBlocker`: why this node cannot update itself.
+- `update::InstallTarget`: the file an update replaces, restarts and asks the asset for (#538).
 - `ModelRegistry::manifests_to_gossip`: manifests to re-broadcast.
 - `model::manifest::merge_known_shard_hashes`, `model::manifest::keep_known_hashes_over_contradicting_ones`: hashes go unknown to known.
 - `types::slugify_model_name`: model id from display name.

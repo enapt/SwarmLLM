@@ -160,6 +160,9 @@ jobs:
             binary: swarmllm
             archive: swarmllm-linux-x86_64.tar.gz
             bare_asset: swarmllm-linux-x86_64
+            # The same program as ONE double-clickable file (#538); see the
+            # "Build and upload the AppImage" step.
+            appimage: swarmllm-linux-x86_64.AppImage
             features: ""
             rustflags: "-C target-cpu=x86-64-v3"
 
@@ -195,6 +198,7 @@ jobs:
             binary: swarmllm
             archive: swarmllm-linux-x86_64-cuda.tar.gz
             bare_asset: swarmllm-linux-x86_64-cuda
+            appimage: swarmllm-linux-x86_64-cuda.AppImage
             features: "--features cuda"
             rustflags: "-C target-cpu=x86-64-v3"
             cuda_linux: true
@@ -405,6 +409,34 @@ jobs:
           # See "Upload archive to release" for the retry rationale.
           for i in 1 2 3; do
             if gh release upload "${GITHUB_REF_NAME}" "$BARE" "${BARE}.sha256" --clobber; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sleep $((i * 15))
+          done
+
+      # One file a Linux user marks executable and double-clicks (#538): the
+      # program above, the libraries a distribution may lack (OpenSSL 3,
+      # libgomp), a desktop entry and an icon. `packaging/appimage/build.sh`
+      # says what is bundled and why. Its name MUST equal what
+      # `update.rs::asset_name_for(.., Packaging::AppImage)` builds for this
+      # variant — `every_published_build_asks_for_its_own_asset` reads
+      # `matrix.appimage` — and it is signed like the bare binary
+      # (release_signed_assets.txt): a node started from it replaces the
+      # AppImage file itself.
+      - name: Build and upload the AppImage (Linux)
+        if: matrix.appimage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IMG="${{ matrix.appimage }}"
+          bash packaging/appimage/build.sh "target/release/${{ matrix.binary }}" "$IMG"
+          shasum -a 256 "$IMG" > "${IMG}.sha256"
+          # See "Upload archive to release" for the retry rationale.
+          for i in 1 2 3; do
+            if gh release upload "${GITHUB_REF_NAME}" "$IMG" "${IMG}.sha256" --clobber; then
               break
             fi
             if [ "$i" -eq 3 ]; then exit 1; fi

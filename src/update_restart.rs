@@ -563,12 +563,13 @@ impl CloseBeforeRestart {
 /// Replace this process with the binary at `exe`, keeping the original argv.
 /// Reached only through [`restart_into`].
 ///
-/// On Unix this is `execv`: same PID, same parent, same file descriptors, so it
-/// works identically under systemd (no `Restart=` policy involved — the service
-/// never exits), under a plain `swarmllm run` in a terminal, and under a
-/// process supervisor. Exiting and hoping something restarts us would only work
-/// for the first of those, and the packaged unit is `Restart=on-failure`, which
-/// deliberately does not restart a clean exit.
+/// On Unix this is `execv`: same PID, same parent, same standard input, output
+/// and error, so it works identically under systemd (no `Restart=` policy
+/// involved — the service never exits), under a plain `swarmllm run` in a
+/// terminal, and under a process supervisor. Exiting and hoping something
+/// restarts us would only work for the first of those, and the packaged unit is
+/// `Restart=on-failure`, which deliberately does not restart a clean exit.
+/// Every other descriptor is closed at the exec ([`close_inherited_at_exec`]).
 ///
 /// Only returns on failure — success never returns.
 fn exec_into(exe: &std::path::Path) -> std::io::Error {
@@ -578,6 +579,7 @@ fn exec_into(exe: &std::path::Path) -> std::io::Error {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        close_inherited_at_exec();
         replacement_command(exe, &args).exec()
     }
 
@@ -613,6 +615,45 @@ fn exec_into(exe: &std::path::Path) -> std::io::Error {
     {
         let _ = args;
         std::io::Error::other("restarting into an update is not supported on this platform")
+    }
+}
+
+/// Mark every descriptor but standard input, output and error close-on-exec, so
+/// the restarted node starts with none of this process's (#538).
+///
+/// What this process opened itself is close-on-exec already (std and tokio ask
+/// for it); what it INHERITED, or a C library opened without asking, is not, and
+/// `exec` hands it on. The case that matters: a node started from an AppImage
+/// holds the runtime's keepalive pipe (`runtime.c`: `pipe()`, no `O_CLOEXEC`)
+/// and its mount folder. The runtime's mount process unmounts only once every
+/// copy of that pipe's read end is closed, so after an update's exec into the
+/// new image the OLD mount stayed up for the node's life, holding the replaced
+/// ~750 MB image on disk — one more per update (reproduced 2026-12-06: an
+/// AppImage re-exec'ing itself left 2 mounts; closing descriptors above 2 first
+/// left 1). Prior art: Python's `subprocess` closes inherited descriptors by
+/// default (`close_fds=True`), systemd and glibc's `closefrom` the same.
+/// Linux only: it reads `/proc/self/fd`; elsewhere this is a no-op.
+#[cfg(unix)]
+fn close_inherited_at_exec() {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return;
+        };
+        let fds: Vec<libc::c_int> = entries
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|fd| *fd > 2)
+            .collect();
+        for fd in fds {
+            // SAFETY: F_GETFD/F_SETFD only read and set this descriptor's flags;
+            // a descriptor closed meanwhile (the directory read above) answers -1.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
     }
 }
 
@@ -832,6 +873,38 @@ fn windows_command_line(exe: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A descriptor this process inherited open across exec — an AppImage
+    /// runtime's keepalive pipe — is closed at the restart's exec, and standard
+    /// input, output and error are left as they are (#538).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_hands_the_new_image_no_inherited_descriptor() {
+        let cloexec = |fd: libc::c_int| {
+            // SAFETY: reads one descriptor's flags.
+            unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+        };
+        let mut pipe = [0 as libc::c_int; 2];
+        // SAFETY: `pipe` writes two descriptors into the array; plain `pipe`,
+        // as the AppImage runtime calls it — open across exec.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        assert!(!cloexec(pipe[0]) && !cloexec(pipe[1]));
+        let stdio_before: Vec<bool> = (0..3).map(cloexec).collect();
+
+        close_inherited_at_exec();
+
+        assert!(
+            cloexec(pipe[0]),
+            "the inherited read end must close at exec"
+        );
+        assert!(cloexec(pipe[1]));
+        assert_eq!((0..3).map(cloexec).collect::<Vec<_>>(), stdio_before);
+        // SAFETY: closes the two descriptors this test opened.
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+    }
 
     /// The predecessor going away ends the wait, and the answer says how long
     /// it took rather than merely that it happened.

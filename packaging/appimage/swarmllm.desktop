@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SwarmLLM
+GenericName=AI models shared between computers
+Comment=Run AI models with other computers; the dashboard opens in your browser
+Exec=swarmllm
+Icon=swarmllm
+Terminal=true
+Categories=Network;

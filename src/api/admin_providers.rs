@@ -1135,12 +1135,15 @@ pub async fn apply_update(
         tx,
     );
 
-    let binary_path = crate::current_exe_path().map_err(|e| {
+    crate::current_exe_path().map_err(|e| {
         ApiError(crate::error::SwarmError::ServiceUnavailable(format!(
             "Cannot determine binary path: {e}"
         )))
     })?;
-    let tmp_path = binary_path.with_extension("update.tmp");
+    // The checker's own answers, never re-derived from `current_exe`: inside
+    // an AppImage the file replaced and restarted is the image (#538).
+    let binary_path = checker.install_file().to_path_buf();
+    let tmp_path = checker.preferred_tmp_path();
 
     if !tmp_path.exists() {
         return Err(ApiError(crate::error::SwarmError::Validation(
