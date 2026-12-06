@@ -721,6 +721,13 @@ at 4, 1.014× at 8 (42.7 GB/s plain). Both storages reach it through the same `c
 adds is around the call, not in it. Not yet separated: the node with gate and up apart
 (`SWARMLLM_MERGE_FFN_ON_PROCESSOR=0`, 8 threads) read the same +6% (110.7-111.0 → 117.4-117.6 ms), but nothing in
 the bench's output proved the switch fired — inconclusive until a count says so.
+**It depends on the prompt before it** (`n1206/prof_ab.sh`, `SWARMLLM_PROFILE=1`, 8 threads, 48 decoded tokens,
+ABBA, `prof_sum.py` over the one-row blocks): after a 64-token prompt plain 113.5-114.9 ms a token, repacked
+114.8-115.4 (+0.5-1.7%); after 512 plain 111.3-112.2, repacked 114.7-116.5 (+2.2-4.7%). The repacked layout decodes
+the same either way; the PLAIN one gets 2-3 ms faster after the long prompt pass. Spread over every matmul in
+proportion to its weight (gate|up +2.1 ms, down +0.6, Q|K|V +0.45, output +0.3; attention, norms and the rest
+level), so it is the weights' stream, not a stage the repacked path adds. What the plain path's long prompt pass
+leaves behind that speeds its later stream is the open question.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are

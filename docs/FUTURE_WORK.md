@@ -6836,7 +6836,10 @@ decoded row +3-4% (7B) / +1-2% (3B); load +0.6-1.1 s on the 7B. **Residual 1:** 
 cause undetermined after three task shapes (the invariants section lists them). It grows with the threads (2:
 3% FASTER, 4: +3-4%, 8: +6-8%; a worker decodes at its measured-best width, so a node pays ~3%), so not the kernel's
 arithmetic; how the cores share the stream of the widest weight (gate|up, `SWARMLLM_PROFILE`) is the hypothesis — next: the kernel
-microbench streaming one cold 76 MB weight at 2/4/8 threads, plain vs repacked, before any change. **Residual 2:** Q6_K BUILT the same night (ik's
+microbench streaming one cold 76 MB weight at 2/4/8 threads, plain vs repacked, before any change. DONE: level
+there (0.99-1.01x); and in the node the gap is +0.5-1.7% after a 64-token prompt, +2.2-4.7% after 512 — the plain
+layout decodes 2-3 ms faster after a long prompt pass and the repacked one does not (the invariants section). Next:
+what that pass leaves behind for the plain stream. **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
 cheaper — the invariants section). Q2_K/Q3_K (the 30B-A3B Q2_K file's experts) and Q8_0 (the drafters) still run the
 plain kernels — each a third `Kind`, ik's `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card
