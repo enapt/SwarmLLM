@@ -1310,7 +1310,7 @@ planner fixes the positions only after this bound. **Measured on the 14B**
 not counted: its head's worker was a `[0, 26)` card/processor split and refused the flow (#508).
 
 #### #484 — For up to a minute after a peer's last reply of one model, the next model's plan prices that peer's room as still held
-`P2` · routing · **OPEN** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is)
+`P2` · routing · **OPEN** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is), #554 (absorbed 2026-12-06)
 
 Seen at `~/swarmllm-gate/tier_1119p` (v0.3.300 on every node, 2026-11-19 20:22-20:59Z), re-read 2026-11-20.
 Qwen3.6-35B-A3B ran WHOLE on the Australian RTX 3060 `aa3d1e66` (27-34 tok/s on the two 160-token replies); 19 s
@@ -1349,6 +1349,13 @@ model arrived 2 s after the last reply, inside Australia's own 5 s reclaim floor
 processor load). The asks after the first stayed there until #552 (closed 2026-12-05) let a peer's next ask move it.
 The first ask's processor load remains: waiting out the other model's floor instead would make two models asked in
 turn evict each other on every ask — the thrash the floor exists for.
+**Seen on v0.3.332 (2026-12-06 03:41-03:45Z, `~/swarmllm-gate/field332/r70b/`), and what it costs a ROUTE:** the
+70B asked with Australia idle ran on two computers (here 0-26 → Australia 26-80, code 4.13 tok/s warm); asked 17 s
+after a gpt-oss-20b reply on Australia it ran on THREE — here 0-26 → the Mac in Italy (317 ms) for ONE layer, 26-27 →
+Australia 27-80 (3.88; the tier run's prose 1.9 against 2.5) — because the plan priced Australia one layer short (54
+→ 53) for gpt-oss's still-advertised worker. Filed as #554 the same morning and merged here: the same cause, its cost
+landing on the route instead of the placement. The asker's answer above covers both (this node sent that worker's
+last request and has none in flight).
 
 #### #483 — A tester's nightly on 0.3.300: the owner's 14B at a quarter speed beside a peer's model on the card, and two error names new to it
 `P2` · field report · **OPEN** — 2026-11-20 · history: field report 2026-11-20 (a tester's RTX 3060 12 GB node, 0.3.300, 7 peers)
@@ -6030,18 +6037,7 @@ AU whole, 29 of 64 on its card): code 11.9 / 11.1, prose 4.9 / 4.9. **The 70B ra
 it is two again (03:41-03:43Z, `field332/r70b/`: here 0-26 → AU 26-80, 15 of 54 on its card, code 4.13 warm), and
 asking gpt-oss-20b on Australia just before it brings the third back (03:44Z: here 0-26 → the Mac 26-27, ONE layer →
 AU 27-80, 3.88) — gpt-oss's worker, still resident, cost Australia one layer of room, and tiers.sh asks gpt-oss just
-before the 70B. That one-layer hop is #554.
-
-#### #554 — A split fills a one-layer gap with a computer 300 ms away while a peer's just-used worker holds the room
-`P3` · inference-routing · **OPEN** (found 2026-12-06, not designed) · history: #427 (the .332 tier read), #553
-A user who asks one model on a peer and then a bigger one gets, for the ≤ 300 s the first one's worker stays resident
-(`idle_unload_secs`), a route whose every round crosses to a third continent for one layer: the 70B here 0-26 → the
-Mac in Italy (317 ms) 26-27 → Australia 27-80, because gpt-oss-20b's worker cost Australia one layer (54 → 53). Code
-3.88 against 4.13 on the two-computer route; prose 1.9 against 2.5 in the tier run. The coordinator plans from each
-peer's advertised room, which counts that worker as held — while #553 lets the PEER evict a card worker only its
-own asker used seconds before. **Next**: decide whether room held by the asker's own recently used worker on a peer is
-plannable (the same asker, #553's rule on the planning side — needs the peer to name who its resident workers serve),
-or whether a segment that adds a far hop for under N layers is priced out. Measure first how often a switch lands here.
+before the 70B. That is #484 (the one-layer far hop is its 12-06 instance).
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
@@ -10298,6 +10294,9 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Merged 2026-12-06** (#554)
+- #554 — `P3` — A split fills a one-layer gap with a computer 300 ms away while a peer's just-used worker holds the room — **MERGED into #484** the day it was filed: the same cause (a peer's room priced as held after another model's last reply); its 70B measurement is #484's v0.3.332 paragraph.
 
 **Closed 2026-12-05** (#553)
 - #553 — `P2` — **The first question after switching models on a computer waited for a processor load — CLOSED: built,
