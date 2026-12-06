@@ -7651,8 +7651,16 @@ the rig reached, 447-619 MB: one refusal at 128 rows, then every flow at 64.
   (`SWARMLLM_FLOW_BY_PACE=0`) flowed all five at 1.46, 1.77, 1.83, 2.85, 2.94 — 2.1-3.8x on the last three, and four of
   O's five flows were refused for this end's room (`budget 166 MB`) and finished in tree rounds. The reason a reply
   takes the loop is now an info line (`DSD: the n-gram loop takes this reply of a recurrent run`; the rig's could not
-  be read at debug). Field check: a run where the flow wins (the 9B's 14-28 against ~7) keeps flowing, one loop
-  reply a 20 min.
+  be read at debug). **Field check read 2026-12-06** (`~/swarmllm-gate/deep/fr/real_link_readme332_9b/`, the published
+  v0.3.332 both ends, the 9B here [0,17) with Qwen3.5-2B on this card + Australia, 160-token greedy replies, a fresh
+  node each arm): the warm-up and the story flowed (18.0 / 18.8 tok/s), the THIRD reply took the loop "to measure it"
+  (code 7.31 / 7.29, 21 n-gram rounds and 120 single-token ones), and the flow kept the run after — as designed. That
+  one reply is a newcomer's third on a Qwen 3.5-family split, at a quarter of the flow's 26-28 on code, and again each
+  time the loop's figure lapses: `PACES_KEPT_FOR`, 160 min (it said "a 20 min" here, written before the doubling).
+  **Residual (P3)**: skip that reply where the loop cannot win — successive elimination's bound (an arm whose best
+  case is under another's mean is never pulled). An n-gram replay over the flow's reply does NOT bound it: the loop
+  also carries the block drafter, the guess head and a requester's guesses (`ngram_only_spec.rs`, the round's
+  guessers; 9.3 tok/s on the 27B with the block drafter), so a bound must cover every guesser the run would attach.
 - **The far end then ran out of card memory, raw, 87 forwards into a flow** (2026-12-02 13:54:51Z, the next sitting,
   `~/swarmllm-gate/split27i_1202/`, arm N, where this end's budget fell 31 MB short and the block drafter did NOT
   attach): `worker fatal error: … Forward speculative verify (pre-embedded): … output_proj:
