@@ -74,6 +74,11 @@ jobs:
   # Pinned by version AND content hash, the same way `book.yml` pins mdbook and
   # `ci.yml` pins NVIDIA's keyring: a linter runs before anything is verified,
   # so it is exactly the wrong thing to fetch from a mutable URL.
+  #
+  # actionlint carries GitHub's runner labels as a fixed list, so a new hosted
+  # label fails this job until the pin moves: 1.7.7 rejected `macos-15-intel`
+  # (#557's Intel Mac cell), which 1.7.10 added. Bump to the newest release and
+  # run it locally with shellcheck 0.9.0 (this image's) before pushing.
   actionlint:
     name: Workflow lint
     timeout-minutes: 10
@@ -82,8 +87,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install actionlint
         env:
-          ACTIONLINT_VERSION: 1.7.7
-          ACTIONLINT_SHA256: 023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         run: |
           set -euo pipefail
           curl -fsSL --proto '=https' --tlsv1.2 \

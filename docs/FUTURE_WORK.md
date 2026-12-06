@@ -9380,8 +9380,15 @@ with a warning, on a runner without AVX2 (GitHub does not say what processor `ma
 logs it). The publish job refuses a release without `swarmllm-macos-x86_64.tar.gz`; `release_signed_assets.txt`
 lists the bare binary; both repo_consistency asset guards and `asset_names_match_the_published_release_matrix` name
 it (`every_published_build_asks_for_its_own_asset` reads the new cell by itself); INSTALL.txt names both Mac
-downloads. **Left**: the README's and the book's Intel Mac rows ("not supported yet") in the bump commit of the
-release that first ships it; the draft's `Build macOS x86_64` log read before signing; the field check above.
+downloads. **First build on main (Cache warm run 47648554410, 2026-12-06)**: green; the runner was an Intel
+i7-8700B (AVX2, so the start ran), the binary `Mach-O 64-bit executable x86_64`, `--version` = `swarmllm
+0.3.333-alpha`; cold build ~43 min (12:19:52 → 13:02:44Z); its cache 0.35 GB, and the CUDA release cache (1.54 GB)
+survived the repo going over its 10 GB quota (10.66 GB, 24 caches — the oldest go first). The same commit's CI went
+red on `Workflow lint` only: actionlint 1.7.7 carries GitHub's runner labels as a fixed list without
+`macos-15-intel` (added in 1.7.10); the pin moved to 1.7.12, checked locally with shellcheck 0.9.0 (1.7.7 red with
+CI's two errors, 1.7.12 green). **Left**: the README's and the book's Intel Mac rows ("not supported yet") in the
+bump commit of the release that first ships it; the draft's `Build macOS x86_64` log read before signing; the field
+check above.
 **Prior art**: GitHub retired its macOS 13 (Intel) runner image in December 2025 and named `macos-15-intel` the last
 x86-64 image, kept until fall 2027 ([changelog 2025-09-19](https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/));
 CPython moved Intel Macs to tier 2 for the same reason ([discuss.python.org](https://discuss.python.org/t/dropping-intel-mac-to-tier-2/102100/1))
