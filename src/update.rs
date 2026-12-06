@@ -381,14 +381,18 @@ impl InstallTarget {
             let dir = PathBuf::from(dir);
             // `exe` is the kernel's path, every link resolved; the runtime
             // builds `APPDIR` from `TMPDIR` as given (`runtime.c`), so a TMPDIR
-            // that is a link never prefixes it. Resolve it the same way; a
-            // folder that is not there stays as named. (`APPIMAGE` is
-            // `readlink("/proc/self/exe")`, resolved already.)
-            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            // that is a link never prefixes it. Both are compared resolved; a
+            // path that is not there stays as named. (`APPIMAGE` is
+            // `readlink("/proc/self/exe")`, resolved already.) macOS's temp
+            // folder is such a link (`/var` → `/private/var`): resolving one
+            // side only read a program inside the mount as outside it.
+            let resolved = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+            let dir = resolved(&dir).unwrap_or(dir);
+            let inside = resolved(&exe).unwrap_or_else(|| exe.clone());
             // A mount point is an absolute folder below the root; `/` would
             // hold every program on the machine.
             let a_mount = dir.is_absolute() && dir.parent().is_some();
-            if image.is_absolute() && a_mount && exe.starts_with(&dir) {
+            if image.is_absolute() && a_mount && inside.starts_with(&dir) {
                 return Self {
                     file: image,
                     packaging: Packaging::AppImage,
@@ -2832,6 +2836,18 @@ mod tests {
             target.file,
             PathBuf::from("/home/me/swarmllm-linux-x86_64.AppImage")
         );
+
+        // Both named through the link (macOS's temp folder, `/var` →
+        // `/private/var`, where the suite names the program as it made it):
+        // resolving the mount alone read the program as outside it (CI,
+        // 2026-12-06).
+        std::fs::write(mount.join("usr/bin/swarmllm"), b"program").unwrap();
+        let through_the_link = InstallTarget::from_parts(
+            linked.join(".mount_swarmlXyZ/usr/bin/swarmllm"),
+            Some("/home/me/swarmllm-linux-x86_64.AppImage".into()),
+            Some(linked.join(".mount_swarmlXyZ").into_os_string()),
+        );
+        assert_eq!(through_the_link.packaging, Packaging::AppImage);
     }
 
     /// `APPIMAGE` is inherited. A bare binary started from a terminal that is
