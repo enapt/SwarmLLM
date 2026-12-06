@@ -721,7 +721,7 @@ enum StepAside {
 /// Costing the swap properly — load time against what the processor would cost
 /// for this model — is the real answer and needs per-model figures for both;
 /// `docs/FUTURE_WORK.md` carries it with the measurements that justify it.
-const VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT: u64 = 5;
+pub(crate) const VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT: u64 = 5;
 
 /// [`WorkerHandle::owner_last_used`] before the owner's first request, and
 /// [`WorkerHandle::promotion_refused_ms`] before the card first refused it.
@@ -742,7 +742,7 @@ const HAND_OUT_GRACE: std::time::Duration = std::time::Duration::from_millis(250
 /// and out of the advertisement — and by the time a peer acts on the figure the
 /// worker has been idle well past the reclaim's own floor
 /// ([`VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT`]), so admission takes the room.
-const GIVES_WAY_AFTER_IDLE_SECS: u64 = 30;
+pub(crate) const GIVES_WAY_AFTER_IDLE_SECS: u64 = 30;
 
 /// `SWARMLLM_GIVES_WAY=0` tells peers no idle worker's room — the
 /// advertisement before #447, for A/B inside one binary.

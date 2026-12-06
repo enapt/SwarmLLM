@@ -3405,6 +3405,44 @@ the worker under its margin (`a_nearly_full_machine_refuses_a_model_that_would_s
 now refuses 1300 MB with 2 GB free on 16 GB): such a load could not have served
 a single conversation.
 
+**A candidate's room is read as THIS node knows it (2026-12-06, #484).** A peer
+says an idle worker of one model gives way to another's work
+(`ResidentModelLayers::gives_way`, #447) only 30 s into its idle
+(`GIVES_WAY_AFTER_IDLE_SECS`), at its next capability round (30 s), while its own
+admission reclaims the worker 5 s after its last use. So for up to a minute after
+a reply, the next model's plan priced the peer's room as held: a 27B planned 19 s
+after a 35B's reply on Australia's RTX 3060 got 42 of its 64 layers there
+(v0.3.300); a 70B asked 17 s after a gpt-oss-20b reply there ran on three
+computers, one layer through a Mac 317 ms away, where idle it ran on two
+(v0.3.332, `~/swarmllm-gate/field332/r70b/`). The asker knows what the
+capability cannot — that IT sent the worker's requests, when the last ended, and
+whether one is in flight — so `gather_candidates` reads every room figure of a
+peer from ONE copy, `PipelineScheduler::capability_as_this_node_knows_it`:
+`SharedState::own_use_of_peer_worker` (`daemon::state::peer_worker_use`) says a
+worker this node is using, or stopped using inside the peer's floor (+1 s), gives
+no way whatever the capability says (a stale `gives_way` is struck); one idle past
+the floor since this node's use, whose capability was HEARD before 25 s of that
+idle (30 s less a 5 s transit allowance — built no later than it arrived), gives
+back what its header weighs (`gives_way_by_its_header`: card layers' weights on
+the card, 70 % of the rest's in the machine — less than the peer's own figure,
+which adds caches and the process) until 70 s after the use, when a capability
+saying so could have come. The use is recorded at the ONE way an attempt reaches a
+peer, `PipelineExecutor::execute` (`using_peer_workers`, a guard that ends the use
+on drop, stand-ins included); the arrival at the dispatcher's capability arms
+(`note_capability_installed`; a held capability installed later reads as heard
+later, which only ever withholds a credit). `room_held_by_other_models` stays
+true while the peer's own word says held, so a refusal of a credited plan is still
+read as the holders' moment (#479). The peer side is unchanged: its give-way
+ignores who used a worker last (security review 2026-11-12), and its up-front
+check stays the last word — it refuses out loud and the request re-plans. Prior
+art: Kubernetes' scheduler cache overlays its own placements on the API server's
+lagging view (`AssumePod`), starts their expiry only once the bind finishes
+(`FinishBinding`) and drops them after a TTL; Dahlin's "load interpretation" (UT
+TR98-20, after Mitzenmacher's "How useful is old information?") reads a load
+report by its age. Test `a_peers_room_held_by_this_nodes_own_last_use_is_counted_once_its_floor_has_passed`
+(the whole planning path: 17 → more layers, red with `SWARMLLM_OWN_USE_ROOM=0`
+and with the stale offer left standing). A/B `SWARMLLM_OWN_USE_ROOM=0`.
+
 ## A hand-off is priced as the shape it will be given, not as the whole model
 
 **`inference::scheduler::delegated_shape_cost_ms`** is the one answer to "what

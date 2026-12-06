@@ -1310,7 +1310,23 @@ planner fixes the positions only after this bound. **Measured on the 14B**
 not counted: its head's worker was a `[0, 26)` card/processor split and refused the flow (#508).
 
 #### #484 — For up to a minute after a peer's last reply of one model, the next model's plan prices that peer's room as still held
-`P2` · routing · **OPEN** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is), #554 (absorbed 2026-12-06)
+`P2` · routing · **BUILT 2026-12-06 (on main), field check pending** — 2026-11-20 · history: #447, #479, #481 (5), #482 (whose measured case this is), #554 (absorbed 2026-12-06)
+
+**BUILT 2026-12-06 — the asker's answer below.** The planner reads every room figure of a peer from ONE copy of its
+capability as THIS node knows it (`PipelineScheduler::capability_as_this_node_knows_it`, `daemon::state::peer_worker_use`):
+a worker this node is using, or stopped using under the peer's 5 s floor (+1 s), gives no way whatever the capability
+says (a stale `gives_way` is struck); one idle past the floor since this node's use, whose capability was heard
+before 25 s of that idle, gives back what its header weighs (card layers' weights on the card, 70% of the rest's in
+the machine) until 70 s after the use. Uses are recorded at `PipelineExecutor::execute` (the one way an attempt
+reaches a peer), arrivals at the dispatcher's capability arms. `room_held_by_other_models` still reads the peer's own
+word, so a refusal of a credited plan stays the holders' moment (#479). Prior art (beyond Ollama's, below): Kubernetes'
+scheduler cache overlays its own placements on the API server's lagging view (`AssumePod`), starts their expiry once
+the bind finishes (`FinishBinding`), drops them after a TTL; Dahlin's load interpretation (UT TR98-20, after
+Mitzenmacher 2000) reads a load report by its age. Test `a_peers_room_held_by_this_nodes_own_last_use_is_counted_once_its_floor_has_passed`
+(the whole planning path; red with `SWARMLLM_OWN_USE_ROOM=0` and with the stale offer left standing). The DIAG
+`this node's own use of a peer's worker read past its capability` names what it changed. **Next**: a field check — one
+model then another on Australia 10-20 s apart from a probe node, the DIAG fired and the second plan pricing Australia
+at its idle figure.
 
 Seen at `~/swarmllm-gate/tier_1119p` (v0.3.300 on every node, 2026-11-19 20:22-20:59Z), re-read 2026-11-20.
 Qwen3.6-35B-A3B ran WHOLE on the Australian RTX 3060 `aa3d1e66` (27-34 tok/s on the two 160-token replies); 19 s

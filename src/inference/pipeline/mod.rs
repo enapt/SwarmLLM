@@ -2366,12 +2366,25 @@ impl PipelineExecutor {
             tx.note_prompt_opened(self.prompt_opened().await);
         }
         let started = std::time::Instant::now();
+        // This node's use of every peer's worker the attempt runs on, in
+        // flight until it ends (#484): the planner reads a peer's room past
+        // its capability by it (`SharedState::own_use_of_peer_worker`).
+        let mut using = self
+            .shared_state
+            .using_peer_workers(&self.request.model_id, planned.iter().cloned());
         let outcome = self.execute_attempt(token_tx).await;
         if let (Ok(out), Some(before)) = (&outcome, rounds_before) {
             self.note_split_rounds(out, before);
             self.expect_hop_reports(before, started.elapsed());
         }
         let ended_with = self.assignment.segments.iter().map(|s| s.node_id.clone());
+        // A stand-in that took a range over was used too; every use ends here.
+        let me = self.shared_state.identity.node_id().clone();
+        using.also_on(
+            &self.request.model_id,
+            ended_with.clone().filter(|node| *node != me),
+        );
+        drop(using);
         if !self.led_elsewhere {
             self.shared_state
                 .note_request_peers(self.request.id, planned.into_iter().chain(ended_with));

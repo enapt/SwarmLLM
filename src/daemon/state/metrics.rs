@@ -251,6 +251,13 @@ pub struct MetricsProviders {
     /// `SharedState::expect_hop_reports` (`PipelineExecutor::execute`), taken
     /// ONLY by `SharedState::note_hop_report` (dispatch's `HopTimings` arm).
     pub hop_reports_awaited: super::hop_reports::HopReportsAwaited,
+    /// This node's own use of each peer's worker of each model, and when each
+    /// peer's capability arrived (#484, `peer_worker_use`). Written ONLY by
+    /// `SharedState::using_peer_workers` (`PipelineExecutor::execute`) and
+    /// `note_capability_installed` (the dispatcher's capability arms), read
+    /// ONLY by `SharedState::own_use_of_peer_worker` (the scheduler's
+    /// `capability_as_this_node_knows_it`).
+    pub peer_worker_uses: super::peer_worker_use::PeerWorkerUses,
     /// What stands between this node and a computer connecting to it
     /// directly (`network::manager::UpnpVerdict`): written ONLY by the network
     /// manager's `publish_upnp_verdict`, read ONLY by

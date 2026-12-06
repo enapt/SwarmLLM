@@ -2471,6 +2471,7 @@ pub(crate) async fn dispatch_network_messages(
                                                     crate::api::admin::capability_as_kept(cap.clone()),
                                                 );
                                                 peer.last_seen = chrono::Utc::now();
+                                                shared_state.note_capability_installed(&cap.node_id);
                                                 heard_before_known.forget(&cap.node_id);
                                             } else {
                                                 // No entry yet: held until the
@@ -3799,6 +3800,9 @@ fn install_capability_heard_before_known(
                 "Installed the capability a computer gossiped before this node knew it (#405)"
             );
             entry.capability = Some(crate::api::admin::capability_as_kept(cap));
+            // Installed now, so heard no earlier than now (#484) — later than
+            // it arrived, which only ever withholds a credit.
+            shared_state.note_capability_installed(sender);
         }
     }
 }

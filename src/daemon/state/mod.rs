@@ -35,6 +35,7 @@ pub(crate) mod peer_exchange;
 pub(crate) mod peer_models;
 mod peer_outliers;
 pub(crate) mod peer_speed;
+pub(crate) mod peer_worker_use;
 mod perf_history;
 pub(crate) mod prompt_admission;
 pub(crate) mod prompt_progress;
@@ -1659,6 +1660,7 @@ impl SharedState {
                 declined_leads: Default::default(),
                 declined_guesses: Default::default(),
                 hop_reports_awaited: Default::default(),
+                peer_worker_uses: Default::default(),
                 upnp_verdict: Default::default(),
                 host_heat: Default::default(),
                 peer_model_warm_at: DashMap::new(),

@@ -865,6 +865,153 @@ fn a_peer_running_another_model_is_a_candidate_whose_room_may_come_back() {
     assert_eq!(line, None, "and nothing is said of it");
 }
 
+/// **A peer's room another model's worker holds is read past by this node's
+/// own use of that worker** (FUTURE_WORK #484): the peer says the worker gives
+/// way only 30 s into its idle, at its next round; this node knows it sent the
+/// worker's last request. Idle past the peer's floor since then, with a
+/// capability built before that idle could show, the room is counted from the
+/// model's header; in use by this node, a stale `gives_way` is struck. The
+/// whole planning path is asked (`gather_candidates`), so a room reading that
+/// went around the one copy would leave the figure where it was.
+#[test]
+fn a_peers_room_held_by_this_nodes_own_last_use_is_counted_once_its_floor_has_passed() {
+    use std::time::{Duration, Instant};
+    const MIB: u64 = 1024 * 1024;
+    let state = make_shared_state();
+    let local_id = state.identity.node_id().clone();
+    let holder = NodeId([0xac; 32]);
+    let planned = ModelId("seventy".into());
+    let other = ModelId("thirty-a3b".into());
+    state.model_registry.register_manifest(make_manifest(
+        "seventy",
+        80,
+        vec![ShardInfo {
+            index: 0,
+            layer_range: (0, 80),
+            size_bytes: 1 << 30,
+            hash: [0u8; 32],
+            tensors: vec![],
+        }],
+    ));
+    state.model_registry.record_shard_holder(
+        ShardId {
+            model_id: planned.clone(),
+            index: 0,
+        },
+        holder.clone(),
+    );
+    // The other model's header: 100 MiB a layer.
+    let mut thirty = make_manifest("thirty-a3b", 48, vec![]);
+    thirty.total_size_bytes = 4_800 * MIB;
+    state.model_registry.register_manifest(thirty);
+    let install = |gives_way: Option<swarmllm_types::GivesWay>| {
+        let mut cap = capability_with_gpu(Some(1_000));
+        cap.node_id = holder.clone();
+        cap.resident_layers = vec![swarmllm_types::ResidentModelLayers {
+            model_id: other.0.clone(),
+            layers: 48,
+            ranges: Vec::new(),
+            decode_us_per_layer: None,
+            card_layers: Some(30),
+            gives_way,
+            card_free_at_load_mb: None,
+            on_processor_because: None,
+        }];
+        state.peer_registry.insert(
+            holder.clone(),
+            PeerInfo {
+                node_id: holder.clone(),
+                addresses: vec![],
+                capability: Some(cap),
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(190),
+                trust_score: 0.8,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+    };
+    state.connected_node_ids.insert(holder.clone());
+    let manifest = state.model_registry.get_manifest(&planned).unwrap();
+    let candidate = || {
+        let prompt: cached_prefix::PromptPlan = None.into();
+        let c = PipelineScheduler::new(state.clone())
+            .gather_candidates(
+                &manifest,
+                &local_id,
+                uuid::Uuid::new_v4(),
+                prompt,
+                super::Purpose::Route,
+                &|| false,
+                crate::types::KeepAsked::Unasked,
+            )
+            .into_iter()
+            .find(|c| c.node_id == holder)
+            .expect("fixture: the holder is a candidate");
+        (c.max_hostable_layers, c.room_held_by_other_models)
+    };
+    let ago = |secs: u64| {
+        Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("the test machine has been up a minute")
+    };
+
+    // The peer's word alone: its 1,000 MB free.
+    install(None);
+    let (by_its_word, held) = candidate();
+    assert!(held, "fixture: a worker that gives no way yet");
+    let by_its_word = by_its_word.expect("fixture: a bound");
+
+    // This node's last use ended 10 s ago, and the capability was heard
+    // before it: the worker's card layers count (3,000 MB more).
+    let uses = &state.metrics.peer_worker_uses;
+    uses.note_ended_at(&holder, &other, ago(10));
+    uses.note_heard_at(&holder, ago(11));
+    let (known, still_held) = candidate();
+    let known = known.expect("a bound");
+    assert!(
+        known > by_its_word,
+        "room this node's own use explains is counted: {known} against {by_its_word}"
+    );
+    assert!(
+        still_held,
+        "by the peer's word it may still come back, should the peer refuse"
+    );
+
+    // Inside the peer's 5 s floor: the thrash protection's, not room.
+    uses.note_ended_at(&holder, &other, ago(2));
+    assert_eq!(candidate().0, Some(by_its_word), "inside the floor");
+
+    // A capability built 30 s into the idle speaks for the worker itself.
+    uses.note_ended_at(&holder, &other, ago(40));
+    uses.note_heard_at(&holder, ago(5));
+    assert_eq!(candidate().0, Some(by_its_word), "the peer's newer word");
+
+    // In use by this node now: a stale `gives_way` from before is struck.
+    install(Some(swarmllm_types::GivesWay {
+        card_mb: 3_000,
+        machine_mb: 0,
+    }));
+    let (offered, _) = candidate();
+    assert!(
+        offered.expect("a bound") > by_its_word,
+        "fixture: the offer counts"
+    );
+    let using = state.using_peer_workers(&other, [holder.clone()]);
+    assert_eq!(
+        candidate(),
+        (Some(by_its_word), true),
+        "a worker this node is using gives no way"
+    );
+    drop(using);
+}
+
 /// **A run inside a range a peer has LOADED is charged no load where the peer
 /// serves slices** (FUTURE_WORK #449, `features::SERVES_SLICES`): it runs that
 /// run on the weights it holds (`split::view`). An older peer reads the run

@@ -1334,6 +1334,36 @@ fn layers_beside_card(
 /// at the driver's free figure, each layer at its weights and the prompt's
 /// cache, as before #483 (b) D1 — the control arm, inside one binary. Read at
 /// each plan, so a test run can flip it.
+/// What a peer's idle worker of another model would give back, counted from
+/// that model's header where its node has not said so yet (#484): its card
+/// layers' weights on the card, and 70% of the rest's in the machine — the
+/// share of freed memory the node's own budget counts where its headroom binds
+/// (`vram::RamBudget::headroom_after_reclaim`). Less than the node's own
+/// figure, which adds the worker's caches and its process. `None` from a node
+/// that does not say which of its layers its card runs.
+fn gives_way_by_its_header(
+    manifest: &ModelManifest,
+    host_resident_bytes: u64,
+    resident: &swarmllm_types::ResidentModelLayers,
+) -> Option<swarmllm_types::GivesWay> {
+    const MIB: u64 = 1024 * 1024;
+    let on_card = resident.card_layers?.min(resident.layers);
+    let card = u64::from(on_card).saturating_mul(weight_bytes_per_layer(
+        manifest,
+        host_resident_bytes,
+        true,
+    ));
+    let beside = u64::from(resident.layers - on_card).saturating_mul(weight_bytes_per_layer(
+        manifest,
+        host_resident_bytes,
+        false,
+    ));
+    Some(swarmllm_types::GivesWay {
+        card_mb: card / MIB,
+        machine_mb: beside / 10 * 7 / MIB,
+    })
+}
+
 fn cold_load_priced_as_before() -> bool {
     std::env::var("SWARMLLM_COLD_LOAD_PRICE").is_ok_and(|v| v.trim() == "driver")
 }
@@ -5496,6 +5526,68 @@ impl PipelineScheduler {
             .collect()
     }
 
+    /// `node_id`'s capability as THIS node knows it (#484), with each model
+    /// whose `gives_way` this node's own use read past
+    /// (`SharedState::own_use_of_peer_worker`): a worker it uses now, or
+    /// stopped using inside the peer's reclaim floor, gives no way whatever the
+    /// capability says; one idle past the floor since this node's own use,
+    /// which the capability predates, gives back what its header weighs
+    /// ([`gives_way_by_its_header`]) where the peer has not said. The ONE copy
+    /// a candidate's room is read from (`gather_candidates`).
+    fn capability_as_this_node_knows_it(
+        &self,
+        node_id: &NodeId,
+    ) -> Option<(
+        swarmllm_types::NodeCapability,
+        Vec<(String, crate::daemon::state::peer_worker_use::OwnUse)>,
+    )> {
+        use crate::daemon::state::peer_worker_use::OwnUse;
+        // Cloned out first: no registry guard is held while a header is read.
+        let mut cap = self
+            .shared_state
+            .peer_registry
+            .get(node_id)?
+            .capability
+            .clone()?;
+        let mut read_past = Vec::new();
+        for resident in &mut cap.resident_layers {
+            if resident.layers == 0 {
+                continue;
+            }
+            let model = ModelId(resident.model_id.clone());
+            let verdict = self.shared_state.own_use_of_peer_worker(node_id, &model);
+            match verdict {
+                OwnUse::PeerWord => continue,
+                OwnUse::Held => {
+                    if resident.gives_way.take().is_none() {
+                        continue;
+                    }
+                }
+                OwnUse::GivesWay => {
+                    if resident.gives_way.is_some() {
+                        continue;
+                    }
+                    let Some(manifest) = self.shared_state.model_registry.get_manifest(&model)
+                    else {
+                        continue;
+                    };
+                    let host_resident_bytes = self
+                        .shared_state
+                        .gguf_meta_for(&model)
+                        .map_or(0, |m| m.host_resident_bytes());
+                    let Some(given) =
+                        gives_way_by_its_header(&manifest, host_resident_bytes, resident)
+                    else {
+                        continue;
+                    };
+                    resident.gives_way = Some(given);
+                }
+            }
+            read_past.push((resident.model_id.clone(), verdict));
+        }
+        Some((cap, read_past))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gather_candidates(
         &self,
@@ -5958,6 +6050,16 @@ impl PipelineScheduler {
             };
             let local_on_processor =
                 is_local && (local_runs_on_processor() || local_card_share.is_some());
+            // A peer's capability as THIS node knows it (#484): the ONE copy
+            // every room reading below takes — what its workers give way read
+            // past by this node's own use of them
+            // (`SharedState::own_use_of_peer_worker`).
+            let known = if is_local {
+                None
+            } else {
+                self.capability_as_this_node_knows_it(&node_id)
+            };
+            let known_cap = known.as_ref().map(|(cap, _)| cap);
             let local_device_name = if local_on_processor {
                 None
             } else {
@@ -6308,18 +6410,16 @@ impl PipelineScheduler {
                     });
                 }
                 let bound = |residency: PeerResidency, margin: f64| {
-                    self.shared_state.peer_registry.get(&node_id).and_then(|p| {
-                        max_hostable_layers(
-                            manifest.num_layers,
-                            p.capability.as_ref(),
-                            &manifest.id.0,
-                            held_bytes_per_layer,
-                            residency,
-                            margin,
-                            prompt_kv_per_layer,
-                            committed_mb,
-                        )
-                    })
+                    max_hostable_layers(
+                        manifest.num_layers,
+                        known_cap,
+                        &manifest.id.0,
+                        held_bytes_per_layer,
+                        residency,
+                        margin,
+                        prompt_kv_per_layer,
+                        committed_mb,
+                    )
                 };
                 // The processor's room beside a card, where the peer states
                 // it: new layers at their whole weights and a processor's
@@ -6331,18 +6431,13 @@ impl PipelineScheduler {
                     weight_bytes_per_layer(manifest, host_resident_bytes, false);
                 let beside_kv_per_layer = prompt_kv_per_layer_on(KvDevice::PROCESSOR);
                 let beside = |margin: f64| {
-                    self.shared_state
-                        .peer_registry
-                        .get(&node_id)
-                        .map_or(0.0, |p| {
-                            layers_beside_card(
-                                p.capability.as_ref(),
-                                &manifest.id.0,
-                                beside_bytes_per_layer,
-                                beside_kv_per_layer,
-                                margin,
-                            )
-                        })
+                    layers_beside_card(
+                        known_cap,
+                        &manifest.id.0,
+                        beside_bytes_per_layer,
+                        beside_kv_per_layer,
+                        margin,
+                    )
                 };
                 let card_and_beside = |card: Option<u32>, margin: f64| {
                     let extra = beside(margin);
@@ -6388,17 +6483,15 @@ impl PipelineScheduler {
                 if !held_ranges.is_empty() {
                     let full_price = held_bytes_per_layer.saturating_add(prompt_kv_per_layer);
                     let room = |margin: f64| {
-                        let card = self.shared_state.peer_registry.get(&node_id).and_then(|p| {
-                            room_for_new_layers(
-                                manifest.num_layers,
-                                p.capability.as_ref(),
-                                &manifest.id.0,
-                                held_bytes_per_layer,
-                                margin,
-                                prompt_kv_per_layer,
-                                committed_mb,
-                            )
-                        });
+                        let card = room_for_new_layers(
+                            manifest.num_layers,
+                            known_cap,
+                            &manifest.id.0,
+                            held_bytes_per_layer,
+                            margin,
+                            prompt_kv_per_layer,
+                            committed_mb,
+                        );
                         let extra = beside(margin);
                         if extra <= 0.0 {
                             return card;
@@ -6449,20 +6542,8 @@ impl PipelineScheduler {
                     if residency != PeerResidency::Cold || cold_load_priced_as_before() {
                         return None;
                     }
-                    // Copied out first: no registry guard is held while the
-                    // header is read.
-                    let (card_mb, machine_mb) = self
-                        .shared_state
-                        .peer_registry
-                        .get(&node_id)
-                        .and_then(|p| {
-                            cold_load_rooms(
-                                p.capability.as_ref(),
-                                &manifest.id.0,
-                                margin,
-                                committed_mb,
-                            )
-                        })?;
+                    let (card_mb, machine_mb) =
+                        cold_load_rooms(known_cap, &manifest.id.0, margin, committed_mb)?;
                     let kv = prompt_tokens.map_or(
                         crate::model::auto_manage::vram::KvCharge::Typical,
                         |tokens| {
@@ -6581,23 +6662,18 @@ impl PipelineScheduler {
                 // knows what is already committed to live workers.
                 None
             } else {
-                self.shared_state.peer_registry.get(&node_id).and_then(|p| {
-                    // A card the peer's models do not run on is no room for
-                    // this model — `NodeCapability::models_run_on_card`.
-                    p.capability
-                        .as_ref()
-                        .filter(|c| c.models_run_on_card())
-                        .and_then(|c| {
-                            // With what its idle workers of other models give
-                            // back (#447), as every other room reading.
-                            c.card_free_for_mb(&manifest.id.0).map(|free| {
-                                // Same deduction as the bound above, for the same
-                                // reason: this figure is a snapshot the peer sends
-                                // every 30 s, and it cannot know what this node
-                                // booked onto it since.
-                                free.saturating_sub(committed_mb)
-                            })
-                        })
+                // A card the peer's models do not run on is no room for
+                // this model — `NodeCapability::models_run_on_card`.
+                known_cap.filter(|c| c.models_run_on_card()).and_then(|c| {
+                    // With what its idle workers of other models give
+                    // back (#447), as every other room reading.
+                    c.card_free_for_mb(&manifest.id.0).map(|free| {
+                        // Same deduction as the bound above, for the same
+                        // reason: this figure is a snapshot the peer sends
+                        // every 30 s, and it cannot know what this node
+                        // booked onto it since.
+                        free.saturating_sub(committed_mb)
+                    })
                 })
             };
             // This node or a peer, as a SEGMENT of a split: the openings of
@@ -6614,14 +6690,8 @@ impl PipelineScheduler {
             } else if is_local {
                 local_split_speeds.map_or(0.0, |(_, _, processor)| processor)
             } else {
-                self.shared_state
-                    .peer_registry
-                    .get(&node_id)
-                    .and_then(|p| {
-                        p.capability
-                            .as_ref()
-                            .and_then(|c| c.processor_beside_card(&manifest.id.0))
-                    })
+                known_cap
+                    .and_then(|c| c.processor_beside_card(&manifest.id.0))
                     .map_or(0.0, |(_, processor)| processor)
             };
             let ring = if is_local {
@@ -6664,17 +6734,31 @@ impl PipelineScheduler {
                     })
             };
             // Room a peer may have again (#479): read off its capability by
-            // the one reading, beside `gives_way`'s.
+            // the one reading, beside `gives_way`'s — by its own word, or as
+            // this node knows it (#484: a worker this node uses now holds it,
+            // and one it credits may have been taken by another asker since).
             let room_held_by_other_models = !is_local
-                && self
-                    .shared_state
-                    .peer_registry
-                    .get(&node_id)
-                    .is_some_and(|p| {
-                        p.capability
-                            .as_ref()
-                            .is_some_and(|c| c.room_held_by_other_models(&manifest.id.0))
-                    });
+                && (known_cap.is_some_and(|c| c.room_held_by_other_models(&manifest.id.0))
+                    || self
+                        .shared_state
+                        .peer_registry
+                        .get(&node_id)
+                        .is_some_and(|p| {
+                            p.capability
+                                .as_ref()
+                                .is_some_and(|c| c.room_held_by_other_models(&manifest.id.0))
+                        }));
+            // What this node's own use read past the peer's word (#484), each
+            // model with the verdict that changed its `gives_way`.
+            if let Some((_, read_past)) = known.as_ref().filter(|(_, r)| !r.is_empty()) {
+                route_info!(purpose,
+                    node = %node_id,
+                    model = %manifest.id.0,
+                    // (model, verdict)
+                    read_past = ?read_past,
+                    "DIAG: this node's own use of a peer's worker read past its capability"
+                );
+            }
             // Which models hold it, and what each says it would give back
             // (`None`: not offered yet) — the reading FUTURE_WORK #484 needs:
             // a 27B planned 19 s after a 35B's reply on the same peer priced
