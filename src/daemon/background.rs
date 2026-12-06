@@ -1057,6 +1057,26 @@ async fn note_dashboard_open(hint: &std::path::Path, open: bool) {
     }
 }
 
+/// The page a launch shows: the setup wizard until this data folder has a
+/// config file, the dashboard after.
+fn dashboard_page(config: &Config) -> String {
+    let url = format!("http://localhost:{}", config.node.listen_port);
+    if config.node.data_dir.join("config.toml").exists() {
+        format!("{url}/admin")
+    } else {
+        format!("{url}/setup")
+    }
+}
+
+/// Show the page a launch shows, for a launch that found this folder's node
+/// already running (`swarmllm run`, FUTURE_WORK #538 (3)): a second
+/// double-click opens the running node's dashboard instead of failing where
+/// nobody sees it. Answers the page opened.
+pub fn open_the_running_nodes_dashboard(config: &Config) -> Result<String, String> {
+    let page = dashboard_page(config);
+    open_browser(&page).map(|()| page)
+}
+
 /// Show the dashboard when the user launches the node (`ui.open_browser_on_start`)
 /// — but not when an update restarted it, and not beside a dashboard that is
 /// already open and reconnecting ([`dashboard_on_start`]). Then keep noting
@@ -1070,14 +1090,7 @@ pub(super) fn spawn_browser_open(
     if !config.ui.open_browser_on_start {
         return;
     }
-    let url = format!("http://localhost:{}", config.node.listen_port);
-    // Check if config file exists — if not, open setup wizard
-    let config_path = config.node.data_dir.join("config.toml");
-    let target = if config_path.exists() {
-        format!("{url}/admin")
-    } else {
-        format!("{url}/setup")
-    };
+    let target = dashboard_page(config);
     let hint = config.node.data_dir.join(DASHBOARD_OPEN_HINT);
     let was_open = hint.exists();
     let on_start = dashboard_on_start(crate::update_restart::restarted_by_update(), was_open);

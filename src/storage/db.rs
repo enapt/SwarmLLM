@@ -204,6 +204,17 @@ impl Database {
                     SwarmError::Database(format!("Failed to create {}: {e}", db_path.display()))
                 })?
             }
+            // redb locks the file: another SwarmLLM is running on this folder.
+            // Said in those words first (FUTURE_WORK #538 (3)), and redb's own
+            // after them, which harnesses and people grep a log for to catch a
+            // second daemon (gotchas #497, #1005).
+            Err(e @ redb::DatabaseError::DatabaseAlreadyOpen) => {
+                return Err(SwarmError::Database(format!(
+                    "SwarmLLM is already running with the data folder {}. Stop that \
+                     one first, or start this one with -d and another folder. ({e})",
+                    data_dir.display()
+                )));
+            }
             Err(e) => {
                 return Err(SwarmError::Database(format!(
                     "Failed to open {}: {e}",
@@ -911,6 +922,21 @@ mod tests {
             waited < Duration::from_millis(200),
             "a task woken just before another task's commit waited {waited:?} for it"
         );
+    }
+
+    /// A second start on a folder a running node holds says so in the user's
+    /// words, naming the folder — not redb's "Cannot acquire lock" (#538 (3)).
+    #[test]
+    fn a_folder_another_node_holds_is_named_as_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let _running = Database::open(dir.path()).unwrap();
+        let Err(SwarmError::Database(why)) = Database::open(dir.path()) else {
+            panic!("a second open of a held database must fail");
+        };
+        assert!(why.starts_with("SwarmLLM is already running"), "{why}");
+        assert!(why.contains(&dir.path().display().to_string()), "{why}");
+        // What a harness greps for a second daemon (gotchas #497, #1005).
+        assert!(why.contains("Cannot acquire lock"), "{why}");
     }
 
     #[test]

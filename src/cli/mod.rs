@@ -211,6 +211,37 @@ async fn ask_health(port: u16, nonce: &str) -> Option<HealthAnswer> {
         .ok()
 }
 
+/// Is the node that answered on `port` the one keeping its data in `dir`? Only
+/// where its `/health` names `dir` (links resolved) AND [`choose_access`] takes
+/// the answer: the key kept there proven, or no key there. A program on the
+/// port naming another folder, or one that cannot prove the key, is not this
+/// folder's node (#538 (3)).
+fn is_the_node_of(
+    dir: &std::path::Path,
+    answer: Option<HealthAnswer>,
+    nonce: &str,
+    port: u16,
+) -> bool {
+    let Some(answer) = answer else {
+        return false;
+    };
+    let resolved = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let names_dir = answer
+        .data_dir
+        .as_deref()
+        .and_then(resolved)
+        .is_some_and(|named| Some(named) == resolved(dir));
+    names_dir && choose_access(dir.to_path_buf(), Some(answer), nonce, port).is_ok()
+}
+
+/// Is this folder's node already running on `port`? Asked by a start that
+/// could not open the folder's database (`run::run_daemon`).
+pub(crate) async fn node_running_on(dir: &std::path::Path, port: u16) -> bool {
+    let nonce = health_nonce();
+    let answer = ask_health(port, &nonce).await;
+    is_the_node_of(dir, answer, &nonce, port)
+}
+
 /// The API key in `data_dir`: `None` where there is no key file, an error
 /// where there is one this user cannot read. Read only by [`client_access`].
 fn read_key_file(data_dir: &std::path::Path) -> Result<Option<String>, String> {
@@ -494,6 +525,45 @@ mod tests {
                 "{refusal}"
             );
         }
+    }
+
+    /// A second start opens the running node's dashboard only where the node
+    /// on the port is THIS folder's: it names the folder (through a link too)
+    /// and proves the key kept there (#538 (3)).
+    #[cfg(unix)]
+    #[test]
+    fn a_second_start_recognises_only_its_own_folders_node() {
+        let nonce = health_nonce();
+        let here = dir_with_key("k1");
+        let ours = |a| is_the_node_of(here.path(), a, &nonce, PORT);
+        assert!(ours(answer(here.path(), proof("k1", PORT, &nonce))));
+
+        let links = tempfile::tempdir().unwrap();
+        let linked = links.path().join("data");
+        std::os::unix::fs::symlink(here.path(), &linked).unwrap();
+        assert!(
+            ours(answer(&linked, proof("k1", PORT, &nonce))),
+            "the same folder named through a link"
+        );
+
+        let other = dir_with_key("k2");
+        assert!(
+            !ours(answer(other.path(), proof("k2", PORT, &nonce))),
+            "another folder's node, however well it proves its own key"
+        );
+        assert!(
+            !ours(answer(here.path(), None)),
+            "naming the folder without proving its key"
+        );
+        assert!(
+            !ours(answer(here.path(), proof("k1", PORT + 1, &nonce))),
+            "another port's proof"
+        );
+        assert!(!ours(None), "nothing answered");
+        assert!(
+            !ours(Some(HealthAnswer::default())),
+            "an older node names no folder"
+        );
     }
 
     /// A key file that is not there is no key to send; the command then says

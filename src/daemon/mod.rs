@@ -28,6 +28,7 @@ pub mod state;
 mod supervisor;
 
 // Re-export public types so callers use crate::daemon::SharedState etc.
+pub use background::open_the_running_nodes_dashboard;
 pub use dispatch::estimate_vram_from_shard_dir;
 pub use helpers::publish_api_key_file;
 pub use helpers::SubsystemCriticality;

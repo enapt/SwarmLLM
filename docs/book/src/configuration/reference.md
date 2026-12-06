@@ -190,7 +190,7 @@ value it booted with.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `open_browser_on_start` | boolean | `true` | Open dashboard on launch — not when an update restarted the node, and not beside a dashboard that was already open and reconnects |
+| `open_browser_on_start` | boolean | `true` | Open dashboard on launch — not when an update restarted the node, and not beside a dashboard that was already open and reconnects. Launching again while the node runs opens the running node's dashboard; with this off, that launch stops and names the dashboard's address |
 
 ## `[api]` — API Authentication
 

@@ -107,7 +107,10 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
     let identity = Identity::load_or_generate(&config.node.data_dir)?;
 
     // Open database
-    let db = Database::open(&config.node.data_dir)?;
+    let db = match Database::open(&config.node.data_dir) {
+        Ok(db) => db,
+        Err(open_failed) => return second_start(&config, open_failed).await,
+    };
 
     let decision =
         resolve_shard_range(cli_shard_range, file_shard_range, clear_shard_range, || {
@@ -139,6 +142,45 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
     // Build and run daemon (spawns network, health, API tasks)
     let daemon = Daemon::new(config, identity, db);
     daemon.run().await
+}
+
+/// A start that could not open the database. Where this folder's node is
+/// already running, it is a second launch (a double-click on a node that is
+/// up), so show that node's dashboard and stop, as the first launch did
+/// (FUTURE_WORK #538 (3)). Anything else is the error it was.
+///
+/// Prior art: Syncthing's `syncthingMain` opens the running instance's GUI and
+/// exits 0 when its lock is held, and fails with the browser off. Never on a
+/// start an update made: a predecessor still holding the folder after its wait
+/// must leave the error standing, not turn the update into a quiet exit.
+async fn second_start(
+    config: &Config,
+    open_failed: swarmllm::error::SwarmError,
+) -> anyhow::Result<()> {
+    let port = config.node.listen_port;
+    if swarmllm::update_restart::restarted_by_update()
+        || !super::node_running_on(&config.node.data_dir, port).await
+    {
+        return Err(open_failed.into());
+    }
+    let dashboard = format!("http://localhost:{port}/admin");
+    if !config.ui.open_browser_on_start {
+        anyhow::bail!("{open_failed} Its dashboard: {dashboard}");
+    }
+    match swarmllm::daemon::open_the_running_nodes_dashboard(config) {
+        Ok(page) => {
+            // A warning with the whole error: a harness that started a second
+            // daemon by mistake still finds it in the log (gotcha #497).
+            tracing::warn!(
+                page = %page,
+                "Opened the running node's dashboard instead of starting a second node: {open_failed}"
+            );
+            Ok(())
+        }
+        Err(e) => anyhow::bail!(
+            "{open_failed} The browser could not be opened ({e}); its dashboard: {dashboard}"
+        ),
+    }
 }
 
 /// The sockets the daemon will bind: the API (`api::server::api_bind_addr`),

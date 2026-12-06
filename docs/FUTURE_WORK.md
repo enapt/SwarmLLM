@@ -9415,8 +9415,23 @@ the dashboard opens in the browser and stops it.
 **Left**: (1) the first release that ships it: download the CUDA AppImage, start it as a node, one reply; the README
 and the book's installation page get rows for both files in that release's bump commit (never name a file the newest
 release lacks). (2) The release after: an AppImage of N updates itself to N+1 — the log names `$APPIMAGE` as the file
-replaced, its hash is N+1's, and `/proc/mounts` shows ONE `.mount_swarml`. (3) A second double-click while the node runs starts a second node that stops at the
-database lock and shows nothing; it should open the running node's dashboard (applies to every build).
+replaced, its hash is N+1's, and `/proc/mounts` shows ONE `.mount_swarml`.
+**(3) DONE 2026-12-06 on main, every build**: a second double-click while the node ran started a second node that
+stopped at the database lock where nobody saw it. Now a start whose database is held asks the node on its port
+(`cli::node_running_on`: `/health` names this folder, links resolved, and proves the key kept there —
+`choose_access`'s proof) and, where it is this folder's node, opens that node's dashboard and exits 0
+(`run::second_start`, `daemon::open_the_running_nodes_dashboard`, the page a first launch shows). Browser off: exit 1,
+the message names the dashboard. A start an update made, or one where nothing answers: the error stands. The lock's
+message says "SwarmLLM is already running with the data folder …" and keeps redb's "Cannot acquire lock", which
+harnesses grep for a second daemon (gotchas #497, #1005; the opened-instead line is a warning carrying it). Tests
+`a_second_start_recognises_only_its_own_folders_node`, `a_folder_another_node_holds_is_named_as_already_running`, both
+red with their check off. Two daemons on one folder (an `xdg-open` that records): second start exit 0 and `/admin`
+opened by it; browser off exit 1; `SWARMLLM_RESTARTED_BY_UPDATE=1` exit 1, nothing opened; a port where nothing
+answers exit 1. Prior art: Syncthing (`cmd/syncthing/main.go`, `syncthingMain`): when its lock file is held it logs
+"Seems to already be running, launching GUI instead (use --no-browser to prevent)", checks the GUI answers
+(`browserCmd{Verify: true}`), opens it and exits 0; with the browser off it exits with an error. Taken whole, plus the
+key proof, and never on a start an update made (a predecessor that outlived its wait must not turn the update into a
+quiet exit).
 
 **What Linux gets today**: a bare binary (CPU 72 MB, baseline 71 MB, CUDA **1.24 GB**, each with a `.tar.gz`; CUDA
 747 MB), a `.deb`, an `.rpm` (CPU only, 18-19 MB) and an AUR `PKGBUILD`. Every one needs a terminal or a package
