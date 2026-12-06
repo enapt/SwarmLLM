@@ -181,11 +181,37 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Why a start could not open the database: the folder HELD by another
+/// running node, told apart from every other failure by redb's own error kind,
+/// never by the message. Only the first is a second launch
+/// (`cli::run::second_start`, #538 (3)); a corrupt or unreadable database is
+/// the error it was, never a quiet exit behind a browser window (security
+/// review, 2026-12-06). Prior art: Syncthing's `syncthingMain` branches on its
+/// held lock alone, and every other start failure exits with its error.
+#[derive(Debug)]
+pub enum OpenFailure {
+    HeldByAnother(SwarmError),
+    Other(SwarmError),
+}
+
+impl From<OpenFailure> for SwarmError {
+    fn from(failure: OpenFailure) -> Self {
+        match failure {
+            OpenFailure::HeldByAnother(e) | OpenFailure::Other(e) => e,
+        }
+    }
+}
+
 impl Database {
     /// Open (or create) the redb database at `data_dir/db.redb`.
     ///
     /// If the file uses an old format, it is deleted and recreated.
     pub fn open(data_dir: &Path) -> Result<Self, SwarmError> {
+        Self::open_for_a_start(data_dir).map_err(SwarmError::from)
+    }
+
+    /// [`Self::open`], saying whether another running node holds the folder.
+    pub fn open_for_a_start(data_dir: &Path) -> Result<Self, OpenFailure> {
         let db_path = data_dir.join("db.redb");
         let inner = match redb::Database::create(&db_path) {
             Ok(db) => db,
@@ -201,7 +227,10 @@ impl Database {
                     let _ = std::fs::remove_file(&db_path);
                 }
                 redb::Database::create(&db_path).map_err(|e| {
-                    SwarmError::Database(format!("Failed to create {}: {e}", db_path.display()))
+                    OpenFailure::Other(SwarmError::Database(format!(
+                        "Failed to create {}: {e}",
+                        db_path.display()
+                    )))
                 })?
             }
             // redb locks the file: another SwarmLLM is running on this folder.
@@ -209,17 +238,17 @@ impl Database {
             // after them, which harnesses and people grep a log for to catch a
             // second daemon (gotchas #497, #1005).
             Err(e @ redb::DatabaseError::DatabaseAlreadyOpen) => {
-                return Err(SwarmError::Database(format!(
+                return Err(OpenFailure::HeldByAnother(SwarmError::Database(format!(
                     "SwarmLLM is already running with the data folder {}. Stop that \
                      one first, or start this one with -d and another folder. ({e})",
                     data_dir.display()
-                )));
+                ))));
             }
             Err(e) => {
-                return Err(SwarmError::Database(format!(
+                return Err(OpenFailure::Other(SwarmError::Database(format!(
                     "Failed to open {}: {e}",
                     db_path.display()
-                )));
+                ))));
             }
         };
         // SEC: enforce 0o600 on Unix. The redb file holds plaintext credit
@@ -937,6 +966,25 @@ mod tests {
         assert!(why.contains(&dir.path().display().to_string()), "{why}");
         // What a harness greps for a second daemon (gotchas #497, #1005).
         assert!(why.contains("Cannot acquire lock"), "{why}");
+        // Told apart by its kind, never its message: only this failure is a
+        // second launch (`cli::run::second_start`).
+        assert!(matches!(
+            Database::open_for_a_start(dir.path()),
+            Err(OpenFailure::HeldByAnother(_))
+        ));
+    }
+
+    /// Any other failure to open is NOT a folder another node holds: a start
+    /// that met it must say so, never open a browser and exit 0 (security
+    /// review, 2026-12-06).
+    #[test]
+    fn a_database_that_cannot_be_read_is_not_a_second_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("db.redb"), b"not a redb file at all").unwrap();
+        assert!(matches!(
+            Database::open_for_a_start(dir.path()),
+            Err(OpenFailure::Other(_))
+        ));
     }
 
     #[test]

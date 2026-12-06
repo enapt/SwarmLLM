@@ -9431,7 +9431,10 @@ answers exit 1. Prior art: Syncthing (`cmd/syncthing/main.go`, `syncthingMain`):
 "Seems to already be running, launching GUI instead (use --no-browser to prevent)", checks the GUI answers
 (`browserCmd{Verify: true}`), opens it and exits 0; with the browser off it exits with an error. Taken whole, plus the
 key proof, and never on a start an update made (a predecessor that outlived its wait must not turn the update into a
-quiet exit).
+quiet exit). **Security review 2026-12-06** (no exploitable path; two Low): only a folder redb reports HELD reaches the
+second start (`storage::db::OpenFailure`, by the error's kind — a corrupt or unreadable database keeps its error), and
+a folder with no key file proves no node (`is_the_node_of`); tests `a_database_that_cannot_be_read_is_not_a_second_launch`
+and the keyless case of `a_second_start_recognises_only_its_own_folders_node`. The other finding, pre-existing, is #556.
 
 **What Linux gets today**: a bare binary (CPU 72 MB, baseline 71 MB, CUDA **1.24 GB**, each with a `.tar.gz`; CUDA
 747 MB), a `.deb`, an `.rpm` (CPU only, 18-19 MB) and an AUR `PKGBUILD`. Every one needs a terminal or a package
@@ -9564,6 +9567,21 @@ endpoints. `candle-*` stays on 0.10 deliberately (§ "Decided").
 Credits are DORMANT — they gate nothing, and `credits_stay_dormant` fails the build if one
 starts. Read `docs/CREDITS_DESIGN.md` before touching them; the credit items below are
 preconditions for ever switching enforcement on, not work for now.
+
+#### #556 — The browser is sent to `localhost`, and the dashboard listens on IPv4 only
+`P3` · security · **OPEN** — 2026-12-06 · from the security review of #538's AppImage and second-start commits
+
+Found by the security review of `dba419680` / `d791d6a14` (2026-12-06), pre-existing: `spawn_browser_open` (and the
+second start, `open_the_running_nodes_dashboard`, plus its error text in `cli/run.rs`) opens
+`http://localhost:<port>`, while `api::server::api_bind_addr` binds `127.0.0.1` or `0.0.0.0`, never `[::1]`. Any
+local account can listen on `[::1]:<port>`; a browser that resolves `localhost` to `::1` first lands on that
+program's page at the dashboard's own address. It gets no key (the CORS layer does not allow `x-dashboard-nonce`
+cross-origin, the WebSocket needs a ticket from an authenticated POST), only a credible page to ask for one, after a
+double-click that the AppImage makes the usual way to start. Direction: ALSO listen on `[::1]:<port>` (loopback only,
+both bind modes; a host without IPv6 skips it), as Jupyter's tornado binds every address `localhost` resolves to.
+Not by opening `127.0.0.1` instead (Syncthing's way): the dashboard keeps its session, theme and setup state in the
+browser per ORIGIN (46 `localStorage` reads and writes), so a new address would reset every user's. Check after:
+`RequestOrigin::is_this_machine` reads `::1` as loopback (`ip.is_loopback()`), and the `Host` check takes `[::1]`.
 
 #### #512 — A far computer's cache for a request is keyed by the request id alone, not by who sent it
 `P3` · security · **NARROWED 2026-11-28: confirmed; the CANCEL half fixed (`daemon::state::request_owners`, RELEASED v0.3.318), the FORWARD half open** — 2026-11-28 · from the security review of #510's rebase change

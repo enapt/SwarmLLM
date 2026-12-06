@@ -14742,7 +14742,7 @@ fn an_updated_node_waits_for_its_ports_before_it_starts() {
     let config = at("Config::load_or_create(");
     let anchor = at("apply_anchor_mode()");
     let wait = at("await_ports_released(");
-    let db = at("Database::open(");
+    let db = at("Database::open_for_a_start(");
     assert!(
         config < wait && anchor < wait,
         "the port wait must come after the configuration (and anchor mode) decide the ports"

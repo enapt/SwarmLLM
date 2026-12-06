@@ -212,10 +212,12 @@ async fn ask_health(port: u16, nonce: &str) -> Option<HealthAnswer> {
 }
 
 /// Is the node that answered on `port` the one keeping its data in `dir`? Only
-/// where its `/health` names `dir` (links resolved) AND [`choose_access`] takes
-/// the answer: the key kept there proven, or no key there. A program on the
-/// port naming another folder, or one that cannot prove the key, is not this
-/// folder's node (#538 (3)).
+/// where its `/health` names `dir` (links resolved), `dir` keeps a key, AND
+/// [`choose_access`] takes the answer: that key proven. A program on the port
+/// naming another folder, or one that cannot prove the key, is not this
+/// folder's node (#538 (3)) — nor is anything answering for a folder with no
+/// key to prove, which a running node always writes (`resolve_api_key`):
+/// there `choose_access` asks for no proof (security review, 2026-12-06).
 fn is_the_node_of(
     dir: &std::path::Path,
     answer: Option<HealthAnswer>,
@@ -231,7 +233,8 @@ fn is_the_node_of(
         .as_deref()
         .and_then(resolved)
         .is_some_and(|named| Some(named) == resolved(dir));
-    names_dir && choose_access(dir.to_path_buf(), Some(answer), nonce, port).is_ok()
+    let keyed = matches!(read_key_file(dir), Ok(Some(key)) if !key.is_empty());
+    names_dir && keyed && choose_access(dir.to_path_buf(), Some(answer), nonce, port).is_ok()
 }
 
 /// Is this folder's node already running on `port`? Asked by a start that
@@ -563,6 +566,14 @@ mod tests {
         assert!(
             !ours(Some(HealthAnswer::default())),
             "an older node names no folder"
+        );
+
+        // A folder with no key: nothing to prove, so nothing answering for it
+        // is taken as its node (security review, 2026-12-06).
+        let keyless = tempfile::tempdir().unwrap();
+        assert!(
+            !is_the_node_of(keyless.path(), answer(keyless.path(), None), &nonce, PORT),
+            "a folder with no key file proves no node"
         );
     }
 

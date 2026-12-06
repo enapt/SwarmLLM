@@ -107,9 +107,12 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
     let identity = Identity::load_or_generate(&config.node.data_dir)?;
 
     // Open database
-    let db = match Database::open(&config.node.data_dir) {
+    let db = match Database::open_for_a_start(&config.node.data_dir) {
         Ok(db) => db,
-        Err(open_failed) => return second_start(&config, open_failed).await,
+        Err(swarmllm::storage::db::OpenFailure::HeldByAnother(held)) => {
+            return second_start(&config, held).await
+        }
+        Err(swarmllm::storage::db::OpenFailure::Other(failed)) => return Err(failed.into()),
     };
 
     let decision =
@@ -144,10 +147,11 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
     daemon.run().await
 }
 
-/// A start that could not open the database. Where this folder's node is
-/// already running, it is a second launch (a double-click on a node that is
-/// up), so show that node's dashboard and stop, as the first launch did
-/// (FUTURE_WORK #538 (3)). Anything else is the error it was.
+/// A start that found the database HELD by another process. Where that is
+/// this folder's node, it is a second launch (a double-click on a node that
+/// is up), so show that node's dashboard and stop, as the first launch did
+/// (FUTURE_WORK #538 (3)). Anything else is the error it was; any other
+/// failure to open never reaches here (`OpenFailure::Other`).
 ///
 /// Prior art: Syncthing's `syncthingMain` opens the running instance's GUI and
 /// exits 0 when its lock is held, and fails with the browser off. Never on a
