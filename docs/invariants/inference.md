@@ -705,6 +705,15 @@ reverted. `SWARMLLM_PROFILE` put all of it in the widest weight (gate|up), every
 microbench put one row level or faster on a matrix it streams again and again (`~/swarmllm-ref/r4bench`: 0.97 on
 38 MB), so it is the node's long stream, cause undetermined. ik_llama.cpp sends one row through its own
 `nrc_y == 1` path, which is not bit-identical — refused here.
+**It grows with the threads, so it is not the kernel's arithmetic** (`~/swarmllm-gate/n1206/threads_ab.sh`, the 7B, file layout
+vs both kinds repacked, ABBA): one decoded token at 2 threads 157.1-157.4 → 151.9-153.4 ms (repacked 2.5-3.5%
+FASTER), at 4 109.2-109.4 → 112.9-113.6 (+3-4%), at 8 109.9-110.0 → 116.6-118.5 (+6-8%); the plain layout is at
+the memory wall from 4 threads, the repacked one gets slower past it. Each core's arithmetic per byte is heaviest
+at 2 threads, where the repacked kernel wins; that points to how the cores share the stream (a hypothesis, not yet
+measured). A worker decodes at the width it measured fastest (`cpu_pools::decode_threads` caps, the proof picks — 4
+of this laptop's 8), so a node pays the best of each: 110 → 113 ms here. The same run: a 512-token prompt
+1.48-1.51× at 8 threads (39.1-39.8 → 57.9-59.1 tok/s) and 2 (14.2-14.5 → 21.2-21.5), an 8-row check 200-204 →
+141-149 ms at 8 threads.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are

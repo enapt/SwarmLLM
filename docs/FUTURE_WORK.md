@@ -6833,8 +6833,10 @@ processor kernel reference (#559).
 and a joined weight's load adds 0.3-0.8 s on a 7B. **With Q6_K too** (one A/B against the file's layout,
 `n1206/q6_full`): 7B 24.7-25.6 → 36.9-37.4 tok/s, 3B 54.5-56.9 → 89.0-89.1; checks of 4-8 rows 18-32% cheaper; one
 decoded row +3-4% (7B) / +1-2% (3B); load +0.6-1.1 s on the 7B. **Residual 1:** one decoded row is 1.5-4% slower at the memory wall,
-cause undetermined after three task shapes (the invariants section lists them) — the next lever to try is the one
-the plain path has that this does not, measured, not guessed. **Residual 2:** Q6_K BUILT the same night (ik's
+cause undetermined after three task shapes (the invariants section lists them). It grows with the threads (2:
+3% FASTER, 4: +3-4%, 8: +6-8%; a worker decodes at its measured-best width, so a node pays ~3%), so not the kernel's
+arithmetic; how the cores share the stream of the widest weight (gate|up, `SWARMLLM_PROFILE`) is the hypothesis — next: the kernel
+microbench streaming one cold 76 MB weight at 2/4/8 threads, plain vs repacked, before any change. **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
 cheaper — the invariants section). Q2_K/Q3_K (the 30B-A3B Q2_K file's experts) and Q8_0 (the drafters) still run the
 plain kernels — each a third `Kind`, ik's `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card
