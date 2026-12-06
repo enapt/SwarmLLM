@@ -6849,8 +6849,32 @@ it converts the repacked rows to int8 rows on the fly (`iqk_convert_q4_k_r4_q8_k
 prompt path. Its results are NOT bit-identical to the plain `vec_dot` (summation order; Q8_K32's per-32 float sums).
 Constraints here: our `vec_dot_rows` contract (bit-identical one row vs several) holds only if every width runs the
 repacked kernel — a new contract, stated where the old one is; the NEON path (`neon.rs`, the Mac — every processor
-speed-up reaches it, user 11-29); repack in place at load (same bytes), never a second copy. First step: a
-`qmatmul_bench` arm, Q4_K_R4 against our Q4_K kernel at 1/4/8/32/512 rows, before any loader change. Verify with
+speed-up reaches it, user 11-29); repack in place at load (same bytes), never a second copy. **Step 1 MEASURED
+2026-12-06 17:30Z** (`~/swarmllm-ref/r4bench`, outside the repo: ik's repack + AVX2 kernel transcribed against our
+real `k_quants::matmul::<BlockQ4K>`, activation quantizing included in both, arms ABAB in one sitting, min of 4-30, live
+node up and idle): time r4 ÷ ours, 4 threads — 3584×4096 0.69 / 0.70 / 0.87 / 0.67 / 0.69 / 0.71 / 0.76 / 0.76 at
+1 / 2 / 4 / 8 / 16 / 32 / 128 / 512 rows; a 2048×768 expert 0.74 / 0.71 / 0.65 / 0.86 / 0.67 / 0.65 / 0.64 / 0.70;
+3584×18944 (38 MB) 0.97 at one row (memory-bound) then 0.82 / 0.65 / 0.65 / 0.67 / 0.70 / 0.73 to 128. One thread:
+0.62-0.78 everywhere but the 38 MB matrix at one row (0.96). Outputs agree to 3-7e-7 of the largest. So the layout
+buys prompts ~1.3×, a check's 2-8 rows and expert products ~1.4-1.5×, a dense decode nothing — the multiply ports,
+not the bytes: ours spends one `madd` per `maddubs` to apply the scales, the 4-row layout one per four.
+**Design (2026-12-06, from a map of every reader of a processor weight's bytes):** a processor weight is an owned
+`Vec<BlockQ4K>` (`ggml_file::read_blocks`; the shard mmap is only a reader), and the ten readers of its raw bytes —
+`gather_rows` (token table, Gemma per-layer table), `layers::weight_on` and `QTensor::stack_some` (re-upload to a
+card per prompt), `rows_joined`, `mtp::head_rows`, `qwen35::rows_in_order`, the block drafter's codebook,
+`split_expert_stack_rows`/`unfuse_expert_stack`, `gguf_file::write` — all take `QStorage::data()`, a `Cow`. So: (1) a
+repacked storage reports dtype Q4K (sizes, `lent_output_head`'s dtype compare and `joined` unchanged) and its `data()`
+hands back PLAIN Q4_K bytes (`Cow::Owned`), its `dequantize` un-interleaves — a reader nobody listed stays correct,
+only slower; (2) the repack runs where a tensor becomes a matmul weight and only on one this process solely owns
+(`Arc::strong_count == 1`), rows a multiple of 4, after the load's surgery — a token table or a tied head stays
+shared and plain (ik skips `token_embd` too); (3) every width runs the 4-row kernel, `matmul_t`, `matmul_t_f16` and
+`matmul_rows` (`matmul_many`, the processor's expert products) alike, with no one-row special case (ik's
+`process_min_r4_b32` has one) — each output's operations do not depend on how many activation rows share a pass, so
+one row and several stay bit-identical; (4) v1 repacks only in a process with no card: one with a card re-uploads
+processor weights for every prompt and would pay an un-interleave each time; (5) the Mac gets ik's NEON kernel over
+the same bytes (`iqk_gemm_kquants.cpp:3861`, `vdotq`), checked under the ARM kit (`testing_techniques.md`); (6) A/B
+`SWARMLLM_CPU_REPACK=0`. Q6_K (a Q4_K_M file's `attn_v`, half its `ffn_down`), Q2_K/Q3_K (the MoE Q2_K file) and
+Q8_0 (the drafters) follow the same storage once Q4_K holds. Verify with
 `prefill_bench` against ik in one sitting, and a reply checked against llama.cpp (`score_against_reference.py`), never
 byte-equality.
 
