@@ -1014,7 +1014,7 @@ new message behind a feature bit. Prior art: a BitTorrent client fetches the met
 ### Routing and placement
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
-`P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input built 12-06) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
+`P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
 
 The chain pass (`coverage::near_chain::plan_over`) stands aside with `Planned::OneRunsItWhole` when one machine
 whose memory ceiling covers the model — beside its processor — prices at or under every chain, that machine priced
@@ -1096,15 +1096,18 @@ holds 52 GB of its owner's own downloads against a 30 GB setting (the owner's ch
 fetched there automatically). The anchor holds nothing by design; the LAN Proxmox peer (ours) is full at its 44 GB
 setting. So a region chain still cannot form on this fleet, and the simulator (step 2) fed today's fleet would
 re-state step 1. The design waits for computers with room to join; nothing to build until then.
-**Phase 2's input BUILT 2026-12-06 (on main, not in a release yet): each node publishes its measured round-trip
+**Phase 2's input SHIPPED in v0.3.333 (2026-12-06): each node publishes its measured round-trip
 minima** (`NodeCapability::rtt_minima`, its 32 nearest connected peers, rounded up to 5 ms, none of a pool or LAN
 peer in private mode), and two other computers' distance is read from both ends' word at the larger
 (`SharedState::pair_min_rtt_ms` — a pair with one honest end never reads nearer than it measured). Security-reviewed
 2026-12-06; its two constraints on the Region pass (an absent pair is unknown, never far; every pair of a region is
 judged, never a chain) are in the plan § 5. Shown per peer in `/api/admin/peers` (`rtt_minima`, `both_ends_ms`), so once peers run it the
 simulator can be fed the fleet's MEASURED pairs in place of the assumed AU↔EU 290-300 / EU↔EU 15-25 ms. Evidence
-`docs/invariants/network.md` § "A network coordinate must be published rough", the last paragraph. Left: the Region
-pass itself, still gated on room.
+`docs/invariants/network.md` § "A network coordinate must be published rough", the last paragraph. **First fleet
+read, 2026-12-06 11:55Z** (six peers on .333, ~8 samples a pair, both ends agreeing within 5 ms): the four European
+computers (two IT, DE, BE) are **35-60 ms** apart — not the assumed 15-25; Australia↔Europe **285-380**, Thailand↔Europe
+200-375, Australia↔Thailand 130. Feed the simulator these, not the assumptions. Left: the Region pass itself, still
+gated on room.
 
 #### #506 — Each card holds one contiguous run of a model, staggered for redundancy; a placed run is never moved to rebalance
 `P1` · placement · **PARTIAL** — 2026-11-27 · built `coverage/card_ranges.rs`; residual below
@@ -9346,7 +9349,7 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
 ### Packaging, release and operations
 
 #### #538 — Linux has no download-and-double-click file: ship an AppImage that updates itself
-`P3` · packaging · **BUILT on main 2026-12-06 — not in a release yet; two field checks left** — 2026-12-02 (asked for on Discord) · history: the Windows launcher (`src/bin/launcher.rs`), the asset matrix (`update::asset_name_for`)
+`P3` · packaging · **SHIPPED in v0.3.333 (2026-12-06); one field check left — the first self-update** — 2026-12-02 (asked for on Discord) · history: the Windows launcher (`src/bin/launcher.rs`), the asset matrix (`update::asset_name_for`)
 
 **BUILT 2026-12-06.** `update::InstallTarget` is the one answer every update path reads (the swap, the asset, the
 staging file, the restart, the dashboard's Apply button): `$APPIMAGE` where `APPIMAGE` and `APPDIR` are both set and
@@ -9373,11 +9376,11 @@ pinned patchelf; libstdc++ stays the host's. (b) No permanent gate step (user, 2
 per-fix step) — the two checks below are run once, by hand. (c) `Terminal=true` applies only where the AppImage is
 integrated into the menu (AppImageLauncher, Gear Lever); a double-click in a file manager starts it with no window —
 the dashboard opens in the browser and stops it.
-**Left**: (1) the first release that ships it: download the CUDA AppImage, start it as a node, one reply; the README
-and the book's installation page get rows for both files in that release's bump commit (never name a file the newest
-release lacks). (2) The release after: an AppImage of N updates itself to N+1 — the log names `$APPIMAGE` as the file
+**(1) DONE at v0.3.333**: its draft's CUDA AppImage started as a node — the log names the `.AppImage`, one mount, a
+reply on the card — and the dashboard's Stop left no mount or helper behind (unmounted 11 s later on its own); the
+README and the book's installation page list both files (`7dab74a48`). **Left**: (2) the release after: an AppImage of N updates itself to N+1 — the log names `$APPIMAGE` as the file
 replaced, its hash is N+1's, and `/proc/mounts` shows ONE `.mount_swarml`.
-**(3) DONE 2026-12-06 on main, every build**: a second double-click while the node ran started a second node that
+**(3) DONE 2026-12-06, shipped in v0.3.333, every build**: a second double-click while the node ran started a second node that
 stopped at the database lock where nobody saw it. Now a start whose database is held asks the node on its port
 (`cli::node_running_on`: `/health` names this folder, links resolved, and proves the key kept there —
 `choose_access`'s proof) and, where it is this folder's node, opens that node's dashboard and exits 0
