@@ -714,6 +714,13 @@ measured). A worker decodes at the width it measured fastest (`cpu_pools::decode
 of this laptop's 8), so a node pays the best of each: 110 → 113 ms here. The same run: a 512-token prompt
 1.48-1.51× at 8 threads (39.1-39.8 → 57.9-59.1 tok/s) and 2 (14.2-14.5 → 21.2-21.5), an 8-row check 200-204 →
 141-149 ms at 8 threads.
+**The kernel alone does not show it, even under the node's conditions** (`~/swarmllm-ref/r4cold`, rig
+`n1206/cold_ab.sh`): a 7B's gate|up (2 × 18944 rows of 3584) joined from two parts as the loader joins them, six
+cold copies (458 MB a pass), one row, `k_quants::matmul` against `Repacked::matmul_t` — 0.993× at 2 threads, 0.987×
+at 4, 1.014× at 8 (42.7 GB/s plain). Both storages reach it through the same `cpu_fwd` → `matmul_t`, so what the node
+adds is around the call, not in it. Not yet separated: the node with gate and up apart
+(`SWARMLLM_MERGE_FFN_ON_PROCESSOR=0`, 8 threads) read the same +6% (110.7-111.0 → 117.4-117.6 ms), but nothing in
+the bench's output proved the switch fired — inconclusive until a count says so.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
