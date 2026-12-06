@@ -18,6 +18,7 @@ swarmllm-linux-x86_64
 swarmllm-linux-x86_64-baseline
 swarmllm-linux-x86_64-cuda
 swarmllm-macos-aarch64
+swarmllm-macos-x86_64
 swarmllm-windows-x86_64.exe
 swarmllm-windows-x86_64-baseline.exe
 swarmllm-windows-x86_64-gpu.exe

@@ -8,12 +8,13 @@ WINDOWS
   2. A black window with scrolling text opens. That window IS SwarmLLM:
      leave it open (minimising is fine). Closing it switches SwarmLLM off.
 
-MAC (Apple chip, M1 or newer)
+MAC (Apple chip: the macos-aarch64 download; Intel chip: macos-x86_64)
   1. Keep this folder in Documents or Downloads — not in Applications,
      where SwarmLLM cannot update itself.
   2. Double-click "swarmllm". The first time, macOS blocks it: open
-     System Settings > Privacy & Security, click "Open Anyway", then
-     double-click it again.
+     System Settings > Privacy & Security (System Preferences > Security
+     & Privacy on older Macs), click "Open Anyway", then double-click it
+     again.
   3. A Terminal window opens. That is SwarmLLM: leave it open.
 
 LINUX

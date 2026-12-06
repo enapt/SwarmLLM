@@ -168,6 +168,16 @@ jobs:
             cuda_linux: false
             cuda_windows: true
             vulkan: true
+          # Intel Macs (#557). Warmed for two reasons: the Intel image's few cores
+          # would otherwise build every release cold, behind the CUDA cell; and a
+          # push that touches release.yml builds it HERE first, so a change that
+          # breaks the Intel Mac build is seen on main, not on a release tag.
+          - name: macOS x86_64
+            rustflags: "-C target-cpu=x86-64-v3"
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            features: ""
+            cuda_linux: false
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -214,3 +224,26 @@ jobs:
         env:
           CUDA_COMPUTE_CAP: ${{ (matrix.cuda_linux || matrix.cuda_windows) && '80' || '' }}
           SWARMLLM_CUDA_MACHINE_CODE_ALSO: ${{ matrix.cuda_linux && '120' || '' }}
+      # release.yml's Mac start check, minus its version match (`main` names no
+      # version): the file is for the processor its asset says, and it starts.
+      # Also says, ahead of any release, whether this runner has AVX2 at all.
+      - name: The Mac binary starts on its own runner (#557)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=target/release/swarmllm
+          echo "runner: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), $(uname -m)"
+          file "$BIN"
+          case "${{ matrix.target }}" in
+            x86_64-*) want_arch=x86_64 ;;
+            aarch64-*) want_arch=arm64 ;;
+            *) echo "::error::no Mach-O architecture known for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          lipo -archs "$BIN" | grep -qx "$want_arch" \
+            || { echo "::error::$BIN is $(lipo -archs "$BIN"), but this cell is ${{ matrix.target }}"; exit 1; }
+          if [ "$want_arch" = x86_64 ] && ! sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -qw AVX2; then
+            echo "::warning::this runner has no AVX2, so the x86-64-v3 build was checked but not started"
+            exit 0
+          fi
+          "$BIN" --version

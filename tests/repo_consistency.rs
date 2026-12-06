@@ -1929,15 +1929,19 @@ fn every_asset_the_updater_can_request_is_published_by_the_release_workflow() {
         ("linux", "x86_64", "", false),
         ("linux", "x86_64", "-cuda", false),
         ("macos", "aarch64", "", false),
+        ("macos", "x86_64", "", false),
         ("windows", "x86_64", "", true),
         ("windows", "x86_64", "-gpu", true),
     ] {
         let ext = if windows { ".exe" } else { "" };
         let name = format!("swarmllm-{os}-{arch}{variant}{ext}");
-        // Only the plain x86-64 builds have a baseline sibling: a GPU build
-        // already requires far newer hardware, and macOS aarch64 has AVX2's
-        // equivalent in its baseline.
-        if arch == "x86_64" && variant.is_empty() {
+        // Only the plain x86-64 Linux and Windows builds have a baseline
+        // sibling: a GPU build already requires far newer hardware, macOS
+        // aarch64 has AVX2's equivalent in its baseline, and an Intel Mac
+        // without AVX2 predates 2013 — its updater asks for
+        // `swarmllm-macos-x86_64-baseline`, finds none and says "no download
+        // for this type of computer" (#557, release.yml's comment on the cell).
+        if arch == "x86_64" && variant.is_empty() && os != "macos" {
             wanted.insert(match name.rsplit_once('.') {
                 Some((stem, e)) => format!("{stem}-baseline.{e}"),
                 None => format!("{name}-baseline"),
@@ -4246,6 +4250,7 @@ fn an_asset_the_updater_can_ask_for_is_an_asset_we_sign() {
         ("linux", "x86_64", "", false),
         ("linux", "x86_64", "-cuda", false),
         ("macos", "aarch64", "", false),
+        ("macos", "x86_64", "", false),
         ("windows", "x86_64", "", true),
         ("windows", "x86_64", "-gpu", true),
     ] {

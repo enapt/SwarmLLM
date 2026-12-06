@@ -2751,6 +2751,9 @@ mod tests {
                 Bare,
                 "swarmllm-macos-aarch64",
             ),
+            // An Intel Mac (#557): before the release matrix built it, the name
+            // an Intel Mac's source build asked for and never found.
+            ("macos", "x86_64", "", false, Bare, "swarmllm-macos-x86_64"),
             (
                 "windows",
                 "x86_64",

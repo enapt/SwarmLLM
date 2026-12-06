@@ -211,6 +211,31 @@ jobs:
             bare_asset: swarmllm-macos-aarch64
             features: ""
 
+          # Intel Macs (#557). Without this cell an Intel Mac ran a build from
+          # source whose updater found no asset, so it could never update, and two
+          # releases behind is a lost connection (`SharedState::cut_off_for`): the
+          # first one in the swarm (2026-12-06) would have been disconnected by
+          # the next release. Built NATIVELY on GitHub's last Intel image, so the
+          # step after the build can start what it built — the only Intel Mac this
+          # project can test on. x86-64-v3 like every other x86 asset: candle's
+          # quantized processor kernels pick AVX2 at COMPILE time. No `-baseline`
+          # sibling: an Intel Mac without AVX2 predates 2013, and its updater says
+          # "no download for this type of computer" rather than install anything.
+          # Prior art: GitHub retired macos-13 (Intel) in Dec 2025 and keeps
+          # `macos-15-intel` until fall 2027 (changelog 2025-09-19); CPython moved
+          # Intel Macs to tier 2 and OpenJDK dropped its macOS x64 Actions build
+          # for the same reason. When this image goes: cross-compile on the Apple
+          # Silicon runner (`--target x86_64-apple-darwin`, no native start) or end
+          # the build.
+          - name: macOS x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: swarmllm
+            archive: swarmllm-macos-x86_64.tar.gz
+            bare_asset: swarmllm-macos-x86_64
+            features: ""
+            rustflags: "-C target-cpu=x86-64-v3"
+
           # Windows CPU: works on any Windows PC, no GPU drivers required.
           # Pinned to windows-2022 (not windows-latest) to avoid monthly image
           # MSVC toolchain churn breaking the build unexpectedly.
@@ -309,6 +334,39 @@ jobs:
         env:
           CUDA_COMPUTE_CAP: ${{ (matrix.cuda_linux || matrix.cuda_windows) && '80' || '' }}
           SWARMLLM_CUDA_MACHINE_CODE_ALSO: ${{ matrix.cuda_linux && '120' || '' }}
+
+      # A Mac binary is started on the runner that built it, before it is
+      # packaged (#557). Two checks no other step makes: the file is for the
+      # processor its asset name says (a runner label that came back with the
+      # other kind of Mac would publish an arm64 file as `-x86_64`), and it
+      # runs and names the version being released. A runner without AVX2 cannot
+      # run the x86-64-v3 file — that is said as a warning, not a failure, since
+      # the runner's processor is GitHub's choice, not the build's fault.
+      - name: The Mac binary starts on its own runner (#557)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/${{ matrix.binary }}"
+          echo "runner: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), $(uname -m)"
+          file "$BIN"
+          case "${{ matrix.target }}" in
+            x86_64-*) want_arch=x86_64 ;;
+            aarch64-*) want_arch=arm64 ;;
+            *) echo "::error::no Mach-O architecture known for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          lipo -archs "$BIN" | grep -qx "$want_arch" \
+            || { echo "::error::$BIN is $(lipo -archs "$BIN"), but this cell publishes it as ${{ matrix.target }}"; exit 1; }
+          if [ "$want_arch" = x86_64 ] && ! sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -qw AVX2; then
+            echo "::warning::this runner has no AVX2, so the x86-64-v3 build was checked but not started"
+            exit 0
+          fi
+          out=$("$BIN" --version)
+          echo "$out"
+          case "$out" in
+            *"${GITHUB_REF_NAME#v}"*) ;;
+            *) echo "::error::--version says '$out', but this run releases ${GITHUB_REF_NAME}"; exit 1 ;;
+          esac
 
       - name: Package archive (Linux/macOS)
         if: runner.os != 'Windows'
@@ -625,6 +683,10 @@ jobs:
             swarmllm-linux-x86_64.tar.gz
             swarmllm-linux-x86_64-cuda.tar.gz
             swarmllm-macos-aarch64.tar.gz
+            # An Intel Mac has no other download either, and a release without
+            # it leaves every Intel Mac where #557 found the first one: unable
+            # to update, and two releases later disconnected.
+            swarmllm-macos-x86_64.tar.gz
             swarmllm-windows-x86_64-cpu.zip
             swarmllm-windows-x86_64-gpu.zip
             # The baseline builds are the ONLY thing a pre-AVX2 processor can

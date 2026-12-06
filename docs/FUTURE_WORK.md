@@ -57,7 +57,8 @@ order the work goes in now.
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count; #547 closed
    2026-12-04), checked on processor computers and the Mac too.
 5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage), **#557**
-   (an Intel Mac build — BEFORE the next release, which otherwise disconnects the swarm's first Intel Mac).
+   (an Intel Mac build, BUILT on main — it must ship in the next release, which otherwise disconnects the swarm's
+   first Intel Mac).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
 14B TH↔AU flow; #510's step 0 since measured: 86-90% of the far's rows dead, 24 rows +24-29% over 8): the flow fits R = λ / (1 + m·λ·D) (λ levels a second, D
@@ -9350,7 +9351,7 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
 ### Packaging, release and operations
 
 #### #557 — An Intel Mac cannot update itself, so the next release disconnects it: publish a macOS x86-64 build
-`P1` · packaging · **OPEN — land it BEFORE the next release** — 2026-12-06 · seen: peer `765dcbaf` ("dada", VN) · history: #538 (the last asset added), #768 (an asset name older builds ask for), the M4 Mac nine releases behind (`update.rs` § `wants_baseline_asset`)
+`P1` · packaging · **BUILT on main 2026-12-06 — not in a release yet; it must ship in the next one; field check left** — 2026-12-06 · seen: peer `765dcbaf` ("dada", VN) · history: #538 (the last asset added), #768 (an asset name older builds ask for), the M4 Mac nine releases behind (`update.rs` § `wants_baseline_asset`)
 
 **Seen 2026-12-06.** A computer that joined at 04:05Z, a macOS Intel i9-9980HK (8 cores, no card used; the
 leaderboard's `os` = `macos`), stayed on v0.3.332 after v0.3.333 published at 10:49Z while every other computer
@@ -9372,6 +9373,15 @@ Cache warm's mirror of the matrix (`cache_warm_mirrors_the_release_matrix`), `("
 Mac without AVX2 predates 2013 and gets the same warning; the guard's comment says so), `sign_release`'s asset
 counts, and the README + the book's installation page in that release's bump commit (never name a file the newest
 release lacks). **Field check**: `765dcbaf` reports the new version within ~1 h of the publish.
+**BUILT 2026-12-06** as above: the `macOS x86_64` cell (release.yml) and its twin in Cache warm, which builds it on
+main whenever release.yml changes, so a broken Intel Mac build shows on main and not on a tag; both start the binary
+they built after checking it is the Mach-O architecture its asset names (`lipo -archs`), skipping only the start,
+with a warning, on a runner without AVX2 (GitHub does not say what processor `macos-15-intel` has — the first warm
+logs it). The publish job refuses a release without `swarmllm-macos-x86_64.tar.gz`; `release_signed_assets.txt`
+lists the bare binary; both repo_consistency asset guards and `asset_names_match_the_published_release_matrix` name
+it (`every_published_build_asks_for_its_own_asset` reads the new cell by itself); INSTALL.txt names both Mac
+downloads. **Left**: the README's and the book's Intel Mac rows ("not supported yet") in the bump commit of the
+release that first ships it; the draft's `Build macOS x86_64` log read before signing; the field check above.
 **Prior art**: GitHub retired its macOS 13 (Intel) runner image in December 2025 and named `macos-15-intel` the last
 x86-64 image, kept until fall 2027 ([changelog 2025-09-19](https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/));
 CPython moved Intel Macs to tier 2 for the same reason ([discuss.python.org](https://discuss.python.org/t/dropping-intel-mac-to-tier-2/102100/1))

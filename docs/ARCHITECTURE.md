@@ -3529,14 +3529,15 @@ A lightweight cross-subsystem event bus for real-time dashboard observability.
 
 ## Platform Targets
 
-What the release workflow builds (`.github/workflows/release.yml`), checked 2026-10-02:
+What the release workflow builds (`.github/workflows/release.yml`), checked 2026-12-06:
 
 | Platform | Priority | Release assets | GPU Support |
 |---|---|---|---|
-| Linux x86_64 | P0 | `-linux-x86_64` (+ `-baseline`), `-linux-x86_64-cuda` | CUDA, NVIDIA only (`--features cuda`: candle + llama.cpp). No ROCm build exists |
+| Linux x86_64 | P0 | `-linux-x86_64` (+ `-baseline`), `-linux-x86_64-cuda`, both also as `.AppImage` | CUDA, NVIDIA only (`--features cuda`: candle + llama.cpp). No ROCm build exists |
 | macOS aarch64 | P1 | `-macos-aarch64` | **None — inference runs on the processor.** No Metal backend is compiled (`docs/FUTURE_WORK.md` #1) |
+| macOS x86_64 | P2 | `-macos-x86_64` (x86-64-v3, no `-baseline`), built on `macos-15-intel`, GitHub's last Intel image (to fall 2027) | None — processor only (FUTURE_WORK #557) |
 | Windows x86_64 | P1 | `-windows-x86_64.exe` (+ `-baseline`), `-windows-x86_64-gpu.exe` | `--features windows-gpu`: Vulkan for llama.cpp's whole-file path (all vendors) + CUDA (candle, NVIDIA) for split inference |
-| macOS x86_64, Linux aarch64 | — | not built | build from source; CPU only |
+| Linux aarch64 | — | not built | build from source; CPU only |
 
 ### Windows GPU Distribution Strategy
 
