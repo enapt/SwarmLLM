@@ -56,7 +56,8 @@ order the work goes in now.
    (measured 12-02); it waits for a card that holds gpt-oss whole (a peer's, ≥ 16 GB).
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count; #547 closed
    2026-12-04), checked on processor computers and the Mac too.
-5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage).
+5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage), **#557**
+   (an Intel Mac build — BEFORE the next release, which otherwise disconnects the swarm's first Intel Mac).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
 14B TH↔AU flow; #510's step 0 since measured: 86-90% of the far's rows dead, 24 rows +24-29% over 8): the flow fits R = λ / (1 + m·λ·D) (λ levels a second, D
@@ -9347,6 +9348,36 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
    `load_ms` lines.
 
 ### Packaging, release and operations
+
+#### #557 — An Intel Mac cannot update itself, so the next release disconnects it: publish a macOS x86-64 build
+`P1` · packaging · **OPEN — land it BEFORE the next release** — 2026-12-06 · seen: peer `765dcbaf` ("dada", VN) · history: #538 (the last asset added), #768 (an asset name older builds ask for), the M4 Mac nine releases behind (`update.rs` § `wants_baseline_asset`)
+
+**Seen 2026-12-06.** A computer that joined at 04:05Z, a macOS Intel i9-9980HK (8 cores, no card used; the
+leaderboard's `os` = `macos`), stayed on v0.3.332 after v0.3.333 published at 10:49Z while every other computer
+moved within the hour. It holds 51 parts of 7 models — among them parts of Qwen's own Qwen3.6-35B-A3B upload, whose
+unheld parts fell from 12 to 6 the same day. Releases publish `swarmllm-macos-aarch64` only (the book's installation
+page: "Mac (Intel chip) — not supported yet, build from source (best-effort)"), so this node was built from source
+and its updater asks for `swarmllm-macos-x86_64`, finds none, keeps v0.3.332 and shows its owner the
+`no_build_for_this_computer` warning. `updates_itself` in a peer list is the SETTING (`[updates] mode`), not the
+ability, and why a node cannot update (`SelfUpdateBlocker`, a missing asset) never leaves it — so a peer list cannot
+tell this computer from one the release has not reached yet. **What makes it P1**: two releases behind is a lost
+connection (`SharedState::cut_off_for`, no exemption but pool devices and bootstrap peers), so the next release
+disconnects the swarm's first Intel Mac and the parts it holds.
+**Build**: a `macOS x86_64` cell in `.github/workflows/release.yml` on the native `macos-15-intel` runner, target
+`x86_64-apple-darwin`, `-C target-cpu=x86-64-v3` like the Linux and Windows builds, `bare_asset:
+swarmllm-macos-x86_64` + its `.tar.gz`; the cell runs the binary it built (`--version`, the lib tests if they fit
+the job's time) — the first and only Intel Mac this project can test on. Then: `release_signed_assets.txt`,
+Cache warm's mirror of the matrix (`cache_warm_mirrors_the_release_matrix`), `("macos", "x86_64")` in
+`every_asset_the_updater_can_request_is_published_by_the_release_workflow` — with NO `-baseline` sibling (an Intel
+Mac without AVX2 predates 2013 and gets the same warning; the guard's comment says so), `sign_release`'s asset
+counts, and the README + the book's installation page in that release's bump commit (never name a file the newest
+release lacks). **Field check**: `765dcbaf` reports the new version within ~1 h of the publish.
+**Prior art**: GitHub retired its macOS 13 (Intel) runner image in December 2025 and named `macos-15-intel` the last
+x86-64 image, kept until fall 2027 ([changelog 2025-09-19](https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/));
+CPython moved Intel Macs to tier 2 for the same reason ([discuss.python.org](https://discuss.python.org/t/dropping-intel-mac-to-tier-2/102100/1))
+and OpenJDK removed its macOS x64 Actions build ([JDK-8377375](https://bugs.openjdk.org/browse/JDK-8377375)). What
+we take: build natively while the runner exists; when it goes, cross-compile on the Apple Silicon runner
+(`--target x86_64-apple-darwin`) with no native test, or end the build — a decision for fall 2027, not now.
 
 #### #538 — Linux has no download-and-double-click file: ship an AppImage that updates itself
 `P3` · packaging · **SHIPPED in v0.3.333 (2026-12-06); one field check left — the first self-update** — 2026-12-02 (asked for on Discord) · history: the Windows launcher (`src/bin/launcher.rs`), the asset matrix (`update::asset_name_for`)
