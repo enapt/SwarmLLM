@@ -416,12 +416,15 @@ impl Codebook {
             )));
         }
         let dtype = self.table.dtype();
-        let row_bytes = self.rank / dtype.block_size() * dtype.type_size();
-        let data = self.table.data().map_err(SwarmError::internal)?;
-        let bytes = &data[word * row_bytes..(word + 1) * row_bytes];
+        // The one row, in the file's layout (`QTensor::rows_bytes`): never the
+        // whole table copied out for one word (#559).
+        let bytes = self
+            .table
+            .rows_bytes(&[word])
+            .map_err(SwarmError::internal)?;
         let row = candle_core::quantized::QTensor::new(
             candle_core::quantized::QStorage::from_data(
-                std::borrow::Cow::Borrowed(bytes),
+                std::borrow::Cow::Owned(bytes),
                 &Device::Cpu,
                 dtype,
             )

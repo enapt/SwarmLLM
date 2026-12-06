@@ -42,11 +42,16 @@ pub async fn test_split_inference(
             "Keeping the routed experts of the first {cpu_moe_layers} card-held layers in RAM"
         );
     }
+    // As a model worker does: a load on the processor repacks its Q4_K weights
+    // four rows at a time (#559) — `SWARMLLM_CPU_REPACK=0` keeps the file's layout.
+    swarmllm::inference::split::repack_processor_weights_here();
     let mut model = SplitModel::load_from_gguf(&model_path, 0, 999, true, true, force_cpu)?;
     let total_layers = model.total_layers;
     println!(
-        "Model loaded: {} layers, hidden_dim={}",
-        total_layers, model.hidden_dim
+        "Model loaded: {} layers, hidden_dim={}, processor weights repacked: {}",
+        total_layers,
+        model.hidden_dim,
+        candle_core::quantized::repack::repacked_weights()
     );
 
     // Build chat prompt — use model's chat template if available, else fallback to ChatML

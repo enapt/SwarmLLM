@@ -73,11 +73,17 @@ A local reply whose request offered tools (an agent's turn, #522) holds `turn_ho
 
 → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks"
 
+## A processor Q4_K weight may be repacked (2026-12-06, #559)
+
+Its bytes leave only via `QStorage::data()` / `QTensor::rows_bytes`, never `as_ptr`; a few rows via `rows_bytes`. Opt-in: `split::repack_processor_weights_here`; A/B `SWARMLLM_CPU_REPACK=0`.
+
+→ `docs/invariants/inference.md` § "A processor Q4_K weight repacked"
+
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (2026-10-21, #325)
 
 Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)` says where fewer). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `SWARMLLM_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` proves it fired. Few rows of large k-quant weights go to `mul_mat_via_rows_tc` first (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); never add 12.x.
 
-→ `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ", § "A few rows: the line per type and size, inside a capture too", § "2-8 rows of a Q8_0 weight: one tensor-core kernel", § "4-24 rows of a large Q4_K weight", § "Q5_K on the same kernel", § "Q6_K: aligned windows over 210-byte blocks", § "17-24 rows: two stages, the next issued early"
+→ `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ" and its subsections
 
 ## A prompt pass on the card multiplies quantized weights on the tensor cores (2026-09-29)
 
@@ -95,7 +101,7 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 `inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps a graph per topology, for every shape (`cuda::GroupGraphs`; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`, `SWARMLLM_GRAPH_EXECS=per-shape`). A memory refusal sheds (`after_running_out`; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`).
 
-→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", § "A graph pays only when it is updated", § "A layer group keeps a graph per topology" and § "A rest is weighed on the card's timeline, and a step's ids are one type", § "Qwen 3.5's decode steps are captured too", § "A mixture-of-experts layer stacked on the card is captured too"
+→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", "A graph pays only when it is updated", "A layer group keeps a graph per topology", "A rest is weighed on the card's timeline", "Qwen 3.5's decode steps are captured too", "A mixture-of-experts layer stacked on the card is captured too"
 
 ## A head width reaches the card only after the flash kernel is checked at it
 

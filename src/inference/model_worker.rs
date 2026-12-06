@@ -197,6 +197,9 @@ pub async fn run_worker(
     } = options;
     set_worker_force_cpu(gpu_layers);
     set_worker_cpu_moe_layers(cpu_moe_layers);
+    // A model this worker loads on the processor has its Q4_K weights repacked
+    // four rows at a time (#559); a load on a card turns it off (`load_device`).
+    crate::inference::split::repack_processor_weights_here();
     crate::inference::split::PROMPT_CHUNK_TOKENS.store(
         prefill_chunk_tokens as usize,
         std::sync::atomic::Ordering::Relaxed,

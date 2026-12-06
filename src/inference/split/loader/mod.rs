@@ -1123,8 +1123,13 @@ fn suppressed_logits_row(
 /// And where the worker's one allocation probe runs (`cuda_pool::probe_once`),
 /// before the model's weights take the memory — so every worker that uses the
 /// card measures the host's allocation path once (#762).
+///
+/// And where a process that holds no card turns on the repacked processor
+/// weights (#559, [`repack_processor_weights_here`]): a load on the processor
+/// repacks, a load on a card turns it off.
 pub(super) fn load_device(force_cpu: bool) -> Device {
     if force_cpu {
+        processor_repack(true);
         return Device::Cpu;
     }
     // A load borrowing a card-held head runs where the head lives — the
@@ -1133,13 +1138,48 @@ pub(super) fn load_device(force_cpu: bool) -> Device {
     if let Some(device) =
         super::device_of_the_lent_head().or_else(super::sibling_drafter::card_a_sibling_joins)
     {
+        processor_repack(device.is_cpu());
         return device;
     }
     let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
+    processor_repack(device.is_cpu());
     crate::inference::cuda_pool::keep_freed_memory(&device);
     crate::inference::cuda_pool::give_caches_their_own_pool(&device);
     crate::inference::cuda_pool::probe_once(&device);
     device
+}
+
+/// Set by a process that may repack its processor weights (#559): the model
+/// worker and `examples/prefill_bench`. Never by the test suite — the switch is
+/// process-wide, and a test beside it expecting plain weights would see
+/// whichever another test left.
+static MAY_REPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process's processor Q4_K weights may be repacked four rows at a time
+/// (FUTURE_WORK #559: 0.64-0.76× the time for 2-512 activation rows, level for
+/// one) — from its next load on the processor. `SWARMLLM_CPU_REPACK=0` is the
+/// A/B: the plain layout, as before.
+pub fn repack_processor_weights_here() {
+    MAY_REPACK.store(
+        std::env::var("SWARMLLM_CPU_REPACK").as_deref() != Ok("0"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// On for a load on the processor in a process that opted in, off for a load on
+/// a card: a process holding a card copies processor-held weights to it for
+/// every prompt (`layers::weight_on`, `QTensor::stack_some`), and each copy of a
+/// repacked one would pay an un-interleave (`repack::RepackedQ4K::bytes`).
+fn processor_repack(no_card: bool) {
+    let on = no_card && MAY_REPACK.load(std::sync::atomic::Ordering::Relaxed);
+    let was = candle_core::quantized::repack::cpu_repack();
+    candle_core::quantized::repack::set_cpu_repack(on);
+    if candle_core::quantized::repack::cpu_repack() && !was {
+        tracing::info!(
+            "Processor Q4_K weights are repacked four rows at a time on this machine \
+             (SWARMLLM_CPU_REPACK=0 keeps the file's layout)"
+        );
+    }
 }
 
 /// The card's free memory as a load on `device` reads it: what `nvidia-smi`

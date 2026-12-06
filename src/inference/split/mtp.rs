@@ -440,7 +440,11 @@ pub(crate) enum HeadRows<'a> {
 
 /// A copy of `rows` of `output` (quantized, `[vocab, hidden]`) as a head of
 /// its own, on the device `output` is on. Each row is the same bytes, so it
-/// scores its word exactly as the whole head does.
+/// scores its word exactly as the whole head does — with one exception: on a
+/// processor that repacks Q4_K weights four rows at a time (#559), a Q4_K head
+/// and a copy of a row count that is not a multiple of four run different
+/// kernels and may differ in the last bits. Only guesses read these copies;
+/// the target's own head checks every guess.
 pub(crate) fn head_rows(output: &QMatMul, rows: HeadRows<'_>) -> Result<QMatMul, SwarmError> {
     let fail = |what: String| SwarmError::Internal(format!("draft words: {what}"));
     let q = output
@@ -449,31 +453,23 @@ pub(crate) fn head_rows(output: &QMatMul, rows: HeadRows<'_>) -> Result<QMatMul,
     let (vocab, row_bytes) =
         rows_and_row_bytes(q).ok_or_else(|| fail(format!("an output head of {:?}", q.shape())))?;
     let cols = q.shape().dims()[1];
-    let data = q.data().map_err(|e| fail(e.to_string()))?;
-    let (n, bytes): (usize, Cow<'_, [u8]>) = match rows {
-        HeadRows::First(n) => (
-            n,
-            Cow::Borrowed(
-                data.get(..n * row_bytes)
-                    .ok_or_else(|| fail(format!("{n} rows of {vocab}")))?,
-            ),
-        ),
-        HeadRows::Of(ids) => {
-            let mut v = Vec::with_capacity(ids.len() * row_bytes);
-            for &id in ids {
-                let at = id as usize * row_bytes;
-                v.extend_from_slice(
-                    data.get(at..at + row_bytes)
-                        .ok_or_else(|| fail(format!("word {id} of {vocab}")))?,
-                );
-            }
-            (ids.len(), Cow::Owned(v))
-        }
+    // Row by row in the file's layout (`QTensor::rows_bytes`): a processor head
+    // repacked four rows at a time (#559) is never copied out whole for a few words.
+    let picked: Vec<usize> = match rows {
+        HeadRows::First(n) if n > vocab => return Err(fail(format!("{n} rows of {vocab}"))),
+        HeadRows::First(n) => (0..n).collect(),
+        HeadRows::Of(ids) => match ids.iter().find(|&&id| id as usize >= vocab) {
+            Some(id) => return Err(fail(format!("word {id} of {vocab}"))),
+            None => ids.iter().map(|&id| id as usize).collect(),
+        },
     };
+    let n = picked.len();
     if n == 0 {
         return Err(fail("no rows".into()));
     }
-    QStorage::from_data(bytes, &q.device(), q.dtype())
+    let bytes = q.rows_bytes(&picked).map_err(|e| fail(e.to_string()))?;
+    debug_assert_eq!(bytes.len(), n * row_bytes);
+    QStorage::from_data(Cow::Owned(bytes), &q.device(), q.dtype())
         .and_then(|storage| QTensor::new(storage, (n, cols)))
         .and_then(QMatMul::from_qtensor)
         .map_err(|e| fail(e.to_string()))

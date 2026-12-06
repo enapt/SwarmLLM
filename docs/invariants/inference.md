@@ -666,6 +666,60 @@ function. No scalar `f16::to_f32` inside a loop that carries a vector accumulato
 conversion's input in a general register (`scale_product`). The K-quant kernels still convert
 their scales with `to_f32` (once per 256 values, so a stall costs less) — unmeasured.
 
+## A processor Q4_K weight repacked four rows to a block (2026-12-06, FUTURE_WORK #559)
+
+`vendor/candle/candle-core/src/quantized/repack.rs`. Where a process opted in (`split::repack_processor_weights_here`:
+the model worker, `test-split`, `prefill_bench` — never the test suite) and loads on the processor with no card,
+`QMatMul::from_arc` turns a 2-D Q4_K weight it solely owns (`Arc::try_unwrap`), rows a multiple of 4, into
+`RepackedQ4K`: ik_llama.cpp's `block_q4_k_r4` (d6960b3, `ggml-common.h:391`) — four rows' d and dmin, their 6-bit
+scales split low/high, their nibbles interleaved 4 bytes at a time per 32-weight group — multiplied with ik's kernel
+(`iqk_gemm_kquants.cpp:1496-1561` on AVX2, `:3861` on NEON with lane-indexed `SDOT`): 4 weight rows × 1-8 activation
+rows a pass, the scales applied with one `madd` per four `maddubs` where ours spends one per one. The multiply ports,
+not the bytes: a dense model's one-row decode reads the same bytes either way (#137 refuted a repack for that, 10-14).
+
+**What a change must keep:**
+- **Every width runs the same kernel**, with no one-row special case (ik's `nrc_y == 1` path folds the mins
+  differently). Each output's operations do not depend on how many activation rows share a pass, so one row and
+  several stay bit-identical (`a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`, 24 and
+  28 rows, m 1-130; red with a one-row special case, a nibble swap or a wrong shuffle planted). Against the file's
+  layout the results move in the last bits (3-7e-7 of the largest output): replies are judged against llama.cpp,
+  never byte-equality.
+- **Bytes leave in the file's layout.** `QStorage::data()` (`QuantizedType::bytes`) and `QTensor::rows_bytes`
+  un-interleave; `as_ptr` is the interleaved storage and nothing outside `repack.rs` may read it as Q4_K. A reader of
+  a few rows takes `rows_bytes` (`gather_rows`, `mtp::head_rows`, the block drafter's row, `qwen35::rows_in_order`):
+  `data()` copies the whole weight out. `rows_joined` joins repacked parts group by group (`RepackedQ4K::joined`).
+- **Processor-only processes.** `load_device` turns candle's switch off for a load on a card: a card/processor split
+  re-uploads processor weights for every prompt (`layers::weight_on`), which would pay an un-interleave each time.
+- A tied output head shares the token table's `Arc` and stays plain (ik skips `token_embd` too).
+
+**Measured** (`~/swarmllm-gate/n1206/r4_ab*.sh`: `prefill_bench` at 4 threads on a Ryzen 7 5800H, A/B in one binary
+with `SWARMLLM_CPU_REPACK=0`, ABBA, live node stopped, 0 driver events; run 4 is this code). Qwen2.5-Coder-7B Q4_K_M:
+a 512-token prompt 24.7-24.8 → 33.1-33.7 tok/s; a check of 2 / 4 / 8 rows 117-120 / 164-172 / 308-321 → 112-114 /
+129-130 / 234-241 ms; one decoded row 107-110 → 111-113 ms; load 3.0-3.5 → 3.8 s. Qwen2.5-3B Q4_K_M: 56.9-57.1 →
+80.2-81.2 tok/s; 55-57 / 79 / 140-146 → 52 / 62 / 99-102 ms; one row 48-52 → 49-53 ms. A fixed 16-token forward picks
+the same token in both layouts (`SWARM_BENCH_FINGERPRINT`); `repack::repacked_weights()` counts what fired (168 / 216).
+
+**One decoded row is 1.5-4% slower at the memory wall — the layout's cost, NOT closed.** Fixed 128-output tasks gave
+3-5%, rayon's 128-512 (as `k_quants::matmul` splits m == 1) 2-4%, two groups a pass (two weight streams a core) 7-9%,
+reverted. `SWARMLLM_PROFILE` put all of it in the widest weight (gate|up), every other stage level. The kernel
+microbench put one row level or faster on a matrix it streams again and again (`~/swarmllm-ref/r4bench`: 0.97 on
+38 MB), so it is the node's long stream, cause undetermined. ik_llama.cpp sends one row through its own
+`nrc_y == 1` path, which is not bit-identical — refused here.
+
+**Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
+their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
+concatenated, never un-interleaved and repacked again (`QMatMul::joined` joins gate|up after both were repacked).
+
+**Replies** (`~/swarmllm-gate/n1206/r4_reply.sh`: `test-split --gpu-layers 0`, greedy, 160 tokens, a code and a prose
+prompt, scored by `examples/score_against_reference.py`): Qwen2.5-Coder-7B and Llama-3.2-3B, both Q4_K_M — the repacked
+replies 155-160 of 160 tokens at llama.cpp's rank 1, worst rank 2, largest gap 0.083; the file's layout 155-160, worst
+rank 3, gap 0.116. Every pair parted at a near-tie (gaps 0.004-0.07), as two arithmetics do.
+
+**ARM**: measured on x86 only. The NEON kernel (`repack::neon::dot`, `SDOT` by lane as `asm!` for the reason
+`neon::vdotq_s32` is) passes the same tests as an aarch64 musl binary with `dotprod` under QEMU `max` and `cortex-a76`
+(`~/swarmllm-ref/armtest-r4`), red with one lane index planted; a Mac peer's served speed after the release is its
+measurement.
+
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 
 **The rule**: every rayon pool in the binary runs on `vendor/rayon-core` (1.13.0 + one patch,

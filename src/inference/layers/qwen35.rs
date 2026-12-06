@@ -345,18 +345,11 @@ fn rows_in_order(t: &QTensor, rows: &[usize], device: &Device) -> CandleResult<Q
     if !cols.is_multiple_of(dtype.block_size()) {
         candle_core::bail!("a row of {cols} is not whole {dtype:?} blocks")
     }
-    let row_bytes = cols / dtype.block_size() * dtype.type_size();
-    let data = t.data()?;
-    if data.len() != n_rows * row_bytes {
-        candle_core::bail!("{} bytes are not {n_rows} rows of {row_bytes}", data.len())
+    if let Some(row) = rows.iter().find(|&&row| row >= n_rows) {
+        candle_core::bail!("row {row} of a {n_rows}-row matrix")
     }
-    let mut gathered = Vec::with_capacity(rows.len() * row_bytes);
-    for &row in rows {
-        if row >= n_rows {
-            candle_core::bail!("row {row} of a {n_rows}-row matrix")
-        }
-        gathered.extend_from_slice(&data[row * row_bytes..(row + 1) * row_bytes]);
-    }
+    // In the file's layout, whatever layout the processor keeps (#559).
+    let gathered = t.rows_bytes(rows)?;
     candle_core::quantized::ggml_file::qtensor_from_ggml(
         dtype,
         &gathered,

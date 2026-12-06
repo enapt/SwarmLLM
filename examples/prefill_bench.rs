@@ -137,6 +137,9 @@ fn main() -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
+    // As a model worker does: a load on the processor repacks its Q4_K weights
+    // four rows at a time (#559) — `SWARMLLM_CPU_REPACK=0` is the A/B.
+    swarmllm::inference::split::repack_processor_weights_here();
     let dir = std::env::var("SWARM_BENCH_MODEL").map_err(|_| {
         anyhow::anyhow!("set SWARM_BENCH_MODEL to a model directory holding every shard")
     })?;
@@ -254,10 +257,11 @@ fn main() -> anyhow::Result<()> {
         );
     }
     println!(
-        "loaded {} layers in {:.1}s, threads={}\n",
+        "loaded {} layers in {:.1}s, threads={}, repacked weights={}\n",
         model.total_layers,
         t.elapsed().as_secs_f64(),
-        rayon::current_num_threads()
+        rayon::current_num_threads(),
+        candle_core::quantized::repack::repacked_weights()
     );
     // A node's idle worker records every step shape on the card before a reply
     // needs it, and a reply leaves a shape's first graph to that recording

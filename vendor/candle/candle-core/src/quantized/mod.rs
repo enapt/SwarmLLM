@@ -29,6 +29,7 @@ mod cuda {
 
 #[cfg(target_feature = "neon")]
 pub mod neon;
+pub mod repack;
 #[cfg(target_feature = "simd128")]
 pub mod simd128;
 pub mod utils;
@@ -270,12 +271,8 @@ impl QStorage {
 
     fn data(&self) -> Result<Cow<'_, [u8]>> {
         match self {
-            QStorage::Cpu(storage) => {
-                let data_ptr = storage.as_ptr();
-                let size_in_bytes = storage.storage_size_in_bytes();
-                let data = unsafe { std::slice::from_raw_parts(data_ptr, size_in_bytes) };
-                Ok(Cow::from(data))
-            }
+            // The file's layout, whatever this storage keeps (#559).
+            QStorage::Cpu(storage) => Ok(storage.bytes()),
             QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
             QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
         }
@@ -493,6 +490,31 @@ pub trait QuantizedType: Send + Sync {
         first: usize,
         dst: &mut [f32],
     ) -> Result<()>;
+    /// SwarmLLM patch (#559): the weight's bytes in the FILE's layout — every raw-byte
+    /// reader (`QStorage::data`) gets these. A plain weight lends its own; a repacked one
+    /// (`repack::RepackedQ4K`) hands back a plain copy.
+    fn bytes(&self) -> Cow<'_, [u8]> {
+        // SAFETY: `as_ptr` and `storage_size_in_bytes` describe this storage's own blocks.
+        Cow::Borrowed(unsafe { std::slice::from_raw_parts(self.as_ptr(), self.storage_size_in_bytes()) })
+    }
+    /// SwarmLLM patch (#559): rows `rows` (each `row_bytes` long in the file's layout), in
+    /// that order, as file-layout bytes — without copying the whole weight.
+    fn rows_bytes(&self, row_bytes: usize, rows: &mut dyn Iterator<Item = usize>) -> Result<Vec<u8>> {
+        let all = self.bytes();
+        let mut out = Vec::new();
+        for row in rows {
+            let Some(r) = all.get(row * row_bytes..(row + 1) * row_bytes) else {
+                crate::bail!("rows_bytes: row {row} of {} bytes", all.len())
+            };
+            out.extend_from_slice(r);
+        }
+        Ok(out)
+    }
+    /// SwarmLLM patch (#559): this storage as a repacked Q4_K weight, where it is one —
+    /// laid out other than the file's.
+    fn as_repacked(&self) -> Option<&repack::RepackedQ4K> {
+        None
+    }
 }
 
 /// SwarmLLM patch: a type-erased buffer of quantized activation rows (a
@@ -1004,6 +1026,28 @@ impl QTensor {
         self.storage.data()
     }
 
+    /// SwarmLLM patch (#559): rows `rows` of a 2-D quantized tensor, in that order, as the
+    /// file's layout — on the processor without copying the whole tensor out of a repacked
+    /// layout; elsewhere sliced from [`Self::data`].
+    pub fn rows_bytes(&self, rows: &[usize]) -> Result<Vec<u8>> {
+        let (n, cols) = self.shape.dims2()?;
+        let block = self.dtype().block_size();
+        if block == 0 || !cols.is_multiple_of(block) {
+            crate::bail!("rows_bytes: rows of {cols} are not whole {block}-element blocks")
+        }
+        if let Some(r) = rows.iter().find(|&&r| r >= n) {
+            crate::bail!("rows_bytes: row {r} of {n}")
+        }
+        let row_bytes = cols / block * self.dtype().type_size();
+        match &self.storage {
+            QStorage::Cpu(s) => s.rows_bytes(row_bytes, &mut rows.iter().copied()),
+            _ => {
+                let all = self.data()?;
+                Ok(rows.iter().flat_map(|&r| all[r * row_bytes..(r + 1) * row_bytes].to_vec()).collect())
+            }
+        }
+    }
+
     /// SwarmLLM patch: a `[slots, rows, cols]` stack on `device` holding only
     /// the `[rows, cols]` tensors `parts` names, each at its slot — every part
     /// of one type and shape. The other slots are zero and must never be read:
@@ -1087,6 +1131,18 @@ impl QTensor {
                     .collect::<Result<Vec<_>>>()?;
                 QStorage::Cuda(cuda::QCudaStorage::rows_joined(&cards)?)
             }
+            // Repacked parts (#559) join group by group — each part's rows are whole groups
+            // of four — never copied out of their layout and repacked again.
+            Device::Cpu if parts.iter().all(|p| matches!(&p.storage, QStorage::Cpu(s) if s.as_repacked().is_some())) => {
+                let repacked: Vec<&repack::RepackedQ4K> = parts
+                    .iter()
+                    .filter_map(|p| match &p.storage {
+                        QStorage::Cpu(s) => s.as_repacked(),
+                        _ => None,
+                    })
+                    .collect();
+                QStorage::Cpu(Box::new(repack::RepackedQ4K::joined(&repacked)?))
+            }
             Device::Cpu => {
                 let mut joined = Vec::with_capacity(parts.iter().map(|p| p.storage_size_in_bytes()).sum());
                 for p in parts {
@@ -1144,19 +1200,13 @@ impl QTensor {
             }
             #[cfg(not(feature = "cuda"))]
             QStorage::Cuda(_) => crate::bail!("gather_rows: not compiled with CUDA support"),
-            QStorage::Cpu(_) => {
-                // Zero-copy on CPU, so the rows can simply be sliced out.
-                let bytes = self.data()?;
+            QStorage::Cpu(s) => {
+                // Row by row out of the storage, in the file's layout (#559).
                 let ids: Vec<u32> = ids.flatten_all()?.to_vec1()?;
-                let mut gathered = Vec::with_capacity(n_ids * row_bytes);
-                for &id in &ids {
-                    let id = id as usize;
-                    if id >= vocab {
-                        crate::bail!("gather_rows: id {id} out of range for vocabulary {vocab}")
-                    }
-                    let start = id * row_bytes;
-                    gathered.extend_from_slice(&bytes[start..start + row_bytes]);
+                if let Some(id) = ids.iter().find(|&&id| id as usize >= vocab) {
+                    crate::bail!("gather_rows: id {id} out of range for vocabulary {vocab}")
                 }
+                let gathered = s.rows_bytes(row_bytes, &mut ids.iter().map(|&id| id as usize))?;
                 let storage =
                     QStorage::from_data(Cow::Owned(gathered), &Device::Cpu, self.dtype())?;
                 QTensor::new(storage, (n_ids, hidden))
@@ -1234,6 +1284,9 @@ thread_local! {
 
 impl QMatMul {
     pub fn from_arc(qtensor: std::sync::Arc<QTensor>) -> Result<Self> {
+        // A processor Q4_K weight this process solely owns, repacked four rows at a time where
+        // it asked for that (#559, `repack::set_cpu_repack`).
+        let qtensor = repack::for_products(qtensor);
         let dequantize = match qtensor.dtype() {
             GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16 => true,
             _ => DEQUANTIZE_ALL.with(|b| *b),
