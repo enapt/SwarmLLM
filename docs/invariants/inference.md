@@ -666,7 +666,7 @@ function. No scalar `f16::to_f32` inside a loop that carries a vector accumulato
 conversion's input in a general register (`scale_product`). The K-quant kernels still convert
 their scales with `to_f32` (once per 256 values, so a stall costs less) — unmeasured.
 
-## A processor Q4_K weight repacked four rows to a block (2026-12-06, FUTURE_WORK #559)
+## A processor Q4_K or Q6_K weight repacked four rows to a block (2026-12-06, FUTURE_WORK #559)
 
 `vendor/candle/candle-core/src/quantized/repack.rs`. Where a process opted in (`split::repack_processor_weights_here`:
 the model worker, `test-split`, `prefill_bench` — never the test suite) and loads on the processor with no card,
@@ -719,6 +719,30 @@ rank 3, gap 0.116. Every pair parted at a near-tie (gaps 0.004-0.07), as two ari
 `neon::vdotq_s32` is) passes the same tests as an aarch64 musl binary with `dotprod` under QEMU `max` and `cortex-a76`
 (`~/swarmllm-ref/armtest-r4`), red with one lane index planted; a Mac peer's served speed after the release is its
 measurement.
+
+**Q6_K, the same night (residual 2).** A Q4_K_M file keeps its output head, and `attn_v` and `ffn_down` in about a
+third of its layers, in Q6_K; those ran the plain kernel beside repacked Q4_K. `Repacked<K: Kind>` now holds either:
+ik's `block_q6_k_r4` (`ggml-common.h:433`: four rows' d, their 8-bit scales two per 32-weight group, the low nibbles
+and the top 2 bits of each quant interleaved as Q4_K's are), `repack_q6_k` (`iqk_quantize.cpp:7406`) and
+`mul_mat_q6_k_r4_q8_k` (`iqk_gemm_kquants.cpp:1638` non-VNNI, `:4008` ARM). The AVX2 kernel takes the quants as
+0..63 and takes the 32 they are offset by off through the activation's own sums per 16 (`bsums`, a `madd` per pair
+of groups); the ARM one subtracts it from the quants and sums in integers to the end of the block. Both apply the
+activation's scale the many-rows way at every width (ik's `nrc_y == 1` multiplies it into the row scales first), so
+one row and several stay bit-identical. Tests: the same three as Q4_K's, each run for both kinds, plus blocks of
+random bytes (every scale of either sign, every quant 0..63); red with the pair-of-groups shuffle wrong or two
+high-bit fields swapped in the pack; the NEON kernel passes them under QEMU `max` and `cortex-a76`
+(`~/swarmllm-ref/armtest-q6`), red with one `SDOT` lane planted. `SWARMLLM_CPU_REPACK=q4k` leaves Q6_K plain — the A/B.
+Measured (`~/swarmllm-gate/n1206/q6_ab.sh`, as above, A = `q4k`, B = both, ABBA): Qwen2.5-Coder-7B Q4_K_M (29 Q6_K
+weights) a 512-token prompt 33.1-34.8 → 36.7-37.2 tok/s, a check of 8 / 4 / 2 rows 239-243 / 131-133 / 114-116 →
+208-213 / 122-129 / 109-112 ms; Qwen2.5-3B Q4_K_M (37) 77.9-81.4 → 88.5-89.3 tok/s, 101-107 / 60.2-60.3 / 52-54 →
+95.1-95.5 / 57.3-58.0 / 53-54 ms; one row and decode level in both. The fingerprint picks the same token.
+Both kinds against the file's layout in the same binary (`r4_ab.sh`, `RUN=q6_full`): 7B prompt 24.7-25.6 → 36.9-37.4
+tok/s (1.44-1.51×), checks of 8 / 4 / 2 rows 316-318 / 164-171 / 120-121 → 215-216 / 129-134 / 114 ms, one decoded
+token 109.2-109.4 → 112.9-113.6 ms (+3-4%), load 2.8-3.2 → 3.8-3.9 s; 3B 54.5-56.9 → 89.0-89.1 tok/s (1.56-1.63×),
+136-137 / 75-77 / 55-56 → 93-96 / 58-60 / 51-53 ms, 50.8-51.1 → 51.4-51.8 ms (+1-2%), load 1.2-1.3 → 1.7-1.8 s.
+Replies (`n1206/q6_reply.sh`, as `r4_reply.sh` with `q4k` against both kinds, scored `q6_reply/score.out`): with Q6_K
+repacked too, 156-159 of 160 tokens at llama.cpp's rank 1, worst rank 2, largest gap 0.189 (a prose token); Q4_K alone
+155-160, gap 0.083; the 7B's code reply the same text in both.
 
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 

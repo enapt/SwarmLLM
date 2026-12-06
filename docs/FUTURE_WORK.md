@@ -43,8 +43,8 @@ mixture-of-experts model on a ring of them (`docs/plans/processor_moe_ring.md`):
 a 30B-A3B over 3-4 processors 10 ms apart; kill tests 1 and 2 passed the same night. It goes beside #540, whose region
 pass is what places such a ring. The same measurement found the next model-independent processor lever, **#559**:
 ik_llama.cpp's repacked kernels read prompts ~35 % faster than ours on this laptop, dense and mixture-of-experts alike.
-Its Q4_K half was built the same night (prompts 1.34-1.43× on the processor, checks of 4-8 rows 21-30% cheaper; one
-decoded row 1.5-4% slower, open); Q6_K, Q2_K/Q3_K and Q8_0 follow.
+Its Q4_K and Q6_K halves were built the same night (a Q4_K_M file's prompts 1.44-1.63× on the processor, checks of
+4-8 rows 18-32% cheaper; one decoded row 1-4% slower, open); Q2_K/Q3_K and Q8_0 follow.
 
 **2026-12-03: the order after v0.3.326** (it shipped #530's pace choice — a recurrent split keeps whichever of the
 flow and the n-gram loop wrote faster on its route — and the far flow step's out-of-memory refusal, #428's gpt-oss
@@ -6826,15 +6826,18 @@ model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_ll
 processor kernel reference (#559).
 
 #### #559 — A processor reads prompts ~35 % slower than ik_llama.cpp, and decodes a mixture-of-experts model ~15 % slower
-`P2` · perf-local · **Q4_K BUILT 2026-12-06; Q6_K, Q2_K/Q3_K, Q8_0 and the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor Q4_K weight repacked"
+`P2` · perf-local · **Q4_K and Q6_K BUILT 2026-12-06; Q2_K/Q3_K, Q8_0 and the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor Q4_K or Q6_K weight repacked"
 
 **Built (Q4_K, AVX2 + NEON):** `quantized/repack.rs`, as designed below. A 512-token prompt on the processor reads
 1.34-1.43× faster (Qwen2.5-Coder-7B 24.7 → 33.4 tok/s, Qwen2.5-3B 57.0 → 80.7), a check of 4-8 rows costs 21-30% less,
-and a joined weight's load adds 0.3-0.8 s on a 7B. **Residual 1:** one decoded row is 1.5-4% slower at the memory wall,
+and a joined weight's load adds 0.3-0.8 s on a 7B. **With Q6_K too** (one A/B against the file's layout,
+`n1206/q6_full`): 7B 24.7-25.6 → 36.9-37.4 tok/s, 3B 54.5-56.9 → 89.0-89.1; checks of 4-8 rows 18-32% cheaper; one
+decoded row +3-4% (7B) / +1-2% (3B); load +0.6-1.1 s on the 7B. **Residual 1:** one decoded row is 1.5-4% slower at the memory wall,
 cause undetermined after three task shapes (the invariants section lists them) — the next lever to try is the one
-the plain path has that this does not, measured, not guessed. **Residual 2:** Q6_K (a Q4_K_M file's `attn_v`, half
-its `ffn_down`), Q2_K/Q3_K (the 30B-A3B Q2_K file's experts) and Q8_0 (the drafters) still run the plain kernels —
-each a storage beside `RepackedQ4K`, ik's `Q6_K_R4` / `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card
+the plain path has that this does not, measured, not guessed. **Residual 2:** Q6_K BUILT the same night (ik's
+`Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
+cheaper — the invariants section). Q2_K/Q3_K (the 30B-A3B Q2_K file's experts) and Q8_0 (the drafters) still run the
+plain kernels — each a third `Kind`, ik's `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
 

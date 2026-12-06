@@ -492,7 +492,7 @@ pub trait QuantizedType: Send + Sync {
     ) -> Result<()>;
     /// SwarmLLM patch (#559): the weight's bytes in the FILE's layout — every raw-byte
     /// reader (`QStorage::data`) gets these. A plain weight lends its own; a repacked one
-    /// (`repack::RepackedQ4K`) hands back a plain copy.
+    /// (`repack::Repacked`) hands back a plain copy.
     fn bytes(&self) -> Cow<'_, [u8]> {
         // SAFETY: `as_ptr` and `storage_size_in_bytes` describe this storage's own blocks.
         Cow::Borrowed(unsafe { std::slice::from_raw_parts(self.as_ptr(), self.storage_size_in_bytes()) })
@@ -510,9 +510,9 @@ pub trait QuantizedType: Send + Sync {
         }
         Ok(out)
     }
-    /// SwarmLLM patch (#559): this storage as a repacked Q4_K weight, where it is one —
-    /// laid out other than the file's.
-    fn as_repacked(&self) -> Option<&repack::RepackedQ4K> {
+    /// SwarmLLM patch (#559): this storage as a repacked Q4_K or Q6_K weight, where it is
+    /// one — laid out other than the file's.
+    fn as_repacked(&self) -> Option<repack::RepackedRef<'_>> {
         None
     }
 }
@@ -1131,24 +1131,27 @@ impl QTensor {
                     .collect::<Result<Vec<_>>>()?;
                 QStorage::Cuda(cuda::QCudaStorage::rows_joined(&cards)?)
             }
-            // Repacked parts (#559) join group by group — each part's rows are whole groups
-            // of four — never copied out of their layout and repacked again.
-            Device::Cpu if parts.iter().all(|p| matches!(&p.storage, QStorage::Cpu(s) if s.as_repacked().is_some())) => {
-                let repacked: Vec<&repack::RepackedQ4K> = parts
+            Device::Cpu => {
+                let cpu: Vec<&dyn QuantizedType> = parts
                     .iter()
                     .filter_map(|p| match &p.storage {
-                        QStorage::Cpu(s) => s.as_repacked(),
+                        QStorage::Cpu(s) => Some(s.as_ref()),
                         _ => None,
                     })
                     .collect();
-                QStorage::Cpu(Box::new(repack::RepackedQ4K::joined(&repacked)?))
-            }
-            Device::Cpu => {
-                let mut joined = Vec::with_capacity(parts.iter().map(|p| p.storage_size_in_bytes()).sum());
-                for p in parts {
-                    joined.extend_from_slice(&p.data()?);
+                // Repacked parts of one kind (#559) join group by group — each part's rows
+                // are whole groups of four — never copied out of their layout and repacked
+                // again.
+                match (cpu.len() == parts.len()).then(|| repack::joined(&cpu)).flatten() {
+                    Some(joined) => QStorage::Cpu(joined?),
+                    None => {
+                        let mut joined = Vec::with_capacity(parts.iter().map(|p| p.storage_size_in_bytes()).sum());
+                        for p in parts {
+                            joined.extend_from_slice(&p.data()?);
+                        }
+                        QStorage::from_data(Cow::Owned(joined), &device, dtype)?
+                    }
                 }
-                QStorage::from_data(Cow::Owned(joined), &device, dtype)?
             }
             Device::Metal(_) => crate::bail!("rows_joined: not implemented on Metal"),
         };

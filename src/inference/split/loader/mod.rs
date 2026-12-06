@@ -1158,25 +1158,28 @@ static MAY_REPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// This process's processor Q4_K weights may be repacked four rows at a time
 /// (FUTURE_WORK #559: 0.64-0.76× the time for 2-512 activation rows, level for
 /// one) — from its next load on the processor. `SWARMLLM_CPU_REPACK=0` is the
-/// A/B: the plain layout, as before.
+/// A/B: the plain layout, as before; `=q4k` repacks Q4_K weights alone (the A/B
+/// of the Q6_K kernel).
 pub fn repack_processor_weights_here() {
+    let set = std::env::var("SWARMLLM_CPU_REPACK");
     MAY_REPACK.store(
-        std::env::var("SWARMLLM_CPU_REPACK").as_deref() != Ok("0"),
+        set.as_deref() != Ok("0"),
         std::sync::atomic::Ordering::Relaxed,
     );
+    candle_core::quantized::repack::set_cpu_repack_q6k(set.as_deref() != Ok("q4k"));
 }
 
 /// On for a load on the processor in a process that opted in, off for a load on
 /// a card: a process holding a card copies processor-held weights to it for
 /// every prompt (`layers::weight_on`, `QTensor::stack_some`), and each copy of a
-/// repacked one would pay an un-interleave (`repack::RepackedQ4K::bytes`).
+/// repacked one would pay an un-interleave (`repack::Repacked::bytes`).
 fn processor_repack(no_card: bool) {
     let on = no_card && MAY_REPACK.load(std::sync::atomic::Ordering::Relaxed);
     let was = candle_core::quantized::repack::cpu_repack();
     candle_core::quantized::repack::set_cpu_repack(on);
     if candle_core::quantized::repack::cpu_repack() && !was {
         tracing::info!(
-            "Processor Q4_K weights are repacked four rows at a time on this machine \
+            "Processor Q4_K and Q6_K weights are repacked four rows at a time on this machine \
              (SWARMLLM_CPU_REPACK=0 keeps the file's layout)"
         );
     }

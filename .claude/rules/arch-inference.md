@@ -73,11 +73,11 @@ A local reply whose request offered tools (an agent's turn, #522) holds `turn_ho
 
 → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks"
 
-## A processor Q4_K weight may be repacked (2026-12-06, #559)
+## A processor Q4_K or Q6_K weight may be repacked (#559)
 
-Its bytes leave only via `QStorage::data()` / `QTensor::rows_bytes`, never `as_ptr`; a few rows via `rows_bytes`. Opt-in: `split::repack_processor_weights_here`; A/B `SWARMLLM_CPU_REPACK=0`.
+Its bytes leave via `QStorage::data()` or, for a few rows, `QTensor::rows_bytes` — never `as_ptr`. Opt-in: `split::repack_processor_weights_here`; A/B `SWARMLLM_CPU_REPACK=0`.
 
-→ `docs/invariants/inference.md` § "A processor Q4_K weight repacked"
+→ `docs/invariants/inference.md` § "A processor Q4_K or Q6_K weight repacked"
 
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (2026-10-21, #325)
 

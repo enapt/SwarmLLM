@@ -257,11 +257,12 @@ fn main() -> anyhow::Result<()> {
         );
     }
     println!(
-        "loaded {} layers in {:.1}s, threads={}, repacked weights={}\n",
+        "loaded {} layers in {:.1}s, threads={}, repacked weights={} (Q6_K {})\n",
         model.total_layers,
         t.elapsed().as_secs_f64(),
         rayon::current_num_threads(),
-        candle_core::quantized::repack::repacked_weights()
+        candle_core::quantized::repack::repacked_weights(),
+        candle_core::quantized::repack::repacked_q6k_weights()
     );
     // A node's idle worker records every step shape on the card before a reply
     // needs it, and a reply leaves a shape's first graph to that recording
