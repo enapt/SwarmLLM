@@ -1752,6 +1752,17 @@ as two pieces every ~5 min, 512 + 5 = 517 parts (`Received shard announce from p
 `shards=5`), every piece whole models (`ShardAnnounce::into_pieces_of`); the receiver records every part additively
 and retracts only within a model a piece lists complete (`dispatch` ~1822-1870). So the Mac's OWN list names parts
 0-9 of those models: what it holds on disk beyond them is a question for its log alone.
+**Read 2026-12-06 03:5xZ (this node's `/api/admin/models`, every peer on .332):** the Mac holds EXACTLY parts
+0..min(n, 10) of ~50 models — every model of ≤ 10 parts whole, every larger one cut at 9. The exceptions are models
+other computers ASKED for: the 70B 0-55 + 76-78, gpt-oss-20b Q4_K_M whole (21), Gemma 4 26B-A4B `-ud-` whole (30),
+Qwen3-14B 0-12, Qwen3.8-27B 0-9 + the ends 30-31, `qwen-qwen3.6-35b-a3b` 15 parts to 19. Eleven models stay
+unrunnable (no other holder of 10+): all three Qwen3.6 35B-A3B uploads, Gemma 4 31B, Qwen3.6-27B, Gemma 4 26B-A4B (the
+non-`ud` upload), Coder-14B, gpt-oss-20b MXFP4, Gemma 4 E4B, Ornith 122B/397B. **Code searched for a 10 (Explore
+agent + by hand): none in a fetch path.** `VIRTUAL_SLOTS` (10) is a hashed ring (`scoring::download_ring`, slots
+scattered, no prefix), `near_chain::MOST_MACHINES` (10) caps machines; nothing in `git log -S` since 08-01. The ONE
+fetch anchored at part 0 is the owner's `all_shards` download (`admin_hf/shards.rs`: ascending, one part at a time,
+the list held only in its task — a restart into an update ends it, and nothing resumes it); a cut by time gives a
+prefix but not the same ten for fifty models. Still UNDETERMINED: the Mac's own log or disk decides it.
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
