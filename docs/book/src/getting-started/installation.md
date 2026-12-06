@@ -9,7 +9,7 @@ Download the right file for your system from the [GitHub Releases page](https://
 | **Windows** (NVIDIA graphics card) | `swarmllm-windows-x86_64-gpu.zip` |
 | **Windows** (AMD or Intel graphics, no graphics card, or not sure) | `swarmllm-windows-x86_64-cpu.zip` |
 | **Mac** (Apple chip — M1 or newer) | `swarmllm-macos-aarch64.tar.gz` (runs on the processor; no graphics acceleration yet) |
-| **Mac** (Intel chip) | Not supported yet — build from source (best-effort) |
+| **Mac** (Intel chip, 2013 or newer) | `swarmllm-macos-x86_64.tar.gz` (runs on the processor) |
 | **Linux** (most distros) | `swarmllm-linux-x86_64.AppImage` (or `swarmllm-linux-x86_64.tar.gz` for a terminal) |
 | **Linux** (NVIDIA GPU) | `swarmllm-linux-x86_64-cuda.AppImage` (or `swarmllm-linux-x86_64-cuda.tar.gz`) |
 | **Linux** (processor from before 2013) | `swarmllm-linux-x86_64-baseline.tar.gz` |
@@ -24,7 +24,7 @@ Download the right file for your system from the [GitHub Releases page](https://
 > permissions changes nothing. On Linux, `grep -c avx2 /proc/cpuinfo` printing
 > `0` means you want the baseline build.
 
-> **Not sure which Mac?** Apple menu > "About This Mac." If it says "Apple M1" (or M2/M3/etc.), use the Mac download. If it says "Intel," there is no download for your Mac yet.
+> **Not sure which Mac?** Apple menu > "About This Mac." If it says "Apple M1" (or M2/M3/etc.), use the Mac download. If it says "Intel," use `swarmllm-macos-x86_64.tar.gz` instead.
 
 > **Which NVIDIA cards get GPU acceleration?** RTX 30-series and newer (also
 > RTX 40, RTX 50, and the A/H data-centre cards). The RTX 20-series, GTX
@@ -52,7 +52,8 @@ command to catch a damaged or incomplete download:
 
 ```bash
 sha256sum -c swarmllm-linux-x86_64.sha256            # Linux
-shasum -a 256 -c swarmllm-macos-aarch64.sha256       # Mac
+shasum -a 256 -c swarmllm-macos-aarch64.sha256       # Mac (Apple chip)
+shasum -a 256 -c swarmllm-macos-x86_64.sha256        # Mac (Intel chip)
 ```
 
 Those `.sha256` files are also signed, and the built-in updater refuses an
@@ -87,7 +88,7 @@ folder of its own, so unpack it into one):
 
 ```bash
 mkdir -p ~/swarmllm
-tar xzf ~/Downloads/swarmllm-macos-aarch64.tar.gz -C ~/swarmllm
+tar xzf ~/Downloads/swarmllm-macos-aarch64.tar.gz -C ~/swarmllm   # an Intel Mac: swarmllm-macos-x86_64.tar.gz
 cd ~/swarmllm
 ./swarmllm run
 ```

@@ -36,7 +36,7 @@ An early (alpha) version that improves every week and updates itself. Splitting 
 | Windows (64-bit) | Yes | NVIDIA RTX 30-series or newer; AMD, Intel and older NVIDIA cards fall back to the processor automatically |
 | Linux (64-bit Intel/AMD) | Yes | NVIDIA RTX 30-series or newer; older cards fall back to the processor automatically |
 | Mac with an Apple chip (M1 or newer) | Yes | Processor only for now |
-| Mac with an Intel chip | No — build from source (best-effort) | Processor only |
+| Mac with an Intel chip (2013 or newer) | Yes | Processor only |
 | Linux on ARM | No — build from source (best-effort) | Processor only |
 
 All downloads are on the [Releases page](https://github.com/enapt/SwarmLLM/releases).

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.334-alpha] — 2026-12-07
+
+**Computers without a graphics card read prompts half again as fast.** A computer answering on its processor now
+reads a prompt 1.44-1.63× as fast (a 512-token prompt on a 4-thread laptop: Qwen2.5-Coder-7B 24.7-25.6 → 36.9-37.4
+tokens a second, Qwen2.5-3B 54.5-56.9 → 89.0-89.1), and checks 4-8 guessed words, the step a split reply leans on, in
+18-32% less time. Each of a model's Q4_K and Q6_K weights is rearranged once as it loads onto the processor, four rows
+to a block, and multiplied with ik_llama.cpp's kernels for that layout (Intel/AMD processors with AVX2, and Apple
+Silicon). Writing one word at a time is 1-4% slower with the new layout, and a 7B model takes 0.6-1.1 s longer to
+load. Replies stay the model's own: scored against llama.cpp, they match it as closely as before.
+`SWARMLLM_CPU_REPACK=0` keeps the old layout (#559).
+
+**Macs with an Intel chip get a download.** Each release now carries `swarmllm-macos-x86_64.tar.gz` for Intel Macs
+from 2013 or later, running models on the processor. Until now an Intel Mac had to build SwarmLLM from source and
+could not update itself; from this release it updates like every other computer. This matters now because a computer
+two releases behind is disconnected from the swarm, and the swarm already had an Intel Mac running a source build
+(#557).
+
 ## [0.3.333-alpha] — 2026-12-06
 
 **Linux gets a one-file download.** Each release now carries an AppImage for Linux: download it, mark it
