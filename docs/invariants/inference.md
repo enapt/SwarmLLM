@@ -728,6 +728,15 @@ the same either way; the PLAIN one gets 2-3 ms faster after the long prompt pass
 proportion to its weight (gate|up +2.1 ms, down +0.6, Q|K|V +0.45, output +0.3; attention, norms and the rest
 level), so it is the weights' stream, not a stage the repacked path adds. What the plain path's long prompt pass
 leaves behind that speeds its later stream is the open question.
+**Where the memory sits moves the repacked layout, not the file's** (same rig, `GLIBC_TUNABLES`): with glibc's
+mmap threshold fixed at 32 MB (everything smaller from the heap, no dynamic raise), after a 64-token prompt the file's
+layout decoded as before (113.8-114.7 ms) and the repacked one 121.5-124.1 (+7-8%) — the gate|up stage 53 → 57-59
+ms. Forced the other way (64 KB: every buffer mapped, per call too) the file's own arms spread 112.8-123.8 ms, too
+noisy to read. A repacked Q4_K block is 576 bytes, nine cache lines, so every block shares its buffer's offset: its
+quants start 64 bytes in, and a buffer starting 16 or 48 bytes into a line (a mapped glibc chunk starts 16 into its
+page) splits every other 32-byte load across two lines, one starting at 0 or 32 none — a plain 144-byte block cycles
+through every offset whatever the start. A hypothesis, not yet measured: the r4cold microbench's joined weight
+started 16 bytes in and was level. Next: allocate repacked weights at a 64-byte (or page) boundary and A/B that.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
