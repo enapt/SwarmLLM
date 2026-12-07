@@ -2656,32 +2656,6 @@ Next: price a card peer by its MEASURED per-layer step where hop reports exist (
 figure only where nothing is measured; re-read the table after a release carrying #493's processor fix, to see the
 two halves on one footing.
 
-#### #565 — A linked computer's settings are changed from the main computer's dashboard
-
-`P2` · pool, frontend, wire · **OPEN** — 2026-12-07 · field report (a tester, Discord: on a linked device "there's only a
-small contrib bar, or delete, you can't enable/disable auto manage, set disk limits etc., so people don't need to go and
-open the dashboard of the linked devices to do everything")
-
-**What exists**: My Devices lists each linked computer with a contribution slider and "×". The slider is not enforced:
-`PUT /api/pool/contribution` stores `PoolMembership::contribution_level` in the owner's pool state, which reaches the
-member only inside `PoolMessage::StateGossip` (the owner's signature covers the pool's name, not its member list), and
-nothing on the member reads it — its throttle is its own `node.contribution`. No message carries a setting to another
-computer.
-**Design**: the owner picks a computer in Settings ("Settings for: this computer / <device>") and sees ITS settings,
-read from what it already publishes (`NodeCapability`: auto-manage, storage limit, contribution) plus one answer for the
-rest; a change goes over request-response as a new `SwarmMessage` (gated at the SENDER on a feature bit), signed by the
-pool owner's identity over (member, settings, a counter that only rises — WireGuard's per-key counter), accepted only
-from the computer whose id is its pool's id, applied on the member through the same steps as its own
-`PUT /api/admin/config` (`base_for_partial_update` → `to_minimal_toml` → `make_config_live`, factored out of
-`admin::update_config`), a fixed list of settings only (contribution, auto-manage, disk and storage limits, bandwidth,
-concurrent requests, metered, update mode — never dashboard access, keys or the pool itself), answered with what it now
-holds. The dead slider is removed in favour of the member's own contribution setting. Security review before it ships
-(pool, wire protocol, a remote config write).
-**Prior art**: Plex — the owner's web app picks a server in Settings and edits all of that server's settings, which
-live on the server; Portainer — one UI manages many agents, authenticated by a shared secret; GPUStack — none, each
-worker is configured on its own machine. Taken: Plex's picker over the device's own settings, and an owner's signature
-in place of Portainer's secret (pool membership already rests on Ed25519 identities).
-
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
 
@@ -10587,6 +10561,26 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-07** (#565)
+- #565 — `P2` — **A linked computer's settings could be changed only on that computer — CLOSED: built, tested.** A tester
+  with several computers found My Devices offered "only a small contrib bar, or delete, you can't enable/disable auto
+  manage, set disk limits etc." The slider was worse than limited: `PUT /api/pool/contribution` stored
+  `PoolMembership::contribution_level` in the owner's pool state and nothing on the member read it. Built: a
+  "Settings" button on each device row (owner's dashboard) opens that computer's own settings — contribution mode and
+  cap, auto-download, disk limit, upload limit, concurrent requests, metered connection, updates — read from it and
+  saved on it (`GET`/`PUT /api/pool/devices/{id}/settings`, `SwarmMessage::DeviceSettingsAsk`/`Answer`, gated at the
+  SENDER on `features::DEVICE_SETTINGS`, bit 53). The device acts only on a direct ask from its pool's id, changes only
+  `pool::device_settings::DeviceSettingsChange`'s eight settings, through `admin::save_and_apply_config_update` (now
+  one save at a time), never undoes a newer change with an older one (a rising per-owner counter), and says in its
+  activity list who changed what. The dead slider, endpoint, pool command and field are gone. One departure from the
+  design filed here: no owner signature — a node id IS the key the connection authenticated, so a direct ask's
+  sender is already proven (`docs/invariants/network.md` § "A linked computer's settings change only from its pool's
+  owner"). A computer on an older release is shown as needing an update. The security review found the owner
+  itself could be forged at join time: a device auto-accepted any pool's invitation bound to its code's hash, which
+  it gossips itself — now the device pins the pool id its `swarmpool://` code names (`pool::manager::JoinIntent`)
+  and the bare 8-character code, which names no pool, is refused. Prior art: Plex (edit a server's own settings
+  from the owner's app), Portainer, GPUStack (none); Syncthing's device-ID pinning for the join.
 
 **Closed 2026-12-07** (#564)
 - #564 — `P2` — **"Local network only" had no switch, and four doors stayed open — CLOSED: built, tested.** A tester asked

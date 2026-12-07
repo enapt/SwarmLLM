@@ -80,11 +80,12 @@ via `network.external_addresses`), each suffixed with `/p2p/<peer_id>` so the
 dialer can verify identity. Without that union a NAT'd node silently minted a
 LAN-only code that worked on the LAN and died over the internet.
 
-The legacy bare 8-character code (`A3F7K2M9`) still works and still means
-"broadcast a join request over the existing swarm". It only ever worked when
-both nodes were already on the same swarm — which is exactly the situation an
-invite code is least needed for. `pool::invite::looks_like_v2` is the prefix
-sniff that routes between the two paths; `decode_invite_code` normalises every
+The bare 8-character code inside (`A3F7K2M9`) is refused on its own: it names
+no pool, and its hash travels in the joiner's own gossiped `JoinRequest`, so
+any computer that heard it could answer first with an invitation to a pool of
+its own. The joiner pins the pool id the whole code names and auto-accepts
+only that pool's invitation (`pool::manager::JoinIntent`, #565 review).
+`pool::invite::looks_like_v2` is the prefix check; `decode_invite_code` normalises every
 decode failure to `Validation`, because the overwhelmingly likely cause is a
 truncated paste rather than a daemon bug.
 

@@ -50,7 +50,7 @@ swarmllm/
 │   ├── credit/    (ledger, transaction, priority, anti_gaming, trust, escrow)
 │   ├── identity/  (keypair, nickname)
 │   ├── crypto/    (session, pipeline_seal, gossip_seal, relay_seal, key_rotation, provider_keys)
-│   ├── pool/      (types, crypto, manager/{mod,gossip}, forward, scope, invite (the `swarmpool://` v2 codec))
+│   ├── pool/      (types, crypto, manager/{mod,gossip}, forward, scope, invite (the `swarmpool://` v2 codec), device_settings (a linked computer's settings read and changed from its pool owner's dashboard — a direct ask only from the pool's id, a fixed list of eight settings, a rising counter per owner, #565))
 │   ├── api/       (server, sse, tool_parse (local-model tool-call parser), admin, admin_providers, websocket, middleware, dashboard_trust (may this request be handed the API key?), origin (`RequestOrigin::is_this_machine` — is the person at this machine?), keep_here (a caller's instruction to keep ONE request on this computer: the `X-SwarmLLM-Keep-On-This-Computer` header or the `swarmllm.keep_on_this_computer` body field, #251 (2b)), route_test_support (test-only: a router that streams one reply with a route trace, #251 (3)), process_memory (the largest memory accounting the platform offers — macOS keeps two), tailscale, identity, pool, metrics, providers, claude_sub*, mod, openai/, anthropic/, mcp/, admin_hf/, admin_models/, claude_session/)
 │   ├── storage/   (db)
 │   └── health/    (monitor, rebalancer)
@@ -1853,9 +1853,13 @@ Main Device (owner)                 Linked Device (member)
    `PoolMessage::JoinRequest { code_hash, ... }` over GossipSub.
 4. Owner's code_hash matches → invitation auto-created → member auto-accepted.
 
-The legacy 8-char form (`A3F7K2M9`) is still accepted by `pool/join` for
-nodes already on a shared swarm (LAN mDNS, DHT-bootstrapped). v2 codes are
-strictly an additive wrapper; the JoinRequest wire protocol is unchanged.
+The bare 8-char form (`A3F7K2M9`) is refused by `pool/join`
+(`invite::WHOLE_CODE_NEEDED`): it names no pool, and its hash rides in the
+joiner's own gossiped JoinRequest, so any listener could answer with its own
+pool's invitation. The joiner pins the pool id the whole code names and
+auto-accepts only that pool's invitation bound to that code
+(`pool::manager::JoinIntent`, #565 review). The JoinRequest wire protocol is
+unchanged.
 
 **Invite code security**:
 - 8-char uppercase alphanumeric inner token (32^8 ≈ 1.1 trillion combos,
@@ -3084,7 +3088,8 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - `POST /api/pool/join` — Join a pool via invite code. Accepts either a v2 `swarmpool://...` blob (dials embedded multiaddrs then broadcasts the join request) or the legacy 8-char form (broadcast-only — assumes joiner is already on the swarm).
 - `POST /api/pool/device-name` — Set this device's display name
 - `PUT  /api/pool/credit-split` — Set credit split percentage (owner only)
-- `PUT  /api/pool/contribution` — Set per-member contribution level (owner only, `{"node_id": "...", "level": 75}` where level is 0–100)
+- `GET  /api/pool/devices/{node_id}/settings` — A linked computer's settings, asked of it (owner only, #565). 200 with `state`: `ok` + `settings` (the keys `GET /api/admin/config` reports for them), or `offline` / `older_version` / `no_answer` / `refused` + `message`
+- `PUT  /api/pool/devices/{node_id}/settings` — Change them (owner only): a body `PUT /api/admin/config` takes, limited to `contribution`, `contribution_auto`, `max_concurrent_requests`, `max_bandwidth_mbps`, `max_disk_mb`, `auto_manage_shards`, `auto_manage_on_metered`, `update_mode`; applied on that computer as from its own dashboard. A change that did not reach it, or that it refused, is a 503
 
 ### Discovery
 - `GET    /api/admin/network-code` — Get shareable invite code, multiaddr, and network phase
@@ -3189,7 +3194,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - Cross-component calls: `App.componentName.method()`. Shared state: `App.state.*`. Utilities: `App.utils.*`.
 
 ### Frontend Features
-- **i18n**: 1519 translation keys (1521 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
+- **i18n**: 1530 translation keys (1532 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
 - **Theme**: Light / Dark / System toggle. `[data-theme="light"]` CSS overrides. Persisted in localStorage.
 - **Swarm background**: animated canvas flocking network behind the dashboard (`frontend/js/neural-bg.js`). Up to 90 boids (scaled by viewport area) with connecting links, feeler tendrils, gentle drift and mouse repulsion/glow. State-reactive colouring: blue (idle) → cyan (active inference) → red-orange (unhealthy/disconnected); peer count boosts vibrancy and active requests trigger firing pulses.
   **It is the one thing on the page with an ongoing power cost, so it is bounded at four levels.** It advances at 30 Hz rather than the browser's 60 while the pointer is in play; drops to 10 Hz once the pointer has been still for 4 s, which is the ordinary state of a dashboard left open; drops to 8 Hz whenever `state.active > 0` (this page is usually open on the machine running the node, so the decoration yields to the real work — the slowest applicable rate wins); and stops entirely when the tab is hidden. Users can switch it off in Settings (`App.SWARM_ANIM_KEY`), and it defaults to OFF where the device reports `prefers-reduced-motion: reduce` — a canvas loop is invisible to the CSS media query that honours that everywhere else on the page. Turning it off cancels the frame loop rather than hiding the canvas, since a hidden animation costs what a visible one does.

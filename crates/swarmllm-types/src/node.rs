@@ -560,6 +560,13 @@ pub mod features {
     /// before.
     pub const KV_HALF_ON_PROCESSOR: u64 = 1 << 52;
 
+    /// Reads and applies a [`DeviceSettingsAsk`] from its pool's owner, and
+    /// answers it (FUTURE_WORK #565). An owner asks only a computer that
+    /// advertises this; one that does not is shown as needing an update.
+    ///
+    /// [`DeviceSettingsAsk`]: crate::DeviceSettingsAsk
+    pub const DEVICE_SETTINGS: u64 = 1 << 53;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -607,7 +614,8 @@ pub mod features {
         | HOW_SERVED
         | HOW_SERVED_WHY
         | BLOCK_TREES
-        | RECURRENT_FLOW;
+        | RECURRENT_FLOW
+        | DEVICE_SETTINGS;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {

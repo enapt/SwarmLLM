@@ -817,6 +817,87 @@
   </div>
 
   <!-- Welcome tour modal — shown once after Setup completes/skipped. -->
+  <!-- A linked computer's own settings, read from it and changed on it from
+       here (#565). Opened from My Devices; every label and choice is the
+       Settings panel's own, so the two read alike in every language. -->
+  <div class="modal-overlay hidden" id="device-settings-modal" role="dialog" aria-modal="true" aria-labelledby="device-settings-title">
+    <div class="modal device-settings-modal">
+      <div class="modal-header">
+        <h2 id="device-settings-title"></h2>
+        <button class="btn btn-ghost btn-sm" id="btn-device-settings-close" data-i18n-aria-label="settings.close_aria" aria-label="Close settings">&times;</button>
+      </div>
+      <p class="text-muted text-sm" id="device-settings-intro"></p>
+      <p class="device-settings-state text-sm" id="device-settings-state" role="status" aria-live="polite"></p>
+      <div id="device-settings-form" class="hidden">
+        <div class="form-group">
+          <label for="device-settings-contribution-mode" data-i18n="settings.contribution_mode_label">Contribution Mode</label>
+          <select id="device-settings-contribution-mode">
+            <option value="auto" data-i18n="settings.contribution_mode_auto">Auto</option>
+            <option value="manual" data-i18n="settings.contribution_mode_manual">Manual</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="device-settings-contribution" data-i18n="settings.contribution_label_cap">Upper Cap</label>
+          <select id="device-settings-contribution">
+            <option value="minimal" data-i18n="setup.contrib_minimal">Minimal</option>
+            <option value="moderate" data-i18n="setup.contrib_moderate">Moderate</option>
+            <option value="maximum" data-i18n="setup.contrib_maximum">Maximum</option>
+          </select>
+          <span class="text-muted field-hint" data-i18n="settings.contribution_hint">How much of your computer SwarmLLM may use to answer requests from the swarm.</span>
+        </div>
+        <div class="form-group">
+          <label for="device-settings-auto-shards" data-i18n="settings.auto_download">Auto-Download Models</label>
+          <select id="device-settings-auto-shards">
+            <option value="off" data-i18n="settings.auto_off">Off</option>
+            <option value="on" data-i18n="settings.auto_on">On — automatically store and share popular AI models</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="device-settings-disk">
+            <span data-i18n="settings.max_disk_short">Max Disk</span>
+            <output class="slider-output" id="device-settings-disk-out">50 GB</output>
+          </label>
+          <input type="range" id="device-settings-disk" class="slider" value="50000" min="1000" max="1000000" step="1000" data-slider-format="gb">
+        </div>
+        <div class="form-group">
+          <label for="device-settings-bandwidth">
+            <span data-i18n="settings.max_bandwidth_short">Max Bandwidth</span>
+            <output class="slider-output" id="device-settings-bandwidth-out">Automatic</output>
+          </label>
+          <input type="range" id="device-settings-bandwidth" class="slider" value="0" min="0" max="1000" step="10" data-slider-format="mbps">
+        </div>
+        <div class="form-group">
+          <label for="device-settings-max-requests">
+            <span data-i18n="settings.max_requests">Max Concurrent Requests</span>
+            <output class="slider-output" id="device-settings-max-requests-out">10</output>
+          </label>
+          <input type="range" id="device-settings-max-requests" class="slider" value="10" min="1" max="100" step="1" data-slider-format="int">
+        </div>
+        <div class="form-group">
+          <label for="device-settings-metered" data-i18n="settings.metered_label">On a metered connection</label>
+          <select id="device-settings-metered">
+            <option value="auto" data-i18n="settings.metered_auto">Pause when this computer says the connection is metered</option>
+            <option value="pause" data-i18n="settings.metered_pause">Always pause automatic downloads and work for other computers</option>
+            <option value="allow" data-i18n="settings.metered_allow">Never pause</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="device-settings-update-mode" data-i18n="settings.update_mode">Software updates</label>
+          <select id="device-settings-update-mode">
+            <option value="off" data-i18n="settings.update_mode_off">Off — never check</option>
+            <option value="notify" data-i18n="settings.update_mode_notify">Tell me when one is available</option>
+            <option value="download" data-i18n="settings.update_mode_download">Download in the background, I'll install</option>
+            <option value="install" data-i18n="settings.update_mode_install">Install automatically and restart when idle</option>
+          </select>
+        </div>
+      </div>
+      <div class="mt-2 flex-center gap-1">
+        <button class="btn btn-primary" id="btn-device-settings-save" data-i18n="actions.save_settings" disabled>Save Settings</button>
+        <button class="btn btn-ghost" id="btn-device-settings-cancel" data-i18n="actions.cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-overlay hidden" id="welcome-modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
     <div class="modal welcome-modal">
       <div class="modal-header">
@@ -2156,10 +2237,7 @@
       <div style="display:flex;align-items:center;gap:12px;flex-shrink:0">
         <div style="text-align:right">
         </div>
-        <div class="pool-member-contribution" style="display:none;text-align:center;min-width:60px">
-          <input type="range" class="pool-contrib-slider" min="0" max="100" value="100" style="width:56px;margin:0" data-i18n-title="settings.contribution_label" title="Contribution level">
-          <div class="pool-contrib-label text-muted" style="font-size:0.65rem">100%</div>
-        </div>
+        <button class="btn btn-sm btn-ghost pool-member-settings-btn" style="display:none">Settings</button>
         <button class="btn btn-sm btn-ghost pool-member-remove-btn" style="color:var(--red);display:none" data-i18n-title="actions.remove" title="Remove">&times;</button>
       </div>
     </div>

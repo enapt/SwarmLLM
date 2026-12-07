@@ -1722,6 +1722,8 @@ impl SharedState {
                     .unwrap_or(config.pool.offline_mode)
                 }),
                 foreign_pool_catalog: DashMap::new(),
+                pending_device_settings: DashMap::new(),
+                device_settings_issued_ms: parking_lot::Mutex::new(0),
             },
             models: ModelMgmt {
                 acquisition_progress: DashMap::new(),

@@ -20,7 +20,7 @@ const TREE_POOL_FORWARDS: &str = "pool_forwards";
 const TREE_POOL_REMOVAL_REPLAYS: &str = "pool_removal_replays";
 /// SEC: invite codes persistence. Without this, a pool owner restart between
 /// `JoinWithCode` arriving and the invitation being sent loses the code from
-/// memory; the joiner's `auto_accept_code_hash` expires silently and the
+/// memory; the joiner's `join_intent` expires silently and the
 /// join always requires manual intervention. Keyed on the hex-encoded
 /// `code_hash` (32 bytes → 64 chars).
 const TREE_POOL_INVITE_CODES: &str = "pool_invite_codes";
@@ -86,6 +86,29 @@ pub(crate) fn restore_node_mode(db: &crate::storage::db::Database, key: &str) ->
 /// Used both by the periodic expiry sweep and the inbound invitation handler.
 const AUTO_ACCEPT_TIMEOUT_SECS: u64 = 300;
 
+/// What a device that pasted an invite code waits for: an invitation bound to
+/// that code AND from the pool the code names (#565 review).
+///
+/// The code hash alone proves nothing: the joining device broadcasts it in its
+/// own `JoinRequest`, so any computer that hears the gossip could answer first
+/// with an invitation to a pool of its own, and the device would join it and
+/// be run from that pool's dashboard. The `swarmpool://` code carries the
+/// owner's pool id inside its encryption, and only that pool's owner can sign
+/// an invitation under it. Prior art: Syncthing pins the device ID it was
+/// given when pairing; Magic Wormhole binds the code to its peer.
+#[derive(Clone, Debug)]
+struct JoinIntent {
+    code_hash: [u8; 32],
+    pool_id: crate::types::NodeId,
+    started: std::time::Instant,
+}
+
+impl JoinIntent {
+    fn expired(&self) -> bool {
+        self.started.elapsed().as_secs() >= AUTO_ACCEPT_TIMEOUT_SECS
+    }
+}
+
 /// A join request sent with an invite code and not yet answered: sent again
 /// until the owner's invitation arrives or [`AUTO_ACCEPT_TIMEOUT_SECS`] runs
 /// out (field report 2026-10-15).
@@ -141,9 +164,9 @@ pub struct PoolManager {
     /// Active invite codes (owner only). Keyed by code_hash for O(1) lookup.
     /// One-time use, expired codes cleaned on each generate.
     invite_codes: HashMap<[u8; 32], PoolInviteCode>,
-    /// When set, auto-accept the next invitation (set by JoinWithCode).
-    /// Includes a timestamp so the intent expires after 5 minutes.
-    auto_accept_code_hash: Option<([u8; 32], std::time::Instant)>,
+    /// When set, auto-accept the invitation it names (set by JoinWithCode);
+    /// expires after [`AUTO_ACCEPT_TIMEOUT_SECS`].
+    join_intent: Option<JoinIntent>,
     /// Per-member sliding window of recent credit-forward `(timestamp, amount)`
     /// pairs. Caps a single member at `CREDIT_FORWARD_MAX_PER_WINDOW` forwards
     /// AND at `CREDIT_FORWARD_MAX_VALUE_PER_WINDOW` cumulative credits per
@@ -227,7 +250,7 @@ impl PoolManager {
             rate_limiter: PoolRateLimiter::new(rate_limit as usize, 1),
             pending_invitations: HashMap::new(),
             invite_codes: HashMap::new(),
-            auto_accept_code_hash: None,
+            join_intent: None,
             credit_forward_rl: HashMap::new(),
             last_pool_gossip_at: None,
             pool_gossip_dirty: false,
@@ -430,11 +453,9 @@ impl PoolManager {
                     self.gossip_pool_state().await;
                     self.send_device_stats_report().await;
                     // Expire stale auto-accept intent
-                    if let Some((_, created_at)) = self.auto_accept_code_hash {
-                        if created_at.elapsed().as_secs() >= AUTO_ACCEPT_TIMEOUT_SECS {
-                            tracing::debug!("Clearing expired auto-accept code hash");
-                            self.auto_accept_code_hash = None;
-                        }
+                    if self.join_intent.as_ref().is_some_and(JoinIntent::expired) {
+                        tracing::debug!("Clearing expired auto-accept join intent");
+                        self.join_intent = None;
                     }
                 }
                 _ = pool_coalesce_interval.tick() => {
@@ -540,14 +561,6 @@ impl PoolManager {
                 let result = self.handle_set_credit_split(pct).await;
                 let _ = reply.send(result);
             }
-            PoolCommand::SetContributionLevel {
-                node_id,
-                level,
-                reply,
-            } => {
-                let result = self.handle_set_contribution_level(node_id, level).await;
-                let _ = reply.send(result);
-            }
             PoolCommand::GenerateInviteCode { reply } => {
                 let result = self.handle_generate_invite_code().await;
                 let _ = reply.send(result);
@@ -633,7 +646,6 @@ impl PoolManager {
                 last_seen: Some(now),
                 online: true,
                 device_stats: None,
-                contribution_level: 100,
             }],
             created_at: now,
             owner_signature: sig,
@@ -800,7 +812,6 @@ impl PoolManager {
             last_seen: Some(chrono::Utc::now()),
             online: true,
             device_stats: None,
-            contribution_level: 100,
         };
 
         // Create a local pool state representing our membership
@@ -1223,23 +1234,31 @@ impl PoolManager {
             "Recognized blinded pool invitation for us"
         );
 
-        // Auto-accept only if we have a pending code-based join that hasn't expired
-        // AND the invitation is bound to the same code_hash we redeemed. Without
-        // this code_hash binding, a network-adjacent attacker who observes a
-        // gossiped JoinRequest could issue an invitation under a pool they
-        // control and the auto-accept window would route the requester there.
-        if let Some((stored_hash, created_at)) = self.auto_accept_code_hash {
-            if created_at.elapsed().as_secs() >= AUTO_ACCEPT_TIMEOUT_SECS {
+        // Auto-accept only if we have a pending code-based join that hasn't
+        // expired, the invitation is bound to the code we redeemed, AND it is
+        // from the pool that code names. The hash alone is no proof — we
+        // gossiped it ourselves in the JoinRequest ([`JoinIntent`]).
+        if let Some(intent) = self.join_intent.clone() {
+            if intent.expired() {
                 // Expired — clear the stale auto-accept intent
-                self.auto_accept_code_hash = None;
+                self.join_intent = None;
                 tracing::info!(
                     "Auto-accept expired (>5min) — invitation stored but not auto-accepted"
                 );
                 return;
             }
+            if invitation.pool_id != intent.pool_id {
+                tracing::warn!(
+                    invitation_id = %invitation.id,
+                    pool_id = %invitation.pool_id,
+                    expected_pool = %intent.pool_id,
+                    "Refusing to auto-accept: the invitation is from a pool other than the one the invite code names (possible hijack attempt)"
+                );
+                return;
+            }
             match blinded.code_hash {
-                Some(hash) if hash == stored_hash => {
-                    self.auto_accept_code_hash = None;
+                Some(hash) if hash == intent.code_hash => {
+                    self.join_intent = None;
                     tracing::info!(
                         invitation_id = %invitation.id,
                         pool_id = %invitation.pool_id,
@@ -1381,7 +1400,6 @@ impl PoolManager {
                     last_seen: Some(chrono::Utc::now()),
                     online: true,
                     device_stats: None,
-                    contribution_level: 100,
                 });
                 (Some(ps.clone()), ps.members.len())
             } else {
@@ -1668,42 +1686,6 @@ impl PoolManager {
         Ok(())
     }
 
-    /// Set contribution level for a member device (owner only).
-    async fn handle_set_contribution_level(
-        &mut self,
-        node_id: NodeId,
-        level: u8,
-    ) -> Result<(), SwarmError> {
-        if level > 100 {
-            return Err(SwarmError::Validation("Level must be 0-100".into()));
-        }
-        let my_id = self.shared_state.identity.node_id().clone();
-        let snapshot = {
-            let mut ps = self.shared_state.credits.pool_state.write().await;
-            let ps = ps
-                .as_mut()
-                .ok_or_else(|| SwarmError::Validation("Not in a pool".into()))?;
-            if ps.pool_id != my_id {
-                return Err(SwarmError::Validation(
-                    "Only the pool owner can set contribution levels".into(),
-                ));
-            }
-            if let Some(member) = ps.members.iter_mut().find(|m| m.node_id == node_id) {
-                member.contribution_level = level;
-                tracing::info!(
-                    node = %node_id,
-                    level,
-                    "Set device contribution level"
-                );
-            } else {
-                return Err(SwarmError::Validation("Device not found in pool".into()));
-            }
-            ps.clone()
-        };
-        self.persist_pool_state(&snapshot)?;
-        Ok(())
-    }
-
     // ---- Invite Code Handlers ----
 
     /// Generate a short invite code (owner only). One-time use, expires after TTL.
@@ -1840,28 +1822,21 @@ impl PoolManager {
             return Err(SwarmError::Validation("Already in a pool".into()));
         }
 
-        // Two acceptance paths:
-        //  - v2 `swarmpool://...` blob with multiaddrs. We dial first so the
-        //    joiner doesn't depend on already being on the same swarm. This is
-        //    the "bootstrap-before-decentralization" mode.
-        //  - Legacy 8-char `A3F7K2M9` code. Kept for shared-swarm cases (LAN
-        //    via mDNS, joiner already bootstrapped via DHT). Surfaces a
-        //    clearer error if the joiner ISN'T already on the swarm — they'll
-        //    see "join request broadcast" with no follow-up.
+        // Only the whole `swarmpool://` code: it names the pool (its owner's
+        // id), which the auto-accept below pins ([`JoinIntent`]), and carries
+        // the owner's addresses, dialled first so the joiner need not already
+        // share a swarm with it. The bare 8-character code inside it names no
+        // pool, so a computer that heard our JoinRequest could answer with an
+        // invitation to its own pool; it is refused, never auto-accepted.
         let trimmed = code.trim();
-        let short_code = if crate::pool::invite::looks_like_v2(trimmed) {
-            let payload = crate::pool::invite::decode_invite_code(trimmed)?;
-            self.dial_invite_multiaddrs(&payload.multiaddrs).await;
-            payload.code.to_uppercase()
-        } else {
-            let upper = trimmed.to_uppercase();
-            if upper.len() != 8 || !upper.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Err(SwarmError::Validation(
-                    "Invite code must be a swarmpool:// link or 8 letters/digits".into(),
-                ));
-            }
-            upper
-        };
+        if !crate::pool::invite::looks_like_v2(trimmed) {
+            return Err(SwarmError::Validation(
+                crate::pool::invite::WHOLE_CODE_NEEDED.into(),
+            ));
+        }
+        let payload = crate::pool::invite::decode_invite_code(trimmed)?;
+        self.dial_invite_multiaddrs(&payload.multiaddrs).await;
+        let short_code = payload.code.to_uppercase();
 
         // Compute code hash and broadcast join request
         let code_hash = *blake3::hash(short_code.as_bytes()).as_bytes();
@@ -1892,8 +1867,12 @@ impl PoolManager {
             .send(crate::types::NetworkCommand::Broadcast(msg.clone()))
             .await;
 
-        // Set auto-accept with the code hash and a timestamp so it expires after 5 minutes.
-        self.auto_accept_code_hash = Some((code_hash, std::time::Instant::now()));
+        // Auto-accept only this pool's invitation for this code, for 5 minutes.
+        self.join_intent = Some(JoinIntent {
+            code_hash,
+            pool_id: payload.pool_id.clone(),
+            started: std::time::Instant::now(),
+        });
         let now = tokio::time::Instant::now();
         self.join_resend = Some(JoinResend {
             msg,
@@ -1921,8 +1900,9 @@ impl PoolManager {
         let code_hash = pending.code_hash;
         let joined = self.shared_state.credits.pool_state.read().await.is_some();
         let still_waiting = self
-            .auto_accept_code_hash
-            .is_some_and(|(hash, _)| hash == code_hash);
+            .join_intent
+            .as_ref()
+            .is_some_and(|intent| intent.code_hash == code_hash);
         if joined || !still_waiting {
             self.join_resend = None;
             return;
@@ -1937,7 +1917,7 @@ impl PoolManager {
                 "The pool owner's computer did not answer this device's join request in 5 minutes"
             );
             self.join_resend = None;
-            self.auto_accept_code_hash = None;
+            self.join_intent = None;
             self.shared_state.emit_activity(
                 crate::daemon::state::ActivityEvent::new(
                     "pool",
@@ -2184,7 +2164,6 @@ mod tests {
             last_seen: Some(now),
             online: true,
             device_stats: None,
-            contribution_level: 100,
         }
     }
 
@@ -2203,7 +2182,6 @@ mod tests {
             last_seen: Some(now),
             online: true,
             device_stats: None,
-            contribution_level: 100,
         }
     }
 
@@ -2242,7 +2220,6 @@ mod tests {
             last_seen: Some(now),
             online: true,
             device_stats: None,
-            contribution_level: 100,
         };
 
         let state = PoolState {
@@ -2619,7 +2596,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // Multi-thread: the last step really joins, which collects device stats
+    // through `block_in_place` (as `r131_first_gossip_fires_immediately`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn auto_accept_rejects_invitation_with_mismatched_code_hash() {
         // SEC: A network-adjacent attacker who observes a JoinRequest could
         // issue an invitation under a pool they control. Without the code_hash
@@ -2630,7 +2609,12 @@ mod tests {
 
         // Pretend we just sent a JoinWithCode that hashes to `our_hash`.
         let our_hash = *blake3::hash(b"OUR-CODE").as_bytes();
-        pm.auto_accept_code_hash = Some((our_hash, std::time::Instant::now()));
+        let real_owner = Identity::generate();
+        pm.join_intent = Some(JoinIntent {
+            code_hash: our_hash,
+            pool_id: real_owner.node_id().clone(),
+            started: std::time::Instant::now(),
+        });
 
         // Attacker's pool (different identity). PoolId is a type alias for NodeId.
         let attacker = Identity::generate();
@@ -2651,8 +2635,8 @@ mod tests {
         pm.handle_inbound_blinded_invitation(blinded_no_hash).await;
 
         assert!(
-            pm.auto_accept_code_hash.is_some(),
-            "auto_accept_code_hash must NOT be cleared by an unbound invitation"
+            pm.join_intent.is_some(),
+            "the join intent must NOT be cleared by an unbound invitation"
         );
         assert_eq!(
             pm.pending_invitations.len(),
@@ -2672,13 +2656,47 @@ mod tests {
             BlindedPoolInvitation::from_invitation(&attacker_inv2, Some(wrong_hash));
         pm.handle_inbound_blinded_invitation(blinded_wrong).await;
         assert!(
-            pm.auto_accept_code_hash.is_some(),
-            "auto_accept_code_hash must NOT be cleared by a wrong-hash invitation"
+            pm.join_intent.is_some(),
+            "the join intent must NOT be cleared by a wrong-hash invitation"
         );
         assert!(
             state.credits.pool_state.read().await.is_none(),
             "must not have joined attacker's pool with wrong code_hash"
         );
+
+        // #565 review: the RIGHT code hash proves nothing — this device
+        // gossiped it in its own JoinRequest, so the attacker has it. Bound to
+        // it, an invitation from a pool the code does not name is refused.
+        let attacker_inv3 =
+            crate::pool::crypto::create_invitation(&attacker, attacker.node_id(), &me, 1);
+        let blinded_heard = BlindedPoolInvitation::from_invitation(&attacker_inv3, Some(our_hash));
+        pm.handle_inbound_blinded_invitation(blinded_heard).await;
+        assert!(
+            state.credits.pool_state.read().await.is_none(),
+            "must not join a pool the invite code does not name, whatever hash it carries"
+        );
+        assert!(
+            pm.join_intent.is_some(),
+            "the join intent waits on for the code's own pool"
+        );
+
+        // The code's own pool, bound to the code: accepted.
+        let owner_inv =
+            crate::pool::crypto::create_invitation(&real_owner, real_owner.node_id(), &me, 1);
+        let blinded_owner = BlindedPoolInvitation::from_invitation(&owner_inv, Some(our_hash));
+        pm.handle_inbound_blinded_invitation(blinded_owner).await;
+        assert_eq!(
+            state
+                .credits
+                .pool_state
+                .read()
+                .await
+                .as_ref()
+                .map(|p| p.pool_id.clone()),
+            Some(real_owner.node_id().clone()),
+            "the pool the code names is joined"
+        );
+        assert!(pm.join_intent.is_none());
     }
 
     /// R131: first call to `maybe_gossip_pool_state` fires immediately —
@@ -3356,34 +3374,45 @@ mod tests {
             Some(expected_hash),
             "join request must carry hash of the inner 8-char code"
         );
-        assert!(
-            joiner_pm.auto_accept_code_hash.is_some(),
-            "auto-accept must be armed"
+        assert_eq!(
+            joiner_pm
+                .join_intent
+                .as_ref()
+                .map(|i| (i.code_hash, i.pool_id.clone())),
+            Some((expected_hash, payload.pool_id.clone())),
+            "auto-accept is armed for this code AND the pool it names"
         );
     }
 
-    /// Joiner-side: legacy 8-char code path still works (broadcast-only,
-    /// no dial) so existing on-swarm flows aren't regressed.
+    /// An invite code naming `owner`'s pool, with no addresses to dial.
+    fn invite_code_from(owner: &crate::types::NodeId) -> String {
+        crate::pool::invite::encode_invite_code(&crate::pool::invite::InviteCodePayload {
+            version: crate::pool::invite::INVITE_VERSION,
+            pool_id: owner.clone(),
+            pool_name: String::new(),
+            multiaddrs: Vec::new(),
+            code: "A3F7K2M9".into(),
+            expires_at_unix: chrono::Utc::now().timestamp() + 3600,
+        })
+        .unwrap()
+    }
+
+    /// #565 review: the bare 8-character code names no pool, so a computer
+    /// that heard the device's JoinRequest could answer it with an invitation
+    /// to its own — it is refused, and nothing is sent or armed.
     #[tokio::test]
-    async fn legacy_8char_join_skips_dial() {
+    async fn a_short_code_that_names_no_pool_is_refused() {
         let (mut joiner_pm, _state, _id, mut net_rx) = build_test_pool_manager_with_rx().await;
-        joiner_pm
+        let err = joiner_pm
             .handle_join_with_code("A3F7K2M9".into())
             .await
-            .unwrap();
-        let mut dialed = 0usize;
-        let mut broadcast = 0usize;
-        while let Ok(cmd) = net_rx.try_recv() {
-            match cmd {
-                NetworkCommand::DialAddress(_) => dialed += 1,
-                NetworkCommand::Broadcast(SwarmMessage::PoolMessage(
-                    crate::types::PoolMessage::JoinRequest { .. },
-                )) => broadcast += 1,
-                _ => {}
-            }
-        }
-        assert_eq!(dialed, 0, "legacy path must not dial");
-        assert_eq!(broadcast, 1, "legacy path must broadcast exactly once");
+            .unwrap_err();
+        assert!(
+            matches!(&err, SwarmError::Validation(m) if m == crate::pool::invite::WHOLE_CODE_NEEDED),
+            "{err}"
+        );
+        assert!(joiner_pm.join_intent.is_none());
+        assert!(net_rx.try_recv().is_err(), "nothing is sent for it");
     }
 
     fn join_requests_sent(net_rx: &mut mpsc::Receiver<NetworkCommand>) -> usize {
@@ -3409,7 +3438,10 @@ mod tests {
     #[tokio::test]
     async fn a_join_request_is_sent_again_until_answered() {
         let (mut pm, _state, _id, mut net_rx) = build_test_pool_manager_with_rx().await;
-        pm.handle_join_with_code("A3F7K2M9".into()).await.unwrap();
+        let owner = Identity::generate();
+        pm.handle_join_with_code(invite_code_from(owner.node_id()))
+            .await
+            .unwrap();
         assert_eq!(join_requests_sent(&mut net_rx), 1);
         assert_eq!(
             pm.join_resend.as_ref().map(|j| j.next_at - j.started),
@@ -3426,7 +3458,7 @@ mod tests {
         assert_eq!(pm.join_resend.as_ref().map(|j| j.sends), Some(3));
 
         // The owner's invitation is accepted, which clears the intent.
-        pm.auto_accept_code_hash = None;
+        pm.join_intent = None;
         pm.resend_join_request().await;
         assert_eq!(
             join_requests_sent(&mut net_rx),
@@ -3441,12 +3473,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_join_request_ends_with_its_window_out_loud() {
         let (mut pm, state, _id, mut net_rx) = build_test_pool_manager_with_rx().await;
-        pm.handle_join_with_code("A3F7K2M9".into()).await.unwrap();
+        let owner = Identity::generate();
+        pm.handle_join_with_code(invite_code_from(owner.node_id()))
+            .await
+            .unwrap();
         assert_eq!(join_requests_sent(&mut net_rx), 1);
         tokio::time::advance(std::time::Duration::from_secs(AUTO_ACCEPT_TIMEOUT_SECS)).await;
         pm.resend_join_request().await;
         assert_eq!(join_requests_sent(&mut net_rx), 0);
-        assert!(pm.join_resend.is_none() && pm.auto_accept_code_hash.is_none());
+        assert!(pm.join_resend.is_none() && pm.join_intent.is_none());
         assert!(state
             .events
             .activity_history
@@ -3519,7 +3554,7 @@ mod tests {
         );
     }
 
-    /// Joiner-side: malformed input (not v2, not 8 chars) is rejected
+    /// Joiner-side: malformed input (not a `swarmpool://` code) is rejected
     /// cleanly with Validation — no panic, no half-armed auto-accept.
     #[tokio::test]
     async fn join_rejects_garbage_input() {
@@ -3529,6 +3564,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SwarmError::Validation(_)));
-        assert!(pm.auto_accept_code_hash.is_none());
+        assert!(pm.join_intent.is_none());
     }
 }

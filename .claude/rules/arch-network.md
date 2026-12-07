@@ -166,7 +166,7 @@ A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`);
 
 ## A substream sends with its protocol proposal; a ping sample is a COST, a distance is converted (2026-09-27)
 
-A ping sample is a COST; a distance goes through **`network::manager::physical_rtt_ms`**. A/B `SWARMLLM_SUBSTREAM_V1=1`.
+A distance goes through **`network::manager::physical_rtt_ms`**. A/B `SWARMLLM_SUBSTREAM_V1=1`.
 
 → `docs/invariants/network.md` § "A substream sends with its protocol proposal; a ping sample is a COST, a distance is converted"
 
@@ -216,7 +216,7 @@ Every peer work takes a `PeerWorkSlot`; a refusal is ANSWERED (`layer_forward::r
 
 ## UPnP that the router refuses is said out loud, and a stopping node hands its ports back (2026-10-08)
 
-Use the direct `libp2p-upnp` (patched `vendor/libp2p-upnp`); `UpnpWatch` explains a silent refusal; never ask for a port another computer holds.
+Use the patched `vendor/libp2p-upnp`; `UpnpWatch` explains a silent refusal; never ask for a port another computer holds.
 
 → `docs/invariants/network.md` § "UPnP that the router refuses is said out loud"
 
@@ -246,7 +246,7 @@ Peer-exchange answers are built ONLY by **`helpers::pex_answer`**; lost peers ar
 
 ## Offline mode reaches nothing on the internet — one gate at the transport, one for HTTP (#468, #564)
 
-`network::transport::OfflineGate` (in `swarm_transport`) refuses internet dials; every reqwest client comes from `http::build_client*`, behind `http::OfflineGated`. Never gate per site.
+`network::transport::OfflineGate` refuses internet dials; every reqwest client comes from `http::build_client*`, behind `http::OfflineGated`. Never gate per site.
 
 → `docs/invariants/network.md` § "Offline mode dials nothing on the open internet", § ""Local network only" reaches no internet over HTTP either"
 
@@ -372,7 +372,7 @@ Single sources of truth that break silently at the wire if duplicated.
 - `network/manager/connections::try_enqueue_redial`: redial dedup and cap.
 - `responses::types::raw_tool_kind_or_unknown`, `cli::bail_if_no_api_key`, `cli::exit_daemon_unreachable`: error wording.
 - `model::auto_manage::spawn_check_and_load`: landed, reload, refresh.
-- `pool::invite::{encode_invite_code, decode_invite_code}`, `pool::invite::addresses_for_invite`: `swarmpool://` v2 codec.
+- `pool::invite::{encode_invite_code, decode_invite_code, addresses_for_invite}`: `swarmpool://` v2 codec.
 
 → `docs/invariants/network.md` § "Centralised Wire-Format Helpers"
 
@@ -468,6 +468,7 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `ModelRegistry::describes_a_different_build`: another build under the name; shape, not hashes.
 - `model::manifest::is_backup_artifact_id`: copied-folder backup ids.
 - `pool::types::member_is_online`: pool liveness, never `PoolMembership::online`.
+- `pool::device_settings`: a device's settings, set only by its pool's owner (#565).
 - `ModelManifest::context_length`: declared context, outside `manifest_hash`.
 - `NodeCapability::keep_worker_ends_bounded` (in `capability_as_kept`): a peer's worker ends, shown, never planned by (#551).
 

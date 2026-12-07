@@ -202,9 +202,9 @@ pub async fn run_pool_command(
                 // the browser reaches".
                 println!();
                 if let Some(members) = body.get("members").and_then(|v| v.as_array()) {
-                    let header = format!("  {:<20} {:>8} {}", "DEVICE", "CONTRIB", "JOINED");
+                    let header = format!("  {:<20} {}", "DEVICE", "JOINED");
                     println!("{header}");
-                    println!("{}", "-".repeat(45));
+                    println!("{}", "-".repeat(32));
                     for m in members {
                         let nid = m.get("node_id").and_then(|v| v.as_str()).unwrap_or("?");
                         let short_id = if nid.len() > 12 { &nid[..12] } else { nid };
@@ -212,10 +212,6 @@ pub async fn run_pool_command(
                             .get("device_name")
                             .and_then(|v| v.as_str())
                             .unwrap_or(short_id);
-                        let level = m
-                            .get("contribution_level")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(100);
                         let joined = m
                             .get("joined_at")
                             .and_then(|v| v.as_str())
@@ -230,7 +226,7 @@ pub async fn run_pool_command(
                             (true, false) => "[on] ",
                             (false, false) => "[off]",
                         };
-                        println!("{online} {display:<18} {level:>5}% {joined}");
+                        println!("{online} {display:<18} {joined}");
                     }
                 }
             } else {

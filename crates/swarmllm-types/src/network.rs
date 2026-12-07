@@ -203,6 +203,13 @@ pub enum SwarmMessage {
     // the request asked (`RemoteGenerateRequest::wants_prompt_progress`) and
     // the requester advertises `features::PROMPT_PROGRESS`.
     PromptProgress(PromptProgress),
+
+    // A pool owner reading or changing one of its linked computers' settings
+    // from its own dashboard, and that computer's answer (#565). Point to
+    // point, never relayed or gossiped, gated at the sender on
+    // `features::DEVICE_SETTINGS`.
+    DeviceSettingsAsk(DeviceSettingsAsk),
+    DeviceSettingsAnswer(DeviceSettingsAnswer),
 }
 
 impl SwarmMessage {
@@ -257,6 +264,8 @@ impl SwarmMessage {
             Self::RequesterGuesses(_) => "RequesterGuesses",
             Self::HopTimings(_) => "HopTimings",
             Self::PromptProgress(_) => "PromptProgress",
+            Self::DeviceSettingsAsk(_) => "DeviceSettingsAsk",
+            Self::DeviceSettingsAnswer(_) => "DeviceSettingsAnswer",
         }
     }
 }
@@ -772,6 +781,47 @@ pub struct PromptAdmissionAnswer {
     /// The [`PromptAdmissionAsk::ask_id`] this answers.
     pub ask_id: uuid::Uuid,
     pub verdict: PromptAdmissionVerdict,
+}
+
+/// A pool owner asking one of its linked computers for its settings, or to
+/// change some of them (FUTURE_WORK #565), so a person with several computers
+/// manages them all from one dashboard.
+///
+/// The asked computer acts only on an ask that came straight from its pool's
+/// owner — the computer whose id IS the pool's id, proven by the connection
+/// itself (a node id is the key the connection was authenticated with) — and
+/// changes only a fixed list of settings (`pool::device_settings`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSettingsAsk {
+    /// Fresh for every ask, echoed in the answer and what the answer is
+    /// matched by.
+    pub ask_id: uuid::Uuid,
+    /// Rises with every ask this owner sends (its clock in milliseconds, kept
+    /// rising across restarts). A change is applied only when this is later
+    /// than the last change applied from the same owner, so a change that
+    /// arrives after a newer one never undoes it.
+    pub issued_at_ms: u64,
+    /// The settings to change, as a JSON object of the same keys and values
+    /// `PUT /api/admin/config` takes — `None` only reads them.
+    pub change: Option<String>,
+}
+
+/// A linked computer's answer to a [`DeviceSettingsAsk`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSettingsAnswer {
+    /// The [`DeviceSettingsAsk::ask_id`] this answers.
+    pub ask_id: uuid::Uuid,
+    pub outcome: DeviceSettingsOutcome,
+}
+
+/// What a linked computer said to a [`DeviceSettingsAsk`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceSettingsOutcome {
+    /// Its settings now — after the change, when one was asked — as a JSON
+    /// object of the keys `GET /api/admin/config` reports for them.
+    Settings(String),
+    /// It did not act on the ask; the reason in its words.
+    Refused(String),
 }
 
 /// What a peer said to a [`PromptAdmissionAsk`].

@@ -32,6 +32,16 @@ pub struct CreditPool {
     /// *discovery* surface only — does NOT change routing decisions; the
     /// private-mode contract is preserved.
     pub foreign_pool_catalog: DashMap<(crate::pool::types::PoolId, crate::types::ModelId), u64>,
+    /// A pool owner's asks for a linked computer's settings, waiting for the
+    /// answer (#565) — keyed by the ask AND the computer asked, so only that
+    /// computer's answer completes the wait (`pool::device_settings`).
+    pub pending_device_settings: DashMap<
+        (uuid::Uuid, NodeId),
+        tokio::sync::oneshot::Sender<crate::types::DeviceSettingsOutcome>,
+    >,
+    /// The last `DeviceSettingsAsk::issued_at_ms` this owner sent; 0 until
+    /// the first ask reads the stored one (`pool::device_settings::next_issue`).
+    pub device_settings_issued_ms: parking_lot::Mutex<u64>,
 }
 
 /// R135: free function — drop `foreign_pool_catalog` entries older than

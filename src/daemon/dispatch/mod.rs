@@ -2002,6 +2002,37 @@ pub(crate) async fn dispatch_network_messages(
                                             }
                                         }
                                     }
+                                    // A pool owner reading or changing this computer's
+                                    // settings from its dashboard, and a device's answer
+                                    // to this node's own ask (#565). Only straight from
+                                    // the sender the connection proved — never gossip;
+                                    // who may ask is the device module's to judge.
+                                    SwarmMessage::DeviceSettingsAsk(ask) => {
+                                        match (transport, authenticated_sender.clone()) {
+                                            (crate::types::MessageTransport::Direct, Some(sender)) => {
+                                                crate::pool::device_settings::on_ask(
+                                                    shared_state.clone(),
+                                                    network_tx.clone(),
+                                                    sender,
+                                                    ask,
+                                                );
+                                            }
+                                            _ => tracing::debug!(
+                                                "Dropping a settings ask that did not come straight from its sender"
+                                            ),
+                                        }
+                                    }
+                                    SwarmMessage::DeviceSettingsAnswer(answer) => {
+                                        if transport == crate::types::MessageTransport::Direct {
+                                            if let Some(sender) = authenticated_sender.clone() {
+                                                crate::pool::device_settings::on_answer(
+                                                    shared_state,
+                                                    sender,
+                                                    answer,
+                                                );
+                                            }
+                                        }
+                                    }
                                     // A chain hop's own report of how long it held
                                     // a reply's steps (#427): point to point, from
                                     // the hop itself — believed only as an answer

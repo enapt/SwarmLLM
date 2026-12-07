@@ -6094,6 +6094,11 @@ textarea.pool-code-input { min-height: 4.5em; }
 /* R127: welcome tour modal — first-run highlights of the 4 most-used header
    elements. Centered modal, 4 icon + body rows, single CTA. */
 .welcome-modal { max-width: 520px; }
+/* A linked computer's settings (#565): its state line, quiet while asking and
+   in the warning colour when the computer cannot be reached or said no. */
+.device-settings-modal { max-width: 560px; max-height: 90vh; max-height: 90dvh; overflow-y: auto; }
+.device-settings-state { margin: 8px 0 12px; }
+.device-settings-state.is-problem { color: var(--orange); }
 .welcome-subtitle { margin: 0 0 16px; font-size: var(--fs-lg); }
 .welcome-cards {
   list-style: none; padding: 0; margin: 0 0 16px;

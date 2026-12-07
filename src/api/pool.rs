@@ -6,6 +6,7 @@ use serde::Deserialize;
 use crate::api::server::AppState;
 use crate::config::CreditRateConfig;
 use crate::error::{ApiError, SwarmError};
+use crate::pool::device_settings::Asked;
 use crate::pool::types::PoolCommand;
 use crate::types::NodeId;
 
@@ -55,7 +56,6 @@ pub async fn pool_state(State(state): State<AppState>) -> Json<serde_json::Value
                     "online": crate::pool::types::member_is_online(
                         m, &my_id, connected_now, now, report_every_secs,
                     ),
-                    "contribution_level": m.contribution_level,
                 });
                 if let Some(ref name) = m.device_name {
                     member["device_name"] = serde_json::json!(name);
@@ -322,24 +322,90 @@ pub async fn pool_set_credit_split(
     Ok(Json(serde_json::json!({"status": "ok"})))
 }
 
-/// PUT /api/pool/contribution — Set contribution level for a member device (owner only).
-pub async fn pool_set_contribution(
+/// GET /api/pool/devices/{node_id}/settings — a linked computer's settings,
+/// asked of that computer (FUTURE_WORK #565), so its owner manages it from
+/// this dashboard.
+///
+/// Answers 200 with `state`: `ok` with `settings` (the keys
+/// `GET /api/admin/config` reports for them), or `offline`, `older_version`,
+/// `no_answer` or `refused` with `message` — each a state of the DEVICE the
+/// panel explains in its own words. Not one of this node's devices is a 400.
+pub async fn device_settings_get(
     State(state): State<AppState>,
-    JsonBody(body): JsonBody<PoolContributionRequest>,
+    Path(node_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let node_id = parse_node_id(&body.node_id)?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    send_pool_command(
-        &state,
-        PoolCommand::SetContributionLevel {
-            node_id,
-            level: body.level,
-            reply: tx,
-        },
+    let device = parse_node_id(&node_id)?;
+    let asked = ask_device(&state, &device, None).await?;
+    Ok(Json(match asked {
+        Asked::Answered(settings) => serde_json::json!({ "state": "ok", "settings": settings }),
+        Asked::Offline => serde_json::json!({ "state": "offline" }),
+        Asked::OlderVersion => serde_json::json!({ "state": "older_version" }),
+        Asked::NoAnswer => serde_json::json!({ "state": "no_answer" }),
+        Asked::Refused(why) => serde_json::json!({ "state": "refused", "message": why }),
+        Asked::NotADevice => return Err(not_a_device()),
+    }))
+}
+
+/// PUT /api/pool/devices/{node_id}/settings — change a linked computer's
+/// settings (#565). The body is what `PUT /api/admin/config` takes, limited to
+/// the settings `pool::device_settings::DeviceSettingsChange` lists; the
+/// computer applies it as it would from its own dashboard and answers with its
+/// settings now. A change that did not reach the computer, or that it refused,
+/// is an error — never a 200.
+pub async fn device_settings_put(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    JsonBody(change): JsonBody<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let device = parse_node_id(&node_id)?;
+    let change = change.to_string();
+    // Answered here, before anything is sent: a mistake in the change is the
+    // caller's, whatever the computer would say.
+    crate::pool::device_settings::read_change(&change, &state.shared_state.cfg())
+        .map_err(|why| ApiError(crate::error::SwarmError::Validation(why)))?;
+    let unavailable = |why: String| ApiError(crate::error::SwarmError::ServiceUnavailable(why));
+    match ask_device(&state, &device, Some(change)).await? {
+        Asked::Answered(settings) => Ok(Json(
+            serde_json::json!({ "state": "ok", "settings": settings }),
+        )),
+        Asked::Offline => Err(unavailable(
+            "That computer is not connected to this one, so its settings were not changed.".into(),
+        )),
+        Asked::OlderVersion => Err(unavailable(
+            "That computer runs an older SwarmLLM that cannot take settings from here; \
+             update it first."
+                .into(),
+        )),
+        Asked::NoAnswer => Err(unavailable(
+            "That computer did not answer, so its settings may not have changed.".into(),
+        )),
+        Asked::Refused(why) => Err(unavailable(format!(
+            "That computer did not change its settings: {why}"
+        ))),
+        Asked::NotADevice => Err(not_a_device()),
+    }
+}
+
+fn not_a_device() -> ApiError {
+    ApiError(crate::error::SwarmError::Validation(
+        "That computer is not one of the devices in a pool this computer owns.".into(),
+    ))
+}
+
+async fn ask_device(
+    state: &AppState,
+    device: &NodeId,
+    change: Option<String>,
+) -> Result<Asked, ApiError> {
+    let network_tx = state.network_tx.as_ref().ok_or_else(|| {
+        ApiError(crate::error::SwarmError::ServiceUnavailable(
+            "the network is not running".into(),
+        ))
+    })?;
+    Ok(
+        crate::pool::device_settings::ask_device(&state.shared_state, network_tx, device, change)
+            .await,
     )
-    .await?;
-    await_pool_reply(rx).await?;
-    Ok(Json(serde_json::json!({"status": "ok"})))
 }
 
 /// POST /api/pool/generate-code — Generate a v2 invite code (owner only).
@@ -369,12 +435,10 @@ const POOL_INVITE_CODE_MAX_LEN: usize = 4096;
 
 /// POST /api/pool/join — Join a pool using an invite code.
 ///
-/// Accepts either:
-/// - A v2 `swarmpool://...` blob (rendezvous + join token). Dials embedded
-///   multiaddrs then broadcasts the join request. This is the path users
-///   should use whenever the inviter isn't already on a shared swarm.
-/// - A legacy 8-character code `A3F7K2M9`. Only works when both nodes are
-///   already on a shared swarm (LAN mDNS, DHT-bootstrapped, etc.).
+/// Accepts only a whole `swarmpool://...` code: it names the pool, which the
+/// join pins (`pool::manager::JoinIntent`), and carries the owner's addresses,
+/// dialled before the join request is broadcast. The bare 8-character code
+/// inside it names no pool and is refused (`invite::WHOLE_CODE_NEEDED`).
 pub async fn pool_join(
     State(state): State<AppState>,
     JsonBody(body): JsonBody<PoolJoinRequest>,
@@ -395,12 +459,9 @@ pub async fn pool_join(
     // command queues. The pool manager re-validates internally (sole source
     // of truth) — this is purely a UX shortcut.
     if !crate::pool::invite::looks_like_v2(raw) {
-        let upper = raw.to_uppercase();
-        if upper.len() != 8 || !upper.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(ApiError(crate::error::SwarmError::Validation(
-                "Invite code must be a swarmpool:// link or 8 letters/digits".into(),
-            )));
-        }
+        return Err(ApiError(crate::error::SwarmError::Validation(
+            crate::pool::invite::WHOLE_CODE_NEEDED.into(),
+        )));
     }
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -499,12 +560,6 @@ pub struct PoolCreditSplitRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct PoolContributionRequest {
-    pub node_id: String,
-    pub level: u8,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct PoolRatesRequest {
     pub inference_serve: Option<i64>,
     pub inference_consume: Option<i64>,
@@ -552,8 +607,7 @@ pub async fn pool_rates_set(
     // SEC: any authenticated Bearer holder COULD address this endpoint with
     // an arbitrary `pool_id`, but only the local node's owner should be
     // able to write its own pool's rates. Match the gate used by the
-    // pool-manager handlers (`handle_set_credit_split`,
-    // `handle_set_contribution_level`): pool_id MUST equal the local
+    // pool-manager handlers (`handle_set_credit_split`): pool_id MUST equal the local
     // identity. (Pool IDs are owner NodeIds by convention.)
     let my_id = state.shared_state.identity.node_id();
     if pool_id != *my_id {

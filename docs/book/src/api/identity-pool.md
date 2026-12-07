@@ -62,7 +62,7 @@ Create a new device pool. Body: `{"name": "My Devices"}`
 Generate an invite code (owner only). Returns `{"status": "ok", "code": "swarmpool://…"}` — the whole link the other device pastes, not the short token inside it. Max 5 active codes.
 
 #### POST /api/pool/join
-Join a pool using an invite code. Body: `{"code": "A3F7K2M9"}`
+Join a pool using an invite code. Body: `{"code": "swarmpool://…"}` — the whole code from the pool owner's device; the bare 8-character code inside one is refused, since it names no pool.
 
 #### POST /api/pool/invite
 Invite a specific node by ID (advanced). Body: `{"node_id": "abc123..."}`
@@ -82,8 +82,11 @@ Set this device's nickname. Body: `{"name": "Gaming PC"}`
 #### PUT /api/pool/credit-split
 Set credit split percentage (owner only). Body: `{"pct": 20}` (0-100, the share the member keeps; default 0 = everything is forwarded)
 
-#### PUT /api/pool/contribution
-Set per-member contribution level override. Body: `{"node_id": "...", "level": 75}` (integer 0–100)
+#### GET /api/pool/devices/:node_id/settings
+A linked computer's own settings, asked of that computer (owner only). Answers `{"state": "ok", "settings": {...}}` with the keys `GET /api/admin/config` reports for them, or `{"state": "offline" | "older_version" | "no_answer" | "refused", "message": "..."}`. Not one of your devices is a 400.
+
+#### PUT /api/pool/devices/:node_id/settings
+Change a linked computer's settings from this dashboard (owner only). Body: any of `contribution`, `contribution_auto`, `max_concurrent_requests`, `max_bandwidth_mbps`, `max_disk_mb`, `auto_manage_shards`, `auto_manage_on_metered`, `update_mode`, as `PUT /api/admin/config` takes them — e.g. `{"max_disk_mb": 80000, "auto_manage_shards": true}`. Any other key is refused. The computer applies the change as it would from its own dashboard and answers with its settings now; one that did not get it, or refused it, is a 503. Dashboard access, keys and the pool itself can only be changed on the computer.
 
 #### GET /api/pool/invitations
 List pending invitations for this node.

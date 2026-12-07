@@ -514,7 +514,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pool/join", post(pool::pool_join))
         .route("/api/pool/device-name", post(pool::pool_set_device_name))
         .route("/api/pool/credit-split", put(pool::pool_set_credit_split))
-        .route("/api/pool/contribution", put(pool::pool_set_contribution))
+        .route(
+            "/api/pool/devices/{node_id}/settings",
+            get(pool::device_settings_get).put(pool::device_settings_put),
+        )
         // Private mode
         .route(
             "/api/pool/private-mode",

@@ -125,12 +125,6 @@ pub enum PoolCommand {
         pct: u8,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::error::SwarmError>>,
     },
-    /// Set contribution level for a member device (owner only). 0-100%.
-    SetContributionLevel {
-        node_id: NodeId,
-        level: u8,
-        reply: tokio::sync::oneshot::Sender<Result<(), crate::error::SwarmError>>,
-    },
     AcceptInvitation {
         invitation: PoolInvitation,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::error::SwarmError>>,
@@ -391,7 +385,6 @@ mod tests {
             last_seen: seen_secs_ago.map(|s| now - chrono::Duration::seconds(s)),
             online: true,
             device_stats: None,
-            contribution_level: 100,
         };
         let not_connected = |_: &NodeId| false;
         let two_days = Some(2 * 24 * 3600);

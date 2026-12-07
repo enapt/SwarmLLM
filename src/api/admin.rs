@@ -1702,6 +1702,40 @@ pub async fn stats(State(state): State<AppState>) -> Json<serde_json::Value> {
     }))
 }
 
+/// The settings a pool's owner may read and change on this computer from its
+/// own dashboard (`pool::device_settings`, #565), in the words
+/// `GET /api/admin/config` reports them — written here for both, so a linked
+/// computer's settings panel and its own can never describe them differently.
+///
+/// `auto_manage_on` is the switch auto-manage reads, not the setting: an
+/// anchor's stays off whatever its file says.
+pub(crate) fn device_settings_of(
+    config: &crate::config::Config,
+    auto_manage_on: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "contribution": match config.node.contribution {
+            ContributionMode::Minimal => "minimal",
+            ContributionMode::Moderate => "moderate",
+            ContributionMode::Maximum => "maximum",
+        },
+        "contribution_auto": config.node.contribution_auto,
+        "max_concurrent_requests": config.inference.max_concurrent_requests,
+        "max_bandwidth_mbps": config.resources.max_bandwidth_mbps,
+        "max_disk_mb": config.resources.max_disk_mb,
+        "auto_manage_shards": auto_manage_on,
+        "auto_manage_on_metered": config.auto_manage.on_metered_connection,
+        // Effective, not raw: a config predating the `mode` key reports what it
+        // actually does rather than a null the settings panel can't render.
+        "update_mode": match config.updates.effective_mode() {
+            crate::config::UpdateMode::Off => "off",
+            crate::config::UpdateMode::Notify => "notify",
+            crate::config::UpdateMode::Download => "download",
+            crate::config::UpdateMode::Install => "install",
+        },
+    })
+}
+
 /// GET /api/admin/config — Return current configuration.
 ///
 /// Reads the persisted config from disk so this always reflects the latest saved
@@ -1719,11 +1753,6 @@ pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value
         .and_then(|s| crate::config::parse_config_file(&s, "config.toml").ok())
         .unwrap_or_else(|| state.config.clone());
     let config = &config;
-    let contribution = match config.node.contribution {
-        ContributionMode::Minimal => "minimal",
-        ContributionMode::Moderate => "moderate",
-        ContributionMode::Maximum => "maximum",
-    };
     // Include claude_subscription config if the feature is enabled
     #[cfg(feature = "claude-subscription")]
     let claude_sub = {
@@ -1771,17 +1800,10 @@ pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value
 
     let mut result = serde_json::json!({
         "providers": providers_summary,
-        "contribution": contribution,
-        "contribution_auto": config.node.contribution_auto,
-        "max_concurrent_requests": config.inference.max_concurrent_requests,
-        "max_bandwidth_mbps": config.resources.max_bandwidth_mbps,
-        "max_disk_mb": config.resources.max_disk_mb,
         "max_gpu_vram_mb": config.resources.max_gpu_vram_mb,
         "listen_port": config.node.listen_port,
         "session_timeout_seconds": config.inference.session_timeout_seconds,
-        "auto_manage_shards": state.shared_state.models.auto_manage_enabled.load(std::sync::atomic::Ordering::Relaxed),
         "auto_manage_max_storage_mb": config.auto_manage.max_storage_mb,
-        "auto_manage_on_metered": config.auto_manage.on_metered_connection,
         "max_batch_size": config.inference.max_batch_size,
         "batch_timeout_ms": config.inference.batch_timeout_ms,
         // R137: surface the runtime values (not the startup-frozen config)
@@ -1803,15 +1825,20 @@ pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value
         // which of those they are looking at.
         "relay_forwarding_auto": state.shared_state.cfg().network.relay_forwarding_auto,
         "relaying_for_others": state.shared_state.relay_forwarding_enabled(),
-        // Effective, not raw: a config predating the `mode` key reports what it
-        // actually does rather than a null the settings panel can't render.
-        "update_mode": match config.updates.effective_mode() {
-            crate::config::UpdateMode::Off => "off",
-            crate::config::UpdateMode::Notify => "notify",
-            crate::config::UpdateMode::Download => "download",
-            crate::config::UpdateMode::Install => "install",
-        },
     });
+    if let (Some(all), serde_json::Value::Object(device)) = (
+        result.as_object_mut(),
+        device_settings_of(
+            config,
+            state
+                .shared_state
+                .models
+                .auto_manage_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ),
+    ) {
+        all.extend(device);
+    }
     if let Some(cs) = claude_sub {
         result["claude_subscription"] = cs;
     }
@@ -1902,7 +1929,7 @@ fn apply_numeric_limits(config: &mut crate::config::Config, body: &ConfigUpdate)
 /// stop a node starting); a request has a caller waiting for its answer, and
 /// "saved" for a change that did nothing is the one answer that cannot be
 /// right.
-fn parse_config_update(
+pub(crate) fn parse_config_update(
     raw: serde_json::Value,
     live: &crate::config::Config,
 ) -> Result<ConfigUpdate, crate::error::SwarmError> {
@@ -1960,9 +1987,30 @@ pub async fn update_config(
     JsonBody(raw): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let body = parse_config_update(raw, &state.shared_state.cfg()).map_err(ApiError)?;
-    // Persist the updated config to the config TOML file.
-    // Note: most config changes take effect after daemon restart.
-    let config_path = state.config.node.data_dir.join("config.toml");
+    save_and_apply_config_update(&state.shared_state, &body)
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// One settings save at a time. Each is a read-modify-write of config.toml, and
+/// since a pool's owner can change this computer's settings from its own
+/// dashboard (#565), two can now arrive together: unserialised, the second
+/// would build on the file the first had not yet written, and undo it.
+static CONFIG_SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Save a settings change to config.toml and make it this node's live config —
+/// the one way a change becomes this node's settings, whether made on its own
+/// dashboard (`PUT /api/admin/config`) or by its pool's owner from theirs
+/// (`pool::device_settings`, #565).
+pub(crate) async fn save_and_apply_config_update(
+    shared: &crate::daemon::SharedState,
+    body: &ConfigUpdate,
+) -> Result<(), crate::error::SwarmError> {
+    let _one_at_a_time = CONFIG_SAVE.lock().await;
+    // The data directory is fixed at start, so the boot snapshot is the
+    // right place to read it.
+    let config_path = shared.config.node.data_dir.join("config.toml");
 
     // Start from the config the daemon is RUNNING, not the one it booted with.
     //
@@ -1999,11 +2047,7 @@ pub async fn update_config(
     // made in the dashboard helps nobody. Fall back to the live config, and say
     // so loudly enough to explain why a hand edit did not survive.
     let file_text = tokio::fs::read_to_string(&config_path).await.ok();
-    let mut config = base_for_partial_update(
-        file_text.as_deref(),
-        &state.shared_state.cfg(),
-        &config_path,
-    );
+    let mut config = base_for_partial_update(file_text.as_deref(), &shared.cfg(), &config_path);
 
     if let Some(contribution) = &body.contribution {
         let mode = match contribution.as_str() {
@@ -2011,9 +2055,9 @@ pub async fn update_config(
             "moderate" => ContributionMode::Moderate,
             "maximum" => ContributionMode::Maximum,
             other => {
-                return Err(ApiError(crate::error::SwarmError::Validation(format!(
+                return Err(crate::error::SwarmError::Validation(format!(
                     "Unknown contribution mode '{other}' (expected: minimal, moderate, maximum)"
-                ))));
+                )));
             }
         };
         // Goes live with the whole config at the end of this handler, and
@@ -2023,12 +2067,12 @@ pub async fn update_config(
     if let Some(auto) = body.contribution_auto {
         config.node.contribution_auto = auto;
     }
-    apply_numeric_limits(&mut config, &body);
+    apply_numeric_limits(&mut config, body);
     if let Some(auto_manage) = body.auto_manage_shards {
         // The switch AutoShardManager reads is set, and the pass woken, by
         // `make_config_live` from the config it makes live — an anchor's stays off.
         config.auto_manage.enabled = auto_manage;
-        state.shared_state.emit_activity(
+        shared.emit_activity(
             crate::daemon::state::ActivityEvent::new(
                 "system",
                 "config_updated",
@@ -2067,9 +2111,9 @@ pub async fn update_config(
         match parsed {
             Some(mode) => config.updates.mode = Some(mode),
             None => {
-                return Err(ApiError(crate::error::SwarmError::Validation(format!(
+                return Err(crate::error::SwarmError::Validation(format!(
                     "unknown update mode {m:?} (expected off, notify, download or install)"
-                ))))
+                )))
             }
         }
     }
@@ -2099,7 +2143,7 @@ pub async fn update_config(
     // compiled defaults. Serializing the whole struct here is what stranded
     // three separate defaults on existing installs — see
     // `config::prune_defaults` for the full reasoning.
-    let toml_str = crate::config::to_minimal_toml(&config).map_err(ApiError)?;
+    let toml_str = crate::config::to_minimal_toml(&config)?;
 
     let cp = config_path.clone();
     let cp_for_err = config_path.clone();
@@ -2128,9 +2172,7 @@ pub async fn update_config(
     .await
     .map_err(|e| {
         tracing::error!(error = %e, "Config save task panicked");
-        ApiError(crate::error::SwarmError::Internal(
-            "Failed to save configuration".into(),
-        ))
+        crate::error::SwarmError::Internal("Failed to save configuration".into())
     })?
     .map_err(|e| {
         // OS/disk failure (permission denied, disk full, ENOTDIR, etc)
@@ -2138,10 +2180,10 @@ pub async fn update_config(
         // semantics to the client (transient, retryable) and the
         // structured error log + response body carry the path so the
         // operator can triage.
-        ApiError(crate::error::SwarmError::ServiceUnavailable(format!(
+        crate::error::SwarmError::ServiceUnavailable(format!(
             "Failed to write config to {}: {e}",
             cp_for_err.display()
-        )))
+        ))
     })?;
 
     tracing::info!(path = %config_path.display(), "Configuration saved");
@@ -2153,9 +2195,8 @@ pub async fn update_config(
     // subsystems that must *react* rather than merely re-read: the router
     // resizes its concurrency and batch limits, auto-manage retimes its
     // interval. Re-reading alone cannot resize a semaphore already built.
-    state.shared_state.make_config_live(config);
-
-    Ok(Json(serde_json::json!({ "status": "ok" })))
+    shared.make_config_live(config);
+    Ok(())
 }
 
 /// POST /api/admin/config/reload — Hot-reload operational parameters from config file.
@@ -3520,7 +3561,6 @@ mod tests {
             last_seen: None,
             online: false,
             device_stats: None,
-            contribution_level: 100,
         };
         state.credits.pool_registry.insert(
             pool.clone(),

@@ -46,6 +46,12 @@ pub const INVITE_PREFIX: &str = "swarmpool://";
 /// Current wire-format version. Bump when changing the inner payload.
 pub const INVITE_VERSION: u8 = 1;
 
+/// What a joining device is told when handed anything but a whole
+/// `swarmpool://` code — the bare 8-character code inside one names no pool,
+/// so it cannot be joined safely (`pool::manager::JoinIntent`).
+pub const WHOLE_CODE_NEEDED: &str =
+    "Paste the whole invite code from your main device. It starts with swarmpool://";
+
 /// Hard cap on the encoded length we'll attempt to decode. A typical blob is
 /// ~300-500 chars; anything bigger is either garbage or an attempted DoS.
 const MAX_ENCODED_LEN: usize = 2048;

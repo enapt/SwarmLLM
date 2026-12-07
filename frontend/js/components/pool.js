@@ -17,17 +17,14 @@
     return false;
   }
 
-  // Sniff v2 (`swarmpool://...`) vs legacy 8-char code and normalise.
-  // Returns `null` when input is empty or fails the legacy charset check;
-  // v2 blobs are case-preserved (base64url body is case-sensitive),
-  // legacy codes are upper-cased. The two pool-join entry points
-  // (setup-wizard click handler and `joinPool`) share this.
+  // Only a whole `swarmpool://...` code joins: it names the pool, which the
+  // node pins; the bare 8-character code inside one names none and is refused
+  // (`pool::invite::WHOLE_CODE_NEEDED`). Returns `null` for anything else.
+  // The body is base64url, so its case is kept. The two pool-join entry
+  // points (setup-wizard click handler and `joinPool`) share this.
   function _normaliseCode(raw) {
-    if (!raw) return null;
-    var isV2 = /^swarmpool:\/\//i.test(raw);
-    var code = isV2 ? raw : raw.toUpperCase();
-    if (!code || (!isV2 && !/^[A-Z0-9]{8}$/.test(code))) return null;
-    return { isV2: isV2, code: code };
+    if (!raw || !/^swarmpool:\/\//i.test(raw)) return null;
+    return { code: raw };
   }
 
   async function _poolAction(url, opts, successMsg) {
@@ -112,12 +109,27 @@
         'pool-invite-code-btn-settings': function () { self.generateInviteCode(); },
         'pool-leave-btn': function () { self.leavePool(); },
         'pool-copy-code-btn': function () { self.copyInviteCode(); },
-        'pool-save-name-btn': function () { self.saveDeviceName(); }
+        'pool-save-name-btn': function () { self.saveDeviceName(); },
+        'btn-device-settings-save': function () { self.saveDeviceSettings(); },
+        'btn-device-settings-cancel': function () { self.closeDeviceSettings(); },
+        'btn-device-settings-close': function () { self.closeDeviceSettings(); }
       };
       Object.keys(ids).forEach(function (id) {
         var el = document.getElementById(id);
         if (el) el.addEventListener('click', ids[id]);
       });
+
+      // The device settings panel closes on Escape and on its backdrop, as the
+      // welcome tour does.
+      var deviceModal = document.getElementById('device-settings-modal');
+      if (deviceModal) {
+        deviceModal.addEventListener('click', function (e) {
+          if (e.target === deviceModal) self.closeDeviceSettings();
+        });
+        deviceModal.addEventListener('keydown', function (e) {
+          if (e.key === 'Escape') self.closeDeviceSettings();
+        });
+      }
 
       // Enter key shortcuts
       var enterBind = { 'pool-join-code': 'joinPool', 'pool-create-name': 'createPool', 'pool-device-name-input': 'saveDeviceName' };
@@ -128,8 +140,7 @@
         });
       });
 
-      // Setup wizard pool join button — accepts both swarmpool:// blob and
-      // legacy 8-char code; only the legacy form gets case-normalized.
+      // Setup wizard pool join button — a whole swarmpool:// code only.
       var setupPoolJoin = document.getElementById('setup-pool-join');
       if (setupPoolJoin) setupPoolJoin.addEventListener('click', function () {
         var input = document.getElementById('setup-pool-code');
@@ -377,25 +388,19 @@
           else iconEl.textContent = '\uD83D\uDCBB'; // laptop
         }
 
-        // Contribution level slider (owner only, not self/owner device)
-        var contribSection = row.querySelector('.pool-member-contribution');
-        if (contribSection && self._isOwner && !isOwnerDevice) {
-          contribSection.style.display = '';
-          var slider = contribSection.querySelector('.pool-contrib-slider');
-          var label = contribSection.querySelector('.pool-contrib-label');
-          if (slider) {
-            slider.value = m.contribution_level || 100;
-            if (label) label.textContent = (m.contribution_level || 100) + '%';
-            slider.setAttribute('data-node-id', m.node_id);
-            slider.addEventListener('input', function () {
-              var lbl = this.parentElement.querySelector('.pool-contrib-label');
-              if (lbl) lbl.textContent = this.value + '%';
-            });
-            slider.addEventListener('change', function () {
-              var nid = this.getAttribute('data-node-id');
-              App.pool.setContribution(nid, parseInt(this.value, 10));
-            });
-          }
+        // That computer's own settings, changed from here (#565) — owner
+        // only, for every device but this one. It replaced a contribution
+        // slider whose value no device ever read.
+        var settingsBtn = row.querySelector('.pool-member-settings-btn');
+        if (settingsBtn && self._isOwner && !isOwnerDevice) {
+          settingsBtn.style.display = '';
+          settingsBtn.textContent = I18n.t('settings.title');
+          var settingsLabel = I18n.t('pool.device_settings_aria', { device: displayName });
+          settingsBtn.title = settingsLabel;
+          settingsBtn.setAttribute('aria-label', settingsLabel);
+          settingsBtn.addEventListener('click', function () {
+            App.pool.openDeviceSettings(m.node_id, displayName);
+          });
         }
 
         // Remove button (owner only, not self)
@@ -484,17 +489,142 @@
       await _poolAction('/api/pool/remove', _jsonOpts('POST', { node_id: nodeId }), I18n.t('pool.member_removed'));
     },
 
-    setContribution: async function (nodeId, level) {
+    // A linked computer's own settings, read from it and changed on it (#565).
+    // The form is shown only once that computer has answered, and Save sends
+    // only what differs from what it answered — never a default it was not
+    // asked about (the Settings panel's rule, `_changedFields`).
+    _device: null,
+
+    openDeviceSettings: function (nodeId, name) {
+      var modal = document.getElementById('device-settings-modal');
+      if (!modal) return;
+      var dev = { nodeId: nodeId, name: name, baseline: null };
+      this._device = dev;
+      document.getElementById('device-settings-title').textContent = I18n.t('pool.device_settings_title', { device: name });
+      document.getElementById('device-settings-intro').textContent = I18n.t('pool.device_settings_intro', { device: name });
+      this._deviceShow('asking');
+      modal.classList.remove('hidden');
+      var closeBtn = document.getElementById('btn-device-settings-close');
+      if (closeBtn) closeBtn.focus();
+      this._deviceRead(dev);
+    },
+
+    closeDeviceSettings: function () {
+      this._device = null;
+      var modal = document.getElementById('device-settings-modal');
+      if (modal) modal.classList.add('hidden');
+    },
+
+    _deviceUrl: function (dev) {
+      return '/api/pool/devices/' + encodeURIComponent(dev.nodeId) + '/settings';
+    },
+
+    _deviceRead: async function (dev) {
+      var data;
       try {
-        var resp = await App.authFetch('/api/pool/contribution', _jsonOpts('PUT', { node_id: nodeId, level: level }));
-        var data = await resp.json();
-        // A slider left where it was dragged claims the node agreed — put it
-        // back to what the pool really has.
-        if (_hasError(data)) this.load();
+        var resp = await App.authFetch(this._deviceUrl(dev));
+        data = await resp.json();
       } catch (e) {
-        App.notifications.showToast(I18n.t('pool.failed_generic', { error: U.failureText(e) }), 'error');
-        this.load();
+        data = { error: { message: U.failureText(e) } };
       }
+      // Closed, or another device opened, while this one was being asked.
+      if (this._device !== dev) return;
+      if (data && data.state === 'ok' && data.settings) {
+        this._deviceFill(data.settings);
+        dev.baseline = this._deviceForm();
+        this._deviceShow('ok');
+      } else if (data && data.state) {
+        this._deviceShow(data.state, data.message);
+      } else {
+        this._deviceShow('refused', U.extractErrorMessage(data, ''));
+      }
+    },
+
+    // `state` is the device's, as `GET /api/pool/devices/{id}/settings` names it.
+    _deviceShow: function (state, detail) {
+      var name = this._device ? this._device.name : '';
+      var keys = {
+        asking: 'pool.device_settings_asking',
+        offline: 'pool.device_settings_offline',
+        older_version: 'pool.device_settings_older',
+        no_answer: 'pool.device_settings_no_answer',
+        refused: 'pool.device_settings_refused',
+      };
+      // A refusal that gave no reason reads as one that did not answer,
+      // never as a sentence ending in a colon.
+      if (state === 'refused' && !detail) state = 'no_answer';
+      var text = state === 'ok' ? '' : I18n.t(keys[state] || keys.refused, { device: name, error: detail || '' });
+      this._deviceNote(text, state !== 'ok' && state !== 'asking');
+      document.getElementById('device-settings-form').classList.toggle('hidden', state !== 'ok');
+      document.getElementById('btn-device-settings-save').disabled = state !== 'ok';
+    },
+
+    _deviceNote: function (text, isProblem) {
+      var el = document.getElementById('device-settings-state');
+      el.textContent = text;
+      el.classList.toggle('hidden', !text);
+      el.classList.toggle('is-problem', !!isProblem);
+    },
+
+    _deviceFill: function (s) {
+      var set = function (id, v) {
+        var el = document.getElementById(id);
+        if (!el || v === undefined || v === null) return;
+        el.value = String(v);
+        if (el._sliderUpdate) el._sliderUpdate();
+      };
+      set('device-settings-contribution-mode', s.contribution_auto === false ? 'manual' : 'auto');
+      set('device-settings-contribution', s.contribution);
+      set('device-settings-auto-shards', s.auto_manage_shards ? 'on' : 'off');
+      set('device-settings-disk', s.max_disk_mb);
+      set('device-settings-bandwidth', s.max_bandwidth_mbps);
+      set('device-settings-max-requests', s.max_concurrent_requests);
+      set('device-settings-metered', s.auto_manage_on_metered);
+      set('device-settings-update-mode', s.update_mode);
+    },
+
+    // The form's reading of itself, under the keys `PUT /api/admin/config` takes.
+    _deviceForm: function () {
+      var val = function (id) { var el = document.getElementById(id); return el ? el.value : undefined; };
+      return {
+        contribution: val('device-settings-contribution'),
+        contribution_auto: val('device-settings-contribution-mode') === 'auto',
+        auto_manage_shards: val('device-settings-auto-shards') === 'on',
+        max_disk_mb: parseInt(val('device-settings-disk'), 10),
+        max_bandwidth_mbps: parseInt(val('device-settings-bandwidth'), 10),
+        max_concurrent_requests: parseInt(val('device-settings-max-requests'), 10),
+        auto_manage_on_metered: val('device-settings-metered') || undefined,
+        update_mode: val('device-settings-update-mode') || undefined,
+      };
+    },
+
+    saveDeviceSettings: async function () {
+      var dev = this._device;
+      if (!dev || !dev.baseline) return;
+      var change = App.settings._changedFields(this._deviceForm(), dev.baseline);
+      if (!Object.keys(change).length) { this.closeDeviceSettings(); return; }
+      var saveBtn = document.getElementById('btn-device-settings-save');
+      saveBtn.disabled = true;
+      saveBtn.textContent = I18n.t('actions.saving');
+      var data;
+      try {
+        var resp = await App.authFetch(this._deviceUrl(dev), _jsonOpts('PUT', change));
+        data = await resp.json();
+      } catch (e) {
+        data = { error: { message: U.failureText(e) } };
+      }
+      saveBtn.textContent = I18n.t('actions.save_settings');
+      if (this._device !== dev) return;
+      if (data && data.state === 'ok' && data.settings) {
+        App.notifications.showToast(I18n.t('pool.device_settings_saved', { device: dev.name }), 'success');
+        this.closeDeviceSettings();
+        return;
+      }
+      saveBtn.disabled = false;
+      this._deviceNote(I18n.t('pool.device_settings_not_saved', {
+        device: dev.name,
+        error: U.extractErrorMessage(data, I18n.t('settings.save_failed')),
+      }), true);
     },
 
     /// Check pool state on startup and show/hide the slave banner.

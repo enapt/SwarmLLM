@@ -6584,6 +6584,67 @@ passes through.
 `private_mode_and_a_kept_model_refuse_the_cloud_for_a_model_of_the_swarm`, and
 `local_network_only_is_set_alone_kept_and_announced_once`.
 
+## A linked computer's settings change only from its pool's owner, straight from it (2026-12-07, #565)
+
+**The rule.** A pool's owner reads and changes a member's settings from its own dashboard
+(`GET`/`PUT /api/pool/devices/{id}/settings`) with `SwarmMessage::DeviceSettingsAsk`, answered by
+`DeviceSettingsAnswer` — gated at the SENDER on `features::DEVICE_SETTINGS` (bit 53), never relayed
+(`is_relay_eligible` lists neither) and dropped by the dispatcher unless it arrived `Direct` with an
+authenticated sender. The member (`pool::device_settings::answer_ask`) acts only when that sender IS its
+pool's id; changes only `DeviceSettingsChange`'s eight settings (`deny_unknown_fields`: dashboard access,
+relaying for strangers, keys and the pool itself are refused, never ignored); applies them through
+`admin::save_and_apply_config_update`, the same function as its own `PUT /api/admin/config`; and refuses a
+change whose `issued_at_ms` is not above the last one it applied from that owner (stored per owner in
+`node_modes`). The owner's `issued_at_ms` is its clock but always above the last it sent, stored too, so a
+clock set back never makes its next change look old.
+
+**Why no signature.** A node id is the Ed25519 key the connection authenticated (`network::transport::
+peer_id_to_node_id`), so a direct message's sender is already proven — what `CancelInference` and
+`HopTimings` rely on. A relayed body is opened as its origin's only when the origin signed it
+(`relay_seal::Opened::Proven`), and an owner never relays these kinds. The pool's other messages are
+signed because they travel by gossip, where the sender is not the author. The design entry had proposed a
+signature; reading `peer_id_to_node_id` showed it would prove the same fact twice.
+
+**Why a counter.** The connection stops a stranger replaying an ask; it does not order two asks sent over
+different streams. Two quick saves from two tabs could land in either order, and the older would undo the
+newer — WireGuard keeps a counter per key for the same reason. Guard:
+`an_owners_change_is_applied_once_and_never_undone_by_an_older_one`.
+
+**Who the owner is must be proven too.** The rule is only as strong as `pool_state.pool_id`, set when the
+device joins. Before #565 a device that pasted an invite code auto-accepted ANY pool's invitation bound to the
+code's hash, and that hash travels in the device's own gossiped `JoinRequest`: any computer that heard it could
+answer first with an invitation to a pool of its own (sweep R65 judged the code hash only from the owner's side).
+With remote settings that would have made a stranger the administrator of the device. The `swarmpool://` code
+carries the owner's pool id inside its encryption; the device pins it (`pool::manager::JoinIntent`) and
+auto-accepts only that pool's invitation bound to that code. The bare 8-character code names no pool and is
+refused (`invite::WHOLE_CODE_NEEDED`); nothing showed it to anyone. Tests:
+`auto_accept_rejects_invitation_with_mismatched_code_hash` (a heard hash under another pool),
+`a_short_code_that_names_no_pool_is_refused`. Prior art: Syncthing pins the device ID it was given when pairing;
+Magic Wormhole binds the code to its peer with PAKE.
+
+**A waiter leaves with its ask.** The owner's `pending_device_settings` entry is removed by a drop guard
+(`WaiterGone`), so a dashboard that closes its request mid-wait leaves nothing behind
+(`an_ask_given_up_mid_wait_leaves_no_waiter_behind`). A refusal to save names no file of the device's; the
+reason stays in its own log.
+
+**One save at a time.** `save_and_apply_config_update` holds `CONFIG_SAVE` across its read-modify-write of
+config.toml: a change from the owner and one made on the computer itself can now arrive together, and the
+second would otherwise build on a file the first had not yet written.
+
+**What it replaced.** My Devices showed a contribution slider per member. `PUT /api/pool/contribution`
+stored `PoolMembership::contribution_level` in the owner's pool state, which reached the member only inside
+`StateGossip`, and nothing on the member read it — a control that did nothing (field report: "you can't
+enable/disable auto manage, set disk limits etc."). The field, the endpoint and the pool command are gone;
+an older owner's gossip still carries the field, which serde ignores.
+
+**What the panel reads.** The answer carries `admin::device_settings_of`, which `GET /api/admin/config` also
+uses for the same eight keys, so the owner's panel and the computer's own describe them alike; guard
+`the_list_is_what_a_device_reports_and_what_its_own_dashboard_takes`. The panel sends only what differs from
+the answer it showed (`App.settings._changedFields`), never a default it was not asked about.
+
+Prior art: Plex (the owner's app picks a server and edits that server's own settings, stored on it),
+Portainer (one UI, many agents), GPUStack (none — each worker set up on its own machine).
+
 ## ACK-Timeout Fast-Fail for rr Sends
 
 `SendDirectMessage` carries `delivery_request_id: Option<uuid::Uuid>`.

@@ -715,7 +715,6 @@ mod tests {
                 last_seen: None,
                 online: false,
                 device_stats: None,
-                contribution_level: 100,
             }],
             shard_pins: Default::default(),
             total_lifetime_credits: 0,

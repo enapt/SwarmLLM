@@ -42,7 +42,8 @@ pub use model::{
     ShardInfo, ShardTensorEntry, VisionConfig,
 };
 pub use network::{
-    build_tag_from_hash, build_tags_conflict, AuthenticatedMessage, CancelInference, DownloadState,
+    build_tag_from_hash, build_tags_conflict, AuthenticatedMessage, CancelInference,
+    DeviceSettingsAnswer, DeviceSettingsAsk, DeviceSettingsOutcome, DownloadState,
     EphemeralKeyExchange, HeldAsHop, HfSourceGossip, HopTimings, LayersCounted, ManifestDigest,
     ManifestPull, ManifestVersion, MessageTransport, ModelDemandGossip, NetworkCommand,
     PoolModelAvailability, PrefixBlockEntry, PrefixCacheAnnounce, PromptAdmissionAnswer,
