@@ -22,7 +22,9 @@ holders it named.
 Connected peers with latency, trust scores, and hosted models. Each peer's
 `models_served` is its own word on what it ran for other computers, model by
 model, by the day — what decides whether a model nobody runs is given back
-(`null` from an older build).
+(`null` from an older build). `os` is the operating-system family it runs
+(`linux`, `windows`, `macos`; `null` from an older build) — the family only,
+never a version.
 
 ### GET /api/admin/credits
 The internal ledger figures (balance, lifetime earned and spent, escrow) and the tier name. Credits are dormant: the balance is self-minted, gates nothing, and the tier is the same for everyone.

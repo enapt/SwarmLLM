@@ -53,7 +53,7 @@ Instead of exchanging raw 64-character node IDs, device pools use an **invite co
 ### API Endpoints
 
 #### GET /api/pool/state
-Current pool membership state. Returns `in_pool` and this node's own `node_id`; in a pool, also `is_owner`, the member list with device names, online status, per-device stats, and the credit split percentage.
+Current pool membership state. Returns `in_pool` and this node's own `node_id`; in a pool, also `is_owner`, the member list with device names, online status, per-device stats, and the credit split percentage. A member is `online` while it is connected to this node, or while its last report is under 2.5 report intervals old — unless this node saw its connection close after that report, which makes it off line at once.
 
 #### POST /api/pool/create
 Create a new device pool. Body: `{"name": "My Devices"}`

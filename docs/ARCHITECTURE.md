@@ -2982,6 +2982,8 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - `GET     /api/admin/models/{id}/status` — Model acquisition progress
 - `GET     /api/admin/hf/source/{model_id}` — The model's HuggingFace source. Since v0.3.221 a search fallback records EVERY matching upload as a claim and answers the best-ranked one (`model::canonical`), never the first search hit.
 - `GET     /api/admin/peers` — Connected peers with latency/trust. Carries
+  `os` (the peer's operating-system FAMILY from its capability — `linux` / `windows` /
+  `macos`, `null` from an older build; display only, the dashboard's OS badge, 2026-12-07),
   `ran_for_them` / `ran_for_us` (whole requests this node ran for the peer, and the
   peer saw through for this node, counted first-hand — `daemon::state::peer_exchange`;
   display only, the WebSocket `peer_list` carries the same, 2026-11-04),
