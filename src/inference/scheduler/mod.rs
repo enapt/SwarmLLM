@@ -4230,24 +4230,16 @@ impl PipelineScheduler {
                     self.shared_state.parts_missing_here(model_id),
                 ));
             }
-            // In private mode, give a specific error showing which shards are missing
-            if self
-                .shared_state
-                .credits
-                .private_mode
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            // Private mode or "Local network only" (#564): a specific error
+            // showing which shards are missing, in the words of the switch.
+            if let Some(home) = crate::pool::scope::home_scope(&self.shared_state) {
                 // Which shards no allowed node holds — the same scope
                 // gather_candidates considered eligible, cross-pool extras
                 // included (R134.7).
-                return Err(SwarmError::PrivateModeUnavailable {
-                    model_id: manifest.name.clone(),
-                    missing_shards: crate::pool::scope::parts_outside_scope(
-                        &self.shared_state,
-                        &manifest,
-                        keep,
-                    ),
-                });
+                return Err(home.refusal(
+                    manifest.name.clone(),
+                    crate::pool::scope::parts_outside_scope(&self.shared_state, &manifest, keep),
+                ));
             }
             return Err(SwarmError::InsufficientCapacity(model_id.clone()));
         }

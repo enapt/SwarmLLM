@@ -228,6 +228,21 @@ impl Daemon {
             &shared_state.api_key,
         );
 
+        // Every HTTP client this node builds reads "Local network only" from
+        // here (`http::OfflineGated`, #564), at each lookup. Weak: the reader
+        // must not keep the state alive past shutdown.
+        {
+            let weak = Arc::downgrade(&shared_state);
+            crate::http::read_offline_mode_from(move || {
+                weak.upgrade().is_some_and(|state| {
+                    state
+                        .credits
+                        .offline_mode
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                })
+            });
+        }
+
         // Anchor mode: a pure bootstrap/relay/AutoNAT node. The inference and
         // model-management subsystems below are skipped so no models load, no
         // HuggingFace polling / shard acquisition runs, and no inference

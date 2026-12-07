@@ -234,6 +234,24 @@ pub enum SwarmError {
         missing_shards: Vec<u32>,
     },
 
+    /// "Local network only" is on (`pool.offline_mode`, #564) and the
+    /// computers on this network — this one, its linked devices, the LAN's —
+    /// do not hold all of the model. A POLICY refusal like private mode's, with
+    /// its own advice: the switch, not the pool. `missing_shards` as above.
+    #[error("Local network only: model {model_id} not fully available on the computers on your network (missing {})", missing_parts(.missing_shards))]
+    LocalNetworkOnlyUnavailable {
+        model_id: String,
+        missing_shards: Vec<u32>,
+    },
+
+    /// "Local network only" is on and what was asked needs the internet — a
+    /// cloud provider's model (`api::providers::cloud_refused_for`), an update
+    /// check the person asked for (#564). Refused before anything is sent;
+    /// `http::OfflineGated` would refuse the connection anyway, in words no
+    /// owner could act on. `what` names it for the message.
+    #[error("Local network only: {what} needs the internet, and this computer uses only computers on its own network")]
+    NeedsTheInternet { what: String },
+
     /// A request this computer cannot run on its own, refused before any peer
     /// is asked because this computer shares too few model parts for other
     /// computers to run its requests (`daemon::state::swarm_use`). A POLICY
@@ -1133,6 +1151,13 @@ pub fn classify_error(err: &SwarmError) -> (StatusCode, String, &'static str) {
             err.to_string(),
             "private_mode_error",
         ),
+        // "Local network only" (#564): a policy refusal of its own, so a
+        // client can tell the switch from a busy swarm or private mode.
+        SwarmError::LocalNetworkOnlyUnavailable { .. } | SwarmError::NeedsTheInternet { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            err.to_string(),
+            "local_network_only",
+        ),
         // A policy refusal about THIS computer (`swarm_use`): its own types,
         // as private mode's, so a client can tell "share more" and "update"
         // from a busy swarm.
@@ -1724,6 +1749,19 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
              Dashboard, or add the device that has it to your pool. You can also turn private mode off on the My Devices page \
              — but then your prompts can be sent to other people's machines to run.",
         )),
+        SwarmError::LocalNetworkOnlyUnavailable { .. } => Some((
+            "local_network_only_unavailable",
+            "Local network only is on, so this computer uses only computers on your own network, and \
+             none of them has all of this model. Turn Local network only off on the Dashboard's \
+             network panel to use the whole swarm, or to download the model to this computer. \
+             Retrying as-is won't help.",
+        )),
+        SwarmError::NeedsTheInternet { .. } => Some((
+            "needs_the_internet",
+            "Local network only is on, so this computer doesn't use the internet: not cloud \
+             providers, not update checks. Turn Local network only off on the Dashboard's network \
+             panel to use them again. Retrying as-is won't help.",
+        )),
         SwarmError::TooFewPartsToUseTheSwarm { .. } => Some((
             "too_few_parts_to_use_the_swarm",
             "The swarm runs on what its computers share. Turn on Auto-Download Models in Settings \
@@ -1932,6 +1970,11 @@ mod tests {
                 model_id: "m".into(),
                 missing_shards: vec![0],
             },
+            SwarmError::LocalNetworkOnlyUnavailable {
+                model_id: "m".into(),
+                missing_shards: vec![0],
+            },
+            SwarmError::NeedsTheInternet { what: "m".into() },
             SwarmError::InferenceTimeout(1),
             SwarmError::Config("x".into()),
             SwarmError::ProviderError {
@@ -2013,6 +2056,13 @@ mod tests {
             SwarmError::PrivateModeUnavailable {
                 model_id: "m".to_string(),
                 missing_shards: vec![],
+            },
+            SwarmError::LocalNetworkOnlyUnavailable {
+                model_id: "m".to_string(),
+                missing_shards: vec![],
+            },
+            SwarmError::NeedsTheInternet {
+                what: "m".to_string(),
             },
             SwarmError::PromptPrivacyUnavailable {
                 model_id: "m".to_string(),
@@ -2634,6 +2684,34 @@ mod tests {
             lower.contains("other people's machines") || lower.contains("sent to other"),
             "if it offers turning private mode off, it must say what that costs: {hint:?}"
         );
+    }
+
+    /// "Local network only" refuses by the owner's choice (#564): a 503 a
+    /// retry cannot clear, told as the switch — where it is, and that a retry
+    /// will not help — never as a swarm short of capacity or a peer gone.
+    #[test]
+    fn local_network_only_refusals_name_the_switch_and_where_it_is() {
+        for err in [
+            SwarmError::LocalNetworkOnlyUnavailable {
+                model_id: "m".into(),
+                missing_shards: vec![0],
+            },
+            SwarmError::NeedsTheInternet {
+                what: "Checking for updates".into(),
+            },
+        ] {
+            let (status, message, kind) = classify_error(&err);
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{err}");
+            assert_eq!(kind, "local_network_only", "{err}");
+            assert!(message.starts_with("Local network only:"), "{message}");
+            let hint = error_hint(&err).expect("a refusal says what to do");
+            assert!(hint.contains("Turn Local network only off"), "{hint}");
+            assert!(
+                hint.contains("network panel"),
+                "names where the switch is: {hint}"
+            );
+            assert!(hint.contains("Retrying as-is won't help"), "{hint}");
+        }
     }
 
     #[test]

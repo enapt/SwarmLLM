@@ -1083,7 +1083,18 @@
                 <span class="netstatus-dot" id="netstatus-dot"></span>
                 <span class="netstatus-name" id="netstatus-name" data-i18n="netstatus.connecting">Connecting…</span>
               </div>
-              <div class="netstatus-chips" id="netstatus-chips"></div>
+              <div class="netstatus-right">
+                <div class="netstatus-chips" id="netstatus-chips"></div>
+                <!-- "Local network only" (#564): offline mode's one switch,
+                     beside the state it changes. -->
+                <label class="netstatus-local-only" id="netstatus-local-only" data-i18n-title="netstatus.local_only_help" title="Use only computers on your own network: at home, at work, or over a VPN like Tailscale.">
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="netstatus-local-only-checkbox">
+                    <span class="toggle-slider"></span>
+                  </span>
+                  <span data-i18n="netstatus.local_only_label">Local network only</span>
+                </label>
+              </div>
             </div>
             <div class="netstatus-row netstatus-row-detail" id="netstatus-detail">
               <span class="text-muted" data-i18n="netstatus.detail_connecting">Looking for other computers — usually 10–30 s on first start.</span>

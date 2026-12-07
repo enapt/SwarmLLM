@@ -102,7 +102,10 @@ Keep your OWN requests on your device group. By default this also admits other S
 Current state + coverage summary. Returns `enabled`, `allow_lan`, `offline_mode`, and `coverage` object.
 
 ### PUT /api/pool/private-mode
-Toggle private mode. Body: `{"enabled": true}` or `{"enabled": true, "offline_mode": true}`.
+Toggle private mode, "Local network only", or both. Body: `{"enabled": true}`, `{"offline_mode": true}` or both
+fields; each is optional and at least one is required. Private mode needs a device pool; "Local network only" does
+not. Returns `enabled`, `offline_mode` and `coverage`. While "Local network only" is on, a request this node's own
+network cannot serve is refused with `type: "local_network_only"` (503), as is a cloud provider's model.
 Returns coverage summary so the UI can show trade-offs immediately.
 
 ### GET /api/pool/coverage

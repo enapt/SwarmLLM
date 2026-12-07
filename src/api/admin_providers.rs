@@ -400,6 +400,13 @@ pub async fn list_provider_models(State(state): State<AppState>) -> Json<serde_j
 pub(crate) async fn fetch_provider_models_inner(
     shared: &std::sync::Arc<crate::daemon::state::SharedState>,
 ) -> Vec<serde_json::Value> {
+    // "Local network only" (#564): every provider is on the internet, so none
+    // is asked (`http::OfflineGated` would refuse each lookup). The routing map
+    // keeps what it had for when the switch is off, and a cloud request is
+    // refused in words before it is sent (`providers::cloud_refused_for`).
+    if crate::pool::scope::home_scope(shared) == Some(crate::pool::scope::HomeScope::LocalNetwork) {
+        return Vec::new();
+    }
     let config = shared.metrics.providers_config.read().await;
     let mut models = Vec::new();
 
@@ -708,6 +715,26 @@ async fn probe_provider_health(state: &AppState) -> Vec<serde_json::Value> {
     }
 
     drop(config);
+
+    // "Local network only" (#564): every provider is on the internet. Each is
+    // shown unreachable, with why, and none is asked — a probe is a paid
+    // request, and a custom `base_url` written with an address would meet no
+    // resolver.
+    if crate::pool::scope::home_scope(&state.shared_state)
+        == Some(crate::pool::scope::HomeScope::LocalNetwork)
+    {
+        return probes
+            .into_iter()
+            .map(|(name, ..)| {
+                serde_json::json!({
+                    "provider": name,
+                    "status": "unreachable",
+                    "latency_ms": 0,
+                    "detail": "Local network only is on",
+                })
+            })
+            .collect();
+    }
 
     let client = PROBE_CLIENT.clone();
 
@@ -1023,6 +1050,15 @@ pub async fn check_update(
         return Err(ApiError(crate::error::SwarmError::LocalOnly(
             "Checking for updates".into(),
         )));
+    }
+    // "Local network only" (#564): said as the switch, before GitHub is asked —
+    // `http::OfflineGated` would refuse the lookup as "error sending request".
+    if crate::pool::scope::home_scope(&state.shared_state)
+        == Some(crate::pool::scope::HomeScope::LocalNetwork)
+    {
+        return Err(ApiError(crate::error::SwarmError::NeedsTheInternet {
+            what: "Checking for updates".into(),
+        }));
     }
     let config = state.shared_state.config.updates.clone();
     let update_state = state.shared_state.events.update_state.clone();

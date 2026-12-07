@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #564**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #566**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -2618,6 +2618,13 @@ worker loaded at 05:59:55 for a request and was reclaimed by the 27B's spawn at 
 27B's load (7,118 free). Root-cause verdicts (2026-12-07): PlannedHere not noted — NOT-CAUSED; the refit or the guess
 head breaking the ledger — NOT-CAUSED; the first pass — not what differs from the successes; other programs' share —
 UNDETERMINED (the refusal's budget logged only at `debug!`).
+**The growth's arithmetic, read 12-07 07:03Z** (main 3468b7bcf as the live node, the 06:00Z sequence replayed 10 s
+after a restart; the INFO line of f278fb2f9): the 27B's spawn first placed 15 of its 21 local layers on the card
+"leaving_mb=1405" for the plan's other range here (#481 (5)); `refit_split_to_the_load` then read 7,021 MB free at load
+and put 18 on the card (5,003 MB); the guessers' 995 MB were charged after; the tail's `[63..64)` (411 MB, 209 after
+reusing the pool) met budget 6,010 − committed 5,998 = 12 MB. So the refit spends the room the placement kept for
+the SAME request's other range — the leading cause (CAUSED/NOT-CAUSED still to be read with `SWARMLLM_SPLIT_READS_CARD=0`).
+The re-plan then served it (38 s; at 06:00Z the same ask failed), the release below doing its part.
 **A second contributor, fixed 12-07**: the router released the refused attempt's hold on this node's worker only
 when the whole request ended, so through the re-plan the 18-layer worker stayed in use. The ladder could not shrink
 or replace it, the re-plan handed the chain to the Mac to lead, and this node refused the Mac's plan the same tail
@@ -2648,6 +2655,32 @@ Next: price a card peer by its MEASURED per-layer step where hop reports exist (
 `OwnDecodeSpeed` each node already publishes, read by the router but not by placement — #560 phase 3), the stated
 figure only where nothing is measured; re-read the table after a release carrying #493's processor fix, to see the
 two halves on one footing.
+
+#### #565 — A linked computer's settings are changed from the main computer's dashboard
+
+`P2` · pool, frontend, wire · **OPEN** — 2026-12-07 · field report (a tester, Discord: on a linked device "there's only a
+small contrib bar, or delete, you can't enable/disable auto manage, set disk limits etc., so people don't need to go and
+open the dashboard of the linked devices to do everything")
+
+**What exists**: My Devices lists each linked computer with a contribution slider and "×". The slider is not enforced:
+`PUT /api/pool/contribution` stores `PoolMembership::contribution_level` in the owner's pool state, which reaches the
+member only inside `PoolMessage::StateGossip` (the owner's signature covers the pool's name, not its member list), and
+nothing on the member reads it — its throttle is its own `node.contribution`. No message carries a setting to another
+computer.
+**Design**: the owner picks a computer in Settings ("Settings for: this computer / <device>") and sees ITS settings,
+read from what it already publishes (`NodeCapability`: auto-manage, storage limit, contribution) plus one answer for the
+rest; a change goes over request-response as a new `SwarmMessage` (gated at the SENDER on a feature bit), signed by the
+pool owner's identity over (member, settings, a counter that only rises — WireGuard's per-key counter), accepted only
+from the computer whose id is its pool's id, applied on the member through the same steps as its own
+`PUT /api/admin/config` (`base_for_partial_update` → `to_minimal_toml` → `make_config_live`, factored out of
+`admin::update_config`), a fixed list of settings only (contribution, auto-manage, disk and storage limits, bandwidth,
+concurrent requests, metered, update mode — never dashboard access, keys or the pool itself), answered with what it now
+holds. The dead slider is removed in favour of the member's own contribution setting. Security review before it ships
+(pool, wire protocol, a remote config write).
+**Prior art**: Plex — the owner's web app picks a server in Settings and edits all of that server's settings, which
+live on the server; Portainer — one UI manages many agents, authenticated by a shared secret; GPUStack — none, each
+worker is configured on its own machine. Taken: Plex's picker over the device's own settings, and an owner's signature
+in place of Portainer's secret (pool membership already rests on Ed25519 identities).
 
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
@@ -10554,6 +10587,29 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-07** (#564)
+- #564 — `P2` — **"Local network only" had no switch, and four doors stayed open — CLOSED: built, tested.** A tester asked
+  for "a more obvious switch that enables OFFLINE / LAN ONLY mode, so everything's limited to the local network
+  devices". `pool.offline_mode` already refused every internet dial at the transport (#468), but nothing in the
+  dashboard set it (its endpoint took it only beside a REQUIRED private-mode value, and private mode needs a pool), and
+  it left four doors open: routing (`allowed_node_set` scoped only private mode, so a holder the DHT named on the
+  internet was planned and the request failed as "not enough capacity"); this node's own HTTP (update check, GitHub
+  star count, country lookup, cloud providers never asked the switch); a pool device's HTTP forward written with an
+  address; and the boot snapshot read at two network-manager sites. Built: the switch on the Dashboard's network panel
+  (a confirm naming what stops, 21 languages); routing scoped like private mode (`pool::scope::home_scope`), refused as
+  `LocalNetworkOnlyUnavailable`; ONE gate for every HTTP client (`http::build_client` resolves through
+  `http::OfflineGated`, around whatever resolver a client keeps); `peer_http_url` takes a required `Reach`; the update
+  loop, the manual check, the country lookup, the cloud gate, the catalog refresh, the health probe and Claude Code
+  sessions stand aside in their own words (`NeedsTheInternet`); the panel's "LAN only — isolated from internet" state
+  is renamed after its switch and no longer claims isolation (a VPN tunnel crosses the internet); a redirect is judged by the gate's own redirect policy (security review: a
+  302 to an internet address was dialled, since a URL written with an address meets no resolver);
+  turning it off rejoins the swarm at once (`rejoin_the_swarm_after_offline` — the discovery tick redialled only the
+  cache, so a node started offline stayed off the swarm until a restart). Each mechanism's test goes red with it
+  disabled. Prior art: Ollama's one local-only switch (airplane mode → "Cloud" off), the shape taken; Syncthing's
+  three-or-four settings, the failure avoided; reqwest's `dns_resolver` hook. Not covered: an HTTP proxy configured on
+  the machine, a keep-alive connection or a running transfer from before the switch, and the upstream DNS query a
+  `.local` / `.internal` name may cause (its answer is still held to this network).
 
 **Closed 2026-12-07** (#493)
 - #493 — `P3` — **A processor's stated speed came from a loop no decode runs, and a card node never refreshed it —

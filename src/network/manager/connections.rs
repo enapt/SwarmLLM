@@ -1103,6 +1103,65 @@ impl NetworkManager {
             let _ = self.swarm.disconnect_peer_id(peer);
         }
     }
+
+    /// "Local network only" turned off (#564): rejoin the swarm as a start
+    /// does — the cached peers, the configured bootstrap peers, a Kademlia
+    /// bootstrap. A node that started with the switch on dialled none of them,
+    /// and the bootstrap retry stands down once any peer (a LAN one) is
+    /// connected, so the swarm was reached again only after a restart; the
+    /// discovery tick's redial covers the cache alone, five minutes later.
+    pub(super) fn rejoin_the_swarm_after_offline(&mut self) {
+        let cached = self.dialable_peer_cache();
+        let boots = self.shared_state.config.network.bootstrap_peers.clone();
+        let dialled = self.dial_bootstrap_peers(&cached) + self.dial_bootstrap_peers(&boots);
+        let _ = crate::network::discovery::trigger_bootstrap(&mut self.swarm);
+        tracing::info!(
+            dialled,
+            "Local network only is off — rejoining the swarm (#564)"
+        );
+    }
+}
+
+/// The OFF edge of "Local network only", seen from the liveness tick (#564):
+/// the switch is an atomic the Dashboard flips, so the network manager learns
+/// of a change only by reading it.
+pub(super) struct OfflineEdge {
+    was_on: bool,
+}
+
+impl OfflineEdge {
+    pub(super) fn starting(on: bool) -> Self {
+        Self { was_on: on }
+    }
+
+    /// True on the one tick the switch is first read off after being on.
+    pub(super) fn turned_off(&mut self, on: bool) -> bool {
+        let edge = self.was_on && !on;
+        self.was_on = on;
+        edge
+    }
+}
+
+#[cfg(test)]
+mod offline_edge_tests {
+    use super::OfflineEdge;
+
+    /// Rejoining fires once a turn-off, never while the switch stays where it
+    /// is, and again after it is turned on and off a second time.
+    #[test]
+    fn the_swarm_is_rejoined_once_each_time_the_switch_turns_off() {
+        let mut edge = OfflineEdge::starting(true);
+        assert!(!edge.turned_off(true));
+        assert!(edge.turned_off(false));
+        assert!(!edge.turned_off(false), "once, not every tick");
+        assert!(!edge.turned_off(true));
+        assert!(edge.turned_off(false));
+        let mut never_on = OfflineEdge::starting(false);
+        assert!(
+            !never_on.turned_off(false),
+            "a node that was never offline has nothing to rejoin"
+        );
+    }
 }
 
 #[cfg(test)]

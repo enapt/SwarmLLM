@@ -210,6 +210,51 @@
     wsl_mirrored: 'netstatus.reach_fix_wsl_mirrored'
   };
   App.networkStatus = {
+    // "Local network only" (#564) — `pool.offline_mode`, one switch on this
+    // panel. Shows what the node reports (`stats.network_mode`) except while
+    // a change is being written; a refused or failed write puts it back.
+    _localOnlyWired: false,
+    _localOnlyWriting: false,
+    _syncLocalOnlySwitch: function(offlineMode) {
+      var wrap = document.getElementById('netstatus-local-only');
+      var box = document.getElementById('netstatus-local-only-checkbox');
+      if (!wrap || !box) return;
+      if (!this._localOnlyWired) {
+        this._localOnlyWired = true;
+        var self = this;
+        box.addEventListener('change', function() { self._toggleLocalOnly(box); });
+      }
+      // Unknown (no stats yet): leave it as the markup or the last report has it.
+      if (offlineMode === null || this._localOnlyWriting) return;
+      box.checked = !!offlineMode;
+      wrap.classList.toggle('is-on', !!offlineMode);
+    },
+    _toggleLocalOnly: async function(box) {
+      var on = box.checked;
+      var wrap = document.getElementById('netstatus-local-only');
+      if (!confirm(I18n.t(on ? 'netstatus.local_only_confirm_on' : 'netstatus.local_only_confirm_off'))) {
+        box.checked = !on;
+        return;
+      }
+      this._localOnlyWriting = true;
+      box.disabled = true;
+      var ok = await U.apiAction('/api/pool/private-mode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offline_mode: on })
+      }, async function(resp) {
+        var data = await resp.json();
+        box.checked = !!data.offline_mode;
+        if (wrap) wrap.classList.toggle('is-on', !!data.offline_mode);
+      }, { fallback: I18n.t('netstatus.local_only_failed'), display: 'toast' });
+      if (!ok) box.checked = !on;
+      box.disabled = false;
+      this._localOnlyWriting = false;
+      // The panel's state, chips and models follow the switch now, not at the
+      // next stats push. The confirmation toast is the node's own activity
+      // event (`activity.local_network_only_on` / `_off`).
+      App.networkStatus.load();
+    },
     update: function(statsData, providerData) {
       var panel = document.getElementById('network-status-panel');
       if (!panel) return;
@@ -276,7 +321,9 @@
         stateKey = 'connecting';
         stateName = I18n.t('netstatus.connecting');
         stateDetail = I18n.t('netstatus.detail_connecting');
-      } else if (privateMode && offlineMode) {
+      } else if (offlineMode) {
+        // "Local network only" (#564), alone or with private mode: the switch
+        // on this panel names the state it sets.
         stateKey = 'lan';
         stateName = I18n.t('netstatus.lan');
         stateDetail = I18n.t('netstatus.detail_lan');
@@ -324,6 +371,7 @@
       }
 
       panel.className = 'panel network-status network-status-' + stateKey;
+      this._syncLocalOnlySwitch(stats ? offlineMode : null);
       if (nameEl) nameEl.textContent = stateName;
       if (dotEl) dotEl.title = stateDetail || '';
 
@@ -346,8 +394,9 @@
           if (remotePeers > 0) addCountChip(remotePeers, I18n.t('netstatus.chip_remote', { count: remotePeers }));
           if (lanPeers > 0) addCountChip(lanPeers, I18n.t('netstatus.chip_lan_peer', { count: lanPeers }));
           if (poolPeers > 0) addCountChip(poolPeers, I18n.t('netstatus.chip_pool', { count: poolPeers }));
-        } else if (stateKey === 'lan' && lanPeers > 0) {
-          addCountChip(lanPeers, I18n.t('netstatus.chip_lan_peer', { count: lanPeers }));
+        } else if (stateKey === 'lan') {
+          if (lanPeers > 0) addCountChip(lanPeers, I18n.t('netstatus.chip_lan_peer', { count: lanPeers }));
+          if (poolPeers > 0) addCountChip(poolPeers, I18n.t('netstatus.chip_pool', { count: poolPeers }));
         } else if (stateKey === 'private') {
           if (poolPeers > 0) {
             addCountChip(poolPeers, I18n.t('netstatus.chip_pool', { count: poolPeers }));

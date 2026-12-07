@@ -1478,7 +1478,24 @@ a:hover { color: var(--accent-hover); }
 .network-status-behind .netstatus-dot,
 .network-status-unreachable .netstatus-dot { background: #e25c5c; }
 
-/* Chips on the right side of the primary row */
+/* Chips on the right side of the primary row, and the local-network switch */
+.network-status .netstatus-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.netstatus-local-only {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+.netstatus-local-only.is-on { color: var(--green); }
 .netstatus-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .netstatus-chip {
   display: inline-flex;

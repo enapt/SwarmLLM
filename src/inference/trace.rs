@@ -1392,6 +1392,8 @@ pub fn error_kind(err: &crate::error::SwarmError) -> &'static str {
         E::SegmentFailoverExhausted(_) => "SegmentFailoverExhausted",
         E::ReplyTruncated(_) => "ReplyTruncated",
         E::PrivateModeUnavailable { .. } => "PrivateModeUnavailable",
+        E::LocalNetworkOnlyUnavailable { .. } => "LocalNetworkOnlyUnavailable",
+        E::NeedsTheInternet { .. } => "NeedsTheInternet",
         E::TooFewPartsToUseTheSwarm { .. } => "TooFewPartsToUseTheSwarm",
         E::TooFarBehindToUseTheSwarm { .. } => "TooFarBehindToUseTheSwarm",
         E::KeptOnThisComputer { .. } => "KeptOnThisComputer",

@@ -244,11 +244,11 @@ Peer-exchange answers are built ONLY by **`helpers::pex_answer`**; lost peers ar
 
 → `docs/invariants/network.md` § "A lost peer is looked up, and peer exchange names every peer in turn"
 
-## Offline mode dials nothing on the open internet — one gate, at the transport (2026-11-17, #468)
+## Offline mode reaches nothing on the internet — one gate at the transport, one for HTTP (#468, #564)
 
-`network::transport::OfflineGate` refuses internet dials inside `swarm_transport`; never add a transport around it or gate per dial site.
+`network::transport::OfflineGate` (in `swarm_transport`) refuses internet dials; every reqwest client comes from `http::build_client*`, behind `http::OfflineGated`. Never gate per site.
 
-→ `docs/invariants/network.md` § "Offline mode dials nothing on the open internet"
+→ `docs/invariants/network.md` § "Offline mode dials nothing on the open internet", § ""Local network only" reaches no internet over HTTP either"
 
 ## "Is this connection direct?" — `network::relay::addr_is_direct_transport`
 
@@ -450,8 +450,6 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 → `docs/invariants/network.md` § "A network coordinate must be published rough, and fed a MINIMUM"
 
 ## Single-source-of-truth helpers — Network protocol, peers and the model registry
-
-Each names the ONE place a decision is made; a second implementation is this codebase's most-repeated defect.
 
 - `SharedState::publicly_reachable`: internet-reachable (not `node_stats.nat_status`).
 - `inference::pipeline::remote_generate::StreamReassembler`: reorders a remote reply's tokens.

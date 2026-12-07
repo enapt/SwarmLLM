@@ -1234,6 +1234,8 @@ pub(super) fn failure_is_penalty_worthy(err: &SwarmError, had_remote_segment: bo
         | SwarmError::ModelNotAvailable(_)
         | SwarmError::InsufficientCapacity(_)
         | SwarmError::PrivateModeUnavailable { .. }
+        | SwarmError::LocalNetworkOnlyUnavailable { .. }
+        | SwarmError::NeedsTheInternet { .. }
         // This computer's own standing with the swarm (`swarm_use`).
         | SwarmError::TooFewPartsToUseTheSwarm { .. }
         | SwarmError::TooFarBehindToUseTheSwarm { .. }

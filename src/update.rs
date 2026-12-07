@@ -1806,7 +1806,10 @@ impl UpdateChecker {
             let interval =
                 std::time::Duration::from_secs(live.check_interval_hours.max(1) as u64 * 3600);
 
-            if mode == UpdateMode::Off {
+            // "Local network only" (#564) pauses the check as "off" does, and
+            // for as long: GitHub is on the internet. Re-read every pass, so
+            // turning the switch off resumes checking within the off recheck.
+            if mode == UpdateMode::Off || crate::http::offline_now() {
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_while_off(interval)) => continue,
                     _ = shutdown_rx.changed() => {

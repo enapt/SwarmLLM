@@ -68,10 +68,26 @@ pub struct PermissionRequest {
 // ---------------------------------------------------------------------------
 
 /// POST /api/claude-code/session — Create a new Claude Code session.
+/// "Local network only" (#564): a session is the `claude` program talking to
+/// Anthropic over the internet — a child process, outside this node's HTTP
+/// gate (`http::OfflineGated`) — so it is asked here, at each step that sends
+/// something: opening a session, and every message to one already open.
+fn refused_on_the_local_network(state: &AppState) -> Result<(), ApiError> {
+    if crate::pool::scope::home_scope(&state.shared_state)
+        == Some(crate::pool::scope::HomeScope::LocalNetwork)
+    {
+        return Err(ApiError(crate::error::SwarmError::NeedsTheInternet {
+            what: "Claude Code".into(),
+        }));
+    }
+    Ok(())
+}
+
 pub async fn create_session_handler(
     State(state): State<AppState>,
     JsonBody(req): JsonBody<CreateSessionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    refused_on_the_local_network(&state)?;
     let config = state.shared_state.metrics.providers_config.read().await;
     let sub_config = config
         .claude_subscription
@@ -357,10 +373,11 @@ pub async fn create_session_handler(
 
 /// POST /api/claude-code/session/:id/message — Send a message, returns SSE stream.
 pub async fn send_message_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     axum::extract::Path(session_id): axum::extract::Path<String>,
     JsonBody(req): JsonBody<SendMessageRequest>,
 ) -> Result<axum::response::Response, ApiError> {
+    refused_on_the_local_network(&state)?;
     // Per-field size cap — the global 32 MiB body limit exists for VLM image
     // payloads and is far too generous for a text message written to the
     // Claude CLI subprocess stdin. A multi-MB message blocks the stdin writer

@@ -198,6 +198,12 @@ pub(super) fn open_browser(url: &str) -> Result<(), String> {
 /// each, no key; the caller asks again on a backoff
 /// (`background::region_retry_after`).
 pub(super) async fn detect_region_from_ip() -> Option<String> {
+    // "Local network only" (#564): both services are on the internet. Not
+    // asked (the client's gate would refuse the lookup anyway); the backoff
+    // asks again, so the country is found once the switch is off.
+    if crate::http::offline_now() {
+        return None;
+    }
     let client = crate::http::client_with_timeout(std::time::Duration::from_secs(5));
     if let Some(code) = ask_ip_api(&client).await {
         return Some(code);

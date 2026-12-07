@@ -674,18 +674,31 @@ pub async fn get_private_mode(State(state): State<AppState>) -> Json<serde_json:
 
 #[derive(Deserialize)]
 pub struct SetPrivateModeRequest {
-    pub enabled: bool,
+    /// Private mode; absent leaves it as it is. Optional since the Dashboard's
+    /// "Local network only" switch (#564) sends `offline_mode` alone — before,
+    /// offline mode could be set only beside a private-mode value, and private
+    /// mode needs a pool, so no switch could offer it.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// "Local network only" (`pool.offline_mode`); absent leaves it as it is.
     #[serde(default)]
     pub offline_mode: Option<bool>,
 }
 
-/// PUT /api/pool/private-mode — Toggle private mode and/or offline mode.
+/// PUT /api/pool/private-mode — Toggle private mode and/or "Local network only".
 pub async fn set_private_mode(
     State(state): State<AppState>,
     JsonBody(body): JsonBody<SetPrivateModeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if body.enabled.is_none() && body.offline_mode.is_none() {
+        return Err(ApiError(SwarmError::Validation(
+            "Nothing to change: send \"enabled\" (private mode), \"offline_mode\" (local network only), or both"
+                .into(),
+        )));
+    }
     // Must be in a pool to enable private mode
-    if body.enabled {
+    if body.enabled == Some(true) {
         let pool_state = state.shared_state.credits.pool_state.read().await;
         if pool_state.is_none() {
             return Err(ApiError(SwarmError::Validation(
@@ -694,26 +707,48 @@ pub async fn set_private_mode(
         }
     }
 
-    state
-        .shared_state
-        .credits
-        .private_mode
-        .store(body.enabled, std::sync::atomic::Ordering::Relaxed);
-    if let Err(e) = state.shared_state.db.put_json(
-        crate::pool::manager::TREE_NODE_MODES,
-        crate::pool::manager::KEY_PRIVATE_MODE,
-        &body.enabled,
-    ) {
-        tracing::warn!(error = %e, "Failed to persist private_mode — will revert on restart");
+    let credits = &state.shared_state.credits;
+    let mut changes = Vec::new();
+    if let Some(enabled) = body.enabled {
+        if credits.private_mode.swap(enabled, Relaxed) != enabled {
+            changes.push(if enabled {
+                (
+                    "private_mode_changed",
+                    "info",
+                    "Private mode enabled — inference restricted to your devices",
+                )
+            } else {
+                (
+                    "private_mode_changed",
+                    "success",
+                    "Private mode disabled — using full swarm network",
+                )
+            });
+        }
+        if let Err(e) = state.shared_state.db.put_json(
+            crate::pool::manager::TREE_NODE_MODES,
+            crate::pool::manager::KEY_PRIVATE_MODE,
+            &enabled,
+        ) {
+            tracing::warn!(error = %e, "Failed to persist private_mode — will revert on restart");
+        }
     }
-
-    // Offline mode toggle (optional)
     if let Some(offline) = body.offline_mode {
-        state
-            .shared_state
-            .credits
-            .offline_mode
-            .store(offline, std::sync::atomic::Ordering::Relaxed);
+        if credits.offline_mode.swap(offline, Relaxed) != offline {
+            changes.push(if offline {
+                (
+                    "local_network_only_on",
+                    "info",
+                    "Local network only is on: this computer uses only computers on its own network",
+                )
+            } else {
+                (
+                    "local_network_only_off",
+                    "success",
+                    "Local network only is off: using the whole swarm again",
+                )
+            });
+        }
         if let Err(e) = state.shared_state.db.put_json(
             crate::pool::manager::TREE_NODE_MODES,
             crate::pool::manager::KEY_OFFLINE_MODE,
@@ -722,24 +757,16 @@ pub async fn set_private_mode(
             tracing::warn!(error = %e, "Failed to persist offline_mode — will revert on restart");
         }
     }
-    let offline = state
-        .shared_state
-        .credits
-        .offline_mode
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let private = credits.private_mode.load(Relaxed);
+    let offline = credits.offline_mode.load(Relaxed);
 
-    // Emit activity event so all WS clients update
-    let msg = if body.enabled && offline {
-        "Offline private mode enabled — air-gapped, LAN only".to_string()
-    } else if body.enabled {
-        "Private mode enabled — inference restricted to your devices".to_string()
-    } else {
-        "Private mode disabled — using full swarm network".to_string()
-    };
-    state.shared_state.emit_activity(
-        crate::daemon::state::ActivityEvent::new("pool", "private_mode_changed", msg)
-            .with_toast(if body.enabled { "info" } else { "success" }, 5000),
-    );
+    // One activity entry per switch that CHANGED, so all WS clients update.
+    for (kind, toast, msg) in changes {
+        state.shared_state.emit_activity(
+            crate::daemon::state::ActivityEvent::new("pool", kind, msg.to_string())
+                .with_toast(toast, 5000),
+        );
+    }
 
     // Signal dashboard to refresh models (availability changes in private mode)
     state
@@ -750,7 +777,7 @@ pub async fn set_private_mode(
     state.shared_state.models.auto_manage_notify.notify_one();
 
     tracing::info!(
-        private_mode = body.enabled,
+        private_mode = private,
         offline_mode = offline,
         "Private/offline mode toggled"
     );
@@ -759,7 +786,7 @@ pub async fn set_private_mode(
     let coverage = compute_pool_coverage(&state.shared_state).await;
 
     Ok(Json(serde_json::json!({
-        "enabled": body.enabled,
+        "enabled": private,
         "offline_mode": offline,
         "coverage": coverage,
     })))
@@ -1003,4 +1030,75 @@ async fn compute_pool_coverage(shared: &crate::daemon::SharedState) -> serde_jso
         "disk_budget_mb": max_storage_mb,
         "disk_used_mb": used_mb,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds_of(
+        history: &std::collections::VecDeque<crate::daemon::state::ActivityEvent>,
+    ) -> Vec<String> {
+        history.iter().map(|e| e.kind.to_string()).collect()
+    }
+
+    /// **"Local network only" is its own switch** (#564): set alone, with no
+    /// pool, kept across a restart (`node_modes`), announced once per change —
+    /// and private mode, which needs a pool, is left as it was. Before, the
+    /// endpoint required `enabled`, so the switch could be set only beside a
+    /// private-mode value no pool-less computer could send.
+    #[tokio::test]
+    async fn local_network_only_is_set_alone_kept_and_announced_once() {
+        let app = crate::api::route_test_support::test_app();
+        let state = app.state.clone();
+        let put = |offline_mode: Option<bool>, enabled: Option<bool>| {
+            set_private_mode(
+                State(state.clone()),
+                JsonBody(SetPrivateModeRequest {
+                    enabled,
+                    offline_mode,
+                }),
+            )
+        };
+        let shared = &app.state.shared_state;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Nothing named: refused, not read as "private mode off".
+        assert!(put(None, None).await.is_err());
+        // Private mode still needs a pool.
+        assert!(put(None, Some(true)).await.is_err());
+        assert!(!shared.credits.offline_mode.load(Relaxed));
+
+        let reply = put(Some(true), None)
+            .await
+            .map_err(|e| e.0)
+            .expect("no pool is needed")
+            .0;
+        assert_eq!(reply["offline_mode"], true);
+        assert_eq!(reply["enabled"], false, "private mode is left as it was");
+        assert!(shared.credits.offline_mode.load(Relaxed));
+        assert_eq!(
+            shared
+                .db
+                .get_json::<bool>(
+                    crate::pool::manager::TREE_NODE_MODES,
+                    crate::pool::manager::KEY_OFFLINE_MODE
+                )
+                .unwrap(),
+            Some(true),
+            "kept for the next start, where it wins over config.toml"
+        );
+        // Asked again: no second announcement.
+        let _ = put(Some(true), None).await.map_err(|e| e.0).unwrap();
+        let _ = put(Some(false), None).await.map_err(|e| e.0).unwrap();
+        let kinds = kinds_of(&shared.events.activity_history.lock());
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| k.starts_with("local_network_only"))
+                .collect::<Vec<_>>(),
+            ["local_network_only_on", "local_network_only_off"]
+        );
+        assert!(!shared.credits.offline_mode.load(Relaxed));
+    }
 }

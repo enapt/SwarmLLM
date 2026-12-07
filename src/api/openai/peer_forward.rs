@@ -53,7 +53,14 @@ fn forward_deadline(
     Some(first_token_budget + std::time::Duration::from_secs(writing))
 }
 
-pub(super) fn peer_http_url(peer: &crate::types::PeerInfo) -> Option<String> {
+/// The URL of a pool device's HTTP API, from the addresses it announced —
+/// never a private, loopback or link-local one (a gossiped address must not
+/// aim this node at its own network, SSRF).
+///
+/// `reach` is REQUIRED (#564): the URL is written with the address, so no
+/// resolver — and so not `http::OfflineGated` — ever sees it, and "Local
+/// network only" is asked here, the one place a URL is built from one.
+pub(super) fn peer_http_url(peer: &crate::types::PeerInfo, reach: Reach) -> Option<String> {
     // Prefer UDP port (QUIC port == HTTP API port per convention),
     // fall back to TCP port - 10 (P2P TCP = HTTP + 10).
     let mut best_ip = None;
@@ -77,16 +84,25 @@ pub(super) fn peer_http_url(peer: &crate::types::PeerInfo) -> Option<String> {
             }
         }
         if let Some(ip_str) = ip {
-            if let Ok(parsed) = ip_str.parse::<std::net::Ipv4Addr>() {
-                // Skip loopback, unspecified, and private IP ranges to prevent
-                // SSRF via gossip-controlled peer addresses
-                if parsed.is_loopback()
-                    || parsed.is_unspecified()
-                    || parsed.is_private()
-                    || parsed.is_link_local()
-                {
-                    continue;
-                }
+            // An address that is not one is not a URL either.
+            let Ok(parsed) = ip_str.parse::<std::net::Ipv4Addr>() else {
+                continue;
+            };
+            // Skip loopback, unspecified, and private IP ranges to prevent
+            // SSRF via gossip-controlled peer addresses
+            if parsed.is_loopback()
+                || parsed.is_unspecified()
+                || parsed.is_private()
+                || parsed.is_link_local()
+            {
+                continue;
+            }
+            // "Local network only" (#564): what is left is either on the
+            // internet or on a VPN's shared range (Tailscale's 100.64/10).
+            if reach == Reach::LocalNetwork
+                && crate::pool::invite::ip_is_internet_reachable(std::net::IpAddr::V4(parsed))
+            {
+                continue;
             }
             // UDP port == HTTP API port (preferred)
             if let Some(port_str) = udp_port {
@@ -110,6 +126,27 @@ pub(super) fn peer_http_url(peer: &crate::types::PeerInfo) -> Option<String> {
     match (best_ip, best_port) {
         (Some(ip), Some(port)) => Some(format!("http://{}:{}", ip, port)),
         _ => None,
+    }
+}
+
+/// Which addresses [`peer_http_url`] may aim at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// Any address but this node's own network's (the SSRF rule).
+    Anywhere,
+    /// "Local network only" is on: none on the open internet either.
+    LocalNetwork,
+}
+
+impl Reach {
+    pub(super) fn now(shared: &crate::daemon::state::SharedState) -> Self {
+        if crate::pool::scope::home_scope(shared)
+            == Some(crate::pool::scope::HomeScope::LocalNetwork)
+        {
+            Self::LocalNetwork
+        } else {
+            Self::Anywhere
+        }
     }
 }
 
@@ -249,5 +286,56 @@ mod forward_deadline_tests {
         let cap = budget + Duration::from_secs(NON_STREAMED_REPLY_CEILING_SECS);
         assert_eq!(forward_deadline(false, budget, None), Some(cap));
         assert_eq!(forward_deadline(false, budget, Some(u32::MAX)), Some(cap));
+    }
+}
+
+#[cfg(test)]
+mod peer_http_url_tests {
+    use super::*;
+
+    fn device_announcing(addresses: &[&str]) -> crate::types::PeerInfo {
+        crate::types::PeerInfo {
+            node_id: crate::types::NodeId([7u8; 32]),
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            capability: None,
+            last_seen: chrono::Utc::now(),
+            latency_ms: None,
+            trust_score: 0.5,
+            peer_id_bytes: None,
+            ack_srtt_ms: None,
+            active_request_count: 0,
+            first_seen: 0,
+            verified_transaction_count: 0,
+            is_lan_peer: false,
+            goodput_bytes_per_sec: None,
+            goodput_samples: 0,
+        }
+    }
+
+    /// **"Local network only" is asked where the URL is written** (#564): a
+    /// URL built from an address meets no resolver, so the HTTP gate never
+    /// sees it. A device's internet address is skipped with the switch on; its
+    /// VPN address (Tailscale's shared range) is still reached.
+    #[test]
+    fn local_network_only_never_aims_at_a_devices_internet_address() {
+        let on_the_internet = device_announcing(&["/ip4/203.0.113.9/udp/8800/quic-v1"]);
+        // THE CONTROL: with the switch off the address is used.
+        assert_eq!(
+            peer_http_url(&on_the_internet, Reach::Anywhere).as_deref(),
+            Some("http://203.0.113.9:8800")
+        );
+        assert_eq!(peer_http_url(&on_the_internet, Reach::LocalNetwork), None);
+
+        let also_on_a_vpn = device_announcing(&[
+            "/ip4/203.0.113.9/udp/8800/quic-v1",
+            "/ip4/100.101.102.103/udp/8800/quic-v1",
+        ]);
+        assert_eq!(
+            peer_http_url(&also_on_a_vpn, Reach::LocalNetwork).as_deref(),
+            Some("http://100.101.102.103:8800")
+        );
+        // Its own network stays refused either way (SSRF).
+        let at_home = device_announcing(&["/ip4/192.168.1.20/udp/8800/quic-v1"]);
+        assert_eq!(peer_http_url(&at_home, Reach::Anywhere), None);
     }
 }

@@ -1,7 +1,7 @@
 use crate::api::server::AppState;
 use crate::types::ModelId;
 
-use super::peer_forward::peer_http_url;
+use super::peer_forward::{peer_http_url, Reach};
 
 /// A pool peer to forward a request to, and what waiting on it must allow for.
 pub(super) struct PeerTarget {
@@ -85,7 +85,7 @@ pub(super) fn find_peer_with_model(
             // capability carries none.
             let has_model = shared.model_registry.holds_part_of(entry.key(), &model_id);
             if has_model {
-                if let Some(url) = peer_http_url(peer) {
+                if let Some(url) = peer_http_url(peer, Reach::now(shared)) {
                     // No route override applies yet (the router records one),
                     // and the automatic default needs this node to hold the
                     // model, which it does not here: the model form is exact.

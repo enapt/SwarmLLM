@@ -176,10 +176,9 @@ impl PipelineExecutor {
                     kept.refusal(model_id.0.clone(), vec![crate::types::MMPROJ_SHARD_INDEX])
                 );
             }
-            return Err(SwarmError::PrivateModeUnavailable {
-                model_id: model_id.0.clone(),
-                missing_shards: vec![crate::types::MMPROJ_SHARD_INDEX],
-            });
+            return Err(crate::pool::scope::home_scope(&self.shared_state)
+                .unwrap_or(crate::pool::scope::HomeScope::Private)
+                .refusal(model_id.0.clone(), vec![crate::types::MMPROJ_SHARD_INDEX]));
         }
 
         // Pick the best remote node: prefer first-segment node, then any

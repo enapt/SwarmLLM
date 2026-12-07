@@ -1710,8 +1710,16 @@ impl NetworkManager {
             );
         }
 
-        // Layer 2: Load cached peers from last session and dial them
-        if config.pool.offline_mode {
+        // Layer 2: Load cached peers from last session and dial them. Offline
+        // mode is read from the switch, not the boot snapshot: the Dashboard's
+        // "Local network only" is kept in `node_modes`, which wins at boot over
+        // `config.toml` (#564).
+        let offline_at_start = self
+            .shared_state
+            .credits
+            .offline_mode
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if offline_at_start {
             tracing::info!(
                 "Offline LAN mode — skipping bootstrap peers and peer cache, mDNS discovery only"
             );
@@ -1781,11 +1789,12 @@ impl NetworkManager {
         // discovery_interval.
         let backoff_schedule: [u64; 4] = [10, 30, 60, 120];
         let mut backoff_idx: usize = 0;
-        let mut bootstrap_retry_deadline: Option<std::time::Instant> = if config.pool.offline_mode {
+        let mut bootstrap_retry_deadline: Option<std::time::Instant> = if offline_at_start {
             None
         } else {
             Some(std::time::Instant::now() + std::time::Duration::from_secs(backoff_schedule[0]))
         };
+        let mut offline_edge = connections::OfflineEdge::starting(offline_at_start);
         let mut bootstrap_retry_interval =
             tokio::time::interval(std::time::Duration::from_secs(BOOTSTRAP_POLL_INTERVAL_SECS));
         bootstrap_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1991,6 +2000,14 @@ impl NetworkManager {
                     }
                     self.cut_off_peers_too_far_behind();
                     self.close_internet_connections_while_offline();
+                    if offline_edge.turned_off(
+                        self.shared_state
+                            .credits
+                            .offline_mode
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    ) {
+                        self.rejoin_the_swarm_after_offline();
+                    }
                     let expired = self
                         .held_until_identified
                         .expire(std::time::Instant::now());

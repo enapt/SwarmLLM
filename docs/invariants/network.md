@@ -6485,8 +6485,11 @@ nodelay, `V1Lazy`, noise, the metered yamux), QUIC with BBR and its connection m
 the system resolver, the gate — handed to `with_other_transport`; the relay client and the bandwidth metrics wrap it
 as before. A refusal is `TransportError::Other` carrying `OfflineRefusal`, never `MultiaddrNotSupported`, which an
 `or_transport` passes to the next transport and the log reads as a missing protocol. It counts as a failed address:
-Kademlia forgets it, right for a computer that cannot reach it; once the switch is off, the discovery tick dials the
-bootstrap list again.
+Kademlia forgets it, right for a computer that cannot reach it. Once the switch is off the liveness tick rejoins at
+once — cached peers, the bootstrap list, a Kademlia bootstrap (`rejoin_the_swarm_after_offline`, #564). Until
+2026-12-07 this said "the discovery tick dials the bootstrap list again"; it dialled only the peer cache, five minutes
+later, and the bootstrap retry stood down as soon as a LAN peer was connected, so a node started offline reached the
+swarm again only after a restart.
 
 **"The open internet"** is the predicate AutoNAT and the lost-peer lookup already share. Allowed: RFC 1918, loopback,
 link-local, CGNAT 100.64/10 (Tailscale), IPv6 `::1`, `fe80::/10`, `fc00::/7`. So the guarantee is "no address on the
@@ -6524,6 +6527,62 @@ Proxmox node and the third node over this LAN. An online node on the new stack r
 From the rules file (moved 2026-11-29):
 
 `network::transport::OfflineGate` refuses, while `credits.offline_mode` is on (read at each dial), every dial of an address `pool::invite::multiaddr_is_internet_reachable` calls the internet (a public IP or any DNS name) before a byte is sent, whichever behaviour asked. It sits OUTSIDE the resolver and INSIDE the relay client, in `network::transport::swarm_transport`, the one builder of the TCP + QUIC + DNS stack: never add a transport around it in the manager (`.with_tcp(`, `.with_quic()`, `.with_dns()` there fail `every_transport_the_node_builds_is_metered_by_protocol`), never gate per dial site. Refused with `OfflineRefusal`, never `MultiaddrNotSupported`. An ARRIVING connection from such an address is dropped before noise; one open before the switch is closed by the liveness tick (`close_internet_connections_while_offline`). A VPN or overlay range (Tailscale's 100.64/10) counts as this computer's own network — never describe offline mode as "no packet crosses the internet". Prior art: go-libp2p's `ConnectionGater.InterceptAddrDial` / `InterceptAccept`.
+
+## "Local network only" reaches no internet over HTTP either — one gate, where every client is built (2026-12-07, #564)
+
+**The rule.** Every reqwest client this node builds comes from `http::build_client` /
+`http::build_client_resolving_with`, which wrap whatever resolver the client keeps in `http::OfflineGated`, read at
+every lookup: while `credits.offline_mode` is on, a name outside the machine's own network (not `localhost`, `.local`,
+`.home.arpa`, `.internal`, or an address `pool::invite::ip_is_internet_reachable` calls local) is refused with
+`http::OfflineRefusal` BEFORE it is looked up, and any internet address a lookup of a local name returns is dropped.
+Guards: `no_client_picks_its_own_resolver` (no `.dns_resolver(` outside `http.rs`) and `every_client_is_built_here`
+(no `Client::builder(`, `reqwest::Client::new(` or `reqwest::get(` in production code outside `http.rs` and the CLI).
+The daemon registers the switch once (`http::read_offline_mode_from`, a `Weak` to its state); unregistered — a unit
+test, the CLI — it reads as off.
+
+**What it replaced.** #468 gated libp2p's transport, and reqwest is not libp2p: with offline mode on, the update check,
+the GitHub star count, the country lookup (ip-api.com, Cloudflare) and every cloud provider still reached the
+internet, because none of them asked the switch. Gating each is the per-site pattern #468 found leaking; the factory
+is the choke point, so a client added later is gated without knowing it.
+
+**The other doors, each with its own words.** Routing: `pool::scope::allowed_node_set` scoped only private mode, so a
+holder the DHT named on the internet was planned, its dial refused at the transport, and the request failed as "not
+enough capacity" — offline mode now scopes it too (`home_scope`), refused as `LocalNetworkOnlyUnavailable`, which
+names the switch. Cloud: `api::providers::cloud_refusal` refuses every provider name as `NeedsTheInternet` (private
+mode lets an owner's own cloud choice through; this switch cannot). A pool device's HTTP fallback is written with an
+address no resolver sees: `peer_forward::peer_http_url` takes a REQUIRED `Reach`. The update loop treats the switch
+as "off" and the manual check refuses in words; the country lookup returns at once. The network manager read the boot
+snapshot (`config.pool.offline_mode`) at two sites; the Dashboard keeps the switch in `node_modes`, which wins at boot,
+so both read the live atomic.
+
+**A URL written with an address meets no resolver** (hyper connects to a literal directly), so two more halves
+(security review, 2026-12-07): a REDIRECT is judged by the client's redirect policy, which `build_gated` sets
+(`redirects_under_the_gate`: offline, a host outside this network is refused; otherwise reqwest's default of 10) —
+reproduced before the fix, a local server's 302 to 203.0.113.9 was dialled; and a cloud provider's own address (a
+custom `base_url` may be an IP) is never asked while the switch is on — the chat paths (`cloud_refused_for`), the
+catalog refresh (`fetch_provider_models_inner`) and the health probe (`probe_provider_health`, each provider shown
+`unreachable`) stand aside first. A program this node starts is outside the gate altogether: the `claude` CLI behind
+the subscription is reached only past `cloud_refused_for`, and a dashboard Claude Code session asks the switch when it
+opens and at every message (`claude_session::handlers`). The guards' scan once cut each file at its first `#[cfg(test)]`, so a test-only
+field hid most of `update.rs`; it now cuts at the first `#[cfg(test)] mod`.
+
+**Not covered.** An HTTP proxy configured on the machine is resolved in the target's place; a keep-alive connection
+opened before the switch may carry one more request within reqwest's idle window, and a transfer already running when
+the switch is turned on runs to its end; a name with a local suffix (`.local`, `.internal`) goes to the machine's own
+resolver, which may ask a DNS server upstream — the answer is still held to this network's addresses.
+
+**Prior art.** Ollama put local-only behind ONE switch (first "airplane mode", now "Cloud" off, `OLLAMA_NO_CLOUD`) —
+the shape taken. Syncthing has none: its answer is three or four settings with traffic still seen leaving, the
+failure the choke points avoid. reqwest's `ClientBuilder::dns_resolver` is the one hook every connection's address
+passes through.
+
+**What a change must keep.** Tests: `offline_an_internet_name_is_refused_before_it_is_looked_up`,
+`offline_a_local_name_resolves_to_its_local_addresses_only`, `the_switch_is_read_at_every_lookup`,
+`a_client_from_the_factory_is_refused_offline`, `offline_a_redirect_to_an_internet_address_is_refused`,
+`local_network_only_reaches_this_network_and_never_the_internet`,
+`local_network_only_never_aims_at_a_devices_internet_address`, the "Local network only" half of
+`private_mode_and_a_kept_model_refuse_the_cloud_for_a_model_of_the_swarm`, and
+`local_network_only_is_set_alone_kept_and_announced_once`.
 
 ## ACK-Timeout Fast-Fail for rr Sends
 

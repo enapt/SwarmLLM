@@ -40,22 +40,28 @@ pub fn pool_membership(shared: &SharedState, node_id: &NodeId) -> Option<bool> {
 /// Returns the set of NodeIds allowed for inference and shard management.
 ///
 /// - `None` → unrestricted (normal swarm mode, all peers allowed)
-/// - `Some(set)` → only these nodes may participate (private mode)
+/// - `Some(set)` → only these nodes may participate (private mode, or
+///   "Local network only")
 ///
-/// The allowed set always includes the local node. When private mode is on,
-/// it includes pool members and optionally LAN peers (mDNS-discovered or low-latency).
+/// The allowed set always includes the local node and its pool's devices.
+/// Private mode adds LAN peers when `private_mode_allow_lan` says so; "Local
+/// network only" (`offline_mode`, #564) adds them always — they are what it
+/// is for — unless private mode is on too and its allowance is off. Offline
+/// mode scoped nothing here until 2026-12-07: a holder the DHT named on the
+/// internet was planned, its dial refused at the transport (#468), and the
+/// request failed as short of capacity instead of naming the switch.
 pub fn allowed_node_set(shared: &SharedState) -> Option<HashSet<NodeId>> {
-    if !shared.credits.private_mode.load(Relaxed) {
-        return None;
-    }
+    home_scope(shared)?;
+    let private = shared.credits.private_mode.load(Relaxed);
 
     let mut allowed = this_computer_and_its_pool(shared);
 
-    // Optionally include LAN peers. Read LIVE (`cfg()`): this is the privacy
+    // LAN peers. The allowance is read LIVE (`cfg()`): this is the privacy
     // gate, and the boot snapshot kept admitting LAN peers after the owner had
     // turned the allowance off and saved — until a restart (#281's class,
     // FUTURE_WORK #101).
-    if shared.cfg().pool.private_mode_allow_lan {
+    let lan_admitted = !private || shared.cfg().pool.private_mode_allow_lan;
+    if lan_admitted {
         for entry in shared.peer_registry.iter() {
             if entry.value().is_lan_peer {
                 allowed.insert(entry.key().clone());
@@ -64,6 +70,47 @@ pub fn allowed_node_set(shared: &SharedState) -> Option<HashSet<NodeId>> {
     }
 
     Some(allowed)
+}
+
+/// Which switch holds this computer's requests to computers it chose — the
+/// ONE reading of the two, for [`allowed_node_set`] and for the words of a
+/// refusal (`HomeScope::refusal`). "Local network only" is named first when
+/// both are on: it is the narrower, and turning it off is the first step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeScope {
+    /// "Local network only" (`pool.offline_mode`, #564).
+    LocalNetwork,
+    /// Private mode (`pool.private_mode`).
+    Private,
+}
+
+/// [`HomeScope`] now, or `None` when neither switch is on.
+pub fn home_scope(shared: &SharedState) -> Option<HomeScope> {
+    if shared.credits.offline_mode.load(Relaxed) {
+        Some(HomeScope::LocalNetwork)
+    } else if shared.credits.private_mode.load(Relaxed) {
+        Some(HomeScope::Private)
+    } else {
+        None
+    }
+}
+
+impl HomeScope {
+    /// The refusal of a model no computer in scope holds all of. Two
+    /// variants because the advice differs: private mode's names the pool,
+    /// the local network's names its switch.
+    pub fn refusal(self, model_id: String, missing_shards: Vec<u32>) -> crate::error::SwarmError {
+        match self {
+            Self::LocalNetwork => crate::error::SwarmError::LocalNetworkOnlyUnavailable {
+                model_id,
+                missing_shards,
+            },
+            Self::Private => crate::error::SwarmError::PrivateModeUnavailable {
+                model_id,
+                missing_shards,
+            },
+        }
+    }
 }
 
 /// This node and its own pool's devices — the home both private mode and a
@@ -608,6 +655,65 @@ mod tests {
             !allowed_node_set(&state).unwrap().contains(&lan),
             "the saved setting must bind the privacy gate at once"
         );
+    }
+
+    /// **"Local network only" scopes routing as private mode does** (#564):
+    /// this computer, its pool and the computers on its network — never one
+    /// the DHT named on the internet, which used to be planned, refused at the
+    /// dial and reported as a swarm short of capacity. Private mode's LAN
+    /// allowance, when both are on, still keeps LAN peers out; the narrower
+    /// switch is named in a refusal.
+    #[test]
+    fn local_network_only_reaches_this_network_and_never_the_internet() {
+        let state = make_state(Config::default());
+        let peer = |id: u8, lan: bool| crate::types::PeerInfo {
+            node_id: crate::types::NodeId([id; 32]),
+            addresses: vec![],
+            capability: None,
+            last_seen: chrono::Utc::now(),
+            latency_ms: Some(1),
+            trust_score: 0.5,
+            peer_id_bytes: None,
+            ack_srtt_ms: None,
+            active_request_count: 0,
+            first_seen: 0,
+            verified_transaction_count: 0,
+            is_lan_peer: lan,
+            goodput_bytes_per_sec: None,
+            goodput_samples: 0,
+        };
+        let (lan, far) = (peer(5, true), peer(6, false));
+        for p in [&lan, &far] {
+            state.peer_registry.insert(p.node_id.clone(), p.clone());
+        }
+        // THE CONTROL: neither switch on, nothing scoped.
+        assert_eq!(allowed_node_set(&state), None);
+        assert_eq!(home_scope(&state), None);
+
+        state.credits.offline_mode.store(true, Relaxed);
+        let allowed = allowed_node_set(&state).expect("the switch scopes routing");
+        assert!(allowed.contains(state.identity.node_id()));
+        assert!(allowed.contains(&lan.node_id));
+        assert!(
+            !allowed.contains(&far.node_id),
+            "a computer on the internet"
+        );
+        assert_eq!(home_scope(&state), Some(HomeScope::LocalNetwork));
+
+        let mut no_lan = Config::default();
+        no_lan.pool.private_mode_allow_lan = false;
+        state.apply_live_config(no_lan);
+        assert!(
+            allowed_node_set(&state).unwrap().contains(&lan.node_id),
+            "the allowance is private mode's; alone, the switch admits its network"
+        );
+        state.credits.private_mode.store(true, Relaxed);
+        assert!(!allowed_node_set(&state).unwrap().contains(&lan.node_id));
+        assert_eq!(home_scope(&state), Some(HomeScope::LocalNetwork));
+        assert!(matches!(
+            home_scope(&state).unwrap().refusal("m".into(), vec![0]),
+            crate::error::SwarmError::LocalNetworkOnlyUnavailable { .. }
+        ));
     }
 
     /// R134.7: cross-pool extras are empty when the user has not opted in,

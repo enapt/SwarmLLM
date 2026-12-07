@@ -2418,10 +2418,18 @@ Pool-only inference restriction that guarantees your prompts never leave your de
 **Three scopes:**
 - **Private (pool only)** — inference restricted to device pool members. Works over WAN or LAN.
 - **Private + LAN** — pool members plus any LAN peer, mDNS-discovered or answering under a 2.5 ms physical round trip (`private_mode_allow_lan: true`, default).
-- **Offline** — air-gapped operation. No bootstrap peers, no HF downloads, mDNS-only discovery, and no
-  connection to or from an address on the open internet, whoever names it — new ones refused at the transport
-  (`network::transport::OfflineGate`), ones open at the switch closed within a liveness tick (#468). A VPN or
-  overlay range (Tailscale's 100.64/10, a private VPN range) counts as this computer's own network.
+- **Local network only** (`pool.offline_mode`, the switch on the Dashboard's network panel, #564) — no pool needed.
+  No bootstrap peers, no HF downloads, mDNS-only discovery, and no connection to or from an address on the open
+  internet, whoever names it — new ones refused at the transport (`network::transport::OfflineGate`), ones open at
+  the switch closed within a liveness tick (#468). Routing is scoped like private mode (`allowed_node_set`: this
+  computer, its pool, its LAN peers — private mode's LAN allowance applies only while private mode is on too), and a
+  model none of them holds whole is refused as `LocalNetworkOnlyUnavailable`. This node's own HTTP is gated in ONE
+  place, where every client is built (`http::build_client` resolves through `http::OfflineGated`): a name outside the
+  machine's own network is refused before it is looked up, and a redirect to one by the gate's own redirect policy.
+  Cloud providers, Claude Code sessions and a manual update check are refused first in words (`NeedsTheInternet`);
+  the update loop, the country lookup, the cloud catalog refresh and the provider health probe pause. Turning it off rejoins the swarm
+  at once (cached + bootstrap peers, a Kademlia bootstrap; `rejoin_the_swarm_after_offline`). A VPN or overlay range
+  (Tailscale's 100.64/10, a private VPN range) counts as this computer's own network.
 
 **What Private Mode restricts (your outbound requests):**
 - Inference pipeline assembly: scheduler filters candidates to allowed node set
@@ -2451,12 +2459,12 @@ Pool-only inference restriction that guarantees your prompts never leave your de
 [pool]
 private_mode = false           # Restrict inference to pool only
 private_mode_allow_lan = true  # Include LAN peers when private
-offline_mode = false           # Air-gapped: no internet, mDNS only
+offline_mode = false           # "Local network only": no internet, mDNS only (the Dashboard's switch wins, node_modes)
 ```
 
 **API:**
 - `GET /api/pool/private-mode` — state + coverage summary
-- `PUT /api/pool/private-mode` — toggle `{ "enabled": true, "offline_mode": true }`
+- `PUT /api/pool/private-mode` — `{ "enabled"?: bool, "offline_mode"?: bool }`: each optional, at least one; `enabled: true` needs a pool; each change is kept in `node_modes` and announced once (`private_mode_changed`, `local_network_only_on` / `_off`)
 - `GET /api/pool/coverage` — per-model pool coverage
 - `GET /api/pool/pins` — list shard pins
 - `POST /api/pool/pin` — pin model to device
@@ -3181,7 +3189,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - Cross-component calls: `App.componentName.method()`. Shared state: `App.state.*`. Utilities: `App.utils.*`.
 
 ### Frontend Features
-- **i18n**: 1510 translation keys (1512 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
+- **i18n**: 1519 translation keys (1521 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
 - **Theme**: Light / Dark / System toggle. `[data-theme="light"]` CSS overrides. Persisted in localStorage.
 - **Swarm background**: animated canvas flocking network behind the dashboard (`frontend/js/neural-bg.js`). Up to 90 boids (scaled by viewport area) with connecting links, feeler tendrils, gentle drift and mouse repulsion/glow. State-reactive colouring: blue (idle) → cyan (active inference) → red-orange (unhealthy/disconnected); peer count boosts vibrancy and active requests trigger firing pulses.
   **It is the one thing on the page with an ongoing power cost, so it is bounded at four levels.** It advances at 30 Hz rather than the browser's 60 while the pointer is in play; drops to 10 Hz once the pointer has been still for 4 s, which is the ordinary state of a dashboard left open; drops to 8 Hz whenever `state.active > 0` (this page is usually open on the machine running the node, so the decoration yields to the real work — the slowest applicable rate wins); and stops entirely when the tab is hidden. Users can switch it off in Settings (`App.SWARM_ANIM_KEY`), and it defaults to OFF where the device reports `prefers-reduced-motion: reduce` — a canvas loop is invisible to the CSS media query that honours that everywhere else on the page. Turning it off cancels the frame loop rather than hiding the canvas, since a hidden animation costs what a visible one does.

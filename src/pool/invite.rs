@@ -343,6 +343,20 @@ pub(crate) fn multiaddr_is_internet_reachable(addr: &libp2p::Multiaddr) -> bool 
     via_relay
 }
 
+/// [`multiaddr_is_internet_reachable`] for one address: a public IP. The
+/// HTTP side of offline mode asks it of what a lookup returned and of a URL
+/// written with an address (`crate::http::OfflineGated`, #564), so the two
+/// gates draw the same line.
+pub(crate) fn ip_is_internet_reachable(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public_ipv4(v4),
+            None => is_public_ipv6(v6),
+        },
+    }
+}
+
 fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
     !(ip.is_private()
         || ip.is_loopback()

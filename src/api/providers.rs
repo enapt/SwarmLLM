@@ -340,22 +340,11 @@ impl reqwest::dns::Resolve for PrivateIpBlockingResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            // GaiResolver (reqwest's default) uses `(host, 0).to_socket_addrs()`
-            // and lets the consumer fill in the port. We do the same.
-            let resolved: Result<Vec<std::net::SocketAddr>, std::io::Error> =
-                tokio::task::spawn_blocking(move || {
-                    std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0u16))
-                        .map(|iter| iter.collect())
-                })
+            // The same lookup reqwest's default makes (`crate::http::look_up`),
+            // port 0 for the consumer to fill in.
+            let addrs = crate::http::look_up(host)
                 .await
-                .unwrap_or_else(|join_err| {
-                    Err(std::io::Error::other(format!(
-                        "DNS resolver task panicked: {join_err}"
-                    )))
-                });
-
-            let addrs =
-                resolved.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
             let safe: Vec<std::net::SocketAddr> = addrs
                 .into_iter()
@@ -379,12 +368,13 @@ impl reqwest::dns::Resolve for PrivateIpBlockingResolver {
 
 /// Lazily-initialized shared reqwest client for provider proxying.
 static PROVIDER_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-    crate::http::build_client(|b| {
+    // The filter behind offline mode's gate (#564): with "Local network only"
+    // on, a provider's name is refused before it is looked up.
+    crate::http::build_client_resolving_with(PrivateIpBlockingResolver, |b| {
         b.read_timeout(std::time::Duration::from_secs(
             PROVIDER_PROXY_READ_TIMEOUT_SECS,
         ))
         .connect_timeout(std::time::Duration::from_secs(PROVIDER_PROXY_CONNECT_SECS))
-        .dns_resolver(std::sync::Arc::new(PrivateIpBlockingResolver))
     })
 });
 
@@ -400,7 +390,10 @@ pub(crate) fn get_provider_client() -> &'static reqwest::Client {
 /// - a model the owner keeps on this computer → `KeptOnThisComputer`;
 /// - in private mode, a model of the swarm (one with a manifest here) →
 ///   `PrivateModeUnavailable`, naming the parts no pool device holds. A name
-///   with no manifest is a cloud model, and the owner's own configuration.
+///   with no manifest is a cloud model, and the owner's own configuration;
+/// - with "Local network only" on (#564), a model of the swarm →
+///   `LocalNetworkOnlyUnavailable`, and EVERY other name →
+///   `NeedsTheInternet`: a cloud provider is on the internet.
 ///
 /// Asked under the name as asked and as resolved (`auto`, a display name).
 /// The kept check also asks the name after a `provider:` prefix (the name the
@@ -424,10 +417,7 @@ pub async fn cloud_refused_for(
 ) -> Option<crate::error::SwarmError> {
     let shared = &state.shared_state;
     if !asked.is_kept()
-        && !shared
-            .credits
-            .private_mode
-            .load(std::sync::atomic::Ordering::Relaxed)
+        && crate::pool::scope::home_scope(shared).is_none()
         && !shared.keeps_any_model_here()
     {
         return None;
@@ -445,10 +435,7 @@ fn cloud_refusal(
     resolved: &str,
     asked: crate::types::KeepAsked,
 ) -> Option<crate::error::SwarmError> {
-    let private_mode = shared
-        .credits
-        .private_mode
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let home = crate::pool::scope::home_scope(shared);
     let unprefixed = model.split_once(':').map_or(model, |(_, m)| m);
     if let Some(kept) = [model, resolved, unprefixed]
         .iter()
@@ -480,18 +467,27 @@ fn cloud_refusal(
             shared.parts_missing_here(&crate::types::ModelId(resolved.to_string())),
         ));
     }
-    if !private_mode {
-        return None;
-    }
+    let home = home?;
     let manifest = [model, resolved].iter().find_map(|m| {
         shared
             .model_registry
             .get_manifest(&crate::types::ModelId(m.to_string()))
-    })?;
-    Some(crate::error::SwarmError::PrivateModeUnavailable {
-        missing_shards: crate::pool::scope::parts_outside_scope(shared, &manifest, asked),
-        model_id: manifest.name,
-    })
+    });
+    match (home, manifest) {
+        (_, Some(manifest)) => Some(home.refusal(
+            manifest.name.clone(),
+            crate::pool::scope::parts_outside_scope(shared, &manifest, asked),
+        )),
+        // A name no manifest knows is a cloud model. Private mode governs the
+        // swarm and lets the owner's own cloud choice through; "Local network
+        // only" does not, since every provider is on the internet (#564).
+        (crate::pool::scope::HomeScope::LocalNetwork, None) => {
+            Some(crate::error::SwarmError::NeedsTheInternet {
+                what: format!("{model} (a cloud provider's model)"),
+            })
+        }
+        (crate::pool::scope::HomeScope::Private, None) => None,
+    }
 }
 
 /// Proxy an OpenAI-compatible chat completion request to a cloud provider.
@@ -1029,6 +1025,36 @@ mod tests {
             cloud_refusal(&shared, prefixed, prefixed, KeepAsked::Unasked).is_none(),
             "an explicit provider prefix is a cloud request, which private mode does not govern"
         );
+
+        // "Local network only" (#564): named first when both are on — it is
+        // the narrower switch — and, alone, it refuses every cloud name too:
+        // the providers are on the internet.
+        shared.credits.offline_mode.store(true, Relaxed);
+        assert!(matches!(
+            cloud_refusal(&shared, id, id, KeepAsked::Unasked),
+            Some(SwarmError::LocalNetworkOnlyUnavailable { .. })
+        ));
+        shared.credits.private_mode.store(false, Relaxed);
+        match cloud_refusal(&shared, id, id, KeepAsked::Unasked) {
+            Some(SwarmError::LocalNetworkOnlyUnavailable {
+                model_id,
+                missing_shards,
+            }) => {
+                assert_eq!(model_id, "DeepSeek Swarm 7B");
+                assert_eq!(missing_shards, vec![0]);
+            }
+            other => panic!("a model of the swarm must stay on this network: {other:?}"),
+        }
+        for name in ["deepseek-chat", prefixed] {
+            assert!(
+                matches!(
+                    cloud_refusal(&shared, name, name, KeepAsked::Unasked),
+                    Some(SwarmError::NeedsTheInternet { .. })
+                ),
+                "{name}: a cloud provider is on the internet"
+            );
+        }
+        shared.credits.offline_mode.store(false, Relaxed);
 
         // Kept on this computer: refused with private mode off too, and under
         // the provider's prefix — the owner said its requests stay here.
