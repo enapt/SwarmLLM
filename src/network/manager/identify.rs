@@ -638,6 +638,8 @@ impl NetworkManager {
                 peers = self.shared_state.connected_node_ids.len(),
                 "Peer connected"
             );
+            // Here again: a pool device's earlier departure no longer holds.
+            crate::pool::types::note_connection_back(&self.shared_state, &node_id);
 
             // The activity event belongs to the same TRANSITION as the line
             // above, and used to sit 90 lines earlier where it fired on every

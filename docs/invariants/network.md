@@ -5939,7 +5939,7 @@ From the rules file (moved 2026-11-29):
 
 - **`SharedState::publicly_reachable`** — is this node reachable from the internet (a confirmed public external address). `node_stats.nat_status` is the last per-address NAT event, never the answer (`api::admin::nat_headline`, gotcha #796).
 - **`PeerInfo::ack_srtt_ms` is what routing prices a peer by** — capped at `ACK_SRTT_ROUTING_CAP_MS`. **`PeerInfo::round_trip_ms`** is the one COST reading (it, else the ping) for routing and a wait; a DISTANCE is the windowed minimum (`metrics.network_coord_samples` → `LatencyFilter::min`: the coordinate, near chains, `trees_wanted`) — the smoothed cost read 2.5-5 s on a 20 ms link through a first request.
-- **`pool::types::member_is_online`** — is a pool member on line: this device, connected now, or reported within 2.5 report intervals; never `PoolMembership::online` (set, never cleared — a device stopped two days showed `[on]`, field report 2026-10-15). Guard: `a_pool_members_liveness_is_never_read_from_its_stored_flag`.
+- **`pool::types::member_is_online`** — is a pool member on line: this device, connected now, or reported within 2.5 report intervals AND not seen to go since (`credits.pool_device_left_at`, 2026-12-07); never `PoolMembership::online` (set, never cleared — a device stopped two days showed `[on]`, field report 2026-10-15). Guard: `a_pool_members_liveness_is_never_read_from_its_stored_flag`.
 - **`ModelManifest::context_length`** — the model's declared context, OUTSIDE `manifest_hash` (like `mmproj`; a hashed field would make old and new nodes disagree on every manifest); filled by `SharedState::fill_declared_contexts` before gossip, kept unknown → known by `register_manifest` (#189).
 
 ## UPnP that the router refuses is said out loud
@@ -6939,6 +6939,25 @@ so the CLI and the page read it unchanged. The flag stays on the wire for older
 nodes. Test `a_member_that_stopped_reporting_is_off_line`; guard
 `a_pool_members_liveness_is_never_read_from_its_stored_flag` (red with the
 endpoint reading `m.online`).
+
+**A device seen to go is off line at once (2026-12-07).** The window alone kept a
+switched-off device on line for up to 25 minutes (2.5 × the 600 s report), its
+Settings answering "not connected right now" under a green dot — the user's
+Proxmox check, and a two-node rig read B on line 5½ minutes after it stopped.
+The network manager now records when it lost its LAST connection to a device of
+its pool (`pool::types::note_connection_lost`, in `forget_connected_node`, the one
+place a node leaves `connected_node_ids`; cleared by `note_connection_back` where
+Identify puts it back) into `state.credits.pool_device_left_at`, and
+`member_is_online` takes it as a REQUIRED argument: a device that left after its
+last report is off line from that moment; a report AFTER the departure (a far
+member heard through the owner's gossip) keeps it on, and a device this node never
+had a connection to is still answered by the window. Both times on the owner are
+its own clock (`last_seen` is stamped on receipt); on another member a clock gap
+with the owner only falls back to the window. Kept only for pool devices, so the
+map is as small as the pool. Prior art: Syncthing and Tailscale read liveness off
+the connection, "last seen" beside it. Rig: B off line on A 2 s after it stopped.
+Tests `a_device_seen_to_go_after_its_last_report_is_off_line_at_once` (red with
+the departure check removed), `only_a_pool_devices_departure_is_kept_and_a_reconnect_clears_it`.
 
 ## An invite code carries the addresses a joiner can use (2026-10-15)
 

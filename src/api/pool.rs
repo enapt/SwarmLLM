@@ -39,6 +39,15 @@ pub async fn pool_state(State(state): State<AppState>) -> Json<serde_json::Value
     let report_every_secs = state.shared_state.config.pool.gossip_interval_secs;
     let connected_now =
         |id: &crate::types::NodeId| state.shared_state.connected_node_ids.contains(id);
+    // When this node saw each device go (copied out: no map guard is held).
+    let left_at = |id: &crate::types::NodeId| {
+        state
+            .shared_state
+            .credits
+            .pool_device_left_at
+            .get(id)
+            .map(|t| *t)
+    };
     let pool_state = state.shared_state.credits.pool_state.read().await;
     match pool_state.as_ref() {
         Some(ps) => Json(serde_json::json!({
@@ -54,7 +63,7 @@ pub async fn pool_state(State(state): State<AppState>) -> Json<serde_json::Value
                     "credits_contributed": m.credits_contributed,
                     "joined_at": m.joined_at.to_rfc3339(),
                     "online": crate::pool::types::member_is_online(
-                        m, &my_id, connected_now, now, report_every_secs,
+                        m, &my_id, connected_now, left_at, now, report_every_secs,
                     ),
                 });
                 if let Some(ref name) = m.device_name {

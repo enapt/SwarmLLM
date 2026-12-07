@@ -74,6 +74,7 @@ Root and other sub-structs:
 - `state.region_demand` / `local_region_demand` — only the LOCAL map is gossiped (`the_demand_we_gossip_is_the_demand_we_measured`); a peer's demand enters via `note_region_demand_heard`. → `docs/invariants/network.md` § "Gossip volume", § "Gossip says what CHANGED"
 - `state.standalone_tokenizers` (read `standalone_tokenizer(&model_id)`), `pending_activation_chunks` (`try_assemble_chunked_forward`, `sweep_stale_chunk_assemblies`), `listen_multiaddrs` (written only by `refresh_listen_multiaddrs()`), `relay_proven_features` (`record_relay_proven_features`; a relay send gate consults `relay_feature_proven(peer, bit)` before gossiped features).
 - `state.credits.foreign_pool_catalog` — written by the `PoolModelAvailability` handler, read via `pool::scope::cross_pool_extras`.
+- `state.credits.pool_device_left_at` — written only by `pool::types::note_connection_lost` (in `forget_connected_node`, pool devices only), cleared only by `note_connection_back` (Identify); read only by `member_is_online`. → `docs/invariants/network.md` § "A pool member's liveness is derived, never stored"
 - `config.api.dashboard_trust_lan` — read via `cfg()`; `api::dashboard_trust::classify` hands out the API key, never `addr.ip().is_loopback()`; same-origin checks use `ws_origin_allowed`.
 
 Metrics (`state.metrics.*`) and events (`state.events.*`):

@@ -66,7 +66,17 @@ impl PoolInviteCode {
 /// member's liveness: it is this device, it is connected to this one right
 /// now, or its last report arrived within two and a half report intervals
 /// (`report_every_secs`, the pool's `gossip_interval_secs` — one missed report
-/// is not an absence).
+/// is not an absence) AND this node has not seen it go since that report.
+///
+/// `left_at` is when this node lost its last connection to the member
+/// (`CreditPool::pool_device_left_at`, cleared when it connects again). A
+/// device that closed its connection after its last report is gone from that
+/// moment: the window alone kept a switched-off device on line for up to 25
+/// minutes (600 s reports), its Settings answering "not connected" beside a
+/// green dot (2026-12-07). The window still answers for a device this node
+/// never had a connection to — a far member heard through the owner's state
+/// gossip. Syncthing and Tailscale read a device's liveness off its connection
+/// the same way, "last seen" beside it.
 ///
 /// `PoolMembership::online` is not an answer: it is set when a member joins
 /// or reports and nothing ever cleared it, so `swarmllm pool status` showed a
@@ -76,18 +86,43 @@ pub fn member_is_online(
     member: &PoolMembership,
     me: &NodeId,
     connected_now: impl Fn(&NodeId) -> bool,
+    left_at: impl Fn(&NodeId) -> Option<chrono::DateTime<chrono::Utc>>,
     now: chrono::DateTime<chrono::Utc>,
     report_every_secs: u64,
 ) -> bool {
     if member.node_id == *me || connected_now(&member.node_id) {
         return true;
     }
+    let Some(seen) = member.last_seen else {
+        return false;
+    };
+    if left_at(&member.node_id).is_some_and(|left| left >= seen) {
+        return false;
+    }
     let window = chrono::Duration::seconds(
         i64::try_from(report_every_secs.saturating_mul(5) / 2).unwrap_or(i64::MAX),
     );
-    member
-        .last_seen
-        .is_some_and(|seen| now.signed_duration_since(seen) <= window)
+    now.signed_duration_since(seen) <= window
+}
+
+/// This node just lost its LAST connection to `node`: remember when, if it
+/// is a device of this node's pool (`member_is_online` reads it). Nothing is
+/// kept for any other computer, so the record is as small as the pool. Called
+/// only by the network manager where a node leaves `connected_node_ids`.
+pub fn note_connection_lost(
+    shared: &crate::daemon::state::SharedState,
+    node: &NodeId,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    if node != shared.identity.node_id() && crate::pool::scope::is_pool_member(shared, node) {
+        shared.credits.pool_device_left_at.insert(node.clone(), at);
+    }
+}
+
+/// `node` is connected again: whatever its last report says, it is here.
+/// Called only by the network manager where a node enters `connected_node_ids`.
+pub fn note_connection_back(shared: &crate::daemon::state::SharedState, node: &NodeId) {
+    shared.credits.pool_device_left_at.remove(node);
 }
 
 /// Commands sent to the PoolManager task.
@@ -387,11 +422,13 @@ mod tests {
             device_stats: None,
         };
         let not_connected = |_: &NodeId| false;
+        let never_left = |_: &NodeId| None;
         let two_days = Some(2 * 24 * 3600);
         assert!(!member_is_online(
             &member(two_days),
             &me,
             not_connected,
+            never_left,
             now,
             600
         ));
@@ -399,30 +436,138 @@ mod tests {
             &member(None),
             &me,
             not_connected,
+            never_left,
             now,
             600
         ));
         assert!(
-            member_is_online(&member(Some(1_400)), &me, not_connected, now, 600),
+            member_is_online(
+                &member(Some(1_400)),
+                &me,
+                not_connected,
+                never_left,
+                now,
+                600
+            ),
             "one report missed"
         );
         assert!(!member_is_online(
             &member(Some(1_600)),
             &me,
             not_connected,
+            never_left,
             now,
             600
         ));
         assert!(
-            member_is_online(&member(two_days), &me, |_| true, now, 600),
+            member_is_online(&member(two_days), &me, |_| true, never_left, now, 600),
             "connected now"
         );
         let mut myself = member(two_days);
         myself.node_id = me.clone();
         assert!(
-            member_is_online(&myself, &me, not_connected, now, 600),
+            member_is_online(&myself, &me, not_connected, never_left, now, 600),
             "this device"
         );
+    }
+
+    /// **A device this node saw go after its last report is off line at
+    /// once** (2026-12-07: a switched-off device stayed on line for up to 25
+    /// minutes, the report window, while its Settings said "not connected").
+    /// A report that came AFTER the departure — a far member heard through the
+    /// owner's gossip — keeps it on line, and a connection beats any record.
+    #[test]
+    fn a_device_seen_to_go_after_its_last_report_is_off_line_at_once() {
+        let now = chrono::Utc::now();
+        let me = NodeId([1u8; 32]);
+        let ago = |s: i64| now - chrono::Duration::seconds(s);
+        let member = |seen: chrono::DateTime<chrono::Utc>| PoolMembership {
+            node_id: NodeId([2u8; 32]),
+            credits_contributed: 0,
+            joined_at: now,
+            acceptance_signature: vec![],
+            invitation_id: uuid::Uuid::new_v4(),
+            invitation_expires_at: now,
+            device_name: None,
+            last_seen: Some(seen),
+            online: true,
+            device_stats: None,
+        };
+        let not_connected = |_: &NodeId| false;
+        let left_30s_ago = |_: &NodeId| Some(ago(30));
+        assert!(
+            !member_is_online(&member(ago(60)), &me, not_connected, left_30s_ago, now, 600),
+            "reported, then seen to go: off line though the window is open"
+        );
+        assert!(
+            member_is_online(&member(ago(10)), &me, not_connected, left_30s_ago, now, 600),
+            "a report after the departure: on line"
+        );
+        assert!(
+            member_is_online(&member(ago(60)), &me, |_| true, left_30s_ago, now, 600),
+            "connected again"
+        );
+        assert!(
+            member_is_online(&member(ago(60)), &me, not_connected, |_| None, now, 600),
+            "never seen to go: the window answers"
+        );
+    }
+
+    /// The departure is kept only for a device of this node's pool, and a
+    /// reconnect clears it.
+    #[tokio::test]
+    async fn only_a_pool_devices_departure_is_kept_and_a_reconnect_clears_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.node.data_dir = temp.path().to_path_buf();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = crate::daemon::state::SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        let me = state.identity.node_id().clone();
+        let device = NodeId([7u8; 32]);
+        let stranger = NodeId([8u8; 32]);
+        let membership = |node_id: NodeId| PoolMembership {
+            node_id,
+            credits_contributed: 0,
+            joined_at: chrono::Utc::now(),
+            acceptance_signature: vec![],
+            invitation_id: uuid::Uuid::new_v4(),
+            invitation_expires_at: chrono::Utc::now(),
+            device_name: None,
+            last_seen: None,
+            online: true,
+            device_stats: None,
+        };
+        *state.credits.pool_state.write().await = Some(PoolState {
+            pool_id: me.clone(),
+            name: "home".into(),
+            members: vec![membership(me.clone()), membership(device.clone())],
+            created_at: chrono::Utc::now(),
+            owner_signature: Vec::new(),
+            total_lifetime_credits: 0,
+            member_credit_split_pct: 0,
+            shard_pins: Vec::new(),
+            generation: 0,
+        });
+        let at = chrono::Utc::now();
+        note_connection_lost(&state, &stranger, at);
+        note_connection_lost(&state, &device, at);
+        assert!(state.credits.pool_device_left_at.get(&stranger).is_none());
+        assert_eq!(
+            state.credits.pool_device_left_at.get(&device).map(|t| *t),
+            Some(at)
+        );
+        note_connection_back(&state, &device);
+        assert!(state.credits.pool_device_left_at.get(&device).is_none());
+        drop(temp);
     }
 
     #[test]

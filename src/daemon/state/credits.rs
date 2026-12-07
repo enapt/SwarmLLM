@@ -42,6 +42,14 @@ pub struct CreditPool {
     /// The last `DeviceSettingsAsk::issued_at_ms` this owner sent; 0 until
     /// the first ask reads the stored one (`pool::device_settings::next_issue`).
     pub device_settings_issued_ms: parking_lot::Mutex<u64>,
+    /// When this node lost its LAST connection to each device of its pool —
+    /// written only by `pool::types::note_connection_lost` (the network
+    /// manager, as the device leaves `connected_node_ids`; never a computer
+    /// outside the pool, so it is as small as the pool) and cleared only by
+    /// `note_connection_back`; read only by `member_is_online`, through
+    /// `/api/pool/state`. A device seen to go after its last report is off
+    /// line from that moment, not for 2.5 report intervals.
+    pub pool_device_left_at: DashMap<NodeId, chrono::DateTime<chrono::Utc>>,
 }
 
 /// R135: free function — drop `foreign_pool_catalog` entries older than

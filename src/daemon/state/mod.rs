@@ -1724,6 +1724,7 @@ impl SharedState {
                 foreign_pool_catalog: DashMap::new(),
                 pending_device_settings: DashMap::new(),
                 device_settings_issued_ms: parking_lot::Mutex::new(0),
+                pool_device_left_at: DashMap::new(),
             },
             models: ModelMgmt {
                 acquisition_progress: DashMap::new(),
