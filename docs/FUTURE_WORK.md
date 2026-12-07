@@ -2593,29 +2593,38 @@ cost of the NEON path at one position. Next: read the Mac's own `DIAG: told the 
 against its worker's `OwnDecodeSpeed` (in its log, if its owner sends one), then price a peer's reported fixed cost a
 visit from the hop reports (`HoldSteps` fit over two widths) in both routers and `near_chain`.
 
-#### #562 — The first request for a split that starts and finishes here can fail after a restart: the tail's range is admitted after the first prompt pass has taken the card
+#### #562 — The first request for a split that starts and finishes here can fail after a restart: the tail's range finds less card than the plan left it
 
 `P1` · memory · **OPEN** — 2026-12-07 · seen: the live node (main 6edc1f393), Qwen3.8-27B, first ask after a restart · history: #458 (5) (fixed in 0.3.301 for the LEDGER)
 
 A request planned this node `[0,21)` + AU `[21,37)` + Belgium's 4050 `[37,63)` + this node `[63,64)`. The up-front
-admission noted both local ranges (`PlannedHere`), the spawn set 1,405 MB aside for `[63,64)` (its price with its
-994 MB output head, the guess head then took 994 of it: 1405 − 994 = 411 = the tail's price after), the ledger
-balanced (5003 + 995 + 411 = 6409 ≤ 6831) — and the request failed: "1 layers 63..64 … need about 411 MB more than this
-node has left (its worker is already holding 5998 MB)", the re-plan found no route. The tail is the LAST segment, so
-its growth is admitted after the first prompt pass (06:00:39.317), against the card's REAL free memory: the worker
-read `free_mb=1145 reusable_mb=202` there against ~1,319 after the load (`vram_after_load_mb=5800`), ~376 MB taken
-in between by the first pass — 943 − 819 (the 10% reserve) = 124 MB of headroom for a 209 MB growth (411 − 202
-reused). Candidates: the first pass's caches and scratch, the prompt copies of the 3 processor-held layers' weights to
-the card (`PROMPT_ON_CARD_MIN_TOKENS`), held by the pool. A second ask 2 min later succeeded: its worker was
-re-spawned (16 card layers, not 18; 431 MB less) and the tail grown right after the load (`headroom_mb=248`). The
-same 411 MB refusal stood 24 times on 11-20 08Z. Root-cause verdicts (2026-12-07): PlannedHere not noted — NOT-CAUSED;
-the refit or the guess head breaking the ledger — NOT-CAUSED; the real card after the first pass — the likeliest,
-UNDETERMINED (the refusal's arithmetic logs only at `debug!`).
-Next: (1) log the refusal's `free`, reserve, `reusing` and the weighed growth at INFO (a release must carry what
-diagnoses it); (2) place every range the plan gives this node BEFORE the first forward — llama.cpp places every
-layer in one pass (`llama_model::load_tensors`' `dev_layer`), and here the ranges arrive one by one, the last after
-the pass that spends the room; check it on a cold start with the card read at the load, the pass's end and the growth.
-
+admission noted both local ranges (`PlannedHere`), the spawn left 1,405 MB for `[63,64)` (its price with the 994 MB
+output head; the guess head then took the head, so the tail priced 411 after) and loaded 18 of 21 layers on the card
+(`free_vram_mb=7118` read at the load, `vram_after_load_mb=5800`). At the tail's forward, after the first prompt pass
+(63 tokens), the growth was refused: "1 layers 63..64 … need about 411 MB more than this node has left (its worker is
+already holding 5998 MB)", the worker's pool crediting `reusable_mb=202`; the re-plan found no route. A second ask
+2 min later succeeded on a re-spawned worker of 16 card layers (`headroom_mb=248`). The same refusal stood 24 times
+on 11-20 08Z.
+**What the record says about the cause (corrected 2026-12-07, after the first entry blamed the first pass)**: on
+12-04 the same 5,998 MB worker grew the same tail three times, also AFTER a first pass, against a budget of
+6,688-6,691 MB (`headroom_mb` 279-282); both 12-07 asks met ~6,200 (the success: 6,226 with 5,567 committed). So the
+pass does not separate failure from success: ~470 MB more of the card was counted as other programs' that morning.
+The budget counts other programs as the card's used total less our charges, floored at zero
+(`vram::vram_budget_given_free`), so two things land there and the log cannot tell them apart: Windows' own GPU
+programs (the WSL host — Steam's and Epic's web helpers, Edge WebView, the shell: 1,064 MB with no request running at
+06:50Z), and anything a worker of ours holds beyond its charge (scratch, libraries loaded on a first pass). A gemma-2-2b
+worker loaded at 05:59:55 for a request and was reclaimed by the 27B's spawn at 06:00:29; its memory was back by the
+27B's load (7,118 free). Root-cause verdicts (2026-12-07): PlannedHere not noted — NOT-CAUSED; the refit or the guess
+head breaking the ledger — NOT-CAUSED; the first pass — not what differs from the successes; other programs' share —
+UNDETERMINED (the refusal's budget logged only at `debug!`).
+Next: (1) DONE 12-07 — a card refusal of a growth logs its arithmetic at INFO (`DIAG: a live worker's new range does
+not fit the card's budget at this moment`, `budget_mb`, `committed_mb`, `reusing_mb`); read it beside the spawn's
+`DIAG: admitting model to GPU` the next time it happens. (2) Then the fix the reading points at: if the room was
+taken between the spawn and the growth, grow every range the plan gives this node before the first forward, as a
+peer's split already does (`load_ahead_for_a_peer`) and llama.cpp places every layer in one pass
+(`llama_model::load_tensors`) — but grown before the first range reports the head it keeps for its guesses, the tail
+would be charged the head twice (`range_growth_mb`'s lend reads `CardBeside`), so the order needs that report first;
+if it was never there, the plan's card room is what to fix.
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
 

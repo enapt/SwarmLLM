@@ -190,6 +190,13 @@ Model will run on the CPU  model=X reason=  configured_gpu_layers= estimated_vra
 model-worker: Model loaded ... device=Cuda(...) | device=Cpu  vram_after_load_mb=
 ```
 
+A live worker taking on another range (a split's tail, a re-plan's wider run) is weighed the same way, and a
+card refusal there logs its arithmetic at INFO (#562):
+`DIAG: a live worker's new range does not fit the card's budget at this moment`
+with `net_mb`, `reusing_mb` (its pool's freed memory, credited), `weighed_mb`, `budget_mb`, `committed_mb`. The card's total less `budget_mb` is the reserve plus what the budget counts as other programs':
+the used total less our charges, so a worker holding more than it was charged shows up there. Compare `budget_mb`
+with the same model's `DIAG: admitting model to GPU` at its spawn: the drop is what the card lost in between.
+
 `reason=` is one of `not_enough_vram`, `configured_cpu_only`,
 `gpu_too_old_for_this_build`, `gpu_stopped_responding` and (v0.3.230+)
 `driver_not_answering` — the graphics driver is resetting the card (a

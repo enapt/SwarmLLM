@@ -9620,6 +9620,27 @@ impl ModelProcessPool {
         } else {
             self.admit_to_cpu(model_id, net_mb, requester)
         };
+        if !admitted && on_gpu {
+            // The arithmetic of a card refusal, at INFO (#562): a release must
+            // carry what diagnoses it, and `admit_to_gpu_reusing` keeps its
+            // refusal at DEBUG because a spawn's ladder often goes on to admit.
+            // The budget is the reading `card_verdict` just stored; the card's
+            // total less it is the reserve plus what the budget counts as other
+            // programs' — the card's used total less our charges, so a worker
+            // holding more than it was charged reads there too.
+            tracing::info!(
+                model = %model_id,
+                layers = format!("[{}..{})", segment.0, segment.1),
+                net_mb,
+                reusing_mb,
+                weighed_mb = net_mb.saturating_sub(reusing_mb),
+                budget_mb = self.vram_budget_mb.load(Ordering::Relaxed),
+                committed_mb = self.vram_committed_mb(),
+                worker_charged_mb = handle.charged_mb.load(Ordering::Acquire),
+                "DIAG: a live worker's new range does not fit the card's budget at this moment — \
+                 the growth's ladder reclaims, splits or replaces the worker next"
+            );
+        }
         if !admitted {
             // Its own variant, not `ServiceUnavailable`, for the same reason
             // the spawn-time refusal in `get_or_spawn` uses it: this is OUR
