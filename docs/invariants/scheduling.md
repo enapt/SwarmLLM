@@ -1319,6 +1319,16 @@ From the rules file (moved 2026-11-29):
 
 - `SwarmError::LocalMemoryUnavailable` is the one local failure `should_retry_after` re-plans; the router first calls `SharedState::note_local_memory_refusal(request_id)` so `local_can_hold_every_layer` stops handing this node the whole model, and for a refused LOAD (`ModelProcessPool::note_load_refusal`) gives it fewer new layers and no fresh-worker split (`local_layers_refused_for_request`; #234).
 - A PROMPT refused by conversation memory (`ModelProcessPool::admit_prompt`) holds ALL its layers to what fits (`local_layers_fitting_for_request` → `NodeCandidate::prompt_memory_refused`; #263).
+- **The refused attempt gives back what it holds here before the re-plan runs** (2026-12-07, #562):
+  `ModelProcessPool::release_request_kv(request.id)` in the re-plan loop, between the decision and the next
+  `execute_request`. Released only when the request ended, the worker that refused stayed in use through the
+  re-plan: Qwen3.8-27B's first ask after a restart had its tail `[63,64)` refused beside an 18-layer `[0,21)`;
+  the re-plan handed the chain to the Mac to lead, the Mac's plan asked this node for the same tail, and this
+  node refused it "beside the copy a conversation is using here" — the copy was the same request's dead first
+  attempt. Safe because a re-plan is granted only before the first token (`should_retry_after`) and the next
+  attempt's first piece clears the request's own caches anyway (#448). Prior art: vLLM's preemption by
+  recompute frees a sequence's KV blocks before it is scheduled again from scratch. Guard:
+  `a_re_plan_gives_back_what_the_refused_attempt_held_here_first`.
 
 ## What prompt privacy costs is said for the route actually taken (#165)
 

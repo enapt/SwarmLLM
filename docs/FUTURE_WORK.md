@@ -2617,6 +2617,11 @@ worker loaded at 05:59:55 for a request and was reclaimed by the 27B's spawn at 
 27B's load (7,118 free). Root-cause verdicts (2026-12-07): PlannedHere not noted — NOT-CAUSED; the refit or the guess
 head breaking the ledger — NOT-CAUSED; the first pass — not what differs from the successes; other programs' share —
 UNDETERMINED (the refusal's budget logged only at `debug!`).
+**A second contributor, fixed 12-07**: the router released the refused attempt's hold on this node's worker only
+when the whole request ended, so through the re-plan the 18-layer worker stayed in use. The ladder could not shrink
+or replace it, the re-plan handed the chain to the Mac to lead, and this node refused the Mac's plan the same tail
+"beside the copy a conversation is using here" (06:00:42Z) — the request's own dead first attempt. The re-plan now
+gives that back first (`router` re-plan loop, `a_re_plan_gives_back_what_the_refused_attempt_held_here_first`).
 Next: (1) DONE 12-07 — a card refusal of a growth logs its arithmetic at INFO (`DIAG: a live worker's new range does
 not fit the card's budget at this moment`, `budget_mb`, `committed_mb`, `reusing_mb`); read it beside the spawn's
 `DIAG: admitting model to GPU` the next time it happens. (2) Then the fix the reading points at: if the room was

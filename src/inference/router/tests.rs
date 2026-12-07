@@ -1828,3 +1828,30 @@ fn a_re_plan_short_while_a_holder_cools_is_the_holders_moment() {
         "a gap the paused holder could not close: {reported}"
     );
 }
+
+/// A re-planned request gives back what its refused attempt holds on this
+/// node's workers BEFORE the next attempt runs, never only when the request
+/// ends (#562): held, the worker that refused stays in use, cannot be shrunk
+/// or replaced for the re-plan, and a peer leading the new plan is refused the
+/// same layers beside "the copy a conversation is using here". Read off the
+/// loop's own source: between the re-plan's decision and the attempt it starts.
+/// Taking the release out turns it red.
+#[test]
+fn a_re_plan_gives_back_what_the_refused_attempt_held_here_first() {
+    let src = include_str!("mod.rs");
+    let decided = src
+        .find("re-planning with \\\n")
+        .expect("the re-plan's log line has moved — follow it");
+    let rest = &src[decided..];
+    let next_attempt = rest
+        .find("output = execute_request(")
+        .expect("the re-plan's next attempt");
+    let between: String = rest[..next_attempt]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        between.contains(".release_request_kv(request.id)"),
+        "the re-plan starts its next attempt with the refused attempt still holding this node's worker"
+    );
+}

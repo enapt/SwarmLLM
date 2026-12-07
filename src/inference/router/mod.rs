@@ -1766,6 +1766,23 @@ impl InferenceRouter {
                     offered_when_refused = shared_state.planned_past_offered_memory(request.id);
                     first_refusal = output.err();
                 }
+                // The refused attempt is over and none of it reached the reader
+                // (a re-plan is granted only before the first token,
+                // `should_retry_after`): what it holds on this node's workers
+                // goes back NOW, not when the request ends (#562). Held, the
+                // worker that refused stayed in use through the re-plan, so the
+                // growth's ladder could neither shrink nor replace it for the
+                // next plan, and a peer leading that plan was refused the same
+                // layers "beside the copy a conversation is using here" —
+                // Qwen3.8-27B's first ask after a restart, 2026-12-07. The next
+                // attempt reads its prompt from 0 and its first piece clears the
+                // request's own caches anyway (#448), so it loses nothing.
+                // Prior art: vLLM's preemption by recompute frees a sequence's
+                // KV blocks before the sequence is scheduled again from scratch.
+                shared_state
+                    .model_process_pool
+                    .release_request_kv(request.id)
+                    .await;
                 replans += 1;
                 assemblies_before = trace.snapshot().assemblies;
                 let started = std::time::Instant::now();
