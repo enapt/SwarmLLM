@@ -283,33 +283,37 @@ pub(in crate::model::auto_manage) struct NearChainBook {
     near_verdicts: DashMap<ModelId, NearVerdict>,
 }
 
-/// Whether a model's near chain with layers on processors stands — the
-/// verdict acted on, and since when the other one has read
+/// Which plan a model's near chain with layers on processors leads to — the
+/// verdict acted on, and since when another one has read
 /// ([`AutoShardManager::near_processors_weighed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NearVerdict {
-    /// The near chain gave way: to the cards, or to a far alternative.
-    declined: bool,
-    /// Since when the other verdict has read, every pass.
+    /// The plan acted on: the near chain stands, or it gave way to the far
+    /// chain, or to the cards and carrying. The WHOLE outcome is held, not
+    /// only whether the near chain gave way — held as a yes/no, a far price
+    /// wobbling moved a model between the far chain and nothing inside the
+    /// hold, starting and dropping downloads (pre-release review, #560).
+    winner: Adopt,
+    /// Since when another verdict has read, every pass.
     other_since: Option<Instant>,
 }
 
 impl NearVerdict {
-    /// The verdict to act on after a pass that read `declined_now` at `now`,
+    /// The verdict to act on after a pass that read `winner_now` at `now`,
     /// and whether it changed: the first reading is acted on at once (nothing
     /// was planned on the old one), a change only after it has read the same
     /// for [`VERDICT_HOLD`].
-    fn after(previous: Option<Self>, declined_now: bool, now: Instant) -> (Self, bool) {
+    fn after(previous: Option<Self>, winner_now: Adopt, now: Instant) -> (Self, bool) {
         let Some(previous) = previous else {
             return (
                 Self {
-                    declined: declined_now,
+                    winner: winner_now,
                     other_since: None,
                 },
                 true,
             );
         };
-        if declined_now == previous.declined {
+        if winner_now == previous.winner {
             return (
                 Self {
                     other_since: None,
@@ -322,7 +326,7 @@ impl NearVerdict {
         if now.saturating_duration_since(since) >= VERDICT_HOLD {
             return (
                 Self {
-                    declined: declined_now,
+                    winner: winner_now,
                     other_since: None,
                 },
                 true,
@@ -1672,23 +1676,33 @@ impl AutoShardManager {
             Planned::Chain(chain) => Some(chain),
             _ => None,
         };
-        let declined_now = weighed.declined();
+        let winner_now = if !weighed.declined() {
+            Adopt::Near
+        } else if far_chain.is_some() && faster_far && short > 0 {
+            Adopt::Far
+        } else {
+            Adopt::Nothing
+        };
         let now = Instant::now();
         let book = &self.near_chain_book;
         let previous = book.near_verdicts.get(&manifest.id).map(|v| *v);
-        let (verdict, changed) = NearVerdict::after(previous, declined_now, now);
+        let (verdict, changed) = NearVerdict::after(previous, winner_now, now);
         book.near_verdicts.insert(manifest.id.clone(), verdict);
-        let reason = if !verdict.declined {
-            "its processors carry layers the cards leave short, and nothing far is twice as fast"
-        } else if short == 0 {
-            "cards in reach hold every layer it would run on a processor, to the replica target"
-        } else {
-            "a far alternative costs a token less than half of it, on what the two do not share"
+        let reason = match verdict.winner {
+            Adopt::Near => {
+                "its processors carry layers the cards leave short, and nothing far is twice as fast"
+            }
+            Adopt::Nothing if short == 0 => {
+                "cards in reach hold every layer it would run on a processor, to the replica target"
+            }
+            Adopt::Far | Adopt::Nothing => {
+                "a far alternative costs a token less than half of it, on what the two do not share"
+            }
         };
-        let winner = match (verdict.declined, &far_chain) {
-            (false, _) => "the near chain",
-            (true, Some(_)) if faster_far && short > 0 => "the far chain",
-            (true, _) => "the cards and carrying",
+        let winner = match verdict.winner {
+            Adopt::Near => "the near chain",
+            Adopt::Far => "the far chain",
+            Adopt::Nothing => "the cards and carrying",
         };
         if changed {
             tracing::info!(
@@ -1710,18 +1724,17 @@ impl AutoShardManager {
         } else if verdict.other_since.is_some() {
             tracing::debug!(
                 model = %manifest.id,
-                declined = verdict.declined,
-                declined_now,
+                winner,
+                winner_now = ?winner_now,
                 short_layers = short,
                 far_outcome,
                 "a changed verdict on a near chain waits out its hold (#560)"
             );
         }
-        match (verdict.declined, far_chain) {
-            (false, _) => Adopt::Near,
-            (true, Some(_)) if faster_far && short > 0 => Adopt::Far,
-            (true, _) => Adopt::Nothing,
-        }
+        // Only the HELD verdict is acted on; this pass's reading waits out
+        // the hold above. A held far chain is planned again with its leases
+        // kept (`far()` in the caller), which may find none this pass.
+        verdict.winner
     }
 
     /// Each layer's card copies among `machines` ([`card_copies_now`]), each
@@ -3976,18 +3989,45 @@ mod tests {
     /// it has read the same for the hold, and a reading back clears it.
     #[test]
     fn a_changed_verdict_waits_out_its_hold() {
+        use super::Adopt::{Near, Nothing};
         use super::{NearVerdict, VERDICT_HOLD};
         let t0 = Instant::now();
-        let (first, changed) = NearVerdict::after(None, false, t0);
-        assert!(changed && !first.declined);
-        let (held, changed) = NearVerdict::after(Some(first), true, t0);
-        assert!(!changed && !held.declined && held.other_since == Some(t0));
-        let (back, changed) = NearVerdict::after(Some(held), false, t0 + Duration::from_secs(60));
+        let (first, changed) = NearVerdict::after(None, Near, t0);
+        assert!(changed && first.winner == Near);
+        let (held, changed) = NearVerdict::after(Some(first), Nothing, t0);
+        assert!(!changed && held.winner == Near && held.other_since == Some(t0));
+        let (back, changed) = NearVerdict::after(Some(held), Near, t0 + Duration::from_secs(60));
         assert!(!changed && back.other_since.is_none(), "{back:?}");
-        let (still, _) = NearVerdict::after(Some(held), true, t0 + VERDICT_HOLD / 2);
-        assert!(!still.declined);
-        let (after, changed) = NearVerdict::after(Some(still), true, t0 + VERDICT_HOLD);
-        assert!(changed && after.declined && after.other_since.is_none());
+        let (still, _) = NearVerdict::after(Some(held), Nothing, t0 + VERDICT_HOLD / 2);
+        assert_eq!(still.winner, Near);
+        let (after, changed) = NearVerdict::after(Some(still), Nothing, t0 + VERDICT_HOLD);
+        assert!(changed && after.winner == Nothing && after.other_since.is_none());
+    }
+
+    /// Pre-release review (#560): once the near chain has given way, WHICH
+    /// way it gave is held too. Held as a yes/no, a far price wobbling between
+    /// two passes moved a model from the far chain to nothing (or back) at
+    /// once, starting and dropping downloads inside the promised hold.
+    #[test]
+    fn which_way_a_near_chain_gave_way_waits_out_the_hold_too() {
+        use super::Adopt::{Far, Nothing};
+        use super::{NearVerdict, VERDICT_HOLD};
+        let t0 = Instant::now();
+        let (far, _) = NearVerdict::after(None, Far, t0);
+        let wobble_at = t0 + Duration::from_secs(60);
+        let (wobble, changed) = NearVerdict::after(Some(far), Nothing, wobble_at);
+        assert!(
+            !changed && wobble.winner == Far,
+            "the far chain stays adopted through the hold: {wobble:?}"
+        );
+        let (back, _) = NearVerdict::after(Some(wobble), Far, wobble_at + Duration::from_secs(60));
+        assert!(back.winner == Far && back.other_since.is_none(), "{back:?}");
+        let (lasting, changed) =
+            NearVerdict::after(Some(wobble), Nothing, wobble_at + VERDICT_HOLD);
+        assert!(
+            changed && lasting.winner == Nothing,
+            "a lasting change is acted on after the hold: {lasting:?}"
+        );
     }
 
     /// #560 through the manager: the fixture's near chain runs on processors

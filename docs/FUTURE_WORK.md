@@ -2558,7 +2558,8 @@ republish co-location at 100 µs), a cross-route static argmin before yield prio
 `region_demand` (filed under the serving computer's country).
 **Built (phase 1, 12-07)**: `near_chain::near_processors_weighed` — a near chain running layers on processors gives way
 where the cards in scope hold every such layer to `shed_target_replicas` (card copies held at their 6 h maximum), or a far
-alternative costs a token under half of it on unshared cost; a changed verdict waits 30 min; weighed plans touch no
+alternative costs a token under half of it on unshared cost; a changed verdict (which plan is adopted, `NearVerdict::winner`)
+waits 30 min; weighed plans touch no
 lease; near hops at half the pair's measured round trip (`pair_min_rtt_ms`; an unpublished pair at the triangle bound
 through this node — not in the plan, found when the flat-bound unknown pair stopped a complete chain moving onto cards)
 + 5 ms; one info `DIAG:` line per verdict. Guards (each red with its mechanism off): the K1 tests in
