@@ -70,8 +70,7 @@ order the work goes in now.
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count; #547 closed
    2026-12-04), checked on processor computers and the Mac too.
 5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage), **#557**
-   (an Intel Mac build, BUILT on main — it must ship in the next release, which otherwise disconnects the swarm's
-   first Intel Mac).
+   (the Intel Mac build, SHIPPED in v0.3.334 — its field check waits for the swarm's Intel Mac to come back online).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
 14B TH↔AU flow; #510's step 0 since measured: 86-90% of the far's rows dead, 24 rows +24-29% over 8): the flow fits R = λ / (1 + m·λ·D) (λ levels a second, D
@@ -6826,7 +6825,7 @@ model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_ll
 processor kernel reference (#559).
 
 #### #559 — A processor reads prompts ~35 % slower than ik_llama.cpp, and decodes a mixture-of-experts model ~15 % slower
-`P2` · perf-local · **Q4_K and Q6_K BUILT 2026-12-06; Q2_K/Q3_K, Q8_0 and the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor Q4_K or Q6_K weight repacked"
+`P2` · perf-local · **Q4_K and Q6_K SHIPPED in v0.3.334 (2026-12-07); Q2_K/Q3_K, Q8_0 and the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor Q4_K or Q6_K weight repacked"
 
 **Built (Q4_K, AVX2 + NEON):** `quantized/repack.rs`, as designed below. A 512-token prompt on the processor reads
 1.34-1.43× faster (Qwen2.5-Coder-7B 24.7 → 33.4 tok/s, Qwen2.5-3B 57.0 → 80.7), a check of 4-8 rows costs 21-30% less,
@@ -6843,7 +6842,8 @@ what that pass leaves behind for the plain stream; and the repacked weights' pla
 fixed at 32 MB made them 7-8% slower while the file's layout did not move (cache-line alignment measured: NOT it). **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
 cheaper — the invariants section). Q2_K/Q3_K (the 30B-A3B Q2_K file's experts) and Q8_0 (the drafters) still run the
-plain kernels — each a third `Kind`, ik's `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card
+plain kernels; a Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
+(`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured — each a third `Kind`, ik's `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
 
@@ -9458,7 +9458,7 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
 ### Packaging, release and operations
 
 #### #557 — An Intel Mac cannot update itself, so the next release disconnects it: publish a macOS x86-64 build
-`P1` · packaging · **BUILT on main 2026-12-06 — not in a release yet; it must ship in the next one; field check left** — 2026-12-06 · seen: peer `765dcbaf` ("dada", VN) · history: #538 (the last asset added), #768 (an asset name older builds ask for), the M4 Mac nine releases behind (`update.rs` § `wants_baseline_asset`)
+`P1` · packaging · **SHIPPED in v0.3.334 (2026-12-07 02:40Z) — field check left: `765dcbaf` was offline at 02:48Z** — 2026-12-06 · seen: peer `765dcbaf` ("dada", VN) · history: #538 (the last asset added), #768 (an asset name older builds ask for), the M4 Mac nine releases behind (`update.rs` § `wants_baseline_asset`)
 
 **Seen 2026-12-06.** A computer that joined at 04:05Z, a macOS Intel i9-9980HK (8 cores, no card used; the
 leaderboard's `os` = `macos`), stayed on v0.3.332 after v0.3.333 published at 10:49Z while every other computer
