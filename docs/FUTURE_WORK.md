@@ -2543,12 +2543,22 @@ measured round trip, so this laptop's 1 ms hop to its LAN box costs a token what
 (`node.log`, 884 plans 11-07 → 12-06: 849 `reach=Far`, 35 `reach=Near`, every near one this laptop `225e6fe7` + its LAN
 box `96842635`): Gemma 4 12B near at 110-149 ms a token with 1-9 processor layers — the case it was built for — but
 Qwen3-14B and Qwen2.5-14B near at 417-421 ms with 40-48 processor layers (every layer, the laptop's card counted out),
-taken because the two COULD carry them, never weighed against this laptop's card with AU's. The 27B and the 70B are
-`reach=Far` (the pair cannot carry them).
-**Next**: price both reaches in one unit and take the cheaper (`plan_over` already returns each chain's
-`price.total_us`), near hops at their measured round trip; then the residual above — the field read on this laptop + the
-LAN box — and, for the processor share such a chain leaves, #548's LAN tensor parallelism measured on the same pair
-(two exchanges a layer: pays only where the layer's processor time saved beats them, ~1 ms links or better).
+taken because the two COULD carry them. **Corrected 12-07 by the design review**: those were the episodes with the
+laptop's card counted out; in the normal state AU's card holds both the 14B and Gemma whole (`card=40` of 40, `48`), so
+the far pass plans nothing to compare. The live exposure is the 27B: the pair carries 63 of its 64 layers, one layer of
+room from a ~588 ms near chain against the 221 ms far plan (est., stated speeds).
+**Design: `docs/plans/lan_by_speed.md`** (design → adversarial review → response, 12-07). Decided: cards decide what is
+kept, demand sizes it, price only shapes the chain — a static price ranks routes almost in reverse of measured (the 14B
+far split priced 172 ms, measured 17-19); never decline a nearby CARD layer; fetch a nearby PROCESSOR layer only where the
+card copies of that layer in scope fall short of `shed_target_replicas`; near hops in the ring shape at their measured
+round trip + a 5 ms visit bound; among processor-bearing chains the cheaper on non-shared cost wins by 2× (4/3 after K3);
+no site agreement (each computer plans over its own measured-near set, holdings converge); a 30-minute hold; an info
+`DIAG:` verdict line. Rejected: published "sites" (diverge in dense neighbourhoods, cannot form in private mode, would
+republish co-location at 100 µs), a cross-route static argmin before yield priors exist, a far holder priced by
+`region_demand` (filed under the serving computer's country).
+**Next**: phase 1 of the plan (no wire change, routing untouched), K1 as unit tests fed the 12-06 planner lines, each red
+with its rule off; then K3 (per-layer processor speeds — stated 8.5-9.9 ms a 14B layer against 5.9 inferred — and the LAN
+visit cost) before any cross-route comparison.
 **Prior art**: Petals' client routes a request by a shortest path over each server's measured latency and throughput
 (`petals/client/routing/sequence_manager.py`), and Helix (ASPLOS 2025) places layers over GPUs and links by max-flow — one
 cost model in both, no fixed near tier; exo partitions a home LAN's devices by memory alone, with no speed to weigh.
@@ -3486,6 +3496,13 @@ it. Smaller, measured negligible: prompt chunks over 32 positions that are not t
 before and after inside one binary, and the mechanism — the TP arm's step time against a pool-wrapped A/B.
 **Prior art:** rayon's own documentation of `ThreadPool::install` (work submitted from outside a pool is injected and
 the caller blocks; from inside it is pushed to the local deque) — none needed beyond that.
+**Superseding design (12-07, `docs/plans/lan_by_speed.md` § 5):** today's LAN tensor parallelism is likely replaced,
+not repaired — a feed-forward-only split (one exchange a layer, a stateless helper, the owner's own SPILL layers only,
+since processor-only TP needs the owner to hold every layer) admitted by a measured break-even `s ≤ 0.4·f·t` (saving
+`(f·t − s)/2` with the owner working while the frame is in flight). It is gated on a half-day kill bench (phase 4 of the
+plan: the slice's ceiling at 512 and 4K depth, the home server's memory, a 10 KB echo over today's request-response);
+predicted +20-35% on a processor share, never the 20-30 tok/s bar. This entry's one-line fix still applies if the old
+path is kept.
 
 #### #543 — A card's step recordings carry their own memory allocations, so enough of them run the card out of address room
 `P2` · perf-card · **OPEN (designed, not built)** — 2026-12-03 · history: gotcha #1235, `docs/invariants/inference.md`

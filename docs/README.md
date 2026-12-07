@@ -25,7 +25,7 @@ something works today.
 | [FUTURE_WORK.md](FUTURE_WORK.md) | Open work, ranked (§ "PRIORITIES"). A fix moves its entry to § "Closed" in the same commit |
 | [REFERENCE_MODELS.md](REFERENCE_MODELS.md) | The exact model files to test with (three tiers), so results from different computers compare |
 | [CREDITS_DESIGN.md](CREDITS_DESIGN.md) | The credit system — dormant: it gates nothing. Read before touching credits |
-| [plans/](plans/) | One design note per piece of work in progress (split speed, regional pipelines, decode submissions, …) |
+| [plans/](plans/) | One design note per piece of work in progress (split speed, regional pipelines, decode submissions, a person's computers on one network by speed, …) |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Building each release variant from source, running the tests, the checks a PR must pass |
 
 Agents working in this repo also read `../CLAUDE.md` and `../.claude/rules/` — the
