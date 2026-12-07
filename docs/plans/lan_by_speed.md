@@ -1,6 +1,6 @@
 # Using a person's computers on one network by speed, not by nearness
 
-**Status: design, 2026-12-07 — NOT built.** Tracked as `docs/FUTURE_WORK.md` #560 (which parts nearby computers keep)
+**Status: phase 1 BUILT 2026-12-07 (on main, not in a release yet); phases 2-7 design.** Tracked as `docs/FUTURE_WORK.md` #560 (which parts nearby computers keep)
 and #548 (tensor parallelism on a LAN). Settled by a design round, an adversarial review and a response (§ 9 says what
 each changed). **(est.)** marks an estimate; every other figure was measured or read from code or `node.log`.
 
@@ -200,7 +200,10 @@ gets all-card chains at ~1 ms a hop. That growth is what the measured near hop (
 | 6 | only if 4 passed: bao-verified slice fetch, the feed-forward slice server in the worker pool, the water-filled split | K5 (A/B on and off, quality against llama.cpp), K6 (kill the helper mid-reply) | < +15%, or a reply fails for a helper |
 | 7 | a drafter bench on a second LAN card; #558's ring over a measured-near processor group | per their plans | per their plans |
 
-Phase 1 ships:
+Phase 1 ships (built 12-07 — two changes from this table: a pair nobody published is priced at the triangle bound through
+this computer, which private mode needs since it publishes no pair minima, and a plan only WEIGHED touches no machine's
+lease, so a far machine never asked to fetch is never passed over; the admin preview is not built — no placement
+preview endpoint exists yet):
 - all four planner outcomes priced and logged;
 - measured ring hops for near chains;
 - the per-layer card shortfall rule;

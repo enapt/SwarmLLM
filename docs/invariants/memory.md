@@ -5442,6 +5442,29 @@ rendezvous order — and fetches its own segment's missing parts:
   model a near machine holds part of (at most two, HuggingFace, not offline or metered).
 - Below urgent disk pressure only: a near chain makes a split fast, carrying makes it possible
   (and so does a far chain, #346, kept at any pressure for that reason).
+- **Used for being faster, never for being near** (#560, 2026-12-07, `docs/plans/lan_by_speed.md`).
+  Before, a near chain was taken whenever the near machines could carry the model, every near hop a
+  flat 30 ms. This laptop's `node.log` (884 plans 11-07 → 12-06) had 35 near plans, all this laptop
+  + its home server: Qwen3-14B at 417-421 ms a token with every layer on processors — the episodes
+  with the laptop's card counted out, while AU's 3060 held it whole (`card=40` of 40) — and the 27B
+  one layer of room (63 of 64) from a ~588 ms near chain against the 221 ms far plan. Now a near
+  chain with processor layers gives way where the cards in scope already hold every layer it would
+  run on a processor to `shed_target_replicas` (each layer's card copies held at their 6 h maximum),
+  or where a far alternative (far chain, a card holding it whole, one machine alone) costs a token
+  under HALF of it on what the two do not share — half, not 3/4, because a static price ranks routes
+  poorly (the 14B's far split priced 172 ms, measured 17-19; stated processor speeds 1.66× off a
+  measured one), and never on a total (#318). Giving way plans nothing, so card ranges keep the near
+  cards' runs (#506) and processor computers take only what cards leave short (#532). A changed
+  verdict waits 30 min; the plans weighed touch no lease (a far machine never asked to fetch must not
+  lapse). Near hops: half the pair's measured round trip (`pair_min_rtt_ms`, rounded up to 1 ms; a
+  pair nobody published — private mode publishes none — at the triangle bound through this node) +
+  a stated 5 ms visit until K3 measures one. Prior art: prima.cpp drops a device that costs more than
+  it saves; Petals' 0.75 move margin. Guards: `near_chain::tests::{a_near_hop_costs_its_measured_round_trip,
+  the_14b_on_two_processors_gives_way_to_the_card_holding_it, the_27b_one_layer_from_a_near_chain_plans_the_far_cards,
+  gemma_4_12b_leaves_the_processors_and_keeps_the_laptops_card_run,
+  between_processors_the_faster_by_twice_wins_on_what_is_not_shared, a_changed_verdict_waits_out_its_hold,
+  a_near_chain_on_processors_gives_way_to_a_card_in_reach_after_its_hold}` — each red with its mechanism
+  off (12-07). A/B `SWARMLLM_NEAR_VS_FAR=0`.
 
 **Evidence.** `coverage::near_chain::tests::*` — the reported fleet shape (this node 16 layers,
 the LAN box 20 holding parts 2-6, a far peer holding everything): the chain is this node 0-12 and

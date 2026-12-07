@@ -2526,7 +2526,7 @@ exact plan up to ~10^7 memo steps, once a `CHAIN_ANSWERS_FOR` minute per model, 
 download pass — measure it before bounding it.
 
 #### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
-`P2` · placement · **OPEN** — 2026-12-07 · seen: the user ("if a user has nodes within a LAN it should utilize them based
+`P2` · placement · **PARTIAL — phase 1 built 2026-12-07, on main, not in a release yet** · seen: the user ("if a user has nodes within a LAN it should utilize them based
 on speed vs using wan devices, or it should intelligently split between") · history: placement by distance above (#192,
 #346, #318, #356)
 
@@ -2556,9 +2556,17 @@ no site agreement (each computer plans over its own measured-near set, holdings 
 `DIAG:` verdict line. Rejected: published "sites" (diverge in dense neighbourhoods, cannot form in private mode, would
 republish co-location at 100 µs), a cross-route static argmin before yield priors exist, a far holder priced by
 `region_demand` (filed under the serving computer's country).
-**Next**: phase 1 of the plan (no wire change, routing untouched), K1 as unit tests fed the 12-06 planner lines, each red
-with its rule off; then K3 (per-layer processor speeds — stated 8.5-9.9 ms a 14B layer against 5.9 inferred — and the LAN
-visit cost) before any cross-route comparison.
+**Built (phase 1, 12-07)**: `near_chain::near_processors_weighed` — a near chain running layers on processors gives way
+where the cards in scope hold every such layer to `shed_target_replicas` (card copies held at their 6 h maximum), or a far
+alternative costs a token under half of it on unshared cost; a changed verdict waits 30 min; weighed plans touch no
+lease; near hops at half the pair's measured round trip (`pair_min_rtt_ms`; an unpublished pair at the triangle bound
+through this node — not in the plan, found when the flat-bound unknown pair stopped a complete chain moving onto cards)
++ 5 ms; one info `DIAG:` line per verdict. Guards (each red with its mechanism off): the K1 tests in
+`near_chain::tests` on the 12-02/12-06 planner figures. A/B `SWARMLLM_NEAR_VS_FAR=0`.
+**Residual**: (1) 48 h of field verdicts on this laptop + its home server once a release carries it (the `DIAG: nearby
+machines' processors were weighed` line); (2) K3 — the LAN visit cost and stated vs measured processor speeds — then the
+margin 2× → 4/3; (3) the admin route preview of the verdict (no placement preview endpoint exists; the log line is the
+answer until one does); (4) phases 3-7 of the plan.
 **Prior art**: Petals' client routes a request by a shortest path over each server's measured latency and throughput
 (`petals/client/routing/sequence_manager.py`), and Helix (ASPLOS 2025) places layers over GPUs and links by max-flow — one
 cost model in both, no fixed near tier; exo partitions a home LAN's devices by memory alone, with no speed to weigh.

@@ -21,11 +21,12 @@
 //! **Cards first** (#356, 2026-10-26). A machine's ceiling counts the memory
 //! beside its card, whose layers run on its processor — several times slower a
 //! layer (Llama 3.3 70B here: 9 of this node's 21 layers on the card, 12 on
-//! the processor). The price counts each hop — a near segment the reach's
-//! round trip; a far chain as the router prices a ring its head leads, half
-//! the published coordinates' round trip a hop, the tail's back to the head
-//! included ([`Hops`], #318) — and each layer at the speed of the device it
-//! runs on, the card taking
+//! the processor). The price counts each hop of a ring its head leads, the
+//! tail's back to the head included — between near machines half their
+//! MEASURED round trip and the visit ([`Hops::Measured`], #560: a flat 30 ms
+//! priced a 0.45 ms LAN link like an 18-30 ms one), between far ones half the
+//! published coordinates' round trip ([`Hops`], #318) — and each layer at
+//! the speed of the device it runs on, the card taking
 //! a machine's first layers as the loader does; so where the cards can carry
 //! the model, a chain on cards alone wins once the processor layers it saves
 //! outweigh its extra hops, and where they cannot, the processor fills the
@@ -73,7 +74,7 @@
 //! summed the holders' figures, counting a layer once per holder — read 80 of
 //! its 80 layers carried while 67 could be placed, so nothing fetched and a
 //! holder shed the middle it alone had room for. A far chain is slow, but the
-//! only way such a model runs at all; the near chain stays first. It is Petals'
+//! only way such a model runs at all. It is Petals'
 //! placement (Borzunov et al. 2023, arXiv 2312.08361 § 3.2;
 //! `petals/server/block_selection.py`): each server one contiguous span sized
 //! to its memory, over the blocks covered worst. Every machine sees the same
@@ -82,6 +83,20 @@
 //! ceiling, and both settle on what is then held. While a chain is planned,
 //! carrying stands down for the model ([`AutoShardManager::chain_planned_for`]):
 //! one placement per model.
+//!
+//! **Nearby machines are used for being faster, never for being near** (#560,
+//! `docs/plans/lan_by_speed.md`, 2026-12-07). A near chain running layers on
+//! processors stands only where those processors give what nothing else
+//! does: where the cards in scope already hold every layer it would run on a
+//! processor to the replica target, or a far alternative costs a token under
+//! half of it on what the two do not share, it gives way
+//! ([`AutoShardManager::near_processors_weighed`]) — to the far chain, or to
+//! card ranges and carrying, so the near CARDS keep their runs (#506). A
+//! changed verdict waits 30 minutes; a card copy counts 6 hours after it was
+//! last seen. Before, a near chain was taken whenever the near machines could
+//! carry the model: Qwen3-14B was planned at 417-421 ms a token on this
+//! laptop's and its home server's processors while a card in reach held it
+//! whole. A/B `SWARMLLM_NEAR_VS_FAR=0`.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -113,6 +128,36 @@ const NEAR_HOP_MS: u64 = NEAR_RTT_MS as u64;
 /// read off the coordinates (#318), so a chain of such machines costs what it
 /// did.
 const FAR_HOP_MS: u64 = 300;
+
+/// What a hop between two near machines costs a token beside half their
+/// measured round trip, µs: the visit's fixed cost — dispatch, the worker's
+/// hand-off — which on a LAN is most of a hop (0.45 ms of round trip against
+/// a visit nobody has measured yet). Stated and pessimistic until the LAN
+/// visit is measured (`docs/plans/lan_by_speed.md` § 3.3, K3); the router
+/// prices a measured one from `observed_fixed_ms_per_visit`.
+const NEAR_VISIT_US: u64 = 5_000;
+
+/// A near chain with layers on processors gives way to a far alternative only
+/// where the far one costs a token less by this factor (numerator,
+/// denominator) on the cost the two do not share (`lan_by_speed.md` § 3.4).
+/// 2×, because the speeds placement prices by are STATED, and a stated
+/// processor speed was 1.66× off the measured one (12-07); 4/3 once K3 checks
+/// them. Never on a total: two chains sharing a 130 ms hop could never differ
+/// by a quarter (#318).
+const FASTER_BY: (u64, u64) = (2, 1);
+
+/// How long a changed verdict on a near chain with processor layers must
+/// read the same way before it is acted on: before its first fetch, and before
+/// a working chain is dropped (`lan_by_speed.md` § 3.6). A far card blinking
+/// off for an hour then starts no downloads, and one returning finds nothing
+/// to undo — Petals' servers keep the same kind of margin before moving.
+const VERDICT_HOLD: Duration = Duration::from_secs(30 * 60);
+
+/// How long a card copy of a layer, once seen, still counts toward the
+/// replica target ([`AutoShardManager::card_copies_held`]): a card away for an
+/// evening is not a shortfall to fill with processors — #876's rule, a moving
+/// input held at its window's maximum.
+const CARD_COPY_REMEMBERED: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// The most cards a chain's search takes in where the cards cannot carry the
 /// model between them (#318) — a bound on the search's size, which grows
@@ -230,6 +275,67 @@ pub(in crate::model::auto_manage) struct NearChainBook {
     /// back is left to the ordinary idle rule, and how many give-backs in a
     /// row led there ([`OffSegmentRelease`]).
     off_segment_released_until: DashMap<ModelId, OffSegmentRelease>,
+    /// Per model, each layer's card copies at the most seen, and until when
+    /// that count stands ([`CARD_COPY_REMEMBERED`]).
+    card_copies_seen: DashMap<ModelId, Vec<(u32, Instant)>>,
+    /// Per model, the verdict on its near chain with processor layers, and
+    /// since when the other verdict has read ([`VERDICT_HOLD`]).
+    near_verdicts: DashMap<ModelId, NearVerdict>,
+}
+
+/// Whether a model's near chain with layers on processors stands — the
+/// verdict acted on, and since when the other one has read
+/// ([`AutoShardManager::near_processors_weighed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NearVerdict {
+    /// The near chain gave way: to the cards, or to a far alternative.
+    declined: bool,
+    /// Since when the other verdict has read, every pass.
+    other_since: Option<Instant>,
+}
+
+impl NearVerdict {
+    /// The verdict to act on after a pass that read `declined_now` at `now`,
+    /// and whether it changed: the first reading is acted on at once (nothing
+    /// was planned on the old one), a change only after it has read the same
+    /// for [`VERDICT_HOLD`].
+    fn after(previous: Option<Self>, declined_now: bool, now: Instant) -> (Self, bool) {
+        let Some(previous) = previous else {
+            return (
+                Self {
+                    declined: declined_now,
+                    other_since: None,
+                },
+                true,
+            );
+        };
+        if declined_now == previous.declined {
+            return (
+                Self {
+                    other_since: None,
+                    ..previous
+                },
+                false,
+            );
+        }
+        let since = previous.other_since.unwrap_or(now);
+        if now.saturating_duration_since(since) >= VERDICT_HOLD {
+            return (
+                Self {
+                    declined: declined_now,
+                    other_since: None,
+                },
+                true,
+            );
+        }
+        (
+            Self {
+                other_since: Some(since),
+                ..previous
+            },
+            false,
+        )
+    }
 }
 
 /// The chain a neighbourhood plans for a model.
@@ -243,6 +349,9 @@ struct NearChain {
     reach: Reach,
     /// What it costs a token, by the machines' stated speeds (#356).
     price: ChainPrice,
+    /// What each segment costs on its devices, in chain order — what two
+    /// chains running the same machine on the same layers share.
+    costs: Vec<StepCost>,
 }
 
 /// Which machines a chain is planned over.
@@ -255,10 +364,14 @@ pub(in crate::model::auto_manage) enum Reach {
 }
 
 impl Reach {
-    /// What a chain's hops cost a token at this reach.
+    /// What a chain's hops cost a token at this reach, before any pair is
+    /// measured: a near pair at its bound ([`Hops::Measured`] with no pairs).
     fn hops(self) -> Hops {
         match self {
-            Reach::Near => Hops::PerSegment(1000 * NEAR_HOP_MS),
+            Reach::Near if one_price_switched_off() => Hops::PerSegment(1000 * NEAR_HOP_MS),
+            Reach::Near => Hops::Measured {
+                one_way_us: std::sync::Arc::default(),
+            },
             Reach::Far => Hops::Ring {
                 unknown_us: 1000 * FAR_HOP_MS,
             },
@@ -267,13 +380,23 @@ impl Reach {
 }
 
 /// What a chain's hops cost a token (#356, #318).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Hops {
-    /// Each segment alike, µs: the near machines' bound ([`NEAR_HOP_MS`]).
-    /// Their measured round trip is what made them near, and coordinates
-    /// predict a near pair poorly (60 ms for a 1 ms LAN link,
-    /// `parallax::led_hop_ms`).
+    /// Each segment alike, µs: the near machines' bound ([`NEAR_HOP_MS`]) —
+    /// the control arm of `SWARMLLM_NEAR_VS_FAR=0` only.
     PerSegment(u64),
+    /// A ring its head leads, as [`Hops::Ring`], each hop between two near
+    /// machines half their MEASURED round trip (`pair_min_rtt_ms`, rounded up
+    /// to a whole ms so observers price a LAN alike) plus [`NEAR_VISIT_US`]
+    /// (`lan_by_speed.md` § 3.3). A flat 30 ms priced this laptop's 0.45 ms
+    /// link to its home server like an 18-30 ms one, and coordinates predict
+    /// it 3.8 ms (60 ms once, `parallax::led_hop_ms`). A pair nobody measured
+    /// costs [`NEAR_RTT_MS`] one way — two machines each within it of this
+    /// one are within twice it of each other.
+    Measured {
+        /// One way, µs, by (node, node) in both orders.
+        one_way_us: std::sync::Arc<HashMap<(NodeId, NodeId), u64>>,
+    },
     /// A ring its head leads, as the router prices one: each hop half the
     /// round trip the two machines' published coordinates predict
     /// (`scheduler::hop_one_way_ms`), the tail's back to the head included;
@@ -320,6 +443,19 @@ fn worth_moving(held: ChainPrice, best: ChainPrice) -> bool {
 struct ChosenChain {
     steps: Vec<Step>,
     price: ChainPrice,
+    /// Each step's cost on its devices, in step order.
+    costs: Vec<StepCost>,
+}
+
+/// What one segment of a chain costs on its machine's devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepCost {
+    /// Its first layers, on the machine's card.
+    on_card: u32,
+    /// The rest, on its processor.
+    beside: u32,
+    /// Every layer on the device it runs on, µs a token, hops not counted.
+    compute_us: u64,
 }
 
 /// Why a part is this node's to keep for a chain
@@ -332,22 +468,65 @@ pub(in crate::model::auto_manage) enum ChainPart {
     NamedLately,
 }
 
-/// What planning over one [`Reach`] came to.
+/// What planning over one [`Reach`] came to. Every outcome carries what it
+/// costs a token where it has a price, so a near chain is weighed against
+/// each (`lan_by_speed.md` § 3.4).
 enum Planned {
     Chain(NearChain),
     /// A card among them holds the model whole: today's rules' to fill, at
-    /// any reach — no chain of cards beats one card.
-    ACardHoldsItWhole,
+    /// any reach — no chain of cards beats one card. `alone_us`: the cheapest
+    /// such card running it, `None` where none could be priced.
+    ACardHoldsItWhole {
+        alone_us: Option<u64>,
+    },
     /// One machine running it whole — beside its processor, or by speeds
     /// nobody states — costs no more than any chain over them: carrying's to
     /// fill, unless a chain over more machines costs less (the far pass).
-    OneRunsItWhole,
+    /// `alone_us`: what that run costs.
+    OneRunsItWhole {
+        alone_us: u64,
+    },
     /// Their ceilings could not carry it between them, or no chain over them
     /// fits their disks.
     CannotCarry,
 }
 
+/// Whether planning renews and lapses the named machines' leases
+/// ([`AutoShardManager::named_machine_keeps_its_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leases {
+    /// The plan is the one acted on: a machine named for parts it never
+    /// fetches is passed over.
+    Kept,
+    /// The plan is only weighed (`near_processors_weighed`): nobody is asked
+    /// to fetch for it, so nobody's lease may lapse by it.
+    Untouched,
+}
+
+/// Which plan a model's chain is taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adopt {
+    Near,
+    Far,
+    Nothing,
+}
+
 impl NearChain {
+    /// The chain `chosen` over `machines` names.
+    fn of(chosen: ChosenChain, machines: &[Machine], complete: bool, reach: Reach) -> Self {
+        Self {
+            segments: chosen
+                .steps
+                .iter()
+                .map(|&(i, x, e)| (machines[i].node.clone(), (x, e)))
+                .collect(),
+            complete,
+            reach,
+            price: chosen.price,
+            costs: chosen.costs,
+        }
+    }
+
     /// `node:start-end` for each segment, in chain order — for the log.
     fn describe(&self) -> String {
         self.segments
@@ -630,8 +809,12 @@ fn plan_chain(
         memo: HashMap::new(),
     };
     let steps = planner.chain()?;
-    let price = planner.price_of(&steps);
-    Some(ChosenChain { steps, price })
+    let (price, costs) = planner.price_of(&steps);
+    Some(ChosenChain {
+        steps,
+        price,
+        costs,
+    })
 }
 
 /// Where the search stands: (position, machines used, the machine that ran
@@ -784,8 +967,20 @@ impl Planner<'_> {
     /// What the hop into machine `to` costs a token, µs, after machine `from`
     /// — `None`: `to` heads the chain.
     fn hop_into_us(&self, from: Option<usize>, to: usize) -> u64 {
-        match self.hops {
-            Hops::PerSegment(us) => us,
+        match &self.hops {
+            Hops::PerSegment(us) => *us,
+            Hops::Measured { one_way_us } => match from {
+                None => 0,
+                Some(from) if from == to => 0,
+                Some(from) => one_way_us
+                    .get(&(
+                        self.machines[from].node.clone(),
+                        self.machines[to].node.clone(),
+                    ))
+                    .copied()
+                    .unwrap_or(1000 * NEAR_RTT_MS as u64)
+                    .saturating_add(NEAR_VISIT_US),
+            },
             Hops::Ring { unknown_us } => match from {
                 None => 0,
                 Some(from) if from == to => 0,
@@ -793,7 +988,7 @@ impl Planner<'_> {
                     (Some(a), Some(b)) => {
                         (crate::inference::scheduler::hop_one_way_ms(&a, &b) * 1000.0) as u64
                     }
-                    _ => unknown_us,
+                    _ => *unknown_us,
                 },
             },
         }
@@ -804,7 +999,7 @@ impl Planner<'_> {
     fn closing_us(&self, tail: usize, head: usize) -> u64 {
         match self.hops {
             Hops::PerSegment(_) => 0,
-            Hops::Ring { .. } => self.hop_into_us(Some(tail), head),
+            Hops::Ring { .. } | Hops::Measured { .. } => self.hop_into_us(Some(tail), head),
         }
     }
 
@@ -815,18 +1010,24 @@ impl Planner<'_> {
         let index = |m: Option<usize>| m.map_or(u8::MAX, |m| m as u8);
         match self.hops {
             Hops::PerSegment(_) => (x, used, u8::MAX, u8::MAX),
-            Hops::Ring { .. } => (x, used, index(prev), index(head)),
+            Hops::Ring { .. } | Hops::Measured { .. } => (x, used, index(prev), index(head)),
         }
     }
 
-    /// What `steps` cost a token.
-    fn price_of(&self, steps: &[Step]) -> ChainPrice {
+    /// What `steps` cost a token, and each step on its devices.
+    fn price_of(&self, steps: &[Step]) -> (ChainPrice, Vec<StepCost>) {
         let mut price = ChainPrice::default();
+        let mut costs = Vec::with_capacity(steps.len());
         let mut prev = None;
         for &(i, x, e) in steps {
             let card_end = self.card_end(i, x);
-            let (_, beside) = Self::by_device(x, e, card_end);
+            let (on_card, beside) = Self::by_device(x, e, card_end);
             let compute_us = self.compute_us(i, x, e, card_end);
+            costs.push(StepCost {
+                on_card,
+                beside,
+                compute_us,
+            });
             price.total_us = price
                 .total_us
                 .saturating_add(self.hop_into_us(prev, i))
@@ -838,7 +1039,7 @@ impl Planner<'_> {
         if let (Some(&(head, _, _)), Some(tail)) = (steps.first(), prev) {
             price.total_us = price.total_us.saturating_add(self.closing_us(tail, head));
         }
-        price
+        (price, costs)
     }
 
     /// The best cover of `[x, layers)` by machines not in `used`, after
@@ -923,6 +1124,143 @@ fn near_chains_switched_off() -> bool {
             .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
             .unwrap_or(false)
     })
+}
+
+/// `SWARMLLM_NEAR_VS_FAR=0` plans near chains as before 2026-12-07: first
+/// whenever the near machines can carry the model, every hop at the flat
+/// [`NEAR_HOP_MS`] — the control arm of `docs/plans/lan_by_speed.md` phase 1.
+fn one_price_switched_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("SWARMLLM_NEAR_VS_FAR")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+    })
+}
+
+/// Each of a `layers`-layer model's layers' copies on a CARD among
+/// `machines`: of each run of parts a machine with a card holds or fetches,
+/// the first layers its card takes, as its loader places them (#356) — a
+/// card copy is what the router can run at card speed without a fetch.
+fn card_copies_now(parts: &[Part], machines: &[Machine], layers: u32) -> Vec<u32> {
+    let mut copies = vec![0u32; layers as usize];
+    for machine in machines {
+        let Some(card) = machine.card.filter(|&c| c > 0) else {
+            continue;
+        };
+        let mut p = 0;
+        while p < parts.len() {
+            if !machine.has[p] {
+                p += 1;
+                continue;
+            }
+            let start = parts[p].start;
+            while p + 1 < parts.len() && machine.has[p + 1] {
+                p += 1;
+            }
+            let end = parts[p].end.min(layers);
+            for l in start..end.min(start.saturating_add(card)) {
+                copies[l as usize] += 1;
+            }
+            p += 1;
+        }
+    }
+    copies
+}
+
+/// Of `chain`, the layers it runs on a processor whose card copies fall
+/// short of `target` (`lan_by_speed.md` § 3.2): what its processors would
+/// add that the cards do not already give.
+fn processor_layers_short(chain: &NearChain, copies: &[u32], target: u32) -> u32 {
+    chain
+        .segments
+        .iter()
+        .zip(&chain.costs)
+        .map(|(&(_, (x, e)), cost)| {
+            (x.saturating_add(cost.on_card)..e)
+                .filter(|&l| copies.get(l as usize).is_none_or(|&c| c < target))
+                .count() as u32
+        })
+        .sum()
+}
+
+/// What `a` costs a token that `b` does not share: its price, less the
+/// segments both run on the same machine over the same layers.
+fn unshared_us(a: &NearChain, b: &NearChain) -> u64 {
+    let shared: u64 = a
+        .segments
+        .iter()
+        .zip(&a.costs)
+        .filter(|(segment, _)| b.segments.contains(segment))
+        .map(|(_, cost)| cost.compute_us)
+        .sum();
+    a.price.total_us.saturating_sub(shared)
+}
+
+/// Does a far alternative costing `far_us` a token (what it does not share
+/// with the near chain) win against the near chain's `near_us`, by
+/// [`FASTER_BY`]? Never where either is unpriced (0).
+fn far_wins(far_us: u64, near_us: u64) -> bool {
+    far_us > 0
+        && near_us > 0
+        && far_us.saturating_mul(FASTER_BY.0) < near_us.saturating_mul(FASTER_BY.1)
+}
+
+/// What weighing a near chain with processor layers against the cards and
+/// the far alternative came to ([`weigh`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Weighed {
+    /// The layers it runs on a processor whose card copies fall short of the
+    /// replica target: 0, and the cards already give what it would.
+    short: u32,
+    /// A far alternative costs a token less by [`FASTER_BY`] on what the two
+    /// do not share.
+    faster_far: bool,
+    /// What the far pass came to, for the log.
+    far_outcome: &'static str,
+    /// The far alternative's price a token, ms, for the log.
+    far_ms: Option<u64>,
+}
+
+impl Weighed {
+    /// Does the near chain give way?
+    fn declined(&self) -> bool {
+        self.short == 0 || self.faster_far
+    }
+}
+
+/// Weigh `near`, a chain with layers on processors, against `copies` — each
+/// layer's card copies in scope — at the replica `target`, and against `far`,
+/// what the far pass came to (`docs/plans/lan_by_speed.md` § 3.2, § 3.4). The
+/// pure half of [`AutoShardManager::near_processors_weighed`].
+fn weigh(near: &NearChain, far: &Planned, copies: &[u32], target: u32) -> Weighed {
+    let short = processor_layers_short(near, copies, target);
+    let (far_outcome, far_unshared, near_unshared) = match far {
+        Planned::Chain(chain) => (
+            "chain",
+            Some(unshared_us(chain, near)),
+            unshared_us(near, chain),
+        ),
+        Planned::ACardHoldsItWhole { alone_us } => {
+            ("a card holds it whole", *alone_us, near.price.total_us)
+        }
+        Planned::OneRunsItWhole { alone_us } => {
+            ("one runs it whole", Some(*alone_us), near.price.total_us)
+        }
+        Planned::CannotCarry => ("cannot carry", None, near.price.total_us),
+    };
+    let far_ms = match far {
+        Planned::Chain(chain) => Some(chain.price.total_us / 1000),
+        Planned::ACardHoldsItWhole { alone_us } => alone_us.map(|us| us / 1000),
+        Planned::OneRunsItWhole { alone_us } => Some(alone_us / 1000),
+        Planned::CannotCarry => None,
+    };
+    Weighed {
+        short,
+        faster_far: far_unshared.is_some_and(|far| far_wins(far, near_unshared)),
+        far_outcome,
+        far_ms,
+    }
 }
 
 /// Does `machine` lack any part `[x, e)` reads — a part past the last of a
@@ -1219,9 +1557,14 @@ impl AutoShardManager {
     /// short of it planned the far chain — one plan computed alike is the
     /// design. Petals' block selection has no local-only answer either: a
     /// server weighs every server's span. A near CARD holding it whole ends
-    /// it. `None`: nobody asked for it, no header here, a card or a machine
-    /// planned over runs it whole for no more than any chain, they could not
-    /// carry it between them, or a ceiling is unknown.
+    /// it. A near chain running layers on processors is weighed against the
+    /// cards and the far alternatives first ([`Self::near_processors_weighed`],
+    /// #560), each plan only weighed with nobody's lease touched
+    /// ([`Leases::Untouched`]) and the one adopted planned again with its
+    /// leases kept. `None`: nobody asked for it, no header here, a card or a
+    /// machine planned over runs it whole for no more than any chain, they
+    /// could not carry it between them, the near chain gave way to the cards,
+    /// or a ceiling is unknown.
     fn compute_near_chain(&self, manifest: &ModelManifest) -> Option<NearChain> {
         let layers = manifest.num_layers;
         if layers == 0 || near_chains_switched_off() || !self.may_plan_a_near_chain(&manifest.id) {
@@ -1229,17 +1572,228 @@ impl AutoShardManager {
         }
         let curve = self.carry_curve(&manifest.id)?;
         let parts = parts_in_order(manifest)?;
-        match self.plan_over(manifest, &parts, curve, Reach::Near)? {
+        let adopt = match self.plan_over(manifest, &parts, curve, Reach::Near, Leases::Untouched)? {
+            Planned::Chain(chain)
+                if chain.price.processor_layers == 0 || one_price_switched_off() =>
+            {
+                Adopt::Near
+            }
+            Planned::Chain(chain) => self.near_processors_weighed(manifest, &parts, curve, &chain),
+            Planned::ACardHoldsItWhole { .. } => Adopt::Nothing,
+            Planned::OneRunsItWhole { .. } | Planned::CannotCarry => Adopt::Far,
+        };
+        // The plan acted on is planned again with its machines' leases kept:
+        // one that lapsed is passed over, and the chain re-planned without it.
+        let far = || match self.plan_over(manifest, &parts, curve, Reach::Far, Leases::Kept)? {
             Planned::Chain(chain) => Some(chain),
-            Planned::ACardHoldsItWhole => None,
-            Planned::OneRunsItWhole | Planned::CannotCarry => {
-                match self.plan_over(manifest, &parts, curve, Reach::Far)? {
+            Planned::ACardHoldsItWhole { .. }
+            | Planned::OneRunsItWhole { .. }
+            | Planned::CannotCarry => None,
+        };
+        match adopt {
+            Adopt::Near => {
+                match self.plan_over(manifest, &parts, curve, Reach::Near, Leases::Kept)? {
                     Planned::Chain(chain) => Some(chain),
-                    Planned::ACardHoldsItWhole | Planned::OneRunsItWhole | Planned::CannotCarry => {
-                        None
-                    }
+                    Planned::ACardHoldsItWhole { .. } => None,
+                    Planned::OneRunsItWhole { .. } | Planned::CannotCarry => far(),
                 }
             }
+            Adopt::Far => far(),
+            Adopt::Nothing => None,
+        }
+    }
+
+    /// A near chain running layers on processors, weighed by speed and by
+    /// the cards (`docs/plans/lan_by_speed.md` § 3.2-3.6, FUTURE_WORK #560).
+    /// It stands only where its processors give what nothing faster does:
+    ///
+    /// - **The cards first.** Where every layer it runs on a processor already
+    ///   has the replica target's copies on cards in scope
+    ///   ([`Self::card_copies_held`] against `shed_target_replicas`), it gives
+    ///   way: `None`, so card ranges and carrying place the model again — the
+    ///   near machines' CARDS keep their runs there (#506), and a processor
+    ///   computer takes only what the cards leave short (#532).
+    /// - **Then the faster.** Where a far alternative — a far chain, a card
+    ///   holding the model whole, one machine running it alone — costs a token
+    ///   less by [`FASTER_BY`] on what the two do not share, it gives way to
+    ///   that: the far chain, or nothing for a whole run. The far plan is only
+    ///   weighed here ([`Leases::Untouched`]); the one adopted is planned again
+    ///   with its leases kept.
+    /// - **Held.** A changed verdict is acted on only after it has read the
+    ///   same for [`VERDICT_HOLD`] ([`NearVerdict::after`]); each one acted on
+    ///   is logged with every price beside it.
+    ///
+    /// Before 2026-12-07 a near chain was taken whenever the near machines
+    /// could carry the model: Qwen3-14B was planned at 417-421 ms a token on
+    /// two processors here while a card in reach held it whole, and the 27B
+    /// stood one layer of room from a ~588 ms near chain against a 221 ms far
+    /// one. Prior art: prima.cpp's solver drops a device that costs more than
+    /// it saves (a 10-device pool went 156 → 146 ms a token without a GTX
+    /// 1080 Ti); Petals moves a server only past a 0.75 margin
+    /// (`block_selection.py`) — a static price ranks routes poorly here (the
+    /// 14B's far split priced 172 ms, measured 17-19), hence the wide margin.
+    fn near_processors_weighed(
+        &self,
+        manifest: &ModelManifest,
+        parts: &[Part],
+        curve: (u64, u64),
+        near: &NearChain,
+    ) -> Adopt {
+        let layers = manifest.num_layers;
+        let Some(machines) = self.chain_machines(manifest, parts, curve, Reach::Far) else {
+            return Adopt::Near;
+        };
+        let copies = self.card_copies_held(&manifest.id, parts, &machines, layers);
+        let state = &self.shared_state;
+        let pool_size = crate::pool::scope::effective_pool_size(state);
+        let target = self
+            .shed_target_replicas(
+                &manifest.id,
+                state.cfg().auto_manage.min_replicas,
+                pool_size,
+            )
+            .max(1);
+        let far = self.plan_among(
+            manifest,
+            parts,
+            curve,
+            Reach::Far,
+            machines,
+            Leases::Untouched,
+        );
+        let weighed = weigh(near, &far, &copies, target);
+        let Weighed {
+            short,
+            faster_far,
+            far_outcome,
+            far_ms,
+        } = weighed;
+        let far_chain = match far {
+            Planned::Chain(chain) => Some(chain),
+            _ => None,
+        };
+        let declined_now = weighed.declined();
+        let now = Instant::now();
+        let book = &self.near_chain_book;
+        let previous = book.near_verdicts.get(&manifest.id).map(|v| *v);
+        let (verdict, changed) = NearVerdict::after(previous, declined_now, now);
+        book.near_verdicts.insert(manifest.id.clone(), verdict);
+        let reason = if !verdict.declined {
+            "its processors carry layers the cards leave short, and nothing far is twice as fast"
+        } else if short == 0 {
+            "cards in reach hold every layer it would run on a processor, to the replica target"
+        } else {
+            "a far alternative costs a token less than half of it, on what the two do not share"
+        };
+        let winner = match (verdict.declined, &far_chain) {
+            (false, _) => "the near chain",
+            (true, Some(_)) if faster_far && short > 0 => "the far chain",
+            (true, _) => "the cards and carrying",
+        };
+        if changed {
+            tracing::info!(
+                model = %manifest.id,
+                winner,
+                reason,
+                near_ms = near.price.total_us / 1000,
+                near_processor_layers = near.price.processor_layers,
+                short_layers = short,
+                replica_target = target,
+                far_outcome,
+                far_ms = ?far_ms,
+                near_plan = %near.describe(),
+                far_plan = %far_chain.as_ref().map_or_else(|| "none".to_string(), NearChain::describe),
+                "DIAG: nearby machines' processors were weighed against the cards and the far \
+                 alternatives — they keep the layers only the near chain makes faster (#560, \
+                 docs/plans/lan_by_speed.md)"
+            );
+        } else if verdict.other_since.is_some() {
+            tracing::debug!(
+                model = %manifest.id,
+                declined = verdict.declined,
+                declined_now,
+                short_layers = short,
+                far_outcome,
+                "a changed verdict on a near chain waits out its hold (#560)"
+            );
+        }
+        match (verdict.declined, far_chain) {
+            (false, _) => Adopt::Near,
+            (true, Some(_)) if faster_far && short > 0 => Adopt::Far,
+            (true, _) => Adopt::Nothing,
+        }
+    }
+
+    /// Each layer's card copies among `machines` ([`card_copies_now`]), each
+    /// held at the most seen within [`CARD_COPY_REMEMBERED`]: a card away for
+    /// an evening still counts, so its going and coming starts no downloads.
+    fn card_copies_held(
+        &self,
+        model: &ModelId,
+        parts: &[Part],
+        machines: &[Machine],
+        layers: u32,
+    ) -> Vec<u32> {
+        let now_copies = card_copies_now(parts, machines, layers);
+        let now = Instant::now();
+        let mut seen = self
+            .near_chain_book
+            .card_copies_seen
+            .entry(model.clone())
+            .or_default();
+        if seen.len() != now_copies.len() {
+            *seen = now_copies
+                .iter()
+                .map(|&c| (c, now + CARD_COPY_REMEMBERED))
+                .collect();
+        }
+        seen.iter_mut()
+            .zip(&now_copies)
+            .map(|((count, until), &current)| {
+                if current >= *count || now >= *until {
+                    *count = current;
+                    *until = now + CARD_COPY_REMEMBERED;
+                }
+                *count
+            })
+            .collect()
+    }
+
+    /// The hops of a chain over the near `machines`: each pair at half the
+    /// round trip `pair_min_rtt_ms` reads for it — this node's own window
+    /// where it is one end, both ends' published figures otherwise — rounded
+    /// up to a whole ms ([`Hops::Measured`]). A pair it cannot read costs the
+    /// bound.
+    fn near_hops(&self, machines: &[Machine]) -> Hops {
+        let state = &self.shared_state;
+        let local = state.identity.node_id();
+        let mut one_way_us = HashMap::new();
+        for (i, a) in machines.iter().enumerate() {
+            for b in &machines[i + 1..] {
+                // A pair nobody published — private mode publishes none for
+                // pool or LAN peers — is at most the way through this node:
+                // two machines measured r₁ and r₂ from here are within
+                // r₁ + r₂ of each other (two LAN boxes: ~2 ms, not the bound).
+                let through_here = || {
+                    Some(
+                        state.pair_min_rtt_ms(local, &a.node)?
+                            + state.pair_min_rtt_ms(local, &b.node)?,
+                    )
+                };
+                let Some(ms) = state
+                    .pair_min_rtt_ms(&a.node, &b.node)
+                    .or_else(through_here)
+                else {
+                    continue;
+                };
+                let rtt_ms = (ms.max(0.0).ceil() as u64).max(1);
+                let us = rtt_ms * 1000 / 2;
+                one_way_us.insert((a.node.clone(), b.node.clone()), us);
+                one_way_us.insert((b.node.clone(), a.node.clone()), us);
+            }
+        }
+        Hops::Measured {
+            one_way_us: std::sync::Arc::new(one_way_us),
         }
     }
 
@@ -1251,9 +1805,25 @@ impl AutoShardManager {
         parts: &[Part],
         curve: (u64, u64),
         reach: Reach,
+        leases: Leases,
     ) -> Option<Planned> {
+        let machines = self.chain_machines(manifest, parts, curve, reach)?;
+        Some(self.plan_among(manifest, parts, curve, reach, machines, leases))
+    }
+
+    /// Plan `manifest`'s chain over `machines`, gathered at `reach`
+    /// ([`Self::chain_machines`]), passing over a named machine whose lease
+    /// lapsed.
+    fn plan_among(
+        &self,
+        manifest: &ModelManifest,
+        parts: &[Part],
+        curve: (u64, u64),
+        reach: Reach,
+        mut machines: Vec<Machine>,
+        leases: Leases,
+    ) -> Planned {
         let layers = manifest.num_layers;
-        let mut machines = self.chain_machines(manifest, parts, curve, reach)?;
         // Each run weighed as what it loads, against the average layer the
         // ceilings count in (`carry_curve`'s, per MB): the header's tables at
         // the model's ends (field report #039).
@@ -1274,18 +1844,57 @@ impl AutoShardManager {
             // only with its processor's help competes with the chains of cards
             // (#356): carrying's, below, where no chain is cheaper.
             let total: u64 = machines.iter().map(|m| u64::from(m.ceiling)).sum();
+            let hops = match reach {
+                Reach::Near if !one_price_switched_off() => self.near_hops(&machines),
+                _ => reach.hops(),
+            };
+            // What a machine running it whole by itself costs a token —
+            // priced whatever its disk, as carrying chooses who fetches.
+            let alone_us = |m: &Machine| {
+                let alone = Machine {
+                    disk_bytes: u64::MAX,
+                    ..m.clone()
+                };
+                plan_chain(
+                    layers,
+                    parts,
+                    &[alone],
+                    true,
+                    weights.as_ref(),
+                    hops.clone(),
+                )
+                .map(|c| c.price.total_us)
+            };
             if machines
                 .iter()
                 .any(|m| m.card.is_some_and(|card| card >= layers))
             {
-                return Some(Planned::ACardHoldsItWhole);
+                let alone_us = machines
+                    .iter()
+                    .filter(|m| m.card.is_some_and(|card| card >= layers))
+                    .filter_map(alone_us)
+                    .min();
+                return Planned::ACardHoldsItWhole { alone_us };
             }
             if total < u64::from(layers) {
-                return Some(Planned::CannotCarry);
+                return Planned::CannotCarry;
             }
-            let hops = reach.hops();
-            let held = plan_chain(layers, parts, &machines, false, weights.as_ref(), hops);
-            let best = plan_chain(layers, parts, &machines, true, weights.as_ref(), hops);
+            let held = plan_chain(
+                layers,
+                parts,
+                &machines,
+                false,
+                weights.as_ref(),
+                hops.clone(),
+            );
+            let best = plan_chain(
+                layers,
+                parts,
+                &machines,
+                true,
+                weights.as_ref(),
+                hops.clone(),
+            );
             // One machine running it whole is carrying's where no chain costs
             // less — priced whatever its disk, as carrying chooses who
             // fetches. Machines stating no speeds: wherever one can, as
@@ -1298,17 +1907,10 @@ impl AutoShardManager {
             let whole_us = machines
                 .iter()
                 .filter(|m| m.ceiling >= layers)
-                .filter_map(|m| {
-                    let alone = Machine {
-                        disk_bytes: u64::MAX,
-                        ..m.clone()
-                    };
-                    plan_chain(layers, parts, &[alone], true, weights.as_ref(), hops)
-                })
-                .map(|c| c.price.total_us)
+                .filter_map(alone_us)
                 .min();
-            if whole_us.is_some_and(|w| chain_us.is_none_or(|c| w <= c)) {
-                return Some(Planned::OneRunsItWhole);
+            if let Some(alone_us) = whole_us.filter(|&w| chain_us.is_none_or(|c| w <= c)) {
+                return Planned::OneRunsItWhole { alone_us };
             }
             // Both chains and the verdict, whichever way it goes: a chain that
             // stays where it is says why as plainly as one that moves (#318).
@@ -1345,37 +1947,31 @@ impl AutoShardManager {
                 (Some(_), Some(best)) if moving => (best, false),
                 (Some(held), _) => (held, true),
                 (None, Some(best)) => (best, false),
-                (None, None) => return Some(Planned::CannotCarry),
+                (None, None) => return Planned::CannotCarry,
             };
             let steps = chosen.steps;
-            let mut named = HashSet::new();
-            let mut stalled = None;
-            for &(i, x, e) in &steps {
-                let machine = &machines[i];
-                if lacks_any(parts, machine, x, e, manifest.num_layers) {
-                    named.insert(machine.node.clone());
-                    if !self.named_machine_keeps_its_place(&manifest.id, machine) {
-                        stalled = Some(i);
-                        break;
+            if leases == Leases::Kept {
+                let mut named = HashSet::new();
+                let mut stalled = None;
+                for &(i, x, e) in &steps {
+                    let machine = &machines[i];
+                    if lacks_any(parts, machine, x, e, manifest.num_layers) {
+                        named.insert(machine.node.clone());
+                        if !self.named_machine_keeps_its_place(&manifest.id, machine) {
+                            stalled = Some(i);
+                            break;
+                        }
                     }
                 }
+                if let Some(i) = stalled {
+                    machines.remove(i);
+                    continue;
+                }
+                self.near_chain_book
+                    .leases
+                    .retain(|(model, node), _| model != &manifest.id || named.contains(node));
             }
-            if let Some(i) = stalled {
-                machines.remove(i);
-                continue;
-            }
-            self.near_chain_book
-                .leases
-                .retain(|(model, node), _| model != &manifest.id || named.contains(node));
-            let chain = NearChain {
-                segments: steps
-                    .iter()
-                    .map(|&(i, x, e)| (machines[i].node.clone(), (x, e)))
-                    .collect(),
-                complete,
-                reach,
-                price: chosen.price,
-            };
+            let chain = NearChain::of(ChosenChain { steps, ..chosen }, &machines, complete, reach);
             tracing::debug!(
                 model = %manifest.id,
                 machines = machines.len(),
@@ -1387,7 +1983,7 @@ impl AutoShardManager {
                 plan = %chain.describe(),
                 "near chain planned (Stage 3)"
             );
-            return Some(Planned::Chain(chain));
+            return Planned::Chain(chain);
         }
     }
 
@@ -1724,7 +2320,7 @@ mod tests {
     use super::super::super::AutoShardManager;
     use super::{
         plan_chain, worth_moving, ChainPrice, Machine, NearChain, NetworkCoord, OffSegmentRelease,
-        Part, RangeWeights, Reach, Step, OFF_SEGMENT_RELEASE_HOLD_MOST,
+        Part, RangeWeights, Reach, Step, NEAR_VISIT_US, OFF_SEGMENT_RELEASE_HOLD_MOST,
     };
     use crate::config::Config;
     use crate::daemon::SharedState;
@@ -2706,8 +3302,9 @@ mod tests {
     /// #356: where the cards can carry a model, its chain runs on cards alone
     /// — three near machines whose cards hold 10, 12 and 10 of a 32-layer
     /// model, though two of them could carry it with the first one's
-    /// processor (20 ms a layer) running 10 layers: 3 hops of 30 ms and 32
-    /// card layers (154 ms) against 2 hops and 10 processor layers (304 ms).
+    /// processor (20 ms a layer) running 10 layers: 3 hops of 35 ms (pairs
+    /// nobody measured: 30 ms one way and the visit) and 32 card layers
+    /// (169 ms) against 2 hops and 10 processor layers (314 ms).
     /// Controls: at a far hop (300 ms) the extra hop costs more than the
     /// processor layers, and the two-machine chain wins; machines stating no
     /// speeds plan the fewest segments, as before.
@@ -2726,7 +3323,10 @@ mod tests {
         for &(i, x, e) in &near.steps {
             assert!(e - x <= machines[i].card.unwrap(), "{near:?}");
         }
-        assert_eq!(near.price.total_us, 3 * 30_000 + 32 * 2_000);
+        assert_eq!(
+            near.price.total_us,
+            3 * (30_000 + NEAR_VISIT_US) + 32 * 2_000
+        );
 
         let far =
             plan_chain(32, &parts, &machines, true, None, Reach::Far.hops()).expect("a chain");
@@ -2837,7 +3437,7 @@ mod tests {
             },
         ];
         let hops = Reach::Far.hops();
-        let held = plan_chain(80, &parts, &with_coords, false, None, hops).expect("held");
+        let held = plan_chain(80, &parts, &with_coords, false, None, hops.clone()).expect("held");
         assert_eq!(held.steps, vec![(0, 0, 15), (1, 15, 80)], "{held:?}");
         // 15 card layers here, 22 card + 43 processor in AU, one round trip.
         let here_us = 15 * 2_126;
@@ -2847,7 +3447,8 @@ mod tests {
             held.price.total_us.abs_diff(here_us + au_us + 131_000) < 1_000,
             "{held:?}"
         );
-        let alone = plan_chain(80, &parts, &with_coords[1..2], false, None, hops).expect("AU");
+        let alone =
+            plan_chain(80, &parts, &with_coords[1..2], false, None, hops.clone()).expect("AU");
         assert_eq!(
             alone.price.total_us,
             22 * 2_646 + 58 * 18_523,
@@ -2855,7 +3456,7 @@ mod tests {
         );
         assert!(held.price.total_us < alone.price.total_us);
 
-        let best = plan_chain(80, &parts, &with_coords, true, None, hops).expect("best");
+        let best = plan_chain(80, &parts, &with_coords, true, None, hops.clone()).expect("best");
         // A ring costs the same either way round, so which of AU and the US
         // follows this node is a tie; what matters is the US card's 22 layers.
         assert_eq!(best.steps.len(), 3, "{best:?}");
@@ -2882,9 +3483,9 @@ mod tests {
                 ..m.clone()
             })
             .collect();
-        let held = plan_chain(80, &parts, &unplaced, false, None, hops).expect("held");
+        let held = plan_chain(80, &parts, &unplaced, false, None, hops.clone()).expect("held");
         assert_eq!(held.steps, vec![(1, 0, 80)], "{held:?}");
-        let best = plan_chain(80, &parts, &unplaced, true, None, hops).expect("best");
+        let best = plan_chain(80, &parts, &unplaced, true, None, hops.clone()).expect("best");
         assert!(best.steps.len() < 3, "{best:?}");
     }
 
@@ -2910,7 +3511,10 @@ mod tests {
             plan_chain(32, &parts, &machines, true, None, Reach::Near.hops()).expect("a chain");
         assert_eq!(chain.steps.len(), 4, "{chain:?}");
         assert_eq!(chain.price.processor_layers, 8, "{chain:?}");
-        assert_eq!(chain.price.total_us, 4 * 30_000 + 24 * 2_000 + 8 * 20_000);
+        assert_eq!(
+            chain.price.total_us,
+            4 * (30_000 + NEAR_VISIT_US) + 24 * 2_000 + 8 * 20_000
+        );
     }
 
     /// [`swarm`] with three near machines, each with a card holding 12 of the
@@ -3106,5 +3710,329 @@ mod tests {
             Some(30),
             "never more than the card"
         );
+    }
+
+    /// A machine as a 12-07 planner line weighs it (`node.log`, "the machines
+    /// a chain is planned over"): `card` layers on its card at `card_us`,
+    /// the rest at `processor_us`; `held` the parts it has.
+    fn logged(
+        byte: u8,
+        ceiling: u32,
+        card: Option<u32>,
+        card_us: u64,
+        processor_us: u64,
+        held: std::ops::Range<usize>,
+        parts: usize,
+    ) -> Machine {
+        Machine {
+            card,
+            card_us,
+            processor_us,
+            ..machine(
+                byte,
+                ceiling,
+                &(0..parts).map(|p| held.contains(&p)).collect::<Vec<_>>(),
+            )
+        }
+    }
+
+    /// Near hops between the machines with bytes `a` and `b`, `rtt_ms` apart.
+    fn lan(a: u8, b: u8, rtt_ms: u64) -> super::Hops {
+        let (a, b) = (NodeId([a; 32]), NodeId([b; 32]));
+        let one_way = rtt_ms * 1000 / 2;
+        super::Hops::Measured {
+            one_way_us: Arc::new(
+                [((a.clone(), b.clone()), one_way), ((b, a), one_way)]
+                    .into_iter()
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The chain `plan_chain` picks over `machines`, as a planned chain.
+    fn planned(
+        layers: u32,
+        parts: &[Part],
+        machines: &[Machine],
+        hops: super::Hops,
+        reach: Reach,
+    ) -> NearChain {
+        let chosen = plan_chain(layers, parts, machines, true, None, hops).expect("a chain");
+        NearChain::of(chosen, machines, false, reach)
+    }
+
+    /// What one machine running the model alone costs a token.
+    fn alone_us(layers: u32, parts: &[Part], machine: &Machine) -> u64 {
+        plan_chain(
+            layers,
+            parts,
+            std::slice::from_ref(machine),
+            true,
+            None,
+            Reach::Far.hops(),
+        )
+        .expect("it runs the model")
+        .price
+        .total_us
+    }
+
+    /// #560, `lan_by_speed.md` § 3.3: a near hop costs half the pair's
+    /// measured round trip and the visit — this laptop's 1 ms link to its
+    /// home server 5.5 ms a hop, not the flat 30 ms; a pair nobody measured
+    /// 30 ms one way and the visit; a lone machine pays none.
+    #[test]
+    fn a_near_hop_costs_its_measured_round_trip() {
+        let parts = parts(&[4; 10]);
+        let machines = [
+            logged(1, 20, None, 0, 10_000, 0..10, 10),
+            logged(2, 20, None, 0, 10_000, 0..10, 10),
+        ];
+        let compute = 40 * 10_000;
+        let measured = planned(40, &parts, &machines, lan(1, 2, 1), Reach::Near);
+        assert_eq!(measured.segments.len(), 2, "{measured:?}");
+        assert_eq!(measured.price.total_us, compute + 2 * (500 + NEAR_VISIT_US));
+        let unknown = planned(40, &parts, &machines, Reach::Near.hops(), Reach::Near);
+        assert_eq!(
+            unknown.price.total_us,
+            compute + 2 * (30_000 + NEAR_VISIT_US)
+        );
+        let lone = [logged(1, 40, None, 0, 10_000, 0..10, 10)];
+        assert_eq!(
+            planned(40, &parts, &lone, lan(1, 2, 1), Reach::Near)
+                .price
+                .total_us,
+            compute
+        );
+    }
+
+    /// A card copy is what a card runs of each run of parts its machine has:
+    /// the first layers, as its loader places them.
+    #[test]
+    fn card_copies_count_the_first_layers_of_each_held_run() {
+        let parts = parts(&[4; 8]);
+        let carded = logged(1, 32, Some(10), 1_000, 10_000, 0..4, 8);
+        let mut scattered = logged(2, 32, Some(10), 1_000, 10_000, 6..8, 8);
+        scattered.has[0] = true;
+        let processor = logged(3, 32, None, 0, 10_000, 0..8, 8);
+        let copies = super::card_copies_now(&parts, &[carded, scattered, processor], 32);
+        let mut want = vec![0u32; 32];
+        for l in (0..10).chain(0..4).chain(24..32) {
+            want[l] += 1;
+        }
+        assert_eq!(copies, want);
+    }
+
+    /// K1, #560 (`lan_by_speed.md` § 8): Qwen3-14B on this laptop and its home
+    /// server, the laptop's card counted out — the 12-02 planner figures
+    /// (laptop 27 layers at 8.50 ms, home server 13+ at 9.73), while AU's
+    /// 3060 holds it whole (40 layers at 1.08 ms). Today's rule planned the
+    /// near chain, 40 layers on processors (416 ms with flat hops). Now it
+    /// gives way: the card's copy already covers every layer at a replica
+    /// target of one, and at two the card alone costs 43 ms against ~367.
+    #[test]
+    fn the_14b_on_two_processors_gives_way_to_the_card_holding_it() {
+        let parts = parts(&[4; 10]);
+        let laptop = logged(1, 27, None, 0, 8_500, 0..6, 10);
+        let home_server = logged(2, 16, None, 0, 9_730, 6..10, 10);
+        let au = logged(3, 40, Some(40), 1_080, 7_323, 0..10, 10);
+        let near = planned(
+            40,
+            &parts,
+            &[laptop.clone(), home_server.clone()],
+            lan(1, 2, 1),
+            Reach::Near,
+        );
+        assert_eq!(near.price.processor_layers, 40, "{near:?}");
+        let copies = super::card_copies_now(&parts, &[laptop, home_server, au.clone()], 40);
+        let whole = super::Planned::ACardHoldsItWhole {
+            alone_us: Some(alone_us(40, &parts, &au)),
+        };
+        let at_one = super::weigh(&near, &whole, &copies, 1);
+        assert_eq!(at_one.short, 0, "{at_one:?}");
+        assert!(at_one.declined());
+        let at_two = super::weigh(&near, &whole, &copies, 2);
+        assert_eq!(at_two.short, 40, "{at_two:?}");
+        assert!(at_two.faster_far && at_two.declined(), "{at_two:?}");
+        // Control: with no card in reach the processors are all there is.
+        let alone = super::weigh(&near, &super::Planned::CannotCarry, &[0; 40], 1);
+        assert!(!alone.declined(), "{alone:?}");
+    }
+
+    /// K1, #560: the 27B on this laptop (49 layers, 22 on its card) and its
+    /// home server given ONE more layer of room (15) can carry it between
+    /// them — 42 layers on processors, ~540 ms a token — while the far chain
+    /// over the laptop's card and AU's (39 of its 64 layers on the card) costs
+    /// ~232 with 65 ms hops (12-06 figures). The near chain's processors carry
+    /// layers no card covers, so the cards alone do not settle it; the far
+    /// chain does, at under half its price.
+    #[test]
+    fn the_27b_one_layer_from_a_near_chain_plans_the_far_cards() {
+        let parts = parts(&[4; 16]);
+        let laptop = logged(1, 49, Some(22), 1_060, 11_968, 0..6, 16);
+        let home_server = logged(2, 15, None, 0, 12_127, 5..16, 16);
+        let au = logged(3, 64, Some(39), 1_319, 8_940, 0..16, 16);
+        let near = planned(
+            64,
+            &parts,
+            &[laptop.clone(), home_server.clone()],
+            lan(1, 2, 1),
+            Reach::Near,
+        );
+        assert!(near.price.processor_layers >= 40, "{near:?}");
+        let far = planned(
+            64,
+            &parts,
+            &[laptop.clone(), home_server.clone(), au.clone()],
+            super::Hops::Ring { unknown_us: 65_000 },
+            Reach::Far,
+        );
+        assert!(
+            far.price.total_us * 2 < near.price.total_us,
+            "far {far:?} near {near:?}"
+        );
+        let copies = super::card_copies_now(&parts, &[laptop, home_server, au], 64);
+        let weighed = super::weigh(&near, &super::Planned::Chain(far), &copies, 1);
+        assert!(
+            weighed.short > 0,
+            "layers 39-64 have no card copy: {weighed:?}"
+        );
+        assert!(weighed.faster_far && weighed.declined(), "{weighed:?}");
+    }
+
+    /// K1, #560: Gemma 4 12B, this laptop's card holding 37 of its 48 layers
+    /// and AU's holding it whole (12-06 figures). Whatever near plan the two
+    /// boxes here make — the 12-02 log has the home server taking 0-5 on its
+    /// processor — gives way: nothing is then planned, so card ranges keep
+    /// the laptop's card run (#506) and the processors stay out of it.
+    #[test]
+    fn gemma_4_12b_leaves_the_processors_and_keeps_the_laptops_card_run() {
+        let parts = parts(&[4; 12]);
+        let home_server = logged(2, 21, None, 0, 7_243, 0..4, 12);
+        let laptop = logged(1, 48, Some(37), 646, 6_331, 1..12, 12);
+        let au = logged(3, 48, Some(48), 804, 5_474, 0..12, 12);
+        let machines = [home_server.clone(), laptop.clone()];
+        let chosen = plan_chain(48, &parts, &machines, true, None, lan(1, 2, 1)).expect("a plan");
+        let near = NearChain::of(
+            super::ChosenChain {
+                steps: vec![(0, 0, 5), (1, 5, 48)],
+                ..chosen
+            },
+            &machines,
+            false,
+            Reach::Near,
+        );
+        let copies = super::card_copies_now(&parts, &[home_server, laptop, au.clone()], 48);
+        let whole = super::Planned::ACardHoldsItWhole {
+            alone_us: Some(alone_us(48, &parts, &au)),
+        };
+        for target in [1, 2] {
+            let weighed = super::weigh(&near, &whole, &copies, target);
+            assert!(weighed.declined(), "target {target}: {weighed:?}");
+        }
+    }
+
+    /// K1, #560 § 3.4: between processors the faster wins, by twice — a far
+    /// machine running a 40-layer model alone at 3 ms a layer (an Apple M4's
+    /// stated speed) against two near processors at 10: 120 ms against ~411.
+    /// Controls: at 6 ms a layer (240, not under half) the near chain stands;
+    /// a far chain sharing the near chain's first segment is weighed only on
+    /// what it does not share.
+    #[test]
+    fn between_processors_the_faster_by_twice_wins_on_what_is_not_shared() {
+        let parts = parts(&[4; 10]);
+        let a = logged(1, 20, None, 0, 10_000, 0..5, 10);
+        let b = logged(2, 20, None, 0, 10_000, 5..10, 10);
+        let near = planned(40, &parts, &[a.clone(), b], lan(1, 2, 1), Reach::Near);
+        let none = [0u32; 40];
+        let fast = logged(4, 40, None, 0, 3_000, 0..0, 10);
+        let slower = logged(5, 40, None, 0, 6_000, 0..0, 10);
+        let fast_alone = super::Planned::OneRunsItWhole {
+            alone_us: alone_us(40, &parts, &fast),
+        };
+        let slower_alone = super::Planned::OneRunsItWhole {
+            alone_us: alone_us(40, &parts, &slower),
+        };
+        assert!(super::weigh(&near, &fast_alone, &none, 1).declined());
+        assert!(!super::weigh(&near, &slower_alone, &none, 1).declined());
+
+        // `a` keeps 0-20 in both; the far chain runs 20-40 at 4 ms a layer.
+        // Totals: ~211 against ~411 — not under half — but on what they do
+        // not share, ~91 against ~211.
+        let quick = logged(6, 20, None, 0, 4_000, 0..0, 10);
+        let far = planned(
+            40,
+            &parts,
+            &[a, quick],
+            super::Hops::Ring { unknown_us: 5_500 },
+            Reach::Far,
+        );
+        assert!(far.price.total_us * 2 > near.price.total_us, "{far:?}");
+        assert_eq!(far.segments[0], near.segments[0], "{far:?} {near:?}");
+        let weighed = super::weigh(&near, &super::Planned::Chain(far), &none, 1);
+        assert!(weighed.faster_far, "{weighed:?}");
+    }
+
+    /// § 3.6: the first verdict is acted on at once; a changed one only after
+    /// it has read the same for the hold, and a reading back clears it.
+    #[test]
+    fn a_changed_verdict_waits_out_its_hold() {
+        use super::{NearVerdict, VERDICT_HOLD};
+        let t0 = Instant::now();
+        let (first, changed) = NearVerdict::after(None, false, t0);
+        assert!(changed && !first.declined);
+        let (held, changed) = NearVerdict::after(Some(first), true, t0);
+        assert!(!changed && !held.declined && held.other_since == Some(t0));
+        let (back, changed) = NearVerdict::after(Some(held), false, t0 + Duration::from_secs(60));
+        assert!(!changed && back.other_since.is_none(), "{back:?}");
+        let (still, _) = NearVerdict::after(Some(held), true, t0 + VERDICT_HOLD / 2);
+        assert!(!still.declined);
+        let (after, changed) = NearVerdict::after(Some(still), true, t0 + VERDICT_HOLD);
+        assert!(changed && after.declined && after.other_since.is_none());
+    }
+
+    /// #560 through the manager: the fixture's near chain runs on processors
+    /// (no card anywhere) and stands. When the far peer — holding the model
+    /// whole — states a card that holds it, the cards cover every layer at
+    /// the target of one: the verdict changes, but only after its hold; then
+    /// nothing is planned, so card ranges and carrying act again.
+    #[test]
+    fn a_near_chain_on_processors_gives_way_to_a_card_in_reach_after_its_hold() {
+        let s = swarm(1.0);
+        let chain = s.chain().expect("a near chain");
+        assert_eq!(chain.reach, Reach::Near);
+        assert!(chain.price.processor_layers > 0, "{chain:?}");
+        let capability = s
+            .state
+            .peer_registry
+            .get_mut(&s.far)
+            .unwrap()
+            .capability
+            .as_mut()
+            .map(|c| {
+                c.gpu = Some(crate::types::GpuInfo {
+                    name: "card".to_string(),
+                    vram_total_mb: ceiling_for(32),
+                    vram_available_mb: ceiling_for(32),
+                    compute_capability: None,
+                    memory_bandwidth_gbps: 0.0,
+                });
+                c.est_tokens_per_sec_7b = 56.0;
+            });
+        assert!(capability.is_some());
+        assert_eq!(
+            s.chain(),
+            Some(chain),
+            "held: the verdict changes only after its hold"
+        );
+        let waited = Instant::now()
+            .checked_sub(super::VERDICT_HOLD + Duration::from_secs(1))
+            .expect("a clock past the hold");
+        s.manager
+            .near_chain_book
+            .near_verdicts
+            .get_mut(&s.mid)
+            .expect("a verdict")
+            .other_since = Some(waited);
+        assert_eq!(s.chain(), None);
     }
 }
