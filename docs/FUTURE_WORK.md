@@ -2594,9 +2594,19 @@ cost of the NEON path at one position. Next: read the Mac's own `DIAG: told the 
 against its worker's `OwnDecodeSpeed` (in its log, if its owner sends one), then price a peer's reported fixed cost a
 visit from the hop reports (`HoldSteps` fit over two widths) in both routers and `near_chain`.
 
-#### #562 — The first request for a split that starts and finishes here can fail after a restart: the tail's range finds less card than the plan left it
+#### #562 — The first request for a split that starts and finishes here wastes one attempt after a restart: the tail's range finds less card than the plan left it
 
-`P1` · memory · **OPEN** — 2026-12-07 · seen: the live node (main 6edc1f393), Qwen3.8-27B, first ask after a restart · history: #458 (5) (fixed in 0.3.301 for the LEDGER)
+`P2` · memory · **NARROWED** — 2026-12-07 (was P1 "can fail") · seen: the live node (main 6edc1f393), Qwen3.8-27B, first ask after a restart · history: #458 (5) (fixed in 0.3.301 for the LEDGER)
+
+**Narrowed 12-07 ~11:00Z: it no longer fails.** The replay on main `ce46b5ca978c` (live swap 07:03Z,
+`~/swarmllm-gate/lan/live_1207b`) reproduced the refusal and the re-plan answered: the 27B's first ask after the
+restart came back in 51 s (`ok=yes`; the 14B's `ok=no` beside it is the replay script reading a thinking model's
+reply, the log shows it answered, 48 tokens). The INFO diagnostic read the cause: the spawn loaded `[0..21)` (5,802
+MB), then the worker's charge took the drafters kept beside its ranges (`guessers_mb=995`, #481 (5) / #541) → charged
+5,998 of a 6,010 MB budget, so the tail `[63..64)` (411 MB) found 12 MB. The placement left the tail room
+(`leaving_mb=1405`) without counting the drafters' charge. What is left is one wasted attempt (~14 s) on the first
+split request after a restart. Next: the placement's room for this node's other range counts what its drafters will
+be charged, or the drafter is charged before the plan reads the card.
 
 A request planned this node `[0,21)` + AU `[21,37)` + Belgium's 4050 `[37,63)` + this node `[63,64)`. The up-front
 admission noted both local ranges (`PlannedHere`), the spawn left 1,405 MB for `[63,64)` (its price with the 994 MB
