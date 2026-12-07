@@ -33,6 +33,16 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
+**2026-12-07: the order after v0.3.335** (it shipped #565's linked computers' settings, #564's "Local network only",
+#560's first phase, #493 and #562's narrowing). The swarm online that day is three cards in three regions and six
+processor-only computers, so the processors' track leads: (1) **#558 + #559 on a mixture of experts** — first a
+processor A/B of the repacked weights on a Q4_K_M 30B-A3B / 35B-A3B (never measured: the 12-06 evidence was a Q2_K file the
+repack skips), then the ring's build; (2) **#562's residual** — the plan counts the drafters' charge before it places
+the tail, so a restart's first split request is answered on its first attempt; (3) **#563 + #561 → #560 phase 3** —
+placement priced by the speeds the hops REPORT, re-read once the fleet runs v0.3.335 (its processors now state what
+they write); (4) **#540 → regional chains**, using Europe's card while it is online; (5) #428 waits for a ≥ 16 GB card.
+Field checks first in any session: #557 when the Intel Mac returns, #538 on an AppImage's next self-update.
+
 **2026-12-06: the swarm's processors get a model class they can serve fast together (#558, new P1).** The live
 peer table that day held two cards (this laptop's 8 GB, Australia's 12 GB, ~130 ms apart) and six processor-only
 computers. The EU four sit 35-60 ms apart (`~/swarmllm-gate/field333/rtt_matrix_1206.txt`), close enough for #540's
@@ -2526,7 +2536,7 @@ exact plan up to ~10^7 memo steps, once a `CHAIN_ANSWERS_FOR` minute per model, 
 download pass — measure it before bounding it.
 
 #### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
-`P2` · placement · **PARTIAL — phase 1 built 2026-12-07, on main, not in a release yet** · seen: the user ("if a user has nodes within a LAN it should utilize them based
+`P2` · placement · **PARTIAL — phase 1 SHIPPED in v0.3.335 (2026-12-07)** · seen: the user ("if a user has nodes within a LAN it should utilize them based
 on speed vs using wan devices, or it should intelligently split between") · history: placement by distance above (#192,
 #346, #318, #356)
 

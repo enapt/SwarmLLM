@@ -1,6 +1,6 @@
 # Using a person's computers on one network by speed, not by nearness
 
-**Status: phase 1 BUILT 2026-12-07 (on main, not in a release yet); phases 2-7 design.** Tracked as `docs/FUTURE_WORK.md` #560 (which parts nearby computers keep)
+**Status: phase 1 SHIPPED in v0.3.335 (2026-12-07); phases 2-7 design.** Tracked as `docs/FUTURE_WORK.md` #560 (which parts nearby computers keep)
 and #548 (tensor parallelism on a LAN). Settled by a design round, an adversarial review and a response (§ 9 says what
 each changed). **(est.)** marks an estimate; every other figure was measured or read from code or `node.log`.
 
