@@ -2464,14 +2464,27 @@
       function _row(p) {
         var name = p.nickname || (p.node_id || 'unknown').substring(0, 12);
         var idSub = p.nickname ? '<span class="peer-id-sub">' + (p.node_id || '').substring(0, 8) + '</span>' : '';
-        // Every peer gets exactly one type tag (Pool > LAN > Internet) so it's
-        // never ambiguous whether a peer is your own pool device, on your local
-        // network, or out on the internet. Matches the backend taxonomy.
-        var lanBadge = p.is_pool_member
+        // Every peer says WHERE it is — on your local network or out on the
+        // internet — and a device of your pool says so beside it: membership
+        // and location are two facts (a pool device can be across the world,
+        // a LAN computer need not be yours). Tailscale and Syncthing list a
+        // machine's connection apart from its tags/folders the same way. The
+        // header's counts stay one bucket each (Pool > LAN > Remote) so they
+        // add up to the peers connected (`api/websocket.rs`).
+        var lanBadge = (p.is_pool_member
           ? ' <span class="badge badge-green">' + U.escapeHtml(I18n.t('dashboard.peer_type_pool')) + '</span>'
-          : (p.is_lan_peer
-              ? ' <span class="badge badge-purple lan-badge">' + U.escapeHtml(I18n.t('dashboard.peer_type_lan')) + '</span>'
-              : ' <span class="badge badge-blue">' + U.escapeHtml(I18n.t('dashboard.peer_type_remote')) + '</span>');
+          : '') +
+          (p.is_lan_peer
+            ? ' <span class="badge badge-purple lan-badge">' + U.escapeHtml(I18n.t('dashboard.peer_type_lan')) + '</span>'
+            : ' <span class="badge badge-blue">' + U.escapeHtml(I18n.t('dashboard.peer_type_remote')) + '</span>');
+        // Its operating system, as the leaderboard names it (`U.osName`): the
+        // family only, which is all a node sends. A computer on a build from
+        // before the field sends none and gets no badge rather than a guess.
+        var osLabel = U.osName(p.os);
+        if (osLabel) {
+          lanBadge += ' <span class="badge badge-os" title="' +
+            U.escapeHtml(I18n.t('leaderboard.filter_os') + ': ' + osLabel) + '">' + U.escapeHtml(osLabel) + '</span>';
+        }
         // An anchor holds no shards and serves no inference by design, so
         // without a label it reads as a broken peer. Shown in ADDITION to the
         // location tag rather than replacing it — where the anchor lives still

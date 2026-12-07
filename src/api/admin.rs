@@ -244,6 +244,10 @@ pub fn serialize_peer_to_json(
         // Where it says it is — the same figure the network map counts by
         // region, per computer. Its own word: shown, never routed on here.
         "region": country_code(peer.capability.as_ref().and_then(|c| c.region.as_deref())),
+        // Its operating-system FAMILY (`linux` | `windows` | `macos` | …), as
+        // the leaderboard shows it; `None` from a build that predates the
+        // field. Display only — nothing routes on it.
+        "os": peer.capability.as_ref().and_then(|c| c.os.clone()),
         // What this peer reckons it can manage on a 7B model. Measured rather
         // than assumed since 2026-08-18 for processor-only nodes, so it finally
         // distinguishes one from another.

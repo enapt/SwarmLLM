@@ -354,31 +354,42 @@
           ? I18n.t('pool.joined_prefix') + ' ' + m.joined_at.substring(0, 10)
           : '?';
 
-        // Per-device stats (if available)
-        if (statsEl && m.stats) {
+        // Per-device stats (if available). A device that is not connected
+        // says so first, with when it last was — never "Waiting for stats...",
+        // which read as on its way for a device last seen months ago, and
+        // never its last numbers alone, as if they were current. Prior art:
+        // Syncthing's device list ("Disconnected" + "Last seen") and
+        // Tailscale's machine list.
+        if (statsEl) {
           var parts = [];
-          if (m.stats.vram_mb > 0) parts.push(I18n.t('pool.stats_vram', { size: U.formatMB(m.stats.vram_mb) }));
-          if (m.stats.ram_mb > 0) parts.push(I18n.t('pool.stats_ram', { size: U.formatMB(m.stats.ram_mb) }));
-          if (m.stats.shards_hosted > 0) parts.push(I18n.t('pool.stats_shards', { n: m.stats.shards_hosted }));
-          if (m.stats.requests_served > 0) parts.push(I18n.t('pool.stats_requests', { n: m.stats.requests_served }));
-          if (m.stats.forwards_served > 0) parts.push(I18n.t('pool.stats_forwards', { n: m.stats.forwards_served }));
-          if (m.stats.uptime_secs > 0) parts.push(U.formatUptime(m.stats.uptime_secs));
-          statsEl.textContent = parts.join(' \u00B7 ') || '';
+          if (!m.online) {
+            parts.push(I18n.t('pool.offline') +
+              (m.last_seen ? ' — ' + I18n.t('pool.last_seen') + ' ' + new Date(m.last_seen).toLocaleDateString() : ''));
+          }
+          if (m.stats) {
+            if (m.stats.vram_mb > 0) parts.push(I18n.t('pool.stats_vram', { size: U.formatMB(m.stats.vram_mb) }));
+            if (m.stats.ram_mb > 0) parts.push(I18n.t('pool.stats_ram', { size: U.formatMB(m.stats.ram_mb) }));
+            if (m.stats.shards_hosted > 0) parts.push(I18n.t('pool.stats_shards', { n: m.stats.shards_hosted }));
+            if (m.stats.requests_served > 0) parts.push(I18n.t('pool.stats_requests', { n: m.stats.requests_served }));
+            if (m.stats.forwards_served > 0) parts.push(I18n.t('pool.stats_forwards', { n: m.stats.forwards_served }));
+            if (m.online && m.stats.uptime_secs > 0) parts.push(U.formatUptime(m.stats.uptime_secs));
+          } else if (m.online) {
+            parts.push(I18n.t('pool.stats_pending'));
+          }
+          statsEl.textContent = parts.join(' \u00B7 ');
           statsEl.style.display = parts.length > 0 ? '' : 'none';
+          var quiet = !m.online || !m.stats;
+          statsEl.style.opacity = quiet ? '0.5' : '';
+          statsEl.style.fontStyle = quiet ? 'italic' : '';
 
           // Show models hosted in a sub-line
-          if (m.stats.models_hosted && m.stats.models_hosted.length > 0) {
+          if (m.stats && m.stats.models_hosted && m.stats.models_hosted.length > 0) {
             var modelsLine = document.createElement('div');
             modelsLine.className = 'text-muted';
             modelsLine.style.cssText = 'font-size:0.78em;margin-top:2px;opacity:0.8;';
             modelsLine.textContent = I18n.t('pool.stats_models', { models: m.stats.models_hosted.join(', ') });
             statsEl.parentElement.insertBefore(modelsLine, statsEl.nextSibling);
           }
-        } else if (statsEl) {
-          statsEl.textContent = I18n.t('pool.stats_pending');
-          statsEl.style.display = '';
-          statsEl.style.opacity = '0.5';
-          statsEl.style.fontStyle = 'italic';
         }
 
         // Icon

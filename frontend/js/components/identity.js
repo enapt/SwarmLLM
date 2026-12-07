@@ -80,7 +80,7 @@
     // regions and systems on the network is whatever has actually joined it.
     _populateLeaderboardFilters: function() {
       var entries = App.identity._lbEntries;
-      var fill = function(id, values) {
+      var fill = function(id, values, label) {
         var sel = document.getElementById(id);
         if (!sel) return;
         var current = sel.value;
@@ -88,7 +88,7 @@
         values.sort().forEach(function(v) {
           var o = document.createElement('option');
           o.value = v;
-          o.textContent = v;
+          o.textContent = label ? label(v) : v;
           sel.appendChild(o);
         });
         // Preserve the user's selection across a refresh unless the value is
@@ -103,7 +103,7 @@
         if (c.os && systems.indexOf(c.os) < 0) systems.push(c.os);
       });
       fill('lb-filter-region', regions);
-      fill('lb-filter-os', systems);
+      fill('lb-filter-os', systems, U.osName);
     },
 
     _lbFilterValue: function(id) {
@@ -219,7 +219,7 @@
           rigCell.appendChild(badge);
         }
         rigCell.appendChild(document.createTextNode(App.identity._rigLabel(c)));
-        if (c.os) rigCell.title = c.os;
+        if (c.os) rigCell.title = U.osName(c.os);
 
         row.querySelector('.lb-region').textContent = c.region || '\u2014';
         row.querySelector('.lb-speed').textContent =

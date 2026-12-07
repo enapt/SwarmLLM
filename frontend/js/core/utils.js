@@ -39,6 +39,16 @@
     return h + 'h ' + m + 'm';
   }
 
+  // An operating-system family as a person names it. The node sends only the
+  // family (`NodeCapability::os`, Rust's `std::env::consts::OS`); product names
+  // are not translated. One answer for every screen that shows it (peer list,
+  // leaderboard); an unknown family is shown as sent, an absent one as ''.
+  var OS_NAMES = { linux: 'Linux', windows: 'Windows', macos: 'macOS', freebsd: 'FreeBSD', android: 'Android', ios: 'iOS' };
+  function osName(os) {
+    if (!os) return '';
+    return Object.prototype.hasOwnProperty.call(OS_NAMES, os) ? OS_NAMES[os] : String(os);
+  }
+
   function formatMB(mb) {
     if (!mb || mb === 0) return '\u2014';
     if (mb >= 1024) return (mb / 1024).toFixed(1) + ' GB';
@@ -1476,6 +1486,7 @@
     cssSafeAttr: cssSafeAttr,
     safeId: safeId,
     formatUptime: formatUptime,
+    osName: osName,
     formatMB: formatMB,
     formatSize: formatSize,
     formatBytes: formatBytes,
