@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.3.335-alpha] — 2026-12-07
+
+**Change a linked computer's settings from your main computer.** In My Devices, each linked computer now has a
+Settings button on the main computer's dashboard. It opens that computer's own settings — how much of it SwarmLLM
+may use, automatic model downloads, the disk and upload limits, how many requests it answers at once, what it does
+on a metered connection and how it updates — read from that computer and saved on it, as its own dashboard would.
+The computer lists each change in its activity, with the name of the computer that made it. Only those settings can
+be changed from another computer; dashboard access, keys and the pool stay on the computer itself, and only the
+pool's main computer can change them. The contribution slider that was there before is gone: its value was kept on
+the main computer, and the linked computer never read it. A computer on an older release shows as needing an update
+(#565). Joining a pool now joins only the pool your invite code names: another computer that overheard the join
+could answer first with an invitation of its own. The whole `swarmpool://` code is needed; the bare 8-character
+code inside it, which the dashboard and the command line never show, is no longer accepted on its own.
+
+**A "Local network only" switch.** The Dashboard's network panel has a switch that keeps this computer on its own
+network: requests use only this computer, your linked devices and the computers on your network, and nothing
+reaches the internet — no update checks, no country lookup, no cloud providers or Claude Code sessions. A model
+none of them holds whole is refused in words that name the switch, instead of "not enough capacity". It needs no
+device pool, is kept across restarts, and turning it off rejoins the swarm at once. A VPN such as Tailscale counts as
+your own network, so the panel no longer calls the mode "isolated from internet" (#564).
+
+**Nearby computers are used where they are faster, not just because they are near.** A computer with others on its
+network planned a model across their processors whenever together they could carry it, even when a graphics card in
+reach already held the whole model: Qwen3-14B was planned at about 420 ms a word across a laptop's and a home
+server's processors. Now a nearby chain on processors gives way where cards in reach already hold those layers, or
+where a farther route costs less than half as much a word, and processors take only what cards leave short. A hop
+between nearby computers is priced from their measured round trip instead of a flat 30 ms.
+`SWARMLLM_NEAR_VS_FAR=0` switches it off (#560).
+
+**Computers are ranked by how fast they really write.** Each computer states how fast its processor runs a model,
+and the swarm decides who runs which layers from it. The figure came from a memory test that ranks a machine whose
+cores run out first too high: a home server was priced at 84% of a laptop's speed when it writes at about 59%. The
+test now times the processor's own decoding arithmetic, and both machines are stated at 0.91-0.94 of what they
+write. A computer with a graphics card also re-measures its processor while idle, as others do: a laptop stated 4.6
+words a second on a 7B model, measured while its card's model loaded, and writes 8.0. `SWARMLLM_BANDWIDTH_PROBE=stream`
+keeps the old test (#493).
+
+**A large model's first request after a restart no longer fails.** When a split that starts and finishes on this
+computer could not fit its last layers on the card, the request was planned again, but the refused first attempt
+kept its hold on the card, and Qwen3.8-27B's first request after a restart failed. The refused attempt now gives its
+memory back before the next plan; the same request was answered in 51 seconds. That first request still spends one
+attempt before it is answered (#562).
+
+**JSON is read with serde_json 1.0.157**, which fixes two advisories published 2026-12-06 (RUSTSEC-2026-0649,
+RUSTSEC-2026-0650): a deeply nested document could overflow the reader's stack, and a value read out of a map could
+skip validation. A node reads its peers' messages with it.
+
 ## [0.3.334-alpha] — 2026-12-07
 
 **Computers without a graphics card read prompts half again as fast.** A computer answering on its processor now
