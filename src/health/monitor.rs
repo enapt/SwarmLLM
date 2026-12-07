@@ -859,15 +859,23 @@ impl HealthMonitor {
     /// re-measures at ten minutes and then hourly, only when no inference is
     /// in flight (a measurement taken under a decode measures the decode), on
     /// a blocking thread so the 250 ms read does not stall the health loop.
-    /// GPU nodes are priced by their card's name and never measure.
+    ///
+    /// **A computer with a card re-measures too** (#493, #560 K3, 2026-12-07).
+    /// Its card is priced by the card's name, but its processor is not: it
+    /// states the processor's speed beside the card
+    /// (`NodeCapability::processor_tokens_per_sec_7b`), which every planner
+    /// prices its processor layers by. This used to return for any card, so
+    /// that figure stayed whatever the boot read while the card's worker
+    /// loaded. This laptop (Ryzen 7 5800H) stated ~4.6 tok/s on a 7B, a reading
+    /// of ~27 GB/s, while its processor decodes a 7B at 8.0 tok/s and the same
+    /// probe reads 37.5 GB/s on the idle machine (best of 5, the node stopped,
+    /// 12-07). Its LAN partner's processor, measured right, was priced level
+    /// with it although this one is 1.7x faster.
     async fn maybe_remeasure_memory_bandwidth(&self, nonce: u64) {
         /// Ticks (30 s each) between re-measurements: hourly.
         const REMEASURE_EVERY_TICKS: u64 = 120;
         /// The first re-measurement, once the boot-time noise has settled.
         const FIRST_REMEASURE_TICK: u64 = 20;
-        if self.shared_state.gpu_info.is_some() {
-            return;
-        }
         if nonce != FIRST_REMEASURE_TICK && !nonce.is_multiple_of(REMEASURE_EVERY_TICKS) {
             return;
         }
@@ -3328,6 +3336,31 @@ fn inference_held_because(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The idle bandwidth re-measure keeps a card node's PROCESSOR figure
+    /// current too (#493): nothing about a card may skip it. Read off the
+    /// method's own body, since a test state carries whatever card the machine
+    /// running the tests has. Planting `if self.shared_state.gpu_info.is_some()
+    /// { return; }` back in fails it.
+    #[test]
+    fn a_computer_with_a_card_re_measures_the_processor_it_states() {
+        let src = include_str!("monitor.rs");
+        let start = src
+            .find("async fn maybe_remeasure_memory_bandwidth(")
+            .expect("the re-measure has moved — follow it");
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").expect("the method's end")];
+        for card in ["gpu_info", "models_go_to_the_card", "models_run_on_card"] {
+            assert!(
+                !body.contains(card),
+                "the re-measure asks `{card}`: a card node's processor figure would keep its boot reading"
+            );
+        }
+        assert!(
+            body.contains("remeasure_keeping_the_best"),
+            "the re-measure no longer measures"
+        );
+    }
 
     /// A peer that will not serve says which of the five reasons it is
     /// (2026-11-19: a 16 GB card was no candidate and nothing said why), and a

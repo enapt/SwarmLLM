@@ -238,6 +238,11 @@ scored against llama.cpp, and asserts the mechanism (the `DIAG:` verdict line) a
     small layers, #493's card half). **The stop line holds: no single processor constant fits** — the source fix is
     a probe that times the decode kernel (#493), checked on this laptop and Proxmox, before phase 3 or the 4/3 margin.
     Still to measure by rig: 512 vs 4K depth, the feed-forward share, the coordinator's own side of a visit.
+  - **The laptop's 1.7× was mostly a stale figure (12-07, idle, live node stopped)**: a card node never re-measured
+    its processor, so it kept the ~27 GB/s boot reading against 37.5 on the idle machine — fixed (card nodes
+    re-measure). What remains is 1.25× (states 6.4, decodes 8.02): decode/probe 0.94 here, 0.78 on Proxmox. The
+    kernel-timed probe (41.5 GB/s here, 0.88 of measured) is parked on branch `kernel-probe` until Proxmox's
+    reading shows it narrows the spread (FUTURE_WORK #493).
 - **K8** (only if needed) — `placement_sim.py` with dense neighbourhoods, a laptop asleep 16 h a day, and a computer up
   3 h every 3 days.
 

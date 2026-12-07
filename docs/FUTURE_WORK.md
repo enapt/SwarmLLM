@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #562**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #563**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -2593,6 +2593,29 @@ cost of the NEON path at one position. Next: read the Mac's own `DIAG: told the 
 against its worker's `OwnDecodeSpeed` (in its log, if its owner sends one), then price a peer's reported fixed cost a
 visit from the hop reports (`HoldSteps` fit over two widths) in both routers and `near_chain`.
 
+#### #562 — The first request for a split that starts and finishes here can fail after a restart: the tail's range is admitted after the first prompt pass has taken the card
+
+`P1` · memory · **OPEN** — 2026-12-07 · seen: the live node (main 6edc1f393), Qwen3.8-27B, first ask after a restart · history: #458 (5) (fixed in 0.3.301 for the LEDGER)
+
+A request planned this node `[0,21)` + AU `[21,37)` + Belgium's 4050 `[37,63)` + this node `[63,64)`. The up-front
+admission noted both local ranges (`PlannedHere`), the spawn set 1,405 MB aside for `[63,64)` (its price with its
+994 MB output head, the guess head then took 994 of it: 1405 − 994 = 411 = the tail's price after), the ledger
+balanced (5003 + 995 + 411 = 6409 ≤ 6831) — and the request failed: "1 layers 63..64 … need about 411 MB more than this
+node has left (its worker is already holding 5998 MB)", the re-plan found no route. The tail is the LAST segment, so
+its growth is admitted after the first prompt pass (06:00:39.317), against the card's REAL free memory: the worker
+read `free_mb=1145 reusable_mb=202` there against ~1,319 after the load (`vram_after_load_mb=5800`), ~376 MB taken
+in between by the first pass — 943 − 819 (the 10% reserve) = 124 MB of headroom for a 209 MB growth (411 − 202
+reused). Candidates: the first pass's caches and scratch, the prompt copies of the 3 processor-held layers' weights to
+the card (`PROMPT_ON_CARD_MIN_TOKENS`), held by the pool. A second ask 2 min later succeeded: its worker was
+re-spawned (16 card layers, not 18; 431 MB less) and the tail grown right after the load (`headroom_mb=248`). The
+same 411 MB refusal stood 24 times on 11-20 08Z. Root-cause verdicts (2026-12-07): PlannedHere not noted — NOT-CAUSED;
+the refit or the guess head breaking the ledger — NOT-CAUSED; the real card after the first pass — the likeliest,
+UNDETERMINED (the refusal's arithmetic logs only at `debug!`).
+Next: (1) log the refusal's `free`, reserve, `reusing` and the weighed growth at INFO (a release must carry what
+diagnoses it); (2) place every range the plan gives this node BEFORE the first forward — llama.cpp places every
+layer in one pass (`llama_model::load_tensors`' `dev_layer`), and here the ranges arrive one by one, the last after
+the pass that spends the room; check it on a cold start with the card read at the load, the pass's end and the growth.
+
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
 
@@ -2745,10 +2768,19 @@ so 0.75 is right THERE (its decode streams ~21 GB/s, 0.78 of its probe); **the M
 61.5 GB/s) fits ~22-25 ms a step fixed plus a per-layer slope 1.0-1.4× its stated (#561); **this laptop** states
 ~4.6 (its processor's priced layers back out a ~27 GB/s live probe) and decodes the 7B at 8.0 tok/s at 4 threads
 (11-30 rig) — 1.7× faster than stated, so the two LAN processors are priced EQUAL where one is 1.7× the other.
-**No constant fits all three**: "just under the lower of them" leaves the laptop 1.7× slow. Next: time the decode
-KERNEL itself (Q4_K × Q8_K `vec_dot` over the probe's 256 MB at the decode width) instead of a scalar sum ×
-0.75 — prima.cpp's device profiler times each quantization's kernel, Petals' `throughput.py` a real block — checked
-on this laptop AND Proxmox (cross-built, `env_proxmox_crossbuild.md`) before it ships. #560's phase 1 removed the
+**Most of the laptop's 1.7× was a stale reading, fixed (2026-12-07)**: the health monitor's idle re-measure returned
+for any computer with a card, so a card node's PROCESSOR figure (`processor_tokens_per_sec_7b`, stated beside the card)
+kept the boot reading taken while its card's worker loaded — ~27 GB/s here, where the same probe reads **37.5 GB/s**
+on the idle machine (best of 5, live node stopped, `~/swarmllm-gate/lan/probe_cal_1207_0614`). A card node now
+re-measures too (`a_computer_with_a_card_re_measures_the_processor_it_states`). That leaves the laptop stating 6.4
+against **8.02 tok/s** measured in the same sitting (Qwen2.5-Coder-7B Q4_K_M, `prefill_bench`, 4 threads; 7.48 at 8):
+decode/probe 0.94 here against 0.78 on Proxmox — 1.25× slow, at K3's stop line. **The kernel-timed probe is built and
+PARKED** on local branch `kernel-probe` (`mem_bandwidth::measure_by_decoding`: Q4_K × Q8_K `vec_dot` over 256 MB at
+each decode width, A/B `SWARMLLM_BANDWIDTH_PROBE=stream`, `examples/decode_probe.rs`): it reads **41.5 GB/s** here
+(×0.75 → 7.07, 0.88 of measured). It ships only if Proxmox's kernel reading brings that machine to the same ratio — a
+uniform +10% the constant absorbs changes nothing. Next: cross-build `decode_probe` from that branch for Proxmox
+(`env_proxmox_crossbuild.md`), run it with its node stopped, compare with its ~21 GB/s decode. Prior art for the
+probe: prima.cpp's device profiler times each quantization's kernel, Petals' `throughput.py` a real block. #560's phase 1 removed the
 reason above for not raising it: cards now decide what is kept whatever processors are priced at
 (`near_chain::near_processors_weighed`).
 Prior art: llamaperf.com's speed calculator is this same formula (bandwidth ÷ active bytes per token × efficiency);
