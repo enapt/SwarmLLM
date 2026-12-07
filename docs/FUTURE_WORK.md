@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #560**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #561**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -2524,6 +2524,35 @@ pressure, as carrying has always trusted any holder's word — still one segment
 node's ceiling, of a model somebody asked for and trusted; (b) ten near machines (`MOST_MACHINES`) make the
 exact plan up to ~10^7 memo steps, once a `CHAIN_ANSWERS_FOR` minute per model, on the
 download pass — measure it before bounding it.
+
+#### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
+`P2` · placement · **OPEN** — 2026-12-07 · seen: the user ("if a user has nodes within a LAN it should utilize them based
+on speed vs using wan devices, or it should intelligently split between") · history: placement by distance above (#192,
+#346, #318, #356)
+
+What already goes by speed: a REQUEST is routed by the priced search over whoever holds the layers — measured per-layer
+speeds, a visit's cost, the passes — so a LAN holder wins where it is faster and a mixed chain where that is cheaper
+(`docs/invariants/scheduling.md`). What does not: which parts nearby machines FETCH. `compute_near_chain`
+(`auto_manage/coverage/near_chain.rs`) plans over the machines within `NEAR_RTT_MS` (30 ms) first and takes that chain
+whenever they can carry the model; `Reach::Far` (every machine, hops off the published coordinates) is planned only when
+they cannot, or one machine runs it whole. So (1) a near chain running most layers on processors is fetched even where a
+far chain on cards prices cheaper per token — the near-first rule dates from 2026-10-21 (a split at 18 ms: 6.76 tok/s,
+Thailand-Italy 0.35), before a drafter's tree flowing from the far end made far splits fast (#411: a 14B over this
+laptop and AU writes 52-58 code tok/s); (2) every near hop is priced at the 30 ms bound (`NEAR_HOP_MS`), not its
+measured round trip, so this laptop's 1 ms hop to its LAN box costs a token what an 18-30 ms one does. **Seen here**
+(`node.log`, 884 plans 11-07 → 12-06: 849 `reach=Far`, 35 `reach=Near`, every near one this laptop `225e6fe7` + its LAN
+box `96842635`): Gemma 4 12B near at 110-149 ms a token with 1-9 processor layers — the case it was built for — but
+Qwen3-14B and Qwen2.5-14B near at 417-421 ms with 40-48 processor layers (every layer, the laptop's card counted out),
+taken because the two COULD carry them, never weighed against this laptop's card with AU's. The 27B and the 70B are
+`reach=Far` (the pair cannot carry them).
+**Next**: price both reaches in one unit and take the cheaper (`plan_over` already returns each chain's
+`price.total_us`), near hops at their measured round trip; then the residual above — the field read on this laptop + the
+LAN box — and, for the processor share such a chain leaves, #548's LAN tensor parallelism measured on the same pair
+(two exchanges a layer: pays only where the layer's processor time saved beats them, ~1 ms links or better).
+**Prior art**: Petals' client routes a request by a shortest path over each server's measured latency and throughput
+(`petals/client/routing/sequence_manager.py`), and Helix (ASPLOS 2025) places layers over GPUs and links by max-flow — one
+cost model in both, no fixed near tier; exo partitions a home LAN's devices by memory alone, with no speed to weigh.
+distributed-llama's tensor parallelism pays only under ~1 ms links (#558's notes).
 
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
