@@ -1191,6 +1191,20 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> f32 {
 /// now has two machines and three model/size combinations behind it. The
 /// graphics figure is **one card**; treat its third digit as unearned.
 ///
+/// **The processor's figure is now the decode kernel's, at 0.80 (2026-12-07,
+/// #493).** The probe stopped summing a buffer and times the machine's own
+/// Q4_K × Q8_K dot (`mem_bandwidth`), because the sum ranked a machine whose
+/// cores run out first above what it decodes. Both machines again, best of 5,
+/// each node stopped, against a 7B Q4_K_M decode:
+///
+/// | machine | kernel probe | decode | fraction |
+/// |---|---|---|---|
+/// | Ryzen 7 5800H | 41.5 GB/s | 8.02 tok/s (4 threads), 35.3 GB/s | **0.85** |
+/// | i5-10500T | 23.8 GB/s | ~4.4-4.9 tok/s (hop reports), ~19.5-21.4 | **0.82-0.90** |
+///
+/// (The sum read 37.5 and 31.6 there: 0.94 and 0.62-0.68.) 0.80 sits under
+/// both, as 0.75 sat under the sum's fractions before.
+///
 /// **The graphics constant went stale when card decode got faster (2026-10-06,
 /// FUTURE_WORK #225).** Own stream and pipelined CUDA graphs (default on since
 /// 2026-09-30) took the same card at the same shape from 35.32 to **59.53
@@ -1198,7 +1212,7 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> f32 {
 /// build, live node stopped, two runs of three, identical best (16.8 ms/token
 /// at ~912 KV): 0.585 of the roofline. 0.35 had every card advertising ~60% of
 /// what it does — a tester's RTX 3060 advertised 28.64 tok/s and decoded an
-/// 8B Q4 at ~60. **0.55**, like the processor's 0.75, sits deliberately under
+/// 8B Q4 at ~60. **0.55**, like the processor's 0.80, sits deliberately under
 /// the measurement. The tester's figure came over HTTP and is not calibration
 /// data; it only agrees the old constant was low.
 ///
@@ -1227,7 +1241,7 @@ pub fn estimate_tokens_per_sec_7b(bandwidth_gbps: f32, is_gpu: bool) -> f32 {
     // *less* efficient per byte than a processor at batch 1, because one query
     // row cannot fill it and the per-layer kernel launches dominate — which is
     // the opposite of what the old pair of constants asserted.
-    let efficiency = if is_gpu { 0.55 } else { 0.75 };
+    let efficiency = if is_gpu { 0.55 } else { 0.80 };
     bandwidth_gbps / MODEL_SIZE_7B_Q4_GB * efficiency
 }
 
@@ -2475,11 +2489,18 @@ mod tests {
     /// the test, or the estimate stops meaning anything.
     #[test]
     fn the_efficiencies_reproduce_the_measurements_they_were_taken_from() {
-        // Ryzen 7 5800H, 29.9 GB/s measured, 5.26 tok/s observed.
-        let cpu = estimate_tokens_per_sec_7b(29.9, false);
+        // The kernel probe's figure (2026-12-07, #493): Ryzen 7 5800H, 41.5 GB/s,
+        // 8.02 tok/s observed at 4 threads; i5-10500T, 23.8 GB/s, ~4.4-4.9
+        // from its hop reports. Just under each.
+        let ryzen = estimate_tokens_per_sec_7b(41.5, false);
         assert!(
-            (4.7..=5.7).contains(&cpu),
-            "processor estimate {cpu} no longer reproduces the measured 5.26 tok/s"
+            (7.2..=8.02).contains(&ryzen),
+            "processor estimate {ryzen} no longer sits just under the Ryzen's measured 8.02 tok/s"
+        );
+        let comet_lake = estimate_tokens_per_sec_7b(23.8, false);
+        assert!(
+            (4.0..=4.4).contains(&comet_lake),
+            "processor estimate {comet_lake} no longer sits just under the i5's ~4.4-4.9 tok/s"
         );
         // RTX 3070 Laptop, 448 GB/s table figure, 59.53 tok/s observed on
         // 2026-10-06 (35.32 before the CUDA-graph decode work — #225). Under the
@@ -2493,7 +2514,7 @@ mod tests {
 
     /// A node that could not measure its own memory must not be advertised as
     /// capable. The nominal and the efficiency have to move together: raising
-    /// the efficiency to the measured 0.75 while leaving the old 50 GB/s
+    /// the efficiency to the measured 0.75 (0.80 since the kernel probe) while leaving the old 50 GB/s
     /// nominal would have taken this from 1.70 tok/s to 8.52, so the most
     /// memory-starved node on the network would suddenly claim to be one of
     /// the faster ones.

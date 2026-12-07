@@ -32,6 +32,30 @@
 //! machine badly and a thread-per-core figure overstates what a decode actually
 //! achieves. What is wanted is a number that ranks machines the way running a
 //! model would.
+//!
+//! **It times the decode kernel, not a sum** (#493, #560 K3, 2026-12-07). A
+//! scalar read of a buffer ranks machines by a loop no decode runs, and a
+//! machine whose cores run out before its memory does reads fast and decodes
+//! slow. Measured best of 5 with each node stopped, beside each machine's
+//! decode of a 7B Q4_K_M:
+//!
+//! | machine | this probe | the scalar sum | decode streams |
+//! |---|---|---|---|
+//! | Ryzen 7 5800H laptop | 41.5 GB/s | 37.5 | 35.3 (8.02 tok/s, 4 threads) |
+//! | i5-10500T (Proxmox) | 23.8 GB/s | 31.6 | ~19.5-21.4 (hop reports) |
+//!
+//! The decode is 0.85 and 0.82-0.90 of this probe, 0.94 and 0.62-0.68 of the
+//! sum: the sum priced the i5's processor at 84% of the Ryzen's, where it
+//! decodes at ~59%; this probe says 57%. So the figure is what the machine's
+//! own Q4_K × Q8_K `vec_dot` (the one-row decode's dot, AVX2 / NEON as this
+//! build has it) streams over the same 256 MB, at each decode width the
+//! calibrator tries ([`crate::inference::cpu_pools::decode_candidates`]), the
+//! best kept; `vram::estimate_tokens_per_sec_7b` prices it at 0.80, under both.
+//! Prior art: Petals times its real block (`petals/server/throughput.py`);
+//! prima.cpp profiles each device's computation and memory before Halda splits
+//! the layers (arXiv 2504.08791). A/B `SWARMLLM_BANDWIDTH_PROBE=stream` (read
+//! once): the scalar sum at every physical core, as before. Compare the two on
+//! a machine with `examples/decode_probe.rs`.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -141,7 +165,104 @@ fn best_of(previous: Option<f32>, fresh: Option<f32>) -> Option<f32> {
     }
 }
 
+/// Columns of the kernel probe's weight rows: a 4,096-wide hidden state, a
+/// 7B-8B model's (Q4_K: 16 blocks, 2,304 bytes a row).
+const PROBE_COLUMNS: usize = 4096;
+
+/// `SWARMLLM_BANDWIDTH_PROBE=stream`: the scalar sum ([`measure_by_streaming`]),
+/// read once.
+fn streaming_probe_asked() -> bool {
+    static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STREAM.get_or_init(|| {
+        std::env::var("SWARMLLM_BANDWIDTH_PROBE").is_ok_and(|v| v.trim() == "stream")
+    })
+}
+
 fn measure() -> Option<f32> {
+    if streaming_probe_asked() {
+        return measure_by_streaming();
+    }
+    measure_by_decoding()
+}
+
+/// What this machine's decode kernel streams, GB/s: [`BUFFER_BYTES`] of Q4_K
+/// rows, each dotted with one quantized activation as a one-row decode does,
+/// at every width the decode calibrator would try, the fastest of [`PASSES`]
+/// at the fastest width kept. One real row is quantized and copied down the
+/// buffer — memory holds no less for repeating, and quantizing 256 MB would
+/// cost seconds. `None` where the buffer cannot be had.
+pub fn measure_by_decoding() -> Option<f32> {
+    use candle_core::quantized::k_quants::{BlockQ4K, BlockQ8K, GgmlType};
+    let physical = num_cpus::get_physical().max(1);
+    let widths = crate::inference::cpu_pools::decode_candidates(physical, physical);
+    let widest = widths.iter().copied().max().unwrap_or(1).max(1);
+    let blocks_per_row = PROBE_COLUMNS / BlockQ4K::BLCK_SIZE;
+    let row_bytes = blocks_per_row * std::mem::size_of::<BlockQ4K>();
+    let signal: Vec<f32> = (0..PROBE_COLUMNS)
+        .map(|i| (i as f32 * 0.37).sin())
+        .collect();
+    let mut one_row = vec![BlockQ4K::zeros(); blocks_per_row];
+    BlockQ4K::from_float(&signal, &mut one_row);
+    let mut activation = vec![BlockQ8K::zeros(); PROBE_COLUMNS / BlockQ8K::BLCK_SIZE];
+    BlockQ8K::from_float(&signal, &mut activation);
+    // One allocation per thread of the widest width, as the streaming probe:
+    // a narrower width's threads each take every `width`-th of them.
+    let rows_each = (BUFFER_BYTES / row_bytes / widest).max(1);
+    let mut buffers: Vec<Vec<BlockQ4K>> = Vec::with_capacity(widest);
+    for _ in 0..widest {
+        let mut v: Vec<BlockQ4K> = Vec::new();
+        // Refuse rather than abort, as the streaming probe does.
+        if v.try_reserve_exact(rows_each * blocks_per_row).is_err() {
+            return None;
+        }
+        for _ in 0..rows_each {
+            v.extend_from_slice(&one_row);
+        }
+        buffers.push(v);
+    }
+    let total_bytes = (widest * rows_each * row_bytes) as f64;
+    let mut best = f64::INFINITY;
+    for &width in &widths {
+        let width = width.max(1);
+        for _ in 0..PASSES {
+            let start = Instant::now();
+            std::thread::scope(|s| {
+                for first in 0..width {
+                    let (buffers, activation) = (&buffers, &activation);
+                    s.spawn(move || {
+                        let mut acc = 0f32;
+                        for buf in buffers.iter().skip(first).step_by(width) {
+                            for row in buf.chunks_exact(blocks_per_row) {
+                                acc += BlockQ4K::vec_dot(PROBE_COLUMNS, row, activation);
+                            }
+                        }
+                        std::hint::black_box(acc);
+                    });
+                }
+            });
+            let secs = start.elapsed().as_secs_f64();
+            if secs > 0.0 && secs < best {
+                best = secs;
+            }
+        }
+    }
+    plausible_gbps(total_bytes, best)
+}
+
+/// GB/s from `bytes` read in `secs`, or `None` where that is outside anything
+/// real: a disturbed measurement, not an extraordinary machine — report
+/// nothing rather than something the swarm would route on.
+fn plausible_gbps(bytes: f64, secs: f64) -> Option<f32> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let gbps = bytes / secs / 1e9;
+    (gbps.is_finite() && (1.0..=2000.0).contains(&gbps)).then_some(gbps as f32)
+}
+
+/// The scalar sum this module measured before the kernel probe (A/B
+/// `SWARMLLM_BANDWIDTH_PROBE=stream`).
+pub fn measure_by_streaming() -> Option<f32> {
     // The same width a decode runs at, so the figure ranks machines the way
     // running a model would rather than reporting a peak nothing achieves.
     let physical = num_cpus::get_physical().max(1);
@@ -190,14 +311,7 @@ fn measure() -> Option<f32> {
             best = secs;
         }
     }
-    if !best.is_finite() || best <= 0.0 {
-        return None;
-    }
-    let gbps = total_bytes / best / 1e9;
-    // A figure outside anything real means the measurement was disturbed, not
-    // that the machine is extraordinary. Report nothing rather than something
-    // the swarm would route on.
-    (gbps.is_finite() && (1.0..=2000.0).contains(&gbps)).then_some(gbps as f32)
+    plausible_gbps(total_bytes, best)
 }
 
 #[cfg(test)]
@@ -216,6 +330,26 @@ mod tests {
             (1.0..=2000.0).contains(&gbps),
             "implausible bandwidth {gbps} GB/s"
         );
+    }
+
+    /// Both probes read this machine within a range a real one occupies: the
+    /// decode kernel's (the figure a node states) and the sum it replaced (the
+    /// A/B, `SWARMLLM_BANDWIDTH_PROBE=stream`). A kernel optimised away would
+    /// read past the range and be refused.
+    #[test]
+    fn the_kernel_probe_and_the_sum_both_read_this_machine() {
+        for (name, probe) in [
+            ("decode kernel", measure_by_decoding as fn() -> Option<f32>),
+            ("scalar sum", measure_by_streaming),
+        ] {
+            let Some(gbps) = probe() else {
+                continue; // allocation refused; nothing to assert
+            };
+            assert!(
+                (1.0..=2000.0).contains(&gbps),
+                "the {name} probe read an implausible {gbps} GB/s"
+            );
+        }
     }
 
     /// Cached: the second call must not re-run a 256 MB benchmark, which would

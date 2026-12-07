@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #563**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #564**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -2565,10 +2565,11 @@ through this node — not in the plan, found when the flat-bound unknown pair st
 `near_chain::tests` on the 12-02/12-06 planner figures. A/B `SWARMLLM_NEAR_VS_FAR=0`.
 **Residual**: (1) the field verdicts on this laptop + its home server (the `DIAG: nearby machines' processors were
 weighed` line) — read from a build of main run as the live node (`main_live.sh`) the day it lands, and again after the
-release that carries it (releases go out about twice a day, so the check fits one cycle, not 48 h); (2) K3 — read from
-the field 12-07 (#493: no single processor constant fits Proxmox, the Mac and this laptop; #561: the Mac's ~22 ms a
-visit; the LAN hop's held fixed cost ~0-2 ms on Proxmox), so the source fix (#493's kernel-timed probe) comes before
-the margin moves 2× → 4/3; (3) the admin route preview of the verdict (no placement preview endpoint exists; the log line is the
+release that carries it (releases go out about twice a day, so the check fits one cycle, not 48 h); (2) K3 — the
+processor half's source is fixed (#493, closed 12-07: card nodes re-measure, the probe times the decode kernel, the
+Ryzen and the i5 now stated 0.94 and 0.91 of what they decode); re-read `examples/hop_speeds_vs_stated.py` after the
+release carries it, then move the margin 2× → 4/3; the Mac's ~22 ms a visit is #561, a card's stated speed
+#563; (3) the admin route preview of the verdict (no placement preview endpoint exists; the log line is the
 answer until one does); (4) phases 3-7 of the plan.
 **Prior art**: Petals' client routes a request by a shortest path over each server's measured latency and throughput
 (`petals/client/routing/sequence_manager.py`), and Helix (ASPLOS 2025) places layers over GPUs and links by max-flow — one
@@ -2630,6 +2631,24 @@ peer's split already does (`load_ahead_for_a_peer`) and llama.cpp places every l
 (`llama_model::load_tensors`) — but grown before the first range reports the head it keeps for its guesses, the tail
 would be charged the head twice (`range_growth_mb`'s lend reads `CardBeside`), so the order needs that report first;
 if it was never there, the plan's card room is what to fix.
+#### #563 — A card's stated speed is off by model and machine, 0.33-2.34 of what it holds a step
+
+`P3` · routing · **OPEN** — 2026-12-07 · history: #493 (closed 12-07: the processor half; the card's 0.55 stood on 11-24
+against a 7B) · related: #561, #560 K3
+
+A card states `est_tokens_per_sec_7b` from its name's bandwidth × 0.55, calibrated on a 7B decode here, and every
+planner prices its layers by that through `stated_layer_ms`. The coordinator's hop reports against that price
+(`examples/hop_speeds_vs_stated.py` over this node's log, steps ≥ 30, 11-18 → 11-22): **AU's RTX 3060** (`aa3d1e66`)
+held/stated 0.92-0.93 on Llama 3.3 70B (51 layers), 1.09 on Gemma 4 31B, 0.59-1.52 on Qwen3.8-27B, **1.47-2.34 on
+Qwen3.6-35B-A3B** (a mixture of experts, slower than priced); **`5bfbd36e`'s card 0.33-0.37** on Qwen3.8-27B (three
+times faster than priced). So neither a constant nor one direction: the 7B calibration carries a step's fixed
+submissions spread over 28 small layers, a mixture of experts is priced by active bytes (`layer_work_from_bytes`)
+whose card cost differs, and a card's name says nothing about its clocks or what else it runs.
+Next: price a card peer by its MEASURED per-layer step where hop reports exist (`decode_us_per_layer`, the
+`OwnDecodeSpeed` each node already publishes, read by the router but not by placement — #560 phase 3), the stated
+figure only where nothing is measured; re-read the table after a release carrying #493's processor fix, to see the
+two halves on one footing.
+
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
 
@@ -2742,69 +2761,6 @@ same build check `shard_holders` applies (`expected_build_tag`), withdrawn when 
 disconnects — or have the newcomer's catch-up carry the holdings point to point, as manifests
 are. Either way a capability is a peer's claim, so it may add a holder for planning and never
 remove one. Measure the newcomer's first-plan delay before and after.
-
-#### #493 — A processor advertises 0.75 of its memory bandwidth and decodes at ~1.0 of it; the card's 0.55 was right
-
-`P3` · routing · **OPEN** (narrowed 2026-11-24) · history: #225 (§ Closed: the constant was 0.35, raised to 0.55 on 2026-10-06)
-
-Every node gossips `NodeCapability.est_tokens_per_sec_7b` from `vram::estimate_tokens_per_sec_7b`: bandwidth (the
-card-name table, 448 GB/s for this RTX 3070 Laptop; a processor's own probe, `mem_bandwidth::measured_gbps`) ÷
-`MODEL_SIZE_7B_Q4_GB` (4.4) × an efficiency, **0.55 for a card, 0.75 for a processor**. The planner prices a peer it
-has never measured from that figure (`scheduler/mod.rs`, `1000 / tokens_per_sec_7b / parallax::BASELINE_LAYER_COUNT`),
-and `coverage::near_chain`'s `Devices::of` prices a machine's card against ITS OWN processor from
-`est_tokens_per_sec_7b` and `processor_tokens_per_sec_7b`.
-**The card half is closed: 0.55 stands (2026-11-24, 16:51-17:00Z).** The harness in the function's doc comment
-(`prefill_bench`, `--features cuda` release build of main, live node stopped, card 731 MiB idle, the graph module's
-"one CUDA graph" line seen) reads Qwen2.5-Coder-7B Q4_K_M at **58.88 / 58.63 tok/s** (two sittings, best of three,
-~912 KV), 57.7 at a 128-token decode, **55.1 at ~1,864 KV** — 0.54-0.585 of 448 ÷ 4.4. The 11-22 "74-77 tok/s, 0.73-0.76"
-came from the release check's speed step: a node's reply to a summary, where prompt lookup (`ngram_lookup`) copies the
-document's phrases several tokens a forward (14.0-14.2 ms a token against the harness's 18.1 at the same depth; gotcha
-#1137 measured written-new at 54-57, llama.cpp 61). That rate is real for a reply but is not a forward's cost, which is
-what the figure prices. The doc comment now says never to calibrate from a reply's tok/s.
-**The processor half is what remains.** In the same sitting Llama-3.2-3B Q4_K_M (2.343 GB a token) decoded on this
-Ryzen 7 5800H at **17.17 / 16.70 tok/s** = 39-40 GB/s, against the node's own probe at 37.7-39.1 GB/s (its code run
-standalone, 8 threads; 31.5 at 16) — **~1.0-1.07 of the probe**, where the constant says 0.75 (2026-09-01's table had
-0.82-0.90 on two machines; processor decode got faster since). So an unmeasured processor is priced ~1.35x slow
-against an unmeasured card, and a machine's own processor ~1.35x slow against its card in `Devices::of`.
-**Not changed tonight, deliberately**: raising it moves near chains toward processors and which parts every machine
-fetches, against the user's card-first preference (`feedback_cards_across_nodes.md`), on one machine's figure, hours
-before a cut. Next: the same harness on a second processor (the Proxmox node, the Mac mini's figure), then set the
-processor constant just under the lower of them; read `near_chain`'s tests that pin `est_tokens_per_sec_7b = 56.0`
-against `processor_tokens_per_sec_7b` (`a_complete_chain_moves_onto_cards_that_can_carry_it` at 6.3/20,
-`a_machine_that_runs_a_model_whole_only_beside_its_processor_still_joins_a_chain_of_cards` at 0.25/20) for a verdict
-that flips; update `the_efficiencies_reproduce_the_measurements_they_were_taken_from`.
-**The second and third processors, from the field (2026-12-07, #560 K3)**: the coordinator's hop reports
-(`DIAG: a chain hop said how long it held this node's steps`, one-position decode steps, ≥ 96 a reply) against the
-speeds the planner priced the same peer and model at (`the machines a chain is planned over`), joined by
-`examples/hop_speeds_vs_stated.py`: **Proxmox** (i5-10500T, states 4.58 tok/s = a 26.9 GB/s probe × 0.75)
-held 3 layers of Qwen3.8-27B 35 ms over 107-159 steps, 4 layers of the 70B 101 ms — 0.97-1.06 of its stated price,
-so 0.75 is right THERE (its decode streams ~21 GB/s, 0.78 of its probe); **the Mac** (`99aafc41`, states 10.49 =
-61.5 GB/s) fits ~22-25 ms a step fixed plus a per-layer slope 1.0-1.4× its stated (#561); **this laptop** states
-~4.6 (its processor's priced layers back out a ~27 GB/s live probe) and decodes the 7B at 8.0 tok/s at 4 threads
-(11-30 rig) — 1.7× faster than stated, so the two LAN processors are priced EQUAL where one is 1.7× the other.
-**Most of the laptop's 1.7× was a stale reading, fixed (2026-12-07)**: the health monitor's idle re-measure returned
-for any computer with a card, so a card node's PROCESSOR figure (`processor_tokens_per_sec_7b`, stated beside the card)
-kept the boot reading taken while its card's worker loaded — ~27 GB/s here, where the same probe reads **37.5 GB/s**
-on the idle machine (best of 5, live node stopped, `~/swarmllm-gate/lan/probe_cal_1207_0614`). A card node now
-re-measures too (`a_computer_with_a_card_re_measures_the_processor_it_states`). That leaves the laptop stating 6.4
-against **8.02 tok/s** measured in the same sitting (Qwen2.5-Coder-7B Q4_K_M, `prefill_bench`, 4 threads; 7.48 at 8):
-decode/probe 0.94 here against 0.78 on Proxmox — 1.25× slow, at K3's stop line. **The kernel-timed probe is built and
-PARKED** on local branch `kernel-probe` (`mem_bandwidth::measure_by_decoding`: Q4_K × Q8_K `vec_dot` over 256 MB at
-each decode width, A/B `SWARMLLM_BANDWIDTH_PROBE=stream`, `examples/decode_probe.rs`): it reads **41.5 GB/s** here
-(×0.75 → 7.07, 0.88 of measured). It ships only if Proxmox's kernel reading brings that machine to the same ratio — a
-uniform +10% the constant absorbs changes nothing. Next: cross-build `decode_probe` from that branch for Proxmox
-(`env_proxmox_crossbuild.md`), run it with its node stopped, compare with its ~21 GB/s decode. Prior art for the
-probe: prima.cpp's device profiler times each quantization's kernel, Petals' `throughput.py` a real block. #560's phase 1 removed the
-reason above for not raising it: cards now decide what is kept whatever processors are priced at
-(`near_chain::near_processors_weighed`).
-Prior art: llamaperf.com's speed calculator is this same formula (bandwidth ÷ active bytes per token × efficiency);
-calibrated against llama.cpp's own scoreboards it reads 0.74-0.79 — token generation from an EMPTY cache, so above our
-~912-KV figure, and llama.cpp itself writes our shape at ~61 tok/s here (0.60), https://llamaperf.com/blog/how-accurate-is-the-llm-speed-calculator
-(read 2026-11-22; self-reported results, licence unstated — never bundle it).
-**The name table, 2026-11-22**: it had no laptop rows, no RTX 50 series and no 4050, so the swarm's RTX 5080 Laptop
-(896 GB/s) and RTX 4050 Laptop (192) both advertised the 300 GB/s default; a laptop part now reads its own row before
-its desktop namesake's (`a_laptop_card_reads_its_own_bandwidth`). A mixture of experts is priced by its ACTIVE bytes
-(`layer_work_from_bytes`) — check that path's error against a measured MoE before trusting it.
 
 ### Network and transport
 
@@ -10598,6 +10554,23 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-07** (#493)
+- #493 — `P3` — **A processor's stated speed came from a loop no decode runs, and a card node never refreshed it —
+  CLOSED: built, measured on two machines.** Every node states its processor's speed in 7B tokens a second from a
+  bandwidth probe × an efficiency; the card half (0.55) was re-measured and stood on 11-24. The processor half was off
+  two ways. (1) The health monitor's idle re-measure skipped any computer with a card, so a card node's processor figure
+  kept its boot reading, taken while the card's model loaded: this laptop stated 4.6 tok/s (a ~27 GB/s reading; 37.5
+  idle) and decodes 8.0 — fixed in 841c67139 (`a_computer_with_a_card_re_measures_the_processor_it_states`). (2) The
+  probe summed a buffer, which ranks a machine whose cores run out before its memory above what it decodes: best of 5,
+  each node stopped, the Ryzen 7 5800H read 37.5 GB/s and decodes 35.3 (0.94), the i5-10500T read 31.6 and decodes
+  ~19.5-21.4 from its hop reports (0.62-0.68). The probe now times the machine's own Q4_K × Q8_K `vec_dot` over the
+  same 256 MB at each decode width (`mem_bandwidth::measure_by_decoding`): 41.5 and 23.8 GB/s, decode 0.85 and 0.82-0.90
+  of it, and the processor efficiency is 0.80, under both (`the_efficiencies_reproduce_the_measurements_they_were_taken_from`
+  pins both machines). A/B `SWARMLLM_BANDWIDTH_PROBE=stream`; `examples/decode_probe.rs` prints both probes on a
+  machine. Prior art: Petals times a real block (`throughput.py`), prima.cpp profiles each device's computation and
+  memory (arXiv 2504.08791); llamaperf.com's calculator is the bandwidth × efficiency formula itself. Not measured:
+  the Mac's NEON kernel (it re-measures with the release) and its ~22-25 ms per visit (#561).
 
 **Closed 2026-12-06** (#556)
 - #556 — `P3` — **The browser was sent to `localhost` while the dashboard listened on IPv4 only — CLOSED: built,

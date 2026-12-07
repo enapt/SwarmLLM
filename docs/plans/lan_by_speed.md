@@ -241,8 +241,10 @@ scored against llama.cpp, and asserts the mechanism (the `DIAG:` verdict line) a
   - **The laptop's 1.7× was mostly a stale figure (12-07, idle, live node stopped)**: a card node never re-measured
     its processor, so it kept the ~27 GB/s boot reading against 37.5 on the idle machine — fixed (card nodes
     re-measure). What remains is 1.25× (states 6.4, decodes 8.02): decode/probe 0.94 here, 0.78 on Proxmox. The
-    kernel-timed probe (41.5 GB/s here, 0.88 of measured) is parked on branch `kernel-probe` until Proxmox's
-    reading shows it narrows the spread (FUTURE_WORK #493).
+    kernel-timed probe narrows it: Proxmox reads 23.8 GB/s (the sum 31.6) against ~19.5-21.4 decoded, so the
+    decode is 0.85 (here) and 0.82-0.90 (there) of the kernel figure; shipped with the processor efficiency at
+    0.80, both machines now stated ~0.91-0.94 of what they decode (FUTURE_WORK #493, closed). Cards stay off by
+    model and machine, 0.33-2.34 (#563).
 - **K8** (only if needed) — `placement_sim.py` with dense neighbourhoods, a laptop asleep 16 h a day, and a computer up
   3 h every 3 days.
 
