@@ -192,7 +192,7 @@ gets all-card chains at ~1 ms a hop. That growth is what the measured near hop (
 
 | # | Ships | Measures | Stop line |
 |---|---|---|---|
-| 1 | §§ 3.2-3.6 in `compute_near_chain` / `plan_over`, as listed below the table. No wire change; routing untouched. | K1 (§ 8), then 48 h of field verdicts | a nearby processor fetch where card copies meet the target, or a flap inside the hold |
+| 1 | §§ 3.2-3.6 in `compute_near_chain` / `plan_over`, as listed below the table. No wire change; routing untouched. | K1 (§ 8), then the field verdicts: a build of main as the live node the day it lands, then one release cycle (~12 h) | a nearby processor fetch where card copies meet the target, or a flap inside the hold |
 | 2 | rigs only | K3 + K2 | a stated speed > 25% off: fix its source first |
 | 3 | yield priors per route shape from K2, replaced by measured yields where they exist; a prompt term at a stated length; then the cross-route comparison on non-shared cost | a day of verdicts against routed measured speed | a choice contradicted > 2× by routed measured speed |
 | 4 | the TP kill bench (§ 5) | the bench's own figures | ceiling < 15% at 4K, or slices do not fit: TP closes |
@@ -230,6 +230,14 @@ scored against llama.cpp, and asserts the mechanism (the `DIAG:` verdict line) a
 - **K3** — per-layer processor times for a 14B and a 27B on both computers, at the production thread count and at
   512 and 4K depth; the feed-forward share by time; the LAN visit cost from forced splits of 4/8/16 layers, reported
   as `fixed − latency_ms` with its ±1 ms resolution.
+  - **First reading, from the field (12-07)** — no rig: the coordinator's hop reports against the planner's priced
+    speeds (`examples/hop_speeds_vs_stated.py`). Proxmox's processor holds its stated speed (0.97-1.06 on the 27B and
+    70B); the LAN hop's held fixed cost is ~0-2 ms there. This laptop's processor states ~4.6 tok/s (7B) and decodes
+    8.0, so the two LAN processors are priced equal where one is 1.7× the other; the Mac carries ~22-25 ms a visit
+    (FUTURE_WORK #561); cards state 1.7-3× slow on large layers (a step's fixed submissions are spread over a 7B's
+    small layers, #493's card half). **The stop line holds: no single processor constant fits** — the source fix is
+    a probe that times the decode kernel (#493), checked on this laptop and Proxmox, before phase 3 or the 4/3 margin.
+    Still to measure by rig: 512 vs 4K depth, the feed-forward share, the coordinator's own side of a visit.
 - **K8** (only if needed) — `placement_sim.py` with dense neighbourhoods, a laptop asleep 16 h a day, and a computer up
   3 h every 3 days.
 

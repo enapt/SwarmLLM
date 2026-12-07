@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #561**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #562**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -2563,14 +2563,35 @@ lease; near hops at half the pair's measured round trip (`pair_min_rtt_ms`; an u
 through this node — not in the plan, found when the flat-bound unknown pair stopped a complete chain moving onto cards)
 + 5 ms; one info `DIAG:` line per verdict. Guards (each red with its mechanism off): the K1 tests in
 `near_chain::tests` on the 12-02/12-06 planner figures. A/B `SWARMLLM_NEAR_VS_FAR=0`.
-**Residual**: (1) 48 h of field verdicts on this laptop + its home server once a release carries it (the `DIAG: nearby
-machines' processors were weighed` line); (2) K3 — the LAN visit cost and stated vs measured processor speeds — then the
-margin 2× → 4/3; (3) the admin route preview of the verdict (no placement preview endpoint exists; the log line is the
+**Residual**: (1) the field verdicts on this laptop + its home server (the `DIAG: nearby machines' processors were
+weighed` line) — read from a build of main run as the live node (`main_live.sh`) the day it lands, and again after the
+release that carries it (releases go out about twice a day, so the check fits one cycle, not 48 h); (2) K3 — read from
+the field 12-07 (#493: no single processor constant fits Proxmox, the Mac and this laptop; #561: the Mac's ~22 ms a
+visit; the LAN hop's held fixed cost ~0-2 ms on Proxmox), so the source fix (#493's kernel-timed probe) comes before
+the margin moves 2× → 4/3; (3) the admin route preview of the verdict (no placement preview endpoint exists; the log line is the
 answer until one does); (4) phases 3-7 of the plan.
 **Prior art**: Petals' client routes a request by a shortest path over each server's measured latency and throughput
 (`petals/client/routing/sequence_manager.py`), and Helix (ASPLOS 2025) places layers over GPUs and links by max-flow — one
 cost model in both, no fixed near tier; exo partitions a home LAN's devices by memory alone, with no speed to weigh.
 distributed-llama's tensor parallelism pays only under ~1 ms links (#558's notes).
+
+#### #561 — The Mac holds every chain step ~22-25 ms beyond its layers; nothing prices a peer's fixed cost a visit
+
+`P2` · routing · **OPEN** — 2026-12-07 · seen: this node's hop reports (#560 K3)
+
+The coordinator's hop reports fit **held = fixed + slope × layers** per peer and model (one-position decode steps,
+`DIAG: a chain hop said how long it held this node's steps`, this laptop's `node.log` 11-18 → 12-05): the Mac
+`99aafc41` held 2 layers of Llama-3.3-70B 44 ms and 3 layers 54-64 (159 steps each), 7 layers of Qwen3.6-35B-A3B
+34 ms and 11 layers 39-41 — **~22-25 ms fixed on every model**; Proxmox (2-4 layers of the 27B: 26/35/51 ms) ~0-2 ms;
+AU's card (24 and 37 layers: 19/29 ms) ~0.5 ms. Held runs from the forward's arrival to its hand-on (`hop_timings.rs`),
+so the link is NOT in it: ~22 ms is spent on the Mac itself each step. A far chain's price has no per-visit term
+(`Hops::Ring`, #318) and the router's per-peer fit (`observed_fixed_ms_per_visit`) exists only where this node timed
+the peer's decode itself, so a chain through the Mac is priced ~22 ms a token cheap per visit.
+Cause UNDETERMINED. Hypotheses, to test in this order: macOS App Nap / timer coalescing of a background process
+(a wake on the forward's arrival delayed by the scheduler), the worker hop's IPC on macOS, a per-step fixed kernel
+cost of the NEON path at one position. Next: read the Mac's own `DIAG: told the coordinator how long this hop held`
+against its worker's `OwnDecodeSpeed` (in its log, if its owner sends one), then price a peer's reported fixed cost a
+visit from the hop reports (`HoldSteps` fit over two widths) in both routers and `near_chain`.
 
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
@@ -2715,6 +2736,21 @@ processor constant just under the lower of them; read `near_chain`'s tests that 
 against `processor_tokens_per_sec_7b` (`a_complete_chain_moves_onto_cards_that_can_carry_it` at 6.3/20,
 `a_machine_that_runs_a_model_whole_only_beside_its_processor_still_joins_a_chain_of_cards` at 0.25/20) for a verdict
 that flips; update `the_efficiencies_reproduce_the_measurements_they_were_taken_from`.
+**The second and third processors, from the field (2026-12-07, #560 K3)**: the coordinator's hop reports
+(`DIAG: a chain hop said how long it held this node's steps`, one-position decode steps, ≥ 96 a reply) against the
+speeds the planner priced the same peer and model at (`the machines a chain is planned over`), joined by
+`examples/hop_speeds_vs_stated.py`: **Proxmox** (i5-10500T, states 4.58 tok/s = a 26.9 GB/s probe × 0.75)
+held 3 layers of Qwen3.8-27B 35 ms over 107-159 steps, 4 layers of the 70B 101 ms — 0.97-1.06 of its stated price,
+so 0.75 is right THERE (its decode streams ~21 GB/s, 0.78 of its probe); **the Mac** (`99aafc41`, states 10.49 =
+61.5 GB/s) fits ~22-25 ms a step fixed plus a per-layer slope 1.0-1.4× its stated (#561); **this laptop** states
+~4.6 (its processor's priced layers back out a ~27 GB/s live probe) and decodes the 7B at 8.0 tok/s at 4 threads
+(11-30 rig) — 1.7× faster than stated, so the two LAN processors are priced EQUAL where one is 1.7× the other.
+**No constant fits all three**: "just under the lower of them" leaves the laptop 1.7× slow. Next: time the decode
+KERNEL itself (Q4_K × Q8_K `vec_dot` over the probe's 256 MB at the decode width) instead of a scalar sum ×
+0.75 — prima.cpp's device profiler times each quantization's kernel, Petals' `throughput.py` a real block — checked
+on this laptop AND Proxmox (cross-built, `env_proxmox_crossbuild.md`) before it ships. #560's phase 1 removed the
+reason above for not raising it: cards now decide what is kept whatever processors are priced at
+(`near_chain::near_processors_weighed`).
 Prior art: llamaperf.com's speed calculator is this same formula (bandwidth ÷ active bytes per token × efficiency);
 calibrated against llama.cpp's own scoreboards it reads 0.74-0.79 — token generation from an EMPTY cache, so above our
 ~912-KV figure, and llama.cpp itself writes our shape at ~61 tok/s here (0.60), https://llamaperf.com/blog/how-accurate-is-the-llm-speed-calculator
