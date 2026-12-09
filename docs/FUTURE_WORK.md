@@ -6894,7 +6894,7 @@ pace, a ring priced by its cycle, the drafter beside the tail. **Prior art:** Sp
 model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_llama.cpp's fused experts are the
 processor kernel reference (#559).
 
-#### #559 — A processor reads prompts ~35 % slower than ik_llama.cpp, and decodes a mixture-of-experts model ~15 % slower
+#### #559 — A processor decodes a mixture-of-experts model ~5-7 % slower than ik_llama.cpp, and reads a Q8_0 prompt ~25 % slower (was: prompts ~35 %, MoE decode ~15 %)
 `P2` · perf-local · **Q4_K and Q6_K SHIPPED in v0.3.334 (2026-12-07); Q2_K, Q3_K, Q8_0 and Q5_K BUILT 2026-12-09; the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor weight repacked"
 
 **Built (Q4_K, AVX2 + NEON):** `quantized/repack.rs`, as designed below. A 512-token prompt on the processor reads
@@ -6931,6 +6931,14 @@ counter; the loader's `RepackKinds` reads `no-<token>` for every listed kind; on
 (`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
+**Where it stands, 2026-12-09 night** (`~/swarmllm-gate/n1209b/caller_ab.out`, ABBA, min of 3, 4 threads, live node
+stopped): Qwen3-30B-A3B Q2_K decodes at 40.6-41.2 ms a token at ~88 positions (ik_llama.cpp 38.6, 12-06) — the 12-09
+Q2_K/Q3_K repack closed most of the 15 %; its prompt reads 79-85 tok/s at 64 tokens, 71 at 512 (ik 61.6-63.8). Where
+the token goes (`SWARMLLM_PROFILE`, 42.4 ms with the profiler's syncs): expert products 20.9 ms for 656 MB, output head
+6.1 for 255 MB, Q|K|V 5.45 for 177 MB, output projection 5.0 for 173 MB, the F32 router 50 MB, attention 1.05, norms and
+rope ~1.3 — 1.31 GB a token, ~31-33 ms at this box's 40-42 GB/s, so ~85 % of the bus in the bandwidth phases plus
+~3.7 ms in phases that leave it idle. `prefill_bench` driving its forward from outside the pool cost nothing at 4
+threads (same A/B), so earlier bench figures stand.
 
 
 Six of the swarm's eight computers run on their processor only, and every prompt they read pays this. Ryzen 7

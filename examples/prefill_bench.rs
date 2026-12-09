@@ -133,6 +133,26 @@ fn load(model_dir: &Path) -> anyhow::Result<SplitModel> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // A node's forward runs INSIDE a pool (`cpu_pools::in_phase_pool`'s
+    // `install`), so each kernel's parallel pass is started by one of the
+    // pool's own threads, which then works on it too. Called from this main
+    // thread instead, every pass is handed to the pool and the caller sleeps
+    // until it is done — a cost per pass a node never pays, and a decode step
+    // makes several a layer. `SWARM_BENCH_CALLER=outside` keeps that old shape.
+    // At 4 threads it made no difference (2026-12-09, ABBA, min of 3: Qwen3-30B-A3B
+    // Q2_K 40.6-41.2 inside vs 40.9-41.1 ms a token outside, Qwen2.5-Coder-7B
+    // 109.8-110.2 vs 110.1-111.6) — the vendored pool spins before it sleeps —
+    // so figures measured before stand; a wider pool may differ (`attn_bench`).
+    if std::env::var("SWARM_BENCH_CALLER").as_deref() == Ok("outside") {
+        return run_bench();
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(rayon::current_num_threads())
+        .build()?
+        .install(run_bench)
+}
+
+fn run_bench() -> anyhow::Result<()> {
     // `RUST_LOG=info` shows what the library reports (the graph module's captures).
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -257,10 +277,15 @@ fn main() -> anyhow::Result<()> {
         );
     }
     println!(
-        "loaded {} layers in {:.1}s, threads={}, repacked weights={}\n",
+        "loaded {} layers in {:.1}s, threads={} ({}), repacked weights={}\n",
         model.total_layers,
         t.elapsed().as_secs_f64(),
         rayon::current_num_threads(),
+        if rayon::current_thread_index().is_some() {
+            "forward inside a pool, as a node runs it"
+        } else {
+            "forward from outside the pool"
+        },
         candle_core::quantized::repack::repacked_summary()
     );
     // A node's idle worker records every step shape on the card before a reply
