@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #566**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #567**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -10473,6 +10473,23 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-09** (#566)
+- #566 — `P1` — **A computer asked to LEAD a split for another computer refused it under its own owner's "Start and
+  finish on this computer" — CLOSED: built, tested.** Found by a `swarm_route` probe of a chain inside Europe from
+  Thailand (2026-12-09, Qwen2.5-14B, Australia and the LAN excluded): the plan was Italy's Mac mini `99aafc41` [0,32) →
+  Belgium's card `bf7b3263` [32,48), the hand-off to the Mac to lead failed in 0.6 s with "Start and finish on this
+  computer is on for qwen2.5-14b-instruct-q4-k-m, but this computer does not hold the parts it finishes on", and
+  the requester coordinated the chain itself across ~450 ms rounds: 0.86 tok/s cold, 1.65 warm. The setting is the
+  Mac owner's choice about THEIR prompts; the requester had already applied its own (a requester with it on never
+  hands a split away, `request_may_be_led_by_its_head`). Now `SharedState::encrypted_pipeline_for_request` answers
+  false for a request this node leads for another computer (`RoutePlanOverride::lead_here`, set only by
+  `handle_delegated_split`); the owner's own requests, routed or not, keep it. Test
+  `a_split_led_for_another_computer_is_not_held_to_this_owners_privacy` (red with the exception removed). Reaches
+  the field when the head runs the release carrying it. Same probe, gpt-oss-20B Q4_K_M: the plan was the same pair
+  and the Mac refused its share for memory (7.1 GB of weights). Europe's holdings that day: the 14B whole on
+  `9594e1ff`; Qwen3-30B-A3B Q4_K_M whole on `7c10ea04`; Llama 3.3 70B covered by the Mac + the BE card; the 27B
+  (26/32) and the 35B-A3B (19/41) not covered inside Europe.
 
 **Closed 2026-12-08** (#538)
 - #538 — `P3` — **Linux had no download-and-double-click file — CLOSED: shipped in v0.3.333; its field check passed

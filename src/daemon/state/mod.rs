@@ -3142,12 +3142,24 @@ impl SharedState {
     /// `encrypted_pipeline = true`, still applies and still refuses a route that
     /// cannot satisfy it; only the AUTOMATIC default steps aside, because the
     /// fact it rests on is precisely the fact the caller asked us to set aside.
+    ///
+    /// **A split this node LEADS for another computer (`lead_here`) is never
+    /// held to it.** The prompt is that computer's, and "Start and finish on
+    /// this computer" is a choice about the OWNER's prompts, applied where they
+    /// asked: a requester with it on never hands a split away
+    /// (`remote_generate::request_may_be_led_by_its_head` asks it first). Held
+    /// to this node's setting, a head that did not hold the model's last layer
+    /// refused every split it was asked to lead, and the requester drove the
+    /// chain from across the world instead: Italy's Mac mini → Belgium's card,
+    /// coordinated from Thailand at 1.65 tokens a second (2026-12-09). Only
+    /// `handle_delegated_split` sets `lead_here`; no client can ask for it.
     pub fn encrypted_pipeline_for_request(
         &self,
         model_id: &crate::types::ModelId,
         request_id: uuid::Uuid,
     ) -> bool {
         match self.route_plan_override(request_id) {
+            Some(o) if o.lead_here => false,
             Some(o) => self.encrypted_pipeline_resolved(model_id, Some(&o)),
             None => self.encrypted_pipeline_for(model_id),
         }
@@ -7368,6 +7380,38 @@ mod encrypted_pipeline_precedence_tests {
             !state.prompt_privacy_once_both_ends_here(&model),
             "an explicit off wins over the automatic rule"
         );
+    }
+
+    /// A split this node leads for another computer carries that computer's
+    /// prompt: this owner's "Start and finish on this computer" never holds
+    /// it, while the owner's own requests — routed or not — still are. Italy's
+    /// Mac mini refused every split it was asked to lead (2026-12-09).
+    #[test]
+    fn a_split_led_for_another_computer_is_not_held_to_this_owners_privacy() {
+        use crate::inference::route_override::RoutePlanOverride;
+        let state = test_state();
+        let model = crate::types::ModelId("m".into());
+        let mut live = (**state.cfg()).clone();
+        live.inference.encrypted_pipeline = true;
+        state.apply_live_config(live);
+
+        let owners = uuid::Uuid::new_v4();
+        assert!(state.encrypted_pipeline_for_request(&model, owners));
+        let routed = uuid::Uuid::new_v4();
+        state.note_route_plan_override(
+            routed,
+            RoutePlanOverride {
+                exclude_node_prefixes: vec!["abcd".into()],
+                ..RoutePlanOverride::default()
+            },
+        );
+        assert!(
+            state.encrypted_pipeline_for_request(&model, routed),
+            "the owner's own request under a swarm_route keeps the owner's choice"
+        );
+        let led = uuid::Uuid::new_v4();
+        state.note_route_plan_override(led, RoutePlanOverride::lead_here());
+        assert!(!state.encrypted_pipeline_for_request(&model, led));
     }
 
     /// Both global switches live in config.toml, which a reload applies while
