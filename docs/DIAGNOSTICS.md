@@ -2452,6 +2452,8 @@ comma-separated) leave that kind plain; the bench's and `test-split`'s load line
 Q2_K, Q3_K, Q8_0 and Q5_K in brackets. `SWARMLLM_REPACK_ROLLED=0` lets LLVM unroll a one-row repacked
 Q4_K product's loop over a block's groups, as every other width and kind is (kept a loop it decodes 2-4% faster,
 #559); `SWARMLLM_REPACK_PAIRS=0` gives a many-row Q8_0 product one group a pass instead of two (the same bits).
+`SWARMLLM_FFN_SHARES=copy` copies a dense SiLU layer's gate and up out of their joined product before the activation
+reads them, as before 2026-12-10 (the same bits; in place is 2.5-3.5% faster on a 512-token prompt).
 **A kernel whose cost per row changes with the row count or the
 inlining site** is a dependency, not arithmetic: time it alone (`qmatmul_bench
 --kernel-only`) and read its loop compiled on its own (gotcha #920).

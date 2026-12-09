@@ -398,6 +398,29 @@ impl QMatMul {
     /// or through candle's own ops; never hand one to an op that needs a
     /// contiguous input without `.contiguous()`.
     pub(crate) fn forward_shared(xs: &Tensor, ws: &[&Self]) -> CandleResult<Vec<Tensor>> {
+        Self::forward_shared_as(xs, ws, false)
+    }
+
+    /// [`Self::forward_shared`] whose fused weight's shares stay VIEWS of its
+    /// one product on the processor too — for a caller whose every reader
+    /// takes rows at a stride: `fast_math::silu_mul` (where
+    /// `fast_math::processor_rows_in_place` holds) or candle's own ops. A
+    /// 512-token prompt's gate|up product is 37 MB on a 1.5B (512 × 17,920
+    /// floats) that copying the two shares out read and wrote again, once a
+    /// layer, as llama.cpp never does (`ggml_swiglu_split` reads the fused
+    /// product's halves by their row stride). A/B `SWARMLLM_FFN_SHARES=copy`.
+    pub(crate) fn forward_shared_rows(xs: &Tensor, ws: &[&Self]) -> CandleResult<Vec<Tensor>> {
+        static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let copy =
+            *COPY.get_or_init(|| std::env::var("SWARMLLM_FFN_SHARES").as_deref() == Ok("copy"));
+        Self::forward_shared_as(xs, ws, !copy)
+    }
+
+    fn forward_shared_as(
+        xs: &Tensor,
+        ws: &[&Self],
+        views_on_processor: bool,
+    ) -> CandleResult<Vec<Tensor>> {
         let given = ws
             .iter()
             .map(|w| w.prompt_card.as_ref())
@@ -409,16 +432,22 @@ impl QMatMul {
             }
         }
         match Self::brought_to_the_processor(xs, ws)? {
-            Some(down) => Self::forward_shared_here(&down, ws)?
+            // Going back to the card: `to_device` of a view copies its whole
+            // storage, so these leave contiguous.
+            Some(down) => Self::forward_shared_here(&down, ws, false)?
                 .into_iter()
                 .map(|t| t.to_device(xs.device()))
                 .collect(),
-            None => Self::forward_shared_here(xs, ws),
+            None => Self::forward_shared_here(xs, ws, views_on_processor),
         }
     }
 
     /// [`Self::forward_shared`] on the device that holds the weights.
-    fn forward_shared_here(xs: &Tensor, ws: &[&Self]) -> CandleResult<Vec<Tensor>> {
+    fn forward_shared_here(
+        xs: &Tensor,
+        ws: &[&Self],
+        views_on_processor: bool,
+    ) -> CandleResult<Vec<Tensor>> {
         if ws.len() > 1 && share_projection_work() {
             // All slices of the SAME fused weight: compute it once.
             if let QMatMulInner::FusedSlice { fused: first, .. } = &ws[0].inner {
@@ -435,13 +464,20 @@ impl QMatMul {
                     // (`ucopy_f32`, 3.5 a layer on a 7B prompt) is saved, as
                     // llama.cpp's `ggml_view_*` of a fused product is read in
                     // place. A one-row share is contiguous either way.
-                    let in_place = full.device().is_cuda();
+                    // On the processor a share narrower than a `silu_mul` chunk
+                    // leaves contiguous: read in place it would be chunked
+                    // differently (`fast_math::processor_rows_in_place`).
+                    let in_place = |len: usize| {
+                        full.device().is_cuda()
+                            || (views_on_processor
+                                && len >= crate::inference::fast_math::SILU_MUL_CHUNK)
+                    };
                     return ws
                         .iter()
                         .map(|w| match &w.inner {
                             QMatMulInner::FusedSlice { offset, len, .. } => {
                                 let share = full.narrow(candle_core::D::Minus1, *offset, *len)?;
-                                if in_place {
+                                if in_place(*len) {
                                     Ok(share)
                                 } else {
                                     share.contiguous()
@@ -484,7 +520,7 @@ impl QMatMul {
         let refs: Vec<&Self> = copies.iter().collect();
         // A share of one product is copied out first: `to_device` of a view
         // copies its whole storage.
-        Self::forward_shared_here(&x, &refs)?
+        Self::forward_shared_here(&x, &refs, false)?
             .into_iter()
             .map(|t| t.contiguous()?.to_device(xs.device()))
             .collect()
@@ -695,7 +731,13 @@ impl Mlp {
         let (mut up, mut pre_gate) = crate::inference::prof::timed!(P::FfnUpGate, {
             match self.ffn_gate {
                 Some(ref ffn_gate) => {
-                    let mut out = QMatMul::forward_shared(xs, &[&self.ffn_up, ffn_gate])?;
+                    // SiLU's reader takes the shares in place; GELU's, gpt-oss's
+                    // and an adapter's are handed them contiguous, as before.
+                    let mut out = if matches!(self.activation, Activation::SiLU) && lora.is_none() {
+                        QMatMul::forward_shared_rows(xs, &[&self.ffn_up, ffn_gate])?
+                    } else {
+                        QMatMul::forward_shared(xs, &[&self.ffn_up, ffn_gate])?
+                    };
                     let gate = out.pop().expect("forward_shared returns one per weight");
                     let up = out.pop().expect("forward_shared returns one per weight");
                     CandleResult::Ok((up, Some(gate)))

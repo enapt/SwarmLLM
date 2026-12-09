@@ -2643,6 +2643,17 @@ element, and the pass ran well under the card's bandwidth.
 `cuda_heads_first_is_bit_identical_to_the_composed_path` and `cuda_silu_mul_is_bit_identical_to_the_composed_path`
 (views added), `a_row_view_is_a_contiguous_tensor_or_its_last_dimension_narrowed`.
 
+**The processor reads gate|up's shares in place too (2026-12-10).** A many-row product's two shares were copied out
+(`.contiguous()`) before `silu_mul` read them: on a 512-token prompt through Qwen2.5-1.5B that is 37 MB (512 × 17,920
+floats) read and written again a layer, timed inside "ffn up + gate" — whose cost per multiply was ~8% above ffn
+down's. `QMatMul::forward_shared_rows` keeps them views on the processor too, used only by the dense FFN with SiLU and
+no adapter, and only for shares at least `fast_math::SILU_MUL_CHUNK` (1,024) wide; the processor's `SiluMul` reads rows
+at a stride (`RowView`, now on every build), a row a chunk, which is the chunking the contiguous path takes at that
+width — so the same bits (`the_processor_reads_a_products_shares_in_place_with_the_same_bits`). A one-row share was
+contiguous already, so decoding is unchanged. Qwen2.5-1.5B Q8_0, 512-token prompt, 4 threads, one binary, ABBA
+(`n1209b/views_q80.out`): 120.1-122.6 tok/s against 115.9-118.5 with `SWARMLLM_FFN_SHARES=copy`. Prior art: ggml's
+`ggml_swiglu_split` reads a fused product's halves by their row stride.
+
 ### What a change must keep
 
 - **Read the kernel before calling `alloc_fully_overwritten`.** The bound it

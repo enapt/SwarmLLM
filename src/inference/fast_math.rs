@@ -482,6 +482,9 @@ pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
             Device::Cpu if gate.is_contiguous() && up.is_contiguous() => {
                 return gate.apply_op2_no_bwd(up, &SiluMul)
             }
+            Device::Cpu if processor_rows_in_place(gate.layout(), up.layout()) => {
+                return gate.apply_op2_no_bwd(up, &SiluMul)
+            }
             #[cfg(feature = "candle-cuda")]
             Device::Cuda(_)
                 if up.device().same_device(gate.device())
@@ -504,8 +507,8 @@ pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
 /// (`row_stride` its full width), such as one projection's share of a product
 /// of projections joined at load (`layers::merge_projections_sharing_an_input`).
 /// `None` for every other layout. A card kernel handed one reads the view in
-/// place, as llama.cpp's kernels read a `ggml_view_2d` by its `nb[1]`.
-#[cfg(feature = "candle-cuda")]
+/// place, as llama.cpp's kernels read a `ggml_view_2d` by its `nb[1]`; so does
+/// the processor's [`silu_mul`] where its rows are [`SILU_MUL_CHUNK`] wide or more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RowView {
     pub(crate) start: usize,
@@ -514,7 +517,6 @@ pub(crate) struct RowView {
     pub(crate) row_stride: usize,
 }
 
-#[cfg(feature = "candle-cuda")]
 impl RowView {
     pub(crate) fn of(layout: &Layout) -> Option<Self> {
         let (&width, lead) = layout.dims().split_last()?;
@@ -547,6 +549,7 @@ impl RowView {
     }
 
     /// The elements from `start` to the end of the last row.
+    #[cfg(feature = "candle-cuda")]
     pub(crate) fn extent(&self) -> usize {
         match self.rows {
             0 => 0,
@@ -554,8 +557,29 @@ impl RowView {
         }
     }
 
+    #[cfg(feature = "candle-cuda")]
     pub(crate) fn is_packed(&self) -> bool {
         self.row_stride == self.width
+    }
+}
+
+/// The fewest elements the processor's [`silu_mul`] takes a parallel chunk:
+/// a row at least this wide is a chunk of its own.
+pub(crate) const SILU_MUL_CHUNK: usize = 1024;
+
+/// May the processor's [`silu_mul`] read `gate` and `up` in place as rows at a
+/// stride? Where both are [`RowView`]s of one shape whose rows are at least
+/// [`SILU_MUL_CHUNK`] wide: each row is then the chunk the contiguous path
+/// takes, so the bits are the same as copying them out first.
+pub(crate) fn processor_rows_in_place(gate: &Layout, up: &Layout) -> bool {
+    match (RowView::of(gate), RowView::of(up)) {
+        (Some(g), Some(u)) => {
+            g.rows == u.rows
+                && g.width == u.width
+                && g.width >= SILU_MUL_CHUNK
+                && gate.dims() == up.dims()
+        }
+        _ => false,
     }
 }
 
@@ -579,7 +603,32 @@ impl CustomOp2 for SiluMul {
         };
         let (Some((go, ge)), Some((uo, ue))) = (l1.contiguous_offsets(), l2.contiguous_offsets())
         else {
-            candle_core::bail!("silu-mul: inputs must be contiguous");
+            // Rows at a stride: gate's and up's shares of one product, read in
+            // place (`QMatMul::forward_shared_rows`), a row a chunk — the
+            // chunks the contiguous path below takes at this width, so the
+            // same bits.
+            let (Some(gv), Some(uv)) = (RowView::of(l1), RowView::of(l2)) else {
+                candle_core::bail!("silu-mul: inputs must be contiguous or rows at a stride");
+            };
+            if !processor_rows_in_place(l1, l2) || gv.rows != uv.rows {
+                candle_core::bail!("silu-mul: rows {gv:?} and {uv:?} do not match");
+            }
+            let (g, u) = (g.as_slice(), u.as_slice());
+            // Rows only move forward, so the last one inside means all are.
+            if let Some(last) = gv.rows.checked_sub(1) {
+                for (v, data) in [(&gv, g), (&uv, u)] {
+                    if v.start + last * v.row_stride + v.width > data.len() {
+                        candle_core::bail!("silu-mul: {v:?} reaches past {} elements", data.len());
+                    }
+                }
+            }
+            let mut out = vec![0f32; gv.rows * gv.width];
+            out.par_chunks_mut(gv.width).enumerate().for_each(|(r, o)| {
+                let at_g = gv.start + r * gv.row_stride;
+                let at_u = uv.start + r * uv.row_stride;
+                silu_mul_into(&g[at_g..at_g + gv.width], &u[at_u..at_u + uv.width], o)
+            });
+            return Ok((CpuStorage::F32(out), Shape::from_dims(l1.shape().dims())));
         };
         let g = &g[go..ge];
         let u = &u[uo..ue];
@@ -589,7 +638,12 @@ impl CustomOp2 for SiluMul {
         let mut out = vec![0f32; g.len()];
         // Row-sized chunks keep the parallel split coarse enough to matter
         // and aligned to rows for the usual [tokens, ffn] shape.
-        let chunk = l1.dims().last().copied().unwrap_or(g.len()).max(1024);
+        let chunk = l1
+            .dims()
+            .last()
+            .copied()
+            .unwrap_or(g.len())
+            .max(SILU_MUL_CHUNK);
         out.par_chunks_mut(chunk)
             .zip(g.par_chunks(chunk))
             .zip(u.par_chunks(chunk))
@@ -738,6 +792,52 @@ mod tests {
                 .fold(0f32, f32::max);
             assert!(worst < 2e-6, "{rows}x{cols}: worst rel diff {worst}");
         }
+    }
+
+    /// The processor reads gate's and up's shares of one product in place
+    /// (`QMatMul::forward_shared_rows`) and gives the bits it gives them
+    /// copied out — a row a chunk either way at these widths — and a share
+    /// narrower than a chunk is not read in place.
+    #[test]
+    fn the_processor_reads_a_products_shares_in_place_with_the_same_bits() {
+        let dev = Device::Cpu;
+        for (rows, width) in [(1usize, 1024usize), (5, 1024), (7, 4864), (3, 8960)] {
+            let full = Tensor::randn(0f32, 3.0, (rows, 2 * width), &dev).unwrap();
+            let up = full.narrow(1, 0, width).unwrap();
+            let gate = full.narrow(1, width, width).unwrap();
+            if rows > 1 {
+                assert!(
+                    !gate.is_contiguous() && !up.is_contiguous(),
+                    "{rows}x{width}: not views"
+                );
+            }
+            assert!(
+                processor_rows_in_place(gate.layout(), up.layout()),
+                "{rows}x{width}"
+            );
+            let bits = |t: Tensor| -> Vec<u32> {
+                t.flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            };
+            let copied =
+                bits(silu_mul(&gate.contiguous().unwrap(), &up.contiguous().unwrap()).unwrap());
+            assert_eq!(
+                bits(silu_mul(&gate, &up).unwrap()),
+                copied,
+                "{rows}x{width}"
+            );
+        }
+        let full = Tensor::randn(0f32, 3.0, (4usize, 2 * 1000), &dev).unwrap();
+        let (up, gate) = (
+            full.narrow(1, 0, 1000).unwrap(),
+            full.narrow(1, 1000, 1000).unwrap(),
+        );
+        assert!(!processor_rows_in_place(gate.layout(), up.layout()));
     }
 
     /// gpt-oss's activation is llama.cpp's `ggml_compute_forward_swiglu_oai_f32`
@@ -1024,7 +1124,6 @@ mod tests {
     /// What a card kernel may read in place: a contiguous tensor, or one
     /// narrowed in its last dimension out of a contiguous one — and no other
     /// layout (a transpose, a narrowed middle dimension, overlapping rows).
-    #[cfg(feature = "candle-cuda")]
     #[test]
     fn a_row_view_is_a_contiguous_tensor_or_its_last_dimension_narrowed() {
         let t = Tensor::zeros((2usize, 3, 10), DType::F32, &Device::Cpu).unwrap();

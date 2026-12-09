@@ -6929,7 +6929,9 @@ checks of 2-8 rows 17-31% cheaper, decode level (`n1209/q3k_ab.sh`, the invarian
 located. **Located and narrowed 2026-12-10:** the matmuls are ~92% of the pass; four rows a group leave the
 activation's load, shuffles and scale shared by four weight rows where ik shares them by eight. A many-row product now
 takes two groups a pass (`Kind::dot_pair`, A/B `SWARMLLM_REPACK_PAIRS=0`, the same bits): 108.6-112.6 → 117.7-122.0
-tok/s. The rest of the lead sits in gate|up (−6% against down's −17%), cause open. **Q5_K BUILT 2026-12-09** (a sixth `Kind`, ik's `Q5_K_R4` on our Q4_K kernels): Qwen2.5-1.5B
+tok/s. The rest of the lead sat in gate|up (−6% against down's −17%): its two shares were copied out before SiLU
+read them, 37 MB a layer — now read in place (`QMatMul::forward_shared_rows`, A/B `SWARMLLM_FFN_SHARES=copy`, the same
+bits): 115.9-118.5 → 120.1-122.6 tok/s, the 7B Q4_K_M 39.0-40.2 → 40.1-41.2. ik_llama.cpp: 139-143. **Q5_K BUILT 2026-12-09** (a sixth `Kind`, ik's `Q5_K_R4` on our Q4_K kernels): Qwen2.5-1.5B
 Q5_K_M's 951-token prompt 70-71 → 158-160 tok/s at 4 threads, but decode ~7% SLOWER at 4 threads (30.1-30.8 → 32.3-34.4
 ms a step, `n1209/q5k_dec.sh`) and ~11% at 8 (30.3-31.0 → 33.7-34.5, `q5k_dec8.sh`; the plain layout is at the memory
 wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. **Residual 4
