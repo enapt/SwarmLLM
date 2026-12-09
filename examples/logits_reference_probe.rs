@@ -26,7 +26,7 @@
 //! `LOGITS_PROBE_MODEL=<model directory>` instead of `LOGITS_PROBE_GGUF` loads a model
 //! a node holds as shards, every shard present, as one segment — how a drafter's
 //! rank of the target's choice is read (`examples/drafter_ranks.py`).
-//! `LOGITS_PROBE_IDS` (a JSON array of token ids) instead of the synthetic sequence;
+//! `LOGITS_PROBE_IDS=<file>` (a file holding a JSON array of token ids) instead of the synthetic sequence;
 //! `LOGITS_PROBE_DEVICE=cuda` to run on the card instead of the processor, and
 //! `LOGITS_PROBE_GPU_LAYERS=n` to keep only the first n layers there, and
 //! `LOGITS_PROBE_CPU_MOE_LAYERS=m` to keep the routed experts of the first m of
