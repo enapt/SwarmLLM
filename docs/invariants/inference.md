@@ -2654,6 +2654,18 @@ contiguous already, so decoding is unchanged. Qwen2.5-1.5B Q8_0, 512-token promp
 (`n1209b/views_q80.out`): 120.1-122.6 tok/s against 115.9-118.5 with `SWARMLLM_FFN_SHARES=copy`. Prior art: ggml's
 `ggml_swiglu_split` reads a fused product's halves by their row stride.
 
+**A GELU layer's product is one parallel pass on the processor too (2026-12-10).** Gemma's dense feed-forward ran
+candle's `gate.gelu()? * up`: two single-threaded walks over the product with a temporary between — 1,860 ms of a
+512-token prompt's 5,840 on Gemma-2-2B Q4_K_M (`n1209b/gemma_prof`), as long as its gate|up product. `fast_math::gelu_mul`
+runs `gelu_mul_into` (candle's tanh-form GELU operation for operation; no build enables candle's mkl/accelerate vector
+path) over rows in parallel through the same `gated_on_the_processor` as `silu_mul`, reading the shares in place:
+117.0-119.4 tok/s against 81.8-84.2 with `SWARMLLM_GELU_MUL=composed` (`gelu_ab.out`, one binary, ABBA; activation
+1,860 → 552 ms), decode level. The same token ids through fused, composed, and composed on copied shares
+(`the_processors_gelu_product_is_candles_composition_bit_for_bit`; a greedy 64-token reply). A mixture-of-experts layer's
+`gated` follows (it is the dense layer's products, op for op). What is left of the 552 ms is libm's `tanhf` per
+element; a vector tanh would change bits. Prior art: llama.cpp's `ggml_compute_forward_geglu_f32` splits rows over every
+thread and reads the halves by their row stride.
+
 ### What a change must keep
 
 - **Read the kernel before calling `alloc_fully_overwritten`.** The bound it

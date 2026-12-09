@@ -731,9 +731,11 @@ impl Mlp {
         let (mut up, mut pre_gate) = crate::inference::prof::timed!(P::FfnUpGate, {
             match self.ffn_gate {
                 Some(ref ffn_gate) => {
-                    // SiLU's reader takes the shares in place; GELU's, gpt-oss's
+                    // SiLU's and GELU's readers take the shares in place; gpt-oss's
                     // and an adapter's are handed them contiguous, as before.
-                    let mut out = if matches!(self.activation, Activation::SiLU) && lora.is_none() {
+                    let mut out = if matches!(self.activation, Activation::SiLU | Activation::Gelu)
+                        && lora.is_none()
+                    {
                         QMatMul::forward_shared_rows(xs, &[&self.ffn_up, ffn_gate])?
                     } else {
                         QMatMul::forward_shared(xs, &[&self.ffn_up, ffn_gate])?
@@ -781,7 +783,7 @@ impl Mlp {
             // `fast_math::silu_mul`); two candle ops and two temporaries before.
             let __prod = match self.activation {
                 Activation::SiLU => crate::inference::fast_math::silu_mul(&gate, &up)?,
-                Activation::Gelu => (gate.gelu()? * up)?,
+                Activation::Gelu => crate::inference::fast_math::gelu_mul(&gate, &up)?,
                 Activation::SwigluOai => crate::inference::fast_math::swiglu_oai_mul(&gate, &up)?,
             };
             crate::inference::prof::add(P::FfnAct, __act_t.elapsed().as_nanos() as u64);
@@ -2215,7 +2217,7 @@ fn softmax_like_candle(xs: &[f32]) -> Vec<f32> {
 fn gated(activation: Activation, gate: &Tensor, up: &Tensor) -> CandleResult<Tensor> {
     match activation {
         Activation::SiLU => crate::inference::fast_math::silu_mul(gate, up),
-        Activation::Gelu => gate.gelu()? * up,
+        Activation::Gelu => crate::inference::fast_math::gelu_mul(gate, up),
         Activation::SwigluOai => crate::inference::fast_math::swiglu_oai_mul(gate, up),
     }
 }

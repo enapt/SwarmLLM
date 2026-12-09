@@ -583,6 +583,112 @@ pub(crate) fn processor_rows_in_place(gate: &Layout, up: &Layout) -> bool {
     }
 }
 
+/// `out = act(gate) · up` on the processor, `act` applied by `each` to one
+/// chunk at a time, in parallel: a contiguous pair in chunks of a row (or
+/// [`SILU_MUL_CHUNK`] elements, where rows are narrower), or gate's and up's
+/// shares of one product read in place as rows at a stride
+/// (`QMatMul::forward_shared_rows`), a row a chunk — the same chunks at those
+/// widths, so the same bits. llama.cpp's `ggml_compute_forward_geglu_f32`
+/// splits rows over every thread and reads the halves by their row stride.
+fn gated_on_the_processor(
+    name: &str,
+    s1: &CpuStorage,
+    l1: &Layout,
+    s2: &CpuStorage,
+    l2: &Layout,
+    each: fn(&[f32], &[f32], &mut [f32]),
+) -> Result<(CpuStorage, Shape)> {
+    let (CpuStorage::F32(g), CpuStorage::F32(u)) = (s1, s2) else {
+        candle_core::bail!("{name}: f32 only");
+    };
+    let (Some((go, ge)), Some((uo, ue))) = (l1.contiguous_offsets(), l2.contiguous_offsets())
+    else {
+        let (Some(gv), Some(uv)) = (RowView::of(l1), RowView::of(l2)) else {
+            candle_core::bail!("{name}: inputs must be contiguous or rows at a stride");
+        };
+        if !processor_rows_in_place(l1, l2) || gv.rows != uv.rows {
+            candle_core::bail!("{name}: rows {gv:?} and {uv:?} do not match");
+        }
+        let (g, u) = (g.as_slice(), u.as_slice());
+        // Rows only move forward, so the last one inside means all are.
+        if let Some(last) = gv.rows.checked_sub(1) {
+            for (v, data) in [(&gv, g), (&uv, u)] {
+                if v.start + last * v.row_stride + v.width > data.len() {
+                    candle_core::bail!("{name}: {v:?} reaches past {} elements", data.len());
+                }
+            }
+        }
+        let mut out = vec![0f32; gv.rows * gv.width];
+        out.par_chunks_mut(gv.width).enumerate().for_each(|(r, o)| {
+            let at_g = gv.start + r * gv.row_stride;
+            let at_u = uv.start + r * uv.row_stride;
+            each(&g[at_g..at_g + gv.width], &u[at_u..at_u + uv.width], o)
+        });
+        return Ok((CpuStorage::F32(out), Shape::from_dims(l1.shape().dims())));
+    };
+    let g = &g[go..ge];
+    let u = &u[uo..ue];
+    if g.len() != u.len() {
+        candle_core::bail!("{name}: shape mismatch {} vs {}", g.len(), u.len());
+    }
+    let mut out = vec![0f32; g.len()];
+    // Row-sized chunks keep the parallel split coarse enough to matter
+    // and aligned to rows for the usual [tokens, ffn] shape.
+    let chunk = l1
+        .dims()
+        .last()
+        .copied()
+        .unwrap_or(g.len())
+        .max(SILU_MUL_CHUNK);
+    out.par_chunks_mut(chunk)
+        .zip(g.par_chunks(chunk))
+        .zip(u.par_chunks(chunk))
+        .for_each(|((o, g), u)| each(g, u, o));
+    Ok((CpuStorage::F32(out), Shape::from_dims(l1.shape().dims())))
+}
+
+/// `gelu(gate) · up` with candle's tanh-form GELU ([`gelu_mul_into`]): the
+/// bits `(gate.gelu()? * up)?` gives on the processor, in one parallel pass
+/// over rows that may be read in place, where candle's composition walked the
+/// product on ONE thread twice with a temporary between — 1,860 ms of a
+/// 512-token prompt's 5,840 on Gemma-2-2B, as long as its gate|up product
+/// (2026-12-10). A card keeps the composition. A/B `SWARMLLM_GELU_MUL=composed`.
+pub fn gelu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    static COMPOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let composed =
+        *COMPOSED.get_or_init(|| std::env::var("SWARMLLM_GELU_MUL").as_deref() == Ok("composed"));
+    let fusable = !composed
+        && matches!(gate.device(), Device::Cpu)
+        && gate.dtype() == DType::F32
+        && up.dtype() == DType::F32
+        && gate.dims() == up.dims()
+        && ((gate.is_contiguous() && up.is_contiguous())
+            || processor_rows_in_place(gate.layout(), up.layout()));
+    if fusable {
+        return gate.apply_op2_no_bwd(up, &GeluMul);
+    }
+    gate.gelu()? * up
+}
+
+#[derive(Debug, Clone)]
+struct GeluMul;
+
+impl CustomOp2 for GeluMul {
+    fn name(&self) -> &'static str {
+        "gelu-mul"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        gated_on_the_processor("gelu-mul", s1, l1, s2, l2, gelu_mul_into)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SiluMul;
 
@@ -598,57 +704,7 @@ impl CustomOp2 for SiluMul {
         s2: &CpuStorage,
         l2: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        let (CpuStorage::F32(g), CpuStorage::F32(u)) = (s1, s2) else {
-            candle_core::bail!("silu-mul: f32 only");
-        };
-        let (Some((go, ge)), Some((uo, ue))) = (l1.contiguous_offsets(), l2.contiguous_offsets())
-        else {
-            // Rows at a stride: gate's and up's shares of one product, read in
-            // place (`QMatMul::forward_shared_rows`), a row a chunk — the
-            // chunks the contiguous path below takes at this width, so the
-            // same bits.
-            let (Some(gv), Some(uv)) = (RowView::of(l1), RowView::of(l2)) else {
-                candle_core::bail!("silu-mul: inputs must be contiguous or rows at a stride");
-            };
-            if !processor_rows_in_place(l1, l2) || gv.rows != uv.rows {
-                candle_core::bail!("silu-mul: rows {gv:?} and {uv:?} do not match");
-            }
-            let (g, u) = (g.as_slice(), u.as_slice());
-            // Rows only move forward, so the last one inside means all are.
-            if let Some(last) = gv.rows.checked_sub(1) {
-                for (v, data) in [(&gv, g), (&uv, u)] {
-                    if v.start + last * v.row_stride + v.width > data.len() {
-                        candle_core::bail!("silu-mul: {v:?} reaches past {} elements", data.len());
-                    }
-                }
-            }
-            let mut out = vec![0f32; gv.rows * gv.width];
-            out.par_chunks_mut(gv.width).enumerate().for_each(|(r, o)| {
-                let at_g = gv.start + r * gv.row_stride;
-                let at_u = uv.start + r * uv.row_stride;
-                silu_mul_into(&g[at_g..at_g + gv.width], &u[at_u..at_u + uv.width], o)
-            });
-            return Ok((CpuStorage::F32(out), Shape::from_dims(l1.shape().dims())));
-        };
-        let g = &g[go..ge];
-        let u = &u[uo..ue];
-        if g.len() != u.len() {
-            candle_core::bail!("silu-mul: shape mismatch {} vs {}", g.len(), u.len());
-        }
-        let mut out = vec![0f32; g.len()];
-        // Row-sized chunks keep the parallel split coarse enough to matter
-        // and aligned to rows for the usual [tokens, ffn] shape.
-        let chunk = l1
-            .dims()
-            .last()
-            .copied()
-            .unwrap_or(g.len())
-            .max(SILU_MUL_CHUNK);
-        out.par_chunks_mut(chunk)
-            .zip(g.par_chunks(chunk))
-            .zip(u.par_chunks(chunk))
-            .for_each(|((o, g), u)| silu_mul_into(g, u, o));
-        Ok((CpuStorage::F32(out), Shape::from_dims(l1.shape().dims())))
+        gated_on_the_processor("silu-mul", s1, l1, s2, l2, silu_mul_into)
     }
 
     /// One `silu_mul_f32` launch in place of candle's `usilu_f32` + `bmul_f32`.
@@ -838,6 +894,47 @@ mod tests {
             full.narrow(1, 1000, 1000).unwrap(),
         );
         assert!(!processor_rows_in_place(gate.layout(), up.layout()));
+    }
+
+    /// The processor's fused GELU product gives the bits candle's composition
+    /// `gate.gelu()? * up` gives — contiguous, and read in place as two shares
+    /// of one product. (That the op runs is the bench's `activation * gate` line.)
+    #[test]
+    fn the_processors_gelu_product_is_candles_composition_bit_for_bit() {
+        let dev = Device::Cpu;
+        let bits = |t: Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        for (rows, width) in [(1usize, 8usize), (3, 1000), (5, 1024), (7, 9216)] {
+            let gate = (Tensor::randn(0f32, 3.0, (rows, width), &dev).unwrap() * 2.0).unwrap();
+            let up = Tensor::randn(0f32, 1.0, (rows, width), &dev).unwrap();
+            let want = bits((gate.gelu().unwrap() * &up).unwrap());
+            assert_eq!(
+                bits(gelu_mul(&gate, &up).unwrap()),
+                want,
+                "{rows}x{width} contiguous"
+            );
+            if width >= SILU_MUL_CHUNK {
+                let full = Tensor::cat(&[&gate, &up], 1).unwrap();
+                let (g, u) = (
+                    full.narrow(1, 0, width).unwrap(),
+                    full.narrow(1, width, width).unwrap(),
+                );
+                assert!(rows == 1 || !g.is_contiguous());
+                assert!(processor_rows_in_place(g.layout(), u.layout()));
+                assert_eq!(
+                    bits(gelu_mul(&g, &u).unwrap()),
+                    want,
+                    "{rows}x{width} in place"
+                );
+            }
+        }
     }
 
     /// gpt-oss's activation is llama.cpp's `ggml_compute_forward_swiglu_oai_f32`
