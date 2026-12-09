@@ -8757,6 +8757,19 @@ From the rules file (moved 2026-11-29):
 - **Card convolution + SiLU is ONE launch** (`DeltaNetWeights::conv_on_the_card`) **and a taken-back check's replay TWO** (`cuda::replay`) — BIT FOR BIT the composition (`__fmul_rn` / `__fadd_rn`, candle's `silu_fwd`). Tests `the_card_convolution_is_the_composed_one_bit_for_bit`, `a_replay_on_the_card_lands_where_the_composed_replay_does`; A/B `SWARMLLM_SSM_CONV=composed`, `SWARMLLM_SSM_REPLAY=composed`.
 
 - **Gates and q/k's L2 norm are one launch each** (`DeltaNetWeights::gates`, `ssm_gates_project_f32_r*` / `ssm_gates_f32`; `l2_norm_on_the_card`; `Gates::stacked`). NOT bit-identical (a sum's order): each row reads only itself; judged against llama.cpp. **Q8_0 `ssm_alpha` / `ssm_beta` (the 9B's, the 0.8B/2B drafters') are read IN PLACE by the one launch up to 8 rows** (`ssm_gates_project_q8_0_r*`, `cuda::q8_0_gate_weights`; bit for bit the f32 launch over the dequantized weights) — never dequantized at load: no budget counts an f32 copy. Tests `the_card_gates_are_the_composed_ones`, `the_card_gates_after_quantized_projections_are_the_composed_ones_bit_for_bit`, `the_card_gates_read_q8_0_weights_as_their_f32_dequantization_bit_for_bit`, `the_card_l2_norm_is_the_composed_one`, `a_deltanet_layer_on_the_card_is_the_processors`; A/B `SWARMLLM_SSM_GATES=composed`, `SWARMLLM_SSM_GATES=matmuls` (Q8_0 through the matmuls), `SWARMLLM_SSM_NORM=composed`.
+### Candle's own processor element ops on every thread — measured NULL, not landed (2026-12-10)
+
+Candle's processor `unary_map`, `binary_map` and `copy_strided_src_` run on ONE thread whatever their size. A vendored
+patch ran them on every thread past a grain (PyTorch's `at::internal::GRAIN_SIZE`, 32,768; llama.cpp threads every
+element op by rows), the same bits (a bit test over every copy layout, affine, unary, same-shape and both broadcast sides
+went red under two sabotaged indexings). At 32,768 elements a decode step decoded 1-2% SLOWER on Phi-3.5, Llama-3.2-3B
+and Qwen3-30B-A3B (the pool woken for vocabulary-wide rows); at 2^18 nothing moved: Phi and Llama prompts inside the
+spread, Qwen3-30B-A3B's warm prompt 73.5-74.4 against 72.5-74.4 tok/s, Llama-3B decode 51.6-52.5 against 51.7-52.2 ms
+(`n1209b/par2_*`, `reply_par2_*`, ABBA). The serial ops that mattered are already our own parallel ops (`silu_mul`,
+`gelu_mul`, `softcap`, the DeltaNet pass above, rope, attention); what is left in candle's maps is small. The patch is
+`~/swarmllm-gate/n1209b/candle_parallel_element_ops.patch`. Profile first: a stage that names a serial candle op is the
+lever, not the maps as a whole.
+
 ### The processor's convolution, SiLU and L2 norm are one pass on every thread (2026-12-10)
 
 A DeltaNet step's convolution on the processor was candle's composition — a transpose, a `cat`, four broadcast
