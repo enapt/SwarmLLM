@@ -80,76 +80,109 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static REPACK: AtomicBool = AtomicBool::new(false);
-static REPACK_Q6K: AtomicBool = AtomicBool::new(true);
-static REPACK_Q2K: AtomicBool = AtomicBool::new(true);
-static REPACK_Q3K: AtomicBool = AtomicBool::new(true);
-static REPACK_Q80: AtomicBool = AtomicBool::new(true);
-static REPACK_Q5K: AtomicBool = AtomicBool::new(true);
-static REPACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static REPACKED_Q6K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static REPACKED_Q2K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static REPACKED_Q3K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static REPACKED_Q80: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static REPACKED_Q5K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Every repacked kind, once: the one list [`KINDS`], [`for_products`], [`joined`], the
+/// switches and the counts are read from. A kind left out of it keeps the file's layout
+/// without a word, so a new `Kind` is added HERE (FUTURE_WORK #559 residual 4).
+macro_rules! every_kind {
+    ($m:ident) => {
+        $m!(KindQ4K, KindQ6K, KindQ2K, KindQ3K, KindQ5K, KindQ80)
+    };
+}
+
+macro_rules! dtypes_of {
+    ($($k:ty),*) => {
+        [$(<$k as Kind>::DTYPE),*]
+    };
+}
+
+/// The file types this module repacks, in `every_kind!`'s order.
+pub const KINDS: &[GgmlDType] = &every_kind!(dtypes_of);
+
+/// Something done for one [`Kind`], chosen by its file type ([`for_kind`]).
+trait ForKind {
+    type Out;
+    fn run<K: Kind>(self) -> Self::Out;
+}
+
+/// `f` run for the kind that repacks `dtype` — `None` for a type none does.
+fn for_kind<F: ForKind>(dtype: GgmlDType, f: F) -> Option<F::Out> {
+    macro_rules! arms {
+        ($($k:ty),*) => {
+            $(if dtype == <$k as Kind>::DTYPE {
+                return Some(f.run::<$k>());
+            })*
+        };
+    }
+    every_kind!(arms);
+    None
+}
+
+/// A kind's name as `SWARMLLM_CPU_REPACK` spells it: `q4k`, `q6k`, `q2k`, `q3k`, `q5k`, `q80`.
+pub fn kind_token(dtype: GgmlDType) -> Option<&'static str> {
+    struct Token;
+    impl ForKind for Token {
+        type Out = &'static str;
+        fn run<K: Kind>(self) -> &'static str {
+            K::TOKEN
+        }
+    }
+    for_kind(dtype, Token)
+}
+
+/// Leave this kind in the file's layout while the others are repacked (its kernel's A/B), or
+/// repack it again. Every kind is on by default.
+pub fn set_repacked(dtype: GgmlDType, on: bool) {
+    struct Set(bool);
+    impl ForKind for Set {
+        type Out = ();
+        fn run<K: Kind>(self) {
+            K::switch().store(self.0, Ordering::Relaxed)
+        }
+    }
+    for_kind(dtype, Set(on));
+}
+
+/// How many weights of this type this process has repacked.
+pub fn repacked_of(dtype: GgmlDType) -> usize {
+    struct Count;
+    impl ForKind for Count {
+        type Out = usize;
+        fn run<K: Kind>(self) -> usize {
+            K::counter().load(Ordering::Relaxed)
+        }
+    }
+    for_kind(dtype, Count).unwrap_or(0)
+}
 
 /// How many weights this process has repacked — the evidence a run's switch fired.
 pub fn repacked_weights() -> usize {
-    REPACKED.load(Ordering::Relaxed)
+    KINDS.iter().map(|&d| repacked_of(d)).sum()
 }
 
-/// How many of [`repacked_weights`] were Q6_K.
-pub fn repacked_q6k_weights() -> usize {
-    REPACKED_Q6K.load(Ordering::Relaxed)
+/// [`repacked_weights`] and each kind's share, for a run's log: `216 (Q4K 168, Q6K 48, …)`.
+pub fn repacked_summary() -> String {
+    let each: Vec<String> = KINDS.iter().map(|&d| format!("{d:?} {}", repacked_of(d))).collect();
+    format!("{} ({})", repacked_weights(), each.join(", "))
 }
 
-/// Leave Q6_K weights in the file's layout while Q4_K ones are repacked (the A/B of the Q6_K
-/// kernel alone). On by default.
-pub fn set_cpu_repack_q6k(on: bool) {
-    REPACK_Q6K.store(on, Ordering::Relaxed);
-}
-
-/// How many of [`repacked_weights`] were Q2_K.
-pub fn repacked_q2k_weights() -> usize {
-    REPACKED_Q2K.load(Ordering::Relaxed)
-}
-
-/// Leave Q2_K weights in the file's layout while the others are repacked (the A/B of the Q2_K
-/// kernel alone). On by default.
-pub fn set_cpu_repack_q2k(on: bool) {
-    REPACK_Q2K.store(on, Ordering::Relaxed);
-}
-
-/// How many of [`repacked_weights`] were Q3_K.
-pub fn repacked_q3k_weights() -> usize {
-    REPACKED_Q3K.load(Ordering::Relaxed)
-}
-
-/// Leave Q3_K weights in the file's layout while the others are repacked (the A/B of the Q3_K
-/// kernel alone). On by default.
-pub fn set_cpu_repack_q3k(on: bool) {
-    REPACK_Q3K.store(on, Ordering::Relaxed);
-}
-
-/// How many of [`repacked_weights`] were Q8_0.
-pub fn repacked_q80_weights() -> usize {
-    REPACKED_Q80.load(Ordering::Relaxed)
-}
-
-/// Leave Q8_0 weights in the file's layout while the others are repacked (the A/B of the Q8_0
-/// kernel alone). On by default.
-pub fn set_cpu_repack_q80(on: bool) {
-    REPACK_Q80.store(on, Ordering::Relaxed);
-}
-
-/// How many of [`repacked_weights`] were Q5_K.
-pub fn repacked_q5k_weights() -> usize {
-    REPACKED_Q5K.load(Ordering::Relaxed)
-}
-
-/// Leave Q5_K weights in the file's layout while the others are repacked (the A/B of the Q5_K
-/// kernel alone). On by default.
-pub fn set_cpu_repack_q5k(on: bool) {
-    REPACK_Q5K.store(on, Ordering::Relaxed);
+/// The kernel for this machine: AVX2 or NEON where the build has one ([`KERNEL`]), else the
+/// scalar reference — one ladder for every kind.
+macro_rules! simd_or_scalar {
+    ($avx2:expr, $neon:expr, $scalar:expr) => {{
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+        // SAFETY: the build targets these features (the `cfg` above).
+        unsafe {
+            $avx2
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+        // SAFETY: as above.
+        unsafe {
+            $neon
+        }
+        #[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"), all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))))]
+        $scalar;
+    }};
 }
 
 /// Whether this build has a repacked kernel for this machine — the same compile-time gate the
@@ -753,6 +786,7 @@ pub fn block_sums(ys: &[BlockQ8K]) -> Vec<[f32; 8]> {
 }
 
 /// What a repacked weight holds: its plain block, its four-row block and the kernel over it.
+/// A new kind is repacked only once it is added to `every_kind!`.
 ///
 /// SAFETY: both block types are plain numbers with no padding — all-zero bytes are a block,
 /// and every byte of one is initialised (`zeroed`, `plain_bytes`).
@@ -765,6 +799,12 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
     type Act: GgmlType + 'static;
     /// The type it reports — the file's.
     const DTYPE: GgmlDType;
+    /// Its name in `SWARMLLM_CPU_REPACK` ([`kind_token`]).
+    const TOKEN: &'static str;
+    /// Whether this process repacks it ([`set_repacked`]): on by default.
+    fn switch() -> &'static AtomicBool;
+    /// How many weights of it this process has repacked ([`repacked_of`]).
+    fn counter() -> &'static std::sync::atomic::AtomicUsize;
     /// What its kernel reads of the activation besides the blocks: [`block_sums`] for Q4_K
     /// and Q5_K, nothing for the rest.
     fn sums(ys: &[Self::Act]) -> Vec<[f32; 8]>;
@@ -796,12 +836,28 @@ pub struct KindQ80;
 /// Q5_K ([`BlockQ5KR4`]).
 pub struct KindQ5K;
 
+/// A kind's [`Kind::TOKEN`], its switch (on) and its counter — statics of its own.
+macro_rules! kind_state {
+    ($token:literal) => {
+        const TOKEN: &'static str = $token;
+        fn switch() -> &'static AtomicBool {
+            static ON: AtomicBool = AtomicBool::new(true);
+            &ON
+        }
+        fn counter() -> &'static std::sync::atomic::AtomicUsize {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            &N
+        }
+    };
+}
+
 // SAFETY: `BlockQ4K` and `BlockQ4KR4` are f16s and bytes, sizes asserted beside them.
 unsafe impl Kind for KindQ4K {
     type Plain = BlockQ4K;
     type Block = BlockQ4KR4;
     type Act = BlockQ8K;
     const DTYPE: GgmlDType = GgmlDType::Q4K;
+    kind_state!("q4k");
     fn sums(ys: &[BlockQ8K]) -> Vec<[f32; 8]> {
         block_sums(ys)
     }
@@ -835,6 +891,7 @@ unsafe impl Kind for KindQ6K {
     type Block = BlockQ6KR4;
     type Act = BlockQ8K;
     const DTYPE: GgmlDType = GgmlDType::Q6K;
+    kind_state!("q6k");
     fn sums(_: &[BlockQ8K]) -> Vec<[f32; 8]> {
         Vec::new()
     }
@@ -868,6 +925,7 @@ unsafe impl Kind for KindQ2K {
     type Block = BlockQ2KR4;
     type Act = BlockQ8K;
     const DTYPE: GgmlDType = GgmlDType::Q2K;
+    kind_state!("q2k");
     fn sums(_: &[BlockQ8K]) -> Vec<[f32; 8]> {
         Vec::new()
     }
@@ -901,6 +959,7 @@ unsafe impl Kind for KindQ3K {
     type Block = BlockQ3KR4;
     type Act = BlockQ8K;
     const DTYPE: GgmlDType = GgmlDType::Q3K;
+    kind_state!("q3k");
     fn sums(_: &[BlockQ8K]) -> Vec<[f32; 8]> {
         Vec::new()
     }
@@ -934,6 +993,7 @@ unsafe impl Kind for KindQ5K {
     type Block = BlockQ5KR4;
     type Act = BlockQ8K;
     const DTYPE: GgmlDType = GgmlDType::Q5K;
+    kind_state!("q5k");
     fn sums(ys: &[BlockQ8K]) -> Vec<[f32; 8]> {
         block_sums(ys)
     }
@@ -967,6 +1027,7 @@ unsafe impl Kind for KindQ80 {
     type Block = BlockQ8_0R4;
     type Act = BlockQ8_0;
     const DTYPE: GgmlDType = GgmlDType::Q8_0;
+    kind_state!("q80");
     fn sums(_: &[BlockQ8_0]) -> Vec<[f32; 8]> {
         Vec::new()
     }
@@ -1010,19 +1071,7 @@ pub enum RepackedRef<'a> {
 /// `NY` is — see the module doc.
 #[inline(always)]
 fn dot<const NY: usize, B: LowFour>(x: &[B], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    unsafe {
-        avx2::dot::<NY, B>(x, ys, sums, out);
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
-    unsafe {
-        neon::dot::<NY, B>(x, ys, sums, out);
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
-        all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
-    )))]
-    scalar_low_four::<NY, B>(x, ys, sums, out);
+    simd_or_scalar!(avx2::dot::<NY, B>(x, ys, sums, out), neon::dot::<NY, B>(x, ys, sums, out), scalar_low_four::<NY, B>(x, ys, sums, out));
 }
 
 /// The same products without SIMD: plain arithmetic over the interleaved block, for tests
@@ -1082,19 +1131,7 @@ fn scalar_low_four<const NY: usize, B: LowFour>(
 /// kernel reads the activation's own sums per 16, the ARM one subtracts the 32 in the quants).
 #[inline(always)]
 fn dot_q6k<const NY: usize>(x: &[BlockQ6KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    unsafe {
-        avx2::dot_q6k::<NY>(x, ys, out);
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
-    unsafe {
-        neon::dot_q6k::<NY>(x, ys, out);
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
-        all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
-    )))]
-    dot_scalar_q6k::<NY>(x, ys, out);
+    simd_or_scalar!(avx2::dot_q6k::<NY>(x, ys, out), neon::dot_q6k::<NY>(x, ys, out), dot_scalar_q6k::<NY>(x, ys, out));
 }
 
 /// Q6_K's products without SIMD, as [`dot_scalar`] is Q4_K's.
@@ -1122,19 +1159,7 @@ pub fn dot_scalar_q6k<const NY: usize>(x: &[BlockQ6KR4], ys: [&[BlockQ8K]; NY], 
 /// activation's own sums per 16).
 #[inline(always)]
 fn dot_q2k<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    unsafe {
-        avx2::dot_q2k::<NY>(x, ys, out);
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
-    unsafe {
-        neon::dot_q2k::<NY>(x, ys, out);
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
-        all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
-    )))]
-    dot_scalar_q2k::<NY>(x, ys, out);
+    simd_or_scalar!(avx2::dot_q2k::<NY>(x, ys, out), neon::dot_q2k::<NY>(x, ys, out), dot_scalar_q2k::<NY>(x, ys, out));
 }
 
 /// Q2_K's products without SIMD, as [`dot_scalar`] is Q4_K's.
@@ -1163,19 +1188,7 @@ pub fn dot_scalar_q2k<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], 
 /// Q3_K's [`dot`]: four weight rows against `NY` activation rows.
 #[inline(always)]
 fn dot_q3k<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    unsafe {
-        avx2::dot_q3k::<NY>(x, ys, out);
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
-    unsafe {
-        neon::dot_q3k::<NY>(x, ys, out);
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
-        all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
-    )))]
-    dot_scalar_q3k::<NY>(x, ys, out);
+    simd_or_scalar!(avx2::dot_q3k::<NY>(x, ys, out), neon::dot_q3k::<NY>(x, ys, out), dot_scalar_q3k::<NY>(x, ys, out));
 }
 
 /// Q3_K's products without SIMD, as [`dot_scalar`] is Q4_K's.
@@ -1203,19 +1216,7 @@ pub fn dot_scalar_q3k<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], 
 /// and its two scales applied by one multiply and one fused multiply-add, at every `NY`.
 #[inline(always)]
 fn dot_q80<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY], out: &mut [[f32; 4]; NY]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    unsafe {
-        avx2::dot_q80::<NY>(x, ys, out);
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
-    unsafe {
-        neon::dot_q80::<NY>(x, ys, out);
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
-        all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
-    )))]
-    dot_scalar_q80::<NY>(x, ys, out);
+    simd_or_scalar!(avx2::dot_q80::<NY>(x, ys, out), neon::dot_q80::<NY>(x, ys, out), dot_scalar_q80::<NY>(x, ys, out));
 }
 
 /// Q8_0's products without SIMD — the kernels' arithmetic exactly, so the same bits.
@@ -2150,25 +2151,22 @@ impl<K: Kind> Repacked<K> {
     }
 }
 
-/// Does this process repack this type? Q6_K, Q2_K, Q3_K, Q8_0 and Q5_K can each be left out alone
-/// ([`set_cpu_repack_q6k`], [`set_cpu_repack_q2k`], [`set_cpu_repack_q3k`],
-/// [`set_cpu_repack_q80`], [`set_cpu_repack_q5k`]).
+/// Does this process repack this type? Each kind can be left out alone ([`set_repacked`]).
 fn repacks(dtype: GgmlDType) -> bool {
-    match dtype {
-        GgmlDType::Q4K => true,
-        GgmlDType::Q6K => REPACK_Q6K.load(Ordering::Relaxed),
-        GgmlDType::Q2K => REPACK_Q2K.load(Ordering::Relaxed),
-        GgmlDType::Q3K => REPACK_Q3K.load(Ordering::Relaxed),
-        GgmlDType::Q8_0 => REPACK_Q80.load(Ordering::Relaxed),
-        GgmlDType::Q5K => REPACK_Q5K.load(Ordering::Relaxed),
-        _ => false,
+    struct On;
+    impl ForKind for On {
+        type Out = bool;
+        fn run<K: Kind>(self) -> bool {
+            K::switch().load(Ordering::Relaxed)
+        }
     }
+    for_kind(dtype, On).unwrap_or(false)
 }
 
 /// `q` as a product's weight (`QMatMul::from_arc`): repacked where [`cpu_repack`] is on, it
-/// is a 2-D processor Q4_K, Q5_K, Q6_K, Q2_K, Q3_K or Q8_0 weight of whole groups of four rows, and nothing else holds
-/// it. A tensor shared with a reader of its rows — a tied output head shares the token table —
-/// stays as it is.
+/// is a 2-D processor weight of a type in [`KINDS`] whose switch is on, of whole groups of four
+/// rows, and nothing else holds it. A tensor shared with a reader of its rows — a tied output
+/// head shares the token table — stays as it is.
 pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<super::QTensor> {
     if !cpu_repack() {
         return q;
@@ -2187,38 +2185,29 @@ pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<
     if !eligible {
         return q;
     }
+    struct Repack<'a> {
+        rows: usize,
+        kb: usize,
+        bytes: &'a [u8],
+    }
+    impl ForKind for Repack<'_> {
+        type Out = Box<dyn QuantizedType>;
+        fn run<K: Kind>(self) -> Box<dyn QuantizedType> {
+            K::counter().fetch_add(1, Ordering::Relaxed);
+            Box::new(Repacked::<K>::new(self.rows, self.kb, super::as_t_slice::<K::Plain>(self.bytes)))
+        }
+    }
     match std::sync::Arc::try_unwrap(q) {
         Ok(t) => {
             let (rows, kb) = (t.shape.dims()[0], t.shape.dims()[1] / t.dtype().block_size());
-            let repacked: Box<dyn QuantizedType> = match &t.storage {
-                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q4K => {
-                    Box::new(RepackedQ4K::new(rows, kb, super::as_t_slice::<BlockQ4K>(&s.bytes())))
-                }
-                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q6K => {
-                    REPACKED_Q6K.fetch_add(1, Ordering::Relaxed);
-                    Box::new(RepackedQ6K::new(rows, kb, super::as_t_slice::<BlockQ6K>(&s.bytes())))
-                }
-                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q2K => {
-                    REPACKED_Q2K.fetch_add(1, Ordering::Relaxed);
-                    Box::new(RepackedQ2K::new(rows, kb, super::as_t_slice::<BlockQ2K>(&s.bytes())))
-                }
-                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q3K => {
-                    REPACKED_Q3K.fetch_add(1, Ordering::Relaxed);
-                    Box::new(RepackedQ3K::new(rows, kb, super::as_t_slice::<BlockQ3K>(&s.bytes())))
-                }
-                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q5K => {
-                    REPACKED_Q5K.fetch_add(1, Ordering::Relaxed);
-                    Box::new(RepackedQ5K::new(rows, kb, super::as_t_slice::<BlockQ5K>(&s.bytes())))
-                }
-                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q8_0 => {
-                    REPACKED_Q80.fetch_add(1, Ordering::Relaxed);
-                    Box::new(RepackedQ80::new(rows, kb, super::as_t_slice::<BlockQ8_0>(&s.bytes())))
-                }
-                // A kind `repacks` names with no arm here keeps the file's layout.
-                _ => return std::sync::Arc::new(t),
+            let repacked = match &t.storage {
+                super::QStorage::Cpu(s) => for_kind(s.dtype(), Repack { rows, kb, bytes: &s.bytes() }),
+                _ => None,
             };
-            REPACKED.fetch_add(1, Ordering::Relaxed);
-            std::sync::Arc::new(super::QTensor { storage: super::QStorage::Cpu(repacked), shape: t.shape })
+            match repacked {
+                Some(r) => std::sync::Arc::new(super::QTensor { storage: super::QStorage::Cpu(r), shape: t.shape }),
+                None => std::sync::Arc::new(t),
+            }
         }
         Err(q) => q,
     }
@@ -2228,28 +2217,15 @@ pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<
 /// (`QTensor::rows_joined`) — never copied out of their layout and repacked again. `None`
 /// where one is not.
 pub(crate) fn joined(parts: &[&dyn QuantizedType]) -> Option<Result<Box<dyn QuantizedType>>> {
-    fn all<'a, K: Kind>(parts: &[&'a dyn QuantizedType]) -> Option<Vec<&'a Repacked<K>>> {
-        parts.iter().map(|p| p.as_repacked().and_then(K::of)).collect()
+    struct Join<'a, 'b>(&'b [&'a dyn QuantizedType]);
+    impl ForKind for Join<'_, '_> {
+        type Out = Option<Result<Box<dyn QuantizedType>>>;
+        fn run<K: Kind>(self) -> Self::Out {
+            let all: Option<Vec<&Repacked<K>>> = self.0.iter().map(|p| p.as_repacked().and_then(K::of)).collect();
+            all.map(|r| Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>))
+        }
     }
-    if let Some(r) = all::<KindQ4K>(parts) {
-        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
-    }
-    if let Some(r) = all::<KindQ6K>(parts) {
-        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
-    }
-    if let Some(r) = all::<KindQ2K>(parts) {
-        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
-    }
-    if let Some(r) = all::<KindQ3K>(parts) {
-        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
-    }
-    if let Some(r) = all::<KindQ5K>(parts) {
-        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
-    }
-    if let Some(r) = all::<KindQ80>(parts) {
-        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
-    }
-    None
+    for_kind(parts.first()?.dtype(), Join(parts)).flatten()
 }
 
 /// Plain blocks as their bytes. SAFETY of the cast: a `Kind`'s plain block has no padding, so

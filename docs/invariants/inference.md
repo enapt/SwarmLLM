@@ -739,6 +739,14 @@ through every offset whatever the start. **Measured and REFUTED** (`n1206/align_
 `repr(C, align(64))` — ggml's `TENSOR_ALIGNMENT` is 32 — against the build without, two binaries, the file's layout
 as the control in each, 4 threads, 512-token prompt): one decoded token 113.0-114.0 ms aligned, 112.7-113.3 not; the
 controls 108.9 and 109.8. Reverted. The placement effect is real; its mechanism is not the cache-line offset.
+**Nor the page size — every weight is ALREADY in 2 MB pages** (2026-12-09, `~/swarmllm-gate/n1209b/thp_ab.sh`): the
+binaries allocate through mimalloc (`58d87891b`), which reserves 1 GB arenas and asks for `MADV_HUGEPAGE` on them
+(strace: 3 calls), so with THP in `madvise` mode a 7B on the processor holds 5-6 GB `AnonHugePages`. An explicit
+`MADV_HUGEPAGE` on every weight buffer before its first touch (ik_llama.cpp's `-thp` idea) changed nothing, one binary,
+ABBA, 4 threads, 200 decoded tokens: Qwen2.5-1.5B Q5_K_M plain 29.3-30.1 ms both ways, repacked 31.5-31.8 both ways;
+Qwen2.5-Coder-7B Q4_K_M plain 109.9-110.4, repacked 112.2-112.7 both ways. Reverted; do not re-try huge pages here.
+It also puts the `GLIBC_TUNABLES` arm above in doubt: glibc's mmap threshold places no Rust allocation in a mimalloc
+binary (since v0.3.112), so whatever moved the repacked layout 7-8% that night was not where its weights sat.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
@@ -795,6 +803,9 @@ shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86
 (`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong;
 the same tests pass on CI's `macos-15-arm64` runner (Apple Silicon, `0cd4022da`).
 `SWARMLLM_CPU_REPACK=no-q2k`, `=no-q3k`, `=no-q80`, `=no-q5k` (or several, comma-separated) leave that kind plain — its A/B.
+**Every kind is listed ONCE** (2026-12-09, residual 4): `repack.rs`'s `every_kind!` is what `for_products`, `joined`, the
+switches and the counts are read from (`for_kind`); a `Kind` not added there keeps the file's layout without a word, so
+a new kind starts there. The switch token is the kind's own (`Kind::TOKEN`, `no-<token>`).
 Measured (`~/swarmllm-gate/n1209/q3k_ab.sh`: `prefill_bench`, 4 threads, Ryzen 7 5800H, one binary, A all repacked /
 B Q2_K and Q3_K plain = v0.3.335 / C Q3_K plain, order A B C C B A, live node stopped, 0 driver events), Qwen3-30B-A3B
 Q2_K: a 512-token prompt 49.2 (B) → 59.3-59.4 (C) → 70.4-72.4 tok/s (A), 1.43-1.47×; checks of 2 / 4 / 8 rows

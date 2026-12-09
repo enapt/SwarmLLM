@@ -6909,7 +6909,8 @@ microbench streaming one cold 76 MB weight at 2/4/8 threads, plain vs repacked, 
 there (0.99-1.01x); and in the node the gap is +0.5-1.7% after a 64-token prompt, +2.2-4.7% after 512 — the plain
 layout decodes 2-3 ms faster after a long prompt pass and the repacked one does not (the invariants section). Next:
 what that pass leaves behind for the plain stream; and the repacked weights' placement — glibc's mmap threshold
-fixed at 32 MB made them 7-8% slower while the file's layout did not move (cache-line alignment measured: NOT it). **Residual 2:** Q6_K BUILT the same night (ik's
+fixed at 32 MB made them 7-8% slower while the file's layout did not move (cache-line alignment measured: NOT it; 2 MB
+pages measured 2026-12-09: NOT it either — mimalloc already puts every weight in huge pages, the invariants section). **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
 cheaper — the invariants section). **Q2_K and Q3_K BUILT 2026-12-09** (ik's `Q2_K_R4` / `Q3_K_R4`, two more `Kind`s):
 Qwen3-30B-A3B Q2_K's 512-token prompt 49.2 → 70.4-72.4 tok/s at 4 threads (ik_llama.cpp read it at 61.6-63.8 on 12-06),
@@ -6922,9 +6923,11 @@ ms a step, `n1209/q5k_dec.sh`) and ~11% at 8 (30.3-31.0 → 33.7-34.5, `q5k_dec8
 wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
 `to_ref`, five switch + counter statics, the loader's `RepackKinds`, two print sites, five copies of the cfg dispatch
-ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. One refactor: `Kind` carries
-its switch and counter, generic `repack_from::<K>` / `try_join::<K>`, one dispatch macro; deferred out of v0.3.336 as
-a no-behaviour change to kernels verified that day. A Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
+ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. **DONE 2026-12-09 night:**
+one list, `every_kind!` (`repack::KINDS`), that `for_products`, `joined`, the switches (`set_repacked`) and the counts
+(`repacked_of`, `repacked_summary`) are all read from through `for_kind`; each `Kind` carries its `TOKEN`, switch and
+counter; the loader's `RepackKinds` reads `no-<token>` for every listed kind; one `simd_or_scalar!` ladder. Guard
+`each_repacked_kind_is_listed_once_under_its_own_type`; the kernel tests unchanged and green. A Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
 (`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.

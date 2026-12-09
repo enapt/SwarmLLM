@@ -1165,37 +1165,42 @@ static MAY_REPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn repack_processor_weights_here() {
     let kinds = RepackKinds::read(&std::env::var("SWARMLLM_CPU_REPACK").unwrap_or_default());
     MAY_REPACK.store(kinds.any, std::sync::atomic::Ordering::Relaxed);
-    candle_core::quantized::repack::set_cpu_repack_q6k(kinds.q6k);
-    candle_core::quantized::repack::set_cpu_repack_q2k(kinds.q2k);
-    candle_core::quantized::repack::set_cpu_repack_q3k(kinds.q3k);
-    candle_core::quantized::repack::set_cpu_repack_q80(kinds.q80);
-    candle_core::quantized::repack::set_cpu_repack_q5k(kinds.q5k);
+    for &(dtype, on) in &kinds.on {
+        candle_core::quantized::repack::set_repacked(dtype, on);
+    }
 }
 
 /// What `SWARMLLM_CPU_REPACK` asks for, read token by token (comma-separated,
-/// spaces ignored): `0` repacks nothing, `q4k` Q4_K alone, `no-q2k` / `no-q3k` /
-/// `no-q80` / `no-q5k` leave that kind plain; anything else, or nothing, repacks every kind.
+/// spaces ignored): `0` repacks nothing, `q4k` Q4_K alone, `no-<kind>` (`no-q5k`,
+/// `no-q80`, … — `repack::kind_token`) leaves that kind plain; anything else, or
+/// nothing, repacks every kind.
 #[derive(Debug, PartialEq, Eq)]
 struct RepackKinds {
     any: bool,
-    q6k: bool,
-    q2k: bool,
-    q3k: bool,
-    q80: bool,
-    q5k: bool,
+    /// Each kind `repack::KINDS` lists, and whether this process repacks it.
+    on: Vec<(candle_core::quantized::GgmlDType, bool)>,
 }
 
 impl RepackKinds {
     fn read(set: &str) -> Self {
+        use candle_core::quantized::{repack, GgmlDType};
         let said: Vec<&str> = set.split(',').map(str::trim).collect();
         let q4k_alone = said.contains(&"q4k");
+        let on = repack::KINDS
+            .iter()
+            .map(|&dtype| {
+                let off = format!("no-{}", repack::kind_token(dtype).unwrap_or_default());
+                let on = if q4k_alone {
+                    dtype == GgmlDType::Q4K
+                } else {
+                    !said.contains(&off.as_str())
+                };
+                (dtype, on)
+            })
+            .collect();
         Self {
             any: !said.contains(&"0"),
-            q6k: !q4k_alone,
-            q2k: !q4k_alone && !said.contains(&"no-q2k"),
-            q3k: !q4k_alone && !said.contains(&"no-q3k"),
-            q80: !q4k_alone && !said.contains(&"no-q80"),
-            q5k: !q4k_alone && !said.contains(&"no-q5k"),
+            on,
         }
     }
 }
@@ -5146,51 +5151,51 @@ mod repacked_kernel_tests {
     #[test]
     fn the_repack_switch_reads_each_kind_it_names() {
         use super::RepackKinds;
-        let kinds = |any, q6k, q2k, q3k, q80, q5k| RepackKinds {
-            any,
-            q6k,
-            q2k,
-            q3k,
-            q80,
-            q5k,
-        };
-        for every in ["", "1", "all"] {
+        use candle_core::quantized::repack;
+        // The kinds a setting leaves on, by token.
+        let on = |set: &str| -> Vec<&str> {
+            let read = RepackKinds::read(set);
             assert_eq!(
-                RepackKinds::read(every),
-                kinds(true, true, true, true, true, true),
-                "{every:?}"
+                read.on.len(),
+                repack::KINDS.len(),
+                "{set:?}: every kind is read"
             );
+            read.on
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(d, _)| repack::kind_token(*d).unwrap())
+                .collect()
+        };
+        let every = ["q4k", "q6k", "q2k", "q3k", "q5k", "q80"];
+        for all in ["", "1", "all"] {
+            assert_eq!(on(all), every, "{all:?}");
+            assert!(RepackKinds::read(all).any, "{all:?}");
         }
         for none in ["0", " 0", "0,no-q2k"] {
             assert!(!RepackKinds::read(none).any, "{none:?}");
         }
+        assert_eq!(on("q4k"), ["q4k"]);
+        assert_eq!(on("q4k "), ["q4k"]);
+        for (i, kind) in every.iter().enumerate() {
+            let mut rest = every.to_vec();
+            rest.remove(i);
+            assert_eq!(on(&format!("no-{kind}")), rest, "no-{kind}");
+        }
+        assert_eq!(on("no-q2k, no-q3k"), ["q4k", "q6k", "q5k", "q80"]);
+    }
+
+    /// Every kind in the one list (`repack::KINDS`, what `for_products` and `joined` dispatch
+    /// on) is a distinct file type with a name the switch can be given.
+    #[test]
+    fn each_repacked_kind_is_listed_once_under_its_own_type() {
+        use candle_core::quantized::repack;
+        for (i, d) in repack::KINDS.iter().enumerate() {
+            assert!(!repack::KINDS[..i].contains(d), "{d:?} listed twice");
+            assert!(repack::kind_token(*d).is_some(), "{d:?} has no token");
+        }
         assert_eq!(
-            RepackKinds::read("q4k"),
-            kinds(true, false, false, false, false, false)
-        );
-        assert_eq!(
-            RepackKinds::read("q4k "),
-            kinds(true, false, false, false, false, false)
-        );
-        assert_eq!(
-            RepackKinds::read("no-q2k"),
-            kinds(true, true, false, true, true, true)
-        );
-        assert_eq!(
-            RepackKinds::read("no-q3k"),
-            kinds(true, true, true, false, true, true)
-        );
-        assert_eq!(
-            RepackKinds::read("no-q80"),
-            kinds(true, true, true, true, false, true)
-        );
-        assert_eq!(
-            RepackKinds::read("no-q5k"),
-            kinds(true, true, true, true, true, false)
-        );
-        assert_eq!(
-            RepackKinds::read("no-q2k, no-q3k"),
-            kinds(true, true, false, false, true, true)
+            repack::kind_token(candle_core::quantized::GgmlDType::F32),
+            None
         );
     }
 
