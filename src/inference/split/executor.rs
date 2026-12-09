@@ -1053,12 +1053,9 @@ impl SplitModel {
         let mut logits = output
             .forward(x)
             .map_err(|e| SwarmError::Internal(format!("output_proj: {e}")))?;
-        // Gemma 2 final logit soft-capping: tanh(logits / cap) * cap
+        // Gemma's final logit soft cap: tanh(logits / cap) * cap.
         if let Some(cap) = self.final_logit_softcap {
-            logits = logits
-                .affine(1.0 / cap as f64, 0.0)
-                .and_then(|t| t.tanh())
-                .and_then(|t| t.affine(cap as f64, 0.0))
+            logits = crate::inference::fast_math::softcap(&logits, cap)
                 .map_err(|e| SwarmError::Internal(format!("final_logit_softcap: {e}")))?;
         }
         if let Some(suppressed) = &self.suppressed_logits {

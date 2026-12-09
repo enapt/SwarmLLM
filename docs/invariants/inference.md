@@ -2666,6 +2666,16 @@ path) over rows in parallel through the same `gated_on_the_processor` as `silu_m
 element; a vector tanh would change bits. Prior art: llama.cpp's `ggml_compute_forward_geglu_f32` splits rows over every
 thread and reads the halves by their row stride.
 
+**A decode step's one row runs on every thread too (2026-12-10).** `gelu_mul_into` treats each element alone, so its
+chunks need not follow rows: a contiguous pair is cut at `SILU_MUL_CHUNK` whatever its width (`gated_on_the_processor`'s
+`elementwise`; SiLU's vector body with a scalar tail keeps its row-sized chunks). And Gemma's final logit soft cap
+(`fast_math::softcap`, the ONE place `logits_from` caps) runs candle's `affine → tanh → affine` per element in chunks on
+every thread — candle's three passes and llama.cpp's `ggml_scale` → `ggml_tanh` → `ggml_scale` give a row one thread,
+256,000 `tanhf` a token. Gemma-2-2B Q4_K_M writes in 48.6-49.9 ms a token against 52.4-54.3 with both composed
+(`SWARMLLM_GELU_MUL=composed SWARMLLM_SOFTCAP=composed`), the row split alone 49.8-50.7 — the same token ids in all
+(greedy 64 tokens, 4 threads, `reply_sc_*`). Test `the_processors_softcap_is_candles_composition_bit_for_bit` (a signed
+zero, a saturated logit, every chunk edge).
+
 ### What a change must keep
 
 - **Read the kernel before calling `alloc_fully_overwritten`.** The bound it

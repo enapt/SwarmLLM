@@ -590,6 +590,11 @@ pub(crate) fn processor_rows_in_place(gate: &Layout, up: &Layout) -> bool {
 /// (`QMatMul::forward_shared_rows`), a row a chunk — the same chunks at those
 /// widths, so the same bits. llama.cpp's `ggml_compute_forward_geglu_f32`
 /// splits rows over every thread and reads the halves by their row stride.
+///
+/// `elementwise`: `each` treats every element alone (no vector body with a
+/// scalar tail), so ANY chunking gives the same bits — a contiguous pair is
+/// then cut at [`SILU_MUL_CHUNK`] whatever its row, and a decode step's one
+/// row runs on every thread too.
 fn gated_on_the_processor(
     name: &str,
     s1: &CpuStorage,
@@ -597,6 +602,7 @@ fn gated_on_the_processor(
     s2: &CpuStorage,
     l2: &Layout,
     each: fn(&[f32], &[f32], &mut [f32]),
+    elementwise: bool,
 ) -> Result<(CpuStorage, Shape)> {
     let (CpuStorage::F32(g), CpuStorage::F32(u)) = (s1, s2) else {
         candle_core::bail!("{name}: f32 only");
@@ -634,12 +640,15 @@ fn gated_on_the_processor(
     let mut out = vec![0f32; g.len()];
     // Row-sized chunks keep the parallel split coarse enough to matter
     // and aligned to rows for the usual [tokens, ffn] shape.
-    let chunk = l1
-        .dims()
-        .last()
-        .copied()
-        .unwrap_or(g.len())
-        .max(SILU_MUL_CHUNK);
+    let chunk = if elementwise {
+        SILU_MUL_CHUNK
+    } else {
+        l1.dims()
+            .last()
+            .copied()
+            .unwrap_or(g.len())
+            .max(SILU_MUL_CHUNK)
+    };
     out.par_chunks_mut(chunk)
         .zip(g.par_chunks(chunk))
         .zip(u.par_chunks(chunk))
@@ -673,6 +682,48 @@ pub fn gelu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
 #[derive(Debug, Clone)]
 struct GeluMul;
 
+/// A final logit soft cap, `tanh(logits / cap) · cap` (Gemma 2 and 4; llama.cpp
+/// `gemma2.cpp`'s `ggml_scale` → `ggml_tanh` → `ggml_scale`): the bits candle's
+/// `affine(1 / cap, 0) → tanh → affine(cap, 0)` gives — each affine is
+/// `v · mul + 0` in f32, the `+ 0` kept because it turns −0 into +0 — on the
+/// processor in chunks on every thread. Candle's three passes, and llama.cpp's,
+/// run a row on ONE thread: a decode step's 256,000 logits through libm's
+/// `tanhf`, ~4 ms of Gemma-2-2B's 56 ms token (2026-12-10). A card keeps the
+/// composition. A/B `SWARMLLM_SOFTCAP=composed`.
+pub fn softcap(logits: &Tensor, cap: f32) -> Result<Tensor> {
+    static COMPOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let composed =
+        *COMPOSED.get_or_init(|| std::env::var("SWARMLLM_SOFTCAP").as_deref() == Ok("composed"));
+    let (down, up) = (1.0 / cap as f64, cap as f64);
+    if composed
+        || !matches!(logits.device(), Device::Cpu)
+        || logits.dtype() != DType::F32
+        || !logits.is_contiguous()
+    {
+        return logits.affine(down, 0.0)?.tanh()?.affine(up, 0.0);
+    }
+    let (storage, layout) = logits.storage_and_layout();
+    let candle_core::Storage::Cpu(CpuStorage::F32(data)) = &*storage else {
+        candle_core::bail!("softcap: f32 on the processor only");
+    };
+    let n = logits.elem_count();
+    let src = &data[layout.start_offset()..layout.start_offset() + n];
+    let (down, up) = (down as f32, up as f32);
+    let mut out = vec![0f32; n];
+    out.par_chunks_mut(SOFTCAP_CHUNK)
+        .zip(src.par_chunks(SOFTCAP_CHUNK))
+        .for_each(|(o, s)| {
+            for (o, &v) in o.iter_mut().zip(s) {
+                *o = (v * down + 0.0).tanh() * up + 0.0;
+            }
+        });
+    drop(storage);
+    Tensor::from_vec(out, logits.shape(), &Device::Cpu)
+}
+
+/// [`softcap`]'s chunk: a 256,000-logit row in ~60 tasks.
+const SOFTCAP_CHUNK: usize = 4096;
+
 impl CustomOp2 for GeluMul {
     fn name(&self) -> &'static str {
         "gelu-mul"
@@ -685,7 +736,7 @@ impl CustomOp2 for GeluMul {
         s2: &CpuStorage,
         l2: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        gated_on_the_processor("gelu-mul", s1, l1, s2, l2, gelu_mul_into)
+        gated_on_the_processor("gelu-mul", s1, l1, s2, l2, gelu_mul_into, true)
     }
 }
 
@@ -704,7 +755,7 @@ impl CustomOp2 for SiluMul {
         s2: &CpuStorage,
         l2: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        gated_on_the_processor("silu-mul", s1, l1, s2, l2, silu_mul_into)
+        gated_on_the_processor("silu-mul", s1, l1, s2, l2, silu_mul_into, false)
     }
 
     /// One `silu_mul_f32` launch in place of candle's `usilu_f32` + `bmul_f32`.
@@ -911,7 +962,7 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect()
         };
-        for (rows, width) in [(1usize, 8usize), (3, 1000), (5, 1024), (7, 9216)] {
+        for (rows, width) in [(1usize, 8usize), (3, 1000), (5, 1024), (7, 9216), (1, 9216)] {
             let gate = (Tensor::randn(0f32, 3.0, (rows, width), &dev).unwrap() * 2.0).unwrap();
             let up = Tensor::randn(0f32, 1.0, (rows, width), &dev).unwrap();
             let want = bits((gate.gelu().unwrap() * &up).unwrap());
@@ -933,6 +984,47 @@ mod tests {
                     want,
                     "{rows}x{width} in place"
                 );
+            }
+        }
+    }
+
+    /// The processor's soft cap gives candle's `affine → tanh → affine` bits —
+    /// a signed zero, a cap's saturation and every chunk boundary included.
+    #[test]
+    fn the_processors_softcap_is_candles_composition_bit_for_bit() {
+        let dev = Device::Cpu;
+        for (rows, width) in [(1usize, 1usize), (1, 4095), (1, 256_000), (3, 5000)] {
+            let mut v = (Tensor::randn(0f32, 40.0, (rows, width), &dev).unwrap())
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            v[0] = -0.0;
+            if v.len() > 2 {
+                v[1] = 0.0;
+                v[2] = 1e9;
+            }
+            let logits = Tensor::from_vec(v, (rows, width), &dev).unwrap();
+            for cap in [30.0f32, 50.0] {
+                let want = logits
+                    .affine(1.0 / cap as f64, 0.0)
+                    .unwrap()
+                    .tanh()
+                    .unwrap()
+                    .affine(cap as f64, 0.0)
+                    .unwrap();
+                let got = softcap(&logits, cap).unwrap();
+                let bits = |t: &Tensor| -> Vec<u32> {
+                    t.flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                assert_eq!(got.dims(), want.dims());
+                assert_eq!(bits(&got), bits(&want), "{rows}x{width}, cap {cap}");
             }
         }
     }
