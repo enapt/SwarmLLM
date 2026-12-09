@@ -432,8 +432,30 @@ pub fn hf_api_token() -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-/// The values `logging.level` and `SWARMLLM_LOGGING_LEVEL` accept.
+/// The levels `logging.level` and `SWARMLLM_LOGGING_LEVEL` accept by name.
 const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
+
+/// A value `logging.level` and `SWARMLLM_LOGGING_LEVEL` accept: a level by
+/// name, or filter directives as `RUST_LOG` takes them
+/// (`info,swarmllm::network=debug`: one module at debug, the rest at info).
+/// The node never read `RUST_LOG` (gotcha #1180), so one module's debug lines
+/// meant every module's. A directive list must carry a `=` and every part
+/// must parse: a bare `swarmllm` parses too, as every level of it.
+pub fn accepted_log_level(value: &str) -> bool {
+    LOG_LEVELS.contains(&value) || is_filter_directives(value)
+}
+
+fn is_filter_directives(value: &str) -> bool {
+    value.contains('=')
+        && value
+            .split(',')
+            .filter(|part| !part.trim().is_empty())
+            .all(|part| {
+                part.trim()
+                    .parse::<tracing_subscriber::filter::Directive>()
+                    .is_ok()
+            })
+}
 
 /// The tracing filter a process starts with: its `-v` count, then
 /// `SWARMLLM_LOGGING_LEVEL`, then `[logging] level` from its config file, then
@@ -458,12 +480,13 @@ pub fn log_filter_directive(
         }
         _ => return "trace".to_string(),
     }
-    let level = env_level.filter(|l| LOG_LEVELS.contains(l)).or(file_level);
+    let level = env_level.filter(|l| accepted_log_level(l)).or(file_level);
     match level {
         Some("trace") => "trace",
         Some("debug") => "swarmllm=debug",
         Some("warn") => "swarmllm=warn",
         Some("error") => "swarmllm=error",
+        Some(directives) if is_filter_directives(directives) => directives,
         _ => "swarmllm=info",
     }
     .to_string()
@@ -589,10 +612,11 @@ impl Config {
         }
         if let Ok(val) = std::env::var("SWARMLLM_LOGGING_LEVEL") {
             match val.as_str() {
-                v if LOG_LEVELS.contains(&v) => config.logging.level = val,
+                v if accepted_log_level(v) => config.logging.level = val,
                 _ => tracing::warn!(
                     value = %val,
-                    "Ignoring invalid SWARMLLM_LOGGING_LEVEL (expected: trace/debug/info/warn/error)"
+                    "Ignoring invalid SWARMLLM_LOGGING_LEVEL (expected: trace/debug/info/warn/error, \
+                     or filters such as info,swarmllm::network=debug)"
                 ),
             }
         }
@@ -937,6 +961,31 @@ mod tests {
             "swarmllm=debug"
         );
         assert_eq!(log_filter_directive(3, Some("error"), None), "trace");
+    }
+
+    /// The node never read `RUST_LOG` (gotcha #1180): one module's debug lines
+    /// meant every module's. The level setting takes its directives instead.
+    #[test]
+    fn a_log_level_may_name_one_module_as_rust_log_does() {
+        let one = "info,swarmllm::model::auto_manage::coverage::near_chain=debug";
+        assert!(accepted_log_level(one));
+        assert_eq!(log_filter_directive(0, Some(one), Some("warn")), one);
+        assert_eq!(log_filter_directive(0, None, Some(one)), one);
+        // A part that does not parse rejects the whole list, as a bad level is.
+        let bad = "swarmllm=info,swarmllm::network=loud";
+        assert!(!accepted_log_level(bad));
+        assert_eq!(
+            log_filter_directive(0, Some(bad), Some("warn")),
+            "swarmllm=warn"
+        );
+        // A bare target parses as every level of it: not a level, not taken.
+        assert!(!accepted_log_level("swarmllm"));
+        assert_eq!(
+            log_filter_directive(0, Some("swarmllm"), None),
+            "swarmllm=info"
+        );
+        // `-v` still outranks it.
+        assert_eq!(log_filter_directive(1, Some(one), None), "swarmllm=debug");
     }
 
     #[test]

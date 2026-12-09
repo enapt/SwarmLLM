@@ -94,7 +94,7 @@ also read (for example `SWARMLLM_HYBRID_OFFLOAD`, see `gpu_layers` in the
 |---|---|---|
 | `node.listen_port` | `SWARMLLM_NODE_LISTEN_PORT` | |
 | `node.data_dir` | `SWARMLLM_NODE_DATA_DIR` | |
-| `logging.level` | `SWARMLLM_LOGGING_LEVEL` | `trace`, `debug`, `info`, `warn` or `error`; `-v`/`-vv` still take precedence |
+| `logging.level` | `SWARMLLM_LOGGING_LEVEL` | `trace`, `debug`, `info`, `warn` or `error`, or filters as `RUST_LOG` takes them (`info,swarmllm::network=debug`: one module at debug, the rest at info); `-v`/`-vv` still take precedence. The node never reads `RUST_LOG` itself |
 | `inference.model_path` | `SWARMLLM_INFERENCE_MODEL_PATH` | |
 | `inference.gpu_layers` | `SWARMLLM_INFERENCE_GPU_LAYERS` | `0` = processor only |
 | `api.api_key` | `SWARMLLM_API_KEY` | a deterministic key for Docker; empty means unset |

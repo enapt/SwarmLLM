@@ -1226,6 +1226,10 @@ cargo dev-run -- run -vv 2>&1 | grep "DIAG:.*KV-cache"     # KV-cache hit/miss
 cargo dev-run -- run -vv 2>&1 | grep "DIAG:.*split stream"  # Split model decode loop
 cargo dev-run -- run -vv 2>&1 | grep "DIAG:.*execute_request" # End-to-end request timing
 cargo dev-run -- run -vvv 2>&1 | grep "DIAG:.*codec"          # Wire-protocol codec frames (trace! only)
+
+# ONE module at debug, the rest at info — the node never reads RUST_LOG; its level setting takes the same
+# directives (since 0.3.336; a part that does not parse rejects the whole value, which then falls to the file's)
+SWARMLLM_LOGGING_LEVEL="info,swarmllm::model::auto_manage::coverage::near_chain=debug" swarmllm run
 ```
 
 ## End-to-End Request Trace
