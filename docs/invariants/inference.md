@@ -773,6 +773,15 @@ against 30.1-30.2 ms), Q6_K, Q2_K and Q3_K level within ±1% (the 1.5B Q5_K_M an
 they keep the unrolled loop. Why the loop pays only there is not established; the results are bit-identical
 either way (the same arithmetic in the same order; `a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`
 covers one row). What remains of residual 1 is Q5_K: 29.4 ms plain against 30.1-30.2 repacked on that 1.5B (12-10).
+**A many-row Q8_0 product takes two groups a pass (2026-12-10).** ik_llama.cpp's `Q8_0_R8` interleaves eight rows so
+an activation block's load, four shuffles and scale serve eight weight rows; with four, they and the two-lane sum are
+~a quarter of the kernel's operations (~7.3 a 32-product step against ik's ~5.5). `Kind::dot_pair` runs two groups in
+one pass (`avx2::dot_pair_q80`): every output keeps `dot_q80`'s operations in its order, so the same bits — the
+width test compares each row with a one-row product, and planting a wrong lane permute turns it red. Qwen2.5-1.5B
+Q8_0, a 512-token prompt, 4 threads, one binary, ABBA (`n1209b/pair_pf.out`): 117.7-122.0 tok/s against 108.6-112.6
+(`SWARMLLM_REPACK_PAIRS=0`). Profiled (`pair_prof`): ffn down 1297 → 1076 ms, Q|K|V 290 → 264, gate|up only 2575 →
+2417 — the widest weight gains least, not yet explained. ik_llama.cpp reads that prompt at 139-143. x86 only: the ARM
+kernel's lanes are already one row each (`sdot` by lane), so it keeps one group a pass.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are

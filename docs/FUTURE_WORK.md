@@ -6894,7 +6894,7 @@ pace, a ring priced by its cycle, the drafter beside the tail. **Prior art:** Sp
 model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_llama.cpp's fused experts are the
 processor kernel reference (#559).
 
-#### #559 — A processor decodes a mixture-of-experts model ~5-7 % slower than ik_llama.cpp, and reads a Q8_0 prompt ~25 % slower (was: prompts ~35 %, MoE decode ~15 %)
+#### #559 — A processor decodes a mixture-of-experts model ~5-7 % slower than ik_llama.cpp, and reads a Q8_0 prompt ~15 % slower (was: prompts ~35 %, MoE decode ~15 %)
 `P2` · perf-local · **Q4_K and Q6_K SHIPPED in v0.3.334 (2026-12-07); Q2_K, Q3_K, Q8_0 and Q5_K BUILT 2026-12-09; the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor weight repacked"
 
 **Built (Q4_K, AVX2 + NEON):** `quantized/repack.rs`, as designed below. A 512-token prompt on the processor reads
@@ -6926,7 +6926,10 @@ Qwen3-30B-A3B Q2_K's 512-token prompt 49.2 → 70.4-72.4 tok/s at 4 threads (ik_
 checks of 2-8 rows 17-31% cheaper, decode level (`n1209/q3k_ab.sh`, the invariants section). **Q8_0 BUILT 2026-12-09** (a fifth
 `Kind`, ik's `Q8_0_R8` at four rows): Qwen2.5-1.5B Q8_0's 512-token prompt 90-91 → 103-105 tok/s at 4 threads, checks of
 2-8 rows 16-27% cheaper, decode level (`n1209/q80_ab.sh`); ik_llama.cpp reads that prompt at 139-143, a lead not yet
-located. **Q5_K BUILT 2026-12-09** (a sixth `Kind`, ik's `Q5_K_R4` on our Q4_K kernels): Qwen2.5-1.5B
+located. **Located and narrowed 2026-12-10:** the matmuls are ~92% of the pass; four rows a group leave the
+activation's load, shuffles and scale shared by four weight rows where ik shares them by eight. A many-row product now
+takes two groups a pass (`Kind::dot_pair`, A/B `SWARMLLM_REPACK_PAIRS=0`, the same bits): 108.6-112.6 → 117.7-122.0
+tok/s. The rest of the lead sits in gate|up (−6% against down's −17%), cause open. **Q5_K BUILT 2026-12-09** (a sixth `Kind`, ik's `Q5_K_R4` on our Q4_K kernels): Qwen2.5-1.5B
 Q5_K_M's 951-token prompt 70-71 → 158-160 tok/s at 4 threads, but decode ~7% SLOWER at 4 threads (30.1-30.8 → 32.3-34.4
 ms a step, `n1209/q5k_dec.sh`) and ~11% at 8 (30.3-31.0 → 33.7-34.5, `q5k_dec8.sh`; the plain layout is at the memory
 wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. **Residual 4

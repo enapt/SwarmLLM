@@ -817,6 +817,20 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
     fn dot<const NY: usize>(x: &[Self::Block], ys: [&[Self::Act]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]);
     /// The same products without SIMD (tests).
     fn dot_scalar<const NY: usize>(x: &[Self::Block], ys: [&[Self::Act]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]);
+    /// Whether several activation rows meet two groups a pass ([`Kind::dot_pair`], `pairs`).
+    const PAIRS: bool = false;
+    /// Two groups (eight weight rows) against `NY` activation rows — the bits of a [`Kind::dot`]
+    /// on each; a kernel that overrides it shares each activation block's work between them.
+    #[inline(always)]
+    fn dot_pair<const NY: usize>(
+        x: [&[Self::Block]; 2],
+        ys: [&[Self::Act]; NY],
+        sums: [&[[f32; 8]]; NY],
+        out: &mut [[[f32; 4]; NY]; 2],
+    ) {
+        Self::dot::<NY>(x[0], ys, sums, &mut out[0]);
+        Self::dot::<NY>(x[1], ys, sums, &mut out[1]);
+    }
     /// A repacked storage of this kind, where `r` is one.
     fn of(r: RepackedRef<'_>) -> Option<&Repacked<Self>>;
     /// This kind's storage as a [`RepackedRef`].
@@ -1040,6 +1054,26 @@ unsafe impl Kind for KindQ80 {
     #[inline(always)]
     fn dot<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
         dot_q80::<NY>(x, ys, out)
+    }
+    const PAIRS: bool = cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"));
+    #[inline(always)]
+    fn dot_pair<const NY: usize>(
+        x: [&[BlockQ8_0R4]; 2],
+        ys: [&[BlockQ8_0]; NY],
+        _: [&[[f32; 8]]; NY],
+        out: &mut [[[f32; 4]; NY]; 2],
+    ) {
+        simd_or_scalar!(
+            avx2::dot_pair_q80::<NY>(x, ys, out),
+            {
+                neon::dot_q80::<NY>(x[0], ys, &mut out[0]);
+                neon::dot_q80::<NY>(x[1], ys, &mut out[1])
+            },
+            {
+                dot_scalar_q80::<NY>(x[0], ys, &mut out[0]);
+                dot_scalar_q80::<NY>(x[1], ys, &mut out[1])
+            }
+        );
     }
     fn dot_scalar<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
         dot_scalar_q80::<NY>(x, ys, out)
@@ -1653,6 +1687,55 @@ mod avx2 {
         }
     }
 
+    /// [`dot_q80`] on two groups in one pass, the way ik_llama.cpp's `Q8_0_R8` kernel serves eight
+    /// rows: each activation block is loaded, shuffled and scaled once for both, which a
+    /// many-row product spends ~a quarter of its operations on with four rows. Every output
+    /// gets [`dot_q80`]'s operations in its order — the same exact integer sums, `dx · dy`, one
+    /// fused multiply-add a block — so the same bits; lanes 0-3 hold group 0's rows, 4-7 group 1's.
+    #[inline(always)]
+    pub(super) unsafe fn dot_pair_q80<const NY: usize>(
+        x: [&[BlockQ8_0R4]; 2],
+        ys: [&[BlockQ8_0]; NY],
+        out: &mut [[[f32; 4]; NY]; 2],
+    ) {
+        let m1 = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); NY];
+        for (ib, (a, b)) in x[0].iter().zip(x[1]).enumerate() {
+            let dx = _mm256_cvtph_ps(_mm_unpacklo_epi64(
+                _mm_loadl_epi64(a.d.as_ptr() as *const __m128i),
+                _mm_loadl_epi64(b.d.as_ptr() as *const __m128i),
+            ));
+            let (qa, qb) = (a.qs.as_ptr() as *const __m256i, b.qs.as_ptr() as *const __m256i);
+            let wa: [__m256i; 4] = std::array::from_fn(|j| _mm256_loadu_si256(qa.add(j)));
+            let wb: [__m256i; 4] = std::array::from_fn(|j| _mm256_loadu_si256(qb.add(j)));
+            let aa = wa.map(|w| _mm256_sign_epi8(w, w));
+            let ab = wb.map(|w| _mm256_sign_epi8(w, w));
+            for iy in 0..NY {
+                let y = &ys[iy][ib];
+                let yv = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
+                let yj = [
+                    _mm256_shuffle_epi32(yv, 0x00),
+                    _mm256_shuffle_epi32(yv, 0x55),
+                    _mm256_shuffle_epi32(yv, 0xaa),
+                    _mm256_shuffle_epi32(yv, 0xff),
+                ];
+                let p = |ax: &[__m256i; 4], w: &[__m256i; 4], j: usize| {
+                    _mm256_madd_epi16(m1, _mm256_maddubs_epi16(ax[j], _mm256_sign_epi8(yj[j], w[j])))
+                };
+                let sa = _mm256_add_epi32(_mm256_add_epi32(p(&aa, &wa, 0), p(&aa, &wa, 1)), _mm256_add_epi32(p(&aa, &wa, 2), p(&aa, &wa, 3)));
+                let sb = _mm256_add_epi32(_mm256_add_epi32(p(&ab, &wb, 0), p(&ab, &wb, 1)), _mm256_add_epi32(p(&ab, &wb, 2), p(&ab, &wb, 3)));
+                // Each group's two halves summed, group 0's in the low lanes: [dot_q80]'s `s4`, twice.
+                let s8 = _mm256_add_epi32(_mm256_permute2x128_si256(sa, sb, 0x20), _mm256_permute2x128_si256(sa, sb, 0x31));
+                let d = _mm256_mul_ps(dx, _mm256_set1_ps(y.d.to_f32()));
+                acc[iy] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s8), acc[iy]);
+            }
+        }
+        for iy in 0..NY {
+            _mm_storeu_ps(out[0][iy].as_mut_ptr(), _mm256_castps256_ps128(acc[iy]));
+            _mm_storeu_ps(out[1][iy].as_mut_ptr(), _mm256_extractf128_ps(acc[iy], 1));
+        }
+    }
+
     /// The two halves of each accumulator summed: row `k`'s product in lane `k`.
     #[inline(always)]
     unsafe fn finish<const NY: usize>(acc: &[__m256; NY], out: &mut [[f32; 4]; NY]) {
@@ -2104,6 +2187,57 @@ fn group_rows<K: Kind>(
     }
 }
 
+/// [`group_rows`] for two groups in one pass ([`Kind::dot_pair`]): `put(row, k, value)` with `k`
+/// 0..8, the second group's rows 4..8.
+fn group_pair_rows<K: Kind>(
+    w: [&[K::Block]; 2],
+    ys: &[K::Act],
+    sums: &[[f32; 8]],
+    kb: usize,
+    r0: usize,
+    c: usize,
+    mut put: impl FnMut(usize, usize, f32),
+) {
+    fn run<K: Kind, const NY: usize>(
+        w: [&[K::Block]; 2],
+        ys: &[K::Act],
+        sums: &[[f32; 8]],
+        kb: usize,
+        r0: usize,
+        put: &mut impl FnMut(usize, usize, f32),
+    ) {
+        let y: [&[K::Act]; NY] = std::array::from_fn(|i| &ys[(r0 + i) * kb..(r0 + i + 1) * kb]);
+        let s: [&[[f32; 8]]; NY] = std::array::from_fn(|i| sums.get((r0 + i) * kb..(r0 + i + 1) * kb).unwrap_or(&[]));
+        let mut out = [[[0f32; 4]; NY]; 2];
+        K::dot_pair::<NY>(w, y, s, &mut out);
+        for (half, rows) in out.iter().enumerate() {
+            for (i, o) in rows.iter().enumerate() {
+                for (k, &v) in o.iter().enumerate() {
+                    put(r0 + i, 4 * half + k, v);
+                }
+            }
+        }
+    }
+    match c {
+        8 => run::<K, 8>(w, ys, sums, kb, r0, &mut put),
+        7 => run::<K, 7>(w, ys, sums, kb, r0, &mut put),
+        6 => run::<K, 6>(w, ys, sums, kb, r0, &mut put),
+        5 => run::<K, 5>(w, ys, sums, kb, r0, &mut put),
+        4 => run::<K, 4>(w, ys, sums, kb, r0, &mut put),
+        3 => run::<K, 3>(w, ys, sums, kb, r0, &mut put),
+        2 => run::<K, 2>(w, ys, sums, kb, r0, &mut put),
+        1 => run::<K, 1>(w, ys, sums, kb, r0, &mut put),
+        _ => unreachable!("group_pair_rows: {c} rows a pass"),
+    }
+}
+
+/// Does a many-row product take two groups a pass where its kind can ([`Kind::PAIRS`])? A/B
+/// `SWARMLLM_REPACK_PAIRS=0`: one group a pass, as before (the same bits either way).
+fn pairs() -> bool {
+    static PAIRS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PAIRS.get_or_init(|| std::env::var("SWARMLLM_REPACK_PAIRS").map_or(true, |v| v != "0"))
+}
+
 /// Activation rows a kernel pass: ik_llama.cpp's most (`nrc_y` 1..8).
 const ROWS_A_PASS: usize = 8;
 /// Weight rows a task: `k_quants::matmul`'s `COL_BLOCK`.
@@ -2169,14 +2303,26 @@ impl<K: Kind> Repacked<K> {
         let mut base = 0;
         while base < m {
             let end = (base + row_block).min(m);
-            for g in (first / 4)..((first + width) / 4) {
-                let w = self.group(g);
+            let (mut g, last) = (first / 4, (first + width) / 4);
+            while g < last {
                 let mut r0 = base;
+                if K::PAIRS && g + 1 < last && pairs() {
+                    let w = [self.group(g), self.group(g + 1)];
+                    while r0 < end {
+                        let c = (end - r0).min(ROWS_A_PASS);
+                        group_pair_rows::<K>(w, ys, sums, kb, r0, c, |r, k, v| put(r, 4 * g + k - first, v));
+                        r0 += c;
+                    }
+                    g += 2;
+                    continue;
+                }
+                let w = self.group(g);
                 while r0 < end {
                     let c = (end - r0).min(ROWS_A_PASS);
                     group_rows::<K>(w, ys, sums, kb, r0, c, |r, k, v| put(r, 4 * g + k - first, v));
                     r0 += c;
                 }
+                g += 1;
             }
             base = end;
         }
