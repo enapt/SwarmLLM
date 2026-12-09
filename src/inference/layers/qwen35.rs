@@ -921,56 +921,60 @@ impl DeltaNetWeights {
             }
         };
         let eps = self.eps as f32;
+        // Channels `c0..c0 + out.len()` of position `t` of sequence `b`,
+        // convolved and through SiLU. Every channel is its own sum, so the
+        // pass is cut by head — llama.cpp's `ssm_conv` cuts by channel — and a
+        // decode step's one position runs on every thread too.
+        let conv_into = |b: usize, t: usize, c0: usize, out: &mut [f32]| {
+            let len = out.len();
+            for j in 0..k {
+                let i = t + j;
+                // Tap j's weight of each channel, `w[c·k + j]`.
+                let tap = w[c0 * k + j..].iter().step_by(k);
+                if i >= pad {
+                    let at = (b * seq_len + i - pad) * channels + c0;
+                    let row = out.iter_mut().zip(&x[at..at + len]).zip(tap);
+                    if j == 0 {
+                        row.for_each(|((o, &xv), &wv)| *o = xv * wv);
+                    } else {
+                        row.for_each(|((o, &xv), &wv)| *o += xv * wv);
+                    }
+                } else {
+                    let row = out.iter_mut().zip(tap).enumerate();
+                    if j == 0 {
+                        row.for_each(|(c, (o, &wv))| *o = padded(b, i, c0 + c) * wv);
+                    } else {
+                        row.for_each(|(c, (o, &wv))| *o += padded(b, i, c0 + c) * wv);
+                    }
+                }
+            }
+            for o in out.iter_mut() {
+                *o = *o / (1.0 + (-*o).exp());
+            }
+        };
         let mut qk = vec![0f32; b_sz * seq_len * key];
         let mut v = vec![0f32; b_sz * seq_len * val];
-        qk.par_chunks_mut(key)
-            .zip(v.par_chunks_mut(val))
-            .enumerate()
-            .for_each(|(row, (qk_row, v_row))| {
-                let (b, t) = (row / seq_len, row % seq_len);
-                let mut conv = vec![0f32; channels];
-                for j in 0..k {
-                    let i = t + j;
-                    // Tap j's weight of every channel, `w[c·k + j]`.
-                    let tap = w[j..].iter().step_by(k);
-                    if i >= pad {
-                        let at = (b * seq_len + i - pad) * channels;
-                        let row = conv.iter_mut().zip(&x[at..at + channels]).zip(tap);
-                        if j == 0 {
-                            row.for_each(|((o, &xv), &wv)| *o = xv * wv);
-                        } else {
-                            row.for_each(|((o, &xv), &wv)| *o += xv * wv);
-                        }
-                    } else {
-                        let row = conv.iter_mut().zip(tap).enumerate();
-                        if j == 0 {
-                            row.for_each(|(c, (o, &wv))| *o = padded(b, i, c) * wv);
-                        } else {
-                            row.for_each(|(c, (o, &wv))| *o += padded(b, i, c) * wv);
-                        }
-                    }
+        qk.par_chunks_mut(kd).enumerate().for_each_init(
+            || vec![0f32; kd],
+            |squares, (n, out)| {
+                let (row, head) = (n / (2 * nk), n % (2 * nk));
+                conv_into(row / seq_len, row % seq_len, head * kd, out);
+                for (sq, &h) in squares.iter_mut().zip(out.iter()) {
+                    *sq = h * h;
                 }
-                for o in conv.iter_mut() {
-                    *o = *o / (1.0 + (-*o).exp());
+                let mut sum = 0f32;
+                // SAFETY: `squares` holds `kd` values and `sum` is one.
+                unsafe { f32::vec_reduce_sum(squares.as_ptr(), &mut sum, kd) };
+                let norm = (sum * 1.0 + eps).sqrt();
+                for o in out.iter_mut() {
+                    *o /= norm;
                 }
-                let mut squares = vec![0f32; kd];
-                for (head, out) in conv[..key]
-                    .chunks_exact(kd)
-                    .zip(qk_row.chunks_exact_mut(kd))
-                {
-                    for (sq, &h) in squares.iter_mut().zip(head) {
-                        *sq = h * h;
-                    }
-                    let mut sum = 0f32;
-                    // SAFETY: `squares` holds `kd` values and `sum` is one.
-                    unsafe { f32::vec_reduce_sum(squares.as_ptr(), &mut sum, kd) };
-                    let norm = (sum * 1.0 + eps).sqrt();
-                    for (o, &h) in out.iter_mut().zip(head) {
-                        *o = h / norm;
-                    }
-                }
-                v_row.copy_from_slice(&conv[key..]);
-            });
+            },
+        );
+        v.par_chunks_mut(vd).enumerate().for_each(|(n, out)| {
+            let (row, head) = (n / nv, n % nv);
+            conv_into(row / seq_len, row % seq_len, key + head * vd, out);
+        });
         let mut window = vec![0f32; b_sz * channels * pad];
         for (n, slot) in window.iter_mut().enumerate() {
             let (b, c, i) = (n / (channels * pad), n / pad % channels, n % pad);

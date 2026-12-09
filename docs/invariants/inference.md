@@ -8776,6 +8776,9 @@ with `SWARMLLM_SSM_CONV=composed` (`n1209b/q35conv2`, one binary, ABBA, 4 thread
 the weights and window per call and laid the taps out by channel read 82 ms for the stage but decoded ~1.5 ms a step
 SLOWER (one row cannot pay a 100 KB copy a layer) — so nothing is copied. A tree's rows (`causal_conv_along`) and a
 card keep their own paths.
+The pass is cut by HEAD, not by position (the same night): every channel is its own sum and each L2 norm reads one
+head, so a decode step's one position runs on every thread — 56.5-58.7 ms a token against 59.6-62.0 cut by position
+(Qwen3.5-2B, greedy 64 tokens, the same ids), the 512-token prompt level (110.5-113.3 tok/s both).
 
 
 ## Qwen3-Next: value heads grouped by key head, put in the kernels' order at load (2026-11-01, FUTURE_WORK #390)
