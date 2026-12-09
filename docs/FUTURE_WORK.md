@@ -6910,7 +6910,10 @@ there (0.99-1.01x); and in the node the gap is +0.5-1.7% after a 64-token prompt
 layout decodes 2-3 ms faster after a long prompt pass and the repacked one does not (the invariants section). Next:
 what that pass leaves behind for the plain stream; and the repacked weights' placement — glibc's mmap threshold
 fixed at 32 MB made them 7-8% slower while the file's layout did not move (cache-line alignment measured: NOT it; 2 MB
-pages measured 2026-12-09: NOT it either — mimalloc already puts every weight in huge pages, the invariants section). **Residual 2:** Q6_K BUILT the same night (ik's
+pages measured 2026-12-09: NOT it either — mimalloc already puts every weight in huge pages, the invariants section). **ik_llama.cpp's own
+repack decodes 3-4 % FASTER than its plain layout on the same Q5_K_M file** while ours, with ik's kernel, is 5-7 % slower
+(2026-12-09): so the cost is ours to remove, around the kernel; mimalloc's purge delay, ik's per-thread split and the
+allocator measured NOT it, and the kernel bench `r4cold` now reproduces the gap alone (the invariants section). **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
 cheaper — the invariants section). **Q2_K and Q3_K BUILT 2026-12-09** (ik's `Q2_K_R4` / `Q3_K_R4`, two more `Kind`s):
 Qwen3-30B-A3B Q2_K's 512-token prompt 49.2 → 70.4-72.4 tok/s at 4 threads (ik_llama.cpp read it at 61.6-63.8 on 12-06),

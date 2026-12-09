@@ -747,6 +747,19 @@ ABBA, 4 threads, 200 decoded tokens: Qwen2.5-1.5B Q5_K_M plain 29.3-30.1 ms both
 Qwen2.5-Coder-7B Q4_K_M plain 109.9-110.4, repacked 112.2-112.7 both ways. Reverted; do not re-try huge pages here.
 It also puts the `GLIBC_TUNABLES` arm above in doubt: glibc's mmap threshold places no Rust allocation in a mimalloc
 binary (since v0.3.112), so whatever moved the repacked layout 7-8% that night was not where its weights sat.
+**ik_llama.cpp's OWN repack decodes FASTER than its plain layout** (2026-12-09, `~/swarmllm-gate/n1209b/ik_samples.sh`,
+`llama-bench -n 128 -r 5`, the same Qwen2.5-1.5B Q5_K_M file, live node stopped): best repetitions 35.0-35.1 tok/s
+with `-rtr 1` against 33.8-34.0 without at 4 threads, 35.9 against 35.1 at 8 (a ~29 dip, one repetition in five,
+in both). Ours on the same file loses 5-7% repacking it, with the same kernel: our AVX2 body is ik's non-VNNI
+`mul_mat_q5_k_r4_q8_k` (`iqk_gemm_kquants.cpp:1565`), which ik also runs for one row; compiled, ours unrolls the eight
+groups of a block at ~35 instructions each, ik's keeps a loop of ~47 — both `target-cpu=native`. Ruled out the same
+night, each in one binary, ABBA: mimalloc's purge delay (`MIMALLOC_PURGE_DELAY` 10 / 1000, the v3 default / never —
+1000 and never level, 10 slower: `purge2.sh`); how a one-row product splits the groups (one contiguous range a thread as
+`iqk_mul_mat` does: level on the 1.5B, 2% worse on the 7B; tasks of 128-512 groups: 12% worse on the 1.5B — too few tasks
+for its small matrices: `onerow_ab.sh`); the allocator (the kernel bench `~/swarmllm-ref/r4cold` built on glibc and
+on mimalloc: mimalloc speeds the PLAIN stream 3-4% and leaves the repacked one where it was: `r4cold_alloc.sh`). That
+bench now shows the gap by itself — the repacked 7B gate|up streams 1-6% slower than plain at 2, 4 and 8 threads on
+either allocator — so the next attempt can iterate there, not on a node.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
