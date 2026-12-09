@@ -1332,8 +1332,20 @@ pub(super) async fn refuse_forward(
 /// byte-for-byte 3/3). Two changes that never met: the message got longer, and
 /// nothing told the thing that shortens it.
 ///
-/// 512 matches the provider-body cap in `error::classify_error` — one number
-/// for "as much of a message as a caller may see".
+/// It was 512 — the provider-body cap in `error::classify_error` — until the
+/// same two changes met again: a card's out-of-memory carries what the card
+/// held (`kv_budget::card_when_it_ran_out`), and on 2026-12-06 (#434, v0.3.332)
+/// it gained the request the card turned down, ~690 characters with the error
+/// it is added to. The first report after it from Australia's card (12-09)
+/// arrived cut at "asked ": the asks the card granted after the pool gave back
+/// its idle memory — the figure FUTURE_WORK #367 (d) is waiting on from the
+/// field — removed, as the itemised refusal's advice was in August. 1,024
+/// holds that report whole with room for a card twice the size; `a_peers_card_report_reaches_the_computer_that_asked_whole`
+/// (`model_worker.rs`) fails the build when the report outgrows it, so the
+/// next longer message is told about the thing that shortens it. Prior art:
+/// gRPC bounds a status message only by its whole trailing-metadata limit
+/// (grpc-java's `GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE`, 8 KiB, status details
+/// counted in it), never a per-message cap sized to a guess at the longest.
 /// What a peer is told when it asked us for layers whose shards we do not have.
 ///
 /// **Shared with `pipeline::remote_error_means_missing_shard`, which must
@@ -1364,9 +1376,10 @@ pub(crate) fn sanitize_peer_facing_error(error: &str) -> String {
         .replace(['/', '\\'], "")
 }
 
-/// See [`sanitize_peer_facing_error`]. Long enough for the itemised memory
-/// refusal, which is the longest message a peer is meant to be able to read.
-const PEER_FACING_ERROR_CHARS: usize = 512;
+/// See [`sanitize_peer_facing_error`]. Long enough for the longest messages a
+/// peer is meant to read whole: the itemised memory refusal and a card's
+/// out-of-memory with what the card held.
+const PEER_FACING_ERROR_CHARS: usize = 1024;
 
 /// Is a peer-supplied layer range safe to act on for a model of `total_layers`?
 ///

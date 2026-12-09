@@ -1592,6 +1592,57 @@ mod card_when_it_ran_out_tests {
         assert_eq!(class(&with), class(OOM));
     }
 
+    /// The report reaches the computer that asked WHOLE: the clause at its
+    /// longest — a large card's figures, every count long — behind the longest
+    /// wrapping a field error carried, through the one cap a peer's error
+    /// crosses the wire under (`layer_forward::sanitize_peer_facing_error`,
+    /// also the whole hand-off's). Australia's report of 12-09, the first
+    /// after the clause gained the request turned down (v0.3.332), arrived cut
+    /// at "asked " under a 512-character cap, the asks granted after the pool
+    /// gave back its idle memory removed (FUTURE_WORK #367 (d)): this fails
+    /// when the clause outgrows the cap again.
+    #[test]
+    fn a_peers_card_report_reaches_the_computer_that_asked_whole() {
+        let mb = 1u64 << 20;
+        let largest = CardThen {
+            driver_free: 196_607 * mb,
+            total: 196_608 * mb,
+            pool: Some(crate::inference::cuda_pool::PoolUsage {
+                reserved: 196_607 * mb,
+                used: 196_606 * mb,
+            }),
+            caches: 196_606 * mb,
+            saved_prompts: 196_606 * mb,
+            graphs_mb: Some(196_606),
+            refusals: Some(crate::inference::cuda_pool::Refusals {
+                last_bytes: 196_606 * mb,
+                for_good: 99_999_999,
+                asked_again: 99_999_999,
+                granted: 99_999_999,
+                mmq_short_of_room: 99_999_999,
+            }),
+        };
+        // The field's wrapping (12-09, Australia), with the longest step name
+        // a worker's forward error starts with.
+        let as_sent = format!(
+            "Worker: Service unavailable: worker fatal error: Internal error: Forward speculative \
+             verify (pre-embedded): Internal error: Device transfer failed: \
+             DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"){}",
+            card_when_it_ran_out(largest)
+        );
+        let crossed = crate::daemon::dispatch::layer_forward::sanitize_peer_facing_error(&as_sent);
+        assert_eq!(
+            crossed,
+            as_sent,
+            "a {}-character report crossed cut",
+            as_sent.chars().count()
+        );
+        assert!(
+            crossed.ends_with("products MMQ found no room for: 99999999]"),
+            "{crossed}"
+        );
+    }
+
     /// Only a card's out-of-memory is told about the card, and only by a
     /// worker on one: another error, or a worker on the processor, sends its
     /// message as it was.
