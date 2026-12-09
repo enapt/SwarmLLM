@@ -2471,6 +2471,10 @@ four. One op per layer since 2026-10-11 (processor and card);
 `SWARMLLM_DELTA_RULE=steps` is the token-by-token composition it replaced, ~10
 ops per token per layer — not bit-identical, so judge both against llama.cpp
 (FUTURE_WORK #228 (3)).
+Its convolution, SiLU and L2 norm show as `delta-net conv + silu + l2 norm`, its input
+projections and output as `delta-net in` / `delta-net gated norm + out projection`
+(2026-12-10); `SWARMLLM_SSM_CONV=composed` gives a processor step candle's
+single-threaded composition of the first instead of the one parallel pass (same bits).
 
 **Measure a prompt in the shape a node reads it.** `test-split` reads the whole
 prompt in one forward unless given `--prompt-chunk N`, which reads it through the

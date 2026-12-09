@@ -59,6 +59,9 @@ stages! {
     // Qwen 3.5's gated delta rule — the recurrence of three layers in four,
     // token by token until 2026-10-11 (FUTURE_WORK #228 (3)).
     DeltaRule  => "delta rule           (qwen 3.5 recurrent state)",
+    DeltaIn    => "delta-net in: qkv|z + gates (quantized matmul)",
+    DeltaConv  => "delta-net conv + silu + l2 norm",
+    DeltaOut   => "delta-net gated norm + out projection",
     // The residual add that precedes each norm is timed here too: on CUDA it is
     // one fused kernel with the norm (`inference::residual_norm`), so there is
     // no separate add left to time. It was its own stage until 2026-09-23.

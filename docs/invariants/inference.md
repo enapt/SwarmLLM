@@ -8747,6 +8747,26 @@ From the rules file (moved 2026-11-29):
 - **Card convolution + SiLU is ONE launch** (`DeltaNetWeights::conv_on_the_card`) **and a taken-back check's replay TWO** (`cuda::replay`) — BIT FOR BIT the composition (`__fmul_rn` / `__fadd_rn`, candle's `silu_fwd`). Tests `the_card_convolution_is_the_composed_one_bit_for_bit`, `a_replay_on_the_card_lands_where_the_composed_replay_does`; A/B `SWARMLLM_SSM_CONV=composed`, `SWARMLLM_SSM_REPLAY=composed`.
 
 - **Gates and q/k's L2 norm are one launch each** (`DeltaNetWeights::gates`, `ssm_gates_project_f32_r*` / `ssm_gates_f32`; `l2_norm_on_the_card`; `Gates::stacked`). NOT bit-identical (a sum's order): each row reads only itself; judged against llama.cpp. **Q8_0 `ssm_alpha` / `ssm_beta` (the 9B's, the 0.8B/2B drafters') are read IN PLACE by the one launch up to 8 rows** (`ssm_gates_project_q8_0_r*`, `cuda::q8_0_gate_weights`; bit for bit the f32 launch over the dequantized weights) — never dequantized at load: no budget counts an f32 copy. Tests `the_card_gates_are_the_composed_ones`, `the_card_gates_after_quantized_projections_are_the_composed_ones_bit_for_bit`, `the_card_gates_read_q8_0_weights_as_their_f32_dequantization_bit_for_bit`, `the_card_l2_norm_is_the_composed_one`, `a_deltanet_layer_on_the_card_is_the_processors`; A/B `SWARMLLM_SSM_GATES=composed`, `SWARMLLM_SSM_GATES=matmuls` (Q8_0 through the matmuls), `SWARMLLM_SSM_NORM=composed`.
+### The processor's convolution, SiLU and L2 norm are one pass on every thread (2026-12-10)
+
+A DeltaNet step's convolution on the processor was candle's composition — a transpose, a `cat`, four broadcast
+products, three adds, a transpose back, SiLU, two narrowing copies, then `l2_norm`'s square, sum, `+ eps`, square root
+and divide — ~15 passes over the step, each on ONE thread (candle's processor `unary_map` / `binary_map` are serial):
+1,418 ms of a 512-token prompt's 5,959 on Qwen3.5-2B Q8_0, as long as the layers' input projections and the delta rule
+together (`n1209b/q35prof`, profile stages `DeltaIn` / `DeltaConv` / `DeltaOut` added the same night — the 51% the
+profile called "unattributed" was these and the attention layers, never timed). `DeltaNetWeights::conv_silu_norm_on_the_processor`
+reads the step, window and weights where they lie and writes q | k normed, v and the window in one pass over positions,
+in parallel — llama.cpp's `ggml_compute_forward_ssm_conv_f32` and `…_l2_norm_f32` split their rows over every thread —
+keeping candle's arithmetic op for op: the taps summed in order (no fused multiply-add), `v / (1 + exp(−v))`, the squares
+summed by the `VecOps::vec_reduce_sum` candle's `sum_keepdim` calls (its vector order at 128 wide), `sum · 1 + eps` as its
+affine, then the divide. Test `the_processor_convolution_is_the_composed_one_bit_for_bit` (widths 128 and 4, one and two
+sequences, 1-37 positions) goes red when the squares are summed in plain order. 110.0-112.0 tok/s against 85.4-86.1
+with `SWARMLLM_SSM_CONV=composed` (`n1209b/q35conv2`, one binary, ABBA, 4 threads), the stage 1,418 → 108 ms; a greedy
+64-token reply the same token ids both ways, decode 59.8-60.4 against 60.8-62.2 ms a step. A first build that copied
+the weights and window per call and laid the taps out by channel read 82 ms for the stage but decoded ~1.5 ms a step
+SLOWER (one row cannot pay a 100 KB copy a layer) — so nothing is copied. A tree's rows (`causal_conv_along`) and a
+card keep their own paths.
+
 
 ## Qwen3-Next: value heads grouped by key head, put in the kernels' order at load (2026-11-01, FUTURE_WORK #390)
 

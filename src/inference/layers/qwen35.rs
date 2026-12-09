@@ -48,32 +48,36 @@ impl Qwen35AttnWeights {
 
         // `attn_q` answers [q | gate] per head, interleaved head by head
         // (llama.cpp views the even and odd head_dim halves).
-        let q_gate = self
-            .wq_gate
-            .forward(x)?
-            .reshape((b_sz, seq_len, self.n_head, 2 * hd))?;
+        let (q_gate, k, v) =
+            crate::inference::prof::timed!(crate::inference::prof::Stage::QkvProj, {
+                (
+                    self.wq_gate.forward(x)?,
+                    self.wk.forward(x)?,
+                    self.wv.forward(x)?,
+                )
+            });
+        let q_gate = q_gate.reshape((b_sz, seq_len, self.n_head, 2 * hd))?;
         let q = q_gate.narrow(3, 0, hd)?.contiguous()?;
         let gate =
             q_gate
                 .narrow(3, hd, hd)?
                 .contiguous()?
                 .reshape((b_sz, seq_len, self.n_head * hd))?;
-        let k = self
-            .wk
-            .forward(x)?
-            .reshape((b_sz, seq_len, self.n_kv_head, hd))?;
-        let v = self
-            .wv
-            .forward(x)?
-            .reshape((b_sz, seq_len, self.n_kv_head, hd))?
-            .transpose(1, 2)?
-            .contiguous()?;
-
-        // Per-head RMSNorm with weights, BEFORE RoPE.
-        let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
-        let k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
-        let q = self.apply_rotary_emb(&q, index_pos)?;
-        let k = self.apply_rotary_emb(&k, index_pos)?;
+        let (q, k, v) = crate::inference::prof::timed!(crate::inference::prof::Stage::AttnShape, {
+            let k = k.reshape((b_sz, seq_len, self.n_kv_head, hd))?;
+            let v = v
+                .reshape((b_sz, seq_len, self.n_kv_head, hd))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            // Per-head RMSNorm with weights, BEFORE RoPE.
+            let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
+            let k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+            (
+                self.apply_rotary_emb(&q, index_pos)?,
+                self.apply_rotary_emb(&k, index_pos)?,
+                v,
+            )
+        });
 
         let (k, v) = super::append_to_cache(
             kv_cache,
@@ -93,23 +97,28 @@ impl Qwen35AttnWeights {
         )?;
 
         let mirror = kv_cache.as_ref().and_then(|c| c.flash_operands());
-        let y = run_attention(
-            &q,
-            &k,
-            &v,
-            mask,
-            self.n_head,
-            self.n_kv_head,
-            hd,
-            None,
-            mirror.as_ref().map(|(k, v)| (k, v)),
+        let y = crate::inference::prof::timed!(
+            crate::inference::prof::Stage::AttnCore,
+            run_attention(
+                &q,
+                &k,
+                &v,
+                mask,
+                self.n_head,
+                self.n_kv_head,
+                hd,
+                None,
+                mirror.as_ref().map(|(k, v)| (k, v)),
+            )
         )?;
-        let y = y
-            .transpose(1, 2)?
-            .reshape((b_sz, seq_len, self.n_head * hd))?;
-        // Output gated by sigmoid(gate), then `attn_output`.
-        let gated = (y * candle_nn::ops::sigmoid(&gate)?)?;
-        self.wo.forward(&gated)
+        crate::inference::prof::timed!(crate::inference::prof::Stage::AttnOut, {
+            let y = y
+                .transpose(1, 2)?
+                .reshape((b_sz, seq_len, self.n_head * hd))?;
+            // Output gated by sigmoid(gate), then `attn_output`.
+            let gated = (y * candle_nn::ops::sigmoid(&gate)?)?;
+            self.wo.forward(&gated)
+        })
     }
 }
 
@@ -438,11 +447,14 @@ impl DeltaNetWeights {
         );
 
         // One activation, quantized once for both (`QMatMul::forward_shared`).
-        let [mixed, z]: [Tensor; 2] = QMatMul::forward_shared(x, &[&self.wqkv, &self.wz])?
-            .try_into()
-            .map_err(|_| candle_core::Error::Msg("two projections, two outputs".into()))?;
+        let ([mixed, z], gates): ([Tensor; 2], _) =
+            crate::inference::prof::timed!(crate::inference::prof::Stage::DeltaIn, {
+                let both: [Tensor; 2] = QMatMul::forward_shared(x, &[&self.wqkv, &self.wz])?
+                    .try_into()
+                    .map_err(|_| candle_core::Error::Msg("two projections, two outputs".into()))?;
+                (both, self.gates(x)?)
+            });
         // mixed [b, seq, 2·nk·kd + nv·vd], z [b, seq, nv·vd]
-        let gates = self.gates(x)?;
         // A tree of guesses (#437): each row's parent among the step's rows —
         // its convolution reads up its own line and its delta rule starts
         // from its parent's state. `None` for a step's ordinary rows.
@@ -514,33 +526,54 @@ impl DeltaNetWeights {
             }
             None => None,
         };
-        let (qk, v, new_conv) = match fused {
-            Some((qk, v)) => (
+        // On the processor an ordinary step's convolution, SiLU and q | k's L2
+        // norm are one parallel pass (`conv_silu_norm_on_the_processor`).
+        let on_the_processor = match (&fused, &tree) {
+            (None, None) => crate::inference::prof::timed!(
+                crate::inference::prof::Stage::DeltaConv,
+                self.conv_silu_norm_on_the_processor(&mixed, &read.conv_state)?
+            ),
+            _ => None,
+        };
+        let normed = on_the_processor.is_some();
+        let (qk, v, new_conv) = match (fused, on_the_processor) {
+            (Some((qk, v)), _) => (
                 qk.reshape((b_sz, seq_len, 2 * nk, kd))?,
                 v.reshape((b_sz, seq_len, nv, vd))?,
                 None,
             ),
-            None => {
-                let (conv, new_conv) = match &tree {
-                    None => self.causal_conv(&mixed, &read.conv_state)?,
-                    Some(lines) => {
-                        self.causal_conv_along(&mixed, &read.conv_state, &lines.parents)?
-                    }
-                };
-                let conv = candle_nn::ops::silu(&conv)?; // [b, seq, C]
-                (
-                    conv.narrow(2, 0, 2 * self.key_dim())?
-                        .reshape((b_sz, seq_len, 2 * nk, kd))?,
-                    conv.narrow(2, 2 * self.key_dim(), self.value_dim())?
-                        .reshape((b_sz, seq_len, nv, vd))?,
-                    Some(new_conv),
-                )
+            (None, Some((qk, v, window))) => (qk, v, Some(window)),
+            (None, None) => {
+                crate::inference::prof::timed!(crate::inference::prof::Stage::DeltaConv, {
+                    let (conv, new_conv) = match &tree {
+                        None => self.causal_conv(&mixed, &read.conv_state)?,
+                        Some(lines) => {
+                            self.causal_conv_along(&mixed, &read.conv_state, &lines.parents)?
+                        }
+                    };
+                    let conv = candle_nn::ops::silu(&conv)?; // [b, seq, C]
+                    (
+                        conv.narrow(2, 0, 2 * self.key_dim())?.reshape((
+                            b_sz,
+                            seq_len,
+                            2 * nk,
+                            kd,
+                        ))?,
+                        conv.narrow(2, 2 * self.key_dim(), self.value_dim())?
+                            .reshape((b_sz, seq_len, nv, vd))?,
+                        Some(new_conv),
+                    )
+                })
             }
         };
-        let qk = match l2_norm_on_the_card(&qk, self.eps)? {
-            Some(normed) => normed,
-            None => l2_norm(&qk, self.eps)?,
-        };
+        let qk = crate::inference::prof::timed!(
+            crate::inference::prof::Stage::DeltaConv,
+            match (normed, l2_norm_on_the_card(&qk, self.eps)?) {
+                (true, _) => qk,
+                (false, Some(normed)) => normed,
+                (false, None) => l2_norm(&qk, self.eps)?,
+            }
+        );
 
         let (out, new_state, written) = delta_rule_into(
             &qk,
@@ -552,7 +585,10 @@ impl DeltaNetWeights {
             tree.as_ref(),
             None,
         )?; // out [b, seq, nv, vd]
-        let gated = self.gated_output(&out, &z)?;
+        let gated = crate::inference::prof::timed!(
+            crate::inference::prof::Stage::DeltaOut,
+            self.gated_output(&out, &z)?
+        );
 
         let in_place = target.is_some();
         let next = written_into(target, new_conv, new_state, written)?;
@@ -571,7 +607,10 @@ impl DeltaNetWeights {
         if tree.is_some() {
             held.mark_branched();
         }
-        self.ssm_out.forward(&gated)
+        crate::inference::prof::timed!(
+            crate::inference::prof::Stage::DeltaOut,
+            self.ssm_out.forward(&gated)
+        )
     }
 
     /// The delta rule's outputs `out` `[b, seq, nv, vd]` through the gated
@@ -797,6 +836,154 @@ impl DeltaNetWeights {
     /// weighing input t−(K−1)+j. `prev` is `[b, C, K−1]`; returns `[b, seq, C]`
     /// and the new state `[b, C, K−1]` — the last K−1 inputs, carried to the
     /// next call.
+    /// An ordinary step's convolution, its SiLU and q | k's L2 norm on the
+    /// processor, in ONE pass over positions on every thread: `(qk` normed
+    /// `[b, seq, 2·nk, kd]`, `v [b, seq, nv, vd]`, the window after the step
+    /// `[b, C, K−1])`. `None` off the processor, off f32, or with
+    /// `SWARMLLM_SSM_CONV=composed`, and the composition runs instead.
+    ///
+    /// The composition — [`Self::causal_conv`], candle's SiLU, two narrowing
+    /// copies, then [`l2_norm`]'s five ops — is ~15 passes over the step, each
+    /// on ONE thread: 1,418 ms of a 512-token prompt's 5,959 on Qwen3.5-2B Q8_0
+    /// (2026-12-10). llama.cpp's `ggml_compute_forward_ssm_conv_f32` and
+    /// `…_l2_norm_f32` split the rows over every thread; this takes that and
+    /// keeps candle's arithmetic, so the bits are the composition's: the taps
+    /// summed in order, `v / (1 + exp(−v))`, the squares summed by the
+    /// `VecOps::vec_reduce_sum` candle's `sum_keepdim` calls, `+ eps` as its
+    /// affine, then the divide (`the_processor_convolution_is_the_composed_one_bit_for_bit`).
+    fn conv_silu_norm_on_the_processor(
+        &self,
+        mixed: &Tensor,
+        prev: &Tensor,
+    ) -> CandleResult<Option<(Tensor, Tensor, Tensor)>> {
+        use candle_core::cpu::kernels::VecOps;
+        static COMPOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let composed = *COMPOSED.get_or_init(|| {
+            matches!(
+                std::env::var("SWARMLLM_SSM_CONV").as_deref(),
+                Ok("composed")
+            )
+        });
+        let on_the_processor = |t: &Tensor| t.device().is_cpu() && t.dtype() == DType::F32;
+        if composed
+            || ![mixed, prev, &self.conv1d]
+                .into_iter()
+                .all(on_the_processor)
+        {
+            return Ok(None);
+        }
+        let (b_sz, seq_len, channels) = mixed.dims3()?;
+        let (k, pad) = (self.conv_kernel, self.conv_kernel.saturating_sub(1));
+        let (nk, kd, nv, vd) = (
+            self.n_k_heads,
+            self.k_head_dim,
+            self.n_v_heads,
+            self.v_head_dim,
+        );
+        let (key, val) = (2 * nk * kd, nv * vd);
+        if key + val != channels || prev.dims3()? != (b_sz, channels, pad) || kd == 0 || k == 0 {
+            candle_core::bail!("conv: {channels} channels, window {:?}", prev.dims());
+        }
+        let (x, prev, w) = (
+            mixed.contiguous()?,
+            prev.contiguous()?,
+            self.conv1d.contiguous()?,
+        );
+        // All three are read where they lie: nothing is copied for the pass
+        // (the step is 12 MB a layer at 512 positions; a decode step's copies
+        // of the weights and window cost more than its arithmetic).
+        let guards = [
+            x.storage_and_layout(),
+            prev.storage_and_layout(),
+            w.storage_and_layout(),
+        ];
+        let mut slices = [&[][..]; 3];
+        for (slot, ((storage, layout), len)) in slices.iter_mut().zip(guards.iter().zip([
+            b_sz * seq_len * channels,
+            b_sz * channels * pad,
+            channels * k,
+        ])) {
+            let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)) = &**storage else {
+                return Ok(None);
+            };
+            let Some(view) = data.get(layout.start_offset()..layout.start_offset() + len) else {
+                candle_core::bail!("conv: an input holds fewer than {len} values");
+            };
+            *slot = view;
+        }
+        let [x, prev, w] = slices;
+        // Padded position `i` of sequence `b`, channel `c`: the window, then the step.
+        let padded = |b: usize, i: usize, c: usize| {
+            if i < pad {
+                prev[(b * channels + c) * pad + i]
+            } else {
+                x[(b * seq_len + i - pad) * channels + c]
+            }
+        };
+        let eps = self.eps as f32;
+        let mut qk = vec![0f32; b_sz * seq_len * key];
+        let mut v = vec![0f32; b_sz * seq_len * val];
+        qk.par_chunks_mut(key)
+            .zip(v.par_chunks_mut(val))
+            .enumerate()
+            .for_each(|(row, (qk_row, v_row))| {
+                let (b, t) = (row / seq_len, row % seq_len);
+                let mut conv = vec![0f32; channels];
+                for j in 0..k {
+                    let i = t + j;
+                    // Tap j's weight of every channel, `w[c·k + j]`.
+                    let tap = w[j..].iter().step_by(k);
+                    if i >= pad {
+                        let at = (b * seq_len + i - pad) * channels;
+                        let row = conv.iter_mut().zip(&x[at..at + channels]).zip(tap);
+                        if j == 0 {
+                            row.for_each(|((o, &xv), &wv)| *o = xv * wv);
+                        } else {
+                            row.for_each(|((o, &xv), &wv)| *o += xv * wv);
+                        }
+                    } else {
+                        let row = conv.iter_mut().zip(tap).enumerate();
+                        if j == 0 {
+                            row.for_each(|(c, (o, &wv))| *o = padded(b, i, c) * wv);
+                        } else {
+                            row.for_each(|(c, (o, &wv))| *o += padded(b, i, c) * wv);
+                        }
+                    }
+                }
+                for o in conv.iter_mut() {
+                    *o = *o / (1.0 + (-*o).exp());
+                }
+                let mut squares = vec![0f32; kd];
+                for (head, out) in conv[..key]
+                    .chunks_exact(kd)
+                    .zip(qk_row.chunks_exact_mut(kd))
+                {
+                    for (sq, &h) in squares.iter_mut().zip(head) {
+                        *sq = h * h;
+                    }
+                    let mut sum = 0f32;
+                    // SAFETY: `squares` holds `kd` values and `sum` is one.
+                    unsafe { f32::vec_reduce_sum(squares.as_ptr(), &mut sum, kd) };
+                    let norm = (sum * 1.0 + eps).sqrt();
+                    for (o, &h) in out.iter_mut().zip(head) {
+                        *o = h / norm;
+                    }
+                }
+                v_row.copy_from_slice(&conv[key..]);
+            });
+        let mut window = vec![0f32; b_sz * channels * pad];
+        for (n, slot) in window.iter_mut().enumerate() {
+            let (b, c, i) = (n / (channels * pad), n / pad % channels, n % pad);
+            *slot = padded(b, seq_len + i, c);
+        }
+        let dev = Device::Cpu;
+        Ok(Some((
+            Tensor::from_vec(qk, (b_sz, seq_len, 2 * nk, kd), &dev)?,
+            Tensor::from_vec(v, (b_sz, seq_len, nv, vd), &dev)?,
+            Tensor::from_vec(window, (b_sz, channels, pad), &dev)?,
+        )))
+    }
+
     pub(crate) fn causal_conv(&self, x: &Tensor, prev: &Tensor) -> CandleResult<(Tensor, Tensor)> {
         let (_b_sz, seq_len, channels) = x.dims3()?;
         let k = self.conv_kernel;
@@ -4724,6 +4911,63 @@ mod tests {
             .unwrap()
             .to_scalar()
             .unwrap()
+    }
+
+    /// The processor's one-pass convolution, SiLU and L2 norm give the
+    /// composition's bits — q | k normed, v, and the window — for a lone
+    /// position, fewer positions than the window, and a prompt's many, at the
+    /// real head width (128, where candle's sum takes its vector path) and a
+    /// narrow one, over two sequences.
+    #[test]
+    fn the_processor_convolution_is_the_composed_one_bit_for_bit() {
+        let dev = Device::Cpu;
+        for (kd, b_sz) in [(128usize, 1usize), (4, 2), (128, 2)] {
+            let mut w = weights_of(&dev, false);
+            w.k_head_dim = kd;
+            w.v_head_dim = kd;
+            let (nk, nv) = (w.n_k_heads, w.n_v_heads);
+            let channels = 2 * nk * kd + nv * kd;
+            w.conv1d = Tensor::randn(0f32, 0.5, (channels, w.conv_kernel), &dev).unwrap();
+            for seq in [1usize, 2, 3, 8, 37] {
+                let x =
+                    (Tensor::randn(0f32, 1.0, (b_sz, seq, channels), &dev).unwrap() * 2.0).unwrap();
+                let prev = Tensor::randn(0f32, 1.0, (b_sz, channels, 3), &dev).unwrap();
+                let (conv, window) = w.causal_conv(&x, &prev).unwrap();
+                let conv = candle_nn::ops::silu(&conv).unwrap();
+                let qk = conv
+                    .narrow(2, 0, 2 * nk * kd)
+                    .unwrap()
+                    .reshape((b_sz, seq, 2 * nk, kd))
+                    .unwrap();
+                let qk = l2_norm(&qk, w.eps).unwrap();
+                let v = conv
+                    .narrow(2, 2 * nk * kd, nv * kd)
+                    .unwrap()
+                    .reshape((b_sz, seq, nv, kd))
+                    .unwrap();
+                let (qk1, v1, window1) = w
+                    .conv_silu_norm_on_the_processor(&x, &prev)
+                    .unwrap()
+                    .expect("the processor's pass took the step");
+                let bits = |t: &Tensor| -> Vec<u32> {
+                    t.flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                assert_eq!(qk1.dims(), qk.dims());
+                assert_eq!(bits(&qk1), bits(&qk), "kd {kd}, {b_sz}x{seq}: q | k");
+                assert_eq!(bits(&v1), bits(&v), "kd {kd}, {b_sz}x{seq}: v");
+                assert_eq!(
+                    bits(&window1),
+                    bits(&window),
+                    "kd {kd}, {b_sz}x{seq}: window"
+                );
+            }
+        }
     }
 
     /// A DeltaNet step's convolution and SiLU in one launch on a card
