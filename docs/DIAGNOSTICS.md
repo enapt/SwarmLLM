@@ -2477,7 +2477,8 @@ ops per token per layer — not bit-identical, so judge both against llama.cpp
 Its convolution, SiLU and L2 norm show as `delta-net conv + silu + l2 norm`, its input
 projections and output as `delta-net in` / `delta-net gated norm + out projection`
 (2026-12-10); `SWARMLLM_SSM_CONV=composed` gives a processor step candle's
-single-threaded composition of the first instead of the one parallel pass (same bits).
+single-threaded composition of the first instead of the one parallel pass (same bits);
+`SWARMLLM_DELTA_STATE=copy` has the processor's delta rule copy its whole state out on one thread first (same bits).
 
 **Measure a prompt in the shape a node reads it.** `test-split` reads the whole
 prompt in one forward unless given `--prompt-chunk N`, which reads it through the

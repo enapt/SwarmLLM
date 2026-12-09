@@ -8807,6 +8807,16 @@ The pass is cut by HEAD, not by position (the same night): every channel is its 
 head, so a decode step's one position runs on every thread — 56.5-58.7 ms a token against 59.6-62.0 cut by position
 (Qwen3.5-2B, greedy 64 tokens, the same ids), the 512-token prompt level (110.5-113.3 tok/s both).
 
+**The processor's delta rule reads the state where it lies (2026-12-10).** `delta_rule_cpu` copied the whole state out
+(`to_vec1`, 2 MB a layer at 32 value heads of 128 × 128, on ONE thread) before its heads began — 24 times a Qwen 3.5 4B
+decode token. Now each head copies its own 64 KB into the new state in its own task, where it then sits in cache for
+the step, as llama.cpp's `ggml_compute_forward_gated_delta_net_one_chunk` memcpy's each head's state into its output
+slot (`ops.cpp`, 4b1a27f). The state read is never written (a rewind replays from it). Qwen3.5-4B Q4_K_M decodes in
+85.5-89.9 ms a token against 90.5-93.6 with `SWARMLLM_DELTA_STATE=copy` (`n1209b/ds_ab`, one binary, ABBA, 4 threads);
+the same bits (`reading_the_state_in_place_is_the_copied_rule_bit_for_bit`, red with a planted scale; Qwen3.5-2B's
+greedy 64 tokens the same ids). What is left of the stage (~8 ms a token, a 4 MB read+write a layer ≈ 2.5 ms at
+bandwidth) is not yet placed.
+
 
 ## Qwen3-Next: value heads grouped by key head, put in the kernels' order at load (2026-11-01, FUTURE_WORK #390)
 

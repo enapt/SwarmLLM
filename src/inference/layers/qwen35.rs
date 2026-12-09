@@ -2525,60 +2525,127 @@ fn delta_rule_cpu(
     scale: f32,
     tree: Option<&[Option<usize>]>,
 ) -> CandleResult<(Tensor, Tensor)> {
+    delta_rule_cpu_reading(q, k, v, g, beta, state, scale, tree, state_copied_first())
+}
+
+/// `SWARMLLM_DELTA_STATE=copy` → [`delta_rule_cpu`] copies the whole state
+/// out on one thread before its heads start, as before 2026-12-10: the A/B of
+/// reading it where it lies. Read once.
+fn state_copied_first() -> bool {
+    static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COPY.get_or_init(|| matches!(std::env::var("SWARMLLM_DELTA_STATE").as_deref(), Ok("copy")))
+}
+
+/// [`delta_rule_cpu`]; `copy_first` is its A/B. The state the step reads is
+/// read where it lies, each head copying its own rows into the new state in
+/// its own task, where they then sit in cache for the step — llama.cpp's
+/// `ggml_compute_forward_gated_delta_net_one_chunk` does the same. Copying
+/// the whole state out first (`to_vec1`) was a pass over 2 MB a layer on ONE
+/// thread before the heads began: 24 of them a Qwen 3.5 4B decode token. The
+/// state read stays as it was (a rewind replays from it); the arithmetic is
+/// the same, so the bits are (`reading_the_state_in_place_is_the_copied_rule_bit_for_bit`).
+#[allow(clippy::too_many_arguments)]
+fn delta_rule_cpu_reading(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &Tensor,
+    scale: f32,
+    tree: Option<&[Option<usize>]>,
+    copy_first: bool,
+) -> CandleResult<(Tensor, Tensor)> {
     let (b, seq, nk, kd) = q.dims4()?;
     let (_, _, nv, vd) = v.dims4()?;
     let flat = |t: &Tensor| t.contiguous()?.flatten_all()?.to_vec1::<f32>();
     let (q, k, v, g, beta) = (flat(q)?, flat(k)?, flat(v)?, flat(g)?, flat(beta)?);
     let slots = tree.map(RowSlots::of);
-    let mut s = flat(state)?; // [b, nv, vd, kd]
+    let size = vd * kd;
+    let len = b * nv * size;
     let mut out = vec![0f32; b * nv * seq * vd]; // [b, nv, seq, vd]: one head's tokens contiguous
-    s.par_chunks_mut(vd * kd)
-        .zip(out.par_chunks_mut(seq * vd))
-        .enumerate()
-        .for_each(|(bh, (s, o))| {
-            let (bi, h) = (bh / nv, bh % nv);
-            let step = |s: &mut [f32], o: &mut [f32], t: usize| {
-                let qk = ((bi * seq + t) * nk + h % nk) * kd;
-                let (q_t, k_t) = (&q[qk..qk + kd], &k[qk..qk + kd]);
-                let gb = (bi * seq + t) * nv + h;
-                let (decay, beta_t) = (g[gb].exp(), beta[gb]);
-                let v_t = &v[gb * vd..(gb + 1) * vd];
-                let o_t = &mut o[t * vd..(t + 1) * vd];
-                for (j, row) in s.chunks_exact_mut(kd).enumerate() {
-                    row.iter_mut().for_each(|x| *x *= decay);
-                    let delta = (v_t[j] - dot(row, k_t)) * beta_t;
-                    axpy(delta, k_t, row);
-                    o_t[j] = dot(row, q_t) * scale;
-                }
-            };
-            match tree {
-                None => (0..seq).for_each(|t| step(s, o, t)),
-                Some(parents) => TREE_ROW_STATES.with(|kept| {
-                    let mut kept = kept.borrow_mut();
-                    let size = vd * kd;
-                    let slots = slots.as_ref().expect("a tree's slots");
-                    kept.resize(slots.count * size, 0.0);
-                    for (t, parent) in parents.iter().enumerate() {
-                        let at = slots.of[t] * size;
-                        match parent.map(|p| slots.of[p] * size) {
-                            // A last child reads on in its parent's slot.
-                            Some(from) if from == at => {}
-                            Some(from) => kept.copy_within(from..from + size, at),
-                            None => kept[at..at + size].copy_from_slice(s),
-                        }
-                        step(&mut kept[at..at + size], o, t);
-                    }
-                    if let Some(&last) = slots.of.last() {
-                        s.copy_from_slice(&kept[last * size..(last + 1) * size]);
-                    }
-                    // A wide tree (a flow's, or another computer's choosing)
-                    // gives its buffer back rather than keep it on the thread.
-                    if kept.capacity() > SsmState::MOST_ROWS_KEPT * size {
-                        *kept = Vec::new();
-                    }
-                }),
+    let head = |bh: usize, s: &mut [f32], o: &mut [f32]| {
+        let (bi, h) = (bh / nv, bh % nv);
+        let step = |s: &mut [f32], o: &mut [f32], t: usize| {
+            let qk = ((bi * seq + t) * nk + h % nk) * kd;
+            let (q_t, k_t) = (&q[qk..qk + kd], &k[qk..qk + kd]);
+            let gb = (bi * seq + t) * nv + h;
+            let (decay, beta_t) = (g[gb].exp(), beta[gb]);
+            let v_t = &v[gb * vd..(gb + 1) * vd];
+            let o_t = &mut o[t * vd..(t + 1) * vd];
+            for (j, row) in s.chunks_exact_mut(kd).enumerate() {
+                row.iter_mut().for_each(|x| *x *= decay);
+                let delta = (v_t[j] - dot(row, k_t)) * beta_t;
+                axpy(delta, k_t, row);
+                o_t[j] = dot(row, q_t) * scale;
             }
-        });
+        };
+        match tree {
+            None => (0..seq).for_each(|t| step(s, o, t)),
+            Some(parents) => TREE_ROW_STATES.with(|kept| {
+                let mut kept = kept.borrow_mut();
+                let size = vd * kd;
+                let slots = slots.as_ref().expect("a tree's slots");
+                kept.resize(slots.count * size, 0.0);
+                for (t, parent) in parents.iter().enumerate() {
+                    let at = slots.of[t] * size;
+                    match parent.map(|p| slots.of[p] * size) {
+                        // A last child reads on in its parent's slot.
+                        Some(from) if from == at => {}
+                        Some(from) => kept.copy_within(from..from + size, at),
+                        None => kept[at..at + size].copy_from_slice(s),
+                    }
+                    step(&mut kept[at..at + size], o, t);
+                }
+                if let Some(&last) = slots.of.last() {
+                    s.copy_from_slice(&kept[last * size..(last + 1) * size]);
+                }
+                // A wide tree (a flow's, or another computer's choosing)
+                // gives its buffer back rather than keep it on the thread.
+                if kept.capacity() > SsmState::MOST_ROWS_KEPT * size {
+                    *kept = Vec::new();
+                }
+            }),
+        }
+    };
+    let s = if copy_first {
+        let mut s = flat(state)?; // [b, nv, vd, kd]
+        s.par_chunks_mut(size)
+            .zip(out.par_chunks_mut(seq * vd))
+            .enumerate()
+            .for_each(|(bh, (s, o))| head(bh, s, o));
+        s
+    } else {
+        let state = state.contiguous()?;
+        let (guard, layout) = state.storage_and_layout();
+        let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)) = &*guard else {
+            candle_core::bail!("the delta rule's state is not f32 on the processor");
+        };
+        let Some(read) = data.get(layout.start_offset()..layout.start_offset() + len) else {
+            candle_core::bail!("the delta rule's state holds fewer than {len} values");
+        };
+        let mut s: Vec<f32> = Vec::with_capacity(len);
+        s.spare_capacity_mut()[..len]
+            .par_chunks_mut(size)
+            .zip(read.par_chunks(size))
+            .zip(out.par_chunks_mut(seq * vd))
+            .enumerate()
+            .for_each(|(bh, ((fresh, was), o))| {
+                for (d, &x) in fresh.iter_mut().zip(was) {
+                    d.write(x);
+                }
+                // SAFETY: the loop above wrote every value of `fresh`.
+                let s = unsafe {
+                    std::slice::from_raw_parts_mut(fresh.as_mut_ptr().cast::<f32>(), fresh.len())
+                };
+                head(bh, s, o);
+            });
+        drop(guard);
+        // SAFETY: each of the `b · nv` heads wrote its `size` values above
+        // (a panic there unwinds before this, leaving `s` empty).
+        unsafe { s.set_len(len) };
+        s
+    };
     let out = Tensor::from_vec(out, (b, nv, seq, vd), &Device::Cpu)?
         .transpose(1, 2)?
         .contiguous()?;
@@ -7258,6 +7325,78 @@ mod tests {
                 })
                 .collect();
             play(&parents);
+        }
+    }
+
+    /// The processor's delta rule reading its state where it lies gives the
+    /// bits it gave copying it out first — a chain, a tree, one row, two
+    /// sequences, the state handed as a view — and leaves the state it read
+    /// as it was (a rewind replays from it).
+    #[test]
+    fn reading_the_state_in_place_is_the_copied_rule_bit_for_bit() {
+        let device = Device::Cpu;
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        for (b, seq, tree) in [
+            (1usize, 1usize, None),
+            (2, 1, None),
+            (1, 7, None),
+            (2, 5, None),
+            (
+                1,
+                6,
+                Some(vec![None, Some(0), Some(0), Some(2), None, Some(4)]),
+            ),
+        ] {
+            let (nk, nv, kd, vd) = (2usize, 4usize, 16usize, 8usize);
+            let n = |dims: &[usize]| Tensor::randn(0f32, 1.0, dims, &device).unwrap();
+            let unit = |t: Tensor| l2_norm(&t, 1e-6).unwrap();
+            let (q, k, v) = (
+                unit(n(&[b, seq, nk, kd])),
+                unit(n(&[b, seq, nk, kd])),
+                n(&[b, seq, nv, vd]),
+            );
+            let g = (n(&[b, seq, nv]).abs().unwrap() * -0.3).unwrap();
+            let beta = candle_nn::ops::sigmoid(&n(&[b, seq, nv])).unwrap();
+            // The state as a view into a wider buffer, read where it lies.
+            let wide = n(&[b, nv, vd, kd + 3]);
+            let state = wide.narrow(3, 1, kd).unwrap();
+            let before = bits(&state);
+            let scale = 1.0 / (kd as f32).sqrt();
+            let run = |copy_first| {
+                delta_rule_cpu_reading(
+                    &q,
+                    &k,
+                    &v,
+                    &g,
+                    &beta,
+                    &state,
+                    scale,
+                    tree.as_deref(),
+                    copy_first,
+                )
+                .unwrap()
+            };
+            let ((out, new), (want_out, want_new)) = (run(false), run(true));
+            assert_eq!(
+                bits(&out),
+                bits(&want_out),
+                "b {b} seq {seq} tree {tree:?}: output"
+            );
+            assert_eq!(
+                bits(&new),
+                bits(&want_new),
+                "b {b} seq {seq} tree {tree:?}: state"
+            );
+            assert_eq!(bits(&state), before, "the state read was written");
+            assert_ne!(bits(&new), before, "a null step");
         }
     }
 
