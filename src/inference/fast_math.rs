@@ -306,7 +306,8 @@ mod avx2 {
             let e = exp256_ps(_mm256_mul_ps(_mm256_set1_ps(-2.0), x));
             _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, e)), u)
         };
-        let n = gate.len();
+        // A safe caller handing unequal slices gets the shortest, never a read past one.
+        let n = gate.len().min(up.len()).min(out.len());
         let mut i = 0;
         while i + 8 <= n {
             let g = _mm256_loadu_ps(gate.as_ptr().add(i));
@@ -316,19 +317,20 @@ mod avx2 {
         }
         if i < n {
             let (mut g, mut u, mut o) = ([0f32; 8], [0f32; 8], [0f32; 8]);
-            g[..n - i].copy_from_slice(&gate[i..]);
-            u[..n - i].copy_from_slice(&up[i..]);
+            g[..n - i].copy_from_slice(&gate[i..n]);
+            u[..n - i].copy_from_slice(&up[i..n]);
             _mm256_storeu_ps(
                 o.as_mut_ptr(),
                 eight(_mm256_loadu_ps(g.as_ptr()), _mm256_loadu_ps(u.as_ptr())),
             );
-            out[i..].copy_from_slice(&o[..n - i]);
+            out[i..n].copy_from_slice(&o[..n - i]);
         }
     }
 
     #[inline(always)]
     pub(super) unsafe fn silu_mul_avx2(gate: &[f32], up: &[f32], out: &mut [f32]) {
-        let n = gate.len();
+        // A safe caller handing unequal slices gets the shortest, never a read past one.
+        let n = gate.len().min(up.len()).min(out.len());
         let one = _mm256_set1_ps(1.0);
         let zero = _mm256_setzero_ps();
         let mut i = 0;

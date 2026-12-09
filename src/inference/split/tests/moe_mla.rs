@@ -827,8 +827,11 @@ fn one_region_experts_are_bit_identical_to_one_at_a_time() {
             weights_scale: 1.0,
         },
     ];
-    // SiLU-gated experts, and Gemma 4's GELU-gated ones (`fast_math::gelu_mul_into`
-    // against candle's `gelu` then `*`).
+    // SiLU-gated experts, and Gemma 4's GELU-gated ones: the one-region path
+    // (`fast_math::gelu_mul_into` over 8,192-element chunks) against the
+    // one-expert-at-a-time path (`gated` → `fast_math::gelu_mul`) — one GELU on
+    // the processor since 2026-12-10, so this checks the cut, not the
+    // arithmetic (`gelu_tracks_the_exact_tanh_form` does that).
     let activations = [Activation::SiLU, Activation::Gelu];
     for (activation, (gate_t, up_t, down_t)) in
         activations.into_iter().flat_map(|a| mixes.map(|m| (a, m)))
