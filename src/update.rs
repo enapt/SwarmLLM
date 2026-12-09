@@ -686,9 +686,14 @@ impl PeerVersionWatch {
         current: &str,
     ) -> Option<String> {
         let advertised = advertised.trim_start_matches('v');
-        if !is_newer_version(current, advertised) || !plausibly_adjacent(current, advertised) {
-            // Not ahead of us, or not believably so: forget whatever this peer
-            // said before, so a downgraded or corrected peer stops counting.
+        let named = crate::daemon::state::swarm_use::peer_version_name(advertised).is_some();
+        if !named
+            || !is_newer_version(current, advertised)
+            || !plausibly_adjacent(current, advertised)
+        {
+            // Not a release name, not ahead of us, or not believably so: forget
+            // whatever this peer said before, so a downgraded or corrected peer
+            // stops counting.
             self.seen.remove(&peer);
             return None;
         }

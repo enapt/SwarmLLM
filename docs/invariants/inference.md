@@ -789,8 +789,8 @@ arithmetic of ik's VNNI branch over `maddubs`: the mins (Q2_K) or the 4 the quan
 the scale) come off through the activation's sums per 16, every sub-block scale is applied as an integer, and the
 block reaches the accumulator in one or two float multiply-adds at every width — ik's non-VNNI branch applies the
 activation's scale another way at one row. The ARM kernels are ik's as they are (no one-row case). Tests: the same
-three for each kind plus `a_repacked_q2k_or_q3k_weight_gives_back_its_bytes_and_joins_as_its_rows_do` (the vendored
-module's own tests are not run by the workspace); red with a one-row special case, two quant shifts swapped, a mins
+three for each kind plus `a_repacked_q2k_q3k_q5k_or_q8_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do`, in
+`split::loader`'s `repacked_kernel_tests` (the vendored module's own tests are not run by the workspace); red with a one-row special case, two quant shifts swapped, a mins
 shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86, and under QEMU `max`
 (`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong;
 the same tests pass on CI's `macos-15-arm64` runner (Apple Silicon, `0cd4022da`).

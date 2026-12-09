@@ -120,8 +120,25 @@ pub fn agent_version() -> String {
 
 /// The SwarmLLM version an Identify agent version names, if it names one.
 pub fn version_in_agent(agent: &str) -> Option<&str> {
-    let version = agent.strip_prefix(AGENT_PREFIX)?;
-    (version.len() <= MAX_VERSION_LEN && version_triple(version).is_some()).then_some(version)
+    peer_version_name(agent.strip_prefix(AGENT_PREFIX)?)
+}
+
+/// A version a peer stated, if it reads as a release name: at most
+/// [`MAX_VERSION_LEN`] bytes of ASCII letters, digits, `.`, `-` and `+`,
+/// leading with a `major.minor.patch` triple. The one check every path that
+/// keeps or shows a peer's version passes it through — Identify's agent
+/// ([`version_in_agent`]), a direct capability
+/// ([`SharedState::note_peers_own_version`]) and a gossiped one
+/// (`update::PeerVersionWatch::observe`, whose newest is shown in the panel and
+/// `swarmllm status` as a release to install): a gossiped `0.3.N-` followed by
+/// megabytes, or by words of a stranger's choosing, is never kept.
+pub fn peer_version_name(version: &str) -> Option<&str> {
+    (version.len() <= MAX_VERSION_LEN
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && version_triple(version).is_some())
+    .then_some(version)
 }
 
 /// libp2p's own Identify agent, sent unless a build sets one
@@ -546,7 +563,7 @@ impl SharedState {
     /// ([`Self::forget_peers_own_version`]). Never a capability gossiped or
     /// stored in the DHT: another node can play an old one back.
     pub fn note_peers_own_version(&self, node: &NodeId, version: &str) {
-        if version.len() > MAX_VERSION_LEN || version_triple(version).is_none() {
+        if peer_version_name(version).is_none() {
             return;
         }
         self.peers_own_versions
@@ -1491,6 +1508,18 @@ mod tests {
     #[test]
     fn a_computer_whose_check_cannot_vouch_hears_from_two_peers_that_it_is_behind() {
         let state = state();
+        // Two strangers gossiping a release name with a megabyte after it, or
+        // words after it, are never kept, let alone shown as one to install.
+        let padded = format!("{}-{}", own_patch(3), "A".repeat(1 << 20));
+        let worded = format!("{} visit example.com", own_patch(3));
+        for (n, junk) in [(4, &padded), (5, &padded), (6, &worded), (7, &worded)] {
+            state.events.note_peer_version(&NodeId([n; 32]), junk);
+        }
+        assert_eq!(
+            state.release_peers_run_unconfirmed(),
+            None,
+            "a version no release could be named"
+        );
         let ahead = own_patch(2);
         state.events.note_peer_version(&NodeId([1; 32]), &ahead);
         assert_eq!(

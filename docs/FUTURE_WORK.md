@@ -6919,7 +6919,12 @@ checks of 2-8 rows 17-31% cheaper, decode level (`n1209/q3k_ab.sh`, the invarian
 located. **Q5_K BUILT 2026-12-09** (a sixth `Kind`, ik's `Q5_K_R4` on our Q4_K kernels): Qwen2.5-1.5B
 Q5_K_M's 951-token prompt 70-71 → 158-160 tok/s at 4 threads, but decode ~7% SLOWER at 4 threads (30.1-30.8 → 32.3-34.4
 ms a step, `n1209/q5k_dec.sh`) and ~11% at 8 (30.3-31.0 → 33.7-34.5, `q5k_dec8.sh`; the plain layout is at the memory
-wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. A Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
+wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. **Residual 4
+(sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
+`to_ref`, five switch + counter statics, the loader's `RepackKinds`, two print sites, five copies of the cfg dispatch
+ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. One refactor: `Kind` carries
+its switch and counter, generic `repack_from::<K>` / `try_join::<K>`, one dispatch macro; deferred out of v0.3.336 as
+a no-behaviour change to kernels verified that day. A Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
 (`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
@@ -10459,8 +10464,8 @@ grep `^| N |`).
   times on 2026-12-07 while its own panel read "Solo") was never told — a computer learns it is behind only from its
   own GitHub check, which does not run with updates off or when GitHub is unreachable. Now Identify feeds
   `update::PeerVersionWatch` too, and `SharedState::release_peers_run_unconfirmed` (display only; two computers'
-  word, never one; this node's own successful check wins) turns the panel and `swarmllm status` to "Out of date" with
-  advice that names Settings and a manual install; the cut-off line names the computer's `updates_itself` and `os`.
+  word, never one; this node's own successful check wins) turns the panel to "Out of date" and `swarmllm status` to
+  "Swarm use: off", with advice that names Settings (`updates.mode`) and a manual install; the cut-off line names the computer's `updates_itself` and `os`.
   Prior art: Bitcoin Core's "unknown new rules activated" warning and EIP-2124's "local needs update". Full entry:
   `FUTURE_WORK_ARCHIVE.md` § "Closed after 2026-10-02".
 

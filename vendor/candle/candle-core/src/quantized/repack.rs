@@ -1,4 +1,5 @@
-//! SwarmLLM patch (FUTURE_WORK #559): processor Q4_K and Q6_K weights repacked four rows at a time.
+//! SwarmLLM patch (FUTURE_WORK #559): processor Q4_K, Q5_K, Q6_K, Q2_K, Q3_K and Q8_0 weights repacked
+//! four rows at a time.
 //!
 //! A plain Q4_K weight is multiplied one row against up to four activation rows a pass
 //! (`avx::vec_dot_rows_q4k_q8k`), and every 32 products pay one `madd` to apply the row's
@@ -764,8 +765,8 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
     type Act: GgmlType + 'static;
     /// The type it reports — the file's.
     const DTYPE: GgmlDType;
-    /// What its kernel reads of the activation besides the blocks: [`block_sums`] for Q4_K,
-    /// nothing for the rest.
+    /// What its kernel reads of the activation besides the blocks: [`block_sums`] for Q4_K
+    /// and Q5_K, nothing for the rest.
     fn sums(ys: &[Self::Act]) -> Vec<[f32; 8]>;
     /// Four rows' block interleaved.
     fn pack(x: [&Self::Plain; 4]) -> Self::Block;
