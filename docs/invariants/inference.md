@@ -8816,6 +8816,10 @@ slot (`ops.cpp`, 4b1a27f). The state read is never written (a rewind replays fro
 the same bits (`reading_the_state_in_place_is_the_copied_rule_bit_for_bit`, red with a planted scale; Qwen3.5-2B's
 greedy 64 tokens the same ids). What is left of the stage (~8 ms a token, a 4 MB read+write a layer ≈ 2.5 ms at
 bandwidth) is not yet placed.
+Measured and NOT landed the same night: the gated norm's `x · silu(z)` (candle's two single-threaded passes, 2M values
+a recurrent layer at 512 positions) as one parallel pass in candle's bits — Qwen3.5-4B Q4_K_M read a 512-token prompt
+at 66.0-66.8 tok/s against 65.7-66.3 composed (`n1209b/gn_ab`, ABBA), noise; what candle's one thread spends there is
+small beside the 7.7 s.
 
 
 ## Qwen3-Next: value heads grouped by key head, put in the kernels' order at load (2026-11-01, FUTURE_WORK #390)
