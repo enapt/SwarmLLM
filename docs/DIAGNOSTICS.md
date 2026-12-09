@@ -2454,8 +2454,9 @@ Q4_K product's loop over a block's groups, as every other width and kind is (kep
 #559); `SWARMLLM_REPACK_PAIRS=0` gives a many-row Q8_0 product one group a pass instead of two (the same bits).
 `SWARMLLM_FFN_SHARES=copy` copies a dense SiLU layer's gate and up out of their joined product before the activation
 reads them, as before 2026-12-10 (the same bits; in place is 2.5-3.5% faster on a 512-token prompt).
-`SWARMLLM_GELU_MUL=composed` gives a GELU layer (Gemma) candle's single-threaded `gate.gelu()? * up` instead of the
-parallel fused pass (the same bits; fused reads Gemma-2-2B's 512-token prompt ~42% faster).
+`SWARMLLM_GELU_MUL=composed` gives a GELU layer (Gemma) candle's single-threaded `gate.gelu()? * up` (libm `tanhf`)
+instead of the parallel pass on the vector `exp` (within 2.5e-6 of it, not the same bits; the pass reads Gemma-2-2B's
+512-token prompt ~55% faster).
 `SWARMLLM_SOFTCAP=composed` gives Gemma's final logit soft cap candle's three single-threaded passes back (same bits;
 ~1 ms of Gemma-2-2B's decode token on 4 threads).
 **A kernel whose cost per row changes with the row count or the

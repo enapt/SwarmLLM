@@ -60,21 +60,38 @@ pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }
 
-/// `out[i] = gelu(gate[i]) * up[i]`, GELU in its tanh form — candle's f32
-/// `gelu` (`candle_core::op::Gelu::f32`) operation for operation, so that a
-/// gated product built here holds the bits `(gate.gelu()? * up)?` gives on
-/// the processor. Gemma 4's experts (llama.cpp `LLM_FFN_GELU`, which is
-/// `ggml_gelu`, the same tanh form).
+/// `out[i] = gelu(gate[i]) * up[i]`, GELU in its tanh form (llama.cpp
+/// `ggml_gelu`, HF `gelu_pytorch_tanh`) written as what it equals exactly,
+/// `0.5·v·(1 + tanh u) = v / (1 + e^(−2u))`, `u = √(2/π)·v·(1 + 0.044715·v²)`:
+/// on x86 eight at a time on [`silu_mul_into`]'s vector `exp`, else libm's
+/// `expf` — never `tanhf`, which held a Gemma prompt's activation at a third of
+/// its time (2026-12-10). The form has no cancellation where candle's has one
+/// (`1 + tanh u` for negative `v`), and each element is computed alone, a
+/// short tail padded into the vector, so the bits do not depend on where a
+/// slice is cut. Within ~2e-6 of the exact function (`gelu_tracks_the_exact_tanh_form`);
+/// llama.cpp's processor reads GELU off an f16 table. Gemma's feed-forward and
+/// Gemma 4's experts.
 #[inline]
 pub fn gelu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
-    const SQRT_TWO_OVER_PI_F32: f32 = 0.797_884_6; // candle's `0.79788456080286535587989211986876373`
     debug_assert_eq!(gate.len(), up.len());
     debug_assert_eq!(gate.len(), out.len());
-    for ((&v, &u), o) in gate.iter().zip(up).zip(out.iter_mut()) {
-        let g = 0.5 * v * (1.0 + f32::tanh(SQRT_TWO_OVER_PI_F32 * v * (1.0 + 0.044715 * v * v)));
-        *o = g * u;
+    #[cfg(target_feature = "avx2")]
+    {
+        unsafe { avx2::gelu_mul_avx2(gate, up, out) }
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    {
+        for ((&v, &u), o) in gate.iter().zip(up).zip(out.iter_mut()) {
+            let x = GELU_SQRT_TWO_OVER_PI * v * (1.0 + GELU_COEF * v * v);
+            *o = v / (1.0 + (-2.0 * x).exp()) * u;
+        }
     }
 }
+
+/// √(2/π), GELU's tanh form's scale (candle's and llama.cpp's constant).
+const GELU_SQRT_TWO_OVER_PI: f32 = 0.797_884_6;
+/// GELU's tanh form's cubic coefficient.
+const GELU_COEF: f32 = 0.044_715;
 
 /// gpt-oss's `alpha` in [`swiglu_oai_mul_into`] (llama.cpp
 /// `LLM_FFN_SWIGLU_OAI_MOE`, `llama-graph.cpp`; HF's `GptOssExperts.alpha`).
@@ -273,6 +290,39 @@ mod avx2 {
         }
         for x in rest {
             *x = x.exp();
+        }
+    }
+
+    /// [`super::gelu_mul_into`] eight at a time; a tail of fewer than eight
+    /// goes through the same vector, padded, so every element's bits are the
+    /// same wherever a slice is cut.
+    #[inline(always)]
+    pub(super) unsafe fn gelu_mul_avx2(gate: &[f32], up: &[f32], out: &mut [f32]) {
+        let eight = |g: __m256, u: __m256| {
+            let k = _mm256_set1_ps(super::GELU_SQRT_TWO_OVER_PI);
+            let one = _mm256_set1_ps(1.0);
+            let cubic = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(super::GELU_COEF), g), g, one);
+            let x = _mm256_mul_ps(_mm256_mul_ps(k, g), cubic);
+            let e = exp256_ps(_mm256_mul_ps(_mm256_set1_ps(-2.0), x));
+            _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, e)), u)
+        };
+        let n = gate.len();
+        let mut i = 0;
+        while i + 8 <= n {
+            let g = _mm256_loadu_ps(gate.as_ptr().add(i));
+            let u = _mm256_loadu_ps(up.as_ptr().add(i));
+            _mm256_storeu_ps(out.as_mut_ptr().add(i), eight(g, u));
+            i += 8;
+        }
+        if i < n {
+            let (mut g, mut u, mut o) = ([0f32; 8], [0f32; 8], [0f32; 8]);
+            g[..n - i].copy_from_slice(&gate[i..]);
+            u[..n - i].copy_from_slice(&up[i..]);
+            _mm256_storeu_ps(
+                o.as_mut_ptr(),
+                eight(_mm256_loadu_ps(g.as_ptr()), _mm256_loadu_ps(u.as_ptr())),
+            );
+            out[i..].copy_from_slice(&o[..n - i]);
         }
     }
 
@@ -656,12 +706,14 @@ fn gated_on_the_processor(
     Ok((CpuStorage::F32(out), Shape::from_dims(l1.shape().dims())))
 }
 
-/// `gelu(gate) · up` with candle's tanh-form GELU ([`gelu_mul_into`]): the
-/// bits `(gate.gelu()? * up)?` gives on the processor, in one parallel pass
-/// over rows that may be read in place, where candle's composition walked the
-/// product on ONE thread twice with a temporary between — 1,860 ms of a
-/// 512-token prompt's 5,840 on Gemma-2-2B, as long as its gate|up product
-/// (2026-12-10). A card keeps the composition. A/B `SWARMLLM_GELU_MUL=composed`.
+/// `gelu(gate) · up` on the processor ([`gelu_mul_into`]) in one parallel
+/// pass over rows that may be read in place, where candle's composition
+/// walked the product on ONE thread twice with a temporary between — 1,860 ms
+/// of a 512-token prompt's 5,840 on Gemma-2-2B, as long as its gate|up product
+/// (2026-12-10). Every processor GELU product comes here (another layout is
+/// made contiguous first), so the processor has one GELU. A card keeps
+/// candle's composition. A/B `SWARMLLM_GELU_MUL=composed` (candle's tanh form
+/// on one thread).
 pub fn gelu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     static COMPOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let composed =
@@ -675,6 +727,16 @@ pub fn gelu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
             || processor_rows_in_place(gate.layout(), up.layout()));
     if fusable {
         return gate.apply_op2_no_bwd(up, &GeluMul);
+    }
+    if !composed
+        && matches!(gate.device(), Device::Cpu)
+        && gate.dtype() == DType::F32
+        && up.dtype() == DType::F32
+        && gate.dims() == up.dims()
+    {
+        return gate
+            .contiguous()?
+            .apply_op2_no_bwd(&up.contiguous()?, &GeluMul);
     }
     gate.gelu()? * up
 }
@@ -947,11 +1009,54 @@ mod tests {
         assert!(!processor_rows_in_place(gate.layout(), up.layout()));
     }
 
-    /// The processor's fused GELU product gives the bits candle's composition
-    /// `gate.gelu()? * up` gives — contiguous, and read in place as two shares
-    /// of one product. (That the op runs is the bench's `activation * gate` line.)
+    /// The processor's GELU product tracks the exact tanh form (f64) to ~2e-6
+    /// of its size across the range a feed-forward sees and far past it, gives
+    /// one element the same bits wherever its slice is cut, and is the same
+    /// read in place as contiguous.
     #[test]
-    fn the_processors_gelu_product_is_candles_composition_bit_for_bit() {
+    fn gelu_tracks_the_exact_tanh_form() {
+        let exact = |v: f32| -> f64 {
+            let v = v as f64;
+            let u = (2.0 / std::f64::consts::PI).sqrt() * v * (1.0 + 0.044715 * v * v);
+            // 0.5·v·(1 + tanh u), in the form that does not cancel even in f64.
+            v / (1.0 + (-2.0 * u).exp())
+        };
+        let mut gate: Vec<f32> = (0..20_001).map(|i| -60.0 + i as f32 * 0.006).collect();
+        gate.extend([0.0, -0.0, 1e-30, -1e-30, 1e6, -1e6, 87.0, -87.0]);
+        let up: Vec<f32> = (0..gate.len())
+            .map(|i| 1.0 + (i % 7) as f32 * 0.25)
+            .collect();
+        let mut out = vec![0f32; gate.len()];
+        gelu_mul_into(&gate, &up, &mut out);
+        for ((&v, &u), &o) in gate.iter().zip(&up).zip(&out) {
+            let want = exact(v) * u as f64;
+            let err = (o as f64 - want).abs();
+            assert!(
+                // Past v ≈ −5 the value is under 1e-9 and its relative error
+                // is the f32 rounding of the exponent's argument, any form's.
+                err <= 2.5e-6 * want.abs() + 1e-9,
+                "gelu({v}) · {u}: {o} against {want} (error {err:e})"
+            );
+        }
+        // Cut anywhere, the same bits.
+        for cut in [1usize, 3, 7, 8, 9, 13, 1000] {
+            let mut pieces = vec![0f32; gate.len()];
+            for ((g, u), o) in gate
+                .chunks(cut)
+                .zip(up.chunks(cut))
+                .zip(pieces.chunks_mut(cut))
+            {
+                gelu_mul_into(g, u, o);
+            }
+            assert!(
+                pieces
+                    .iter()
+                    .zip(&out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "cut every {cut}"
+            );
+        }
+        // In place against contiguous, and a layout it cannot read in place.
         let dev = Device::Cpu;
         let bits = |t: Tensor| -> Vec<u32> {
             t.flatten_all()
@@ -963,27 +1068,21 @@ mod tests {
                 .collect()
         };
         for (rows, width) in [(1usize, 8usize), (3, 1000), (5, 1024), (7, 9216), (1, 9216)] {
-            let gate = (Tensor::randn(0f32, 3.0, (rows, width), &dev).unwrap() * 2.0).unwrap();
-            let up = Tensor::randn(0f32, 1.0, (rows, width), &dev).unwrap();
-            let want = bits((gate.gelu().unwrap() * &up).unwrap());
+            let g = (Tensor::randn(0f32, 3.0, (rows, width), &dev).unwrap() * 2.0).unwrap();
+            let u = Tensor::randn(0f32, 1.0, (rows, width), &dev).unwrap();
+            let want = bits(gelu_mul(&g, &u).unwrap());
+            let full = Tensor::cat(&[&g, &u], 1).unwrap();
+            let (gv, uv) = (
+                full.narrow(1, 0, width).unwrap(),
+                full.narrow(1, width, width).unwrap(),
+            );
             assert_eq!(
-                bits(gelu_mul(&gate, &up).unwrap()),
+                bits(gelu_mul(&gv, &uv).unwrap()),
                 want,
-                "{rows}x{width} contiguous"
+                "{rows}x{width} as views"
             );
             if width >= SILU_MUL_CHUNK {
-                let full = Tensor::cat(&[&gate, &up], 1).unwrap();
-                let (g, u) = (
-                    full.narrow(1, 0, width).unwrap(),
-                    full.narrow(1, width, width).unwrap(),
-                );
-                assert!(rows == 1 || !g.is_contiguous());
-                assert!(processor_rows_in_place(g.layout(), u.layout()));
-                assert_eq!(
-                    bits(gelu_mul(&g, &u).unwrap()),
-                    want,
-                    "{rows}x{width} in place"
-                );
+                assert!(processor_rows_in_place(gv.layout(), uv.layout()));
             }
         }
     }

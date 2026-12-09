@@ -2660,11 +2660,25 @@ candle's `gate.gelu()? * up`: two single-threaded walks over the product with a 
 runs `gelu_mul_into` (candle's tanh-form GELU operation for operation; no build enables candle's mkl/accelerate vector
 path) over rows in parallel through the same `gated_on_the_processor` as `silu_mul`, reading the shares in place:
 117.0-119.4 tok/s against 81.8-84.2 with `SWARMLLM_GELU_MUL=composed` (`gelu_ab.out`, one binary, ABBA; activation
-1,860 → 552 ms), decode level. The same token ids through fused, composed, and composed on copied shares
-(`the_processors_gelu_product_is_candles_composition_bit_for_bit`; a greedy 64-token reply). A mixture-of-experts layer's
-`gated` follows (it is the dense layer's products, op for op). What is left of the 552 ms is libm's `tanhf` per
-element; a vector tanh would change bits. Prior art: llama.cpp's `ggml_compute_forward_geglu_f32` splits rows over every
-thread and reads the halves by their row stride.
+1,860 → 552 ms), decode level. The same token ids through fused, composed, and composed on copied shares (a greedy
+64-token reply; until the `tanhf` change below the fused pass WAS candle's arithmetic). A mixture-of-experts layer's
+`gated` follows (it is the dense layer's products, op for op). Prior art: llama.cpp's `ggml_compute_forward_geglu_f32`
+splits rows over every thread and reads the halves by their row stride.
+
+**And no `tanhf` (the same night): GELU's tanh form is computed as what it equals, `v / (1 + e^(−2u))`.** What was
+left of the 552 ms was libm's `tanhf`, an element at a time. `0.5·v·(1 + tanh u)` is exactly `v · sigmoid(2u)`, so
+`gelu_mul_into` runs it on `silu_mul`'s Cephes vector `exp` eight at a time (libm `expf` where there is no AVX2), a tail
+padded into the vector so an element's bits do not depend on where its slice is cut — the decode row split below stays
+exact. It is no longer candle's bits: within 2.5e-6 of the exact function in f64 (test `gelu_tracks_the_exact_tanh_form`,
+v from −60 to 60 and ±1e6), and better than candle's form where `1 + tanh u` cancels (v below about −5, where candle's
+reads 0 for a value of 1e-24). llama.cpp's own processor reads GELU off an f16 table (`GGML_GELU_FP16`, `vec.h`
+`ggml_vec_geglu_f32`). Every processor GELU product comes through `gelu_mul` (a layout it cannot read in place is made
+contiguous), the dense, `gated` and expert paths alike, so the processor keeps ONE GELU; a card keeps candle's. Gemma-2-2B
+Q4_K_M reads a 512-token prompt at 129.8-131.9 tok/s against 114.6-118.4 (`n1209b/gelu2_*`, the main build as the
+control, ABBA), decode 46.7-48.5 against 48.1-49.5 ms. Judged against llama.cpp (`score_against_reference.py`, greedy 160
+tokens, `scratchpad gscore/`): a code reply identical to the old build's; a prose reply forks at token 20 on a near-tie
+(" dul", rank 2, gap 0.049) and scores 156/160 rank 1, worst rank 2, largest gap 0.219 — the old build's 156/160, worst
+rank 3, gap 0.323. `SWARMLLM_GELU_MUL=composed` is candle's tanh form on one thread.
 
 **A decode step's one row runs on every thread too (2026-12-10).** `gelu_mul_into` treats each element alone, so its
 chunks need not follow rows: a contiguous pair is cut at `SILU_MUL_CHUNK` whatever its width (`gated_on_the_processor`'s
