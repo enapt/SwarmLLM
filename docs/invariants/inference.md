@@ -792,7 +792,8 @@ activation's scale another way at one row. The ARM kernels are ik's as they are 
 three for each kind plus `a_repacked_q2k_or_q3k_weight_gives_back_its_bytes_and_joins_as_its_rows_do` (the vendored
 module's own tests are not run by the workspace); red with a one-row special case, two quant shifts swapped, a mins
 shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86, and under QEMU `max`
-(`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong.
+(`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong;
+the same tests pass on CI's `macos-15-arm64` runner (Apple Silicon, `0cd4022da`).
 `SWARMLLM_CPU_REPACK=no-q2k`, `=no-q3k` (or both, comma-separated) leave that kind plain — its A/B.
 Measured (`~/swarmllm-gate/n1209/q3k_ab.sh`: `prefill_bench`, 4 threads, Ryzen 7 5800H, one binary, A all repacked /
 B Q2_K and Q3_K plain = v0.3.335 / C Q3_K plain, order A B C C B A, live node stopped, 0 driver events), Qwen3-30B-A3B
