@@ -632,10 +632,14 @@ mod ticker_tests {
                 }
             })
         };
+        // The keep-alive reads the wall clock (`DataActivity`), so a runner
+        // that stalls this thread for half an interval makes a flowing stream
+        // look idle: at 200 ms one 100 ms stall failed macOS CI (2026-12-09).
+        // A second's interval leaves half a second of slack.
         let ticker = progress_ticker(
             None,
             rx,
-            Duration::from_millis(200),
+            Duration::from_millis(1000),
             Some(idle_keep_alive(&activity)),
         );
         futures::pin_mut!(ticker);
