@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.3.336-alpha] — 2026-12-09
+
+**A computer that has fallen two releases behind now says so, even with updates off.** Computers on newer releases
+disconnect one two or more releases behind. Until now a computer whose own update check was off, or could not reach
+GitHub, was disconnected with no notice at all: its dashboard still read normally. It now learns which release the
+computers it reaches are running: the network panel reads "Out of date" and `swarmllm status` says its swarm use is
+off, and both name the release those computers run and say how to get it — turn on Software updates in Settings
+(`updates.mode = "install"`), or download it from SwarmLLM's releases on GitHub. Models held whole on the computer keep working meanwhile. (#538)
+
+**A split run from far away is led by the computers doing the work again.** When none of a model's layers are on your
+computer, the request is handed to the computer holding its first layers, so each word travels only between the
+computers running it. A computer whose owner had switched on "Start and finish on this computer" applied that setting
+to other people's requests too, refused to lead them, and the asking computer had to coordinate every word across the
+world: a chain inside Europe asked from Asia wrote 1.65 tokens a second. That setting is about the owner's own
+prompts, and now it is applied only to them. Reaches you as the computers leading your splits update. (#566)
+
+**The first request for a split that starts and finishes on your computer no longer fails after a restart.** On a
+graphics card, a split that runs its first and last layers on your computer loaded more of the first layers onto the
+card than the plan had left room for, because it sized itself on a reading of the card taken while another model was
+still being unloaded. The last layer was then refused, and if no other computer could take it the request failed. The
+room kept for the rest of the request is now judged against the card as it stands. v0.3.335's notes said this
+request no longer failed: it was retried on fewer layers, and that retry still failed whenever no other computer
+had room for the last layer. Now the first attempt fits. (#562)
+
+**Computers without a graphics card read prompts up to 1.47× as fast on Q2_K models.** Since v0.3.334 a processor
+lays out a model's Q4_K and Q6_K weights four rows at a time, so it multiplies several prompt words in one pass. Q2_K
+files keep most of their weights in two more formats, Q2_K and Q3_K, and those now get the same treatment. Qwen3-30B-A3B
+Q2_K reads a 512-word prompt at 70-72 tokens a second on a Ryzen 7 laptop, up from 49, which is faster than
+ik_llama.cpp measured on the same laptop. A speculative check of 2-8 words costs 17-31% less. Writing speed is
+unchanged, and loading takes 2-3 seconds longer. Apple Silicon Macs use the same layout, checked for correctness on
+Apple Silicon; a Mac's own speed will be measured once it updates. `SWARMLLM_CPU_REPACK=0` keeps the old layout.
+(#559)
+
+**Computers without a graphics card read Q5_K_M prompts more than twice as fast.** Q5_K_M is a popular middle setting
+between file size and quality, and its Q5_K weights now get the same four-rows-at-a-time layout. Qwen2.5-1.5B Q5_K_M
+reads a 951-word prompt at 158-160 tokens a second on a Ryzen 7 laptop, up from 70-71, so its reply starts sooner.
+Writing is 7-11% slower (29-31 tokens a second against 32-33), so a short question with a long answer takes a little
+longer than before, and anything with a prompt more than about half the answer's length finishes sooner. The replies we checked are word for word the same.
+`SWARMLLM_CPU_REPACK=no-q5k` keeps the old layout for Q5_K alone. (#559)
+
+**Computers without a graphics card read Q8_0 prompts about 1.15× as fast.** Q8_0 is the format many small models and
+speculative-decoding helpers come in, and its weights now get the same four-rows-at-a-time layout. Qwen2.5-1.5B Q8_0
+reads a 512-word prompt at 103-105 tokens a second on a Ryzen 7 laptop, up from 90-91, and a speculative check of 2-8
+words costs 16-27% less. Writing speed is unchanged, and the replies we checked are word for word the same.
+`SWARMLLM_CPU_REPACK=no-q80` keeps the old layout for Q8_0 alone. (#559)
+
+**My Devices: a linked computer that switches off reads Offline at once**, not after 25 minutes, and its row says when
+it was last seen. The computer list shows Pool and LAN together for a linked device on your network, and every
+computer's operating system.
+
+**A computer that runs out of graphics memory on your request now sends its whole report.** When a card runs out of
+memory partway through someone else's request, the computer adds what its card held at that moment and sends it back.
+Since v0.3.332 that report had grown past the length a computer sends, so it arrived cut off mid-sentence, without the
+part that says whether giving back unused memory and asking again had worked. It now arrives whole, in the asking
+computer's log and in the error its owner sees. This is how a recurring failure on one 12 GB card in the swarm will be
+diagnosed. (#367)
+
+**The Thai, Hindi and Vietnamese dashboards show translated words where a few English ones were left** — the
+contribution levels, the computer list's columns, and "Computers" in place of "Peers". Thai also named vision models
+with the word for a goal; it now says they read pictures.
+
+**`SWARMLLM_LOGGING_LEVEL` takes per-module filters, as `RUST_LOG` does** — `info,swarmllm::network=debug` logs one
+module at debug and the rest at info, so a debug trace of one subsystem no longer means every subsystem's. The node
+never read `RUST_LOG`; a value that does not parse is ignored as before.
+
 ## [0.3.335-alpha] — 2026-12-07
 
 **Change a linked computer's settings from your main computer.** In My Devices, each linked computer now has a
