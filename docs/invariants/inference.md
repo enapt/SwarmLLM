@@ -782,6 +782,10 @@ Q8_0, a 512-token prompt, 4 threads, one binary, ABBA (`n1209b/pair_pf.out`): 11
 (`SWARMLLM_REPACK_PAIRS=0`). Profiled (`pair_prof`): ffn down 1297 → 1076 ms, Q|K|V 290 → 264, gate|up only 2575 →
 2417 — the widest weight gains least, not yet explained. ik_llama.cpp reads that prompt at 139-143. x86 only: the ARM
 kernel's lanes are already one row each (`sdot` by lane), so it keeps one group a pass.
+Not Q4_K (measured the same night, reverted): the same sharing for Q4_K's groups (`block` generic over the group
+count) read the 7B Q4_K_M's 512-token prompt 8% SLOWER, 36.5-37.4 tok/s against 39.5-40.6 (`n1209b/pair4_pf.out`) —
+two groups' eight-row integer sums and eight quant registers outgrow AVX2's sixteen, where Q8_0's float accumulators
+hold both groups in one register.
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
