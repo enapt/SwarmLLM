@@ -4564,7 +4564,8 @@ impl PerLayerEmbedding {
     /// is the tanh form (`ggml_gelu`, HF `gelu_pytorch_tanh`), as the
     /// family's feed-forward.
     pub(crate) fn forward(&self, x: &Tensor, input: &Tensor) -> CandleResult<Tensor> {
-        let gated = (self.inp_gate.forward(x)?.gelu()? * input)?;
+        // The processor's one GELU product (`fast_math::gelu_mul`); a card's is candle's.
+        let gated = crate::inference::fast_math::gelu_mul(&self.inp_gate.forward(x)?, input)?;
         x + self.post_norm.forward(&self.proj.forward(&gated)?)?
     }
 
