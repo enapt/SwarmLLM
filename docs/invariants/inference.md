@@ -841,8 +841,10 @@ products of 0..31 by -128..127 stay inside ±31,744, so the 16-bit sum of four `
 eight). Measured (`n1209/q5k_ab.sh` + `q5k_dec.sh`: `test-split`, one binary, `=no-q5k` vs all, 4 threads, live node
 stopped, 0 driver events), Qwen2.5-1.5B-Instruct Q5_K_M, 168 Q5_K weights repacked: a 951-token prompt 70.4-71.4 →
 158.2-160.1 tok/s (2.2×, order plain rep rep plain rep plain); decode (200 tokens, ABBA×2) 30.09-30.79 → 32.30-34.43 ms
-a step, ~7% slower — the one-row cost FUTURE_WORK #559 keeps open, larger here than Q4_K's 1-4% (the fifth bit is ~10
-more instructions a group at one row). Break-even: a prompt about a third the reply's length. Replies (greedy, the code
+a step, ~7% slower, and at 8 threads (`q5k_dec8.sh`) 30.34-30.97 → 33.73-34.48 ms, ~11% — the plain layout is at the
+memory wall by 4 threads and the repacked one is not, so the cost is the one-row kernel's instructions, not its bytes:
+the one-row cost FUTURE_WORK #559 keeps open, larger here than Q4_K's 1-4%. Break-even: a prompt about 0.45× the
+reply's length. Replies (greedy, the code
 and prose prompts): the same text in both layouts. Tests: the kinds' three, here and in the ARM harness (QEMU `max`,
 green); red with a wrong fifth-bit shift planted on x86 and, under QEMU, on ARM (`n1209/q5k_faults.out`).
 

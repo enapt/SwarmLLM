@@ -54,7 +54,7 @@ a 30B-A3B over 3-4 processors 10 ms apart; kill tests 1 and 2 passed the same ni
 pass is what places such a ring. The same measurement found the next model-independent processor lever, **#559**:
 ik_llama.cpp's repacked kernels read prompts ~35 % faster than ours on this laptop, dense and mixture-of-experts alike.
 Its Q4_K and Q6_K halves were built the same night (a Q4_K_M file's prompts 1.44-1.63× on the processor, checks of
-4-8 rows 18-32% cheaper; one decoded row 1-4% slower, open); Q2_K/Q3_K, Q8_0 and Q5_K follow (Q5_K decodes ~7% slower).
+4-8 rows 18-32% cheaper; one decoded row 1-4% slower, open); Q2_K/Q3_K, Q8_0 and Q5_K follow (Q5_K decodes 7-11% slower).
 
 **2026-12-03: the order after v0.3.326** (it shipped #530's pace choice — a recurrent split keeps whichever of the
 flow and the n-gram loop wrote faster on its route — and the far flow step's out-of-memory refusal, #428's gpt-oss
@@ -6917,8 +6917,9 @@ checks of 2-8 rows 17-31% cheaper, decode level (`n1209/q3k_ab.sh`, the invarian
 `Kind`, ik's `Q8_0_R8` at four rows): Qwen2.5-1.5B Q8_0's 512-token prompt 90-91 → 103-105 tok/s at 4 threads, checks of
 2-8 rows 16-27% cheaper, decode level (`n1209/q80_ab.sh`); ik_llama.cpp reads that prompt at 139-143, a lead not yet
 located. **Q5_K BUILT 2026-12-09** (a sixth `Kind`, ik's `Q5_K_R4` on our Q4_K kernels): Qwen2.5-1.5B
-Q5_K_M's 951-token prompt 70-71 → 158-160 tok/s at 4 threads, but decode ~7% SLOWER (30.1-30.8 → 32.3-34.4 ms a step,
-`n1209/q5k_dec.sh`) — the largest one-row cost of the six; the decode residual below now leads with it. A Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
+Q5_K_M's 951-token prompt 70-71 → 158-160 tok/s at 4 threads, but decode ~7% SLOWER at 4 threads (30.1-30.8 → 32.3-34.4
+ms a step, `n1209/q5k_dec.sh`) and ~11% at 8 (30.3-31.0 → 33.7-34.5, `q5k_dec8.sh`; the plain layout is at the memory
+wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. A Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
 (`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
