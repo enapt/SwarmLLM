@@ -2449,7 +2449,9 @@ may move by a near-tie). A Q4_K, Q5_K, Q6_K, Q2_K, Q3_K or Q8_0 weight a process
 `SWARMLLM_QMATMUL_ROWS`: `SWARMLLM_CPU_REPACK=0` keeps the file's layout and kernels (replies
 may move by a near-tie), `=q4k` repacks Q4_K alone (Q6_K's own A/B), `=no-q2k` / `=no-q3k` / `=no-q80` / `=no-q5k` (or several,
 comma-separated) leave that kind plain; the bench's and `test-split`'s load line count the weights repacked, Q6_K,
-Q2_K, Q3_K, Q8_0 and Q5_K in brackets. **A kernel whose cost per row changes with the row count or the
+Q2_K, Q3_K, Q8_0 and Q5_K in brackets. `SWARMLLM_REPACK_ROLLED=0` lets LLVM unroll a one-row repacked
+Q4_K product's loop over a block's groups, as every other width and kind is (kept a loop it decodes 2-4% faster,
+#559). **A kernel whose cost per row changes with the row count or the
 inlining site** is a dependency, not arithmetic: time it alone (`qmatmul_bench
 --kernel-only`) and read its loop compiled on its own (gotcha #920).
 `SWARMLLM_QMATMUL_TAIL=per-row` turns off only the 2-3 row tail's shared pass — the

@@ -760,6 +760,19 @@ for its small matrices: `onerow_ab.sh`); the allocator (the kernel bench `~/swar
 on mimalloc: mimalloc speeds the PLAIN stream 3-4% and leaves the repacked one where it was: `r4cold_alloc.sh`). That
 bench now shows the gap by itself — the repacked 7B gate|up streams 1-6% slower than plain at 2, 4 and 8 threads on
 either allocator — so the next attempt can iterate there, not on a node.
+**Q4_K's share was the UNROLLED group loop — closed 2026-12-10.** LLVM unrolls `block`'s loop over a block's eight
+known groups (ik's compiled kernel keeps a loop). Kept a loop (`black_box` on the count, `avx2::rolled_one_row`), the
+`r4cold` bench streams the repacked 7B gate|up at or below plain — 0.93-0.96× at 2 threads, 0.96-1.00 at 4, 1.00-1.01
+at 8, unrolled 1.00-1.04 / 1.01-1.04 / 1.02 (`n1209b/r4cold_rolled.out`). On a node (`n1209b/rolled_ab.sh`,
+`test-split --gpu-layers 0`, 200 tokens, 4 threads, one binary, `SWARMLLM_REPACK_ROLLED=0` the A/B, ABBA):
+Qwen2.5-Coder-7B Q4_K_M 108.1-110.6 ms a step rolled against 112.4-119.6 unrolled (file layout 108.5-110.1); Llama 3.2
+3B Q4_K_M 50.7-51.3 against 52.3-55.1 (file 51.4-51.7). **One row only:** a 512-token prompt read 37.8-39.3 tok/s with
+every width rolled against 39.7-41.1 (`rolled_pf.out`), so wider products keep the unrolled body (final switch: prompt
+40.0-40.5 against 40.0-40.8, `rolled_pf3.out`). **Q4_K only:** Q5_K reads 2% SLOWER rolled (Qwen2.5-1.5B Q5_K_M 30.7-30.8
+against 30.1-30.2 ms), Q6_K, Q2_K and Q3_K level within ±1% (the 1.5B Q5_K_M and Qwen2.5-3B Q2_K, `rolled_ab4.out`), so
+they keep the unrolled loop. Why the loop pays only there is not established; the results are bit-identical
+either way (the same arithmetic in the same order; `a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`
+covers one row). What remains of residual 1 is Q5_K: 29.4 ms plain against 30.1-30.2 repacked on that 1.5B (12-10).
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are

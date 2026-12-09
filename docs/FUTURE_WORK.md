@@ -6913,7 +6913,13 @@ fixed at 32 MB made them 7-8% slower while the file's layout did not move (cache
 pages measured 2026-12-09: NOT it either — mimalloc already puts every weight in huge pages, the invariants section). **ik_llama.cpp's own
 repack decodes 3-4 % FASTER than its plain layout on the same Q5_K_M file** while ours, with ik's kernel, is 5-7 % slower
 (2026-12-09): so the cost is ours to remove, around the kernel; mimalloc's purge delay, ik's per-thread split and the
-allocator measured NOT it, and the kernel bench `r4cold` now reproduces the gap alone (the invariants section). **Residual 2:** Q6_K BUILT the same night (ik's
+allocator measured NOT it, and the kernel bench `r4cold` now reproduces the gap alone (the invariants section). **Q4_K's share CLOSED 2026-12-10:** LLVM unrolled the
+kernel's loop over a block's eight groups; kept a loop for one row (`avx2::rolled_one_row`, A/B `SWARMLLM_REPACK_ROLLED=0`)
+a Q4_K_M 7B decodes at 108.1-110.6 ms a step against 112.4-119.6, the file layout's speed, and a Llama 3.2 3B at
+50.7-51.3 against 52.3-55.1, ahead of the file's 51.4-51.7; prompts unchanged (rolled wider products read 4% slower, so
+only one row is). Q5_K is 2% slower rolled and Q6_K / Q2_K / Q3_K level, so they keep the unrolled body. Prior art:
+ik_llama.cpp's `mul_mat_q4_k_r4_q8_k`, which compiles to a loop. What is left of residual 1 is Q5_K (1.5B Q5_K_M 29.4 ms
+plain against 30.1-30.2 repacked, 12-10). **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
 cheaper — the invariants section). **Q2_K and Q3_K BUILT 2026-12-09** (ik's `Q2_K_R4` / `Q3_K_R4`, two more `Kind`s):
 Qwen3-30B-A3B Q2_K's 512-token prompt 49.2 → 70.4-72.4 tok/s at 4 threads (ik_llama.cpp read it at 61.6-63.8 on 12-06),

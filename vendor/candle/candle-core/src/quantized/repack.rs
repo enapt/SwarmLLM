@@ -1248,16 +1248,45 @@ mod avx2 {
         sums: [&[[f32; 8]]; NY],
         out: &mut [[f32; 4]; NY],
     ) {
+        if NY == 1 && !B::HIGH && rolled_one_row() {
+            dot_as::<NY, B, true>(x, ys, sums, out)
+        } else {
+            dot_as::<NY, B, false>(x, ys, sums, out)
+        }
+    }
+
+    /// Does a one-row Q4_K product walk each block's eight groups as a LOOP — one set of load
+    /// instructions, each striding one group, as ik_llama.cpp's kernel does — rather than
+    /// unrolled, as LLVM makes a loop of a known eight? On a node (Ryzen 7 5800H, 4 threads,
+    /// 2026-12-10) the loop decodes Qwen2.5-Coder-7B Q4_K_M in 108-109 ms a word-piece, the
+    /// file layout's speed, where unrolled took 112-120; Llama 3.2 3B 51.1 against 53.5-55.1.
+    /// Not wider: a 512-row prompt reads ~4% SLOWER rolled (39.3 against 41.1 tok/s); not Q5_K
+    /// (2% slower rolled), nor Q6_K / Q2_K / Q3_K (no change either way). A/B
+    /// `SWARMLLM_REPACK_ROLLED=0`. (#559 residual 1, `docs/invariants/inference.md`.)
+    fn rolled_one_row() -> bool {
+        static ROLLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ROLLED.get_or_init(|| std::env::var("SWARMLLM_REPACK_ROLLED").map_or(true, |v| v != "0"))
+    }
+
+    #[inline(always)]
+    unsafe fn dot_as<const NY: usize, B: LowFour, const ROLLED: bool>(
+        x: &[B],
+        ys: [&[BlockQ8K]; NY],
+        sums: [&[[f32; 8]]; NY],
+        out: &mut [[f32; 4]; NY],
+    ) {
         let mut acc = [_mm256_setzero_ps(); NY];
         for (ibl, b) in x.iter().enumerate() {
-            block::<NY, B>(b, ibl, ys, sums, &mut acc);
+            block::<NY, B, ROLLED>(b, ibl, ys, sums, &mut acc);
         }
         finish::<NY>(&acc, out);
     }
 
-    /// Block `ibl` of one group against `NY` activation rows, added into `acc`.
+    /// Block `ibl` of one group against `NY` activation rows, added into `acc`; its eight
+    /// groups a loop where `ROLLED` ([`rolled_one_row`]) — the same arithmetic in the same
+    /// order either way.
     #[inline(always)]
-    unsafe fn block<const NY: usize, B: LowFour>(
+    unsafe fn block<const NY: usize, B: LowFour, const ROLLED: bool>(
         bb: &B,
         ibl: usize,
         ys: [&[BlockQ8K]; NY],
@@ -1302,7 +1331,10 @@ mod avx2 {
             acc[iy] = _mm256_fmadd_ps(c4, _mm256_shuffle_ps(s, s, 0xff), acc[iy]);
         }
         let q = b.qs.as_ptr() as *const __m256i;
-        for (ib, &h) in hd.iter().enumerate() {
+        // A count the compiler cannot see through keeps the loop a loop; it is `hd.len()`.
+        let groups = if ROLLED { std::hint::black_box(hd.len()) } else { hd.len() };
+        for ib in 0..groups {
+            let h = *hd.get_unchecked(ib);
             let aux = _mm_set1_epi32(h as i32);
             let aux = _mm_cvtepu8_epi16(_mm_unpacklo_epi8(aux, aux));
             let scales_d = _mm256_set_m128i(aux, aux);
