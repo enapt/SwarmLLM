@@ -48,13 +48,14 @@ pub async fn test_split_inference(
     let mut model = SplitModel::load_from_gguf(&model_path, 0, 999, true, true, force_cpu)?;
     let total_layers = model.total_layers;
     println!(
-        "Model loaded: {} layers, hidden_dim={}, processor weights repacked: {} (Q6_K {}, Q2_K {}, Q3_K {})",
+        "Model loaded: {} layers, hidden_dim={}, processor weights repacked: {} (Q6_K {}, Q2_K {}, Q3_K {}, Q8_0 {})",
         total_layers,
         model.hidden_dim,
         candle_core::quantized::repack::repacked_weights(),
         candle_core::quantized::repack::repacked_q6k_weights(),
         candle_core::quantized::repack::repacked_q2k_weights(),
-        candle_core::quantized::repack::repacked_q3k_weights()
+        candle_core::quantized::repack::repacked_q3k_weights(),
+        candle_core::quantized::repack::repacked_q80_weights()
     );
 
     // Build chat prompt — use model's chat template if available, else fallback to ChatML

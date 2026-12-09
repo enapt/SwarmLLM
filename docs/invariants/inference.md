@@ -666,7 +666,7 @@ function. No scalar `f16::to_f32` inside a loop that carries a vector accumulato
 conversion's input in a general register (`scale_product`). The K-quant kernels still convert
 their scales with `to_f32` (once per 256 values, so a stall costs less) — unmeasured.
 
-## A processor k-quant weight repacked four rows to a block (2026-12-06, FUTURE_WORK #559)
+## A processor weight repacked four rows to a block (2026-12-06, FUTURE_WORK #559)
 
 `vendor/candle/candle-core/src/quantized/repack.rs`. Where a process opted in (`split::repack_processor_weights_here`:
 the model worker, `test-split`, `prefill_bench` — never the test suite) and loads on the processor with no card,
@@ -794,7 +794,7 @@ module's own tests are not run by the workspace); red with a one-row special cas
 shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86, and under QEMU `max`
 (`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong;
 the same tests pass on CI's `macos-15-arm64` runner (Apple Silicon, `0cd4022da`).
-`SWARMLLM_CPU_REPACK=no-q2k`, `=no-q3k` (or both, comma-separated) leave that kind plain — its A/B.
+`SWARMLLM_CPU_REPACK=no-q2k`, `=no-q3k`, `=no-q80` (or several, comma-separated) leave that kind plain — its A/B.
 Measured (`~/swarmllm-gate/n1209/q3k_ab.sh`: `prefill_bench`, 4 threads, Ryzen 7 5800H, one binary, A all repacked /
 B Q2_K and Q3_K plain = v0.3.335 / C Q3_K plain, order A B C C B A, live node stopped, 0 driver events), Qwen3-30B-A3B
 Q2_K: a 512-token prompt 49.2 (B) → 59.3-59.4 (C) → 70.4-72.4 tok/s (A), 1.43-1.47×; checks of 2 / 4 / 8 rows
@@ -810,6 +810,26 @@ does since 12-09) both layouts put " Q" on top in a prompt pass, and llama.cpp i
 time. A Q2_K file is that coarse: llama.cpp against itself (whole batch vs one at a time) median cosine 0.99752, worst
 0.958, top-1 101/108; ours plain 0.99723 / 0.932 / 99, repacked 0.99710 / 0.947 / 99; plain vs repacked 0.99788 / 0.967
 / 104. The 30B-A3B's fingerprint picks the same token in both layouts.
+
+**Q8_0 (2026-12-09)**, a fifth `Kind`: every projection of a Q8_0 file, the small models a drafter or a processor
+runs whole (8 of the swarm's 45 listed models on 11-30). ik's `block_q8_0_r8` (`iqk_gemm_legacy_quants.cpp`: AVX2
+`mul_mat_q8_0_r8_q8_2` `:2000`, ARM `mul_mat_q8_0_r8_q8_0` `:4981`) at four rows, `BlockQ8_0R4`: the rows' quants four at
+a time, a block's first 16 weights in the low half of each 32-byte line and its last 16 in the high half, so AVX2 takes
+the activation's four bytes by an in-lane `shuffle_epi32` and ARM the same bytes by `SDOT` lane. `Kind` gained the
+activation's block (`Kind::Act`: Q8_K for a k-quant, our `BlockQ8_0` here — ik's Q8_2 carries a bf16 scale) and
+`Kind::sums` (Q4_K's only; the other kinds no longer pay for sums they never read). A block's integer sum is exact
+and its scales are one multiply and one fused multiply-add in every kernel, so x86, ARM and the scalar reference give
+the SAME bits (`a_repacked_q8_0_product_is_its_scalar_arithmetic_bit_for_bit`). Why: ik converts Q8_0 to its
+interleaved layout for every product of ≥ 64 rows even without `-rtr` (`iqk_mul_mat.cpp:694-714`, `-rtr 1` adds
+nothing): it read Qwen2.5-1.5B Q8_0's 512-token prompt at 139-143 tok/s against our plain 95 (`n1209/q8_size.sh`).
+Measured (`n1209/q80_ab.sh`: `prefill_bench`, one binary, `=no-q80` vs all, ABBA, 4 threads, live node stopped, 0
+driver events), Qwen2.5-1.5B-Instruct Q8_0, 197 weights repacked: a 512-token prompt 90.3-91.0 → 103.1-105.4 tok/s
+(1.13-1.17×); checks of 2 / 4 / 8 rows 57.6-59.4 / 63.6-67.6 / 99.1-103.4 → 44.2-45.2 / 49.5-49.6 / 81.6-83.5 ms; one row
+41.9-42.3 → 40.5-40.7 ms; decode 23.2-23.7 → 23.6-24.6 tok/s, level; load level. ik still reads that prompt ~1.35×
+faster, and where is not measured. Replies (`test-split`, greedy, the code and prose prompts above): the same text in
+both layouts. Tests: the kinds' three plus the bit-for-bit one, here and in the ARM harness (`~/swarmllm-ref/armtest-q2`,
+QEMU `max`, green); red with a one-row special case or a wrong activation shuffle planted on x86, and under QEMU with an
+`SDOT` lane wrong or a one-row special case (`n1209/q80_faults.out`).
 
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 
