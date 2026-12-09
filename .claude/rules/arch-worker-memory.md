@@ -32,7 +32,7 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## A budget is charged by whatever owns the resource
 
-**`SharedState::committed_memory_mb`** is the single answer to "how much memory is committed", asked of `ModelProcessPool`; never sum `split_models`. Guard: `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`. Every byte a spawn places is charged to the device it lands on; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split is refit to what its worker READS (`refit_split_to_the_load`; A/B `SWARMLLM_SPLIT_READS_CARD=0`), a whole placement too (`SWARMLLM_WHOLE_READS_CARD=0`).
+**`SharedState::committed_memory_mb`** answers "how much memory is committed" (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). Each byte a spawn places is charged to its device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`); a whole placement too (`SWARMLLM_WHOLE_READS_CARD=0`).
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 

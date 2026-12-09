@@ -37,10 +37,10 @@ residual).
 #560's first phase, #493 and #562's narrowing). The swarm online that day is three cards in three regions and six
 processor-only computers, so the processors' track leads: (1) **#558 + #559 on a mixture of experts** — first a
 processor A/B of the repacked weights on a Q4_K_M 30B-A3B / 35B-A3B (never measured: the 12-06 evidence was a Q2_K file the
-repack skips), then the ring's build; (2) **#562's residual** — the plan counts the drafters' charge before it places
-the tail, so a restart's first split request is answered on its first attempt; (3) **#563 + #561 → #560 phase 3** —
+repack skips), then the ring's build; (2) ~~#562's residual~~ — CLOSED 2026-12-09 (the refit's stale budget, not the drafters'
+charge); (3) **#563 + #561 → #560 phase 3** —
 placement priced by the speeds the hops REPORT, re-read once the fleet runs v0.3.335 (its processors now state what
-they write); (4) **#540 → regional chains**, using Europe's card while it is online; (5) #428 waits for a ≥ 16 GB card.
+they write); (4) **#540 → regional chains** — probed inside Europe 12-09 (#566 found and fixed there); (5) #428 waits for a ≥ 16 GB card.
 Field checks first in any session: #557 when the Intel Mac returns.
 
 **2026-12-06: the swarm's processors get a model class they can serve fast together (#558, new P1).** The live
@@ -2605,60 +2605,6 @@ cost of the NEON path at one position. Next: read the Mac's own `DIAG: told the 
 against its worker's `OwnDecodeSpeed` (in its log, if its owner sends one), then price a peer's reported fixed cost a
 visit from the hop reports (`HoldSteps` fit over two widths) in both routers and `near_chain`.
 
-#### #562 — The first request for a split that starts and finishes here wastes one attempt after a restart: the tail's range finds less card than the plan left it
-
-`P2` · memory · **NARROWED** — 2026-12-07 (was P1 "can fail") · seen: the live node (main 6edc1f393), Qwen3.8-27B, first ask after a restart · history: #458 (5) (fixed in 0.3.301 for the LEDGER)
-
-**Narrowed 12-07 ~11:00Z: it no longer fails.** The replay on main `ce46b5ca978c` (live swap 07:03Z,
-`~/swarmllm-gate/lan/live_1207b`) reproduced the refusal and the re-plan answered: the 27B's first ask after the
-restart came back in 51 s (`ok=yes`; the 14B's `ok=no` beside it is the replay script reading a thinking model's
-reply, the log shows it answered, 48 tokens). The INFO diagnostic read the cause: the spawn loaded `[0..21)` (5,802
-MB), then the worker's charge took the drafters kept beside its ranges (`guessers_mb=995`, #481 (5) / #541) → charged
-5,998 of a 6,010 MB budget, so the tail `[63..64)` (411 MB) found 12 MB. The placement left the tail room
-(`leaving_mb=1405`) without counting the drafters' charge. What is left is one wasted attempt (~14 s) on the first
-split request after a restart. Next: the placement's room for this node's other range counts what its drafters will
-be charged, or the drafter is charged before the plan reads the card.
-
-A request planned this node `[0,21)` + AU `[21,37)` + Belgium's 4050 `[37,63)` + this node `[63,64)`. The up-front
-admission noted both local ranges (`PlannedHere`), the spawn left 1,405 MB for `[63,64)` (its price with the 994 MB
-output head; the guess head then took the head, so the tail priced 411 after) and loaded 18 of 21 layers on the card
-(`free_vram_mb=7118` read at the load, `vram_after_load_mb=5800`). At the tail's forward, after the first prompt pass
-(63 tokens), the growth was refused: "1 layers 63..64 … need about 411 MB more than this node has left (its worker is
-already holding 5998 MB)", the worker's pool crediting `reusable_mb=202`; the re-plan found no route. A second ask
-2 min later succeeded on a re-spawned worker of 16 card layers (`headroom_mb=248`). The same refusal stood 24 times
-on 11-20 08Z.
-**What the record says about the cause (corrected 2026-12-07, after the first entry blamed the first pass)**: on
-12-04 the same 5,998 MB worker grew the same tail three times, also AFTER a first pass, against a budget of
-6,688-6,691 MB (`headroom_mb` 279-282); both 12-07 asks met ~6,200 (the success: 6,226 with 5,567 committed). So the
-pass does not separate failure from success: ~470 MB more of the card was counted as other programs' that morning.
-The budget counts other programs as the card's used total less our charges, floored at zero
-(`vram::vram_budget_given_free`), so two things land there and the log cannot tell them apart: Windows' own GPU
-programs (the WSL host — Steam's and Epic's web helpers, Edge WebView, the shell: 1,064 MB with no request running at
-06:50Z), and anything a worker of ours holds beyond its charge (scratch, libraries loaded on a first pass). A gemma-2-2b
-worker loaded at 05:59:55 for a request and was reclaimed by the 27B's spawn at 06:00:29; its memory was back by the
-27B's load (7,118 free). Root-cause verdicts (2026-12-07): PlannedHere not noted — NOT-CAUSED; the refit or the guess
-head breaking the ledger — NOT-CAUSED; the first pass — not what differs from the successes; other programs' share —
-UNDETERMINED (the refusal's budget logged only at `debug!`).
-**The growth's arithmetic, read 12-07 07:03Z** (main 3468b7bcf as the live node, the 06:00Z sequence replayed 10 s
-after a restart; the INFO line of f278fb2f9): the 27B's spawn first placed 15 of its 21 local layers on the card
-"leaving_mb=1405" for the plan's other range here (#481 (5)); `refit_split_to_the_load` then read 7,021 MB free at load
-and put 18 on the card (5,003 MB); the guessers' 995 MB were charged after; the tail's `[63..64)` (411 MB, 209 after
-reusing the pool) met budget 6,010 − committed 5,998 = 12 MB. So the refit spends the room the placement kept for
-the SAME request's other range — the leading cause (CAUSED/NOT-CAUSED still to be read with `SWARMLLM_SPLIT_READS_CARD=0`).
-The re-plan then served it (38 s; at 06:00Z the same ask failed), the release below doing its part.
-**A second contributor, fixed 12-07**: the router released the refused attempt's hold on this node's worker only
-when the whole request ended, so through the re-plan the 18-layer worker stayed in use. The ladder could not shrink
-or replace it, the re-plan handed the chain to the Mac to lead, and this node refused the Mac's plan the same tail
-"beside the copy a conversation is using here" (06:00:42Z) — the request's own dead first attempt. The re-plan now
-gives that back first (`router` re-plan loop, `a_re_plan_gives_back_what_the_refused_attempt_held_here_first`).
-Next: (1) DONE 12-07 — a card refusal of a growth logs its arithmetic at INFO (`DIAG: a live worker's new range does
-not fit the card's budget at this moment`, `budget_mb`, `committed_mb`, `reusing_mb`); read it beside the spawn's
-`DIAG: admitting model to GPU` the next time it happens. (2) Then the fix the reading points at: if the room was
-taken between the spawn and the growth, grow every range the plan gives this node before the first forward, as a
-peer's split already does (`load_ahead_for_a_peer`) and llama.cpp places every layer in one pass
-(`llama_model::load_tensors`) — but grown before the first range reports the head it keeps for its guesses, the tail
-would be charged the head twice (`range_growth_mb`'s lend reads `CardBeside`), so the order needs that report first;
-if it was never there, the plan's card room is what to fix.
 #### #563 — A card's stated speed is off by model and machine, 0.33-2.34 of what it holds a step
 
 `P3` · routing · **OPEN** — 2026-12-07 · history: #493 (closed 12-07: the processor half; the card's 0.55 stood on 11-24
@@ -10474,7 +10420,11 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-09** (#566)
+**Closed 2026-12-09** (#566, #562)
+- #562 — `P1` — **A restart's first split request that starts and finishes on this card failed when no other
+  computer could take its last layer — CLOSED: fixed, verified on the card.** The spawn's refit sized on the budget
+  admission read while the model it reclaimed was still on the card (~420 MB high) and spent the tail's room; it now
+  sizes on the budget as it stands where the plan keeps room for another range here. Body in the archive.
 - #566 — `P1` — **A computer asked to LEAD a split for another computer refused it under its own owner's "Start and
   finish on this computer" — CLOSED: built, tested.** Found by a `swarm_route` probe of a chain inside Europe from
   Thailand (2026-12-09, Qwen2.5-14B, Australia and the LAN excluded): the plan was Italy's Mac mini `99aafc41` [0,32) →

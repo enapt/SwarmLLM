@@ -9802,12 +9802,37 @@ impl ModelProcessPool {
         // took the last layer's 261 MB.
         let beside_mb = self.room_for_the_plans_other_ranges(model_id, segment);
         self.release_vram_charge(model_id, charged_vram_mb);
+        // Where the plan has other ranges here, the room kept for them must
+        // hold in the terms they are admitted in: the card budget AS IT STANDS
+        // when they grow onto the worker (`vram_budget_now`, read live), never
+        // the figure admission read. That figure was read while a model the
+        // spawn reclaimed still held the card, charged ~420 MB more than it
+        // held, so "other programs" read low and the budget high: the 27B's
+        // first range took 18 layers where 15 left its tail room, and the tail
+        // was refused 411 MB beside 1,006 MB the card had free (#562,
+        // 2026-12-09: refused with the refit, admitted with
+        // `SWARMLLM_SPLIT_READS_CARD=0`, the same binary minutes apart). Read
+        // after the release above, so this spawn's charge is not taken for
+        // another program's; its worker's context is, which errs a layer
+        // toward the room kept. Only ever less: the refit still never offers
+        // more than the budget the first plan was weighed against. A spawn
+        // with nothing else planned here keeps #365's sizing unchanged.
+        //
+        // Prior art: llama.cpp's `common/fit.cpp` reads each device's free
+        // memory (`ggml_backend_dev_memory`) when it fits, and vLLM's
+        // `determine_available_memory` sizes from a snapshot taken after the
+        // load — never from a reading older than the placement.
+        let budget_mb = if beside_mb > 0 {
+            refit.budget_mb.min(self.vram_budget_now())
+        } else {
+            refit.budget_mb
+        };
         let sized = self
             .split_fitted_to_the_load(
                 model_id,
                 segment,
                 refit.estimated_mb,
-                refit.budget_mb.saturating_sub(beside_mb),
+                budget_mb.saturating_sub(beside_mb),
                 refit
                     .load_reads_free_bytes
                     .saturating_sub(beside_mb.saturating_mul(1024 * 1024)),
@@ -26954,6 +26979,57 @@ mod admission_tests {
         );
         p.planned_here.note(&m, &[first_range], now);
         assert_eq!(p.planned_here.beside(&m, first_range, now), Vec::new());
+    }
+
+    /// **The room a spawn keeps for the plan's other ranges holds in the card
+    /// budget as it stands when they grow** (#562). Admission read its budget
+    /// while a model it reclaimed still held the card, charged more than it
+    /// held, so the figure handed to the refit was ~420 MB high; refitted on
+    /// it, Qwen3.8-27B's `[0..21)` took 18 card layers where 15 left the tail
+    /// room, and `[63..64)` was refused 411 MB in the budget the growth reads
+    /// (2026-12-09, admitted with the refit switched off). Here admission read
+    /// 6,600 MB and the card as it stands gives 6,000: the refit sizes on the
+    /// smaller, and the growth is admitted.
+    #[tokio::test]
+    async fn a_split_refit_keeps_the_plans_other_ranges_room_in_the_budget_as_it_stands() {
+        let _layout = crate::inference::layers::cache_kept_as_without_flash();
+        let p = pool();
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        p.set_gpu_layers(-1);
+        p.set_vram_budget_mb(6_600);
+        p.set_ram_budget_mb(100_000);
+        let m = ModelId("seventy-b-budget-now".into());
+        p.test_footprint_inputs
+            .insert(m.clone(), super::tests::seventy_b_inputs());
+        let (first_range, last_range) = ((0, 60), (79, 80));
+        p.planned_here
+            .note(&m, &[first_range, last_range], std::time::Instant::now());
+        let beside = p.room_for_the_plans_other_ranges(&m, first_range);
+        assert!(beside > 0, "fixture: the plan's tail is priced");
+
+        let (mut h, _worker_end, first, refit, charged) =
+            split_spawned(&p, &m, first_range, 6_600 - beside).await;
+        p.set_vram_budget_source(Box::new(|| Some(6_000)));
+        let _ = p
+            .refit_split_to_the_load(
+                &m,
+                first_range,
+                &mut h,
+                SplitRefit {
+                    budget_mb: 6_600,
+                    load_reads_free_bytes: 7_300 * MIB,
+                    ..refit
+                },
+                charged,
+            )
+            .await;
+        assert_eq!(h.card_split, Some(first), "the refit adds no card layer");
+        let left = 6_000u64.saturating_sub(p.vram_committed_mb());
+        assert!(
+            p.growth_would_be_admitted(&m, last_range, &h, Requester::Owner),
+            "{left} MB left of the budget as it stands for the {beside} MB tail"
+        );
+        p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
     }
 
     /// **A first range that fits the card WHOLE leaves the room too** (#481

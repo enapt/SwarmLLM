@@ -17904,3 +17904,73 @@ AppImage, replaces the file at `process.env.APPIMAGE`, and relaunches it. That i
 and Jan ship their Linux desktop builds as AppImages beside a `.deb`. The AppImage runtime sets `APPIMAGE` (the file)
 and `APPDIR` (the mount). The type2 runtime links FUSE statically, and `--appimage-extract-and-run` covers a host
 without FUSE (the README says so). Check both against the type2-runtime README when building.
+
+#### #562 — The first request for a split that starts and finishes here wastes one attempt after a restart: the tail's range finds less card than the plan left it
+
+**CLOSED 2026-12-09.** It still FAILED on 0.3.335 (the 12-07 narrowing was wrong where the re-plan has nowhere to
+go): the release restarted, gemma-2-2b, Qwen3-14B, then the 27B (`~/swarmllm-gate/lan/ab_562.sh`, out `ab_1209/`) —
+the refit took `[0..21)` from 15 to 18 card layers, the tail was refused (`budget_mb=5991 committed_mb=5998`, with
+1,006 MB free on the card), and the re-plan found no route (Australia's card held our 14B). The same binary with
+`SWARMLLM_SPLIT_READS_CARD=0` kept 15 and admitted the tail (headroom 317): CAUSED. Not the drafters' charge — the leave
+(1,405 MB = the 994 MB head + the 411 MB layer) was the right total. The refit sized on the budget ADMISSION read while
+the gemma worker it reclaimed was still on the card, charged 2,367 MB and holding ~1,950, so the figure was ~420 MB
+high. Fix: where the plan keeps room for another range here, `refit_split_to_the_load` sizes on `min(admission's
+budget, vram_budget_now())` (test `a_split_refit_keeps_the_plans_other_ranges_room_in_the_budget_as_it_stands`, red
+without). On the card (main's CUDA build as the live node, `verify_562_tail2.sh`): gemma reclaimed, 15 layers kept, the
+tail admitted on the first attempt (`budget_mb=5990 committed_mb=5310 headroom_mb=269`), answered in 30.7 s.
+`docs/invariants/memory.md` § "A spawn leaves the card the room…" (**The refit keeps that room in the budget as it
+stands**). Seen beside it and NOT this: Australia's 3060 ran out of card memory on the 27B's `[21,63)` while holding
+our 14B (memory `next_up.md`).
+
+`P1` · memory · **CLOSED 2026-12-09: the refit sized on admission's stale budget — fixed, verified on the card** — 2026-12-07 · seen: the live node (main 6edc1f393), Qwen3.8-27B, first ask after a restart · history: #458 (5) (fixed in 0.3.301 for the LEDGER)
+
+**Narrowed 12-07 ~11:00Z: it no longer fails.** The replay on main `ce46b5ca978c` (live swap 07:03Z,
+`~/swarmllm-gate/lan/live_1207b`) reproduced the refusal and the re-plan answered: the 27B's first ask after the
+restart came back in 51 s (`ok=yes`; the 14B's `ok=no` beside it is the replay script reading a thinking model's
+reply, the log shows it answered, 48 tokens). The INFO diagnostic read the cause: the spawn loaded `[0..21)` (5,802
+MB), then the worker's charge took the drafters kept beside its ranges (`guessers_mb=995`, #481 (5) / #541) → charged
+5,998 of a 6,010 MB budget, so the tail `[63..64)` (411 MB) found 12 MB. The placement left the tail room
+(`leaving_mb=1405`) without counting the drafters' charge. What is left is one wasted attempt (~14 s) on the first
+split request after a restart. Next: the placement's room for this node's other range counts what its drafters will
+be charged, or the drafter is charged before the plan reads the card.
+
+A request planned this node `[0,21)` + AU `[21,37)` + Belgium's 4050 `[37,63)` + this node `[63,64)`. The up-front
+admission noted both local ranges (`PlannedHere`), the spawn left 1,405 MB for `[63,64)` (its price with the 994 MB
+output head; the guess head then took the head, so the tail priced 411 after) and loaded 18 of 21 layers on the card
+(`free_vram_mb=7118` read at the load, `vram_after_load_mb=5800`). At the tail's forward, after the first prompt pass
+(63 tokens), the growth was refused: "1 layers 63..64 … need about 411 MB more than this node has left (its worker is
+already holding 5998 MB)", the worker's pool crediting `reusable_mb=202`; the re-plan found no route. A second ask
+2 min later succeeded on a re-spawned worker of 16 card layers (`headroom_mb=248`). The same refusal stood 24 times
+on 11-20 08Z.
+**What the record says about the cause (corrected 2026-12-07, after the first entry blamed the first pass)**: on
+12-04 the same 5,998 MB worker grew the same tail three times, also AFTER a first pass, against a budget of
+6,688-6,691 MB (`headroom_mb` 279-282); both 12-07 asks met ~6,200 (the success: 6,226 with 5,567 committed). So the
+pass does not separate failure from success: ~470 MB more of the card was counted as other programs' that morning.
+The budget counts other programs as the card's used total less our charges, floored at zero
+(`vram::vram_budget_given_free`), so two things land there and the log cannot tell them apart: Windows' own GPU
+programs (the WSL host — Steam's and Epic's web helpers, Edge WebView, the shell: 1,064 MB with no request running at
+06:50Z), and anything a worker of ours holds beyond its charge (scratch, libraries loaded on a first pass). A gemma-2-2b
+worker loaded at 05:59:55 for a request and was reclaimed by the 27B's spawn at 06:00:29; its memory was back by the
+27B's load (7,118 free). Root-cause verdicts (2026-12-07): PlannedHere not noted — NOT-CAUSED; the refit or the guess
+head breaking the ledger — NOT-CAUSED; the first pass — not what differs from the successes; other programs' share —
+UNDETERMINED (the refusal's budget logged only at `debug!`).
+**The growth's arithmetic, read 12-07 07:03Z** (main 3468b7bcf as the live node, the 06:00Z sequence replayed 10 s
+after a restart; the INFO line of f278fb2f9): the 27B's spawn first placed 15 of its 21 local layers on the card
+"leaving_mb=1405" for the plan's other range here (#481 (5)); `refit_split_to_the_load` then read 7,021 MB free at load
+and put 18 on the card (5,003 MB); the guessers' 995 MB were charged after; the tail's `[63..64)` (411 MB, 209 after
+reusing the pool) met budget 6,010 − committed 5,998 = 12 MB. So the refit spends the room the placement kept for
+the SAME request's other range — the leading cause (CAUSED/NOT-CAUSED still to be read with `SWARMLLM_SPLIT_READS_CARD=0`).
+The re-plan then served it (38 s; at 06:00Z the same ask failed), the release below doing its part.
+**A second contributor, fixed 12-07**: the router released the refused attempt's hold on this node's worker only
+when the whole request ended, so through the re-plan the 18-layer worker stayed in use. The ladder could not shrink
+or replace it, the re-plan handed the chain to the Mac to lead, and this node refused the Mac's plan the same tail
+"beside the copy a conversation is using here" (06:00:42Z) — the request's own dead first attempt. The re-plan now
+gives that back first (`router` re-plan loop, `a_re_plan_gives_back_what_the_refused_attempt_held_here_first`).
+Next: (1) DONE 12-07 — a card refusal of a growth logs its arithmetic at INFO (`DIAG: a live worker's new range does
+not fit the card's budget at this moment`, `budget_mb`, `committed_mb`, `reusing_mb`); read it beside the spawn's
+`DIAG: admitting model to GPU` the next time it happens. (2) Then the fix the reading points at: if the room was
+taken between the spawn and the growth, grow every range the plan gives this node before the first forward, as a
+peer's split already does (`load_ahead_for_a_peer`) and llama.cpp places every layer in one pass
+(`llama_model::load_tensors`) — but grown before the first range reports the head it keeps for its guesses, the tail
+would be charged the head twice (`range_growth_mb`'s lend reads `CardBeside`), so the order needs that report first;
+if it was never there, the plan's card room is what to fix.

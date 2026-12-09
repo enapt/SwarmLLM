@@ -4087,6 +4087,28 @@ On the same rig (run 2, 09:13Z): the worker answered `free_mb=1315 reusable_mb=1
 `estimated_mb=411 reusing_mb=160 committed_mb=5727 budget_mb=6071 headroom_mb=93`, the tail loaded beside the lent
 head, and 4 of 4 asks were answered (code 5.7-7.2 tok/s, prose 5.3) where run 1 failed 4 of 4.
 
+**The refit keeps that room in the budget as it stands (2026-12-09, #562).** The first ask after a restart still
+lost the tail: the release (0.3.335), restarted, asked gemma-2-2b, Qwen3-14B, then Qwen3.8-27B (`~/swarmllm-gate/lan/ab_562.sh`).
+The 27B's spawn placed 15 of `[0..21)`'s layers leaving 1,405 MB, its worker read 7,002 MB free, the refit put 18 on the
+card (5,003 MB), and `[63..64)` was refused: `net_mb=411 reusing_mb=202 weighed_mb=209 budget_mb=5991 committed_mb=5998`,
+with 1,006 MB free on the card by the worker's own reading — free less the 819 MB reserve, 187, under 209. The re-plan
+found no route (Australia's card held our 14B) and the ask FAILED. The same binary restarted with
+`SWARMLLM_SPLIT_READS_CARD=0` minutes later kept 15 layers, and the tail was admitted (`budget_mb=6038
+committed_mb=5310 headroom_mb=317`, answered in 29.5 s): CAUSED. The leave was the right total; the figure it was
+kept in was not. The refit sized on the budget ADMISSION read, before the gemma worker it reclaimed had gone: that
+worker was charged 2,367 MB and held ~1,950, so `used − committed` read ~420 MB low and the budget that much high —
+within one reading who the excess is blamed on changes nothing (the correction above), carried across a reclaim it
+does. Now, where the plan keeps room for another range here, `refit_split_to_the_load` sizes on
+`min(admission's budget, vram_budget_now())`, read after the spawn's own charge is released; a spawn with nothing
+else planned here keeps #365's sizing. Test `a_split_refit_keeps_the_plans_other_ranges_room_in_the_budget_as_it_stands`
+(red without the cap). Prior art: llama.cpp's `common/fit.cpp` reads each device when it fits; vLLM's
+`determine_available_memory` sizes from a snapshot after the load.
+On the card (main's CUDA build as the live node, `~/swarmllm-gate/lan/verify_562_tail2.sh`, 02:48Z): gemma asked, idle
+20 s, then the 27B with every peer told it holds parts 0-29 (so the tail is here) and Australia excluded — the spawn
+reclaimed gemma (2,367 MB), "The split stays as planned … layers_on_card=15 load_reads_free_mb=6985", and `[63..64)`
+was admitted on the first attempt: `budget_mb=5990 committed_mb=5310 headroom_mb=269` (the release: 5991 against
+5998, refused), answered in 30.7 s.
+
 From the rules file (moved 2026-11-29):
 
 - A range taking in one charged in the worker's BASE (`takes_in_a_range_charged_in_its_base`) **skips the split rung while idle** (#461). A/B `SWARMLLM_GROWTH_OVER_BASE_RANGE=split`. So does a plain range PARTLY overlapping any held one (`partly_overlaps_a_charged_range`): the worker keeps both, so a split beside it put the shared layers' new copy on the processor (2026-11-25). A/B `SWARMLLM_GROWTH_ACROSS_HELD_RANGE=split`. `WorkerHandle::step_aside_for` (`StepAside`) is the ONE answer both rungs ask. **Where the replacement fits the card standing free once the worker's own charge is back (`replacement_fits_the_card_as_it_stands`) and the machine, the idle worker is replaced BEFORE the reclaim rungs** — no other model gives the card back (#509: a range taking in the base is booked whole, so the reclaim took the drafter guessing for that reply). A/B `SWARMLLM_GROWTH_RETIRE_FIRST=0`. Where the retirement it stood aside for then cannot happen (no fresh spawn loads in its place, or a conversation took the worker), **the split serves after all** (`split_after_all`, `SplitRung::SteppedAside`): a slow copy beats a refused request.
