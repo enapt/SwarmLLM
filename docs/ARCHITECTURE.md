@@ -70,7 +70,7 @@ swarmllm/
 ├── docs/book/     (mdBook documentation site)
 ├── vendor/        (patched upstream crates, all workspace-`exclude`d; every patch marked `SwarmLLM patch:`)
 │   ├── candle/                (k_quants::matmul tiled + row-blocked + `vec_dot_rows` multi-row AVX2 Q4_K/Q6_K/Q2_K/Q3_K and NEON Q4_K/Q6_K kernels, NEON `vdotq_s32` = one SDOT (`SWARMLLM_QMATMUL_ROWS=per-row` = the per-row loop), bit-identical, exactness-asserted by qmatmul_bench; cudarc dynamic-linking hardcode removed;
-│   │                          quantized/repack.rs — a processor-only Q4_K or Q6_K weight repacked four rows to a block at load
+│   │                          quantized/repack.rs — a processor-only Q4_K, Q6_K, Q2_K or Q3_K weight repacked four rows to a block at load
 │   │                          (`QMatMul::from_arc`), AVX2 + NEON kernels, one per width so every width gives the same bits;
 │   │                          `QStorage::data()` and `QTensor::rows_bytes` hand back the file's bytes (#559, `SWARMLLM_CPU_REPACK=0` = the file's layout);
 │   │                          QTensor::gather_rows — read rows out of a quantized tensor
@@ -3299,7 +3299,7 @@ in order, never fused); a chip without `i8mm` takes the SDOT row kernel once per
 `matmul_rows`) take the same column pairs. → `docs/invariants/inference.md` § "ARM has Q4_K and Q6_K row
 kernels too".
 
-### A processor Q4_K or Q6_K weight is repacked four rows to a block (2026-12-06, #559)
+### A processor k-quant weight is repacked four rows to a block (2026-12-06, #559)
 
 `vendor/candle/candle-core/src/quantized/repack.rs`: in a process that loads on the processor only and opted in
 (`inference::split::repack_processor_weights_here` — the model worker, `test-split`, `prefill_bench`),
@@ -3309,7 +3309,9 @@ Mac): four weight rows × 1-8 activation rows a pass, the scales applied once pe
 prompts read 1.44-1.63× faster on the processor and a check of 4-8 rows costs 18-32% less; one decoded row is 1-4%
 slower (open, FUTURE_WORK #559). Every width runs the same kernel, so one row and several give the same bits; a
 weight's bytes leave in the file's layout (`QStorage::data()`, `QTensor::rows_bytes`). A/B `SWARMLLM_CPU_REPACK=0`
-(`=q4k` leaves Q6_K plain). → `docs/invariants/inference.md` § "A processor Q4_K or Q6_K weight repacked".
+(`=q4k` leaves Q6_K, Q2_K and Q3_K plain; `=no-q2k`, `=no-q3k` one kind). Q2_K and Q3_K (2026-12-09, ik's `Q2_K_R4` /
+`Q3_K_R4`): a Q2_K file's prompt reads 1.43-1.47× faster (Qwen3-30B-A3B 49 → 70-72 tok/s at 4 threads), checks of 2-8
+rows cost 17-31% less, decode is level. → `docs/invariants/inference.md` § "A processor k-quant weight repacked".
 
 ### MXFP4 is read, on the processor and on a card (2026-11-02)
 

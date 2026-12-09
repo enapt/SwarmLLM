@@ -28,13 +28,30 @@
 //! scale first). The AVX2 kernel takes the quants as 0..63 and folds the 32 they are offset by
 //! through the activation's sums per 16; the ARM one subtracts it from the quants.
 //!
+//! Q2_K (a Q2_K file's experts and most of its projections — the Qwen3-30B-A3B Q2_K a processor
+//! reads a prompt of at 0.73× ik_llama.cpp's pace): ik's `block_q2_k_r4` (`ggml-common.h:353`),
+//! `repack_q2_k` (`iqk_quantize.cpp:7763`) and `mul_mat_q2_k_r4_q8_k`
+//! (`iqk_gemm_kquants.cpp:1201`; ARM `:3712`). The AVX2 kernel takes the arithmetic of ik's VNNI
+//! branch — the sub-block scales applied as integers, one float multiply-add per block — over
+//! `maddubs`, because its non-VNNI branch applies the activation's scale another way at one row
+//! (`nrc_y == 1`); the mins come off through the activation's sums per 16, before the quants'
+//! term, at every width. The ARM kernel is ik's as it is: it has no one-row case.
+//!
+//! Q3_K (the same file's `ffn_down` experts and `attn_output`): ik's `block_q3_k_r4`
+//! (`ggml-common.h:372`), `repack_q3_k` (`iqk_quantize.cpp:7646`) and `mul_mat_q3_k_r4_q8_k`
+//! (`iqk_gemm_kquants.cpp:1314`; ARM `:3794`). The quants go in as 0..7 (the low 2 bits and the
+//! high bit), the 4 they are offset by and the 32 each 6-bit scale is offset by taken off as ik
+//! does: on AVX2 through the activation's sums per 16, summed as integers with the quants' term
+//! (its VNNI branch's arithmetic), one float multiply-add a block at every width; on ARM from the
+//! quants themselves (ik's kernel as it is).
+//!
 //! Who sees the layout: only this storage. It reports the file's dtype, sizes as the plain weight,
 //! hands out PLAIN bytes through [`QuantizedType::bytes`] (every raw-byte reader — a join,
 //! a re-upload, a row copy — goes through `QStorage::data`) and plain rows through
 //! [`QuantizedType::rows_bytes`], and dequantizes through the plain layout. A weight is
 //! repacked where it becomes a product's weight (`QMatMul::from_arc`) and only when this
 //! process asked for it ([`set_cpu_repack`]) and solely owns it.
-use super::k_quants::{BlockQ4K, BlockQ6K, BlockQ8K, GgmlType, QK_K};
+use super::k_quants::{BlockQ2K, BlockQ3K, BlockQ4K, BlockQ6K, BlockQ8K, GgmlType, QK_K};
 use super::GgmlDType;
 use super::{QuantizedBlocks, QuantizedType};
 use crate::{CpuStorage, Result};
@@ -45,8 +62,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static REPACK: AtomicBool = AtomicBool::new(false);
 static REPACK_Q6K: AtomicBool = AtomicBool::new(true);
+static REPACK_Q2K: AtomicBool = AtomicBool::new(true);
+static REPACK_Q3K: AtomicBool = AtomicBool::new(true);
 static REPACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REPACKED_Q6K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REPACKED_Q2K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REPACKED_Q3K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many weights this process has repacked — the evidence a run's switch fired.
 pub fn repacked_weights() -> usize {
@@ -64,6 +85,28 @@ pub fn set_cpu_repack_q6k(on: bool) {
     REPACK_Q6K.store(on, Ordering::Relaxed);
 }
 
+/// How many of [`repacked_weights`] were Q2_K.
+pub fn repacked_q2k_weights() -> usize {
+    REPACKED_Q2K.load(Ordering::Relaxed)
+}
+
+/// Leave Q2_K weights in the file's layout while the others are repacked (the A/B of the Q2_K
+/// kernel alone). On by default.
+pub fn set_cpu_repack_q2k(on: bool) {
+    REPACK_Q2K.store(on, Ordering::Relaxed);
+}
+
+/// How many of [`repacked_weights`] were Q3_K.
+pub fn repacked_q3k_weights() -> usize {
+    REPACKED_Q3K.load(Ordering::Relaxed)
+}
+
+/// Leave Q3_K weights in the file's layout while the others are repacked (the A/B of the Q3_K
+/// kernel alone). On by default.
+pub fn set_cpu_repack_q3k(on: bool) {
+    REPACK_Q3K.store(on, Ordering::Relaxed);
+}
+
 /// Whether this build has a repacked kernel for this machine — the same compile-time gate the
 /// plain Q4_K kernels use (`k_quants`' `#[cfg(target_feature = "avx2")]`).
 pub const KERNEL: bool = cfg!(any(
@@ -71,7 +114,7 @@ pub const KERNEL: bool = cfg!(any(
     all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
 ));
 
-/// Repack processor Q4_K and Q6_K weights from now on (where a kernel exists). A process that copies
+/// Repack processor Q4_K, Q6_K, Q2_K and Q3_K weights from now on (where a kernel exists). A process that copies
 /// processor weights to a card for its prompts must leave this off: each copy would pay an
 /// un-interleave ([`QuantizedType::bytes`]).
 pub fn set_cpu_repack(on: bool) {
@@ -309,6 +352,203 @@ fn unpack_q6k(y: &BlockQ6KR4, k: usize) -> BlockQ6K {
     block_q6k(&l, scales, y.d[k])
 }
 
+/// Four Q2_K rows' blocks of 256, interleaved (ik_llama.cpp `block_q2_k_r4`): `d[0..4]` the
+/// rows' scales, `d[4..8]` their mins' scales; `scales[4 * sb + r]` row `r`'s byte for its
+/// 16-weight sub-block `sb` as the file has it (scale in the low nibble, min in the high); the
+/// quants of 32-weight group `g` in `qs[32 * g..][..32]`, weights 0-15 in the first 16 bytes and
+/// 16-31 in the next, four bytes of each row in turn: byte `4 * r + i` holds row `r`'s weights
+/// `i`, `i + 4`, `i + 8`, `i + 12` (of that half) in bits 0-1, 2-3, 4-5, 6-7.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BlockQ2KR4 {
+    d: [f16; 8],
+    scales: [u8; 64],
+    qs: [u8; 256],
+}
+const _: () = assert!(std::mem::size_of::<BlockQ2KR4>() == 4 * std::mem::size_of::<BlockQ2K>());
+
+/// A Q2_K block's 256 quants, 0..3, in weight order (ik_llama.cpp `convert_q2_k`).
+fn values_q2k(b: &BlockQ2K) -> [u8; QK_K] {
+    let mut l = [0u8; QK_K];
+    for h in 0..2 {
+        for j in 0..32 {
+            let q = b.qs[32 * h + j];
+            for s in 0..4 {
+                l[128 * h + 32 * s + j] = (q >> (2 * s)) & 3;
+            }
+        }
+    }
+    l
+}
+
+/// Four rows' Q2_K block interleaved (ik_llama.cpp `repack_q2_k`).
+fn pack_q2k(x: [&BlockQ2K; 4]) -> BlockQ2KR4 {
+    let mut y = BlockQ2KR4 { d: [f16::ZERO; 8], scales: [0; 64], qs: [0; 256] };
+    for (k, b) in x.iter().enumerate() {
+        y.d[k] = b.d;
+        y.d[k + 4] = b.dmin;
+        for sb in 0..QK_K / 16 {
+            y.scales[4 * sb + k] = b.scales[sb];
+        }
+        let l = values_q2k(b);
+        for g in 0..QK_K / 32 {
+            for half in 0..2 {
+                for i in 0..4 {
+                    let w = 32 * g + 16 * half + i;
+                    y.qs[32 * g + 16 * half + 4 * k + i] = l[w] | (l[w + 4] << 2) | (l[w + 8] << 4) | (l[w + 12] << 6);
+                }
+            }
+        }
+    }
+    y
+}
+
+/// Row `k` (0..4) of an interleaved Q2_K block, as the plain block it was — exactly (every bit
+/// of `qs` is one quant's).
+fn unpack_q2k(y: &BlockQ2KR4, k: usize) -> BlockQ2K {
+    let mut l = [0u8; QK_K];
+    for g in 0..QK_K / 32 {
+        for half in 0..2 {
+            for i in 0..4 {
+                let b = y.qs[32 * g + 16 * half + 4 * k + i];
+                let w = 32 * g + 16 * half + i;
+                for s in 0..4 {
+                    l[w + 4 * s] = (b >> (2 * s)) & 3;
+                }
+            }
+        }
+    }
+    let mut qs = [0u8; QK_K / 4];
+    for h in 0..2 {
+        for j in 0..32 {
+            let v = |s: usize| l[128 * h + 32 * s + j];
+            qs[32 * h + j] = v(0) | (v(1) << 2) | (v(2) << 4) | (v(3) << 6);
+        }
+    }
+    let mut scales = [0u8; QK_K / 16];
+    for (sb, s) in scales.iter_mut().enumerate() {
+        *s = y.scales[4 * sb + k];
+    }
+    BlockQ2K { scales, qs, d: y.d[k], dmin: y.d[k + 4] }
+}
+
+/// Four Q3_K rows' blocks of 256, interleaved (ik_llama.cpp `block_q3_k_r4`): `d` the rows'
+/// scales; the 6-bit scale of row `r`'s 16-weight sub-block `sb` at `is = 4 * sb + r`, its low 4
+/// bits in nibble `is / 32` of `scales_l[is % 32]` and its top 2 in field `is / 16` of
+/// `scales_h[is % 16]`; the low 2 bits of 32-weight group `g`'s quants in `qs[32 * g..][..32]` as
+/// [`BlockQ2KR4`] holds them, and their high bits in `qh[16 * g + 4 * r + i]`: bits 0-3 row `r`'s
+/// weights `i`, `i + 4`, `i + 8`, `i + 12` of the group, bits 4-7 the same of its last 16.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BlockQ3KR4 {
+    d: [f16; 4],
+    scales_h: [u8; 16],
+    scales_l: [u8; 32],
+    qh: [u8; 128],
+    qs: [u8; 256],
+}
+const _: () = assert!(std::mem::size_of::<BlockQ3KR4>() == 4 * std::mem::size_of::<BlockQ3K>());
+
+/// A Q3_K block's sixteen 6-bit scales, 0..63 (ggml `dequantize_row_q3_K`'s `kmask` unpacking;
+/// the scale applied is this minus 32).
+fn scales_q3k(s: &[u8; 12]) -> [u8; QK_K / 16] {
+    std::array::from_fn(|j| {
+        let low = if j < 8 { s[j] & 0xf } else { s[j - 8] >> 4 };
+        low | (((s[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)
+    })
+}
+
+/// The inverse of [`scales_q3k`] (ggml `quantize_row_q3_K_ref`'s packing): every bit of the 12
+/// bytes is one scale's.
+fn pack_scales_q3k(l: &[u8; QK_K / 16]) -> [u8; 12] {
+    let mut s = [0u8; 12];
+    for (j, &v) in l.iter().enumerate() {
+        if j < 8 {
+            s[j] |= v & 0xf;
+        } else {
+            s[j - 8] |= (v & 0xf) << 4;
+        }
+        s[8 + j % 4] |= (v >> 4) << (2 * (j / 4));
+    }
+    s
+}
+
+/// A Q3_K block's 256 quants, 0..7, in weight order (ik_llama.cpp `convert_q3_k`; ggml's
+/// `dequantize_row_q3_K` subtracts 4 from each).
+fn values_q3k(b: &BlockQ3K) -> [u8; QK_K] {
+    let mut l = [0u8; QK_K];
+    for h in 0..2 {
+        for j in 0..4 {
+            for i in 0..32 {
+                let low = (b.qs[32 * h + i] >> (2 * j)) & 3;
+                let high = (b.hmask[i] >> (4 * h + j)) & 1;
+                l[128 * h + 32 * j + i] = low | (high << 2);
+            }
+        }
+    }
+    l
+}
+
+/// The inverse of [`values_q3k`]: every bit of `qs` and `hmask` is one quant's.
+fn block_q3k(l: &[u8; QK_K], ld: &[u8; QK_K / 16], d: f16) -> BlockQ3K {
+    let (mut qs, mut hmask) = ([0u8; QK_K / 4], [0u8; QK_K / 8]);
+    for h in 0..2 {
+        for j in 0..4 {
+            for i in 0..32 {
+                let v = l[128 * h + 32 * j + i];
+                qs[32 * h + i] |= (v & 3) << (2 * j);
+                hmask[i] |= (v >> 2) << (4 * h + j);
+            }
+        }
+    }
+    BlockQ3K { hmask, qs, scales: pack_scales_q3k(ld), d }
+}
+
+/// Four rows' Q3_K block interleaved (ik_llama.cpp `repack_q3_k`).
+fn pack_q3k(x: [&BlockQ3K; 4]) -> BlockQ3KR4 {
+    let mut y = BlockQ3KR4 { d: [f16::ZERO; 4], scales_h: [0; 16], scales_l: [0; 32], qh: [0; 128], qs: [0; 256] };
+    for (k, b) in x.iter().enumerate() {
+        y.d[k] = b.d;
+        let ld = scales_q3k(&b.scales);
+        let l = values_q3k(b);
+        for g in 0..QK_K / 32 {
+            for half in 0..2 {
+                let (s, is) = (ld[2 * g + half], 8 * g + 4 * half + k);
+                y.scales_l[is % 32] |= (s & 0xf) << (4 * (is / 32));
+                y.scales_h[is % 16] |= (s >> 4) << (2 * (is / 16));
+            }
+            for i in 0..4 {
+                let v = |j: usize| l[32 * g + i + j];
+                y.qs[32 * g + 4 * k + i] = (v(0) & 3) | ((v(4) & 3) << 2) | ((v(8) & 3) << 4) | ((v(12) & 3) << 6);
+                y.qs[32 * g + 4 * k + i + 16] = (v(16) & 3) | ((v(20) & 3) << 2) | ((v(24) & 3) << 4) | ((v(28) & 3) << 6);
+                y.qh[16 * g + 4 * k + i] = (0..8).fold(0u8, |a, s| a | ((v(4 * s) >> 2) << s));
+            }
+        }
+    }
+    y
+}
+
+/// Row `k` (0..4) of an interleaved Q3_K block, as the plain block it was — exactly.
+fn unpack_q3k(y: &BlockQ3KR4, k: usize) -> BlockQ3K {
+    let mut l = [0u8; QK_K];
+    let mut ld = [0u8; QK_K / 16];
+    for g in 0..QK_K / 32 {
+        for half in 0..2 {
+            let is = 8 * g + 4 * half + k;
+            ld[2 * g + half] =
+                ((y.scales_l[is % 32] >> (4 * (is / 32))) & 0xf) | (((y.scales_h[is % 16] >> (2 * (is / 16))) & 3) << 4);
+        }
+        for i in 0..4 {
+            let (a, b, h) = (y.qs[32 * g + 4 * k + i], y.qs[32 * g + 4 * k + i + 16], y.qh[16 * g + 4 * k + i]);
+            for s in 0..4 {
+                l[32 * g + i + 4 * s] = ((a >> (2 * s)) & 3) | (((h >> s) & 1) << 2);
+                l[32 * g + 16 + i + 4 * s] = ((b >> (2 * s)) & 3) | (((h >> (4 + s)) & 1) << 2);
+            }
+        }
+    }
+    block_q3k(&l, &ld, y.d[k])
+}
+
 /// The plain rows back, exactly.
 pub fn unrepack_rows<K: Kind>(kb: usize, y: &[K::Block]) -> Vec<K::Plain> {
     let groups = y.len() / kb;
@@ -362,6 +602,10 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
 pub struct KindQ4K;
 /// Q6_K repacked ([`BlockQ6KR4`]).
 pub struct KindQ6K;
+/// Q2_K repacked ([`BlockQ2KR4`]).
+pub struct KindQ2K;
+/// Q3_K repacked ([`BlockQ3KR4`]).
+pub struct KindQ3K;
 
 // SAFETY: `BlockQ4K` and `BlockQ4KR4` are f16s and bytes, sizes asserted beside them.
 unsafe impl Kind for KindQ4K {
@@ -384,7 +628,7 @@ unsafe impl Kind for KindQ4K {
     fn of(r: RepackedRef<'_>) -> Option<&RepackedQ4K> {
         match r {
             RepackedRef::Q4K(r) => Some(r),
-            RepackedRef::Q6K(_) => None,
+            _ => None,
         }
     }
     fn to_ref(r: &RepackedQ4K) -> RepackedRef<'_> {
@@ -413,11 +657,69 @@ unsafe impl Kind for KindQ6K {
     fn of(r: RepackedRef<'_>) -> Option<&RepackedQ6K> {
         match r {
             RepackedRef::Q6K(r) => Some(r),
-            RepackedRef::Q4K(_) => None,
+            _ => None,
         }
     }
     fn to_ref(r: &RepackedQ6K) -> RepackedRef<'_> {
         RepackedRef::Q6K(r)
+    }
+}
+
+// SAFETY: `BlockQ2K` and `BlockQ2KR4` are f16s and bytes, sizes asserted beside them.
+unsafe impl Kind for KindQ2K {
+    type Plain = BlockQ2K;
+    type Block = BlockQ2KR4;
+    const DTYPE: GgmlDType = GgmlDType::Q2K;
+    fn pack(x: [&BlockQ2K; 4]) -> BlockQ2KR4 {
+        pack_q2k(x)
+    }
+    fn unpack(y: &BlockQ2KR4, k: usize) -> BlockQ2K {
+        unpack_q2k(y, k)
+    }
+    #[inline(always)]
+    fn dot<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        dot_q2k::<NY>(x, ys, out)
+    }
+    fn dot_scalar<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        dot_scalar_q2k::<NY>(x, ys, out)
+    }
+    fn of(r: RepackedRef<'_>) -> Option<&RepackedQ2K> {
+        match r {
+            RepackedRef::Q2K(r) => Some(r),
+            _ => None,
+        }
+    }
+    fn to_ref(r: &RepackedQ2K) -> RepackedRef<'_> {
+        RepackedRef::Q2K(r)
+    }
+}
+
+// SAFETY: `BlockQ3K` and `BlockQ3KR4` are f16s and bytes, sizes asserted beside them.
+unsafe impl Kind for KindQ3K {
+    type Plain = BlockQ3K;
+    type Block = BlockQ3KR4;
+    const DTYPE: GgmlDType = GgmlDType::Q3K;
+    fn pack(x: [&BlockQ3K; 4]) -> BlockQ3KR4 {
+        pack_q3k(x)
+    }
+    fn unpack(y: &BlockQ3KR4, k: usize) -> BlockQ3K {
+        unpack_q3k(y, k)
+    }
+    #[inline(always)]
+    fn dot<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        dot_q3k::<NY>(x, ys, out)
+    }
+    fn dot_scalar<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        dot_scalar_q3k::<NY>(x, ys, out)
+    }
+    fn of(r: RepackedRef<'_>) -> Option<&RepackedQ3K> {
+        match r {
+            RepackedRef::Q3K(r) => Some(r),
+            _ => None,
+        }
+    }
+    fn to_ref(r: &RepackedQ3K) -> RepackedRef<'_> {
+        RepackedRef::Q3K(r)
     }
 }
 
@@ -426,6 +728,8 @@ unsafe impl Kind for KindQ6K {
 pub enum RepackedRef<'a> {
     Q4K(&'a RepackedQ4K),
     Q6K(&'a RepackedQ6K),
+    Q2K(&'a RepackedQ2K),
+    Q3K(&'a RepackedQ3K),
 }
 
 /// One group's four weight rows (`x`, `kb` blocks) against `NY` activation rows:
@@ -521,9 +825,90 @@ pub fn dot_scalar_q6k<const NY: usize>(x: &[BlockQ6KR4], ys: [&[BlockQ8K]; NY], 
     }
 }
 
+/// Q2_K's [`dot`]: four weight rows against `NY` activation rows (the mins come off through the
+/// activation's own sums per 16).
+#[inline(always)]
+fn dot_q2k<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    unsafe {
+        avx2::dot_q2k::<NY>(x, ys, out);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    unsafe {
+        neon::dot_q2k::<NY>(x, ys, out);
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
+        all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
+    )))]
+    dot_scalar_q2k::<NY>(x, ys, out);
+}
+
+/// Q2_K's products without SIMD, as [`dot_scalar`] is Q4_K's.
+pub fn dot_scalar_q2k<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+    for iy in 0..NY {
+        for k in 0..4 {
+            let mut acc = 0f32;
+            for (ibl, b) in x.iter().enumerate() {
+                let p = unpack_q2k(b, k);
+                let l = values_q2k(&p);
+                let y = &ys[iy][ibl];
+                let (mut isum, mut mins) = (0i32, 0i32);
+                for sb in 0..QK_K / 16 {
+                    let s: i32 = (16 * sb..16 * sb + 16).map(|w| l[w] as i32 * y.qs[w] as i32).sum();
+                    isum += (p.scales[sb] & 0xf) as i32 * s;
+                    mins += (p.scales[sb] >> 4) as i32 * y.bsums[sb] as i32;
+                }
+                acc -= p.dmin.to_f32() * y.d * mins as f32;
+                acc += p.d.to_f32() * y.d * isum as f32;
+            }
+            out[iy][k] = acc;
+        }
+    }
+}
+
+/// Q3_K's [`dot`]: four weight rows against `NY` activation rows.
+#[inline(always)]
+fn dot_q3k<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    unsafe {
+        avx2::dot_q3k::<NY>(x, ys, out);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    unsafe {
+        neon::dot_q3k::<NY>(x, ys, out);
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
+        all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
+    )))]
+    dot_scalar_q3k::<NY>(x, ys, out);
+}
+
+/// Q3_K's products without SIMD, as [`dot_scalar`] is Q4_K's.
+pub fn dot_scalar_q3k<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+    for iy in 0..NY {
+        for k in 0..4 {
+            let mut acc = 0f32;
+            for (ibl, b) in x.iter().enumerate() {
+                let p = unpack_q3k(b, k);
+                let (l, ld) = (values_q3k(&p), scales_q3k(&p.scales));
+                let y = &ys[iy][ibl];
+                let mut isum = 0i32;
+                for sb in 0..QK_K / 16 {
+                    let s: i32 = (16 * sb..16 * sb + 16).map(|w| (l[w] as i32 - 4) * y.qs[w] as i32).sum();
+                    isum += (ld[sb] as i32 - 32) * s;
+                }
+                acc += p.d.to_f32() * y.d * isum as f32;
+            }
+            out[iy][k] = acc;
+        }
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 mod avx2 {
-    use super::{BlockQ4KR4, BlockQ6KR4, BlockQ8K};
+    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ4KR4, BlockQ6KR4, BlockQ8K};
     use std::arch::x86_64::*;
 
     /// ik_llama.cpp `mul_mat_q4_k_r4_q8_k<nrc_y>`, non-VNNI branch, with the mins folded the
@@ -695,6 +1080,171 @@ mod avx2 {
         finish::<NY>(&acc, out);
     }
 
+    /// ik_llama.cpp `mul_mat_q2_k_r4_q8_k<nrc_y>` with its VNNI branch's arithmetic over
+    /// `maddubs`: per 256-weight block, the mins' term (integer, through the activation's sums
+    /// per 16) and then the quants' (the sub-block scales applied as integers), one float
+    /// multiply-add each, the same at every `NY`.
+    #[inline(always)]
+    pub(super) unsafe fn dot_q2k<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+        let mf = _mm256_set1_epi8(0xf);
+        let m3 = _mm256_set1_epi8(0x03);
+        let m1 = _mm256_set1_epi16(1);
+        let shuff = _mm256_loadu_si256(Q6K_SCALES.as_ptr() as *const __m256i);
+        let mut acc = [_mm256_setzero_ps(); NY];
+        let mut isum = [_mm256_setzero_si256(); NY];
+        let mut scales = [0u8; 64];
+        for (ibl, b) in x.iter().enumerate() {
+            let dm = _mm256_cvtph_ps(_mm_loadu_si128(b.d.as_ptr() as *const __m128i));
+            let d4 = _mm256_set_m128(_mm256_castps256_ps128(dm), _mm256_castps256_ps128(dm));
+            let m4 = _mm256_mul_ps(_mm256_set_m128(_mm256_extractf128_ps(dm, 1), _mm256_extractf128_ps(dm, 1)), _mm256_set1_ps(-1.0));
+            let all1 = _mm256_loadu_si256(b.scales.as_ptr() as *const __m256i);
+            let all2 = _mm256_loadu_si256((b.scales.as_ptr() as *const __m256i).add(1));
+            let mins1 = _mm256_and_si256(_mm256_srli_epi16(all1, 4), mf);
+            let mins2 = _mm256_and_si256(_mm256_srli_epi16(all2, 4), mf);
+            // Sub-blocks 0-3, 4-7, 8-11, 12-15, each row's two side by side.
+            let t1 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(mins1)), shuff);
+            let t2 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(mins1, 1)), shuff);
+            let t3 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(mins2)), shuff);
+            let t4 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(mins2, 1)), shuff);
+            let s1 = _mm256_set_m128i(_mm256_castsi256_si128(t3), _mm256_castsi256_si128(t1)); // 0, 1 | 8, 9
+            let s2 = _mm256_set_m128i(_mm256_extracti128_si256(t3, 1), _mm256_extracti128_si256(t1, 1)); // 2, 3 | 10, 11
+            let s3 = _mm256_set_m128i(_mm256_castsi256_si128(t4), _mm256_castsi256_si128(t2)); // 4, 5 | 12, 13
+            let s4 = _mm256_set_m128i(_mm256_extracti128_si256(t4, 1), _mm256_extracti128_si256(t2, 1)); // 6, 7 | 14, 15
+            for iy in 0..NY {
+                let bsums = _mm256_loadu_si256(ys[iy][ibl].bsums.as_ptr() as *const __m256i);
+                let mut sumi = _mm256_madd_epi16(s1, _mm256_shuffle_epi32(bsums, 0x00));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s2, _mm256_shuffle_epi32(bsums, 0x55)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s3, _mm256_shuffle_epi32(bsums, 0xaa)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s4, _mm256_shuffle_epi32(bsums, 0xff)));
+                let d8 = _mm256_set1_ps(ys[iy][ibl].d);
+                acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(m4, d8), _mm256_cvtepi32_ps(sumi), acc[iy]);
+            }
+            _mm256_storeu_si256(scales.as_mut_ptr() as *mut __m256i, _mm256_and_si256(all1, mf));
+            _mm256_storeu_si256((scales.as_mut_ptr() as *mut __m256i).add(1), _mm256_and_si256(all2, mf));
+            let qs = b.qs.as_ptr() as *const __m256i;
+            for g in 0..8 {
+                // Lanes 0-3: the four rows' scales for the group's first 16 weights; 4-7: its last.
+                let iscales = _mm256_cvtepi8_epi32(_mm_loadl_epi64(scales.as_ptr().add(8 * g) as *const __m128i));
+                let lb = _mm256_loadu_si256(qs.add(g));
+                let qx0 = _mm256_and_si256(lb, m3);
+                let qx1 = _mm256_and_si256(_mm256_srli_epi16(lb, 2), m3);
+                let qx2 = _mm256_and_si256(_mm256_srli_epi16(lb, 4), m3);
+                let qx3 = _mm256_and_si256(_mm256_srli_epi16(lb, 6), m3);
+                for iy in 0..NY {
+                    let y = _mm256_loadu_si256((ys[iy][ibl].qs.as_ptr() as *const __m256i).add(g));
+                    // Quants 0..3 by -128..127, eight products per 16-bit lane at most: inside
+                    // ±3,072, no saturation.
+                    let s1 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(y, 0x00)),
+                        _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(y, 0x55)),
+                    );
+                    let s2 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(y, 0xaa)),
+                        _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(y, 0xff)),
+                    );
+                    let sumi = _mm256_madd_epi16(m1, _mm256_add_epi16(s1, s2));
+                    isum[iy] = _mm256_add_epi32(isum[iy], _mm256_mullo_epi32(iscales, sumi));
+                }
+            }
+            for iy in 0..NY {
+                let d8 = _mm256_set1_ps(ys[iy][ibl].d);
+                acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(d4, d8), _mm256_cvtepi32_ps(isum[iy]), acc[iy]);
+                isum[iy] = _mm256_setzero_si256();
+            }
+        }
+        finish::<NY>(&acc, out);
+    }
+
+    /// ik_llama.cpp `mul_mat_q3_k_r4_q8_k<nrc_y>` with its VNNI branch's arithmetic over
+    /// `maddubs`: the quants as 0..7, the 4 they are offset by taken off through the activation's
+    /// sums per 16 (times -4 and the sub-block's scale), the whole block summed as integers and
+    /// multiplied into the accumulator once — the same at every `NY`.
+    #[inline(always)]
+    pub(super) unsafe fn dot_q3k<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+        let mf = _mm256_set1_epi8(0xf);
+        let m30 = _mm256_set1_epi8(0x30);
+        let m32 = _mm256_set1_epi8(32);
+        let m3 = _mm256_set1_epi8(0x03);
+        let m4 = _mm256_set1_epi8(0x04);
+        let m1 = _mm256_set1_epi16(1);
+        let minus4 = _mm256_set1_epi16(-4);
+        let shuff = _mm256_loadu_si256(Q6K_SCALES.as_ptr() as *const __m256i);
+        let mut acc = [_mm256_setzero_ps(); NY];
+        let mut isum = [_mm256_setzero_si256(); NY];
+        let mut scales = [0i8; 64];
+        for (ibl, b) in x.iter().enumerate() {
+            let dl = _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i));
+            let d4 = _mm256_set_m128(dl, dl);
+            // The 64 scales minus 32, `is` order: bytes 0-31 of `scales1`, 32-63 of `scales2`.
+            let slb = _mm256_loadu_si256(b.scales_l.as_ptr() as *const __m256i);
+            let shbits = _mm_loadu_si128(b.scales_h.as_ptr() as *const __m128i);
+            let shb = _mm256_set_m128i(_mm_srli_epi16(shbits, 2), shbits);
+            let scales1 =
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(slb, mf), _mm256_and_si256(_mm256_slli_epi16(shb, 4), m30)), m32);
+            let scales2 = _mm256_sub_epi8(
+                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(slb, 4), mf), _mm256_and_si256(shb, m30)),
+                m32,
+            );
+            _mm256_storeu_si256(scales.as_mut_ptr() as *mut __m256i, scales1);
+            _mm256_storeu_si256((scales.as_mut_ptr() as *mut __m256i).add(1), scales2);
+            // Sub-blocks 0-3, 4-7, 8-11, 12-15, each row's two side by side, times -4.
+            let t1 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(scales1)), shuff);
+            let t2 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(scales1, 1)), shuff);
+            let t3 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(scales2)), shuff);
+            let t4 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(scales2, 1)), shuff);
+            let s1 = _mm256_mullo_epi16(_mm256_set_m128i(_mm256_castsi256_si128(t3), _mm256_castsi256_si128(t1)), minus4);
+            let s2 =
+                _mm256_mullo_epi16(_mm256_set_m128i(_mm256_extracti128_si256(t3, 1), _mm256_extracti128_si256(t1, 1)), minus4);
+            let s3 = _mm256_mullo_epi16(_mm256_set_m128i(_mm256_castsi256_si128(t4), _mm256_castsi256_si128(t2)), minus4);
+            let s4 =
+                _mm256_mullo_epi16(_mm256_set_m128i(_mm256_extracti128_si256(t4, 1), _mm256_extracti128_si256(t2, 1)), minus4);
+            for iy in 0..NY {
+                let bsums = _mm256_loadu_si256(ys[iy][ibl].bsums.as_ptr() as *const __m256i);
+                let mut sumi = _mm256_madd_epi16(s1, _mm256_shuffle_epi32(bsums, 0x00));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s2, _mm256_shuffle_epi32(bsums, 0x55)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s3, _mm256_shuffle_epi32(bsums, 0xaa)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(s4, _mm256_shuffle_epi32(bsums, 0xff)));
+                isum[iy] = sumi;
+            }
+            let qs = b.qs.as_ptr() as *const __m256i;
+            let qh = b.qh.as_ptr() as *const __m128i;
+            for g in 0..8 {
+                let iscales = _mm256_cvtepi8_epi32(_mm_loadl_epi64(scales.as_ptr().add(8 * g) as *const __m128i));
+                let lb = _mm256_loadu_si256(qs.add(g));
+                let hbits = _mm_loadu_si128(qh.add(g));
+                // Lane 0 the group's first 16 weights (high bits 0-3), lane 1 its last (4-7).
+                let hb = _mm256_set_m128i(hbits, _mm_slli_epi16(hbits, 4));
+                let qx0 = _mm256_or_si256(_mm256_and_si256(lb, m3), _mm256_and_si256(m4, _mm256_srli_epi16(hb, 2)));
+                let qx1 =
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 2), m3), _mm256_and_si256(m4, _mm256_srli_epi16(hb, 3)));
+                let qx2 =
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m3), _mm256_and_si256(m4, _mm256_srli_epi16(hb, 4)));
+                let qx3 =
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 6), m3), _mm256_and_si256(m4, _mm256_srli_epi16(hb, 5)));
+                for iy in 0..NY {
+                    let y = _mm256_loadu_si256((ys[iy][ibl].qs.as_ptr() as *const __m256i).add(g));
+                    // Quants 0..7 by -128..127, eight products per 16-bit lane at most: inside
+                    // ±7,168, no saturation.
+                    let s1 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(y, 0x00)),
+                        _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(y, 0x55)),
+                    );
+                    let s2 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(y, 0xaa)),
+                        _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(y, 0xff)),
+                    );
+                    let sumi = _mm256_madd_epi16(m1, _mm256_add_epi16(s1, s2));
+                    isum[iy] = _mm256_add_epi32(isum[iy], _mm256_mullo_epi32(iscales, sumi));
+                }
+            }
+            for iy in 0..NY {
+                let d8 = _mm256_set1_ps(ys[iy][ibl].d);
+                acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(d4, d8), _mm256_cvtepi32_ps(isum[iy]), acc[iy]);
+            }
+        }
+        finish::<NY>(&acc, out);
+    }
+
     /// The two halves of each accumulator summed: row `k`'s product in lane `k`.
     #[inline(always)]
     unsafe fn finish<const NY: usize>(acc: &[__m256; NY], out: &mut [[f32; 4]; NY]) {
@@ -707,7 +1257,7 @@ mod avx2 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
 mod neon {
-    use super::{BlockQ4KR4, BlockQ6KR4, BlockQ8K};
+    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ4KR4, BlockQ6KR4, BlockQ8K};
     use std::arch::aarch64::*;
 
     /// `SDOT` by lane: each 4-byte lane of `a` (one weight row's four quants) dotted with
@@ -885,6 +1435,172 @@ mod neon {
             vst1q_f32(out[iy].as_mut_ptr(), acc[iy]);
         }
     }
+
+    /// ik_llama.cpp `mul_mat_q2_k_r4_q8_k<nrc_y>` for ARM (`iqk_gemm_kquants.cpp:3712`, with
+    /// `interleaved_dotq`), over the same interleaved bytes as the AVX2 kernel. It has no
+    /// one-row special case, so every width gives the same bits.
+    #[inline(always)]
+    pub(super) unsafe fn dot_q2k<const NY: usize>(x: &[BlockQ2KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+        let mf = vdupq_n_u8(0x0f);
+        let m3 = vdupq_n_u8(0x03);
+        let mut acc = [vdupq_n_f32(0.0); NY];
+        for (ibl, b) in x.iter().enumerate() {
+            let d = b.d.map(|v| v.to_f32());
+            let d4 = vld1q_f32(d.as_ptr());
+            let m4 = vmulq_f32(vdupq_n_f32(-1.0), vld1q_f32(d.as_ptr().add(4)));
+            let mut isum = [vdupq_n_s32(0); NY];
+            for is in 0..2 {
+                let sl = [vld1q_u8(b.scales.as_ptr().add(32 * is)), vld1q_u8(b.scales.as_ptr().add(32 * is + 16))];
+                // The mins of sub-blocks 8 * is.. (each i16 vector: two sub-blocks' four rows).
+                let m0 = vshrq_n_u8(sl[0], 4);
+                let m1 = vshrq_n_u8(sl[1], 4);
+                let mins = [
+                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(m0))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(m0))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(m1))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(m1))),
+                ];
+                for iy in 0..NY {
+                    let bsums = vld1q_s16(ys[iy][ibl].bsums.as_ptr().add(8 * is));
+                    let b8 = vget_low_s16(bsums);
+                    let mut sumi = vdupq_n_s32(0);
+                    sumi = vmlal_lane_s16::<0>(sumi, vget_low_s16(mins[0]), b8);
+                    sumi = vmlal_lane_s16::<1>(sumi, vget_high_s16(mins[0]), b8);
+                    sumi = vmlal_lane_s16::<2>(sumi, vget_low_s16(mins[1]), b8);
+                    sumi = vmlal_lane_s16::<3>(sumi, vget_high_s16(mins[1]), b8);
+                    let b8 = vget_high_s16(bsums);
+                    sumi = vmlal_lane_s16::<0>(sumi, vget_low_s16(mins[2]), b8);
+                    sumi = vmlal_lane_s16::<1>(sumi, vget_high_s16(mins[2]), b8);
+                    sumi = vmlal_lane_s16::<2>(sumi, vget_low_s16(mins[3]), b8);
+                    sumi = vmlal_lane_s16::<3>(sumi, vget_high_s16(mins[3]), b8);
+                    acc[iy] = vfmaq_f32(acc[iy], vmulq_f32(m4, vdupq_n_f32(ys[iy][ibl].d)), vcvtq_f32_s32(sumi));
+                }
+                let c0 = vandq_u8(sl[0], mf);
+                let c1 = vandq_u8(sl[1], mf);
+                let scales = [
+                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(c0))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(c0))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(c1))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(c1))),
+                ];
+                for ib in 0..4 {
+                    let at = b.qs.as_ptr().add(128 * is + 32 * ib);
+                    let bits = [vld1q_u8(at), vld1q_u8(at.add(16))];
+                    for half in 0..2 {
+                        let scale = if half == 0 {
+                            vmovl_s16(vget_low_s16(scales[ib]))
+                        } else {
+                            vmovl_s16(vget_high_s16(scales[ib]))
+                        };
+                        let v = bits[half];
+                        let qx = [
+                            vreinterpretq_s8_u8(vandq_u8(v, m3)),
+                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 2), m3)),
+                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(v, 4), m3)),
+                            vreinterpretq_s8_u8(vshrq_n_u8(v, 6)),
+                        ];
+                        for iy in 0..NY {
+                            let y = vld1q_s8(ys[iy][ibl].qs.as_ptr().add(128 * is + 32 * ib + 16 * half));
+                            // interleaved_dotq
+                            let mut sumi = vdupq_n_s32(0);
+                            sumi = sdot_lane::<0>(sumi, qx[0], y);
+                            sumi = sdot_lane::<1>(sumi, qx[1], y);
+                            sumi = sdot_lane::<2>(sumi, qx[2], y);
+                            sumi = sdot_lane::<3>(sumi, qx[3], y);
+                            isum[iy] = vmlaq_s32(isum[iy], scale, sumi);
+                        }
+                    }
+                }
+            }
+            for iy in 0..NY {
+                acc[iy] = vfmaq_f32(acc[iy], vmulq_f32(d4, vdupq_n_f32(ys[iy][ibl].d)), vcvtq_f32_s32(isum[iy]));
+            }
+        }
+        for iy in 0..NY {
+            vst1q_f32(out[iy].as_mut_ptr(), acc[iy]);
+        }
+    }
+
+    /// ik_llama.cpp `mul_mat_q3_k_r4_q8_k<nrc_y>` for ARM (`iqk_gemm_kquants.cpp:3794`, with
+    /// `interleaved_dotq`), over the same interleaved bytes as the AVX2 kernel: the quants as
+    /// -4..3, the scales as -32..31, all in integers to the end of the block. No one-row case.
+    #[inline(always)]
+    pub(super) unsafe fn dot_q3k<const NY: usize>(x: &[BlockQ3KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
+        let mf = vdupq_n_u8(0x0f);
+        let m30 = vdupq_n_u8(0x30);
+        let m32 = vdupq_n_s8(-32);
+        let m3 = vdupq_n_u8(0x03);
+        let m4 = vdupq_n_u8(0x04);
+        let mut acc = [vdupq_n_f32(0.0); NY];
+        for (ibl, b) in x.iter().enumerate() {
+            let d = b.d.map(|v| v.to_f32());
+            let d4 = vld1q_f32(d.as_ptr());
+            let mut isum = [vdupq_n_s32(0); NY];
+            let sl = [vld1q_u8(b.scales_l.as_ptr()), vld1q_u8(b.scales_l.as_ptr().add(16))];
+            let sh = vld1q_u8(b.scales_h.as_ptr());
+            // The 64 scales minus 32, `is` order, 16 to a vector.
+            let i8scales = [
+                vaddq_s8(m32, vreinterpretq_s8_u8(vorrq_u8(vandq_u8(sl[0], mf), vandq_u8(vshlq_n_u8(sh, 4), m30)))),
+                vaddq_s8(m32, vreinterpretq_s8_u8(vorrq_u8(vandq_u8(sl[1], mf), vandq_u8(vshlq_n_u8(sh, 2), m30)))),
+                vaddq_s8(m32, vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(sl[0], 4), vandq_u8(sh, m30)))),
+                vaddq_s8(m32, vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(sl[1], 4), vandq_u8(vshrq_n_u8(sh, 2), m30)))),
+            ];
+            for is in 0..2 {
+                let i16scales = [
+                    vmovl_s8(vget_low_s8(i8scales[2 * is])),
+                    vmovl_s8(vget_high_s8(i8scales[2 * is])),
+                    vmovl_s8(vget_low_s8(i8scales[2 * is + 1])),
+                    vmovl_s8(vget_high_s8(i8scales[2 * is + 1])),
+                ];
+                for ib in 0..4 {
+                    let at = b.qs.as_ptr().add(128 * is + 32 * ib);
+                    let lbits = [vld1q_u8(at), vld1q_u8(at.add(16))];
+                    // Inverted: a clear high bit takes 4 off.
+                    let hbits = veorq_u8(vld1q_u8(b.qh.as_ptr().add(64 * is + 16 * ib)), vdupq_n_u8(0xff));
+                    let less = |v: uint8x16_t, h: uint8x16_t| vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, m3)), vreinterpretq_s8_u8(vandq_u8(m4, h)));
+                    for half in 0..2 {
+                        let scale = if half == 0 {
+                            vmovl_s16(vget_low_s16(i16scales[ib]))
+                        } else {
+                            vmovl_s16(vget_high_s16(i16scales[ib]))
+                        };
+                        let v = lbits[half];
+                        let qx = if half == 0 {
+                            [
+                                less(v, vshlq_n_u8(hbits, 2)),
+                                less(vshrq_n_u8(v, 2), vshlq_n_u8(hbits, 1)),
+                                less(vshrq_n_u8(v, 4), hbits),
+                                less(vshrq_n_u8(v, 6), vshrq_n_u8(hbits, 1)),
+                            ]
+                        } else {
+                            [
+                                less(v, vshrq_n_u8(hbits, 2)),
+                                less(vshrq_n_u8(v, 2), vshrq_n_u8(hbits, 3)),
+                                less(vshrq_n_u8(v, 4), vshrq_n_u8(hbits, 4)),
+                                less(vshrq_n_u8(v, 6), vshrq_n_u8(hbits, 5)),
+                            ]
+                        };
+                        for iy in 0..NY {
+                            let y = vld1q_s8(ys[iy][ibl].qs.as_ptr().add(128 * is + 32 * ib + 16 * half));
+                            // interleaved_dotq
+                            let mut sumi = vdupq_n_s32(0);
+                            sumi = sdot_lane::<0>(sumi, qx[0], y);
+                            sumi = sdot_lane::<1>(sumi, qx[1], y);
+                            sumi = sdot_lane::<2>(sumi, qx[2], y);
+                            sumi = sdot_lane::<3>(sumi, qx[3], y);
+                            isum[iy] = vmlaq_s32(isum[iy], scale, sumi);
+                        }
+                    }
+                }
+            }
+            for iy in 0..NY {
+                acc[iy] = vfmaq_f32(acc[iy], vmulq_f32(d4, vdupq_n_f32(ys[iy][ibl].d)), vcvtq_f32_s32(isum[iy]));
+            }
+        }
+        for iy in 0..NY {
+            vst1q_f32(out[iy].as_mut_ptr(), acc[iy]);
+        }
+    }
 }
 
 /// Group `g` against activation rows `r0..r0 + c` (c ≤ 8) of `ys`/`sums` (rows of `kb`
@@ -946,6 +1662,10 @@ pub struct Repacked<K: Kind> {
 pub type RepackedQ4K = Repacked<KindQ4K>;
 /// A processor Q6_K weight, repacked.
 pub type RepackedQ6K = Repacked<KindQ6K>;
+/// A processor Q2_K weight, repacked.
+pub type RepackedQ2K = Repacked<KindQ2K>;
+/// A processor Q3_K weight, repacked.
+pub type RepackedQ3K = Repacked<KindQ3K>;
 
 impl<K: Kind> Repacked<K> {
     /// `rows` plain rows of `kb` blocks, repacked.
@@ -1001,17 +1721,20 @@ impl<K: Kind> Repacked<K> {
     }
 }
 
-/// Does this process repack this type? Q6_K can be left out alone ([`set_cpu_repack_q6k`]).
+/// Does this process repack this type? Q6_K, Q2_K and Q3_K can each be left out alone
+/// ([`set_cpu_repack_q6k`], [`set_cpu_repack_q2k`], [`set_cpu_repack_q3k`]).
 fn repacks(dtype: GgmlDType) -> bool {
     match dtype {
         GgmlDType::Q4K => true,
         GgmlDType::Q6K => REPACK_Q6K.load(Ordering::Relaxed),
+        GgmlDType::Q2K => REPACK_Q2K.load(Ordering::Relaxed),
+        GgmlDType::Q3K => REPACK_Q3K.load(Ordering::Relaxed),
         _ => false,
     }
 }
 
 /// `q` as a product's weight (`QMatMul::from_arc`): repacked where [`cpu_repack`] is on, it
-/// is a 2-D processor Q4_K or Q6_K weight of whole groups of four rows, and nothing else holds
+/// is a 2-D processor Q4_K, Q6_K, Q2_K or Q3_K weight of whole groups of four rows, and nothing else holds
 /// it. A tensor shared with a reader of its rows — a tied output head shares the token table —
 /// stays as it is.
 pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<super::QTensor> {
@@ -1034,11 +1757,20 @@ pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<
                 super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q4K => {
                     Box::new(RepackedQ4K::new(rows, kb, super::as_t_slice::<BlockQ4K>(&s.bytes())))
                 }
-                super::QStorage::Cpu(s) => {
+                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q6K => {
                     REPACKED_Q6K.fetch_add(1, Ordering::Relaxed);
                     Box::new(RepackedQ6K::new(rows, kb, super::as_t_slice::<BlockQ6K>(&s.bytes())))
                 }
-                _ => unreachable!("checked above"),
+                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q2K => {
+                    REPACKED_Q2K.fetch_add(1, Ordering::Relaxed);
+                    Box::new(RepackedQ2K::new(rows, kb, super::as_t_slice::<BlockQ2K>(&s.bytes())))
+                }
+                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q3K => {
+                    REPACKED_Q3K.fetch_add(1, Ordering::Relaxed);
+                    Box::new(RepackedQ3K::new(rows, kb, super::as_t_slice::<BlockQ3K>(&s.bytes())))
+                }
+                // A kind `repacks` names with no arm here keeps the file's layout.
+                _ => return std::sync::Arc::new(t),
             };
             REPACKED.fetch_add(1, Ordering::Relaxed);
             std::sync::Arc::new(super::QTensor { storage: super::QStorage::Cpu(repacked), shape: t.shape })
@@ -1058,6 +1790,12 @@ pub(crate) fn joined(parts: &[&dyn QuantizedType]) -> Option<Result<Box<dyn Quan
         return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
     }
     if let Some(r) = all::<KindQ6K>(parts) {
+        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
+    }
+    if let Some(r) = all::<KindQ2K>(parts) {
+        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
+    }
+    if let Some(r) = all::<KindQ3K>(parts) {
         return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
     }
     None
@@ -1319,6 +2057,36 @@ mod tests {
             .collect()
     }
 
+    /// Blocks of random bytes — every 4-bit scale and min, every quant 0..3.
+    fn random_q2k(n: usize, seed: u64) -> Vec<BlockQ2K> {
+        let mut r = random_bytes(seed);
+        (0..n)
+            .map(|_| {
+                let mut b = BlockQ2K::zeros();
+                b.scales.iter_mut().for_each(|v| *v = r());
+                b.qs.iter_mut().for_each(|v| *v = r());
+                b.d = f16::from_f32(1e-3 * (1.0 + r() as f32 / 64.0));
+                b.dmin = f16::from_f32(1e-3 * (1.0 + r() as f32 / 64.0));
+                b
+            })
+            .collect()
+    }
+
+    /// Blocks of random bytes — every 6-bit scale, every quant 0..7.
+    fn random_q3k(n: usize, seed: u64) -> Vec<BlockQ3K> {
+        let mut r = random_bytes(seed);
+        (0..n)
+            .map(|_| {
+                let mut b = BlockQ3K::zeros();
+                b.hmask.iter_mut().for_each(|v| *v = r());
+                b.qs.iter_mut().for_each(|v| *v = r());
+                b.scales.iter_mut().for_each(|v| *v = r());
+                b.d = f16::from_f32(1e-3 * (1.0 + r() as f32 / 64.0));
+                b
+            })
+            .collect()
+    }
+
     fn gives_back<K: Kind>(q: &[K::Plain], rows: usize, kb: usize) {
         let r = Repacked::<K>::new(rows, kb, q);
         assert_eq!(plain_bytes(&unrepack_rows::<K>(kb, &r.blocks)), plain_bytes(q));
@@ -1339,6 +2107,10 @@ mod tests {
         gives_back::<KindQ4K>(&random_q4k(12 * 2, 8), 12, 2);
         gives_back::<KindQ6K>(&weight::<BlockQ6K>(12, 512, 7), 12, 2);
         gives_back::<KindQ6K>(&random_q6k(12 * 2, 8), 12, 2);
+        gives_back::<KindQ2K>(&weight::<BlockQ2K>(12, 512, 7), 12, 2);
+        gives_back::<KindQ2K>(&random_q2k(12 * 2, 8), 12, 2);
+        gives_back::<KindQ3K>(&weight::<BlockQ3K>(12, 512, 7), 12, 2);
+        gives_back::<KindQ3K>(&random_q3k(12 * 2, 8), 12, 2);
     }
 
     /// Repacked parts joined group by group (`QTensor::rows_joined`) are the plain parts'
@@ -1369,6 +2141,8 @@ mod tests {
     fn repacked_parts_join_as_their_plain_rows_do() {
         joins::<KindQ4K>();
         joins::<KindQ6K>();
+        joins::<KindQ2K>();
+        joins::<KindQ3K>();
         // Parts of two kinds, or a plain part, are not joined here.
         let q4 = RepackedQ4K::new(4, 2, &weight::<BlockQ4K>(4, 512, 1));
         let q6 = RepackedQ6K::new(4, 2, &weight::<BlockQ6K>(4, 512, 1));
@@ -1386,10 +2160,14 @@ mod tests {
         for n in [24usize, 28] {
             same_bits_at_every_width::<KindQ4K>(&weight::<BlockQ4K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ6K>(&weight::<BlockQ6K>(n, k, 11), n, k);
+            same_bits_at_every_width::<KindQ2K>(&weight::<BlockQ2K>(n, k, 11), n, k);
+            same_bits_at_every_width::<KindQ3K>(&weight::<BlockQ3K>(n, k, 11), n, k);
         }
         // Every scale, min and quant, out to the edges of the kernels' integer ranges.
         same_bits_at_every_width::<KindQ4K>(&random_q4k(24 * 4, 12), 24, k);
         same_bits_at_every_width::<KindQ6K>(&random_q6k(24 * 4, 12), 24, k);
+        same_bits_at_every_width::<KindQ2K>(&random_q2k(24 * 4, 12), 24, k);
+        same_bits_at_every_width::<KindQ3K>(&random_q3k(24 * 4, 12), 24, k);
     }
 
     fn same_bits_at_every_width<K: Kind>(q: &[K::Plain], n: usize, k: usize) {
@@ -1457,5 +2235,7 @@ mod tests {
     fn repacked_matmul_rows_is_matmul_t_column_major() {
         rows_column_major::<KindQ4K>();
         rows_column_major::<KindQ6K>();
+        rows_column_major::<KindQ2K>();
+        rows_column_major::<KindQ3K>();
     }
 }

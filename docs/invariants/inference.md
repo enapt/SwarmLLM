@@ -666,7 +666,7 @@ function. No scalar `f16::to_f32` inside a loop that carries a vector accumulato
 conversion's input in a general register (`scale_product`). The K-quant kernels still convert
 their scales with `to_f32` (once per 256 values, so a stall costs less) — unmeasured.
 
-## A processor Q4_K or Q6_K weight repacked four rows to a block (2026-12-06, FUTURE_WORK #559)
+## A processor k-quant weight repacked four rows to a block (2026-12-06, FUTURE_WORK #559)
 
 `vendor/candle/candle-core/src/quantized/repack.rs`. Where a process opted in (`split::repack_processor_weights_here`:
 the model worker, `test-split`, `prefill_bench` — never the test suite) and loads on the processor with no card,
@@ -777,6 +777,38 @@ token 109.2-109.4 → 112.9-113.6 ms (+3-4%), load 2.8-3.2 → 3.8-3.9 s; 3B 54.
 Replies (`n1206/q6_reply.sh`, as `r4_reply.sh` with `q4k` against both kinds, scored `q6_reply/score.out`): with Q6_K
 repacked too, 156-159 of 160 tokens at llama.cpp's rank 1, worst rank 2, largest gap 0.189 (a prose token); Q4_K alone
 155-160, gap 0.083; the 7B's code reply the same text in both.
+
+**Q2_K and Q3_K (2026-12-09, residual 2).** A Q2_K file keeps its `attn_q`, `attn_k` and gate/up experts in Q2_K and
+its down experts and `attn_output` in Q3_K (Qwen3-30B-A3B: 12,384 and 6,192 weights). Two more `Kind`s of the same
+storage: ik's `block_q2_k_r4` (`ggml-common.h:353`: four rows' d and dmin, each row's sixteen scale/min bytes as the file
+has them, the 2-bit quants of a 32-weight group four bytes a row, weights `i`, `i+4`, `i+8`, `i+12` in one byte),
+`repack_q2_k` (`iqk_quantize.cpp:7763`), `mul_mat_q2_k_r4_q8_k` (`iqk_gemm_kquants.cpp:1201`, ARM `:3712`); and
+`block_q3_k_r4` (`:372`: the 6-bit scales split low/high, the low 2 bits laid out as Q2_K's, the high bits a byte per
+row per half-group), `repack_q3_k` (`:7646`), `mul_mat_q3_k_r4_q8_k` (`:1314`, ARM `:3794`). On AVX2 both take the
+arithmetic of ik's VNNI branch over `maddubs`: the mins (Q2_K) or the 4 the quants are offset by (Q3_K, times -4 and
+the scale) come off through the activation's sums per 16, every sub-block scale is applied as an integer, and the
+block reaches the accumulator in one or two float multiply-adds at every width — ik's non-VNNI branch applies the
+activation's scale another way at one row. The ARM kernels are ik's as they are (no one-row case). Tests: the same
+three for each kind plus `a_repacked_q2k_or_q3k_weight_gives_back_its_bytes_and_joins_as_its_rows_do` (the vendored
+module's own tests are not run by the workspace); red with a one-row special case, two quant shifts swapped, a mins
+shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86, and under QEMU `max`
+(`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong.
+`SWARMLLM_CPU_REPACK=no-q2k`, `=no-q3k` (or both, comma-separated) leave that kind plain — its A/B.
+Measured (`~/swarmllm-gate/n1209/q3k_ab.sh`: `prefill_bench`, 4 threads, Ryzen 7 5800H, one binary, A all repacked /
+B Q2_K and Q3_K plain = v0.3.335 / C Q3_K plain, order A B C C B A, live node stopped, 0 driver events), Qwen3-30B-A3B
+Q2_K: a 512-token prompt 49.2 (B) → 59.3-59.4 (C) → 70.4-72.4 tok/s (A), 1.43-1.47×; checks of 2 / 4 / 8 rows
+61.7-65.8 / 104-107 / 180-188 → 51.1-51.7 / 82.5-83.7 / 129.4-129.5 ms; one row 42.9-45.9 → 42.8-43.9 ms and decode
+45.9-46.8 → 45.5-46.6 ms, level; load 11.9-12.9 → 14.1-15.6 s. ik_llama.cpp (`-fmoe 1 -rtr 1`) read the same prompt at
+61.6-63.8 tok/s on this machine on 12-06 (`n1206/moe_cpu2`). The Q2_K-only A/B (`n1209/q2k_ab.sh`, ABBA) agreed: 46.2-49.6
+→ 59.6-60.0 tok/s. Kernel alone (`~/swarmllm-ref/r4bench` `q2`, live node up): Q2_K 0.60-0.70× the plain time from 16
+rows, 0.86-0.94× at one. Replies (`n1209/q2_reply.sh`, `test-split` on Qwen2.5-3B-Instruct Q2_K — Q2_K 144, Q3_K 72
+repacked, the token table stays plain — `=no-q2k,no-q3k` vs all, scored `q2_reply/score.out`): code 158 → 160 of 160 at
+llama.cpp's rank 1; prose 152 → 150, worst rank 3 → 6 at the reply's fifth token (a name: " Q" for " A", llama.cpp 1.12
+apart). That pick is NOT the repack's: on the prompt + reply opening (`logits_reference_probe`, which repacks as a node
+does since 12-09) both layouts put " Q" on top in a prompt pass, and llama.cpp itself does, by 1.5, fed one token at a
+time. A Q2_K file is that coarse: llama.cpp against itself (whole batch vs one at a time) median cosine 0.99752, worst
+0.958, top-1 101/108; ours plain 0.99723 / 0.932 / 99, repacked 0.99710 / 0.947 / 99; plain vs repacked 0.99788 / 0.967
+/ 104. The 30B-A3B's fingerprint picks the same token in both layouts.
 
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 

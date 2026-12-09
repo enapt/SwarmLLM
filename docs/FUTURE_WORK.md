@@ -6895,7 +6895,7 @@ model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_ll
 processor kernel reference (#559).
 
 #### #559 — A processor reads prompts ~35 % slower than ik_llama.cpp, and decodes a mixture-of-experts model ~15 % slower
-`P2` · perf-local · **Q4_K and Q6_K SHIPPED in v0.3.334 (2026-12-07); Q2_K/Q3_K, Q8_0 and the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor Q4_K or Q6_K weight repacked"
+`P2` · perf-local · **Q4_K and Q6_K SHIPPED in v0.3.334 (2026-12-07); Q2_K and Q3_K BUILT 2026-12-09; Q8_0 and the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor k-quant weight repacked"
 
 **Built (Q4_K, AVX2 + NEON):** `quantized/repack.rs`, as designed below. A 512-token prompt on the processor reads
 1.34-1.43× faster (Qwen2.5-Coder-7B 24.7 → 33.4 tok/s, Qwen2.5-3B 57.0 → 80.7), a check of 4-8 rows costs 21-30% less,
@@ -6911,8 +6911,10 @@ layout decodes 2-3 ms faster after a long prompt pass and the repacked one does 
 what that pass leaves behind for the plain stream; and the repacked weights' placement — glibc's mmap threshold
 fixed at 32 MB made them 7-8% slower while the file's layout did not move (cache-line alignment measured: NOT it). **Residual 2:** Q6_K BUILT the same night (ik's
 `Q6_K_R4`, a second `Kind` of `repack::Repacked`; a Q4_K_M 7B's prompt a further 1.05-1.12×, an 8-row check 11-14%
-cheaper — the invariants section). Q2_K/Q3_K (the 30B-A3B Q2_K file's experts) and Q8_0 (the drafters) still run the
-plain kernels; a Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
+cheaper — the invariants section). **Q2_K and Q3_K BUILT 2026-12-09** (ik's `Q2_K_R4` / `Q3_K_R4`, two more `Kind`s):
+Qwen3-30B-A3B Q2_K's 512-token prompt 49.2 → 70.4-72.4 tok/s at 4 threads (ik_llama.cpp read it at 61.6-63.8 on 12-06),
+checks of 2-8 rows 17-31% cheaper, decode level (`n1209/q3k_ab.sh`, the invariants section). Q8_0 (the drafters) still runs the
+plain kernel; a Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
 (`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured — each a third `Kind`, ik's `Q2_K_R4` / `Q8_0_R8`. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.

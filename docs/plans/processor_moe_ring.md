@@ -57,7 +57,8 @@ Reference: the 35B-A3B whole on one RTX 3060 writes 34-37 tok/s (measured); a de
 
 1. **One row and a few rows on a processor — PASSED 2026-12-06** (`prefill_bench` on the model's own parts,
    Ryzen 7 5800H, 4 threads, two rounds, live node stopped, `~/swarmllm-gate/n1206/moe_cpu.sh`): Qwen3-30B-A3B
-   Q2_K one row 43.2-44.1 ms, decode 46.6-48.8 ms a token at ~528 positions, a 512-token prompt 49.4-49.9 tok/s;
+   Q2_K one row 43.2-44.1 ms, decode 46.6-48.8 ms a token at ~528 positions, a 512-token prompt 49.4-49.9 tok/s
+   (70.4-72.4 since its Q2_K and Q3_K weights are repacked, 2026-12-09, FUTURE_WORK #559);
    2 / 4 / 8 rows cost 1.37-1.56 / 2.34-2.36 / 3.75-3.94× one row. Q2_K reads ~1.26 GB a row → ~70 % of the box's
    41 GB/s, the efficiency § 3 assumed; a Q4_K_M row scales to ~56-63 ms by bytes. Kill lines were a Q4-equivalent
    row over 85 ms or 2 rows over 1.8×. Four and eight rows cost more than the bytes predicted (2.0 / 2.9×), so the
@@ -99,8 +100,8 @@ Reference: the 35B-A3B whole on one RTX 3060 writes 34-37 tok/s (measured); a de
   M4 ring from 17.9 to 13.5 prose.
 - A slow member (a 20 GB/s machine) sets τ; the planner must be free to leave it out or give it a sliver.
 - One reply saturates the ring; a second halves both.
-- A prompt row reads its own experts: prompt reading is ~50 tok/s a machine (§ 4.1), so a 4K prompt is still
-  ~20-40 s on a ring; long agent prompts stay a card workload.
+- A prompt row reads its own experts: prompt reading is ~70 tok/s a machine (§ 4.1, ~50 before the 12-09 repack), so a
+  4K prompt is still ~15-30 s on a ring; long agent prompts stay a card workload.
 - A 30B-A3B is not a dense 27B: routing to it is a model choice the user makes, never a silent substitution.
 
 ## 7. Prior art

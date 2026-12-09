@@ -109,6 +109,10 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .try_init();
+    // As a model worker does: a load on the processor repacks its k-quant weights
+    // four rows at a time (#559), so the logits compared are the ones a node
+    // computes — `SWARMLLM_CPU_REPACK=0` compares the file's layout instead.
+    swarmllm::inference::split::repack_processor_weights_here();
     let model_dir = std::env::var("LOGITS_PROBE_MODEL").ok().map(|p| expand(&p));
     let gguf = match &model_dir {
         Some(dir) => dir.clone(),

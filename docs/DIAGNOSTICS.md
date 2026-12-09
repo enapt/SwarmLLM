@@ -2441,10 +2441,11 @@ Under every quantized product on the processor, `SWARMLLM_QMATMUL_ROWS=per-row`
 sends the several-row kernels (Q4_K, Q6_K, Q2_K, Q3_K, Q8_0, Q4_0, Q5_0, Q4_1, Q5_1)
 through the per-row loop — bit-identical replies, so any difference is the kernels' time.
 `SWARMLLM_QDOT_32=scalar` puts Q5_0 / Q4_1 / Q5_1 back on upstream's scalar loop (replies
-may move by a near-tie). A Q4_K or Q6_K weight a processor-only worker repacked (#559) ignores
+may move by a near-tie). A Q4_K, Q6_K, Q2_K or Q3_K weight a processor-only worker repacked (#559) ignores
 `SWARMLLM_QMATMUL_ROWS`: `SWARMLLM_CPU_REPACK=0` keeps the file's layout and kernels (replies
-may move by a near-tie), `=q4k` repacks Q4_K alone (Q6_K's own A/B); the bench's and
-`test-split`'s load line count the weights repacked, Q6_K in brackets. **A kernel whose cost per row changes with the row count or the
+may move by a near-tie), `=q4k` repacks Q4_K alone (Q6_K's own A/B), `=no-q2k` / `=no-q3k` (or both,
+comma-separated) leave that kind plain; the bench's and `test-split`'s load line count the weights repacked, Q6_K,
+Q2_K and Q3_K in brackets. **A kernel whose cost per row changes with the row count or the
 inlining site** is a dependency, not arithmetic: time it alone (`qmatmul_bench
 --kernel-only`) and read its loop compiled on its own (gotcha #920).
 `SWARMLLM_QMATMUL_TAIL=per-row` turns off only the 2-3 row tail's shared pass — the
