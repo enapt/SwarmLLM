@@ -45,6 +45,12 @@
 //! (its VNNI branch's arithmetic), one float multiply-add a block at every width; on ARM from the
 //! quants themselves (ik's kernel as it is).
 //!
+//! Q5_K (a Q5_K_M file's projections beside its Q6_K ones): ik's `block_q5_k_r4` (`ggml-common.h:412`),
+//! `repack_q5_k` (`iqk_quantize.cpp:7515`) and `mul_mat_q5_k_r4_q8_k` (`iqk_gemm_kquants.cpp:1565`) — Q4_K's
+//! interleaved block ([`BlockQ5KR4::lo`]) plus each quant's fifth bit ([`BlockQ5KR4::qh`]), ORed in as 16 before
+//! the products. The Q4_K kernels serve both ([`LowFour`]); eight products of 0..31 by -128..127 stay inside
+//! ±31,744, so one 16-bit sum still holds a 32-weight group's four `maddubs`.
+//!
 //! Q8_0 (every projection of a Q8_0 file — the small models a drafter or a processor runs whole): ik's
 //! `block_q8_0_r8` (`iqk_gemm_legacy_quants.cpp`: AVX2 `mul_mat_q8_0_r8_q8_2` `:2000`, ARM
 //! `mul_mat_q8_0_r8_q8_0` `:4981`) at four rows a block, [`BlockQ8_0R4`]: the rows' quants four
@@ -63,7 +69,7 @@
 //! [`QuantizedType::rows_bytes`], and dequantizes through the plain layout. A weight is
 //! repacked where it becomes a product's weight (`QMatMul::from_arc`) and only when this
 //! process asked for it ([`set_cpu_repack`]) and solely owns it.
-use super::k_quants::{BlockQ2K, BlockQ3K, BlockQ4K, BlockQ6K, BlockQ8K, BlockQ8_0, GgmlType, QK_K};
+use super::k_quants::{BlockQ2K, BlockQ3K, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, GgmlType, QK_K};
 use super::GgmlDType;
 use super::{QuantizedBlocks, QuantizedType};
 use crate::{CpuStorage, Result};
@@ -77,11 +83,13 @@ static REPACK_Q6K: AtomicBool = AtomicBool::new(true);
 static REPACK_Q2K: AtomicBool = AtomicBool::new(true);
 static REPACK_Q3K: AtomicBool = AtomicBool::new(true);
 static REPACK_Q80: AtomicBool = AtomicBool::new(true);
+static REPACK_Q5K: AtomicBool = AtomicBool::new(true);
 static REPACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REPACKED_Q6K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REPACKED_Q2K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REPACKED_Q3K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REPACKED_Q80: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REPACKED_Q5K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many weights this process has repacked — the evidence a run's switch fired.
 pub fn repacked_weights() -> usize {
@@ -132,6 +140,17 @@ pub fn set_cpu_repack_q80(on: bool) {
     REPACK_Q80.store(on, Ordering::Relaxed);
 }
 
+/// How many of [`repacked_weights`] were Q5_K.
+pub fn repacked_q5k_weights() -> usize {
+    REPACKED_Q5K.load(Ordering::Relaxed)
+}
+
+/// Leave Q5_K weights in the file's layout while the others are repacked (the A/B of the Q5_K
+/// kernel alone). On by default.
+pub fn set_cpu_repack_q5k(on: bool) {
+    REPACK_Q5K.store(on, Ordering::Relaxed);
+}
+
 /// Whether this build has a repacked kernel for this machine — the same compile-time gate the
 /// plain Q4_K kernels use (`k_quants`' `#[cfg(target_feature = "avx2")]`).
 pub const KERNEL: bool = cfg!(any(
@@ -139,7 +158,7 @@ pub const KERNEL: bool = cfg!(any(
     all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
 ));
 
-/// Repack processor Q4_K, Q6_K, Q2_K, Q3_K and Q8_0 weights from now on (where a kernel exists). A process that copies
+/// Repack processor Q4_K, Q5_K, Q6_K, Q2_K, Q3_K and Q8_0 weights from now on (where a kernel exists). A process that copies
 /// processor weights to a card for its prompts must leave this off: each copy would pay an
 /// un-interleave ([`QuantizedType::bytes`]).
 pub fn set_cpu_repack(on: bool) {
@@ -574,6 +593,108 @@ fn unpack_q3k(y: &BlockQ3KR4, k: usize) -> BlockQ3K {
     block_q3k(&l, &ld, y.d[k])
 }
 
+/// A Q4_K-shaped interleaved block: Q4_K's own, or Q5_K's low four bits with a fifth beside
+/// them. One kernel per architecture reads both.
+trait LowFour: Copy + Send + Sync {
+    /// Whether the quants carry a fifth bit ([`LowFour::high`]).
+    const HIGH: bool;
+    /// The block's scales, mins and low four bits.
+    fn low(&self) -> &BlockQ4KR4;
+    /// The quants' fifth bits, laid out as [`BlockQ5KR4::qh`] (all zero for Q4_K).
+    fn high(&self) -> &[u8; 128];
+}
+
+static NO_HIGH_BITS: [u8; 128] = [0; 128];
+
+impl LowFour for BlockQ4KR4 {
+    const HIGH: bool = false;
+    #[inline(always)]
+    fn low(&self) -> &BlockQ4KR4 {
+        self
+    }
+    #[inline(always)]
+    fn high(&self) -> &[u8; 128] {
+        &NO_HIGH_BITS
+    }
+}
+
+/// Four Q5_K rows' blocks of 256, interleaved (ik_llama.cpp `block_q5_k_r4`): `lo` is Q4_K's
+/// interleaved block of their scales, mins and low four bits; `qh[16 * ib + 4 * r + i]` holds
+/// the fifth bit of row `r`'s quants `i`, `i + 8`, `i + 4`, `i + 12`, `i + 16`, `i + 24`,
+/// `i + 20`, `i + 28` of its 32-weight group `ib`, bits 0 to 7 ([`HIGH_BIT`]).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BlockQ5KR4 {
+    lo: BlockQ4KR4,
+    qh: [u8; 128],
+}
+const _: () = assert!(std::mem::size_of::<BlockQ5KR4>() == 4 * std::mem::size_of::<BlockQ5K>());
+
+impl LowFour for BlockQ5KR4 {
+    const HIGH: bool = true;
+    #[inline(always)]
+    fn low(&self) -> &BlockQ4KR4 {
+        &self.lo
+    }
+    #[inline(always)]
+    fn high(&self) -> &[u8; 128] {
+        &self.qh
+    }
+}
+
+/// The bit of a [`BlockQ5KR4::qh`] byte holding quant `i + 4 * o` of a group (`o` 0..8).
+const HIGH_BIT: [u8; 8] = [0, 2, 1, 3, 4, 6, 5, 7];
+
+/// Row `k`'s quant `n` (0..256): its fifth bit in an interleaved block's `qh`.
+#[inline(always)]
+fn high_bit(qh: &[u8; 128], k: usize, n: usize) -> u8 {
+    (qh[16 * (n / 32) + 4 * k + n % 4] >> HIGH_BIT[n % 32 / 4]) & 1
+}
+
+/// A Q5_K block's fifth bits, one per quant (ggml `dequantize_row_q5_K`: quant `64 j + l`'s is
+/// bit `2 j` of `qh[l]`, quant `64 j + 32 + l`'s bit `2 j + 1`).
+fn high_bits_q5k(b: &BlockQ5K) -> [u8; QK_K] {
+    std::array::from_fn(|n| {
+        let (j, l) = (n / 64, n % 64);
+        if l < 32 {
+            (b.qh[l] >> (2 * j)) & 1
+        } else {
+            (b.qh[l - 32] >> (2 * j + 1)) & 1
+        }
+    })
+}
+
+/// A Q5_K block's scales, mins and low four bits, as the Q4_K block they are laid out as.
+fn low_four(b: &BlockQ5K) -> BlockQ4K {
+    BlockQ4K { d: b.d, dmin: b.dmin, scales: b.scales, qs: b.qs }
+}
+
+fn pack_q5k(x: [&BlockQ5K; 4]) -> BlockQ5KR4 {
+    let l = x.map(low_four);
+    let mut y = BlockQ5KR4 { lo: pack([&l[0], &l[1], &l[2], &l[3]]), qh: [0; 128] };
+    for (k, b) in x.iter().enumerate() {
+        for (n, h) in high_bits_q5k(b).into_iter().enumerate() {
+            y.qh[16 * (n / 32) + 4 * k + n % 4] |= h << HIGH_BIT[n % 32 / 4];
+        }
+    }
+    y
+}
+
+fn unpack_q5k(y: &BlockQ5KR4, k: usize) -> BlockQ5K {
+    let p = unpack(&y.lo, k);
+    let mut qh = [0u8; QK_K / 8];
+    for n in 0..QK_K {
+        let (j, l) = (n / 64, n % 64);
+        let h = high_bit(&y.qh, k, n);
+        if l < 32 {
+            qh[l] |= h << (2 * j);
+        } else {
+            qh[l - 32] |= h << (2 * j + 1);
+        }
+    }
+    BlockQ5K { d: p.d, dmin: p.dmin, scales: p.scales, qh, qs: p.qs }
+}
+
 /// Four Q8_0 rows' blocks of 32, interleaved four weights at a time (ik_llama.cpp's
 /// `block_q8_0_r8` at four rows): `d` the rows' scales; for `j` in 0..4,
 /// `qs[32 * j + 4 * r..][..4]` row `r`'s weights `4 * j..4 * j + 4` and
@@ -671,6 +792,8 @@ pub struct KindQ2K;
 pub struct KindQ3K;
 /// Q8_0 ([`BlockQ8_0R4`]).
 pub struct KindQ80;
+/// Q5_K ([`BlockQ5KR4`]).
+pub struct KindQ5K;
 
 // SAFETY: `BlockQ4K` and `BlockQ4KR4` are f16s and bytes, sizes asserted beside them.
 unsafe impl Kind for KindQ4K {
@@ -689,7 +812,7 @@ unsafe impl Kind for KindQ4K {
     }
     #[inline(always)]
     fn dot<const NY: usize>(x: &[BlockQ4KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
-        dot::<NY>(x, ys, sums, out)
+        dot::<NY, BlockQ4KR4>(x, ys, sums, out)
     }
     fn dot_scalar<const NY: usize>(x: &[BlockQ4KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
         dot_scalar::<NY>(x, ys, sums, out)
@@ -804,6 +927,39 @@ unsafe impl Kind for KindQ3K {
     }
 }
 
+// SAFETY: `BlockQ5K` and `BlockQ5KR4` are f16s and bytes, sizes asserted beside them.
+unsafe impl Kind for KindQ5K {
+    type Plain = BlockQ5K;
+    type Block = BlockQ5KR4;
+    type Act = BlockQ8K;
+    const DTYPE: GgmlDType = GgmlDType::Q5K;
+    fn sums(ys: &[BlockQ8K]) -> Vec<[f32; 8]> {
+        block_sums(ys)
+    }
+    fn pack(x: [&BlockQ5K; 4]) -> BlockQ5KR4 {
+        pack_q5k(x)
+    }
+    fn unpack(y: &BlockQ5KR4, k: usize) -> BlockQ5K {
+        unpack_q5k(y, k)
+    }
+    #[inline(always)]
+    fn dot<const NY: usize>(x: &[BlockQ5KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        dot::<NY, BlockQ5KR4>(x, ys, sums, out)
+    }
+    fn dot_scalar<const NY: usize>(x: &[BlockQ5KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        dot_scalar_q5k::<NY>(x, ys, sums, out)
+    }
+    fn of(r: RepackedRef<'_>) -> Option<&RepackedQ5K> {
+        match r {
+            RepackedRef::Q5K(r) => Some(r),
+            _ => None,
+        }
+    }
+    fn to_ref(r: &RepackedQ5K) -> RepackedRef<'_> {
+        RepackedRef::Q5K(r)
+    }
+}
+
 // SAFETY: `BlockQ8_0` and `BlockQ8_0R4` are f16s and bytes, sizes asserted beside them.
 unsafe impl Kind for KindQ80 {
     type Plain = BlockQ8_0;
@@ -845,26 +1001,27 @@ pub enum RepackedRef<'a> {
     Q2K(&'a RepackedQ2K),
     Q3K(&'a RepackedQ3K),
     Q80(&'a RepackedQ80),
+    Q5K(&'a RepackedQ5K),
 }
 
 /// One group's four weight rows (`x`, `kb` blocks) against `NY` activation rows:
 /// `out[iy][k]` = row `k` · activation `iy`. Every output's operations are the same whatever
 /// `NY` is — see the module doc.
 #[inline(always)]
-fn dot<const NY: usize>(x: &[BlockQ4KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+fn dot<const NY: usize, B: LowFour>(x: &[B], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
     unsafe {
-        avx2::dot::<NY>(x, ys, sums, out);
+        avx2::dot::<NY, B>(x, ys, sums, out);
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
     unsafe {
-        neon::dot::<NY>(x, ys, sums, out);
+        neon::dot::<NY, B>(x, ys, sums, out);
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),
         all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")
     )))]
-    dot_scalar::<NY>(x, ys, sums, out);
+    scalar_low_four::<NY, B>(x, ys, sums, out);
 }
 
 /// The same products without SIMD: plain arithmetic over the interleaved block, for tests
@@ -875,11 +1032,30 @@ pub fn dot_scalar<const NY: usize>(
     sums: [&[[f32; 8]]; NY],
     out: &mut [[f32; 4]; NY],
 ) {
+    scalar_low_four::<NY, BlockQ4KR4>(x, ys, sums, out)
+}
+
+/// Q5_K's products without SIMD, as [`dot_scalar`] is Q4_K's.
+pub fn dot_scalar_q5k<const NY: usize>(
+    x: &[BlockQ5KR4],
+    ys: [&[BlockQ8K]; NY],
+    sums: [&[[f32; 8]]; NY],
+    out: &mut [[f32; 4]; NY],
+) {
+    scalar_low_four::<NY, BlockQ5KR4>(x, ys, sums, out)
+}
+
+fn scalar_low_four<const NY: usize, B: LowFour>(
+    x: &[B],
+    ys: [&[BlockQ8K]; NY],
+    sums: [&[[f32; 8]]; NY],
+    out: &mut [[f32; 4]; NY],
+) {
     for iy in 0..NY {
         for k in 0..4 {
             let mut acc = 0f32;
             for (ibl, b) in x.iter().enumerate() {
-                let p = unpack(b, k);
+                let p = unpack(b.low(), k);
                 let y = &ys[iy][ibl];
                 let mut isum = 0i32;
                 for ib in 0..8 {
@@ -888,6 +1064,7 @@ pub fn dot_scalar<const NY: usize>(
                     for i in 0..32 {
                         let w = 32 * ib + i;
                         let q = if (w % 64) < 32 { p.qs[(w / 64) * 32 + w % 32] & 0xf } else { p.qs[(w / 64) * 32 + w % 32] >> 4 };
+                        let q = q | (high_bit(b.high(), k, w) << 4);
                         s += q as i32 * y.qs[w] as i32;
                     }
                     isum += sc as i32 * s;
@@ -1057,34 +1234,35 @@ pub fn dot_scalar_q80<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY]
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 mod avx2 {
-    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ4KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4};
+    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4, LowFour};
     use std::arch::x86_64::*;
 
     /// ik_llama.cpp `mul_mat_q4_k_r4_q8_k<nrc_y>`, non-VNNI branch, with the mins folded the
     /// many-rows way for every `NY` (its `nrc_y == 1` order differs).
     #[inline(always)]
-    pub(super) unsafe fn dot<const NY: usize>(
-        x: &[BlockQ4KR4],
+    pub(super) unsafe fn dot<const NY: usize, B: LowFour>(
+        x: &[B],
         ys: [&[BlockQ8K]; NY],
         sums: [&[[f32; 8]]; NY],
         out: &mut [[f32; 4]; NY],
     ) {
         let mut acc = [_mm256_setzero_ps(); NY];
         for (ibl, b) in x.iter().enumerate() {
-            block::<NY>(b, ibl, ys, sums, &mut acc);
+            block::<NY, B>(b, ibl, ys, sums, &mut acc);
         }
         finish::<NY>(&acc, out);
     }
 
     /// Block `ibl` of one group against `NY` activation rows, added into `acc`.
     #[inline(always)]
-    unsafe fn block<const NY: usize>(
-        b: &BlockQ4KR4,
+    unsafe fn block<const NY: usize, B: LowFour>(
+        bb: &B,
         ibl: usize,
         ys: [&[BlockQ8K]; NY],
         sums: [&[[f32; 8]]; NY],
         acc: &mut [__m256; NY],
     ) {
+        let b = bb.low();
         let mf = _mm256_set1_epi8(0xf);
         let m3 = _mm256_set1_epi8(0x30);
         let mut isum = [_mm256_setzero_si256(); NY];
@@ -1128,14 +1306,24 @@ mod avx2 {
             let scales_d = _mm256_set_m128i(aux, aux);
             let bits1 = _mm256_loadu_si256(q.add(2 * ib));
             let bits2 = _mm256_loadu_si256(q.add(2 * ib + 1));
-            let qx0 = _mm256_and_si256(bits1, mf);
-            let qx1 = _mm256_and_si256(bits2, mf);
-            let qx2 = _mm256_and_si256(_mm256_srli_epi16(bits1, 4), mf);
-            let qx3 = _mm256_and_si256(_mm256_srli_epi16(bits2, 4), mf);
+            let mut qx0 = _mm256_and_si256(bits1, mf);
+            let mut qx1 = _mm256_and_si256(bits2, mf);
+            let mut qx2 = _mm256_and_si256(_mm256_srli_epi16(bits1, 4), mf);
+            let mut qx3 = _mm256_and_si256(_mm256_srli_epi16(bits2, 4), mf);
+            if B::HIGH {
+                // mul_mat_q5_k_r4_q8_k: each quant's fifth bit, as 16.
+                let m10 = _mm256_set1_epi8(0x10);
+                let h128 = _mm_loadu_si128(bb.high().as_ptr().add(16 * ib) as *const __m128i);
+                let h = _mm256_set_m128i(h128, _mm_slli_epi16(h128, 4));
+                qx0 = _mm256_or_si256(qx0, _mm256_and_si256(m10, h));
+                qx1 = _mm256_or_si256(qx1, _mm256_and_si256(m10, _mm256_srli_epi16(h, 2)));
+                qx2 = _mm256_or_si256(qx2, _mm256_and_si256(m10, _mm256_srli_epi16(h, 1)));
+                qx3 = _mm256_or_si256(qx3, _mm256_and_si256(m10, _mm256_srli_epi16(h, 3)));
+            }
             for iy in 0..NY {
                 let y = _mm256_loadu_si256((ys[iy][ibl].qs.as_ptr() as *const __m256i).add(ib));
-                // Four products of quants 0..15 by -128..127 per 16-bit lane stay
-                // inside ±15,360: no saturation.
+                // Eight products of quants 0..15 (Q5_K: 0..31) by -128..127 per 16-bit lane stay
+                // inside ±15,360 (±31,744): no saturation.
                 let s1 = _mm256_add_epi16(
                     _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(y, 0x00)),
                     _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(y, 0x55)),
@@ -1443,7 +1631,7 @@ mod avx2 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
 mod neon {
-    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ4KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4};
+    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4, LowFour};
     use std::arch::aarch64::*;
 
     /// `SDOT` by lane: each 4-byte lane of `a` (one weight row's four quants) dotted with
@@ -1500,16 +1688,18 @@ mod neon {
     /// `prepare_q4_k_quants` and `interleaved_dotq`), over the same interleaved bytes as the
     /// AVX2 kernel. It has no one-row special case, so every width gives the same bits.
     #[inline(always)]
-    pub(super) unsafe fn dot<const NY: usize>(
-        x: &[BlockQ4KR4],
+    pub(super) unsafe fn dot<const NY: usize, B: LowFour>(
+        x: &[B],
         ys: [&[BlockQ8K]; NY],
         sums: [&[[f32; 8]]; NY],
         out: &mut [[f32; 4]; NY],
     ) {
         let mf = vdupq_n_u8(0xf);
         let m3 = vdupq_n_u8(0x30);
+        let m10 = vdupq_n_u8(0x10);
         let mut acc = [vdupq_n_f32(0.0); NY];
-        for (ibl, b) in x.iter().enumerate() {
+        for (ibl, bb) in x.iter().enumerate() {
+            let b = bb.low();
             let d = b.d.map(|v| v.to_f32());
             let d4 = vld1q_f32(d.as_ptr());
             let m4 = vmulq_f32(vld1q_f32(d.as_ptr().add(4)), vdupq_n_f32(-1.0));
@@ -1559,16 +1749,30 @@ mod neon {
                     let bits = [vld1q_u8(q), vld1q_u8(q.add(16)), vld1q_u8(q.add(32)), vld1q_u8(q.add(48))];
                     // prepare_q4_k_quants: weights 0-3, 16-19, 4-7, 20-23, 8-11, 24-27, 12-15,
                     // 28-31 of the group, four rows each.
-                    let qx = [
-                        vreinterpretq_s8_u8(vandq_u8(bits[0], mf)),
-                        vreinterpretq_s8_u8(vandq_u8(bits[1], mf)),
-                        vreinterpretq_s8_u8(vandq_u8(bits[2], mf)),
-                        vreinterpretq_s8_u8(vandq_u8(bits[3], mf)),
-                        vreinterpretq_s8_u8(vshrq_n_u8(bits[0], 4)),
-                        vreinterpretq_s8_u8(vshrq_n_u8(bits[1], 4)),
-                        vreinterpretq_s8_u8(vshrq_n_u8(bits[2], 4)),
-                        vreinterpretq_s8_u8(vshrq_n_u8(bits[3], 4)),
+                    let mut ux = [
+                        vandq_u8(bits[0], mf),
+                        vandq_u8(bits[1], mf),
+                        vandq_u8(bits[2], mf),
+                        vandq_u8(bits[3], mf),
+                        vshrq_n_u8(bits[0], 4),
+                        vshrq_n_u8(bits[1], 4),
+                        vshrq_n_u8(bits[2], 4),
+                        vshrq_n_u8(bits[3], 4),
                     ];
+                    if B::HIGH {
+                        // Each quant's fifth bit as 16: weights 0, 16, 4, 20, 8, 24, 12, 28 take
+                        // bits 0, 4, 2, 6, 1, 5, 3, 7 ([`super::HIGH_BIT`]).
+                        let h = vld1q_u8(bb.high().as_ptr().add(16 * (4 * is + ib)));
+                        ux[0] = vorrq_u8(ux[0], vandq_u8(vshlq_n_u8(h, 4), m10));
+                        ux[1] = vorrq_u8(ux[1], vandq_u8(h, m10));
+                        ux[2] = vorrq_u8(ux[2], vandq_u8(vshlq_n_u8(h, 2), m10));
+                        ux[3] = vorrq_u8(ux[3], vandq_u8(vshrq_n_u8(h, 2), m10));
+                        ux[4] = vorrq_u8(ux[4], vandq_u8(vshlq_n_u8(h, 3), m10));
+                        ux[5] = vorrq_u8(ux[5], vandq_u8(vshrq_n_u8(h, 1), m10));
+                        ux[6] = vorrq_u8(ux[6], vandq_u8(vshlq_n_u8(h, 1), m10));
+                        ux[7] = vorrq_u8(ux[7], vandq_u8(vshrq_n_u8(h, 3), m10));
+                    }
+                    let qx = ux.map(|v| vreinterpretq_s8_u8(v));
                     for iy in 0..NY {
                         let yq = ys[iy][ibl].qs.as_ptr().add(128 * is + 32 * ib);
                         let (y0, y1) = (vld1q_s8(yq), vld1q_s8(yq.add(16)));
@@ -1888,6 +2092,8 @@ pub type RepackedQ2K = Repacked<KindQ2K>;
 pub type RepackedQ3K = Repacked<KindQ3K>;
 /// A processor Q8_0 weight, repacked.
 pub type RepackedQ80 = Repacked<KindQ80>;
+/// A processor Q5_K weight, repacked.
+pub type RepackedQ5K = Repacked<KindQ5K>;
 
 impl<K: Kind> Repacked<K> {
     /// `rows` plain rows of `kb` blocks, repacked.
@@ -1943,9 +2149,9 @@ impl<K: Kind> Repacked<K> {
     }
 }
 
-/// Does this process repack this type? Q6_K, Q2_K, Q3_K and Q8_0 can each be left out alone
+/// Does this process repack this type? Q6_K, Q2_K, Q3_K, Q8_0 and Q5_K can each be left out alone
 /// ([`set_cpu_repack_q6k`], [`set_cpu_repack_q2k`], [`set_cpu_repack_q3k`],
-/// [`set_cpu_repack_q80`]).
+/// [`set_cpu_repack_q80`], [`set_cpu_repack_q5k`]).
 fn repacks(dtype: GgmlDType) -> bool {
     match dtype {
         GgmlDType::Q4K => true,
@@ -1953,12 +2159,13 @@ fn repacks(dtype: GgmlDType) -> bool {
         GgmlDType::Q2K => REPACK_Q2K.load(Ordering::Relaxed),
         GgmlDType::Q3K => REPACK_Q3K.load(Ordering::Relaxed),
         GgmlDType::Q8_0 => REPACK_Q80.load(Ordering::Relaxed),
+        GgmlDType::Q5K => REPACK_Q5K.load(Ordering::Relaxed),
         _ => false,
     }
 }
 
 /// `q` as a product's weight (`QMatMul::from_arc`): repacked where [`cpu_repack`] is on, it
-/// is a 2-D processor Q4_K, Q6_K, Q2_K, Q3_K or Q8_0 weight of whole groups of four rows, and nothing else holds
+/// is a 2-D processor Q4_K, Q5_K, Q6_K, Q2_K, Q3_K or Q8_0 weight of whole groups of four rows, and nothing else holds
 /// it. A tensor shared with a reader of its rows — a tied output head shares the token table —
 /// stays as it is.
 pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<super::QTensor> {
@@ -1997,6 +2204,10 @@ pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<
                     REPACKED_Q3K.fetch_add(1, Ordering::Relaxed);
                     Box::new(RepackedQ3K::new(rows, kb, super::as_t_slice::<BlockQ3K>(&s.bytes())))
                 }
+                super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q5K => {
+                    REPACKED_Q5K.fetch_add(1, Ordering::Relaxed);
+                    Box::new(RepackedQ5K::new(rows, kb, super::as_t_slice::<BlockQ5K>(&s.bytes())))
+                }
                 super::QStorage::Cpu(s) if s.dtype() == GgmlDType::Q8_0 => {
                     REPACKED_Q80.fetch_add(1, Ordering::Relaxed);
                     Box::new(RepackedQ80::new(rows, kb, super::as_t_slice::<BlockQ8_0>(&s.bytes())))
@@ -2028,6 +2239,9 @@ pub(crate) fn joined(parts: &[&dyn QuantizedType]) -> Option<Result<Box<dyn Quan
         return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
     }
     if let Some(r) = all::<KindQ3K>(parts) {
+        return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
+    }
+    if let Some(r) = all::<KindQ5K>(parts) {
         return Some(Repacked::joined(&r).map(|j| Box::new(j) as Box<dyn QuantizedType>));
     }
     if let Some(r) = all::<KindQ80>(parts) {

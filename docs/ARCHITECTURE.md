@@ -70,7 +70,7 @@ swarmllm/
 ├── docs/book/     (mdBook documentation site)
 ├── vendor/        (patched upstream crates, all workspace-`exclude`d; every patch marked `SwarmLLM patch:`)
 │   ├── candle/                (k_quants::matmul tiled + row-blocked + `vec_dot_rows` multi-row AVX2 Q4_K/Q6_K/Q2_K/Q3_K and NEON Q4_K/Q6_K kernels, NEON `vdotq_s32` = one SDOT (`SWARMLLM_QMATMUL_ROWS=per-row` = the per-row loop), bit-identical, exactness-asserted by qmatmul_bench; cudarc dynamic-linking hardcode removed;
-│   │                          quantized/repack.rs — a processor-only Q4_K, Q6_K, Q2_K, Q3_K or Q8_0 weight repacked four rows to a block at load
+│   │                          quantized/repack.rs — a processor-only Q4_K, Q5_K, Q6_K, Q2_K, Q3_K or Q8_0 weight repacked four rows to a block at load
 │   │                          (`QMatMul::from_arc`), AVX2 + NEON kernels, one per width so every width gives the same bits;
 │   │                          `QStorage::data()` and `QTensor::rows_bytes` hand back the file's bytes (#559, `SWARMLLM_CPU_REPACK=0` = the file's layout);
 │   │                          QTensor::gather_rows — read rows out of a quantized tensor
@@ -3309,7 +3309,7 @@ Mac): four weight rows × 1-8 activation rows a pass, the scales applied once pe
 prompts read 1.44-1.63× faster on the processor and a check of 4-8 rows costs 18-32% less; one decoded row is 1-4%
 slower (open, FUTURE_WORK #559). Every width runs the same kernel, so one row and several give the same bits; a
 weight's bytes leave in the file's layout (`QStorage::data()`, `QTensor::rows_bytes`). A/B `SWARMLLM_CPU_REPACK=0`
-(`=q4k` leaves the other kinds plain; `=no-q2k`, `=no-q3k`, `=no-q80` one kind). Q2_K and Q3_K (2026-12-09, ik's `Q2_K_R4` /
+(`=q4k` leaves the other kinds plain; `=no-q2k`, `=no-q3k`, `=no-q80`, `=no-q5k` one kind). Q2_K and Q3_K (2026-12-09, ik's `Q2_K_R4` /
 `Q3_K_R4`): a Q2_K file's prompt reads 1.43-1.47× faster (Qwen3-30B-A3B 49 → 70-72 tok/s at 4 threads), checks of 2-8
 rows cost 17-31% less, decode is level. Q8_0 (2026-12-09, ik's `Q8_0_R8` at four rows): a Q8_0 file's prompt reads
 1.13-1.17× faster (Qwen2.5-1.5B 90-91 → 103-105 tok/s), checks of 2-8 rows cost 16-27% less, decode is level.

@@ -794,7 +794,7 @@ module's own tests are not run by the workspace); red with a one-row special cas
 shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86, and under QEMU `max`
 (`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong;
 the same tests pass on CI's `macos-15-arm64` runner (Apple Silicon, `0cd4022da`).
-`SWARMLLM_CPU_REPACK=no-q2k`, `=no-q3k`, `=no-q80` (or several, comma-separated) leave that kind plain — its A/B.
+`SWARMLLM_CPU_REPACK=no-q2k`, `=no-q3k`, `=no-q80`, `=no-q5k` (or several, comma-separated) leave that kind plain — its A/B.
 Measured (`~/swarmllm-gate/n1209/q3k_ab.sh`: `prefill_bench`, 4 threads, Ryzen 7 5800H, one binary, A all repacked /
 B Q2_K and Q3_K plain = v0.3.335 / C Q3_K plain, order A B C C B A, live node stopped, 0 driver events), Qwen3-30B-A3B
 Q2_K: a 512-token prompt 49.2 (B) → 59.3-59.4 (C) → 70.4-72.4 tok/s (A), 1.43-1.47×; checks of 2 / 4 / 8 rows
@@ -830,6 +830,21 @@ faster, and where is not measured. Replies (`test-split`, greedy, the code and p
 both layouts. Tests: the kinds' three plus the bit-for-bit one, here and in the ARM harness (`~/swarmllm-ref/armtest-q2`,
 QEMU `max`, green); red with a one-row special case or a wrong activation shuffle planted on x86, and under QEMU with an
 `SDOT` lane wrong or a one-row special case (`n1209/q80_faults.out`).
+
+**Q5_K (2026-12-09)**, a sixth `Kind`: a Q5_K_M file's projections (beside its Q6_K ones), and the Q5_K tensors of
+Q3_K_L / Q4_K_S mixes. ik's `block_q5_k_r4` (`ggml-common.h:412`, `repack_q5_k` `iqk_quantize.cpp:7515`,
+`mul_mat_q5_k_r4_q8_k` `iqk_gemm_kquants.cpp:1565`) is Q4_K's interleaved block plus the quants' fifth bits
+(`BlockQ5KR4 { lo: BlockQ4KR4, qh: [u8; 128] }`): `qh[16 ib + 4 r + i]` holds row `r`'s weights `i`, `i+8`, `i+4`,
+`i+12`, `i+16`, `i+24`, `i+20`, `i+28` of group `ib`, so one load and a shift per register give each the bit as 16.
+The Q4_K kernels serve both through a private `LowFour` trait (`HIGH` a const, so Q4_K's code is unchanged); eight
+products of 0..31 by -128..127 stay inside ±31,744, so the 16-bit sum of four `maddubs` still holds (ik sums four, not
+eight). Measured (`n1209/q5k_ab.sh` + `q5k_dec.sh`: `test-split`, one binary, `=no-q5k` vs all, 4 threads, live node
+stopped, 0 driver events), Qwen2.5-1.5B-Instruct Q5_K_M, 168 Q5_K weights repacked: a 951-token prompt 70.4-71.4 →
+158.2-160.1 tok/s (2.2×, order plain rep rep plain rep plain); decode (200 tokens, ABBA×2) 30.09-30.79 → 32.30-34.43 ms
+a step, ~7% slower — the one-row cost FUTURE_WORK #559 keeps open, larger here than Q4_K's 1-4% (the fifth bit is ~10
+more instructions a group at one row). Break-even: a prompt about a third the reply's length. Replies (greedy, the code
+and prose prompts): the same text in both layouts. Tests: the kinds' three, here and in the ARM harness (QEMU `max`,
+green); red with a wrong fifth-bit shift planted on x86 and, under QEMU, on ARM (`n1209/q5k_faults.out`).
 
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 

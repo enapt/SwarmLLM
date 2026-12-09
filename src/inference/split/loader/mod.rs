@@ -1155,13 +1155,13 @@ pub(super) fn load_device(force_cpu: bool) -> Device {
 /// whichever another test left.
 static MAY_REPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// This process's processor Q4_K, Q6_K, Q2_K, Q3_K and Q8_0 weights may be repacked
+/// This process's processor Q4_K, Q5_K, Q6_K, Q2_K, Q3_K and Q8_0 weights may be repacked
 /// four rows at a time (FUTURE_WORK #559: a Q4_K_M file's prompt 1.44-1.63× as
 /// fast, one decoded row 1-4% slower) — from its next load on the processor.
 /// `SWARMLLM_CPU_REPACK=0` is the A/B: the plain layout, as before; `=q4k`
 /// repacks Q4_K weights alone (the A/B of the Q6_K kernel); `=no-q2k`,
-/// `=no-q3k`, `=no-q80` or several, comma-separated, leave that kind plain (its
-/// kernel's A/B).
+/// `=no-q3k`, `=no-q80`, `=no-q5k` or several, comma-separated, leave that kind
+/// plain (its kernel's A/B).
 pub fn repack_processor_weights_here() {
     let kinds = RepackKinds::read(&std::env::var("SWARMLLM_CPU_REPACK").unwrap_or_default());
     MAY_REPACK.store(kinds.any, std::sync::atomic::Ordering::Relaxed);
@@ -1169,11 +1169,12 @@ pub fn repack_processor_weights_here() {
     candle_core::quantized::repack::set_cpu_repack_q2k(kinds.q2k);
     candle_core::quantized::repack::set_cpu_repack_q3k(kinds.q3k);
     candle_core::quantized::repack::set_cpu_repack_q80(kinds.q80);
+    candle_core::quantized::repack::set_cpu_repack_q5k(kinds.q5k);
 }
 
 /// What `SWARMLLM_CPU_REPACK` asks for, read token by token (comma-separated,
 /// spaces ignored): `0` repacks nothing, `q4k` Q4_K alone, `no-q2k` / `no-q3k` /
-/// `no-q80` leave that kind plain; anything else, or nothing, repacks every kind.
+/// `no-q80` / `no-q5k` leave that kind plain; anything else, or nothing, repacks every kind.
 #[derive(Debug, PartialEq, Eq)]
 struct RepackKinds {
     any: bool,
@@ -1181,6 +1182,7 @@ struct RepackKinds {
     q2k: bool,
     q3k: bool,
     q80: bool,
+    q5k: bool,
 }
 
 impl RepackKinds {
@@ -1193,6 +1195,7 @@ impl RepackKinds {
             q2k: !q4k_alone && !said.contains(&"no-q2k"),
             q3k: !q4k_alone && !said.contains(&"no-q3k"),
             q80: !q4k_alone && !said.contains(&"no-q80"),
+            q5k: !q4k_alone && !said.contains(&"no-q5k"),
         }
     }
 }
@@ -1207,7 +1210,7 @@ fn processor_repack(no_card: bool) {
     candle_core::quantized::repack::set_cpu_repack(on);
     if candle_core::quantized::repack::cpu_repack() && !was {
         tracing::info!(
-            "Processor Q4_K, Q6_K, Q2_K, Q3_K and Q8_0 weights are repacked four rows at a time on this machine \
+            "Processor Q4_K, Q5_K, Q6_K, Q2_K, Q3_K and Q8_0 weights are repacked four rows at a time on this machine \
              (SWARMLLM_CPU_REPACK=0 keeps the file's layout)"
         );
     }
@@ -4918,10 +4921,10 @@ mod weight_read_tests {
 #[cfg(test)]
 mod repacked_kernel_tests {
     use candle_core::quantized::k_quants::{
-        matmul, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ6K, BlockQ8_0, GgmlType,
+        matmul, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8_0, GgmlType,
     };
     use candle_core::quantized::repack::{
-        Kind, KindQ2K, KindQ3K, KindQ4K, KindQ6K, KindQ80, Repacked,
+        Kind, KindQ2K, KindQ3K, KindQ4K, KindQ5K, KindQ6K, KindQ80, Repacked,
     };
     use candle_core::quantized::QuantizedType;
 
@@ -4963,7 +4966,7 @@ mod repacked_kernel_tests {
                     let d = half::f16::from_f32(1e-3 * (1.0 + jitter)).to_le_bytes();
                     b[at..at + 2].copy_from_slice(&d);
                 }
-                // SAFETY: BlockQ4K, BlockQ6K, BlockQ2K, BlockQ3K and BlockQ8_0 are repr(C) u8 or i8
+                // SAFETY: BlockQ4K, BlockQ5K, BlockQ6K, BlockQ2K, BlockQ3K and BlockQ8_0 are repr(C) u8 or i8
                 // arrays and f16s with no padding, so every bit pattern of `size` bytes is a valid block.
                 unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) }
             })
@@ -5013,9 +5016,11 @@ mod repacked_kernel_tests {
             same_bits_at_every_width::<KindQ2K>(&weight::<BlockQ2K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ3K>(&weight::<BlockQ3K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ80>(&weight::<BlockQ8_0>(n, k, 11), n, k);
+            same_bits_at_every_width::<KindQ5K>(&weight::<BlockQ5K>(n, k, 11), n, k);
         }
         // BlockQ4K: d at byte 0, dmin at 2; BlockQ6K: d at 208; BlockQ2K: d at 80, dmin at 82;
-        // BlockQ3K: d at 108; BlockQ8_0: d at 0 (its quants every i8, -128 included).
+        // BlockQ3K: d at 108; BlockQ8_0: d at 0 (its quants every i8, -128 included); BlockQ5K:
+        // d at 0, dmin at 2.
         same_bits_at_every_width::<KindQ4K>(&random_blocks::<BlockQ4K>(24 * 4, 12, &[0, 2]), 24, k);
         same_bits_at_every_width::<KindQ6K>(&random_blocks::<BlockQ6K>(24 * 4, 12, &[208]), 24, k);
         same_bits_at_every_width::<KindQ2K>(
@@ -5025,6 +5030,7 @@ mod repacked_kernel_tests {
         );
         same_bits_at_every_width::<KindQ3K>(&random_blocks::<BlockQ3K>(24 * 4, 12, &[108]), 24, k);
         same_bits_at_every_width::<KindQ80>(&random_blocks::<BlockQ8_0>(24 * 32, 12, &[0]), 24, k);
+        same_bits_at_every_width::<KindQ5K>(&random_blocks::<BlockQ5K>(24 * 4, 12, &[0, 2]), 24, k);
     }
 
     /// A Q8_0 product is its scalar arithmetic bit for bit — the integer sums are exact and the
@@ -5130,26 +5136,28 @@ mod repacked_kernel_tests {
     }
 
     #[test]
-    fn a_repacked_q2k_q3k_or_q8_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do() {
+    fn a_repacked_q2k_q3k_q5k_or_q8_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do() {
         gives_back_and_joins::<KindQ2K>(&[80, 82]);
         gives_back_and_joins::<KindQ3K>(&[108]);
         gives_back_and_joins::<KindQ80>(&[0]);
+        gives_back_and_joins::<KindQ5K>(&[0, 2]);
     }
 
     #[test]
     fn the_repack_switch_reads_each_kind_it_names() {
         use super::RepackKinds;
-        let kinds = |any, q6k, q2k, q3k, q80| RepackKinds {
+        let kinds = |any, q6k, q2k, q3k, q80, q5k| RepackKinds {
             any,
             q6k,
             q2k,
             q3k,
             q80,
+            q5k,
         };
         for every in ["", "1", "all"] {
             assert_eq!(
                 RepackKinds::read(every),
-                kinds(true, true, true, true, true),
+                kinds(true, true, true, true, true, true),
                 "{every:?}"
             );
         }
@@ -5158,27 +5166,31 @@ mod repacked_kernel_tests {
         }
         assert_eq!(
             RepackKinds::read("q4k"),
-            kinds(true, false, false, false, false)
+            kinds(true, false, false, false, false, false)
         );
         assert_eq!(
             RepackKinds::read("q4k "),
-            kinds(true, false, false, false, false)
+            kinds(true, false, false, false, false, false)
         );
         assert_eq!(
             RepackKinds::read("no-q2k"),
-            kinds(true, true, false, true, true)
+            kinds(true, true, false, true, true, true)
         );
         assert_eq!(
             RepackKinds::read("no-q3k"),
-            kinds(true, true, true, false, true)
+            kinds(true, true, true, false, true, true)
         );
         assert_eq!(
             RepackKinds::read("no-q80"),
-            kinds(true, true, true, true, false)
+            kinds(true, true, true, true, false, true)
+        );
+        assert_eq!(
+            RepackKinds::read("no-q5k"),
+            kinds(true, true, true, true, true, false)
         );
         assert_eq!(
             RepackKinds::read("no-q2k, no-q3k"),
-            kinds(true, true, false, false, true)
+            kinds(true, true, false, false, true, true)
         );
     }
 
@@ -5189,6 +5201,7 @@ mod repacked_kernel_tests {
         rows_column_major::<KindQ2K>();
         rows_column_major::<KindQ3K>();
         rows_column_major::<KindQ80>();
+        rows_column_major::<KindQ5K>();
     }
 
     /// The Mac download is built for `aarch64-apple-darwin`, whose default target has
