@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "클라우드 제공업체 {count}개 사용 가능",
   "netstatus.also_cloud_other": "클라우드 제공업체 {count}개 사용 가능",
   "netstatus.behind": "오래된 버전 — 네트워크 연결 끊김",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "같은 네트워크의 컴퓨터",
   "netstatus.chip_lan_peer_other": "같은 네트워크의 컴퓨터",
   "netstatus.chip_pool_one": "풀 기기",

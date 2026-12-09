@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} cloudprovider beschikbaar",
   "netstatus.also_cloud_other": "{count} cloudproviders beschikbaar",
   "netstatus.behind": "Verouderd — losgekoppeld van het netwerk",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "computer op je netwerk",
   "netstatus.chip_lan_peer_other": "computers op je netwerk",
   "netstatus.chip_pool_one": "poolapparaat",

@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "Доступен {count} облачный провайдер",
   "netstatus.also_cloud_other": "Доступно облачных провайдеров: {count}",
   "netstatus.behind": "Устаревшая версия — нет связи с сетью",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "компьютер в вашей сети",
   "netstatus.chip_lan_peer_other": "компьютеры в вашей сети",
   "netstatus.chip_pool_one": "устройство пула",

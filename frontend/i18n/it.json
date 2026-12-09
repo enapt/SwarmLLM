@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} provider cloud disponibile",
   "netstatus.also_cloud_other": "{count} provider cloud disponibili",
   "netstatus.behind": "Non aggiornato — scollegato dalla rete",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "computer nella tua rete",
   "netstatus.chip_lan_peer_other": "computer nella tua rete",
   "netstatus.chip_pool_one": "dispositivo del pool",

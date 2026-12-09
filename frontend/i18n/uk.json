@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "Доступний {count} хмарний провайдер",
   "netstatus.also_cloud_other": "Доступно хмарних провайдерів: {count}",
   "netstatus.behind": "Застаріла версія — немає зв'язку з мережею",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "комп'ютер у вашій мережі",
   "netstatus.chip_lan_peer_other": "комп'ютери у вашій мережі",
   "netstatus.chip_pool_one": "пристрій пулу",

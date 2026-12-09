@@ -846,7 +846,7 @@ memory wall by 4 threads and the repacked one is not, so the cost is the one-row
 the one-row cost FUTURE_WORK #559 keeps open, larger here than Q4_K's 1-4%. Break-even: a prompt about 0.45× the
 reply's length. Replies (greedy, the code
 and prose prompts): the same text in both layouts. Tests: the kinds' three, here and in the ARM harness (QEMU `max`,
-green); red with a wrong fifth-bit shift planted on x86 and, under QEMU, on ARM (`n1209/q5k_faults.out`).
+green), and on CI's macos-15 runner (real Apple Silicon, `c3589c5e5`); red with a wrong fifth-bit shift planted on x86 and, under QEMU, on ARM (`n1209/q5k_faults.out`).
 
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 

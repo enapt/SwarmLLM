@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "有 {count} 个云服务商可用",
   "netstatus.also_cloud_other": "有 {count} 个云服务商可用",
   "netstatus.behind": "版本过旧 — 已与网络断开",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "你网络中的电脑",
   "netstatus.chip_lan_peer_other": "你网络中的电脑",
   "netstatus.chip_pool_one": "池设备",

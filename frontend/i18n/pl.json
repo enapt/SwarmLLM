@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "Dostępny {count} dostawca chmury",
   "netstatus.also_cloud_other": "Dostępni dostawcy chmury: {count}",
   "netstatus.behind": "Nieaktualny — odłączony od sieci",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "komputer w twojej sieci",
   "netstatus.chip_lan_peer_other": "komputery w twojej sieci",
   "netstatus.chip_pool_one": "urządzenie puli",

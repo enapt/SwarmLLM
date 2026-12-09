@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "K dispozici {count} cloudový poskytovatel",
   "netstatus.also_cloud_other": "Cloudových poskytovatelů k dispozici: {count}",
   "netstatus.behind": "Zastaralá verze — odpojeno od sítě",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "počítač ve vaší síti",
   "netstatus.chip_lan_peer_other": "počítače ve vaší síti",
   "netstatus.chip_pool_one": "zařízení fondu",

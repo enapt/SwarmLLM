@@ -88,7 +88,6 @@
 .diff-hunk { color: var(--accent); opacity: 0.7; display: block; }
 
 /* ─── Bash Output ─── */
-.cc-bash .cc-bash-output { padding: 6px 8px; background: #0d1117; border-radius: var(--radius); font-size: var(--fs-sm); font-family: var(--font-mono); color: #c9d1d9; max-height: 300px; overflow: auto; white-space: pre-wrap; word-break: break-all; border: 1px solid rgba(255,255,255,0.05); }
 
 /* ─── Permission Prompt (compact inline bar) ─── */
 .cc-permission-prompt { margin: 4px 0; border-radius: var(--radius); overflow: hidden; border: 1px solid rgba(245,158,11,0.3); border-left: 3px solid var(--orange); background: rgba(245,158,11,0.05); }

@@ -2179,6 +2179,7 @@ pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<
                 && s.as_repacked().is_none()
                 && rows > 0
                 && rows.is_multiple_of(4)
+                && k > 0
                 && k.is_multiple_of(s.dtype().block_size())
         }
         _ => false,

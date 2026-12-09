@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} Cloud-Anbieter verfügbar",
   "netstatus.also_cloud_other": "{count} Cloud-Anbieter verfügbar",
   "netstatus.behind": "Veraltet — vom Netzwerk getrennt",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "Computer in Ihrem Netzwerk",
   "netstatus.chip_lan_peer_other": "Computer in Ihrem Netzwerk",
   "netstatus.chip_pool_one": "Pool-Gerät",

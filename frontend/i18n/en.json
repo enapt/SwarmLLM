@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} cloud provider available",
   "netstatus.also_cloud_other": "{count} cloud providers available",
   "netstatus.behind": "Out of date — disconnected from the swarm",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "computer on your network",
   "netstatus.chip_lan_peer_other": "computers on your network",
   "netstatus.chip_pool_one": "pool device",

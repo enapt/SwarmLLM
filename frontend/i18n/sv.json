@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} molnleverantör tillgänglig",
   "netstatus.also_cloud_other": "{count} molnleverantörer tillgängliga",
   "netstatus.behind": "Inaktuell — bortkopplad från nätverket",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "dator i ditt nätverk",
   "netstatus.chip_lan_peer_other": "datorer i ditt nätverk",
   "netstatus.chip_pool_one": "poolenhet",

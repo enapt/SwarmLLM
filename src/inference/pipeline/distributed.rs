@@ -3264,13 +3264,6 @@ pub(super) fn longer_than_the_swarm_serves_text(
     )
 }
 
-/// The message a request fails with when every standby for `segment` has been
-/// tried, carrying the last stated reason.
-///
-/// "Last failure", not "last standby": with no standby at all — which is every
-/// single-peer delegation, by design — the reason carried is the ORIGINAL
-/// segment failure, and calling that a standby's words would be a lie about
-/// which machine said it.
 /// What a failover hands back, and whether it finishes the pipeline.
 ///
 /// Decided in `failover_segment`, where the takeover is installed, because only
@@ -3346,16 +3339,6 @@ struct FailoverInput<'a> {
     original_failure: &'a str,
 }
 
-/// Can a stand-in reproduce what the machine it replaces would have computed?
-///
-/// Only on the prompt pass. There the stand-in is handed the whole prompt and
-/// builds its own KV cache, which is the case standbys were designed for and the
-/// only one every existing failover test exercises. After it, the cache the
-/// failed machine had accumulated is gone and nothing rebuilds it.
-///
-/// The test is the WORK KIND rather than the elapsed reply, because the missing
-/// state is the prompt itself — failing over one token in is measurably worse
-/// than twenty-four tokens in, not better (gotcha #508).
 /// Concatenate a segment's retained inputs, plus the step being taken over,
 /// into ONE forward covering positions `0..=current`.
 ///
@@ -3388,6 +3371,16 @@ fn assemble_replay(history: &[Vec<u8>], current: &[u8]) -> Result<Vec<u8>, Swarm
     tensor_to_bytes(&joined)
 }
 
+/// Can a stand-in reproduce what the machine it replaces would have computed?
+///
+/// Only on the prompt pass. There the stand-in is handed the whole prompt and
+/// builds its own KV cache, which is the case standbys were designed for and the
+/// only one every existing failover test exercises. After it, the cache the
+/// failed machine had accumulated is gone and nothing rebuilds it.
+///
+/// The test is the WORK KIND rather than the elapsed reply, because the missing
+/// state is the prompt itself — failing over one token in is measurably worse
+/// than twenty-four tokens in, not better (gotcha #508).
 pub(super) fn failover_can_restore_state(sequence_num: u32) -> bool {
     matches!(
         super::work_kind_for(sequence_num),
@@ -3426,6 +3419,13 @@ pub(super) fn cannot_resume_message(
     }
 }
 
+/// The message a request fails with when every standby for `segment` has been
+/// tried, carrying the last stated reason.
+///
+/// "Last failure", not "last standby": with no standby at all — which is every
+/// single-peer delegation, by design — the reason carried is the ORIGINAL
+/// segment failure, and calling that a standby's words would be a lie about
+/// which machine said it.
 pub(super) fn exhausted_message(segment: usize, last_failure: Option<&str>) -> String {
     let base = format!("Segment {segment} failed with no standby available");
     match last_failure.map(str::trim).filter(|s| !s.is_empty()) {

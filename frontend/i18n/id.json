@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} penyedia cloud tersedia",
   "netstatus.also_cloud_other": "{count} penyedia cloud tersedia",
   "netstatus.behind": "Usang — terputus dari jaringan",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "komputer di jaringan Anda",
   "netstatus.chip_lan_peer_other": "komputer di jaringan Anda",
   "netstatus.chip_pool_one": "perangkat pool",

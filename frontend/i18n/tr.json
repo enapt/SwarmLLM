@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} bulut sağlayıcı kullanılabilir",
   "netstatus.also_cloud_other": "{count} bulut sağlayıcı kullanılabilir",
   "netstatus.behind": "Güncel değil — ağ bağlantısı kesildi",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "ağınızdaki bilgisayar",
   "netstatus.chip_lan_peer_other": "ağınızdaki bilgisayar",
   "netstatus.chip_pool_one": "havuz cihazı",

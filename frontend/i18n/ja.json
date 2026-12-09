@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "クラウドプロバイダー {count} 件が利用可能",
   "netstatus.also_cloud_other": "クラウドプロバイダー {count} 件が利用可能",
   "netstatus.behind": "古いバージョン — ネットワークから切断",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "同じネットワーク内のコンピューター",
   "netstatus.chip_lan_peer_other": "同じネットワーク内のコンピューター",
   "netstatus.chip_pool_one": "プールのデバイス",

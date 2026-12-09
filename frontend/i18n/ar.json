@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "يتوفر {count} مزود سحابي",
   "netstatus.also_cloud_other": "يتوفر {count} مزودًا سحابيًا",
   "netstatus.behind": "إصدار قديم — مفصول عن الشبكة",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "حاسوب على شبكتك",
   "netstatus.chip_lan_peer_other": "حواسيب على شبكتك",
   "netstatus.chip_pool_one": "جهاز في المجمع",

@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} proveedor en la nube disponible",
   "netstatus.also_cloud_other": "{count} proveedores en la nube disponibles",
   "netstatus.behind": "Desactualizado — desconectado de la red",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "ordenador en tu red",
   "netstatus.chip_lan_peer_other": "ordenadores en tu red",
   "netstatus.chip_pool_one": "dispositivo del grupo",

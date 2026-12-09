@@ -832,7 +832,6 @@
   "netstatus.also_cloud_one": "{count} fournisseur cloud disponible",
   "netstatus.also_cloud_other": "{count} fournisseurs cloud disponibles",
   "netstatus.behind": "Obsolète — déconnecté du réseau",
-  "netstatus.chip_lan": "LAN",
   "netstatus.chip_lan_peer_one": "ordinateur sur votre réseau",
   "netstatus.chip_lan_peer_other": "ordinateurs sur votre réseau",
   "netstatus.chip_pool_one": "appareil du pool",
