@@ -718,7 +718,7 @@
   "map.stats_nodes_plural": "{count}개 컴퓨터",
   "map.stats_region": "{count}개 지역",
   "map.stats_regions": "{count}개 지역",
-  "map.stats_top_demand": "최고 수요: {model} ({rate} req/10m)",
+  "map.stats_top_demand": "최고 수요: {model} ({rate} 요청/10분)",
   "map.tooltip_demand_rate": "{rate} 요청/10분",
   "map.tooltip_models": "{count}개 모델",
   "map.tooltip_models_plural": "{count}개 모델",

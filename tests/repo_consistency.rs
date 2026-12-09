@@ -229,6 +229,92 @@ fn identical_by_nature(english: &str) -> bool {
         .all(|w| KEEP.iter().any(|k| k.eq_ignore_ascii_case(w)))
 }
 
+/// Brand names a non-Latin locale writes in Latin letters too, beside
+/// `identical_by_nature`'s acronyms.
+const BRANDS_KEPT_IN_LATIN: &[&str] = &["Discord"];
+
+/// Whether `locale` is written mostly outside the Latin alphabet (Arabic,
+/// Devanagari, Thai, Cyrillic, CJK): read off its own values, so a new locale is
+/// judged without a list to update.
+fn writes_outside_latin(locale: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let (mut latin, mut other) = (0usize, 0usize);
+    for v in locale.values().filter_map(|v| v.as_str()) {
+        for c in strip_placeholders(v).chars().filter(|c| c.is_alphabetic()) {
+            if c.is_ascii() {
+                latin += 1;
+            } else {
+                other += 1;
+            }
+        }
+    }
+    other > latin
+}
+
+/// A locale written in another alphabet must not show a one-word English label.
+///
+/// `locales_do_not_fall_back_to_english_prose` judges phrases only, because a
+/// one-word label genuinely coincides across Latin-script languages ("Status",
+/// "Computer", "Hardware"). In Thai, Hindi or Japanese it cannot: an English word
+/// there is untranslated, and the 2026-12-09 sweep found 15 such labels by
+/// reading. Acronyms and brands (`identical_by_nature`, `BRANDS_KEPT_IN_LATIN`)
+/// stay as they are.
+#[test]
+fn non_latin_locales_do_not_show_english_words() {
+    let root = repo_root().join("frontend/i18n");
+    let en_raw = std::fs::read_to_string(root.join("en.json")).expect("read en.json");
+    let en: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&en_raw).expect("en.json is a JSON object");
+
+    let mut judged = 0;
+    let mut offenders: Vec<String> = Vec::new();
+    for path in locale_files() {
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let raw = std::fs::read_to_string(&path).expect("read locale");
+        let loc: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&raw).expect("locale is a JSON object");
+        if name == "en" || !writes_outside_latin(&loc) {
+            continue;
+        }
+        judged += 1;
+        for (key, value) in &en {
+            let Some(english) = value.as_str() else {
+                continue;
+            };
+            if key.starts_with('_') || loc.get(key).and_then(|v| v.as_str()) != Some(english) {
+                continue;
+            }
+            let prose = strip_placeholders(english);
+            let brand = |w: &str| {
+                BRANDS_KEPT_IN_LATIN
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(w))
+            };
+            let english_words = prose
+                .split(|c: char| !c.is_alphanumeric() && c != '/')
+                .filter(|w| w.chars().any(char::is_alphabetic))
+                .any(|w| !brand(w) && !identical_by_nature(w));
+            if english_words {
+                offenders.push(format!("  {name}: {key} = {english:?}"));
+            }
+        }
+    }
+
+    // ar, hi, ja, ko, ru, th, uk, zh — a scan that judged none proves nothing.
+    assert!(
+        judged >= 8,
+        "only {judged} locales read as written outside the Latin alphabet"
+    );
+    assert!(
+        offenders.is_empty(),
+        "{} labels are still in English in a locale written in another alphabet.\n\
+         Translate them in `frontend/i18n/<lang>.json` — see `.claude/rules/i18n.md`. \
+         An acronym or brand every locale keeps goes in `identical_by_nature` or \
+         `BRANDS_KEPT_IN_LATIN`:\n{}",
+        offenders.len(),
+        offenders.join("\n")
+    );
+}
+
 /// A locale must carry its own words, not English ones.
 ///
 /// Key parity — which `every_locale_has_the_same_key_set` already checks — says

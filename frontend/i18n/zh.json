@@ -719,7 +719,7 @@
   "map.stats_region": "{count} 个区域",
   "map.stats_regions": "{count} 个区域",
   "map.stats_top_demand": "最高需求：{model}（{rate} 请求/10分钟）",
-  "map.tooltip_demand_rate": "{rate} 请求/10m",
+  "map.tooltip_demand_rate": "{rate} 请求/10分钟",
   "map.tooltip_models": "{count} 个模型",
   "map.tooltip_models_plural": "{count} 个模型",
   "map.tooltip_more": "+{count} 更多",
