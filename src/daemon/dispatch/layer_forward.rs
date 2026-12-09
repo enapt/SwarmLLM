@@ -1316,6 +1316,22 @@ pub(super) async fn refuse_forward(
     send_error_result(&network_tx, &reply_to, to.request_id, to.answering, &reason).await;
 }
 
+/// What a peer is told when it asked us for layers whose shards we do not have.
+///
+/// **Shared with `pipeline::remote_error_means_missing_shard`, which must
+/// recognise it.** The sanitiser below deliberately replaces every
+/// shard-related error with this one string before it crosses the wire, so the
+/// coordinator never sees the wordings the detector was originally written
+/// against ("is in a missing region", "Shard not found"). Two functions in two
+/// files had to agree on a phrase and one of them was rewriting it — so a peer
+/// that told us plainly it did not have the shards kept its stale claim, was
+/// re-selected, and refused again.
+///
+/// Measured on the live swarm 2026-08-26: one peer was segment 1 of ELEVEN
+/// consecutive failed pipelines in half an hour, refusing each in ~7 ms, with
+/// its trust score still at the untouched default.
+pub(crate) const PEER_FACING_MISSING_SHARDS: &str = "Required shards not available";
+
 /// What a peer is allowed to be told about a failure here.
 ///
 /// Two jobs, and only one of them is truncation: replace anything that would
@@ -1346,22 +1362,6 @@ pub(super) async fn refuse_forward(
 /// gRPC bounds a status message only by its whole trailing-metadata limit
 /// (grpc-java's `GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE`, 8 KiB, status details
 /// counted in it), never a per-message cap sized to a guess at the longest.
-/// What a peer is told when it asked us for layers whose shards we do not have.
-///
-/// **Shared with `pipeline::remote_error_means_missing_shard`, which must
-/// recognise it.** The sanitiser below deliberately replaces every
-/// shard-related error with this one string before it crosses the wire, so the
-/// coordinator never sees the wordings the detector was originally written
-/// against ("is in a missing region", "Shard not found"). Two functions in two
-/// files had to agree on a phrase and one of them was rewriting it — so a peer
-/// that told us plainly it did not have the shards kept its stale claim, was
-/// re-selected, and refused again.
-///
-/// Measured on the live swarm 2026-08-26: one peer was segment 1 of ELEVEN
-/// consecutive failed pipelines in half an hour, refusing each in ~7 ms, with
-/// its trust score still at the untouched default.
-pub(crate) const PEER_FACING_MISSING_SHARDS: &str = "Required shards not available";
-
 pub(crate) fn sanitize_peer_facing_error(error: &str) -> String {
     if error.contains("layer range") || error.contains("layer_start") {
         return "Layer configuration error".to_string();

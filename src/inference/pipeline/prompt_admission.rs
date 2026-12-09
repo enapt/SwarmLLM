@@ -316,7 +316,8 @@ impl PeerRefusal {
 }
 
 /// The most of a peer's refusal kept: an honest one is the itemised memory
-/// refusal, under `sanitize_peer_facing_error`'s 512 characters.
+/// refusal, under `sanitize_peer_facing_error`'s 1,024 characters (a card's
+/// out-of-memory report with what the card held is the longest).
 const PEER_WORDS_BYTES: usize = 1024;
 
 /// A peer's refusal as this node repeats it — to its log and to the caller.
