@@ -2616,6 +2616,12 @@ fn delta_rule_cpu_reading(
             .for_each(|(bh, (s, o))| head(bh, s, o));
         s
     } else {
+        if state.dims() != [b, nv, vd, kd] {
+            candle_core::bail!(
+                "the delta rule's state is {:?}, not [{b}, {nv}, {vd}, {kd}]",
+                state.dims()
+            );
+        }
         let state = state.contiguous()?;
         let (guard, layout) = state.storage_and_layout();
         let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)) = &*guard else {
@@ -7365,9 +7371,11 @@ mod tests {
             );
             let g = (n(&[b, seq, nv]).abs().unwrap() * -0.3).unwrap();
             let beta = candle_nn::ops::sigmoid(&n(&[b, seq, nv])).unwrap();
-            // The state as a view into a wider buffer, read where it lies.
-            let wide = n(&[b, nv, vd, kd + 3]);
-            let state = wide.narrow(3, 1, kd).unwrap();
+            // The state as a view part-way into a buffer, read where it lies
+            // (a contiguous view: `contiguous()` would copy any other).
+            let wide = n(&[b + 1, nv, vd, kd]);
+            let state = wide.narrow(0, 1, b).unwrap();
+            assert!(state.is_contiguous() && state.layout().start_offset() > 0);
             let before = bits(&state);
             let scale = 1.0 / (kd as f32).sqrt();
             let run = |copy_first| {
