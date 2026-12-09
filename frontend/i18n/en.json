@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "remote computers",
   "netstatus.connecting": "Connecting…",
   "netstatus.detail_behind": "Other computers disconnect a computer two or more releases behind, and this one runs {running} while {newest} is out. Update it to rejoin the swarm (Apply & Restart on the update notice). Models held whole here still run.",
+  "netstatus.detail_behind_unconfirmed": "Other computers disconnect a computer two or more releases behind: the ones this computer reached run {newest}, and it runs {running}. Its own update check is off or cannot reach GitHub, so no update notice appears. Turn on Software updates in Settings, or download {newest} from SwarmLLM's releases on GitHub and install it. Models held whole here still run.",
   "netstatus.detail_connecting": "Looking for other computers — usually 10–30 s on first start.",
   "netstatus.detail_global_hosting": "You are part of the public swarm and helping host models.",
   "netstatus.detail_global_remote": "Routing inference through computers on the public swarm.",

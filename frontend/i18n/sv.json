@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "fjärrdatorer",
   "netstatus.connecting": "Ansluter…",
   "netstatus.detail_behind": "Andra datorer kopplar bort en dator som ligger två eller fler versioner efter, och den här kör {running} medan {newest} har kommit. Uppdatera den för att komma tillbaka till nätverket (Tillämpa och starta om i uppdateringsmeddelandet). Modeller som finns hela här körs fortfarande.",
+  "netstatus.detail_behind_unconfirmed": "Andra datorer kopplar bort en dator som ligger två eller fler versioner efter: de som den här datorn nådde kör {newest}, och den kör {running}. Dess egen uppdateringskontroll är avstängd eller når inte GitHub, så inget uppdateringsmeddelande visas. Slå på Programuppdateringar i Inställningar, eller ladda ner {newest} från SwarmLLM:s versioner på GitHub och installera den. Modeller som finns hela här körs fortfarande.",
   "netstatus.detail_connecting": "Söker efter datorer — vanligtvis 10–30 s vid första starten.",
   "netstatus.detail_global_hosting": "Du är en del av det publika nätverket och hjälper till att lagra modeller.",
   "netstatus.detail_global_remote": "Inferensen går via datorer i det publika nätverket.",

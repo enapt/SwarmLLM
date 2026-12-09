@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "远程电脑",
   "netstatus.connecting": "连接中…",
   "netstatus.detail_behind": "其他电脑会断开与落后两个或更多版本的电脑的连接，而本机运行的是 {running}，{newest} 已经发布。更新后即可重新加入网络（在更新通知中点“应用并重启”）。在这里完整持有的模型仍可运行。",
+  "netstatus.detail_behind_unconfirmed": "其他电脑会断开与落后两个或更多版本的电脑的连接：本机连到的电脑运行的是 {newest}，而本机运行的是 {running}。本机自己的更新检查已关闭或无法连接 GitHub，所以不会出现更新通知。请在“设置”中打开“软件更新”，或从 GitHub 上的 SwarmLLM 发布页面下载 {newest} 并安装。在这里完整持有的模型仍可运行。",
   "netstatus.detail_connecting": "正在查找电脑，首次启动通常需要 10–30 秒。",
   "netstatus.detail_global_hosting": "你已加入公共网络，并在帮助托管模型。",
   "netstatus.detail_global_remote": "推理通过公共网络中的电脑进行。",

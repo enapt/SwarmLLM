@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "máy tính từ xa",
   "netstatus.connecting": "Đang kết nối…",
   "netstatus.detail_behind": "Các máy tính khác ngắt kết nối với máy tính chậm từ hai phiên bản trở lên, và máy này chạy {running} trong khi {newest} đã ra mắt. Hãy cập nhật để quay lại mạng (Áp dụng & Khởi động lại trong thông báo cập nhật). Các mô hình được giữ trọn vẹn ở đây vẫn chạy.",
+  "netstatus.detail_behind_unconfirmed": "Các máy tính khác ngắt kết nối với máy tính chậm từ hai phiên bản trở lên: những máy mà máy này kết nối tới đang chạy {newest}, còn máy này chạy {running}. Tính năng kiểm tra cập nhật của máy này đang tắt hoặc không kết nối được GitHub, nên không có thông báo cập nhật nào. Hãy bật Cập nhật phần mềm trong Cài đặt, hoặc tải {newest} từ trang phát hành của SwarmLLM trên GitHub và cài đặt. Các mô hình được giữ trọn vẹn ở đây vẫn chạy.",
   "netstatus.detail_connecting": "Đang tìm các máy tính — thường mất 10–30 giây trong lần khởi động đầu.",
   "netstatus.detail_global_hosting": "Bạn đang tham gia mạng công cộng và giúp lưu trữ mô hình.",
   "netstatus.detail_global_remote": "Suy luận đi qua các máy tính trên mạng công cộng.",

@@ -230,6 +230,18 @@ fn describe_swarm_use(swarm_use: Option<&serde_json::Value>) -> Option<String> {
     let u = swarm_use?.as_object()?;
     let text = |k: &str| u.get(k).and_then(|v| v.as_str()).unwrap_or("?");
     let count = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    // Behind by the computers' word, this node's own check unable to vouch
+    // (`SharedState::release_peers_run_unconfirmed`) — the dashboard's
+    // "Out of date" panel says the same.
+    if let Some(newest) = u.get("unconfirmed_newest").and_then(|v| v.as_str()) {
+        return Some(format!(
+            "off — computers on newer releases disconnect one two or more releases behind; \
+             the ones this computer reached run {newest} and it runs {}. Its own update check \
+             is off or cannot reach GitHub: set updates.mode = \"install\", or install {newest} \
+             by hand from SwarmLLM's releases on GitHub; models held whole here still run.",
+            text("running"),
+        ));
+    }
     match u.get("verdict").and_then(|v| v.as_str())? {
         "too_few_parts" => Some(format!(
             "off — other computers run requests only for one that shares at least {} model \
@@ -543,7 +555,20 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("swarmllm update"), "{line}");
-        let fine = serde_json::json!({"verdict": "allowed"});
+        // Behind by the peers' word, its own check off: says so whatever the
+        // verdict, and names the setting rather than an update notice.
+        let unconfirmed = serde_json::json!({
+            "verdict": "allowed", "parts_held": 40, "parts_needed": 2,
+            "running": "0.3.333-alpha", "newest": "0.3.333-alpha",
+            "unconfirmed_newest": "0.3.335-alpha", "auto_manage": true
+        });
+        let line = describe_swarm_use(Some(&unconfirmed)).unwrap();
+        assert!(
+            line.contains("0.3.333-alpha") && line.contains("0.3.335-alpha"),
+            "{line}"
+        );
+        assert!(line.contains("updates.mode"), "{line}");
+        let fine = serde_json::json!({"verdict": "allowed", "unconfirmed_newest": null});
         assert_eq!(describe_swarm_use(Some(&fine)), None);
         assert_eq!(describe_swarm_use(None), None);
     }

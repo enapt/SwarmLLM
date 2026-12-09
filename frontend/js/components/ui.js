@@ -345,6 +345,14 @@
         stateKey = 'behind';
         stateName = I18n.t('netstatus.behind');
         stateDetail = I18n.t('netstatus.detail_behind', { running: swarmUse.running, newest: swarmUse.newest });
+      } else if (swarmUse && swarmUse.unconfirmed_newest) {
+        // The same state, learned from the computers it reached because its
+        // own update check does not run or fails
+        // (`SharedState::release_peers_run_unconfirmed`): there is no update
+        // notice to point at, so the advice names Settings and a manual install.
+        stateKey = 'behind';
+        stateName = I18n.t('netstatus.behind');
+        stateDetail = I18n.t('netstatus.detail_behind_unconfirmed', { running: swarmUse.running, newest: swarmUse.unconfirmed_newest });
       } else if (peers > 0 && swarmUse && swarmUse.verdict && swarmUse.verdict !== 'allowed') {
         // Connected, but other computers will not run this node's chats
         // (`daemon::state::swarm_use`): it can look at the swarm, not use it.

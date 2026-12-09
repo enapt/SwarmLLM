@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "リモートのコンピューター",
   "netstatus.connecting": "接続中…",
   "netstatus.detail_behind": "他のコンピューターは、2 リリース以上遅れたコンピューターとの接続を切ります。このコンピューターは {running} で、すでに {newest} が出ています。ネットワークに戻るには更新してください（更新のお知らせの「適用して再起動」）。ここに丸ごとあるモデルは引き続き動きます。",
+  "netstatus.detail_behind_unconfirmed": "他のコンピューターは、2 リリース以上遅れたコンピューターとの接続を切ります。このコンピューターがつながった相手は {newest} で、このコンピューターは {running} です。自身の更新チェックがオフか GitHub に届かないため、更新のお知らせは表示されません。「設定」で「ソフトウェアの更新」をオンにするか、GitHub の SwarmLLM リリースから {newest} をダウンロードしてインストールしてください。ここに丸ごとあるモデルは引き続き動きます。",
   "netstatus.detail_connecting": "コンピューターを探しています — 初回起動では通常 10〜30 秒かかります。",
   "netstatus.detail_global_hosting": "公開ネットワークに参加し、モデルのホストに貢献しています。",
   "netstatus.detail_global_remote": "推論は公開ネットワークのコンピューターを経由して実行されます。",

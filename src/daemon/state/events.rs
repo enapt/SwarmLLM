@@ -25,7 +25,8 @@ pub struct EventBus {
     /// instead of exempting it on loopback.
     pub ws_tickets: DashMap<String, Instant>,
     /// Peers advertising a newer version than ours (`update::PeerVersionWatch`).
-    /// Written by the capability-gossip handler through [`Self::note_peer_version`].
+    /// Written by the capability-gossip handler and by Identify (a computer
+    /// every peer cuts off hears only the latter) through [`Self::note_peer_version`].
     pub peer_versions: parking_lot::Mutex<crate::update::PeerVersionWatch>,
     /// Wakes the update checker to bring its next GitHub check forward. A
     /// `Notify`, not a broadcast channel: there is one listener and the

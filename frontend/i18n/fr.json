@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "ordinateurs distants",
   "netstatus.connecting": "Connexion…",
   "netstatus.detail_behind": "Les autres ordinateurs se déconnectent d'un ordinateur ayant deux versions de retard ou plus, et celui-ci utilise {running} alors que {newest} est sortie. Mettez-le à jour pour rejoindre le réseau (Appliquer et redémarrer dans l'avis de mise à jour). Les modèles détenus en entier ici fonctionnent toujours.",
+  "netstatus.detail_behind_unconfirmed": "Les autres ordinateurs se déconnectent d'un ordinateur ayant deux versions de retard ou plus : ceux que celui-ci a joints utilisent {newest}, et lui utilise {running}. Sa propre vérification des mises à jour est désactivée ou n'atteint pas GitHub, donc aucun avis de mise à jour n'apparaît. Activez Mises à jour du logiciel dans Paramètres, ou téléchargez {newest} depuis les versions de SwarmLLM sur GitHub et installez-la. Les modèles détenus en entier ici fonctionnent toujours.",
   "netstatus.detail_connecting": "Recherche d'ordinateurs — généralement 10 à 30 s au premier démarrage.",
   "netstatus.detail_global_hosting": "Vous faites partie du réseau public et aidez à héberger des modèles.",
   "netstatus.detail_global_remote": "L'inférence passe par des ordinateurs du réseau public.",

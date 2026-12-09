@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "komputer jarak jauh",
   "netstatus.connecting": "Menghubungkan…",
   "netstatus.detail_behind": "Komputer lain memutus koneksi dengan komputer yang tertinggal dua rilis atau lebih, dan komputer ini menjalankan {running} padahal {newest} sudah keluar. Perbarui agar bisa kembali ke jaringan (Terapkan & Mulai Ulang di pemberitahuan pembaruan). Model yang disimpan utuh di sini tetap berjalan.",
+  "netstatus.detail_behind_unconfirmed": "Komputer lain memutus koneksi dengan komputer yang tertinggal dua rilis atau lebih: komputer yang dijangkau komputer ini menjalankan {newest}, sedangkan komputer ini menjalankan {running}. Pemeriksaan pembaruannya sendiri mati atau tidak bisa menjangkau GitHub, jadi tidak muncul pemberitahuan pembaruan. Nyalakan Pembaruan perangkat lunak di Pengaturan, atau unduh {newest} dari rilis SwarmLLM di GitHub lalu pasang. Model yang disimpan utuh di sini tetap berjalan.",
   "netstatus.detail_connecting": "Mencari komputer — biasanya 10–30 dtk saat pertama kali dijalankan.",
   "netstatus.detail_global_hosting": "Anda bagian dari jaringan publik dan ikut menyimpan model.",
   "netstatus.detail_global_remote": "Inferensi berjalan melalui komputer di jaringan publik.",

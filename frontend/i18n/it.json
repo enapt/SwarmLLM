@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "computer remoti",
   "netstatus.connecting": "Connessione…",
   "netstatus.detail_behind": "Gli altri computer si scollegano da un computer indietro di due o più versioni, e questo usa la {running} mentre è uscita la {newest}. Aggiornalo per tornare nella rete (Applica e riavvia nell'avviso di aggiornamento). I modelli tenuti per intero qui continuano a funzionare.",
+  "netstatus.detail_behind_unconfirmed": "Gli altri computer si scollegano da un computer indietro di due o più versioni: quelli raggiunti da questo usano la {newest}, e lui usa la {running}. Il suo controllo degli aggiornamenti è spento o non raggiunge GitHub, quindi non compare nessun avviso di aggiornamento. Attiva Aggiornamenti del software in Impostazioni, oppure scarica la {newest} dalle versioni di SwarmLLM su GitHub e installala. I modelli tenuti per intero qui continuano a funzionare.",
   "netstatus.detail_connecting": "Ricerca di computer — di solito 10–30 s al primo avvio.",
   "netstatus.detail_global_hosting": "Fai parte della rete pubblica e contribuisci a ospitare i modelli.",
   "netstatus.detail_global_remote": "L'inferenza passa per i computer della rete pubblica.",

@@ -186,6 +186,21 @@ impl NetworkManager {
         }
         let _ = self.swarm.disconnect_peer_id(peer_id);
         self.swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+        // What it said of itself while it was still connected — whether it
+        // installs updates, and its system — so a computer that STAYS behind
+        // can be told from one an update has not reached yet. `f56aa4ca` was
+        // cut off 44 times overnight (2026-12-07) and the log said nothing
+        // that could tell why. `None` when it was never connected here on a
+        // build that says (`NodeCapability::updates_itself`, `os`).
+        let (updates_itself, os) = self
+            .shared_state
+            .peer_registry
+            .get(node_id)
+            .and_then(|entry| {
+                let cap = entry.capability.as_ref()?;
+                Some((cap.updates_itself, cap.os.clone()))
+            })
+            .unwrap_or((None, None));
         // INFO for a block — at most once per peer per `CUT_OFF_FOR` — the one
         // line that says the rule acted. Past the cap a computer is only
         // disconnected and may come straight back, so that is DEBUG, or a
@@ -196,6 +211,8 @@ impl NetworkManager {
                 node = %node_id,
                 running = %running,
                 newest = %newest,
+                updates_itself = ?updates_itself,
+                os = os.as_deref().unwrap_or("unknown"),
                 again_in_min = cut_off_for.as_secs() / 60,
                 "Disconnected a computer two or more releases behind the newest — it may \
                  connect again after a while, and stays once it has updated"
@@ -430,6 +447,14 @@ impl NetworkManager {
                 return;
             }
             self.shared_state.note_peers_own_version(&node_id, running);
+            // And to the watch of newer releases: a computer every peer cuts
+            // off hears none of their capability gossip, only each one's
+            // Identify before it goes — the one place it can learn it is
+            // behind when its own update check does not run
+            // (`release_peers_run_unconfirmed`).
+            self.shared_state
+                .events
+                .note_peer_version(&node_id, running);
         }
 
         // Establish encryption session from the peer's Ed25519 public key

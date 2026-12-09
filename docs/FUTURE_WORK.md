@@ -41,7 +41,7 @@ repack skips), then the ring's build; (2) **#562's residual** — the plan count
 the tail, so a restart's first split request is answered on its first attempt; (3) **#563 + #561 → #560 phase 3** —
 placement priced by the speeds the hops REPORT, re-read once the fleet runs v0.3.335 (its processors now state what
 they write); (4) **#540 → regional chains**, using Europe's card while it is online; (5) #428 waits for a ≥ 16 GB card.
-Field checks first in any session: #557 when the Intel Mac returns, #538 on an AppImage's next self-update.
+Field checks first in any session: #557 when the Intel Mac returns.
 
 **2026-12-06: the swarm's processors get a model class they can serve fast together (#558, new P1).** The live
 peer table that day held two cards (this laptop's 8 GB, Australia's 12 GB, ~130 ms apart) and six processor-only
@@ -79,7 +79,7 @@ order the work goes in now.
    (measured 12-02); it waits for a card that holds gpt-oss whole (a peer's, ≥ 16 GB).
 4. Every night, a speed lever that does not depend on the model (**#367**, the head's launch count; #547 closed
    2026-12-04), checked on processor computers and the Mac too.
-5. Placement and packaging: **#537** (the residual: a model asked for a little), **#538** (a Linux AppImage), **#557**
+5. Placement and packaging: **#537** (the residual: a model asked for a little), #538 (a Linux AppImage, closed 2026-12-08), **#557**
    (the Intel Mac build, SHIPPED in v0.3.334 — its field check waits for the swarm's Intel Mac to come back online).
 
 **2026-11-27: a split that flows is DELAY-bound on prose, pace-bound on code** (design memo, arithmetic on t509rd's
@@ -9623,115 +9623,6 @@ and OpenJDK removed its macOS x64 Actions build ([JDK-8377375](https://bugs.open
 we take: build natively while the runner exists; when it goes, cross-compile on the Apple Silicon runner
 (`--target x86_64-apple-darwin`) with no native test, or end the build — a decision for fall 2027, not now.
 
-#### #538 — Linux has no download-and-double-click file: ship an AppImage that updates itself
-`P3` · packaging · **SHIPPED in v0.3.333 (2026-12-06); one field check left — the first self-update** — 2026-12-02 (asked for on Discord) · history: the Windows launcher (`src/bin/launcher.rs`), the asset matrix (`update::asset_name_for`)
-
-**BUILT 2026-12-06.** `update::InstallTarget` is the one answer every update path reads (the swap, the asset, the
-staging file, the restart, the dashboard's Apply button): `$APPIMAGE` where `APPIMAGE` and `APPDIR` are both set and
-the program runs inside `APPDIR`, else the program file. `asset_name_for` takes `Packaging` as a required argument.
-`packaging/appimage/build.sh` builds `swarmllm-linux-x86_64.AppImage` and `swarmllm-linux-x86_64-cuda.AppImage` in the
-two Linux release cells (`matrix.appimage`), signed through `release_signed_assets.txt`. Tests:
-`an_appimage_updates_the_image_file_not_the_program_on_its_mount`,
-`a_program_outside_the_appimages_mount_updates_its_own_file` (red without the `APPDIR` check),
-`an_appimage_mounted_under_a_linked_temp_folder_still_updates_the_image` (red without resolving `APPDIR`),
-`an_appimage_install_replaces_the_image_and_restarts_into_it` (the image replaced, the program on the "mount" kept,
-the restart handed the image), the release-matrix cross-check reading `matrix.appimage`. A dev build packaged by the
-script and started through the runtime logs `Running from an AppImage … image=<the .AppImage>`. Measured on v0.3.332's
-published binaries: any computer 27.7 MB, NVIDIA 747 MB (the CUDA image builds in 25 s); both start through FUSE and
-`--appimage-extract-and-run`; a running node maps libssl, libcrypto and libgomp from the mount, libcuda and libstdc++
-from the host; with OpenSSL's built-in certificate folder hidden (Fedora's case) HTTPS still reached GitHub, and
-failed with `/etc/ssl` hidden too (evidence: `docs/invariants/network.md` § "`update::InstallTarget`"). Found on the
-way: the restart's exec handed the new image the runtime's keepalive pipe, so the OLD mount (and the replaced image's
-disk) outlived every update — an AppImage re-exec'ing itself left 2 mounts; now every descriptor but stdio closes at
-the exec (`update_restart::close_inherited_at_exec`, 1 mount).
-**Where the build left the design below, and why**: (a) no linuxdeploy — its excludelist (pkg2appimage's) lists
-libstdc++ and libgcc_s as the base system and does NOT list `libcuda.so.1`, so it would have bundled the host driver;
-the script bundles by name only what a glibc-2.35 distribution may lack (OpenSSL 3, libgomp) and sets RUNPATH with a
-pinned patchelf; libstdc++ stays the host's. (b) No permanent gate step (user, 2026-10-14: the gate never grows a
-per-fix step) — the two checks below are run once, by hand. (c) `Terminal=true` applies only where the AppImage is
-integrated into the menu (AppImageLauncher, Gear Lever); a double-click in a file manager starts it with no window —
-the dashboard opens in the browser and stops it.
-**(1) DONE at v0.3.333**: its draft's CUDA AppImage started as a node — the log names the `.AppImage`, one mount, a
-reply on the card — and the dashboard's Stop left no mount or helper behind (unmounted 11 s later on its own); the
-README and the book's installation page list both files (`7dab74a48`). **Left**: (2) the release after: an AppImage of N updates itself to N+1 — the log names `$APPIMAGE` as the file
-replaced, its hash is N+1's, and `/proc/mounts` shows ONE `.mount_swarml`.
-**(3) DONE 2026-12-06, shipped in v0.3.333, every build**: a second double-click while the node ran started a second node that
-stopped at the database lock where nobody saw it. Now a start whose database is held asks the node on its port
-(`cli::node_running_on`: `/health` names this folder, links resolved, and proves the key kept there —
-`choose_access`'s proof) and, where it is this folder's node, opens that node's dashboard and exits 0
-(`run::second_start`, `daemon::open_the_running_nodes_dashboard`, the page a first launch shows). Browser off: exit 1,
-the message names the dashboard. A start an update made, or one where nothing answers: the error stands. The lock's
-message says "SwarmLLM is already running with the data folder …" and keeps redb's "Cannot acquire lock", which
-harnesses grep for a second daemon (gotchas #497, #1005; the opened-instead line is a warning carrying it). Tests
-`a_second_start_recognises_only_its_own_folders_node`, `a_folder_another_node_holds_is_named_as_already_running`, both
-red with their check off. Two daemons on one folder (an `xdg-open` that records): second start exit 0 and `/admin`
-opened by it; browser off exit 1; `SWARMLLM_RESTARTED_BY_UPDATE=1` exit 1, nothing opened; a port where nothing
-answers exit 1. Prior art: Syncthing (`cmd/syncthing/main.go`, `syncthingMain`): when its lock file is held it logs
-"Seems to already be running, launching GUI instead (use --no-browser to prevent)", checks the GUI answers
-(`browserCmd{Verify: true}`), opens it and exits 0; with the browser off it exits with an error. Taken whole, plus the
-key proof, and never on a start an update made (a predecessor that outlived its wait must not turn the update into a
-quiet exit). **Security review 2026-12-06** (no exploitable path; two Low): only a folder redb reports HELD reaches the
-second start (`storage::db::OpenFailure`, by the error's kind — a corrupt or unreadable database keeps its error), and
-a folder with no key file proves no node (`is_the_node_of`); tests `a_database_that_cannot_be_read_is_not_a_second_launch`
-and the keyless case of `a_second_start_recognises_only_its_own_folders_node`. The other finding, pre-existing, is #556 (closed the same day).
-
-**What Linux gets today**: a bare binary (CPU 72 MB, baseline 71 MB, CUDA **1.24 GB**, each with a `.tar.gz`; CUDA
-747 MB), a `.deb`, an `.rpm` (CPU only, 18-19 MB) and an AUR `PKGBUILD`. Every one needs a terminal or a package
-manager. The binary needs glibc ≥ 2.35, OpenSSL 3 (`libssl.so.3`), `libstdc++`, `libgomp` and, for CUDA, the
-driver's `libcuda.so.1` (`readelf -d`, v0.3.324). An AppImage is one file that runs on most distributions without
-installing: mark it executable, double-click it. Its honest gain here is that one step for a non-technical user on
-Fedora, Arch, Mint or openSUSE. It also removes the OpenSSL-3 requirement. It does not lower the glibc floor.
-
-**Design (decided):**
-1. **Two files, not one.** Bundling both builds would make every processor-only user download the 747 MB CUDA build.
-   Ship `swarmllm-linux-x86_64.AppImage` (any computer, ~30 MB) and `swarmllm-linux-x86_64-cuda.AppImage` (NVIDIA).
-   The README names them "any computer" and "NVIDIA graphics card". Pre-2013 processors keep the `-baseline` bare
-   binary.
-2. **Inside**: `usr/bin/swarmllm`, `AppRun` → it (a bare `swarmllm` is `run`, which opens the dashboard),
-   `swarmllm.desktop` with **`Terminal=true`**, so the window is the on/off switch (close it, the node stops; a
-   non-technical owner has no other visible state), and a 256 px icon. Bundle `libssl.so.3`, `libcrypto.so.3`,
-   `libgomp`, `libstdc++` with `linuxdeploy`, whose excludelist keeps out glibc. Never bundle `libcuda.so.1`: it is
-   the host driver's.
-3. **The self-update replaces the AppImage, not the binary inside it.** Today `update.rs` derives the target from
-   `current_exe_path()`. Inside an AppImage that is `$APPDIR/usr/bin/swarmllm`, on a read-only FUSE mount, so the
-   swap would fail every check. Changes:
-   - When `APPIMAGE` is set **and** `current_exe_path()` lies under `APPDIR`, the file swapped is `$APPIMAGE` (same
-     atomic write-beside-and-rename, `swap_binary_into_place`).
-   - The asset is that build's `.AppImage`. `asset_name_for` takes the packaging as a REQUIRED argument, so no path
-     can forget it.
-   - `update_restart::exec_into` execs `$APPIMAGE`, giving a fresh mount of the new image. Never exec the mounted
-     path: it is the OLD image.
-   - Both env vars are required, because `APPIMAGE` is inherited. A bare binary started from a terminal that is
-     itself an AppImage would otherwise overwrite THAT program's file.
-   - Workers keep spawning `current_exe_path()`: the mount lives as long as the node, and it is the version
-     running.
-4. **Release**: the Linux and CUDA jobs build the AppImage after the bare binary, with `linuxdeploy` and
-   `appimagetool` at pinned versions. The static type2 runtime means no `libfuse2` is needed on the host; Ubuntu 22.04+
-   no longer installs it, which is the classic "AppImages require FUSE" failure. Each file gets a `.sha256`;
-   `sign_release.sh` signs it. Counts move together: draft 27 → 31 files, minisigs 8 → 10 (`watch_release.sh`,
-   `deploy.sh`, `release_gate.md`, the "8 vs 10" note). Add rows to `asset_names_match_the_published_release_matrix`
-   and `every_published_build_asks_for_its_own_asset`.
-5. **Gate**: `release.sh` also downloads the CUDA AppImage and starts it as a node (FUSE path) for smoke and one
-   reply. The first release AFTER the one that ships it proves the update path: an AppImage of N updates itself to
-   N+1. Check the mechanism (the log names `$APPIMAGE` as the file replaced; the file's hash is N+1's), not only
-   the version string.
-
-**Tests (red without the change)**:
-- `APPIMAGE` + exe under `APPDIR` → the target is `$APPIMAGE` and the asset is the AppImage;
-- `APPIMAGE` set but exe NOT under `APPDIR` → the bare binary (red without the `APPDIR` check);
-- the restart execs `$APPIMAGE`.
-
-**Not doing**:
-- AppImageUpdate/zsync delta updates and embedded update information. That would be a second update path beside
-  the signed one: one invariant, two paths.
-- AppImage's embedded GPG signature. Minisign over `.sha256` is the one signature a node trusts.
-
-Prior art: electron-builder's `AppImageUpdater` (what Obsidian- and Joplin-style Electron apps use) downloads the new
-AppImage, replaces the file at `process.env.APPIMAGE`, and relaunches it. That is the pattern taken here. LM Studio
-and Jan ship their Linux desktop builds as AppImages beside a `.deb`. The AppImage runtime sets `APPIMAGE` (the file)
-and `APPDIR` (the mount). The type2 runtime links FUSE statically, and `--appimage-extract-and-run` covers a host
-without FUSE (the README says so). Check both against the type2-runtime README when building.
-
 #### #474 — chrono is unmaintained (RUSTSEC-2026-0543), and every timestamp here is chrono's
 `P4` · build · **OPEN** — 2026-11-17 (the sweep's `cargo audit`: a warning, not a failure — informational, no patched version) · history: `SECURITY.md` row RUSTSEC-2026-0543
 
@@ -10582,6 +10473,18 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-08** (#538)
+- #538 — `P3` — **Linux had no download-and-double-click file — CLOSED: shipped in v0.3.333; its field check passed
+  2026-12-08.** The published AppImages of v0.3.334 and v0.3.333 each updated themselves to v0.3.335 — the image file
+  replaced, restarted into, one mount left. Found on the way: a computer that does NOT update (`f56aa4ca`, cut off 44
+  times on 2026-12-07 while its own panel read "Solo") was never told — a computer learns it is behind only from its
+  own GitHub check, which does not run with updates off or when GitHub is unreachable. Now Identify feeds
+  `update::PeerVersionWatch` too, and `SharedState::release_peers_run_unconfirmed` (display only; two computers'
+  word, never one; this node's own successful check wins) turns the panel and `swarmllm status` to "Out of date" with
+  advice that names Settings and a manual install; the cut-off line names the computer's `updates_itself` and `os`.
+  Prior art: Bitcoin Core's "unknown new rules activated" warning and EIP-2124's "local needs update". Full entry:
+  `FUTURE_WORK_ARCHIVE.md` § "Closed after 2026-10-02".
 
 **Closed 2026-12-07** (#565)
 - #565 — `P2` — **A linked computer's settings could be changed only on that computer — CLOSED: built, tested.** A tester

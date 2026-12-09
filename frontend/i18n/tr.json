@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "uzak bilgisayar",
   "netstatus.connecting": "Bağlanıyor…",
   "netstatus.detail_behind": "Diğer bilgisayarlar iki veya daha fazla sürüm geride olan bir bilgisayarla bağlantıyı keser; bu bilgisayar {newest} çıkmışken {running} çalıştırıyor. Ağa yeniden katılmak için güncelleyin (güncelleme bildirimindeki Uygula ve Yeniden Başlat). Burada tamamı tutulan modeller çalışmaya devam eder.",
+  "netstatus.detail_behind_unconfirmed": "Diğer bilgisayarlar iki veya daha fazla sürüm geride olan bir bilgisayarla bağlantıyı keser: bu bilgisayarın ulaştıkları {newest} çalıştırıyor, bu ise {running} çalıştırıyor. Kendi güncelleme denetimi kapalı ya da GitHub'a ulaşamıyor, bu yüzden güncelleme bildirimi görünmüyor. Ayarlar'da Yazılım güncellemeleri'ni açın ya da {newest} sürümünü GitHub'daki SwarmLLM sürümlerinden indirip kurun. Burada tamamı tutulan modeller çalışmaya devam eder.",
   "netstatus.detail_connecting": "Bilgisayarlar aranıyor — ilk açılışta genellikle 10–30 sn sürer.",
   "netstatus.detail_global_hosting": "Herkese açık ağın parçasısınız ve modelleri barındırmaya yardım ediyorsunuz.",
   "netstatus.detail_global_remote": "Çıkarım, herkese açık ağdaki bilgisayarlar üzerinden yapılıyor.",

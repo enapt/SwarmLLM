@@ -708,6 +708,11 @@ impl SharedState {
         let running = env!("CARGO_PKG_VERSION");
         let releases = self.releases_known();
         let verdict = verdict(held, running, &releases);
+        // Only where the verdict does not already say so from a signed release.
+        let unconfirmed_newest = match &verdict {
+            SwarmUse::TooFarBehind { .. } => None,
+            _ => self.release_peers_run_unconfirmed(),
+        };
         serde_json::json!({
             "verdict": verdict.key(),
             "parts_held": held,
@@ -715,8 +720,44 @@ impl SharedState {
             "running": running,
             "newest": releases.newest(),
             "releases_behind": releases.behind(running),
+            "unconfirmed_newest": unconfirmed_newest,
             "auto_manage": self.models.auto_manage_enabled.load(std::sync::atomic::Ordering::Relaxed),
         })
+    }
+
+    /// A release [`RELEASES_BEHIND_TO_LOSE_USE`] or more ahead of this one that
+    /// several computers this node reached say they run, while this node's OWN
+    /// update check cannot vouch either way — it never ran (`updates.mode =
+    /// "off"`) or its last attempt failed. For DISPLAY only, beside the
+    /// verdict: the peers' word is self-attested, so it never moves
+    /// [`Self::releases_known`] or what this node may do.
+    ///
+    /// Without it a computer whose check does not run is cut off by every peer
+    /// and never told: its panel read "Solo" for ten hours while each computer
+    /// it reached disconnected it (`f56aa4ca`, 2026-12-07). A check that DID
+    /// succeed is the better word and wins — so test nodes running a number
+    /// nobody published cannot tell a healthy node it is out of date.
+    ///
+    /// Prior art: Bitcoin Core warns "unknown new rules activated" when the
+    /// blocks its peers mine signal a deployment it does not know — a node
+    /// learning from the network that it is outdated — and removed its looser
+    /// "Unknown block versions being mined" warning (PR #15471) because
+    /// miners' stray version bits raised false alarms; EIP-2124's fork id lets
+    /// an Ethereum node tell "local needs update" from "remote is stale" at the
+    /// handshake. Taken: the network's word, several peers, never one; the
+    /// false-alarm lesson is why this node's own successful check overrides it.
+    pub fn release_peers_run_unconfirmed(&self) -> Option<String> {
+        let Ok(update) = self.events.update_state.try_read() else {
+            return None;
+        };
+        if update.last_checked.is_some() && update.last_error.is_none() {
+            return None;
+        }
+        drop(update);
+        let newest = self.events.peer_versions.lock().newest_several_run()?;
+        releases_behind(env!("CARGO_PKG_VERSION"), &newest)
+            .is_some_and(|behind| behind >= RELEASES_BEHIND_TO_LOSE_USE)
+            .then_some(newest)
     }
 
     /// May `peer` have THIS node run a request it starts? Asked by the
@@ -1440,5 +1481,44 @@ mod tests {
             .peer_registry
             .insert(device.clone(), entry_with_nothing_said(&device));
         assert!(state.swarm_use_of_peer(&device).is_allowed());
+    }
+
+    /// A computer whose own update check cannot vouch is told when the
+    /// computers it reached run a release two or more ahead — on the word of
+    /// two, never one, never a release only one ahead — and a check that DID
+    /// succeed is the better word and silences it. `f56aa4ca` was cut off
+    /// for ten hours while its panel read "Solo" (2026-12-07).
+    #[test]
+    fn a_computer_whose_check_cannot_vouch_hears_from_two_peers_that_it_is_behind() {
+        let state = state();
+        let ahead = own_patch(2);
+        state.events.note_peer_version(&NodeId([1; 32]), &ahead);
+        assert_eq!(
+            state.release_peers_run_unconfirmed(),
+            None,
+            "one computer's word"
+        );
+        state
+            .events
+            .note_peer_version(&NodeId([2; 32]), &own_patch(1));
+        assert_eq!(
+            state.release_peers_run_unconfirmed(),
+            None,
+            "the second computer runs a release only one ahead"
+        );
+        state.events.note_peer_version(&NodeId([3; 32]), &ahead);
+        assert_eq!(state.release_peers_run_unconfirmed(), Some(ahead.clone()));
+        assert_eq!(state.swarm_use_json()["unconfirmed_newest"], ahead.as_str());
+        // A check that failed still cannot vouch.
+        {
+            let mut update = state.events.update_state.try_write().unwrap();
+            update.last_checked = Some(chrono::Utc::now().to_rfc3339());
+            update.last_error = Some("GitHub API returned 503".into());
+        }
+        assert_eq!(state.release_peers_run_unconfirmed(), Some(ahead));
+        // One that succeeded, and found nothing newer, wins over the peers.
+        state.events.update_state.try_write().unwrap().last_error = None;
+        assert_eq!(state.release_peers_run_unconfirmed(), None);
+        assert!(state.swarm_use_json()["unconfirmed_newest"].is_null());
     }
 }

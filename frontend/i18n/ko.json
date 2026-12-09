@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "원격 컴퓨터",
   "netstatus.connecting": "연결 중…",
   "netstatus.detail_behind": "다른 컴퓨터는 두 릴리스 이상 뒤처진 컴퓨터와의 연결을 끊으며, 이 컴퓨터는 {newest}이(가) 나왔는데 {running}을(를) 쓰고 있습니다. 네트워크에 다시 참여하려면 업데이트하세요(업데이트 알림의 '적용 및 재시작'). 여기에 통째로 있는 모델은 계속 실행됩니다.",
+  "netstatus.detail_behind_unconfirmed": "다른 컴퓨터는 두 릴리스 이상 뒤처진 컴퓨터와의 연결을 끊습니다. 이 컴퓨터가 연결한 컴퓨터들은 {newest}을(를) 쓰고, 이 컴퓨터는 {running}을(를) 씁니다. 자체 업데이트 확인이 꺼져 있거나 GitHub에 닿지 못해 업데이트 알림이 나타나지 않습니다. 설정에서 소프트웨어 업데이트를 켜거나, GitHub의 SwarmLLM 릴리스에서 {newest}을(를) 내려받아 설치하세요. 여기에 통째로 있는 모델은 계속 실행됩니다.",
   "netstatus.detail_connecting": "컴퓨터를 찾는 중입니다 — 처음 시작할 때는 보통 10~30초 걸립니다.",
   "netstatus.detail_global_hosting": "공개 네트워크에 참여해 모델 호스팅을 돕고 있습니다.",
   "netstatus.detail_global_remote": "추론이 공개 네트워크의 컴퓨터를 거쳐 실행됩니다.",

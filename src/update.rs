@@ -715,6 +715,17 @@ impl PeerVersionWatch {
     pub fn rearm(&mut self) {
         self.nudged_for = None;
     }
+
+    /// The newest release that at least [`MIN_CORROBORATING_PEERS`] distinct
+    /// peers say they run — that one or newer — among those believably ahead of
+    /// ours. The same self-attested word as the nudge, so it is for DISPLAY
+    /// only (`SharedState::release_peers_run_unconfirmed`): it never selects or
+    /// fetches anything, and never moves the swarm-use verdict.
+    pub fn newest_several_run(&self) -> Option<String> {
+        let mut seen: Vec<&String> = self.seen.values().collect();
+        seen.sort_by_key(|v| std::cmp::Reverse(version_triple(v)));
+        seen.get(MIN_CORROBORATING_PEERS - 1).map(|v| (*v).clone())
+    }
 }
 
 /// Shortest gap between two checks brought forward by peer gossip. The

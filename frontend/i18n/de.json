@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "entfernte Computer",
   "netstatus.connecting": "Verbinden…",
   "netstatus.detail_behind": "Andere Computer trennen die Verbindung zu einem Computer, der zwei oder mehr Versionen zurückliegt, und dieser läuft mit {running}, während {newest} erschienen ist. Aktualisieren Sie ihn, um wieder ins Netzwerk zu kommen (Anwenden & Neu starten im Update-Hinweis). Vollständig hier gehaltene Modelle laufen weiterhin.",
+  "netstatus.detail_behind_unconfirmed": "Andere Computer trennen die Verbindung zu einem Computer, der zwei oder mehr Versionen zurückliegt: Die Computer, die dieser erreicht hat, laufen mit {newest}, er selbst mit {running}. Seine eigene Update-Prüfung ist aus oder erreicht GitHub nicht, daher erscheint kein Update-Hinweis. Schalten Sie Software-Updates in den Einstellungen ein, oder laden Sie {newest} von den SwarmLLM-Versionen auf GitHub herunter und installieren Sie es. Vollständig hier gehaltene Modelle laufen weiterhin.",
   "netstatus.detail_connecting": "Suche nach Computer — beim ersten Start meist 10–30 s.",
   "netstatus.detail_global_hosting": "Sie sind Teil des öffentlichen Netzwerks und helfen beim Hosten von Modellen.",
   "netstatus.detail_global_remote": "Die Inferenz läuft über Computer im öffentlichen Netzwerk.",

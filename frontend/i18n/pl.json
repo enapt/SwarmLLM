@@ -844,6 +844,7 @@
   "netstatus.chip_remote_other": "komputery zdalne",
   "netstatus.connecting": "Łączenie…",
   "netstatus.detail_behind": "Inne komputery rozłączają się z komputerem, który jest dwie lub więcej wersji w tyle, a ten działa na {running}, choć wyszła już {newest}. Zaktualizuj go, aby wrócić do sieci (Zastosuj i uruchom ponownie w powiadomieniu o aktualizacji). Modele przechowywane tu w całości nadal działają.",
+  "netstatus.detail_behind_unconfirmed": "Inne komputery rozłączają się z komputerem, który jest dwie lub więcej wersji w tyle: te, do których dotarł ten komputer, działają na {newest}, a on na {running}. Jego własne sprawdzanie aktualizacji jest wyłączone albo nie łączy się z GitHubem, więc powiadomienie o aktualizacji się nie pojawia. Włącz Aktualizacje oprogramowania w Ustawieniach albo pobierz {newest} z wydań SwarmLLM na GitHubie i zainstaluj. Modele przechowywane tu w całości nadal działają.",
   "netstatus.detail_connecting": "Szukanie komputerów — zwykle 10–30 s przy pierwszym uruchomieniu.",
   "netstatus.detail_global_hosting": "Jesteś częścią sieci publicznej i pomagasz hostować modele.",
   "netstatus.detail_global_remote": "Wnioskowanie przechodzi przez komputery sieci publicznej.",
