@@ -1670,6 +1670,15 @@ fn tail_of_split(segments: &[PipelineSegment], local_node_id: &NodeId) -> Option
     }
 }
 
+/// Is another machine's range short of the whole model entered where one of
+/// this node's own held ranges ends on every pass, not only on one that found
+/// no route (`route_over`, FUTURE_WORK #573 (2))?
+/// `SWARMLLM_CUT_AT_HELD_HERE=0` (read once): only there, as before.
+fn cut_at_what_this_node_holds() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var("SWARMLLM_CUT_AT_HELD_HERE").is_ok_and(|v| v == "0"))
+}
+
 /// Is a split starting on another computer priced from its own yield (#573)?
 /// `SWARMLLM_YIELD_BY_HEAD=0` (read once) prices it as one starting here, as
 /// before — the control arm of the A/B.
@@ -1842,6 +1851,22 @@ fn route_over(
     split_points.extend_from_slice(&held_points);
     split_points.sort_unstable();
     split_points.dedup();
+    // Where THIS node's own workers stop: where every pass lets a chain enter
+    // another machine's range short of the whole model
+    // (`cut_at_what_this_node_holds`, FUTURE_WORK #573 (2)).
+    let mut held_here_ends: Vec<u32> = if cut_at_what_this_node_holds() {
+        candidates
+            .iter()
+            .filter(|c| &c.node_id == local_node_id)
+            .flat_map(|c| c.held_ranges.iter())
+            .map(|h| h.range.1)
+            .filter(|&p| p > 0 && p < num_layers)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    held_here_ends.sort_unstable();
+    held_here_ends.dedup();
 
     // Usable (clamped, non-empty) ranges, paired with the split points falling
     // inside each.
@@ -2123,6 +2148,27 @@ fn route_over(
             if let Some(k) = flow_cap_layers.filter(|&k| lo < k && k < hi) {
                 push((lo, k));
                 push((k, hi));
+            }
+            // A range short of the whole model entered where one of THIS
+            // node's own held ranges ends, on every pass (#573 (2)): what this
+            // node runs with nothing to load joins a chain only where a
+            // neighbour's vertex meets its end, and with partial ranges off
+            // none did — a peer holding [0..63) loaded beside this node's
+            // [0..21) and [63..64) offered only its whole range, so the split
+            // starting here (the one its block drafter guesses for:
+            // Qwen3.8-27B 5.2 tok/s against 2.8, 2026-12-10) was no route at
+            // all. Prior art: Petals' router enters a server's span part-way
+            // and runs it to the span's end before switching
+            // (`sequence_manager.py`: "we force to go to the end of it before
+            // switching to a new one") — so the remainder only, never a
+            // prefix. Never a WHOLE model's range: a slice of a peer's whole
+            // copy keeps that copy's processor share, and lost to handing the
+            // peer the request (#3 (j15): 2.5-3.1 tok/s against 5.2-5.7; 4.26
+            // against 4.39 here, 2026-12-10) — #180's A/B, not this.
+            if &c.node_id != local_node_id && (lo > 0 || hi < num_layers) {
+                for &p in held_here_ends.iter().filter(|&&p| lo < p && p < hi) {
+                    push((p, hi));
+                }
             }
             // Its range cut where some machine's held range begins or ends:
             // a cut in a route that exists, so only on a pass that found none
@@ -3393,6 +3439,65 @@ mod tests {
         );
         assert!(price(&peer_led, &apart) > price(&peer_led, &with(1.0, 2.7)));
         assert!(price(&chosen, &apart) < price(&chosen, &with(1.0, 1.0)));
+    }
+
+    /// FUTURE_WORK #573 (2), the live shape (Qwen3.8-27B, 2026-12-10): this
+    /// node holds layers 0-21 loaded on its card and the last layer; a peer
+    /// holds 0-63 loaded and serves slices of it. With partial ranges off
+    /// the peer offered only its whole range, so the split starting here —
+    /// 5.2 tok/s against 2.8 — was no route. Entered where this node's
+    /// loaded range ends, it is one, and the guessing it reaches prices it
+    /// first. THE CONTROL: nobody told the planner what this node holds —
+    /// the peer first. Never a whole model's range: a peer holding all 64 is
+    /// not entered part-way.
+    #[test]
+    fn a_peers_range_is_entered_where_this_nodes_loaded_range_ends() {
+        let local = NodeId([1; 32]);
+        let with = |held_here: bool, peer_hi: u32| {
+            let mut me = cand(1, vec![(0, 21), (63, 64)], 0, 0.0, true, true, 30.0);
+            me.max_hostable_layers = Some(22);
+            me.max_hostable_layers_at_face_value = Some(22);
+            if held_here {
+                me.held_ranges = vec![held((0, 21), 0), held((63, 64), 0)];
+            }
+            let mut peer = cand(2, vec![(0, peer_hi)], 150, 0.0, true, peer_hi == 64, 45.0);
+            peer.held_ranges = vec![crate::inference::process_pool::HeldRange {
+                range: (0, peer_hi),
+                releasable_layers: 0,
+                serves_slices: true,
+            }];
+            for c in [&mut me, &mut peer] {
+                c.split_tokens_per_round = Some(2.7);
+                c.split_tokens_per_round_far_tail = Some(2.7);
+                c.split_tokens_per_round_far_head = Some(1.0);
+                c.split_tokens_per_round_far_head_far_tail = Some(1.0);
+            }
+            vec![me, peer]
+        };
+        let shape = |cands: &[NodeCandidate]| -> Vec<(u8, (u32, u32))> {
+            route_shortest_path(
+                64,
+                cands,
+                &local,
+                false,
+                false,
+                CapacityBound::Everyone,
+                Some(85),
+            )
+            .expect("routable")
+            .iter()
+            .map(|s| (s.node_id.0[0], s.layer_range))
+            .collect()
+        };
+        // THE CONTROL.
+        assert_eq!(shape(&with(false, 63)), vec![(2, (0, 63)), (1, (63, 64))]);
+        assert_eq!(
+            shape(&with(true, 63)),
+            vec![(1, (0, 21)), (2, (21, 63)), (1, (63, 64))]
+        );
+        // A whole copy is never entered part-way (#3 (j15)).
+        let whole = shape(&with(true, 64));
+        assert!(!whole.contains(&(2, (21, 64))), "{whole:?}");
     }
 
     /// FUTURE_WORK #504: a flowing split is re-cut to the leading layers its

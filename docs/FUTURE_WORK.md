@@ -1106,11 +1106,14 @@ priced by what it paid (UCB).
 
 **Left**: (1) the field check — the 27B's `DIAG: pipeline candidate` lines carry
 `split_tokens_per_round_far_head`, and a plan starting on a peer reads its own figure after four such splits;
-(2) the route that wins by guessing must be EXPRESSIBLE: where a peer's held range covers this node's held
-head, cut the peer's range at this node's held boundary on every pass, not only a routeless one — the narrow
-form of `parallax_partial_ranges` the 27B needed (the existing guard
-`a_route_that_exists_is_not_recut_at_a_held_range` pins today's rule; #180's reason for it predates the
-per-round pricing).
+(2) ~~the route that wins by guessing must be EXPRESSIBLE~~ — **BUILT the same night**: a peer's range SHORT
+of the whole model is entered where one of this node's held ranges ends, on every pass (`route_over`,
+`held_here_ends`; the remainder only — Petals' router enters a server's span part-way and runs it to the span's
+end, `sequence_manager.py`). Never a whole model's range: a slice of a peer's whole copy keeps its processor
+share and lost to the hand-off (#3 (j15); 4.26 vs 4.39 tok/s on the 27B the same night), so that stays #180's
+A/B. A/B `SWARMLLM_CUT_AT_HELD_HERE=0`; test `a_peers_range_is_entered_where_this_nodes_loaded_range_ends` (the
+live shape; red with the switch off). `a_route_that_exists_is_not_recut_at_a_held_range` (a PEER's held range
+cutting this node's) still holds.
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
