@@ -17905,6 +17905,33 @@ and Jan ship their Linux desktop builds as AppImages beside a `.deb`. The AppIma
 and `APPDIR` (the mount). The type2 runtime links FUSE statically, and `--appimage-extract-and-run` covers a host
 without FUSE (the README says so). Check both against the type2-runtime README when building.
 
+#### #558 — Computers without a graphics card cannot serve a ~30B model fast together: a dense model's every row reads all its weights
+`P1` · perf-split · **OPEN (designed; kill tests 1-2 passed)** — 2026-12-06 · plan: `docs/plans/processor_moe_ring.md` · draws on #134, #504, #540, #559
+
+Six of the swarm's eight computers have no card, and a split cuts no latency: a reply is bounded by E ÷ (L + E·τ), and
+on processors L holds one row's read of the whole model — a dense 27B ~400 ms, so a ring of them tops out near 7
+prose / 20 code tok/s however many join (`wan_parallel.md` § 9: tensor parallelism over a WAN is closed). A
+mixture-of-experts model reads ~1.6 GB a row instead of ~16.5 (Qwen3-30B-A3B Q4_K_M), and the swarm already hosts
+30B-A3B / 35B-A3B uploads on five computers. Predicted for a 30B-A3B over 3-4 processors 10 ms apart, each holding
+~6 GB: ~22 prose / 42-49 code tok/s. **Kill test 1 PASSED 2026-12-06** (`prefill_bench` on the model's own parts,
+Ryzen 7 5800H, 4 threads): one row 43-44 ms at Q2_K (~70 % of the memory bandwidth; ~56-63 ms scaled to Q4_K_M,
+kill line 85), 2 rows 1.37-1.56× one (kill line 1.8), 4 rows 2.35×, 8 rows 3.85× — so a one-row trunk, 1-2 rows a
+level. **Kill test 2 PASSED the same night**: Qwen3-1.7B's first choice is the 30B-A3B's pick 68.9 % of the time (T 0.7,
+1,200 positions; kill line 0.55), within its top 8 94.4 %. Next: (3) a real ring here (laptop card + processor + the LAN i5, netem 0 / 10 / 20 ms; predicted 22.5 / 19.6
+/ 16.9 prose), (4) the EU ring. Then the code (plan § 5): row cost by stage type in the flow's shape, slices sized by
+pace, a ring priced by its cycle, the drafter beside the tail. **Prior art:** SpecPipe (arXiv 2504.04104), FlowSpec
+(2507.02620) and PipeInfer (2407.11798) flow speculation through a pipeline, none on processors with a mixture-of-experts
+model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_llama.cpp's fused experts are the
+processor kernel reference (#559).
+
+**KILLED 2026-12-10 at kill test 3** (`docs/plans/processor_moe_ring.md` § 4 item 3, `~/swarmllm-gate/n1210b/ring/`):
+the real ring — this laptop + the LAN i5, the 30B-A3B — wrote 9.4-10.3 tok/s of prose with its tree flowing (Q2_K, the
+drafter on the card, the layers on the two processors; kill line 15) and lost to the same machines without the flow
+(12.0-13.2 prose, 21.4-21.9 code) at 1, 2 and 8 rows a level, ABBA; with Q4_K_M as the planner placed it (the drafter
+pushed to the processor) 3.0-7.0 against 13.2-14.2. A forward of 5.4 rows cost a processor stage ~3.5× its one row,
+and the flow advanced ~1.1 tokens a forward. No § 5 code. What stands: two processors serve the 30B-A3B as a plain
+split at 12-13 prose / 22 code.
+
 #### #562 — The first request for a split that starts and finishes here wastes one attempt after a restart: the tail's range finds less card than the plan left it
 
 **CLOSED 2026-12-09.** It still FAILED on 0.3.335 (the 12-07 narrowing was wrong where the re-plan has nowhere to

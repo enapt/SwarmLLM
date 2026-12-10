@@ -154,7 +154,8 @@ gets all-card chains at ~1 ms a hop. That growth is what the measured near hop (
   - A helper is admitted while `s ≤ 0.4·ft`, keeping ≥ 60% of the ideal saving: 1.9 ms at t = 5.9 ms, 3.2 ms at 9.8.
 - **Predicted (est.):** a processor-only 14B goes from 236 to ~160 ms a token at s = 1 ms (392 → 253 at stated
   speeds). That is under 7 tok/s either way, +20-35% on a processor share. The levers that reach 20-30 tok/s are
-  elsewhere: more cards (all-card chains), the flow, and #558's mixture-of-experts ring.
+  elsewhere: more cards (all-card chains) and the flow (#558's processor mixture-of-experts ring was killed 2026-12-10:
+  its flow lost to the plain split on two processors).
 - **The helper's parts:**
   - Range requests already exist (`ShardRequest::chunk_offset`). Gate/up halves are contiguous; down's column half
     is 5,120 strided ranges of ~4.9 KB a layer.
@@ -199,7 +200,7 @@ gets all-card chains at ~1 ms a hop. That growth is what the measured near hop (
 | 4 | the TP kill bench (§ 5) | the bench's own figures | ceiling < 15% at 4K, or slices do not fit: TP closes |
 | 5 | own computers + `owners_own` (§ 6), i18n in all 21 locales | two fresh installs paired by a non-engineer; a relayed stranger forward runs as `Swarm` | any `Owner` granted without `asked_by_itself` + pool membership |
 | 6 | only if 4 passed: bao-verified slice fetch, the feed-forward slice server in the worker pool, the water-filled split | K5 (A/B on and off, quality against llama.cpp), K6 (kill the helper mid-reply) | < +15%, or a reply fails for a helper |
-| 7 | a drafter bench on a second LAN card; #558's ring over a measured-near processor group | per their plans | per their plans |
+| 7 | a drafter bench on a second LAN card; ~~#558's ring over a measured-near processor group~~ (killed 2026-12-10) | per their plans | per their plans |
 
 Phase 1 ships (built 12-07 — two changes from this table: a pair nobody published is priced at the triangle bound through
 this computer, which private mode needs since it publishes no pair minima, and a plan only WEIGHED touches no machine's

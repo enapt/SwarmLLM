@@ -1,8 +1,9 @@
 # A ring of processors serving a mixture-of-experts model
 
-**Status: design, 2026-12-06 — NOT built.** Kill tests 1 and 2 passed on this laptop; 3 and 4 below are open. Every
-tokens-a-second figure in § 3 is a PREDICTION from the flow law fitted on the 14B card pair, never measured on a
-processor ring. Tracked as `docs/FUTURE_WORK.md` #558.
+**Status: KILLED 2026-12-10 at kill test 3 — NOT to be built.** Kill tests 1 and 2 passed on this laptop; the real ring
+(§ 4 item 3) wrote 9.4-10.3 tok/s of prose with its tree flowing against the kill line's 15, and every flowing arm lost to
+the same two machines decoding without the flow (12.0-13.2 prose, 21.4-21.9 code). Every tokens-a-second figure in § 3
+is the PREDICTION that failed; § 4 item 3 says why. Tracked as `docs/FUTURE_WORK.md` #558.
 
 ## 1. Why the model class, not the parallelism, is the lever on processors
 
@@ -78,14 +79,38 @@ Reference: the 35B-A3B whole on one RTX 3060 writes 34-37 tok/s (measured); a de
    Q2_K as target, Qwen3-1.7B Q8_0 as drafter, six prompts × 200 tokens, T 0.7, 1,200 positions): the target's pick is
    the drafter's first choice 68.9 % of the time (68.8 % for the sampled pick), its second 13.2 %, within its top 8
    94.4 %. Kill line: first choice under 0.55. The first attempt read a mis-rebuilt file (gotcha #1258) and is void.
-3. **A real ring, here**: this laptop's card + processor + the LAN i5, the 30B-A3B Q4_K_M, a 1.5B-class drafter on
+3. **A real ring, here — KILLED 2026-12-10**: this laptop's card + processor + the LAN i5, the 30B-A3B Q4_K_M, a 1.5B-class drafter on
    the card, one row a level with 2-4 levels a forward on the processor stages, 0 / 10 / 20 ms added each way (netem),
    ABBA. Predicted 22.5 / 19.6 / 16.9 prose. Kill if the 0 ms arm reads under 15, or the slope against added delay is
    steeper than twice the model's. Verify the mechanism: rows a forward ≈ levels on processor stages, `verdict_ms` ≈
    hops + stage forwards.
+   **Measured** (`~/swarmllm-gate/n1210b/ring/ring.sh`, v0.3.337 on both, the i5 `96842635` 1-2 ms away, three prompts
+   × 160 tokens an arm, arms ABBA, the live node stopped, `SWARMLLM_DRAFT_TREES=1` and `SWARMLLM_FLOW_ROWS` /
+   `SWARMLLM_FLOW_LEVELS` choosing the tree; 0 driver events):
+   - **Set 1, Q4_K_M as the planner places it** — [0,36) here, [36,48) + the head on the i5 (its RAM allowance raised
+     to 6 GB: a card-less node gets 80 % × 0.65 of its memory, ~4.3 GB of 8, room for 10 of the 12 layers). Every layer's
+     attention went to this card with 21 layers' experts in system memory, which left the 1.7B drafter no card
+     (`drafter_on_card=false`, 12-52 ms a draft on the processor). Without the flow 13.2-14.2 tok/s on prose and code;
+     flowing at 8 / 2 / 1 rows a level 3.0-4.9 prose, 5.5-7.0 code. This node's forward took 298 ms (~7 rows) against
+     the i5's 88 ms.
+   - **Set 2, the plan's placement on Q4_K_M** (the target held on this processor, the card the drafter's): does not
+     fit — [0,36) is 13.0 GB of weights on a 15 GB machine; the node's anti-swap check refused every measured request.
+   - **Set 3, the plan's placement on the Q2_K file** (11.3 GB): [0,34) on this processor, [34,48) + the head on the
+     i5, the drafter on the card in every reply. Without the flow 12.0-13.2 prose / 21.4-21.9 code; flowing at 1 row × 4
+     levels 9.4-10.3 / 14.9-15.3; 2 rows × 3 levels 8.4-9.3 / 13.8; 8 rows × 3 levels 4.5-6.9 / 9.7-10.7. A forward of
+     5.4 rows cost this node 107-120 ms (~3.5× its one row) and the i5 72-76 ms; the flow advanced ~1.1 tokens a forward.
+   **Why § 3 was wrong.** It priced a forward at kill test 1's few-row costs, but a forward carries the levels AND the
+   walk's lead rows (5.4-8 rows even at one row a level, ~45 % of them dead by the time they are served), and on a
+   mixture-of-experts processor stage each row reads its own experts, so rows cost close to linearly. And a ring of
+   two ordinary machines is cut by MEMORY, not pace: this node held 34-36 of 48 layers. Balanced (~90 ms a forward at
+   1.1 tokens a forward) it would still write ~12 — level with the split that does not flow, never 22. The delay arms
+   were not run: the 0 ms arm decides.
+   **What stands:** two ordinary processors 1-2 ms apart serve the 30B-A3B as a plain split at 12-13 prose / 22 code
+   tok/s, though neither could hold the Q4_K_M file alone; the n-gram guesses that already pay on code are the
+   speculation that suits them. A tree pays where extra rows are nearly free — a card — which is today's flow.
 4. **The EU ring** (Belgium + the M4) only after 1-3.
 
-## 5. What changes in the code (none built)
+## 5. What would have changed in the code (none built — killed by § 4 item 3)
 
 1. **Row cost by stage type** in the flow's shape choice: a processor stage's measured ms for 1 / 2 / 4 / 8 rows,
    an additive `NodeCapability` field (`#[serde(default)]`) behind a feature bit; the head picks rows a level and

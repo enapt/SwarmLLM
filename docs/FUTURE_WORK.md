@@ -35,9 +35,8 @@ residual).
 
 **2026-12-07: the order after v0.3.335** (it shipped #565's linked computers' settings, #564's "Local network only",
 #560's first phase, #493 and #562's narrowing). The swarm online that day is three cards in three regions and six
-processor-only computers, so the processors' track leads: (1) **#558 + #559 on a mixture of experts** — ~~first a
-processor A/B of the repacked weights on a Q4_K_M 30B-A3B~~ DONE 2026-12-10 (prompt ~1.6×, 2-8 row checks 16-25%
-cheaper, decode level — #559), then kill test 3 and the ring's build; (2) ~~#562's residual~~ — CLOSED 2026-12-09 (the refit's stale budget, not the drafters'
+processor-only computers, so the processors' track leads: (1) **#559 on a mixture of experts** — DONE 2026-12-10 (prompt ~1.6×, 2-8 row checks 16-25% cheaper, decode level);
+#558's processor ring KILLED the same day by its real-ring test (a flow over processor stages loses to the plain split); (2) ~~#562's residual~~ — CLOSED 2026-12-09 (the refit's stale budget, not the drafters'
 charge); (3) **#563 + #561 → #560 phase 3** —
 placement priced by the speeds the hops REPORT, re-read once the fleet runs v0.3.335 (its processors now state what
 they write); (4) **#540 → regional chains** — probed inside Europe 12-09 (#566 found and fixed there); (5) #428 waits for a ≥ 16 GB card.
@@ -51,7 +50,8 @@ dense 27B's 20-30 bar needs ~3 cards within ~20 ms of each other, which the flee
 over a WAN was worked through and closed (`docs/plans/wan_parallel.md` § 9). What clears the bar on processors is a
 mixture-of-experts model on a ring of them (`docs/plans/processor_moe_ring.md`): predicted ~22 prose / 42-49 code for
 a 30B-A3B over 3-4 processors 10 ms apart; kill tests 1 and 2 passed the same night. It goes beside #540, whose region
-pass is what places such a ring. The same measurement found the next model-independent processor lever, **#559**:
+pass is what places such a ring. **Killed 2026-12-10 by kill test 3** (the real ring here: a flowing tree over two
+processor stages wrote 9.4-10.3 prose against the plain split's 12-13; § Closed). The same measurement found the next model-independent processor lever, **#559**:
 ik_llama.cpp's repacked kernels read prompts ~35 % faster than ours on this laptop, dense and mixture-of-experts alike.
 Its Q4_K and Q6_K halves were built the same night (a Q4_K_M file's prompts 1.44-1.63× on the processor, checks of
 4-8 rows 18-32% cheaper; one decoded row 1-4% slower, open); Q2_K/Q3_K, Q8_0 and Q5_K follow (Q5_K decodes 7-11% slower).
@@ -6875,25 +6875,6 @@ drafter's confidence; arXiv 2604.14682 finds acceptance differs by task — no s
 predicted kind of reply. Left: (1) capture the tree check on the card (would let code take a tree); then the field
 (here [0,8) ↔ AU, `~/swarmllm-gate/field428_1119/run.sh` pattern).
 
-#### #558 — Computers without a graphics card cannot serve a ~30B model fast together: a dense model's every row reads all its weights
-`P1` · perf-split · **OPEN (designed; kill tests 1-2 passed)** — 2026-12-06 · plan: `docs/plans/processor_moe_ring.md` · draws on #134, #504, #540, #559
-
-Six of the swarm's eight computers have no card, and a split cuts no latency: a reply is bounded by E ÷ (L + E·τ), and
-on processors L holds one row's read of the whole model — a dense 27B ~400 ms, so a ring of them tops out near 7
-prose / 20 code tok/s however many join (`wan_parallel.md` § 9: tensor parallelism over a WAN is closed). A
-mixture-of-experts model reads ~1.6 GB a row instead of ~16.5 (Qwen3-30B-A3B Q4_K_M), and the swarm already hosts
-30B-A3B / 35B-A3B uploads on five computers. Predicted for a 30B-A3B over 3-4 processors 10 ms apart, each holding
-~6 GB: ~22 prose / 42-49 code tok/s. **Kill test 1 PASSED 2026-12-06** (`prefill_bench` on the model's own parts,
-Ryzen 7 5800H, 4 threads): one row 43-44 ms at Q2_K (~70 % of the memory bandwidth; ~56-63 ms scaled to Q4_K_M,
-kill line 85), 2 rows 1.37-1.56× one (kill line 1.8), 4 rows 2.35×, 8 rows 3.85× — so a one-row trunk, 1-2 rows a
-level. **Kill test 2 PASSED the same night**: Qwen3-1.7B's first choice is the 30B-A3B's pick 68.9 % of the time (T 0.7,
-1,200 positions; kill line 0.55), within its top 8 94.4 %. Next: (3) a real ring here (laptop card + processor + the LAN i5, netem 0 / 10 / 20 ms; predicted 22.5 / 19.6
-/ 16.9 prose), (4) the EU ring. Then the code (plan § 5): row cost by stage type in the flow's shape, slices sized by
-pace, a ring priced by its cycle, the drafter beside the tail. **Prior art:** SpecPipe (arXiv 2504.04104), FlowSpec
-(2507.02620) and PipeInfer (2407.11798) flow speculation through a pipeline, none on processors with a mixture-of-experts
-model; distributed-llama's tensor parallelism pays only under ~1 ms links; ik_llama.cpp's fused experts are the
-processor kernel reference (#559).
-
 #### #559 — A processor decodes a mixture-of-experts model ~5-7 % slower than ik_llama.cpp, and reads a Q8_0 prompt ~15 % slower (was: prompts ~35 %, MoE decode ~15 %)
 `P2` · perf-local · **Q4_K and Q6_K SHIPPED in v0.3.334 (2026-12-07); Q2_K, Q3_K, Q8_0 and Q5_K BUILT 2026-12-09; the one-row decode cost OPEN** — 2026-12-06 · found measuring #558 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor weight repacked"
 
@@ -6947,7 +6928,7 @@ counter; the loader's `RepackKinds` reads `no-<token>` for every listed kind; on
 `prefill_bench`'s `SWARM_BENCH_LAYERS` — 5,044 weights repacked, 4 threads, one binary, ABBA × 3, live node stopped): a
 512-token prompt 232.8-251.0 tok/s against 141.1-157.2 plain (~1.6×); checks of 4 / 8 rows 1.58-1.60 / 2.24-2.39× a
 step against 1.86-1.90 / 3.14-3.23 (16-25% cheaper), 2 rows 1.14-1.16 against 1.13-1.23; decode level (14.4-14.9
-against 14.6-14.7 ms for the 13 layers). #558's ring gets its 2-row levels at ~1.15× a row. **Residual 3:** a process with a card
+against 14.6-14.7 ms for the 13 layers). #558's ring (killed 12-10) would have had its 2-row levels at ~1.15× a row. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
 **Residual 5 (2026-12-10) — Q8_K DONE:** the activation side. Candle's Q8_K quantizer (`BlockQ8K::from_float`) was
@@ -10478,6 +10459,13 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-10** (#558)
+- #558 — `P1` — **Computers without a graphics card serving a ~30B mixture-of-experts model as a flowing ring — CLOSED:
+  KILLED by its real-ring kill test.** This laptop + the LAN i5 wrote 9.4-10.3 tok/s of prose flowing a tree over two
+  processor stages (Q2_K, the drafter on the card; kill line 15) and 12.0-13.2 without it (code 21.4-21.9 against
+  13.8-15.3): a processor stage pays ~3.5× its one row for a forward's 5.4 rows, and the flow advanced ~1.1 tokens a
+  forward. Plan `docs/plans/processor_moe_ring.md` § 4 item 3; body in the archive.
 
 **Closed 2026-12-09** (#566, #562)
 - #562 — `P1` — **A restart's first split request that starts and finishes on this card failed when no other
