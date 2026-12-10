@@ -10696,6 +10696,13 @@ grep `^| N |`).
   model's process, draft included, for another model. Tests red with the old predicate; A/B
   `SWARMLLM_DRAFTER_GIVES_WAY=0`. Evidence: `docs/invariants/memory.md` § "A split takes idle models' card memory
   too". The same night's 27B parts stayed on the processor after the card freed — a separate cause, #571.
+  Live check 2026-12-10 18:14-18:19Z (`~/swarmllm-gate/ab570_1210/`, `c76ead8ce`): inconclusive — the 70B ran as a
+  four-computer pipeline with no drafter (`[78..80)` here, 1.9 GB) and its worker had left the card within the 150 s
+  idle, so nothing was there to give way; the 27B's `[0..21)` then loaded 18 of 21 on the card. The mechanism's check
+  waits for a 70B reply that loads the 8B drafter here — and a second try forcing the 70B to AU (18:20Z,
+  `ab570b_1210/`) was handed to AU whole (it now holds all 80 layers), so no drafter loaded here either: in tonight's
+  fleet the case does not arise. The same run's first 27B ask failed on AU's card running out
+  of memory mid-forward (`q35_ssm_ffn: CUDA_ERROR_OUT_OF_MEMORY`, 13 MB free of 11,902) — #367 (3a)/(3b)'s residual.
 - #567 — `P2` — **A computer's storage reading did not count the bytes still to come of downloads in flight — CLOSED:
   fixed.** `StorageReading::now` charges every claimed part and every part an owner's download promised
   (`bytes_still_to_come`, `models.parts_promised`) at its size less its `.tmp`, so prune's pressure, the download
