@@ -1202,6 +1202,26 @@ the veto (`replacement_keeps_the_card`, `process_pool.rs` ~10864, A/B `SWARMLLM_
 - **Live check.** `ab70_1211/run.sh` (the 27B, then the 70B) with the switch as the A/B. Count "so it is kept" by
   byte offset: 0 in the new arm, ≥ 1 in the old.
 
+**The planner half alone would not make it run (checked against the rule, 21:58Z), so it was NOT built.** The other
+holders had no room for the tail: every re-plan asked aa3d1e66 for one (`20..80`, `26..80`, `49..78`, `51..78`), and
+the arm that ran needed it to carry `[0, 75)`. So every plan that runs needs aa3d1e66 to REPLACE its copy, and the
+#461 rule refuses all of them. The rule counts only the card layers among the layers already held inside the run. The
+copy `[2, 53)` loaded processor-first runs its last 18 (`[35, 53)`) on the card. A fresh `[0, 80)` or `[0, 75)` loads
+card-first, `[0, ~18)`: 16 of the held layers, so it is refused, 2 layers short, though it runs as many layers on the
+card as before. That is derived from the rule; no whole-model ask was in the logs. A far range (`[20, 80)`) puts its
+card layers at its end, 0 held ones, so it is refused too. Pricing the rule up front would only make the request fail
+sooner. **The fix is in the rule, peer side:**
+- (a) Weigh the replacement's card layers over the RUN against the copy's: it keeps the card as full. #461's own case
+  (22 on the card → 10 of 28) is still refused.
+- (b) Or the coordinator's last re-plan, when the only refusals are kept copies, sends the forward unasked. The rule
+  is asked only up front, and an unasked forward is served ("a slow copy beats a refused request", the rule's own doc).
+
+Prior art: Ollama's `processPending` (`server/sched.go`). When `reloadReason` is non-empty (the loaded runner's
+options differ from the request's), it logs "reloading model", lets the runner's in-flight requests finish, unloads
+it and loads afresh. It never refuses the request. Measure (a) with `x70_1211`-style arms after a 27B ask, against
+`SWARMLLM_REPLACEMENT_KEEPS_CARD=0` as the bound. It needs the far holder on the new build, so it waits for a
+release.
+
 #### #574 — A peer serving a slice of a copy it holds keeps that copy's card share, so a split pays its processor
 `P1` · split speed / cards across computers · **OPEN** — 2026-12-10 (design; nothing built)
 
