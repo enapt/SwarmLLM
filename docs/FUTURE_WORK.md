@@ -1140,12 +1140,17 @@ all 80 of its layers between them, but not in pieces one chain of them can run i
 the published v0.3.338 and on main (one binary per arm, same swarm state), so tonight's changes did not cause it.
 The failure has three contributors:
 
-1. **The first plan trusted a processor peer's ceiling, not what it could honour then.** It placed layers 51/53-80
-   on 5bfbd36e, a US Windows machine with 32 GB, priced at `max_hostable_layers` 39 (its auto-sized 20,883 MB). Its
-   worker then refused: "budget allows 0 MB … right now 1600 MB of memory is free". That is sysinfo's
-   `available_memory`, standby cache included, so the machine really was full. The up-front admission question
-   (#252) went unanswered: "asked=2 answered=1 refused=0" after 1.7 s. So the first forward found the refusal after
-   the far holder had spent 27.7 s loading its slice.
+1. **A processor peer's room was gone 30 s after the plan read it.** The plan placed layers 51/53-80 on 5bfbd36e, a
+   US Windows machine with 32 GB, at `max_hostable_layers` 39. Its worker then refused: "budget allows 0 MB … right
+   now 1600 MB of memory is free". That is sysinfo's `available_memory` (`ullAvailPhys`, standby included), so the
+   machine really was full. **Corrected 22:50Z (a code trace):** the plan did NOT trust a ceiling. It ran on the
+   strictest rung (`rung=Everyone`, every plan), which reads the peer's published live room. That room already
+   carries the live term the refusal prints (`vram::ram_room_now_mb` ≤ `live_headroom_mb` = 70% of available). The
+   39 is clamped to the ceiling (`min(live, ceiling)`), so at its last publish the peer had ≥ ~29.8 GB available. So
+   either its memory dropped in the ~30 s between the plan and the load (no worker of ours ran there; its 70B worker
+   ended ~3 h earlier), or the plan read a stale capability (republished on a 256 MB change, checked every 30 s).
+   The up-front admission question (#252) would have caught it but went unanswered: "asked=2 answered=1 refused=0"
+   after 1.7 s. So the first forward found the refusal after the far holder had spent 27.7 s loading its slice.
 2. **That slice then vetoes every re-plan.** aa3d1e66 (Australia, RTX 3060) loaded the plan's `[2, 53)`, 18 layers
    on its card. Each re-plan asked it for another range (`20..80`, `26..80`, `49..78`, `51..78`), and it refused
    with the #461 rule: "would replace the copy this node runs with 18 layers on its graphics card by one running
@@ -1170,8 +1175,9 @@ minutes**. Every one of the four failures followed a 27B ask by under a minute.
   `needsReload` keeps a loaded runner. Petals' router plans spans on the blocks each server has loaded.
 - A plan that fails on its first forward should not leave a slice behind that vetoes the next plan. Either undo
   what it loaded on peers, or re-plan around their loaded copies.
-- A peer's advertised room should follow its LIVE available memory (#484's "memory it will HONOUR"); 5bfbd36e
-  advertised 39 layers with 1.6 GB available.
+- Part 1: the advertisement already follows live memory. Next, log each candidate's gossiped `ram_model_budget_mb`,
+  `ram_available_mb` and the capability's AGE beside the `pipeline candidate` DIAG, to tell a drop from a stale
+  reading. And see why the admission question to 5bfbd36e went unanswered within its budget (#252).
 - The final class is SwarmShortOfMemory, reported by `report_after_a_replan` as designed (refusals counted the
   layers that LOAD). The words "not enough memory in the swarm" are wrong for a swarm that ran the model minutes
   later, so the class should become HoldersDeclined-shaped when the refusing holder's veto is a kept copy.
