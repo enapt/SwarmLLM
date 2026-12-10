@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.3.337-alpha] — 2026-12-10
+
+**Gemma models read prompts ~55% faster on computers without a graphics card.** A Gemma feed-forward multiplies
+gelu(gate) by up, and on a processor that ran as two separate passes over the whole product on ONE thread, with a
+temporary between: about a third of a prompt's reading time, as long as the matrix multiply. It is now one pass over
+the rows on every thread, as llama.cpp does. Then GELU itself is computed
+without the C library's tanh: its tanh form equals v / (1 + e^(-2u)) exactly, so it runs eight values at a time on the
+fast exponential the SiLU models already use, within 2.5 millionths of the exact function (more exact than before
+where the old form lost precision). Gemma-2-2B Q4_K_M reads a 512-word prompt at 130-132 tokens a second on a Ryzen 7
+laptop (4 threads), up from 82-84 — llama.cpp reads it at 77 on the same machine. Judged against llama.cpp, replies
+score as before (Gemma 2: a code reply identical, a prose reply forking at a near-tie; Gemma 3 4B and Gemma 4 E2B
+as many or more of 160 words llama.cpp's own first choice). Every GELU on a processor goes this way, Gemma 4's
+per-layer embedding gate included. `SWARMLLM_GELU_MUL=composed` turns it back. (#559)
+
+**Gemma models also write ~10% faster on a processor.** Writing one word, the GELU over a 9,216-wide row and the final
+logit soft cap over 256,000 logits each ran on one thread; both are now cut into pieces every thread takes, and the
+GELU is the faster one above. Gemma-2-2B Q4_K_M writes in 46.7-48.5 ms a word, against 52.4-54.3. The soft cap's
+results are bit for bit the same; `SWARMLLM_SOFTCAP=composed` turns it back.
+
+**Qwen 3.5 reads prompts ~29% faster on computers without a graphics card.** Its recurrent layers run a short
+convolution, a SiLU and a normalisation over every position before the delta rule: about fifteen separate passes, each
+on one thread, a quarter of the prompt's reading time. They are now one pass over the positions on every thread.
+Qwen3.5-2B Q8_0 reads a 512-word prompt at 110-112 tokens a second, up from 85-86 (llama.cpp: 84 on the same machine),
+and, the pass cut by head so one word spreads over every thread too, writes in 56.5-58.7 ms a word against 59.6-62.0.
+Replies are bit for bit the same. `SWARMLLM_SSM_CONV=composed` turns it back. The speed
+profile (`prefill_bench`) now names these steps and Qwen 3.5's attention layers, which it used to count as
+"unattributed".
+
+**Qwen 3.5 writes ~4% faster on computers without a graphics card.** Each recurrent layer carries a state (2 MB a
+layer on the 4B) that was copied out whole on one thread before every token's update; each part is now copied by the
+thread that updates it, where it then stays in cache, as llama.cpp does. Qwen3.5-4B Q4_K_M writes a word in 86-90 ms,
+down from 91-94. Replies are bit for bit the same. `SWARMLLM_DELTA_STATE=copy` turns it back.
+
+**Computers without a graphics card read Q8_0 prompts ~12% faster.** Q8_0 is the format small models and draft models
+usually ship in. Two changes: the multiply now handles eight weight rows in one pass instead of four, so the work done
+once for each prompt word is shared by twice as many rows (ik_llama.cpp's eight-row layout does the same); and the
+up and gate halves of each layer's feed-forward product are read where they are instead of being copied out first,
+37 MB a layer on a 512-word prompt. Qwen2.5-1.5B Q8_0 reads a 512-word prompt at ~120-122 tokens a second on a Ryzen 7
+laptop, up from 108-112, and Qwen2.5-Coder-7B Q4_K_M gains 2.5% from the second. Replies are bit for bit the same. `SWARMLLM_REPACK_PAIRS=0` and `SWARMLLM_FFN_SHARES=copy`
+turn each back. (#559)
+
+**Computers without a graphics card write Q4_K_M replies 2-4% faster.** Since v0.3.334 a processor lays out a Q4_K
+weight four rows at a time so it reads prompts faster, but writing one word at a time was 3-7% slower than the file's
+own layout. The cause was how the multiply loop was compiled: unrolled, it ran slower at one row than kept as a loop,
+the way ik_llama.cpp's compiled kernel keeps it. Kept a loop for one row, Qwen2.5-Coder-7B Q4_K_M writes in 108-111 ms
+a word on a Ryzen 7 laptop, against 112-120 before, as fast as the file's own layout, and Llama 3.2 3B Q4_K_M in
+50.7-51.3 ms against 52.3-55.1, a little faster than the file's own layout. Prompt reading is unchanged and replies are
+bit for bit the same. `SWARMLLM_REPACK_ROLLED=0` keeps the old loop. (#559)
+
+**Hindi, Thai and Japanese labels that showed in English are translated.** A check now fails the build if a
+non-Latin-script language shows an English word where it should show its own.
+
 ## [0.3.336-alpha] — 2026-12-09
 
 **A computer that has fallen two releases behind now says so, even with updates off.** Computers on newer releases
