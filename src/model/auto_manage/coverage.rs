@@ -32,8 +32,10 @@
 //!   prune agree, and a fetched part is not shed again (gotcha #795's loop).
 //!
 //! Only for a model somebody has ASKED for (regional demand or this node's own
-//! requests) and only when the connected swarm's ceilings could carry it at
-//! all: a model nobody can run must not pull a copy onto every machine. A model
+//! requests) — or one people run outside the swarm whose holders fall a FEW
+//! layers short, into free room (#572, `carrying_wanted`) — and only when the
+//! connected swarm's ceilings could carry it at all: a model nobody can run
+//! must not pull a copy onto every machine. A model
 //! only a split can run is placed by a CHAIN instead (`near_chain`, near
 //! machines first, else every machine in scope — #346), and carrying stands
 //! down while one is planned.
@@ -586,13 +588,49 @@ impl AutoShardManager {
         })
     }
 
-    /// Does `manifest` need a carrier: asked for, its holders short of it,
-    /// the swarm able to carry it, and no chain planned for it — a chain
-    /// places a model only a split can run (`near_chain`, #346), and two
-    /// placements of one model would fetch past each other.
+    /// Is carrying `manifest` wanted (#231, #572)? Somebody asked for it — or
+    /// people run it outside the swarm (`SharedState::popular_outside_the_swarm`,
+    /// the PUBLIC reading every computer shares, never one owner's asks:
+    /// #389 (a)) and its holders fall short of carrying it by few enough layers
+    /// ([`carry_short_by_few`]).
+    ///
+    /// The popular half is #572: Qwen3.6 35B-A3B, one of the models between,
+    /// could not be asked at all on 2026-12-10 — the swarm held every part, but
+    /// eight were held only by a computer with room to run seven of them, and
+    /// with nobody asking, nothing kept the copies that carried it (this
+    /// node's of parts 9-11 went "spare" for another model's room, 12-07 and
+    /// 12-10) or fetched another. Bounded to a model a few layers short, so a
+    /// 122B nobody can run is never pulled onto a machine for its popularity
+    /// (`HOLE_REPAIR_BYTES_A_DAY`'s worry, 2026-11-08). Prior art: HDFS counts
+    /// only the replicas on DataNodes that can serve a block (a decommissioning
+    /// node's do not count) when it decides a block is under-replicated.
+    /// A/B `SWARMLLM_POPULAR_CARRYING=0`.
+    pub(super) fn carrying_wanted(&self, manifest: &ModelManifest) -> bool {
+        self.asked_for(&manifest.id)
+            || (self.carried_for_its_popularity(&manifest.id)
+                && self.carried_layers(manifest, None).is_some_and(|carried| {
+                    carry_short_by_few(
+                        manifest.num_layers.saturating_sub(carried),
+                        manifest.num_layers,
+                    )
+                }))
+    }
+
+    /// The cheap half of [`Self::carrying_wanted`]'s popular branch: people
+    /// run `model` outside the swarm and #572 is on — asked before any
+    /// manifest is read.
+    fn carried_for_its_popularity(&self, model: &ModelId) -> bool {
+        popular_carrying_on() && self.shared_state.popular_outside_the_swarm(model) == Some(true)
+    }
+
+    /// Does `manifest` need a carrier: carrying it is wanted
+    /// ([`Self::carrying_wanted`]), its holders short of it, the swarm able to
+    /// carry it, and no chain planned for it — a chain places a model only a
+    /// split can run (`near_chain`, #346), and two placements of one model
+    /// would fetch past each other.
     pub(super) fn needs_carrier(&self, manifest: &ModelManifest) -> bool {
         if manifest.num_layers == 0
-            || !self.asked_for(&manifest.id)
+            || !self.carrying_wanted(manifest)
             || self.chain_planned_for(manifest)
         {
             return false;
@@ -614,11 +652,21 @@ impl AutoShardManager {
     /// where they do not see the same machines (a partial mesh): two carriers
     /// may then fetch at once, which costs duplicate parts, bounded by the
     /// shortfall, and never a loop.
+    ///
+    /// A model carried only because people run it outside the swarm — nobody
+    /// here asked — takes FREE room alone, as an unasked card run does
+    /// (`RoomTaken::FreeOnly`, #537): the room a machine advertises is what it
+    /// would give back for a model asked for more, which this one is not.
     pub(super) fn carrier_for(&self, manifest: &ModelManifest) -> Option<NodeId> {
         let curve = self.carry_curve(&manifest.id)?;
         let shortfall = manifest
             .num_layers
             .saturating_sub(self.carried_layers(manifest, None)?);
+        let taken = if self.asked_for(&manifest.id) {
+            RoomTaken::FreeAndGivenBack
+        } else {
+            RoomTaken::FreeOnly
+        };
         let holdings = self.holdings(manifest);
         let mut ranked: Vec<NodeId> = self
             .machines_in_scope()
@@ -626,8 +674,7 @@ impl AutoShardManager {
             .filter(|node| {
                 let plan = self.parts_to_carry(manifest, node, curve, &holdings, shortfall);
                 let bytes: u64 = plan.iter().map(|(_, size)| size).sum();
-                !plan.is_empty()
-                    && self.room_to_fetch_bytes(node, RoomTaken::FreeAndGivenBack) > bytes
+                !plan.is_empty() && self.room_to_fetch_bytes(node, taken) > bytes
             })
             .collect();
         ranked.sort_by_key(|node| std::cmp::Reverse(rendezvous(&manifest.id, node)));
@@ -734,8 +781,9 @@ impl AutoShardManager {
             .collect()
     }
 
-    /// Does `node`'s copy of `shard_id` carry a model somebody asked for?
-    /// Prune keeps such a copy (`would_shed_copy`), and the download pass —
+    /// Does `node`'s copy of `shard_id` carry a model whose carrying is wanted
+    /// ([`Self::carrying_wanted`]: asked for, or popular and a few layers
+    /// short, #572)? Prune keeps such a copy (`would_shed_copy`), and the download pass —
     /// asking the same before it fetches — fetches it. Two cases:
     ///
     /// - `node` is the machine chosen to carry the model while it needs one:
@@ -748,7 +796,10 @@ impl AutoShardManager {
     /// segments (`copy_in_near_chain`), and this answer — per holder, not per
     /// part — would keep all 62 layers a holder with room for 7 has (#346).
     pub(super) fn copy_carries_model(&self, shard_id: &ShardId, node: &NodeId) -> bool {
-        if shard_id.index == MMPROJ_SHARD_INDEX || !self.asked_for(&shard_id.model_id) {
+        if shard_id.index == MMPROJ_SHARD_INDEX
+            || !(self.asked_for(&shard_id.model_id)
+                || self.carried_for_its_popularity(&shard_id.model_id))
+        {
             return false;
         }
         let Some(manifest) = self
@@ -758,7 +809,7 @@ impl AutoShardManager {
         else {
             return false;
         };
-        if self.chain_planned_for(&manifest) {
+        if !self.carrying_wanted(&manifest) || self.chain_planned_for(&manifest) {
             return false;
         }
         if self.needs_carrier(&manifest) && self.carrier_for(&manifest).as_ref() == Some(node) {
@@ -860,6 +911,26 @@ const COMPLETE_WHEN_SHORT_BY_ONE_PART_IN: usize = 8;
 /// short of whole by few enough to complete?
 fn short_of_whole_by_few(missing: usize, total: usize) -> bool {
     missing * COMPLETE_WHEN_SHORT_BY_ONE_PART_IN <= total
+}
+
+/// A popular model nobody asked for is carried (#572) when its holders fall
+/// short of carrying it by at most one layer in this many: the 35B-A3B of
+/// 2026-12-10 was one layer short of 40; a 122B missing sixteen of its 49
+/// parts is not carried on popularity alone.
+const CARRY_POPULAR_WHEN_SHORT_BY_ONE_LAYER_IN: u32 = 8;
+
+/// Is a model of `num_layers` layers its holders carry all but `shortfall` of
+/// few enough short to carry on popularity alone
+/// ([`AutoShardManager::carrying_wanted`])?
+fn carry_short_by_few(shortfall: u32, num_layers: u32) -> bool {
+    shortfall.saturating_mul(CARRY_POPULAR_WHEN_SHORT_BY_ONE_LAYER_IN) <= num_layers
+}
+
+/// The A/B switch for #572: `SWARMLLM_POPULAR_CARRYING=0` carries only a model
+/// somebody asked for, as before.
+fn popular_carrying_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_POPULAR_CARRYING").as_deref() != Ok("0"))
 }
 
 /// `node`'s rendezvous weight for `model`, `blake3(model ‖ node)`: the order
@@ -1518,6 +1589,67 @@ mod tests {
         );
         assert!(manager.needs_carrier(&manifest));
         assert_eq!(manager.carrier_for(&manifest), None);
+    }
+
+    /// #572: a model people run outside the swarm, asked for by nobody, whose
+    /// holders fall a FEW layers short of carrying it, gets a carrier, and the
+    /// copies it would fall short without are kept — the 35B-A3B of 2026-12-10,
+    /// every part held, one computer holding more than it could run, nobody
+    /// asking. Not popular (the null control), or popular but many layers
+    /// short (a 122B nobody can run), it gets neither.
+    #[test]
+    fn a_popular_model_a_few_layers_short_is_carried_though_nobody_asked() {
+        use crate::model::huggingface::popular::{PopularBase, PopularSnapshot};
+        let (state, manager, mid, small) = the_reported_shape(0);
+        state.region_demand.clear();
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        let big = peer(&state, 3, Some(ceiling_for(32)));
+        let part = ShardId {
+            model_id: mid.clone(),
+            index: 3,
+        };
+        assert!(!manager.asked_for(&mid), "nobody asks");
+        let small_can_run = |layers: u64| {
+            let mut peer = state.peer_registry.get_mut(&small).expect("a peer");
+            peer.capability
+                .as_mut()
+                .expect("a capability")
+                .model_memory_ceiling_mb = Some(ceiling_for(layers));
+        };
+        small_can_run(30);
+        assert_eq!(manager.carried_layers(&manifest, None), Some(30));
+        assert!(!manager.needs_carrier(&manifest), "not popular: no carrier");
+        assert!(!manager.copy_carries_model(&part, &small));
+
+        state.models.hf_popular.store(Arc::new(PopularSnapshot {
+            bases: vec![PopularBase {
+                model_id: mid.0.clone(),
+                ..Default::default()
+            }],
+            fetched_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        }));
+        assert_eq!(state.popular_outside_the_swarm(&mid), Some(true));
+        assert!(
+            manager.needs_carrier(&manifest),
+            "popular, 2 of 32 layers short"
+        );
+        assert_eq!(manager.carrier_for(&manifest), Some(big.clone()));
+        assert!(
+            manager.copy_carries_model(&part, &small),
+            "the holder it would fall short without keeps its copy"
+        );
+        assert!(
+            manager.copy_carries_model(&part, &big),
+            "the carrier keeps what it fetches"
+        );
+
+        small_can_run(24);
+        assert_eq!(manager.carried_layers(&manifest, None), Some(24));
+        assert!(
+            !manager.needs_carrier(&manifest),
+            "8 of 32 short is no longer a few: popularity alone carries nothing"
+        );
     }
 
     fn says_its_storage(

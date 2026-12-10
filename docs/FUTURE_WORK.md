@@ -1038,7 +1038,7 @@ new message behind a feature bit. Prior art: a BitTorrent client fetches the met
 ### Routing and placement
 
 #### #572 — A part held only by a computer without room to run it counts as covered, so nobody fetches another copy
-`P1` · placement / the models between · **OPEN** — 2026-12-10 · related: #491 (holes), #540, #3 (j)
+`P1` · placement / the models between · **BUILT 2026-12-10, field check left** (needs the fleet on the release) · related: #491 (holes), #231, #540
 
 **Measured 2026-12-10 15:16Z** (`~/swarmllm-gate/tiers1210`, v0.3.338): Qwen3.6-35B-A3B — one of the popular
 models between (`model_popularity_1108.md`) — could not be asked at all: "Not enough memory in the swarm … the
@@ -1065,8 +1065,16 @@ copy whose loss lowers `carried_layers` (per PART: the node's holdings without t
 `falls_short_without` that kept all 62 layers of a holder with room for 7, #346); (2) a popular model short of
 carrying gets a carrier on the PUBLIC reading as #491's holes do (no one's ask, #389 (a)), into free room,
 inside `HOLE_REPAIR_BYTES_A_DAY`. Prior art: HDFS counts only replicas on nodes that can serve a block (a
-decommissioning node's replica is not one); Ceph's CRUSH places by capacity weight. Not built 12-10: it can
-only be verified on the swarm, and this node fetches nothing at its reserve.
+decommissioning node's replica is not one); Ceph's CRUSH places by capacity weight.
+
+**Built** (2026-12-10, the smaller cut of that direction): `coverage::carrying_wanted` replaces `asked_for` in
+`needs_carrier` and `copy_carries_model` — asked for, OR popular on the public reading and short of carrying
+by ≤ 1 layer in 8 (`carry_short_by_few`); with no ask the carrier takes FREE room only (`RoomTaken::FreeOnly`).
+So (1) the copies the model would fall short without are kept before the room rules, and (2) one carrier
+fetches the shortfall. Not built: the per-PART #491 keep. Guard
+`a_popular_model_a_few_layers_short_is_carried_though_nobody_asked`; A/B `SWARMLLM_POPULAR_CARRYING=0`.
+**Field check left**: after the release reaches the fleet, the 35B-A3B answers, and a carrier's "DIAG: the
+computers holding this model cannot run it — fetching parts of it to carry it (#231)" names it.
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents

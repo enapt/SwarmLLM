@@ -318,7 +318,9 @@ impl AutoShardManager {
             }
 
             // #231: the parts this node fetches as the model's chosen carrier —
-            // its holders cannot run it, somebody asked for it, and this node
+            // its holders cannot run it, carrying it is wanted (somebody asked
+            // for it, or people run it and it is a few layers short, #572:
+            // `coverage::carrying_wanted`), and this node
             // could carry more of it (`coverage`). The ones it lacks in model
             // order until they close the shortfall, within its own ceiling —
             // never the whole model just because it has room. They skip the

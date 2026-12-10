@@ -5449,6 +5449,19 @@ only when the connected swarm's ceilings could carry it at all:
 - **Unknown changes nothing**: no header here, or any machine with no ceiling advertised (older than
   v0.3.230) — no carrying, no protection, everything as before.
 
+**And a popular model a few layers short is carried with nobody asking (2026-12-10, FUTURE_WORK #572).**
+Qwen3.6 35B-A3B — one of the models between — could not be asked: every part was held, but eight only by a
+LAN computer with 8 GB of memory and room for 7 of the 14 it held, so the holders carried 39 of its 40
+layers. Nobody asked for it, so carrying kept nothing: this node gave back ITS copies of parts 9, 10 and 11
+as "spare" for another model's room (12-07, 12-10), each with one other holder — one that could not run
+it — and the popular-model keep (#491) counted that holder as the part's one copy. `coverage::carrying_wanted`
+is now asked where `asked_for` was (`needs_carrier`, `copy_carries_model`): asked for, OR named by the
+PUBLIC reading of what people run (`popular_outside_the_swarm`, #389 (a)) and short of carrying by at most
+one layer in eight (`carry_short_by_few`) — the 35B's one of 40, never a 122B missing a third. With no ask,
+the carrier is chosen by FREE room alone (`RoomTaken::FreeOnly`, as an unasked card run, #537). Prior art: HDFS
+counts only replicas on DataNodes able to serve a block when it decides one is under-replicated. Guard:
+`a_popular_model_a_few_layers_short_is_carried_though_nobody_asked`; A/B `SWARMLLM_POPULAR_CARRYING=0`.
+
 **Evidence.** `coverage::tests::*` — the carrier is the machine that can, not the holder that
 cannot nor one without room; 8 layers short, a carrier with room for 16 is offered part 0 alone,
 and 24 short it is offered the two parts its room holds; nothing with no demand; prune keeps a

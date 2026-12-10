@@ -2324,8 +2324,9 @@ impl AutoShardManager {
                 .is_some_and(|room| !self.spare_for_room(shard_id, holders, room))
                 .then_some(KEPT_FOR_ITS_COUNT);
         }
-        // A copy that carries a model somebody asked for — its holders could
-        // not run it without this one, or this node is fetching it to (#231).
+        // A copy that carries a model somebody asked for, or a popular one a
+        // few layers short (#572) — its holders could not run it without this
+        // one, or this node is fetching it to (#231).
         // Before the replica count, which says nothing about whether any
         // holder can actually run the model.
         if self.copy_carries_model(shard_id, local_node_id) {
