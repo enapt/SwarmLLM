@@ -1225,8 +1225,17 @@ Pricing the rule up front would only make a split fail sooner. **The fix is in t
   replaced). `a_peer_is_told_no_up_front_where_its_range_would_swap_a_card_copy_for_a_slower_one` would flip, which is
   #461's residual (4). A/B `SWARMLLM_REPLACEMENT_CARD_BY=held`; `…_KEEPS_CARD=0` stays the upper bound. Build (b) only
   if (a)'s DIAG still shows "so it is kept": a `#[serde(default)] kept_copy` flag on `Refused`, five or more files.
-- And contributor 3: a reading of another model's worker that its own `worker_ends` show has stopped must not hold a
-  peer's room at plan time.
+- And contributor 3 (a root-cause read, 22:25Z: UNDETERMINED, the code half confirmed). The 70B was planned 1.35 s
+  after the 27B's last reply on aa3d1e66 ended (21:17:16.8 → 21:17:18.1). The planner holds another model's worker as
+  `Held` for `PEERS_RECLAIM_FLOOR` (6 s, `daemon/state/peer_worker_use.rs`) after this node's own use ends, while the
+  peer's `gives_way` is `None`. That is #484's deliberate thrash protection. The PEER reclaims inside its 5 s floor
+  for the model's only recent user (`vram_reclaim_eligible`: `used_only_by_the_asker`, #553, within
+  `reloads_cheaply_beside`), which the planner does not model. The peer's `worker_ends` show the 27B stopping 1-2 s
+  after each ask, consistent with the waiver firing but not proof. A read 31 s after did credit `GivesWay`. Not a
+  defect: the OR of the raw capability into the "held" flag (`scheduler/mod.rs` ~6767) feeds only the failure's
+  wording (`HolderRoom`), never the price. Next: replay the 21:17:18 plan in one binary with `own_use_says` →
+  `GivesWay` inside the floor where this node is the only asker it knows of, and check whether aa3d1e66 goes 48 → 80
+  layers and the hand-off is chosen. Open: what this node can know of "only recent user"; it sees only its own use.
 
 Prior art: Ollama's `processPending` (`server/sched.go`). When `reloadReason` is non-empty (the loaded runner's
 options differ from the request's), it logs "reloading model", lets the runner's in-flight requests finish, unloads
