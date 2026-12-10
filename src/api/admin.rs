@@ -3819,6 +3819,20 @@ mod tests {
             again["changed"], false,
             "the same file again changes nothing"
         );
+
+        // A setting outside the five operational figures is a change too: a
+        // hand-edited RAM cap was made live and reported "no changes detected"
+        // (2026-12-10).
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[resources]\nmax_bandwidth_mbps = 37\nmax_ram_mb = 6000\n\n[inference]\nmax_concurrent_requests = 3\n",
+        )
+        .unwrap();
+        let Ok(Json(ram)) = reload_config(State(app.state.clone())).await else {
+            panic!("the reload refused a valid file");
+        };
+        assert_eq!(app.state.shared_state.cfg().resources.max_ram_mb, 6000);
+        assert_eq!(ram["changed"], true, "a changed RAM cap is a change");
     }
 
     /// The copy repair's liveness line: a pass that started after the last one

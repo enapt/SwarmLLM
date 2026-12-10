@@ -2201,8 +2201,11 @@ impl SharedState {
     /// re-read it (the router's concurrency and batch limits, auto-manage's
     /// interval, the session timeout). The one way a config takes effect while
     /// the node runs: a dashboard save, `POST /api/admin/config/reload` and
-    /// SIGHUP. Returns whether one of those operational figures changed against
-    /// the live config it replaced.
+    /// SIGHUP. Returns whether ANY setting differs from the live config it
+    /// replaced — the reload's `changed` and its log line. It compared only the
+    /// five operational figures until 2026-12-10, so a hand edit of
+    /// `[resources] max_ram_mb` was made live and reported "no changes
+    /// detected" (#558's ring rig).
     ///
     /// The two reloads used to push only those figures, so a hand edit of any
     /// other setting stayed out of `cfg()` until a dashboard save, while the
@@ -2211,7 +2214,7 @@ impl SharedState {
     pub fn make_config_live(&self, config: Config) -> bool {
         let params = crate::config::OperationalParams::from_config(&config);
         let previous = self.cfg();
-        let changed = params != crate::config::OperationalParams::from_config(&previous);
+        let changed = serde_json::to_value(&config).ok() != serde_json::to_value(&**previous).ok();
         self.apply_live_config(config);
         self.apply_what_subsystems_hold(&previous);
         self.apply_config_reload(params);

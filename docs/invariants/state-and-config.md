@@ -694,8 +694,12 @@ sweep reading the handler against its own doc comment.
 
 Now **`SharedState::make_config_live`** is the one writer: it swaps the live
 config (`apply_live_config`, which keeps the command-line facts) and wakes the
-subsystems, and says whether an operational figure changed against the LIVE
-config. All three paths call it with the file (`config::read_config_file`, the
+subsystems, and says whether ANY setting changed against the LIVE config — the
+reload's `changed` and its log line. Until 2026-12-10 it compared only the five
+`OperationalParams`, so a hand-added `[resources] max_ram_mb` on the LAN test node
+was made live while SIGHUP logged "Config reloaded — no changes detected" (#558's
+ring rig); the last step of `a_reload_makes_every_setting_in_the_file_live` changes
+only `max_ram_mb` and asks for `changed: true`. All three paths call it with the file (`config::read_config_file`, the
 same `parse_config_file` as the save's base). `a_reload_makes_every_setting_in_the_file_live`
 fails with the old handler (the cap stays 0, not 37). The argument above still
 holds: the file is the only source either way.
