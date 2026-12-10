@@ -314,92 +314,183 @@ pub(crate) const CIRCUIT_HOLD: Duration = Duration::from_secs(60);
 /// at once, as before #576.
 pub(crate) const MAX_HELD_CIRCUIT_PEERS: usize = 256;
 
-/// Circuits held until their relay connects (#576), keyed by relay. Written by
-/// `NetworkManager::dial_peer`, released by `handle_connection_established`.
-#[derive(Debug, Default)]
-pub(crate) struct CircuitsAwaitingRelay {
-    held: std::collections::HashMap<PeerId, Vec<(PeerId, Vec<Multiaddr>, std::time::Instant)>>,
+/// A circuit held for its relay (#576): the peer, its circuits through that
+/// relay, and whether the hold is the peer's WHOLE dial (`alone`: nothing else
+/// of that dial is in flight, so the circuit's own outcome is the peer's failure
+/// path — `schedule_redial_retry` runs on a failed dial, and a hold dropped
+/// without one would end a redial chain; pre-release review, Fable, 2026-12-10).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HeldCircuit {
+    pub(crate) peer: PeerId,
+    pub(crate) circuits: Vec<Multiaddr>,
+    pub(crate) alone: bool,
+    since: std::time::Instant,
 }
 
+/// Circuits held until their relay's dial has an outcome (#576), keyed by
+/// relay. Written by `NetworkManager::dial_peer`, released by
+/// `release_circuits_held_for`.
+#[derive(Debug, Default)]
+pub(crate) struct CircuitsAwaitingRelay {
+    held: std::collections::HashMap<PeerId, Vec<HeldCircuit>>,
+    /// Released dials made beside the peer's own dial still in flight: their
+    /// failure is not the peer's — that dial's is — so it spends none of the
+    /// peer's redial attempts (one failure per round, as before #576).
+    beside: std::collections::HashSet<libp2p::swarm::ConnectionId>,
+}
+
+/// Bound on [`CircuitsAwaitingRelay::note_beside`]'s marks; each ends with its
+/// dial, so the bound only matters if an outcome were ever missed.
+const MAX_BESIDE_MARKS: usize = 256;
+
 impl CircuitsAwaitingRelay {
-    /// Hold `circuit` to `peer` until `relay` connects. `false` when at the cap:
-    /// the caller dials it now instead.
+    /// Mark `dial` as a release made beside the peer's own dial.
+    pub(crate) fn note_beside(&mut self, dial: libp2p::swarm::ConnectionId) {
+        if self.beside.len() >= MAX_BESIDE_MARKS {
+            self.beside.clear();
+        }
+        self.beside.insert(dial);
+    }
+
+    /// `dial` has an outcome: whether it was a release made beside the peer's
+    /// own dial.
+    pub(crate) fn ended(&mut self, dial: &libp2p::swarm::ConnectionId) -> bool {
+        self.beside.remove(dial)
+    }
+
+    fn sweep(&mut self, now: std::time::Instant) {
+        self.held.retain(|_, peers| {
+            peers.retain(|h| now.duration_since(h.since) < CIRCUIT_HOLD);
+            !peers.is_empty()
+        });
+    }
+
+    /// Whether a dial's circuits through `relays` relays can be held now, under
+    /// [`MAX_HELD_CIRCUIT_PEERS`] holds in all. Asked before any is held, so a
+    /// dial is held whole or not at all.
+    pub(crate) fn has_room(&mut self, relays: usize, now: std::time::Instant) -> bool {
+        self.sweep(now);
+        self.held.values().map(Vec::len).sum::<usize>() + relays <= MAX_HELD_CIRCUIT_PEERS
+    }
+
+    /// Hold `circuit` to `peer` until `relay`'s dial has an outcome. `false`
+    /// when at the cap: the caller dials it now instead. A peer held by an
+    /// earlier dial stays `alone` if either dial was.
     pub(crate) fn hold(
         &mut self,
         relay: PeerId,
         peer: PeerId,
         circuit: Multiaddr,
+        alone: bool,
         now: std::time::Instant,
     ) -> bool {
-        self.held.retain(|_, peers| {
-            peers.retain(|(_, _, since)| now.duration_since(*since) < CIRCUIT_HOLD);
-            !peers.is_empty()
-        });
+        self.sweep(now);
         let peers = self.held.entry(relay).or_default();
-        if let Some((_, addrs, since)) = peers.iter_mut().find(|(p, _, _)| *p == peer) {
-            if !addrs.contains(&circuit) {
-                addrs.push(circuit);
+        if let Some(h) = peers.iter_mut().find(|h| h.peer == peer) {
+            if !h.circuits.contains(&circuit) {
+                h.circuits.push(circuit);
             }
-            *since = now;
+            h.alone |= alone;
+            h.since = now;
             return true;
         }
         let total: usize = self.held.values().map(Vec::len).sum();
         if total >= MAX_HELD_CIRCUIT_PEERS {
             return false;
         }
-        self.held
-            .entry(relay)
-            .or_default()
-            .push((peer, vec![circuit], now));
+        self.held.entry(relay).or_default().push(HeldCircuit {
+            peer,
+            circuits: vec![circuit],
+            alone,
+            since: now,
+        });
         true
     }
 
-    /// The circuits held for `relay`, now that it is connected — those held
-    /// longer than [`CIRCUIT_HOLD`] are dropped.
-    pub(crate) fn take(
-        &mut self,
-        relay: &PeerId,
-        now: std::time::Instant,
-    ) -> Vec<(PeerId, Vec<Multiaddr>)> {
+    /// The circuits held for `relay`, now that its dial has an outcome — those
+    /// held longer than [`CIRCUIT_HOLD`] are dropped.
+    pub(crate) fn take(&mut self, relay: &PeerId, now: std::time::Instant) -> Vec<HeldCircuit> {
         self.held
             .remove(relay)
             .unwrap_or_default()
             .into_iter()
-            .filter(|(_, _, since)| now.duration_since(*since) < CIRCUIT_HOLD)
-            .map(|(peer, addrs, _)| (peer, addrs))
+            .filter(|h| now.duration_since(h.since) < CIRCUIT_HOLD)
             .collect()
     }
 }
 
-/// How many peers' held circuits one relay's outcome releases (#576). A relay
-/// refuses a circuit past `max_circuits_per_peer` (4 in `server_config_for`, as
-/// libp2p-relay's default), counting every circuit this node is either end of,
-/// and rate-limits each source; three leaves room for a circuit another peer
-/// opens to us. Measured 2026-12-10 (`ab576_1211`): releasing every held circuit
-/// sent one relay 51-73 requests at once (13-19 peers × up to four addresses),
-/// 32-61 came back RESOURCE_LIMIT_EXCEEDED and none connected — the same relay
-/// answered NO_RESERVATION to others, a check libp2p-relay 0.21.1 makes after
-/// the limits, so it was relaying (`OnlyWhileRelaying` refuses everything
-/// otherwise) and the refusals were the count. The peers past the three come
-/// back as they did before #576, when they dial us.
+/// How many peers' held circuits one relay's connection releases (#576). A
+/// relay refuses a circuit past `max_circuits_per_peer` (4 in
+/// `server_config_for`, as libp2p-relay's default), counting every circuit this
+/// node is either end of, and rate-limits each source; three leaves room for a
+/// circuit another peer opens to us. Measured 2026-12-10 (`ab576_1211`):
+/// releasing every held circuit sent one relay 51-73 requests at once (13-19
+/// peers × up to four addresses), 32-61 came back RESOURCE_LIMIT_EXCEEDED and
+/// none connected — the same relay answered NO_RESERVATION to others, a check
+/// libp2p-relay 0.21.1 makes after the limits, so it was relaying
+/// (`OnlyWhileRelaying` refuses everything otherwise) and the refusals were the
+/// count. The peers past the three come back as they did before #576, when they
+/// dial us.
 pub(crate) const CIRCUITS_RELEASED_PER_RELAY: usize = 3;
 // Under the relay's per-peer circuit cap (`max_circuits_per_peer: 4` below).
 const _: () = assert!(CIRCUITS_RELEASED_PER_RELAY < 4);
 
-/// The held circuits to dial once their relay's dial has an outcome: ONE per
-/// peer — every circuit address of a peer through one relay rides the same
-/// relay connection, so a second is only a second request against the relay's
-/// limits — for the first [`CIRCUITS_RELEASED_PER_RELAY`] peers still not
-/// connected, in the order they were held (the bootstrap's cached-peer order).
+/// What a relay's dial came to (#576).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayOutcome {
+    Connected,
+    Failed,
+}
+
+/// What becomes of the circuits held for a relay once its dial has an outcome.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Release {
+    /// Dialled now, each peer's circuits as one dial, with whether the hold was
+    /// the peer's whole dial (`HeldCircuit::alone`).
+    pub(crate) dial: Vec<(PeerId, Vec<Multiaddr>, bool)>,
+    /// Held alone and not dialled: their failure path runs as if the circuit
+    /// had failed, which is what it did before #576.
+    pub(crate) failed_alone: Vec<PeerId>,
+}
+
+/// The held circuits to dial once their relay's dial has an outcome; peers
+/// connected meanwhile are left out.
+///
+/// - **Connected**: ONE circuit per peer — every circuit of a peer through one
+///   relay rides the same relay connection, so a second is only a second
+///   request against the relay's limits — for the first
+///   [`CIRCUITS_RELEASED_PER_RELAY`] peers in held order (the bootstrap's
+///   cached-peer order). A peer past them held `alone` is `failed_alone`.
+/// - **Failed**: a peer held `alone` is dialled as given — its circuits fail as
+///   they did before #576, one failure for its one dial; the rest are dropped,
+///   since their own dial still in flight drives their failure path (two
+///   failures per round would spend their redial attempts twice as fast;
+///   pre-release review, Fable, 2026-12-10).
 pub(crate) fn circuits_to_release(
-    held: Vec<(PeerId, Vec<Multiaddr>)>,
+    held: Vec<HeldCircuit>,
+    outcome: RelayOutcome,
     connected: impl Fn(&PeerId) -> bool,
-) -> Vec<(PeerId, Multiaddr)> {
-    held.into_iter()
-        .filter(|(peer, _)| !connected(peer))
-        .filter_map(|(peer, circuits)| circuits.into_iter().next().map(|c| (peer, c)))
-        .take(CIRCUITS_RELEASED_PER_RELAY)
-        .collect()
+) -> Release {
+    let mut release = Release::default();
+    for h in held.into_iter().filter(|h| !connected(&h.peer)) {
+        match outcome {
+            RelayOutcome::Connected => {
+                if release.dial.len() < CIRCUITS_RELEASED_PER_RELAY {
+                    if let Some(first) = h.circuits.into_iter().next() {
+                        release.dial.push((h.peer, vec![first], h.alone));
+                    }
+                } else if h.alone {
+                    release.failed_alone.push(h.peer);
+                }
+            }
+            RelayOutcome::Failed => {
+                if h.alone {
+                    release.dial.push((h.peer, h.circuits, true));
+                }
+            }
+        }
+    }
+    release
 }
 
 /// Whether a circuit waits for its relay's connection (#576). A/B
@@ -1070,33 +1161,77 @@ mod tests {
         assert!(waiting.is_empty());
     }
 
-    /// #576: a relay's outcome releases ONE circuit per peer, for at most
+    /// #576: a relay's connection releases ONE circuit per peer, for at most
     /// [`CIRCUITS_RELEASED_PER_RELAY`] peers not connected, in the order held —
-    /// all of them at once was 51-73 requests the relay refused.
+    /// all of them at once was 51-73 requests the relay refused. A peer past
+    /// them whose hold was its whole dial is reported, so its failure path
+    /// runs; a relay that failed dials only those, as given.
     #[test]
     fn a_relay_releases_one_circuit_each_to_a_few_peers() {
         let relay = PeerId::random();
-        let peers: Vec<PeerId> = (0..6).map(|_| PeerId::random()).collect();
+        let peers: Vec<PeerId> = (0..7).map(|_| PeerId::random()).collect();
         let circuit = |peer: &PeerId, port: u16| -> Multiaddr {
             format!("/ip4/203.0.113.7/tcp/{port}/p2p/{relay}/p2p-circuit/p2p/{peer}")
                 .parse()
                 .unwrap()
         };
-        let held: Vec<(PeerId, Vec<Multiaddr>)> = peers
-            .iter()
-            .map(|p| (*p, vec![circuit(p, 8810), circuit(p, 8811)]))
-            .collect();
+        let t0 = std::time::Instant::now();
+        let mut store = CircuitsAwaitingRelay::default();
+        for (i, p) in peers.iter().enumerate() {
+            // Peers 4 and 6 were held by a dial that sent nothing else.
+            let alone = i == 4 || i == 6;
+            assert!(store.hold(relay, *p, circuit(p, 8810), alone, t0));
+            assert!(store.hold(relay, *p, circuit(p, 8811), alone, t0));
+        }
+        let held = store.take(&relay, t0);
         let connected_peer = peers[1];
-        let released = circuits_to_release(held, |p| *p == connected_peer);
+        let released = circuits_to_release(held.clone(), RelayOutcome::Connected, |p| {
+            *p == connected_peer
+        });
         assert_eq!(
-            released,
+            released.dial,
             vec![
-                (peers[0], circuit(&peers[0], 8810)),
-                (peers[2], circuit(&peers[2], 8810)),
-                (peers[3], circuit(&peers[3], 8810)),
+                (peers[0], vec![circuit(&peers[0], 8810)], false),
+                (peers[2], vec![circuit(&peers[2], 8810)], false),
+                (peers[3], vec![circuit(&peers[3], 8810)], false),
             ],
             "one circuit each, connected peers skipped, the first three in held order"
         );
+        assert_eq!(
+            released.failed_alone,
+            vec![peers[4], peers[6]],
+            "a peer past the three whose hold was its whole dial is not dropped silently"
+        );
+
+        let failed = circuits_to_release(held, RelayOutcome::Failed, |p| *p == connected_peer);
+        assert_eq!(
+            failed.dial,
+            vec![
+                (
+                    peers[4],
+                    vec![circuit(&peers[4], 8810), circuit(&peers[4], 8811)],
+                    true
+                ),
+                (
+                    peers[6],
+                    vec![circuit(&peers[6], 8810), circuit(&peers[6], 8811)],
+                    true
+                ),
+            ],
+            "a failed relay dials only the holds that were a whole dial, as given — \
+             the others' own dial is still in flight and fails once"
+        );
+        assert!(failed.failed_alone.is_empty());
+
+        // A release beside the peer's own dial is marked until its outcome.
+        let dial = libp2p::swarm::ConnectionId::new_unchecked(7);
+        store.note_beside(dial);
+        assert!(
+            store.ended(&dial),
+            "a marked release's failure is not the peer's"
+        );
+        assert!(!store.ended(&dial), "once");
+        assert!(!store.ended(&libp2p::swarm::ConnectionId::new_unchecked(8)));
     }
 
     /// #576: held circuits are released once, merged per peer, dropped after
@@ -1114,33 +1249,41 @@ mod tests {
                 .unwrap();
         let t0 = std::time::Instant::now();
         let mut held = CircuitsAwaitingRelay::default();
-        assert!(held.hold(relay, peer, a.clone(), t0));
-        assert!(held.hold(relay, peer, b.clone(), t0));
+        assert!(held.hold(relay, peer, a.clone(), false, t0));
+        assert!(held.hold(relay, peer, b.clone(), true, t0));
         assert!(
-            held.hold(relay, peer, a.clone(), t0),
+            held.hold(relay, peer, a.clone(), false, t0),
             "the same circuit twice is one"
         );
         assert!(
             held.take(&PeerId::random(), t0).is_empty(),
             "another relay releases nothing"
         );
-        assert_eq!(held.take(&relay, t0), vec![(peer, vec![a.clone(), b])]);
+        let taken = held.take(&relay, t0);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].peer, peer);
+        assert_eq!(taken[0].circuits, vec![a.clone(), b]);
+        assert!(taken[0].alone, "alone if any dial that held it was");
         assert!(held.take(&relay, t0).is_empty(), "released once");
 
-        assert!(held.hold(relay, peer, a.clone(), t0));
+        assert!(held.hold(relay, peer, a.clone(), false, t0));
         assert!(
             held.take(&relay, t0 + CIRCUIT_HOLD).is_empty(),
             "a relay that took longer than the hold releases nothing"
         );
 
         for _ in 0..MAX_HELD_CIRCUIT_PEERS {
-            assert!(held.hold(relay, PeerId::random(), a.clone(), t0));
+            assert!(held.has_room(1, t0));
+            assert!(held.hold(relay, PeerId::random(), a.clone(), false, t0));
         }
+        let late = PeerId::random();
+        assert!(!held.has_room(1, t0), "the cap is asked before holding");
         assert!(
-            !held.hold(relay, PeerId::random(), a.clone(), t0),
+            !held.hold(relay, late, a.clone(), false, t0),
             "past the cap the caller dials at once"
         );
         // Expired holds make room again.
-        assert!(held.hold(relay, PeerId::random(), a, t0 + CIRCUIT_HOLD));
+        assert!(held.has_room(1, t0 + CIRCUIT_HOLD));
+        assert!(held.hold(relay, late, a, false, t0 + CIRCUIT_HOLD));
     }
 }

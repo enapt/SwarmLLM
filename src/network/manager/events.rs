@@ -1231,17 +1231,29 @@ impl NetworkManager {
                 self.refresh_listen_multiaddrs();
             }
 
-            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+            SwarmEvent::OutgoingConnectionError {
+                peer_id,
+                connection_id,
+                error,
+            } => {
                 tracing::debug!(
                     ?peer_id, %error,
                     "Outgoing connection failed"
                 );
+                // A held circuit released beside its peer's own dial (#576):
+                // that dial's outcome is the peer's, so this one spends none of
+                // its redial attempts.
+                let released_beside = self.circuits_awaiting_relay.ended(&connection_id);
                 // A relay whose dial failed releases the circuits held for it
-                // (#576): they are dialled as before, and fail as before, so
-                // each peer's own failure path runs.
+                // (#576): those that were a peer's whole dial are dialled as
+                // before, and fail as before, so each peer's failure path runs.
                 if let Some(relay) = peer_id {
                     if !self.swarm.is_connected(&relay) {
-                        self.release_circuits_held_for(relay, "circuit_relay_failed");
+                        self.release_circuits_held_for(
+                            relay,
+                            crate::network::relay::RelayOutcome::Failed,
+                            "circuit_relay_failed",
+                        );
                     }
                 }
                 if let Some((peer, address)) = super::dht::pair_proven_wrong(peer_id, &error) {
@@ -1257,7 +1269,9 @@ impl NetworkManager {
                 // 2-5s after the drop, which is exactly when a rebooting peer is
                 // still down. Retry on a bounded backoff.
                 if let Some(peer_id) = peer_id {
-                    self.schedule_redial_retry(peer_id);
+                    if !released_beside {
+                        self.schedule_redial_retry(peer_id);
+                    }
                 }
             }
 

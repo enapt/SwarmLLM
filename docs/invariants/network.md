@@ -6214,6 +6214,18 @@ after the first run's burst (124). So of a peer's circuits through a CONNECTED r
 `SwarmEvent`), so the circuit goes to its handler, never to a second relay dial. Guard
 `every_dial_by_peer_holds_its_circuits_for_their_relay`; A/B `SWARMLLM_CIRCUIT_AWAITS_RELAY=0`.
 
+**A hold keeps its peer's failure path whole** (pre-release review, Fable, 2026-12-10). A redial's backoff advances on
+every failed dial (`schedule_redial_retry`), and before #576 a peer's direct and circuit addresses were ONE dial with
+ONE failure. So a hold records whether it is the peer's whole dial (`HeldCircuit::alone`: nothing else of that dial
+went out, or the swarm refused it for no addresses). A failed relay dials only the whole-dial holds, as given; the
+others are dropped, since their own dial still in flight fails once. A connection past the three-peer share runs the
+whole-dial holds' failure path (`Release::failed_alone` → `schedule_redial_retry`), so a redial chain is never ended
+silently. A release made beside the peer's own dial is marked by its connection id (`note_beside` / `ended`), and its
+failure spends no redial attempt. A relay reached only through ANOTHER relay is a failure for the circuits held: the
+relay client counts direct connections only (`priv_client.rs` `directly_connected_peers`). A peer this node will not
+dial, or one connected that the condition refuses, is dialled as given before any relay dial starts. A dial is held
+whole or not at all (`has_room` counts every relay before the first hold).
+
 **Prior art.** rust-libp2p discussion #5324 reports the same error on a circuit dial right after a start, with
 Kademlia's bootstrap dialling the relay; unanswered, no upstream fix. go-libp2p's circuit transport dials the relay
 inside the circuit dial itself, so its dial cannot be refused by a condition this way.
