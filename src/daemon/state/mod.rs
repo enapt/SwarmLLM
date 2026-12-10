@@ -2213,23 +2213,30 @@ impl SharedState {
     /// interval, the session timeout). The one way a config takes effect while
     /// the node runs: a dashboard save, `POST /api/admin/config/reload` and
     /// SIGHUP. Returns whether ANY setting differs from the live config it
-    /// replaced — the reload's `changed` and its log line — judged on the config
-    /// as STORED, after `apply_live_config` put back what the start set, so a
-    /// node started with `--anchor`, `--bootstrap` or `SWARMLLM_LOGGING_LEVEL`
-    /// does not report every reload of an unchanged file as a change (v0.3.338
-    /// pre-release review). It compared only the five operational figures until
-    /// 2026-12-10, so a hand edit of `[resources] max_ram_mb` was made live and
-    /// reported "no changes detected" (#558's ring rig).
+    /// replaced — the reload's `changed` and its log line — judged FILE against
+    /// FILE (`Config::file_said`), so nothing the start set or derived above the
+    /// file (`--anchor`, `SWARMLLM_LOGGING_LEVEL`, the WSL2 network defaults, a
+    /// shard range from the database) reads as a change on a reload of an
+    /// unchanged file (v0.3.338 pre-release review). A live config with no file
+    /// behind it (a test's) is judged on the config as stored. It compared only
+    /// the five operational figures until 2026-12-10, so a hand edit of
+    /// `[resources] max_ram_mb` was made live and reported "no changes
+    /// detected" (#558's ring rig).
     ///
     /// The two reloads used to push only those figures, so a hand edit of any
     /// other setting stayed out of `cfg()` until a dashboard save, while the
     /// reload's reply listed it as applied (sweep 2026-10-27). It also sets what
     /// a subsystem keeps outside `cfg()` (`apply_what_subsystems_hold`).
-    pub fn make_config_live(&self, config: Config) -> bool {
+    pub fn make_config_live(&self, mut config: Config) -> bool {
         let previous = self.cfg();
+        let file = serde_json::to_value(&config).ok().map(std::sync::Arc::new);
+        config.file_said = file.clone();
         self.apply_live_config(config);
         let live = self.cfg();
-        let changed = serde_json::to_value(&**live).ok() != serde_json::to_value(&**previous).ok();
+        let changed = match (&previous.file_said, &file) {
+            (Some(before), Some(now)) => before != now,
+            _ => serde_json::to_value(&**live).ok() != serde_json::to_value(&**previous).ok(),
+        };
         let params = crate::config::OperationalParams::from_config(&live);
         self.apply_what_subsystems_hold(&previous);
         self.apply_config_reload(params);
@@ -8317,6 +8324,29 @@ mod live_config_tests {
             "an anchor's unchanged file is no change"
         );
         assert!(anchor.cfg().node.anchor_mode);
+
+        // What the start DERIVED where the file is silent (WSL2's network
+        // defaults, a shard range from the database) is no change either: a
+        // reload compares the file with the file the node started from.
+        let mut derived = Config::default();
+        derived.file_said = serde_json::to_value(&derived).ok().map(std::sync::Arc::new);
+        derived.network.enable_quic = false;
+        derived.inference.shard_range = Some((0, 4));
+        let wsl = state_started_with(derived);
+        assert!(
+            !wsl.make_config_live(Config::default()),
+            "the file the node started from, read again, is no change"
+        );
+        let mut edited = Config::default();
+        edited.resources.max_disk_mb += 4242;
+        assert!(
+            wsl.make_config_live(edited.clone()),
+            "a file edit is a change"
+        );
+        assert!(
+            !wsl.make_config_live(edited),
+            "and the same file again is not"
+        );
     }
 
     #[test]

@@ -709,10 +709,13 @@ always dropped those values from `cfg()`: harmless for the startup-only ones, no
 live, nor for a pre-2026-07-21 file holding `bootstrap_peers = []`, which emptied it. Now `load_or_create`
 records what it set as `config::StartOverrides` (`#[serde(skip)]`, carried on the boot snapshot), and
 `apply_live_config` re-applies it, then `Config::settle_bootstrap_peers`, then the two process facts — the
-start's own order — and `make_config_live` compares the STORED config. Prior art: PostgreSQL keeps a
+start's own order. **`changed` compares FILE with FILE** (`Config::file_said`, the parsed file a config was made
+from): the second review found two more values the start derives where the file is silent (the WSL2 NAT-mode network
+defaults, a shard range kept in the database), each a false "changed" — re-deriving every one on a reload only to
+report on it would miss the next. A live config with no file behind it (a test's) is judged on the stored config. Prior art: PostgreSQL keeps a
 source per setting and a SIGHUP changes only what the file set; nginx re-applies its `-g` directives on
 every reload. `a_reload_keeps_what_the_start_set_above_the_file` is red with each of the three parts
-removed (the overrides, the settle, the comparison before the store). All three paths call it with the file (`config::read_config_file`, the
+removed (the overrides, the settle, the comparison before the store), and with the file comparison removed. All three paths call it with the file (`config::read_config_file`, the
 same `parse_config_file` as the save's base). `a_reload_makes_every_setting_in_the_file_live`
 fails with the old handler (the cap stays 0, not 37). The argument above still
 holds: the file is the only source either way.

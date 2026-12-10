@@ -91,6 +91,15 @@ pub struct Config {
     /// it runs (`SharedState::apply_live_config`). Never in the file.
     #[serde(skip)]
     pub started_with: StartOverrides,
+    /// The file this config was made from, as `parse_config_file` read it —
+    /// before anything the start set or derived above it. A reload's `changed`
+    /// compares files (`SharedState::make_config_live`): the start also derives
+    /// values the file is silent on (the WSL2 network defaults, a shard range
+    /// kept in the database), and re-deriving each on every reload only to
+    /// report on it left a false "changed" per one missed (v0.3.338 review).
+    /// Never in the file itself.
+    #[serde(skip)]
+    pub file_said: Option<std::sync::Arc<serde_json::Value>>,
 }
 
 /// The settings the command line or the environment set at start — each `None`
@@ -697,6 +706,7 @@ impl Config {
             config = parse_config_file(&contents, "config.toml").map_err(|e| {
                 SwarmError::Config(format!("Failed to parse {}: {e}", path.display()))
             })?;
+            config.file_said = serde_json::to_value(&config).ok().map(std::sync::Arc::new);
             warn_unknown_keys_in(&contents);
             // Re-apply data_dir overrides since toml::from_str replaces the entire config
             if let Some(dir) = cli_data_dir {
