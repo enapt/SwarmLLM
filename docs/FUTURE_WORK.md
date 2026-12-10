@@ -7214,9 +7214,16 @@ state (other work on the Mac or the laptop) halved its pace, and nothing here ca
 (`SWARMLLM_REQUESTER_GUESSES=0` vs on, live node restarted per arm, B A B A) changed nothing** in the slow stretch:
 4.66-5.26 off, 4.72-4.88 on (the fast stretch fell in an on arm only). The cut stayed at 32 though Belgium's card has
 room for 23 layers (`card_layers=Some(23)`) — the planner kept what both held warm; the stated prices make a cut at
-25 ~10 ms a round cheaper than the ~10 s reload. Diagnosability gap: a led split's per-hop report (`HopTimings`) goes to
-its head, so the requester sees only its own clock (`note_a_led_split`) and could not tell where the ~110 ms a round
-above the price went.
+25 ~10 ms a round cheaper than the ~10 s reload. **The 15-17 stalls of 0.6-1.6 s in each reply cost smoothness, not
+speed**: tokens otherwise arrive ~200-250 ms apart (about one a round), and each stall ends in a burst of the 2-8 tokens
+written meanwhile, so 160 × ~0.21 s is the whole 33.5 s — loss recovery on the 440 ms Mac → Thailand path (1-2
+`tokens missing — asking the peer to resend` a reply, 6-9 tokens buffered behind each). **Diagnosability gap**: a led
+split's per-hop report (`HopTimings`) goes to its head, so the requester sees only its own clock (`note_a_led_split`)
+and could not tell where the ~110 ms a round above the price went. Next: the head fills `GenerateUsage::how_guessed`
+for a split it led too (today `None` there — `stream_reply_to_requester` takes it only from a whole model's worker),
+with rounds, tokens and guesses kept, plus new `#[serde(default)]` medians — a round, the head's own forward, the
+wait for its far hops (their `HopTimings` once they arrive) — logged by the requester and never priced, as
+`how_guessed` is; the security review's `how_guessed_or_none` already reads an unknown shape as `None`.
 
 #### #10 — Conversation prefixes across computers: a cache this node did not fill is invisible
 `P2` · perf-split · **PARTIAL** — 2026-09-07 · absorbs #139 and archive § "Speeding up inference BETWEEN nodes" idea 1 (prefix-keyed remote KV); history: archive row #10 and § "A conversation's later turns do not seek out the peer holding its prefix"
