@@ -58,7 +58,9 @@ Reference: the 35B-A3B whole on one RTX 3060 writes 34-37 tok/s (measured); a de
 1. **One row and a few rows on a processor — PASSED 2026-12-06** (`prefill_bench` on the model's own parts,
    Ryzen 7 5800H, 4 threads, two rounds, live node stopped, `~/swarmllm-gate/n1206/moe_cpu.sh`): Qwen3-30B-A3B
    Q2_K one row 43.2-44.1 ms, decode 46.6-48.8 ms a token at ~528 positions, a 512-token prompt 49.4-49.9 tok/s
-   (70.4-72.4 since its Q2_K and Q3_K weights are repacked, 2026-12-09, FUTURE_WORK #559);
+   (70.4-72.4 since its Q2_K and Q3_K weights are repacked, 2026-12-09, FUTURE_WORK #559); **the Q4_K_M file's
+   layers 0-13 repacked (2026-12-10, `n1210b/moe.sh`): 13.6-14.9 ms a row for the 13 layers (~50-55 ms the 48), 2 / 4 /
+   8 rows 1.14-1.16 / 1.58-1.60 / 2.24-2.39× one row — a 2-row level is nearly free, cheaper than the 1.37-1.56 below**;
    2 / 4 / 8 rows cost 1.37-1.56 / 2.34-2.36 / 3.75-3.94× one row. Q2_K reads ~1.26 GB a row → ~70 % of the box's
    41 GB/s, the efficiency § 3 assumed; a Q4_K_M row scales to ~56-63 ms by bytes. Kill lines were a Q4-equivalent
    row over 85 ms or 2 rows over 1.8×. Four and eight rows cost more than the bytes predicted (2.0 / 2.9×), so the

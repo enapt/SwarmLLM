@@ -35,9 +35,9 @@ residual).
 
 **2026-12-07: the order after v0.3.335** (it shipped #565's linked computers' settings, #564's "Local network only",
 #560's first phase, #493 and #562's narrowing). The swarm online that day is three cards in three regions and six
-processor-only computers, so the processors' track leads: (1) **#558 + #559 on a mixture of experts** — first a
-processor A/B of the repacked weights on a Q4_K_M 30B-A3B / 35B-A3B (never measured: the 12-06 evidence was a Q2_K file the
-repack skips), then the ring's build; (2) ~~#562's residual~~ — CLOSED 2026-12-09 (the refit's stale budget, not the drafters'
+processor-only computers, so the processors' track leads: (1) **#558 + #559 on a mixture of experts** — ~~first a
+processor A/B of the repacked weights on a Q4_K_M 30B-A3B~~ DONE 2026-12-10 (prompt ~1.6×, 2-8 row checks 16-25%
+cheaper, decode level — #559), then kill test 3 and the ring's build; (2) ~~#562's residual~~ — CLOSED 2026-12-09 (the refit's stale budget, not the drafters'
 charge); (3) **#563 + #561 → #560 phase 3** —
 placement priced by the speeds the hops REPORT, re-read once the fleet runs v0.3.335 (its processors now state what
 they write); (4) **#540 → regional chains** — probed inside Europe 12-09 (#566 found and fixed there); (5) #428 waits for a ≥ 16 GB card.
@@ -6942,7 +6942,12 @@ one list, `every_kind!` (`repack::KINDS`), that `for_products`, `joined`, the sw
 (`repacked_of`, `repacked_summary`) are all read from through `for_kind`; each `Kind` carries its `TOKEN`, switch and
 counter; the loader's `RepackKinds` reads `no-<token>` for every listed kind; one `simd_or_scalar!` ladder. Guard
 `each_repacked_kind_is_listed_once_under_its_own_type`; the kernel tests unchanged and green. A Q4_K_M MoE's experts ARE repacked on a processor, which loads them one matrix per expert
-(`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured. **Residual 3:** a process with a card
+(`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card). **Measured 2026-12-10**
+(`~/swarmllm-gate/n1210b/moe.sh`, Qwen3-30B-A3B-Instruct-2507 Q4_K_M layers 0-13 — the parts this node holds, via
+`prefill_bench`'s `SWARM_BENCH_LAYERS` — 5,044 weights repacked, 4 threads, one binary, ABBA × 3, live node stopped): a
+512-token prompt 232.8-251.0 tok/s against 141.1-157.2 plain (~1.6×); checks of 4 / 8 rows 1.58-1.60 / 2.24-2.39× a
+step against 1.86-1.90 / 3.14-3.23 (16-25% cheaper), 2 rows 1.14-1.16 against 1.13-1.23; decode level (14.4-14.9
+against 14.6-14.7 ms for the 13 layers). #558's ring gets its 2-row levels at ~1.15× a row. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
 **Residual 5 (2026-12-10) — Q8_K DONE:** the activation side. Candle's Q8_K quantizer (`BlockQ8K::from_float`) was

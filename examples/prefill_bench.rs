@@ -66,22 +66,10 @@ fn load(model_dir: &Path) -> anyhow::Result<SplitModel> {
     let manifest: ModelManifest =
         serde_json::from_slice(&std::fs::read(model_dir.join("manifest.json"))?)?;
 
-    let mut shard_files: Vec<(u32, PathBuf)> = Vec::new();
-    for shard in &manifest.shards {
-        let path = model_dir.join(format!("shard_{:03}.bin", shard.index));
-        if path.exists() {
-            shard_files.push((shard.index, path));
-        }
-    }
-    shard_files.sort_by_key(|(i, _)| *i);
-    anyhow::ensure!(
-        shard_files.len() == manifest.shards.len(),
-        "need every shard to run the whole model: have {} of {}",
-        shard_files.len(),
-        manifest.shards.len()
-    );
     // `SWARM_BENCH_LAYERS=0-14` loads one segment of a split, as a node holding
-    // that part does: the first returns hidden states, not logits.
+    // that part does: the first returns hidden states, not logits. It needs only
+    // the parts holding those layers (a node holding 8 of a 30B-A3B's 34 can
+    // time its own segment); the whole model needs every part.
     let layers = manifest.num_layers as usize;
     let (start, end) = match std::env::var("SWARM_BENCH_LAYERS") {
         Ok(range) => {
@@ -96,6 +84,27 @@ fn load(model_dir: &Path) -> anyhow::Result<SplitModel> {
         Err(_) => (0, layers),
     };
     anyhow::ensure!(start < end, "SWARM_BENCH_LAYERS names no layers");
+    let needed = |s: &swarmllm_types::ShardInfo| {
+        let (a, b) = (s.layer_range.0 as usize, s.layer_range.1 as usize);
+        (a < end && b > start) || (end == layers && a >= layers)
+    };
+
+    let mut shard_files: Vec<(u32, PathBuf)> = Vec::new();
+    let mut missing = Vec::new();
+    for shard in manifest.shards.iter().filter(|s| needed(s)) {
+        let path = model_dir.join(format!("shard_{:03}.bin", shard.index));
+        if path.exists() {
+            shard_files.push((shard.index, path));
+        } else {
+            missing.push(shard.index);
+        }
+    }
+    shard_files.sort_by_key(|(i, _)| *i);
+    anyhow::ensure!(
+        missing.is_empty(),
+        "layers {start}-{end} need parts {missing:?}, not in {}",
+        model_dir.display()
+    );
 
     let tensor_entries: Vec<Vec<ShardTensorEntry>> = shard_files
         .iter()
