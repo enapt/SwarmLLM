@@ -262,7 +262,7 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 
 ## A model is admitted against the card as it stands NOW
 
-**`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion never serves a request answered as a slice (`segment` REQUIRED in `worker_should_return_to_gpu`) and needs no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `SWARMLLM_PROMOTION_FLOOR=swarm`.
+**`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `SWARMLLM_PROMOTION_FLOOR=swarm`.
 
 → `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW (2026-09-29)"
 

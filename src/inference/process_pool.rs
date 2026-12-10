@@ -437,6 +437,10 @@ struct VramReclaimCandidate {
     /// It has guessed for another model's request
     /// (`WorkerHandle::drafts_for_another_model`): never a split's (#355).
     drafts: bool,
+    /// It has guessed for the model being placed, among any others
+    /// (`WorkerHandle::has_guessed_for`): only such a split keeps it from the
+    /// card ([`split_reclaim_eligible`], #570).
+    guesses_for_the_placed: bool,
     /// Every model it has guessed for is the model being placed
     /// (`WorkerHandle::guesses_only_for`) — the one drafter a WHOLE placement
     /// may take ([`split_reclaim_eligible`], #442).
@@ -609,9 +613,37 @@ enum SplitFor {
 /// memory nothing reads. The single answer, read by the split's reclaim
 /// ([`plan_vram_reclaim_for_split`]) and by the planner's count of it
 /// (`ModelProcessPool::idle_vram_reclaimable_for_split_mb`).
+///
+/// **The keep is for a split of a model it guesses for, never another's**
+/// (2026-12-10, FUTURE_WORK #570): #355's drafter was the 70B's own, kept from
+/// the 70B's split. A split of ANOTHER model gains nothing from it, and kept
+/// off the card it ran on the processor beside an idle drafter: the 70B's
+/// Llama 3.1 8B (4.9 GB of this node's 8 GB card) outlived the 70B's last
+/// request, and the 27B asked next loaded every layer it was given here on the
+/// processor — "committed 6753 of 6621 MB" — at 0.8-1.6 tok/s. Prior art:
+/// llama.cpp's server frees its draft model with its target
+/// (`server_context_impl::destroy`, on idle sleep), and its router evicts an
+/// idle model's whole process — draft included — for a request of another
+/// model (`server-models.cpp`, "evicting idle LRU"). Idle as any model is, by
+/// [`vram_reclaim_eligible`]. A/B `SWARMLLM_DRAFTER_GIVES_WAY=0` keeps it from
+/// every split, as before.
 fn split_reclaim_eligible(c: &VramReclaimCandidate, placing: SplitFor) -> bool {
     vram_reclaim_eligible(c)
-        && (!c.drafts || (placing == SplitFor::Whole && c.guesses_only_for_the_placed))
+        && (!c.drafts
+            || (drafter_gives_way_to_another_models_split() && !c.guesses_for_the_placed)
+            || (placing == SplitFor::Whole && c.guesses_only_for_the_placed))
+}
+
+/// `SWARMLLM_DRAFTER_GIVES_WAY=0` keeps a drafter from every split, the rule
+/// before #570, for A/B inside one binary.
+fn drafter_gives_way_to_another_models_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_DRAFTER_GIVES_WAY").ok().as_deref(),
+            Some("0")
+        )
+    })
 }
 
 /// Rounds [`ModelProcessPool::get_or_spawn`] may take before giving up: each
@@ -1066,6 +1098,51 @@ fn hybrid_offload_on() -> bool {
 fn promotion_keeps_what_it_holds(held: &[(u32, u32)], asked: (u32, u32)) -> bool {
     held.iter()
         .all(|&(start, end)| start >= end || (asked.0 <= start && end <= asked.1))
+}
+
+/// May a promotion spawned for `asked` retire a worker holding `held`? Where
+/// it keeps everything held ([`promotion_keeps_what_it_holds`]) — and, for
+/// `a_processor_slice` (a worker wholly on the processor, placed there for
+/// want of the card, holding PART of the model), for any range asked
+/// (2026-12-10, FUTURE_WORK #571).
+///
+/// #3 (j12)'s rule guards a copy with layers on the CARD from being narrowed
+/// to a slice, and a whole copy from a peer's slice (a whole copy moves when
+/// the whole model is asked). A slice wholly on the processor has neither to
+/// lose, and a split's segment never asks for everything a worker of several
+/// ranges holds — so under the rule such a worker could never leave the
+/// processor.
+/// Measured on this laptop's 8 GB card: Qwen3.8-27B's first spawn went to the
+/// processor beside the 70B's idle drafter (15:01:09Z), grew to `[0..7)`,
+/// `[8..21)` and `[63..64)` there, and after the drafter left (15:03:14Z,
+/// ~5.7 GB of the card free) every later request asked only `[63..64)` of it:
+/// no promotion, all three at 0.68-1.64 tok/s, the planner pricing this node
+/// as a processor and sending the rest through processors in Italy, the US
+/// and the LAN. What the move drops was on the processor; the next plan puts
+/// it on the card, where the replacement now is. `promote_processor_slices`:
+/// [`processor_slices_promote`], the A/B switch.
+fn promotion_may_retire(
+    held: &[(u32, u32)],
+    asked: (u32, u32),
+    a_processor_slice: bool,
+    promote_processor_slices: bool,
+) -> bool {
+    promotion_keeps_what_it_holds(held, asked) || (a_processor_slice && promote_processor_slices)
+}
+
+/// `SWARMLLM_PROCESSOR_SLICE_PROMOTION=0` keeps a processor worker of several
+/// ranges where it is until a request asks for all of them — the rule before
+/// #571, for A/B inside one binary.
+fn processor_slices_promote() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_PROCESSOR_SLICE_PROMOTION")
+                .ok()
+                .as_deref(),
+            Some("0")
+        )
+    })
 }
 
 /// How long a demoted worker must have been idle before `requester`'s request
@@ -2830,6 +2907,15 @@ impl WorkerHandle {
         if !targets.contains(target) {
             targets.push(target.clone());
         }
+    }
+
+    /// Has this worker guessed for `model` (among any others)? False for one
+    /// that never guessed.
+    fn has_guessed_for(&self, model: &ModelId) -> bool {
+        self.guesses_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(model)
     }
 
     /// Has this worker guessed for `model` and for no other model? False for
@@ -8487,7 +8573,10 @@ impl ModelProcessPool {
     ///
     /// **`segment` is the range the replacement will be spawned for**, REQUIRED:
     /// a promotion that would hold less than the worker holds is never taken
-    /// ([`promotion_keeps_what_it_holds`], #3 (j12)).
+    /// ([`promotion_keeps_what_it_holds`], #3 (j12)) — unless the worker is a
+    /// slice wholly on the processor ([`promotion_may_retire`], #571), the one
+    /// case this reads the model's header for its layer count
+    /// ([`Self::split_for`]).
     fn worker_should_return_to_gpu(
         &self,
         model_id: &ModelId,
@@ -8503,7 +8592,16 @@ impl ModelProcessPool {
             .lock()
             .map(|v| v.iter().map(|c| c.range).collect())
             .unwrap_or_default();
-        if !promotion_keeps_what_it_holds(&held, segment) {
+        let narrows = !promotion_keeps_what_it_holds(&held, segment);
+        let a_processor_slice = narrows
+            && handle.placed_on_cpu_because.is_some()
+            && self.split_for(model_id, &held) == SplitFor::Part;
+        if !promotion_may_retire(
+            &held,
+            segment,
+            a_processor_slice,
+            processor_slices_promote(),
+        ) {
             tracing::debug!(
                 model = %model_id,
                 held = ?held,
@@ -8513,7 +8611,19 @@ impl ModelProcessPool {
             );
             return false;
         }
-        self.promotion_weighed(model_id, handle, segment, !self.gpu_is_usable(), requester)
+        let moves =
+            self.promotion_weighed(model_id, handle, segment, !self.gpu_is_usable(), requester);
+        if moves && narrows {
+            tracing::info!(
+                model = %model_id,
+                held = ?held,
+                asked = format!("[{}..{})", segment.0, segment.1),
+                "DIAG: moving this model's processor worker to the card for the range asked — \
+                 its other ranges ran on the processor and load where the next plan puts them \
+                 (#571)"
+            );
+        }
+        moves
     }
 
     /// [`Self::worker_should_return_to_gpu`] past its device questions, which
@@ -8660,6 +8770,7 @@ impl ModelProcessPool {
                     idle_secs: worker.idle_secs_for(asking),
                     busy: worker.in_use(self.conversation_window()),
                     drafts: worker.drafts_for_another_model.load(Ordering::Acquire),
+                    guesses_for_the_placed: worker.has_guessed_for(exclude),
                     guesses_only_for_the_placed: worker.guesses_only_for(exclude),
                     used_only_by_the_asker: floor_waived_for_the_same_asker()
                         && worker.used_lately_only_by(asking),
@@ -17115,6 +17226,28 @@ mod tests {
         assert!(keeps(&[], (10, 20)), "nothing recorded: nothing to lose");
     }
 
+    /// **A slice wholly on the processor moves to the card for any range
+    /// asked** (#571): its several ranges are never asked for at once by a
+    /// split, so under #3 (j12)'s rule alone the 27B's `[0..7)`, `[8..21)`,
+    /// `[63..64)` stayed on the processor with ~5.7 GB of the card free. A
+    /// copy with card layers, or a whole copy, keeps j12's rule; the switch
+    /// off restores it.
+    #[test]
+    fn a_processor_worker_of_several_ranges_moves_to_the_card_for_one() {
+        use super::promotion_may_retire as may;
+        let held = [(0, 7), (8, 21), (63, 64)];
+        assert!(
+            may(&held, (63, 64), true, true),
+            "a slice wholly on the processor: it has no card share to lose"
+        );
+        assert!(
+            !may(&held, (63, 64), false, true),
+            "a card split, or a whole copy, asked for a slice serves it as it stands (#3 (j12))"
+        );
+        assert!(!may(&held, (63, 64), true, false), "the switch off");
+        assert!(may(&[(0, 48)], (0, 48), false, false), "asked for it all");
+    }
+
     /// **A reply's end marks its worker used, as its start does; a peer's
     /// question marks nothing** (pre-release review, 2026-11-13, beside #3
     /// (j8)). Stamped at the start alone, a reply longer than prune's
@@ -18397,8 +18530,9 @@ mod tests {
             .fresh_run_layers_for_planning(&m, Requester::Swarm(None))
             .expect("a run is on offer");
 
-        // A drafter's memory is not the split's either.
-        h.drafts_for_another_model.store(true, Ordering::Release);
+        // A drafter's memory is not the split's either — one of the model
+        // placed (#355; another model's gives way, #570).
+        h.note_guessing_for(&m);
         let (drafter_on_card, _) = p
             .card_share_for_planning(&m, Requester::Swarm(None))
             .expect("still a split, on the free 2,862 MB");
@@ -18424,9 +18558,10 @@ mod tests {
     }
 
     /// **A spawn's split unloads an idle model whose memory adds layers to the
-    /// card** (#355) — and leaves alone one in use, and a drafter, unless the
-    /// spawn places the whole model that drafter guesses for and no other
-    /// (#442).
+    /// card** (#355) — and leaves alone one in use, and a drafter of the model
+    /// placed, unless the spawn places the whole model that drafter guesses
+    /// for and no other (#442). A drafter of ANOTHER model goes like any idle
+    /// model, for a part as for the whole (#570).
     #[tokio::test]
     async fn a_spawn_split_unloads_an_idle_model_that_adds_card_layers() {
         let (whole, part) = ((0, 80), (0, 40));
@@ -18435,7 +18570,8 @@ mod tests {
             ("idle", whole, false),
             ("idle-part", part, false),
             ("in-use", whole, true),
-            ("drafter", whole, true),
+            ("drafter-of-another", whole, false),
+            ("drafter-of-another-part", part, false),
             ("drafter-of-it", whole, false),
             ("drafter-of-it-part", part, true),
             ("drafter-of-it-and-another", whole, true),
@@ -18446,7 +18582,7 @@ mod tests {
                 "in-use" => {
                     h.note_conversation(uuid::Uuid::new_v4(), HoldStamp::OpensAPass);
                 }
-                "drafter" => h.drafts_for_another_model.store(true, Ordering::Release),
+                "drafter-of-another" | "drafter-of-another-part" => h.note_guessing_for(&other),
                 "drafter-of-it" | "drafter-of-it-part" => h.note_guessing_for(&m),
                 "drafter-of-it-and-another" => {
                     h.note_guessing_for(&m);
@@ -28419,6 +28555,7 @@ mod admission_tests {
             idle_secs,
             busy: false,
             drafts: false,
+            guesses_for_the_placed: false,
             guesses_only_for_the_placed: false,
             used_only_by_the_asker: false,
         }
@@ -28547,8 +28684,11 @@ mod admission_tests {
             VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT - 1,
         );
         assert!(part(just_answered).is_empty());
+        // A drafter of the model placed — the 70B's own, kept from the 70B's
+        // split (#355) — whether it guessed for another model too or not.
         let mut drafter = cand("drafter", 4000, 3600);
         drafter.drafts = true;
+        drafter.guesses_for_the_placed = true;
         assert!(part(drafter.clone()).is_empty());
         // Even one guessing only for the model placed: a segment of a split
         // route is what it guesses for (#355).
@@ -28567,6 +28707,7 @@ mod admission_tests {
         let whole = |c| plan_vram_reclaim_for_split(vec![c], SplitFor::Whole, layers_on_card);
         let mut drafter = cand("drafter", 4000, 3600);
         drafter.drafts = true;
+        drafter.guesses_for_the_placed = true;
         assert!(
             whole(drafter.clone()).is_empty(),
             "it guesses for another model too"
@@ -28582,6 +28723,32 @@ mod admission_tests {
         assert!(whole(busy).is_empty());
         drafter.idle_secs = VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT - 1;
         assert!(whole(drafter).is_empty());
+    }
+
+    /// **A split of ANOTHER model takes the card from an idle drafter** (#570):
+    /// the 70B's 8B drafter, idle after the 70B's last request, kept every
+    /// layer of the 27B asked next off this node's card (0.8-1.6 tok/s). It
+    /// guesses for nothing being placed, so it goes as any idle model goes —
+    /// never in use, nor a moment after it answered — while a drafter of the
+    /// model placed stays (#355, above).
+    #[test]
+    fn a_split_of_another_model_takes_the_card_from_an_idle_drafter() {
+        let part = |c| plan_vram_reclaim_for_split(vec![c], SplitFor::Part, layers_on_card);
+        let mut drafter = cand("70b-drafter", 4900, 30);
+        drafter.drafts = true;
+        assert_eq!(
+            part(drafter.clone()),
+            vec![(ModelId("70b-drafter".into()), 4900)],
+            "it guesses only for a model this split does not place"
+        );
+        let mut busy = drafter.clone();
+        busy.busy = true;
+        assert!(part(busy).is_empty(), "never one in use");
+        let mut just_answered = drafter.clone();
+        just_answered.idle_secs = VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT - 1;
+        assert!(part(just_answered).is_empty(), "nor one that just answered");
+        drafter.guesses_for_the_placed = true;
+        assert!(part(drafter).is_empty(), "one of the model placed stays");
     }
 
     /// The reported case, at the moment the user asks for the model again:

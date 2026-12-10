@@ -530,6 +530,27 @@ load a drafter with its target and free it with it. Tests
 model too) and `a_whole_run_is_planned_with_the_card_a_drafter_of_it_alone_gives`
 — all three red with the exception switched off (2026-11-11).
 
+**And the keep is for a split of a model it guesses for, never another's
+(2026-12-10, #570).** #355's drafter was the 70B's own, kept from the 70B's
+split; the predicate kept EVERY drafter from every split. On this laptop's 8 GB
+card the 70B's Llama 3.1 8B outlived the 70B's last request (15:01:08) and the
+Qwen3.8-27B asked a second later placed every layer it was given here on the
+processor ("Not enough GPU memory budget … committed_mb=6753 budget_mb=6621",
+`force_cpu=true`) — the 27B gains nothing from a 70B's drafter. A drafter that
+has never guessed for the model placed (`VramReclaimCandidate::guesses_for_the_placed`,
+`WorkerHandle::has_guessed_for`) now goes as any idle model goes, by
+`vram_reclaim_eligible` — never in use, never inside the floor; one of the
+model placed keeps #355's rule, #442's exception unchanged. The planner reads
+the same predicate. Prior art: llama.cpp's server frees its draft model with
+its target (`server_context_impl::destroy`, on idle sleep) and its router
+evicts an idle model's whole process, draft included, for another model's
+request (`server-models.cpp`, "evicting idle LRU"). That first 27B spawn was
+held off the card by the drafter's conversation hold as well (the 70B request
+had ended a second before) — #570 decides only once that hold has lapsed.
+Tests `a_split_of_another_model_takes_the_card_from_an_idle_drafter` (pure),
+`a_spawn_split_unloads_an_idle_model_that_adds_card_layers` (cases
+`drafter-of-another`, `drafter-of-another-part`); A/B `SWARMLLM_DRAFTER_GIVES_WAY=0`.
+
 Tests: `a_split_takes_idle_models_card_memory_as_far_as_it_adds_layers`,
 `nothing_is_unloaded_for_a_split_it_would_not_widen` (pure);
 `a_plan_counts_the_card_an_idle_model_gives_a_split`,
@@ -6007,6 +6028,25 @@ request (`server/sched.go`, `needsReload`). Test `a_promotion_for_a_slice_never_
 (red with the predicate always true). Why the reload placed 17 layers with 5.7 GB free is not
 known from here; `gpu_vram_available_mb` and the snapshots read it after the release.
 
+**Except a slice WHOLLY on the processor (2026-12-10, FUTURE_WORK #571).** j12 guards a copy
+with card layers. A worker placed wholly on the processor for want of the card has no card share
+to lose, and a split's segment never asks for everything a worker of several ranges holds — so
+under j12's rule it never left the processor. This laptop, v0.3.338: Qwen3.8-27B's first spawn
+went to the processor beside the 70B's idle 8B drafter (15:01:09Z, `committed_mb=6753
+budget_mb=6621`), grew `[0..7)`, `[8..21)`, `[63..64)` there; prune unloaded the drafter at
+15:03:14Z (~5.7 GB of the card then free) and the three later requests asked this node only for
+`[63..64)` — no "Graphics memory has freed up — retiring" line, 0.68-1.64 tok/s, the planner
+pricing this node as a processor and routing the rest through processors in Italy, the US and
+the LAN (root-cause read of `forward_direct` → `get_or_spawn` → `worker_should_return_to_gpu`;
+the refusing line is `debug!`, not seen at INFO). `promotion_may_retire(held, asked,
+a_processor_slice, switch)`: j12's rule, or a worker with `placed_on_cpu_because` set that holds
+PART of the model (`split_for` → `Part`; a whole copy on the processor moves when asked whole, and a
+peer's one-layer ask must not cost the owner's next reply a reload — review, 2026-12-10).
+What the move drops ran on the processor; the next plan reads the card where the replacement
+is. The move logs `DIAG: moving this model's processor worker to the card for the range asked`
+(INFO). Test `a_processor_worker_of_several_ranges_moves_to_the_card_for_one`; A/B
+`SWARMLLM_PROCESSOR_SLICE_PROMOTION=0`.
+
 **A worker's idle time starts at its last reply's end (2026-11-13, pre-release review).**
 `last_used` was stamped only in `register_response`, at a request's START, so a reply that ran
 longer than a window read idle the moment it ended — two minutes into a long owner reply, the
@@ -6528,7 +6568,7 @@ From the rules file (moved 2026-11-29):
 
 - **`kv_budget::KvLayout` → `KvGrowth` / `KvPrice`** — the ONE price of a conversation's caches, per layer off the header: the loader's budget, admission, the snapshot plan and the reported context read `KvGrowth`; before a load, admission's footprint, `process_pool::cost_curve_of` and the split read `VramFootprintInputs::kv` (`KvPrice::reading(reader, context)`, #281 (3)). Never restate `layers × heads × head_dim × positions`. The head-room guard reads the BUFFERS (`KvCacheStore::bytes_a_forward_adds`). → `docs/invariants/inference.md` § "A windowed layer is charged as its window".
 
-- **`ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`** — reclaim idle models first; **`fits_in_budget`** (every fit verdict, so `serves_on_cpu`) and the planner's ceiling count it (`reclaimable_vram_mb` / `idle_vram_reclaimable_mb`), or a held model goes abroad (#125, #129). A model that will not fit whole gets idle models' card memory for its SPLIT (`free_vram_for_split` + `plan_vram_reclaim_for_split`), never from a drafter (`split_reclaim_eligible`) — but for a WHOLE placement (`SplitFor::Whole`) of the one model it guessed for (`WorkerHandle::guesses_only_for`, #442); every split planner reads `split_budget_for_planning` with the same `SplitFor` (#355). On the processor the bound counts `idle_ram_reclaimable_mb` (`RamBudget::headroom_after_reclaim`, #276), never beside a guest; **an unload is counted as the spawn will READ it** (`RamBudget::after_unloading`, #372), and every reclaim reader goes through `headroom_after_reclaim`. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.
+- **`ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`** — reclaim idle models first; **`fits_in_budget`** (every fit verdict, so `serves_on_cpu`) and the planner's ceiling count it (`reclaimable_vram_mb` / `idle_vram_reclaimable_mb`), or a held model goes abroad (#125, #129). A model that will not fit whole gets idle models' card memory for its SPLIT (`free_vram_for_split` + `plan_vram_reclaim_for_split`), never from a drafter of the model placed (`split_reclaim_eligible`; another model's drafter goes as any idle model, #570) — but for a WHOLE placement (`SplitFor::Whole`) of the one model it guessed for (`WorkerHandle::guesses_only_for`, #442); every split planner reads `split_budget_for_planning` with the same `SplitFor` (#355). On the processor the bound counts `idle_ram_reclaimable_mb` (`RamBudget::headroom_after_reclaim`, #276), never beside a guest; **an unload is counted as the spawn will READ it** (`RamBudget::after_unloading`, #372), and every reclaim reader goes through `headroom_after_reclaim`. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.
 
 - **`model::auto_manage::disk_space_for`** — the ONE reading of the disk a path is on (#334 (4); guard `a_disk_is_read_only_through_disk_space_for`): `statvfs` of the nearest existing ancestor on Linux, never sysinfo's disk list; the path is followed through any link first (`canonicalize`). **`auto_manage::models_disk`** is the disk the MODELS are on, asked of `models/` (`models_root`), never the data directory (#368; guard `the_models_disk_is_asked_of_the_models_directory`).
 

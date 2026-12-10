@@ -10521,7 +10521,25 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-10** (#558, #567)
+**Closed 2026-12-10** (#558, #567, #570, #571)
+- #571 — `P1` — **A model's layers placed on the processor for want of the card never moved back once it freed —
+  CLOSED: fixed.** A worker wholly on the processor holding several ranges could be promoted only by a request for
+  all of them (#3 (j12)'s `promotion_keeps_what_it_holds`), which a split never sends: Qwen3.8-27B's `[0..7)`,
+  `[8..21)`, `[63..64)` stayed on this laptop's processor with ~5.7 GB of its card free, three requests at 0.68-1.64
+  tok/s, the planner then routing through processors abroad. `promotion_may_retire` lets a slice wholly on the
+  processor move for any range asked; one with card layers, or a whole copy (it moves when asked whole), keeps
+  j12's rule (review, before the first build). Test red with the old rule; A/B
+  `SWARMLLM_PROCESSOR_SLICE_PROMOTION=0`. Evidence: `docs/invariants/memory.md` § "A promotion never narrows what a
+  worker holds".
+- #570 — `P2` — **A drafter left on the card by one model's split kept every other model's split off it — CLOSED:
+  fixed.** `split_reclaim_eligible` kept every drafter from every split (#355 meant the 70B's own drafter, kept from
+  the 70B's split). On this laptop the 70B's 8B drafter outlived the 70B's last request and the Qwen3.8-27B asked
+  next ran every layer it was given here on the processor (0.68-1.64 tok/s, `committed_mb=6753 budget_mb=6621`). A
+  drafter that never guessed for the model placed now goes as any idle model (`has_guessed_for`); one of the model
+  placed keeps #355/#442. Prior art: llama.cpp's server frees its draft with its target and its router evicts an idle
+  model's process, draft included, for another model. Tests red with the old predicate; A/B
+  `SWARMLLM_DRAFTER_GIVES_WAY=0`. Evidence: `docs/invariants/memory.md` § "A split takes idle models' card memory
+  too". The same night's 27B parts stayed on the processor after the card freed — a separate cause, #571.
 - #567 — `P2` — **A computer's storage reading did not count the bytes still to come of downloads in flight — CLOSED:
   fixed.** `StorageReading::now` charges every claimed part and every part an owner's download promised
   (`bytes_still_to_come`, `models.parts_promised`) at its size less its `.tmp`, so prune's pressure, the download
