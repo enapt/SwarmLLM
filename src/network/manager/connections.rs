@@ -139,6 +139,12 @@ impl NetworkManager {
         self.last_reached
             .reached(peer_id, std::time::Instant::now());
         self.proven_wrong.reached(&peer_id);
+        // A relay just reached releases the circuits held for it (#576); the
+        // relay client already counts it connected (`FromSwarm` comes first),
+        // so they go to its handler, not to a second relay dial.
+        if !endpoint.is_relayed() {
+            self.release_circuits_held_for(peer_id, "circuit_after_relay");
+        }
         self.lost_peers.note_found(&peer_id);
         let remote_addr = endpoint.get_remote_address();
         let is_loopback = remote_addr.iter().any(|proto| {
@@ -779,6 +785,161 @@ impl NetworkManager {
         self.swarm.dial(opts)
     }
 
+    /// Dial `peer_id` at `addrs` — the one by-peer dial, so every site holds a
+    /// circuit back until its relay is connected (#576,
+    /// `relay::circuits_waiting_for_their_relay`). A circuit is held only while
+    /// this node's own dial to its relay is under way — started here, as the
+    /// relay client would have, or already in flight — and that dial's outcome
+    /// releases it: a connection dials the held circuits with
+    /// `PeerCondition::Disconnected`, racing a direct attempt still in flight
+    /// instead of waiting out its timeout; a failure dials them as given, which
+    /// is what happened before #576 ([`Self::release_circuits_held_for`]).
+    /// `Disconnected` is the one exception to `DisconnectedAndNotDialing`
+    /// (gotcha #405's duplicates): only a held circuit, only to a peer still
+    /// not connected, within the per-peer cap of three.
+    ///
+    /// `extend` lets Kademlia and Identify add what they know; a dial left with
+    /// no address and no `extend` is not made — its circuits are held. With
+    /// `extend` the behaviours may add the held circuits back: those fail as
+    /// they did before, and the release still dials them.
+    ///
+    /// Prior art: none fixes it upstream — rust-libp2p discussion #5324 reports
+    /// the same "Response from behaviour was canceled" on a circuit dial right
+    /// after a start (unanswered); go-libp2p's relay transport dials the relay
+    /// inside the circuit dial itself, so its dial cannot be refused this way.
+    pub(super) fn dial_peer(
+        &mut self,
+        peer_id: libp2p::PeerId,
+        addrs: Vec<libp2p::Multiaddr>,
+        condition: libp2p::swarm::dial_opts::PeerCondition,
+        extend: bool,
+        site: &'static str,
+    ) -> Result<(), libp2p::swarm::DialError> {
+        let (mut now, waiting) = if crate::network::relay::circuit_awaits_relay() {
+            crate::network::relay::circuits_waiting_for_their_relay(addrs, |relay| {
+                self.swarm.is_connected(relay)
+            })
+        } else {
+            (addrs, Vec::new())
+        };
+        let at = std::time::Instant::now();
+        let mut relays_under_way: Vec<(libp2p::PeerId, bool)> = Vec::new();
+        for (relay, relay_addr, circuit) in waiting {
+            let under_way = match relays_under_way.iter().find(|(r, _)| *r == relay) {
+                Some((_, under_way)) => *under_way,
+                None => {
+                    let under_way = self.relay_dial_under_way(relay, relay_addr);
+                    relays_under_way.push((relay, under_way));
+                    under_way
+                }
+            };
+            if under_way
+                && self
+                    .circuits_awaiting_relay
+                    .hold(relay, peer_id, circuit.clone(), at)
+            {
+                tracing::debug!(
+                    %peer_id, %relay, site,
+                    "DIAG: a circuit waits for its relay's connection (#576)"
+                );
+            } else {
+                now.push(circuit);
+            }
+        }
+        if now.is_empty() && !extend {
+            return Ok(());
+        }
+        self.dial_as_given(peer_id, now, condition, extend, site)
+    }
+
+    /// Whether this node's dial to `relay` is under way: started now (with the
+    /// relay client's own `extend`), or refused because one is already in
+    /// flight. A relay this node will not dial (itself, a foreign or cut-off
+    /// peer) or one whose dial could not start is not: its circuits are dialled
+    /// at once, as before #576.
+    fn relay_dial_under_way(
+        &mut self,
+        relay: libp2p::PeerId,
+        relay_addr: libp2p::Multiaddr,
+    ) -> bool {
+        if relay == *self.swarm.local_peer_id()
+            || self.foreign_peers.contains(&relay)
+            || self.cut_off.contains_key(&relay)
+        {
+            return false;
+        }
+        match self.dial_as_given(
+            relay,
+            vec![relay_addr],
+            libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+            true,
+            "circuit_relay",
+        ) {
+            Ok(()) | Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => true,
+            Err(e) => {
+                tracing::debug!(%relay, error = %e, "Relay dial for a held circuit failed to start");
+                false
+            }
+        }
+    }
+
+    /// The circuits held for `relay` (#576), dialled now that its dial has an
+    /// outcome — called by `handle_connection_established` (the relay is
+    /// connected: they go to its handler) and on the relay's dial failure (they
+    /// fail as they did before #576). One circuit per peer, for the first
+    /// three peers (`relay::circuits_to_release`: the relay refuses past its
+    /// per-peer circuit cap); `Disconnected`, so they race any direct dial to
+    /// the peer still in flight.
+    pub(super) fn release_circuits_held_for(&mut self, relay: libp2p::PeerId, site: &'static str) {
+        let held = self
+            .circuits_awaiting_relay
+            .take(&relay, std::time::Instant::now());
+        let held_peers = held.len();
+        let release =
+            crate::network::relay::circuits_to_release(held, |peer| self.swarm.is_connected(peer));
+        if held_peers > release.len() {
+            tracing::debug!(
+                %relay, held_peers, released = release.len(),
+                "Held circuits past the relay's share are left to their peers' own redial (#576)"
+            );
+        }
+        for (peer, circuit) in release {
+            tracing::info!(
+                %peer, %relay, site,
+                "DIAG: dialling a circuit held for its relay's dial (#576)"
+            );
+            let _ = self.dial_as_given(
+                peer,
+                vec![circuit],
+                libp2p::swarm::dial_opts::PeerCondition::Disconnected,
+                false,
+                site,
+            );
+        }
+    }
+
+    /// The by-peer `DialOpts`, built here only (guard
+    /// `every_dial_by_peer_holds_its_circuits_for_their_relay`); private, so a
+    /// site in another module goes through [`Self::dial_peer`].
+    fn dial_as_given(
+        &mut self,
+        peer_id: libp2p::PeerId,
+        addrs: Vec<libp2p::Multiaddr>,
+        condition: libp2p::swarm::dial_opts::PeerCondition,
+        extend: bool,
+        site: &'static str,
+    ) -> Result<(), libp2p::swarm::DialError> {
+        let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+            .addresses(addrs)
+            .condition(condition);
+        let opts = if extend {
+            opts.extend_addresses_through_behaviour().build()
+        } else {
+            opts.build()
+        };
+        self.dial_checked(opts, site)
+    }
+
     /// Dial bootstrap / cached peers — **one dial per peer**, through the
     /// foreign-peer gate.
     ///
@@ -820,21 +981,22 @@ impl NetworkManager {
                                 .add_address(&peer_id, addr.clone());
                         }
                     }
-                    libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
-                        .addresses(entry.addrs.clone())
-                        .condition(
-                            libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
-                        )
-                        .build()
+                    self.dial_peer(
+                        peer_id,
+                        entry.addrs.clone(),
+                        libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+                        false,
+                        "bootstrap",
+                    )
                 }
                 // Names nobody, so there is nothing to dedup against and
                 // nothing for the gate to check. Genuine first contact.
                 None => match entry.addrs.first() {
-                    Some(addr) => addr.clone().into(),
+                    Some(addr) => self.dial_checked(addr.clone(), "bootstrap"),
                     None => continue,
                 },
             };
-            match self.dial_checked(opts, "bootstrap") {
+            match opts {
                 Ok(()) => {
                     dialed += 1;
                     tracing::debug!(

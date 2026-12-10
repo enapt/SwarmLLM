@@ -10677,6 +10677,42 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
+**Closed 2026-12-11** (#576)
+- #576 — `P2` — **After a restart this node could not reach a peer behind a home router; it waited for the peer to
+  call back — CLOSED: fixed.** Found chasing #575's residual (`~/swarmllm-gate/natdial_1211/`, three restarts at
+  network/relay/dcutr debug, 2026-12-10 19:05-19:11Z): at every start the cached-peer and peer-exchange dials to the
+  Australian holder went out 125-230 ms before the relay connection existed; a circuit dialled then makes libp2p's
+  relay client dial the relay itself with the default `DisconnectedAndNotDialing`, refused while our own bootstrap
+  dial to the relay is in flight, and the circuit request is dropped with it ("Response from behaviour was canceled:
+  oneshot canceled" on all four circuits, every arm). The peer's one unreachable direct address then held the
+  attempt open 10 s and every later dial was refused as already dialling; the peer came back only when IT redialled
+  (5 s in the three debug arms, 100 s on the next restart once its backoff had grown). **Fix**:
+  `NetworkManager::dial_peer` is the one by-peer dial (seven sites built their own `DialOpts::peer_id`); it holds a
+  circuit whose relay is not connected (`relay::circuits_waiting_for_their_relay`, `CircuitsAwaitingRelay`, 60 s,
+  256 peers) only while this node's own dial to that relay is under way (started there, as the relay client would,
+  or already in flight); the relay's connection releases them with `PeerCondition::Disconnected`, racing the direct
+  attempt still in flight, and its dial failure releases them as dialled before. Pre-release review (sonnet): a hold
+  must not outlive a relay that never connects (it fails silently) and a circuit naming no relay address is left to
+  the relay client — both fixed before the commit.
+  **First live A/B (`~/swarmllm-gate/ab576_1211/`, 19:42-19:49Z) caught the release as a burst**: the hold and release
+  fired (90 holds, AU released 0.55 s after start) but the relay answered RESOURCE_LIMIT_EXCEEDED — releasing every held
+  circuit sent it 51-73 requests at once (13-19 peers × up to four addresses of the same relay), past its per-peer cap of
+  4 circuits (either end) and its per-source rate limit; 32-61 refused, none connected; AU came back on its own redial
+  (0.75-50 s, both arms). So a relay's outcome now releases ONE circuit per peer (every address rides the one relay
+  connection) for the first three peers in held order (`relay::circuits_to_release`, `CIRCUITS_RELEASED_PER_RELAY`;
+  test `a_relay_releases_one_circuit_each_to_a_few_peers`, red without the cap); the rest come back by their own
+  redial as before. **Second run (20:02-20:08Z)**: the first released circuit CONNECTED in both ON arms (a NAT'd peer
+  reached through our own circuit 0.5 s after start, `is_dialer=true`); local "oneshot canceled" fell from 31-33 per
+  OFF arm to 5 per ON arm. AU's — released second — was refused RESOURCE_LIMIT_EXCEEDED in both: a relay grants each
+  SOURCE peer a bucket of 30 circuits refilled ONE per 2 min (libp2p-relay 0.21.1 defaults, `rate_limiter.rs`; kept by
+  `behaviour.rs`), and the first run's burst of 124 requests had emptied ours — one token per arm. Hence also: of a
+  peer's circuits through a CONNECTED relay only the first is dialled (`circuits_waiting_for_their_relay`), since all of
+  them ride the one relay connection and each spends a token (every relayed dial sent four). Residual: WHICH three is
+  the cached-peer order (AU was second) — a peer holding parts of a model should come first. Guard `every_dial_by_peer_holds_its_circuits_for_their_relay`; tests
+  `a_circuit_waits_for_its_relays_connection`, `held_circuits_are_released_when_their_relay_connects` (both red with
+  the split disabled / a planted by-peer dial). A/B `SWARMLLM_CIRCUIT_AWAITS_RELAY=0`. Prior art: rust-libp2p
+  discussion #5324 (the same error right after a start, Kademlia dialling the relay; unanswered upstream).
+
 **Closed 2026-12-11** (#575)
 - #575 — `P2` — **A split asked in a node's first seconds was refused as if a holder had gone — CLOSED: fixed.**
   A peer's parts list lands seconds after a start (the Australian holder's list of Qwen3.8-27B: 5.1-6.4 s after

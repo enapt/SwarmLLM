@@ -307,12 +307,13 @@ impl NetworkManager {
                     return;
                 }
                 let addrs = self.dialable_from_here(&hints);
-                let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
-                    .addresses(addrs.clone())
-                    .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
-                    .extend_addresses_through_behaviour()
-                    .build();
-                match self.dial_checked(opts, "next_hop") {
+                match self.dial_peer(
+                    peer_id,
+                    addrs.clone(),
+                    libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+                    true,
+                    "next_hop",
+                ) {
                     Ok(()) => tracing::info!(
                         %peer_id,
                         hints = addrs.len(),

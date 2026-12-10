@@ -270,18 +270,21 @@ impl NetworkManager {
             // the comment there; a LAN rediscovery has to be able to
             // override a stale bootstrap attempt.
             tracing::debug!(peer = ?dial.peer, addrs = ?dial.addrs, "PEX: dialling");
-            let opts = match dial.peer {
-                Some(pid) => libp2p::swarm::dial_opts::DialOpts::peer_id(pid)
-                    .addresses(dial.addrs)
-                    .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
-                    .build(),
+            let dialled = match dial.peer {
+                Some(pid) => self.dial_peer(
+                    pid,
+                    dial.addrs,
+                    libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+                    false,
+                    "pex",
+                ),
                 // An address naming nobody is its own entry: dialled bare.
                 None => match dial.addrs.into_iter().next() {
-                    Some(addr) => addr.into(),
+                    Some(addr) => self.dial_checked(addr, "pex"),
                     None => continue,
                 },
             };
-            if let Err(e) = self.dial_checked(opts, "pex") {
+            if let Err(e) = dialled {
                 tracing::debug!(error = %e, "PEX: failed to dial peer");
             } else {
                 dialed += 1;

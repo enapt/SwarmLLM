@@ -5961,6 +5961,52 @@ fn the_vram_budget_is_read_live_like_the_ram_budget_beside_it() {
     );
 }
 
+/// Every dial that names a peer goes through `NetworkManager::dial_peer`, which
+/// holds a relay circuit back until this node is connected to its relay (#576).
+/// A circuit dialled sooner makes the relay client dial the relay itself, which
+/// is refused while this node's own dial to the relay is in flight — at every
+/// start — and the circuit fails with it ("oneshot canceled"). Seven sites built
+/// their own `DialOpts::peer_id`; one choke point keeps an eighth from
+/// re-opening the race.
+#[test]
+fn every_dial_by_peer_holds_its_circuits_for_their_relay() {
+    let net = repo_root().join("src/network");
+    let mut sites: Vec<String> = Vec::new();
+    let mut stack = vec![net];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let Ok(text) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                for (line_no, call) in statements(&production_code(&text)) {
+                    if call.contains("DialOpts::peer_id(") {
+                        sites.push(format!("{}:{}", p.display(), line_no));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        sites.len() == 1 && sites[0].contains("manager/connections.rs"),
+        "a dial naming a peer is built only inside `dial_peer` (#576); found:\n  {}",
+        sites.join("\n  ")
+    );
+    let src = std::fs::read_to_string(repo_root().join("src/network/manager/connections.rs"))
+        .expect("connections.rs");
+    let body = fn_body(&src, "pub(super) fn dial_peer(").expect("dial_peer exists");
+    assert!(
+        body.contains("DialOpts::peer_id(") && body.contains("circuits_waiting_for_their_relay"),
+        "`dial_peer` builds the by-peer dial, and splits the circuits off first"
+    );
+}
+
 /// Every outbound dial must go through `NetworkManager::dial_checked`, which
 /// refuses a peer Identify has shown does not speak SwarmLLM.
 ///

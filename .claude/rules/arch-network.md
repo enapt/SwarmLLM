@@ -274,9 +274,9 @@ Never derive `is_lan_peer` from `identify::Info`. Guard `lan_membership_is_never
 
 → `docs/invariants/network.md`
 
-## One dial per PEER, never one per address
+## One dial per PEER, not per address
 
-One `DialOpts::peer_id(..).addresses(all)` per peer through `dial_checked`; rank with **`helpers::addresses_worth_passing_on`**.
+Dial a peer only by **`NetworkManager::dial_peer`** (a circuit waits for its relay, #576); rank: `helpers::addresses_worth_passing_on`
 
 → `docs/invariants/network.md` § "One dial per PEER"
 

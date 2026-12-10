@@ -532,6 +532,9 @@ pub struct NetworkManager {
     /// whether or not it is directly reachable (#464). Cleared when the circuit
     /// is lost, so the liveness tick reserves again.
     relay_activated: bool,
+    /// Circuits held until their relay's connection exists (#576): written by
+    /// `dial_peer`, released by `handle_connection_established`.
+    circuits_awaiting_relay: crate::network::relay::CircuitsAwaitingRelay,
     /// The relay listener `try_activate_relay` opened and the relay it asked, so
     /// its close clears the latch even when it closes with no address — a
     /// reservation that never landed (#464) — and the next try avoids that relay.
@@ -1089,6 +1092,7 @@ impl NetworkManager {
             peer_to_node: DashMap::new(),
             buffered_gossip: Vec::new(),
             relay_activated: false,
+            circuits_awaiting_relay: Default::default(),
             relay_listener: None,
             relay_refusals: 0,
             relay_refused: None,
@@ -2421,14 +2425,13 @@ impl NetworkManager {
                                 // reachable. With an empty hint list it is the
                                 // only source — which is the inbound-connection
                                 // case that previously got no dial at all.
-                                let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(*peer_id)
-                                    .addresses(addrs.clone())
-                                    .condition(
-                                        libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
-                                    )
-                                    .extend_addresses_through_behaviour()
-                                    .build();
-                                match self.dial_checked(opts, "connection_race") {
+                                match self.dial_peer(
+                                    *peer_id,
+                                    addrs.clone(),
+                                    libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+                                    true,
+                                    "connection_race",
+                                ) {
                                     Ok(()) => tracing::info!(
                                         %peer_id, addr_count = addrs.len(),
                                         "Re-dialing peer after connection race"

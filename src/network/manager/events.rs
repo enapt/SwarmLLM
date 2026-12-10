@@ -899,13 +899,13 @@ impl NetworkManager {
                             self.next_hop_misses.note(target, std::time::Instant::now());
                             tracing::debug!(peer_id = %target, "Next-hop lookup found no address");
                         } else if !self.swarm.is_connected(&target) {
-                            let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(target)
-                                .addresses(addrs.clone())
-                                .condition(
-                                    libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
-                                )
-                                .build();
-                            match self.dial_checked(opts, "next_hop_lookup") {
+                            match self.dial_peer(
+                                target,
+                                addrs.clone(),
+                                libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+                                false,
+                                "next_hop_lookup",
+                            ) {
                                 Ok(()) => tracing::info!(
                                     peer_id = %target,
                                     addrs = addrs.len(),
@@ -934,13 +934,13 @@ impl NetworkManager {
                             "DIAG: a lost peer's DHT lookup answered (#465)"
                         );
                         if !connected && !addrs.is_empty() {
-                            let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(target)
-                                .addresses(addrs)
-                                .condition(
-                                    libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
-                                )
-                                .build();
-                            if let Err(e) = self.dial_checked(opts, "lost_peer_lookup") {
+                            if let Err(e) = self.dial_peer(
+                                target,
+                                addrs,
+                                libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing,
+                                false,
+                                "lost_peer_lookup",
+                            ) {
                                 tracing::debug!(peer_id = %target, error = %e, "Lost-peer dial skipped");
                             }
                         }
@@ -1009,11 +1009,13 @@ impl NetworkManager {
                         // can override a failing bootstrap dial attempt. Without this,
                         // a peer that restarts with a new identity can't reconnect
                         // because the stale bootstrap dial blocks mDNS.
-                        let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
-                            .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
-                            .addresses(addrs)
-                            .build();
-                        if let Err(e) = self.dial_checked(opts, "mdns") {
+                        if let Err(e) = self.dial_peer(
+                            peer_id,
+                            addrs,
+                            libp2p::swarm::dial_opts::PeerCondition::Disconnected,
+                            false,
+                            "mdns",
+                        ) {
                             tracing::debug!(%peer_id, error = %e, "mDNS: dial skipped");
                         }
                     } else {
@@ -1234,6 +1236,14 @@ impl NetworkManager {
                     ?peer_id, %error,
                     "Outgoing connection failed"
                 );
+                // A relay whose dial failed releases the circuits held for it
+                // (#576): they are dialled as before, and fail as before, so
+                // each peer's own failure path runs.
+                if let Some(relay) = peer_id {
+                    if !self.swarm.is_connected(&relay) {
+                        self.release_circuits_held_for(relay, "circuit_relay_failed");
+                    }
+                }
                 if let Some((peer, address)) = super::dht::pair_proven_wrong(peer_id, &error) {
                     let address = address.clone();
                     self.forget_address_answered_by_another(peer, &address);

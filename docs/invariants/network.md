@@ -650,8 +650,10 @@ identity, ask which population could also complete it.
 
 **`NetworkManager::dial_bootstrap_peers` + `discovery::plan_bootstrap_dials`**
 are how bootstrap and cached addresses are dialled. Group by target peer, one
-`DialOpts::peer_id(..).addresses(all)` each, through `dial_checked`, with
-`PeerCondition::DisconnectedAndNotDialing`.
+`dial_peer(peer, all addresses, ..)` each — it builds the `DialOpts` and calls
+`dial_checked` — with `PeerCondition::DisconnectedAndNotDialing`. The one
+second dial is a circuit held for its relay's connection and released with
+`Disconnected` (#576, § "A circuit is dialled once its relay is connected").
 
 **Why per-address dialling is wrong, not merely wasteful.** A bare
 `swarm.dial(addr)` carries no `PeerCondition`, so libp2p's per-peer dedup cannot
@@ -6174,6 +6176,47 @@ settles it. Test `the_verdict_names_what_stands_in_the_way`.
 From the rules file (moved 2026-11-29):
 
 UPnP is the DIRECT `libp2p-upnp` ≥ 0.6 dependency (it backs off a refused mapping); the facade's `upnp` feature stays OFF. A refused mapping emits no event, so `network::manager::upnp_watch::UpnpWatch` explains the silence once (`UPNP_QUIET_AFTER`); `release_upnp_mappings` closes the P2P listeners at a clean shutdown (#239). The PATCHED copy is `vendor/libp2p-upnp`. **The external port is CHOSEN, never assumed** (`vendor/libp2p-upnp/src/choice.rs`): never ask for a port another computer holds; an unANSWERED table read is `Table::Unknown` (the request fails, #950); never an `expect` on the mapping table (libp2p #6377); a missing gateway is searched again (2 → 30 min, #329). A relay-only computer is told what is in the way (`UpnpWatch::verdict`, `UpnpVerdict`, via `SharedState::reachability_json`).
+
+## A circuit is dialled once its relay is connected (2026-12-11, FUTURE_WORK #576)
+
+**The race.** libp2p-relay 0.21.1's client turns a circuit dial into a `DialReq`; with no direct connection to the
+relay yet it asks the swarm to dial the relay with `DialOpts::peer_id(relay)` and libp2p's default
+`PeerCondition::DisconnectedAndNotDialing` (`priv_client.rs`, the `DialReq` arm), keeping the circuit request in
+`pending_handler_commands` under that dial's id. While this node's own dial to the relay is in flight the swarm
+refuses that dial, `DialFailure` removes the pending request, its oneshot is dropped and the circuit fails "Response
+from behaviour was canceled: oneshot canceled". At every start the bootstrap dials the relay and the cached peers
+together, and peer exchange follows within 100 ms, so every circuit to a peer behind a home router failed this way
+(`natdial_1211`, three restarts, 2026-12-10). A peer with one unreachable direct address then holds the whole
+attempt open for the QUIC handshake timeout (10 s), and `DisconnectedAndNotDialing` refuses every later dial to it
+meanwhile: the peer is back only when it redials us, on its own backoff (5 s → 100 s across four restarts).
+
+**The rule.** Every dial that names a peer goes through `NetworkManager::dial_peer` (the `DialOpts` are built only
+in its private `dial_as_given`), which splits off a circuit whose relay is not connected
+(`relay::circuits_waiting_for_their_relay`) and holds it (`CircuitsAwaitingRelay`: 60 s, 256 peers, past the cap
+dialled at once as before) only while this node's own dial to that relay is UNDER WAY — started there with the relay
+client's own `extend`, or refused as already dialling; a relay it will not or cannot dial leaves the circuit to go
+at once, as before. The dial's outcome releases the hold (`release_circuits_held_for`): a direct connection to the
+relay dials the held circuits with `PeerCondition::Disconnected`, so they race the direct attempt rather than wait
+out its timeout; the relay's dial failure dials them as given, so they fail as before and each peer's own failure
+path runs — a hold never outlives its relay silently. **A release is ONE circuit per peer, for the first three peers**
+(`relay::circuits_to_release`): the relay counts every circuit this node is either end of against
+`max_circuits_per_peer` (4, `server_config_for`) and rate-limits each source, and releasing everything at once sent one
+relay 51-73 requests (13-19 peers × up to four addresses that all ride the same relay connection) — 32-61 came back
+RESOURCE_LIMIT_EXCEEDED and none connected (`ab576_1211`, first run). The same relay answered NO_RESERVATION to others,
+which libp2p-relay 0.21.1 checks after the limits, so it was relaying and the refusals were the count. **A circuit
+request is a token**: libp2p-relay 0.21.1's default `circuit_src_rate_limiters` (kept, `behaviour.rs` only adds
+`OnlyWhileRelaying`) give each source peer a bucket of 30 refilled one every 2 min, and each source IP 60 refilled one
+a minute (`rate_limiter.rs`: `limit` is the bucket, `interval` the refill of ONE token). A node that spends 30 at once
+then gets one circuit every two minutes — the second A/B run found exactly one released circuit served per restart
+after the first run's burst (124). So of a peer's circuits through a CONNECTED relay only the first is dialled
+(`circuits_waiting_for_their_relay`): all of them ride the same relay connection, and each was a separate HOP request. A circuit naming no address for its relay
+(`/p2p/R/p2p-circuit/…`) is never held: the relay client looks the relay up itself; the relay client is told of the connection before we are (`FromSwarm` precedes the
+`SwarmEvent`), so the circuit goes to its handler, never to a second relay dial. Guard
+`every_dial_by_peer_holds_its_circuits_for_their_relay`; A/B `SWARMLLM_CIRCUIT_AWAITS_RELAY=0`.
+
+**Prior art.** rust-libp2p discussion #5324 reports the same error on a circuit dial right after a start, with
+Kademlia's bootstrap dialling the relay; unanswered, no upstream fix. go-libp2p's circuit transport dials the relay
+inside the circuit dial itself, so its dial cannot be refused by a condition this way.
 
 ## A relayed circuit lasts while both ends hold it (2026-11-17, FUTURE_WORK #473 (c))
 
