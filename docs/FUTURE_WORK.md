@@ -10704,7 +10704,13 @@ grep `^| N |`).
   why a NAT'd peer takes 5-52 s to come back** (root-cause, the live log 15:47-18:48Z, NOT-CAUSED for "our start-up
   dial runs before the relay"): 28 of 29 connections to AU were AU dialing us; none of ours formed even a relayed
   connection; AU's redial (2-5 s jitter, then 5 / 15 / 45 s) sets the time. Why our circuit dial to AU fails is
-  debug-only (`Outgoing connection failed`): next, a few restarts at `-v`.
+  debug-only (`Outgoing connection failed`). **Measured 19:05-19:11Z** (`~/swarmllm-gate/natdial_1211/`, three
+  restarts at `info,swarmllm::network=debug,libp2p_relay=debug,libp2p_dcutr=debug`): this node DOES dial AU at
+  start (the cached-peer dial, 65 addresses; then peer exchange through each relay-circuit address), and every
+  circuit attempt fails 5-10 s later with "Response from behaviour was canceled: oneshot canceled" on all four
+  relay addresses — after AU's own dial had connected (4.9-5.3 s in each arm, `is_dialer=false`). So the relay
+  client never completes our circuit to AU; whether the relay refuses, never answers, or the client drops the
+  request on AU's connection arriving is the next reading (the relay's own log, or `libp2p_relay=trace` here).
 
 **Closed 2026-12-10** (#558, #567, #570, #571)
 - #571 — `P1` — **A model's layers placed on the processor for want of the card never moved back once it freed —
