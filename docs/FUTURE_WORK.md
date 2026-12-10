@@ -1206,15 +1206,27 @@ the veto (`replacement_keeps_the_card`, `process_pool.rs` ~10864, A/B `SWARMLLM_
 holders had no room for the tail: every re-plan asked aa3d1e66 for one (`20..80`, `26..80`, `49..78`, `51..78`), and
 the arm that ran needed it to carry `[0, 75)`. So every plan that runs needs aa3d1e66 to REPLACE its copy, and the
 #461 rule refuses all of them. The rule counts only the card layers among the layers already held inside the run. The
-copy `[2, 53)` loaded processor-first runs its last 18 (`[35, 53)`) on the card. A fresh `[0, 80)` or `[0, 75)` loads
+copy `[2, 53)` loaded processor-first runs its last 18 (`[35, 53)`) on the card. A fresh `[0, 75)` segment loads
 card-first, `[0, ~18)`: 16 of the held layers, so it is refused, 2 layers short, though it runs as many layers on the
-card as before. That is derived from the rule; no whole-model ask was in the logs. A far range (`[20, 80)`) puts its
-card layers at its end, 0 held ones, so it is refused too. Pricing the rule up front would only make the request fail
-sooner. **The fix is in the rule, peer side:**
+card as before. That is derived from the rule; no such ask was in the logs. A far range (`[20, 80)`) puts its card
+layers at its end, 0 held ones, so it is refused too. **Correction (22:15Z, a second read, checked):** the rule is
+asked only of a SPLIT's segments (`admit_segments_up_front`, called only from `distributed.rs` ~860 →
+`weigh_peer_prompt` → `peer_load_refusal`). A whole-model hand-off is never asked, and its load replaces the copy
+unasked (`grow_worker`). So the hand-off was not refused by this rule. It was priced out at plan time by contributor
+3, the 27B's worker read as holding aa3d1e66's room, and fixing that reading alone might have let the 70B run.
+Pricing the rule up front would only make a split fail sooner. **The fix is in the rule, peer side, plus contributor 3:**
 - (a) Weigh the replacement's card layers over the RUN against the copy's: it keeps the card as full. #461's own case
   (22 on the card → 10 of 28) is still refused.
 - (b) Or the coordinator's last re-plan, when the only refusals are kept copies, sends the forward unasked. The rule
   is asked only up front, and an unasked forward is served ("a slow copy beats a refused request", the rule's own doc).
+- Recommended order (second read): (a) first. It is one function on one node, with no wire, planner or router change.
+  The `[0, 75)`/`[20, 80)` asks pass: the run's card layers come to about 18 against a line of `on_card − ceil(on_card/8)`
+  = 15. #461's 14B case stays refused (10 of 28 against 19). Cost: the held slice can move to the processor (only an idle worker is
+  replaced). `a_peer_is_told_no_up_front_where_its_range_would_swap_a_card_copy_for_a_slower_one` would flip, which is
+  #461's residual (4). A/B `SWARMLLM_REPLACEMENT_CARD_BY=held`; `…_KEEPS_CARD=0` stays the upper bound. Build (b) only
+  if (a)'s DIAG still shows "so it is kept": a `#[serde(default)] kept_copy` flag on `Refused`, five or more files.
+- And contributor 3: a reading of another model's worker that its own `worker_ends` show has stopped must not hold a
+  peer's room at plan time.
 
 Prior art: Ollama's `processPending` (`server/sched.go`). When `reloadReason` is non-empty (the loaded runner's
 options differ from the request's), it logs "reloading model", lets the runner's in-flight requests finish, unloads
