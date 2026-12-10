@@ -1131,6 +1131,51 @@ where it decides. Two arms' first ask
 failed "no reachable node holds layers 21-62" 1 s after a restart (before AU's parts list arrived): the rig's
 window, not the build (`diagnosis.md` § 3).
 
+#### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
+`P1` · split / the models between (70B) · **OPEN** — 2026-12-10 (measured; nothing built) · related: #574, #484, #461, #252
+
+**Measured 2026-12-10 21:17-21:28Z on this laptop** (`~/swarmllm-gate/rc339_1211/`, `ab70_1211/`, `x70_1211/`). A
+Llama 3.3 70B request failed in all four tries, after three plans each: "Not enough memory in the swarm … room for
+all 80 of its layers between them, but not in pieces one chain of them can run in turn". It failed the same way on
+the published v0.3.338 and on main (one binary per arm, same swarm state), so tonight's changes did not cause it.
+The failure has three contributors:
+
+1. **The first plan trusted a processor peer's ceiling, not what it could honour then.** It placed layers 51/53-80
+   on 5bfbd36e, a US Windows machine with 32 GB, priced at `max_hostable_layers` 39 (its auto-sized 20,883 MB). Its
+   worker then refused: "budget allows 0 MB … right now 1600 MB of memory is free". That is sysinfo's
+   `available_memory`, standby cache included, so the machine really was full. The up-front admission question
+   (#252) went unanswered: "asked=2 answered=1 refused=0" after 1.7 s. So the first forward found the refusal after
+   the far holder had spent 27.7 s loading its slice.
+2. **That slice then vetoes every re-plan.** aa3d1e66 (Australia, RTX 3060) loaded the plan's `[2, 53)`, 18 layers
+   on its card. Each re-plan asked it for another range (`20..80`, `26..80`, `49..78`, `51..78`), and it refused
+   with the #461 rule: "would replace the copy this node runs with 18 layers on its graphics card by one running
+   fewer there, so it is kept". The veto is not part of what it advertises. The planner priced its room at 59.6
+   layers, and only the refusals taught it 31, then 18. The same rule would refuse the whole model, the hand-off
+   that served the 70B earlier that evening at 2.5 / 1.6 tok/s, until that worker ends (about 5 minutes idle).
+3. **A 27B resident there hid the whole-model hand-off at plan time** (`max_hostable_layers` 48 of 80, "another
+   model's worker holds room … gives no way yet", held_by the 27B). Its `worker_ends` say that worker had stopped
+   seconds before, so the reading may have been stale gossip.
+
+**The discriminating run** (`x70_1211`): with aa3d1e66 holding nothing and 5bfbd36e excluded (`swarm_route`
+`exclude`), the 70B RAN at 1.29 tok/s: aa3d1e66 `[0, 75)` → 96842635 `[75, 78)` → here `[78, 80)`. With 5bfbd36e
+allowed and aa3d1e66 again holding nothing (21:33Z), the plan handed aa3d1e66 the whole model and it RAN (1.08
+tok/s). So a clean state plans fine. The failure needs aa3d1e66 holding another model, or read as holding it, at plan
+time: the hand-off is then priced out, the split goes through the peer that cannot honour its room, and its refusal
+leaves the slice that vetoes every re-plan. The way a person meets it: **ask the 27B, then the 70B, within a few
+minutes**. Every one of the four failures followed a 27B ask by under a minute.
+
+**Direction (not built):**
+- A peer's resident copy must be planned AS a copy: a range inside it is served as a view (#449); one outside it is
+  the #461 veto, which the planner must price before asking, not learn from a refusal. Prior art: Ollama's
+  `needsReload` keeps a loaded runner. Petals' router plans spans on the blocks each server has loaded.
+- A plan that fails on its first forward should not leave a slice behind that vetoes the next plan. Either undo
+  what it loaded on peers, or re-plan around their loaded copies.
+- A peer's advertised room should follow its LIVE available memory (#484's "memory it will HONOUR"); 5bfbd36e
+  advertised 39 layers with 1.6 GB available.
+- The final class is SwarmShortOfMemory, reported by `report_after_a_replan` as designed (refusals counted the
+  layers that LOAD). The words "not enough memory in the swarm" are wrong for a swarm that ran the model minutes
+  later, so the class should become HoldersDeclined-shaped when the refusing holder's veto is a kept copy.
+
 #### #574 — A peer serving a slice of a copy it holds keeps that copy's card share, so a split pays its processor
 `P1` · split speed / cards across computers · **OPEN** — 2026-12-10 (design; nothing built)
 
