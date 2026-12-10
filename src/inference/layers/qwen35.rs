@@ -2525,25 +2525,127 @@ fn delta_rule_cpu(
     scale: f32,
     tree: Option<&[Option<usize>]>,
 ) -> CandleResult<(Tensor, Tensor)> {
-    delta_rule_cpu_reading(q, k, v, g, beta, state, scale, tree, state_copied_first())
+    delta_rule_cpu_reading(q, k, v, g, beta, state, scale, tree, state_write())
 }
 
-/// `SWARMLLM_DELTA_STATE=copy` → [`delta_rule_cpu`] copies the whole state
-/// out on one thread before its heads start, as before 2026-12-10: the A/B of
-/// reading it where it lies. Read once.
-fn state_copied_first() -> bool {
-    static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *COPY.get_or_init(|| matches!(std::env::var("SWARMLLM_DELTA_STATE").as_deref(), Ok("copy")))
+/// How [`delta_rule_cpu`] writes the state it returns — its A/B,
+/// `SWARMLLM_DELTA_STATE`. Every shape does the same arithmetic on each
+/// row ([`delta_row_step`]), so all three give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateWrite {
+    /// `=copy`: the whole state copied out on one thread before the heads
+    /// start, as before 2026-12-10.
+    CopiedFirst,
+    /// `=cached`: each head copies its rows into the new state and steps them
+    /// there, through the cache (v0.3.337); the default off x86-64.
+    InPlace,
+    /// Each row of a chain stepped through every token in an L1 row, then
+    /// written past the cache ([`stream_row`]); the default on x86-64.
+    Streamed,
 }
 
-/// [`delta_rule_cpu`]; `copy_first` is its A/B. The state the step reads is
-/// read where it lies, each head copying its own rows into the new state in
-/// its own task, where they then sit in cache for the step — llama.cpp's
+/// [`StateWrite`] as `SWARMLLM_DELTA_STATE` says. Read once.
+fn state_write() -> StateWrite {
+    static WRITE: std::sync::OnceLock<StateWrite> = std::sync::OnceLock::new();
+    *WRITE.get_or_init(|| match std::env::var("SWARMLLM_DELTA_STATE").as_deref() {
+        Ok("copy") => StateWrite::CopiedFirst,
+        Ok("cached") => StateWrite::InPlace,
+        _ if cfg!(target_arch = "x86_64") => StateWrite::Streamed,
+        _ => StateWrite::InPlace,
+    })
+}
+
+/// The widest row ([`delta_rule_cpu`]'s key width) and the most tokens a
+/// [`StateWrite::Streamed`] head steps one row through: a check's k and q
+/// (32 × 2 × 128 values) stay in L1 while every row reads them. Wider, or a
+/// prompt's chunk, steps the head in place.
+const STREAMED_ROW_MAX: usize = 256;
+const STREAMED_TOKENS_MAX: usize = 32;
+
+/// One token's update of one state row — the delta rule's whole arithmetic,
+/// called by every shape of [`delta_rule_cpu`], so they agree bit for bit:
+/// decay the row, correct it toward `v_j` along k, read it against q.
+#[inline(always)]
+fn delta_row_step(
+    row: &mut [f32],
+    k_t: &[f32],
+    q_t: &[f32],
+    v_j: f32,
+    decay: f32,
+    beta_t: f32,
+    scale: f32,
+) -> f32 {
+    row.iter_mut().for_each(|x| *x *= decay);
+    let delta = (v_j - dot(row, k_t)) * beta_t;
+    axpy(delta, k_t, row);
+    dot(row, q_t) * scale
+}
+
+/// Writes `row` into `dst` (equal lengths) with non-temporal stores where
+/// `dst` is 16-byte aligned (`_mm_stream_ps`, SSE: every x86-64), so the new
+/// state goes to memory without first being read into the cache for
+/// ownership — a third of a decode step's state traffic — and without pushing
+/// out the weights the next layer reads. Through the cache otherwise, and off
+/// x86-64. The thread that called it runs [`stream_fence`] before another
+/// reads `dst`.
+///
+/// Prior art: glibc's `memcpy` streams a copy larger than
+/// `__x86_shared_non_temporal_threshold` (3/4 of the shared cache) the same
+/// way; llama.cpp's `ggml_compute_forward_gated_delta_net_one_chunk` (master
+/// `0bc838c7`, read 2026-12-10) `memcpy`s the head and steps it in place,
+/// streams nothing. Measured standalone 2026-12-09 (`n1209b/nt.rs`): 24
+/// layers × 2 MB, 7.34-7.39 → 6.29-6.37 ms a token.
+#[inline]
+fn stream_row(row: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]) {
+    debug_assert_eq!(row.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_loadu_ps, _mm_stream_ps};
+        let at = dst.as_mut_ptr().cast::<f32>();
+        if at.align_offset(16) == 0 {
+            let (fours, rest) = row.as_chunks::<4>();
+            for (i, four) in fours.iter().enumerate() {
+                // SAFETY: SSE is part of x86-64; `at + 4i` is 16-byte
+                // aligned and its four values lie inside `dst`, which is as
+                // long as `row`.
+                unsafe { _mm_stream_ps(at.add(4 * i), _mm_loadu_ps(four.as_ptr())) };
+            }
+            for (d, &x) in dst[4 * fours.len()..].iter_mut().zip(rest) {
+                d.write(x);
+            }
+            return;
+        }
+    }
+    for (d, &x) in dst.iter_mut().zip(row) {
+        d.write(x);
+    }
+}
+
+/// Orders the calling thread's [`stream_row`] stores before anything it does
+/// next — the hand-back to the pool that lets another thread read them.
+/// Non-temporal stores are weakly ordered: without it a reader may see the
+/// old bytes (`_mm_stream_ps`'s documented contract).
+#[inline]
+fn stream_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of x86-64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+}
+
+/// [`delta_rule_cpu`]; `write` is its A/B ([`StateWrite`]). The state the
+/// step reads is read where it lies, each head reading its own rows into the
+/// new state in its own task — llama.cpp's
 /// `ggml_compute_forward_gated_delta_net_one_chunk` does the same. Copying
 /// the whole state out first (`to_vec1`) was a pass over 2 MB a layer on ONE
-/// thread before the heads began: 24 of them a Qwen 3.5 4B decode token. The
-/// state read stays as it was (a rewind replays from it); the arithmetic is
-/// the same, so the bits are (`reading_the_state_in_place_is_the_copied_rule_bit_for_bit`).
+/// thread before the heads began: 24 of them a Qwen 3.5 4B decode token. A
+/// chain of up to [`STREAMED_TOKENS_MAX`] tokens (a decode step, a check) is
+/// stepped a ROW at a time — a row's update reads only that row, so it goes
+/// through every token while it sits in L1 — and streamed out
+/// ([`stream_row`]). The state read stays as it was (a rewind replays from
+/// it); the arithmetic is the same, so the bits are
+/// (`reading_the_state_in_place_is_the_copied_rule_bit_for_bit`).
 #[allow(clippy::too_many_arguments)]
 fn delta_rule_cpu_reading(
     q: &Tensor,
@@ -2554,7 +2656,7 @@ fn delta_rule_cpu_reading(
     state: &Tensor,
     scale: f32,
     tree: Option<&[Option<usize>]>,
-    copy_first: bool,
+    write: StateWrite,
 ) -> CandleResult<(Tensor, Tensor)> {
     let (b, seq, nk, kd) = q.dims4()?;
     let (_, _, nv, vd) = v.dims4()?;
@@ -2563,21 +2665,58 @@ fn delta_rule_cpu_reading(
     let slots = tree.map(RowSlots::of);
     let size = vd * kd;
     let len = b * nv * size;
+    let streams = write == StateWrite::Streamed
+        && tree.is_none()
+        && seq <= STREAMED_TOKENS_MAX
+        && kd <= STREAMED_ROW_MAX;
     let mut out = vec![0f32; b * nv * seq * vd]; // [b, nv, seq, vd]: one head's tokens contiguous
+                                                 // Where token t's q and k (one key head) and its gate and beta lie.
+    let index_of = |bi: usize, h: usize, t: usize| {
+        (((bi * seq + t) * nk + h % nk) * kd, (bi * seq + t) * nv + h)
+    };
+    // A head of a chain, a row at a time: each row read from the state it
+    // steps from into an L1 row, stepped through every token, streamed out.
+    let head_streamed =
+        |bh: usize, fresh: &mut [std::mem::MaybeUninit<f32>], was: &[f32], o: &mut [f32]| {
+            let (bi, h) = (bh / nv, bh % nv);
+            let mut decays = [0f32; STREAMED_TOKENS_MAX];
+            for (t, d) in decays[..seq].iter_mut().enumerate() {
+                *d = g[index_of(bi, h, t).1].exp();
+            }
+            let mut buf = [0f32; STREAMED_ROW_MAX];
+            let row = &mut buf[..kd];
+            for (j, (dst, src)) in fresh
+                .chunks_exact_mut(kd)
+                .zip(was.chunks_exact(kd))
+                .enumerate()
+            {
+                row.copy_from_slice(src);
+                for (t, &decay) in decays[..seq].iter().enumerate() {
+                    let (qk, gb) = index_of(bi, h, t);
+                    o[t * vd + j] = delta_row_step(
+                        row,
+                        &k[qk..qk + kd],
+                        &q[qk..qk + kd],
+                        v[gb * vd + j],
+                        decay,
+                        beta[gb],
+                        scale,
+                    );
+                }
+                stream_row(row, dst);
+            }
+            stream_fence();
+        };
     let head = |bh: usize, s: &mut [f32], o: &mut [f32]| {
         let (bi, h) = (bh / nv, bh % nv);
         let step = |s: &mut [f32], o: &mut [f32], t: usize| {
-            let qk = ((bi * seq + t) * nk + h % nk) * kd;
+            let (qk, gb) = index_of(bi, h, t);
             let (q_t, k_t) = (&q[qk..qk + kd], &k[qk..qk + kd]);
-            let gb = (bi * seq + t) * nv + h;
             let (decay, beta_t) = (g[gb].exp(), beta[gb]);
             let v_t = &v[gb * vd..(gb + 1) * vd];
             let o_t = &mut o[t * vd..(t + 1) * vd];
             for (j, row) in s.chunks_exact_mut(kd).enumerate() {
-                row.iter_mut().for_each(|x| *x *= decay);
-                let delta = (v_t[j] - dot(row, k_t)) * beta_t;
-                axpy(delta, k_t, row);
-                o_t[j] = dot(row, q_t) * scale;
+                o_t[j] = delta_row_step(row, k_t, q_t, v_t[j], decay, beta_t, scale);
             }
         };
         match tree {
@@ -2608,7 +2747,7 @@ fn delta_rule_cpu_reading(
             }),
         }
     };
-    let s = if copy_first {
+    let s = if write == StateWrite::CopiedFirst {
         let mut s = flat(state)?; // [b, nv, vd, kd]
         s.par_chunks_mut(size)
             .zip(out.par_chunks_mut(seq * vd))
@@ -2637,6 +2776,9 @@ fn delta_rule_cpu_reading(
             .zip(out.par_chunks_mut(seq * vd))
             .enumerate()
             .for_each(|(bh, ((fresh, was), o))| {
+                if streams {
+                    return head_streamed(bh, fresh, was, o);
+                }
                 for (d, &x) in fresh.iter_mut().zip(was) {
                     d.write(x);
                 }
@@ -7334,10 +7476,11 @@ mod tests {
         }
     }
 
-    /// The processor's delta rule reading its state where it lies gives the
-    /// bits it gave copying it out first — a chain, a tree, one row, two
-    /// sequences, the state handed as a view — and leaves the state it read
-    /// as it was (a rewind replays from it).
+    /// The processor's delta rule reading its state where it lies — stepped
+    /// in place, or a row at a time and streamed out — gives the bits it gave
+    /// copying it out first: a chain, a tree, one row, two sequences, a chain
+    /// longer than a streamed head takes, the state handed as a view; and it
+    /// leaves the state it read as it was (a rewind replays from it).
     #[test]
     fn reading_the_state_in_place_is_the_copied_rule_bit_for_bit() {
         let device = Device::Cpu;
@@ -7355,6 +7498,8 @@ mod tests {
             (2, 1, None),
             (1, 7, None),
             (2, 5, None),
+            (1, STREAMED_TOKENS_MAX, None),
+            (1, STREAMED_TOKENS_MAX + 1, None),
             (
                 1,
                 6,
@@ -7378,33 +7523,58 @@ mod tests {
             assert!(state.is_contiguous() && state.layout().start_offset() > 0);
             let before = bits(&state);
             let scale = 1.0 / (kd as f32).sqrt();
-            let run = |copy_first| {
-                delta_rule_cpu_reading(
-                    &q,
-                    &k,
-                    &v,
-                    &g,
-                    &beta,
-                    &state,
-                    scale,
-                    tree.as_deref(),
-                    copy_first,
-                )
-                .unwrap()
+            let run = |write| {
+                delta_rule_cpu_reading(&q, &k, &v, &g, &beta, &state, scale, tree.as_deref(), write)
+                    .unwrap()
             };
-            let ((out, new), (want_out, want_new)) = (run(false), run(true));
-            assert_eq!(
-                bits(&out),
-                bits(&want_out),
-                "b {b} seq {seq} tree {tree:?}: output"
-            );
-            assert_eq!(
-                bits(&new),
-                bits(&want_new),
-                "b {b} seq {seq} tree {tree:?}: state"
-            );
-            assert_eq!(bits(&state), before, "the state read was written");
-            assert_ne!(bits(&new), before, "a null step");
+            let (want_out, want_new) = run(StateWrite::CopiedFirst);
+            for write in [StateWrite::InPlace, StateWrite::Streamed] {
+                let (out, new) = run(write);
+                assert_eq!(
+                    bits(&out),
+                    bits(&want_out),
+                    "{write:?} b {b} seq {seq} tree {tree:?}: output"
+                );
+                assert_eq!(
+                    bits(&new),
+                    bits(&want_new),
+                    "{write:?} b {b} seq {seq} tree {tree:?}: state"
+                );
+                assert_eq!(
+                    bits(&state),
+                    before,
+                    "{write:?}: the state read was written"
+                );
+                assert_ne!(bits(&new), before, "{write:?}: a null step");
+            }
+        }
+    }
+
+    /// A streamed row lands whole wherever its destination lies — 16-byte
+    /// aligned (the streaming stores), 4 bytes past it (through the cache), a
+    /// length that is no whole number of fours (a tail through the cache) —
+    /// and nothing past it is touched.
+    #[test]
+    fn a_streamed_row_lands_whole_at_any_alignment() {
+        use std::mem::MaybeUninit;
+        for len in [1usize, 4, 7, 16, 130] {
+            let row: Vec<f32> = (0..len).map(|i| i as f32 * 0.5 - 3.0).collect();
+            for shift in 0..4 {
+                let mut buf = vec![MaybeUninit::new(-1f32); len + 8];
+                let lead = buf.as_ptr().cast::<f32>().align_offset(16) + shift;
+                stream_row(&row, &mut buf[lead..lead + len]);
+                stream_fence();
+                // SAFETY: every value of `buf` was initialised at its making.
+                let got: Vec<f32> = buf.iter().map(|x| unsafe { x.assume_init() }).collect();
+                assert_eq!(&got[lead..lead + len], &row[..], "len {len} shift {shift}");
+                assert!(
+                    got[..lead]
+                        .iter()
+                        .chain(&got[lead + len..])
+                        .all(|&x| x == -1.0),
+                    "len {len} shift {shift}: wrote outside the row"
+                );
+            }
         }
     }
 

@@ -2478,7 +2478,9 @@ Its convolution, SiLU and L2 norm show as `delta-net conv + silu + l2 norm`, its
 projections and output as `delta-net in` / `delta-net gated norm + out projection`
 (2026-12-10); `SWARMLLM_SSM_CONV=composed` gives a processor step candle's
 single-threaded composition of the first instead of the one parallel pass (same bits);
-`SWARMLLM_DELTA_STATE=copy` has the processor's delta rule copy its whole state out on one thread first (same bits).
+`SWARMLLM_DELTA_STATE=copy` has the processor's delta rule copy its whole state out on one thread first, `=cached`
+step each head's state in place through the cache (v0.3.337's shape) instead of a row at a time streamed out past it
+(same bits all three).
 `SWARMLLM_Q8K_QUANTIZE=scalar` quantizes every k-quant matmul's activation rows with candle's portable loop instead of
 the AVX2 / NEON one (same bits; #559 residual 5) — the A/B for the quantizer's share of a processor token.
 

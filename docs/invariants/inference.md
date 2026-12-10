@@ -8840,6 +8840,17 @@ slot (`ops.cpp`, 4b1a27f). The state read is never written (a rewind replays fro
 the same bits (`reading_the_state_in_place_is_the_copied_rule_bit_for_bit`, red with a planted scale; Qwen3.5-2B's
 greedy 64 tokens the same ids). What is left of the stage (~8 ms a token, a 4 MB read+write a layer ≈ 2.5 ms at
 bandwidth) is not yet placed.
+**A chain's state goes out past the cache, a row at a time (2026-12-10).** A row's update reads only that row, so a
+chain of up to `STREAMED_TOKENS_MAX` (32) tokens — a decode step, a check — steps each row through every token in an
+L1 row and writes it with non-temporal stores (`stream_row`: `_mm_stream_ps` where the destination is 16-byte aligned,
+SSE so every x86-64; `stream_fence` per head before the pool hands it on), so the new 2 MB a layer is not first read
+into the cache for ownership. llama.cpp's op (`0bc838c7`) `memcpy`s and steps in place; glibc's `memcpy` streams a copy
+past `__x86_shared_non_temporal_threshold` the same way. Qwen3.5-4B Q4_K_M decodes 85.4-87.0 ms a token against
+87.5-90.0 with `SWARMLLM_DELTA_STATE=cached` (the in-place shape; `n1210b/run2`, one binary, ABBA × 2, 256 tokens, 4
+threads; a first 128-token round 84.5-87.2 against 87.0-90.0). Same bits: every shape calls one `delta_row_step`
+(`reading_the_state_in_place_is_the_copied_rule_bit_for_bit` covers all three, red with the stepped row not stored;
+`a_streamed_row_lands_whole_at_any_alignment`). Off x86-64 the default stays in place — `STNP` has no Rust intrinsic
+and no Mac to measure it on; a tree or a longer chunk steps in place too.
 Measured and NOT landed the same night: the gated norm's `x · silu(z)` (candle's two single-threaded passes, 2M values
 a recurrent layer at 512 positions) as one parallel pass in candle's bits — Qwen3.5-4B Q4_K_M read a 512-token prompt
 at 66.0-66.8 tok/s against 65.7-66.3 composed (`n1209b/gn_ab`, ABBA), noise; what candle's one thread spends there is
