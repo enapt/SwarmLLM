@@ -1116,6 +1116,51 @@ A/B. A/B `SWARMLLM_CUT_AT_HELD_HERE=0`; test `a_peers_range_is_entered_where_thi
 live shape; red with the switch off). `a_route_that_exists_is_not_recut_at_a_held_range` (a PEER's held range
 cutting this node's) still holds.
 
+**Live, 2026-12-10 17:47-17:54Z** (`~/swarmllm-gate/ab573_1210/`, `c76ead8ce` CUDA, arms on/off/on by restart, each
+shaping AU `[0..63)` + here `[63..64)`, then here `[0..21)` → AU `[21..63)` → here, then 3 natural asks): the
+candidate lines carry the new figures — here-head 4.11 tokens a round (measured), far-head `None` (the 27B takes no
+engine drafter, so a split AU starts is priced at a round a token). **All 9 natural asks handed the model to AU
+whole, 7.40-9.04 tok/s**, in both arms of the cut — AU had loaded its whole copy by then, which the cut never
+enters; the forced all-card shape ran 6.96, 4.02, 3.98. So the cut changed no choice in that state, and the hand-off
+it kept is the fastest route measured. At 16:40Z, on `cca827dd3` (before #573), the natural plan in the same state
+was the split AU starts, at 2.80. **Not #573's pricing**: `~/swarmllm-gate/ab573y_1210/` (17:54-18:08Z, arms by
+restart with a wait for AU's parts list, `SWARMLLM_YIELD_BY_HEAD` on / off) handed the model to AU in BOTH arms (on
+7.83-8.82, off 8.08-8.85 tok/s, 12 asks) — what moved the plan is AU's loaded copy, `[0..63)` at 16:40Z and the whole model
+since the first hand-off, which the hand-off serves with nothing to load. The per-head pricing has not yet met a state
+where it decides. Two arms' first ask
+failed "no reachable node holds layers 21-62" 1 s after a restart (before AU's parts list arrived): the rig's
+window, not the build (`diagnosis.md` § 3).
+
+#### #574 — A peer serving a slice of a copy it holds keeps that copy's card share, so a split pays its processor
+`P1` · split speed / cards across computers · **OPEN** — 2026-12-10 (design; nothing built)
+
+A run inside a range a peer has loaded is served as a VIEW of that copy (#449), on the devices the copy was loaded
+to: its card holds the copy's FIRST `card_layers`. A split that gives this node the model's first layers asks the
+peer for a slice that starts past them — exactly the layers its card does NOT hold. Measured 2026-12-10 (#573's
+night, Qwen3.8-27B): AU's `[0..63)` copy had 41 card layers; the slice `[21..63)` ran 20 on its card and 22 on its
+processor, AU served 196-239 ms a round where its card alone would take ~50, and the all-card-looking split (here
+`[0..21)` on this card → AU `[21..63)` → here) ran 3.98-6.96 tok/s against the hand-off's 7.40-9.04. The 70B is the
+same shape larger: AU's `[0..79)` holds 18 on its card, so any slice this node's card would take the front of
+leaves AU's whole share on its processor (2.5/1.6 tok/s, rounds of 2.5-3.7 s checking 6-12 rows there). The planner
+prices this correctly since #3 (j15) (`layers_by_device` places a slice at its copy's placement), so it keeps
+choosing the hand-off — right today, and the reason a split cannot beat a near-whole holder.
+
+**Prior art** (2026-12-10): llama.cpp fixes each layer's device at load (`dev_layer[il]`) and never moves it.
+Petals places every block of a server on ONE device (no partial offload; `server.py`) and rebalances by tearing the
+span down and loading the new one from scratch when the swarm's throughput would rise past `balance_quality` 0.75
+(`block_selection.py::should_choose_other_blocks`, checked every ~2 min). Neither moves a loaded copy's card share.
+
+**Design (ours)**: a worker that serves a slice of a copy re-places the copy's card share ONTO the slice it serves —
+the copy's layers outside every slice in use step off the card, the slice's processor layers step on (a host→card
+copy at PCIe speed, ~0.6 s for 22 of the 27B's layers, against a reload from disk) — and publishes the new
+placement (`HeldRange` with the card's span, not a count from the copy's start), so the planner prices the slice
+all-card. Where it cannot (the slice is wider than the card), the card takes the slice's front. Needs: a placement
+per held range in `NodeCapability` (a feature bit, gated at the sender), the worker's charge unchanged (the card
+holds the same count), the move only while no conversation uses the layers leaving the card (#449's view rule), and
+an A/B switch. Measure first on the 27B: here `[0..21)` + AU `[21..63)` all-card against the hand-off — the estimate
+is ~290 ms a round (link ~178, AU ~50, here ~60) at 2.5 tokens: ~8.6 tok/s, so it beats the hand-off only modestly
+on the 27B; the 70B, where AU's processor holds 61 layers, is where it decides.
+
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
 
