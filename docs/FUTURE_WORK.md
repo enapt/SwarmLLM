@@ -7204,6 +7204,20 @@ large models a computer's owner asks for. A diagnosis field must say WHY a named
 being fetched (a reason code per model a peer's plan named it for, answered only to that
 asker), never which models this computer's owner wants.
 
+**A split led for another computer, measured from the requester (2026-12-10, after #566).** Qwen2.5-14B Q4_K_M from
+Thailand, this node and the LAN excluded (`swarm_route`), led by Italy's Mac M4 (processor, [0,32)) with Belgium's
+RTX 4050 Laptop ([32,48)); the pair is 35-40 ms apart (`rtt_minima`), 160-token streamed greedy replies
+(`~/swarmllm-gate/n1210c/`). Rounds ran ~220-226 ms (median gap) at ~1.4-1.6 tokens a round, 4.7-5.3 tok/s, then
+~116-119 ms in the last four minutes, 7.9-8.7 tok/s — same cut, same pair, the head's `load` alike — so the far side's
+state (other work on the Mac or the laptop) halved its pace, and nothing here can see which. The priced round is
+~115 ms (32 × 1.761 + 16 × 1.194 ms stated, ×1.29 for a 14B layer, + the link). **This node's guesses for the head
+(`SWARMLLM_REQUESTER_GUESSES=0` vs on, live node restarted per arm, B A B A) changed nothing** in the slow stretch:
+4.66-5.26 off, 4.72-4.88 on (the fast stretch fell in an on arm only). The cut stayed at 32 though Belgium's card has
+room for 23 layers (`card_layers=Some(23)`) — the planner kept what both held warm; the stated prices make a cut at
+25 ~10 ms a round cheaper than the ~10 s reload. Diagnosability gap: a led split's per-hop report (`HopTimings`) goes to
+its head, so the requester sees only its own clock (`note_a_led_split`) and could not tell where the ~110 ms a round
+above the price went.
+
 #### #10 — Conversation prefixes across computers: a cache this node did not fill is invisible
 `P2` · perf-split · **PARTIAL** — 2026-09-07 · absorbs #139 and archive § "Speeding up inference BETWEEN nodes" idea 1 (prefix-keyed remote KV); history: archive row #10 and § "A conversation's later turns do not seek out the peer holding its prefix"
 
@@ -10516,7 +10530,9 @@ grep `^| N |`).
   false for a request this node leads for another computer (`RoutePlanOverride::lead_here`, set only by
   `handle_delegated_split`); the owner's own requests, routed or not, keep it. Test
   `a_split_led_for_another_computer_is_not_held_to_this_owners_privacy` (red with the exception removed). Reaches
-  the field when the head runs the release carrying it. Same probe, gpt-oss-20B Q4_K_M: the plan was the same pair
+  the field when the head runs the release carrying it. **Field-verified 2026-12-10** (every peer on v0.3.337): the
+  same probe from Thailand was handed to the Mac and LED by it, one attempt, no refusal — Mac [0,32) → Belgium's card
+  [32,48); first token 1.7-2.3 s, writing 4.7-5.3 tok/s, 8.1-8.7 in a quieter stretch (#318). Same probe, gpt-oss-20B Q4_K_M: the plan was the same pair
   and the Mac refused its share for memory (7.1 GB of weights). Europe's holdings that day: the 14B whole on
   `9594e1ff`; Qwen3-30B-A3B Q4_K_M whole on `7c10ea04`; Llama 3.3 70B covered by the Mac + the BE card; the 27B
   (26/32) and the 35B-A3B (19/41) not covered inside Europe.
