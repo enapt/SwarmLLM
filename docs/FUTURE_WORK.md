@@ -3967,9 +3967,14 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   reports room (`engine_drafter::beside_a_whole_model`: `serves_on_cpu || card_room_for_a_sibling`), and a card
   worker reports only CARD room (`card_beside.sibling_room_mb`). A worker that already runs most of its layers on
   the processor, with its card full, reports none, so it never fetches a sibling. A 1B of the family on that
-  processor is a few percent of a step about 900 ms long. **Direction**: a worker placed partly on the processor
-  reports processor room for a sibling as a processor worker does (one conversation beside it, as (c)), and the
-  sibling runs there. (h)'s rule still keeps it only where it writes faster. Prior art: llama.cpp places the draft
+  processor is a few percent of a step about 900 ms long. The worker refuses it too, deliberately:
+  `SplitModel::may_hold_a_sibling_drafter` (`split/sibling_drafter.rs`) needs every layer on ONE device. "Never a
+  card/processor split": a card's step is ~10-25 ms and a 0.5B's guess on the processor ~16 ms. That reasoning
+  prices a target whose layers are all on the card. It does not hold where most of them are on the processor, and the
+  card's own stand-in guess (`hybrid::processor_run`, `RunStandIn`) is not offered at 18 of 80 card layers. **Direction**: a whole model split
+  between card and processor may hold a sibling ON THE PROCESSOR, reporting processor room as a processor worker does
+  (one conversation beside it, as (c)). (h)'s rule (`LocalSpec::sibling_writes_faster_than`) keeps it only where it
+  writes faster, which replaces the fixed "one device" bar with the measured pace. Prior art: llama.cpp places the draft
   model apart from the target (`--gpu-layers-draft`, `--device-draft`), so a draft can run on the processor beside a
   partly offloaded target. It needs a far holder on the new build to measure, so after a release.
 
