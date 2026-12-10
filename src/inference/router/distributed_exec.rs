@@ -395,6 +395,50 @@ pub(super) async fn execute_distributed_batch(
 const DHT_ASSEMBLY_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 const DHT_ASSEMBLY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long after this node starts a plan that found no holder for part of a
+/// model keeps waiting for its peers' parts lists (#575).
+///
+/// A peer's parts list lands a few seconds after a start, not at once: over
+/// seven restarts of the live node on 2026-12-10 the Australian holder's list
+/// of Qwen3.8-27B came 5.1-6.4 s after the first log line, once 22 s. A split
+/// asked in between was refused "No reachable node holds layers 21-62 … the
+/// peer that held that piece has gone" — 17:52:17.735Z, 24 ms after that list
+/// arrived, the 1.5 s grace having just run out — of a computer that had not
+/// gone anywhere. Every update restarts a node, so every release opened the
+/// window for whoever asked first.
+///
+/// Prior art: Cassandra holds client traffic at a start until gossip settles
+/// (`Gossiper.waitToSettle`: at least 5 s, polled each second until the
+/// endpoint states stop changing; CASSANDRA-4288), and Petals' client builds no
+/// route before its first reading of the swarm (`RemoteSequenceManager.ready`).
+/// Here only the plan that already FAILED for lack of holders waits, polling as
+/// the grace above does: a model held here, or one whose holders are known,
+/// never waits, and a request the swarm can serve goes the moment the list
+/// lands. One that cannot be served is answered at the window's end.
+const START_HOLDERS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a plan short of holders in this node's first seconds waits out the
+/// start window (#575). A/B: `SWARMLLM_START_HOLDERS_WAIT=0` keeps the 1.5 s
+/// grace alone, as before.
+fn start_holders_wait_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_START_HOLDERS_WAIT")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// How long a plan that found no holder for part of a model waits for one:
+/// the grace, or — `since_start` into this node's life — until the start
+/// window closes, whichever is longer.
+fn holder_grace(since_start: std::time::Duration, start_window: bool) -> std::time::Duration {
+    if !start_window {
+        return DHT_ASSEMBLY_GRACE;
+    }
+    DHT_ASSEMBLY_GRACE.max(START_HOLDERS_WINDOW.saturating_sub(since_start))
+}
+
 /// Assemble a pipeline, giving holders' own announcements a brief chance to
 /// land if the first attempt finds no holder — a peer that has just connected
 /// sends its parts list straight after its capability (#359). A DHT provider
@@ -411,6 +455,7 @@ async fn assemble_awaiting_dht(
     request_id: uuid::Uuid,
     prompt: crate::inference::scheduler::cached_prefix::PromptPlan,
     keep: crate::types::KeepAsked,
+    since_start: std::time::Duration,
 ) -> Result<PipelineAssignment, SwarmError> {
     let prompt_tokens = prompt.tokens;
     // Learn the model's geometry BEFORE pricing anyone's memory, if this node
@@ -455,7 +500,19 @@ async fn assemble_awaiting_dht(
         return Err(err);
     }
 
-    let assignment = retry_within_grace(err, DHT_ASSEMBLY_GRACE, DHT_ASSEMBLY_POLL, || {
+    let grace = holder_grace(since_start, start_holders_wait_on());
+    if grace > DHT_ASSEMBLY_GRACE {
+        tracing::info!(
+            %request_id,
+            model = %model_id,
+            started_ms_ago = since_start.as_millis() as u64,
+            wait_ms = grace.as_millis() as u64,
+            missing = %err,
+            "DIAG: this node started moments ago — waiting for its peers' parts lists before \
+             answering that no one holds part of this model (#575)"
+        );
+    }
+    let assignment = retry_within_grace(err, grace, DHT_ASSEMBLY_POLL, || {
         scheduler.assemble_pipeline_for(
             model_id,
             local_node_id,
@@ -969,6 +1026,12 @@ pub(super) async fn execute_request(
             adapter_id,
         )?
     } else {
+        // Wall clock, as the uptime every surface shows: a few seconds of skew
+        // only moves where a 30 s window ends.
+        let since_start = {
+            let started = shared_state.metrics.node_stats.read().await.uptime_start;
+            (chrono::Utc::now() - started).to_std().unwrap_or_default()
+        };
         assemble_awaiting_dht(
             &scheduler,
             model_id,
@@ -976,6 +1039,7 @@ pub(super) async fn execute_request(
             request.id,
             prompt_plan,
             request.keep,
+            since_start,
         )
         .await?
     };
@@ -1374,6 +1438,74 @@ mod tests {
         })
         .await;
         assert_eq!(ok.ok(), Some(2));
+    }
+
+    /// A split asked in a node's first seconds waits for its peers' parts lists
+    /// (#575). On 2026-12-10 the Australian holder's list of Qwen3.8-27B landed
+    /// ~6 s after each restart; a request 3.7 s in was refused "No reachable
+    /// node holds layers 21-62" when the 1.5 s grace ran out, 24 ms before the
+    /// list arrived.
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_short_of_holders_just_after_a_start_waits_for_the_peers_lists() {
+        let gap = || SwarmError::ModelIncompleteInSwarm {
+            model_id: "qwen3.8-27b-q4-k-m".into(),
+            layer: 21,
+            span: crate::error::describe_missing_layers(21, 63),
+        };
+        // The request comes 2 s into the node's life; the list lands at 6 s.
+        let since_start = std::time::Duration::from_secs(2);
+        let list_lands_in = std::time::Duration::from_secs(4);
+
+        let lands_at = tokio::time::Instant::now() + list_lands_in;
+        let waited = retry_within_grace(
+            gap(),
+            holder_grace(since_start, true),
+            DHT_ASSEMBLY_POLL,
+            || {
+                if tokio::time::Instant::now() >= lands_at {
+                    Ok(())
+                } else {
+                    Err(gap())
+                }
+            },
+        )
+        .await;
+        assert!(
+            waited.is_ok(),
+            "in the start window the plan waits for the list and is made when it lands: {waited:?}"
+        );
+
+        // The control arm (`SWARMLLM_START_HOLDERS_WAIT=0`): the grace alone
+        // runs out first — the refusal of 2026-12-10.
+        let lands_at = tokio::time::Instant::now() + list_lands_in;
+        let refused = retry_within_grace(
+            gap(),
+            holder_grace(since_start, false),
+            DHT_ASSEMBLY_POLL,
+            || {
+                if tokio::time::Instant::now() >= lands_at {
+                    Ok(())
+                } else {
+                    Err(gap())
+                }
+            },
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "without the window the grace ends before the list"
+        );
+
+        // The window only ever lengthens the grace, and ends with it.
+        let s = std::time::Duration::from_secs;
+        assert_eq!(
+            holder_grace(std::time::Duration::ZERO, true),
+            START_HOLDERS_WINDOW
+        );
+        assert_eq!(holder_grace(s(20), true), s(10));
+        assert_eq!(holder_grace(s(29), true), DHT_ASSEMBLY_GRACE);
+        assert_eq!(holder_grace(s(3600), true), DHT_ASSEMBLY_GRACE);
+        assert_eq!(holder_grace(s(2), false), DHT_ASSEMBLY_GRACE);
     }
 
     /// Only the "nothing known to serve this" failure benefits from waiting for

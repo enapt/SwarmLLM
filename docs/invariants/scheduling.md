@@ -8606,6 +8606,19 @@ seconds and bounded, and a refused request would be planned again without the ha
 **Tests**: `local_models_registered_tests` (3) — a node with no pass pending never waits, a request waits for
 a pass still running only to its bound, and the pass ending wakes a waiting request at once.
 
+
+**And for its peers' parts lists (2026-12-11, #575).** The models held HERE are registered within ~2 s; a peer's
+parts list takes longer — the Australian holder's list of Qwen3.8-27B landed 5.1-6.4 s after each of seven
+restarts on 2026-12-10, once 22 s — and the plan's wait for holders was the 1.5 s `DHT_ASSEMBLY_GRACE`. A 27B
+split asked 3.7 s after a start (17:52:15Z) was refused at 17:52:17.735Z, "No reachable node holds layers 21-62
+… the peer that held that piece has gone", 24 ms after that list arrived. **Now** a plan that failed for lack of
+holders (`assembly_failed_for_lack_of_holders`) waits until `START_HOLDERS_WINDOW` (30 s) after this node
+started, at least the grace (`holder_grace`), polling every 250 ms, so it is made the moment the list lands; a
+model held here or whose holders are known is never held, and one the swarm cannot serve is answered when the
+window closes. Prior art: Cassandra holds client traffic at a start until gossip settles (`Gossiper.waitToSettle`,
+at least 5 s, CASSANDRA-4288); Petals' client builds no route before its first reading of the swarm. Not a global
+readiness gate: most requests need no peer's list. A/B `SWARMLLM_START_HOLDERS_WAIT=0`; test
+`a_plan_short_of_holders_just_after_a_start_waits_for_the_peers_lists` (red with the window off).
 ## Inference Router Queue
 
 `drain_queue` only fires on `RouterCommand::Submit` / `StreamSubmit` or

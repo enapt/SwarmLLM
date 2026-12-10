@@ -10677,6 +10677,21 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
+**Closed 2026-12-11** (#575)
+- #575 — `P2` — **A split asked in a node's first seconds was refused as if a holder had gone — CLOSED: fixed.**
+  A peer's parts list lands seconds after a start (the Australian holder's list of Qwen3.8-27B: 5.1-6.4 s after
+  each of seven restarts of the live node on 2026-12-10, once 22 s), and a plan that found no holder waited only
+  `DHT_ASSEMBLY_GRACE` (1.5 s): at 17:52:17.735Z a 27B split asked 3.7 s after a start was refused "No reachable
+  node holds layers 21-62 … the peer that held that piece has gone", 24 ms after that list arrived
+  (`~/swarmllm-gate/ab573_1210/`, both restarted arms). Every update restarts a node. Now, in its first 30 s
+  (`START_HOLDERS_WINDOW`), a plan short of holders waits until the window closes, polling as the grace does —
+  made the moment the list lands; a model held here or with known holders never waits (`holder_grace`,
+  `router::distributed_exec`; DIAG "this node started moments ago — waiting for its peers' parts lists"). Prior
+  art: Cassandra's `Gossiper.waitToSettle` (client traffic held at a start until gossip settles, CASSANDRA-4288),
+  Petals' client building no route before its first reading of the swarm. Test red with the window off; A/B
+  `SWARMLLM_START_HOLDERS_WAIT=0`. Evidence: `docs/invariants/scheduling.md` § "A request after a start waits for
+  the models held here" (**And for its peers' parts lists**).
+
 **Closed 2026-12-10** (#558, #567, #570, #571)
 - #571 — `P1` — **A model's layers placed on the processor for want of the card never moved back once it freed —
   CLOSED: fixed.** A worker wholly on the processor holding several ranges could be promoted only by a request for
