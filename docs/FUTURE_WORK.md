@@ -3958,6 +3958,20 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   keeps 1.35×. A/B `SWARMLLM_SIBLING_ROUNDS=acceptance`. **Left**: the head and a block drafter still take the copies'
   rounds by acceptance — a head's guess costs about a layer and a block drafter is held to a plain step, so measure
   where one costs more before moving them to the same rule.
+- (i) **OPEN — a whole model split between a FULL card and the processor never gets a sibling** (found 2026-12-10).
+  Llama 3.3 70B handed whole to aa3d1e66 (RTX 3060, 18 layers on the card, the rest on its processor) guessed with
+  n-grams alone, twice: "block drafter none (no drafter file there); 62 rounds wrote 64 (1.03 a round, 2 guesses
+  kept)", 1.1 tok/s (this node's log, `how the computer that wrote this reply guessed`, 21:34Z and earlier). The
+  split of the same model, guessed from here with an 8B on this node's processor, kept 38 of 68 (α 0.76, 145 ms a
+  guess, ~1.9 tokens a round). The want is recorded only for a target on the processor whole or a card worker that
+  reports room (`engine_drafter::beside_a_whole_model`: `serves_on_cpu || card_room_for_a_sibling`), and a card
+  worker reports only CARD room (`card_beside.sibling_room_mb`). A worker that already runs most of its layers on
+  the processor, with its card full, reports none, so it never fetches a sibling. A 1B of the family on that
+  processor is a few percent of a step about 900 ms long. **Direction**: a worker placed partly on the processor
+  reports processor room for a sibling as a processor worker does (one conversation beside it, as (c)), and the
+  sibling runs there. (h)'s rule still keeps it only where it writes faster. Prior art: llama.cpp places the draft
+  model apart from the target (`--gpu-layers-draft`, `--device-draft`), so a draft can run on the processor beside a
+  partly offloaded target. It needs a far holder on the new build to measure, so after a release.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)
