@@ -1037,6 +1037,37 @@ new message behind a feature bit. Prior art: a BitTorrent client fetches the met
 
 ### Routing and placement
 
+#### #572 — A part held only by a computer without room to run it counts as covered, so nobody fetches another copy
+`P1` · placement / the models between · **OPEN** — 2026-12-10 · related: #491 (holes), #540, #3 (j)
+
+**Measured 2026-12-10 15:16Z** (`~/swarmllm-gate/tiers1210`, v0.3.338): Qwen3.6-35B-A3B — one of the popular
+models between (`model_popularity_1108.md`) — could not be asked at all: "Not enough memory in the swarm … the
+computers holding it have room for about 39 of its 40 layers between them — 96842635 has room for 7 of the 14
+layers it holds". The parts as this node's registry had them: parts 10, 29, 32, 33, 36-39 held ONLY by the LAN i5
+(8 GB of RAM, room for 7 of its 14), parts 0, 4-6, 9, 11 only by the Mac mini in Italy; this laptop held 12-20 and
+23-28 with room to spare, Australia 26 parts. Hole repair (`nobody_else_holds_or_fetches`, #491) counts a part as
+held when ANY computer holds it, so nothing fetches a second copy of a part its only holder cannot run; the
+planner then refuses the model as short of memory (`scheduler::short_of_memory`), and `SwarmShortOfMemory`'s
+advice ("trying again won't help") stands for as long as the holdings do.
+
+**How it got there** (this node's log): it gave back its OWN copies of parts 9 and 10 on 12-07 19:04Z and of
+part 11 on 12-10 07:45Z, each "a spare copy to make room for a part the swarm is short of" (the 70B's, then the
+30B-A3B's) with `holders=2` — the other holder being the i5 or the Mac. The model was not asked here then, so
+carrying (#231, `copy_carries_model`, which DOES weigh room through `carried_layers`) kept nothing, and the
+popular-model keep (#491, `popular_models_last_copy_kept_because`) keeps a part's ONE copy, counting a holder
+that cannot run it as that copy. Tonight's ask could not repair it either: carrying runs only where the model
+is asked (`needs_carrier` → `asked_for`), only this node asked, and this node sits at its disk reserve
+(`disk_pressure=1.00`, gotcha #1143), so the carrier chosen can be none or a peer that has not heard the ask.
+
+**Direction** (one answer, both passes — the rule `would_shed_copy` already enforces): a popular model is
+judged by what its holders can CARRY (`carried_layers`), not by who holds a part — (1) the #491 keep keeps a
+copy whose loss lowers `carried_layers` (per PART: the node's holdings without this part, not the per-holder
+`falls_short_without` that kept all 62 layers of a holder with room for 7, #346); (2) a popular model short of
+carrying gets a carrier on the PUBLIC reading as #491's holes do (no one's ask, #389 (a)), into free room,
+inside `HOLE_REPAIR_BYTES_A_DAY`. Prior art: HDFS counts only replicas on nodes that can serve a block (a
+decommissioning node's replica is not one); Ceph's CRUSH places by capacity weight. Not built 12-10: it can
+only be verified on the swarm, and this node fetches nothing at its reserve.
+
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
 
