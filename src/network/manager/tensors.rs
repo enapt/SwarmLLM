@@ -30,6 +30,15 @@ use super::NetworkManager;
 /// re-send lands before it asks.
 const STREAM_TOKEN_RESEND_DELAY_MS: u64 = 250;
 
+/// How long after a lost catch-up it is sent again: past the burst of a
+/// meeting that filled the connection's streams, well inside the 5 minutes
+/// before the first quiet gossip repeat would have carried it.
+const CATCH_UP_RESEND_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A peer's lost catch-up of one kind is sent again at most once in this
+/// long (`resend_lost_catch_up`).
+const CATCH_UP_RESEND_ONCE_PER: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `SWARMLLM_FAULT_DROP_STREAM_TOKEN=<n>`: this node silently does not send
 /// content token `n` of every fast-path reply it serves, once per reply. The
 /// network-level test for the resend path (`examples/dropped_token_test.sh`)
@@ -1200,19 +1209,29 @@ impl NetworkManager {
                     SwarmMessage::ShardAnnounce(piece),
                     label,
                     delivery.take(),
+                    super::bulk_window::BulkTurn::Asked,
                 );
             }
             return;
         }
-        self.send_one_rr_message(target_peer_bytes, msg, label, delivery_request_id);
+        self.send_one_rr_message(
+            target_peer_bytes,
+            msg,
+            label,
+            delivery_request_id,
+            super::bulk_window::BulkTurn::Asked,
+        );
     }
 
+    /// `turn`: [`BulkTurn::Asked`](super::bulk_window::BulkTurn) for every
+    /// send but the window's own drain ([`Self::send_bulk_in_turn`]).
     fn send_one_rr_message(
         &mut self,
         target_peer_bytes: Vec<u8>,
         msg: SwarmMessage,
         label: &str,
         delivery_request_id: Option<uuid::Uuid>,
+        turn: super::bulk_window::BulkTurn,
     ) {
         let Some(peer_id) = Self::resolve_peer_id(&target_peer_bytes, label) else {
             // Notify the streaming caller immediately — otherwise it sits at
@@ -1259,12 +1278,38 @@ impl NetworkManager {
             // Circuit-only but no relay path — fall through to a best-effort
             // send over the circuit.
         }
+        // A bulk kind goes only while its peer's window has room; the rest
+        // wait their turn in order (`bulk_window`). One the window dequeued
+        // has its turn already.
+        let bulk = super::bulk_window::is_bulk(&msg);
+        let now = std::time::Instant::now();
+        if bulk && !self.bulk_window.goes_now(&peer_id, turn, now) {
+            let held = super::bulk_window::Queued {
+                target_peer_bytes,
+                msg,
+                label: label.to_string(),
+            };
+            if !self.bulk_window.hold(peer_id, held) {
+                tracing::debug!(
+                    %peer_id,
+                    label,
+                    "Dropping a bulk message — this peer's queue is full; it asks again on its own"
+                );
+            }
+            // Room the window's expiry freed is used now: with every send in
+            // flight expired and no event to come, nothing else would drain.
+            self.send_bulk_in_turn(peer_id);
+            return;
+        }
         let req = SwarmRequest::Message(Box::new(msg));
         let req_id = self
             .swarm
             .behaviour_mut()
             .request_response
             .send_request(&peer_id, req);
+        if bulk {
+            self.bulk_window.sent(peer_id, req_id, now);
+        }
         // Size the ACK deadline for THIS peer. A caller blocked on the reply is
         // failed fast when the send is silently dropped, and the whole value of
         // that depends on not also failing a peer that is merely far away.
@@ -1274,6 +1319,94 @@ impl NetworkManager {
             super::PendingRrSend::new(label)
                 .with_delivery(delivery_request_id.map(|u| (u, deadline))),
         );
+    }
+
+    /// Request `request_id` was answered or failed: if it was a bulk send,
+    /// its place in the peer's window is free, and what waits goes next.
+    pub(super) fn bulk_send_settled(
+        &mut self,
+        request_id: &libp2p::request_response::OutboundRequestId,
+    ) {
+        let Some(peer_id) = self.bulk_window.settled(request_id) else {
+            return;
+        };
+        // A failure from a connection that just closed: what waits goes with
+        // the peer, never one "not connected" warning per message.
+        if !self.swarm.is_connected(&peer_id) {
+            self.bulk_window.forget(&peer_id);
+            return;
+        }
+        self.send_bulk_in_turn(peer_id);
+    }
+
+    /// Send what waits for `peer` while its window has room, oldest first.
+    /// Each goes with its turn ([`BulkTurn::ItsTurn`](super::bulk_window::BulkTurn)),
+    /// so it is counted in flight and never queued again; the loop ends when
+    /// the window is full or the queue empty.
+    fn send_bulk_in_turn(&mut self, peer: libp2p::PeerId) {
+        while let Some(next) = self.bulk_window.next_for(&peer, std::time::Instant::now()) {
+            let label = next.label;
+            self.send_one_rr_message(
+                next.target_peer_bytes,
+                next.msg,
+                &label,
+                None,
+                super::bulk_window::BulkTurn::ItsTurn,
+            );
+        }
+    }
+
+    /// A catch-up that never reached a peer — its parts list or capability,
+    /// sent once when it identifies us — is sent again, once, a moment later.
+    /// Nothing else sends it before our next quiet gossip repeat, 5-40 minutes
+    /// away, and until then the peer has no holder record for this computer
+    /// and plans no split through it (Australia's, lost on this laptop's
+    /// restart, 2026-12-10). The re-send carries what holds THEN, and goes as
+    /// an ordinary direct message, so a second failure is not re-sent — and a
+    /// parts list sent in pieces is sent again once per peer, however many of
+    /// its pieces failed ([`CATCH_UP_RESEND_ONCE_PER`]).
+    pub(super) fn resend_lost_catch_up(&mut self, peer: libp2p::PeerId, label: &str) {
+        let (holdings, kind) = match label {
+            "ShardAnnounceCatchUp" => (true, "ShardAnnounceCatchUp"),
+            "CapabilityCatchUp" => (false, "CapabilityCatchUp"),
+            _ => return,
+        };
+        if !self.swarm.is_connected(&peer) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.catch_up_resent
+            .retain(|_, at| now.saturating_duration_since(*at) < CATCH_UP_RESEND_ONCE_PER);
+        if self.catch_up_resent.contains_key(&(peer, kind)) {
+            return;
+        }
+        self.catch_up_resent.insert((peer, kind), now);
+        let state = self.shared_state.clone();
+        let cmd_tx = self.internal_cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CATCH_UP_RESEND_DELAY).await;
+            let message = if holdings {
+                state
+                    .models
+                    .own_shard_announce
+                    .load_full()
+                    .map(|a| SwarmMessage::ShardAnnounce((*a).clone()))
+            } else {
+                state
+                    .local_capability
+                    .load_full()
+                    .map(|c| SwarmMessage::NodeCapabilityUpdate((*c).clone()))
+            };
+            if let Some(message) = message {
+                let _ = cmd_tx
+                    .send(NetworkCommand::SendDirectMessage {
+                        target_peer_bytes: peer.to_bytes(),
+                        message,
+                        delivery_request_id: None,
+                    })
+                    .await;
+            }
+        });
     }
 
     /// How long to wait for a peer's ACK before treating the send as dropped.

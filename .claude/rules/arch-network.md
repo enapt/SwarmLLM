@@ -342,7 +342,7 @@ Read `SharedState::metered_hold_now`; **`SharedState::relay_forwarding_enabled`*
 
 ## A peer's catch-up that lands before its Identify is held, not dropped (2026-11-06, #415)
 
-**`NetworkManager::dispatch_authenticated`** holds catch-up kinds (`is_a_catch_up`) from an unmapped peer; never hold a forward or anything unbounded.
+**`NetworkManager::dispatch_authenticated`** holds an unmapped peer's catch-ups (`is_a_catch_up`), no forward; bulk sends ≤ 32/peer (`bulk_window`, #569).
 
 → `docs/invariants/network.md` § "A peer's catch-up that lands before its Identify is held, not dropped"
 

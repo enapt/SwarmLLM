@@ -362,6 +362,7 @@ impl NetworkManager {
                     // FIRST_TOKEN_TIMEOUT (120s) governs. streaming_token_txs is left
                     // intact so tokens keep flowing.
                     let pending = self.pending_rr_observability.remove(&request_id);
+                    self.bulk_send_settled(&request_id);
                     // The peer took the message off the wire and could not
                     // keep it. For a fast-path token that is a hole in the
                     // requester's reply; fill it from what was retained.
@@ -477,9 +478,12 @@ impl NetworkManager {
                         ),
                     }
                 }
+                self.bulk_send_settled(&request_id);
                 if let Some(pending) = self.pending_rr_observability.remove(&request_id) {
                     let label = pending.label;
                     let delivery_uuid = pending.delivery;
+                    // A lost catch-up goes again, once (`resend_lost_catch_up`).
+                    self.resend_lost_catch_up(peer, &label);
                     // A content token of a reply this node is serving never
                     // reached the wire. The requester cannot know; re-send it
                     // once from the retained reply (gotcha #438).

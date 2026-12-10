@@ -327,6 +327,8 @@ impl NetworkManager {
             self.peer_remote_addrs.remove(&peer_id);
             // Gone before its Identify was handled: nothing it sent goes on.
             self.held_until_identified.forget(&peer_id);
+            // Nor does anything waiting for room in its bulk window.
+            self.bulk_window.forget(&peer_id);
             // Out of reach is counted from here (`stale_peers`, #413).
             self.last_reached
                 .reached(peer_id, std::time::Instant::now());

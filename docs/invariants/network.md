@@ -7594,6 +7594,28 @@ From the rules file (moved 2026-11-29):
 
 **`NetworkManager::dispatch_authenticated`** (the one choke point) HOLDS a catch-up kind from an unmapped peer — `NodeCapabilityUpdate` within `dispatch::capability_fits`, `ShardAnnounce` within `fits_one_message`, `NicknameGossip` within `validate_nickname`; 8 messages and 1 MiB a peer, 8 MiB in all, 32 peers and 4 a `NetGroup`, 10 s (`network::manager::before_identify`) — and the Identify handler hands them on in order once the peer is mapped, registered and connected; a refused or gone peer has them dropped. A new kind a peer sends as it identifies us joins `is_a_catch_up`; never hold a forward or anything unbounded.
 
+**And this node's bulk sends go at most 32 in flight per peer (2026-12-10, FUTURE_WORK #569).** A
+catch-up held here is no use if it never lands: libp2p request-response takes at most
+`max_concurrent_streams` (100) per connection, inbound and outbound together, each held a full round trip
+until its ACK, and past it DROPS an inbound stream (`WARN libp2p_request_response::handler: Dropping inbound
+stream because we are at capacity`, naming no peer) and refuses an outbound one (`max sub-streams reached`).
+Two computers meeting send each other their catch-ups, a manifest digest with one upload claim per model
+(~70) and pull answers of up to two messages per model (≤ ~128) inside one round trip. On this laptop's
+restart (14:41Z) three inbound streams were dropped and one outbound refused 130 ms after Australia's
+Identify, and Australia's parts list never arrived: its `hosted_shards` read 0 here for 9+ minutes while
+the LAN node listed its 373 parts; on the next restart 15 inbound drops and 2 outbound refusals hit the US
+peer's burst; 89 `max sub-streams` lines since 12-06. The bulk kinds — `ManifestDigest`, `ManifestPull`,
+`ModelManifest`, `HfSourceGossip`, all re-asked by the peer on its own — go through
+`network::manager::bulk_window` (`BulkWindow::goes_now`): 32 in flight per peer, the rest queued in order
+(≤ 256), each sent as an earlier one is answered or fails (`send_bulk_in_turn`, a dequeued message with
+`BulkTurn::ItsTurn` so it is never queued again — the first draft spun the event loop that way, caught in
+review), a send unanswered 60 s no longer holding its place, the queue forgotten with the peer's last
+connection. A lost `ShardAnnounceCatchUp` / `CapabilityCatchUp` is sent again 3 s later, once per peer and
+kind a minute (`resend_lost_catch_up`). Prior art: HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113
+§ 5.1.2: a client queues what exceeds the peer's limit), QUIC `MAX_STREAMS` (RFC 9000 § 4.6). Tests
+`bulk_window::tests` (seven; `the_drain_sends_each_dequeued_message_once_and_ends`,
+`an_expired_window_drains_on_the_next_ask`); A/B `SWARMLLM_BULK_WINDOW=0`.
+
 ## A computer this node has not heard from is not judged allowed — unless it is connected (2026-11-04, #403)
 
 **What happened.** The use gate answered "allowed" for a peer with no capability on record —

@@ -2772,6 +2772,33 @@ remove one. Measure the newcomer's first-plan delay before and after.
 
 ### Network and transport
 
+#### #569 — Two computers meeting fill their connection's 100 streams, and a far peer's parts list is dropped
+`P1` · network / split routing · **BUILT 2026-12-10, field check left** — found when the AU card vanished from this
+laptop's plans after its restart (user: "i think theres an issue with the australian node") · related: #359, #415, #120
+
+**Measured 2026-12-10.** After this laptop restarted (14:41Z) the AU computer showed `hosted_shards 0`,
+`swarm_use too_few_parts` here for 9+ minutes while the Proxmox node, up since 11:08Z, listed its 373 parts — and no
+`Received shard announce` from it arrived at all, though every other peer's did within a second of connecting.
+330 ms after AU's Identify this node logged `WARN libp2p_request_response::handler: Dropping inbound stream because we
+are at capacity` ×3 (libp2p's own target, no peer named) and one outbound `max sub-streams reached`. A second restart
+(14:52Z) got AU's list but dropped 15 inbound streams in the US peer's burst. 89 `max sub-streams` lines since 12-06.
+**Cause**: request-response's handler takes `max_concurrent_streams` = 100 streams per connection, inbound and outbound
+together (`Config::default()`, `network/behaviour.rs`), each held a full round trip until its ACK; a meeting sends a
+burst of catch-ups, a manifest digest with ONE upload claim per model known (~70, `health/monitor.rs` `upload_claim`)
+and a pull answer of up to two messages per model the other lacks (up to ~128, `manifest_sync::on_pull`) — at
+150-220 ms that is past 100 within one round trip, and whatever lands last is DROPPED. A lost parts list is not sent
+again before the holder's quiet gossip repeat (5-40 min), and until then the planner has no holder record for that
+computer: a split cannot use it. Every release's auto-update restarts every computer at once.
+**Built**: (1) `network/manager/bulk_window.rs` — the bulk kinds (digest, pull, manifests, upload claims, all re-asked
+by their receiver) go at most 32 in flight per peer, the rest queued in order (≤ 256) and sent as each is answered;
+two computers keeping it use ≤ 64 of the 100. (2) A lost `ShardAnnounceCatchUp` / `CapabilityCatchUp` is sent again,
+once, 3 s later, carrying what holds then (`resend_lost_catch_up`). (3) A direct message's failure line names its
+kind, not `DirectMessage`. Prior art: HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 § 5.1.2: never exceed the
+peer's limit, queue past it) and QUIC `MAX_STREAMS` (RFC 9000 § 4.6). The receiver's cap is unchanged (raising it
+widens what one peer may hold open). **Field check**: after a restart, `grep -c "Dropping inbound stream"` against
+the old binary's 3-16 per restart, and every connected peer's `Received shard announce` within seconds; peers on
+v0.3.338 or older still send their unpaced burst, so the drops fall as the fleet updates — the resend covers ours.
+
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
 `P3` · network · **PARTIAL** — 2026-10-02, narrowed 2026-10-07, recurred 2026-10-30/31, **cause found and fixed 2026-11-02** (field check left) · history: archive row #155, gotcha #774, #1020
 

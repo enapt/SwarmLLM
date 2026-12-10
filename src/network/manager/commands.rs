@@ -253,12 +253,11 @@ impl NetworkManager {
                 message,
                 delivery_request_id,
             } => {
-                self.handle_send_rr_message(
-                    target_peer_bytes,
-                    message,
-                    "DirectMessage",
-                    delivery_request_id,
-                );
+                // The kind, not "DirectMessage": a failure line that names
+                // what failed says which catch-up a full connection dropped
+                // (every one read `label="DirectMessage"` until 2026-12-10).
+                let label = message.kind_name();
+                self.handle_send_rr_message(target_peer_bytes, message, label, delivery_request_id);
             }
             NetworkCommand::DialAddress(addr_str) => {
                 match addr_str.parse::<libp2p::Multiaddr>() {

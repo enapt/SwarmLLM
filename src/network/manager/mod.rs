@@ -20,6 +20,7 @@ use crate::network::transport;
 use crate::types::{NetworkCommand, SwarmMessage};
 
 mod before_identify;
+mod bulk_window;
 mod commands;
 mod connections;
 mod dht;
@@ -617,6 +618,15 @@ pub struct NetworkManager {
     /// is tracked without a `stream_token` key, so a second failure is left
     /// to the requester's `ResendTokens`. Bounded by periodic clearing.
     resent_stream_tokens: std::collections::HashSet<(uuid::Uuid, u32)>,
+    /// This node's bulk point-to-point sends (manifest digests, pulls,
+    /// manifests, upload claims) in flight per peer, and those waiting for
+    /// room (`bulk_window`): a meeting's burst past the 100 streams a
+    /// connection takes dropped a far peer's parts list (2026-12-10).
+    bulk_window: bulk_window::BulkWindow<OutboundRequestId>,
+    /// When a lost catch-up was last sent again, per peer and kind
+    /// (`resend_lost_catch_up`): a parts list sent in pieces fails piece by
+    /// piece, and each failure must not re-send the whole list.
+    catch_up_resent: std::collections::HashMap<(libp2p::PeerId, &'static str), std::time::Instant>,
     /// Replies on which `SWARMLLM_FAULT_DROP_STREAM_TOKEN` has already fired,
     /// so the fault drops one send per reply and lets the re-send through.
     faulted_stream_tokens: std::collections::HashSet<uuid::Uuid>,
@@ -1098,6 +1108,8 @@ impl NetworkManager {
             pending_rr_observability: HashMap::new(),
             relay_replay: Default::default(),
             resent_stream_tokens: std::collections::HashSet::new(),
+            bulk_window: Default::default(),
+            catch_up_resent: std::collections::HashMap::new(),
             faulted_stream_tokens: std::collections::HashSet::new(),
             peer_failure_log_suppression: HashMap::new(),
             connection_addrs: HashMap::new(),
