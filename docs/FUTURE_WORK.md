@@ -1176,6 +1176,32 @@ minutes**. Every one of the four failures followed a 27B ask by under a minute.
   layers that LOAD). The words "not enough memory in the swarm" are wrong for a swarm that ran the model minutes
   later, so the class should become HoldersDeclined-shaped when the refusing holder's veto is a kept copy.
 
+**Design for the planner half (2026-12-10 21:44Z, an architect read; locations checked; not built — it changes the
+charge every plan goes through, too wide to verify before that night's cut):** the facts are already on our side.
+`ResidentModelLayers` carries `ranges` and `card_layers` (`crates/swarmllm-types/src/node.rs` ~1361/1391), filled by
+the peer from the same source its veto reads, and `gather_candidates` already builds `held_ranges` from them. A range
+inside the copy is already priced as a free view (`covers_without_a_load`; per device since #461 (4),
+`docs/invariants/scheduling.md` § "A copy loaded processor-first is priced where its card layers are"). Nothing prices
+the veto (`replacement_keeps_the_card`, `process_pool.rs` ~10864, A/B `SWARMLLM_REPLACEMENT_KEEPS_CARD`). The change:
+- **The helper.** One helper, `NodeCandidate::copy_is_kept_against(range)`, called inside `layers_it_would_add`
+  (~870) and `width_in_bound` (~1041), so every charge path inherits it.
+- **The rule.** A peer holding a loaded copy with card layers serves a range in one of three ways: as a view inside
+  the copy, beside the copy if it fits, or as a replacement that keeps at least the copy's card layers. The
+  replacement's card layers are estimated as the usable card bytes plus the copy's own card weights, divided by the
+  bytes per layer (the peer counts its worker's card memory as free). Anything else is charged as unplaceable. The
+  whole model is range (0, N), so the hand-off needs nothing more.
+- **The fallback.** If planning with the veto finds nothing, plan once without it, so the estimate can never make
+  things worse than today.
+- **Switches and test.** A/B `SWARMLLM_KEPT_COPY_PLAN=0`, with a DIAG line when it fires. Test
+  `a_peer_holding_a_copy_is_planned_only_what_it_keeps`: a peer holding `[2, 53)` with 18 card layers is never handed
+  `[20, 80)` or `[0, 80)`; with the switch off, it is.
+- **Not fixed by it.** Part 1 (advertised room it cannot honour), part 3 (a stale reading of another model's worker),
+  and the words. The copy also reaches us only on the next capability publish (on change, ≤ 30 s). If `held_ranges`
+  is empty at the re-plan, also keep a per-request record of the ranges handed to each peer, beside
+  `record_peer_vram_commitments`.
+- **Live check.** `ab70_1211/run.sh` (the 27B, then the 70B) with the switch as the A/B. Count "so it is kept" by
+  byte offset: 0 in the new arm, ≥ 1 in the old.
+
 #### #574 — A peer serving a slice of a copy it holds keeps that copy's card share, so a split pays its processor
 `P1` · split speed / cards across computers · **OPEN** — 2026-12-10 (design; nothing built)
 
