@@ -38,7 +38,7 @@ use crate::types::{NodeId, PipelineSegment};
 use swarmllm_types::netcoord::NetworkCoord;
 
 use super::NodeCandidate;
-use crate::daemon::state::split_rounds::SplitTail;
+use crate::daemon::state::split_rounds::{SplitHead, SplitTail};
 
 /// Per-vertex cost components. All in milliseconds.
 #[derive(Debug, Clone, Copy, Default)]
@@ -441,10 +441,9 @@ pub(super) fn chain_tokens_per_round(
         let (passes, led) = (c.forward_passes(), c.led_passes());
         return (led < passes).then(|| passes / led);
     }
-    // The figure the plan's own tail was priced with (#3 (j5)).
-    let priced = tail_of_split(segments, local).map(|tail| priced_for_tail(candidates, tail));
-    let candidates: &[NodeCandidate] = priced.as_deref().unwrap_or(candidates);
-    let c = candidates.iter().find(|c| c.node_id == first.node_id)?;
+    // The figure the plan's own head and tail were priced with (#573, #3 (j5)).
+    let priced = priced_for_split(candidates, segments, local);
+    let c = priced.iter().find(|c| c.node_id == first.node_id)?;
     let passes = c.forward_passes();
     let rounds = c.rounds_entered(first.layer_range, num_layers);
     (rounds < passes).then(|| passes / rounds)
@@ -1048,10 +1047,10 @@ pub(super) fn chain_cost_terms(
     num_layers: u32,
     prompt_tokens: Option<u32>,
 ) -> VertexCost {
-    // A split is priced for its own tail (#3 (j5), [`route_each_tail`]).
-    let priced =
-        tail_of_split(segments, local_node_id).map(|tail| priced_for_tail(candidates, tail));
-    let candidates: &[NodeCandidate] = priced.as_deref().unwrap_or(candidates);
+    // A split is priced for its own head and tail (#573, #3 (j5),
+    // [`route_each_tail`]).
+    let priced = priced_for_split(candidates, segments, local_node_id);
+    let candidates: &[NodeCandidate] = &priced;
     let find = |id: &NodeId| candidates.iter().find(|c| &c.node_id == id);
     let led = chain_is_led_by_its_head(segments, candidates, local_node_id);
     let role = |i: usize| match (led, i) {
@@ -1209,7 +1208,7 @@ pub(super) fn route_shortest_path(
         candidates,
         local_node_id,
         prompt_tokens,
-        |c, tail| {
+        |c, ends| {
             route_over(
                 num_layers,
                 c,
@@ -1220,7 +1219,7 @@ pub(super) fn route_shortest_path(
                 prompt_tokens,
                 false,
                 false,
-                tail,
+                ends,
             )
         },
     );
@@ -1246,7 +1245,7 @@ pub(super) fn route_shortest_path(
             candidates,
             local_node_id,
             prompt_tokens,
-            |c, tail| {
+            |c, ends| {
                 route_over(
                     num_layers,
                     c,
@@ -1257,7 +1256,7 @@ pub(super) fn route_shortest_path(
                     prompt_tokens,
                     true,
                     false,
-                    tail,
+                    ends,
                 )
             },
         ) {
@@ -1295,7 +1294,7 @@ pub(super) fn cheapest_split(
         candidates,
         local_node_id,
         prompt_tokens,
-        |c, tail| {
+        |c, ends| {
             route_over(
                 num_layers,
                 c,
@@ -1306,7 +1305,7 @@ pub(super) fn cheapest_split(
                 prompt_tokens,
                 false,
                 true,
-                tail,
+                ends,
             )
         },
     )
@@ -1329,25 +1328,121 @@ pub(super) fn cheapest_split(
 /// (`transfer_ms`) — while on the real link the 14B's here-first split (the
 /// flow) ran 1.1-1.4x the same halves turned round (`real_link.sh`
 /// `TAG=j7`, 2026-11-13; `split_rounds` § "Each shape of a split").
+///
+/// **And once for each HEAD** where a split whose first layers run on
+/// another computer is priced apart ([`cheaper_head`], FUTURE_WORK #573): no
+/// guesser here sits beside such a split's first layers, so its yield is its
+/// own — and like the tail's it divides every segment's costs, which a vertex
+/// in the middle cannot price without knowing the head.
 fn route_each_tail(
     num_layers: u32,
     candidates: &[NodeCandidate],
     local_node_id: &NodeId,
     prompt_tokens: Option<u32>,
-    search: impl Fn(&[NodeCandidate], Option<SplitTail>) -> Result<Vec<PipelineSegment>, SwarmError>,
+    search: impl Fn(&[NodeCandidate], SplitEnds) -> Result<Vec<PipelineSegment>, SwarmError>,
 ) -> Result<Vec<PipelineSegment>, SwarmError> {
-    let plan = if !tails_priced_apart(candidates) {
-        search(candidates, None)
-    } else {
-        cheaper_tail(
+    let plan = if heads_priced_apart(candidates) {
+        cheaper_head(
             num_layers,
             candidates,
             local_node_id,
             prompt_tokens,
             &search,
         )
+    } else {
+        each_tail(
+            num_layers,
+            candidates,
+            local_node_id,
+            prompt_tokens,
+            None,
+            &search,
+        )
     }?;
     Ok(cut_for_the_flow(plan, candidates, local_node_id, &search))
+}
+
+/// Which ends of a split one pass of the search is held to
+/// ([`route_each_tail`]): its first layers here or on another computer
+/// (`head`, #573), its last layers here or on another computer (`tail`,
+/// #3 (j5)); `None` = either. A whole-model vertex is in every pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SplitEnds {
+    pub(super) head: Option<SplitHead>,
+    pub(super) tail: Option<SplitTail>,
+}
+
+/// The search once for each tail where the tails are priced apart, else once
+/// — every split held to `head` ([`route_each_tail`]).
+fn each_tail(
+    num_layers: u32,
+    candidates: &[NodeCandidate],
+    local_node_id: &NodeId,
+    prompt_tokens: Option<u32>,
+    head: Option<SplitHead>,
+    search: &impl Fn(&[NodeCandidate], SplitEnds) -> Result<Vec<PipelineSegment>, SwarmError>,
+) -> Result<Vec<PipelineSegment>, SwarmError> {
+    if tails_priced_apart(candidates) {
+        cheaper_tail(
+            num_layers,
+            candidates,
+            local_node_id,
+            prompt_tokens,
+            head,
+            search,
+        )
+    } else {
+        search(candidates, SplitEnds { head, tail: None })
+    }
+}
+
+/// [`route_each_tail`]'s passes by head (#573), the cheaper plan kept: every
+/// split starting here, and every split starting on another computer at that
+/// shape's own yields ([`priced_for_head`]) — each by tail as before. A pass
+/// that found no first vertex found only its own restriction — a model whose
+/// first layers this node does not hold has no split starting here — and the
+/// other pass's answer stands.
+fn cheaper_head(
+    num_layers: u32,
+    candidates: &[NodeCandidate],
+    local_node_id: &NodeId,
+    prompt_tokens: Option<u32>,
+    search: &impl Fn(&[NodeCandidate], SplitEnds) -> Result<Vec<PipelineSegment>, SwarmError>,
+) -> Result<Vec<PipelineSegment>, SwarmError> {
+    let here = each_tail(
+        num_layers,
+        candidates,
+        local_node_id,
+        prompt_tokens,
+        Some(SplitHead::Here),
+        search,
+    );
+    let far = each_tail(
+        num_layers,
+        &priced_for_head(candidates, SplitHead::Far),
+        local_node_id,
+        prompt_tokens,
+        Some(SplitHead::Far),
+        search,
+    );
+    match (here, far) {
+        (Ok(here), Ok(far)) => {
+            let price = |plan: &[PipelineSegment]| {
+                chain_cost_ms(plan, candidates, local_node_id, num_layers, prompt_tokens)
+            };
+            Ok(if price(&far) < price(&here) {
+                far
+            } else {
+                here
+            })
+        }
+        (Ok(plan), Err(_)) | (Err(_), Ok(plan)) => Ok(plan),
+        (Err(here), Err(far)) => Err(if found_no_head(&here) || found_no_tail(&here) {
+            far
+        } else {
+            here
+        }),
+    }
 }
 
 /// [`route_each_tail`]'s two passes, the cheaper kept — the far pass as the
@@ -1358,12 +1453,22 @@ fn cheaper_tail(
     candidates: &[NodeCandidate],
     local_node_id: &NodeId,
     prompt_tokens: Option<u32>,
-    search: &impl Fn(&[NodeCandidate], Option<SplitTail>) -> Result<Vec<PipelineSegment>, SwarmError>,
+    head: Option<SplitHead>,
+    search: &impl Fn(&[NodeCandidate], SplitEnds) -> Result<Vec<PipelineSegment>, SwarmError>,
 ) -> Result<Vec<PipelineSegment>, SwarmError> {
-    let here = search(candidates, Some(SplitTail::Here));
+    let here = search(
+        candidates,
+        SplitEnds {
+            head,
+            tail: Some(SplitTail::Here),
+        },
+    );
     let far = search(
         &priced_for_tail(&without_flow_cap(candidates), SplitTail::Far),
-        Some(SplitTail::Far),
+        SplitEnds {
+            head,
+            tail: Some(SplitTail::Far),
+        },
     );
     match (here, far) {
         (Ok(here), Ok(far)) => {
@@ -1399,7 +1504,7 @@ fn cut_for_the_flow(
     plan: Vec<PipelineSegment>,
     candidates: &[NodeCandidate],
     local_node_id: &NodeId,
-    search: &impl Fn(&[NodeCandidate], Option<SplitTail>) -> Result<Vec<PipelineSegment>, SwarmError>,
+    search: &impl Fn(&[NodeCandidate], SplitEnds) -> Result<Vec<PipelineSegment>, SwarmError>,
 ) -> Vec<PipelineSegment> {
     let Some(cap) = candidates
         .iter()
@@ -1437,7 +1542,10 @@ fn cut_for_the_flow(
         let held_to = with_flow_cap_at(candidates, local_node_id, layers);
         let Ok(cut) = search(
             &priced_for_tail(&held_to, SplitTail::Far),
-            Some(SplitTail::Far),
+            SplitEnds {
+                head: Some(SplitHead::Here),
+                tail: Some(SplitTail::Far),
+            },
         ) else {
             continue;
         };
@@ -1513,6 +1621,15 @@ fn found_no_tail(err: &SwarmError) -> bool {
     matches!(err, SwarmError::PipelineError(message) if message == NO_SINK)
 }
 
+/// The search's answer where no vertex starts the model on a computer
+/// allowed to — the one error a head restriction alone produces.
+const NO_SOURCE: &str = "parallax: no valid source vertex (starts at layer 0, can_be_first)";
+
+/// Is `err` [`NO_SOURCE`]?
+fn found_no_head(err: &SwarmError) -> bool {
+    matches!(err, SwarmError::PipelineError(message) if message == NO_SOURCE)
+}
+
 /// Is a split with its tail on another computer priced from another yield
 /// than one with its tail here (#3 (j5))?
 fn tails_priced_apart(candidates: &[NodeCandidate]) -> bool {
@@ -1553,6 +1670,70 @@ fn tail_of_split(segments: &[PipelineSegment], local_node_id: &NodeId) -> Option
     }
 }
 
+/// Is a split starting on another computer priced from its own yield (#573)?
+/// `SWARMLLM_YIELD_BY_HEAD=0` (read once) prices it as one starting here, as
+/// before — the control arm of the A/B.
+fn yield_by_head() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var("SWARMLLM_YIELD_BY_HEAD").is_ok_and(|v| v == "0"))
+}
+
+/// Is a split whose first layers run on another computer priced from another
+/// yield than one starting here (#573)?
+fn heads_priced_apart(candidates: &[NodeCandidate]) -> bool {
+    yield_by_head()
+        && candidates.iter().any(|c| {
+            c.split_tokens_per_round_far_head != c.split_tokens_per_round
+                || c.split_tokens_per_round_far_head_far_tail != c.split_tokens_per_round_far_tail
+        })
+}
+
+/// `candidates` as a split whose first layers run at `head` is priced: on
+/// another computer, that shape's own yields
+/// (`NodeCandidate::split_tokens_per_round_far_head`, `…_far_head_far_tail`,
+/// #573) in the places of the near and far tails' — which [`priced_for_tail`]
+/// then picks between as for a split starting here. The one place the figures
+/// are read, by the search ([`cheaper_head`]) and by the price of a plan
+/// ([`priced_for_split`]).
+fn priced_for_head(
+    candidates: &[NodeCandidate],
+    head: SplitHead,
+) -> std::borrow::Cow<'_, [NodeCandidate]> {
+    if head == SplitHead::Here || !heads_priced_apart(candidates) {
+        return std::borrow::Cow::Borrowed(candidates);
+    }
+    std::borrow::Cow::Owned(
+        candidates
+            .iter()
+            .map(|c| NodeCandidate {
+                split_tokens_per_round: c.split_tokens_per_round_far_head,
+                split_tokens_per_round_far_tail: c.split_tokens_per_round_far_head_far_tail,
+                ..c.clone()
+            })
+            .collect(),
+    )
+}
+
+/// `candidates` as the split `segments` is priced: by its head (#573) and its
+/// tail (#3 (j5)) — the shape the search priced it as ([`route_each_tail`]).
+/// Unchanged for one segment, whose price no yield moves.
+fn priced_for_split<'a>(
+    candidates: &'a [NodeCandidate],
+    segments: &[PipelineSegment],
+    local_node_id: &NodeId,
+) -> std::borrow::Cow<'a, [NodeCandidate]> {
+    let (Some(first), Some(tail)) = (segments.first(), tail_of_split(segments, local_node_id))
+    else {
+        return std::borrow::Cow::Borrowed(candidates);
+    };
+    match priced_for_head(candidates, SplitHead::of(&first.node_id, local_node_id)) {
+        std::borrow::Cow::Borrowed(c) => priced_for_tail(c, tail),
+        std::borrow::Cow::Owned(at_head) => {
+            std::borrow::Cow::Owned(priced_for_tail(&at_head, tail).into_owned())
+        }
+    }
+}
+
 /// [`route_shortest_path`]'s search. `meet_held`: also offer each candidate
 /// the parts of its range that end or begin where some machine's held range
 /// does, with partial ranges off. (Its OWN held ranges are offered on every
@@ -1570,8 +1751,9 @@ fn route_over(
     prompt_tokens: Option<u32>,
     meet_held: bool,
     split_only: bool,
-    tail: Option<SplitTail>,
+    ends: SplitEnds,
 ) -> Result<Vec<PipelineSegment>, SwarmError> {
+    let tail = ends.tail;
     if num_layers == 0 {
         return Err(SwarmError::PipelineError("num_layers=0".into()));
     }
@@ -1986,6 +2168,15 @@ fn route_over(
                 || SplitTail::of(&candidates[v.cand_idx].node_id, local_node_id) == tail
         });
     }
+    // And one head (#573): a vertex starting the model and ending part-way
+    // in is kept only on that side; a whole-model vertex on both.
+    if let Some(head) = ends.head {
+        vertices.retain(|v| {
+            v.range.0 > 0
+                || v.range.1 >= num_layers
+                || SplitHead::of(&candidates[v.cand_idx].node_id, local_node_id) == head
+        });
+    }
     // And this node's leading run ends AT its flow cap: no layer past it here,
     // in pieces either (a run cut back to back, [0,12) + [12,16), is the same
     // run past the cap), and no shorter first piece. Its whole-model vertex
@@ -2063,9 +2254,7 @@ fn route_over(
     // looking for a docked peer that does not exist. Whether the bar can be
     // honoured is decided below, on the route rather than on a vertex.
     if !vertices.iter().any(|v| source_ok(v, false)) {
-        return Err(SwarmError::PipelineError(
-            "parallax: no valid source vertex (starts at layer 0, can_be_first)".into(),
-        ));
+        return Err(SwarmError::PipelineError(NO_SOURCE.into()));
     }
     if !vertices.iter().any(is_sink) {
         return Err(SwarmError::PipelineError(NO_SINK.into()));
@@ -2659,6 +2848,8 @@ mod tests {
             reply_tokens_expected: None,
             split_tokens_per_round: None,
             split_tokens_per_round_far_tail: None,
+            split_tokens_per_round_far_head: None,
+            split_tokens_per_round_far_head_far_tail: None,
             split_tokens_per_round_led: None,
             ring: Default::default(),
             stated_ms_per_layer: None,
@@ -2967,9 +3158,11 @@ mod tests {
         let mut peer = cand(2, vec![(0, 32)], 100, 0.0, true, true, 40.0);
         peer.split_tokens_per_round = Some(2.0);
         peer.split_tokens_per_round_far_tail = Some(3.0);
+        peer.split_tokens_per_round_far_head = peer.split_tokens_per_round;
+        peer.split_tokens_per_round_far_head_far_tail = peer.split_tokens_per_round_far_tail;
         let cands = [peer];
         let far_answer = || SwarmError::PipelineError("parallax: no route under the cap".into());
-        let routed = route_each_tail(32, &cands, &local, None, |_, tail| match tail {
+        let routed = route_each_tail(32, &cands, &local, None, |_, ends| match ends.tail {
             Some(SplitTail::Here) => Err(SwarmError::PipelineError(NO_SINK.into())),
             _ => Err(far_answer()),
         });
@@ -2979,7 +3172,7 @@ mod tests {
             "the far pass's answer"
         );
         let here_answer = || SwarmError::PipelineError("parallax: no valid source vertex".into());
-        let routed = route_each_tail(32, &cands, &local, None, |_, tail| match tail {
+        let routed = route_each_tail(32, &cands, &local, None, |_, ends| match ends.tail {
             Some(SplitTail::Here) => Err(here_answer()),
             _ => Err(far_answer()),
         });
@@ -2994,6 +3187,8 @@ mod tests {
         for c in [&mut me, &mut peer] {
             c.split_tokens_per_round = Some(2.0);
             c.split_tokens_per_round_far_tail = Some(2.0);
+            c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+            c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
         }
         let cands = [me, peer];
         let ids = |segs: &[PipelineSegment]| {
@@ -3068,6 +3263,8 @@ mod tests {
             for c in [&mut me, &mut p] {
                 c.split_tokens_per_round = Some(here);
                 c.split_tokens_per_round_far_tail = Some(far);
+                c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+                c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
             }
             vec![me, p]
         };
@@ -3122,6 +3319,82 @@ mod tests {
         );
     }
 
+    /// FUTURE_WORK #573, the live shape: two splits end on the same far
+    /// computer, one starting on this node's slower card — where the block
+    /// drafter guesses beside its first layers — the other on a faster peer,
+    /// where nothing here can. Measured (Qwen3.8-27B, 2026-12-10): the split
+    /// starting here yielded 2.5-2.8 tokens a round, the one starting on the
+    /// peer one a pass; their figures pooled, both were priced at the mix.
+    /// Priced apart, the split starting here is chosen and each plan is
+    /// priced, and reported, at its own head's figure. THE CONTROL: the same
+    /// machines with one figure for both heads choose the peer's faster card.
+    #[test]
+    fn a_split_is_priced_by_the_guessers_its_first_layers_reach() {
+        let local = NodeId([1; 32]);
+        let peer_first = NodeId([2; 32]);
+        let with = |here: f32, far_head: f32| {
+            let mut me = cand(1, vec![(0, 32)], 0, 0.0, true, false, 4.0);
+            let mut first = cand(2, vec![(0, 32)], 50, 0.0, true, false, 60.0);
+            let mut last = cand(3, vec![(32, 64)], 50, 0.0, false, true, 60.0);
+            for c in [&mut me, &mut first, &mut last] {
+                c.split_tokens_per_round = Some(here);
+                c.split_tokens_per_round_far_tail = Some(here);
+                c.split_tokens_per_round_far_head = Some(far_head);
+                c.split_tokens_per_round_far_head_far_tail = Some(far_head);
+            }
+            vec![me, first, last]
+        };
+        let plan = |cands: &[NodeCandidate]| {
+            route_shortest_path(
+                64,
+                cands,
+                &local,
+                false,
+                false,
+                CapacityBound::Everyone,
+                None,
+            )
+            .expect("routable")
+        };
+        let head = |segs: &[PipelineSegment]| segs.first().map(|s| s.node_id.clone());
+
+        // THE CONTROL: one figure for both heads — the faster card first.
+        let pooled = with(1.4, 1.4);
+        assert_eq!(
+            head(&plan(&pooled)),
+            Some(peer_first.clone()),
+            "{:?}",
+            plan(&pooled)
+        );
+
+        // Apart: the split starting here guesses, the other does not.
+        let apart = with(2.7, 1.0);
+        let chosen = plan(&apart);
+        assert_eq!(head(&chosen), Some(local.clone()), "{chosen:?}");
+
+        // Each plan is priced, and reported, at its own head's figure.
+        let peer_led = plan(&pooled);
+        assert_eq!(
+            chain_tokens_per_round(&peer_led, &apart, &local, 64),
+            None,
+            "a split starting on the peer is priced at one round a token"
+        );
+        assert_eq!(
+            chain_tokens_per_round(&chosen, &apart, &local, 64),
+            Some(2.7)
+        );
+        let price = |segs: &[PipelineSegment], cands: &[NodeCandidate]| {
+            chain_cost_ms(segs, cands, &local, 64, None)
+        };
+        assert_eq!(
+            price(&peer_led, &apart),
+            price(&peer_led, &with(2.7, 1.0)),
+            "never at the figure of a split starting here"
+        );
+        assert!(price(&peer_led, &apart) > price(&peer_led, &with(1.0, 2.7)));
+        assert!(price(&chosen, &apart) < price(&chosen, &with(1.0, 1.0)));
+    }
+
     /// FUTURE_WORK #504: a flowing split is re-cut to the leading layers its
     /// flows' balance holds this node to — the same machines, the cap exact —
     /// and only the shape it was measured on: the far node it names, a plan
@@ -3141,6 +3414,8 @@ mod tests {
             for c in [&mut me, &mut p] {
                 c.split_tokens_per_round = Some(here);
                 c.split_tokens_per_round_far_tail = Some(far);
+                c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+                c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
             }
             vec![me, p]
         };
@@ -6202,7 +6477,7 @@ mod tests {
                 None,
                 meet_held,
                 false,
-                None,
+                SplitEnds::default(),
             )
         };
 
@@ -6262,7 +6537,7 @@ mod tests {
             None,
             true,
             false,
-            None,
+            SplitEnds::default(),
         )
         .expect("routable");
         assert!(recut.len() > 1, "the control must split: {recut:?}");
@@ -6675,6 +6950,8 @@ mod transfer_cost_tests {
             reply_tokens_expected: None,
             split_tokens_per_round: None,
             split_tokens_per_round_far_tail: None,
+            split_tokens_per_round_far_head: None,
+            split_tokens_per_round_far_head_far_tail: None,
             split_tokens_per_round_led: None,
             ring: Default::default(),
             stated_ms_per_layer: None,

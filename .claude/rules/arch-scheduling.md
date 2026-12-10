@@ -159,7 +159,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 ## A split is priced for the rounds it takes (2026-10-19, #3 (d))
 
-**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms` is a round trip charged once per pass → `docs/invariants/scheduling.md` § "An unmeasured peer is charged one round trip a pass". Bump `counted_as` where what a round counts changes.
+**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms` is a round trip charged once per pass → `docs/invariants/scheduling.md` § "An unmeasured peer is charged one round trip a pass". Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (`SplitHead`, #573): a split starting on another computer is priced only through `parallax::priced_for_head`; A/B `SWARMLLM_YIELD_BY_HEAD=0`.
 
 → `docs/invariants/scheduling.md` § "A split is priced for the rounds it takes, not the tokens it writes"
 

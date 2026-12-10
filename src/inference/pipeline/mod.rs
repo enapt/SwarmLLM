@@ -1921,21 +1921,35 @@ pub(crate) fn split_yield_prior(
     {
         return YieldPriors::both(YieldPrior::None);
     }
-    if !((drafter_may_guess_for(state, model_id)
-        && drafter_to_leave_room_for(state, model_id).is_some())
+    let engine_drafter = drafter_may_guess_for(state, model_id)
+        && drafter_to_leave_room_for(state, model_id).is_some();
+    if !(engine_drafter
         || (split_guess_head_here(state, model_id)
             && block_draft::a_guesser_may_answer(state, model_id)))
     {
         return YieldPriors::both(YieldPrior::None);
     }
-    if *NO_EXPLORING.get_or_init(|| std::env::var("SWARMLLM_SPLIT_EXPLORE").is_ok_and(|v| v == "0"))
+    let priors = if *NO_EXPLORING
+        .get_or_init(|| std::env::var("SWARMLLM_SPLIT_EXPLORE").is_ok_and(|v| v == "0"))
     {
-        return YieldPriors::both(YieldPrior::Drafter);
+        YieldPriors::both(YieldPrior::Drafter)
+    } else {
+        state
+            .metrics
+            .split_rounds
+            .prior_for_request(&model_id.0, request_id, YieldPrior::Drafter)
+    };
+    // A split starting on another computer is guessed for by an engine
+    // drafter's stream alone: the file's guess head sits beside a first
+    // segment from layer 0 HERE (FUTURE_WORK #573).
+    if engine_drafter {
+        priors
+    } else {
+        YieldPriors {
+            far_head: YieldPrior::None,
+            ..priors
+        }
     }
-    state
-        .metrics
-        .split_rounds
-        .prior_for_request(&model_id.0, request_id, YieldPrior::Drafter)
 }
 
 /// The room, in MB, a split of `model_id` from here leaves beside its first
@@ -2414,9 +2428,27 @@ impl PipelineExecutor {
         }
         // Per tail (#3 (j5)): the plan as it ENDED — a stand-in that took the
         // last segment over is where the reply's last layers ran.
-        let Some(last) = self.assignment.segments.last() else {
+        let (Some(first), Some(last)) = (
+            self.assignment.segments.first(),
+            self.assignment.segments.last(),
+        ) else {
             return;
         };
+        // And apart where its first layers ran on another computer (#573):
+        // no guesser here sat beside them.
+        let here = self.shared_state.identity.node_id();
+        if crate::daemon::state::split_rounds::SplitHead::of(&first.node_id, here)
+            == crate::daemon::state::split_rounds::SplitHead::Far
+        {
+            self.shared_state.metrics.split_rounds.record_far_head(
+                &self.request.model_id.0,
+                crate::daemon::state::split_rounds::SplitTail::of(&last.node_id, here),
+                reply_kind(&self.request),
+                out.completion_tokens,
+                rounds.saturating_add(1),
+            );
+            return;
+        }
         self.shared_state.metrics.split_rounds.record(
             &self.request.model_id.0,
             crate::daemon::state::split_rounds::SplitTail::of(
@@ -4752,7 +4784,13 @@ mod tests {
             };
             PipelineExecutor::new(state.clone(), tx.clone(), request, assignment)
         };
-        let split = || vec![remote_segment(&a, (0, 16)), remote_segment(&d, (16, 32))];
+        let here_id = state.identity.node_id().clone();
+        let split = || {
+            vec![
+                remote_segment(&here_id, (0, 16)),
+                remote_segment(&d, (16, 32)),
+            ]
+        };
         // An attempt whose decode sent `rounds` rounds and wrote `tokens`.
         let finish = |executor: &PipelineExecutor, rounds: u32, tokens: u32| {
             let id = executor.request.id;
@@ -4822,8 +4860,9 @@ mod tests {
         // One that ends here is counted apart.
         let ends_here = || {
             vec![
-                remote_segment(&a, (0, 16)),
-                remote_segment(state.identity.node_id(), (16, 32)),
+                remote_segment(&here_id, (0, 10)),
+                remote_segment(&d, (10, 20)),
+                remote_segment(&here_id, (20, 32)),
             ]
         };
         for _ in 0..crate::daemon::state::recent_by_model::BEFORE_TRUSTED {
@@ -4831,6 +4870,33 @@ mod tests {
         }
         assert_eq!(per_round(Here), Some(4.0));
         assert_eq!(per_round(Far), Some(3.0));
+        // And one whose first layers ran on a peer (#573): its own figure,
+        // neither tail's — the 27B's starting in Australia read one a pass.
+        let starts_on_a_peer = || {
+            vec![
+                remote_segment(&a, (0, 16)),
+                remote_segment(&here_id, (16, 32)),
+            ]
+        };
+        for _ in 0..crate::daemon::state::recent_by_model::BEFORE_TRUSTED {
+            finish(
+                &executor_for(make_test_request(&state), starts_on_a_peer()),
+                29,
+                30,
+            );
+        }
+        assert_eq!(per_round(Here), Some(4.0));
+        let far_head = state
+            .metrics
+            .split_rounds
+            .far_head_tokens_per_round(
+                "test",
+                Here,
+                crate::daemon::state::split_rounds::ReplyKind::Unsure,
+                crate::daemon::state::split_rounds::YieldPrior::None,
+            )
+            .map(|y| y.tokens_per_round);
+        assert_eq!(far_head, Some(1.0));
     }
 
     /// Drive one verify round to completion and answer it, so

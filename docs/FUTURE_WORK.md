@@ -1076,6 +1076,42 @@ fetches the shortfall. Not built: the per-PART #491 keep. Guard
 **Field check left**: after the release reaches the fleet, the 35B-A3B answers, and a carrier's "DIAG: the
 computers holding this model cannot run it — fetching parts of it to carry it (#231)" names it.
 
+#### #573 — A split's guessing yield was pooled across splits that can and cannot guess, so the planner priced a plain split as if it guessed
+`P1` · split speed / the models between · **BUILT 2026-12-10, field check left** · related: #3 (d), (j5), #492, #469
+
+**Measured 2026-12-10 16:37-16:44Z** (`~/swarmllm-gate/ab27_1210`, one binary, interleaved, 160-token prose
+replies): Qwen3.8-27B with Australia holding layers 0-63 and this laptop 0-21 + 63-64. The planner's route —
+Australia 0-63 → here 63-64 — decoded 2.80 tok/s (2.69-2.85); forced through this laptop's card first (here
+0-21 → Australia 21-63 → here 63-64) it decoded 5.21 (median of 3). Per round the forced route was NOT cheaper
+(~480 ms against ~357 a pass): it guessed — 57-63 decode rounds for 160 tokens (2.5-2.8 a round), the block
+drafter beside its first layers here — where the planner's route ran 159 (one a pass: no guesser here reaches
+a split whose first layers are elsewhere, and the n-gram loop's payoff gate held it plain). Both had been
+priced at the 1.34-1.45 their figures read POOLED: `split_rounds` kept one figure per tail, every split of that
+tail together. Not the whole story of that choice: with partial ranges off the forced route was never in the
+graph (Australia offered only its whole [0..63), cut at another machine's held range only on a pass with no
+route — `route_shortest_path`'s `meet_held`); a root-cause pass (sonnet) read that as the deciding factor.
+With Australia holding all 64 (16:52-16:57Z) the whole hand-off ran 4.17-4.63 against the forced route's
+3.73-4.42 — the planner's choice then was right.
+
+**Built**: figures kept per HEAD as well as tail — `split_rounds::SplitHead`, `record_far_head` (from
+`note_split_rounds`), `far_head_tokens_per_round` with its own prior (`YieldPriors::far_head`: the drafter's
+only where an ENGINE drafter guesses, none where only the file's guess head would), never explored;
+`parallax::cheaper_head` searches a split starting elsewhere apart, priced by `priced_for_head`, and a plan is
+priced and reported at its own head and tail (`priced_for_split`). `ROUNDS_COUNTED_AS` 3. A/B
+`SWARMLLM_YIELD_BY_HEAD=0`. Tests: `a_split_is_priced_by_the_guessers_its_first_layers_reach` (red with the
+switch off), `a_split_starting_elsewhere_is_counted_apart_per_tail`. Prior art: pipeline-parallel speculation
+fixes its drafter's place (PPSD/SPD first stage, arXiv 2605.30852; SpecPipe a card of its own, 2504.04104;
+PipeDec in the pipeline) and reports a yield for that one shape; none plans across shapes — a shape is an arm
+priced by what it paid (UCB).
+
+**Left**: (1) the field check — the 27B's `DIAG: pipeline candidate` lines carry
+`split_tokens_per_round_far_head`, and a plan starting on a peer reads its own figure after four such splits;
+(2) the route that wins by guessing must be EXPRESSIBLE: where a peer's held range covers this node's held
+head, cut the peer's range at this node's held boundary on every pass, not only a routeless one — the narrow
+form of `parallax_partial_ranges` the 27B needed (the existing guard
+`a_route_that_exists_is_not_recut_at_a_held_range` pins today's rule; #180's reason for it predates the
+per-round pricing).
+
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
 
@@ -2837,6 +2873,11 @@ peer's limit, queue past it) and QUIC `MAX_STREAMS` (RFC 9000 § 4.6). The recei
 widens what one peer may hold open). **Field check**: after a restart, `grep -c "Dropping inbound stream"` against
 the old binary's 3-16 per restart, and every connected peer's `Received shard announce` within seconds; peers on
 v0.3.338 or older still send their unpaced burst, so the drops fall as the fleet updates — the resend covers ours.
+**Live A/B 2026-12-10 16:07-16:15Z** (`~/swarmllm-gate/bulk569/steps.txt`, the CUDA build of `cca827dd3`, four
+restarts `off on off on`): 0 dropped inbound streams and 0 refused sends in EVERY arm, the off arms included;
+AU's list arrived 1-56 s after each start. The overflow seen earlier the same evening (drops after 3 of 15
+restarts, refusals after 1 of 2) did not happen in the control arm, so this neither confirms nor refutes the
+fix — the burst depends on how much each peer has to say at the meeting. The field check stays.
 
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
 `P3` · network · **PARTIAL** — 2026-10-02, narrowed 2026-10-07, recurred 2026-10-30/31, **cause found and fixed 2026-11-02** (field check left) · history: archive row #155, gotcha #774, #1020

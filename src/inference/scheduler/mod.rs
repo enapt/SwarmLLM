@@ -349,6 +349,15 @@ struct NodeCandidate {
     /// away (`dsd_tree::FlowDraws::AtTheFarEnd`), measured apart (#3 (j5)).
     /// Read only by `parallax::priced_for_tail`.
     split_tokens_per_round_far_tail: Option<f32>,
+    /// [`Self::split_tokens_per_round`] for a split whose FIRST layers run
+    /// on another computer (`SplitRounds::far_head_tokens_per_round`,
+    /// FUTURE_WORK #573): the block drafter guesses only beside this node's
+    /// first segment, so such a split's yield is its own. Read only by
+    /// `parallax::priced_for_head`, which puts it in the near tail's place.
+    split_tokens_per_round_far_head: Option<f32>,
+    /// The same for a split whose first AND last layers run on other
+    /// computers; `parallax::priced_for_head` puts it in the far tail's place.
+    split_tokens_per_round_far_head_far_tail: Option<f32>,
     /// The tokens a pass of this model's chains led by their HEAD yielded,
     /// timed on this node's clock against the plan's own price of a pass
     /// (`SplitRounds::led_tokens_per_round`, FUTURE_WORK #492), for a request
@@ -3419,6 +3428,8 @@ fn the_plan_beside_the_drafter(
             .map(|mut c| {
                 c.split_tokens_per_round = None;
                 c.split_tokens_per_round_far_tail = None;
+                c.split_tokens_per_round_far_head = None;
+                c.split_tokens_per_round_far_head_far_tail = None;
                 c
             })
             .collect();
@@ -5674,6 +5685,30 @@ impl PipelineScheduler {
             split_yield(crate::daemon::state::split_rounds::SplitTail::Here);
         let split_tokens_per_round_far_tail =
             split_yield(crate::daemon::state::split_rounds::SplitTail::Far);
+        // And for a split driven from here whose first layers run on another
+        // computer (#573), per tail: its own splits, from the same prior,
+        // never explored.
+        let far_head_yield = |tail: crate::daemon::state::split_rounds::SplitTail| {
+            prompt
+                .may_guess_ahead
+                .then(|| {
+                    self.shared_state
+                        .metrics
+                        .split_rounds
+                        .far_head_tokens_per_round(
+                            &manifest.id.0,
+                            tail,
+                            prompt.reply_kind,
+                            prompt.yield_prior.far_head,
+                        )
+                })
+                .flatten()
+                .map(|y| y.tokens_per_round)
+        };
+        let split_tokens_per_round_far_head =
+            far_head_yield(crate::daemon::state::split_rounds::SplitTail::Here);
+        let split_tokens_per_round_far_head_far_tail =
+            far_head_yield(crate::daemon::state::split_rounds::SplitTail::Far);
         // And for a chain its head leads (#492): measured only, timed on this
         // node's clock — no prior, no exploration. For any request a head may
         // lead (`PromptPlan::head_may_lead`), not only one THIS node could
@@ -6848,6 +6883,8 @@ impl PipelineScheduler {
                     reply_tokens_expected,
                     split_tokens_per_round,
                     split_tokens_per_round_far_tail,
+                    split_tokens_per_round_far_head,
+                    split_tokens_per_round_far_head_far_tail,
                     split_tokens_per_round_led,
                     fresh_run_layers,
                     flow_cap: if is_local { flow_cap.clone() } else { None },
@@ -6941,6 +6978,9 @@ impl PipelineScheduler {
                 // request that may guess ahead (#3 (d)); `None` = one a token.
                 split_tokens_per_round = ?c.split_tokens_per_round,
                 split_tokens_per_round_far_tail = ?c.split_tokens_per_round_far_tail,
+                split_tokens_per_round_far_head = ?c.split_tokens_per_round_far_head,
+                split_tokens_per_round_far_head_far_tail =
+                    ?c.split_tokens_per_round_far_head_far_tail,
                 has_gpu = c.has_gpu,
                 max_hostable_layers = ?c.max_hostable_layers,
                 max_hostable_layers_at_ceiling = ?c.max_hostable_layers_at_ceiling,

@@ -127,6 +127,17 @@
 //! length" and SmartSpec steer by a MEASURED tokens a verification step; an
 //! arm pulled is priced as it paid (UCB, Auer et al. 2002).
 //!
+//! **And so is a split driven from here whose FIRST layers run on another
+//! computer** ([`SplitHead`], FUTURE_WORK #573, 2026-12-10), per tail: the
+//! block drafter guesses only beside this node's first segment from layer 0,
+//! so a model it alone guesses for runs such a split plain. Counted into the
+//! tails' figures, the 27B's split starting in Australia read one token a
+//! pass and pulled the figure of the split starting here (2.5-2.8) down to
+//! 1.34-1.45 — the plain split priced as if it guessed, the guessing one as
+//! if it barely did. From the same prior until its own are trusted (a
+//! drafter's stream guesses for it too); never explored
+//! ([`SplitRounds::far_head_tokens_per_round`]).
+//!
 //! [`BEFORE_TRUSTED`]: super::recent_by_model::BEFORE_TRUSTED
 
 use super::recent_by_model::RecentByModel;
@@ -135,10 +146,13 @@ use crate::storage::db::Database;
 /// What a stored round means. 1: the prompt pass is a round, and a flow or a
 /// stream counts the round trips it waited (`round_trips_waited`, v0.3.261).
 /// 2: kept per [`SplitTail`] (#3 (j5)) — a figure of 1 is both shapes'
-/// together, which priced the slower like the faster.
+/// together, which priced the slower like the faster. 3: a split whose
+/// first layers ran on another computer is kept apart ([`SplitHead`], #573) —
+/// a figure of 2 counted its one token a round into the tail's, beside the
+/// splits a guesser here drove.
 /// Bump it where a round comes to be counted another way, so a figure
 /// counted the old way is never priced.
-const ROUNDS_COUNTED_AS: u32 = 2;
+const ROUNDS_COUNTED_AS: u32 = 3;
 
 /// Where a split's LAST segment runs — the shape its guesses take
 /// (`pipeline::dsd`: a tail far away lets the tree flow there, a tail here
@@ -184,6 +198,54 @@ impl SplitTail {
 /// both tails of a split driven from here.
 fn led_key(model: &str) -> String {
     format!("{model}\u{1f}led")
+}
+
+/// Where the FIRST layers of a split this node drives run — which guessers
+/// can guess for it (FUTURE_WORK #573). The block drafter guesses only beside
+/// this node's first segment from layer 0 (`block_draft::SplitBlockDrafter::
+/// for_plan`); a drafter model's stream guesses either way (the 14B's split
+/// turned round ran 27.4 tok/s on code, 2026-11-13), and the n-gram loop
+/// where its copies have been paying (`ngram_only_spec::eligible`). So the
+/// yield of each shape is its own. Measured (Qwen3.8-27B, a recurrent model
+/// with no drafter but the block one, 160-token replies, this node's card on
+/// layers 0-21 against Australia's on 0-63, 2026-12-10): the split starting
+/// here took 57-63 decode rounds (2.5-2.8 tokens a round), the one starting in
+/// Australia 159 (one a pass) — and both were priced at the 1.34-1.45 their
+/// mix read.
+///
+/// Prior art: the pipeline-parallel speculation papers fix where the drafter
+/// sits — the first stage (PPSD, SPD arXiv 2605.30852), a card of its own
+/// (SpecPipe arXiv 2504.04104), inside the pipeline (PipeDec) — so the yield
+/// they report belongs to that one configuration; none plans across shapes
+/// with and without a guesser. A shape is an arm, priced by what IT paid (UCB,
+/// Auer et al. 2002), never by a mean pooled over arms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitHead {
+    /// This node runs the model's first layers.
+    Here,
+    /// Another computer does, and this node drives the split.
+    Far,
+}
+
+impl SplitHead {
+    /// The head of a plan whose first segment runs on `first`.
+    pub fn of(first: &crate::types::NodeId, here: &crate::types::NodeId) -> Self {
+        if first == here {
+            Self::Here
+        } else {
+            Self::Far
+        }
+    }
+}
+
+impl SplitTail {
+    /// The key a split driven from here with its first layers on another
+    /// computer and its last at this tail is kept under (#573): apart from
+    /// both tails of one whose first layers ran here, and from a split
+    /// another computer leads.
+    fn far_head_key(self, model: &str) -> String {
+        format!("{}\u{1f}farhead", self.key(model))
+    }
 }
 
 /// The key one KIND of reply's figures are kept under beside `key`'s (#469).
@@ -382,19 +444,31 @@ impl YieldPrior {
 }
 
 /// The prior each tail of a split is priced from (#3 (j5)): the same for both,
-/// but where [`SplitRounds::prior_for_request`] explores one of them.
+/// but where [`SplitRounds::prior_for_request`] explores one of them — and
+/// the prior of a split whose first layers run on another computer (#573).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct YieldPriors {
     pub here: YieldPrior,
     pub far: YieldPrior,
+    /// For a split starting on another computer, either tail: the drafter's
+    /// where an ENGINE drafter guesses (its stream needs no layer of the
+    /// model here), [`YieldPrior::None`] where only the file's guess head
+    /// would (`pipeline::split_guess_head_here`: beside a first segment from
+    /// layer 0 here). Never [`YieldPrior::Explore`]: not explored.
+    pub far_head: YieldPrior,
 }
 
 impl YieldPriors {
-    /// `prior` for both tails.
+    /// `prior` for both tails, and for a split starting elsewhere — never
+    /// the explored one there.
     pub fn both(prior: YieldPrior) -> Self {
         Self {
             here: prior,
             far: prior,
+            far_head: match prior {
+                YieldPrior::Explore => YieldPrior::Drafter,
+                prior => prior,
+            },
         }
     }
 
@@ -620,6 +694,53 @@ impl SplitRounds {
         )
     }
 
+    /// A split of `model` this node drove with its first layers on ANOTHER
+    /// computer ([`SplitHead::Far`], #573) and its last at `tail`, for a
+    /// request predicted to get a `kind` of reply: `tokens` in `rounds`,
+    /// counted as [`Self::record`] counts them. Kept apart from both tails of
+    /// a split starting here, and from a led one; it moves no exploration —
+    /// those try the tails of a split starting here.
+    pub fn record_far_head(
+        &self,
+        model: &str,
+        tail: SplitTail,
+        kind: ReplyKind,
+        tokens: u32,
+        rounds: u32,
+    ) {
+        if usable(&(tokens, rounds)) {
+            if let Some(key) = kind_key_of(tail.far_head_key(model), kind) {
+                self.recent.push(&key, (tokens, rounds));
+            }
+            self.recent
+                .push(&tail.far_head_key(model), (tokens, rounds));
+        }
+    }
+
+    /// [`Self::tokens_per_round`] for a split whose first layers run on
+    /// another computer (#573): its own splits, from `prior`
+    /// ([`YieldPriors::far_head`]) until they are trusted — an engine
+    /// drafter's stream guesses for it as for one starting here — but never
+    /// explored: an exploration tries the shapes a guesser beside the first
+    /// layers can reach, and is counted by them.
+    pub fn far_head_tokens_per_round(
+        &self,
+        model: &str,
+        tail: SplitTail,
+        kind: ReplyKind,
+        prior: YieldPrior,
+    ) -> Option<SplitYield> {
+        let prior = match prior {
+            YieldPrior::Explore => YieldPrior::Drafter,
+            prior => prior,
+        };
+        self.yield_of(
+            &tail.far_head_key(model),
+            kind_key_of(tail.far_head_key(model), kind),
+            prior,
+        )
+    }
+
     /// [`Self::tokens_per_round`] for the figures kept under `every_kind`
     /// and, for a request of one kind, `kind_key`.
     fn yield_of(
@@ -784,6 +905,58 @@ mod tests {
         assert_eq!(rounds.led_tokens_per_round("m", Unsure), Some(led));
     }
 
+    /// FUTURE_WORK #573: a split driven from here whose first layers ran on
+    /// another computer is kept apart, per tail — the 27B's one-a-pass split
+    /// starting in Australia no longer pulls down the 2.5-2.8 of the one
+    /// starting here, nor the reverse. Before its own are trusted it starts
+    /// from the same prior, never the optimistic one: it is not explored.
+    #[test]
+    fn a_split_starting_elsewhere_is_counted_apart_per_tail() {
+        let rounds = SplitRounds::default();
+        for _ in 0..BEFORE_TRUSTED {
+            rounds.record("m", Here, Unsure, 160, 60);
+            rounds.record_far_head("m", Here, Unsure, 160, 160);
+        }
+        let here = measured(&rounds, "m").expect("trusted");
+        assert!((here - 160.0 / 60.0).abs() < 1e-4, "{here}");
+        let far_head = rounds
+            .far_head_tokens_per_round("m", Here, Unsure, YieldPrior::None)
+            .expect("trusted");
+        assert_eq!(far_head.tokens_per_round, 1.0);
+        assert_eq!(far_head.from, YieldFrom::Splits);
+        assert_eq!(
+            rounds.far_head_tokens_per_round("m", Far, Unsure, YieldPrior::None),
+            None,
+            "its other tail measured nothing"
+        );
+        assert_eq!(rounds.led_tokens_per_round("m", Unsure), None);
+
+        // Untrusted: the prior, as for a split starting here — but an
+        // exploration's optimism only ever on a split starting here.
+        let fresh = SplitRounds::default();
+        let drafter = fresh
+            .far_head_tokens_per_round("m", Far, Unsure, YieldPrior::Drafter)
+            .expect("the prior");
+        assert_eq!(drafter.from, YieldFrom::Prior);
+        assert_eq!(
+            fresh.far_head_tokens_per_round("m", Far, Unsure, YieldPrior::Explore),
+            Some(drafter)
+        );
+        assert!(
+            fresh
+                .tokens_per_round("m", Far, Unsure, YieldPrior::Explore)
+                .unwrap()
+                .tokens_per_round
+                > drafter.tokens_per_round
+        );
+        // A split starting elsewhere moves no exploration's count.
+        assert_eq!(fresh.tail_to_explore("m"), Some(Far));
+        for _ in 0..BEFORE_TRUSTED {
+            fresh.record_far_head("m", Far, Unsure, 300, 30);
+        }
+        assert_eq!(fresh.tail_to_explore("m"), Some(Far));
+    }
+
     /// A plain loop reads exactly one token a round, and a stream whose
     /// chunks were refused never reads below it.
     #[test]
@@ -895,8 +1068,14 @@ mod tests {
         let dd = YieldPriors::both(D);
         // Nothing measured: the flow's tail first (#3 (j5)), then — nothing
         // having come of it — the stream's.
-        let xf = YieldPriors { here: D, far: X };
-        let xh = YieldPriors { here: X, far: D };
+        let xf = YieldPriors {
+            far: X,
+            ..YieldPriors::both(D)
+        };
+        let xh = YieldPriors {
+            here: X,
+            ..YieldPriors::both(D)
+        };
         assert_eq!(
             answers,
             [dd, dd, xf, dd, dd, dd, dd, dd, xh],

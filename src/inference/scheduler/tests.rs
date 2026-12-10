@@ -1625,6 +1625,8 @@ fn simple_candidate(byte: u8, ranges: Vec<(u32, u32)>) -> NodeCandidate {
         reply_tokens_expected: None,
         split_tokens_per_round: None,
         split_tokens_per_round_far_tail: None,
+        split_tokens_per_round_far_head: None,
+        split_tokens_per_round_far_head_far_tail: None,
         split_tokens_per_round_led: None,
         ring: Default::default(),
         stated_ms_per_layer: None,
@@ -2108,6 +2110,8 @@ fn greedy_assign_multi_range_candidate() {
             reply_tokens_expected: None,
             split_tokens_per_round: None,
             split_tokens_per_round_far_tail: None,
+            split_tokens_per_round_far_head: None,
+            split_tokens_per_round_far_head_far_tail: None,
             split_tokens_per_round_led: None,
             ring: Default::default(),
             stated_ms_per_layer: None,
@@ -2163,6 +2167,8 @@ fn greedy_assign_multi_range_candidate() {
             reply_tokens_expected: None,
             split_tokens_per_round: None,
             split_tokens_per_round_far_tail: None,
+            split_tokens_per_round_far_head: None,
+            split_tokens_per_round_far_head_far_tail: None,
             split_tokens_per_round_led: None,
             ring: Default::default(),
             stated_ms_per_layer: None,
@@ -3234,6 +3240,8 @@ fn cost_cand(
         reply_tokens_expected: None,
         split_tokens_per_round: None,
         split_tokens_per_round_far_tail: None,
+        split_tokens_per_round_far_head: None,
+        split_tokens_per_round_far_head_far_tail: None,
         split_tokens_per_round_led: None,
         ring: Default::default(),
         stated_ms_per_layer: None,
@@ -4656,6 +4664,8 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
         reply_tokens_expected: None,
         split_tokens_per_round: None,
         split_tokens_per_round_far_tail: None,
+        split_tokens_per_round_far_head: None,
+        split_tokens_per_round_far_head_far_tail: None,
         split_tokens_per_round_led: None,
         ring: Default::default(),
         stated_ms_per_layer: None,
@@ -4774,6 +4784,8 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
         reply_tokens_expected: None,
         split_tokens_per_round: None,
         split_tokens_per_round_far_tail: None,
+        split_tokens_per_round_far_head: None,
+        split_tokens_per_round_far_head_far_tail: None,
         split_tokens_per_round_led: None,
         ring: Default::default(),
         stated_ms_per_layer: None,
@@ -4892,6 +4904,8 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         reply_tokens_expected: None,
         split_tokens_per_round: None,
         split_tokens_per_round_far_tail: None,
+        split_tokens_per_round_far_head: None,
+        split_tokens_per_round_far_head_far_tail: None,
         split_tokens_per_round_led: None,
         ring: Default::default(),
         stated_ms_per_layer: None,
@@ -9647,6 +9661,8 @@ fn a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper() {
         c.est_tokens_per_sec = 40.0;
         c.split_tokens_per_round = Some(2.19);
         c.split_tokens_per_round_far_tail = Some(2.19);
+        c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+        c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
         c
     };
     let mut here = guessing(simple_candidate(1, vec![(0, 26)]));
