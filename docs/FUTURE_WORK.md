@@ -10708,7 +10708,7 @@ grep `^| N |`).
   `behaviour.rs`), and the first run's burst of 124 requests had emptied ours — one token per arm. Hence also: of a
   peer's circuits through a CONNECTED relay only the first is dialled (`circuits_waiting_for_their_relay`), since all of
   them ride the one relay connection and each spends a token (every relayed dial sent four). Residual: WHICH three is
-  the cached-peer order (AU was second) — a peer holding parts of a model should come first. Guard `every_dial_by_peer_holds_its_circuits_for_their_relay`; tests
+  the cached-peer order (AU was second) — a peer holding parts of a model should come first. Not from the registry: at the release (0.5 s after a start) no peer's parts list has landed — the start restores only THIS node's holdings (`startup::restore_persistent_state`) — so it needs a fact kept from the last run, e.g. the peer cache noting which peers held parts. Guard `every_dial_by_peer_holds_its_circuits_for_their_relay`; tests
   `a_circuit_waits_for_its_relays_connection`, `held_circuits_are_released_when_their_relay_connects` (both red with
   the split disabled / a planted by-peer dial). A/B `SWARMLLM_CIRCUIT_AWAITS_RELAY=0`. Prior art: rust-libp2p
   discussion #5324 (the same error right after a start, Kademlia dialling the relay; unanswered upstream).
@@ -10716,9 +10716,13 @@ grep `^| N |`).
   split one dial into two, so a relay outage spent a peer's five attempts twice as fast. A hold that was the peer's
   whole dial could also be dropped with no failure at all, past the three-peer share or when the relay was reached
   only through another relay, which ended the peer's redial chain. And a relay was dialled for a peer the gate then
-  refused (this node, a foreign or cut-off peer). Holds now record whether they were the peer's whole dial; releases
-  beside the peer's own dial are marked by connection id; the peer gate comes first (`docs/invariants/network.md`
-  § "A circuit is dialled once its relay is connected"; tests red with each part off).
+  refused (this node, a foreign or cut-off peer). Holds now record whether they were the peer's whole dial; the
+  outcome is the relay's DIRECT one (the relay client uses no other); the peer gate comes first
+  (`docs/invariants/network.md` § "A circuit is dialled once its relay is connected"; tests red with each part off).
+  A second review (sonnet) of that fix found the mark it added to stop a double count — a release beside the peer's
+  own dial — could swallow the round's ONLY failure and stall the peer's redials; the mark was removed (a double count
+  for at most three peers per relay connection, none at a start) and a relay that opened a relayed connection to US no
+  longer releases early.
 
 **Closed 2026-12-11** (#575)
 - #575 — `P2` — **A split asked in a node's first seconds was refused as if a holder had gone — CLOSED: fixed.**

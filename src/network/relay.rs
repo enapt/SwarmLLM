@@ -333,31 +333,9 @@ pub(crate) struct HeldCircuit {
 #[derive(Debug, Default)]
 pub(crate) struct CircuitsAwaitingRelay {
     held: std::collections::HashMap<PeerId, Vec<HeldCircuit>>,
-    /// Released dials made beside the peer's own dial still in flight: their
-    /// failure is not the peer's — that dial's is — so it spends none of the
-    /// peer's redial attempts (one failure per round, as before #576).
-    beside: std::collections::HashSet<libp2p::swarm::ConnectionId>,
 }
 
-/// Bound on [`CircuitsAwaitingRelay::note_beside`]'s marks; each ends with its
-/// dial, so the bound only matters if an outcome were ever missed.
-const MAX_BESIDE_MARKS: usize = 256;
-
 impl CircuitsAwaitingRelay {
-    /// Mark `dial` as a release made beside the peer's own dial.
-    pub(crate) fn note_beside(&mut self, dial: libp2p::swarm::ConnectionId) {
-        if self.beside.len() >= MAX_BESIDE_MARKS {
-            self.beside.clear();
-        }
-        self.beside.insert(dial);
-    }
-
-    /// `dial` has an outcome: whether it was a release made beside the peer's
-    /// own dial.
-    pub(crate) fn ended(&mut self, dial: &libp2p::swarm::ConnectionId) -> bool {
-        self.beside.remove(dial)
-    }
-
     fn sweep(&mut self, now: std::time::Instant) {
         self.held.retain(|_, peers| {
             peers.retain(|h| now.duration_since(h.since) < CIRCUIT_HOLD);
@@ -1222,16 +1200,6 @@ mod tests {
              the others' own dial is still in flight and fails once"
         );
         assert!(failed.failed_alone.is_empty());
-
-        // A release beside the peer's own dial is marked until its outcome.
-        let dial = libp2p::swarm::ConnectionId::new_unchecked(7);
-        store.note_beside(dial);
-        assert!(
-            store.ended(&dial),
-            "a marked release's failure is not the peer's"
-        );
-        assert!(!store.ended(&dial), "once");
-        assert!(!store.ended(&libp2p::swarm::ConnectionId::new_unchecked(8)));
     }
 
     /// #576: held circuits are released once, merged per peer, dropped after

@@ -142,15 +142,21 @@ impl NetworkManager {
         // A relay just reached releases the circuits held for it (#576); the
         // relay client already counts it connected (`FromSwarm` comes first),
         // so they go to its handler, not to a second relay dial. It counts only
-        // a DIRECT connection: one through another relay is, for the circuits
-        // held, a failure (`priv_client.rs` keeps `directly_connected_peers`).
-        self.circuits_awaiting_relay.ended(&connection_id);
-        let outcome = if endpoint.is_relayed() {
-            crate::network::relay::RelayOutcome::Failed
+        // a DIRECT connection (`priv_client.rs` keeps `directly_connected_peers`):
+        // OUR dial answered through another relay is, for the circuits held, a
+        // failure — that attempt is over. One the relay opened to us through
+        // another relay says nothing: our own dial's outcome is still to come
+        // (pre-release review, 2026-12-10).
+        let outcome = if !endpoint.is_relayed() {
+            Some(crate::network::relay::RelayOutcome::Connected)
+        } else if endpoint.is_dialer() {
+            Some(crate::network::relay::RelayOutcome::Failed)
         } else {
-            crate::network::relay::RelayOutcome::Connected
+            None
         };
-        self.release_circuits_held_for(peer_id, outcome, "circuit_after_relay");
+        if let Some(outcome) = outcome {
+            self.release_circuits_held_for(peer_id, outcome, "circuit_after_relay");
+        }
         self.lost_peers.note_found(&peer_id);
         let remote_addr = endpoint.get_remote_address();
         let is_loopback = remote_addr.iter().any(|proto| {
@@ -940,9 +946,13 @@ impl NetworkManager {
     /// dialled: one circuit each for the first three peers on a connection
     /// (`Disconnected`, racing a direct dial still in flight), the whole-dial
     /// holds as given on a failure (they fail as they did before #576). A
-    /// release beside the peer's own dial is marked, so its failure spends none
-    /// of the peer's redial attempts; a whole-dial hold left undialled runs the
-    /// peer's failure path (pre-release review, 2026-12-10).
+    /// whole-dial hold left undialled runs the peer's failure path (pre-release
+    /// review, 2026-12-10). A circuit released beside the peer's own dial is
+    /// not told apart: if both fail, the peer's redial count moves twice — at
+    /// most three peers per relay connection, and none at a start, when no
+    /// peer is being redialled. Suppressing one of the two could swallow the
+    /// round's only failure once the peer's own dial had already ended, and
+    /// stall its redials (second pre-release review, 2026-12-10).
     pub(super) fn release_circuits_held_for(
         &mut self,
         relay: libp2p::PeerId,
@@ -977,11 +987,7 @@ impl NetworkManager {
                 %peer, %relay, site, alone,
                 "DIAG: dialling a circuit held for its relay's dial (#576)"
             );
-            if let Ok(dial) = self.dial_as_given(peer, circuits, condition, false, site) {
-                if !alone {
-                    self.circuits_awaiting_relay.note_beside(dial);
-                }
-            }
+            let _ = self.dial_as_given(peer, circuits, condition, false, site);
         }
         for peer in release.failed_alone {
             self.schedule_redial_retry(peer);

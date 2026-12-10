@@ -6220,11 +6220,17 @@ ONE failure. So a hold records whether it is the peer's whole dial (`HeldCircuit
 went out, or the swarm refused it for no addresses). A failed relay dials only the whole-dial holds, as given; the
 others are dropped, since their own dial still in flight fails once. A connection past the three-peer share runs the
 whole-dial holds' failure path (`Release::failed_alone` → `schedule_redial_retry`), so a redial chain is never ended
-silently. A release made beside the peer's own dial is marked by its connection id (`note_beside` / `ended`), and its
-failure spends no redial attempt. A relay reached only through ANOTHER relay is a failure for the circuits held: the
-relay client counts direct connections only (`priv_client.rs` `directly_connected_peers`). A peer this node will not
+silently. The relay client serves circuits over a DIRECT relay connection only (`priv_client.rs`
+`directly_connected_peers`), so the outcome is the direct one: our dial to the relay answered through ANOTHER relay is
+a failure, a relay that opened a relayed connection to us says nothing (our own dial's outcome is still to come), and a
+dial failure releases only while no direct connection exists (`has_direct_connection`). A peer this node will not
 dial, or one connected that the condition refuses, is dialled as given before any relay dial starts. A dial is held
-whole or not at all (`has_room` counts every relay before the first hold).
+whole or not at all (`has_room` counts every relay before the first hold). **Not marked**: a circuit released BESIDE the
+peer's own dial (the first three on a connection) moves its redial count again if both fail. A second review found
+that marking it to skip the count swallowed the round's ONLY failure when the peer's own dial had already ended — the
+5 s retry then refused as already dialling, the marked failure skipped, the chain stalled — so a double count, at most
+three peers per relay connection and none at a start (no peer is being redialled then), is the price. A peer held
+`alone` through two relays is two dials, as is a hold that expired (60 s) before any outcome: both rare.
 
 **Prior art.** rust-libp2p discussion #5324 reports the same error on a circuit dial right after a start, with
 Kademlia's bootstrap dialling the relay; unanswered, no upstream fix. go-libp2p's circuit transport dials the relay
