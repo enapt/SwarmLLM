@@ -2643,6 +2643,14 @@ request/ack exchange (`observe_network_coord`), `latency_ms` the health ping; ve
 `quinn::Connection` private (`connection.rs:37`), built only at `connection/connecting.rs:92`, where both a dial and a
 listen hold it — the one place a patch could register a clone by peer for a `-v` stats line. On a relayed circuit
 the stalls would sit on the relay's two legs, which no stats here see.
+**Which path carried the reply decides the hypothesis — check it FIRST** (reasoned 2026-12-10, not measured): a
+circuit-relayed connection is noise + yamux over ONE ordered circuit stream (`network::manager` `with_relay_client`),
+so a lost packet there holds back every later frame of every substream — later tokens could NOT have arrived past
+the hole, as they did. Transport loss fits only a direct (hole-punched) QUIC connection, where each stream recovers
+alone. Over a circuit, or over the application relay (`features::RELAY`: a third computer forwards each
+`StreamingToken` as its own request, two hops of independent substreams), the hole comes from the sender's order or
+the relaying hop — and redundancy would still fill it, but the cause to fix would be there. Read the connection's
+address (`addr_is_direct_transport`) and whether the tokens arrived as `RelayedMessage`s, at `-v`, before the stats.
 Prior art: RTP redundant audio (RFC 2198) and Opus in-band FEC carry the previous frame(s) inside each packet, so a
 lone loss is repaired by the next packet rather than a retransmission. A token's text is a few bytes, so each
 `StreamingToken` could carry the last two or three tokens' text (a new `#[serde(default)]` field, gated at the SENDER
