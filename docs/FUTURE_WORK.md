@@ -3997,7 +3997,13 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   (one conversation beside it, as (c)). (h)'s rule (`LocalSpec::sibling_writes_faster_than`) keeps it only where it
   writes faster, which replaces the fixed "one device" bar with the measured pace. Prior art: llama.cpp places the draft
   model apart from the target (`--gpu-layers-draft`, `--device-draft`), so a draft can run on the processor beside a
-  partly offloaded target. It needs a far holder on the new build to measure, so after a release.
+  partly offloaded target. Measured elsewhere (web read 2026-12-10, thin):
+  - Prima.cpp (arXiv 2504.08791, a home cluster): Llama 3.3 70B with speculation went 674 → 442 ms a token, ~1.5x.
+  - A Qwen3.6-35B-A3B with its experts on a 3060 machine's processor got SLOWER with a 0.8B draft: 38.3 → 15.9 tok/s.
+    A drafted batch makes the processor compute every expert it touches.
+  So it pays on a DENSE target whose processor layers are bound by memory reads, where a check of a few positions
+  costs about one step. On a mixture-of-experts target with experts on the processor, (h)'s pace rule must be what
+  refuses it; test that case. A 1B draft reads ~1% of a 70B's bytes a guess, from the same memory. It needs a far holder on the new build to measure, so after a release.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)
