@@ -452,11 +452,12 @@ async fn assemble_awaiting_dht(
     scheduler: &PipelineScheduler,
     model_id: &crate::types::ModelId,
     local_node_id: &crate::types::NodeId,
-    request_id: uuid::Uuid,
+    request: &InferenceRequest,
     prompt: crate::inference::scheduler::cached_prefix::PromptPlan,
-    keep: crate::types::KeepAsked,
     since_start: std::time::Duration,
 ) -> Result<PipelineAssignment, SwarmError> {
+    let request_id = request.id;
+    let keep = request.keep;
     let prompt_tokens = prompt.tokens;
     // Learn the model's geometry BEFORE pricing anyone's memory, if this node
     // holds no part of it. `max_hostable_layers` charges a peer for the
@@ -517,6 +518,7 @@ async fn assemble_awaiting_dht(
         grace,
         DHT_ASSEMBLY_POLL,
         a_holder_heard_later_may_change,
+        || request.is_cancelled(),
         || {
             scheduler.assemble_pipeline_for(
                 model_id,
@@ -554,12 +556,19 @@ async fn assemble_awaiting_dht(
 /// An attempt that fails in a way no holder heard later can change
 /// (`keep_waiting` false) is answered at once: a 30 s start window (#575) spent
 /// re-planning a refusal this node's own settings made would hold the request
-/// for nothing (pre-release review, 2026-12-10).
+/// for nothing (pre-release review, 2026-12-10). A request its reader stopped
+/// (`cancelled`) is answered at the next poll: the request runs in its own task,
+/// so a dropped caller does not end the wait, which holds a router slot and the
+/// model's in-use mark until it does (pre-release review, Fable, 2026-12-10).
+/// The router records it as cancelled whatever it answers (`finish_from`).
+/// Prior art: tokio-util's `CancellationToken` — a waiting task checks for
+/// cancellation at each await point; this loop already wakes every poll.
 async fn retry_within_grace<T>(
     first: SwarmError,
     grace: std::time::Duration,
     poll: std::time::Duration,
     keep_waiting: impl Fn(&SwarmError) -> bool,
+    cancelled: impl Fn() -> bool,
     mut attempt: impl FnMut() -> Result<T, SwarmError>,
 ) -> Result<T, SwarmError> {
     // tokio's clock, not std's: the same clock in production, and a test with
@@ -568,6 +577,9 @@ async fn retry_within_grace<T>(
     let mut latest = first;
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(poll).await;
+        if cancelled() {
+            return Err(latest);
+        }
         match attempt() {
             Ok(done) => return Ok(done),
             Err(later) if !keep_waiting(&later) => return Err(later),
@@ -1058,9 +1070,8 @@ pub(super) async fn execute_request(
             &scheduler,
             model_id,
             &local_node_id,
-            request.id,
+            &request,
             prompt_plan,
-            request.keep,
             since_start,
         )
         .await?
@@ -1438,6 +1449,7 @@ mod tests {
             DHT_ASSEMBLY_GRACE,
             DHT_ASSEMBLY_POLL,
             a_holder_heard_later_may_change,
+            || false,
             || {
                 attempts += 1;
                 Err(gap(37, 38))
@@ -1460,6 +1472,7 @@ mod tests {
             DHT_ASSEMBLY_GRACE,
             DHT_ASSEMBLY_POLL,
             a_holder_heard_later_may_change,
+            || false,
             || {
                 tries += 1;
                 if tries < 2 {
@@ -1495,6 +1508,7 @@ mod tests {
             holder_grace(since_start, true),
             DHT_ASSEMBLY_POLL,
             a_holder_heard_later_may_change,
+            || false,
             || {
                 if tokio::time::Instant::now() >= lands_at {
                     Ok(())
@@ -1517,6 +1531,7 @@ mod tests {
             holder_grace(since_start, false),
             DHT_ASSEMBLY_POLL,
             a_holder_heard_later_may_change,
+            || false,
             || {
                 if tokio::time::Instant::now() >= lands_at {
                     Ok(())
@@ -1540,6 +1555,7 @@ mod tests {
             holder_grace(since_start, true),
             DHT_ASSEMBLY_POLL,
             a_holder_heard_later_may_change,
+            || false,
             || {
                 tries += 1;
                 Err(SwarmError::Validation("the prompt is too long".into()))
@@ -1554,6 +1570,35 @@ mod tests {
             "answered at the first attempt that found it"
         );
 
+        // A request its reader stopped is answered at the next poll, not at the
+        // window's end (pre-release review, Fable, 2026-12-10).
+        let began = tokio::time::Instant::now();
+        let stopped = std::cell::Cell::new(false);
+        let mut tries = 0;
+        let abandoned: Result<(), SwarmError> = retry_within_grace(
+            gap(),
+            holder_grace(since_start, true),
+            DHT_ASSEMBLY_POLL,
+            a_holder_heard_later_may_change,
+            || stopped.get(),
+            || {
+                tries += 1;
+                stopped.set(true);
+                Err(gap())
+            },
+        )
+        .await;
+        assert!(matches!(
+            abandoned,
+            Err(SwarmError::ModelIncompleteInSwarm { .. })
+        ));
+        assert_eq!(tries, 1, "no plan is made for a request nobody reads");
+        assert_eq!(
+            began.elapsed(),
+            DHT_ASSEMBLY_POLL * 2,
+            "answered at the poll after the reader left"
+        );
+
         // Short of room is waited through: in the live arm of 2026-12-10 the
         // computer with room was the one whose list had not landed yet.
         let lands_at = tokio::time::Instant::now() + list_lands_in;
@@ -1562,6 +1607,7 @@ mod tests {
             holder_grace(since_start, true),
             DHT_ASSEMBLY_POLL,
             a_holder_heard_later_may_change,
+            || false,
             || {
                 if tokio::time::Instant::now() >= lands_at {
                     Ok(())

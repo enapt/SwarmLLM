@@ -10727,6 +10727,8 @@ grep `^| N |`).
   Petals' client building no route before its first reading of the swarm. Test red with the window off; A/B
   `SWARMLLM_START_HOLDERS_WAIT=0`. Evidence: `docs/invariants/scheduling.md` § "A request after a start waits for
   the models held here" (**And for its peers' parts lists**).
+  Pre-release review (Fable, 2026-12-10): a request its reader stopped kept the wait, its router slot and the
+  model's in-use mark for the rest of the 30 s; the wait now asks `is_cancelled` at each poll (test red without).
   Live A/B 2026-12-10 18:43-18:47Z (`~/swarmllm-gate/ab575_1211/`, CUDA build of `d4bb1e866`, arms by restart,
   each asking the 27B at /health/ready): ON waited (the DIAG line), AU's list landed 20 s after that start, the plan
   was made 0.15 s later and the hand-off answered (4.82 tok/s); both OFF arms refused "No reachable node holds layers
