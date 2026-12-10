@@ -2638,7 +2638,11 @@ side's ~0.2 s rounds set it), so the cost is smoothness: about a tenth of the to
 Hypothesis, NOT yet established: path loss on QUIC, recovered by the transport's retransmission ~1.5-2 round trips after
 the send (0.6-0.8 s at this distance). Check it before building: the connection's kind (direct or relayed circuit —
 the Mac lists only circuit addresses) and quinn's `ConnectionStats` lost-packet count across one reply, against the
-stalls counted at the requester.
+stalls counted at the requester. Nothing reads quinn's stats today (searched 2026-12-10): `measured_min_rtt_ms` is the
+request/ack exchange (`observe_network_coord`), `latency_ms` the health ping; vendored libp2p-quic keeps its
+`quinn::Connection` private (`connection.rs:37`), built only at `connection/connecting.rs:92`, where both a dial and a
+listen hold it — the one place a patch could register a clone by peer for a `-v` stats line. On a relayed circuit
+the stalls would sit on the relay's two legs, which no stats here see.
 Prior art: RTP redundant audio (RFC 2198) and Opus in-band FEC carry the previous frame(s) inside each packet, so a
 lone loss is repaired by the next packet rather than a retransmission. A token's text is a few bytes, so each
 `StreamingToken` could carry the last two or three tokens' text (a new `#[serde(default)]` field, gated at the SENDER
