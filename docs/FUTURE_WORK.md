@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #567**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #568**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -2622,6 +2622,33 @@ Next: price a card peer by its MEASURED per-layer step where hop reports exist (
 `OwnDecodeSpeed` each node already publishes, read by the router but not by placement — #560 phase 3), the stated
 figure only where nothing is measured; re-read the table after a release carrying #493's processor fix, to see the
 two halves on one footing.
+
+#### #567 — A computer's storage reading does not count the bytes still to come of downloads in flight
+
+`P2` · storage · **OPEN** — 2026-12-10 · related: gotcha #1143 (the 10% reserve), #511, #537
+
+`StorageReading::now` — the one reading behind fetch scoring, prune pressure and the advertised `StorageRoom` — takes
+what is held from `held_disk_bytes` (every file under `models/`, a `.tmp` at its CURRENT length) and the free disk from
+`statvfs`. Neither sees the unwritten rest of a part being fetched, nor the parts an owner's `download-shards` job has
+queued: that loop claims one part at a time (`admin_hf/shards.rs`, `claim_shard_download` per iteration). So a pass that
+decides while downloads run judges against room those downloads will take. **Seen 2026-12-10 on the LAN i5** (59 GB
+disk, 10 GB free, reserve 5.9 GB): an owner's `download-shards` of 5 parts (7.3 GB) started at ~06:07:10; auto-manage
+then fetched ornith-1.5-122b shard 46 (06:07:47, 1.64 GB, "a part no computer holds", #491) and shard 3 (06:08:03,
+1.62 GB) — two passes, each reading the disk mid-download. Everything landed; the disk stood at **76 MB free** (100%)
+until the two auto parts were given back by hand. Auto-manage alone overshoots the same way across passes, by the
+remainder of what it already has in flight (bounded by its concurrency × a part, ~1.6 GB each — into the reserve,
+not past the disk); with an owner job running beside it, past the disk.
+Prior art: apt totals a transaction before fetching ("After this operation, N of additional disk space will be used")
+and refuses on the free space less that total; libtorrent's `storage_mode_allocate` / qBittorrent's "pre-allocate disk
+space" reserve a file's whole size when it starts, so a free-space read is truthful. Preallocation does not fit as is:
+our HF resume reads a `.tmp`'s length as how far it got (`resuming_from_range`). Take apt's half — charge the
+remainder in the reading.
+Next: one helper, `bytes_still_to_come(state)` = Σ over parts claimed now (`shard_download_claims`, priced by the
+manifest's part size, less the `.tmp` already on disk) + an owner job's parts not yet claimed (the job knows its list);
+`StorageReading::now` adds it to `held_bytes` and takes it from `disk.free_bytes` (as `with_added` does). Test: a
+reading taken with a claimed part of N bytes and an empty `.tmp` leaves N less room; one with the `.tmp` at N/2 leaves
+N/2 less. Check prune: in-flight bytes become pressure — a pass must not shed a model to make room for a part already
+coming that fits.
 
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
