@@ -360,6 +360,14 @@ pub struct ModelMgmt {
     /// file for exactly this reason; in-process is enough here because a data
     /// directory already has a single daemon (redb holds it).
     pub shard_download_claims: Arc<dashmap::DashSet<crate::types::ShardId>>,
+    /// The parts an owner's download will fetch, each by its size, from the
+    /// job's start (#567). Its loop claims one part at a time, so without this
+    /// a storage reading taken mid-job saw only the part in flight, and
+    /// auto-manage fetched into room the job's next parts were about to take
+    /// (the LAN i5 reached 76 MB free, 2026-12-10). Written only through
+    /// [`ModelMgmt::promise_parts`], whose guard takes them back; read only by
+    /// `auto_manage::bytes_still_to_come`.
+    pub parts_promised: Arc<dashmap::DashMap<crate::types::ShardId, u64>>,
     /// R111: latest computed Wishlist snapshot. ArcSwap so the dashboard +
     /// REST + future HfWatcher all read a lock-free snapshot. Refreshed on
     /// every WS stats build (cheap pass over the model registry) and on
@@ -630,6 +638,22 @@ impl Drop for ShardDownloadClaim {
     }
 }
 
+/// The parts an owner's download has promised to fetch (#567), taken back when
+/// the job ends however it ends — dropped, as [`ShardDownloadClaim`] is, so a
+/// cancelled or failed job promises nothing past its end.
+pub struct PartsPromise {
+    promised: Arc<dashmap::DashMap<crate::types::ShardId, u64>>,
+    parts: Vec<crate::types::ShardId>,
+}
+
+impl Drop for PartsPromise {
+    fn drop(&mut self) {
+        for part in &self.parts {
+            self.promised.remove(part);
+        }
+    }
+}
+
 impl std::fmt::Debug for ShardDownloadClaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShardDownloadClaim")
@@ -699,6 +723,24 @@ impl ModelMgmt {
     /// reports whether the entry is new), which is the point: the callers that
     /// used to ask `is_shard_in_progress` and then spawn had a window between
     /// the two, and the map they asked could be cleared inside it.
+    /// Promise `parts` (each with its size) for an owner's download, until the
+    /// returned guard is dropped (#567). The storage reading charges a promised
+    /// part from now until its file is on disk.
+    pub fn promise_parts(
+        &self,
+        parts: impl IntoIterator<Item = (crate::types::ShardId, u64)>,
+    ) -> PartsPromise {
+        let mut promised = Vec::new();
+        for (part, size) in parts {
+            self.parts_promised.insert(part.clone(), size);
+            promised.push(part);
+        }
+        PartsPromise {
+            promised: self.parts_promised.clone(),
+            parts: promised,
+        }
+    }
+
     pub fn claim_shard_download(
         &self,
         shard: &crate::types::ShardId,
@@ -1509,6 +1551,7 @@ mod tests {
             p2p_download_permits: DashMap::new(),
             part_rate_from: DashMap::new(),
             shard_download_claims: Arc::new(dashmap::DashSet::new()),
+            parts_promised: Arc::new(dashmap::DashMap::new()),
             wishlist: arc_swap::ArcSwap::from_pointee(
                 crate::model::auto_manage::wishlist::Wishlist::default(),
             ),

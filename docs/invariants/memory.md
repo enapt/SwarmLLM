@@ -1135,6 +1135,31 @@ listed for it either way). Verified 2026-10-29:
 - macOS: not run here (no machine); it runs the same non-Linux search over the resolved path that
   the Windows run exercises.
 
+**…and the room a running download has spoken for is taken already** (2026-12-10, #567).
+`held_disk_bytes` counts a `.tmp` at its current length and the free disk is read from the
+filesystem, so neither saw a download's unwritten rest — nor the parts an owner's
+`download-shards` job had queued, since its loop claims one part at a time. On the LAN i5 (59 GB,
+10 GB free, reserve 5.9 GB) an owner's five-part job (7.3 GB) started at 06:07:10; two auto-manage
+passes mid-job each fetched a 1.6 GB part into that room, and the disk stood at 76 MB free. Now
+**`StorageReading::now`** charges **`bytes_still_to_come`** — every claimed part and every part an
+owner's job promised (`models.parts_promised`, taken back by `PartsPromise`'s drop), each at its
+size less its `.tmp`, nothing once its file is there — as `with_added` charges a part about to
+land: held, and no longer free, so the free-disk budget itself does not move, only the share of it
+taken. Prune's pressure, the download pass's room and the room this node advertises read that;
+what a person is shown (settings bar, pool page, the over-budget warning) and the decisions about
+the disk as it stands — reclaiming a failed download's leftovers with no grace period, the room a
+deletion makes — read **`StorageReading::on_disk`** through `storage_budget_now`: counted in
+flight, an owner's promised part's resumable `.tmp` would have been reclaimed for room its charge
+already held. `on_disk` gives back what the charge TOOK from the free disk (`coming_from_free`),
+never all that is coming: the charge stops at 0 free, so on a disk with less free than is coming
+the first version showed the coming bytes as free — on the near-full disks this exists for, prune's
+room for a give-back and the reclaim's over-budget test read room that was not there (pre-release
+review; the test's squeezed disk is red with it). Prior art: apt totals a transaction before
+fetching and judges free space less the total; libtorrent's `storage_mode_allocate` reserves a file's size at its start — preallocation does
+not fit a HuggingFace resume, which reads a `.tmp`'s length as how far it got.
+`the_storage_reading_charges_the_downloads_still_to_come` is red with the charge off (`left: 0`)
+and with a `.tmp`'s bytes not subtracted. A/B `SWARMLLM_BYTES_TO_COME=0`.
+
 ## `AutoShardManager::would_shed_copy` is the ONE answer to "would prune shed this copy?" — and the download pass asks it before every fetch
 
 (2026-10-06, gotcha #795.) Prune asks it of each part it holds; the download

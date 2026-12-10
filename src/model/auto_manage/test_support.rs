@@ -314,6 +314,8 @@ pub(super) fn fetched_with_pool_vram(
         contribution: ContributionMode::Maximum,
         disk: Some(FIXTURE_DISK),
         held_bytes: 0,
+        coming_bytes: 0,
+        coming_from_free: 0,
     };
     let report = BudgetReport {
         held_bytes: 0,

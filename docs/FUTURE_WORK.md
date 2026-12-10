@@ -2645,42 +2645,6 @@ lone loss is repaired by the next packet rather than a retransmission. A token's
 on a feature bit, filled into holes by `StreamReassembler`, never overwriting a token it holds) — a lone loss would then
 cost one token interval (~0.2 s here), not a retransmission. Never for `reply_ids` (#318's guesses), which are not text.
 
-#### #567 — A computer's storage reading does not count the bytes still to come of downloads in flight
-
-`P2` · storage · **OPEN** — 2026-12-10 · related: gotcha #1143 (the 10% reserve), #511, #537
-
-`StorageReading::now` — the one reading behind fetch scoring, prune pressure and the advertised `StorageRoom` — takes
-what is held from `held_disk_bytes` (every file under `models/`, a `.tmp` at its CURRENT length) and the free disk from
-`statvfs`. Neither sees the unwritten rest of a part being fetched, nor the parts an owner's `download-shards` job has
-queued: that loop claims one part at a time (`admin_hf/shards.rs`, `claim_shard_download` per iteration). So a pass that
-decides while downloads run judges against room those downloads will take. **Seen 2026-12-10 on the LAN i5** (59 GB
-disk, 10 GB free, reserve 5.9 GB): an owner's `download-shards` of 5 parts (7.3 GB) started at ~06:07:10; auto-manage
-then fetched ornith-1.5-122b shard 46 (06:07:47, 1.64 GB, "a part no computer holds", #491) and shard 3 (06:08:03,
-1.62 GB) — two passes, each reading the disk mid-download. Everything landed; the disk stood at **76 MB free** (100%)
-until the two auto parts were given back by hand. Auto-manage alone overshoots the same way across passes, by the
-remainder of what it already has in flight (bounded by its concurrency × a part, ~1.6 GB each — into the reserve,
-not past the disk); with an owner job running beside it, past the disk.
-Prior art: apt totals a transaction before fetching ("After this operation, N of additional disk space will be used")
-and refuses on the free space less that total; libtorrent's `storage_mode_allocate` / qBittorrent's "pre-allocate disk
-space" reserve a file's whole size when it starts, so a free-space read is truthful. Preallocation does not fit as is:
-our HF resume reads a `.tmp`'s length as how far it got (`resuming_from_range`). Take apt's half — charge the
-remainder in the reading.
-Next: one helper, `bytes_still_to_come(state)` = Σ over parts claimed now (`shard_download_claims`, priced by the
-manifest's part size, less the `.tmp` already on disk) + an owner job's parts not yet claimed (the job knows its list);
-`StorageReading::now` adds it to `held_bytes` and takes it from `disk.free_bytes` (as `with_added` does). Test: a
-reading taken with a claimed part of N bytes and an empty `.tmp` leaves N less room; one with the `.tmp` at N/2 leaves
-N/2 less. Check prune: in-flight bytes become pressure — a pass must not shed a model to make room for a part already
-coming that fits.
-**Design settled 2026-12-10 (build after v0.3.338).** `StorageReading` gains `coming_bytes`, kept apart from
-`held_bytes` (on disk): `budget()` / `pressure()` read `held + coming` held and `free - coming` free — exactly
-`with_added(coming)`, which also adds to `coming_bytes`, so the free-disk budget itself does not move, only the share
-of it taken. Readers: prune's `disk_pressure`, the pass's `remaining_budget` and the advertised `StorageRoom` take the
-sum; the settings bar's "used" (`storage_budget_now`) keeps on-disk bytes. The owner's job lists its parts up front in
-a `models.parts_promised` map (size per `ShardId`), each removed when claimed-and-landed or failed, all by a guard when
-the job ends (a cancelled or failed job promises nothing). Prune reads it as 0.8 / 0.95 pressure always did: a spare
-copy above target goes when the room is spoken for, not only once it is filled — the same copies it sheds after the
-parts land, earlier; owner-chosen copies stay out of reach as now.
-
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
 
@@ -10545,7 +10509,14 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-10** (#558)
+**Closed 2026-12-10** (#558, #567)
+- #567 — `P2` — **A computer's storage reading did not count the bytes still to come of downloads in flight — CLOSED:
+  fixed.** `StorageReading::now` charges every claimed part and every part an owner's download promised
+  (`bytes_still_to_come`, `models.parts_promised`) at its size less its `.tmp`, so prune's pressure, the download
+  pass and the advertised room read the room downloads have spoken for; what a person is shown, and leftover
+  reclaim, read `on_disk()`. Test red with the charge off and with a `.tmp` not subtracted; A/B
+  `SWARMLLM_BYTES_TO_COME=0`. (The entry's "the peer path writes straight into `shard_NNN.bin`" was wrong: both paths
+  write a `.tmp`.) Evidence: `docs/invariants/memory.md` § the storage budget. Body in the archive.
 - #558 — `P1` — **Computers without a graphics card serving a ~30B mixture-of-experts model as a flowing ring — CLOSED:
   KILLED by its real-ring kill test.** This laptop + the LAN i5 wrote 9.4-10.3 tok/s of prose flowing a tree over two
   processor stages (Q2_K, the drafter on the card; kill line 15) and 12.0-13.2 without it (code 21.4-21.9 against

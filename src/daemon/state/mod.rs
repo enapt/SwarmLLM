@@ -1822,6 +1822,7 @@ impl SharedState {
                 p2p_download_permits: DashMap::new(),
                 part_rate_from: DashMap::new(),
                 shard_download_claims: Arc::new(dashmap::DashSet::new()),
+                parts_promised: Arc::new(dashmap::DashMap::new()),
                 wishlist: arc_swap::ArcSwap::from_pointee(
                     crate::model::auto_manage::wishlist::Wishlist::default(),
                 ),

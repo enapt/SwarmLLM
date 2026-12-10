@@ -330,22 +330,44 @@ pub struct StorageReading {
     max_disk_mb: u64,
     contribution: swarmllm_types::ContributionMode,
     disk: Option<DiskSpace>,
-    /// Bytes under the models directory (`held_disk_bytes`).
+    /// Bytes under the models directory (`held_disk_bytes`), plus the bytes the
+    /// downloads running here will still write (`coming_bytes`) — taken from
+    /// the free disk as well, as [`StorageReading::with_added`] takes a part.
     pub held_bytes: u64,
+    /// Of `held_bytes`, what is not on disk yet ([`bytes_still_to_come`], #567).
+    pub coming_bytes: u64,
+    /// Of `coming_bytes`, what the charge took from the free disk — less than
+    /// all of it when the disk has less free than is coming (it stops at 0), so
+    /// [`StorageReading::on_disk`] gives back exactly this (pre-release review).
+    coming_from_free: u64,
 }
 
 impl StorageReading {
     /// This node's storage as it stands now: live config, live contribution
     /// level, the disk it is on, and what it holds.
+    ///
+    /// What the downloads running here will still write counts as held from
+    /// the moment they start (#567): every pass reads the room they will take,
+    /// not only what they have written so far. A/B `SWARMLLM_BYTES_TO_COME=0`.
     pub fn now(state: &crate::daemon::SharedState) -> Self {
         let live = state.cfg();
-        Self {
+        let on_disk = Self {
             max_storage_mb: live.auto_manage.max_storage_mb,
             max_disk_mb: live.resources.max_disk_mb,
             contribution: state.contribution(),
             disk: models_disk(&state.config.node.data_dir),
             held_bytes: held_disk_bytes(&state.config.node.data_dir),
+            coming_bytes: 0,
+            coming_from_free: 0,
+        };
+        if !counts_bytes_to_come() {
+            return on_disk;
         }
+        let coming = bytes_still_to_come(state);
+        let mut reading = on_disk.with_added(coming);
+        reading.coming_bytes = coming;
+        reading.coming_from_free = on_disk.disk.map_or(0, |disk| disk.free_bytes.min(coming));
+        reading
     }
 
     pub fn budget(&self) -> StorageBudget {
@@ -368,6 +390,23 @@ impl StorageReading {
         (self.held_bytes as f64 / budget.bytes as f64).min(1.0)
     }
 
+    /// The same reading without the downloads in flight: what is on the disk
+    /// now (#567). The figures a person reads — the settings bar, the pool
+    /// page, the over-budget warning — and the decisions about the disk as it
+    /// stands (reclaiming a failed download's leftovers, the room a deletion
+    /// makes) use this; whether to fetch, prune's pressure and the room this
+    /// node advertises read the whole reading.
+    pub fn on_disk(&self) -> Self {
+        let mut on_disk = self.clone();
+        on_disk.held_bytes = on_disk.held_bytes.saturating_sub(self.coming_bytes);
+        if let Some(disk) = on_disk.disk.as_mut() {
+            disk.free_bytes = disk.free_bytes.saturating_add(self.coming_from_free);
+        }
+        on_disk.coming_bytes = 0;
+        on_disk.coming_from_free = 0;
+        on_disk
+    }
+
     /// The same node with `bytes` more on its disk — held, and no longer free.
     pub fn with_added(&self, bytes: u64) -> Self {
         let mut next = self.clone();
@@ -377,6 +416,66 @@ impl StorageReading {
         }
         next
     }
+}
+
+/// Whether the storage reading charges the downloads in flight (#567). Off:
+/// `SWARMLLM_BYTES_TO_COME=0`, the reading of what is on disk alone.
+fn counts_bytes_to_come() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var("SWARMLLM_BYTES_TO_COME").is_ok_and(|v| v == "0"))
+}
+
+/// The bytes the downloads running on this computer will still write (#567):
+/// every part claimed now (`shard_download_claims` — auto-manage, a peer
+/// transfer, an owner's download) and every part an owner's download has
+/// promised (`parts_promised`), each at its size less what its `.tmp` already
+/// holds, and nothing once its finished file is there (a part between its
+/// rename and the claim's drop is not counted twice).
+///
+/// `held_disk_bytes` counts a `.tmp` at its current length and the free disk
+/// is read from the filesystem, so neither saw the unwritten rest: two passes
+/// taken during an owner's five-part download each fetched a 1.6 GB part into
+/// room those parts took, and the LAN i5 reached 76 MB free (2026-12-10).
+/// Prior art: apt totals a transaction before fetching ("After this operation,
+/// N of additional disk space will be used") and judges free space less that
+/// total; libtorrent's `storage_mode_allocate` reserves a file's whole size at
+/// its start. Preallocating does not fit here — a HuggingFace resume reads a
+/// `.tmp`'s length as how far it got — so the reading charges the remainder.
+pub fn bytes_still_to_come(state: &crate::daemon::SharedState) -> u64 {
+    let mut parts: std::collections::HashMap<crate::types::ShardId, Option<u64>> = state
+        .models
+        .parts_promised
+        .iter()
+        .map(|part| (part.key().clone(), Some(*part.value())))
+        .collect();
+    for claimed in state.models.shard_download_claims.iter() {
+        parts.entry(claimed.key().clone()).or_insert(None);
+    }
+    if parts.is_empty() {
+        return 0;
+    }
+    let store = crate::model::shard::ShardStore::new(&state.config.node.data_dir);
+    parts
+        .into_iter()
+        .map(|(part, promised_size)| {
+            let size = promised_size.or_else(|| {
+                state
+                    .model_registry
+                    .get_manifest(&part.model_id)?
+                    .shards
+                    .iter()
+                    .find(|s| s.index == part.index)
+                    .map(|s| s.size_bytes)
+            });
+            let Some(size) = size else {
+                return 0;
+            };
+            if store.shard_path(&part.model_id, part.index).exists() {
+                return 0;
+            }
+            size.saturating_sub(store.tmp_size(&part.model_id, part.index))
+        })
+        .sum()
 }
 
 /// Bytes and count of the shards `node_id` holds, priced by the manifest.
@@ -482,13 +581,14 @@ pub fn parts_on_disk(data_dir: &std::path::Path) -> usize {
 /// The storage budget for THIS node, right now: live config, live
 /// contribution level, the disk it is actually on, and what it holds.
 ///
-/// The byte figure is what is ON DISK (`held_disk_bytes`); the count is the
+/// The byte figure is what is ON DISK (`held_disk_bytes`, never the
+/// downloads still to come: [`StorageReading::on_disk`]); the count is the
 /// registry's, because a shard count answers a different question — how many
 /// pieces prune may consider — and pricing it off the directory would count a
 /// header as a shard.
 pub fn storage_budget_now(state: &crate::daemon::SharedState) -> (StorageBudget, u64, u32) {
     let (_manifest_bytes, held_shards) = held_shard_bytes(state, state.identity.node_id());
-    let reading = StorageReading::now(state);
+    let reading = StorageReading::now(state).on_disk();
     (reading.budget(), reading.held_bytes, held_shards)
 }
 
@@ -886,6 +986,100 @@ mod tests {
 
     /// A disk under its reserve: the budget is what is held, and what a
     /// give-back frees pays the shortfall before any of it is room (#511).
+    /// #567: what the downloads running here will still write is charged from
+    /// their start — an owner's promised parts whole, a part being written at
+    /// what its `.tmp` still lacks, a finished part not at all, and a claimed
+    /// part with no promise at its manifest's size — and nothing once the job's
+    /// guard is dropped. Without the charge both passes read only what was on
+    /// disk, and the LAN i5 fetched to 76 MB free (2026-12-10).
+    #[test]
+    fn the_storage_reading_charges_the_downloads_still_to_come() {
+        const N: u64 = 8 * 1024 * 1024;
+        let (state, _manager) = super::test_support::make_test_manager();
+        let model = super::test_support::register_manifest_with_sized_shards(
+            &state,
+            "m567",
+            4,
+            &[(0, 1), (1, 2), (2, 3), (3, 4)],
+            N,
+        );
+        let part = |index| crate::types::ShardId {
+            model_id: model.clone(),
+            index,
+        };
+        let store = crate::model::shard::ShardStore::new(&state.config.node.data_dir);
+        let before = StorageReading::now(&state);
+        assert_eq!(before.coming_bytes, 0);
+
+        let promise = state.models.promise_parts([(part(0), N), (part(1), N)]);
+        let reading = StorageReading::now(&state);
+        assert_eq!(reading.coming_bytes, 2 * N, "two promised parts, whole");
+        assert_eq!(reading.held_bytes, before.held_bytes + 2 * N);
+        assert!(reading.pressure() >= before.pressure());
+
+        std::fs::create_dir_all(store.model_dir(&model)).unwrap();
+        std::fs::write(store.shard_tmp_path(&model, 0), vec![0u8; (N / 2) as usize]).unwrap();
+        let reading = StorageReading::now(&state);
+        assert_eq!(reading.coming_bytes, N / 2 + N, "half of part 0 is written");
+        assert_eq!(
+            reading.held_bytes,
+            before.held_bytes + 2 * N,
+            "written or to come, the same room"
+        );
+
+        std::fs::rename(store.shard_tmp_path(&model, 0), store.shard_path(&model, 0)).unwrap();
+        assert_eq!(
+            StorageReading::now(&state).coming_bytes,
+            N,
+            "part 0 has landed"
+        );
+
+        let claim = state.models.claim_shard_download(&part(2)).unwrap();
+        assert_eq!(
+            StorageReading::now(&state).coming_bytes,
+            2 * N,
+            "a claimed part is priced by its manifest"
+        );
+        drop(promise);
+        assert_eq!(
+            StorageReading::now(&state).coming_bytes,
+            N,
+            "a job that ended promises nothing"
+        );
+        // A disk with less free than is coming: the charge stops at 0 free, and
+        // what a person reads is the free disk as it is, not what was coming.
+        let data_dir = state.config.node.data_dir.clone();
+        super::fixture_disk::set(
+            &data_dir,
+            DiskSpace {
+                free_bytes: N / 4,
+                total_bytes: 1024 * N,
+            },
+        );
+        let squeezed = StorageReading::now(&state);
+        assert_eq!(
+            squeezed.disk.unwrap().free_bytes,
+            0,
+            "the charge stops at 0"
+        );
+        assert_eq!(
+            squeezed.on_disk().disk.unwrap().free_bytes,
+            N / 4,
+            "the free disk as it is"
+        );
+        super::fixture_disk::set(&data_dir, super::test_support::FIXTURE_DISK);
+
+        let reading = StorageReading::now(&state);
+        assert_eq!(
+            reading.on_disk().held_bytes,
+            reading.held_bytes - N,
+            "what a person reads is what is on the disk"
+        );
+        assert_eq!(storage_budget_now(&state).1, reading.held_bytes - N);
+        drop(claim);
+        assert_eq!(StorageReading::now(&state).coming_bytes, 0);
+    }
+
     #[test]
     fn a_give_back_on_a_disk_under_its_reserve_pays_the_shortfall_first() {
         let level = ContributionMode::Maximum;
@@ -1074,6 +1268,8 @@ mod tests {
                 total_bytes: total,
             }),
             held_bytes: 0,
+            coming_bytes: 0,
+            coming_from_free: 0,
         };
         let mut parts = 0;
         while reading.budget().remaining(reading.held_bytes) >= PART {
@@ -1105,6 +1301,8 @@ mod tests {
             contribution: ContributionMode::Moderate,
             disk: disk(12_000, 30_000),
             held_bytes: mib(15_000),
+            coming_bytes: 0,
+            coming_from_free: 0,
         };
         let before = reading.budget();
         assert!(matches!(before.limited_by, StorageLimit::FreeDisk { .. }));

@@ -1464,6 +1464,8 @@ mod tests {
             contribution: swarmllm_types::ContributionMode::Moderate,
             disk: None,
             held_bytes: held_mb * MB,
+            coming_bytes: 0,
+            coming_from_free: 0,
         };
         super::BudgetReport {
             held_bytes: reading.held_bytes,
@@ -1855,6 +1857,8 @@ mod fetch_what_prune_keeps {
                 total_bytes: 1_000_000 * MIB,
             }),
             held_bytes: held_mb * MIB,
+            coming_bytes: 0,
+            coming_from_free: 0,
         };
         BudgetReport {
             held_bytes: reading.held_bytes,
@@ -3860,6 +3864,8 @@ mod holes_first {
                 total_bytes: 1_000_000 * MIB,
             }),
             held_bytes: 0,
+            coming_bytes: 0,
+            coming_from_free: 0,
         };
         let report = BudgetReport {
             held_bytes: 0,
@@ -3967,6 +3973,8 @@ mod holes_first {
                 total_bytes: 1_000_000 * MIB,
             }),
             held_bytes: 700 * MIB,
+            coming_bytes: 0,
+            coming_from_free: 0,
         };
         let report = BudgetReport {
             held_bytes: reading.held_bytes,
@@ -4075,6 +4083,8 @@ mod holes_first {
                 total_bytes: 1_000_000 * MIB,
             }),
             held_bytes: 700 * MIB,
+            coming_bytes: 0,
+            coming_from_free: 0,
         };
         let report = BudgetReport {
             held_bytes: reading.held_bytes,

@@ -738,6 +738,25 @@ pub async fn hf_download_shards(
         let mut landed: Vec<u32> = Vec::new();
         let mut left_to_another: Vec<u32> = Vec::new();
 
+        // Every part this job will fetch is charged to the storage reading from
+        // now, not one at a time as the loop claims them (#567): a pass reading
+        // the disk mid-job judged room the next parts were about to take.
+        // Taken back when the job ends, however it ends.
+        let _parts_promised =
+            download_shared
+                .models
+                .promise_parts(shard_indices.iter().filter_map(|&idx| {
+                    info.layouts.get(idx as usize).map(|layout| {
+                        (
+                            crate::types::ShardId {
+                                model_id: download_mid.clone(),
+                                index: idx,
+                            },
+                            layout.size_bytes,
+                        )
+                    })
+                }));
+
         for &shard_idx in &shard_indices {
             // Claim this shard's `.tmp` before writing a byte of it. The
             // already-in-flight list from `begin_download` filtered the shards
