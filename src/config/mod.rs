@@ -86,6 +86,63 @@ pub struct Config {
     pub identity: IdentityConfig,
     #[serde(default)]
     pub providers: ProvidersConfig,
+    /// What the command line and the environment set when this process started
+    /// ([`Config::load_or_create`]), re-applied to every config made live while
+    /// it runs (`SharedState::apply_live_config`). Never in the file.
+    #[serde(skip)]
+    pub started_with: StartOverrides,
+}
+
+/// The settings the command line or the environment set at start — each `None`
+/// where the file's value stood.
+///
+/// A reload (SIGHUP, `POST /api/admin/config/reload`) and a dashboard save make
+/// the FILE live, so without these every one of them dropped what the start
+/// had set above it: `--bootstrap` / `SWARMLLM_NETWORK_BOOTSTRAP_PEERS` left
+/// `cfg().network.bootstrap_peers`, which the connection log and
+/// `SharedState::bootstraps_from` read live, and the reload reported each of
+/// them as a changed setting (pre-release review of v0.3.338). Prior art:
+/// PostgreSQL keeps each setting's source and a SIGHUP's `ProcessConfigFile`
+/// changes only what the file set (a `-c` value outranks it); nginx re-applies
+/// its `-g` directives (`ngx_cycle_t.conf_param`) on every reload.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StartOverrides {
+    pub listen_port: Option<u16>,
+    pub data_dir: Option<PathBuf>,
+    pub logging_level: Option<String>,
+    pub model_path: Option<PathBuf>,
+    pub gpu_layers: Option<i32>,
+    pub api_key: Option<String>,
+    pub bootstrap_peers: Option<Vec<String>>,
+}
+
+impl StartOverrides {
+    /// Set each recorded value on `config`, and record them there, so the
+    /// config carries them on to the next one made live.
+    pub fn apply_to(&self, config: &mut Config) {
+        if let Some(port) = self.listen_port {
+            config.node.listen_port = port;
+        }
+        if let Some(dir) = &self.data_dir {
+            config.node.data_dir = dir.clone();
+        }
+        if let Some(level) = &self.logging_level {
+            config.logging.level = level.clone();
+        }
+        if let Some(path) = &self.model_path {
+            config.inference.model_path = Some(path.clone());
+        }
+        if let Some(n) = self.gpu_layers {
+            config.inference.gpu_layers = n;
+        }
+        if let Some(key) = &self.api_key {
+            config.api.api_key = Some(key.clone());
+        }
+        if let Some(peers) = &self.bootstrap_peers {
+            config.network.bootstrap_peers = peers.clone();
+        }
+        config.started_with = self.clone();
+    }
 }
 
 /// Strip every value that is identical to the compiled default.
@@ -543,6 +600,61 @@ impl Config {
         }
     }
 
+    /// An empty bootstrap list means "not configured": the built-in anchors,
+    /// unless the owner opted out. Run where the config is resolved — at start
+    /// after the overrides, and on every config made live
+    /// (`SharedState::apply_live_config`), so a file still holding
+    /// `bootstrap_peers = []` does not empty the live list on a reload or a
+    /// save. True when it filled in the anchors.
+    pub fn settle_bootstrap_peers(&mut self) -> bool {
+        // An empty bootstrap list means "not configured", not "no peers".
+        //
+        // Every config written before 2026-07-21 contains `bootstrap_peers = []`
+        // because the daemon serialised it there when an empty list WAS the
+        // default. Those users did not opt out of anything — and once the
+        // built-in anchor landed, an explicit `[]` silently outranked it
+        // (a serde default only fills a MISSING key), so the node started with
+        // no bootstrap peers, no way to reach the DHT, and an empty peer list
+        // with nothing saying why. Reads as "the update broke my networking".
+        //
+        // Runs after the env/CLI overrides so an explicitly supplied list still
+        // wins; both of those already ignore an empty value, so reaching here
+        // with an empty list means nothing anywhere asked for one.
+        let opted_out = self.network.disable_default_bootstrap || self.node.anchor_mode;
+        if opted_out {
+            // **The opt-out has to beat serde's default, and it did not.**
+            //
+            // `bootstrap_peers` carries `#[serde(default = "default_bootstrap_peers")]`,
+            // so a config that never mentions the key arrives here already
+            // holding the three public anchors — and the fallback below only
+            // fires on an EMPTY list, so it was never reached and the flag did
+            // nothing. `disable_default_bootstrap = true` on its own therefore
+            // still dialled the public anchors, which is the one thing its own
+            // documentation promises it will not do ("a private or air-gapped
+            // swarm that must never contact the public anchors"). Reproduced
+            // 2026-09-20 on a two-node rig: `bootstrap_peers=3` in the resolved
+            // config and 39 outbound dials to the public anchor in the first
+            // second.
+            //
+            // It worked only if you ALSO wrote `bootstrap_peers = []` — which
+            // is what the test asserting this behaviour did, so the gap was
+            // invisible from the suite.
+            //
+            // Cleared only when the list IS exactly the built-ins, so an
+            // explicit private anchor list survives the opt-out: the flag means
+            // "never the PUBLIC ones", not "never any".
+            if self.network.bootstrap_peers == network::default_bootstrap_peers() {
+                self.network.bootstrap_peers.clear();
+            }
+            false
+        } else if self.network.bootstrap_peers.is_empty() {
+            self.network.bootstrap_peers = network::default_bootstrap_peers();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Load config with priority: CLI overrides > env vars > config file > defaults.
     pub fn load_or_create(
         config_path: Option<&Path>,
@@ -595,10 +707,13 @@ impl Config {
             tracing::info!(path = %path.display(), "Loaded config");
         }
 
-        // 3. Apply environment variable overrides (SWARMLLM_ prefix)
+        // 3. Environment overrides (SWARMLLM_ prefix), then 4. the command
+        // line's (highest priority) — recorded, so every config made live while
+        // the node runs keeps them (`StartOverrides`).
+        let mut started = StartOverrides::default();
         if let Ok(val) = std::env::var("SWARMLLM_NODE_LISTEN_PORT") {
             match val.parse() {
-                Ok(port) => config.node.listen_port = port,
+                Ok(port) => started.listen_port = Some(port),
                 Err(e) => tracing::warn!(
                     var = "SWARMLLM_NODE_LISTEN_PORT",
                     value = %val,
@@ -608,11 +723,11 @@ impl Config {
             }
         }
         if let Ok(val) = std::env::var("SWARMLLM_NODE_DATA_DIR") {
-            config.node.data_dir = PathBuf::from(val);
+            started.data_dir = Some(PathBuf::from(val));
         }
         if let Ok(val) = std::env::var("SWARMLLM_LOGGING_LEVEL") {
             match val.as_str() {
-                v if accepted_log_level(v) => config.logging.level = val,
+                v if accepted_log_level(v) => started.logging_level = Some(val),
                 _ => tracing::warn!(
                     value = %val,
                     "Ignoring invalid SWARMLLM_LOGGING_LEVEL (expected: trace/debug/info/warn/error, \
@@ -621,11 +736,11 @@ impl Config {
             }
         }
         if let Ok(val) = std::env::var("SWARMLLM_INFERENCE_MODEL_PATH") {
-            config.inference.model_path = Some(PathBuf::from(val));
+            started.model_path = Some(PathBuf::from(val));
         }
         if let Ok(val) = std::env::var("SWARMLLM_INFERENCE_GPU_LAYERS") {
             match val.parse() {
-                Ok(n) => config.inference.gpu_layers = n,
+                Ok(n) => started.gpu_layers = Some(n),
                 Err(e) => tracing::warn!(
                     var = "SWARMLLM_INFERENCE_GPU_LAYERS",
                     value = %val,
@@ -641,7 +756,7 @@ impl Config {
         // doesn't blank the persisted key.
         if let Ok(val) = std::env::var("SWARMLLM_API_KEY") {
             if !val.is_empty() {
-                config.api.api_key = Some(val);
+                started.api_key = Some(val);
             }
         }
         // Bootstrap peers as a comma-, space-, or newline-separated list of
@@ -650,68 +765,27 @@ impl Config {
         if let Ok(val) = std::env::var("SWARMLLM_NETWORK_BOOTSTRAP_PEERS") {
             let peers = parse_bootstrap_peers_env(&val);
             if !peers.is_empty() {
-                config.network.bootstrap_peers = peers;
+                started.bootstrap_peers = Some(peers);
             }
         }
-
-        // 4. Apply CLI overrides (highest priority)
         if let Some(port) = cli_port {
-            config.node.listen_port = port;
+            started.listen_port = Some(port);
         }
         if let Some(dir) = cli_data_dir {
-            config.node.data_dir = dir.to_path_buf();
+            started.data_dir = Some(dir.to_path_buf());
         }
         if let Some(path) = cli_model_path {
-            config.inference.model_path = Some(path.to_path_buf());
+            started.model_path = Some(path.to_path_buf());
         }
         if let Some(n) = cli_gpu_layers {
-            config.inference.gpu_layers = n;
+            started.gpu_layers = Some(n);
         }
         if !cli_bootstrap.is_empty() {
-            config.network.bootstrap_peers = cli_bootstrap;
+            started.bootstrap_peers = Some(cli_bootstrap);
         }
+        started.apply_to(&mut config);
 
-        // An empty bootstrap list means "not configured", not "no peers".
-        //
-        // Every config written before 2026-07-21 contains `bootstrap_peers = []`
-        // because the daemon serialised it there when an empty list WAS the
-        // default. Those users did not opt out of anything — and once the
-        // built-in anchor landed, an explicit `[]` silently outranked it
-        // (a serde default only fills a MISSING key), so the node started with
-        // no bootstrap peers, no way to reach the DHT, and an empty peer list
-        // with nothing saying why. Reads as "the update broke my networking".
-        //
-        // Runs after the env/CLI overrides so an explicitly supplied list still
-        // wins; both of those already ignore an empty value, so reaching here
-        // with an empty list means nothing anywhere asked for one.
-        let opted_out = config.network.disable_default_bootstrap || config.node.anchor_mode;
-        if opted_out {
-            // **The opt-out has to beat serde's default, and it did not.**
-            //
-            // `bootstrap_peers` carries `#[serde(default = "default_bootstrap_peers")]`,
-            // so a config that never mentions the key arrives here already
-            // holding the three public anchors — and the fallback below only
-            // fires on an EMPTY list, so it was never reached and the flag did
-            // nothing. `disable_default_bootstrap = true` on its own therefore
-            // still dialled the public anchors, which is the one thing its own
-            // documentation promises it will not do ("a private or air-gapped
-            // swarm that must never contact the public anchors"). Reproduced
-            // 2026-09-20 on a two-node rig: `bootstrap_peers=3` in the resolved
-            // config and 39 outbound dials to the public anchor in the first
-            // second.
-            //
-            // It worked only if you ALSO wrote `bootstrap_peers = []` — which
-            // is what the test asserting this behaviour did, so the gap was
-            // invisible from the suite.
-            //
-            // Cleared only when the list IS exactly the built-ins, so an
-            // explicit private anchor list survives the opt-out: the flag means
-            // "never the PUBLIC ones", not "never any".
-            if config.network.bootstrap_peers == network::default_bootstrap_peers() {
-                config.network.bootstrap_peers.clear();
-            }
-        } else if config.network.bootstrap_peers.is_empty() {
-            config.network.bootstrap_peers = network::default_bootstrap_peers();
+        if config.settle_bootstrap_peers() {
             tracing::info!(
                 count = config.network.bootstrap_peers.len(),
                 "No bootstrap peers configured — using the built-in anchors. \

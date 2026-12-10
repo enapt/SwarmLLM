@@ -1410,11 +1410,22 @@ impl SharedState {
     ///   which Settings can switch, so one save would set an anchor fetching
     ///   models.
     ///
-    /// Both are read from the boot snapshot deliberately: they are facts about
-    /// how this process started, which is what that snapshot is for. The
-    /// environment overrides need nothing here — every one of them targets a
-    /// startup-only setting (FUTURE_WORK #107).
+    /// - every other setting the command line or the environment set at start
+    ///   (`config::StartOverrides`: `--bootstrap`, `-p`, `SWARMLLM_LOGGING_LEVEL`,
+    ///   …) — until 2026-12-10 these were dropped on the reasoning that each
+    ///   targets a startup-only setting (FUTURE_WORK #107), but
+    ///   `network.bootstrap_peers` is read live, so a save or reload left a
+    ///   node started with `--bootstrap` without the peers it was told;
+    /// - the bootstrap list settled as at start (`Config::settle_bootstrap_peers`),
+    ///   so a file still holding `bootstrap_peers = []` does not empty it.
+    ///
+    /// All are read from the boot snapshot deliberately: they are facts about
+    /// how this process started, which is what that snapshot is for. Applied in
+    /// the start's order — overrides, bootstrap list, then the two above — so an
+    /// unchanged file comes back as the config the node started with.
     pub fn apply_live_config(&self, mut config: Config) {
+        self.config.started_with.apply_to(&mut config);
+        config.settle_bootstrap_peers();
         config.updates.off_for_this_process |= self.config.updates.off_for_this_process;
         if self.config.node.anchor_mode {
             config.apply_anchor_mode();
@@ -2202,20 +2213,24 @@ impl SharedState {
     /// interval, the session timeout). The one way a config takes effect while
     /// the node runs: a dashboard save, `POST /api/admin/config/reload` and
     /// SIGHUP. Returns whether ANY setting differs from the live config it
-    /// replaced — the reload's `changed` and its log line. It compared only the
-    /// five operational figures until 2026-12-10, so a hand edit of
-    /// `[resources] max_ram_mb` was made live and reported "no changes
-    /// detected" (#558's ring rig).
+    /// replaced — the reload's `changed` and its log line — judged on the config
+    /// as STORED, after `apply_live_config` put back what the start set, so a
+    /// node started with `--anchor`, `--bootstrap` or `SWARMLLM_LOGGING_LEVEL`
+    /// does not report every reload of an unchanged file as a change (v0.3.338
+    /// pre-release review). It compared only the five operational figures until
+    /// 2026-12-10, so a hand edit of `[resources] max_ram_mb` was made live and
+    /// reported "no changes detected" (#558's ring rig).
     ///
     /// The two reloads used to push only those figures, so a hand edit of any
     /// other setting stayed out of `cfg()` until a dashboard save, while the
     /// reload's reply listed it as applied (sweep 2026-10-27). It also sets what
     /// a subsystem keeps outside `cfg()` (`apply_what_subsystems_hold`).
     pub fn make_config_live(&self, config: Config) -> bool {
-        let params = crate::config::OperationalParams::from_config(&config);
         let previous = self.cfg();
-        let changed = serde_json::to_value(&config).ok() != serde_json::to_value(&**previous).ok();
         self.apply_live_config(config);
+        let live = self.cfg();
+        let changed = serde_json::to_value(&**live).ok() != serde_json::to_value(&**previous).ok();
+        let params = crate::config::OperationalParams::from_config(&live);
         self.apply_what_subsystems_hold(&previous);
         self.apply_config_reload(params);
         changed
@@ -8243,6 +8258,65 @@ mod live_config_tests {
             "a step started after the copy could have run is timed: {}",
             figure()
         );
+    }
+
+    /// A reload or a save makes the FILE live; what the command line and the
+    /// environment set at start stays above it, as it did at start. Before
+    /// `apply_live_config` re-applied `StartOverrides`, a node started with
+    /// `--bootstrap` lost those peers from `cfg()` at its first save or reload,
+    /// a file still holding `bootstrap_peers = []` emptied the live list, and a
+    /// node started with `--anchor` or `SWARMLLM_LOGGING_LEVEL` reported every
+    /// reload of an unchanged file as a change (v0.3.338 pre-release review).
+    #[test]
+    fn a_reload_keeps_what_the_start_set_above_the_file() {
+        use crate::config::{Config, StartOverrides};
+        let file = Config::default();
+        let told = vec!["/ip4/192.0.2.7/tcp/8810".to_string()];
+        let overrides = StartOverrides {
+            bootstrap_peers: Some(told.clone()),
+            logging_level: Some("info,swarmllm::network=debug".to_string()),
+            listen_port: Some(18800),
+            ..StartOverrides::default()
+        };
+        let mut started = file.clone();
+        overrides.apply_to(&mut started);
+        let state = state_started_with(started);
+        assert!(
+            !state.make_config_live(file.clone()),
+            "an unchanged file is no change"
+        );
+        assert_eq!(
+            state.cfg().network.bootstrap_peers,
+            told,
+            "the peers the command line named stay live"
+        );
+        assert_eq!(state.cfg().logging.level, "info,swarmllm::network=debug");
+        assert_eq!(state.cfg().node.listen_port, 18800);
+        let mut edited = file.clone();
+        edited.resources.max_disk_mb += 4242;
+        assert!(state.make_config_live(edited), "an edit is a change");
+        assert_eq!(state.cfg().network.bootstrap_peers, told, "and keeps them");
+
+        // A file written before the built-in anchors existed.
+        let plain = state_started_with(Config::default());
+        let mut old = Config::default();
+        old.network.bootstrap_peers.clear();
+        assert!(!plain.make_config_live(old), "the start settled `[]` too");
+        assert_eq!(
+            plain.cfg().network.bootstrap_peers,
+            Config::default().network.bootstrap_peers,
+            "an empty list still means the built-in anchors"
+        );
+
+        // `--anchor` over a file that does not say so.
+        let mut anchor_started = Config::default();
+        anchor_started.apply_anchor_mode();
+        let anchor = state_started_with(anchor_started);
+        assert!(
+            !anchor.make_config_live(Config::default()),
+            "an anchor's unchanged file is no change"
+        );
+        assert!(anchor.cfg().node.anchor_mode);
     }
 
     #[test]

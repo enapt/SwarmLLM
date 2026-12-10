@@ -3293,8 +3293,10 @@ fn every_config_setting_is_documented() {
     let doc = std::fs::read_to_string(root.join("docs/book/src/configuration/reference.md"))
         .expect("read config reference");
 
-    // Structs that are not written by hand into config.toml.
-    let skip_structs = ["OperationalParams", "CustomProvider"];
+    // Structs that are not written by hand into config.toml. `StartOverrides`
+    // records what the command line and environment set above the file, each
+    // already documented under the setting it overrides.
+    let skip_structs = ["OperationalParams", "CustomProvider", "StartOverrides"];
 
     let mut missing: Vec<String> = Vec::new();
     let mut checked = 0;

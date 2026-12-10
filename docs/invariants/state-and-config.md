@@ -699,7 +699,20 @@ reload's `changed` and its log line. Until 2026-12-10 it compared only the five
 `OperationalParams`, so a hand-added `[resources] max_ram_mb` on the LAN test node
 was made live while SIGHUP logged "Config reloaded — no changes detected" (#558's
 ring rig); the last step of `a_reload_makes_every_setting_in_the_file_live` changes
-only `max_ram_mb` and asks for `changed: true`. All three paths call it with the file (`config::read_config_file`, the
+only `max_ram_mb` and asks for `changed: true`. **And the file is not the whole config (v0.3.338
+pre-release review).** The start puts the command line and seven `SWARMLLM_*` variables above the file
+(`load_or_create`), and settles an empty bootstrap list to the built-in anchors; a reload re-reads only the
+file. So the whole-config comparison reported every reload on a node started with `--anchor` or
+`SWARMLLM_LOGGING_LEVEL` (this machine's live node) as a change — and underneath, every save or reload had
+always dropped those values from `cfg()`: harmless for the startup-only ones, not for
+`network.bootstrap_peers`, which `bootstraps_from` (the cut-off's exemption) and the connection log read
+live, nor for a pre-2026-07-21 file holding `bootstrap_peers = []`, which emptied it. Now `load_or_create`
+records what it set as `config::StartOverrides` (`#[serde(skip)]`, carried on the boot snapshot), and
+`apply_live_config` re-applies it, then `Config::settle_bootstrap_peers`, then the two process facts — the
+start's own order — and `make_config_live` compares the STORED config. Prior art: PostgreSQL keeps a
+source per setting and a SIGHUP changes only what the file set; nginx re-applies its `-g` directives on
+every reload. `a_reload_keeps_what_the_start_set_above_the_file` is red with each of the three parts
+removed (the overrides, the settle, the comparison before the store). All three paths call it with the file (`config::read_config_file`, the
 same `parse_config_file` as the save's base). `a_reload_makes_every_setting_in_the_file_live`
 fails with the old handler (the cap stays 0, not 37). The argument above still
 holds: the file is the only source either way.
