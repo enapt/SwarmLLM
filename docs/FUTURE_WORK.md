@@ -10691,6 +10691,13 @@ grep `^| N |`).
   Petals' client building no route before its first reading of the swarm. Test red with the window off; A/B
   `SWARMLLM_START_HOLDERS_WAIT=0`. Evidence: `docs/invariants/scheduling.md` § "A request after a start waits for
   the models held here" (**And for its peers' parts lists**).
+  Live A/B 2026-12-10 18:43-18:47Z (`~/swarmllm-gate/ab575_1211/`, CUDA build of `d4bb1e866`, arms by restart,
+  each asking the 27B at /health/ready): ON waited (the DIAG line), AU's list landed 20 s after that start, the plan
+  was made 0.15 s later and the hand-off answered (4.82 tok/s); both OFF arms refused "No reachable node holds layers
+  57-58" at 2.57 s. The second ON arm waited the whole window and AU's list never came in its first 59 s (four
+  restarts in three minutes; AU's lists after the others came 10-20 s in, against 5-6 s earlier that night) — it
+  answered with the swarm short of memory once the LAN holder's list filled the gap, the computer with room being
+  the one unheard. Field check left: AU's catch-up answering after quick reconnects.
 
 **Closed 2026-12-10** (#558, #567, #570, #571)
 - #571 — `P1` — **A model's layers placed on the processor for want of the card never moved back once it freed —

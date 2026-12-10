@@ -8619,6 +8619,11 @@ window closes. Prior art: Cassandra holds client traffic at a start until gossip
 at least 5 s, CASSANDRA-4288); Petals' client builds no route before its first reading of the swarm. Not a global
 readiness gate: most requests need no peer's list. A/B `SWARMLLM_START_HOLDERS_WAIT=0`; test
 `a_plan_short_of_holders_just_after_a_start_waits_for_the_peers_lists` (red with the window off).
+Live (`~/swarmllm-gate/ab575_1211/`, 18:43-18:47Z, arms by restart, the 27B asked at /health/ready): ON waited,
+AU's list landed 20 s after that start and the plan was made 0.15 s later (hand-off, 4.82 tok/s); OFF refused
+"layers 57-58" at 2.57 s, twice. A second ON arm waited the window out with AU's list unheard for 59 s (the fourth
+restart in three minutes) and was answered short of memory — a plan that still fails at the window's end reports its
+LAST attempt's failure, which inside the window may still be missing a holder's room as well as its parts.
 ## Inference Router Queue
 
 `drain_queue` only fires on `RouterCommand::Submit` / `StreamSubmit` or
