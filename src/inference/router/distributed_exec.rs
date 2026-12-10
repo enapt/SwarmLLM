@@ -512,16 +512,22 @@ async fn assemble_awaiting_dht(
              answering that no one holds part of this model (#575)"
         );
     }
-    let assignment = retry_within_grace(err, grace, DHT_ASSEMBLY_POLL, || {
-        scheduler.assemble_pipeline_for(
-            model_id,
-            local_node_id,
-            request_id,
-            Purpose::Route,
-            prompt.clone(),
-            keep,
-        )
-    })
+    let assignment = retry_within_grace(
+        err,
+        grace,
+        DHT_ASSEMBLY_POLL,
+        a_holder_heard_later_may_change,
+        || {
+            scheduler.assemble_pipeline_for(
+                model_id,
+                local_node_id,
+                request_id,
+                Purpose::Route,
+                prompt.clone(),
+                keep,
+            )
+        },
+    )
     .await?;
     scheduler.record_peer_commitments(&assignment, local_node_id, prompt_tokens);
     tracing::info!(
@@ -544,10 +550,16 @@ async fn assemble_awaiting_dht(
 /// download what was missing. The first was kept while the errors were
 /// stringly typed and a retry could only say "No node available"; every
 /// attempt now names its own gap.
+///
+/// An attempt that fails in a way no holder heard later can change
+/// (`keep_waiting` false) is answered at once: a 30 s start window (#575) spent
+/// re-planning a refusal this node's own settings made would hold the request
+/// for nothing (pre-release review, 2026-12-10).
 async fn retry_within_grace<T>(
     first: SwarmError,
     grace: std::time::Duration,
     poll: std::time::Duration,
+    keep_waiting: impl Fn(&SwarmError) -> bool,
     mut attempt: impl FnMut() -> Result<T, SwarmError>,
 ) -> Result<T, SwarmError> {
     // tokio's clock, not std's: the same clock in production, and a test with
@@ -558,6 +570,7 @@ async fn retry_within_grace<T>(
         tokio::time::sleep(poll).await;
         match attempt() {
             Ok(done) => return Ok(done),
+            Err(later) if !keep_waiting(&later) => return Err(later),
             Err(later) => latest = later,
         }
     }
@@ -582,6 +595,15 @@ fn assembly_failed_for_lack_of_holders(err: &SwarmError) -> bool {
     }
     let msg = err.to_string();
     msg.contains("No node available") || msg.contains("No shard holders")
+}
+
+/// Whether a plan's failure may still change as more holders are heard of:
+/// none known for part of the model, or the known ones short of room — a holder
+/// not heard from yet can answer either (#575: at a start, the computer with
+/// room was the one whose parts list had not landed). Any other failure is
+/// final for this wait and is answered at once.
+fn a_holder_heard_later_may_change(err: &SwarmError) -> bool {
+    assembly_failed_for_lack_of_holders(err) || matches!(err, SwarmError::SwarmShortOfMemory { .. })
 }
 
 /// The plan for a request naming a LoRA adapter: ONE segment, on this node,
@@ -1411,12 +1433,17 @@ mod tests {
             span: crate::error::describe_missing_layers(from, to),
         };
         let mut attempts = 0;
-        let result: Result<(), SwarmError> =
-            retry_within_grace(gap(28, 80), DHT_ASSEMBLY_GRACE, DHT_ASSEMBLY_POLL, || {
+        let result: Result<(), SwarmError> = retry_within_grace(
+            gap(28, 80),
+            DHT_ASSEMBLY_GRACE,
+            DHT_ASSEMBLY_POLL,
+            a_holder_heard_later_may_change,
+            || {
                 attempts += 1;
                 Err(gap(37, 38))
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(attempts >= 1, "the wait tries again before answering");
         match result {
             Err(SwarmError::ModelIncompleteInSwarm { span, .. }) => assert_eq!(
@@ -1428,14 +1455,20 @@ mod tests {
 
         // And a later success is taken as soon as it comes.
         let mut tries = 0;
-        let ok = retry_within_grace(gap(28, 80), DHT_ASSEMBLY_GRACE, DHT_ASSEMBLY_POLL, || {
-            tries += 1;
-            if tries < 2 {
-                Err(gap(37, 38))
-            } else {
-                Ok(tries)
-            }
-        })
+        let ok = retry_within_grace(
+            gap(28, 80),
+            DHT_ASSEMBLY_GRACE,
+            DHT_ASSEMBLY_POLL,
+            a_holder_heard_later_may_change,
+            || {
+                tries += 1;
+                if tries < 2 {
+                    Err(gap(37, 38))
+                } else {
+                    Ok(tries)
+                }
+            },
+        )
         .await;
         assert_eq!(ok.ok(), Some(2));
     }
@@ -1461,6 +1494,7 @@ mod tests {
             gap(),
             holder_grace(since_start, true),
             DHT_ASSEMBLY_POLL,
+            a_holder_heard_later_may_change,
             || {
                 if tokio::time::Instant::now() >= lands_at {
                     Ok(())
@@ -1482,6 +1516,7 @@ mod tests {
             gap(),
             holder_grace(since_start, false),
             DHT_ASSEMBLY_POLL,
+            a_holder_heard_later_may_change,
             || {
                 if tokio::time::Instant::now() >= lands_at {
                     Ok(())
@@ -1494,6 +1529,54 @@ mod tests {
         assert!(
             refused.is_err(),
             "without the window the grace ends before the list"
+        );
+
+        // A failure no holder heard later can change is answered at once, not
+        // at the window's end (pre-release review, 2026-12-10).
+        let began = tokio::time::Instant::now();
+        let mut tries = 0;
+        let settled: Result<(), SwarmError> = retry_within_grace(
+            gap(),
+            holder_grace(since_start, true),
+            DHT_ASSEMBLY_POLL,
+            a_holder_heard_later_may_change,
+            || {
+                tries += 1;
+                Err(SwarmError::Validation("the prompt is too long".into()))
+            },
+        )
+        .await;
+        assert!(matches!(settled, Err(SwarmError::Validation(_))));
+        assert_eq!(tries, 1, "a final failure is not planned again");
+        assert_eq!(
+            began.elapsed(),
+            DHT_ASSEMBLY_POLL,
+            "answered at the first attempt that found it"
+        );
+
+        // Short of room is waited through: in the live arm of 2026-12-10 the
+        // computer with room was the one whose list had not landed yet.
+        let lands_at = tokio::time::Instant::now() + list_lands_in;
+        let short_then_served = retry_within_grace(
+            gap(),
+            holder_grace(since_start, true),
+            DHT_ASSEMBLY_POLL,
+            a_holder_heard_later_may_change,
+            || {
+                if tokio::time::Instant::now() >= lands_at {
+                    Ok(())
+                } else {
+                    Err(SwarmError::SwarmShortOfMemory {
+                        model_id: "qwen3.8-27b-q4-k-m".into(),
+                        room: "room for about 58 of its 64 layers".into(),
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(
+            short_then_served.is_ok(),
+            "short of room is waited through in the window: {short_then_served:?}"
         );
 
         // The window only ever lengthens the grace, and ends with it.

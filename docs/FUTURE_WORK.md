@@ -10697,7 +10697,14 @@ grep `^| N |`).
   57-58" at 2.57 s. The second ON arm waited the whole window and AU's list never came in its first 59 s (four
   restarts in three minutes; AU's lists after the others came 10-20 s in, against 5-6 s earlier that night) — it
   answered with the swarm short of memory once the LAN holder's list filled the gap, the computer with room being
-  the one unheard. Field check left: AU's catch-up answering after quick reconnects.
+  the one unheard. **Pre-release review (2026-12-10)**: the retry polled through ANY later failure, so a refusal no
+  holder could change (this node's own settings, a prompt too long) would have been re-planned for the whole window —
+  it now waits only through `a_holder_heard_later_may_change` (no holder known, or the known ones short of room) and
+  answers anything else at once, in the 1.5 s grace too (test arms red with the predicate ignored). **Residual —
+  why a NAT'd peer takes 5-52 s to come back** (root-cause, the live log 15:47-18:48Z, NOT-CAUSED for "our start-up
+  dial runs before the relay"): 28 of 29 connections to AU were AU dialing us; none of ours formed even a relayed
+  connection; AU's redial (2-5 s jitter, then 5 / 15 / 45 s) sets the time. Why our circuit dial to AU fails is
+  debug-only (`Outgoing connection failed`): next, a few restarts at `-v`.
 
 **Closed 2026-12-10** (#558, #567, #570, #571)
 - #571 — `P1` — **A model's layers placed on the processor for want of the card never moved back once it freed —

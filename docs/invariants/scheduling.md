@@ -8624,6 +8624,12 @@ AU's list landed 20 s after that start and the plan was made 0.15 s later (hand-
 "layers 57-58" at 2.57 s, twice. A second ON arm waited the window out with AU's list unheard for 59 s (the fourth
 restart in three minutes) and was answered short of memory — a plan that still fails at the window's end reports its
 LAST attempt's failure, which inside the window may still be missing a holder's room as well as its parts.
+Only a failure a holder heard later can change is waited through (`a_holder_heard_later_may_change`: no holder
+known, or the known ones short of room); any other is answered at the attempt that found it — the pre-release
+review's finding (2026-12-10): the retry had polled through every failure, harmless over 1.5 s, a held request over
+30. How long a peer's list takes is how long its CONNECTION takes: a NAT'd peer is back when it redials this node
+(28 of 29 connections to AU that day; its schedule 2-5 s, then 5 / 15 / 45 s) — this node's circuit dial to it
+formed no connection (FUTURE_WORK #575's residual).
 ## Inference Router Queue
 
 `drain_queue` only fires on `RouterCommand::Submit` / `StreamSubmit` or
