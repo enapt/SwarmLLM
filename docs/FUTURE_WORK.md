@@ -1098,7 +1098,8 @@ With Australia holding all 64 (16:52-16:57Z) the whole hand-off ran 4.17-4.63 ag
 only where an ENGINE drafter guesses, none where only the file's guess head would), never explored;
 `parallax::cheaper_head` searches a split starting elsewhere apart, priced by `priced_for_head`, and a plan is
 priced and reported at its own head and tail (`priced_for_split`). `ROUNDS_COUNTED_AS` 3. A/B
-`SWARMLLM_YIELD_BY_HEAD=0`. Tests: `a_split_is_priced_by_the_guessers_its_first_layers_reach` (red with the
+`SWARMLLM_YIELD_BY_HEAD=0` (`SplitHead::kept_apart`, read by the planner AND `SplitRounds::record_finished` — the
+.339 pre-release review found the first build recording apart with it off). Tests: `a_split_is_priced_by_the_guessers_its_first_layers_reach` (red with the
 switch off), `a_split_starting_elsewhere_is_counted_apart_per_tail`. Prior art: pipeline-parallel speculation
 fixes its drafter's place (PPSD/SPD first stage, arXiv 2605.30852; SpecPipe a card of its own, 2504.04104;
 PipeDec in the pipeline) and reports a yield for that one shape; none plans across shapes — a shape is an arm

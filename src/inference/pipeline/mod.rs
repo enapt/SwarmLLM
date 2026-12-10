@@ -2436,30 +2436,18 @@ impl PipelineExecutor {
         };
         // And apart where its first layers ran on another computer (#573):
         // no guesser here sat beside them.
+        use crate::daemon::state::split_rounds::{SplitHead, SplitTail};
         let here = self.shared_state.identity.node_id();
-        if crate::daemon::state::split_rounds::SplitHead::of(&first.node_id, here)
-            == crate::daemon::state::split_rounds::SplitHead::Far
-        {
-            self.shared_state.metrics.split_rounds.record_far_head(
-                &self.request.model_id.0,
-                crate::daemon::state::split_rounds::SplitTail::of(&last.node_id, here),
-                reply_kind(&self.request),
-                out.completion_tokens,
-                rounds.saturating_add(1),
-            );
-            return;
-        }
-        self.shared_state.metrics.split_rounds.record(
+        self.shared_state.metrics.split_rounds.record_finished(
             &self.request.model_id.0,
-            crate::daemon::state::split_rounds::SplitTail::of(
-                &last.node_id,
-                self.shared_state.identity.node_id(),
-            ),
+            SplitHead::of(&first.node_id, here),
+            SplitTail::of(&last.node_id, here),
             // The kind the plan was priced for (#469): the same scoring of
             // the same request.
             reply_kind(&self.request),
             out.completion_tokens,
             rounds.saturating_add(1),
+            SplitHead::kept_apart(),
         );
     }
 

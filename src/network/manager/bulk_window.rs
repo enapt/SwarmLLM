@@ -65,7 +65,11 @@ pub(super) fn is_bulk(msg: &SwarmMessage) -> bool {
     bulk_window_on() && is_bulk_kind(msg)
 }
 
-fn bulk_window_on() -> bool {
+/// Is #569 on: the window, and the one re-send of a lost catch-up
+/// (`resend_lost_catch_up`)? `SWARMLLM_BULK_WINDOW=0` turns both off, so its
+/// control arm is the build before #569 (a pre-release review, 2026-12-10:
+/// switched off, the re-send still ran).
+pub(super) fn bulk_window_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(

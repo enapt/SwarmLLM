@@ -159,7 +159,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 ## A split is priced for the rounds it takes (2026-10-19, #3 (d))
 
-**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms` is a round trip charged once per pass → `docs/invariants/scheduling.md` § "An unmeasured peer is charged one round trip a pass". Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (`SplitHead`, #573): a split starting on another computer is priced only through `parallax::priced_for_head`; A/B `SWARMLLM_YIELD_BY_HEAD=0`. A peer's range short of the whole model is entered where this node's held range ends, every pass (`held_here_ends`, never a whole copy; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`).
+**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms` is a round trip charged once per pass → `docs/invariants/scheduling.md` § "An unmeasured peer is charged one round trip a pass". Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (#573): priced only via `parallax::priced_for_head`, recorded only via `SplitRounds::record_finished`, one switch `SplitHead::kept_apart` (A/B `SWARMLLM_YIELD_BY_HEAD=0`). A peer's range short of the whole model is entered where this node's held range ends (`held_here_ends`; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`).
 
 → `docs/invariants/scheduling.md` § "A split is priced for the rounds it takes, not the tokens it writes"
 

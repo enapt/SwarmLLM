@@ -7614,7 +7614,8 @@ connection. A lost `ShardAnnounceCatchUp` / `CapabilityCatchUp` is sent again 3 
 kind a minute (`resend_lost_catch_up`). Prior art: HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113
 § 5.1.2: a client queues what exceeds the peer's limit), QUIC `MAX_STREAMS` (RFC 9000 § 4.6). Tests
 `bulk_window::tests` (seven; `the_drain_sends_each_dequeued_message_once_and_ends`,
-`an_expired_window_drains_on_the_next_ask`); A/B `SWARMLLM_BULK_WINDOW=0`.
+`an_expired_window_drains_on_the_next_ask`); A/B `SWARMLLM_BULK_WINDOW=0` turns off the window AND the re-send
+(`bulk_window_on`; the re-send ignored it until the .339 pre-release review).
 
 ## A computer this node has not heard from is not judged allowed — unless it is connected (2026-11-04, #403)
 

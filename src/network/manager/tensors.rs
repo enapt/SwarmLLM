@@ -1364,8 +1364,12 @@ impl NetworkManager {
     /// restart, 2026-12-10). The re-send carries what holds THEN, and goes as
     /// an ordinary direct message, so a second failure is not re-sent — and a
     /// parts list sent in pieces is sent again once per peer, however many of
-    /// its pieces failed ([`CATCH_UP_RESEND_ONCE_PER`]).
+    /// its pieces failed ([`CATCH_UP_RESEND_ONCE_PER`]). Off with the window
+    /// (`bulk_window::bulk_window_on`, `SWARMLLM_BULK_WINDOW=0`).
     pub(super) fn resend_lost_catch_up(&mut self, peer: libp2p::PeerId, label: &str) {
+        if !super::bulk_window::bulk_window_on() {
+            return;
+        }
         let (holdings, kind) = match label {
             "ShardAnnounceCatchUp" => (true, "ShardAnnounceCatchUp"),
             "CapabilityCatchUp" => (false, "CapabilityCatchUp"),

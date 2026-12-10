@@ -236,6 +236,16 @@ impl SplitHead {
             Self::Far
         }
     }
+
+    /// Are splits kept and priced apart by their head at all (#573)? The one
+    /// switch both halves read — [`SplitRounds::record_finished`] and the
+    /// planner's head passes — so its control arm is the build before it on
+    /// both. `SWARMLLM_YIELD_BY_HEAD=0` (read once): one figure per tail, every
+    /// head pooled into it, as before.
+    pub fn kept_apart() -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*OFF.get_or_init(|| std::env::var("SWARMLLM_YIELD_BY_HEAD").is_ok_and(|v| v == "0"))
+    }
 }
 
 impl SplitTail {
@@ -700,6 +710,31 @@ impl SplitRounds {
     /// counted as [`Self::record`] counts them. Kept apart from both tails of
     /// a split starting here, and from a led one; it moves no exploration —
     /// those try the tails of a split starting here.
+    /// A split driven from here has finished: kept under its head's figures
+    /// where heads are `kept_apart` ([`SplitHead::kept_apart`]), its tail's
+    /// pooled figure otherwise — the one place
+    /// `PipelineExecutor::note_split_rounds` records through, so the switch's
+    /// off arm pools every head as the build before #573 did (a pre-release
+    /// review, 2026-12-10: switched off, a split starting elsewhere was still
+    /// kept out of the pooled figure the planner then read).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_finished(
+        &self,
+        model: &str,
+        head: SplitHead,
+        tail: SplitTail,
+        kind: ReplyKind,
+        tokens: u32,
+        rounds: u32,
+        kept_apart: bool,
+    ) {
+        if kept_apart && head == SplitHead::Far {
+            self.record_far_head(model, tail, kind, tokens, rounds);
+        } else {
+            self.record(model, tail, kind, tokens, rounds);
+        }
+    }
+
     pub fn record_far_head(
         &self,
         model: &str,
@@ -955,6 +990,42 @@ mod tests {
             fresh.record_far_head("m", Far, Unsure, 300, 30);
         }
         assert_eq!(fresh.tail_to_explore("m"), Some(Far));
+    }
+
+    /// `SWARMLLM_YIELD_BY_HEAD=0` is the build before #573 on BOTH halves: a
+    /// finished split starting elsewhere is pooled into its tail's figure, as
+    /// one starting here is. A pre-release review found the off arm keeping it
+    /// apart while the planner, switched off, read only the pooled figure —
+    /// neither build.
+    #[test]
+    fn switched_off_a_split_starting_elsewhere_is_pooled_as_before() {
+        use super::SplitHead::{Far as FarHead, Here as HereHead};
+        let apart = SplitRounds::default();
+        let pooled = SplitRounds::default();
+        for _ in 0..BEFORE_TRUSTED {
+            for (r, kept_apart) in [(&apart, true), (&pooled, false)] {
+                r.record_finished("m", HereHead, Here, Unsure, 160, 60, kept_apart);
+                r.record_finished("m", FarHead, Here, Unsure, 160, 160, kept_apart);
+            }
+        }
+        let here = |r: &SplitRounds| measured(r, "m").expect("trusted");
+        assert!(
+            (here(&apart) - 160.0 / 60.0).abs() < 1e-4,
+            "{}",
+            here(&apart)
+        );
+        assert!(
+            (here(&pooled) - 320.0 / 220.0).abs() < 1e-4,
+            "{}",
+            here(&pooled)
+        );
+        assert!(apart
+            .far_head_tokens_per_round("m", Here, Unsure, YieldPrior::None)
+            .is_some());
+        assert_eq!(
+            pooled.far_head_tokens_per_round("m", Here, Unsure, YieldPrior::None),
+            None
+        );
     }
 
     /// A plain loop reads exactly one token a round, and a stream whose

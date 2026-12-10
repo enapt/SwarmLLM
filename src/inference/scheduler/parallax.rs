@@ -1679,18 +1679,10 @@ fn cut_at_what_this_node_holds() -> bool {
     !*OFF.get_or_init(|| std::env::var("SWARMLLM_CUT_AT_HELD_HERE").is_ok_and(|v| v == "0"))
 }
 
-/// Is a split starting on another computer priced from its own yield (#573)?
-/// `SWARMLLM_YIELD_BY_HEAD=0` (read once) prices it as one starting here, as
-/// before — the control arm of the A/B.
-fn yield_by_head() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !*OFF.get_or_init(|| std::env::var("SWARMLLM_YIELD_BY_HEAD").is_ok_and(|v| v == "0"))
-}
-
 /// Is a split whose first layers run on another computer priced from another
 /// yield than one starting here (#573)?
 fn heads_priced_apart(candidates: &[NodeCandidate]) -> bool {
-    yield_by_head()
+    SplitHead::kept_apart()
         && candidates.iter().any(|c| {
             c.split_tokens_per_round_far_head != c.split_tokens_per_round
                 || c.split_tokens_per_round_far_head_far_tail != c.split_tokens_per_round_far_tail
