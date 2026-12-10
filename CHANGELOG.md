@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.3.338-alpha] — 2026-12-10
+
+**A computer near its disk limit no longer fetches past it while downloads are running.** The storage reading behind
+every automatic download, every clean-up decision and the free room a computer advertises counted only what was
+already written, so a download in progress — and the parts an owner's download had queued — looked like free room. On
+a test computer, an owner's five-part download with two automatic fetches started beside it left the disk with 76 MB
+free. The reading now charges what the running downloads will still write from the moment they start, the way apt
+totals a transaction before fetching; what the settings page shows stays what is on the disk.
+`SWARMLLM_BYTES_TO_COME=0` turns it back. (`dd473d55d`, #567)
+
+**Qwen 3.5 models write ~3% faster on an x86 computer without a graphics card.** Each of their recurrent layers keeps
+a 2 MB state that every word rewrites. The new state used to be written through the processor's cache, which first
+reads each line it is about to overwrite; now each row is worked through in a small buffer and written straight to
+memory past the cache, so a word moves a third fewer bytes and the next layer's weights stay cached. Qwen3.5-4B Q4_K_M
+writes 85.4-87.0 ms a word against 87.5-90.0 on 4 threads. Replies are bit for bit the same. Macs keep the old way.
+`SWARMLLM_DELTA_STATE=cached` turns it back. (`9335aa804`)
+
+**Every k-quant model writes ~0.5% faster on a computer without a graphics card.** Before each matrix product, the
+activations are turned into 8-bit blocks; for a reply's one row at a time that ran a scalar loop on one thread — about
+1 ms of a 7B model's 108 ms word. It now runs eight values at a time on x86 (AVX2) and four on ARM (NEON, the Macs),
+and writes exactly the bytes the scalar loop wrote, so every reply is unchanged. Qwen2.5-Coder-7B Q4_K_M writes
+0.5-0.6 ms a word faster on 4 threads. `SWARMLLM_Q8K_QUANTIZE=scalar` turns it back. (`745f2454f`, #559)
+
+**Q8_0 models quantize their activations with vector instructions too.** The step before each Q8_0 matrix product
+(Q8_0 models, and the small Q8_0 models that guess ahead) runs eight values at a time on x86 and four on ARM, writing
+the same bytes as before. The step itself is ~40% quicker (0.34 → 0.19 ms of a 1.5B word); a whole word is level
+within measurement (~0.3%). `SWARMLLM_Q8_0_QUANTIZE=scalar` turns it back. (`918711037`, #559)
+
+**A reload or a settings save keeps the bootstrap peers the node was started with.** A node started with `--bootstrap`
+or `SWARMLLM_NETWORK_BOOTSTRAP_PEERS` dropped those peers from its running settings at its first reload or dashboard
+save, and a `config.toml` from before July that still says `bootstrap_peers = []` emptied the list the same way (at
+start that means "the built-in anchors"). The peers list decides which computers are never cut off for running an old
+release. Every command-line and environment setting now stays above the file across reloads and saves, as at start —
+the rule PostgreSQL and nginx follow on a reload. (`c3ce9d072`)
+
+**A settings reload reports what it changed.** Editing `config.toml` and reloading (SIGHUP or the admin reload) made
+every setting live, but the log said "no changes detected" unless one of five request-handling figures had changed — a
+hand-added `[resources] max_ram_mb` looked like it had failed. It now compares the file with the file the running
+settings were made from, so a node under WSL2 or started with a flag does not report an unchanged file as changed
+either. (`70211d770`, `9b52233bb`)
+
 ## [0.3.337-alpha] — 2026-12-10
 
 **Gemma models read prompts ~55% faster on computers without a graphics card.** A Gemma feed-forward multiplies
