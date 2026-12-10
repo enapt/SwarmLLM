@@ -898,6 +898,30 @@ reply's length. Replies (greedy, the code
 and prose prompts): the same text in both layouts. Tests: the kinds' three, here and in the ARM harness (QEMU `max`,
 green), and on CI's macos-15 runner (real Apple Silicon, `c3589c5e5`); red with a wrong fifth-bit shift planted on x86 and, under QEMU, on ARM (`n1209/q5k_faults.out`).
 
+### The activation's Q8_K quantizer is vectorised, the same bits (2026-12-10, #559 residual 5)
+
+Every k-quant product on a processor first quantizes its activation rows to Q8_K (`BlockQ8K::from_float`), the
+repacked kernels too. A decoded token's few rows did it on one thread with candle's scalar loop — 1.0 ms of a 7B token.
+`avx::quantize_row_q8k` and `neon::quantize_row_q8k` do it 8 / 4 values a step and write the portable loop's bits,
+which `BlockQ8K::from_float_unopt` keeps as the reference (A/B `SWARMLLM_Q8K_QUANTIZE=scalar`). Measured: Qwen2.5-Coder-7B
+Q4_K_M decode 0.5-0.6 ms a token faster in three ABBA pairs (~0.5%), prompt level.
+
+**What a change must keep** — each is a planted fault `the_vector_q8k_quantizer_writes_the_portable_bits` turns red:
+- **Rounding is half AWAY from zero** (`f32::round`): AVX2's `round_ps` rounds half to even, so the kernel truncates and
+  steps one away where `|v - trunc(v)| >= 0.5`; NEON's `vcvtaq_s32_f32` is already half-away (`vcvtnq` is not).
+- **The scale's sign comes from the FIRST value reaching the largest magnitude**, as the scalar's strict `amax < |x|`
+  keeps — a `-2` before a `2` and a `2` before a `-2` quantize with opposite signs.
+- **A NaN — quiet or signalling — is ignored by the maximum and written 127**, as the scalar comparison and `f32::min`
+  treat it: on AVX2 by operand order (`max_ps` / `min_ps` return their SECOND operand on any NaN); on NEON the maximum
+  is the scalar's own test (`vcgtq` + `vbslq`) — `vmaxq` propagates a NaN and `vmaxnmq` turns a SIGNALLING one into a
+  quiet NaN that wipes the lane's maximum so far (found in review; red under QEMU) — and the clamp is `vminnmq`. A NaN
+  after the largest value in the same lane is the case that catches both.
+- **Both scales a block can be written at** (127, and `SWARMLLM_Q8K_SCALE=128`'s 128) are checked by calling the
+  kernels directly against `BlockQ8K::from_float_unopt_at`; a clamp at 128 is red only there.
+- **Every value is held to [-128, 127] before the conversion**, as `as i8` saturates: a block whose largest value is
+  below ~3.7e-37 has an infinite scale, and unclamped lanes would sum different `bsums`.
+- **An all-zero block leaves `bsums` as it found them**, as candle's and llama.cpp's scalar loops do.
+
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 
 **The rule**: every rayon pool in the binary runs on `vendor/rayon-core` (1.13.0 + one patch,

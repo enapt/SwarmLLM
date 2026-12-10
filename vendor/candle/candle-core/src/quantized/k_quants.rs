@@ -273,6 +273,17 @@ pub(crate) fn q8k_scale() -> f32 {
     }
 }
 
+/// SwarmLLM patch (#559 residual 5): `SWARMLLM_Q8K_QUANTIZE=scalar` sends
+/// `BlockQ8K::from_float` back through its portable loop on AVX2 and NEON — the
+/// A/B that prices the vector quantizers inside one binary. Both write the same
+/// bits. Read once.
+#[cfg(any(target_feature = "avx2", target_feature = "neon"))]
+#[inline(always)]
+fn vector_q8k_quantize() -> bool {
+    static SCALAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*SCALAR.get_or_init(|| std::env::var("SWARMLLM_Q8K_QUANTIZE").is_ok_and(|v| v == "scalar"))
+}
+
 /// SwarmLLM patch: `SWARMLLM_QDOT_32=scalar` sends Q5_0, Q4_1 and Q5_1 — one
 /// row and several — back through the scalar loop upstream ran on x86 and ARM,
 /// the A/B that prices their AVX2 kernels (and, since 2026-11-30, their NEON
@@ -399,6 +410,66 @@ pub struct BlockQ8K {
     pub(crate) bsums: [i16; QK_K / 16],
 }
 const _: () = assert!(4 + QK_K + QK_K / 16 * 2 == std::mem::size_of::<BlockQ8K>());
+
+impl BlockQ8K {
+    /// `from_float`'s portable loop: what a target with neither AVX2 nor NEON
+    /// runs, what `SWARMLLM_Q8K_QUANTIZE=scalar` sends both back to, and the
+    /// answer their vector quantizers (`avx::quantize_row_q8k`,
+    /// `neon::quantize_row_q8k`) must give bit for bit.
+    pub fn from_float_unopt(xs: &[f32], ys: &mut [Self]) {
+        Self::from_float_unopt_at(xs, ys, q8k_scale())
+    }
+
+    /// `from_float_unopt` with a block's largest value written at `scale`: 127,
+    /// or the 128 `SWARMLLM_Q8K_SCALE=128` asks for — the argument the vector
+    /// quantizers take, so both scales can be checked against them.
+    pub fn from_float_unopt_at(xs: &[f32], ys: &mut [Self], scale: f32) {
+        let k = xs.len();
+        debug_assert!(
+            k.is_multiple_of(QK_K),
+            "quantize_row_q8k: {k} is not divisible by {QK_K}"
+        );
+        for (i, y) in ys.iter_mut().enumerate() {
+            let mut max = 0f32;
+            let mut amax = 0f32;
+            let xs = &xs[i * QK_K..(i + 1) * QK_K];
+            for &x in xs.iter() {
+                if amax < x.abs() {
+                    amax = x.abs();
+                    max = x;
+                }
+            }
+            if amax == 0f32 {
+                y.d = 0f32;
+                y.qs.fill(0)
+            } else {
+                // SwarmLLM patch (#404): llama.cpp's scale, -127/max
+                // (`quantize_row_q8_K_ref`: "We need this change for IQ2_XXS,
+                // else the AVX implementation becomes very awkward"). The IQ
+                // kernels multiply through `_mm256_sign_epi8`, which cannot
+                // negate -128, and -128/max wrote -128 for a row's largest
+                // activation: an IQ4_XS product beside a negative weight came
+                // out 30% off. Candle kept the older -128; llama.cpp's K-quant
+                // products read this quantizer too. A/B `SWARMLLM_Q8K_SCALE=128`.
+                let iscale = -scale / max;
+                for (j, q) in y.qs.iter_mut().enumerate() {
+                    // ggml uses nearest_int with bit magic here, maybe we want the same
+                    // but we would have to test and benchmark it.
+                    let v = (iscale * xs[j]).round();
+                    *q = v.min(127.) as i8
+                }
+                for j in 0..QK_K / 16 {
+                    let mut sum = 0i32;
+                    for ii in 0..16 {
+                        sum += y.qs[j * 16 + ii] as i32
+                    }
+                    y.bsums[j] = sum as i16
+                }
+                y.d = 1.0 / iscale
+            }
+        }
+    }
+}
 
 /// SwarmLLM patch: MXFP4, the OCP microscaling format gpt-oss's experts are
 /// stored in (GGML type 39, llama.cpp `block_mxfp4`): 32 four-bit E2M1 values
@@ -3147,45 +3218,15 @@ impl GgmlType for BlockQ8K {
             k.is_multiple_of(QK_K),
             "quantize_row_q8k: {k} is not divisible by {QK_K}"
         );
-        for (i, y) in ys.iter_mut().enumerate() {
-            let mut max = 0f32;
-            let mut amax = 0f32;
-            let xs = &xs[i * QK_K..(i + 1) * QK_K];
-            for &x in xs.iter() {
-                if amax < x.abs() {
-                    amax = x.abs();
-                    max = x;
-                }
-            }
-            if amax == 0f32 {
-                y.d = 0f32;
-                y.qs.fill(0)
-            } else {
-                // SwarmLLM patch (#404): llama.cpp's scale, -127/max
-                // (`quantize_row_q8_K_ref`: "We need this change for IQ2_XXS,
-                // else the AVX implementation becomes very awkward"). The IQ
-                // kernels multiply through `_mm256_sign_epi8`, which cannot
-                // negate -128, and -128/max wrote -128 for a row's largest
-                // activation: an IQ4_XS product beside a negative weight came
-                // out 30% off. Candle kept the older -128; llama.cpp's K-quant
-                // products read this quantizer too. A/B `SWARMLLM_Q8K_SCALE=128`.
-                let iscale = -q8k_scale() / max;
-                for (j, q) in y.qs.iter_mut().enumerate() {
-                    // ggml uses nearest_int with bit magic here, maybe we want the same
-                    // but we would have to test and benchmark it.
-                    let v = (iscale * xs[j]).round();
-                    *q = v.min(127.) as i8
-                }
-                for j in 0..QK_K / 16 {
-                    let mut sum = 0i32;
-                    for ii in 0..16 {
-                        sum += y.qs[j * 16 + ii] as i32
-                    }
-                    y.bsums[j] = sum as i16
-                }
-                y.d = 1.0 / iscale
-            }
+        #[cfg(target_feature = "avx2")]
+        if vector_q8k_quantize() {
+            return super::avx::quantize_row_q8k(xs, ys, q8k_scale());
         }
+        #[cfg(target_feature = "neon")]
+        if vector_q8k_quantize() {
+            return super::neon::quantize_row_q8k(xs, ys, q8k_scale());
+        }
+        Self::from_float_unopt(xs, ys)
     }
 
     fn to_float(xs: &[Self], ys: &mut [f32]) {

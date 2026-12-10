@@ -1825,3 +1825,92 @@ pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32
         hsum_float_8(acc)
     }
 }
+
+/// The sum of a vector's eight `i32` lanes.
+#[inline(always)]
+unsafe fn hsum_i32_8(x: __m256i) -> i32 {
+    let s = _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
+    let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01));
+    _mm_cvtsi128_si32(s)
+}
+
+/// SwarmLLM patch (#559 residual 5): `BlockQ8K::from_float` eight values at a
+/// time, the SAME bits as its portable loop (`from_float_unopt`) — a decoded
+/// token quantizes each matmul's one activation row on one thread
+/// (`quantize_rows` forks only from 16 rows), 1.0 ms of a 7B token scalar.
+///
+/// Each step keeps a property of the scalar loop:
+/// - the largest magnitude ignores a NaN, quiet or signalling (the accumulator
+///   is `max_ps`'s SECOND operand, which it returns when either is NaN), and its sign comes from the
+///   FIRST value reaching it, as the scalar's strict `amax < |x|` keeps;
+/// - rounding is half AWAY from zero (`f32::round`), not `round_ps`'s half to
+///   even: truncate, then step one away where `|v - trunc(v)| >= 0.5` (exact:
+///   removing a float's integer part loses no bits);
+/// - a NaN product writes 127 (`min_ps` returns its second operand, 127, as
+///   `f32::min` ignores a NaN), and a value is held to [-128, 127] before the
+///   conversion as `as i8` saturates — so an infinite scale (a block whose
+///   largest value is below ~3.7e-37) sums the same `bsums` too.
+///
+/// Prior art: llama.cpp's `quantize_row_q8_K` is its scalar reference on x86
+/// and ARM; it spreads a row's blocks over the matmul's running threads
+/// instead (`ggml-cpu.c`, `ne10_block_start`). Its AVX2 `quantize_row_q8_0` is
+/// the pack-and-permute used below.
+#[inline(always)]
+pub fn quantize_row_q8k(xs: &[f32], ys: &mut [BlockQ8K], scale: f32) {
+    unsafe {
+        let absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let sign = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+        let half = _mm256_set1_ps(0.5);
+        let one = _mm256_set1_ps(1.0);
+        let top = _mm256_set1_ps(127.0);
+        let bottom = _mm256_set1_ps(-128.0);
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for (i, y) in ys.iter_mut().enumerate() {
+            let x = xs[i * QK_K..(i + 1) * QK_K].as_ptr();
+            let mut m = _mm256_setzero_ps();
+            for c in 0..QK_K / 8 {
+                m = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x.add(8 * c)), absmask), m);
+            }
+            let mut lanes = [0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), m);
+            let amax = lanes.iter().fold(0f32, |a, &b| if a < b { b } else { a });
+            if amax == 0f32 {
+                y.d = 0f32;
+                y.qs.fill(0);
+                continue;
+            }
+            let target = _mm256_set1_ps(amax);
+            let mut max = 0f32;
+            for c in 0..QK_K / 8 {
+                let at = _mm256_and_ps(_mm256_loadu_ps(x.add(8 * c)), absmask);
+                let hit = _mm256_movemask_ps(_mm256_cmp_ps(at, target, _CMP_EQ_OQ));
+                if hit != 0 {
+                    max = *x.add(8 * c + hit.trailing_zeros() as usize);
+                    break;
+                }
+            }
+            let iscale = -scale / max;
+            let vs = _mm256_set1_ps(iscale);
+            let q = |at: usize| {
+                let v = _mm256_mul_ps(vs, _mm256_loadu_ps(x.add(at)));
+                let t = _mm256_round_ps(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+                let frac = _mm256_and_ps(_mm256_sub_ps(v, t), absmask);
+                let away = _mm256_or_ps(one, _mm256_and_ps(v, sign));
+                let step = _mm256_and_ps(_mm256_cmp_ps(frac, half, _CMP_GE_OQ), away);
+                let r = _mm256_min_ps(_mm256_add_ps(t, step), top);
+                _mm256_cvttps_epi32(_mm256_max_ps(r, bottom))
+            };
+            let out = y.qs.as_mut_ptr();
+            for g in 0..QK_K / 32 {
+                let (i0, i1, i2, i3) = (q(32 * g), q(32 * g + 8), q(32 * g + 16), q(32 * g + 24));
+                y.bsums[2 * g] = hsum_i32_8(_mm256_add_epi32(i0, i1)) as i16;
+                y.bsums[2 * g + 1] = hsum_i32_8(_mm256_add_epi32(i2, i3)) as i16;
+                let packed = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
+                let bytes = _mm256_permutevar8x32_epi32(packed, order);
+                _mm256_storeu_si256(out.add(32 * g) as *mut __m256i, bytes);
+            }
+            y.d = 1.0 / iscale;
+        }
+    }
+}

@@ -6945,13 +6945,19 @@ counter; the loader's `RepackKinds` reads `no-<token>` for every listed kind; on
 (`load_experts_one_by_one` → `QMatMul::from_qtensor`; `StackedExperts::fit` needs a card) — not yet measured. **Residual 3:** a process with a card
 keeps the file's layout for its processor-held layers (point (4) below). Measured on x86 only; the NEON kernel is
 checked for correctness under QEMU, and a Mac peer's served speed is its measurement.
-**Residual 5 (2026-12-10, measured, not built):** the activation side. Candle's Q8_K quantizer (`k_quants.rs`
-`BlockQ8K::from_float`) is scalar — a branchy first-occurrence max, then `round()` per value — and a decoded token's few
-rows run it on one thread (`quantize_rows` forks only at 16 rows): 831,488 values a 7B token, 1.0 ms of ~108 (1.21 ns a
-value, a standalone copy, best of 20). A vector quantizer is bounded by ~0.8% of a decode token and ~1% of a prompt
-(parallel there) — small, but every k-quant model on every processor. Bit-exact needs the FIRST index reaching the max
-(its sign sets the scale) and round-half-away ties (`_mm256_round_ps` rounds half to even). Prior art: a llama.cpp
-fork's AVX2 `quantize_row_q8_K` (gitlab.com/agentionai-group/llama.cpp MR 1), there against the scalar reference.
+**Residual 5 (2026-12-10) — Q8_K DONE:** the activation side. Candle's Q8_K quantizer (`BlockQ8K::from_float`) was
+scalar and a decoded token's few rows run it on one thread (`quantize_rows` forks only at 16 rows): 1.0 ms of a 7B
+token. Now `avx::quantize_row_q8k` / `neon::quantize_row_q8k`, the SAME bits as the portable loop (kept as
+`from_float_unopt`; A/B `SWARMLLM_Q8K_QUANTIZE=scalar`), the repacked kernels included (`repack.rs` quantizes through
+it). Qwen2.5-Coder-7B Q4_K_M decode 107.3-108.7 vs 107.8-109.3 ms a token, 0.5-0.6 ms better in each of three ABBA pairs
+(`~/swarmllm-gate/n1210/q8k_ab.out`, 4 threads, best of 3, live node stopped); prompt level. Bit test
+`the_vector_q8k_quantizer_writes_the_portable_bits` (both scales, quiet and signalling NaNs), red on six planted AVX2
+faults and four NEON ones under QEMU.
+Prior art: llama.cpp keeps `quantize_row_q8_K` scalar on x86 and ARM and spreads each row's blocks over the matmul's
+RUNNING threads (`ggml-cpu.c`, `ne10_block_start`). **Left:** Q8_0's quantizer (`BlockQ8_0::from_float`, Q8_0 models and
+drafters) the same way — ~0.1 ms of a 1.5B token (standalone `n1209b/q80_avx.rs`, its max already vectorised by LLVM);
+and llama.cpp's shape — quantize inside the matmul's parallel section, not before it (a separate rayon fork per ~1 µs
+row costs what it saves).
 **Where it stands, 2026-12-09 night** (`~/swarmllm-gate/n1209b/caller_ab.out`, ABBA, min of 3, 4 threads, live node
 stopped): Qwen3-30B-A3B Q2_K decodes at 40.6-41.2 ms a token at ~88 positions (ik_llama.cpp 38.6, 12-06) — the 12-09
 Q2_K/Q3_K repack closed most of the 15 %; its prompt reads 79-85 tok/s at 64 tokens, 71 at 512 (ik 61.6-63.8). Where

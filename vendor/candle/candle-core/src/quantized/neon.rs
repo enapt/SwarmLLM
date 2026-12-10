@@ -648,6 +648,64 @@ pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32
     sumf
 }
 
+/// SwarmLLM patch (#559 residual 5): `BlockQ8K::from_float` four values at a
+/// time, the SAME bits as its portable loop — the twin of `avx::quantize_row_q8k`
+/// (whose comment says what each step keeps). Here: the largest magnitude is
+/// kept by the scalar's own test, `m < |x|` (`vcgtq_f32`, false for any NaN) —
+/// `vmaxq_f32` would propagate a NaN, and `vmaxnmq_f32` turns a SIGNALLING NaN
+/// into a quiet one that wipes the lane's maximum so far; `vcvtaq_s32_f32`
+/// rounds half AWAY from zero, as `f32::round`; a NaN product (always quiet) is
+/// held to 127 by `vminnmq_f32` (as `f32::min`) and every value to [-128, 127]
+/// before the conversion, as `as i8` saturates.
+#[inline(always)]
+pub fn quantize_row_q8k(xs: &[f32], ys: &mut [BlockQ8K], scale: f32) {
+    unsafe {
+        let top = vdupq_n_f32(127.0);
+        let bottom = vdupq_n_f32(-128.0);
+        for (i, y) in ys.iter_mut().enumerate() {
+            let xs = &xs[i * QK_K..(i + 1) * QK_K];
+            let x = xs.as_ptr();
+            let mut m = vdupq_n_f32(0.0);
+            for c in 0..QK_K / 4 {
+                let a = vabsq_f32(vld1q_f32(x.add(4 * c)));
+                m = vbslq_f32(vcgtq_f32(a, m), a, m);
+            }
+            let amax = vmaxvq_f32(m);
+            if amax == 0f32 {
+                y.d = 0f32;
+                y.qs.fill(0);
+                continue;
+            }
+            let target = vdupq_n_f32(amax);
+            let mut max = 0f32;
+            for c in 0..QK_K / 4 {
+                let hit = vceqq_f32(vabsq_f32(vld1q_f32(x.add(4 * c))), target);
+                if vmaxvq_u32(hit) != 0 {
+                    if let Some(&v) = xs[4 * c..4 * c + 4].iter().find(|v| v.abs() == amax) {
+                        max = v;
+                    }
+                    break;
+                }
+            }
+            let iscale = -scale / max;
+            let vs = vdupq_n_f32(iscale);
+            let q = |at: usize| {
+                let v = vmulq_f32(vs, vld1q_f32(x.add(at)));
+                vcvtaq_s32_f32(vmaxnmq_f32(vminnmq_f32(v, top), bottom))
+            };
+            let out = y.qs.as_mut_ptr();
+            for g in 0..QK_K / 16 {
+                let (a, b, c, d) = (q(16 * g), q(16 * g + 4), q(16 * g + 8), q(16 * g + 12));
+                y.bsums[g] = vaddvq_s32(vaddq_s32(vaddq_s32(a, b), vaddq_s32(c, d))) as i16;
+                let lo = vcombine_s16(vmovn_s32(a), vmovn_s32(b));
+                let hi = vcombine_s16(vmovn_s32(c), vmovn_s32(d));
+                vst1q_s8(out.add(16 * g), vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+            }
+            y.d = 1.0 / iscale;
+        }
+    }
+}
+
 #[inline(always)]
 pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32 {
     debug_assert!(
