@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #568**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #569**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -2622,6 +2622,28 @@ Next: price a card peer by its MEASURED per-layer step where hop reports exist (
 `OwnDecodeSpeed` each node already publishes, read by the router but not by placement — #560 phase 3), the stated
 figure only where nothing is measured; re-read the table after a release carrying #493's processor fix, to see the
 two halves on one footing.
+
+#### #568 — A reply streamed from a far computer stalls behind each lost token
+
+`P3` · network / streaming · **OPEN** — 2026-12-10 · found measuring #318 / #566 · related: #318, `StreamReassembler`
+
+A hand-off's reply (a whole model run elsewhere, or a split led elsewhere) comes back one `StreamingToken` per
+request-response substream, and the requester's `StreamReassembler` emits in order, so a token that does not arrive
+holds back every one behind it until it does or `hole_wait` asks for a resend (`ResendTokens`). **Measured 2026-12-10**
+(Qwen2.5-14B led by the Mac in Italy, 378 ms minimum round trip from Thailand; `~/swarmllm-gate/n1210c/eu14b_stream3.py`):
+15-17 stalls of 0.6-1.6 s in each 160-token reply, each ending in a burst of 2-8 tokens; 1-2 resend asks a reply, each
+with 6-9 later tokens already buffered — so later substreams arrive past the missing one (a per-stream loss, not a
+connection-wide one), and most holes fill before `hole_wait` with no ask. The reply's total time is unchanged (the far
+side's ~0.2 s rounds set it), so the cost is smoothness: about a tenth of the tokens arrive 0.4-1.4 s late.
+Hypothesis, NOT yet established: path loss on QUIC, recovered by the transport's retransmission ~1.5-2 round trips after
+the send (0.6-0.8 s at this distance). Check it before building: the connection's kind (direct or relayed circuit —
+the Mac lists only circuit addresses) and quinn's `ConnectionStats` lost-packet count across one reply, against the
+stalls counted at the requester.
+Prior art: RTP redundant audio (RFC 2198) and Opus in-band FEC carry the previous frame(s) inside each packet, so a
+lone loss is repaired by the next packet rather than a retransmission. A token's text is a few bytes, so each
+`StreamingToken` could carry the last two or three tokens' text (a new `#[serde(default)]` field, gated at the SENDER
+on a feature bit, filled into holes by `StreamReassembler`, never overwriting a token it holds) — a lone loss would then
+cost one token interval (~0.2 s here), not a retransmission. Never for `reply_ids` (#318's guesses), which are not text.
 
 #### #567 — A computer's storage reading does not count the bytes still to come of downloads in flight
 
