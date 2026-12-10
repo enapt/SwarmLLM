@@ -141,20 +141,11 @@ impl NetworkManager {
         self.proven_wrong.reached(&peer_id);
         // A relay just reached releases the circuits held for it (#576); the
         // relay client already counts it connected (`FromSwarm` comes first),
-        // so they go to its handler, not to a second relay dial. It counts only
-        // a DIRECT connection (`priv_client.rs` keeps `directly_connected_peers`):
-        // OUR dial answered through another relay is, for the circuits held, a
-        // failure — that attempt is over. One the relay opened to us through
-        // another relay says nothing: our own dial's outcome is still to come
-        // (pre-release review, 2026-12-10).
-        let outcome = if !endpoint.is_relayed() {
-            Some(crate::network::relay::RelayOutcome::Connected)
-        } else if endpoint.is_dialer() {
-            Some(crate::network::relay::RelayOutcome::Failed)
-        } else {
-            None
-        };
-        if let Some(outcome) = outcome {
+        // so they go to its handler, not to a second relay dial. Which
+        // connection releases them, and as what: `RelayOutcome::of`.
+        if let Some(outcome) = crate::network::relay::RelayOutcome::of(
+            crate::network::relay::RelayEvent::Reached(endpoint),
+        ) {
             self.release_circuits_held_for(peer_id, outcome, "circuit_after_relay");
         }
         self.lost_peers.note_found(&peer_id);

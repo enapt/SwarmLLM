@@ -10822,7 +10822,12 @@ grep `^| N |`).
   `a_circuit_waits_for_its_relays_connection`, `held_circuits_are_released_when_their_relay_connects` (both red with
   the split disabled / a planted by-peer dial). A/B `SWARMLLM_CIRCUIT_AWAITS_RELAY=0`. Prior art: rust-libp2p
   discussion #5324 (the same error right after a start, Kademlia dialling the relay; unanswered upstream).
-  Pre-release review (Fable, 2026-12-10), fixed before the cut. A redial's backoff counts failed dials, and a hold
+  Third review (sonnet, 2026-12-10 22:00Z, of `a6e872895`): no defect; the two outcome decisions were inline and
+  untested, so they became one answer, `relay::RelayOutcome::of`, with a test red at each of its four answers. Its
+  other note, a relay reached ONLY through another relay, which is dialled through at once and fails, predates #576
+  and needs a direct dial of that relay (`docs/invariants/network.md` § "A circuit is dialled once its relay is
+  connected"). It was left for its
+  rarity. Pre-release review (Fable, 2026-12-10), fixed before the cut. A redial's backoff counts failed dials, and a hold
   split one dial into two, so a relay outage spent a peer's five attempts twice as fast. A hold that was the peer's
   whole dial could also be dropped with no failure at all, past the three-peer share or when the relay was reached
   only through another relay, which ended the peer's redial chain. And a relay was dialled for a peer the gate then

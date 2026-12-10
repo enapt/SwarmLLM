@@ -6223,7 +6223,13 @@ whole-dial holds' failure path (`Release::failed_alone` → `schedule_redial_ret
 silently. The relay client serves circuits over a DIRECT relay connection only (`priv_client.rs`
 `directly_connected_peers`), so the outcome is the direct one: our dial to the relay answered through ANOTHER relay is
 a failure, a relay that opened a relayed connection to us says nothing (our own dial's outcome is still to come), and a
-dial failure releases only while no direct connection exists (`has_direct_connection`). A peer this node will not
+dial failure releases only while no direct connection exists (`has_direct_connection`): one answer for both
+handlers, `relay::RelayOutcome::of` (test `a_relays_connection_or_failure_is_read_as_the_relay_client_reads_it`, red
+with each of its four answers flipped; a third review found the two decisions inline and untested). Left: a relay
+reached ONLY through another relay counts as connected (`swarm.is_connected`), so a circuit through it is dialled at
+once and the relay client's own relay dial is refused. Holding it would not help, since `relay_dial_under_way`'s
+dial is refused the same way and nothing would release it; that needs a direct dial of a relay connected only through
+a circuit. Rare: relays are the bootstrap anchors, reached directly. A peer this node will not
 dial, or one connected that the condition refuses, is dialled as given before any relay dial starts. A dial is held
 whole or not at all (`has_room` counts every relay before the first hold). **Not marked**: a circuit released BESIDE the
 peer's own dial (the first three on a connection) moves its redial count again if both fail. A second review found

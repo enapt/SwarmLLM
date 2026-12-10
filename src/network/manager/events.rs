@@ -1239,15 +1239,14 @@ impl NetworkManager {
                 // A relay whose dial failed releases the circuits held for it
                 // (#576): those that were a peer's whole dial are dialled as
                 // before, and fail as before, so each peer's failure path runs.
-                // Only with no DIRECT connection to it: the relay client uses
-                // no other, so one through another relay serves no circuit.
+                // When: `RelayOutcome::of`.
                 if let Some(relay) = peer_id {
-                    if !self.has_direct_connection(&relay) {
-                        self.release_circuits_held_for(
-                            relay,
-                            crate::network::relay::RelayOutcome::Failed,
-                            "circuit_relay_failed",
-                        );
+                    if let Some(outcome) = crate::network::relay::RelayOutcome::of(
+                        crate::network::relay::RelayEvent::DialFailed {
+                            direct_connection_remains: self.has_direct_connection(&relay),
+                        },
+                    ) {
+                        self.release_circuits_held_for(relay, outcome, "circuit_relay_failed");
                     }
                 }
                 if let Some((peer, address)) = super::dht::pair_proven_wrong(peer_id, &error) {

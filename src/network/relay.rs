@@ -420,6 +420,41 @@ pub(crate) enum RelayOutcome {
     Failed,
 }
 
+/// What happened to a relay, as the circuits held for it see it (#576).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RelayEvent<'a> {
+    /// A connection to the relay was established, either way.
+    Reached(&'a libp2p::core::ConnectedPoint),
+    /// A dial to the relay failed.
+    DialFailed { direct_connection_remains: bool },
+}
+
+impl RelayOutcome {
+    /// What `event` means for the circuits held for its relay, or `None`
+    /// where it says nothing yet — the one answer for both the connection
+    /// and the dial-failure handler. The relay client serves circuits only
+    /// over a DIRECT connection to the relay (libp2p-relay 0.21.1
+    /// `priv_client.rs` fills `directly_connected_peers` with
+    /// `!endpoint.is_relayed()`, and `ConnectedPoint::is_relayed` reads the
+    /// dialled address or the local one, so both directions of a circuit
+    /// count). So: a direct connection either way is `Connected`; OUR dial
+    /// answered through another relay is `Failed`, that attempt being over; a
+    /// connection the relay opened to us through another relay says nothing,
+    /// our own dial's outcome being still to come; and a failed dial is
+    /// `Failed` only with no direct connection left — with one, the
+    /// `Connected` release already ran (pre-release reviews, 2026-12-10).
+    pub(crate) fn of(event: RelayEvent<'_>) -> Option<Self> {
+        match event {
+            RelayEvent::Reached(endpoint) if !endpoint.is_relayed() => Some(Self::Connected),
+            RelayEvent::Reached(endpoint) if endpoint.is_dialer() => Some(Self::Failed),
+            RelayEvent::Reached(_) => None,
+            RelayEvent::DialFailed {
+                direct_connection_remains,
+            } => (!direct_connection_remains).then_some(Self::Failed),
+        }
+    }
+}
+
 /// What becomes of the circuits held for a relay once its dial has an outcome.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Release {
@@ -1137,6 +1172,63 @@ mod tests {
         );
         assert_eq!(now, vec![circuit.clone(), direct, via_connected]);
         assert!(waiting.is_empty());
+    }
+
+    /// Which connection to a relay releases the circuits held for it, and as
+    /// what (#576): a DIRECT one either way connects them; our dial answered
+    /// through another relay fails them; one the relay opened to us through
+    /// another relay waits for our own dial; a failed dial fails them only with
+    /// no direct connection left. Each arm was red with its answer flipped.
+    #[test]
+    fn a_relays_connection_or_failure_is_read_as_the_relay_client_reads_it() {
+        use libp2p::core::{ConnectedPoint, Endpoint};
+        let dialed = |address: &str| ConnectedPoint::Dialer {
+            address: address.parse().unwrap(),
+            role_override: Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+        let accepted = |local: &str| ConnectedPoint::Listener {
+            local_addr: local.parse().unwrap(),
+            send_back_addr: "/ip4/203.0.113.9/tcp/40001".parse().unwrap(),
+        };
+        let relay = PeerId::random();
+        let other_relay = PeerId::random();
+        let through_other = format!("/ip4/198.51.100.2/tcp/8810/p2p/{other_relay}/p2p-circuit");
+        let reached = |endpoint: &ConnectedPoint| RelayOutcome::of(RelayEvent::Reached(endpoint));
+
+        assert_eq!(
+            reached(&dialed("/ip4/198.51.100.1/tcp/8810")),
+            Some(RelayOutcome::Connected),
+            "our direct dial reached it"
+        );
+        assert_eq!(
+            reached(&accepted("/ip4/0.0.0.0/tcp/8810")),
+            Some(RelayOutcome::Connected),
+            "it dialled us directly"
+        );
+        assert_eq!(
+            reached(&dialed(&format!("{through_other}/p2p/{relay}"))),
+            Some(RelayOutcome::Failed),
+            "our dial was answered through another relay: no circuit runs over it"
+        );
+        assert_eq!(
+            reached(&accepted(&through_other)),
+            None,
+            "it reached us through another relay: our own dial is still to come"
+        );
+        assert_eq!(
+            RelayOutcome::of(RelayEvent::DialFailed {
+                direct_connection_remains: false
+            }),
+            Some(RelayOutcome::Failed)
+        );
+        assert_eq!(
+            RelayOutcome::of(RelayEvent::DialFailed {
+                direct_connection_remains: true
+            }),
+            None,
+            "a direct connection already released them as connected"
+        );
     }
 
     /// #576: a relay's connection releases ONE circuit per peer, for at most
