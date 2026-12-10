@@ -284,6 +284,17 @@ fn vector_q8k_quantize() -> bool {
     !*SCALAR.get_or_init(|| std::env::var("SWARMLLM_Q8K_QUANTIZE").is_ok_and(|v| v == "scalar"))
 }
 
+/// SwarmLLM patch (#559 residual 5): `SWARMLLM_Q8_0_QUANTIZE=scalar` sends
+/// `BlockQ8_0::from_float` back through its portable loop on AVX2 and NEON —
+/// the A/B that prices the vector quantizers inside one binary. Both write the
+/// same bits. Read once.
+#[cfg(any(target_feature = "avx2", target_feature = "neon"))]
+#[inline(always)]
+fn vector_q8_0_quantize() -> bool {
+    static SCALAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*SCALAR.get_or_init(|| std::env::var("SWARMLLM_Q8_0_QUANTIZE").is_ok_and(|v| v == "scalar"))
+}
+
 /// SwarmLLM patch: `SWARMLLM_QDOT_32=scalar` sends Q5_0, Q4_1 and Q5_1 — one
 /// row and several — back through the scalar loop upstream ran on x86 and ARM,
 /// the A/B that prices their AVX2 kernels (and, since 2026-11-30, their NEON
@@ -1473,6 +1484,29 @@ impl GgmlType for BlockQ5_1 {
     }
 }
 
+impl BlockQ8_0 {
+    /// `from_float`'s portable loop: what a target with neither AVX2 nor NEON
+    /// runs, what `SWARMLLM_Q8_0_QUANTIZE=scalar` sends both back to, what the
+    /// vector quantizers run for a block holding a NaN or an infinity, and the
+    /// answer they (`avx::quantize_row_q8_0`, `neon::quantize_row_q8_0`) must
+    /// give bit for bit.
+    pub fn from_float_unopt(xs: &[f32], ys: &mut [Self]) {
+        for (i, ys) in ys.iter_mut().enumerate() {
+            let mut amax = 0f32;
+            let xs = &xs[i * Self::BLCK_SIZE..(i + 1) * Self::BLCK_SIZE];
+            for &x in xs.iter() {
+                amax = amax.max(x.abs())
+            }
+            let d = amax / ((1 << 7) - 1) as f32;
+            let id = if d != 0f32 { 1. / d } else { 0. };
+            ys.d = f16::from_f32(d);
+            for (y, &x) in ys.qs.iter_mut().zip(xs.iter()) {
+                *y = f32::round(x * id) as i8
+            }
+        }
+    }
+}
+
 impl GgmlType for BlockQ8_0 {
     const DTYPE: GgmlDType = GgmlDType::Q8_0;
     const BLCK_SIZE: usize = QK8_0;
@@ -1513,19 +1547,15 @@ impl GgmlType for BlockQ8_0 {
             ys.len(),
             Self::BLCK_SIZE
         );
-        for (i, ys) in ys.iter_mut().enumerate() {
-            let mut amax = 0f32;
-            let xs = &xs[i * Self::BLCK_SIZE..(i + 1) * Self::BLCK_SIZE];
-            for &x in xs.iter() {
-                amax = amax.max(x.abs())
-            }
-            let d = amax / ((1 << 7) - 1) as f32;
-            let id = if d != 0f32 { 1. / d } else { 0. };
-            ys.d = f16::from_f32(d);
-            for (y, &x) in ys.qs.iter_mut().zip(xs.iter()) {
-                *y = f32::round(x * id) as i8
-            }
+        #[cfg(target_feature = "avx2")]
+        if vector_q8_0_quantize() {
+            return super::avx::quantize_row_q8_0(xs, ys);
         }
+        #[cfg(target_feature = "neon")]
+        if vector_q8_0_quantize() {
+            return super::neon::quantize_row_q8_0(xs, ys);
+        }
+        Self::from_float_unopt(xs, ys)
     }
 
     #[allow(unreachable_code)]

@@ -6967,10 +6967,16 @@ it). Qwen2.5-Coder-7B Q4_K_M decode 107.3-108.7 vs 107.8-109.3 ms a token, 0.5-0
 `the_vector_q8k_quantizer_writes_the_portable_bits` (both scales, quiet and signalling NaNs), red on six planted AVX2
 faults and four NEON ones under QEMU.
 Prior art: llama.cpp keeps `quantize_row_q8_K` scalar on x86 and ARM and spreads each row's blocks over the matmul's
-RUNNING threads (`ggml-cpu.c`, `ne10_block_start`). **Left:** Q8_0's quantizer (`BlockQ8_0::from_float`, Q8_0 models and
-drafters) the same way — ~0.1 ms of a 1.5B token (standalone `n1209b/q80_avx.rs`, its max already vectorised by LLVM);
-and llama.cpp's shape — quantize inside the matmul's parallel section, not before it (a separate rayon fork per ~1 µs
-row costs what it saves).
+RUNNING threads (`ggml-cpu.c`, `ne10_block_start`). **Q8_0's quantizer DONE 2026-12-10** (`BlockQ8_0::from_float`, Q8_0 models and
+drafters): `avx::quantize_row_q8_0` / `neon::quantize_row_q8_0`, the portable loop's bits (`from_float_unopt`; a block
+holding a NaN or an infinity takes it whole; A/B `SWARMLLM_Q8_0_QUANTIZE=scalar`). The quantizer alone 0.33-0.35 →
+0.19-0.20 ms of a Qwen2.5-1.5B token (standalone harness of the shipped AVX2 body, bits checked); a whole token LEVEL
+within the bench's noise (`~/swarmllm-gate/n1210c/q80_ab.out`, ABBA, 4 threads: 44.3-44.5 ms vector, 44.0-44.4
+scalar), since 0.14 ms is 0.3%. Bit test `the_vector_q8_0_quantizer_writes_the_portable_bits`, red on two planted AVX2
+faults (half-to-even rounding, no NaN mask) and two NEON ones under QEMU (`vcvtnq`, no fallback). A shuffle-reduced
+maximum measured no faster: the block's two exact divisions (`amax / 127`, `1 / d`) dominate, and the bits need both.
+**Left:** llama.cpp's shape — quantize inside the matmul's parallel section, not before it (a separate rayon fork per
+~1 µs row costs what it saves).
 **Where it stands, 2026-12-09 night** (`~/swarmllm-gate/n1209b/caller_ab.out`, ABBA, min of 3, 4 threads, live node
 stopped): Qwen3-30B-A3B Q2_K decodes at 40.6-41.2 ms a token at ~88 positions (ik_llama.cpp 38.6, 12-06) — the 12-09
 Q2_K/Q3_K repack closed most of the 15 %; its prompt reads 79-85 tok/s at 64 tokens, 71 at 512 (ik 61.6-63.8). Where

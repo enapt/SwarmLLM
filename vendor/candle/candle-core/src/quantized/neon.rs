@@ -2036,3 +2036,55 @@ mod tests {
         }
     }
 }
+
+/// SwarmLLM patch (#559 residual 5): `BlockQ8_0::from_float` four values at a
+/// time, the SAME bits as its portable loop (`from_float_unopt`) — Q8_0 models
+/// and the Q8_0 drafters quantize each matmul's activation row through it.
+///
+/// A block holding a NaN or an infinity is handed to the portable loop whole:
+/// `f32::max` is `fmaxnm` here, which turns a signalling NaN into a quiet one
+/// that restarts the scalar's running maximum, and such activations come only
+/// from a model that has failed. Every other block: the scalar's scale
+/// (`d = amax / 127`, `id = 1 / d`), and `vcvtaq_s32_f32` is `f32::round` then
+/// `as i32` in one instruction — half AWAY from zero, saturating, a NaN product
+/// (0 · ∞ where `id` overflows) written 0 — narrowed with saturation as `as i8`.
+///
+/// Prior art: llama.cpp's NEON `quantize_row_q8_0` (`ggml-cpu/arch/arm/quants.c`)
+/// — its max; it rounds with `vcvtnq_s32_f32` (half to EVEN), which candle's
+/// scalar does not.
+#[inline(always)]
+pub fn quantize_row_q8_0(xs: &[f32], ys: &mut [BlockQ8_0]) {
+    debug_assert_eq!(xs.len(), ys.len() * QK8_0);
+    unsafe {
+        let inf = vdupq_n_f32(f32::INFINITY);
+        for (i, y) in ys.iter_mut().enumerate() {
+            let block = &xs[i * QK8_0..(i + 1) * QK8_0];
+            let x = block.as_ptr();
+            let v: [float32x4_t; QK8_0 / 4] = core::array::from_fn(|c| vld1q_f32(x.add(4 * c)));
+            let mut m = vdupq_n_f32(0.0);
+            let mut finite = vdupq_n_u32(u32::MAX);
+            for &vc in &v {
+                let a = vabsq_f32(vc);
+                // Below infinity: false for an infinity and for a NaN.
+                finite = vandq_u32(finite, vcltq_f32(a, inf));
+                m = vmaxq_f32(m, a);
+            }
+            if vminvq_u32(finite) == 0 {
+                BlockQ8_0::from_float_unopt(block, std::slice::from_mut(y));
+                continue;
+            }
+            let amax = vmaxvq_f32(m);
+            let d = amax / ((1 << 7) - 1) as f32;
+            let id = if d != 0f32 { 1. / d } else { 0. };
+            y.d = half::f16::from_f32(d);
+            let vid = vdupq_n_f32(id);
+            let out = y.qs.as_mut_ptr();
+            for g in 0..QK8_0 / 8 {
+                let a = vcvtaq_s32_f32(vmulq_f32(v[2 * g], vid));
+                let b = vcvtaq_s32_f32(vmulq_f32(v[2 * g + 1], vid));
+                let h = vcombine_s16(vqmovn_s32(a), vqmovn_s32(b));
+                vst1_s8(out.add(8 * g), vqmovn_s16(h));
+            }
+        }
+    }
+}

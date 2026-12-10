@@ -2483,6 +2483,7 @@ step each head's state in place through the cache (v0.3.337's shape) instead of 
 (same bits all three).
 `SWARMLLM_Q8K_QUANTIZE=scalar` quantizes every k-quant matmul's activation rows with candle's portable loop instead of
 the AVX2 / NEON one (same bits; #559 residual 5) — the A/B for the quantizer's share of a processor token.
+`SWARMLLM_Q8_0_QUANTIZE=scalar` does the same for Q8_0 matmuls (Q8_0 models and drafters, repacked or not).
 
 **Measure a prompt in the shape a node reads it.** `test-split` reads the whole
 prompt in one forward unless given `--prompt-chunk N`, which reads it through the

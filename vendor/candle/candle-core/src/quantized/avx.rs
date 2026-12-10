@@ -1914,3 +1914,75 @@ pub fn quantize_row_q8k(xs: &[f32], ys: &mut [BlockQ8K], scale: f32) {
         }
     }
 }
+
+/// SwarmLLM patch (#559 residual 5): `BlockQ8_0::from_float` eight values at a
+/// time, the SAME bits as its portable loop (`from_float_unopt`) — Q8_0 models
+/// and the Q8_0 drafters quantize each matmul's activation row through it.
+///
+/// Each step keeps a property of the scalar loop:
+/// - a block holding a NaN or an infinity is handed to the portable loop
+///   whole, so `f32::max`'s NaN rule and an infinite largest value need no
+///   vector twin (such activations come only from a model that has failed);
+/// - the scale is the scalar's: `d = amax / 127`, `id = 1 / d` (llama.cpp's
+///   kernel takes `127 / amax`, which rounds differently);
+/// - rounding is half AWAY from zero (`f32::round`), not `round_ps`'s half to
+///   even: truncate, then step one away where `|v - trunc(v)| >= 0.5`;
+/// - a product is held to [-128, 127] and a NaN one written 0, as `as i8`
+///   saturates — a finite block whose largest value is so small that `id` is
+///   infinite still has NaN (0 · ∞) and infinite products.
+///
+/// Prior art: llama.cpp's AVX2 `quantize_row_q8_0` (`ggml-cpu/arch/x86/quants.c`)
+/// — its max and its pack-and-permute; it rounds half to EVEN, which candle's
+/// scalar does not.
+#[inline(always)]
+pub fn quantize_row_q8_0(xs: &[f32], ys: &mut [BlockQ8_0]) {
+    debug_assert_eq!(xs.len(), ys.len() * QK8_0);
+    unsafe {
+        let absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let sign = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+        let inf = _mm256_set1_ps(f32::INFINITY);
+        let half = _mm256_set1_ps(0.5);
+        let one = _mm256_set1_ps(1.0);
+        let top = _mm256_set1_ps(127.0);
+        let bottom = _mm256_set1_ps(-128.0);
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for (i, y) in ys.iter_mut().enumerate() {
+            let block = &xs[i * QK8_0..(i + 1) * QK8_0];
+            let x = block.as_ptr();
+            let v = [0, 1, 2, 3].map(|c| _mm256_loadu_ps(x.add(8 * c)));
+            let mut m = _mm256_setzero_ps();
+            let mut nonfinite = _mm256_setzero_ps();
+            for &vc in &v {
+                let a = _mm256_and_ps(vc, absmask);
+                // NOT less than infinity, or unordered: an infinity or a NaN.
+                nonfinite = _mm256_or_ps(nonfinite, _mm256_cmp_ps(a, inf, _CMP_NLT_UQ));
+                m = _mm256_max_ps(a, m);
+            }
+            if _mm256_movemask_ps(nonfinite) != 0 {
+                BlockQ8_0::from_float_unopt(block, std::slice::from_mut(y));
+                continue;
+            }
+            let mut lanes = [0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), m);
+            let amax = lanes.iter().fold(0f32, |a, &b| a.max(b));
+            let d = amax / ((1 << 7) - 1) as f32;
+            let id = if d != 0f32 { 1. / d } else { 0. };
+            y.d = f16::from_f32(d);
+            let vid = _mm256_set1_ps(id);
+            let q = |vc: __m256| {
+                let p = _mm256_mul_ps(vc, vid);
+                let t = _mm256_round_ps(p, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+                let frac = _mm256_and_ps(_mm256_sub_ps(p, t), absmask);
+                let away = _mm256_or_ps(one, _mm256_and_ps(p, sign));
+                let step = _mm256_and_ps(_mm256_cmp_ps(frac, half, _CMP_GE_OQ), away);
+                let ordered = _mm256_cmp_ps(p, p, _CMP_ORD_Q);
+                let r = _mm256_and_ps(_mm256_add_ps(t, step), ordered);
+                _mm256_cvttps_epi32(_mm256_max_ps(_mm256_min_ps(r, top), bottom))
+            };
+            let (i0, i1, i2, i3) = (q(v[0]), q(v[1]), q(v[2]), q(v[3]));
+            let packed = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
+            let bytes = _mm256_permutevar8x32_epi32(packed, order);
+            _mm256_storeu_si256(y.qs.as_mut_ptr() as *mut __m256i, bytes);
+        }
+    }
+}

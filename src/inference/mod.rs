@@ -2423,6 +2423,114 @@ mod iq4_tests {
         }
     }
 
+    /// **The vector Q8_0 quantizers write the portable loop's bits** (#559
+    /// residual 5). `from_float` takes `avx::quantize_row_q8_0` or
+    /// `neon::quantize_row_q8_0` where the build has AVX2 or NEON, and every
+    /// Q8_0 matmul's activation passes through it (Q8_0 models and drafters).
+    /// The blocks aim at what the vector code must keep: ties rounded half AWAY
+    /// from zero (llama.cpp's kernels round half to even), a NaN or an infinity
+    /// in any lane (the block goes to the portable loop), a quiet or
+    /// signalling NaN after the largest value, -0, a block of zeros, a scale
+    /// whose inverse overflows (0 · ∞ products) — over stale bytes, called both
+    /// through `from_float` and directly.
+    #[test]
+    fn the_vector_q8_0_quantizer_writes_the_portable_bits() {
+        const QK: usize = 32;
+        let mut rng = XorShift(0x2545_f491);
+        let uniform = |rng: &mut XorShift, n: usize, span: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| ((rng.next() >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * span)
+                .collect()
+        };
+        let mut rows: Vec<(String, Vec<f32>)> = Vec::new();
+        for r in 0..200 {
+            rows.push((format!("plain {r}"), uniform(&mut rng, QK * 8, 4.0)));
+        }
+        for (blocks, span) in [(1, 1e-3f32), (5, 300.0), (64, 2.0)] {
+            rows.push((
+                format!("{blocks} blocks x{span}"),
+                uniform(&mut rng, QK * blocks, span),
+            ));
+        }
+        // amax 63.5 makes d exactly 0.5 and id 2, so every odd quarter lands on n + 0.5.
+        let mut ties = 0;
+        for sign in [1.0f32, -1.0] {
+            let mut row: Vec<f32> = (0..QK * 4)
+                .map(|j| sign * ((j % QK) as f32 - 16.0) * 0.25)
+                .collect();
+            for b in 0..4 {
+                row[b * QK + QK - 1] = sign * 63.5;
+            }
+            ties += row
+                .iter()
+                .filter(|&&x| ((x * 2.0) % 1.0).abs() == 0.5)
+                .count();
+            rows.push((format!("ties {sign}"), row));
+        }
+        assert!(ties > 100, "the tie rows hold {ties} exact halves");
+        rows.push(("zeros".into(), vec![0.0; QK * 2]));
+        let mut minus = uniform(&mut rng, QK * 2, 4.0);
+        minus[3] = -0.0;
+        minus[40] = -0.0;
+        rows.push(("-0".into(), minus));
+        // A NaN or an infinity at each of a block's 32 places: every lane of
+        // every vector, eight wide (AVX2) and four (NEON).
+        for at in 0..QK {
+            for (name, bad) in [
+                ("NaN", f32::NAN),
+                ("infinity", f32::INFINITY),
+                ("-infinity", f32::NEG_INFINITY),
+            ] {
+                let mut row = uniform(&mut rng, QK * 3, 4.0);
+                row[QK + at] = bad;
+                rows.push((format!("{name} at {at}"), row));
+            }
+        }
+        // A NaN after the largest value — quiet and signalling.
+        for bits in [0x7fc0_0000u32, 0x7f80_0001, 0xffa0_0000] {
+            let mut row = uniform(&mut rng, QK * 2, 1.0);
+            row[QK + 2] = 9.0;
+            row[QK + 20] = f32::from_bits(bits);
+            rows.push((format!("NaN {bits:#x} after the largest"), row));
+        }
+        // amax / 127 is subnormal and 1 / d overflows: products are ±∞, and 0 · ∞ is NaN.
+        let mut tiny = uniform(&mut rng, QK * 2, 2e-38);
+        tiny[5] = 0.0;
+        tiny[QK + 9] = -0.0;
+        rows.push(("tiny".into(), tiny));
+        // Largest values whose products land just past 127 (127.0000x rounds to 127).
+        let mut edge = uniform(&mut rng, QK * 4, 1.0);
+        for b in 0..4 {
+            edge[b * QK] = [0.7f32, 1.3, 3.0e5, 1.0e-20][b];
+        }
+        rows.push(("edge scales".into(), edge));
+
+        for (case, row) in &rows {
+            let n = row.len() / QK;
+            let stale: Vec<u8> = (0..n * std::mem::size_of::<BlockQ8_0>())
+                .map(|_| rng.q8())
+                .collect();
+            let mut vector = blocks::<BlockQ8_0>(&stale);
+            let mut portable = blocks::<BlockQ8_0>(&stale);
+            BlockQ8_0::from_float(row, &mut vector);
+            BlockQ8_0::from_float_unopt(row, &mut portable);
+            assert_eq!(bytes_of(&vector), bytes_of(&portable), "{case}");
+            #[cfg(any(target_feature = "avx2", target_feature = "neon"))]
+            {
+                let mut vector = blocks::<BlockQ8_0>(&stale);
+                #[cfg(target_feature = "avx2")]
+                candle_core::quantized::avx::quantize_row_q8_0(row, &mut vector);
+                #[cfg(all(target_feature = "neon", not(target_feature = "avx2")))]
+                candle_core::quantized::neon::quantize_row_q8_0(row, &mut vector);
+                assert_eq!(
+                    bytes_of(&vector),
+                    bytes_of(&portable),
+                    "{case}, called directly"
+                );
+            }
+        }
+    }
+
     /// A GGUF names IQ4_NL by type 20 and IQ4_XS by 23, and a weight stored in
     /// either multiplies on the processor as its dequantized values do.
     #[test]

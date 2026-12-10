@@ -922,6 +922,26 @@ Q4_K_M decode 0.5-0.6 ms a token faster in three ABBA pairs (~0.5%), prompt leve
   below ~3.7e-37 has an infinite scale, and unclamped lanes would sum different `bsums`.
 - **An all-zero block leaves `bsums` as it found them**, as candle's and llama.cpp's scalar loops do.
 
+### The activation's Q8_0 quantizer is vectorised, the same bits (2026-12-10, #559 residual 5)
+
+A Q8_0 product (a Q8_0 model, a Q8_0 drafter; the repacked `Q8_0_R4` kernel too, through `Act::from_float`) first
+quantizes its activation rows to Q8_0 (`BlockQ8_0::from_float`). `avx::quantize_row_q8_0` and
+`neon::quantize_row_q8_0` do it 8 / 4 values a step and write the portable loop's bits, kept as
+`BlockQ8_0::from_float_unopt` (A/B `SWARMLLM_Q8_0_QUANTIZE=scalar`). Measured: the quantizer 0.33-0.35 → 0.19-0.20 ms of a
+Qwen2.5-1.5B token; a whole token level within noise (0.3%).
+
+**What a change must keep** — each a planted fault `the_vector_q8_0_quantizer_writes_the_portable_bits` turns red:
+- **Rounding is half AWAY from zero with the scalar's scale** (`d = amax / 127`, `id = 1 / d`). llama.cpp's kernels
+  round half to EVEN with `127 / amax` (§ above on GLM-4-9B: the two quantizations differ as much as the summation
+  order does). AVX2 truncates and steps away; NEON's `vcvtaq_s32_f32` is half-away (`vcvtnq` was red).
+- **A block holding a NaN or an infinity goes to the portable loop whole.** On ARM `f32::max` is `fmaxnm`, which
+  quiets a signalling NaN and restarts the scalar's running maximum, a sequential rule no four-lane maximum repeats;
+  dropping the fallback was red under QEMU on the first NaN row.
+- **A NaN product is written 0 and every product held to [-128, 127]**, as `as i8` saturates: a finite block whose
+  largest value is ~1e-38 has `id = ∞`, so its products are ±∞ and 0 · ∞. AVX2 masks unordered lanes to zero before
+  `cvttps` (which writes `i32::MIN` for a NaN; red without it); NEON's `vcvtaq` writes 0 and saturates, narrowed by
+  `vqmovn`.
+
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 
 **The rule**: every rayon pool in the binary runs on `vendor/rayon-core` (1.13.0 + one patch,
