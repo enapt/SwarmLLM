@@ -2671,6 +2671,15 @@ manifest's part size, less the `.tmp` already on disk) + an owner job's parts no
 reading taken with a claimed part of N bytes and an empty `.tmp` leaves N less room; one with the `.tmp` at N/2 leaves
 N/2 less. Check prune: in-flight bytes become pressure — a pass must not shed a model to make room for a part already
 coming that fits.
+**Design settled 2026-12-10 (build after v0.3.338).** `StorageReading` gains `coming_bytes`, kept apart from
+`held_bytes` (on disk): `budget()` / `pressure()` read `held + coming` held and `free - coming` free — exactly
+`with_added(coming)`, which also adds to `coming_bytes`, so the free-disk budget itself does not move, only the share
+of it taken. Readers: prune's `disk_pressure`, the pass's `remaining_budget` and the advertised `StorageRoom` take the
+sum; the settings bar's "used" (`storage_budget_now`) keeps on-disk bytes. The owner's job lists its parts up front in
+a `models.parts_promised` map (size per `ShardId`), each removed when claimed-and-landed or failed, all by a guard when
+the job ends (a cancelled or failed job promises nothing). Prune reads it as 0.8 / 0.95 pressure always did: a spare
+copy above target goes when the room is spoken for, not only once it is filled — the same copies it sheds after the
+parts land, earlier; owner-chosen copies stay out of reach as now.
 
 #### #166 — A verify round that carries several guessed tokens never teaches routing what the peer costs
 `P3` · routing · **PARTIAL** — 2026-08-30 · history: archive § "Routing never learns a peer is slow on the speculative path"
