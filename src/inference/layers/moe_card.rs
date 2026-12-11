@@ -69,14 +69,16 @@ impl ExpertWeights<'_> {
 /// `sorted_token_ids` (the (token, pick) pairs sorted by expert, `expert_ids`
 /// beside them) through its expert: [m · topk, n] f32, each row scaled by its
 /// pick's weight in `topk_weights` when given. `prompt` sends it to the
-/// tensor-core kernel, its input in f16.
+/// tensor-core kernel, its input in f16, which needs the pairs sorted; the
+/// one-row kernel takes `None` — pair r is row r, `expert_ids` the picks in
+/// their own order.
 #[cfg(feature = "candle-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_gemm_gguf(
     input: &Tensor,
     weights: ExpertWeights<'_>,
     topk_weights: &Option<Tensor>,
-    sorted_token_ids: &Tensor,
+    sorted_token_ids: Option<&Tensor>,
     experts_ids: &Tensor,
     topk: usize,
     prompt: bool,
@@ -131,10 +133,16 @@ pub(crate) fn moe_gemm_gguf(
         },
         None => std::ptr::null(),
     };
-    let (sorted_token_ids, _) = sorted_token_ids.storage_and_layout();
-    let sorted_token_ids = match &*sorted_token_ids {
-        Storage::Cuda(c) => c.as_cuda_slice::<u32>()?,
-        _ => candle_core::bail!("sorted_token_ids must be a cuda tensor"),
+    if prompt && sorted_token_ids.is_none() {
+        candle_core::bail!("moe_gemm_gguf reads a prompt's pairs sorted by expert");
+    }
+    let sorted_token_ids = sorted_token_ids.map(|t| t.storage_and_layout());
+    let sorted_token_ids = match &sorted_token_ids {
+        Some((storage, _)) => match &**storage {
+            Storage::Cuda(c) => Some(c.as_cuda_slice::<u32>()?),
+            _ => candle_core::bail!("sorted_token_ids must be a cuda tensor"),
+        },
+        None => None,
     };
     let (experts_ids, _) = experts_ids.storage_and_layout();
     let experts_ids = match &*experts_ids {
@@ -146,7 +154,11 @@ pub(crate) fn moe_gemm_gguf(
     // as candle-nn allocates it.
     let output = unsafe { dev.alloc::<f32>(size_m * size_n) }?;
     let stream = dev.cuda_stream().cu_stream() as i64;
-    let token_ids_ptr = sorted_token_ids.device_ptr(sorted_token_ids.stream()).0 as *const i32;
+    // Null: pair r is row r (`moe_gguf.cu`), the picks in their own order.
+    let token_ids_ptr = match sorted_token_ids {
+        Some(t) => t.device_ptr(t.stream()).0 as *const i32,
+        None => std::ptr::null(),
+    };
     let expert_ids_ptr = experts_ids.device_ptr(experts_ids.stream()).0 as *const i32;
     let output_ptr = output.device_ptr(output.stream()).0 as *mut c_void;
     unsafe {
@@ -215,10 +227,150 @@ pub(crate) fn moe_gemm_gguf(
     _input: &Tensor,
     _weights: ExpertWeights<'_>,
     _topk_weights: &Option<Tensor>,
-    _sorted_token_ids: &Tensor,
+    _sorted_token_ids: Option<&Tensor>,
     _experts_ids: &Tensor,
     _topk: usize,
     _prompt: bool,
 ) -> Result<Tensor> {
     candle_core::bail!("moe_gemm_gguf runs on a card only")
+}
+
+/// Whether a card layer picks its experts and sums its picks with the vendored
+/// `moe_route.cu` kernels ([`top_k_ids`], [`sum_over_picks`]) — or with
+/// candle's whole-row sort and its one-block-per-output sum, as before:
+/// `SWARMLLM_MOE_ROUTE_KERNELS=0`. Prior art: llama.cpp picks a layer's
+/// experts in one warp a row (`ggml-cuda/topk-moe.cu`) rather than sorting.
+pub(crate) fn route_kernels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_MOE_ROUTE_KERNELS").as_deref() != Ok("0"))
+}
+
+/// The most experts a row [`top_k_ids`] picks from (32 lanes × 16).
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))]
+const TOP_K_MOST_EXPERTS: usize = 512;
+
+/// The most picks [`sum_over_picks`] adds.
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))]
+const SUM_MOST_PICKS: usize = 16;
+
+/// Each row's `k` highest `scores` (f32, last dimension the experts) as u32
+/// indices, highest first — `arg_sort_last_dim(false)` then the first `k`,
+/// without sorting the row: one warp a row (vendored `moe_route.cu`). Equal
+/// scores go to the lower index, NaN ranks as -inf. `None` where the kernel
+/// does not take it — off a card, a row over [`TOP_K_MOST_EXPERTS`], or with
+/// [`route_kernels`] off — and the caller sorts.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn top_k_ids(scores: &Tensor, k: usize) -> Result<Option<Tensor>> {
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    use candle_core::cuda_backend::kernels::ffi;
+    use candle_core::op::BackpropOp;
+    use candle_core::{DType, Storage, D};
+    if !route_kernels() || !scores.device().is_cuda() || scores.dtype() != DType::F32 {
+        return Ok(None);
+    }
+    let n = scores.dim(D::Minus1)?;
+    if n == 0 || n > TOP_K_MOST_EXPERTS || k == 0 || k > n || !scores.is_contiguous() {
+        return Ok(None);
+    }
+    let rows = scores.elem_count() / n;
+    let dev = scores.device().as_cuda_device()?;
+    // Every one of the `rows * k` ids is written — no zero-fill.
+    let ids = unsafe { dev.alloc::<u32>(rows * k) }?;
+    {
+        let (storage, layout) = scores.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            return Ok(None);
+        };
+        let s = c.as_cuda_slice::<f32>()?;
+        let at = s.device_ptr(s.stream()).0 + (layout.start_offset() * 4) as u64;
+        let ids_at = ids.device_ptr(ids.stream()).0;
+        let stream = dev.cuda_stream().cu_stream() as i64;
+        // SAFETY: `scores` is `rows * n` contiguous f32 from `at`, alive for
+        // the call; `ids` holds `rows * k`; both on the device's one stream.
+        unsafe {
+            ffi::moe_topk_rows(
+                at as *const f32,
+                ids_at as *mut u32,
+                rows as i32,
+                n as i32,
+                k as i32,
+                stream,
+            );
+        }
+    }
+    let mut dims = scores.dims().to_vec();
+    if let Some(last) = dims.last_mut() {
+        *last = k;
+    }
+    let ids = candle_core::CudaStorage::wrap_cuda_slice(ids, dev.clone());
+    Ok(Some(Tensor::from_storage(
+        Storage::Cuda(ids),
+        dims,
+        BackpropOp::none(),
+        false,
+    )))
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) fn top_k_ids(_scores: &Tensor, _k: usize) -> Result<Option<Tensor>> {
+    Ok(None)
+}
+
+/// `x` (f32 `[tokens * k, hidden]`, token `t`'s pick `j` at row `t * k + j`)
+/// summed over each token's picks into `[tokens, hidden]` — the same bits as
+/// `x.reshape((tokens, k, hidden)).sum(1)`: the vendored `moe_route.cu` adds
+/// them in candle's `fast_sum` order, one thread an output where candle took a
+/// block (8 rows of 8 picks: 34 → 4.6 µs on an RTX 3070 Laptop, 2026-12-11).
+/// `None` where it does not take it (off a card, more than
+/// [`SUM_MOST_PICKS`] picks, [`route_kernels`] off) — the caller sums.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn sum_over_picks(x: &Tensor, tokens: usize, k: usize) -> Result<Option<Tensor>> {
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    use candle_core::cuda_backend::kernels::ffi;
+    use candle_core::op::BackpropOp;
+    use candle_core::{DType, Storage};
+    if !route_kernels() || !x.device().is_cuda() || x.dtype() != DType::F32 {
+        return Ok(None);
+    }
+    let (rows, hidden) = x.dims2()?;
+    if k == 0 || k > SUM_MOST_PICKS || rows != tokens * k || !x.is_contiguous() {
+        return Ok(None);
+    }
+    let dev = x.device().as_cuda_device()?;
+    // Every output is written — no zero-fill.
+    let out = unsafe { dev.alloc::<f32>(tokens * hidden) }?;
+    {
+        let (storage, layout) = x.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            return Ok(None);
+        };
+        let s = c.as_cuda_slice::<f32>()?;
+        let at = s.device_ptr(s.stream()).0 + (layout.start_offset() * 4) as u64;
+        let out_at = out.device_ptr(out.stream()).0;
+        let stream = dev.cuda_stream().cu_stream() as i64;
+        // SAFETY: `x` is `tokens * k * hidden` contiguous f32 from `at`, alive
+        // for the call; `out` holds `tokens * hidden`; one stream.
+        unsafe {
+            ffi::moe_sum_picks(
+                at as *const f32,
+                out_at as *mut f32,
+                tokens as i32,
+                k as i32,
+                hidden as i32,
+                stream,
+            );
+        }
+    }
+    let out = candle_core::CudaStorage::wrap_cuda_slice(out, dev.clone());
+    Ok(Some(Tensor::from_storage(
+        Storage::Cuda(out),
+        (tokens, hidden),
+        BackpropOp::none(),
+        false,
+    )))
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) fn sum_over_picks(_x: &Tensor, _tokens: usize, _k: usize) -> Result<Option<Tensor>> {
+    Ok(None)
 }

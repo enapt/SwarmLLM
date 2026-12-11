@@ -1042,6 +1042,91 @@ fn routing_on_the_device_agrees_with_routing_on_the_host() {
     }
 }
 
+/// On a card the pick is one warp a row (`moe_card::top_k_ids`, vendored
+/// `moe_route.cu`): the experts `topk_host` picks, in its order — equal scores
+/// to the lower index, as its stable sort leaves them — for rows of 32 to 512
+/// experts, ties included. A row wider than the kernel takes, or one asked for
+/// no pick, is left to candle's sort.
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn a_cards_pick_is_the_processors_pick() {
+    use crate::inference::layers::{moe_card, topk_host};
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let card = crate::inference::split::loader::load_device(false);
+    if !card.is_cuda() {
+        return;
+    }
+    let routing = MoeRoutingConfig {
+        gating_func: MoeGatingFunc::Softmax,
+        renormalize_weights: true,
+        weight_before_ffn: false,
+        weights_scale: 1.0,
+    };
+    for (n_experts, k) in [(32usize, 4usize), (128, 8), (256, 8), (512, 16), (64, 1)] {
+        let tokens = 9;
+        // Quarter steps: many equal scores in every row.
+        let rows: Vec<Vec<f32>> = (0..tokens)
+            .map(|t| {
+                (0..n_experts)
+                    .map(|e| (((e * 37 + t * 11) % 29) as f32 - 14.0) * 0.25)
+                    .collect()
+            })
+            .collect();
+        let flat: Vec<f32> = rows.concat();
+        let scores = Tensor::from_vec(flat, (tokens, n_experts), &card).unwrap();
+        let ids = moe_card::top_k_ids(&scores, k)
+            .unwrap()
+            .expect("a card row of at most 512 experts is picked by the kernel");
+        let ids: Vec<Vec<u32>> = ids.to_vec2().unwrap();
+        for (t, row) in rows.iter().enumerate() {
+            let (want, _) = topk_host(row, k, routing, None);
+            let got: Vec<usize> = ids[t].iter().map(|&i| i as usize).collect();
+            assert_eq!(got, want, "{n_experts} experts, k={k}, token {t}");
+        }
+    }
+    let wide = Tensor::zeros((2, 513), DType::F32, &card).unwrap();
+    assert!(moe_card::top_k_ids(&wide, 8).unwrap().is_none());
+    let row = Tensor::zeros((2, 64), DType::F32, &card).unwrap();
+    assert!(moe_card::top_k_ids(&row, 0).unwrap().is_none());
+}
+
+/// On a card a token's picks are added one thread an output
+/// (`moe_card::sum_over_picks`), in the order candle's `fast_sum` adds them:
+/// the same bits as `reshape((tokens, k, hidden)).sum(1)`, for every k a
+/// family routes to (1 to 16) and a step of one token or eight.
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn a_cards_sum_over_the_picks_is_candles_sum_bit_for_bit() {
+    use crate::inference::layers::moe_card;
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let card = crate::inference::split::loader::load_device(false);
+    if !card.is_cuda() {
+        return;
+    }
+    let hidden = 777;
+    for tokens in [1usize, 8] {
+        for k in [1usize, 2, 3, 4, 6, 8, 10, 16] {
+            let x = Tensor::randn(0f32, 3.0, (tokens * k, hidden), &card).unwrap();
+            let ours = moe_card::sum_over_picks(&x, tokens, k)
+                .unwrap()
+                .expect("a card's picks are summed by the kernel");
+            let candles = x.reshape((tokens, k, hidden)).unwrap().sum(1).unwrap();
+            let bits = |t: &Tensor| -> Vec<u32> {
+                t.flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect()
+            };
+            assert_eq!(bits(&ours), bits(&candles), "{tokens} tokens, k={k}");
+        }
+    }
+    let many = Tensor::zeros((17, 8), DType::F32, &card).unwrap();
+    assert!(moe_card::sum_over_picks(&many, 1, 17).unwrap().is_none());
+}
+
 /// A selection bias (DeepSeek-V3's and GLM-4.5's `exp_probs_b`) decides which
 /// experts run and never how much each counts — llama.cpp `build_moe_ffn`
 /// ("leave probs unbiased as it's later used to get expert weights"). Expert 0

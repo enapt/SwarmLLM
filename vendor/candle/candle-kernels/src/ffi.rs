@@ -40,7 +40,8 @@ extern "C" {
     // SwarmLLM patch (#366 (5)): `moe_gemm_gguf` reading expert `e` at
     // `expert_where[e]` (device-readable addresses, an expert bank's `where`
     // row), or — null — at `weights + e * stride`. `moe_gemm_gguf` keeps
-    // candle-nn's signature.
+    // candle-nn's signature. A null `sorted_token_ids` reads pair `m` as
+    // row `m` (pairs in pick order, unsorted).
     pub fn moe_gemm_gguf_where(
         input: *const f32,      // input [size_m, size_k]
         weights: *const c_void, // weights [num_experts, size_n, size_k]
@@ -74,6 +75,12 @@ extern "C" {
         gguf_dtype: i32,  //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, and (SwarmLLM patch) Q4_0: 15, Q4_1: 16, Q5_0: 17, Q5_1: 18  (for weights)
         stream: i64,
     );
+
+    // SwarmLLM patch: a card layer's routing helpers (`src/moe/moe_route.cu`):
+    // each row's k highest scores' indices, highest first (n <= 512), and the
+    // sum over a token's k picks as candle's `fast_sum` adds them (k <= 16).
+    pub fn moe_topk_rows(scores: *const f32, ids: *mut u32, rows: i32, n: i32, k: i32, stream: i64);
+    pub fn moe_sum_picks(x: *const f32, out: *mut f32, tokens: i32, k: i32, hidden: i32, stream: i64);
 
     // SwarmLLM patch (FUTURE_WORK #366 (5)): one layer's step through its
     // expert bank — the decide and the fill of `src/moe/moe_bank.cu`, which

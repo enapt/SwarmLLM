@@ -41,6 +41,8 @@ fn main() -> Result<()> {
             "src/moe/moe_wmma_gguf.cu",
             // SwarmLLM patch (#366 (5)): the expert bank's two kernels.
             "src/moe/moe_bank.cu",
+            // SwarmLLM patch: a card layer's pick and its sum over the picks.
+            "src/moe/moe_route.cu",
         ])
         .watch(&headers)
         .arg("--expt-relaxed-constexpr")

@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include <cassert>
 constexpr int MATRIX_ROW_PADDING = 512;
@@ -52,8 +54,78 @@ namespace vllm_rs {
  * @param size_k              Input feature dimension (K dimension)
  * @param k_padded            Padded K dimension for GGUF stride
 */
+// SwarmLLM patch: each lane reads its blocks of the weight row straight from
+// memory, as llama.cpp's `mul_mat_vec_q` does for its MoE path (`mmvq.cu`,
+// MUL_MAT_ID) — the row is read once, so staging it in shared memory
+// (`moe_gemm_gguf_kernel_staged`) only serialised the read on the few lanes
+// that copied it. Each lane sums the same blocks in the same order, so the
+// products are bit-identical. Measured on an RTX 3070 Laptop, 8 pairs
+// (one token's top-8): Qwen3-30B-A3B's 768-wide down rows 96 -> 50 us (Q3_K)
+// and 130 -> 37 us (Q6_K), Qwen3.6-35B-A3B's 512-wide down rows (Q6_K)
+// 126 -> 27 us, gate/up 32 -> 23 us (Q2_K) and 40-61 -> 14-25 us (Q4_K),
+// gpt-oss's MXFP4 92 -> 54 us (`scratchpad` microbench, 2026-12-11).
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
 __global__ void moe_gemm_gguf_kernel(
+    const void * __restrict__ all_weights,       // [num_experts, N, K] (quantized)
+    const unsigned long long * __restrict__ expert_where, // SwarmLLM patch (#366 (5)): [num_experts] addresses, or null
+    const void * __restrict__ all_inputs,        // [M_total, K] (quantized, M_total is total tokens)
+    const int32_t* __restrict__ sorted_token_ids,// [M] (M = num tokens processed)
+    const int32_t* __restrict__ expert_ids,      // [M]
+    const float* __restrict__ topk_weights,      // [M]
+    float * __restrict__ all_outputs,            // [M_total, N] (float)
+    int num_experts,
+    int topk,
+    int size_m, int size_n, int size_k, // M, N, K are the logical dims
+    int k_padded // Padded K-dim for GGUF stride
+) {
+    const int laneId = threadIdx.x;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y; // output row (n)
+    const int m_idx = blockIdx.y;                          // pair (token, expert)
+    if (row >= size_n || m_idx >= size_m) {
+        return;
+    }
+    const size_t weight_expert_stride_bytes = (size_t)(size_n * size_k) / qk * sizeof(block_q_t);
+    const size_t input_task_stride_bytes    = (size_t)k_padded / QK8_1 * sizeof(block_q8_1);
+    const size_t output_task_stride_elems   = (size_t)size_n;
+    // SwarmLLM patch: a null `sorted_token_ids` is pair m's own row — a decode
+    // step hands its picks unsorted, as each pair is read on its own here.
+    const int token_id = sorted_token_ids ? sorted_token_ids[m_idx] : m_idx;
+    const int expert = expert_ids[m_idx];
+    if (expert < 0 || expert >= num_experts) return;
+    const float scale = (topk_weights) ? topk_weights[token_id] : 1.0f;
+    // SwarmLLM patch (#366 (5)): an expert kept in system memory is read
+    // where the layer's bank says — a slot on the card, or its place in mapped
+    // host memory (`moe_bank.cu`).
+    const block_q_t * __restrict__ w_expert = expert_where
+        ? (const block_q_t *)expert_where[expert]
+        : (const block_q_t *)((const char *)all_weights + (size_t)expert * weight_expert_stride_bytes);
+    const int input_index = topk_weights ? token_id : (token_id / topk);
+    const block_q8_1 * __restrict__ y_ptr =
+        (const block_q8_1 *)((const char *)all_inputs + (size_t)input_index * input_task_stride_bytes);
+    const int blocks_per_row_x = size_k / qk;
+    const int blocks_per_iter  = vdr * WARP_SIZE / qi; // one warp per row
+    const block_q_t * __restrict__ w_row = w_expert + (size_t)row * blocks_per_row_x;
+    float acc = 0.0f;
+    for (int kbx = laneId / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (laneId % (qi / vdr));
+        acc += vec_dot_q_cuda(&w_row[kbx], &y_ptr[kby], kqs);
+    }
+    float v = warp_reduce_sum(acc) * scale;
+    if (laneId == 0) {
+        float * __restrict__ out_ptr =
+            all_outputs + ((size_t)token_id) * output_task_stride_elems;
+        out_ptr[row] = v;
+    }
+}
+
+// The kernel as attention.rs wrote it, kept behind `SWARMLLM_MOE_ROW_READ=staged`
+// for the A/B: each warp first copies its row into shared memory — done by
+// only `size_k / qk` lanes (3 of 32 for Qwen3-30B-A3B's 768-wide down rows),
+// each copying a whole block struct, then a barrier — though nothing else
+// reads the row.
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__global__ void moe_gemm_gguf_kernel_staged(
     const void * __restrict__ all_weights,       // [num_experts, N, K] (quantized)
     const unsigned long long * __restrict__ expert_where, // SwarmLLM patch (#366 (5)): [num_experts] addresses, or null
     const void * __restrict__ all_inputs,        // [M_total, K] (quantized, M_total is total tokens)
@@ -83,7 +155,7 @@ __global__ void moe_gemm_gguf_kernel(
     const size_t input_task_stride_bytes    = (size_t)k_padded / QK8_1 * sizeof(block_q8_1);
     const size_t output_task_stride_elems   = (size_t)size_n;
 
-    const int token_id = sorted_token_ids[m_idx]; // The *actual* row in input/output tensors
+    const int token_id = sorted_token_ids ? sorted_token_ids[m_idx] : m_idx; // The *actual* row in input/output tensors
     const int expert = expert_ids[m_idx];
     
     // If expert is invalid, this token does not participate.
@@ -139,8 +211,9 @@ __global__ void moe_gemm_gguf_kernel(
 }
 
 #define LAUNCH_MOE_GGUF(qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
+    if (moe_rows_read_staged()) {\
     const int shared_bytes = size_k / qk * sizeof(block_q_t) * nWraps + 1024;\
-    vllm_rs::moe_gemm_gguf_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
+    vllm_rs::moe_gemm_gguf_kernel_staged<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
         <<<grid_dim, block_dim, shared_bytes, stream>>>(\
         weights, expert_where, y_q8_1,\
         sorted_token_ids, expert_ids, topk_weights,\
@@ -149,6 +222,29 @@ __global__ void moe_gemm_gguf_kernel(
         size_m, size_n, size_k,\
         kx_padded\
     );\
+    } else {\
+    vllm_rs::moe_gemm_gguf_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
+        <<<grid_dim, block_dim, 0, stream>>>(\
+        weights, expert_where, y_q8_1,\
+        sorted_token_ids, expert_ids, topk_weights,\
+        outputs,\
+        num_experts, topk,\
+        size_m, size_n, size_k,\
+        kx_padded\
+    );\
+    }\
+
+// SwarmLLM patch: `SWARMLLM_MOE_ROW_READ=staged` launches the kernel as it was
+// (each row copied to shared memory first) — the A/B for the direct read.
+// Read once (a local static's initializer runs once, thread-safe); host code,
+// so a captured step reads it as an eager one does.
+static bool moe_rows_read_staged() {
+    static const bool staged = [] {
+        const char* v = getenv("SWARMLLM_MOE_ROW_READ");
+        return v != nullptr && strcmp(v, "staged") == 0;
+    }();
+    return staged;
+}
 
 
 // SwarmLLM patch (#366 (5)): `moe_gemm_gguf` with each expert read where

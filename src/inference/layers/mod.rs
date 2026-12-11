@@ -1940,6 +1940,21 @@ pub(crate) fn own_storage(t: Tensor) -> CandleResult<Tensor> {
     }
 }
 
+/// Each row's `k` highest `scores` as indices, highest first — what a layer on
+/// the card routes by. One warp a row on a card (`moe_card::top_k_ids`, the
+/// vendored `moe_route.cu`; a row sorted whole cost a 128-expert layer ~11 µs
+/// of a decode step), candle's sort of the row elsewhere and under
+/// `SWARMLLM_MOE_ROUTE_KERNELS=0`.
+fn first_k_by_score(scores: &Tensor, k: usize) -> CandleResult<Tensor> {
+    if let Some(ids) = moe_card::top_k_ids(scores, k)? {
+        return Ok(ids);
+    }
+    scores
+        .arg_sort_last_dim(false)?
+        .narrow(candle_core::D::Minus1, 0, k)?
+        .contiguous()
+}
+
 /// Each token's `k` chosen experts and their final weights, on the device the
 /// scores are on: `(ids [tokens, k] u32, weights [tokens, k] f32)`, best
 /// first. The device form of [`topk_host`], policy for policy — the default
@@ -1966,11 +1981,7 @@ pub(crate) fn topk_on_device(
             MoeGatingFunc::Softmax => candle_nn::ops::softmax_last_dim(&scores)?,
             MoeGatingFunc::Sigmoid => candle_nn::ops::sigmoid(&scores)?,
         };
-        let ids = probs
-            .broadcast_add(bias)?
-            .arg_sort_last_dim(false)?
-            .narrow(D::Minus1, 0, k)?
-            .contiguous()?;
+        let ids = first_k_by_score(&probs.broadcast_add(bias)?, k)?;
         let w = probs.gather(&ids, D::Minus1)?;
         let w = if config.renormalize_weights {
             w.broadcast_div(&w.sum_keepdim(D::Minus1)?)?
@@ -1980,10 +1991,7 @@ pub(crate) fn topk_on_device(
         return Ok((ids, w));
     }
     // Both gates are monotonic in the raw score, so the raw order is the pick.
-    let ids = scores
-        .arg_sort_last_dim(false)?
-        .narrow(D::Minus1, 0, k)?
-        .contiguous()?;
+    let ids = first_k_by_score(&scores, k)?;
     let weights = match (config.gating_func, config.renormalize_weights) {
         (MoeGatingFunc::Softmax, true) => {
             candle_nn::ops::softmax_last_dim(&scores.gather(&ids, D::Minus1)?)?
@@ -3109,14 +3117,30 @@ impl MoeFfn {
             if let ExpertSource::Bank(bank) = source {
                 bank.place(&ids)?;
             }
-            let (expert_ids, token_ids) = ids.sort_last_dim(true)?;
-            let (expert_ids, token_ids) = (own_storage(expert_ids)?, own_storage(token_ids)?);
             let prompt = len > MOE_CARD_ONE_ROW_MAX_TOKENS && prompt_on_tensor_cores();
+            // The prompt kernel reads the pairs grouped by expert; the one-row
+            // kernel reads each pair on its own, so it takes the picks as they
+            // are — the same bits without a sort (3.7 µs a layer of a 30B-A3B
+            // step on an RTX 3070 Laptop). `SWARMLLM_MOE_ROUTE_KERNELS=0` sorts.
+            let (expert_ids, token_ids) = if prompt || !moe_card::route_kernels() {
+                let (expert_ids, token_ids) = ids.sort_last_dim(true)?;
+                (own_storage(expert_ids)?, Some(own_storage(token_ids)?))
+            } else {
+                (ids.clone(), None)
+            };
             // `topk` 1 reads input row r for pair r (`token_id / topk`): an
             // unweighted down product over the pairs' own activations.
             let gemm = |input: &Tensor, p: usize, scale: Option<Tensor>, topk: usize| {
                 let w = source.weights(p);
-                moe_card::moe_gemm_gguf(input, w, &scale, &token_ids, &expert_ids, topk, prompt)
+                moe_card::moe_gemm_gguf(
+                    input,
+                    w,
+                    &scale,
+                    token_ids.as_ref(),
+                    &expert_ids,
+                    topk,
+                    prompt,
+                )
             };
             // gpt-oss: each pair's expert's bias row, where llama.cpp's
             // `build_moe_ffn` adds it (`ggml_add_id`) — gate and up before the
@@ -3135,7 +3159,12 @@ impl MoeFfn {
                 Some(b) => with_bias(gemm(&act, 2, None, 1)?, Some(&b.down))?
                     .broadcast_mul(&weights.reshape((len * k, 1))?)?,
             };
-            parts.push(down.reshape((len, k, hidden))?.sum(1)?);
+            // Each token's picks added into its row: one thread an output on
+            // the card, the same bits as candle's sum (`moe_card::sum_over_picks`).
+            parts.push(match moe_card::sum_over_picks(&down, len, k)? {
+                Some(sum) => sum,
+                None => down.reshape((len, k, hidden))?.sum(1)?,
+            });
             start += len;
         }
         let routed = if parts.len() == 1 {

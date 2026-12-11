@@ -3253,6 +3253,67 @@ card` 39-52 → 5.4-7.9 ms unsynced, 47.5 → 13.2 ms synced. llama.cpp at the s
 tokens took 21.5-24.1 s stacked and 23.2-24.8 s per expert, ~17 s of it in the
 processor layers' experts.
 
+### The card's expert kernels read rows directly, pick in one warp and sum in candle's order (2026-12-11)
+
+**What it replaced.** The one-row kernel (`moe_gguf.cu`, vendored from
+attention.rs's `vllm_rs`: a warp per output row per (token, pick) pair) first
+copied its row of weight blocks into shared memory — with only
+`size_k / qk` lanes copying, each a whole block struct (3 of 32 lanes for a
+768-wide down row of Qwen3-30B-A3B), then a `__syncthreads` — though no other
+warp ever reads that row. The copy is pure latency: an nsys trace of a decode
+step (Qwen3-30B-A3B Q2_K, 18 layers' experts on an RTX 3070 Laptop) had it as the
+largest item of a card layer, down (q3_K) 106 µs a call, gate/up (q2_K) 29.6 µs.
+llama.cpp's `mul_mat_vec_q` (its MUL_MAT_ID path for a few rows) reads the
+blocks straight from global memory; so does this kernel now. Each lane still
+takes the same blocks in the same order and the warp sums them the same way,
+so the result is the same bits.
+
+**Measured** (microbench `moe_gemm_gguf_kernel_staged` vs the new kernel on
+random blocks, 8 pairs, min of 7 × 200 launches; RTX 3070 Laptop): 30B gate/up
+q2_K 31.8 → 23.4 µs, 30B down q3_K 96 → 50, gate/up q4_K 61 → 25, down q6_K
+130 → 36.5, a 35B-A3B shape (N 512) gate/up q4_K 40 → 14 and down q6_K
+(K 512) 126 → 27, gpt-oss MXFP4 2880² top-4 92 → 54, two tokens' q3_K down
+167 → 100 — 0 output bits differing in every case. Four warps a block is as
+good as two or eight (one is worst), so it stays four. Two or four rows a
+warp (more loads in flight, the same arithmetic per row) gained nothing —
+0.84-1.08x, inside the run-to-run spread: the q3_K down is bound by its
+unpacking, not its reads.
+
+**Around the products**, the same trace showed the layer's routing paying for
+general ops on a few hundred values: `arg_sort` of the whole score row for the
+top k (10.8 µs), candle's `fast_sum` adding the k picks with one block of 8
+threads per output (11.5 µs; 34 µs for 8 rows inside a graph), and an ascending
+sort of the pair ids that only the prompt kernel needs (3.7 µs). Now
+`moe_route.cu`'s `moe_topk_rows` takes the k highest in one warp a row (k
+rounds of a warp-wide argmax; llama.cpp's `topk-moe.cu` picks the same way) —
+the stable sort's order exactly, equal scores to the lower index, NaN as -inf
+(12,785 picks over random rows with ties checked against `std::stable_sort`);
+`moe_sum_picks` adds a token's picks one thread an output in candle's own
+halving order over zero-padded slots (the same bits for k 1-16); and a decode
+step hands the one-row kernel its picks unsorted (a null `sorted_token_ids` is
+pair r's own row — the same bits, 0 of 176K outputs differing across five
+types). Inside a graph: sum 5.7 → 4.0 µs (one token), 34.4 → 4.6 (eight).
+
+**On the model** (`~/swarmllm-gate/prefetch1/ab_rows.sh`, Qwen3-30B-A3B-Instruct-2507
+Q2_K on an RTX 3070 Laptop 8 GB, every one of its 48 layers on the card with
+expert banks of 57 slots, three greedy 200-token replies an arm, NEW and OLD
+alternated three times in one binary): decode 37.0-37.4 against 34.3-34.8
+tok/s (code), 42.9-44.2 against 38.7-39.2 (prose), 37.1-39.0 against
+31.9-34.1 (code) — +7.5%, +11.9%, +14.3% on the means, no ranges
+overlapping. Each half alone (run 1, one arm each): the direct read with
+candle's pick and sum 35.8 / 41.1 / 35.5, the new pick and sum with the staged
+read 35.1 / 41.2 / 32.9. The replies are not byte-equal between ARMS — nor
+between two arms of the SAME switches (they part at near-ties, "whole" /
+"intact", 200-280 characters in): which forwards a reply checks its guesses
+in moves with timing. The bits are proven where they can be: the microbench
+above and `a_cards_pick_is_the_processors_pick`,
+`a_cards_sum_over_the_picks_is_candles_sum_bit_for_bit`. Processor computers
+and the Mac are untouched: a processor picks with a sort of one row on the
+host (`topk_host`, microseconds against milliseconds of expert reads).
+
+**A/B**, one binary: `SWARMLLM_MOE_ROW_READ=staged` (the shared-memory kernel),
+`SWARMLLM_MOE_ROUTE_KERNELS=0` (candle's sorts and sum). Both read once.
+
 ### A split's processor-held experts read a prompt on the card (2026-10-13, #138 (1))
 
 **What it replaced.** A card/processor split ran its processor layers' experts on

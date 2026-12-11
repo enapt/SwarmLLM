@@ -265,15 +265,15 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED (2026-09-25)
 
-**`split::loader::load_moe_ffn` is the one way a MoE feed-forward is loaded**, experts QUANTIZED. **`moe_card::kernel_type`** is the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match` on the variant; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`.
+**`split::loader::load_moe_ffn` is the one way a MoE feed-forward is loaded**, experts QUANTIZED. **`moe_card::kernel_type`** is the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match` on the variant; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks and sums in vendored kernels, candle's bits (`moe_card::top_k_ids`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `SWARMLLM_MOE_ROW_READ=staged`.
 
-→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "Gemma 4's 26B-A4B: a dense feed-forward beside GELU experts", § "GLM-4.5: experts CHOSEN with a bias", § "gpt-oss: a router bias that weighs", § "gpt-oss: attention sinks"
+→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "The card's expert kernels read rows directly", the Gemma 4 26B-A4B, GLM-4.5 and gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (2026-10-13, #138 (1)/(1b)/(1c))
 
 A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card for the call; **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage, so `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`.
 
-→ `docs/invariants/inference.md` § "A split's processor-held experts read a prompt on the card", § "A split's processor-held projections read a prompt on the card", § "A split's processor-held layers read a prompt whole on the card"
+→ `docs/invariants/inference.md` § "A split's processor-held experts read a prompt on the card" and its two siblings (projections, layers)
 
 ## A card/processor split is placed in EVERY per-layer loop, and offered only where the loader makes it (2026-09-25)
 
