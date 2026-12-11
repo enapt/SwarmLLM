@@ -1430,8 +1430,9 @@ reads — and a post-rotation norm (`after_rope`) still follows. V passes no rot
 as a copy + bias); a V with NO bias is declined — the kernel would be the copy alone, which the
 composition makes only where one is needed (none for a decoded token: `transpose(1, 2)` of one
 position is already contiguous). The first build fused it and ADDED a launch a layer to every
-bias-free family's decode (TinyLlama: +3 `heads_first_f32`, −2 `rope_i_f32`; `kernel_count_ab.sh`). Out of scope, composed as before: a per-head norm before RoPE (Qwen 3, Gemma 3
-and 4 — the norm reads the heads-first layout), `forward_attn_batched` (`projected`), the processor.
+bias-free family's decode (TinyLlama: +3 `heads_first_f32`, −2 `rope_i_f32`; `kernel_count_ab.sh`). A
+per-head norm before RoPE (Qwen 3, Gemma 3) is folded in since 2026-12-12 (below); out of scope, composed
+as before: Gemma 4's V norm, `forward_attn_batched` (`projected`), the processor.
 A fused-QKV family (Phi-3/3.5/4) takes it after `forward_shared`'s narrow copies. A/B
 `SWARMLLM_HEADS_FIRST=compose`.
 
@@ -1460,6 +1461,33 @@ instrument, not the clock (§ "A decode token is bound by GPU submission COUNT")
 **What a change must keep**: bit-identity with the composition (an A/B of the switch moves the
 launch count and nothing else); a contiguous result (the KV cache writes K with `slice_set`); the
 preconditions in `fusable`, checked rather than assumed.
+
+**A head norm folded in (2026-12-12).** Qwen 3's and Gemma 3's `attn_q_norm` / `attn_k_norm` kept the
+composition — candle's `rmsnorm`, then `rope` — four launches a layer for Q and K on every decoded
+token, on models where a card's decode is bound by the host's recording of each launch (~8.6 µs a
+launch, FUTURE_WORK #228 (1); a banked Qwen3-30B-A3B's card is busy ~70% of a reply, #366 (5) (e)).
+`heads_first_f32` now takes the norm's weight and epsilon (`heads_first::HeadRmsNorm`, from
+`RmsNorm::as_head_norm`) and normalises each head after the bias and before the rotation, as candle's
+`rmsnorm` computes it AT ITS GEOMETRY under 512 columns: ONE WARP a row, lane l summing the squares of
+columns l, l + 32, … in order, the same butterfly, `rsqrtf(sum / ncols + eps)` with `ncols` an int,
+then `(scale * x) * w` — so a call with a norm launches 32 threads a block, and `fusable` takes a norm
+only where `residual_norm::norm_block(head_dim)` is 32 (a 512-wide head is normed by 1024 threads, left
+to the composition). Prior art: TensorRT-LLM's `fusedQKNormRopeKernel.cu`, vLLM's
+`fused_qknorm_rope_kernel.cu` (Qwen3-30B-A3B; ~0.7% throughput, judged by GSM8K, not bits) and SGLang's —
+a warp a head, Q and K in one launch — and llama.cpp's rms_norm + mul + rope (PR #26767, a block a row,
+~1% on tg128). Not their arithmetic: each gives a lane CONTIGUOUS elements and scales as `x * (rcp * w)`,
+two other roundings; with candle's kept, the fusion matched bit for bit at its first run.
+**Bit-identical** — `cuda_heads_first_with_a_head_norm_is_bit_identical_to_the_composed_path`: Qwen 3's
+Q (32 × 128) and K (4 × 128) decoding, a view of a joined product, a 24-row prompt chunk, Gemma 3's
+256-wide heads with a full and a partial rotation, a bias, a batch of two, no rotation, both layouts,
+every element against `RmsNorm::forward` → transpose → `rope_over_heads`; red under the switch (every
+fused shape asserts it ran). **Measured** (Qwen3-1.7B Q8_0 on the RTX 3070 Laptop, `SWARMLLM_COUNT_KERNELS=1`,
+the replies identical): 539 → 483 launches a decoded token, `rmsnorm_f32` 2.04 → 0.04 and `rope_f32`
+2 → 0 a layer for 2 `heads_first_f32`; three alternated pairs of 200-token replies
+(`~/swarmllm-gate/prefetch1/ab_rows.sh`, on → `compose`), code 124.9-133.3 against 109.4-112.7 tok/s,
+prose inside the box's spread (128-161 against 107-158). Qwen3-30B-A3B Q2_K banked (48 layers, 57
+slots): prose 45.5-46.5 against 42.8-43.7, code 39.3-42.6 against 38.7-40.5 (inside the spread). A/B
+`SWARMLLM_HEADS_FIRST_NORM=compose`.
 
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** On a card `inference::partial_rope` is llama.cpp's shape: the kernel copies the unrotated channels; bit-identical to `partial_rope_composed`.
 

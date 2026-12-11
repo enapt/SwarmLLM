@@ -39,7 +39,7 @@ Each heading is the rule, the text what to do; the evidence is in `docs/invarian
 
 ## A context that will not fit is shrunk, not refused
 
-**`inference::executor::context_retry_ladder`** answers what context a card accepts: halve to a floor, serve the first size accepted. Never refuse a context a smaller one would fit.
+**`inference::executor::context_retry_ladder`** answers what context a card accepts: halve to a floor, serve the first size accepted.
 
 → `docs/invariants/inference.md` § "A context that will not fit"
 
@@ -59,15 +59,13 @@ Judge a change by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark
 - ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`).
 - A card test takes `cuda_graph::card_to_itself()` first.
 
-→ technique in `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"
-
-→ `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT, not bandwidth", § "Q|K|V and gate|up are ONE weight"
+→ `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT, not bandwidth", § "Q|K|V and gate|up are ONE weight"
 
 ## A card between a split's forwards keeps its clocks (2026-11-20, #487)
 
 **`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's one stream, only in the worker loop's idle branch, never more than one queued. `clock_hold::starts_a_hold` is the one match for which steps start it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
 
-A local reply whose request offered tools (an agent's turn, #522) holds `turn_hold_for` from the worker's next idle turn (`Hold::Turn`), read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate`; never on battery (`clock_hold::on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
+A local reply whose request offered tools (#522) holds `turn_hold_for` from the worker's next idle turn (`Hold::Turn`), read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate`; never on battery (`clock_hold::on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
 
 → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks"
 
@@ -145,7 +143,7 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact (2026-11-19)
 
-On ARM `gemm` multiplies one row and several with different kernels; such a test fails only on CI's macOS. Make every matmul it reaches order-free (`qwen35::tests::weights_of`).
+On ARM `gemm` multiplies one row and several with different kernels (it fails only on CI's macOS): make every matmul it reaches order-free (`qwen35::tests::weights_of`).
 
 → `docs/invariants/inference.md` § "A test across forward widths is exact only where every matmul is"
 
@@ -169,7 +167,7 @@ The single answer to "may this request be speculated?" (slot admission AND the d
 
 ## Partial RoPE has one implementation, and it answers with a tensor the KV cache can write
 
-**`inference::layers::rope_over_heads`** is the single partial-RoPE implementation, its result contiguous; never write a second copy (A/B `SWARMLLM_PARTIAL_ROPE=compose`).
+**`inference::layers::rope_over_heads`** is the one partial RoPE, its result contiguous; never a second copy (A/B `SWARMLLM_PARTIAL_ROPE=compose`). On a card Q/K/V's bias, head norm and RoPE are one launch (`heads_first::on_the_card`; A/B `SWARMLLM_HEADS_FIRST_NORM=compose`).
 
 → `docs/invariants/inference.md` § "`inference::layers::rope_over_heads` — partial RoPE has one implementation, and it answers with a tensor the KV cache can write", § "Q, K and V reach attention heads-first in one launch"
 
@@ -265,7 +263,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED (2026-09-25)
 
-**`split::loader::load_moe_ffn` is the one way a MoE feed-forward is loaded**, experts QUANTIZED. **`moe_card::kernel_type`** is the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match` on the variant; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks and sums in vendored kernels, candle's bits (`moe_card::top_k_ids`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `SWARMLLM_MOE_ROW_READ=staged`.
+**`split::loader::load_moe_ffn`** is the one MoE feed-forward loader, experts QUANTIZED; **`moe_card::kernel_type`** the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks and sums in vendored kernels, candle's bits (`moe_card::top_k_ids`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `SWARMLLM_MOE_ROW_READ=staged`.
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "The card's expert kernels read rows directly", the Gemma 4 26B-A4B, GLM-4.5 and gpt-oss sections
 

@@ -84,6 +84,17 @@ impl RmsNorm {
         })
     }
 
+    /// The weight and epsilon as a kernel folding this norm in reads them
+    /// (`heads_first::HeadRmsNorm`): the epsilon as `forward` hands it to
+    /// candle, an f32.
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn as_head_norm(&self) -> crate::inference::heads_first::HeadRmsNorm<'_> {
+        crate::inference::heads_first::HeadRmsNorm {
+            weight: &self.weight,
+            eps: self.eps as f32,
+        }
+    }
+
     /// This norm on `device` — the same weight where it is there already. A
     /// whole model's output norm read by its guess head beside a run cut from
     /// it (`SplitModel::view_of`), wherever that head runs.

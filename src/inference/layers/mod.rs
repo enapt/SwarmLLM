@@ -7358,11 +7358,12 @@ impl LayerWeights {
     /// `bias` added, normalised per head by `norm` (before RoPE), and — where
     /// `rope_at` gives the first position — rotated as
     /// [`Self::apply_rotary_emb`] rotates. The ONE preparation of
-    /// [`Self::attend`]'s Q, K and V. On a card, with no norm before RoPE,
-    /// ONE launch (`inference::heads_first`, bit-identical: TensorRT-LLM's
-    /// `addFusedQKVBiasTranspose`); otherwise, and as its reference, the
-    /// composition — the bias, the reshape, the norm, `transpose(1, 2)`,
-    /// `contiguous`, the rotation.
+    /// [`Self::attend`]'s Q, K and V. On a card ONE launch, a head norm
+    /// before RoPE folded in (`inference::heads_first`, bit-identical:
+    /// TensorRT-LLM's `addFusedQKVBiasTranspose` and `fusedQKNormRopeKernel`;
+    /// A/B `SWARMLLM_HEADS_FIRST=compose`, `SWARMLLM_HEADS_FIRST_NORM=compose`);
+    /// otherwise, and as its reference, the composition — the bias, the
+    /// reshape, the norm, `transpose(1, 2)`, `contiguous`, the rotation.
     #[allow(clippy::too_many_arguments)]
     fn heads_first(
         &self,
@@ -7374,8 +7375,15 @@ impl LayerWeights {
         b_sz: usize,
         seq_len: usize,
     ) -> CandleResult<Tensor> {
+        // A head norm before RoPE (Qwen 3, Gemma 3) is folded in too, where
+        // its weight is f32 and the composition norms a head with one warp
+        // (`heads_first::fusable`); Gemma 4's V norm composes.
         #[cfg(feature = "candle-cuda")]
-        if matches!(norm, HeadNorm::None) {
+        if let Some(head_norm) = match norm {
+            HeadNorm::None => Some(None),
+            HeadNorm::Weighted(n) => Some(Some(n.as_head_norm())),
+            HeadNorm::Values => None,
+        } {
             let tables = match rope_at {
                 Some(at) if !self.skip_rope => Some(self.rope_tables(seq_len, at)?),
                 _ => None,
@@ -7392,6 +7400,7 @@ impl LayerWeights {
             if let Some(t) = crate::inference::heads_first::on_the_card(
                 &lin,
                 bias,
+                head_norm,
                 rotation,
                 heads,
                 self.head_dim,

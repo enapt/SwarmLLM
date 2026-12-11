@@ -301,6 +301,23 @@ extern "C" __global__ void rope_partial_f32(
 // `cos` and `sin` are `[seq, rope_dim / 2]` (unread when `rope_dim` is 0);
 // `dst` is `[b, heads, seq, head_dim]`. Every element of `dst` is assigned, so
 // it may come from `alloc_fully_overwritten`.
+//
+// `norm_w` (`[head_dim]`, or null) normalises each head by RMS BEFORE the
+// rotation, as Qwen 3's and Gemma 3's `attn_q_norm` / `attn_k_norm` do — over
+// the biased values, candle's `rmsnorm` (`reduce.cu`) expression for
+// expression at ITS geometry for a row under 512 columns: one warp, lane l
+// summing the squares of columns l, l + 32, … in order, the butterfly
+// (`fd_warp_reduce_sum`), `rsqrtf(sum / ncols + eps)`, `(scale * x) * w`. So a
+// call with `norm_w` MUST be launched with blockDim.x == 32, which the
+// launcher (`heads_first.rs`) does; it is four launches a layer folded into
+// two on every Qwen 3 / Gemma 3 decode (norm and rope for Q, the same for K).
+// Prior art: TensorRT-LLM's `fusedQKNormRopeKernel.cu`, vLLM's
+// `fused_qknorm_rope_kernel.cu` (from it; Qwen3-30B-A3B) and SGLang's — a warp
+// a head, Q and K in one launch — and llama.cpp's rms_norm + mul + rope fusion
+// (PR #26767, a block a row). Not their sum: each gives a lane CONTIGUOUS
+// elements and scales as `x * (rcp * w)`, both a different rounding from
+// candle's strided lanes and `(scale * x) * w`; we keep candle's, so the A/B
+// (`SWARMLLM_HEADS_FIRST_NORM=compose`) moves nothing but launches.
 extern "C" __global__ void heads_first_f32(
     const float *src,
     const float *bias,
@@ -313,7 +330,9 @@ extern "C" __global__ void heads_first_f32(
     const unsigned int head_dim,
     const unsigned int rope_dim,
     const int interleaved,
-    const size_t row_stride
+    const size_t row_stride,
+    const float *norm_w,
+    const float norm_eps
 ) {
     const unsigned int half = rope_dim / 2;
     const unsigned int per_row = half + (head_dim - rope_dim);
@@ -325,6 +344,19 @@ extern "C" __global__ void heads_first_f32(
                 const float *in = src + ((size_t)bi * seq + t) * row_stride + (size_t)h * head_dim;
                 const float *bias_h = bias == nullptr ? nullptr : bias + (size_t)h * head_dim;
                 float *out = dst + (((size_t)bi * heads + h) * seq + t) * head_dim;
+                // candle's `rmsnorm` at 32 threads: `ncols` an int, as there.
+                float scale = 0.0f;
+                if (norm_w != nullptr) {
+                    float tmp = 0.0f;
+                    for (unsigned int col = threadIdx.x; col < head_dim; col += 32) {
+                        const float xi = bias_h == nullptr ? in[col] : in[col] + bias_h[col];
+                        tmp += xi * xi;
+                    }
+                    tmp = fd_warp_reduce_sum(tmp);
+                    const int ncols = (int)head_dim;
+                    const float mean = tmp / ncols;
+                    scale = rsqrtf(mean + norm_eps);
+                }
                 for (unsigned int j = threadIdx.x; j < per_row; j += blockDim.x) {
                     if (j < half) {
                         const size_t i_cs = (size_t)t * half + j;
@@ -332,13 +364,21 @@ extern "C" __global__ void heads_first_f32(
                         const float s = sin[i_cs];
                         const unsigned int i1 = interleaved ? 2 * j : j;
                         const unsigned int i2 = interleaved ? i1 + 1 : i1 + half;
-                        const float x1 = bias_h == nullptr ? in[i1] : in[i1] + bias_h[i1];
-                        const float x2 = bias_h == nullptr ? in[i2] : in[i2] + bias_h[i2];
+                        float x1 = bias_h == nullptr ? in[i1] : in[i1] + bias_h[i1];
+                        float x2 = bias_h == nullptr ? in[i2] : in[i2] + bias_h[i2];
+                        if (norm_w != nullptr) {
+                            x1 = scale * x1 * norm_w[i1];
+                            x2 = scale * x2 * norm_w[i2];
+                        }
                         out[i1] = x1 * c - x2 * s;
                         out[i2] = x1 * s + x2 * c;
                     } else {
                         const unsigned int k = rope_dim + (j - half);
-                        out[k] = bias_h == nullptr ? in[k] : in[k] + bias_h[k];
+                        float x = bias_h == nullptr ? in[k] : in[k] + bias_h[k];
+                        if (norm_w != nullptr) {
+                            x = scale * x * norm_w[k];
+                        }
+                        out[k] = x;
                     }
                 }
             }
