@@ -3464,3 +3464,16 @@ speed after the release.
 - **The benches have no tracing subscriber**, so `tracing::info!` from the code
   under test goes nowhere. If a decision needs to be observed, give it an
   explicit `eprintln!` behind an env var.
+- **In alternated A/B pairs the SECOND arm of each pair can run faster, whichever
+  arm it is** (2026-12-12, gotcha #1276). On the 30B MoE rig the down+sum fusion
+  first read 2-3 tok/s slower on prose (new arm first); with the order reversed
+  the new arm read 1-3 tok/s FASTER, code level both ways. Judge a gain or loss
+  smaller than ~5% only after running the pairs both ways round, and say which
+  order a figure came from.
+- **`SWARMLLM_COUNT_KERNELS=1` counts candle's launches, not FFI ones.** The MoE
+  expert products, their activation quantize, the bank's place and the pick sum
+  are vendored kernels called through FFI and never appear in its table, so a
+  fusion of two FFI kernels reads as no change (679 = 679 for the down+sum fold).
+  Prove such a change with nsys (`NSYS=1` in `~/swarmllm-gate/prefetch1/ab_rows.sh`,
+  `--cuda-graph-trace=node`, then `nsys stats --report cuda_gpu_kern_sum`): the
+  new kernel's name present, the two it replaced gone.

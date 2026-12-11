@@ -10732,12 +10732,17 @@ mod card_quantized_products {
             unreachable!("new_cuda made a card device")
         };
         let mut seed: u64 = 0x1234_5678_9abc_def1;
-        // A Qwen2.5-0.5B's feed-forward up (Q8_0: 38 tiles of 128 rows, 4.6 MB)
-        // and a k-quant weight (2.3 MB): both past the size below which a few
-        // rows stay on the vector kernel, and neither the row kernels' (a
-        // width not a multiple of 256; fewer weight rows than the Q4_K line).
+        // A Q8_0 weight of a Qwen2.5-0.5B feed-forward's 4,864 rows (38 tiles
+        // of 128, 4.8 MB) and a k-quant weight (2.3 MB): both past the size
+        // below which a few rows stay on the vector kernel, and neither the row
+        // kernels'. Since 2026-11-30 Q8_0's row kernel takes 2-8 rows at any
+        // width a multiple of 64 (`q8_0_rows_tc_copy_bytes`), so the 0.5B's
+        // own 896 is no longer MMQ's: 928 is 29 blocks of 32, a row of 986
+        // bytes no copy width fits, and not a multiple of MMQ's 256 k-tile
+        // either (its padding is read, gotcha #1207). The Q4_K has fewer
+        // weight rows than its line.
         for (dtype, n, k) in [
-            (GgmlDType::Q8_0, 4864usize, 896usize),
+            (GgmlDType::Q8_0, 4864usize, 928usize),
             (GgmlDType::Q4K, 2040, 2048),
         ] {
             let (fewest, least_bytes) = candle_core::quantized::cuda::mmq_few_rows_line(dtype);

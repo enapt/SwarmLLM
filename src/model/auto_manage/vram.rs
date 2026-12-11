@@ -2732,17 +2732,28 @@ mod footprint_tests {
         // no flash mirror): where a card now keeps the half cache
         // (`layers::kv_storage`, FUTURE_WORK #194) the real steady state falls
         // by what the cache sheds, and the measurement is adjusted by exactly
-        // that — zero on a build without the half cache.
+        // that — zero on a build without the half cache. The cache it was
+        // measured with is priced as f32 here, never as `i.kv.processor`: the
+        // processor keeps a half cache too since #174, which made the
+        // adjustment zero on a card build and failed this test there.
         const MEASURED_WITH_F32_EMBEDDING: u64 = 6037;
         let i = phi35();
         let embedding_elems = i.vocab_size * i.embedding_length;
         let saved_mb = embedding_elems * (4 - EMBEDDING_TABLE_BYTES_PER_ELEMENT) / (1024 * 1024);
         let at = ADMISSION_KV_CONTEXT as usize;
-        let kv_saved_mb =
-            i.kv.processor
-                .bytes_for(at)
-                .saturating_sub(i.kv.card.bytes_for(at))
-                / (1024 * 1024);
+        // Phi-3.5: 32 layers, 32 KV heads of 96 — `phi35()`'s `KvPrice::uniform`.
+        let measured_cache = crate::inference::split::kv_budget::KvGrowth::flat(
+            crate::inference::split::kv_budget::kv_bytes_per_token(
+                32,
+                32 * 96,
+                32 * 96,
+                crate::inference::split::kv_cache::KvStorage::F32,
+            ),
+        );
+        let kv_saved_mb = measured_cache
+            .bytes_for(at)
+            .saturating_sub(i.kv.card.bytes_for(at))
+            / (1024 * 1024);
         let measured = MEASURED_WITH_F32_EMBEDDING - saved_mb - kv_saved_mb;
 
         let new = estimate_worker_vram_mb(&phi35());

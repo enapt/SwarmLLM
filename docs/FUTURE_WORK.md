@@ -4356,8 +4356,14 @@ experts kept in RAM.
    `heads_first` (−2 a layer), the pick writing its softmax weights (−2), gate|up|SiLU as one launch
    (−3), the down product summing its picks (−1) — on the 30B-A3B 919 → 679 counted a step and 144
    uncounted (FFI) fewer, every one bit-identical to what it replaced (`docs/invariants/inference.md` § "The card's
-   expert kernels read rows directly"). What is left a layer: the router's product and its f32 cast,
-   the bank's place, the attention's own launches. **A peer's banks reach this node** (2026-12-11): its resident-model entry
+   expert kernels read rows directly"). What is left a layer (`SWARMLLM_COUNT_KERNELS=1`, 14.1 counted):
+   2 quantize, 2 add+norm, 2 `heads_first` (Q, then K), 2 `kv_write_f16` (K, then V), 4 products, the attention and
+   its combine; uncounted, the pick, the bank's place and the two expert products with their quantizes. Next levers,
+   on EVERY family's decode, up to −3 a layer: K's `heads_first` writing its heads straight into the f16 cache (−1),
+   V written in the same launch (−1), Q in it too (−1); attention reads K from the cache, so the roped K need not
+   exist apart. Prior art: llama.cpp 4b1a27f fuses `RMS_NORM, MUL, ROPE, VIEW, SET_ROWS` into one launch
+   (`ggml-cuda.cu:3225`, `ggml_cuda_should_fuse_rope_set_rows`); vLLM's `reshape_and_cache_flash` writes K and V in
+   one kernel. Bit-identity holds as for the head norm fold (`__float2half` is candle's cast). **A peer's banks reach this node** (2026-12-11): its resident-model entry
    carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point
    steps so gossip is not republished every step; `ExpertBankTotals::for_peers`), shown in
    `/api/admin/peers` — diagnostic only, nothing plans on it; it is what (a)'s pricing would first be
