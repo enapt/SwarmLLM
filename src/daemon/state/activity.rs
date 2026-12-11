@@ -49,7 +49,20 @@ pub struct ActivityEvent {
     /// ISO 8601 timestamp for events that need a backend-authoritative time (e.g. prune).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
+    /// When the event was made, in milliseconds since the Unix epoch: the time
+    /// the dashboard shows, so an event replayed to a page that connects later
+    /// keeps its own (#578). Set by [`ActivityEvent::new`], the only maker.
+    pub at_ms: u64,
+    /// This process's count of events made, in order. With `at_ms` it is how
+    /// the dashboard tells an event it already shows from a new one when the
+    /// history ring is replayed on a reconnect (#578) — never by the text,
+    /// which a new event can repeat. Prior art: Syncthing's event ids, which
+    /// rise monotonically so a reader can tell what it has seen.
+    pub seq: u64,
 }
+
+/// The last [`ActivityEvent::seq`] handed out in this process.
+static ACTIVITY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl ActivityEvent {
     /// Create an event with only the core fields; all extended fields default to None.
@@ -71,6 +84,8 @@ impl ActivityEvent {
             holder_count_after: None,
             remaining_local_shards: None,
             timestamp: None,
+            at_ms: crate::types::unix_now_ms(),
+            seq: ACTIVITY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
         }
     }
 
@@ -169,4 +184,27 @@ pub struct LoadedModelInfo {
     pub bos_token: String,
     /// EOS token string from GGUF metadata.
     pub eos_token: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActivityEvent;
+
+    /// **Every event carries the time it was made and its place in order**
+    /// (#578): the dashboard shows that time on a replayed event, and skips an
+    /// event it already shows by (`at_ms`, `seq`), never by its text — so two
+    /// events with the same words are both counted.
+    #[test]
+    fn every_event_carries_when_it_was_made_and_its_place_in_order() {
+        let before = crate::types::unix_now_ms();
+        let first = ActivityEvent::new("model", "model_loaded", "same words".into());
+        let second = ActivityEvent::new("model", "model_loaded", "same words".into());
+        let after = crate::types::unix_now_ms();
+        assert!((before..=after).contains(&first.at_ms));
+        assert!(second.at_ms >= first.at_ms);
+        assert!(second.seq > first.seq, "{} then {}", first.seq, second.seq);
+        let json = serde_json::to_value(&second).expect("serializes");
+        assert_eq!(json["at_ms"], serde_json::json!(second.at_ms));
+        assert_eq!(json["seq"], serde_json::json!(second.seq));
+    }
 }

@@ -24,6 +24,42 @@
   })();
   var MAX_ACTIVITY = 200;
   var MAX_DISPLAY = 40;
+  // Events of one kind, about one model and one computer, arriving within a
+  // minute of each other are ONE row with a count and its first and last
+  // time (#578) — the last 100 events of a busy node were 71 lines of three
+  // kinds. The key leaves the message out, so "parts 13-14" and "parts 23-25"
+  // of one model's load are one row, and the earlier texts stay readable
+  // under it. Prior art: Kubernetes' EventAggregator keys "similar" events
+  // without the message and keeps a count with the first and last time; a
+  // repeat is counted, never dropped (rsyslog's "last message repeated" and
+  // journald's rate limit lose what they drop).
+  var GROUP_WINDOW_MS = 60000;
+  var GROUP_SCAN = 10;
+  var GROUP_TEXTS_KEPT = 20;
+  // Which row groups show their earlier texts (by `_groupId`), this page only.
+  var _expanded = {};
+  // The newest event shown, by the daemon's own stamp: the server replays its
+  // whole ring on every connect, and an event already shown is skipped by its
+  // (`at_ms`, `seq`) — Syncthing's event ids — rather than by its text.
+  var _lastShown = { at: 0, seq: 0 };
+
+  // The Activity panel's category chips: each names the event categories it
+  // shows; `system` is everything no other chip names.
+  var CATEGORY_CHIPS = [
+    { id: 'all', key: 'activity.filter_all', cats: null },
+    { id: 'requests', key: 'activity.filter_requests', cats: ['inference', 'claude_code', 'provider'] },
+    { id: 'models', key: 'activity.filter_models', cats: ['model', 'models', 'capacity'] },
+    { id: 'downloads', key: 'activity.filter_downloads', cats: ['download'] },
+    { id: 'auto', key: 'activity.filter_auto', cats: ['auto_manage'] },
+    { id: 'system', key: 'activity.filter_system', cats: null },
+  ];
+  var _categoryFilter = (function() {
+    try {
+      var v = localStorage.getItem(App.ACTIVITY_FILTER_KEY);
+      for (var i = 0; i < CATEGORY_CHIPS.length; i++) if (CATEGORY_CHIPS[i].id === v) return v;
+    } catch (e) {}
+    return 'all';
+  })();
 
   // Events that go to the Network panel instead of Activity
   var NETWORK_KINDS = {
@@ -120,17 +156,60 @@
     'system': 'activity-cat-model',
   };
 
+  // The row `entry` joins: one of the newest GROUP_SCAN with its key, whose
+  // last event is under GROUP_WINDOW_MS before it; -1 for none.
+  function _groupFor(list, entry) {
+    var scan = Math.min(list.length, GROUP_SCAN);
+    for (var i = 0; i < scan; i++) {
+      var e = list[i];
+      if (e.key === entry.key && entry.ts - e.ts < GROUP_WINDOW_MS) return i;
+    }
+    return -1;
+  }
+
+  function _groupId(e) { return (e.first || e.ts) + '|' + (e.key || e.text); }
+
+  // Rows are kept newest first by their own time, not by arrival: the page's
+  // own "Connected" line is written before the daemon's replayed ring, whose
+  // events carry the older times they were made at.
+  function _insertByTime(list, e) {
+    var i = 0;
+    while (i < list.length && list[i].ts > e.ts) i++;
+    list.splice(i, 0, e);
+  }
+
   function _pushEntry(entry, isNetwork) {
     var list = isNetwork ? _networkEntries : _activityEntries;
-    list.unshift(entry);
-    if (list.length > MAX_ACTIVITY) list.pop();
+    var into = entry.key ? _groupFor(list, entry) : -1;
+    if (into >= 0) {
+      // Counted, moved to the top at its newest time; the text it replaces
+      // is kept beneath it.
+      var g = list.splice(into, 1)[0];
+      g.earlier = g.earlier || [];
+      if (g.text !== entry.text && g.earlier.indexOf(g.text) < 0) {
+        g.earlier.unshift(g.text);
+        if (g.earlier.length > GROUP_TEXTS_KEPT) g.earlier.pop();
+      }
+      g.text = entry.text;
+      g.icon = entry.icon;
+      g.ts = entry.ts;
+      g.first = g.first || entry.ts;
+      g.count = (g.count || 1) + 1;
+      _insertByTime(list, g);
+    } else {
+      _insertByTime(list, entry);
+      if (list.length > MAX_ACTIVITY) list.pop();
+    }
     if (isNetwork) { _persistNetwork(); _renderNetworkLog(); }
     else { _persistActivity(); _renderActivityLog(); }
   }
 
   function logActivity(icon, text, category, modelId) {
     var ts = Date.now();
-    var entry = { icon: icon, text: text, ts: ts, category: category || '', modelId: modelId || '' };
+    var entry = {
+      icon: icon, text: text, ts: ts, first: ts, count: 1, category: category || '', modelId: modelId || '',
+      key: 'page|' + (category || '') + '|' + text,
+    };
     _pushEntry(entry, category === 'network');
   }
 
@@ -154,20 +233,22 @@
     var text = _formatEventText(data);
     var category = data.category || '';
     var modelId = data.model_id || '';
-    var ts = Date.now();
+    // The time the daemon made it, so a replayed event keeps its own.
+    var ts = data.at_ms || Date.now();
 
-    // Dedup: skip if the same text appears in the last 10 entries within 30s.
-    // Covers WS reconnect replay, rapid-fire identical events, and interleaved
-    // duplicates (e.g. cycle events arriving between per-shard events).
-    var targetList = NETWORK_KINDS[data.kind] ? _networkEntries : _activityEntries;
-    var scan = Math.min(targetList.length, 10);
-    for (var i = 0; i < scan; i++) {
-      if (targetList[i].text === text && (ts - targetList[i].ts) < 30000) {
-        return;
-      }
+    // Already shown: the ring replayed on a reconnect. Skipped by the
+    // daemon's stamp, never by its text — a repeat with the same words is
+    // a new event, counted on its row.
+    if (data.at_ms) {
+      var seq = data.seq || 0;
+      if (data.at_ms < _lastShown.at || (data.at_ms === _lastShown.at && seq <= _lastShown.seq)) return;
+      _lastShown = { at: data.at_ms, seq: seq };
     }
 
-    var entry = { icon: icon, text: text, ts: ts, category: category, modelId: modelId };
+    var entry = {
+      icon: icon, text: text, ts: ts, first: ts, count: 1, category: category, modelId: modelId,
+      key: [category, data.kind || '', modelId, data.node_id || ''].join('|'),
+    };
 
     _pushEntry(entry, !!NETWORK_KINDS[data.kind]);
 
@@ -217,7 +298,38 @@
   // signature cache and its own "ago" refresh loop.
   var _modelFilter = '';
 
-  function _renderEventLog(entries, logId, countId, emptyText) {
+  function _inCategory(e) {
+    if (_categoryFilter === 'all') return true;
+    var named = false;
+    for (var i = 0; i < CATEGORY_CHIPS.length; i++) {
+      var chip = CATEGORY_CHIPS[i];
+      if (!chip.cats) continue;
+      var hit = chip.cats.indexOf(e.category) >= 0;
+      if (chip.id === _categoryFilter) return hit;
+      named = named || hit;
+    }
+    return !named; // `system`: what no other chip names
+  }
+
+  function _categoryChipsHtml() {
+    var html = '<div class="activity-filters" role="group" aria-label="'
+      + U.escapeHtml(I18n.t('activity.filter_label')) + '">';
+    for (var i = 0; i < CATEGORY_CHIPS.length; i++) {
+      var chip = CATEGORY_CHIPS[i];
+      html += '<button type="button" data-activity-cat="' + chip.id + '" aria-pressed="'
+        + (chip.id === _categoryFilter) + '">' + U.escapeHtml(I18n.t(chip.key)) + '</button>';
+    }
+    return html + '</div>';
+  }
+
+  function _clockOf(ts) {
+    var d = new Date(ts);
+    return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2) + ':' + ('0' + d.getSeconds()).slice(-2);
+  }
+
+  var _renderVersion = 0; // bumped by a chip or a group opened or closed
+
+  function _renderEventLog(entries, logId, countId, emptyText, withChips) {
     var log = document.getElementById(logId);
     if (!log) return;
     // Filter FIRST, then count. A filtered log whose header still counts every
@@ -225,18 +337,19 @@
     if (_modelFilter) {
       entries = entries.filter(function(e) { return e.modelId === _modelFilter; });
     }
+    if (withChips) entries = entries.filter(_inCategory);
     var countEl = document.getElementById(countId);
     if (countEl) countEl.textContent = I18n.t('activity.count', { count: entries.length });
 
     // The filter is part of what is being rendered, so it is part of the
     // signature — otherwise setting or clearing it changes nothing on screen
     // until the next event happens to arrive.
-    var topTs = entries.length > 0 ? entries[0].ts : 0;
-    var sig = topTs + ':' + entries.length + '|' + _modelFilter;
+    var topTs = entries.length > 0 ? entries[0].ts + ':' + (entries[0].count || 1) : 0;
+    var sig = topTs + ':' + entries.length + '|' + _modelFilter + '|' + (withChips ? _categoryFilter : '') + '|' + _renderVersion;
     if (_renderSig[logId] === sig) return;
     _renderSig[logId] = sig;
 
-    var html = '';
+    var html = withChips ? _categoryChipsHtml() : '';
     if (_modelFilter) {
       html += '<div class="activity-filter-chip">'
         + '<span>' + U.escapeHtml(I18n.t('activity.filtered_to', {
@@ -249,15 +362,32 @@
     for (var i = 0; i < show.length; i++) {
       var e = show[i];
       var catClass = ACTIVITY_CATEGORY_CLASS[e.category] || '';
-      var d = new Date(e.ts);
-      var clock = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2) + ':' + ('0' + d.getSeconds()).slice(-2);
+      var clock = _clockOf(e.ts);
       var ago = U.timeAgo(e.ts);
       var timeHtml = i === 0
         ? '<span class="activity-time" title="' + clock + '">' + ago + '</span>'
         : '<span class="activity-time">' + clock + ' <span class="activity-ago">' + ago + '</span></span>';
+      // A row standing for several events: its count, its first and last
+      // time, and — where their words differed — the earlier texts on demand.
+      var repeatHtml = '';
+      var gid = _groupId(e);
+      var open = !!_expanded[gid];
+      if ((e.count || 1) > 1) {
+        var span = I18n.t('activity.repeated_span', { first: _clockOf(e.first || e.ts), last: clock });
+        repeatHtml = (e.earlier && e.earlier.length)
+          ? '<button type="button" class="activity-repeat" data-activity-group="' + U.escapeHtml(gid)
+            + '" aria-expanded="' + open + '" title="' + U.escapeHtml(span) + '" aria-label="'
+            + U.escapeHtml(span + ' — ' + I18n.t('activity.repeated_toggle')) + '">\u00D7' + e.count + '</button>'
+          : '<span class="activity-repeat" title="' + U.escapeHtml(span) + '">\u00D7' + e.count + '</span>';
+      }
       html += '<div class="activity-entry ' + catClass + '"><span class="activity-icon">' + U.escapeHtml(e.icon) + '</span>' +
         '<span class="activity-text">' + U.escapeHtml(e.text) + '</span>' +
-        timeHtml + '</div>';
+        repeatHtml + timeHtml + '</div>';
+      if (open && e.earlier && e.earlier.length) {
+        html += '<div class="activity-earlier">';
+        for (var j = 0; j < e.earlier.length; j++) html += '<div>' + U.escapeHtml(e.earlier[j]) + '</div>';
+        html += '</div>';
+      }
     }
     if (entries.length > MAX_DISPLAY) {
       html += '<div class="activity-overflow text-muted" style="font-size:0.7rem;padding:4px 0;text-align:center">' +
@@ -292,7 +422,25 @@
     }
   }
 
-  function _renderActivityLog() { _renderEventLog(_activityEntries, 'activity-log', 'activity-count', I18n.t('activity.none')); }
+  /// Show one category of Activity ('all', 'requests', 'models', 'downloads',
+  /// 'auto' or 'system'); the choice is kept for the next visit.
+  function setCategory(id) {
+    var known = CATEGORY_CHIPS.some(function(c) { return c.id === id; });
+    _categoryFilter = known ? id : 'all';
+    try { localStorage.setItem(App.ACTIVITY_FILTER_KEY, _categoryFilter); } catch (e) {}
+    _renderVersion++;
+    _renderActivityLog();
+  }
+
+  /// Show or hide the earlier texts of the row group `gid`.
+  function toggleGroup(gid) {
+    if (_expanded[gid]) delete _expanded[gid]; else _expanded[gid] = true;
+    _renderVersion++;
+    _renderActivityLog();
+    _renderNetworkLog();
+  }
+
+  function _renderActivityLog() { _renderEventLog(_activityEntries, 'activity-log', 'activity-count', I18n.t('activity.none'), true); }
   function _renderNetworkLog() { _renderEventLog(_networkEntries, 'network-log', 'network-log-count', I18n.t('activity.none_network')); }
 
   // --- Toast System ---
@@ -515,6 +663,7 @@
         // First connect this page load — clear stale events from previous session
         _activityEntries = [];
         _networkEntries = [];
+        _lastShown = { at: 0, seq: 0 };
         _persistActivity();
         _persistNetwork();
         _renderActivityLog();
@@ -885,5 +1034,7 @@
     startPolling: startPolling,
     logActivity: logActivity,
     filterByModel: filterByModel,
+    setCategory: setCategory,
+    toggleGroup: toggleGroup,
   };
 })();

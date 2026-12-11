@@ -202,6 +202,10 @@ All WS events are handled by `_handleActivityEvent()` in notifications.js. Do NO
 - Add direct `showToast()` calls for backend events (set `toast_level` on the ActivityEvent instead)
 - Add direct `logActivity()` calls from WS handlers (everything goes through `_handleActivityEvent`)
 
+Repeats are grouped by (category, kind, model, computer), never by the message, and counted, never dropped; an event already shown is skipped only by its stamp (`ActivityEvent::at_ms`, `seq`, set by `new`) (#578).
+
+→ `docs/invariants/frontend.md` § "A burst of events is one row with a count"
+
 ## Frontend Storage
 
 All storage keys are registered as constants on `App` in state.js (e.g., `App.MODEL_SORT_KEY`). Do NOT use raw string literals for localStorage/sessionStorage keys.

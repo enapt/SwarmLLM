@@ -3196,7 +3196,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - Cross-component calls: `App.componentName.method()`. Shared state: `App.state.*`. Utilities: `App.utils.*`.
 
 ### Frontend Features
-- **i18n**: 1530 translation keys (1532 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
+- **i18n**: 1539 translation keys (1541 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
 - **Theme**: Light / Dark / System toggle. `[data-theme="light"]` CSS overrides. Persisted in localStorage.
 - **Swarm background**: animated canvas flocking network behind the dashboard (`frontend/js/neural-bg.js`). Up to 90 boids (scaled by viewport area) with connecting links, feeler tendrils, gentle drift and mouse repulsion/glow. State-reactive colouring: blue (idle) → cyan (active inference) → red-orange (unhealthy/disconnected); peer count boosts vibrancy and active requests trigger firing pulses.
   **It is the one thing on the page with an ongoing power cost, so it is bounded at four levels.** It advances at 30 Hz rather than the browser's 60 while the pointer is in play; drops to 10 Hz once the pointer has been still for 4 s, which is the ordinary state of a dashboard left open; drops to 8 Hz whenever `state.active > 0` (this page is usually open on the machine running the node, so the decoration yields to the real work — the slowest applicable rate wins); and stops entirely when the tab is hidden. Users can switch it off in Settings (`App.SWARM_ANIM_KEY`), and it defaults to OFF where the device reports `prefers-reduced-motion: reduce` — a canvas loop is invisible to the CSS media query that honours that everywhere else on the page. Turning it off cancels the frame loop rather than hiding the canvas, since a hidden animation costs what a visible one does.
@@ -3536,7 +3536,7 @@ rings and are intentionally lost on restart.
 A lightweight cross-subsystem event bus for real-time dashboard observability.
 
 **Backend** (`ActivityEvent` defined in `src/daemon/state/activity.rs`, re-exported from `state/mod.rs`):
-- `ActivityEvent` struct with fields: `category` (`&'static str`), `kind` (`&'static str`, e.g. `"shard_pruned"`), `message` (English), plus optional `model_id`, `model_name`, `node_id`, `detail_num`, `detail_str`, `toast_level`, `toast_duration_ms`, `shard_index`, `freed_bytes`, `holder_count_before`, `holder_count_after`, `remaining_local_shards`, `timestamp` (ISO 8601)
+- `ActivityEvent` struct with fields: `category` (`&'static str`), `kind` (`&'static str`, e.g. `"shard_pruned"`), `message` (English), plus optional `model_id`, `model_name`, `node_id`, `detail_num`, `detail_str`, `toast_level`, `toast_duration_ms`, `shard_index`, `freed_bytes`, `holder_count_before`, `holder_count_after`, `remaining_local_shards`, `timestamp` (ISO 8601); and always `at_ms` (when it was made) and `seq` (this process's count, in order), both set by `ActivityEvent::new` (#578)
 - `activity_tx: broadcast::Sender<ActivityEvent>` in `state.events` sub-struct (capacity 256, oldest events dropped on overflow)
 - All 12 subsystems emit events via the `state.emit_activity(ActivityEvent::new(...))` builder — fire-and-forget (send errors ignored)
 - Example event kinds (snake_case strings; see `ACTIVITY_ICONS` in `frontend/js/components/notifications.js` for the canonical list): `shard_download_complete`, `shard_pruned`, `inference_request`, `inference_completed`, `peer_connected`, `peer_disconnected`, `model_loaded`, `model_unloaded`, `pool_device_joined`, `pool_created`, `config_updated`, `daemon_started`, `hf_sources_cap_reached` (R141 — throttled 1st + every 50th, surfaces dropped HfSourceGossip due to `MAX_HF_SOURCES = 1024` cap), and many more
@@ -3550,7 +3550,9 @@ A lightweight cross-subsystem event bus for real-time dashboard observability.
 - Global activity log persisted to `sessionStorage` (survives tab refresh within the session)
 - Category-based color coding by event kind (inference = blue, download = green, prune = orange, error = red, etc.)
 - Per-model view: a model card links to the Activity and Network panels narrowed to that model (`App.notifications.filterByModel`); the ticker that once lived inside the card was removed (2026-09-13)
-- Global Activity panel: chronological log of all events with relative timestamps ("just now", "5m ago")
+- Global Activity panel: chronological log of all events with relative timestamps ("just now", "5m ago"), shown at the event's own `at_ms`
+- Grouping (#578): events of one category, kind, model and computer within a minute of each other are one row with a count, its first and last time, and the earlier texts on demand (`_pushEntry` / `_groupFor`); a replayed event already shown is skipped by (`at_ms`, `seq`), never by its text
+- Category chips on the Activity panel (all, requests, models, downloads, auto-manage, system; `App.notifications.setCategory`, kept in `App.ACTIVITY_FILTER_KEY`)
 - Part flash animation: a part's row flashes (`.shard-transitioning`, 1.5 s) whenever a live update changes its state (`dashboard.js::_patchShardRow`)
 
 ## Node Tiers

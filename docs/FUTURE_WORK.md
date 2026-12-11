@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #578**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #579**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -9737,6 +9737,66 @@ dashboard's final usage event has them. If a client asks: an extra field in the 
 chunk, without breaking the OpenAI/Anthropic wire shapes.
 
 ### Dashboard and first-hour experience
+
+#### #578 — The dashboard's Activity and Network logs are a flood of near-identical lines, and they show little of what the node knows
+`P2` · dashboard / first-hour · **PARTIAL** — 2026-12-11 (reported by the owner); 1 and 2 built 2026-12-11 · related: #517
+
+**1 and 2 BUILT on main 2026-12-11**: an event of the same category, kind, model and computer as one of the newest ten
+rows, within a minute of its last, joins that row: a count (×N), its first and last time, and the earlier texts on
+demand (`notifications.js` `_pushEntry` / `_groupFor`); nothing is dropped. Every event now carries when it was made
+and its place in order (`ActivityEvent::at_ms`, `seq`, set by `ActivityEvent::new`): the page shows that time, and
+the 100-event ring the daemon replays on every reconnect is skipped by it, where it had been re-added with the time
+it arrived (old events read "just now") and filtered only by matching text. Category chips (all, requests, models,
+downloads, auto-manage, system) sit on the Activity panel, the choice kept. Residual: 3 (the Network section as live
+state) and the event's peer and numbers on a row.
+
+**What a person sees.** The Activity feed of this node's last 100 events (the whole ring, read over the dashboard
+socket 2026-12-11) held 29 "model promoted", 23 "model loaded" and 19 "quantization auto-switched": 71 of 100 lines
+are three kinds in bursts. "Loaded … into VRAM — parts 13-14 (layers 12-14 of 48)" is followed by the same model's
+"parts 23-25 (layers 22-25 of 48)". The Network log takes only five kinds (`NETWORK_KINDS`,
+`frontend/js/components/notifications.js`: `peer_connected`, `peer_disconnected`, `shard_announced`,
+`lan_peer_discovered`, `rebalance_peer_left`) and sits collapsed.
+
+**Why.** The only dedup is an exact-text match against the last 10 entries within 30 s, and it drops the repeat
+silently, with no count. Text differing by a part number never matches. A row keeps `category`, `kind`, model and
+text: the event's `node_id`, `detail_num`, `detail_str` and holder counts are dropped (except prune's). There is no
+grouping, no repeat count, no category or severity filter. The server replays its 100-event ring
+(`ACTIVITY_HISTORY_KEPT`) on every connect and has no history endpoint. `frontend/i18n/en.json` has 93 `activity.*`
+keys for roughly 100 kinds; the rest show the daemon's English.
+
+**What the node knows and never shows.** `/api/admin/peers` returns 16 fields no frontend file reads:
+`can_serve_inference`, `inference_held_because`, `serves_slices`, `worker_ends`, `est_tokens_per_sec`,
+`decode_ms_per_layer`, `decode_fixed_ms_per_visit`, `measured_min_rtt_ms`, `predicted_rtt_ms`,
+`predicted_rtt_published_ms`, `rtt_minima`, `rtt_samples`, `gpu_vram_available_mb`, `models_served`,
+`releases_behind`, `reports_how_served`. `stats.network_traffic` carries per-kind and per-topic traffic
+(`direct_by_kind`, `gossip_by_topic`, `gossip_dropped_msgs`, `shard_served_bytes`, `shard_fetched_bytes`,
+`inference_in_bytes` / `out`) and `stats.swarm_spec` (segment latency, prefetch, n-gram hit rate), all unread. No
+per-connection QUIC/TCP/relay indicator exists.
+
+**Direction (not built):**
+1. **Group, never drop.** Key a group on (category, kind, model, peer), never on the message: Kubernetes' aggregator
+   keys "similar" events without the message and merges 10 within 600 s into "(combined from similar events)". A
+   group is one row with a count and its first-to-last time ("Llama 3.3 70B: 4 ranges loaded on the card, 12:01-12:03
+   ×4"), expandable to its events; a different event never hides inside one. Replace the silent 30 s drop by a count
+   on the row it matched (rsyslog's "last message repeated N times" and journald's rate limit both lose what they
+   drop).
+2. **Category chips** (inference, models, downloads, network, automatic management, system) with the choice kept,
+   and the event's peer and numbers on the row.
+3. **The Network section as live state, not log lines**: per peer, how it is reached (direct, relayed, LAN), the
+   measured round trip, its estimated speed, why it does not serve (`inference_held_because`, in plain words), how
+   many releases behind; connect/disconnect folded into the peer's row as "last seen / left because". Syncthing
+   shows a device's connection type and last error in its row; Kubo's WebUI peers table shows latency, address and
+   agent version with a filter. Traffic by kind (parts, inference, gossip) beside the totals.
+4. **Every new word in all 21 locales** (`i18n.md`); the counts in CLAUDE.md and `docs/ARCHITECTURE.md` move with it.
+   No new WebSocket message type or broadcast channel (CLAUDE.md § Frontend): the existing `activity_event` and
+   `peer_list` carry what a row needs once it keeps the fields it now drops.
+
+Prior art: Kubernetes `client-go/tools/record/events_cache.go` (`EventAggregator`: key without the message, 10 in
+600 s, count + first/last timestamp) and its event-compression design doc; Firefox's console repeat badge (bug
+1615206); rsyslog `$RepeatedMsgReduction` and journald `RateLimitBurst` (the traps: silent loss, lost timestamps);
+Syncthing's device panel and events API; Kubo WebUI `PeersTable.js`; Android notification groups (a summary built
+from its children, expanded on tap). Take a key without the message, a count and a time range; never a silent drop.
+Next step: build 1 and 2 in `notifications.js` (no daemon change), then 3.
 
 #### #517 — A new computer's first two parts come from ONE peer at 1.25 MB/s, so it cannot use the swarm for minutes
 `P2` · first-hour · **PARTIAL** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)

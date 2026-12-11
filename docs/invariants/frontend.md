@@ -714,3 +714,35 @@ FILL, its border 0.7 like its neighbours', no glow.
   pointer for its tooltip (`.map-node-dot.alone`).
 - **A highlight stays inside its border**: fill, not a thick stroke or a filter,
   on a line two countries share.
+
+## A burst of events is one row with a count (2026-12-11, FUTURE_WORK #578)
+
+**Why.** The owner found the Activity and Network logs poor. The last 100 events of the live node (the whole ring,
+read over the dashboard socket) held 29 "model promoted", 23 "model loaded" and 19 "quantization auto-switched":
+71 of 100 lines were three kinds in bursts, each "loaded" line differing only by its part numbers. The one dedup
+matched exact text in the last 10 entries within 30 s and dropped the repeat silently. And the daemon replays its
+100-event ring on every connect while events carried no time of their own, so a reconnect re-added old events
+stamped with the time they arrived: they read "just now".
+
+**What it does.** `ActivityEvent::new` stamps every event with `at_ms` and a process-wide `seq`; the page shows
+`at_ms` and skips an event at or before the newest it showed (`_lastShown`, reset on a page's first connect). A
+new event joins a row among the newest ten with the same key (category, kind, model, computer) whose last event is
+under a minute before it: the row counts it (×N), moves to the top at its time, keeps its first time and, where the
+words differ, the earlier texts (up to 20), shown on demand (`toggleGroup`). Category chips filter the Activity
+panel (`setCategory`, `CATEGORY_CHIPS`; `system` is every category no other chip names). Rows are kept in order of
+their own time (`_insertByTime`), not arrival: the page's own "Connected" line is written before the replayed ring,
+whose events are older; the page's own lines group too (a reconnect reads "Connected ×2").
+
+**Checked on a running node** (2026-12-11, an isolated dev node with Qwen2.5 0.5B, three requests): the three
+requests one row ×3 with first and last time; two UPnP lines with different addresses one row ×2 whose earlier text
+opens on demand; a dropped socket's replay added no row; the Requests chip showed the request row alone.
+
+**Prior art.** Kubernetes' `EventAggregator` (`client-go/tools/record/events_cache.go`) keys "similar" events
+without the message and keeps a count with the first and last time; Firefox's console counts a repeated line;
+rsyslog's "last message repeated N times" and journald's rate limit are the traps (what is dropped is lost, and its
+times with it); Syncthing's events carry rising ids so a reader knows what it has seen.
+
+**What a change must keep.** A key without the message; a count, never a silent drop; a replayed event told apart
+by its stamp, never by its text (two events with the same words are both counted). Test:
+`every_event_carries_when_it_was_made_and_its_place_in_order`.
+

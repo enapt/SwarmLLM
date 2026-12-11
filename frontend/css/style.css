@@ -2953,6 +2953,22 @@ kbd {
 .activity-cat-automanage .activity-icon { background: rgba(245,158,11,0.12); box-shadow: 0 0 6px rgba(245,158,11,0.1); }
 .activity-cat-automanage .activity-text { color: var(--orange-text, #f59e0b); }
 .activity-ago { opacity: 0.6; margin-left: 2px; }
+/* One row standing for several events (#578): its count, then its earlier texts on demand. */
+.activity-repeat {
+  flex-shrink: 0; align-self: center;
+  font-size: var(--fs-2xs); font-family: var(--font-mono); line-height: 18px;
+  padding: 0 7px; border: none; border-radius: 999px;
+  background: rgba(255,255,255,0.07); color: var(--text-secondary);
+}
+button.activity-repeat { cursor: pointer; }
+button.activity-repeat:hover, button.activity-repeat[aria-expanded="true"] { background: var(--accent-glow); }
+.activity-earlier { margin: -2px 0 4px 30px; font-size: var(--fs-2xs); color: var(--text-muted); line-height: 1.5; }
+.activity-filters { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.activity-filters button {
+  font-size: var(--fs-2xs); padding: 2px 9px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border); background: transparent; color: var(--text-muted);
+}
+.activity-filters button[aria-pressed="true"] { background: var(--accent-glow); color: var(--text-primary); }
 .activity-overflow { opacity: 0.5; }
 
 /* ---- Loading skeletons ---- */

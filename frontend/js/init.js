@@ -462,6 +462,18 @@
         e.stopPropagation();
         return;
       }
+      var actCat = target.getAttribute('data-activity-cat');
+      if (actCat) {
+        App.notifications.setCategory(actCat);
+        e.stopPropagation();
+        return;
+      }
+      var actGroup = target.getAttribute('data-activity-group');
+      if (actGroup) {
+        App.notifications.toggleGroup(actGroup);
+        e.stopPropagation();
+        return;
+      }
 
       // Shard row inline actions (load/unload/download/cancel/delete/toggle-lock/expand)
       var shardAct = target.getAttribute('data-shard-act');
