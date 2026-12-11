@@ -943,6 +943,8 @@
   "placement.configured": "Nastavili jste tento počítač tak, aby používal jen procesor.",
   "placement.cuda_libraries_missing": "Knihovny CUDA od NVIDIA pro grafickou kartu nejsou nainstalované, takže se používá procesor. Nainstalujte je a restartujte SwarmLLM – v protokolu najdete, které chybějí.",
   "placement.driver_not_answering": "Grafický ovladač neodpovídá — možná právě resetuje kartu. Mezitím tento model používá procesor a sám se vrátí na grafickou kartu.",
+  "placement.experts_banked": "Všech {total} vrstev na grafické kartě, zbytek modelu v paměti tohoto počítače",
+  "placement.experts_banked_detail": "Model je pro kartu příliš velký. Každá vrstva drží na kartě to, co naposledy použila, a zbytek si bere z paměti tohoto počítače, což je rychlejší, než aby s tím tam pracoval procesor. Uvolněte grafickou paměť, aby se na kartě dalo držet více.",
   "placement.experts_in_ram": "Všech {total} vrstev na grafické kartě, převážná část {in_ram} z nich v paměti tohoto počítače",
   "placement.experts_in_ram_detail": "Model je pro kartu příliš velký, a tak převážná část {in_ram} vrstev zůstává v paměti tohoto počítače, kde s ní pracuje procesor. Proto je pomalejší než model celý na kartě. Uvolněte grafickou paměť, aby se tam přesunulo více.",
   "placement.gpu_too_old": "Tato grafická karta je starší, než tato verze podporuje, takže se používá procesor.",

@@ -858,6 +858,116 @@ pub(crate) fn routed_expert_bytes(ct: &gguf_file::Content, start: usize, end: us
         .fold(0u64, u64::saturating_add)
 }
 
+/// The card bytes an expert bank of `slots` slots takes in each of layers
+/// `start..end` (#366 (5), `layers::moe_bank`): each bankable layer's slot
+/// ([`bank_shape`]) times the slots, never more than its experts. 0 for a
+/// layer that cannot keep a bank — the loader makes none there.
+pub(crate) fn banked_expert_bytes(
+    ct: &gguf_file::Content,
+    start: usize,
+    end: usize,
+    slots: usize,
+) -> u64 {
+    (start..end)
+        .filter_map(|layer| bank_shape(ct, layer))
+        .map(|b| b.slot_bytes.saturating_mul(slots.min(b.experts) as u64))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// What one layer's expert bank is made of (#366 (5), `layers::moe_bank`):
+/// the bytes one slot holds (one expert's gate, up and down), the layer's
+/// experts, and the picks one token makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BankShape {
+    pub slot_bytes: u64,
+    pub experts: usize,
+    pub picks: usize,
+}
+
+impl BankShape {
+    /// The fewest slots worth a bank: an eighth of the layer's experts and
+    /// two tokens' picks. Fewer, and the experts it misses cost more to copy
+    /// over the bus than the processor takes to compute them. On
+    /// Qwen3-30B-A3B's own picks (`experts.trace`, 48 layers × 4 replies ×
+    /// 128 tokens, `examples/expert_locality.py`) slots for an eighth of the
+    /// experts held 61.5% of a token's by recency, a quarter 79.9%, 46% 91.3%;
+    /// at a sixteenth (44%) the misses' ~0.26 ms each over this laptop's
+    /// 6.5 GB/s link outweigh the processor's whole share.
+    pub fn fewest_slots(&self) -> usize {
+        (self.experts.div_ceil(8))
+            .max(2 * self.picks)
+            .min(self.experts)
+    }
+}
+
+/// Layer `layer`'s [`BankShape`], or `None` where its routed experts cannot
+/// live in a bank: none in the file, a bias beside them (gpt-oss; the bank's
+/// products add none), or a stack the card's expert kernel cannot read
+/// (`StackedExperts::fit` — a type `moe_card::kernel_type` lacks, a width not
+/// a multiple of 8, Llama 4's weight applied to the expert's input). The ONE
+/// answer the pool places a bank by and the loader makes one by.
+pub(crate) fn bank_shape(ct: &gguf_file::Content, layer: usize) -> Option<BankShape> {
+    let info = |t: &str| ct.tensor_infos.get(&format!("blk.{layer}.{t}.weight"));
+    let dims3 = |i: &gguf_file::TensorInfo| match i.shape.dims() {
+        &[e, rows, cols] => Some((i.ggml_dtype, e, rows, cols)),
+        _ => None,
+    };
+    let down = dims3(info("ffn_down_exps")?)?;
+    let (gate, up) = match info("ffn_gate_up_exps") {
+        Some(fused) => {
+            let (t, e, rows, cols) = dims3(fused)?;
+            if rows % 2 != 0 {
+                return None;
+            }
+            ((t, e, rows / 2, cols), (t, e, rows / 2, cols))
+        }
+        None => (dims3(info("ffn_gate_exps")?)?, dims3(info("ffn_up_exps")?)?),
+    };
+    let experts = down.1;
+    if experts == 0 || gate.1 != experts || up.1 != experts {
+        return None;
+    }
+    let biased = [
+        "ffn_gate_exps",
+        "ffn_up_exps",
+        "ffn_gate_up_exps",
+        "ffn_down_exps",
+    ]
+    .iter()
+    .any(|t| {
+        ct.tensor_infos
+            .contains_key(&format!("blk.{layer}.{t}.bias"))
+    });
+    let arch = gguf_arch_str(ct);
+    let routing = crate::inference::layers::MoeRoutingConfig {
+        weight_before_ffn: arch == "llama4",
+        ..Default::default()
+    };
+    if biased
+        || !crate::inference::layers::StackedExperts::fit(
+            true,
+            [gate.0, up.0, down.0],
+            [gate.3, down.3],
+            routing,
+        )
+    {
+        return None;
+    }
+    let bytes = |(t, _, rows, cols): (candle_core::quantized::GgmlDType, usize, usize, usize)| {
+        (rows * cols / t.block_size() * t.type_size()) as u64
+    };
+    let picks = ct
+        .metadata
+        .get(&format!("{arch}.expert_used_count"))
+        .and_then(|v| v.to_u32().ok())
+        .map_or(1, |k| k as usize);
+    Some(BankShape {
+        slot_bytes: bytes(gate) + bytes(up) + bytes(down),
+        experts,
+        picks: picks.clamp(1, experts),
+    })
+}
+
 /// Metadata extracted from GGUF header, stored in manifest for all nodes.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GgufTensorMeta {

@@ -133,6 +133,7 @@ impl SplitModel {
                     parallel_data: Some(mmap.as_ref()),
                     gpu_layers: placement.gpu_layers,
                     cpu_expert_layers: placement.cpu_expert_layers,
+                    expert_slots: placement.expert_slots,
                     guess_head_beside_first: false,
                     guess_head_may_sit_in_system_memory: false,
                 },
@@ -331,6 +332,7 @@ impl SplitModel {
                     parallel_data: None,
                     gpu_layers: placement.gpu_layers,
                     cpu_expert_layers: placement.cpu_expert_layers,
+                    expert_slots: placement.expert_slots,
                     guess_head_beside_first,
                     // A block drafter beside it reads the same output head on
                     // the card (#485).

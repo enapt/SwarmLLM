@@ -134,6 +134,9 @@ pub struct WorkerOptions {
     /// their routed experts in RAM (`--cpu-moe-layers`; the pool's
     /// `CardSplit::ExpertsInRam`). 0 = none.
     pub cpu_moe_layers: usize,
+    /// The slots each of those layers keeps on the card for the experts it
+    /// used lately (`--expert-slots`, an expert bank, #366 (5)). 0 = none.
+    pub expert_slots: usize,
 }
 
 impl Default for WorkerOptions {
@@ -147,6 +150,7 @@ impl Default for WorkerOptions {
             batch_generate_max_slots: 8,
             gpu_layers: -1,
             cpu_moe_layers: 0,
+            expert_slots: 0,
             prefill_chunk_tokens: 128,
             prefill_target_ms: 200,
             // Off unless a caller asks. The daemon always does, from
@@ -194,9 +198,11 @@ pub async fn run_worker(
         batched_prefill_forward,
         gpu_layers,
         cpu_moe_layers,
+        expert_slots,
     } = options;
     set_worker_force_cpu(gpu_layers);
     set_worker_cpu_moe_layers(cpu_moe_layers);
+    crate::inference::split::EXPERT_SLOTS.store(expert_slots, std::sync::atomic::Ordering::Relaxed);
     // A model this worker loads on the processor has its Q4_K weights repacked
     // four rows at a time (#559); a load on a card turns it off (`load_device`).
     crate::inference::split::repack_processor_weights_here();
@@ -9673,6 +9679,54 @@ impl ReplyAhead {
     }
 }
 
+/// What `model`'s expert banks did since the last reply this worker reported
+/// (#366 (5)), logged — the proof a reply's steps read their experts on the
+/// card, and a prompt's stacks the slots — and their totals since the model
+/// loaded, for the daemon (`WorkerMsg::GenerateDone::expert_bank`). `None`
+/// where the model keeps no bank.
+fn expert_bank_report(
+    model: &crate::inference::split::SplitModel,
+) -> Option<crate::inference::worker_ipc::ExpertBankTotals> {
+    use crate::inference::layers::moe_bank::BankCounts;
+    static REPORTED: std::sync::Mutex<BankCounts> = std::sync::Mutex::new(BankCounts {
+        found: 0,
+        copied: 0,
+        read_in_place: 0,
+        prompt_from_slots: 0,
+        prompt_from_host: 0,
+    });
+    let (banks, slots, totals) = model.expert_bank_counts()?;
+    let reply = {
+        let mut reported = REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reply = totals.since(*reported);
+        *reported = totals;
+        reply
+    };
+    tracing::info!(
+        banks,
+        slots,
+        found = reply.found,
+        copied = reply.copied,
+        read_in_place = reply.read_in_place,
+        found_pct = reply.found_pct().map(|p| format!("{p:.1}")),
+        prompt_from_slots = reply.prompt_from_slots,
+        prompt_from_host = reply.prompt_from_host,
+        total_found_pct = totals.found_pct().map(|p| format!("{p:.1}")),
+        "DIAG: expert banks this reply (#366 (5))"
+    );
+    Some(crate::inference::worker_ipc::ExpertBankTotals {
+        banked_layers: u32::try_from(banks).unwrap_or(u32::MAX),
+        slots: u32::try_from(slots).unwrap_or(u32::MAX),
+        found: totals.found,
+        copied: totals.copied,
+        read_in_place: totals.read_in_place,
+        prompt_from_slots: totals.prompt_from_slots,
+        prompt_from_host: totals.prompt_from_host,
+    })
+}
+
 /// The least a reply's reserve leaves for a speculative round to write past
 /// the reply before it is truncated back — n-gram drafts
 /// (`--ngram-pred-tokens`, 10 by default) and SWIFT's gamma (4) fit with room.
@@ -12088,6 +12142,7 @@ async fn handle_generate(
                     finish_reason: "cancelled".to_string(),
                     matched_stop_sequence: None,
                     how_guessed: None,
+                    expert_bank: None,
                 },
                 &[],
             )
@@ -12413,6 +12468,8 @@ async fn handle_generate(
             );
         }
 
+        let expert_bank = expert_bank_report(model);
+
         // Send GenerateDone
         send_worker(
             writer,
@@ -12423,6 +12480,7 @@ async fn handle_generate(
                 finish_reason,
                 matched_stop_sequence,
                 how_guessed: how_guessed.take(),
+                expert_bank,
             },
             &[],
         )
@@ -14350,6 +14408,7 @@ async fn finalize_slot(
                 block_drafter: model.map(|m| m.block_drafter_state()).unwrap_or_default(),
                 ..Default::default()
             }),
+            expert_bank: model.and_then(expert_bank_report),
         },
         &[],
     )

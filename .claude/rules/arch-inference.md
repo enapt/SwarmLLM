@@ -35,7 +35,7 @@ paths:
 
 # Inference kernels, caches and the tokenizer
 
-Each heading is the rule; the text under it is what to do. The evidence is in `docs/invariants/inference.md`: read the section a pointer names before changing code a rule names.
+Each heading is the rule, the text what to do; the evidence is in `docs/invariants/inference.md` — read the section named before changing code a rule names.
 
 ## A context that will not fit is shrunk, not refused
 
@@ -47,9 +47,7 @@ Each heading is the rule; the text under it is what to do. The evidence is in `d
 
 Default-feature `cargo check` compiles no `cfg`-gated path: after changing a signature gated code calls, also run `cargo check --features llama` and `--features flash-attn --all-targets` (with `CANDLE_FLASH_ATTN_CHECK_ONLY=1`, gotcha #1205). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card build's `SplitModel` is `Send` not `Sync`.
 
-### The CUTLASS kernels live OUTSIDE `target/` (2026-08-17)
-
-`CANDLE_FLASH_ATTN_BUILD_DIR` (`.flash-attn-build`) must exist; an empty env var is not an unset one.
+`CANDLE_FLASH_ATTN_BUILD_DIR` (`.flash-attn-build`, the CUTLASS kernels OUTSIDE `target/`) must exist; an empty env var is not an unset one.
 
 → `docs/invariants/inference.md` § "Cross-feature compile checks"
 
@@ -147,19 +145,19 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact (2026-11-19)
 
-On ARM `gemm` multiplies one row and several rows with different kernels: such a test fails only on CI's macOS job. Make every matmul it reaches order-free (`qwen35::tests::weights_of`).
+On ARM `gemm` multiplies one row and several with different kernels; such a test fails only on CI's macOS. Make every matmul it reaches order-free (`qwen35::tests::weights_of`).
 
 → `docs/invariants/inference.md` § "A test across forward widths is exact only where every matmul is"
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
-The single answer to "may this request be speculated?", consulted by BOTH the slot-admission gate and the decode loop. A solo request is diverted to guess by `diverts_to_guess`.
+The single answer to "may this request be speculated?" (slot admission AND the decode loop); a solo request guesses via `diverts_to_guess`.
 
 → `docs/invariants/inference.md`
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 
-**`inference::pipeline::prompt::prompt_positions`** is the single answer to how many positions a prompt occupies, for all five sites in that module. Never open-code or estimate it.
+**`inference::pipeline::prompt::prompt_positions`** is the single answer to how many positions a prompt occupies; never open-code or estimate it.
 
 → `docs/invariants/inference.md`
 
@@ -213,7 +211,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A model that cannot write replies is refused off its header (2026-10-15)
 
-**`GgufTensorMeta::refusal`** (→ `ModelRefusal`) says no loader for the family or an embedding model. A new path that runs or fetches a model asks it.
+**`GgufTensorMeta::refusal`** (→ `ModelRefusal`) says no loader for the family, or an embedding model; every path running or fetching a model asks it.
 
 → `docs/invariants/inference.md` § "A model that cannot write replies is refused off its header"
 
@@ -225,7 +223,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A RoPE layout is read off llama.cpp, per architecture
 
-**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch gets its row in `model_arch_properties` from llama.cpp's list. Byte-identical replies across releases prove no regression, never correctness.
+**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch gets its row in `model_arch_properties` from llama.cpp's list. Byte-identical replies across releases prove no regression, not correctness.
 
 → `docs/invariants/inference.md`
 
@@ -267,9 +265,9 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED (2026-09-25)
 
-**`split::loader::load_moe_ffn` is the one way a MoE feed-forward is loaded**, experts QUANTIZED. **`moe_card::kernel_type`** is the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match` on the variant; a selection bias is a REQUIRED router argument and chooses, never weighs.
+**`split::loader::load_moe_ffn` is the one way a MoE feed-forward is loaded**, experts QUANTIZED. **`moe_card::kernel_type`** is the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match` on the variant; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`.
 
-→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Gemma 4's 26B-A4B: a dense feed-forward beside GELU experts", § "GLM-4.5: experts CHOSEN with a bias", § "gpt-oss: a router bias that weighs", § "gpt-oss: attention sinks"
+→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "Gemma 4's 26B-A4B: a dense feed-forward beside GELU experts", § "GLM-4.5: experts CHOSEN with a bias", § "gpt-oss: a router bias that weighs", § "gpt-oss: attention sinks"
 
 ## A card/processor split multiplies a prompt on the card (2026-10-13, #138 (1)/(1b)/(1c))
 
@@ -309,10 +307,10 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 ## Single-source-of-truth helpers
 
-Each names the ONE place a decision is made (`.claude/rules/architecture.md` § "One invariant, N paths"). Read the topic file before changing one.
+Each names the ONE place a decision is made.
 
 - `k_quants::vec_dot_rows_chosen`, `decode_attn::gqa_decode_attention_cpu`, `prefill_attn::gqa_prefill_attention_cpu`; `layers::standard_attention` never `repeat_kv`s for `q_len == 1`; vendored `rayon-core` (guard `rayon_core_is_the_vendored_copy_that_spins_before_sleeping`).
-- `layers::new_kv_cache`, `LayerKv`, `SeqCache`: no copy on the rollback path. `sampling::argmax` + `tree_rank::greedy_picks` (guard `no_reply_is_picked_by_candles_argmax`); `cancel::unless_cancelled`.
+- `layers::new_kv_cache`, `LayerKv`, `SeqCache`: no rollback copy. `sampling::argmax` + `tree_rank::greedy_picks` (guard `no_reply_is_picked_by_candles_argmax`); `cancel::unless_cancelled`.
 - `SplitModel::embed_tokens` (guard `every_token_lookup_goes_through_embed_tokens`), `SplitModel::logits_from`; `shard_layout::part_serves_layers` (guard `no_production_code_judges_a_models_end_by_part_number`).
 
 → `docs/invariants/inference.md` § "Single-source-of-truth helpers — Inference kernels, caches and the tokenizer"

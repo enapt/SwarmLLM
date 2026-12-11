@@ -4086,7 +4086,7 @@ impl SplitModel {
 
 /// Why a decode step through this feed-forward may NOT be captured, if it may
 /// not. A mixture-of-experts layer whose experts are stacked on the card
-/// (`MoeFfn::experts_stacked`) routes, sorts and multiplies on the card: no
+/// (`MoeFfn::experts_on_the_card`) routes, sorts and multiplies on the card: no
 /// host copy, no memset into memory the capture allocates (the one-row
 /// `moe_gemm_gguf` takes its scratch with `cudaMallocAsync`, which becomes a
 /// graph memory node and updates like candle's own, #221). Every other MoE path
@@ -4097,6 +4097,11 @@ fn ffn_capture_ineligibility(ffn: &FfnVariant) -> Option<&'static str> {
     match ffn {
         FfnVariant::Dense(_) => None,
         FfnVariant::MoE(moe) if moe.stacked.is_some() => None,
+        // A layer with an expert bank places, copies and multiplies on the
+        // card for every captured width (`cuda_graph::MAX_POSITIONS` is
+        // `moe_bank::BANK_MOST_TOKENS`, asserted there) — no host round trip
+        // (#366 (5)).
+        FfnVariant::MoE(moe) if moe.bank.is_some() => None,
         FfnVariant::MoE(moe) if moe.experts_on_the_processor() => {
             Some("a mixture-of-experts layer keeps its experts in the machine's memory")
         }

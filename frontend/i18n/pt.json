@@ -943,6 +943,8 @@
   "placement.configured": "Você configurou este computador para usar apenas o processador.",
   "placement.cuda_libraries_missing": "As bibliotecas CUDA da NVIDIA para a placa gráfica não estão instaladas, por isso é usado o processador. Instale-as e reinicie o SwarmLLM — o registro indica quais faltam.",
   "placement.driver_not_answering": "O driver gráfico não está respondendo — pode estar reiniciando a placa. Enquanto isso, este modelo usa o processador e volta sozinho para a placa de vídeo.",
+  "placement.experts_banked": "As {total} camadas na placa gráfica, com o resto do modelo na memória deste computador",
+  "placement.experts_banked_detail": "O modelo é grande demais para a placa. Cada camada mantém na placa o que usou mais recentemente e busca o resto na memória deste computador, o que é mais rápido do que deixar o processador trabalhar nele lá. Libere memória gráfica para manter mais na placa.",
   "placement.experts_in_ram": "As {total} camadas na placa gráfica, o grosso de {in_ram} delas na memória deste computador",
   "placement.experts_in_ram_detail": "O modelo é grande demais para a placa, por isso o grosso de {in_ram} camadas fica na memória deste computador, onde o processador trabalha nele. É por isso que é mais lento do que um modelo totalmente na placa. Libere memória gráfica para mover mais para lá.",
   "placement.gpu_too_old": "Esta placa gráfica é mais antiga do que esta versão suporta, por isso é usado o processador.",

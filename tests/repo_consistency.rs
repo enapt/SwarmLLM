@@ -1334,7 +1334,9 @@ fn card_moe_ids_unlaunched(rust: &str, one_row_cu: &str, prompt_cu: &str) -> Vec
         (
             "one-row kernel `case`",
             kernel_ids_after(
-                &region(one_row_cu, "extern \"C\" void moe_gemm_gguf("),
+                // The launcher with the switch; `moe_gemm_gguf` itself is a thin
+                // wrapper keeping candle-nn's signature (#366 (5)).
+                &region(one_row_cu, "extern \"C\" void moe_gemm_gguf_where("),
                 "case ",
             ),
         ),
@@ -1399,7 +1401,7 @@ fn the_card_moe_launch_guard_catches_a_dropped_type() {
     let rust = "pub(crate) fn kernel_type(d: G) -> Option<i32> {\n    match d {\n        \
                 G::Q8_0 => Some(0),\n        G::Q4_0 => Some(15),\n        _ => None,\n    }\n}\n";
     let one_row =
-        "extern \"C\" void moe_gemm_gguf(int quant_type) {\n    switch (quant_type) {\n        \
+        "extern \"C\" void moe_gemm_gguf_where(int quant_type) {\n    switch (quant_type) {\n        \
                    case 0: { L(); break; }\n        case 15: { L(); break; }\n    }\n}\n";
     let prompt = "__forceinline__ __device__ void dequantize_block_warp(int t) {\n    switch (t) {\n        \
                   case 0: { D(); break; }\n        case 15: { D(); break; }\n    }\n}\n\

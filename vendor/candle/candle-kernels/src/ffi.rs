@@ -33,6 +33,27 @@ extern "C" {
         size_m: i32,
         size_n: i32,
         size_k: i32,
+        gguf_dtype: i32,
+        stream: i64,
+    );
+
+    // SwarmLLM patch (#366 (5)): `moe_gemm_gguf` reading expert `e` at
+    // `expert_where[e]` (device-readable addresses, an expert bank's `where`
+    // row), or — null — at `weights + e * stride`. `moe_gemm_gguf` keeps
+    // candle-nn's signature.
+    pub fn moe_gemm_gguf_where(
+        input: *const f32,      // input [size_m, size_k]
+        weights: *const c_void, // weights [num_experts, size_n, size_k]
+        expert_where: *const u64,
+        sorted_token_ids: *const i32,
+        expert_ids: *const i32,
+        topk_weights: *const f32, // device ptr or nullptr
+        output: *mut c_void,      // float output [size_m, size_n]
+        num_experts: i32,
+        topk: i32,
+        size_m: i32,
+        size_n: i32,
+        size_k: i32,
         gguf_dtype: i32, // Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, and (SwarmLLM patch) Q4_0: 15, Q4_1: 16, Q5_0: 17, Q5_1: 18  (for weights)
         stream: i64,
     );
@@ -51,6 +72,45 @@ extern "C" {
         size_k: i32,
         input_dtype: i32, // 0=f16, 1=bf16 (for inputs)
         gguf_dtype: i32,  //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, and (SwarmLLM patch) Q4_0: 15, Q4_1: 16, Q5_0: 17, Q5_1: 18  (for weights)
+        stream: i64,
+    );
+
+    // SwarmLLM patch (FUTURE_WORK #366 (5)): one layer's step through its
+    // expert bank — the decide and the fill of `src/moe/moe_bank.cu`, which
+    // names every buffer. `stream` is the caller's `CUstream`.
+    pub fn moe_bank_place(
+        ids: *const i32,
+        n_ids: i32,
+        n_experts: i32,
+        n_slots: i32,
+        slot_expert: *mut i32,
+        expert_slot: *mut i32,
+        stamp: *mut u32,
+        clock: *mut u32,
+        where_: *mut u64,
+        host: *const u64,
+        slot_base: *const u64,
+        bytes: *const u64,
+        fetch: *mut i32,
+        nfetch: *mut i32,
+        counts: *mut u64,
+        fill_blocks: i32,
+        stream: i64,
+    );
+
+    // SwarmLLM patch (#366 (5)): a prompt's stack of the experts it picks,
+    // each copied from where a layer's expert bank says it is (`moe_bank.cu`).
+    pub fn moe_bank_gather(
+        fetch: *const i32,
+        nfetch: *const i32,
+        n_used: i32,
+        n_experts: i32,
+        where_: *const u64,
+        host: *const u64,
+        dst_base: *const u64,
+        bytes: *const u64,
+        counts: *mut u64,
+        fill_blocks: i32,
         stream: i64,
     );
 }

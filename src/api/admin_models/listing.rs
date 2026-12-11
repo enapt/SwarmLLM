@@ -795,6 +795,16 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
                     crate::inference::process_pool::CardSplit::Layers { .. } => None,
                 })),
             );
+            // Placed by use (#366 (5)): the slots each of those layers keeps on
+            // the card for the experts it used lately.
+            obj.insert(
+                "expert_slots".to_string(),
+                serde_json::json!(split.and_then(|split| match split {
+                    crate::inference::process_pool::CardSplit::ExpertsInRam { bank, .. } =>
+                        bank.map(|b| b.slots),
+                    crate::inference::process_pool::CardSplit::Layers { .. } => None,
+                })),
+            );
             // What other programs held of the card when this model was placed
             // short of it — the half of "free up graphics memory" its owner
             // cannot see from here (field report 2026-11-19: a chat program's

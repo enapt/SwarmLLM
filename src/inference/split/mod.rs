@@ -29,6 +29,7 @@ mod token_embedding;
 pub(crate) mod view;
 
 // Re-export types from extracted modules so external `crate::inference::split::X` paths still work.
+pub(crate) use super::layers::moe_bank;
 pub(crate) use super::layers::{
     AttentionSinks, DeepSeekMeta, DeltaNetWeights, DenseBeside, ExpertBiases, ExpertFfn,
     ExpertRows, ExpertScales, FfnVariant, GroupedValueHeads, InputProjections, KernelOrder,
@@ -65,16 +66,16 @@ pub(crate) use self::gguf_meta::holds_weights_the_card_cannot_read;
 #[cfg(test)]
 pub(crate) use self::gguf_meta::table_home_is_the_machine;
 pub(crate) use self::gguf_meta::tensor_byte_size;
+pub(crate) use self::gguf_meta::{
+    bank_shape, banked_expert_bytes, host_resident, kv_layers, kv_sources, layer_is_recurrent,
+    query_scale, routed_expert_bytes, segment_tensor, token_table_in_system_memory, BankShape,
+    SegmentTensor, SlidingWindow, PER_LAYER_TOKEN_TABLE,
+};
 pub use self::gguf_meta::{
     ensure_gguf_header, explain_gguf_parse_error, gguf_arch_str, read_gguf_header,
     save_gguf_header, CachedHeader, GgufTensorMeta, GgufTokenizerMeta, HeaderCache, ModelRefusal,
     SidecarSpec, TensorLocation, READABLE_IQ_TYPES, ROPE_FREQS_FILENAME, TIED_OUTPUT_FILENAME,
     UNREADABLE_GGML_TYPES, UNREADABLE_QUANTIZATION,
-};
-pub(crate) use self::gguf_meta::{
-    host_resident, kv_layers, kv_sources, layer_is_recurrent, query_scale, routed_expert_bytes,
-    segment_tensor, token_table_in_system_memory, SegmentTensor, SlidingWindow,
-    PER_LAYER_TOKEN_TABLE,
 };
 pub use self::kv_cache::{KvCacheStore, KvHome, KvOccupancy};
 pub use self::loader::repack_processor_weights_here;
@@ -225,6 +226,33 @@ pub static CPU_EXPERT_LAYERS: std::sync::atomic::AtomicUsize =
 pub static PROMPT_CHUNK_TOKENS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(128);
 
+/// The slots each layer keeping its experts in the machine's memory keeps
+/// on the card — its expert bank (#366 (5)), sized by the pool
+/// (`process_pool::expert_banks_for_card`). `0` = none. Set once from
+/// `--expert-slots`, like [`CPU_EXPERT_LAYERS`].
+pub static EXPERT_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`EXPERT_SLOTS`], or `None` when the spawn's layers keep no bank.
+fn expert_slots() -> Option<usize> {
+    match EXPERT_SLOTS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// The expert-bank slots `SWARMLLM_EXPERT_SLOTS` asks every banked placement
+/// for (#366 (5)), or `None`: a test switch the pool takes in place of the
+/// slots the card's room holds (`process_pool::expert_banks_for_card`).
+pub(crate) fn expert_slots_asked() -> Option<usize> {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("SWARMLLM_EXPERT_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    })
+}
+
 /// [`CPU_EXPERT_LAYERS`], or `None` when every card-held layer keeps its experts.
 pub(crate) fn cpu_expert_layers() -> Option<usize> {
     match CPU_EXPERT_LAYERS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -254,6 +282,11 @@ pub struct RangePlacement {
     /// Of the card-held layers, the first N keep their routed experts in the
     /// machine's memory; `None` keeps none there.
     pub cpu_expert_layers: Option<usize>,
+    /// Each layer keeping its experts in the machine's memory also keeps this
+    /// many of them in slots on the card — an expert bank (#366 (5),
+    /// `layers::moe_bank`); `None` or 0 keeps none.
+    #[serde(default)]
+    pub expert_slots: Option<usize>,
 }
 
 impl RangePlacement {
@@ -261,6 +294,7 @@ impl RangePlacement {
     pub const ON_THE_CARD: Self = Self {
         gpu_layers: None,
         cpu_expert_layers: None,
+        expert_slots: None,
     };
 }
 
@@ -296,6 +330,7 @@ pub(crate) fn placement_of(layer_start: usize, layer_end: usize) -> RangePlaceme
         .unwrap_or(RangePlacement {
             gpu_layers: gpu_layer_limit(),
             cpu_expert_layers: cpu_expert_layers(),
+            expert_slots: expert_slots(),
         })
 }
 
@@ -459,7 +494,9 @@ mod lent_head_tests {
 
 #[cfg(test)]
 mod range_placement_tests {
-    use super::{cpu_expert_layers, gpu_layer_limit, place_range, placement_of, RangePlacement};
+    use super::{
+        cpu_expert_layers, expert_slots, gpu_layer_limit, place_range, placement_of, RangePlacement,
+    };
 
     /// A range the daemon placed loads as it was told; any other range — and
     /// one whose placement was withdrawn — loads as the spawn said (#265).
@@ -470,10 +507,12 @@ mod range_placement_tests {
         let as_spawned = || RangePlacement {
             gpu_layers: gpu_layer_limit(),
             cpu_expert_layers: cpu_expert_layers(),
+            expert_slots: expert_slots(),
         };
         let split = RangePlacement {
             gpu_layers: None,
             cpu_expert_layers: Some(7),
+            expert_slots: Some(40),
         };
         place_range(9_000, 9_020, Some(split));
         assert_eq!(placement_of(9_000, 9_020), split);

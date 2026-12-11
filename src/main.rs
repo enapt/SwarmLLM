@@ -212,6 +212,10 @@ enum Commands {
         /// keep their routed experts in RAM (daemon-decided). 0 = none.
         #[arg(long, default_value = "0")]
         cpu_moe_layers: usize,
+        /// Slots on the card each of those layers keeps for the experts it
+        /// used lately — an expert bank (daemon-decided). 0 = none.
+        #[arg(long, default_value = "0")]
+        expert_slots: usize,
         /// KV-cache session TTL in seconds (default 600)
         #[arg(long, default_value = "600")]
         kv_cache_ttl: u64,
@@ -512,6 +516,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
             shard_window,
             gpu_layers,
             cpu_moe_layers,
+            expert_slots,
             kv_cache_ttl,
             prefix_cache_enabled,
             prefix_cache_max_entries,
@@ -577,6 +582,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
                 batched_prefill_forward,
                 gpu_layers,
                 cpu_moe_layers,
+                expert_slots,
             };
             swarmllm::inference::model_worker::run_worker(
                 socket,

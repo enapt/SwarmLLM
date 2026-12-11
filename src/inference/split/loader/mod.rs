@@ -52,6 +52,9 @@ pub(super) struct SplitLoadOptions<'a> {
     /// experts in the machine's memory (`split::cpu_expert_layers`, #138 (3)).
     /// Obeyed the same way.
     pub cpu_expert_layers: Option<usize>,
+    /// Slots on the card for each of those layers' experts — an expert bank
+    /// (#366 (5)). Obeyed the same way; `None` or 0 keeps none.
+    pub expert_slots: Option<usize>,
     /// A split's first segment whose load holds, whole, the file's
     /// next-token-prediction block, its output norm and its output head
     /// (`shards::guess_head_parts_held`): the guess head loads beside it
@@ -436,13 +439,44 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
             "{prefix}: an output scale on experts that carry biases is not supported"
         )));
     }
-    let (experts, stacked) = if let Some(stacked) =
+    // A card layer keeping its experts in the machine's memory with slots for
+    // them on the card (#366 (5)): every expert read straight into pinned
+    // memory the card reads in place, the processor's experts viewing it.
+    let slots = placement.expert_slots_for(layer_idx);
+    let banked = if slots > 0 && device.is_cuda() && experts_device.is_cpu() {
+        // The pool placed a bank by the same answer (`split::bank_shape`):
+        // no bias beside the experts, a stack the card's kernel reads.
+        if super::bank_shape(ct, layer_idx).is_none() || expert_biases.is_some() {
+            note_no_bank(
+                prefix,
+                "the card's expert kernel cannot read this layer's experts",
+            );
+            None
+        } else {
+            let most_ids = super::moe_bank::BANK_MOST_TOKENS * n_experts_used.max(1);
+            match load_experts_into_a_bank(
+                ct, reader, prefix, placement, device, n_router, slots, most_ids, routing,
+            ) {
+                Ok(found) => found,
+                Err(e) => {
+                    note_no_bank(prefix, &e.to_string());
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let (experts, stacked, bank) = if let Some((experts, bank)) = banked {
+        (experts, None, Some(std::sync::Arc::new(bank)))
+    } else if let Some(stacked) =
         load_stacked_experts(ct, reader, prefix, experts_device, n_router, routing)?
     {
-        (Vec::new(), Some(stacked))
+        (Vec::new(), Some(stacked), None)
     } else {
         (
             load_experts_one_by_one(ct, reader, prefix, experts_device, n_router)?,
+            None,
             None,
         )
     };
@@ -476,6 +510,7 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
         experts,
         stacked,
         prompt_card: None,
+        bank,
         shared_gate,
         shared_down,
         shared_up,
@@ -833,6 +868,153 @@ fn load_stacked_experts<R: std::io::Read + std::io::Seek>(
         up,
         down: read(reader, &names[2])?,
     }))
+}
+
+/// Says once a process why a layer that was to keep an expert bank keeps its
+/// experts in the machine's memory without one (the processor computes them,
+/// as before the bank, #366 (5)).
+fn note_no_bank(prefix: &str, why: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            layer = prefix,
+            "An expert bank was not made ({why}): the processor computes the experts kept \
+             in the machine's memory"
+        );
+    });
+}
+
+/// A card layer's routed experts kept in the machine's memory with `slots` of
+/// them in a bank on `card` (#366 (5), `layers::moe_bank`): each projection's
+/// stack read from the file straight into pinned memory the card reads in
+/// place, and one processor matrix per expert VIEWING it — the processor still
+/// answers a forward the bank does not serve, with no second copy. `None`
+/// where the card's expert kernel cannot read the stacks
+/// ([`super::StackedExperts::fit`]); then the caller keeps them as before.
+/// One of a banked layer's expert stacks as the file holds it: its tensor
+/// name, row bands per expert (2 for a fused gate|up stack), type, shape
+/// `(experts, rows, cols)` and offset in the tensor data.
+struct BankStack {
+    name: String,
+    bands: usize,
+    dtype: candle_core::quantized::GgmlDType,
+    dims: (usize, usize, usize),
+    offset: u64,
+}
+
+/// The expert stacks of the layer at `prefix` an expert bank reads, in the
+/// order it reads them — `None` where a stack is missing, is not three-way
+/// `[n_router, rows, cols]`, or does not split into its bands.
+fn bank_stacks(ct: &gguf_file::Content, prefix: &str, n_router: usize) -> Option<Vec<BankStack>> {
+    let name = |t: &str| format!("{prefix}.{t}.weight");
+    let stacks: Vec<(String, usize)> = if experts_fused(ct, prefix) {
+        vec![(name("ffn_gate_up_exps"), 2), (name("ffn_down_exps"), 1)]
+    } else {
+        vec![
+            (name("ffn_gate_exps"), 1),
+            (name("ffn_up_exps"), 1),
+            (name("ffn_down_exps"), 1),
+        ]
+    };
+    stacks
+        .into_iter()
+        .map(|(name, bands)| {
+            let info = ct.tensor_infos.get(&name)?;
+            let [e, rows, cols] = info.shape.dims()[..] else {
+                return None;
+            };
+            if e != n_router || rows % bands != 0 {
+                return None;
+            }
+            Some(BankStack {
+                name,
+                bands,
+                dtype: info.ggml_dtype,
+                dims: (e, rows, cols),
+                offset: info.offset,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_experts_into_a_bank<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    prefix: &str,
+    placement: &super::hybrid::LayerPlacement,
+    card: &Device,
+    n_router: usize,
+    slots: usize,
+    most_ids: usize,
+    routing: MoeRoutingConfig,
+) -> Result<Option<(Vec<super::ExpertFfn>, super::moe_bank::ExpertBank)>, SwarmError> {
+    use super::moe_bank::{ExpertBank, PinnedHost, PinnedStack};
+    let Some(stacks) = bank_stacks(ct, prefix, n_router) else {
+        return Ok(None);
+    };
+    // gate, up, down: the type and input width each product reads.
+    let (first, last) = (&stacks[0], &stacks[stacks.len() - 1]);
+    let up_t = if stacks.len() == 2 {
+        first.dtype
+    } else {
+        stacks[1].dtype
+    };
+    let widths = [first.dims.2, last.dims.2];
+    if !super::StackedExperts::fit(true, [first.dtype, up_t, last.dtype], widths, routing) {
+        return Ok(None);
+    }
+    let mut read = Vec::with_capacity(stacks.len());
+    for stack in &stacks {
+        let at = ct.tensor_data_offset + stack.offset;
+        let pinned = |len: usize| match placement.bank_pinning() {
+            Some(pinning) => pinning.pin(len),
+            None => PinnedHost::new(card, len),
+        };
+        let held = PinnedStack::read(stack.dtype, stack.dims, stack.bands, pinned, |bytes| {
+            reader.seek(std::io::SeekFrom::Start(at))?;
+            reader.read_exact(bytes)?;
+            Ok(())
+        })
+        .map_err(|e| SwarmError::Internal(format!("{}: {e}", stack.name)))?;
+        read.push(held);
+    }
+    // gate, up, down as (views, the bank's addresses).
+    let mut bands: Vec<(Vec<QTensor>, super::moe_bank::BankedProjection)> = Vec::new();
+    let mut hosts: Vec<std::sync::Arc<dyn candle_core::quantized::host_blocks::HostBytes>> =
+        Vec::new();
+    for stack in read {
+        hosts.push(stack.owner.clone());
+        for (views, projection) in stack.views.into_iter().zip(stack.projections) {
+            bands.push((views, projection));
+        }
+    }
+    let [(gate, gate_p), (up, up_p), (down, down_p)]: [_; 3] = bands.try_into().map_err(|_| {
+        SwarmError::Internal(format!("{prefix}: an expert bank needs 3 projections"))
+    })?;
+    let bank = ExpertBank::new(
+        card,
+        n_router,
+        slots.min(n_router),
+        [&gate_p, &up_p, &down_p],
+        most_ids,
+        hosts,
+    )
+    .map_err(|e| SwarmError::Internal(format!("{prefix}: {e}")))?;
+    let experts = gate
+        .into_iter()
+        .zip(up)
+        .zip(down)
+        .map(|((g, u), d)| {
+            Ok(super::ExpertFfn {
+                gate: QMatMul::from_qtensor(g)?,
+                up: QMatMul::from_qtensor(u)?,
+                down: QMatMul::from_qtensor(d)?,
+            })
+        })
+        .collect::<Result<Vec<_>, candle_core::Error>>()
+        .map_err(SwarmError::internal)?;
+    Ok(Some((experts, bank)))
 }
 
 /// A layer's routed experts as one QUANTIZED matrix each
@@ -1329,6 +1511,7 @@ impl SplitModel {
                 parallel_data: Some(mmap.as_ref()),
                 gpu_layers: placement.gpu_layers,
                 cpu_expert_layers: placement.cpu_expert_layers,
+                expert_slots: placement.expert_slots,
                 guess_head_beside_first: false,
                 guess_head_may_sit_in_system_memory: false,
             },
@@ -1377,6 +1560,7 @@ impl SplitModel {
             parallel_data,
             gpu_layers,
             cpu_expert_layers,
+            expert_slots,
             guess_head_beside_first,
             guess_head_may_sit_in_system_memory,
         } = opts;
@@ -1665,6 +1849,20 @@ impl SplitModel {
             layer_start,
             layer_start + experts_in_ram_layers,
         );
+        // The card bytes those layers' expert banks take (#366 (5)): charged
+        // to the card's weights below, so the conversations' budget is what
+        // is left beside them.
+        let expert_slots = expert_slots.unwrap_or(0);
+        let bank_bytes = if experts_in_ram_layers > 0 && expert_slots > 0 {
+            crate::inference::split::banked_expert_bytes(
+                &ct,
+                layer_start,
+                layer_start + experts_in_ram_layers,
+                expert_slots,
+            )
+        } else {
+            0
+        };
         // What a conversation's cache costs as it grows over layers `from..to`
         // kept on a card or on the processor (`kv_budget::KvGrowth`), read off
         // the header by the ONE layout every estimate before a load reads too
@@ -1759,6 +1957,7 @@ impl SplitModel {
                 layer_start + processor_run.end,
             ))
             .saturating_sub(experts_in_ram_bytes)
+            .saturating_add(bank_bytes)
             // Already on the card, in the free memory read below as used.
             .saturating_sub(lent_head.as_ref().map_or(0, |(_, bytes)| *bytes));
 
@@ -2055,12 +2254,19 @@ impl SplitModel {
             )
             .map_err(SwarmError::internal)?,
         }
-        .with_experts_on_the_processor(experts_in_ram_layers);
+        .with_experts_on_the_processor(experts_in_ram_layers)
+        .with_expert_slots(expert_slots);
         let placement = match windowed_rope {
             Some((window, (cos, sin))) => placement
                 .with_windowed_rope(window, cos, sin)
                 .map_err(SwarmError::internal)?,
             None => placement,
+        };
+        // The banks' pinning, timed for the load (`moe_bank::BankPinning`).
+        let placement = if bank_bytes > 0 {
+            placement.with_bank_pinning(super::moe_bank::BankPinning::new(&device))
+        } else {
+            placement
         };
         if experts_in_ram_layers > 0 {
             tracing::info!(
@@ -2070,6 +2276,14 @@ impl SplitModel {
                  {experts_in_ram_layers} card-held layers stay in RAM, everything else of \
                  theirs on the graphics card"
             );
+            if bank_bytes > 0 {
+                tracing::info!(
+                    slots = expert_slots,
+                    bank_mb = bank_bytes >> 20,
+                    "Expert banks: each of those layers keeps the {expert_slots} experts it \
+                     used lately on the graphics card, copied in as it goes"
+                );
+            }
         }
 
         // Helper: create RmsNorm from GGUF weight tensor.
@@ -3982,6 +4196,7 @@ mod expert_stack_tests {
         moe.prompt_card = Some(card.clone());
         let offered = MoeFfn {
             prompt_card: Some(card.clone()),
+            bank: None,
             ..processor.clone()
         };
         let largest_gap = |a: &Tensor, b: &Tensor| {
@@ -4031,6 +4246,233 @@ mod expert_stack_tests {
             assert!(
                 gap < 1e-4,
                 "{tokens} tokens: {gap} off the processor layer's answer"
+            );
+        }
+    }
+
+    /// #366 (5): a card layer keeping its experts in the machine's memory with
+    /// an expert bank answers EXACTLY as the same layer stacked whole on the
+    /// card — the same router, the same kernel, the same bytes, read from a
+    /// slot or in place — over a run of steps that fill the bank, evict from
+    /// it, and (eight tokens' picks against three slots) read some experts in
+    /// place. A separate gate and up, and Gemma 4's fused gate|up stack. A
+    /// longer forward leaves the bank alone and goes the processor's way; a
+    /// prompt takes its stack from the bank, the bytes a host copy makes.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_card_layer_with_an_expert_bank_answers_as_the_layer_stacked_on_the_card() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let card = super::load_device(false);
+        if !card.is_cuda() {
+            return;
+        }
+        let (n, hidden, inter) = (8, 64, 32);
+        let dev = Device::Cpu;
+        let q8 = |shape: (usize, usize, usize), seed: f32| {
+            let v: Vec<f32> = (0..shape.0 * shape.1 * shape.2)
+                .map(|i| ((i as f32 * seed).sin()) * 0.5)
+                .collect();
+            QTensor::quantize(&Tensor::from_vec(v, shape, &dev).unwrap(), GgmlDType::Q8_0).unwrap()
+        };
+        let router = QTensor::quantize(
+            &Tensor::from_vec(
+                (0..n * hidden)
+                    .map(|i| (i as f32 * 0.37).cos())
+                    .collect::<Vec<f32>>(),
+                (n, hidden),
+                &dev,
+            )
+            .unwrap(),
+            GgmlDType::F32,
+        )
+        .unwrap();
+        let (gate, up, down) = (
+            q8((n, inter, hidden), 0.013),
+            q8((n, inter, hidden), 0.029),
+            q8((n, hidden, inter), 0.041),
+        );
+        let fused = {
+            let g = gate.dequantize(&dev).unwrap();
+            let u = up.dequantize(&dev).unwrap();
+            QTensor::quantize(&Tensor::cat(&[&g, &u], 1).unwrap(), GgmlDType::Q8_0).unwrap()
+        };
+        let files = [
+            written(&[
+                ("blk.0.ffn_gate_inp.weight", &router),
+                ("blk.0.ffn_gate_exps.weight", &gate),
+                ("blk.0.ffn_up_exps.weight", &up),
+                ("blk.0.ffn_down_exps.weight", &down),
+            ]),
+            written(&[
+                ("blk.0.ffn_gate_inp.weight", &router),
+                ("blk.0.ffn_gate_up_exps.weight", &fused),
+                ("blk.0.ffn_down_exps.weight", &down),
+            ]),
+        ];
+        for (file, (ct, mut reader)) in files.into_iter().enumerate() {
+            let mut load = |placement| {
+                load_moe_ffn(
+                    &ct,
+                    &mut reader,
+                    "blk.0",
+                    &placement,
+                    0,
+                    2,
+                    MoeRoutingConfig::default(),
+                    Activation::SiLU,
+                )
+                .unwrap()
+            };
+            let stacked = load(placed_on(card.clone(), 0));
+            let banked = load(placed_on(card.clone(), 1).with_expert_slots(3));
+            let processor = load(placed_on(Device::Cpu, 0));
+            assert!(
+                stacked.stacked.is_some(),
+                "file {file}: not stacked on the card"
+            );
+            let bank = banked.bank.clone().expect("no bank was made");
+            assert!(banked.experts_on_the_processor() && banked.stacked.is_none());
+            assert_eq!(bank.n_slots(), 3);
+            let step = |t: usize, tokens: usize| {
+                Tensor::from_vec(
+                    (0..tokens * hidden)
+                        .map(|i| ((i + 97 * t) as f32 * 0.11).sin())
+                        .collect::<Vec<f32>>(),
+                    (1, tokens, hidden),
+                    &card,
+                )
+                .unwrap()
+            };
+            let host = |t: Tensor| t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap();
+            for t in 0..40 {
+                let tokens = [1, 1, 2, 1, 8][t % 5];
+                let x = step(t, tokens);
+                let (got, want) = (
+                    host(banked.forward(&x).unwrap()),
+                    host(stacked.forward(&x).unwrap()),
+                );
+                assert_eq!(
+                    got.to_vec1::<f32>().unwrap(),
+                    want.to_vec1::<f32>().unwrap(),
+                    "file {file}, step {t} ({tokens} tokens): the bank answered otherwise"
+                );
+            }
+            let c = bank.counts().unwrap();
+            assert!(c.found > 0, "file {file}: no pick found a slot: {c:?}");
+            assert!(c.copied > 3, "file {file}: the bank never evicted: {c:?}");
+            assert!(
+                c.read_in_place > 0,
+                "file {file}: no pick was read in place: {c:?}"
+            );
+            // A forward past the bank's width goes the processor's way (as the
+            // layer held on the processor answers, within the card's rounding
+            // of the router) and leaves the bank as it was.
+            let wide = step(99, crate::inference::layers::moe_bank::BANK_MOST_TOKENS + 1);
+            let got = host(banked.forward(&wide).unwrap());
+            let want = host(
+                processor
+                    .forward(&wide.to_device(&Device::Cpu).unwrap())
+                    .unwrap(),
+            );
+            let gap = (got - want)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                gap < 1e-4,
+                "file {file}: a wide forward {gap} off the processor's"
+            );
+            assert_eq!(
+                bank.counts().unwrap(),
+                c,
+                "file {file}: a wide forward moved the bank"
+            );
+            // A prompt's stack from the bank — the experts in its slots card
+            // to card, the rest from host memory — holds, entry by entry, the
+            // bytes `stack_some` copies from host memory alone.
+            let used: Vec<usize> = vec![6, 1, 3, 0, 7, 4, 2];
+            let from_bank = bank.stack_for_prompt(&used).unwrap();
+            // Seven of eight experts, so at least two of the three a slot
+            // holds came card to card — and the count says so.
+            let tallied = bank.counts().unwrap();
+            assert_eq!(
+                (tallied.prompt_from_slots - c.prompt_from_slots)
+                    + (tallied.prompt_from_host - c.prompt_from_host),
+                used.len() as u64,
+                "file {file}: {tallied:?}"
+            );
+            assert!(
+                tallied.prompt_from_slots - c.prompt_from_slots >= 2,
+                "file {file}: the prompt stack read no slot: {tallied:?}"
+            );
+            type Projection =
+                fn(&crate::inference::layers::ExpertFfn) -> &crate::inference::layers::QMatMul;
+            let projection: [Projection; 3] = [|e| &e.gate, |e| &e.up, |e| &e.down];
+            for (p, w) in projection.into_iter().enumerate() {
+                let parts: Vec<(usize, &QTensor)> = used
+                    .iter()
+                    .map(|&e| {
+                        (
+                            e,
+                            w(&banked.experts[e]).quantized_weight().unwrap().as_ref(),
+                        )
+                    })
+                    .collect();
+                let from_host = QTensor::stack_some(&card, n, &parts).unwrap();
+                let (bank_bytes, host_bytes) =
+                    (from_bank[p].data().unwrap(), from_host.data().unwrap());
+                let entry = host_bytes.len() / n;
+                assert_eq!(bank_bytes.len(), used.len() * entry);
+                for (j, &e) in used.iter().enumerate() {
+                    assert!(
+                        bank_bytes[j * entry..(j + 1) * entry]
+                            == host_bytes[e * entry..(e + 1) * entry],
+                        "file {file}, projection {p}: entry {j} is not expert {e}"
+                    );
+                }
+            }
+            // A prompt through the layer reads that stack: its answer is the
+            // same layer's without the bank, bit for bit, and the bank stays.
+            let mut prompted = banked.clone();
+            prompted.prompt_card = Some(card.clone());
+            let mut hosted = prompted.clone();
+            hosted.bank = None;
+            // Offered the card, a forward past the bank's width reads its
+            // picks there too (a peer's check of 9-17 rows), as the layer
+            // stacked whole answers it.
+            let got = host(prompted.forward(&wide).unwrap());
+            let want = host(stacked.forward(&wide).unwrap());
+            let gap = (got - want)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                gap < 1e-4,
+                "file {file}: a wide forward on the card {gap} off the stacked layer's"
+            );
+            let prompt = step(7, crate::inference::layers::PROMPT_ON_CARD_MIN_TOKENS + 1);
+            assert_eq!(
+                host(prompted.forward(&prompt).unwrap())
+                    .to_vec1::<f32>()
+                    .unwrap(),
+                host(hosted.forward(&prompt).unwrap())
+                    .to_vec1::<f32>()
+                    .unwrap(),
+                "file {file}: a prompt read from the bank answered otherwise"
+            );
+            let after = bank.counts().unwrap();
+            assert_eq!(
+                (after.found, after.copied, after.read_in_place),
+                (c.found, c.copied, c.read_in_place),
+                "file {file}: a prompt moved the bank"
             );
         }
     }

@@ -3842,6 +3842,114 @@ charges, the worker's arguments, the planner's share),
 `a_resident_split_worker_reports_its_card_share_to_the_planner` and
 `a_refusal_of_experts_kept_in_ram_says_what_they_are_and_what_limited_the_budget`.
 
+### Placed by use: expert banks (2026-12-11, #366 (5))
+
+**The rule.** A mixture-of-experts model too big for the card may be placed BY
+USE instead of by layer: every layer on the card, every layer's routed experts
+in pinned, card-mapped RAM, and each layer keeping K slots on the card for the
+experts it used lately. `split::bank_shape` is the one answer to whether a
+layer can keep a bank, for the pool and the loader alike;
+`process_pool::expert_banks_for_card` sizes K by the card's room, at least
+`BankShape::fewest_slots` (an eighth of the experts, and two tokens' picks), and
+only where the machine keeps every expert (`split_geometry`, whose
+`ExpertsKeptBy` is REQUIRED: this machine as a requester's budget allows, with
+what this placement's own spawn holds given back, or a peer's room). A/B
+`SWARMLLM_EXPERT_BANK=0` (places by layer); `SWARMLLM_EXPERT_SLOTS=n` forces n.
+
+**Why by use.** Qwen3-30B-A3B picks 8 of 128 experts a layer and reuses 44% of
+the previous token's (chance: 6%). Replaying the saved trace
+(`~/swarmllm-gate/deep/probe2/experts.trace`, 48 layers × 4 replies × 128
+tokens, `examples/expert_locality.py`), slots for 12.5% of each layer's experts
+held by recency serve 61.5% of the picks, 25% → 79.9%, 46% → 91.3%; the same
+bytes as whole layers serve 12.5 / 25 / 46%. A pick the card does not hold
+crosses the bus at 6.1-6.7 GB/s whichever way it is read (mapped reads, pinned
+or pageable copies all measured within that) against the card's 360 GB/s, so
+each miss is copied ONCE, into the slot the next token finds it in.
+
+**The mechanism.** Two kernels in vendored `moe_bank.cu`, both capturable (no
+host sync, nothing allocated): `moe_bank_decide` (one warp) marks each pick a
+hit or hands it the least recently used slot not used this step, and with none
+left reads it in place; `moe_bank_fill` copies the misses (a fixed grid, rows
+past the count return). A `where` table holds EVERY expert's address at every
+moment — its slot, or its place in mapped host memory — and
+`moe_gemm_gguf_where` reads each pick through it, so a miss is never skipped
+and the kernel's unwritten-row hazard of a skipped id never arises. The
+processor's own experts are VIEWS of the pinned stacks
+(`quantized::host_blocks::HostBlocks`), never a second copy. The bank serves a
+forward of at most `BANK_MOST_TOKENS` = 8 (= `cuda_graph::MAX_POSITIONS`, const
+assert); a wider forward leaves its slots as they are. A model that keeps banks
+is not "entirely on the card" (`SplitModel::runs_entirely_on_card`).
+
+**A wider forward stacks its picks from the bank.** Offered a prompt card, a
+banked layer's forward of 9 tokens or more (`ExpertBank::card_for`) builds a
+COMPACT stack of only the experts its tokens picked (`ExpertBank::stack_for_prompt`,
+vendored `moe_bank_gather`: the fill kernel with `where` as its source, so an
+expert a slot holds is copied card to card and only the rest cross the bus;
+ids renumbered by stack entry). The first banked run (below) copied every
+pick of all 48 layers over the bus for each prompt, from the host stacks, and
+its first token came 1.67-2.04 s after the question against 1.19-1.26 s placed
+by layer, which copies 27 layers' worth. `moe_bank_tally` counts each stack's
+experts as `prompt_from_slots` / `prompt_from_host`. A/B
+`SWARMLLM_BANK_PROMPT_STACK=0` (the host stacks, and 9-31 tokens on the
+processor's views).
+
+**Prior art.** llama.cpp `src/llama-moe-cache.cpp` (its in-graph mode for ≤ 8
+tokens; its first mode read the ids back each layer and could not be
+replayed); SGLang Paged Experts (PR #46457: K slot rows a layer, a decide kernel
+writing the expert kernel's inputs, a copy kernel with the count in device
+memory); SeqMoE (arXiv 2609.12978); Betelgeuse `ink2_engine.cu` (`k_cache_plan`
+/ `k_fetch`, the cache frozen during a prompt); Fiddler (processor vs bus).
+Taken: decide and copy on the card so a step stays one graph. Ours: the
+always-valid `where` table (a miss with no free slot is read in place, never
+skipped), views instead of a second copy, slots sized by the pool to the card.
+
+**Found by the first banked run (2026-12-11).** The pool planned 49 slots a
+layer and the spawn's refit (`refit_split_to_the_load`) then placed the model
+by layer: it weighed every expert against the machine with the spawn's own
+charge for those experts still counted, so they no longer fit beside
+themselves, and the by-layer plan's smaller machine share read as "more on the
+card". Giving the charge back fixed that and broke the edge of the machine on
+the third run: a spawn planned by layer just short of every expert found, at
+its refit, banks the admission never charged for, refused them as more of the
+machine, and kept its first plan — 30 layers' experts in RAM where the build
+without banks refits to 27 (25.0 tok/s against 25.8). **A refit keeps to the
+machine memory its spawn was charged, as it keeps to the card budget**
+(`ExpertsKeptBy::Machine { room_mb: charged }`): a spawn placed by use was
+charged every expert and stays banked, its slots sized to the load's reading;
+one placed by layer stays by layer. Tests (card build):
+`a_spawn_placed_by_use_keeps_its_expert_banks_through_the_refit`,
+`a_spawn_placed_by_layer_at_the_machines_edge_refits_by_layer`; and
+`a_placement_by_use_is_offered_only_where_the_machine_keeps_every_expert`.
+
+**Measured (2026-12-11, `~/swarmllm-gate/e2e366b/run366b.sh`).** This laptop's
+3070 8 GB beside 15 GB of WSL memory, Qwen3-30B-A3B Q2_K (48 layers, 128
+experts, 8 picked), ON/OFF/ON/OFF in one binary at temperature 0: banked with
+58 slots a layer, decode 40.2 / 51.6 / 43.1 tok/s (code / story / code, 200
+tokens) against 25.4-26.7 by layer; hits 90.9-95.7% a reply, none read in
+place; the first token 1.08-1.14 s against 1.16-1.33, and on a ~2,300-token
+prompt 12.92 s against 12.84-13.04. By layer the decode is not captured (its
+experts' products run on the processor); banked, a step is one graph. The load
+takes 16.2 s against 9.4 — the same 5 s of shard reads, then the pinning of
+~10 GB (8.5-9 s, `DIAG: expert banks' pinned memory`). Pinning on a thread of
+its own ahead of the reads was built and dropped: 15.6 s against 14.7-15.2,
+the reads slowing by what the pinning stopped holding up, one load 41.7 s
+(`moe_bank::BankPinning`). A second run (both banked arms at 58 slots): decode 31.5-37.8
+against 25.8-27.3 — the same replies as the first run's 40-51, the card's clocks
+differing — and two requests at once answer as each alone.
+
+**Tests.** `a_card_layer_with_an_expert_bank_answers_as_the_layer_stacked_on_the_card`
+(card: two files — separate gate/up and fused gate_up — 8 experts, 3 slots, 40
+steps of 1-8 tokens: the banked layer's output EQUALS the stacked layer's bit
+for bit, with hits, copies and reads in place all counted; a 9-token forward
+matches the processor layer and leaves the counts alone; a stack gathered for
+7 picks holds each expert's bytes exactly, slot-held ones counted from the
+slots; with a prompt card a 9-token forward matches the stacked layer and a
+33-token one EQUALS the host-stack path);
+`an_expert_viewing_a_shared_block_multiplies_as_its_own_copy_does`;
+`a_mixture_of_experts_model_placed_by_use_fills_the_cards_room_with_expert_slots`
+(the slots fill the room to within one; more room more slots; the threshold,
+red with it removed; forced slots; a layer with no shape refuses).
+
 ### Llama 4 routes like llama.cpp hardcodes it, and normalises Q/K after RoPE (2026-09-25)
 
 llama.cpp's Llama 4 graph reads NO routing key: `build_moe_ffn(..., norm_w =

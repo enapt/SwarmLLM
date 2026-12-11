@@ -46,7 +46,7 @@ swarmllm/
 │   │   ├── split/        (mod, model, loader, executor, draft (`draft_after`: a small model's guesses for a bigger one's request), kv_cache, kv_write (a step's K/V written into a cache of another dtype — the half cache, one launch on a card), kv_budget, entry, gguf_meta, shard_reader, rope, prefix_cache, hybrid (which layers of a segment go on the card — .145, #431), token_embedding, per_layer (Gemma 4 E2B/E4B's per-layer inputs, #115 (3c)), block_drafter (DFlash: a small model trained beside its target guesses a whole block in one forward, #428), mtp (the file's own next-token-prediction block as a guess head — Qwen 3.5/3.6/3.8, #425), stand_in (a stand-in for the run of layers a card's guess skips, fitted while the reply is written, #366), view (a loaded model serves any run inside a range it holds from the same weights, #449), sibling_drafter (a small model of the same family held whole beside a whole model, guessing for it, #541), loader/ (mod, shards), tests/)
 │   │   │   └── tests/    (mod, common, core, drafting, gqa, gemma2, moe_mla, llama4_glm4, kv_refresh, per_layer_and_shared_kv, image_spans, draft_trees — a tree of guesses read in one forward, each row as its own path, views — a run served from a loaded range, #449)
 │   │   ├── chat_template/ (mod, fallbacks, tojson (the `transformers` signature, not minijinja's), tool_turns (how a template is shown a conversation's tool calls and answers, #283), vars (a caller's template variables — OpenAI's `chat_template_kwargs` and `reasoning_effort`, the Responses API's `reasoning.effort`, Anthropic's `thinking` — settled at the API door and rendered under the renderer's own names, #391), tests, fixtures/{llama3_official,qwen3_official,qwen3_gguf_shipped,qwen35_gguf_shipped,glm4_gguf_shipped,gemma4_gguf_shipped}.jinja — rendering is `minijinja` + `minijinja-contrib` pycompat, the engine HF's TGI and SGLang use; the hand-rolled parser/eval subset was retired 2026-09-10)
-│   │   └── layers/       (mod, qwen35, moe_card — the card's grouped mixture-of-experts products and `kernel_type`, the one list of what its kernels read, #292)
+│   │   └── layers/       (mod, qwen35, moe_card — the card's grouped mixture-of-experts products and `kernel_type`, the one list of what its kernels read, #292; moe_bank — a layer's expert bank: every expert in pinned card-mapped RAM, the ones it used lately in slots on the card, #366 (5))
 │   ├── credit/    (ledger, transaction, priority, anti_gaming, trust, escrow)
 │   ├── identity/  (keypair, nickname)
 │   ├── crypto/    (session, pipeline_seal, gossip_seal, relay_seal, key_rotation, provider_keys)
@@ -73,6 +73,7 @@ swarmllm/
 │   │                          quantized/repack.rs — a processor-only Q4_K, Q5_K, Q6_K, Q2_K, Q3_K or Q8_0 weight repacked four rows to a block at load
 │   │                          (`QMatMul::from_arc`), AVX2 + NEON kernels, one per width so every width gives the same bits;
 │   │                          `QStorage::data()` and `QTensor::rows_bytes` hand back the file's bytes (#559, `SWARMLLM_CPU_REPACK=0` = the file's layout);
+│   │                          quantized/host_blocks.rs — a quantized tensor that is a VIEW of blocks another owner holds (an expert in a bank's pinned stack, #366 (5));
 │   │                          QTensor::gather_rows — read rows out of a quantized tensor
 │   │                          without dequantizing it whole, CPU slice + CUDA index_select
 │   │                          over a byte view; the embedding table is the caller;
@@ -81,7 +82,7 @@ swarmllm/
 │   │                          without it a GPU node loaded such a model then failed every
 │   │                          request, gotcha #288; a card-to-card `transfer_to_device` ordered on
 │   │                          BOTH streams — each device has its own and nothing else orders it, #138)
-│   │   └── candle-kernels/    (THREE patches: the barrier the GGUF MoE prompt kernel `moe_wmma_gguf.cu`
+│   │   └── candle-kernels/    (FOUR patches: the barrier the GGUF MoE prompt kernel `moe_wmma_gguf.cu`
 │   │                          lacked — a mixture-of-experts reply on a card changed run to run, #138;
 │   │                          guard `the_vendored_moe_prompt_kernel_keeps_its_barrier`; Q4_0, Q4_1,
 │   │                          Q5_0, Q5_1 in both GGUF MoE kernels — a row too narrow for a K-quant is
@@ -91,7 +92,10 @@ swarmllm/
 │   │                          libggml_mmq.a for every card product of ≥ 9 rows (fewer by weight type
 │   │                          and size, inside a CUDA graph capture too), #325;
 │   │                          guard `the_vendored_mmq_keeps_its_own_namespace`. Both libraries carry
-│   │                          their floor's PTX beside the machine code, for cards newer than it)
+│   │                          their floor's PTX beside the machine code, for cards newer than it;
+│   │                          src/moe/moe_bank.cu — an expert bank's decide and fill kernels, and
+│   │                          `moe_gemm_gguf_where`, the one-row MoE product reading each expert
+│   │                          through an address table, #366 (5))
 │   ├── candle-flash-attn/     (cudart linked STATICALLY so the binary needs only the display driver;
 │   │                          18 bf16 kernels + the FP16_SWITCH bf16 branch dropped — unreachable, 37→19;
 │   │                          `run_mha` launches on the CALLER's stream, not stream 0 — .199's garbage, #683;
@@ -3196,7 +3200,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - Cross-component calls: `App.componentName.method()`. Shared state: `App.state.*`. Utilities: `App.utils.*`.
 
 ### Frontend Features
-- **i18n**: 1549 translation keys (1551 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
+- **i18n**: 1551 translation keys (1553 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
 - **Theme**: Light / Dark / System toggle. `[data-theme="light"]` CSS overrides. Persisted in localStorage.
 - **Swarm background**: animated canvas flocking network behind the dashboard (`frontend/js/neural-bg.js`). Up to 90 boids (scaled by viewport area) with connecting links, feeler tendrils, gentle drift and mouse repulsion/glow. State-reactive colouring: blue (idle) → cyan (active inference) → red-orange (unhealthy/disconnected); peer count boosts vibrancy and active requests trigger firing pulses.
   **It is the one thing on the page with an ongoing power cost, so it is bounded at four levels.** It advances at 30 Hz rather than the browser's 60 while the pointer is in play; drops to 10 Hz once the pointer has been still for 4 s, which is the ordinary state of a dashboard left open; drops to 8 Hz whenever `state.active > 0` (this page is usually open on the machine running the node, so the decoration yields to the real work — the slowest applicable rate wins); and stops entirely when the tab is hidden. Users can switch it off in Settings (`App.SWARM_ANIM_KEY`), and it defaults to OFF where the device reports `prefers-reduced-motion: reduce` — a canvas loop is invisible to the CSS media query that honours that everywhere else on the page. Turning it off cancels the frame loop rather than hiding the canvas, since a hidden animation costs what a visible one does.

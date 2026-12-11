@@ -551,6 +551,13 @@ pub(crate) struct LayerPlacement {
     /// (#138 (3), llama.cpp's `--n-cpu-moe`). 0 for none, and always 0 without
     /// a card. A layer already on the processor holds its experts there anyway.
     experts_on_the_processor: usize,
+    /// Slots on the card for each layer that keeps its experts in the
+    /// machine's memory: its expert bank (#366 (5)). 0 for none.
+    expert_slots: usize,
+    /// Pins the banks' expert stacks and times it
+    /// ([`super::moe_bank::BankPinning`]); `None` where no layer keeps a bank.
+    /// Lives as long as the load's placement.
+    bank_pinning: Option<std::sync::Arc<super::moe_bank::BankPinning>>,
 }
 
 /// [`LayerPlacement::with_windowed_rope`]'s tables and the layers they are for.
@@ -584,6 +591,8 @@ impl LayerPlacement {
             rope_cpu: (cos, sin),
             windowed_rope: None,
             experts_on_the_processor: 0,
+            expert_slots: 0,
+            bank_pinning: None,
         })
     }
 
@@ -606,6 +615,8 @@ impl LayerPlacement {
             rope_cpu,
             windowed_rope: None,
             experts_on_the_processor: 0,
+            expert_slots: 0,
+            bank_pinning: None,
         })
     }
 
@@ -640,6 +651,40 @@ impl LayerPlacement {
             self.experts_on_the_processor = n;
         }
         self
+    }
+
+    /// Each layer keeping its experts in the machine's memory
+    /// ([`Self::with_experts_on_the_processor`]) also keeps `slots` of them on
+    /// the card — the ones it used lately ([`Self::expert_slots_for`],
+    /// `layers::moe_bank`, #366 (5)). A no-op without a card.
+    pub(crate) fn with_expert_slots(mut self, slots: usize) -> Self {
+        if self.gpu.is_some() {
+            self.expert_slots = slots;
+        }
+        self
+    }
+
+    /// The load's banks pin their stacks through `pinning`, which says what
+    /// it pinned and how long it took when the load ends.
+    pub(crate) fn with_bank_pinning(mut self, pinning: super::moe_bank::BankPinning) -> Self {
+        self.bank_pinning = Some(std::sync::Arc::new(pinning));
+        self
+    }
+
+    /// Where a bank's stack takes its pinned block.
+    pub(crate) fn bank_pinning(&self) -> Option<&super::moe_bank::BankPinning> {
+        self.bank_pinning.as_deref()
+    }
+
+    /// The slots layer `abs_layer` keeps on the card for its experts: the
+    /// placement's count where the layer keeps its experts in the machine's
+    /// memory, 0 everywhere else.
+    pub(crate) fn expert_slots_for(&self, abs_layer: usize) -> usize {
+        if self.experts_in_ram(abs_layer) {
+            self.expert_slots
+        } else {
+            0
+        }
     }
 
     /// Where a model's next-token-prediction block loads (#425): as the

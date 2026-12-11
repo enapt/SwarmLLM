@@ -2423,6 +2423,31 @@ between the card and the machine and — unsynced — the wait for the card's
 queued work at the first copy. Without `SWARMLLM_PROFILE_SYNC=1` the CARD stages
 of such a step measure the host enqueueing kernels, not the card running them
 (2026-10-14: ~15 ms of a 40 ms step, #138 (3)).
+
+**A mixture-of-experts model placed BY USE (expert banks, #366 (5))** keeps every
+layer's experts in pinned RAM and the ones each layer used lately in slots on the
+card. The daemon logs `… keeping the routed experts of the first N in the
+machine's memory with the ones each layer uses lately in slots on the card`
+(`expert_slots=K experts_per_layer=E`), then — if the load read other free
+memory — `… sizing each layer's expert slots to it (planned_slots, slots)`; the
+loader logs `Expert banks: each of those layers keeps the K experts it used lately
+on the graphics card`; each reply ends with the worker's
+`DIAG: expert banks this reply` — `found` / `copied` / `read_in_place` (a decode step's picks: in a slot,
+copied in, read over the bus because every slot held a pick of that step),
+`found_pct`, and `prompt_from_slots` / `prompt_from_host` (a wider forward's
+stack: experts taken card to card, and over the bus). `read_in_place` above zero
+in steady decode means too few slots; `prompt_from_slots` zero means the prompt
+path never read the bank. `/v1/status`'s `workers[]` carries `expert_slots` and
+`expert_bank` (those totals since the model loaded), the models list
+`expert_slots`. The load's pinning: `DIAG: expert banks' pinned memory`
+(`stacks`, `mb`, `pinning_ms`; 8.5-9 s of the 30B's 15 s banked load under WSL2). Why NO bank: `DIAG: no expert banks offered — the machine cannot
+keep every routed expert` (debug, with `every_expert_mb` and whose memory was
+asked), `An expert bank was not made` (warn: the layer's shape, or the pinned
+allocation failed). A/B in one binary: `SWARMLLM_EXPERT_BANK=0` on the daemon
+(by layer), `SWARMLLM_EXPERT_SLOTS=n` (force n slots), `SWARMLLM_BANK_PROMPT_STACK=0`
+on the worker (a wider forward's picks all from host memory, and only from 32
+tokens). The rig: `~/swarmllm-gate/e2e366b/run366b.sh` (card tests, then ON/OFF
+arms on Qwen3-30B-A3B Q2_K).
 Before 2026-10-11 its whole expert feed-forward sat in `unattributed`, ~80% of a
 step. On a card, run it once with `SWARMLLM_PROFILE_SYNC=1` too. With the experts
 kept stacked (the default since 2026-10-11) nothing in the layer waits for the

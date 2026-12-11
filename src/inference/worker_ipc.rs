@@ -218,6 +218,21 @@ pub(crate) fn daemon_reads_prompt_room() -> bool {
     })
 }
 
+/// What a worker's expert banks have done since its model loaded (#366 (5)):
+/// layers banked and their slots each; picks a step found in a slot, experts
+/// copied in, picks read in place; a prompt stack's experts taken from a slot
+/// and over the bus. Read by `/v1/status` (`WorkerSummary::expert_bank`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertBankTotals {
+    pub banked_layers: u32,
+    pub slots: u32,
+    pub found: u64,
+    pub copied: u64,
+    pub read_in_place: u64,
+    pub prompt_from_slots: u64,
+    pub prompt_from_host: u64,
+}
+
 /// Message from worker → daemon.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "t")]
@@ -291,6 +306,11 @@ pub enum WorkerMsg {
         /// (`GenerateUsage::how_guessed`). `None` where nothing was written.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         how_guessed: Option<crate::types::HowGuessed>,
+        /// The worker's expert banks' totals after this reply (#366 (5)), for
+        /// `/v1/status`; `None` where its model keeps none. An older daemon
+        /// skips the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expert_bank: Option<ExpertBankTotals>,
     },
     /// How long the worker's fresh card allocations took when it first picked
     /// the card (`cuda_pool::probe_once`), sent once, after the message that

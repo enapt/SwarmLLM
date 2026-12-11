@@ -1792,6 +1792,9 @@ struct WorkerHandle {
     /// later range growth placed partly on the processor (#265); 0 for a worker
     /// on one device. Released with the worker.
     host_share_mb: AtomicU64,
+    /// Its expert banks' totals as its last reply reported them (#366 (5)),
+    /// for `/v1/status`; `None` before one, or where its model keeps none.
+    expert_bank: std::sync::Mutex<Option<crate::inference::worker_ipc::ExpertBankTotals>>,
     /// The longest conversation the model this worker holds whole admits, as
     /// the worker last reported it (`WorkerMsg::ContextFits`); 0 = no figure.
     /// Written by the reader actor, read by [`ModelProcessPool::context_fits`].
@@ -4106,11 +4109,16 @@ fn worker_placement_args(
     let mut args = vec!["--gpu-layers".to_string(), gpu_layers.to_string()];
     // ...and the layers whose routed experts stay in RAM, which reach the
     // loader through `split::CPU_EXPERT_LAYERS` (#138 (3)).
-    if let (None, Some(CardSplit::ExpertsInRam { in_ram, .. })) =
+    if let (None, Some(CardSplit::ExpertsInRam { in_ram, bank, .. })) =
         (placed_on_cpu_because, card_split)
     {
         args.push("--cpu-moe-layers".to_string());
         args.push(in_ram.to_string());
+        // ...and each one's expert bank (#366 (5)), through `split::EXPERT_SLOTS`.
+        if let Some(bank) = bank {
+            args.push("--expert-slots".to_string());
+            args.push(bank.slots.to_string());
+        }
     }
     args
 }
@@ -4986,6 +4994,11 @@ pub struct WorkerSummary {
     /// Of those, how many keep their routed experts in the machine's memory
     /// (`CardSplit::ExpertsInRam`); `None` otherwise.
     pub expert_layers_in_ram: Option<u32>,
+    /// Where those layers keep the experts they used lately on the card
+    /// (#366 (5)): the slots each was planned; `None` placed by layer.
+    pub expert_slots: Option<u32>,
+    /// What its expert banks have done, as its last reply reported it.
+    pub expert_bank: Option<crate::inference::worker_ipc::ExpertBankTotals>,
 }
 
 /// How many of a segment's layers go on the card when the whole segment does
@@ -5087,6 +5100,10 @@ pub(crate) struct LayerBytes {
     /// a dense model — what keeping experts in RAM is weighed by
     /// ([`experts_in_ram_for_card`]).
     pub experts: Vec<u64>,
+    /// Layer `i`'s expert bank as the loader would make it
+    /// (`split::bank_shape`, #366 (5)), `None` where it would make none —
+    /// what [`expert_banks_for_card`] sizes the slots by.
+    pub banks: Vec<Option<crate::inference::split::BankShape>>,
     /// Where a split puts its processor run (`hybrid::run_place`, the
     /// loader's own reading of the header): a far segment's first layers
     /// (#461 (4)), a first segment's tail, or — the whole model, every layer
@@ -5177,6 +5194,24 @@ fn whole_placement_short_by_bytes(
         .saturating_sub(load_reads_free_bytes)
 }
 
+/// Whose memory a placement by use must keep every routed expert of a
+/// segment in (#366 (5), `ModelProcessPool::split_geometry`): this machine's,
+/// as `requester`'s budget allows it now, or a machine `room_mb` big — a
+/// peer's load, weighed as the peer weighs it, and a spawn's refit, which
+/// keeps to what its admission charged (`refit_split_to_the_load`).
+#[derive(Debug, Clone, Copy)]
+enum ExpertsKeptBy {
+    Here { requester: Requester },
+    Machine { room_mb: u64 },
+}
+
+impl ExpertsKeptBy {
+    /// This machine, as `requester`'s budget allows it now.
+    fn here(requester: Requester) -> Self {
+        Self::Here { requester }
+    }
+}
+
 /// Where a segment that does not fit the card whole goes instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardSplit {
@@ -5185,8 +5220,23 @@ pub enum CardSplit {
     Layers { on_card: usize, total: usize },
     /// Every layer on the card except the routed experts of its first
     /// `in_ram`, which stay in the machine's memory and run on the processor
-    /// (`--cpu-moe-layers`, llama.cpp's `--n-cpu-moe`; FUTURE_WORK #138 (3)).
-    ExpertsInRam { in_ram: usize, total: usize },
+    /// (`--cpu-moe-layers`, llama.cpp's `--n-cpu-moe`; FUTURE_WORK #138 (3)) —
+    /// or, with a `bank`, every layer's experts in the machine's memory and
+    /// the ones each layer used lately in slots on the card, which decodes
+    /// all of them ([`expert_banks_for_card`], #366 (5)).
+    ExpertsInRam {
+        in_ram: usize,
+        total: usize,
+        bank: Option<ExpertBankPlan>,
+    },
+}
+
+/// The expert banks a [`CardSplit::ExpertsInRam`] keeps (#366 (5)): `slots`
+/// in each layer of `experts` experts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertBankPlan {
+    pub slots: usize,
+    pub experts: usize,
 }
 
 impl CardSplit {
@@ -5201,7 +5251,21 @@ impl CardSplit {
     pub fn card_share(self) -> (usize, usize) {
         match self {
             Self::Layers { on_card, total } => (on_card, total),
-            Self::ExpertsInRam { in_ram, total } => (total.saturating_sub(in_ram), total),
+            Self::ExpertsInRam {
+                in_ram,
+                total,
+                bank: None,
+            } => (total.saturating_sub(in_ram), total),
+            // Priced as the layers its slots' bytes would hold whole — what
+            // the old placement of the same card bytes did. By use the slots
+            // serve more than their share (an eighth of the experts held 61.5%
+            // of a token's, `gguf_meta::BankShape::fewest_slots`), so this
+            // errs slow until a banked step is measured (#366 (5) (C)).
+            Self::ExpertsInRam {
+                total,
+                bank: Some(b),
+                ..
+            } => (total * b.slots / b.experts.max(1), total),
         }
     }
 
@@ -5227,6 +5291,11 @@ impl CardSplit {
         (!run.is_empty()).then(|| (at(run.start), at(run.end)))
     }
 
+    /// Does this placement keep expert banks (#366 (5))?
+    fn keeps_expert_banks(self) -> bool {
+        matches!(self, Self::ExpertsInRam { bank: Some(_), .. })
+    }
+
     /// Layers wholly or partly on the processor, so ever short of the card.
     fn is_short_of_the_card(self) -> bool {
         let (on_card, total) = self.card_share();
@@ -5242,10 +5311,12 @@ impl CardSplit {
             Self::Layers { on_card, .. } => RangePlacement {
                 gpu_layers: Some(on_card),
                 cpu_expert_layers: None,
+                expert_slots: None,
             },
-            Self::ExpertsInRam { in_ram, .. } => RangePlacement {
+            Self::ExpertsInRam { in_ram, bank, .. } => RangePlacement {
                 gpu_layers: None,
                 cpu_expert_layers: Some(in_ram),
+                expert_slots: bank.map(|b| b.slots),
             },
         }
     }
@@ -5298,6 +5369,74 @@ fn experts_in_ram_for_card(
     None
 }
 
+/// Does this build place expert banks (#366 (5))? A card build only; A/B
+/// inside one binary: `SWARMLLM_EXPERT_BANK=0` places by layer, as before.
+fn expert_banks_placed() -> bool {
+    cfg!(feature = "candle-cuda") && std::env::var("SWARMLLM_EXPERT_BANK").as_deref() != Ok("0")
+}
+
+/// A mixture-of-experts segment too large for `card` placed BY USE (#366 (5)):
+/// every layer on the card, every layer's routed experts in the machine's
+/// memory, and in each layer as many slots on the card as the room left
+/// holds — `layers::moe_bank` copies each expert a step picks into a slot
+/// and the card decodes them all. `None` (place by layer, as before) when a
+/// layer with experts cannot keep a bank (`split::bank_shape`) or the room
+/// holds fewer slots than [`BankShape::fewest_slots`](crate::inference::split::BankShape::fewest_slots).
+/// `forced`: `SWARMLLM_EXPERT_SLOTS`, a test switch the room does not bound.
+///
+/// Charged by the terms [`experts_in_ram_for_card`] charges (the KV cache at
+/// the model's full context, in the room `hybrid::split_room_bytes` gives a
+/// load), so the two placements promise a conversation the same room: what
+/// the card keeps of the segment less every routed expert, and the slots
+/// fill what is left. At equal card bytes by use beats by layer: on
+/// Qwen3-30B-A3B slots holding 46% of each layer's experts hold 91% of a
+/// token's picks, where 46% of the layers whole hold 46%.
+fn expert_banks_for_card(
+    inputs: &crate::model::auto_manage::vram::VramFootprintInputs,
+    layers: &LayerBytes,
+    card: crate::inference::split::hybrid::SplitCard,
+    forced: Option<usize>,
+) -> Option<CardSplit> {
+    let total = inputs.segment_layers as usize;
+    if !inputs.splits_across_devices
+        || layers.experts.len() != total
+        || layers.banks.len() != total
+        || layers.experts.iter().all(|&b| b == 0)
+    {
+        return None;
+    }
+    let (mut slot_bytes, mut experts, mut fewest) = (0u64, usize::MAX, 0usize);
+    for (&bytes, shape) in layers.experts.iter().zip(&layers.banks) {
+        if bytes == 0 {
+            continue;
+        }
+        let shape = (*shape)?;
+        slot_bytes = slot_bytes.saturating_add(shape.slot_bytes);
+        experts = experts.min(shape.experts);
+        fewest = fewest.max(shape.fewest_slots());
+    }
+    let routed = layers
+        .experts
+        .iter()
+        .fold(0u64, |sum, &b| sum.saturating_add(b));
+    let kept = inputs
+        .card_weight_bytes()
+        .saturating_add(card_kv_bytes_of_split(inputs))
+        .saturating_sub(routed);
+    let room = crate::inference::split::hybrid::split_room_bytes(card).checked_sub(kept)?;
+    let slots = match forced {
+        Some(n) => n.min(experts),
+        None => usize::try_from(room / slot_bytes.max(1))
+            .unwrap_or(usize::MAX)
+            .min(experts),
+    };
+    (slots > 0 && (forced.is_some() || slots >= fewest)).then_some(CardSplit::ExpertsInRam {
+        in_ram: total,
+        total,
+        bank: Some(ExpertBankPlan { slots, experts }),
+    })
+}
+
 /// How a segment too large for `card` is placed: every layer on the card
 /// with the fewest layers' experts in RAM where it has routed experts and the
 /// rest fits ([`experts_in_ram_for_card`]), otherwise its first layers on the
@@ -5309,8 +5448,22 @@ fn card_split(
     card: crate::inference::split::hybrid::SplitCard,
 ) -> Option<CardSplit> {
     let total = inputs.segment_layers as usize;
+    if expert_banks_placed() {
+        if let Some(split) = expert_banks_for_card(
+            inputs,
+            layers,
+            card,
+            crate::inference::split::expert_slots_asked(),
+        ) {
+            return Some(split);
+        }
+    }
     if let Some(in_ram) = experts_in_ram_for_card(inputs, &layers.experts, card) {
-        return Some(CardSplit::ExpertsInRam { in_ram, total });
+        return Some(CardSplit::ExpertsInRam {
+            in_ram,
+            total,
+            bank: None,
+        });
     }
     split_for_card(inputs, &layers.weights, card, layers.run_place)
         .map(|(on_card, total)| CardSplit::Layers { on_card, total })
@@ -5391,14 +5544,18 @@ fn split_growth_cost(
                 host_per_layer_mb.saturating_mul(layers - on_card),
             )
         }
-        CardSplit::ExpertsInRam { in_ram, .. } => {
+        CardSplit::ExpertsInRam { in_ram, bank, .. } => {
             let experts = experts_in_ram_mb(in_ram);
-            (
+            // Expert banks are sized to fill the room the range was offered
+            // (`expert_banks_for_card`), so they take all of it.
+            let card = if bank.is_some() {
+                room_mb
+            } else {
                 card_per_layer_mb
                     .saturating_mul(layers)
-                    .saturating_sub(experts),
-                experts,
-            )
+                    .saturating_sub(experts)
+            };
+            (card, experts)
         }
     };
     RangeCost {
@@ -6029,6 +6186,11 @@ pub struct ModelProcessPool {
     /// `segment_geometry` would read off the header. Absent = a dense model.
     #[cfg(test)]
     pub(crate) test_expert_bytes: DashMap<ModelId, Vec<u64>>,
+    /// Each layer's expert bank shape for a test model, whole model — what
+    /// `segment_geometry` reads off the header with `split::bank_shape`.
+    /// Absent = no layer keeps a bank.
+    #[cfg(test)]
+    pub(crate) test_bank_shapes: DashMap<ModelId, Vec<Option<crate::inference::split::BankShape>>>,
     /// Test models whose layers do not all keep a cache of their own (Gemma 4
     /// E2B's shared layers, Qwen 3.5's recurrent ones) — what
     /// `hybrid::run_place` would read off the header.
@@ -6266,6 +6428,8 @@ impl ModelProcessPool {
             test_footprint_inputs: DashMap::new(),
             #[cfg(test)]
             test_expert_bytes: DashMap::new(),
+            #[cfg(test)]
+            test_bank_shapes: DashMap::new(),
             #[cfg(test)]
             test_layers_share_caches: dashmap::DashSet::new(),
             #[cfg(test)]
@@ -6632,9 +6796,12 @@ impl ModelProcessPool {
                     }
                 }
             }
-            CardSplit::ExpertsInRam { in_ram, .. } => self
+            CardSplit::ExpertsInRam { in_ram, bank, .. } => self
                 .estimate_gpu_footprint_mb(model_id, Some(segment), KvCharge::Typical)
-                .saturating_sub(self.experts_in_ram_mb(model_id, segment, in_ram)),
+                .saturating_sub(self.experts_in_ram_mb(model_id, segment, in_ram))
+                .saturating_add(
+                    bank.map_or(0, |b| self.expert_banks_mb(model_id, segment, b.slots)),
+                ),
         };
         share.min(room)
     }
@@ -6655,6 +6822,23 @@ impl ModelProcessPool {
             || crate::inference::split::hybrid::RunPlace::of(segment.0 == 0, false, false),
             |(_, layers)| layers.run_place,
         )
+    }
+
+    /// The card memory `segment`'s expert banks of `slots` slots take, in MB
+    /// rounded up (`split::bank_shape`, the loader's own count; #366 (5)). 0
+    /// when the header cannot be read.
+    fn expert_banks_mb(&self, model_id: &ModelId, segment: (u32, u32), slots: usize) -> u64 {
+        self.segment_geometry(model_id, Some(segment))
+            .map(|(_, layers)| {
+                layers
+                    .banks
+                    .iter()
+                    .flatten()
+                    .map(|b| b.slot_bytes.saturating_mul(slots.min(b.experts) as u64))
+                    .fold(0u64, u64::saturating_add)
+                    .div_ceil(1024 * 1024)
+            })
+            .unwrap_or(0)
     }
 
     /// The routed experts of `segment`'s first `in_ram` layers, in MB rounded
@@ -6808,8 +6992,16 @@ impl ModelProcessPool {
         segment: Option<(u32, u32)>,
         estimated_mb: u64,
         budget: u64,
+        requester: Requester,
     ) -> Option<CardSplit> {
-        self.split_against(model_id, segment, estimated_mb, budget, None)
+        self.split_against(
+            model_id,
+            segment,
+            estimated_mb,
+            budget,
+            None,
+            ExpertsKeptBy::here(requester),
+        )
     }
 
     /// The card memory a spawn of `segment` leaves for the other ranges the
@@ -6939,6 +7131,7 @@ impl ModelProcessPool {
         estimated_mb: u64,
         budget: u64,
         load_reads_free_bytes: u64,
+        kept_by: ExpertsKeptBy,
     ) -> Option<CardSplit> {
         self.split_against(
             model_id,
@@ -6946,6 +7139,7 @@ impl ModelProcessPool {
             estimated_mb,
             budget,
             Some(load_reads_free_bytes),
+            kept_by,
         )
     }
 
@@ -6958,6 +7152,7 @@ impl ModelProcessPool {
         estimated_mb: u64,
         budget: u64,
         load_reads_free_bytes: Option<u64>,
+        kept_by: ExpertsKeptBy,
     ) -> Option<CardSplit> {
         if !hybrid_offload_on() {
             return None;
@@ -6967,8 +7162,53 @@ impl ModelProcessPool {
         if available_mb >= estimated_mb {
             return None;
         }
-        let (inputs, layers) = self.segment_geometry(model_id, segment)?;
+        let (inputs, layers) = self.split_geometry(model_id, segment, kept_by)?;
         split_in_room(&inputs, layers, available_mb, load_reads_free_bytes, false)
+    }
+
+    /// [`Self::segment_geometry`] as a card split reads it — the ONE way a
+    /// split is sized from it: each layer's expert bank left out where the
+    /// memory `kept_by` names could not keep every routed expert of the
+    /// segment (#366 (5)). A placement by use keeps ALL of them there where
+    /// one by layer keeps the fewest it can, so a machine short of memory for
+    /// that places by layer, as before — never refused for its banks where by
+    /// layer it would load (#266's budgets: ~5 GB for the swarm's work on a
+    /// 16 GB machine at the default contribution level).
+    fn split_geometry(
+        &self,
+        model_id: &ModelId,
+        segment: Option<(u32, u32)>,
+        kept_by: ExpertsKeptBy,
+    ) -> Option<(
+        crate::model::auto_manage::vram::VramFootprintInputs,
+        LayerBytes,
+    )> {
+        let (inputs, mut layers) = self.segment_geometry(model_id, segment)?;
+        if layers.banks.iter().any(Option::is_some) {
+            let every_expert_mb = layers
+                .experts
+                .iter()
+                .fold(0u64, |sum, &b| sum.saturating_add(b))
+                .div_ceil(1024 * 1024);
+            let kept = match kept_by {
+                ExpertsKeptBy::Here { requester } => {
+                    self.machine_would_take(model_id, every_expert_mb, requester, 0)
+                }
+                ExpertsKeptBy::Machine { room_mb } => every_expert_mb <= room_mb,
+            };
+            if !kept {
+                tracing::debug!(
+                    model = %model_id,
+                    ?segment,
+                    every_expert_mb,
+                    ?kept_by,
+                    "DIAG: no expert banks offered — the machine cannot keep every routed expert \
+                     of the range (#366 (5))"
+                );
+                layers.banks.fill(None);
+            }
+        }
+        Some((inputs, layers))
     }
 
     /// The `--gpu-layers` value a worker for `model_id` should be spawned with.
@@ -7251,10 +7491,18 @@ impl ModelProcessPool {
                 i.card_weight_bytes().saturating_sub(i.head_bytes),
                 i.segment_layers as usize,
             );
+            let banks = self
+                .test_bank_shapes
+                .get(model_id)
+                .map(|per_layer| {
+                    per_layer[first.min(per_layer.len())..end.min(per_layer.len())].to_vec()
+                })
+                .unwrap_or_else(|| vec![None; experts.len()]);
             return Some((
                 i,
                 LayerBytes {
                     weights,
+                    banks,
                     experts,
                     // The header's `hybrid::run_place`, with the
                     // fixture's own word for a model whose layers do not all
@@ -7480,6 +7728,9 @@ impl ModelProcessPool {
             LayerBytes {
                 weights: layer_weights,
                 experts: expert_bytes,
+                banks: (first_layer..segment_end)
+                    .map(|layer| crate::inference::split::bank_shape(ct, layer))
+                    .collect(),
                 run_place: crate::inference::split::hybrid::run_place(
                     ct,
                     first_layer,
@@ -8213,6 +8464,7 @@ impl ModelProcessPool {
                     None,
                     estimated,
                     self.split_budget_for_planning(model_id, SplitFor::Part, requester),
+                    requester,
                 )
             })
             .is_some()
@@ -8620,6 +8872,7 @@ impl ModelProcessPool {
         segment: (u32, u32),
         estimated: u64,
         extra_mb: u64,
+        requester: Requester,
     ) -> usize {
         let budget = self
             .vram_budget_mb
@@ -8628,7 +8881,7 @@ impl ModelProcessPool {
         if budget.saturating_sub(self.vram_committed_mb()) >= estimated {
             return usize::MAX;
         }
-        self.partial_gpu_layers(model_id, Some(segment), estimated, budget)
+        self.partial_gpu_layers(model_id, Some(segment), estimated, budget, requester)
             .map_or(0, |split| split.card_share().0)
     }
 
@@ -8778,6 +9031,7 @@ impl ModelProcessPool {
                         .budget_mb
                         .saturating_sub(leaving_mb)
                         .saturating_add(inputs.own_card_mb),
+                    requester,
                 )
                 .map(CardSplit::card_share);
         }
@@ -10050,6 +10304,19 @@ impl ModelProcessPool {
                 refit
                     .load_reads_free_bytes
                     .saturating_sub(beside_mb.saturating_mul(1024 * 1024)),
+                // A refit keeps to the machine memory its spawn was charged,
+                // as it keeps to the card budget (#366 (5), 2026-12-11).
+                // Weighed against the live budget with that charge counted,
+                // every expert of a placement by use read as no longer
+                // fitting beside itself, and the refit dropped the banks the
+                // spawn had just placed; with the charge given back, a spawn
+                // placed by layer at the edge of the machine found banks the
+                // admission never charged for, the filter below refused them,
+                // and it kept 30 layers' experts in RAM where a build without
+                // banks refits to 27 (25.0 tok/s against 25.8).
+                ExpertsKeptBy::Machine {
+                    room_mb: charged_ram_mb,
+                },
             )
             .filter(|&sized| sized != first)
             .map(|sized| {
@@ -10061,8 +10328,13 @@ impl ModelProcessPool {
             })
             // More on the card is less in the machine — the one measure that
             // compares whole layers with experts kept in RAM, which the
-            // planner chooses between by its own rule (`card_split`).
-            .filter(|&(_, _, machine_mb)| machine_mb < charged_ram_mb);
+            // planner chooses between by its own rule (`card_split`). Two
+            // placements by use keep the same experts in the machine and
+            // differ in slots: the one sized to the load's reading holds.
+            .filter(|&(sized, _, machine_mb)| {
+                machine_mb < charged_ram_mb
+                    || (sized.keeps_expert_banks() && first.keeps_expert_banks())
+            });
         let Some((sized, card_mb, machine_mb)) = sized else {
             add_reserved(&self.vram_reserved_mb, model_id, charged_vram_mb);
             tracing::info!(
@@ -10079,18 +10351,42 @@ impl ModelProcessPool {
         handle.charged_mb.store(card_mb, Ordering::Release);
         handle.host_share_mb.store(machine_mb, Ordering::Release);
         handle.card_split = Some(sized);
-        tracing::info!(
-            model = %model_id,
-            planned_on_card = first.card_share().0,
-            on_card = sized.card_share().0,
-            total_layers = sized.card_share().1,
-            load_reads_free_mb = read_mb,
-            card_mb,
-            machine_mb,
-            held_by = %self.card_charges_for_log(),
-            "Its load reads more free graphics memory than the first plan assumed — placing \
-             more of the model on the card"
-        );
+        if let (
+            CardSplit::ExpertsInRam {
+                bank: Some(planned),
+                ..
+            },
+            CardSplit::ExpertsInRam {
+                bank: Some(now), ..
+            },
+        ) = (first, sized)
+        {
+            tracing::info!(
+                model = %model_id,
+                planned_slots = planned.slots,
+                slots = now.slots,
+                experts_per_layer = now.experts,
+                load_reads_free_mb = read_mb,
+                card_mb,
+                machine_mb,
+                held_by = %self.card_charges_for_log(),
+                "Its load reads other free graphics memory than the first plan assumed — sizing \
+                 each layer's expert slots to it (#366 (5))"
+            );
+        } else {
+            tracing::info!(
+                model = %model_id,
+                planned_on_card = first.card_share().0,
+                on_card = sized.card_share().0,
+                total_layers = sized.card_share().1,
+                load_reads_free_mb = read_mb,
+                card_mb,
+                machine_mb,
+                held_by = %self.card_charges_for_log(),
+                "Its load reads more free graphics memory than the first plan assumed — placing \
+                 more of the model on the card"
+            );
+        }
         // Charged as placed, and dropped with the worker if this send is
         // never finished (the request gone mid-spawn).
         let pending = PendingSpawnCharge {
@@ -10138,7 +10434,11 @@ impl ModelProcessPool {
         if handle.card_split.is_some() || !handle.holds_gpu_memory() {
             return charged;
         }
-        let Some((mut inputs, layers)) = self.segment_geometry(model_id, Some(segment)) else {
+        let Some((mut inputs, layers)) = self.split_geometry(
+            model_id,
+            Some(segment),
+            ExpertsKeptBy::here(refit.requester),
+        ) else {
             return charged;
         };
         let WholeRefit {
@@ -10366,11 +10666,13 @@ impl ModelProcessPool {
         segment: (u32, u32),
         handle: &WorkerHandle,
         extra_mb: u64,
+        requester: Requester,
     ) -> Option<(CardSplit, u64)> {
         if !handle.holds_gpu_memory() || !hybrid_offload_on() {
             return None;
         }
-        let (inputs, mut layers) = self.segment_geometry(model_id, Some(segment))?;
+        let (inputs, mut layers) =
+            self.split_geometry(model_id, Some(segment), ExpertsKeptBy::here(requester))?;
         // The same A/B as a spawn's (`partial_gpu_layers`).
         if std::env::var("SWARMLLM_EXPERTS_IN_RAM").as_deref() == Ok("0") {
             layers.experts.clear();
@@ -10487,7 +10789,8 @@ impl ModelProcessPool {
                 return Ok(SplitRung::SteppedAside);
             }
         }
-        let Some((split, room_mb)) = self.growth_split(model_id, segment, handle, 0) else {
+        let Some((split, room_mb)) = self.growth_split(model_id, segment, handle, 0, requester)
+        else {
             return Ok(SplitRung::Declined);
         };
         let (Some((_, card_per_layer_mb)), Some((_, host_per_layer_mb))) = (
@@ -10695,7 +10998,7 @@ impl ModelProcessPool {
             let placing = self.split_for(model_id, &held);
             let freed = self
                 .free_vram_for_split(model_id, placing, requester, |extra_mb| {
-                    self.growth_split(model_id, segment, &handle, extra_mb)
+                    self.growth_split(model_id, segment, &handle, extra_mb, requester)
                         .map_or(0, |(split, _)| split.card_share().0)
                 })
                 .await;
@@ -11108,7 +11411,7 @@ impl ModelProcessPool {
             .split_budget_for_planning(model_id, self.split_for(model_id, &[spawn]), requester)
             .saturating_add(own_card_mb);
         let on_the_processor =
-            match self.partial_gpu_layers(model_id, Some(spawn), estimated, budget) {
+            match self.partial_gpu_layers(model_id, Some(spawn), estimated, budget, requester) {
                 Some(split) => self.processor_layers_of(model_id, spawn, Some(split)),
                 None if budget.saturating_sub(self.vram_committed_mb()) >= estimated => {
                     (spawn.0, spawn.0)
@@ -11705,7 +12008,7 @@ impl ModelProcessPool {
         let budget = self
             .split_budget_for_planning(model_id, SplitFor::Part, requester)
             .saturating_add(own_card_mb);
-        let split = self.partial_gpu_layers(model_id, None, estimated, whole_budget)?;
+        let split = self.partial_gpu_layers(model_id, None, estimated, whole_budget, requester)?;
         let total = u32::try_from(split.card_share().1).unwrap_or(u32::MAX);
         let fits = |run: (u32, u32), split: CardSplit| {
             let host_mb = self
@@ -11717,7 +12020,7 @@ impl ModelProcessPool {
             return Some(total);
         }
         let (on_card, _) = self
-            .partial_gpu_layers(model_id, None, estimated, budget)?
+            .partial_gpu_layers(model_id, None, estimated, budget, requester)?
             .card_share();
         // Too big for the card AND the machine whole, so this node can only
         // ever be part of a split of it — and then a SEGMENT is what a spawn
@@ -11738,7 +12041,7 @@ impl ModelProcessPool {
         // 822 MB against 564, and it takes room on the card from the layers.
         // A middle run carries neither.
         let run_at_is_taken = |run: (u32, u32)| {
-            self.machine_mb_beside_card(model_id, run, budget)
+            self.machine_mb_beside_card(model_id, run, budget, requester)
                 .is_some_and(|host_mb| {
                     self.machine_would_take(model_id, host_mb, requester, own_machine_mb)
                 })
@@ -11784,9 +12087,11 @@ impl ModelProcessPool {
         model_id: &ModelId,
         run: (u32, u32),
         budget: u64,
+        requester: Requester,
     ) -> Option<u64> {
         let estimated = self.estimate_gpu_footprint_mb(model_id, Some(run), KvCharge::Typical);
-        let split = match self.partial_gpu_layers(model_id, Some(run), estimated, budget) {
+        let split = match self.partial_gpu_layers(model_id, Some(run), estimated, budget, requester)
+        {
             Some(split) => Some(split),
             // No split: the run fits the card whole, or nothing of it does.
             // Whole on the card, the machine still keeps what the loader holds
@@ -11822,7 +12127,7 @@ impl ModelProcessPool {
             let budget = self
                 .split_budget_for_planning(model_id, self.split_for(model_id, &[run]), requester)
                 .saturating_add(own_card_mb);
-            if let Some(mb) = self.machine_mb_beside_card(model_id, run, budget) {
+            if let Some(mb) = self.machine_mb_beside_card(model_id, run, budget, requester) {
                 return mb;
             }
         }
@@ -11884,7 +12189,13 @@ impl ModelProcessPool {
             let (split, on_card) = if estimated <= card_mb {
                 (None, width)
             } else {
-                let (inputs, weights) = self.segment_geometry(model_id, Some(run))?;
+                let (inputs, weights) = self.split_geometry(
+                    model_id,
+                    Some(run),
+                    ExpertsKeptBy::Machine {
+                        room_mb: machine_room_mb,
+                    },
+                )?;
                 match split_in_room(&inputs, weights, card_mb, None, false) {
                     Some(split) => (Some(split), u32::try_from(split.card_share().0).ok()?),
                     // The card takes none of it: the whole run on the processor.
@@ -12225,6 +12536,7 @@ impl ModelProcessPool {
             None,
             estimated,
             self.split_budget_for_planning(model_id, SplitFor::Part, requester),
+            requester,
         )
         .map(CardSplit::card_share)
     }
@@ -13422,7 +13734,11 @@ impl ModelProcessPool {
                         model_id,
                         self.split_for(model_id, &[segment]),
                         requester,
-                        |extra_mb| self.spawn_split_on_card(model_id, segment, estimated, extra_mb),
+                        |extra_mb| {
+                            self.spawn_split_on_card(
+                                model_id, segment, estimated, extra_mb, requester,
+                            )
+                        },
                     )
                     .await;
                 if freed > 0
@@ -13438,6 +13754,7 @@ impl ModelProcessPool {
                     // The plan's other ranges here are grown into what this
                     // leaves (#481 (5)).
                     budget.saturating_sub(leaving_mb),
+                    requester,
                 ) {
                     match split {
                         CardSplit::Layers { on_card, total } => {
@@ -13459,7 +13776,11 @@ impl ModelProcessPool {
                                  {total} layers there and layers {from}..{to} on the processor"
                             )
                         }
-                        CardSplit::ExpertsInRam { in_ram, total } => tracing::info!(
+                        CardSplit::ExpertsInRam {
+                            in_ram,
+                            total,
+                            bank,
+                        } => tracing::info!(
                             model = %model_id,
                             expert_layers_in_ram = in_ram,
                             total_layers = total,
@@ -13468,9 +13789,17 @@ impl ModelProcessPool {
                             other_programs_mb = ?self.other_programs_card_mb(budget),
                             committed_mb = self.vram_committed_mb(),
                             held_by = %self.card_charges_for_log(),
+                            expert_slots = ?bank.map(|b| b.slots),
+                            experts_per_layer = ?bank.map(|b| b.experts),
                             "Model does not fit the card whole — placing all {total} layers \
                              there and keeping the routed experts of the first {in_ram} in the \
-                             machine's memory"
+                             machine's memory{}",
+                            if bank.is_some() {
+                                " with the ones each layer uses lately in slots on the card \
+                                 (expert banks, #366 (5))"
+                            } else {
+                                ""
+                            }
                         ),
                     }
                     card_split = Some(split);
@@ -14506,6 +14835,7 @@ impl ModelProcessPool {
             charged_segments: std::sync::Mutex::new(Vec::new()),
             charged_against_ram: charge.against_ram,
             host_share_mb: AtomicU64::new(charge.host_share_mb),
+            expert_bank: std::sync::Mutex::new(None),
             gpu_estimate_mb,
             // Only a split is worth recording; a worker wholly on the card
             // says so through `placed_on_cpu_because: None` alone.
@@ -15837,7 +16167,14 @@ impl ModelProcessPool {
                     finish_reason: fr,
                     matched_stop_sequence: ms,
                     how_guessed,
+                    expert_bank,
                 } if rid == request_id => {
+                    if expert_bank.is_some() {
+                        *handle
+                            .expert_bank
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = expert_bank;
+                    }
                     prompt_tokens = pt as u32;
                     completion_tokens = ct as u32;
                     finish_reason = fr;
@@ -16782,6 +17119,14 @@ impl ModelProcessPool {
                         CardSplit::ExpertsInRam { in_ram, .. } => Some(in_ram as u32),
                         CardSplit::Layers { .. } => None,
                     }),
+                    expert_slots: h.card_split.and_then(|split| match split {
+                        CardSplit::ExpertsInRam { bank, .. } => bank.map(|b| b.slots as u32),
+                        CardSplit::Layers { .. } => None,
+                    }),
+                    expert_bank: *h
+                        .expert_bank
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
                 }
             })
             .collect();
@@ -18721,13 +19066,15 @@ mod tests {
             }
             drop(h);
             let estimated = p.estimate_gpu_footprint_mb(&m, Some(segment), KvCharge::Typical);
-            let beside_it = p.spawn_split_on_card(&m, segment, estimated, 0);
+            let beside_it = p.spawn_split_on_card(&m, segment, estimated, 0, Requester::Owner);
             let freed = p
                 .free_vram_for_split(
                     &m,
                     p.split_for(&m, &[segment]),
                     Requester::Swarm(None),
-                    |extra_mb| p.spawn_split_on_card(&m, segment, estimated, extra_mb),
+                    |extra_mb| {
+                        p.spawn_split_on_card(&m, segment, estimated, extra_mb, Requester::Owner)
+                    },
                 )
                 .await;
             if kept {
@@ -18740,7 +19087,7 @@ mod tests {
                 p.workers.get(&idle).is_none(),
                 "{case}: the idle model is unloaded"
             );
-            let now = p.spawn_split_on_card(&m, segment, estimated, 0);
+            let now = p.spawn_split_on_card(&m, segment, estimated, 0, Requester::Owner);
             assert!(
                 now > beside_it,
                 "and the split puts more layers on the card: {now} vs {beside_it}"
@@ -18965,7 +19312,7 @@ mod tests {
                 .await;
         Arc::get_mut(&mut h).expect("one owner").gpu_estimate_mb = 10_700;
         let half = |pool: &ModelProcessPool, budget: u64| {
-            pool.partial_gpu_layers(&m, Some(slice), 10_700, budget)
+            pool.partial_gpu_layers(&m, Some(slice), 10_700, budget, Requester::Owner)
                 .map(CardSplit::card_share)
         };
 
@@ -19037,7 +19384,7 @@ mod tests {
         // The split a spawn would make with `budget` read, the worker's share
         // still charged (`partial_gpu_layers` takes it off).
         let moves = |budget: u64| {
-            pool.partial_gpu_layers(&m, Some(slice), 10_700, budget)
+            pool.partial_gpu_layers(&m, Some(slice), 10_700, budget, Requester::Owner)
                 .map(CardSplit::card_share)
                 .is_some_and(|(on_card, of)| on_card * 2 >= of && on_card >= 6)
         };
@@ -23198,6 +23545,7 @@ mod tests {
             placed_on_cpu_because,
             charged_against_ram,
             host_share_mb: AtomicU64::new(0),
+            expert_bank: std::sync::Mutex::new(None),
             gpu_estimate_mb: 0,
             card_split,
             split_by_the_load: None,
@@ -23265,6 +23613,7 @@ mod tests {
             Some(CardSplit::ExpertsInRam {
                 in_ram: 23,
                 total: 48,
+                bank: None,
             }),
         )
         .await;
@@ -23695,6 +24044,7 @@ mod tests {
         let moe = CardSplit::ExpertsInRam {
             in_ram: 4,
             total: 28,
+            bank: None,
         };
         let worker = fake_worker_handle_split(false, None, false, now, Some(moe)).await;
         p.workers.insert(m.clone(), Arc::clone(&worker));
@@ -25603,7 +25953,8 @@ mod tests {
         p.set_vram_budget_mb(card_mb);
         let machine_mb = |run: (u32, u32)| {
             let estimated = p.estimate_gpu_footprint_mb(&model, Some(run), KvCharge::Typical);
-            let split = p.partial_gpu_layers(&model, Some(run), estimated, card_mb);
+            let split =
+                p.partial_gpu_layers(&model, Some(run), estimated, card_mb, Requester::Owner);
             p.machine_charge(&model, run, false, split, KvCharge::Typical)
                 .mb()
         };
@@ -25640,7 +25991,8 @@ mod tests {
         p.set_vram_budget_mb(card_mb);
         let machine_mb = |run: (u32, u32)| {
             let estimated = p.estimate_gpu_footprint_mb(&model, Some(run), KvCharge::Typical);
-            let split = p.partial_gpu_layers(&model, Some(run), estimated, card_mb);
+            let split =
+                p.partial_gpu_layers(&model, Some(run), estimated, card_mb, Requester::Owner);
             p.machine_charge(&model, run, false, split, KvCharge::Typical)
                 .mb()
         };
@@ -26435,6 +26787,105 @@ mod admission_tests {
     /// the rest, attention and all, on the processor. Measured on this shape
     /// and an 8 GB card: 40 ms a decode step with 23 layers' experts in RAM,
     /// 49-68 ms with 26 whole layers on the card (2026-10-13).
+    /// #366 (5): placed BY USE, the same 30B-A3B keeps every layer's experts
+    /// in the machine's memory and fills the card's room left with slots —
+    /// the most that fit, one more would not — as long as that is at least
+    /// an eighth of a layer's experts. A layer whose experts cannot keep a
+    /// bank, or a card with room for too few slots, places by layer.
+    #[test]
+    fn a_mixture_of_experts_model_placed_by_use_fills_the_cards_room_with_expert_slots() {
+        use crate::inference::split::BankShape;
+        let moe = thirty_b_a3b();
+        let room = 6_500 * MIB;
+        let shape = BankShape {
+            slot_bytes: 208 * MIB / 128,
+            experts: 128,
+            picks: 8,
+        };
+        let layers = |banks: Vec<Option<BankShape>>| LayerBytes {
+            weights: alike(&moe),
+            experts: vec![208 * MIB; 48],
+            banks,
+            run_place: crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
+        };
+        let all = layers(vec![Some(shape); 48]);
+        let banked = |room: u64, forced: Option<usize>| {
+            expert_banks_for_card(&moe, &all, SplitCard::room(room), forced)
+        };
+        let Some(CardSplit::ExpertsInRam {
+            in_ram: 48,
+            total: 48,
+            bank:
+                Some(ExpertBankPlan {
+                    slots,
+                    experts: 128,
+                }),
+        }) = banked(room, None)
+        else {
+            panic!("{:?}", banked(room, None));
+        };
+        assert!((shape.fewest_slots()..128).contains(&slots), "{slots}");
+        // The most the room a load is given holds (`hybrid::split_room_bytes`,
+        // the same terms as experts in RAM): everything of the segment but
+        // its routed experts, then the slots — one more would not fit.
+        let usable =
+            |room: u64| crate::inference::split::hybrid::split_room_bytes(SplitCard::room(room));
+        let kept = moe.card_weight_bytes() + card_kv_bytes_of_split(&moe) - 48 * 208 * MIB;
+        let one_more = 48 * shape.slot_bytes;
+        let slots_in = |room: u64| match banked(room, None) {
+            Some(CardSplit::ExpertsInRam { bank: Some(b), .. }) => Some(b.slots),
+            _ => None,
+        };
+        let held = slots as u64 * one_more;
+        assert!(kept + held <= usable(room) && usable(room) < kept + held + one_more);
+        assert!(slots_in(room + 2 * one_more).is_some_and(|more| more > slots));
+        // Priced as the layers the slots' bytes would hold whole.
+        assert_eq!(
+            banked(room, None).unwrap().card_share(),
+            (48 * slots / 128, 48)
+        );
+        // Too little room for an eighth of the experts: by layer instead —
+        // first at the room that holds one slot fewer than that.
+        let mut short = room;
+        while slots_in(short).is_some() {
+            short -= one_more / 4;
+        }
+        let fewest = shape.fewest_slots() as u64;
+        assert!(usable(short) < kept + fewest * one_more);
+        assert!(
+            usable(short) >= kept + (fewest - 1) * one_more,
+            "refused with room for more"
+        );
+        assert!(slots_in(short + one_more).is_some());
+        // ...unless the test switch asks for slots outright.
+        assert!(matches!(
+            banked(short, Some(4)),
+            Some(CardSplit::ExpertsInRam { bank: Some(b), .. }) if b.slots == 4
+        ));
+        // One layer whose experts cannot keep a bank: none anywhere.
+        let mut one_short = vec![Some(shape); 48];
+        one_short[17] = None;
+        let mixed = layers(one_short);
+        assert_eq!(
+            expert_banks_for_card(&moe, &mixed, SplitCard::room(room), None),
+            None
+        );
+        // A dense layer (no experts) needs no bank.
+        let mut first_dense = layers(vec![Some(shape); 48]);
+        first_dense.experts[0] = 0;
+        first_dense.banks[0] = None;
+        assert!(expert_banks_for_card(&moe, &first_dense, SplitCard::room(room), None).is_some());
+        // The worker is told the slots beside the experts kept in RAM.
+        assert_eq!(
+            banked(room, None).unwrap().placement(),
+            crate::inference::split::RangePlacement {
+                gpu_layers: None,
+                cpu_expert_layers: Some(48),
+                expert_slots: Some(slots),
+            }
+        );
+    }
+
     #[test]
     fn a_mixture_of_experts_model_keeps_every_layer_on_the_card_and_the_fewest_experts_in_ram() {
         let moe = thirty_b_a3b();
@@ -26443,9 +26894,10 @@ mod admission_tests {
         let layers = |experts: &[u64]| LayerBytes {
             weights: alike(&moe),
             experts: experts.to_vec(),
+            banks: vec![None; experts.len()],
             run_place: crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
         };
-        let Some(CardSplit::ExpertsInRam { in_ram, total }) =
+        let Some(CardSplit::ExpertsInRam { in_ram, total, .. }) =
             card_split(&moe, &layers(&experts), SplitCard::room(room))
         else {
             panic!(
@@ -26461,14 +26913,16 @@ mod admission_tests {
             card_split(&moe, &layers(&experts), SplitCard::room(room + 208 * MIB)),
             Some(CardSplit::ExpertsInRam {
                 in_ram: in_ram - 1,
-                total
+                total,
+                bank: None,
             })
         );
         assert_eq!(
             card_split(&moe, &layers(&experts), SplitCard::room(room - 208 * MIB)),
             Some(CardSplit::ExpertsInRam {
                 in_ram: in_ram + 1,
-                total
+                total,
+                bank: None,
             })
         );
         // Counted per layer, not averaged: a quantization mix that gives the
@@ -26504,6 +26958,65 @@ mod admission_tests {
         );
     }
 
+    /// The 30B fixture's bank shape: 128 experts of 208 MiB a layer, 8
+    /// picked a token.
+    fn thirty_b_a3b_banks() -> Vec<Option<crate::inference::split::BankShape>> {
+        vec![
+            Some(crate::inference::split::BankShape {
+                slot_bytes: 208 * MIB / 128,
+                experts: 128,
+                picks: 8,
+            });
+            48
+        ]
+    }
+
+    /// **A placement by use is offered only where the machine keeps every
+    /// routed expert of the range** (#366 (5), 2026-12-11): this machine as
+    /// its budget stands, what is already held counted — a second copy of
+    /// every expert does not fit beside the first — or a machine of a given
+    /// room (a peer's, and a spawn's refit, which keeps to what its admission
+    /// charged: `a_spawn_placed_by_use_keeps_its_expert_banks_through_the_refit`,
+    /// `a_spawn_placed_by_layer_at_the_machines_edge_refits_by_layer`).
+    #[test]
+    fn a_placement_by_use_is_offered_only_where_the_machine_keeps_every_expert() {
+        let p = pool();
+        let m = ModelId("qwen3-30b-a3b-banked".into());
+        p.test_footprint_inputs.insert(m.clone(), thirty_b_a3b());
+        p.test_expert_bytes.insert(m.clone(), vec![208 * MIB; 48]);
+        p.test_bank_shapes.insert(m.clone(), thirty_b_a3b_banks());
+        let segment = Some((0, 48));
+        let every_expert_mb = 48 * 208;
+        let banked = |kept_by| {
+            p.split_geometry(&m, segment, kept_by)
+                .map(|(_, layers)| layers.banks.iter().all(Option::is_some))
+        };
+        p.set_ram_budget_mb(every_expert_mb + 2_000);
+        assert_eq!(
+            banked(ExpertsKeptBy::here(Requester::Owner)),
+            Some(true),
+            "nothing held yet: every expert fits"
+        );
+        add_reserved(&p.ram_reserved_mb, &m, every_expert_mb + 500);
+        assert_eq!(
+            banked(ExpertsKeptBy::here(Requester::Owner)),
+            Some(false),
+            "a second copy of every expert does not fit beside the first"
+        );
+        assert_eq!(
+            banked(ExpertsKeptBy::Machine {
+                room_mb: every_expert_mb
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            banked(ExpertsKeptBy::Machine {
+                room_mb: every_expert_mb - 1
+            }),
+            Some(false)
+        );
+    }
+
     /// **Experts kept in RAM are charged to the machine and the rest to the
     /// card** — each device for exactly what it holds, by the same estimators
     /// a whole-layer split is charged by (#240, #264) — and the worker is told
@@ -26525,9 +27038,12 @@ mod admission_tests {
             "fixture: does not fit whole ({estimated})"
         );
         let split = p
-            .partial_gpu_layers(&m, Some(segment), estimated, 7_000)
+            .partial_gpu_layers(&m, Some(segment), estimated, 7_000, Requester::Owner)
             .expect("fixture: it splits");
-        let CardSplit::ExpertsInRam { in_ram, total: 48 } = split else {
+        let CardSplit::ExpertsInRam {
+            in_ram, total: 48, ..
+        } = split
+        else {
             panic!("{split:?}");
         };
 
@@ -26639,7 +27155,10 @@ mod admission_tests {
         let (p, m) = on_a_card(1_927);
         let card = p.estimate_gpu_footprint_mb(&m, Some(whole), KvCharge::Typical);
         assert!(card < 3_000, "fits the card whole: {card} MB");
-        assert_eq!(p.partial_gpu_layers(&m, Some(whole), card, 3_000), None);
+        assert_eq!(
+            p.partial_gpu_layers(&m, Some(whole), card, 3_000, Requester::Owner),
+            None
+        );
         let (control, cm) = on_a_card(0);
         let charged_the_table =
             control.estimate_gpu_footprint_mb(&cm, Some(whole), KvCharge::Typical);
@@ -26718,7 +27237,7 @@ mod admission_tests {
         p.set_vram_budget_mb(1_200);
         let estimated = p.estimate_gpu_footprint_mb(&m, None, KvCharge::Typical);
         let split = p
-            .partial_gpu_layers(&m, None, estimated, 1_200)
+            .partial_gpu_layers(&m, None, estimated, 1_200, Requester::Owner)
             .expect("fixture: it splits");
         let charge = p.machine_charge(&m, whole, false, Some(split), KvCharge::Typical);
         assert_eq!(charge.beside_card_mb, 1_927);
@@ -26901,7 +27420,7 @@ mod admission_tests {
             let segment = (0, layers);
             let estimated = p.estimate_gpu_footprint_mb(&m, Some(segment), KvCharge::Typical);
             let split = p
-                .partial_gpu_layers(&m, Some(segment), estimated, 6_600)
+                .partial_gpu_layers(&m, Some(segment), estimated, 6_600, Requester::Owner)
                 .expect("fixture: it splits");
             let host_mb = p
                 .machine_charge(&m, segment, false, Some(split), KvCharge::Typical)
@@ -26962,6 +27481,7 @@ mod admission_tests {
             Some(CardSplit::ExpertsInRam {
                 in_ram: 26,
                 total: 26,
+                bank: None,
             }),
         )
         .await;
@@ -27027,6 +27547,7 @@ mod admission_tests {
         let Some(RangePlacement {
             gpu_layers: None,
             cpu_expert_layers: Some(in_ram),
+            ..
         }) = placement
         else {
             panic!("every layer on the card, some experts in RAM: {placement:?}");
@@ -27095,6 +27616,7 @@ mod admission_tests {
             Some(CardSplit::ExpertsInRam {
                 in_ram: 26,
                 total: 26,
+                bank: None,
             }),
         )
         .await;
@@ -27108,7 +27630,7 @@ mod admission_tests {
                 in_ram: beside_it, ..
             },
             _,
-        )) = p.growth_split(&m, (26, 48), &h, 0)
+        )) = p.growth_split(&m, (26, 48), &h, 0, Requester::Owner)
         else {
             panic!("fixture: beside the idle model the range splits by its experts");
         };
@@ -27138,6 +27660,7 @@ mod admission_tests {
         let Some(RangePlacement {
             gpu_layers: None,
             cpu_expert_layers: Some(in_ram),
+            ..
         }) = placement
         else {
             panic!("every layer on the card, some experts in RAM: {placement:?}");
@@ -27148,6 +27671,147 @@ mod admission_tests {
              idle model"
         );
         assert!(p.vram_committed_mb() <= 7_000, "{}", p.vram_committed_mb());
+    }
+
+    /// **A spawn placed by use keeps its expert banks through the refit**,
+    /// its slots sized to the free memory its worker's load reads (#366 (5),
+    /// 2026-12-11). The rig's first banked run planned 49 slots a layer for
+    /// the 30B and the refit then placed it by layer: weighed with the
+    /// spawn's own machine charge counted against it, every expert no longer
+    /// fit beside itself, and the by-layer plan's smaller machine share was
+    /// taken as "more on the card". Only a card build places by use
+    /// (`expert_banks_placed`).
+    #[cfg(feature = "candle-cuda")]
+    #[tokio::test]
+    async fn a_spawn_placed_by_use_keeps_its_expert_banks_through_the_refit() {
+        let p = pool();
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        p.set_gpu_layers(-1);
+        p.set_vram_budget_mb(6_600);
+        p.set_ram_budget_mb(14_000);
+        let m = ModelId("qwen3-30b-a3b-refit".into());
+        p.test_footprint_inputs.insert(m.clone(), thirty_b_a3b());
+        p.test_expert_bytes.insert(m.clone(), vec![208 * MIB; 48]);
+        p.test_bank_shapes.insert(m.clone(), thirty_b_a3b_banks());
+        let segment = (0, 48);
+
+        let (mut h, mut worker_end, first, refit, charged) =
+            split_spawned(&p, &m, segment, 6_600).await;
+        let CardSplit::ExpertsInRam {
+            bank: Some(planned),
+            ..
+        } = first
+        else {
+            panic!("fixture: the spawn places by use: {first:?}");
+        };
+        let (_card_mb, machine_mb) = p
+            .refit_split_to_the_load(
+                &m,
+                segment,
+                &mut h,
+                SplitRefit {
+                    load_reads_free_bytes: 7_300 * MIB,
+                    ..refit
+                },
+                charged,
+            )
+            .await;
+        let Some(CardSplit::ExpertsInRam {
+            bank: Some(now),
+            total: 48,
+            ..
+        }) = h.card_split
+        else {
+            panic!("the refit keeps the banks: {:?}", h.card_split);
+        };
+        assert!(
+            now.slots > planned.slots,
+            "the load's reading holds more slots: {} vs {}",
+            now.slots,
+            planned.slots
+        );
+        let told = placement_told(&mut worker_end).await;
+        assert_eq!(
+            told.and_then(|(_, placement)| placement)
+                .and_then(|pl| pl.expert_slots),
+            Some(now.slots),
+            "the worker is told its slots before its load"
+        );
+        assert_eq!(
+            machine_mb, charged.1,
+            "the machine keeps every expert either way"
+        );
+    }
+
+    /// **A spawn placed by layer at the machine's edge refits by layer**, more
+    /// on the card as the load's reading allows (#366 (5), 2026-12-11). On
+    /// the rig's third run the plan found the machine just short of every
+    /// expert and placed the 30B by layer; the refit, weighing every expert
+    /// against the live budget with its own charge given back, found banks
+    /// the admission never charged for, refused them as more of the machine,
+    /// and kept the first plan — 30 layers' experts in RAM where a build
+    /// without banks refits to 27, 25.0 tok/s against 25.8. A refit keeps to
+    /// what its spawn charged, so it stays by layer.
+    #[cfg(feature = "candle-cuda")]
+    #[tokio::test]
+    async fn a_spawn_placed_by_layer_at_the_machines_edge_refits_by_layer() {
+        let p = pool();
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        p.set_gpu_layers(-1);
+        p.set_vram_budget_mb(6_600);
+        // Short of every expert (48 × 208 = 9,984 MB) when the spawn is planned.
+        p.set_ram_budget_mb(9_000);
+        let m = ModelId("qwen3-30b-a3b-edge".into());
+        p.test_footprint_inputs.insert(m.clone(), thirty_b_a3b());
+        p.test_expert_bytes.insert(m.clone(), vec![208 * MIB; 48]);
+        p.test_bank_shapes.insert(m.clone(), thirty_b_a3b_banks());
+        let segment = (0, 48);
+
+        let (mut h, mut worker_end, first, refit, charged) =
+            split_spawned(&p, &m, segment, 6_600).await;
+        let CardSplit::ExpertsInRam {
+            in_ram: first_in_ram,
+            bank: None,
+            ..
+        } = first
+        else {
+            panic!("fixture: the spawn places by layer: {first:?}");
+        };
+        // The machine reads more free memory by the time the load reads the card.
+        p.set_ram_budget_mb(14_000);
+        let (_card_mb, machine_mb) = p
+            .refit_split_to_the_load(
+                &m,
+                segment,
+                &mut h,
+                SplitRefit {
+                    load_reads_free_bytes: 7_300 * MIB,
+                    ..refit
+                },
+                charged,
+            )
+            .await;
+        let Some(CardSplit::ExpertsInRam {
+            in_ram,
+            total: 48,
+            bank: None,
+        }) = h.card_split
+        else {
+            panic!("the refit places by layer: {:?}", h.card_split);
+        };
+        assert!(
+            in_ram < first_in_ram,
+            "the load's reading takes more layers' experts onto the card: {in_ram} vs {first_in_ram}"
+        );
+        assert!(machine_mb < charged.1, "{machine_mb} vs {}", charged.1);
+        let told = placement_told(&mut worker_end).await;
+        let placement = told.and_then(|(_, placement)| placement);
+        assert_eq!(placement.and_then(|pl| pl.expert_slots), None, "no slots");
+        assert_eq!(
+            placement.and_then(|pl| pl.cpu_expert_layers),
+            Some(in_ram),
+            "the worker is told the refit's experts in RAM"
+        );
     }
 
     /// A split spawn as `get_or_spawn` leaves it before the refit: placed by
@@ -27167,7 +27831,7 @@ mod admission_tests {
     ) {
         let estimated = p.estimate_gpu_footprint_mb(m, Some(segment), KvCharge::Typical);
         let first = p
-            .partial_gpu_layers(m, Some(segment), estimated, budget_mb)
+            .partial_gpu_layers(m, Some(segment), estimated, budget_mb, Requester::Owner)
             .expect("fixture: the model splits");
         let card_mb = p.card_share_of_split_mb(m, segment, first);
         add_reserved(&p.vram_reserved_mb, m, card_mb);
@@ -27280,6 +27944,7 @@ mod admission_tests {
                 Some(RangePlacement {
                     gpu_layers: Some(on_card),
                     cpu_expert_layers: None,
+                    expert_slots: None,
                 })
             )),
             "the worker is told before its load"
@@ -27524,7 +28189,10 @@ mod admission_tests {
                 charged,
             )
             .await;
-        let Some(CardSplit::ExpertsInRam { in_ram, total: 48 }) = h.card_split else {
+        let Some(CardSplit::ExpertsInRam {
+            in_ram, total: 48, ..
+        }) = h.card_split
+        else {
             panic!("still every layer on the card: {:?}", h.card_split);
         };
         assert!(
@@ -27538,6 +28206,7 @@ mod admission_tests {
                 Some(RangePlacement {
                     gpu_layers: None,
                     cpu_expert_layers: Some(in_ram),
+                    expert_slots: None,
                 })
             ))
         );
@@ -27601,7 +28270,7 @@ mod admission_tests {
         let estimated = p.estimate_gpu_footprint_mb(&m, Some(segment), KvCharge::Typical);
         assert!(
             estimated <= 10_500
-                && p.partial_gpu_layers(&m, Some(segment), estimated, 10_500)
+                && p.partial_gpu_layers(&m, Some(segment), estimated, 10_500, Requester::Owner)
                     .is_none(),
             "fixture: the room admits it whole ({estimated} MB)"
         );
@@ -27667,7 +28336,7 @@ mod admission_tests {
     async fn a_range_taking_in_the_spawn_range_is_placed_afresh_not_beside_it() {
         let (p, m, h, _worker_end) = fourteen_b_spawned_as_0_24("fourteen-b-461-idle").await;
         let Some((CardSplit::Layers { on_card, total: 26 }, _)) =
-            p.growth_split(&m, (0, 26), &h, 0)
+            p.growth_split(&m, (0, 26), &h, 0, Requester::Owner)
         else {
             panic!("fixture: beside [0..24) the card takes [0..26) by whole layers");
         };
@@ -27712,7 +28381,7 @@ mod admission_tests {
     async fn a_range_overlapping_a_held_one_is_placed_afresh_not_beside_it() {
         let (p, m, h, _worker_end) = fourteen_b_spawned_as_0_24("fourteen-b-461-overlap").await;
         let Some((CardSplit::Layers { on_card, total: 24 }, _)) =
-            p.growth_split(&m, (12, 36), &h, 0)
+            p.growth_split(&m, (12, 36), &h, 0, Requester::Owner)
         else {
             panic!("fixture: beside [0..24) the card takes part of [12..36) by whole layers");
         };
@@ -27841,6 +28510,7 @@ mod admission_tests {
                 Some(RangePlacement {
                     gpu_layers: Some(on_card),
                     cpu_expert_layers: None,
+                    expert_slots: None,
                 })
             )),
             "the worker is told before its load"
@@ -28334,8 +29004,9 @@ mod admission_tests {
         // Experts kept in RAM: the machine holds those experts alone.
         let (p, m) = thirty_b_a3b_on_a_card("qwen3-30b-a3b-ram-share", 7_000, true);
         let estimated = p.estimated_gpu_mb(&m).expect("fixture: priced");
-        let Some(CardSplit::ExpertsInRam { in_ram, total: 48 }) =
-            p.partial_gpu_layers(&m, None, estimated, 7_000)
+        let Some(CardSplit::ExpertsInRam {
+            in_ram, total: 48, ..
+        }) = p.partial_gpu_layers(&m, None, estimated, 7_000, Requester::Owner)
         else {
             panic!("fixture: experts kept in RAM");
         };
@@ -28360,7 +29031,7 @@ mod admission_tests {
         let (q, d) = thirty_b_a3b_on_a_card("thirty-b-by-layers", 3_000, false);
         let estimated = q.estimated_gpu_mb(&d).expect("fixture: priced");
         let Some(CardSplit::Layers { on_card, total: 48 }) =
-            q.partial_gpu_layers(&d, None, estimated, 3_000)
+            q.partial_gpu_layers(&d, None, estimated, 3_000, Requester::Owner)
         else {
             panic!("fixture: split by whole layers");
         };
@@ -28389,8 +29060,9 @@ mod admission_tests {
     async fn a_fresh_split_counts_the_ram_an_idle_model_would_give_back() {
         let (p, m) = thirty_b_a3b_on_a_card("qwen3-30b-a3b-beside-idle", 7_000, true);
         let estimated = p.estimated_gpu_mb(&m).expect("fixture: priced");
-        let Some(CardSplit::ExpertsInRam { in_ram, total: 48 }) =
-            p.partial_gpu_layers(&m, None, estimated, 7_000)
+        let Some(CardSplit::ExpertsInRam {
+            in_ram, total: 48, ..
+        }) = p.partial_gpu_layers(&m, None, estimated, 7_000, Requester::Owner)
         else {
             panic!("fixture: experts kept in RAM");
         };
@@ -28455,7 +29127,7 @@ mod admission_tests {
         );
         let estimated = p.estimate_gpu_footprint_mb(&m, Some((0, 28)), KvCharge::Typical);
         let split = p
-            .partial_gpu_layers(&m, Some((0, 28)), estimated, 3000)
+            .partial_gpu_layers(&m, Some((0, 28)), estimated, 3000, Requester::Owner)
             .expect("fixture: the model splits");
         let CardSplit::Layers { on_card: n, .. } = split else {
             panic!("a dense model splits by whole layers: {split:?}");
@@ -28523,7 +29195,8 @@ mod admission_tests {
                 (0, 48),
                 Some(CardSplit::ExpertsInRam {
                     in_ram: 23,
-                    total: 48
+                    total: 48,
+                    bank: None,
                 }),
                 crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
             ),

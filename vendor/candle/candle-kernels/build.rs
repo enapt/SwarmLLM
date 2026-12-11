@@ -39,6 +39,8 @@ fn main() -> Result<()> {
             "src/moe/moe_gguf.cu",
             "src/moe/moe_wmma.cu",
             "src/moe/moe_wmma_gguf.cu",
+            // SwarmLLM patch (#366 (5)): the expert bank's two kernels.
+            "src/moe/moe_bank.cu",
         ])
         .watch(&headers)
         .arg("--expt-relaxed-constexpr")

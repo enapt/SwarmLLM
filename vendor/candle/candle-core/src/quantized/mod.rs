@@ -10,6 +10,8 @@ mod dummy_cuda;
 mod dummy_metal;
 pub mod ggml_file;
 pub mod gguf_file;
+pub mod host_blocks;
+use host_blocks::HostBlocks;
 pub mod imatrix_file;
 pub mod k_quants;
 #[cfg(feature = "metal")]
@@ -515,6 +517,11 @@ pub trait QuantizedType: Send + Sync {
     fn as_repacked(&self) -> Option<repack::RepackedRef<'_>> {
         None
     }
+    /// SwarmLLM patch (#366 (5)): are these blocks a view of a buffer owned
+    /// elsewhere ([`host_blocks::HostBlocks`])? Such a weight is never repacked.
+    fn is_host_view(&self) -> bool {
+        false
+    }
 }
 
 /// SwarmLLM patch: a type-erased buffer of quantized activation rows (a
@@ -545,158 +552,172 @@ impl<B: Clone + Send + Sync + 'static> QuantizedBlocks for Vec<B> {
 /// same `from_float`, so the bits do not depend on it.
 const QUANTIZE_ROWS_IN_PARALLEL: usize = 16;
 
-impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T>
-where
-    T::VecDotType: 'static,
-{
-    fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
-        k_quants::matmul(mkn, lhs, self.as_slice(), dst)
-    }
-
-    fn vec_dot_dtype(&self) -> GgmlDType {
-        T::VecDotType::DTYPE
-    }
-
-    // The quantization of `k_quants::matmul`, kept apart so that one quantized
-    // input can serve several weights: same zeroed blocks, same direct copy or
-    // one `from_float` per row.
-    fn quantize_rows(&self, xs: &[f32], k: usize) -> Box<dyn QuantizedBlocks> {
-        let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
-        let rows = xs.len() / k;
-        let mut blocks = vec![T::VecDotType::zeros(); rows * k_in_blocks];
-        if T::DIRECT_COPY {
-            T::VecDotType::direct_copy(xs, &mut blocks);
-        } else if rows < QUANTIZE_ROWS_IN_PARALLEL {
-            for (b, x) in blocks.chunks_mut(k_in_blocks).zip(xs.chunks(k)) {
-                T::VecDotType::from_float(x, b);
-            }
-        } else {
-            use rayon::prelude::*;
-            blocks
-                .par_chunks_mut(k_in_blocks)
-                .zip(xs.par_chunks(k))
-                .for_each(|(b, x)| T::VecDotType::from_float(x, b));
+/// SwarmLLM patch (#366 (5)): one implementation for blocks a weight owns
+/// (`Vec<T>`) and blocks it views in a buffer owned elsewhere
+/// ([`host_blocks::HostBlocks`]) — the same arithmetic over the same slice.
+macro_rules! quantized_type_over_blocks {
+    ($store:ident, $view:expr) => {
+    impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for $store<T>
+    where
+        T::VecDotType: 'static,
+    {
+        fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
+            k_quants::matmul(mkn, lhs, &self[..], dst)
         }
-        Box::new(blocks)
-    }
 
-    // The loops of `k_quants::matmul` over a range of its columns: one
-    // `T::vec_dot` per output for one row, `T::vec_dot_rows2` over column
-    // pairs and blocks of `k_quants::row_block_for` rows for more
-    // (`k_quants::matmul`'s blocks, which keep them in L2) — the same
-    // operands, so the same bits.
-    fn matmul_rows(
-        &self,
-        k: usize,
-        lhs: &(dyn std::any::Any + Send + Sync),
-        lhs_rows: std::ops::Range<usize>,
-        first: usize,
-        dst: &mut [f32],
-    ) -> Result<()> {
-        let Some(lhs) = lhs.downcast_ref::<Vec<T::VecDotType>>() else {
-            crate::bail!(
-                "matmul_rows: the activation was not quantized for {:?}",
-                T::DTYPE
-            )
-        };
-        let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
-        let rows = lhs_rows.len();
-        if rows == 0
-            || lhs_rows.end * k_in_blocks > lhs.len()
-            || !dst.len().is_multiple_of(rows)
-            || (first + dst.len() / rows) * k_in_blocks > self.len()
-        {
-            crate::bail!(
-                "matmul_rows: rows {lhs_rows:?} of {} blocks against weight rows {first}..{} \
-                 of {k} wide in {} blocks",
-                lhs.len(),
-                first + dst.len() / rows.max(1),
-                self.len()
-            )
+        fn vec_dot_dtype(&self) -> GgmlDType {
+            T::VecDotType::DTYPE
         }
-        let lhs = &lhs[lhs_rows.start * k_in_blocks..lhs_rows.end * k_in_blocks];
-        let col = |j: usize| &self[(first + j) * k_in_blocks..(first + j + 1) * k_in_blocks];
-        if rows == 1 {
-            for (j, out) in dst.iter_mut().enumerate() {
-                *out = T::vec_dot(k, col(j), lhs);
+
+        // The quantization of `k_quants::matmul`, kept apart so that one quantized
+        // input can serve several weights: same zeroed blocks, same direct copy or
+        // one `from_float` per row.
+        fn quantize_rows(&self, xs: &[f32], k: usize) -> Box<dyn QuantizedBlocks> {
+            let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
+            let rows = xs.len() / k;
+            let mut blocks = vec![T::VecDotType::zeros(); rows * k_in_blocks];
+            if T::DIRECT_COPY {
+                T::VecDotType::direct_copy(xs, &mut blocks);
+            } else if rows < QUANTIZE_ROWS_IN_PARALLEL {
+                for (b, x) in blocks.chunks_mut(k_in_blocks).zip(xs.chunks(k)) {
+                    T::VecDotType::from_float(x, b);
+                }
+            } else {
+                use rayon::prelude::*;
+                blocks
+                    .par_chunks_mut(k_in_blocks)
+                    .zip(xs.par_chunks(k))
+                    .for_each(|(b, x)| T::VecDotType::from_float(x, b));
             }
-            return Ok(());
+            Box::new(blocks)
         }
-        let row_block = k_quants::row_block_for::<T>(k_in_blocks);
-        let width = dst.len() / rows;
-        let mut base = 0;
-        while base < rows {
-            let n = row_block.min(rows - base);
-            let block = &lhs[base * k_in_blocks..(base + n) * k_in_blocks];
-            // SwarmLLM patch (2026-11-30): two columns a call, as
-            // `k_quants::matmul` makes them (a type's `vec_dot_rows2`: i8mm on
-            // ARM for Q4_K / Q6_K, AVX2 for Q8_0), an odd last column alone —
-            // each output the same bits either way (the `vec_dot_rows2`
-            // contract). Prior art: llama.cpp's plain expert product
-            // (`ggml_compute_forward_mul_mat_id_one_chunk`) calls its dot with
-            // `nrc = 1` even where the dense one takes `nrc = 2`; only its
-            // repacked-weight path tiles experts. Here experts take the dense
-            // path's tile.
-            let mut j = 0;
-            while j + 1 < width {
-                let (first, second) = dst[j * rows..(j + 2) * rows].split_at_mut(rows);
-                k_quants::vec_dot_rows2_chosen::<T>(
-                    k,
-                    col(j),
-                    col(j + 1),
-                    block,
-                    n,
-                    &mut first[base..base + n],
-                    &mut second[base..base + n],
-                );
-                j += 2;
+
+        // The loops of `k_quants::matmul` over a range of its columns: one
+        // `T::vec_dot` per output for one row, `T::vec_dot_rows2` over column
+        // pairs and blocks of `k_quants::row_block_for` rows for more
+        // (`k_quants::matmul`'s blocks, which keep them in L2) — the same
+        // operands, so the same bits.
+        fn matmul_rows(
+            &self,
+            k: usize,
+            lhs: &(dyn std::any::Any + Send + Sync),
+            lhs_rows: std::ops::Range<usize>,
+            first: usize,
+            dst: &mut [f32],
+        ) -> Result<()> {
+            let Some(lhs) = lhs.downcast_ref::<Vec<T::VecDotType>>() else {
+                crate::bail!(
+                    "matmul_rows: the activation was not quantized for {:?}",
+                    T::DTYPE
+                )
+            };
+            let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
+            let rows = lhs_rows.len();
+            if rows == 0
+                || lhs_rows.end * k_in_blocks > lhs.len()
+                || !dst.len().is_multiple_of(rows)
+                || (first + dst.len() / rows) * k_in_blocks > (**self).len()
+            {
+                crate::bail!(
+                    "matmul_rows: rows {lhs_rows:?} of {} blocks against weight rows {first}..{} \
+                     of {k} wide in {} blocks",
+                    lhs.len(),
+                    first + dst.len() / rows.max(1),
+                    (**self).len()
+                )
             }
-            if j < width {
-                let out = &mut dst[j * rows + base..j * rows + base + n];
-                k_quants::vec_dot_rows_chosen::<T>(k, col(j), block, n, out);
+            let lhs = &lhs[lhs_rows.start * k_in_blocks..lhs_rows.end * k_in_blocks];
+            let col = |j: usize| &self[(first + j) * k_in_blocks..(first + j + 1) * k_in_blocks];
+            if rows == 1 {
+                for (j, out) in dst.iter_mut().enumerate() {
+                    *out = T::vec_dot(k, col(j), lhs);
+                }
+                return Ok(());
             }
-            base += n;
+            let row_block = k_quants::row_block_for::<T>(k_in_blocks);
+            let width = dst.len() / rows;
+            let mut base = 0;
+            while base < rows {
+                let n = row_block.min(rows - base);
+                let block = &lhs[base * k_in_blocks..(base + n) * k_in_blocks];
+                // SwarmLLM patch (2026-11-30): two columns a call, as
+                // `k_quants::matmul` makes them (a type's `vec_dot_rows2`: i8mm on
+                // ARM for Q4_K / Q6_K, AVX2 for Q8_0), an odd last column alone —
+                // each output the same bits either way (the `vec_dot_rows2`
+                // contract). Prior art: llama.cpp's plain expert product
+                // (`ggml_compute_forward_mul_mat_id_one_chunk`) calls its dot with
+                // `nrc = 1` even where the dense one takes `nrc = 2`; only its
+                // repacked-weight path tiles experts. Here experts take the dense
+                // path's tile.
+                let mut j = 0;
+                while j + 1 < width {
+                    let (first, second) = dst[j * rows..(j + 2) * rows].split_at_mut(rows);
+                    k_quants::vec_dot_rows2_chosen::<T>(
+                        k,
+                        col(j),
+                        col(j + 1),
+                        block,
+                        n,
+                        &mut first[base..base + n],
+                        &mut second[base..base + n],
+                    );
+                    j += 2;
+                }
+                if j < width {
+                    let out = &mut dst[j * rows + base..j * rows + base + n];
+                    k_quants::vec_dot_rows_chosen::<T>(k, col(j), block, n, out);
+                }
+                base += n;
+            }
+            Ok(())
         }
-        Ok(())
-    }
-    fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
-        k_quants::matmul_f16(mkn, lhs, self.as_slice(), dst)
-    }
+        fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
+            k_quants::matmul_f16(mkn, lhs, &self[..], dst)
+        }
 
-    fn size(&self) -> usize {
-        self.len() * core::mem::size_of::<T>()
-    }
+        fn size(&self) -> usize {
+            (**self).len() * core::mem::size_of::<T>()
+        }
 
-    fn from_float(&mut self, xs: &[f32]) {
-        T::from_float(xs, self)
-    }
+        fn from_float(&mut self, xs: &[f32]) {
+            T::from_float(xs, self)
+        }
 
-    fn from_float_imatrix(&mut self, xs: &[f32], imatrix_weights: &[f32], n_per_row: usize) {
-        T::from_float_imatrix(xs, self, imatrix_weights, n_per_row)
-    }
+        fn from_float_imatrix(&mut self, xs: &[f32], imatrix_weights: &[f32], n_per_row: usize) {
+            T::from_float_imatrix(xs, self, imatrix_weights, n_per_row)
+        }
 
-    fn dtype(&self) -> GgmlDType {
-        T::DTYPE
-    }
+        fn dtype(&self) -> GgmlDType {
+            T::DTYPE
+        }
 
-    fn block_size(&self) -> usize {
-        T::BLCK_SIZE
-    }
+        fn block_size(&self) -> usize {
+            T::BLCK_SIZE
+        }
 
-    fn dequantize(&self, elem_count: usize) -> Result<CpuStorage> {
-        let mut ys = vec![0.0f32; elem_count];
-        T::to_float(self.as_slice(), &mut ys);
-        Ok(CpuStorage::F32(ys))
-    }
+        fn dequantize(&self, elem_count: usize) -> Result<CpuStorage> {
+            let mut ys = vec![0.0f32; elem_count];
+            T::to_float(&self[..], &mut ys);
+            Ok(CpuStorage::F32(ys))
+        }
 
-    fn storage_size_in_bytes(&self) -> usize {
-        self.len() * std::mem::size_of::<T>()
-    }
+        fn storage_size_in_bytes(&self) -> usize {
+            (**self).len() * std::mem::size_of::<T>()
+        }
 
-    fn as_ptr(&self) -> *const u8 {
-        self.as_ptr() as *const u8
+        fn as_ptr(&self) -> *const u8 {
+            (**self).as_ptr() as *const u8
+        }
+
+        fn is_host_view(&self) -> bool {
+            $view
+        }
     }
+    };
 }
+
+quantized_type_over_blocks!(Vec, false);
+quantized_type_over_blocks!(HostBlocks, true);
 
 /// SwarmLLM patch: activation rows, quantized ONCE for a weight type
 /// (`QTensor::quantize_rows`) and usable against any processor weight with

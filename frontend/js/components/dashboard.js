@@ -1524,8 +1524,20 @@
         // A mixture-of-experts model can instead keep EVERY layer on the card
         // and the bulk of some of them — their experts — in this computer's
         // memory (`expert_layers_in_ram`, #138 (3)); "N of N layers on the
-        // card, the rest on the processor" would contradict itself.
-        if (!cpuReason && hostedShards > 0 && typeof m.expert_layers_in_ram === 'number' && m.num_layers > 0) {
+        // card, the rest on the processor" would contradict itself. Placed BY
+        // USE (`expert_slots`, #366 (5)) the card keeps each layer's recently
+        // used experts too and the processor works on none of them, so the
+        // experts-in-RAM line ("where the processor works on it… slower")
+        // would be wrong about it.
+        if (!cpuReason && hostedShards > 0 && typeof m.expert_slots === 'number' && m.num_layers > 0) {
+          placementSectionHtml =
+            '<div class="mce-line mce-section-state-amber" title="' + U.escapeHtml(I18n.t('placement.tip')) + '">' +
+              '<span class="mce-line-icon">🖥</span>' +
+              '<span class="mce-line-text"><b>' +
+                U.escapeHtml(I18n.t('placement.experts_banked', { total: m.num_layers })) +
+              '</b> — ' + U.escapeHtml(I18n.t('placement.experts_banked_detail') + othersOnCard) + '</span>' +
+            '</div>';
+        } else if (!cpuReason && hostedShards > 0 && typeof m.expert_layers_in_ram === 'number' && m.num_layers > 0) {
           placementSectionHtml =
             '<div class="mce-line mce-section-state-amber" title="' + U.escapeHtml(I18n.t('placement.tip')) + '">' +
               '<span class="mce-line-icon">🖥</span>' +

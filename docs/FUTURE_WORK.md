@@ -4269,17 +4269,74 @@ experts kept in RAM.
    work that reaches every split, not before (`memory/next_up.md`, 10-29); (d) the prior
    lives in the worker's memory, so every restart and update starts the first reply cold — keeping
    it would write rows derived from users' conversations to disk, which needs its own decision.
-5. **A mixture-of-experts model by use, not by layer**: Qwen3-30B-A3B reuses 44% of the previous
-   token's experts per layer (chance 6%); a card holding 46% of the experts by recency per layer
-   would serve 91% of expert reads against 46% by layer (`SWARMLLM_TRACE_EXPERTS` +
-   `examples/expert_locality.py`). Fiddler / HOBBIT / ExpertFlow are the prior art. What the code
-   allows (mapped 2026-10-28): the card's expert kernel finds an expert at `base + id × stride`
-   (`moe_gguf.cu`, `moe_wmma_gguf.cu`) and skips an id outside `[0, num_experts)`, so a per-layer bank
-   of slots plus an id → slot table on the card needs no new indexing. A skipped id's output row is
-   left UNWRITTEN today (`moe_card.rs` allocates without zeroing), so a miss handled elsewhere needs the
-   kernel to write zero for it. A miss handled on the processor reads the ids back (one sync per
-   layer, no CUDA graph); one read by the card straight from pinned host memory over PCIe would keep
-   the step capturable. Measure the miss traffic before choosing.
+5. **A mixture-of-experts model by use, not by layer — BUILT 2026-12-11 (A: the bank; B: the pool
+   places by use); (C) open**. Qwen3-30B-A3B reuses 44% of the previous token's experts per layer
+   (chance 6%); by recency, slots for an eighth of each layer's experts hold 61.5% of a token's picks,
+   a quarter 79.9%, 46% 91.3% — where the same bytes as whole layers hold 12.5 / 25 / 46%
+   (`~/swarmllm-gate/deep/probe2/experts.trace`, 48 layers × 4 replies × 128 tokens,
+   `examples/expert_locality.py`). **Prior art**: llama.cpp `src/llama-moe-cache.cpp` (its in-graph
+   mode for ≤ 8 tokens; its first mode read the ids back each layer and could not be replayed),
+   SGLang Paged Experts (PR #46457: K slot rows a layer, a decide kernel writing the expert kernel's
+   inputs, a copy kernel reading pinned host memory with the count in device memory), SeqMoE (arXiv
+   2609.12978), Betelgeuse `tools/inkling2/ink2_engine.cu` (`k_cache_plan` / `k_fetch`, the cache
+   frozen during a prompt), Fiddler (processor vs bus cost). Taken: decide and copy on the card, so a
+   step stays ONE graph. Ours: a `where` table holds every expert's address at every moment (its slot,
+   or its place in mapped host memory), so a miss with no free slot is read over the bus in place,
+   never skipped — the kernel's unwritten-row hazard never arises; the processor's experts are VIEWS
+   of the pinned stacks (`quantized::host_blocks`), no second copy; the pool sizes the slots by the
+   card's room. The link: 6.1-6.7 GB/s whichever way (mapped reads, pinned or pageable copies) against
+   the card's 360 → each miss is copied once, into the slot the next token finds it in.
+   Built: `layers::moe_bank` + vendored `moe_bank.cu` (decide: one warp, LRU by step stamp; fill: a
+   fixed grid, rows past the count return), `moe_gemm_gguf_where`; the loader reads each stack
+   straight into `cuMemHostAlloc` memory; `split::bank_shape` is the one answer for pool and loader;
+   `process_pool::expert_banks_for_card` keeps every layer's experts in RAM and fills the room left
+   with slots, at least `BankShape::fewest_slots` (an eighth of the experts, two tokens' picks), and
+   only where the machine keeps every expert (`split_geometry`, `ExpertsKeptBy`). A/B
+   `SWARMLLM_EXPERT_BANK=0`; `SWARMLLM_EXPERT_SLOTS=n` forces n. A forward of 9 tokens or more, offered
+   a prompt card, stacks only its picks from the bank (`ExpertBank::stack_for_prompt`, vendored
+   `moe_bank_gather`: slot-held experts card to card, the rest over the bus; A/B
+   `SWARMLLM_BANK_PROMPT_STACK=0`). Diagnostics: `DIAG: expert banks this reply`, `/v1/status`
+   `workers[].expert_slots` / `expert_bank`, the dashboard's placed-by-use line.
+   **Measured** (`~/swarmllm-gate/e2e366b/run366b.sh`, this laptop's 3070 8 GB + 15 GB WSL, Qwen3-30B-A3B
+   Q2_K, arms ON/OFF/ON/OFF in one binary, temperature 0, 200 tokens): run 2 — ON 57 slots decode 34.1
+   tok/s mean against OFF 26.2, but the first token 1.67-2.04 s against 1.19-1.26 (every prompt copied
+   all 48 layers' picks from host; OFF copies 27) → the prompt stack; run 3 — ON 58 slots decode 40.2 /
+   51.6 / 43.1 tok/s (code / story / code) against OFF 25.4-26.7, the first token 1.08-1.14 s against
+   1.16-1.33 (2.41 on the first prompt after the load), a ~2,300-token prompt's first token 12.92 s
+   against 12.84-13.04, its decode 30.6 against 23.0-24.9; hits 90.9-95.7% a reply, none read in place;
+   by layer the decode is not captured (experts in RAM), banked it is one graph a step. The load: 16.2 s
+   against 9.4 (shard reads 5.0 / 4.8 s; the rest is pinning ~10 GB, 144 sequential `cuMemHostAlloc`).
+   Run 3 also found the machine's edge: an arm just short of every expert placed by layer and its refit,
+   finding banks the admission never charged for, refused them and kept 30 layers' experts in RAM where
+   the build without banks refits to 27 — fixed: a refit keeps to what its spawn charged. Run 4 (the fix
+   in, both ON arms banked): decode 31.5-37.8 tok/s against 25.8-27.3 (+20-40%; run 3's 40-51 was the same
+   replies faster, the card's clocks, not the code), the first token 1.10-1.58 s against 1.16-1.24, the
+   long prompt's 13.0-13.2 s against 12.8-12.9; TWO requests sent a second apart both answered whole
+   (the banked pair's text equals its solo replies), 34.3-44.6 tok/s against 26.6-42.0 — one after the
+   other in both arms: the first of a burst takes the n-gram path alone and the second is admitted as it
+   ends (`diverts_to_guess`, gotcha #373), so its first token (3.7-4.4 s against 2.2-2.9) is the rest of
+   the first reply, which the n-gram path wrote faster by layer on code. The load: pinning is 8.5-9 s of
+   the banked 15 s (`DIAG: expert banks' pinned memory`); pinning on a thread of its own ahead of the
+   reads (PyTorch's `pin_memory_thread`) was built and dropped — run 5, ON/SEQ/ON/SEQ: 15.6 s against
+   14.7-15.2, the reader never waiting yet the reads and uploads slowed by what the pinning stopped
+   holding up, and one load with its 10 GB pinned before the reads took 41.7 s.
+   **Residual (C)**: (a) pricing — the planner prices a banked placement as the by-layer one of the
+   same card bytes (`CardSplit::card_share`: 57 of 128 slots → 21 of 48 layers "on the card"), ~1.3x
+   slow on run 3's figures; pricing it from the hit rate (91% → 44 layers) would be ~1.3-1.8x FAST,
+   because a miss costs a copy over the bus (~0.7 misses × 1.6 MB a layer a token at 6.4 GB/s ≈ 0.18
+   ms), not nothing — the slow prior stays until a peer's decode is measured, and a fix charges the
+   misses' bytes over a MEASURED link (a capability fact a peer would need, gated on a feature bit);
+   (b) a range served for the swarm banks only where the contribution level's RAM keeps every expert
+   (`ram_budget_now(Swarm)`), by design; (c) a machine that cannot keep EVERY expert places by layer —
+   a mix (some layers whole on the card, the rest banked) was weighed and not built: making room for
+   the slots needs ~1.8x as many layers in RAM as by layer at 46% slots, i.e. every layer on this
+   machine; at an eighth of the experts (61.5% hits, ~3 misses a layer a token ≈ 0.8 ms on this link)
+   a banked layer costs about what the processor takes for a layer's experts (0.7-1.0 ms on run 3's
+   figures) — an estimate, not measured; (d) the load pins ~10 GB, 8.5-9 s under WSL2 (a side thread
+   saved nothing, above) — fewer bytes pinned (only the experts used lately?) is the lever left;
+   (e) gpt-oss (expert biases) and Llama 4 keep by layer; a step's copies are not overlapped with its
+   products; processor computers and the Apple Silicon Mac have no bus between memory and card to save,
+   so the lever is a card's.
 6. **Guess a tree, not a chain**: the card's guesses are one chain (`SplitModel::card_guesses`), so
    one wrong first guess wastes the round. The tree machinery is built — a level of rows in ONE card
    forward (`with_draft_tree`, the tree kernels, captured), the check reading each row at its own

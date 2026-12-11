@@ -619,7 +619,7 @@ const MLP_INTERMEDIATE_BUDGET_ELEMS: usize = 16 * 1024 * 1024;
 const MLP_MIN_TOKENS_TO_BLOCK: usize = 512;
 
 /// Most tokens a card's stacked experts run through `moe_gemm_gguf`'s one-row
-/// kernel (`MoeFfn::experts_stacked`): a decoded token or a speculative check.
+/// kernel (`MoeFfn::experts_on_the_card`): a decoded token or a speculative check.
 /// A prompt chunk takes its tensor-core kernel.
 pub(crate) const MOE_CARD_ONE_ROW_MAX_TOKENS: usize = 8;
 
@@ -1107,6 +1107,11 @@ pub(crate) struct MoeFfn {
     /// [`let_processor_layers_read_prompts_on`]. `None` on a card layer, on a
     /// model with no card, and where the card kernel cannot read the experts.
     pub(crate) prompt_card: Option<Device>,
+    /// A card layer whose experts stay in system memory, with the ones it used
+    /// lately in slots on the card ([`moe_bank::ExpertBank`], #366 (5)): a
+    /// short forward reads every expert from the card through it, and
+    /// [`Self::experts`] — views of the same pinned memory — answer the rest.
+    pub(crate) bank: Option<std::sync::Arc<moe_bank::ExpertBank>>,
     // Shared experts (always active, optional)
     pub(crate) shared_gate: Option<QMatMul>,
     pub(crate) shared_down: Option<QMatMul>,
@@ -1372,6 +1377,32 @@ impl StackedExperts {
             && !routing.weight_before_ffn
             && dtypes.iter().all(|&t| moe_card::kernel_type(t).is_some())
             && input_widths.iter().all(|w| w % 8 == 0)
+    }
+}
+
+/// Where a card computes a layer's routed experts from: the file's stacks on
+/// the card, or an expert bank — every expert at the address its `where`
+/// table names (#366 (5)).
+#[derive(Debug, Clone, Copy)]
+enum ExpertSource<'a> {
+    Stack(&'a StackedExperts),
+    Bank(&'a moe_bank::ExpertBank),
+}
+
+impl ExpertSource<'_> {
+    /// Projection `p` (0 gate, 1 up, 2 down) as `moe_gemm_gguf` reads it.
+    fn weights(&self, p: usize) -> moe_card::ExpertWeights<'_> {
+        match *self {
+            Self::Stack(s) => moe_card::ExpertWeights::Stack([&s.gate, &s.up, &s.down][p]),
+            Self::Bank(b) => {
+                let (dtype, dims) = b.projection(p);
+                moe_card::ExpertWeights::At {
+                    where_address: b.where_address(p),
+                    dtype,
+                    dims,
+                }
+            }
+        }
     }
 }
 
@@ -2316,8 +2347,11 @@ impl MoeFfn {
         // Named by where the EXPERTS run, wherever the activation is: a
         // card-held layer whose experts stay in RAM (#138 (3)) is processor
         // time for a decode step.
+        let tokens = x.elem_count() / x.dim(candle_core::D::Minus1)?.max(1);
         let stage = if self.card_for_prompt(x).is_some() {
             P::MoeSentToCard
+        } else if self.bank_serves(tokens, x) {
+            P::MoeCard
         } else if self.experts_on_the_processor() {
             P::MoeCpu
         } else {
@@ -2326,8 +2360,16 @@ impl MoeFfn {
         crate::inference::prof::timed!(stage, self.forward_untimed(x, router_x))
     }
 
+    /// Does a forward of `tokens` tokens of `x` read this layer's experts from
+    /// the card through its expert bank (#366 (5))?
+    pub(crate) fn bank_serves(&self, tokens: usize, x: &Tensor) -> bool {
+        self.bank.as_deref().is_some_and(|b| b.serves(tokens, x))
+    }
+
     /// Are this layer's routed experts held in the machine's memory — a
     /// processor-held layer's, or a card-held layer's kept in RAM (#138 (3))?
+    /// True of a layer with an expert bank too: what its bank serves is asked
+    /// of [`Self::bank_serves`].
     pub(crate) fn experts_on_the_processor(&self) -> bool {
         self.stacked.is_none()
             && self
@@ -2344,7 +2386,27 @@ impl MoeFfn {
             .map(|r| r.reshape((num_tokens, hidden)))
             .transpose()?;
         if let Some(stacked) = &self.stacked {
-            let routed = self.experts_stacked(&x_flat, router_flat.as_ref(), stacked)?;
+            let routed = self.experts_on_the_card(
+                &x_flat,
+                router_flat.as_ref(),
+                ExpertSource::Stack(stacked),
+            )?;
+            return self
+                .add_shared_expert(&x_flat, routed)?
+                .reshape((b_sz, seq_len, hidden));
+        }
+        // A short forward of a layer with an expert bank reads every expert
+        // from the card, the missing ones copied in first (#366 (5)); a longer
+        // one leaves the bank as it is and stacks its picks on the card from
+        // where the bank holds them (`card_for_prompt`), or with no card
+        // offered goes the processor's way below.
+        if let Some(bank) = self
+            .bank
+            .as_deref()
+            .filter(|b| b.serves(num_tokens, &x_flat))
+        {
+            let routed =
+                self.experts_on_the_card(&x_flat, router_flat.as_ref(), ExpertSource::Bank(bank))?;
             return self
                 .add_shared_expert(&x_flat, routed)?
                 .reshape((b_sz, seq_len, hidden));
@@ -2473,13 +2535,21 @@ impl MoeFfn {
     /// ([`Self::prompt_card`]), on a prompt of at least
     /// [`PROMPT_ON_CARD_MIN_TOKENS`] tokens ([`prompt_card_for`]).
     fn card_for_prompt(&self, x: &Tensor) -> Option<&Device> {
-        prompt_card_for(self.prompt_card.as_ref(), x)
+        match self.bank.as_deref() {
+            Some(bank) => {
+                let tokens = x.dims().iter().rev().skip(1).product::<usize>();
+                bank.card_for(self.prompt_card.as_ref(), tokens, x)
+                    .or_else(|| prompt_card_for(self.prompt_card.as_ref(), x))
+            }
+            None => prompt_card_for(self.prompt_card.as_ref(), x),
+        }
     }
 
     /// A processor-held layer's routed experts for a prompt, run on `card`:
     /// routed on the processor as ever, each projection's CHOSEN experts copied
     /// to a stack on the card ([`QTensor::stack_some`] — llama.cpp copies only
-    /// the used experts too), then [`Self::stacked_products`] as a card layer
+    /// the used experts too; a banked layer's from where its bank holds them,
+    /// [`moe_bank::ExpertBank::stack_for_prompt`]), then [`Self::stacked_products`] as a card layer
     /// runs them; the answer comes back to the processor. The stacks live for
     /// this call only, from the card's memory pool — which the forward primed
     /// for them (`SplitModel::prime_pool_for_prompt`, #292).
@@ -2521,20 +2591,42 @@ impl MoeFfn {
                 card, n_experts, &parts,
             )?))
         };
+        // A banked layer's picks come from where its bank holds them — the
+        // ones in a slot card to card — never all of them over the bus, in a
+        // stack of the picked experts alone, its picks numbered by entry
+        // (#366 (5)).
+        let bank = self
+            .bank
+            .as_deref()
+            .filter(|b| b.on(card) && moe_bank::prompts_stack_from_the_bank());
         let stacked = crate::inference::prof::timed!(
             P::ExpertsToCard,
-            StackedExperts {
-                gate: stack(|e| &e.gate)?,
-                up: stack(|e| &e.up)?,
-                down: stack(|e| &e.down)?,
+            match bank {
+                Some(bank) => {
+                    let mut entry = vec![0u32; n_experts];
+                    for (j, &e) in used.iter().enumerate() {
+                        entry[e] = j as u32;
+                    }
+                    for id in &mut ids {
+                        *id = entry[*id as usize];
+                    }
+                    let [gate, up, down] = bank.stack_for_prompt(&used)?;
+                    StackedExperts { gate, up, down }
+                }
+                None => StackedExperts {
+                    gate: stack(|e| &e.gate)?,
+                    up: stack(|e| &e.up)?,
+                    down: stack(|e| &e.down)?,
+                },
             }
         );
         let x = x_flat.to_device(card)?;
         let ids = Tensor::from_vec(ids, (num_tokens, k), card)?;
         let weights = Tensor::from_vec(weights, (num_tokens, k), card)?;
-        let routed = self.stacked_products(&x, &stacked, k, |_, start, len| {
-            Ok((ids.narrow(0, start, len)?, weights.narrow(0, start, len)?))
-        })?;
+        let routed =
+            self.stacked_products(&x, ExpertSource::Stack(&stacked), k, |_, start, len| {
+                Ok((ids.narrow(0, start, len)?, weights.narrow(0, start, len)?))
+            })?;
         routed.to_device(x_flat.device())
     }
 
@@ -2588,7 +2680,7 @@ impl MoeFfn {
     /// The router's logits for `x` `[tokens, hidden]`: `[tokens, n_experts]`,
     /// plus the router's bias where the layer has one ([`Self::router_bias`]).
     /// The ONE place a router is read — [`Self::route`] on the host and
-    /// [`Self::experts_stacked`] on a card.
+    /// [`Self::experts_on_the_card`] on a card.
     fn router_scores(&self, x: &Tensor) -> CandleResult<Tensor> {
         biased(x.matmul(&self.gate.t()?)?, self.router_bias.as_ref())
     }
@@ -2951,14 +3043,14 @@ impl MoeFfn {
     /// Routed on `router_flat` where it is given ([`Self::forward_routed_by`]),
     /// each pick's weight times its expert's scale ([`Self::expert_scales`]) as
     /// [`Self::route`] folds it.
-    fn experts_stacked(
+    fn experts_on_the_card(
         &self,
         x_flat: &Tensor,
         router_flat: Option<&Tensor>,
-        stacked: &StackedExperts,
+        source: ExpertSource<'_>,
     ) -> CandleResult<Tensor> {
         let k = self.n_experts_used.clamp(1, self.gate.dim(0)?);
-        self.stacked_products(x_flat, stacked, k, |x, start, len| {
+        self.stacked_products(x_flat, source, k, |x, start, len| {
             let scores = match router_flat {
                 Some(r) => self
                     .router_scores(&r.narrow(0, start, len)?.to_dtype(candle_core::DType::F32)?)?,
@@ -2983,7 +3075,7 @@ impl MoeFfn {
         })
     }
 
-    /// [`Self::experts_stacked`]'s products, for whichever routing `pick`
+    /// [`Self::experts_on_the_card`]'s products, for whichever routing `pick`
     /// answers: `pick(x, start, len)` gives tokens `start..start + len`'s
     /// `(ids [len, k] u32, weights [len, k] f32)` on `x`'s device — routed on
     /// the card for a card layer, the processor's routing copied over for a
@@ -2991,7 +3083,7 @@ impl MoeFfn {
     fn stacked_products(
         &self,
         x_flat: &Tensor,
-        stacked: &StackedExperts,
+        source: ExpertSource<'_>,
         k: usize,
         pick: impl Fn(&Tensor, usize, usize) -> CandleResult<(Tensor, Tensor)>,
     ) -> CandleResult<Tensor> {
@@ -3012,12 +3104,18 @@ impl MoeFfn {
             // Pair r = token r / k's pick r % k, in this order: each kernel
             // writes pair r's row at r, sorted by expert only for the reading.
             let ids = own_storage(ids)?.flatten_all()?;
+            // A bank first gives every pick a slot (or leaves it where it
+            // lies), on the card's stream ahead of the products that read it.
+            if let ExpertSource::Bank(bank) = source {
+                bank.place(&ids)?;
+            }
             let (expert_ids, token_ids) = ids.sort_last_dim(true)?;
             let (expert_ids, token_ids) = (own_storage(expert_ids)?, own_storage(token_ids)?);
             let prompt = len > MOE_CARD_ONE_ROW_MAX_TOKENS && prompt_on_tensor_cores();
             // `topk` 1 reads input row r for pair r (`token_id / topk`): an
             // unweighted down product over the pairs' own activations.
-            let gemm = |input: &Tensor, w: &QTensor, scale: Option<Tensor>, topk: usize| {
+            let gemm = |input: &Tensor, p: usize, scale: Option<Tensor>, topk: usize| {
+                let w = source.weights(p);
                 moe_card::moe_gemm_gguf(input, w, &scale, &token_ids, &expert_ids, topk, prompt)
             };
             // gpt-oss: each pair's expert's bias row, where llama.cpp's
@@ -3027,14 +3125,14 @@ impl MoeFfn {
                 Some(rows) => out + expert_bias_rows(rows, &ids)?,
                 None => Ok(out),
             };
-            let gate = with_bias(gemm(&x, &stacked.gate, None, k)?, biases.map(|b| &b.gate))?; // [len * k, intermediate]
-            let up = with_bias(gemm(&x, &stacked.up, None, k)?, biases.map(|b| &b.up))?;
+            let gate = with_bias(gemm(&x, 0, None, k)?, biases.map(|b| &b.gate))?; // [len * k, intermediate]
+            let up = with_bias(gemm(&x, 1, None, k)?, biases.map(|b| &b.up))?;
             let act = own_storage(gated(self.activation, &gate, &up)?)?;
             let weights = own_storage(weights.flatten_all()?)?;
             let down = match biases {
                 // [len * k, hidden], weighted inside the kernel.
-                None => gemm(&act, &stacked.down, Some(weights), k)?,
-                Some(b) => with_bias(gemm(&act, &stacked.down, None, 1)?, Some(&b.down))?
+                None => gemm(&act, 2, Some(weights), k)?,
+                Some(b) => with_bias(gemm(&act, 2, None, 1)?, Some(&b.down))?
                     .broadcast_mul(&weights.reshape((len * k, 1))?)?,
             };
             parts.push(down.reshape((len, k, hidden))?.sum(1)?);
@@ -3304,9 +3402,10 @@ impl LayerVariant {
 
     /// Does this layer keep its routed experts in the machine's memory
     /// ([`MoeFfn::experts_on_the_processor`])? A card-held layer that does
-    /// (#138 (3)) works on the processor every decode step.
+    /// (#138 (3)) works on the processor every decode step — unless it has an
+    /// expert bank, whose decode steps read every expert on the card (#366 (5)).
     pub(crate) fn experts_on_the_processor(&self) -> bool {
-        matches!(self.ffn(), FfnVariant::MoE(m) if m.experts_on_the_processor())
+        matches!(self.ffn(), FfnVariant::MoE(m) if m.experts_on_the_processor() && m.bank.is_none())
     }
 }
 
@@ -7693,6 +7792,7 @@ impl LayerWeights {
     }
 }
 
+pub(crate) mod moe_bank;
 pub(crate) mod moe_card;
 mod qwen35;
 pub(crate) use qwen35::{GroupedValueHeads, InputProjections, KernelOrder, ValueHeadOrder};

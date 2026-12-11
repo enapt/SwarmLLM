@@ -445,6 +445,34 @@ impl SplitModel {
         )
     }
 
+    /// This segment's expert banks (#366 (5)): how many, their slots each,
+    /// and what they did since the load summed — `None` without one. A copy
+    /// back from the card, so a reply's end asks it, never a step.
+    pub(crate) fn expert_bank_counts(
+        &self,
+    ) -> Option<(usize, usize, crate::inference::layers::moe_bank::BankCounts)> {
+        use crate::inference::layers::moe_bank::BankCounts;
+        let banks: Vec<_> = self
+            .layers
+            .iter()
+            .filter_map(|l| match l.ffn() {
+                super::FfnVariant::MoE(m) => m.bank.clone(),
+                super::FfnVariant::Dense(_) => None,
+            })
+            .collect();
+        let slots = banks.first()?.n_slots();
+        let mut sum = BankCounts::default();
+        for bank in &banks {
+            let c = bank.counts().ok()?;
+            sum.found += c.found;
+            sum.copied += c.copied;
+            sum.read_in_place += c.read_in_place;
+            sum.prompt_from_slots += c.prompt_from_slots;
+            sum.prompt_from_host += c.prompt_from_host;
+        }
+        Some((banks.len(), slots, sum))
+    }
+
     /// Is this segment's processor work ONLY the routed experts of layers held
     /// on the card, kept in the machine's memory (#138 (3), llama.cpp's
     /// `--n-cpu-moe`) — no layer itself on the processor? The decode step of
@@ -494,9 +522,19 @@ impl SplitModel {
     /// What `inference::card_pace` asks before it counts a step's time: a step
     /// with any processor layer can take seconds for reasons that are not the
     /// card's (gotcha #191), so only an all-card segment's time says anything
-    /// about the card.
+    /// about the card. A layer with an expert bank (#366 (5)) is not: its
+    /// decode steps read on the card, but a prompt copies its experts over
+    /// from the machine's memory (`PromptReader::CardCopyingWeights`) and a
+    /// step's misses cross the bus.
     pub(crate) fn runs_entirely_on_card(&self) -> bool {
-        !self.device.is_cpu() && self.cpu_layer_count() == 0
+        !self.device.is_cpu() && self.cpu_layer_count() == 0 && !self.keeps_expert_banks()
+    }
+
+    /// Does a layer of this segment keep an expert bank (#366 (5))?
+    fn keeps_expert_banks(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l.ffn(), super::FfnVariant::MoE(m) if m.bank.is_some()))
     }
 
     /// Does this segment read a prompt's heavy work on the graphics card? Every

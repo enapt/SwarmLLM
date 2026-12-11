@@ -55,6 +55,7 @@ namespace vllm_rs {
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
 __global__ void moe_gemm_gguf_kernel(
     const void * __restrict__ all_weights,       // [num_experts, N, K] (quantized)
+    const unsigned long long * __restrict__ expert_where, // SwarmLLM patch (#366 (5)): [num_experts] addresses, or null
     const void * __restrict__ all_inputs,        // [M_total, K] (quantized, M_total is total tokens)
     const int32_t* __restrict__ sorted_token_ids,// [M] (M = num tokens processed)
     const int32_t* __restrict__ expert_ids,      // [M]
@@ -91,8 +92,12 @@ __global__ void moe_gemm_gguf_kernel(
     // Get the scaling factor for this token/expert pair
     const float scale = (topk_weights) ? topk_weights[token_id] : 1.0f;
 
-    const block_q_t * __restrict__ w_expert =
-        (const block_q_t *)((const char *)all_weights + (size_t)expert * weight_expert_stride_bytes);
+    // SwarmLLM patch (#366 (5)): an expert kept in system memory is read
+    // where the layer's bank says — a slot on the card, or its place in mapped
+    // host memory (`moe_bank.cu`).
+    const block_q_t * __restrict__ w_expert = expert_where
+        ? (const block_q_t *)expert_where[expert]
+        : (const block_q_t *)((const char *)all_weights + (size_t)expert * weight_expert_stride_bytes);
 
     const int input_index = topk_weights ? token_id : (token_id / topk);
     const block_q8_1 * __restrict__ y_ptr =
@@ -137,7 +142,7 @@ __global__ void moe_gemm_gguf_kernel(
     const int shared_bytes = size_k / qk * sizeof(block_q_t) * nWraps + 1024;\
     vllm_rs::moe_gemm_gguf_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
         <<<grid_dim, block_dim, shared_bytes, stream>>>(\
-        weights, y_q8_1,\
+        weights, expert_where, y_q8_1,\
         sorted_token_ids, expert_ids, topk_weights,\
         outputs,\
         num_experts, topk,\
@@ -146,9 +151,14 @@ __global__ void moe_gemm_gguf_kernel(
     );\
 
 
-extern "C" void moe_gemm_gguf(
+// SwarmLLM patch (#366 (5)): `moe_gemm_gguf` with each expert read where
+// `expert_where[e]` says (an expert bank's table, `moe_bank.cu`), or — null —
+// at `weights + e * stride` as before. `moe_gemm_gguf` below keeps candle-nn's
+// signature (its `moe.rs` calls it).
+extern "C" void moe_gemm_gguf_where(
     const float* inputs, //must be float
     const void* weights,
+    const unsigned long long* expert_where,
     const int32_t* sorted_token_ids,
     const int32_t* expert_ids,
     const float* topk_weights,
@@ -250,4 +260,23 @@ extern "C" void moe_gemm_gguf(
             break;
     }
     cudaFreeAsync(y_q8_1, stream);
+}
+
+extern "C" void moe_gemm_gguf(
+    const float* inputs,
+    const void* weights,
+    const int32_t* sorted_token_ids,
+    const int32_t* expert_ids,
+    const float* topk_weights,
+    float* outputs,
+    int num_experts,
+    int topk,
+    int size_m,
+    int size_n,
+    int size_k,
+    int quant_type,
+    cudaStream_t stream
+) {
+    moe_gemm_gguf_where(inputs, weights, nullptr, sorted_token_ids, expert_ids, topk_weights,
+                        outputs, num_experts, topk, size_m, size_n, size_k, quant_type, stream);
 }

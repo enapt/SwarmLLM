@@ -38,6 +38,33 @@ pub(crate) fn kernel_type(dtype: GgmlDType) -> Option<i32> {
     }
 }
 
+/// Where a projection's experts are for [`moe_gemm_gguf`].
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // read by the card build only
+pub(crate) enum ExpertWeights<'a> {
+    /// The file's stack `[n_experts, n, k]` on the card: expert `e` at
+    /// `e × stride`.
+    Stack(&'a QTensor),
+    /// Each expert at its own address — an expert bank's `where` row
+    /// (`moe_bank::ExpertBank::where_address`): a slot on the card, or its
+    /// place in mapped host memory (#366 (5)).
+    At {
+        where_address: u64,
+        dtype: GgmlDType,
+        dims: (usize, usize, usize),
+    },
+}
+
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // read by the card build only
+impl ExpertWeights<'_> {
+    fn dtype(&self) -> GgmlDType {
+        match self {
+            Self::Stack(w) => w.dtype(),
+            Self::At { dtype, .. } => *dtype,
+        }
+    }
+}
+
 /// `input` [m, k] f32 on a card through `weights` [n_experts, n, k], each row of
 /// `sorted_token_ids` (the (token, pick) pairs sorted by expert, `expert_ids`
 /// beside them) through its expert: [m · topk, n] f32, each row scaled by its
@@ -47,7 +74,7 @@ pub(crate) fn kernel_type(dtype: GgmlDType) -> Option<i32> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_gemm_gguf(
     input: &Tensor,
-    weights: &QTensor,
+    weights: ExpertWeights<'_>,
     topk_weights: &Option<Tensor>,
     sorted_token_ids: &Tensor,
     experts_ids: &Tensor,
@@ -67,7 +94,10 @@ pub(crate) fn moe_gemm_gguf(
     if topk_weights.is_none() {
         size_m *= topk;
     }
-    let (num_experts, size_n, size_k1) = weights.shape().dims3()?;
+    let (num_experts, size_n, size_k1) = match weights {
+        ExpertWeights::Stack(w) => w.shape().dims3()?,
+        ExpertWeights::At { dims, .. } => dims,
+    };
     if size_k != size_k1 {
         candle_core::bail!("moe_gemm_gguf: input width {size_k} against weight {size_k1}");
     }
@@ -78,7 +108,17 @@ pub(crate) fn moe_gemm_gguf(
         candle_core::bail!("moe_gemm_gguf does not read {:?} weights", weights.dtype());
     };
     let dev = input.device().as_cuda_device()?;
-    let weight_ptr = weights.device_ptr()?;
+    let (weight_ptr, where_ptr) = match weights {
+        ExpertWeights::Stack(w) => (w.device_ptr()?, std::ptr::null()),
+        ExpertWeights::At { where_address, .. } => {
+            if prompt {
+                candle_core::bail!(
+                    "moe_gemm_gguf reads a prompt from a stack, never an expert bank"
+                )
+            }
+            (std::ptr::null(), where_address as *const u64)
+        }
+    };
 
     let topk_weights = topk_weights.as_ref().map(|w| w.storage_and_layout());
     let topk_weights_ptr = match &topk_weights {
@@ -142,9 +182,10 @@ pub(crate) fn moe_gemm_gguf(
                 Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
                 _ => candle_core::bail!("input must be a cuda tensor"),
             };
-            ffi::moe_gemm_gguf(
+            ffi::moe_gemm_gguf_where(
                 input.device_ptr(input.stream()).0 as *const f32,
                 weight_ptr as *const c_void,
+                where_ptr,
                 token_ids_ptr,
                 expert_ids_ptr,
                 topk_weights_ptr,
@@ -172,7 +213,7 @@ pub(crate) fn moe_gemm_gguf(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_gemm_gguf(
     _input: &Tensor,
-    _weights: &QTensor,
+    _weights: ExpertWeights<'_>,
     _topk_weights: &Option<Tensor>,
     _sorted_token_ids: &Tensor,
     _experts_ids: &Tensor,
