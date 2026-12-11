@@ -4008,14 +4008,17 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   drafts taking the round (`common/speculative.cpp`) — no pace. Local A/B (2026-12-11, `~/swarmllm-gate/e2e541i/
   run541i.sh <bin> 2600`: Llama 3.1 8B with 23 of 32 layers on the processor, Llama 3.2 1B beside it, ON/OFF/ON/OFF,
   replies identical): placed and charged as built (`home=Host attached=true`; the pool's fold `on_card=false
-  guessers_mb=1509`), and on an 8B it cannot win — the card guessed at 8-11 ms, the sibling at ~90-125, beside a
-  ~100 ms step — so each reply's sibling read the prompt (384-563 ms) and made one round before its pricing gave
-  every later round to the card: 1-4% slower than no sibling (code at 0.98 and 0.955 of OFF, a story at 1.00,
-  `run1/`). Its pace is now carried across replies (`split::SiblingPace`, A/B `SWARMLLM_SIBLING_PACE_CARRIED=0`):
-  a reply begins priced by the last one's rounds, so there the sibling read once a node, not once a reply (the rig:
-  one read in four replies an arm, later replies `carried 0.91/90.7ms`, no rounds). Residual: the carry's speed A/B
-  on an idle machine (the run that showed it shared the machine with a build and ended in the heat stop), and the
-  70B on aa3d1e66 once a release carries it. The text below is the finding as written.
+  guessers_mb=1509`); each reply's sibling read the prompt and made one round, after which the pricing gave every
+  later round to the card (its guess 8-11 ms beside a ~100 ms step): 1-4% slower than no sibling (code at 0.98 and
+  0.955 of OFF, a story at 1.00, `run1/`). Its pace is now carried across replies (`split::SiblingPace`, A/B
+  `SWARMLLM_SIBLING_PACE_CARRIED=0`), so a reply begins priced by the last one's rounds. **First read wrongly as
+  "an 8B it cannot win"**: the sibling's 87-188 ms a guess was its READ's — the call that made a reply's first read
+  (223-646 ms, often for 13-25 new positions) timed as that round's 2-6 guesses. The one reply on the quiet run
+  whose sibling got past that round (`n_ON_1`) guessed at 39.3 ms over 61 rounds and wrote code at 14.75 tok/s
+  against 12.98 and 12.41 with no sibling. That call is no longer a guess's time
+  (`SiblingGuesses::a_guess_s_time`, A/B `SWARMLLM_SIBLING_FIRST_READ=priced`; prior art: llama.cpp times a draft's
+  `begin` apart from its drafting), so the pace carried is a guess's too. Residual: the A/B of both on a quiet
+  machine, and the 70B on aa3d1e66 once a release carries it. The text below is the finding as written.
   Llama 3.3 70B handed whole to aa3d1e66 (RTX 3060, 18 layers on the card, the rest on its processor) guessed with
   n-grams alone, twice: "block drafter none (no drafter file there); 62 rounds wrote 64 (1.03 a round, 2 guesses
   kept)", 1.1 tok/s (this node's log, `how the computer that wrote this reply guessed`, 21:34Z and earlier). The
@@ -9758,7 +9761,9 @@ it arrived (old events read "just now") and filtered only by matching text. Cate
 downloads, auto-manage, system) sit on the Activity panel, the choice kept. Of 3, the computers table now says why a
 computer takes no work for others, in its own word (`inference_held_because`: graphics stopped, stopped receiving
 messages from other computers, metered connection, cooling down, updating; one badge each), where it had read only "online". Residual: the rest of 3 (round
-trip, speed, how it is reached, traffic by kind) and the event's peer and numbers on a row.
+trip, speed, how it is reached, traffic by kind), the event's peer and numbers on a row, and a dashboard opened on
+another computer whose clock differs from the node's: it shows the node's times (held to its own now), where an
+offset read off the HTTP `Date` header would align them (Cristian's algorithm).
 
 **What a person sees.** The Activity feed of this node's last 100 events (the whole ring, read over the dashboard
 socket 2026-12-11) held 29 "model promoted", 23 "model loaded" and 19 "quantization auto-switched": 71 of 100 lines

@@ -11939,10 +11939,15 @@ and tries its drafters in a fixed order, the first that drafts taking the round 
 prima.cpp took Llama 3.3 70B from 674 to 442 ms a token with speculation (arXiv 2504.08791); a Qwen3.6-35B-A3B with
 experts on the processor went 38.3 → 15.9 tok/s with a 0.8B draft.
 
-**Priced before it reads (2026-12-11).** On the capped-card rig (Llama 3.1 8B, 23 of 32 layers on the processor,
-`~/swarmllm-gate/e2e541i/run1/`) the round rule gave every round but one to the card — its guess 8-11 ms, the
-sibling's ~90-125, beside a ~100 ms step — and that one cost the reply: each reply began unpriced, so the sibling
-read the prompt (384-563 ms) and made a round before the pricing could decline it, 1-4% slower than no sibling.
+**Priced before it reads, and the read is not a guess (2026-12-11).** On the capped-card rig (Llama 3.1 8B, 23 of
+32 layers on the processor, `~/swarmllm-gate/e2e541i/run1/`) the round rule gave every round but one to the card —
+its guess 8-11 ms beside a ~100 ms step — 1-4% slower than no sibling. The sibling's price was its READ's: the call
+that made a reply's first read (223-646 ms, often for 13-25 new positions) was timed as that round's 2-6 guesses,
+87-188 ms each. On the quiet run the one reply whose sibling got past that round guessed at 39.3 ms over 61 rounds
+and wrote code at 14.75 tok/s against 12.98 and 12.41 with no sibling. `SiblingGuesses::a_guess_s_time` leaves that
+call out (`SWARMLLM_SIBLING_FIRST_READ=priced` times it again;
+`the_call_that_reads_a_replys_backlog_is_not_a_guess_s_time`); llama.cpp times a draft's `begin` apart from its
+drafting (`t_begin_us`, `t_draft_us`, `common/speculative.cpp`).
 `split::SiblingPace` carries what its rounds showed (acceptance, a guess's time with its read's share) to the
 replies after; `SiblingGuesses::priced_alpha` / `priced_guess_ms` price a reply's rounds by it until the sibling
 guesses in that reply. Kept `SIBLING_PACE_KEPT_REPLIES` (8) replies without a round, then dropped so one round

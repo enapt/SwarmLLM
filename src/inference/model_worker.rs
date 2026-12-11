@@ -5655,6 +5655,26 @@ impl SiblingGuesses {
         })
     }
 
+    /// What a call's guesses cost each, for pricing its rounds — `None` for
+    /// the call that made the reply's first read (#541 (i), 2026-12-11). That
+    /// read is paid once, priced before it by `split::sibling_may_start`, and
+    /// spread over one round's 2-6 guesses it priced each at 87-188 ms where
+    /// the drafter guessed in 39: beside Llama 3.1 8B split card/processor the
+    /// round rule then gave every later round to the card, though the one
+    /// reply whose sibling got past that round wrote code at 14.75 tok/s
+    /// against 12.98 with no sibling (`~/swarmllm-gate/e2e541i/`, the quiet
+    /// run). Its next round is priced as an unmeasured one is, or by its last
+    /// reply's pace. Prior art: llama.cpp times a draft's prompt read
+    /// (`begin`, `t_begin_us`) apart from its drafting (`t_draft_us`,
+    /// `common/speculative.cpp`). A/B `SWARMLLM_SIBLING_FIRST_READ=priced`
+    /// (the read's call timed as guesses).
+    fn a_guess_s_time(first_read: bool, call_ms: f64, guesses: usize) -> Option<f64> {
+        if guesses == 0 || (first_read && !sibling_first_read_priced()) {
+            return None;
+        }
+        Some(call_ms / guesses as f64)
+    }
+
     /// The share of its guesses its rounds are priced as keeping: this
     /// reply's once it has guessed in it, before that what an earlier reply
     /// showed (`split::SiblingPace`) — the prior only where none did.
@@ -5840,6 +5860,13 @@ fn guesser_writes_faster(
         .map(|(_, per_ms)| per_ms)
     };
     Some(rate(alpha, most, guess_ms?)? > rate(other_alpha, other_most, other_ms?)?)
+}
+
+/// Whether the call that makes a reply's first sibling read is timed as
+/// guesses (`SiblingGuesses::a_guess_s_time`); `SWARMLLM_SIBLING_FIRST_READ=priced`.
+fn sibling_first_read_priced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_FIRST_READ").as_deref() == Ok("priced"))
 }
 
 /// Whether the sibling takes a round from the conversation's copies by the
@@ -9144,6 +9171,7 @@ impl LocalSpec {
             }
             let ctx = &self.ctx;
             if let Some(sibling) = self.sibling.as_mut().filter(|_| gamma > 0) {
+                let first_read = !sibling.read_once;
                 let started = std::time::Instant::now();
                 let guessed = tokio::task::block_in_place(|| {
                     let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
@@ -9151,9 +9179,13 @@ impl LocalSpec {
                 });
                 match guessed {
                     Ok(guesses) if !guesses.is_empty() => {
-                        sibling.guess_ms.record(
-                            started.elapsed().as_secs_f64() * 1000.0 / guesses.len() as f64,
-                        );
+                        if let Some(each) = SiblingGuesses::a_guess_s_time(
+                            first_read,
+                            started.elapsed().as_secs_f64() * 1000.0,
+                            guesses.len(),
+                        ) {
+                            sibling.guess_ms.record(each);
+                        }
                         sibling_guessed = guesses.len();
                         found = guesses;
                         worth = found.len();
@@ -18924,6 +18956,18 @@ mod sibling_round_tests {
         s.guess_ms.record(20.0);
         assert_eq!(s.priced_guess_ms(), Some(20.0));
         assert_eq!(s.priced_alpha(), s.acceptance.alpha());
+    }
+
+    /// **What it is for** (#541 (i), 2026-12-11): the call that makes a
+    /// reply's first read is not a guess's time — a 223-646 ms read over 2-6
+    /// guesses priced a 39 ms guess at 87-188 ms, and the round went to the
+    /// card for the rest of the reply. Later calls are. With
+    /// `SWARMLLM_SIBLING_FIRST_READ=priced` the first call is timed too.
+    #[test]
+    fn the_call_that_reads_a_replys_backlog_is_not_a_guess_s_time() {
+        assert_eq!(SiblingGuesses::a_guess_s_time(true, 560.0, 5), None);
+        assert_eq!(SiblingGuesses::a_guess_s_time(false, 200.0, 5), Some(40.0));
+        assert_eq!(SiblingGuesses::a_guess_s_time(false, 200.0, 0), None);
     }
 
     fn beside_a_split_the_round_goes_to_the_faster() {
