@@ -153,8 +153,8 @@ mmproj). Never edit a count without the run behind it (`completeness.md`).
   reading to a cheap agent with ONE question, keep the answer: `digest` (Haiku: logs, gate/CI output, diffs,
   run-and-report), `Explore` (code search). Read yourself only what you will edit; never poll from here. `/clear`
   at task boundaries; auto-compact is at 400K (~13 a day).
-- **Code Mode** (experimental; `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, USER settings only) runs a turn's tool calls
-  as one script, so fewer turns re-read the context; it switches Claude in Chrome off. The hooks see every call inside it (`workflow.md`).
+- **Code Mode is NOT used until it is stable** (user, 2026-12-11): it still switches Claude in Chrome off and refuses
+  `ANTHROPIC_BASE_URL`. Do not propose it again; batch reads with parallel calls instead. Its state: `memory/model_routing.md` § 7.
 - **The cheapest model that holds, named on every call** (`Explore`/`Plan` inherit Opus xhigh and skip CLAUDE.md, bare → sonnet):
   lookup, digest, run-and-report → haiku; search, web research, review, `root-cause`, architect, `Plan` →
   sonnet (`effort: high` where a miss costs a commit); i18n review (#793), cross-cutting design → opus; a
