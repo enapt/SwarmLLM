@@ -4048,7 +4048,13 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   So it pays on a DENSE target whose processor layers are bound by memory reads, where a check of a few positions
   costs about one step. On a mixture-of-experts target with experts on the processor, (h)'s pace rule must be what
   refuses it; test that case. A 1B draft reads ~1% of a 70B's bytes a guess, from the same memory. It needs a far holder on the new build to measure, so after a
-  release. release.
+  release.
+  **Open, small (pre-release review, 2026-12-12)**: beside a BANKED mixture-of-experts worker (every layer on the
+  card, experts in pinned memory, #366 (5)) the worker seats a sibling on the card (`sibling_seat` → `WithItsTarget`),
+  but the daemon's `sibling_sits_on_the_processor` reads the placement as short of the card (`CardSplit::card_share`
+  prices a bank as the layers its slots hold), so the fit check prices the sibling's cache with the processor's
+  layout. The room (the worker's own report) and the charge (folded per device from the worker's report) are right;
+  only `sibling_bytes`' cache figure can differ, both f16. Fix: ask `keeps_expert_banks` there, with a test.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)
@@ -4346,7 +4352,12 @@ experts kept in RAM.
    local branch `expert-ahead`; it pays only where the card, not the processor, bounds the token (a
    fast desktop processor on a slow bus) — measure that first. The lever here is fewer submissions
    per banked layer (`SWARMLLM_COUNT_KERNELS=1`: 19.1 candle launches a layer, plus the bank's,
-   router's and expert products' own, uncounted). **A peer's banks reach this node** (2026-12-11): its resident-model entry
+   router's and expert products' own, uncounted). **Pulled on 2026-12-12**: the head norm folded into
+   `heads_first` (−2 a layer), the pick writing its softmax weights (−2), gate|up|SiLU as one launch
+   (−3), the down product summing its picks (−1) — on the 30B-A3B 919 → 679 counted a step and 144
+   uncounted (FFI) fewer, every one bit-identical to what it replaced (`docs/invariants/inference.md` § "The card's
+   expert kernels read rows directly"). What is left a layer: the router's product and its f32 cast,
+   the bank's place, the attention's own launches. **A peer's banks reach this node** (2026-12-11): its resident-model entry
    carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point
    steps so gossip is not republished every step; `ExpertBankTotals::for_peers`), shown in
    `/api/admin/peers` — diagnostic only, nothing plans on it; it is what (a)'s pricing would first be

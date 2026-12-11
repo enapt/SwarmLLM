@@ -373,6 +373,153 @@ pub(crate) fn gate_up_silu(
     Ok(None)
 }
 
+/// `SWARMLLM_MOE_DOWN_SUM=apart` gives a decode step's down product back its
+/// own launch and the sum over the picks its own ([`moe_gemm_gguf`], then
+/// [`sum_over_picks`]) — the A/B for [`down_and_sum`] inside one binary.
+/// Read once.
+#[cfg(feature = "candle-cuda")]
+fn down_sum_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_MOE_DOWN_SUM").as_deref() != Ok("apart")
+            // The staged read is kept for its own A/B, of the one-row kernel.
+            && std::env::var("SWARMLLM_MOE_ROW_READ").as_deref() != Ok("staged")
+    })
+}
+
+/// A decode step's down product and each token's sum over its `topk` picks
+/// in ONE launch (vendored `moe_gguf.cu`, `moe_gemm_gguf_sum_kernel`):
+/// `[tokens, n]` f32, row t = the sum over j of `weights[t·topk + j]` ×
+/// (`act` row t·topk + j through expert `expert_ids[t·topk + j]`'s down
+/// rows) — what [`moe_gemm_gguf`] weighted by the picks and
+/// [`sum_over_picks`] after it make, bit for bit (each pick's row is summed
+/// as the one-row kernel sums it and weighed by one rounded multiply; the k
+/// values are added in `moe_sum_picks`' tree). `None` where it does not apply
+/// — more than [`SUM_MOST_PICKS`] picks, a type the kernels do not read,
+/// [`route_kernels`] off (candle sums) or `SWARMLLM_MOE_DOWN_SUM=apart` —
+/// and the caller makes the two.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn down_and_sum(
+    act: &Tensor,
+    down: ExpertWeights<'_>,
+    weights: &Tensor,
+    expert_ids: &Tensor,
+    tokens: usize,
+    topk: usize,
+) -> Result<Option<Tensor>> {
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    use candle_core::cuda_backend::kernels::ffi;
+    use candle_core::op::BackpropOp;
+    use candle_core::{DType, Storage};
+    use core::ffi::c_void;
+
+    if !down_sum_fused()
+        || !route_kernels()
+        || topk == 0
+        || topk > SUM_MOST_PICKS
+        || tokens == 0
+        || act.dtype() != DType::F32
+        || !act.device().is_cuda()
+    {
+        return Ok(None);
+    }
+    let (num_experts, size_n, size_k1) = match down {
+        ExpertWeights::Stack(t) => t.shape().dims3()?,
+        ExpertWeights::At { dims, .. } => dims,
+    };
+    let Some(gguf_dtype) = kernel_type(down.dtype()) else {
+        return Ok(None);
+    };
+    let (pairs, size_k) = act.dims2()?;
+    let pair_count = tokens * topk;
+    if pairs != pair_count
+        || size_k != size_k1
+        || size_k % 8 != 0
+        || !act.is_contiguous()
+        || weights.elem_count() != pair_count
+        || weights.dtype() != DType::F32
+        || expert_ids.elem_count() != pair_count
+        || expert_ids.dtype() != DType::U32
+        || tokens > 65_535
+    {
+        return Ok(None);
+    }
+    let (weight_ptr, where_ptr) = match down {
+        ExpertWeights::Stack(t) => (t.device_ptr()? as *const c_void, std::ptr::null()),
+        ExpertWeights::At { where_address, .. } => (std::ptr::null(), where_address as *const u64),
+    };
+    let dev = act.device().as_cuda_device()?;
+    // Every (token, output column) is assigned — no zero-fill.
+    let output = unsafe { dev.alloc::<f32>(tokens * size_n) }?;
+    {
+        // A contiguous card tensor's first element, or `None`.
+        macro_rules! first {
+            ($t:expr, $ty:ty) => {{
+                let (storage, layout) = $t.storage_and_layout();
+                match &*storage {
+                    Storage::Cuda(c) if layout.is_contiguous() => {
+                        let s = c.as_cuda_slice::<$ty>()?;
+                        let at = s.device_ptr(s.stream()).0
+                            + (layout.start_offset() * std::mem::size_of::<$ty>()) as u64;
+                        Some(at)
+                    }
+                    _ => None,
+                }
+            }};
+        }
+        let (Some(act_at), Some(weights_at), Some(ids_at)) = (
+            first!(act, f32),
+            first!(weights, f32),
+            first!(expert_ids, u32),
+        ) else {
+            return Ok(None);
+        };
+        let output_at = output.device_ptr(output.stream()).0;
+        let stream = dev.cuda_stream().cu_stream() as i64;
+        // SAFETY: `act` is `tokens * topk * size_k` contiguous f32 from
+        // `act_at`, `weights` and `expert_ids` `tokens * topk` each, `output`
+        // holds `tokens * size_n`; the down weights are a stack alive on the
+        // card or a bank's `where` table naming every expert; topk <= 16, as
+        // the kernel's shared slots; all on the device's one stream.
+        unsafe {
+            ffi::moe_gemm_gguf_sum_where(
+                act_at as *const f32,
+                weight_ptr,
+                where_ptr,
+                ids_at as *const i32,
+                weights_at as *const f32,
+                output_at as *mut f32,
+                num_experts as i32,
+                topk as i32,
+                tokens as i32,
+                size_n as i32,
+                size_k as i32,
+                gguf_dtype,
+                stream,
+            );
+        }
+    }
+    let output = candle_core::CudaStorage::wrap_cuda_slice(output, dev.clone());
+    Ok(Some(Tensor::from_storage(
+        Storage::Cuda(output),
+        (tokens, size_n),
+        BackpropOp::none(),
+        false,
+    )))
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) fn down_and_sum(
+    _act: &Tensor,
+    _down: ExpertWeights<'_>,
+    _weights: &Tensor,
+    _expert_ids: &Tensor,
+    _tokens: usize,
+    _topk: usize,
+) -> Result<Option<Tensor>> {
+    Ok(None)
+}
+
 /// Whether a card layer picks its experts and sums its picks with the vendored
 /// `moe_route.cu` kernels ([`top_k_ids`], [`sum_over_picks`]) — or with
 /// candle's whole-row sort and its one-block-per-output sum, as before:

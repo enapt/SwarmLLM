@@ -271,6 +271,71 @@ __global__ void moe_gemm_gguf_silu_kernel(
     }
 }
 
+// SwarmLLM patch: a decode step's down product and the sum over each token's
+// picks in ONE launch, where two made it (`moe_gemm_gguf_kernel` weighted by
+// the picks, then `moe_sum_picks`): a block a (output row, token), warp j its
+// pick j's row — summed exactly as the one-row kernel sums it, then weighed by
+// one rounded multiply (`__fmul_rn`, the `* scale` there) — and one thread
+// adds the k values as `moe_sum_picks` does (`0.0f + v`, then the halving tree
+// over zero-padded slots, candle's `fast_sum` order), so the bits are the two
+// launches'. Pair t * topk + j is input row t * topk + j. topk <= 16.
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__global__ void moe_gemm_gguf_sum_kernel(
+    const void * __restrict__ all_weights,              // [num_experts, N, K], or null
+    const unsigned long long * __restrict__ expert_where, // [num_experts] addresses, or null
+    const void * __restrict__ all_inputs,               // [tokens * topk, K] quantized
+    const int32_t* __restrict__ expert_ids,             // [tokens * topk]
+    const float* __restrict__ topk_weights,             // [tokens * topk]
+    float * __restrict__ all_outputs,                   // [tokens, N]
+    int num_experts,
+    int topk,
+    int size_n, int size_k,
+    int k_padded
+) {
+    constexpr int MOST_PICKS = 16;
+    __shared__ float picked[MOST_PICKS];
+    const int laneId = threadIdx.x;
+    const int j = threadIdx.y;
+    const int row = blockIdx.x;
+    const int t = blockIdx.y;
+    const int m_idx = t * topk + j;
+    const size_t weight_expert_stride_bytes = (size_t)(size_n * size_k) / qk * sizeof(block_q_t);
+    const size_t input_task_stride_bytes    = (size_t)k_padded / QK8_1 * sizeof(block_q8_1);
+    const int expert = expert_ids[m_idx];
+    float v = 0.0f;
+    if (expert >= 0 && expert < num_experts) {
+        const block_q_t * __restrict__ w_expert = expert_where
+            ? (const block_q_t *)expert_where[expert]
+            : (const block_q_t *)((const char *)all_weights + (size_t)expert * weight_expert_stride_bytes);
+        const block_q8_1 * __restrict__ y_ptr =
+            (const block_q8_1 *)((const char *)all_inputs + (size_t)m_idx * input_task_stride_bytes);
+        const int blocks_per_row_x = size_k / qk;
+        const int blocks_per_iter  = vdr * WARP_SIZE / qi;
+        const block_q_t * __restrict__ w_row = w_expert + (size_t)row * blocks_per_row_x;
+        float acc = 0.0f;
+        for (int kbx = laneId / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk / QK8_1);
+            const int kqs = vdr * (laneId % (qi / vdr));
+            acc += vec_dot_q_cuda(&w_row[kbx], &y_ptr[kby], kqs);
+        }
+        v = __fmul_rn(warp_reduce_sum(acc), topk_weights[m_idx]);
+    }
+    if (laneId == 0) picked[j] = v;
+    __syncthreads();
+    if (j != 0 || laneId != 0) return;
+    int p = 1;
+    while (p < topk) p <<= 1;
+    float s[MOST_PICKS];
+#pragma unroll
+    for (int i = 0; i < MOST_PICKS; i++) s[i] = (i < topk) ? 0.0f + picked[i] : 0.0f;
+    for (int h = p / 2; h > 0; h >>= 1) {
+#pragma unroll
+        for (int i = 0; i < MOST_PICKS / 2; i++)
+            if (i < h) s[i] += s[i + h];
+    }
+    all_outputs[(size_t)t * size_n + row] = s[0];
+}
+
 }
 
 #define LAUNCH_MOE_GGUF(qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
@@ -472,6 +537,60 @@ extern "C" void moe_gemm_gguf_silu_where(
         case 17: LAUNCH_MOE_GGUF_SILU(QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1); break;
         case 18: LAUNCH_MOE_GGUF_SILU(QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1); break;
         case 19: LAUNCH_MOE_GGUF_SILU(QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_MXFP4_Q8_1_MMVQ, vec_dot_mxfp4_q8_1); break;
+        default: break;
+    }
+    cudaFreeAsync(y_q8_1, stream);
+}
+
+#define LAUNCH_MOE_GGUF_SUM(qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
+    vllm_rs::moe_gemm_gguf_sum_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
+        <<<grid_dim, block_dim, 0, stream>>>(\
+        weights, expert_where, y_q8_1, expert_ids, topk_weights, outputs,\
+        num_experts, topk, size_n, size_k, kx_padded)
+
+// SwarmLLM patch: `outputs` [tokens, size_n] = each token's sum over its
+// `topk` picks of weight * (down . act) (`moe_gemm_gguf_sum_kernel`): `inputs`
+// [tokens * topk, size_k], pair r's own row. topk <= 16 (the caller checks).
+extern "C" void moe_gemm_gguf_sum_where(
+    const float* inputs,
+    const void* weights,
+    const unsigned long long* expert_where,
+    const int32_t* expert_ids,
+    const float* topk_weights,
+    float* outputs,
+    int num_experts,
+    int topk,
+    int tokens,
+    int size_n,
+    int size_k,
+    int quant_type,
+    cudaStream_t stream
+) {
+    if (tokens <= 0 || topk <= 0 || topk > 16) return;
+    const int kx_padded = pad(size_k, MATRIX_ROW_PADDING);
+    const int num_blocks = ceil_div(kx_padded, CUDA_QUANTIZE_BLOCK_SIZE);
+    const int m = tokens * topk;
+    dim3 grid_dim_quant(num_blocks, m, 1);
+    dim3 block_dim_quant(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    int y_size_in_bytes = m * (kx_padded / QK8_1 * sizeof(block_q8_1));
+    void* y_q8_1 = nullptr;
+    cudaMallocAsync(&y_q8_1, y_size_in_bytes, stream);
+    quantize_q8_1<<<grid_dim_quant, block_dim_quant, 0, stream>>>(inputs, y_q8_1, size_k, kx_padded);
+    dim3 grid_dim(size_n, tokens, 1);
+    dim3 block_dim(WARP_SIZE, topk, 1);
+    // The ids `moe_gemm_gguf_where` launches (`layers::moe_card::kernel_type`).
+    switch (quant_type) {
+        case 0: LAUNCH_MOE_GGUF_SUM(QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1); break;
+        case 1: LAUNCH_MOE_GGUF_SUM(QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1); break;
+        case 2: LAUNCH_MOE_GGUF_SUM(QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1); break;
+        case 3: LAUNCH_MOE_GGUF_SUM(QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1); break;
+        case 4: LAUNCH_MOE_GGUF_SUM(QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1); break;
+        case 5: LAUNCH_MOE_GGUF_SUM(QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1); break;
+        case 15: LAUNCH_MOE_GGUF_SUM(QK4_0, QI4_0, block_q4_0, VDR_Q4_0_Q8_1_MMVQ, vec_dot_q4_0_q8_1); break;
+        case 16: LAUNCH_MOE_GGUF_SUM(QK4_1, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1); break;
+        case 17: LAUNCH_MOE_GGUF_SUM(QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1); break;
+        case 18: LAUNCH_MOE_GGUF_SUM(QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1); break;
+        case 19: LAUNCH_MOE_GGUF_SUM(QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_MXFP4_Q8_1_MMVQ, vec_dot_mxfp4_q8_1); break;
         default: break;
     }
     cudaFreeAsync(y_q8_1, stream);

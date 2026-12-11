@@ -98,6 +98,24 @@ extern "C" {
         gguf_dtype: i32,
         stream: i64,
     );
+    // SwarmLLM patch: a decode step's down product and the sum over each
+    // token's picks in one launch (`moe_gguf.cu`, `moe_gemm_gguf_sum_kernel`):
+    // output [tokens, size_n], topk <= 16.
+    pub fn moe_gemm_gguf_sum_where(
+        input: *const f32,
+        weights: *const c_void,
+        expert_where: *const u64,
+        expert_ids: *const i32,
+        topk_weights: *const f32,
+        output: *mut f32,
+        num_experts: i32,
+        topk: i32,
+        tokens: i32,
+        size_n: i32,
+        size_k: i32,
+        gguf_dtype: i32,
+        stream: i64,
+    );
     pub fn moe_topk_rows(
         scores: *const f32,
         ids: *mut u32,

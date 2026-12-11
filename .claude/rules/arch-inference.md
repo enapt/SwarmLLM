@@ -263,9 +263,9 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED (2026-09-25)
 
-**`split::loader::load_moe_ffn`** is the one MoE feed-forward loader, experts QUANTIZED; **`moe_card::kernel_type`** the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids`, `top_k_softmax`, `gate_up_silu`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `…_ROUTE_WEIGHTS=compose`, `…_GATE_UP=apart`, `…_ROW_READ=staged`.
+**`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids`, `top_k_softmax`, `gate_up_silu`, `down_and_sum`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `…_ROUTE_WEIGHTS=compose`, `…_GATE_UP=apart`, `…_DOWN_SUM=apart`, `…_ROW_READ=staged`.
 
-→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "The card's expert kernels read rows directly", the Gemma 4 26B-A4B, GLM-4.5 and gpt-oss sections
+→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "The card's expert kernels read rows directly", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (2026-10-13, #138 (1)/(1b)/(1c))
 

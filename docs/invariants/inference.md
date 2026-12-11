@@ -3380,6 +3380,26 @@ all), the replies identical; three alternated pairs of 200-token replies, prose 
 tok/s (no overlap), code 39.7-43.8 → 41.0-42.8 (overlapping). A/B `SWARMLLM_MOE_GATE_UP=apart` (and off under
 `SWARMLLM_MOE_ROW_READ=staged`, which keeps its own A/B of the one-row kernel).
 
+**A decode step's down product and its sum over the picks are one launch (2026-12-12).** The down
+product wrote each pair's weighted row (`[tokens · k, hidden]`) and `moe_sum_picks` read them back to
+add each token's k. `moe_gemm_gguf_sum_where` (`moe_card::down_and_sum`, asked first by
+`stacked_products` where no expert bias is added and the pairs are in their own order, never a prompt)
+gives a block to each (output row, token) and warp j to pick j: its row is summed as the one-row kernel
+sums it and weighed by ONE rounded multiply (`__fmul_rn`, so the compiler cannot fuse it into the
+add after it as an FMA — the two launches rounded it apart), lane 0 parks it in shared memory, and one
+thread adds the k as `moe_sum_picks` does: `0.0f + v`, then the halving tree over slots padded to a
+power of two. The bits are the two launches' (test `a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit`:
+ten types, a stack and a `where` table, one token and three, 1/3/6/8/16 picks; red under the switch). k
+≤ 16 (the shared slots, `SUM_MOST_PICKS`); with `SWARMLLM_MOE_ROUTE_KERNELS=0` candle sums, so the
+pair is left apart. One quantize, one product and the sum become one quantize and one product a layer;
+the `[tokens · k, hidden]` buffer is never written. Measured on the 30B-A3B Q2_K banked (2026-12-12):
+nsys (`--cuda-graph-trace=node`) shows `moe_gemm_gguf_sum_kernel` 45.0 µs a layer where the down
+product and `moe_sum_picks` took 42.7 + 3.0 — the card's time unchanged, one launch a layer fewer (the
+counter sees neither: both are FFI) — the replies identical. Decode: three alternated pairs each way
+round, level (code 43.2-45.7 apart, 43.3-45.1 fused). The first run, fused arm first in each pair, read
+prose 3-4 tok/s lower; reversed, it read 3-4 higher — the SECOND arm of a pair runs faster on this rig
+(gotcha #1276), so judge such a pair both ways round. A/B `SWARMLLM_MOE_DOWN_SUM=apart`.
+
 ### A split's processor-held experts read a prompt on the card (2026-10-13, #138 (1))
 
 **What it replaced.** A card/processor split ran its processor layers' experts on

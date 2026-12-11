@@ -3181,17 +3181,32 @@ impl MoeFfn {
                 }
             };
             let weights = own_storage(weights.flatten_all()?)?;
-            let down = match biases {
-                // [len * k, hidden], weighted inside the kernel.
-                None => gemm(&act, 2, Some(weights), k)?,
-                Some(b) => with_bias(gemm(&act, 2, None, 1)?, Some(&b.down))?
-                    .broadcast_mul(&weights.reshape((len * k, 1))?)?,
+            // A decode step's down product and its sum over the picks are ONE
+            // launch where the pairs carry no bias and are in their own
+            // order (`moe_card::down_and_sum`, the two launches' bits).
+            let summed = match (biases, &token_ids) {
+                (None, None) if !prompt => {
+                    moe_card::down_and_sum(&act, source.weights(2), &weights, &expert_ids, len, k)?
+                }
+                _ => None,
             };
-            // Each token's picks added into its row: one thread an output on
-            // the card, the same bits as candle's sum (`moe_card::sum_over_picks`).
-            parts.push(match moe_card::sum_over_picks(&down, len, k)? {
+            parts.push(match summed {
                 Some(sum) => sum,
-                None => down.reshape((len, k, hidden))?.sum(1)?,
+                None => {
+                    let down = match biases {
+                        // [len * k, hidden], weighted inside the kernel.
+                        None => gemm(&act, 2, Some(weights), k)?,
+                        Some(b) => with_bias(gemm(&act, 2, None, 1)?, Some(&b.down))?
+                            .broadcast_mul(&weights.reshape((len * k, 1))?)?,
+                    };
+                    // Each token's picks added into its row: one thread an
+                    // output on the card, the same bits as candle's sum
+                    // (`moe_card::sum_over_picks`).
+                    match moe_card::sum_over_picks(&down, len, k)? {
+                        Some(sum) => sum,
+                        None => down.reshape((len, k, hidden))?.sum(1)?,
+                    }
+                }
             });
             start += len;
         }

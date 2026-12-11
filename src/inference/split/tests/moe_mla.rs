@@ -1272,6 +1272,130 @@ fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
     .is_none());
 }
 
+/// On a card a decode step's down product and each token's sum over its
+/// picks are ONE launch (`moe_card::down_and_sum`): the bits of the one-row
+/// `moe_gemm_gguf` weighted by the picks and `sum_over_picks` after it — for
+/// every type the card kernels read that the processor quantizes, from a
+/// stack and through a `where` table (an expert bank's addressing), one token
+/// and three, 1 to 16 picks (odd counts pad the sum's tree). More than 16
+/// picks are left to the two. Red under `SWARMLLM_MOE_DOWN_SUM=apart` (the
+/// fused launch is asserted to run).
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
+    use crate::inference::layers::moe_card::{self, ExpertWeights};
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    use candle_core::quantized::GgmlDType;
+    use candle_core::Storage;
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let card = crate::inference::split::loader::load_device(false);
+    if !card.is_cuda() {
+        return;
+    }
+    let (n_experts, n, k_in) = (16usize, 96usize, 512usize);
+    let stack = |dtype: GgmlDType| {
+        let w: Vec<f32> = (0..n_experts * n * k_in)
+            .map(|i| (i as f32 * 0.29 + 0.7).sin() * 0.5)
+            .collect();
+        let w = Tensor::from_vec(w, (n_experts, n, k_in), &Device::Cpu).unwrap();
+        QTensor::quantize_onto(&w, dtype, &card).unwrap()
+    };
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    for dtype in [
+        GgmlDType::Q8_0,
+        GgmlDType::Q4K,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q4_0,
+        GgmlDType::Q4_1,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+    ] {
+        let down = stack(dtype);
+        // Expert e at its place in the stack, as a bank's `where` row names it.
+        let base = down.device_ptr().unwrap() as i64;
+        let stride = (n * k_in / dtype.block_size() * dtype.type_size()) as i64;
+        let at: Vec<i64> = (0..n_experts as i64).map(|e| base + e * stride).collect();
+        let table = Tensor::from_vec(at, n_experts, &card).unwrap();
+        let table_at = {
+            let (storage, _) = table.storage_and_layout();
+            let Storage::Cuda(c) = &*storage else {
+                panic!("a card tensor")
+            };
+            let s = c.as_cuda_slice::<i64>().unwrap();
+            let at = s.device_ptr(s.stream()).0;
+            at
+        };
+        let reads = [
+            (ExpertWeights::Stack(&down), "stack"),
+            (
+                ExpertWeights::At {
+                    where_address: table_at,
+                    dtype,
+                    dims: (n_experts, n, k_in),
+                },
+                "where",
+            ),
+        ];
+        for tokens in [1usize, 3] {
+            for topk in [1usize, 3, 6, 8, 16] {
+                let pairs = tokens * topk;
+                let act: Vec<f32> = (0..pairs * k_in).map(|i| (i as f32 * 0.07).cos()).collect();
+                let act = Tensor::from_vec(act, (pairs, k_in), &card).unwrap();
+                let w: Vec<f32> = (0..pairs).map(|r| 0.05 + (r % 7) as f32 * 0.13).collect();
+                let w = Tensor::from_vec(w, pairs, &card).unwrap();
+                let ids: Vec<u32> = (0..pairs)
+                    .map(|r| ((r * 5 + 3) % n_experts) as u32)
+                    .collect();
+                let ids = Tensor::from_vec(ids, pairs, &card).unwrap();
+                for (weights, read) in reads {
+                    let products = moe_card::moe_gemm_gguf(
+                        &act,
+                        weights,
+                        &Some(w.clone()),
+                        None,
+                        &ids,
+                        topk,
+                        false,
+                    )
+                    .unwrap();
+                    let want = moe_card::sum_over_picks(&products, tokens, topk)
+                        .unwrap()
+                        .expect("16 picks or fewer are summed by the kernel");
+                    let got = moe_card::down_and_sum(&act, weights, &w, &ids, tokens, topk)
+                        .unwrap()
+                        .expect("a decode step's down and sum are one launch");
+                    assert_eq!(got.dims(), &[tokens, n]);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "{dtype:?}, {tokens} tokens, {topk} picks, {read}"
+                    );
+                }
+            }
+        }
+    }
+    let down = stack(GgmlDType::Q8_0);
+    let act = Tensor::zeros((17, k_in), DType::F32, &card).unwrap();
+    let w = Tensor::zeros(17, DType::F32, &card).unwrap();
+    let ids = Tensor::zeros(17, DType::U32, &card).unwrap();
+    assert!(
+        moe_card::down_and_sum(&act, ExpertWeights::Stack(&down), &w, &ids, 1, 17)
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// On a card a token's picks are added one thread an output
 /// (`moe_card::sum_over_picks`), in the order candle's `fast_sum` adds them:
 /// the same bits as `reshape((tokens, k, hidden)).sum(1)`, for every k a

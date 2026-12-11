@@ -1356,12 +1356,15 @@ fn card_moe_ids_unlaunched(rust: &str, one_row_cu: &str, prompt_cu: &str) -> Vec
         ),
         ("prompt kernel block size", sized),
     ];
-    // The fused gate/up/SiLU launcher takes every type the one-row kernel
-    // does (`moe_card::gate_up_silu` hands it the same ids); checked where
-    // the file has it, so the self-test's planted sources need not.
+    // The fused gate/up/SiLU and down+sum launchers take every type the
+    // one-row kernel does (`moe_card::gate_up_silu`, `down_and_sum` hand them
+    // the same ids); checked where the file has them, so the self-test's
+    // planted sources need not.
     let fused = fn_body(one_row_cu, "extern \"C\" void moe_gemm_gguf_silu_where(")
         .map(|body| ("fused gate/up/SiLU `case`", kernel_ids_after(body, "case ")));
-    let parts: Vec<_> = parts.into_iter().chain(fused).collect();
+    let summed = fn_body(one_row_cu, "extern \"C\" void moe_gemm_gguf_sum_where(")
+        .map(|body| ("fused down+sum `case`", kernel_ids_after(body, "case ")));
+    let parts: Vec<_> = parts.into_iter().chain(fused).chain(summed).collect();
     let mut missing = Vec::new();
     if handed.is_empty() {
         missing.push("kernel_type maps no type — its shape changed, re-read it".to_string());
