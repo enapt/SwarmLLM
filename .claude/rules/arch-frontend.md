@@ -202,7 +202,7 @@ All WS events are handled by `_handleActivityEvent()` in notifications.js. Do NO
 - Add direct `showToast()` calls for backend events (set `toast_level` on the ActivityEvent instead)
 - Add direct `logActivity()` calls from WS handlers (everything goes through `_handleActivityEvent`)
 
-Repeats are grouped by (category, kind, model, computer), never by the message, and counted, never dropped; an event already shown is skipped only by its stamp (`ActivityEvent::at_ms`, `seq`, set by `new`) (#578).
+Repeats are grouped by (category, kind, model, computer), never by the message, and counted, never dropped; an event already shown is skipped only by its stamp (`ActivityEvent::at_ms`, `seq`, set by `new`) as an identity in a set (`_alreadyShown`), never as a high-water mark: events arrive out of stamp order (#578).
 
 → `docs/invariants/frontend.md` § "A burst of events is one row with a count"
 

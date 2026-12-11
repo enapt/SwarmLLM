@@ -38,10 +38,30 @@
   var GROUP_TEXTS_KEPT = 20;
   // Which row groups show their earlier texts (by `_groupId`), this page only.
   var _expanded = {};
-  // The newest event shown, by the daemon's own stamp: the server replays its
-  // whole ring on every connect, and an event already shown is skipped by its
-  // (`at_ms`, `seq`) — Syncthing's event ids — rather than by its text.
-  var _lastShown = { at: 0, seq: 0 };
+  // Events already shown, by their identity — the daemon's (`at_ms`, `seq`):
+  // `seq` counts up within one run of the daemon, `at_ms` tells two runs apart.
+  // The server replays its whole ring (`ACTIVITY_HISTORY_KEPT`, 100) on every
+  // connect, and a replayed event is skipped here, never by its text. A set, not
+  // the newest stamp shown: an event is stamped when it is made and sent when
+  // its task emits it, so one stamped earlier can arrive after one stamped
+  // later, and a high-water mark dropped it — its toast and its side effects
+  // with it (pre-release review, 2026-12-11). Kept for twice the ring. Prior
+  // art: the Idempotent Receiver (Hohpe & Woolf, Enterprise Integration
+  // Patterns) deduplicates by message id in a bounded store.
+  var SEEN_KEPT = 200;
+  var _seen = Object.create(null);
+  var _seenOrder = [];
+
+  // Has this event been shown already (a replay)? Records it if not.
+  function _alreadyShown(data) {
+    if (!data.at_ms) return false;
+    var id = data.at_ms + ':' + (data.seq || 0);
+    if (_seen[id]) return true;
+    _seen[id] = true;
+    _seenOrder.push(id);
+    if (_seenOrder.length > SEEN_KEPT) delete _seen[_seenOrder.shift()];
+    return false;
+  }
 
   // The Activity panel's category chips: each names the event categories it
   // shows; `system` is everything no other chip names.
@@ -233,17 +253,15 @@
     var text = _formatEventText(data);
     var category = data.category || '';
     var modelId = data.model_id || '';
-    // The time the daemon made it, so a replayed event keeps its own.
-    var ts = data.at_ms || Date.now();
+    // The time the daemon made it, so a replayed event keeps its own — never
+    // later than now on this page's clock: a daemon whose clock runs ahead of
+    // the browser's would show its events as still to come.
+    var ts = data.at_ms ? Math.min(data.at_ms, Date.now()) : Date.now();
 
     // Already shown: the ring replayed on a reconnect. Skipped by the
     // daemon's stamp, never by its text — a repeat with the same words is
     // a new event, counted on its row.
-    if (data.at_ms) {
-      var seq = data.seq || 0;
-      if (data.at_ms < _lastShown.at || (data.at_ms === _lastShown.at && seq <= _lastShown.seq)) return;
-      _lastShown = { at: data.at_ms, seq: seq };
-    }
+    if (_alreadyShown(data)) return;
 
     var entry = {
       icon: icon, text: text, ts: ts, first: ts, count: 1, category: category, modelId: modelId,
@@ -663,7 +681,8 @@
         // First connect this page load — clear stale events from previous session
         _activityEntries = [];
         _networkEntries = [];
-        _lastShown = { at: 0, seq: 0 };
+        _seen = Object.create(null);
+        _seenOrder = [];
         _persistActivity();
         _persistNetwork();
         _renderActivityLog();

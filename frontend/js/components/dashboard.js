@@ -2524,7 +2524,10 @@
           cooling: ['badge-amber', 'dashboard.peer_held_cooling', 'dashboard.peer_held_cooling_tip'],
           updating: ['badge-amber', 'dashboard.peer_held_updating', 'dashboard.peer_held_updating_tip'],
         };
-        var held = HELD_BECAUSE[p.inference_held_because];
+        // Its own word, from another computer: only a key of the map itself
+        // (a `constructor` would find the object's inherited one).
+        var held = Object.prototype.hasOwnProperty.call(HELD_BECAUSE, p.inference_held_because)
+          ? HELD_BECAUSE[p.inference_held_because] : null;
         if (held) _flag(held[0], held[1], held[2]);
         // At its storage limit with nothing it would give back for a new part
         // (`StorageRoom::full`, #400): the network hands it no part to fetch.

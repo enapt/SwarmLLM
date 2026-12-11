@@ -725,7 +725,11 @@ matched exact text in the last 10 entries within 30 s and dropped the repeat sil
 stamped with the time they arrived: they read "just now".
 
 **What it does.** `ActivityEvent::new` stamps every event with `at_ms` and a process-wide `seq`; the page shows
-`at_ms` and skips an event at or before the newest it showed (`_lastShown`, reset on a page's first connect). A
+`at_ms` (never later than the page's own now) and skips an event it has already shown by its identity
+(`_alreadyShown`: `at_ms:seq` in a set kept for twice the replayed ring, cleared on a page's first connect) — never
+by the newest stamp shown: an event is stamped when made and sent when its task emits it, so two finishing together
+can arrive out of stamp order, and the first build's high-water mark dropped the later-stamped one with its toast and
+side effects (the pre-release review, 2026-12-11; prior art: the Idempotent Receiver, Hohpe & Woolf). A
 new event joins a row among the newest ten with the same key (category, kind, model, computer) whose last event is
 under a minute before it: the row counts it (×N), moves to the top at its time, keeps its first time and, where the
 words differ, the earlier texts (up to 20), shown on demand (`toggleGroup`). Category chips filter the Activity
