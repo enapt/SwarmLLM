@@ -9748,8 +9748,8 @@ and its place in order (`ActivityEvent::at_ms`, `seq`, set by `ActivityEvent::ne
 the 100-event ring the daemon replays on every reconnect is skipped by it, where it had been re-added with the time
 it arrived (old events read "just now") and filtered only by matching text. Category chips (all, requests, models,
 downloads, auto-manage, system) sit on the Activity panel, the choice kept. Of 3, the computers table now says why a
-computer takes no work for others, in its own word (`inference_held_because`: card stopped, card stalling, metered
-connection, cooling down, updating; one badge each), where it had read only "online". Residual: the rest of 3 (round
+computer takes no work for others, in its own word (`inference_held_because`: graphics stopped, stopped receiving
+messages from other computers, metered connection, cooling down, updating; one badge each), where it had read only "online". Residual: the rest of 3 (round
 trip, speed, how it is reached, traffic by kind) and the event's peer and numbers on a row.
 
 **What a person sees.** The Activity feed of this node's last 100 events (the whole ring, read over the dashboard
