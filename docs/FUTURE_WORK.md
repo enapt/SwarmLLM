@@ -4005,9 +4005,17 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   and guess time (`LocalSpec::sibling_before_the_card`; the card has one first try) — a card guessing over a fifth of
   a 70B agrees ~25% of the time beside a ~900 ms step, while over most of an 8B beside a 65 ms step it can win. A/B
   `SWARMLLM_SIBLING_ON_HYBRID=0`. Prior art read: llama.cpp tries its drafters in a fixed order, the first that
-  drafts taking the round (`common/speculative.cpp`) — no pace. Residual: the local A/B on a capped card
-  (`~/swarmllm-gate/e2e541i/run541i.sh`), and the 70B on aa3d1e66 once a release carries it. The text below is the
-  finding as written.
+  drafts taking the round (`common/speculative.cpp`) — no pace. Local A/B (2026-12-11, `~/swarmllm-gate/e2e541i/
+  run541i.sh <bin> 2600`: Llama 3.1 8B with 23 of 32 layers on the processor, Llama 3.2 1B beside it, ON/OFF/ON/OFF,
+  replies identical): placed and charged as built (`home=Host attached=true`; the pool's fold `on_card=false
+  guessers_mb=1509`), and on an 8B it cannot win — the card guessed at 8-11 ms, the sibling at ~90-125, beside a
+  ~100 ms step — so each reply's sibling read the prompt (384-563 ms) and made one round before its pricing gave
+  every later round to the card: 1-4% slower than no sibling (code at 0.98 and 0.955 of OFF, a story at 1.00,
+  `run1/`). Its pace is now carried across replies (`split::SiblingPace`, A/B `SWARMLLM_SIBLING_PACE_CARRIED=0`):
+  a reply begins priced by the last one's rounds, so there the sibling read once a node, not once a reply (the rig:
+  one read in four replies an arm, later replies `carried 0.91/90.7ms`, no rounds). Residual: the carry's speed A/B
+  on an idle machine (the run that showed it shared the machine with a build and ended in the heat stop), and the
+  70B on aa3d1e66 once a release carries it. The text below is the finding as written.
   Llama 3.3 70B handed whole to aa3d1e66 (RTX 3060, 18 layers on the card, the rest on its processor) guessed with
   n-grams alone, twice: "block drafter none (no drafter file there); 62 rounds wrote 64 (1.03 a round, 2 guesses
   kept)", 1.1 tok/s (this node's log, `how the computer that wrote this reply guessed`, 21:34Z and earlier). The

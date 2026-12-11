@@ -5575,6 +5575,10 @@ struct SiblingGuesses {
     acceptance: crate::inference::dsd_controller::AcceptanceEstimate,
     /// One guess's time, its share of the call's catch-up read included.
     guess_ms: crate::inference::dsd_controller::RecentMedian,
+    /// `(acceptance, ms a guess)` an earlier reply's rounds showed
+    /// (`split::SiblingPace`): its rounds are priced by it until it guesses in
+    /// this one ([`Self::priced_alpha`], [`Self::priced_guess_ms`]).
+    carried: Option<(f64, f64)>,
     /// What its rounds have written a millisecond.
     delivered: crate::inference::dsd_controller::Delivered,
     /// Rounds declined, and the guesses made anyway ([`Probing`]).
@@ -5590,6 +5594,28 @@ impl SiblingGuesses {
     /// Guesses before a check has been timed — llama.cpp's default draft.
     const FIRST_GUESSES: usize = 3;
 
+    #[cfg(test)]
+    fn for_test(carried: Option<(f64, f64)>) -> Self {
+        Self {
+            valid: 0,
+            open: None,
+            read_once: false,
+            prefill_chunk_tokens: 512,
+            decode_began: std::time::Instant::now(),
+            prompt_ms_per_position: None,
+            acceptance: crate::inference::dsd_controller::AcceptanceEstimate::recent(),
+            guess_ms: Default::default(),
+            carried,
+            delivered: Default::default(),
+            probing: Probing::default(),
+            rounds: 0,
+            proposed: 0,
+            accepted: 0,
+            declined: 0,
+            stopped: None,
+        }
+    }
+
     /// For a reply of `model` over `prompt` where a sibling drafter is
     /// attached; its store keeps what its last conversation shares with the
     /// prompt (`SiblingDrafter::start_a_reply`), under its one key
@@ -5603,6 +5629,7 @@ impl SiblingGuesses {
         prompt_ms_per_position: Option<f64>,
     ) -> Option<Self> {
         let drafter = model.sibling_drafter_mut()?;
+        let carried = crate::inference::split::carried_into_a_new_reply(&mut drafter.pace);
         let kept = drafter.start_a_reply(prompt);
         drafter.kv.set_owner_request(
             crate::inference::split::SIBLING_CONVERSATION,
@@ -5617,6 +5644,7 @@ impl SiblingGuesses {
             prompt_ms_per_position,
             acceptance: crate::inference::dsd_controller::AcceptanceEstimate::recent(),
             guess_ms: Default::default(),
+            carried,
             delivered: Default::default(),
             probing: Probing::default(),
             rounds: 0,
@@ -5625,6 +5653,24 @@ impl SiblingGuesses {
             declined: 0,
             stopped: None,
         })
+    }
+
+    /// The share of its guesses its rounds are priced as keeping: this
+    /// reply's once it has guessed in it, before that what an earlier reply
+    /// showed (`split::SiblingPace`) — the prior only where none did.
+    fn priced_alpha(&self) -> f64 {
+        match self.carried.filter(|_| self.rounds == 0) {
+            Some((alpha, _)) => alpha,
+            None => self.acceptance.alpha(),
+        }
+    }
+
+    /// A guess's time its rounds are priced at: this reply's once timed,
+    /// before that an earlier reply's (`split::SiblingPace`).
+    fn priced_guess_ms(&self) -> Option<f64> {
+        self.guess_ms
+            .median()
+            .or(self.carried.map(|(_, guess_ms)| guess_ms))
     }
 
     fn active(&self) -> bool {
@@ -8501,11 +8547,11 @@ impl LocalSpec {
             return 0;
         };
         crate::inference::dsd_controller::best_gamma_beside_a_step(
-            sibling.acceptance.alpha(),
+            sibling.priced_alpha(),
             Some(step),
             &self.check,
             u32::try_from(room).unwrap_or(u32::MAX),
-            sibling.guess_ms.median().unwrap_or(0.0),
+            sibling.priced_guess_ms().unwrap_or(0.0),
         )
         .map_or(SiblingGuesses::FIRST_GUESSES.min(room), |g| g as usize)
     }
@@ -8527,14 +8573,14 @@ impl LocalSpec {
         let Some(s) = self.sibling.as_ref() else {
             return false;
         };
-        let by_acceptance = s.acceptance.alpha() > self.acceptance.alpha();
+        let by_acceptance = s.priced_alpha() > self.acceptance.alpha();
         if !sibling_rounds_by_rate() {
             return by_acceptance;
         }
         guesser_writes_faster_than_copies(
             self.step_ms.median(),
             &self.check,
-            (s.acceptance.alpha(), s.guess_ms.median(), room),
+            (s.priced_alpha(), s.priced_guess_ms(), room),
             (self.acceptance.alpha(), run),
         )
         .unwrap_or(by_acceptance)
@@ -8568,7 +8614,7 @@ impl LocalSpec {
         guesser_writes_faster(
             self.step_ms.median(),
             &self.check,
-            (s.acceptance.alpha(), s.guess_ms.median(), room),
+            (s.priced_alpha(), s.priced_guess_ms(), room),
             (card.acceptance.alpha(), card.guess_ms.median(), room),
         )
         .unwrap_or(true)
@@ -8774,7 +8820,7 @@ impl LocalSpec {
         });
         let sibling = self.sibling.as_ref().map_or(String::new(), |s| {
             format!(
-                " sibling rounds {} guessed {} kept {} declined {} probes {} guess {} ms alpha {:.2} writes {}/s next {}{}",
+                " sibling rounds {} guessed {} kept {} declined {} probes {} guess {} ms alpha {:.2} writes {}/s next {} carried {}{}",
                 s.rounds,
                 s.proposed,
                 s.accepted,
@@ -8788,6 +8834,9 @@ impl LocalSpec {
                     .per_ms()
                     .map_or("-".to_string(), |r| format!("{:.0}", r * 1000.0)),
                 self.sibling_guess_count(self.room()),
+                s.carried.map_or("-".to_string(), |(alpha, guess_ms)| format!(
+                    "{alpha:.2}/{guess_ms:.1}ms"
+                )),
                 s.stopped
                     .as_ref()
                     .map_or(String::new(), |why| format!(" stopped ({why})")),
@@ -9354,6 +9403,14 @@ impl LocalSpec {
                 sibling
                     .acceptance
                     .record(round.accepted as u32, round.proposed as u32);
+                if let (Some(drafter), Some(guess_ms)) =
+                    (model.sibling_drafter_mut(), sibling.guess_ms.median())
+                {
+                    drafter.pace = Some(crate::inference::split::SiblingPace::taken(
+                        sibling.acceptance.alpha(),
+                        guess_ms,
+                    ));
+                }
                 let guesses = sibling.guess_ms.median().unwrap_or(0.0) * sibling_guessed as f64;
                 if let Some(price) = check_price {
                     sibling
@@ -18755,7 +18812,7 @@ mod sibling_state_tests {
 
 #[cfg(test)]
 mod sibling_round_tests {
-    use super::{guesser_writes_faster, guesser_writes_faster_than_copies};
+    use super::{guesser_writes_faster, guesser_writes_faster_than_copies, SiblingGuesses};
     use crate::inference::dsd_controller::CheckCost;
 
     fn line(fixed: f64, slope: f64) -> CheckCost {
@@ -18812,6 +18869,64 @@ mod sibling_round_tests {
     /// with a draft) takes no guesses from the sibling at all.
     #[test]
     fn beside_a_split_the_round_goes_to_whichever_of_the_sibling_and_the_card_writes_faster() {
+        beside_a_split_the_round_goes_to_the_faster();
+    }
+
+    /// **What it is for** (#541 (i), 2026-12-11): a reply begins with the
+    /// sibling's pace from an earlier one, so beside Llama 3.1 8B split on a
+    /// card capped at 2,600 MB — a ~96 ms step, the card guessing at 10.7 ms
+    /// and keeping 56% — its first round goes to the card and the sibling
+    /// never reads the prompt, where unpriced it read 384-563 ms and wrote one
+    /// round a reply (`~/swarmllm-gate/e2e541i/run_2600.out`). Its own figures
+    /// take over once it guesses in the reply. Without the carried pace
+    /// (`SWARMLLM_SIBLING_PACE_CARRIED=0`) the pair is unpriced and the round
+    /// went to the sibling.
+    #[test]
+    fn a_sibling_is_priced_by_its_last_replys_rounds_before_it_reads() {
+        let mut s = SiblingGuesses::for_test(Some((0.91, 103.6)));
+        assert_eq!(s.priced_alpha(), 0.91);
+        assert_eq!(s.priced_guess_ms(), Some(103.6));
+        let eight_b_split = line(67.6, 14.75);
+        let card = (0.56, Some(10.7), 8);
+        assert_eq!(
+            guesser_writes_faster(
+                Some(95.8),
+                &eight_b_split,
+                (s.priced_alpha(), s.priced_guess_ms(), 8),
+                card
+            ),
+            Some(false),
+            "the card's round, priced before the sibling reads"
+        );
+        let unpriced = SiblingGuesses::for_test(None);
+        assert_eq!(
+            guesser_writes_faster(
+                Some(95.8),
+                &eight_b_split,
+                (unpriced.priced_alpha(), unpriced.priced_guess_ms(), 8),
+                card
+            ),
+            None,
+            "unpriced: the sibling's first round (`unwrap_or(true)`)"
+        );
+        // Beside a 70B's long step the same pace takes the round.
+        assert_eq!(
+            guesser_writes_faster(
+                Some(900.0),
+                &line(900.0, 15.0),
+                (s.priced_alpha(), s.priced_guess_ms(), 8),
+                (0.25, Some(30.0), 8)
+            ),
+            Some(true)
+        );
+        // Once it has guessed in this reply, its own figures price it.
+        s.rounds = 1;
+        s.guess_ms.record(20.0);
+        assert_eq!(s.priced_guess_ms(), Some(20.0));
+        assert_eq!(s.priced_alpha(), s.acceptance.alpha());
+    }
+
+    fn beside_a_split_the_round_goes_to_the_faster() {
         let seventy_b = line(900.0, 15.0);
         assert_eq!(
             guesser_writes_faster(

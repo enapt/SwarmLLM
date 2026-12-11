@@ -147,7 +147,7 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact (2026-11-19)
 
-On ARM `gemm` multiplies one row and several rows with different kernels, so such a test passes on x86 and fails only on CI's macOS job. Make every matmul it reaches order-free (`qwen35::tests::weights_of`).
+On ARM `gemm` multiplies one row and several rows with different kernels: such a test fails only on CI's macOS job. Make every matmul it reaches order-free (`qwen35::tests::weights_of`).
 
 → `docs/invariants/inference.md` § "A test across forward widths is exact only where every matmul is"
 
@@ -189,7 +189,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (whole segment, `block_to_load`; `SWARMLLM_MTP=0`); `split::block_drafter` (`SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (#541 (i), `…_ON_HYBRID=0`; rounds: `LocalSpec::sibling_before_the_card`), and lends room (#541 (c)): `SplitModel::sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). It keeps its conversation, reads once the pace paid, rounds only where faster (#541 (f)-(h)).
+Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `SWARMLLM_MTP=0`); `split::block_drafter` (`SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (#541 (i), `…_ON_HYBRID=0`; rounds: `sibling_before_the_card`), and lends room (#541 (c)): `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). It keeps its conversation, reads once the pace paid, rounds only where faster, first priced by the last reply (`SiblingPace`, `…_PACE_CARRIED=0`; #541 (f)-(i)).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 

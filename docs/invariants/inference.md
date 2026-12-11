@@ -11939,8 +11939,22 @@ and tries its drafters in a fixed order, the first that drafts taking the round 
 prima.cpp took Llama 3.3 70B from 674 to 442 ms a token with speculation (arXiv 2504.08791); a Qwen3.6-35B-A3B with
 experts on the processor went 38.3 → 15.9 tok/s with a 0.8B draft.
 
+**Priced before it reads (2026-12-11).** On the capped-card rig (Llama 3.1 8B, 23 of 32 layers on the processor,
+`~/swarmllm-gate/e2e541i/run1/`) the round rule gave every round but one to the card — its guess 8-11 ms, the
+sibling's ~90-125, beside a ~100 ms step — and that one cost the reply: each reply began unpriced, so the sibling
+read the prompt (384-563 ms) and made a round before the pricing could decline it, 1-4% slower than no sibling.
+`split::SiblingPace` carries what its rounds showed (acceptance, a guess's time with its read's share) to the
+replies after; `SiblingGuesses::priced_alpha` / `priced_guess_ms` price a reply's rounds by it until the sibling
+guesses in that reply. Kept `SIBLING_PACE_KEPT_REPLIES` (8) replies without a round, then dropped so one round
+measures it again. On the rig the sibling read once a node, not once a reply. Prior art: a draft's speedup is never
+above 1 where its guess costs a step (Leviathan et al. 2023, Thm 3.8); llama.cpp's server keeps its draft
+statistics per slot across requests. A/B `SWARMLLM_SIBLING_PACE_CARRIED=0`
+(`a_sibling_is_priced_by_its_last_replys_rounds_before_it_reads`,
+`a_siblings_pace_prices_the_replies_after_until_it_is_measured_again`).
+
 **What a change must keep.** One seat answer; every room question in `sibling_home`; the sibling's graphs are never
-shed for (`sibling_drafter_mut` sheds only for a sibling on a card); a processor sibling's load turns the processor's
+shed for (`sibling_drafter_mut` sheds only for a sibling on a card); a reply's sibling rounds are priced through
+`priced_alpha` / `priced_guess_ms`, never the reply's bare estimates; a processor sibling's load turns the processor's
 repack on for itself only — every later load sets it again (`loader::load_device`).
 
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)

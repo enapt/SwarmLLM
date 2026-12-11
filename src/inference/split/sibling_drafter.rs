@@ -135,6 +135,71 @@ pub(crate) struct SiblingDrafter {
     /// read. Taken out while a read runs (`model_worker::SiblingGuesses::guesses`),
     /// so a read that failed part-way leaves it empty and is never trusted.
     pub(crate) held: Vec<u32>,
+    /// What its rounds showed on the last reply it guessed in, for the next
+    /// reply to price its first round by BEFORE it reads ([`SiblingPace`]).
+    pub(crate) pace: Option<SiblingPace>,
+}
+
+/// What a sibling's rounds showed — the share of its guesses kept and a
+/// guess's time, its share of the catch-up read included, as a reply prices
+/// it (`model_worker::SiblingGuesses::guess_ms`) — carried to the replies
+/// after (#541 (i), 2026-12-11). Each reply had started unpriced, so the
+/// sibling read the prompt and made a round before the pricing that then
+/// declined it every round could run: beside a card/processor split of
+/// Llama 3.1 8B (a ~100 ms step, the card guessing at 8-11 ms) it read
+/// 384-563 ms and wrote one round a reply, 1-4% slower than with no sibling
+/// (`~/swarmllm-gate/e2e541i/run_2600.out`). Carried, its first round is
+/// priced as its last reply's were. Kept [`SIBLING_PACE_KEPT_REPLIES`]
+/// replies without a round, then dropped so one round measures it again — a
+/// pace taken on a busy moment does not bench it for good. Prior art: the
+/// speedup of a draft is never above 1 where its guess costs a step
+/// (Leviathan et al. 2023, "Fast Inference from Transformers via Speculative
+/// Decoding", Thm 3.8); llama.cpp's server keeps its draft statistics per
+/// slot across requests (`n_draft_total`, `n_draft_accepted`). A/B
+/// `SWARMLLM_SIBLING_PACE_CARRIED=0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SiblingPace {
+    pub(crate) alpha: f64,
+    pub(crate) guess_ms: f64,
+    /// Replies begun since it was taken.
+    replies_since: u32,
+}
+
+/// Replies a [`SiblingPace`] prices before it is measured again.
+pub(crate) const SIBLING_PACE_KEPT_REPLIES: u32 = 8;
+
+/// The `(acceptance, ms a guess)` a reply beginning now prices the sibling's
+/// first round by, the carried pace aged one reply — `None` once it has
+/// priced [`SIBLING_PACE_KEPT_REPLIES`], or with
+/// `SWARMLLM_SIBLING_PACE_CARRIED=0`.
+pub(crate) fn carried_into_a_new_reply(pace: &mut Option<SiblingPace>) -> Option<(f64, f64)> {
+    if !sibling_carries_its_pace() {
+        return None;
+    }
+    let p = pace.as_mut()?;
+    if p.replies_since >= SIBLING_PACE_KEPT_REPLIES {
+        *pace = None;
+        return None;
+    }
+    p.replies_since += 1;
+    Some((p.alpha, p.guess_ms))
+}
+
+/// Whether a [`SiblingPace`] is carried across replies.
+fn sibling_carries_its_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_PACE_CARRIED").as_deref() != Ok("0"))
+}
+
+impl SiblingPace {
+    /// What a round just showed, for the replies after.
+    pub(crate) fn taken(alpha: f64, guess_ms: f64) -> Self {
+        Self {
+            alpha,
+            guess_ms,
+            replies_since: 0,
+        }
+    }
 }
 
 /// The one key the drafter's store keeps its conversation under, across
@@ -697,6 +762,7 @@ impl SplitModel {
             step_tries: 0,
             read_ms_per_position: None,
             held: Vec::new(),
+            pace: None,
         }));
         SiblingAttach::Attached
     }
@@ -818,6 +884,27 @@ pub(crate) fn sibling_beside_a_split_on() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pace prices the next [`SIBLING_PACE_KEPT_REPLIES`] replies, then is
+    /// dropped so a round measures the sibling again; a new round's pace
+    /// starts the count over.
+    #[test]
+    fn a_siblings_pace_prices_the_replies_after_until_it_is_measured_again() {
+        let mut pace = None;
+        assert_eq!(carried_into_a_new_reply(&mut pace), None, "none taken yet");
+        pace = Some(SiblingPace::taken(0.9, 100.0));
+        for reply in 0..SIBLING_PACE_KEPT_REPLIES {
+            assert_eq!(
+                carried_into_a_new_reply(&mut pace),
+                Some((0.9, 100.0)),
+                "reply {reply} after"
+            );
+        }
+        assert_eq!(carried_into_a_new_reply(&mut pace), None, "measured again");
+        assert_eq!(pace, None);
+        pace = Some(SiblingPace::taken(0.6, 40.0));
+        assert_eq!(carried_into_a_new_reply(&mut pace), Some((0.6, 40.0)));
+    }
 
     /// **What it is for** (#541 (f)): a long prompt's catch-up read waits for a
     /// reply long enough to pay it back — a short reply never pays it — a short

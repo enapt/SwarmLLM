@@ -96,8 +96,9 @@ pub use self::shard_reader::{resolve_sidecars, SidecarTensor};
 #[cfg(test)]
 pub(crate) use self::sibling_drafter::SIBLING_LEAVES_CONTEXT_OVER;
 pub(crate) use self::sibling_drafter::{
-    sibling_may_start, ConversationsHold, Decoded, SiblingAttach, SiblingDrafter, SiblingJoinsCard,
-    SIBLING_CONVERSATION, SIBLING_MOST_POSITIONS, SIBLING_PRIOR_READ_SHARE, SIBLING_TIMED_FROM,
+    carried_into_a_new_reply, sibling_may_start, ConversationsHold, Decoded, SiblingAttach,
+    SiblingDrafter, SiblingJoinsCard, SiblingPace, SIBLING_CONVERSATION, SIBLING_MOST_POSITIONS,
+    SIBLING_PRIOR_READ_SHARE, SIBLING_TIMED_FROM,
 };
 pub use self::stand_in::{
     PriorFit, RunStandIn, StandInPrior, PRIOR_ROWS, STAND_IN_CARRY, STAND_IN_CARRY_POSITIONS,
