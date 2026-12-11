@@ -2519,9 +2519,10 @@ mod cuda {
                         now = %census,
                         "DIAG: decode graph: no kept graph of this group has the capture's topology — the oldest is replaced"
                     );
-                    self.refused_updates.push(format!(
+                    self.refused_updates.push(
                         "CU_GRAPH_EXEC_UPDATE_ERROR_TOPOLOGY_CHANGED: none of the group's kept graphs has the capture's topology"
-                    ));
+                            .to_string(),
+                    );
                     kept.pop();
                 }
                 let mut raw: sys::CUgraphExec = std::ptr::null_mut();

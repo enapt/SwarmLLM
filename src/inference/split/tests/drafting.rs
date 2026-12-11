@@ -1559,13 +1559,13 @@ fn a_check_that_crosses_the_flash_depth_line_updates_both_of_its_graphs() {
     let flash_before = crate::inference::decode_attn::past_on_flash_calls();
     for _ in 0..2 {
         for (rid, pos) in &mut at {
-            check(&mut model, *rid, pos);
+            check(&mut model, rid, pos);
         }
     }
     let (made_warm, updated_warm) = made_after(&model);
     for _ in 0..6 {
         for (rid, pos) in &mut at {
-            check(&mut model, *rid, pos);
+            check(&mut model, rid, pos);
         }
     }
     model.set_recording_widths(false);
