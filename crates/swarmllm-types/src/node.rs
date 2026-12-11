@@ -1436,6 +1436,48 @@ pub struct ResidentModelLayers {
     /// says what, not why; Ollama's `ps` shows only the processor/card split.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_processor_because: Option<OnProcessorBecause>,
+    /// This model's expert banks, for a worker that keeps every routed expert
+    /// in the machine's memory and the ones each layer used lately in slots on
+    /// the card (#366 (5)) — diagnostic only: nothing plans on it. Without it
+    /// a coordinator could not tell a peer banking a 35B-A3B for a swarm
+    /// request from one running those experts on its processor. `None` from an
+    /// older node and from a worker with no banks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_banks: Option<ExpertBanks>,
+}
+
+/// A worker's expert banks as its node tells peers
+/// ([`ResidentModelLayers::expert_banks`], #366 (5)): how many layers keep one
+/// and their slots each, and how its decode steps' picks were served since the
+/// model loaded — found in a slot, copied into one, the rest read in place
+/// from the machine's memory. The shares are whole percents rounded DOWN to a
+/// multiple of [`ExpertBanks::SHARE_STEP_PCT`], so a capability is not news on
+/// every step (gossip compares a residency entry exactly); `None` before a
+/// decode step picked anything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ExpertBanks {
+    pub banked_layers: u32,
+    pub slots: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copied_pct: Option<u8>,
+}
+
+impl ExpertBanks {
+    /// The step the published shares move in, in percent.
+    pub const SHARE_STEP_PCT: u64 = 5;
+
+    /// `part` of `whole` as a published share: whole percent, rounded down to
+    /// a multiple of [`Self::SHARE_STEP_PCT`]; `None` for an empty `whole`.
+    pub fn share_pct(part: u64, whole: u64) -> Option<u8> {
+        if whole == 0 {
+            return None;
+        }
+        let pct = (u128::from(part.min(whole)) * 100 / u128::from(whole)) as u64;
+        Some((pct - pct % Self::SHARE_STEP_PCT) as u8)
+    }
 }
 
 /// Why a worker runs wholly on the processor — see
@@ -2033,6 +2075,7 @@ mod version_compat_tests {
             gives_way,
             card_free_at_load_mb: None,
             on_processor_because: None,
+            expert_banks: None,
         };
         cap.resident_layers = vec![
             resident(
@@ -2106,6 +2149,7 @@ mod version_compat_tests {
             }),
             card_free_at_load_mb: None,
             on_processor_because: None,
+            expert_banks: None,
         }];
         assert_eq!(cap.card_room_for("m"), Some(7900 + 3000));
         assert_eq!(cap.card_room_for("idle"), Some(7900), "its own worker");
@@ -2134,6 +2178,7 @@ mod version_compat_tests {
                 gives_way,
                 card_free_at_load_mb: None,
                 on_processor_because: None,
+                expert_banks: None,
             };
         // Nothing resident (also what an older build states): nothing held.
         assert!(!cap.room_held_by_other_models("planned"));
@@ -2545,6 +2590,7 @@ mod resident_ranges_tests {
             }),
             card_free_at_load_mb: Some(5_748),
             on_processor_because: Some(OnProcessorBecause::NotEnoughVram),
+            expert_banks: None,
         };
         let back: ResidentModelLayers =
             serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
@@ -2573,12 +2619,14 @@ mod resident_ranges_tests {
         assert_eq!(old.resident_layers[0].gives_way, None);
         assert_eq!(old.resident_layers[0].card_free_at_load_mb, None);
         assert_eq!(old.resident_layers[0].on_processor_because, None);
+        assert_eq!(old.resident_layers[0].expert_banks, None);
         let unmeasured = ResidentModelLayers {
             decode_us_per_layer: None,
             card_layers: None,
             gives_way: None,
             card_free_at_load_mb: None,
             on_processor_because: None,
+            expert_banks: None,
             ..entry
         };
         let sent = serde_json::to_string(&unmeasured).unwrap();
@@ -2587,12 +2635,62 @@ mod resident_ranges_tests {
         assert!(!sent.contains("gives_way"));
         assert!(!sent.contains("card_free_at_load_mb"));
         assert!(!sent.contains("on_processor_because"));
+        assert!(!sent.contains("expert_banks"));
+
+        // A peer's expert banks (#366 (5)) cross whole, a share a later build
+        // leaves out reads as none, and a field it adds is read past.
+        let banked = ResidentModelLayers {
+            expert_banks: Some(ExpertBanks {
+                banked_layers: 48,
+                slots: 18,
+                found_pct: Some(60),
+                copied_pct: Some(25),
+            }),
+            ..unmeasured.clone()
+        };
+        let back: ResidentModelLayers =
+            serde_json::from_str(&serde_json::to_string(&banked).unwrap()).unwrap();
+        assert_eq!(back, banked);
+        let sparse: ResidentModelLayers = serde_json::from_value(serde_json::json!({
+            "model_id": "q", "layers": 48,
+            "expert_banks": { "banked_layers": 48, "slots": 18, "pinned_mb": 10008 }
+        }))
+        .unwrap();
+        assert_eq!(
+            sparse.expert_banks,
+            Some(ExpertBanks {
+                banked_layers: 48,
+                slots: 18,
+                found_pct: None,
+                copied_pct: None,
+            })
+        );
 
         // A range whose sender left `releasable_layers` out releases nothing —
         // the side that cannot over-credit a peer.
         let partial: ResidentLayerRange =
             serde_json::from_value(serde_json::json!({ "start": 2, "end": 14 })).unwrap();
         assert_eq!(partial.releasable_layers, 0);
+    }
+}
+
+#[cfg(test)]
+mod expert_banks_tests {
+    use super::ExpertBanks;
+
+    /// A published share moves in 5-point steps, rounded DOWN, so a banked
+    /// worker's capability is not news after every decode step; nothing
+    /// picked is no share at all, and a part past its whole is the whole.
+    #[test]
+    fn a_banks_share_is_published_in_coarse_steps() {
+        assert_eq!(ExpertBanks::share_pct(0, 0), None);
+        assert_eq!(ExpertBanks::share_pct(0, 7), Some(0));
+        assert_eq!(ExpertBanks::share_pct(615, 1000), Some(60));
+        assert_eq!(ExpertBanks::share_pct(649, 1000), Some(60));
+        assert_eq!(ExpertBanks::share_pct(650, 1000), Some(65));
+        assert_eq!(ExpertBanks::share_pct(1000, 1000), Some(100));
+        assert_eq!(ExpertBanks::share_pct(u64::MAX, 3), Some(100));
+        assert_eq!(ExpertBanks::share_pct(u64::MAX / 2, u64::MAX), Some(45));
     }
 }
 

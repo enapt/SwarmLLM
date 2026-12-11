@@ -103,6 +103,8 @@ fn resident_entry_json(r: &crate::types::ResidentModelLayers) -> serde_json::Val
         "card_free_at_load_mb": r.card_free_at_load_mb,
         // Why every layer runs on its processor, if they do (#498).
         "on_processor_because": r.on_processor_because,
+        // Its expert banks and how their picks were served (#366 (5)).
+        "expert_banks": r.expert_banks,
     })
 }
 

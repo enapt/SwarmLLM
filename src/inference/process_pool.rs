@@ -11538,6 +11538,13 @@ impl ModelProcessPool {
                     // diagnostic): a split is not a processor placement, and
                     // records no reason.
                     on_processor_because: handle.placed_on_cpu_because.map(CpuReason::for_peers),
+                    // Its expert banks, if it keeps any (#366 (5), diagnostic):
+                    // the worker's last report, in coarse shares.
+                    expert_banks: handle
+                        .expert_bank
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .and_then(crate::inference::worker_ipc::ExpertBankTotals::for_peers),
                 });
             }
         }

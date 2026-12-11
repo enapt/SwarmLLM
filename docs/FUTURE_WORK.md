@@ -4336,7 +4336,11 @@ experts kept in RAM.
    saved nothing, above) — fewer bytes pinned (only the experts used lately?) is the lever left;
    (e) gpt-oss (expert biases) and Llama 4 keep by layer; a step's copies are not overlapped with its
    products; processor computers and the Apple Silicon Mac have no bus between memory and card to save,
-   so the lever is a card's.
+   so the lever is a card's. **A peer's banks reach this node** (2026-12-11): its resident-model entry
+   carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point
+   steps so gossip is not republished every step; `ExpertBankTotals::for_peers`), shown in
+   `/api/admin/peers` — diagnostic only, nothing plans on it; it is what (a)'s pricing would first be
+   checked against on a far card.
 6. **Guess a tree, not a chain**: the card's guesses are one chain (`SplitModel::card_guesses`), so
    one wrong first guess wastes the round. The tree machinery is built — a level of rows in ONE card
    forward (`with_draft_tree`, the tree kernels, captured), the check reading each row at its own

@@ -233,6 +233,28 @@ pub struct ExpertBankTotals {
     pub prompt_from_host: u64,
 }
 
+impl ExpertBankTotals {
+    /// These totals as this node tells its peers
+    /// (`ResidentModelLayers::expert_banks`, #366 (5)): the layers and slots,
+    /// and the decode picks' shares in coarse steps. `None` for a worker with
+    /// no banks.
+    pub fn for_peers(self) -> Option<swarmllm_types::ExpertBanks> {
+        if self.banked_layers == 0 {
+            return None;
+        }
+        let picks = self
+            .found
+            .saturating_add(self.copied)
+            .saturating_add(self.read_in_place);
+        Some(swarmllm_types::ExpertBanks {
+            banked_layers: self.banked_layers,
+            slots: self.slots,
+            found_pct: swarmllm_types::ExpertBanks::share_pct(self.found, picks),
+            copied_pct: swarmllm_types::ExpertBanks::share_pct(self.copied, picks),
+        })
+    }
+}
+
 /// Message from worker → daemon.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "t")]
@@ -1545,6 +1567,37 @@ pub fn permanent_gpu_failure(message: &str) -> Option<PermanentGpuFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker's bank totals reach its peers as coarse shares of the decode
+    /// picks (#366 (5)); a worker with no banks tells them nothing.
+    #[test]
+    fn a_workers_bank_totals_reach_peers_as_coarse_shares() {
+        assert_eq!(ExpertBankTotals::default().for_peers(), None);
+        let totals = ExpertBankTotals {
+            banked_layers: 48,
+            slots: 18,
+            found: 6_150,
+            copied: 2_890,
+            read_in_place: 960,
+            prompt_from_slots: 5,
+            prompt_from_host: 7,
+        };
+        assert_eq!(
+            totals.for_peers(),
+            Some(swarmllm_types::ExpertBanks {
+                banked_layers: 48,
+                slots: 18,
+                found_pct: Some(60),
+                copied_pct: Some(25),
+            })
+        );
+        let unpicked = ExpertBankTotals {
+            banked_layers: 48,
+            slots: 18,
+            ..ExpertBankTotals::default()
+        };
+        assert_eq!(unpicked.for_peers().and_then(|b| b.found_pct), None);
+    }
 
     /// A reply's grammar crosses the worker IPC although every serialized
     /// `SamplingParams` skips it (#336): `IpcGenerate::new` carries it beside,
