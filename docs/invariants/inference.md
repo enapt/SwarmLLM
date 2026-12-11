@@ -3361,6 +3361,25 @@ replies, code 40.1-41.0 → 40.9-42.5 tok/s and prose 44.0-46.3 → 47.5-48.7 (o
 read 68.2, left out) — inside the box's resolution, which the count is not. A/B
 `SWARMLLM_MOE_ROUTE_WEIGHTS=compose`.
 
+**A decode step's gate, up and SiLU are one launch (2026-12-12).** Each `moe_gemm_gguf_where` call
+quantized x to q8_1 (with a `cudaMallocAsync` and a free around it) and ran its product; the gate
+and the up each did, on the same x, and `silu_mul_f32` followed. `moe_gemm_gguf_silu_where`
+(`moe_card::gate_up_silu`, asked first by `stacked_products` for a SiLU layer with no expert bias whose
+pairs are in their own order, never a prompt) quantizes once and gives each warp its gate row AND its
+up row, each summed as the one-row kernel sums one — the same blocks on the same lanes in the same
+order, the same butterfly and `* 1.0f` — then writes `silu_mul_f32`'s expression, so the bits are the
+three launches' (test `a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit`: ten types, a
+stack and `where` tables, red under the switch). One launch of quantize, one product and the SiLU
+fewer a layer, and one scratch allocation. A stack and a bank both: the kernel reads either address
+form per projection. Gate and up of different types (a mixed upload) keep the three. Prior art:
+llama.cpp's mmvq fuses a gate, an up and their GLU into one launch the same way
+(`ggml_cuda_mm_fusion_args_device`). Measured on the 30B-A3B Q2_K banked (48 layers, 57 slots,
+2026-12-12): `SWARMLLM_COUNT_KERNELS=1` reads 727 → 679 a decoded token (`silu_mul_f32` 1 → 0 a layer;
+the quantize and the product it also saves are FFI launches the counter does not see, so 144 fewer in
+all), the replies identical; three alternated pairs of 200-token replies, prose 45.5-46.8 → 48.9-56.3
+tok/s (no overlap), code 39.7-43.8 → 41.0-42.8 (overlapping). A/B `SWARMLLM_MOE_GATE_UP=apart` (and off under
+`SWARMLLM_MOE_ROW_READ=staged`, which keeps its own A/B of the one-row kernel).
+
 ### A split's processor-held experts read a prompt on the card (2026-10-13, #138 (1))
 
 **What it replaced.** A card/processor split ran its processor layers' experts on

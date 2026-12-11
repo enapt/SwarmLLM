@@ -208,6 +208,69 @@ __global__ void moe_gemm_gguf_kernel_staged(
     }
 }
 
+// SwarmLLM patch: a decode step's gate and up products and their SiLU
+// product in ONE launch — `silu(gate . x) * (up . x)` for each pair's expert
+// row — where three made it: two `moe_gemm_gguf_kernel`s (each after its own
+// quantize of x) and `silu_mul_f32` (`kernels/fused_decode.cu`). A warp sums
+// its gate row and its up row each exactly as `moe_gemm_gguf_kernel` sums one
+// (the same blocks on the same lanes in the same order, the same butterfly,
+// the same `* 1.0f`), and the product is `silu_mul_f32`'s expression, so the
+// bits are the three launches'. Pair r is row r, input row r / topk (the
+// one-row kernel's unsorted, unweighted gate and up). Prior art: llama.cpp's
+// mmvq fuses a gate, an up and their GLU into one launch the same way
+// (`ggml_cuda_mm_fusion_args_device`, `mul_mat_vec_q`'s `fusion.gate`).
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__global__ void moe_gemm_gguf_silu_kernel(
+    const void * __restrict__ gate_weights,             // [num_experts, N, K], or null
+    const unsigned long long * __restrict__ gate_where, // [num_experts] addresses, or null
+    const void * __restrict__ up_weights,
+    const unsigned long long * __restrict__ up_where,
+    const void * __restrict__ all_inputs,               // [M / topk, K] quantized
+    const int32_t* __restrict__ expert_ids,             // [M]
+    float * __restrict__ all_outputs,                   // [M, N]
+    int num_experts,
+    int topk,
+    int size_m, int size_n, int size_k,
+    int k_padded
+) {
+    const int laneId = threadIdx.x;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int m_idx = blockIdx.y;
+    if (row >= size_n || m_idx >= size_m) {
+        return;
+    }
+    const size_t weight_expert_stride_bytes = (size_t)(size_n * size_k) / qk * sizeof(block_q_t);
+    const size_t input_task_stride_bytes    = (size_t)k_padded / QK8_1 * sizeof(block_q8_1);
+    const int expert = expert_ids[m_idx];
+    if (expert < 0 || expert >= num_experts) return;
+    const float scale = 1.0f;
+    const block_q_t * __restrict__ g_expert = gate_where
+        ? (const block_q_t *)gate_where[expert]
+        : (const block_q_t *)((const char *)gate_weights + (size_t)expert * weight_expert_stride_bytes);
+    const block_q_t * __restrict__ u_expert = up_where
+        ? (const block_q_t *)up_where[expert]
+        : (const block_q_t *)((const char *)up_weights + (size_t)expert * weight_expert_stride_bytes);
+    const block_q8_1 * __restrict__ y_ptr =
+        (const block_q8_1 *)((const char *)all_inputs + (size_t)(m_idx / topk) * input_task_stride_bytes);
+    const int blocks_per_row_x = size_k / qk;
+    const int blocks_per_iter  = vdr * WARP_SIZE / qi;
+    const block_q_t * __restrict__ g_row = g_expert + (size_t)row * blocks_per_row_x;
+    const block_q_t * __restrict__ u_row = u_expert + (size_t)row * blocks_per_row_x;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int kbx = laneId / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (laneId % (qi / vdr));
+        acc_g += vec_dot_q_cuda(&g_row[kbx], &y_ptr[kby], kqs);
+        acc_u += vec_dot_q_cuda(&u_row[kbx], &y_ptr[kby], kqs);
+    }
+    const float g = warp_reduce_sum(acc_g) * scale;
+    const float u = warp_reduce_sum(acc_u) * scale;
+    if (laneId == 0) {
+        all_outputs[(size_t)m_idx * size_n + row] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
 }
 
 #define LAUNCH_MOE_GGUF(qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
@@ -354,6 +417,62 @@ extern "C" void moe_gemm_gguf_where(
         }
         default:
             break;
+    }
+    cudaFreeAsync(y_q8_1, stream);
+}
+
+#define LAUNCH_MOE_GGUF_SILU(qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
+    vllm_rs::moe_gemm_gguf_silu_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
+        <<<grid_dim, block_dim, 0, stream>>>(\
+        gate_weights, gate_where, up_weights, up_where, y_q8_1, expert_ids, outputs,\
+        num_experts, topk, size_m, size_n, size_k, kx_padded)
+
+// SwarmLLM patch: `outputs` [size_m, size_n] = silu(gate) * up of each pair's
+// expert (`moe_gemm_gguf_silu_kernel`): x [size_m / topk, size_k] quantized
+// ONCE for both. Gate and up share one type and shape (the caller checks);
+// each is a stack or, with its `where`, an expert bank (#366 (5)).
+extern "C" void moe_gemm_gguf_silu_where(
+    const float* inputs,
+    const void* gate_weights,
+    const unsigned long long* gate_where,
+    const void* up_weights,
+    const unsigned long long* up_where,
+    const int32_t* expert_ids,
+    float* outputs,
+    int num_experts,
+    int topk,
+    int size_m,
+    int size_n,
+    int size_k,
+    int quant_type,
+    cudaStream_t stream
+) {
+    const int kx_padded = pad(size_k, MATRIX_ROW_PADDING);
+    const int num_blocks = ceil_div(kx_padded, CUDA_QUANTIZE_BLOCK_SIZE);
+    const int m = size_m / topk;
+    dim3 grid_dim_quant(num_blocks, m, 1);
+    dim3 block_dim_quant(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    int y_size_in_bytes = m * (kx_padded / QK8_1 * sizeof(block_q8_1));
+    void* y_q8_1 = nullptr;
+    cudaMallocAsync(&y_q8_1, y_size_in_bytes, stream);
+    quantize_q8_1<<<grid_dim_quant, block_dim_quant, 0, stream>>>(inputs, y_q8_1, size_k, kx_padded);
+    const int nWraps = 4;
+    dim3 grid_dim(ceil_div(size_n, nWraps), size_m, 1);
+    dim3 block_dim(WARP_SIZE, nWraps, 1);
+    // The ids `moe_gemm_gguf_where` launches (`layers::moe_card::kernel_type`).
+    switch (quant_type) {
+        case 0: LAUNCH_MOE_GGUF_SILU(QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1); break;
+        case 1: LAUNCH_MOE_GGUF_SILU(QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1); break;
+        case 2: LAUNCH_MOE_GGUF_SILU(QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1); break;
+        case 3: LAUNCH_MOE_GGUF_SILU(QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1); break;
+        case 4: LAUNCH_MOE_GGUF_SILU(QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1); break;
+        case 5: LAUNCH_MOE_GGUF_SILU(QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1); break;
+        case 15: LAUNCH_MOE_GGUF_SILU(QK4_0, QI4_0, block_q4_0, VDR_Q4_0_Q8_1_MMVQ, vec_dot_q4_0_q8_1); break;
+        case 16: LAUNCH_MOE_GGUF_SILU(QK4_1, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1); break;
+        case 17: LAUNCH_MOE_GGUF_SILU(QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1); break;
+        case 18: LAUNCH_MOE_GGUF_SILU(QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1); break;
+        case 19: LAUNCH_MOE_GGUF_SILU(QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_MXFP4_Q8_1_MMVQ, vec_dot_mxfp4_q8_1); break;
+        default: break;
     }
     cudaFreeAsync(y_q8_1, stream);
 }

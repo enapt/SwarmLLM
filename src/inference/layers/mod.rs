@@ -3159,9 +3159,27 @@ impl MoeFfn {
                 Some(rows) => out + expert_bias_rows(rows, &ids)?,
                 None => Ok(out),
             };
-            let gate = with_bias(gemm(&x, 0, None, k)?, biases.map(|b| &b.gate))?; // [len * k, intermediate]
-            let up = with_bias(gemm(&x, 1, None, k)?, biases.map(|b| &b.up))?;
-            let act = own_storage(gated(self.activation, &gate, &up)?)?;
+            // A decode step's SiLU gate and up are ONE launch where the
+            // pairs are in their own order and carry no bias
+            // (`moe_card::gate_up_silu`, the three launches' bits).
+            let fused = match (biases, self.activation, &token_ids) {
+                (None, Activation::SiLU, None) if !prompt => moe_card::gate_up_silu(
+                    &x,
+                    source.weights(0),
+                    source.weights(1),
+                    &expert_ids,
+                    k,
+                )?,
+                _ => None,
+            };
+            let act = match fused {
+                Some(act) => act,
+                None => {
+                    let gate = with_bias(gemm(&x, 0, None, k)?, biases.map(|b| &b.gate))?; // [len * k, intermediate]
+                    let up = with_bias(gemm(&x, 1, None, k)?, biases.map(|b| &b.up))?;
+                    own_storage(gated(self.activation, &gate, &up)?)?
+                }
+            };
             let weights = own_storage(weights.flatten_all()?)?;
             let down = match biases {
                 // [len * k, hidden], weighted inside the kernel.

@@ -79,6 +79,25 @@ extern "C" {
     // SwarmLLM patch: a card layer's routing helpers (`src/moe/moe_route.cu`):
     // each row's k highest scores' indices, highest first (n <= 512), and the
     // sum over a token's k picks as candle's `fast_sum` adds them (k <= 16).
+    // SwarmLLM patch: a decode step's gate and up products and their SiLU
+    // product in one launch (`moe_gguf.cu`, `moe_gemm_gguf_silu_kernel`):
+    // output [size_m, size_n] = silu(gate) * up, pair r's input row r / topk.
+    pub fn moe_gemm_gguf_silu_where(
+        input: *const f32,
+        gate_weights: *const c_void,
+        gate_where: *const u64,
+        up_weights: *const c_void,
+        up_where: *const u64,
+        expert_ids: *const i32,
+        output: *mut f32,
+        num_experts: i32,
+        topk: i32,
+        size_m: i32,
+        size_n: i32,
+        size_k: i32,
+        gguf_dtype: i32,
+        stream: i64,
+    );
     pub fn moe_topk_rows(
         scores: *const f32,
         ids: *mut u32,

@@ -235,6 +235,144 @@ pub(crate) fn moe_gemm_gguf(
     candle_core::bail!("moe_gemm_gguf runs on a card only")
 }
 
+/// `SWARMLLM_MOE_GATE_UP=apart` gives a decode step's gate and up products
+/// back their own launches and the SiLU its own (`moe_gemm_gguf` twice, then
+/// `fast_math::silu_mul`) — the A/B for [`gate_up_silu`] inside one binary.
+/// Read once.
+#[cfg(feature = "candle-cuda")]
+fn gate_up_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_MOE_GATE_UP").as_deref() != Ok("apart")
+            // The staged read is kept for its own A/B, of the one-row kernel.
+            && std::env::var("SWARMLLM_MOE_ROW_READ").as_deref() != Ok("staged")
+    })
+}
+
+/// A decode step's `silu(x · gate) * (x · up)` for every pair — pair r token
+/// r / `topk`'s pick r % `topk`, `expert_ids` the picks in their own order —
+/// in ONE launch (vendored `moe_gguf.cu`, `moe_gemm_gguf_silu_kernel`) where
+/// [`moe_gemm_gguf`] twice and `fast_math::silu_mul` made three, each product
+/// after its own quantize of `input`: the same bits (`input` is quantized
+/// once, as each of the two did; each warp sums both rows as the one-row
+/// kernel sums one; the product is `silu_mul_f32`'s expression).
+/// `[input rows · topk, n]` f32. `None` where it does not apply — gate and up
+/// of different types or shapes, a type the kernels do not read, or
+/// `SWARMLLM_MOE_GATE_UP=apart` — and the caller makes the three.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn gate_up_silu(
+    input: &Tensor,
+    gate: ExpertWeights<'_>,
+    up: ExpertWeights<'_>,
+    expert_ids: &Tensor,
+    topk: usize,
+) -> Result<Option<Tensor>> {
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    use candle_core::cuda_backend::kernels::ffi;
+    use candle_core::op::BackpropOp;
+    use candle_core::{DType, Storage};
+    use core::ffi::c_void;
+
+    if !gate_up_fused() || input.dtype() != DType::F32 || !input.device().is_cuda() {
+        return Ok(None);
+    }
+    let dims = |w: ExpertWeights<'_>| -> Result<(usize, usize, usize)> {
+        match w {
+            ExpertWeights::Stack(t) => t.shape().dims3(),
+            ExpertWeights::At { dims, .. } => Ok(dims),
+        }
+    };
+    let (num_experts, size_n, size_k1) = dims(gate)?;
+    if dims(up)? != (num_experts, size_n, size_k1) || gate.dtype() != up.dtype() {
+        return Ok(None);
+    }
+    let Some(gguf_dtype) = kernel_type(gate.dtype()) else {
+        return Ok(None);
+    };
+    let (rows, size_k) = input.dims2()?;
+    if size_k != size_k1 || size_k % 8 != 0 || topk == 0 || !input.is_contiguous() {
+        return Ok(None);
+    }
+    let size_m = rows * topk;
+    if expert_ids.elem_count() != size_m || expert_ids.dtype() != DType::U32 {
+        return Ok(None);
+    }
+    let pointers = |w: ExpertWeights<'_>| -> Result<(*const c_void, *const u64)> {
+        Ok(match w {
+            ExpertWeights::Stack(t) => (t.device_ptr()? as *const c_void, std::ptr::null()),
+            ExpertWeights::At { where_address, .. } => {
+                (std::ptr::null(), where_address as *const u64)
+            }
+        })
+    };
+    let (gate_ptr, gate_where) = pointers(gate)?;
+    let (up_ptr, up_where) = pointers(up)?;
+    let dev = input.device().as_cuda_device()?;
+    // Every (pair, output column) is assigned — no zero-fill.
+    let output = unsafe { dev.alloc::<f32>(size_m * size_n) }?;
+    {
+        let (input_storage, input_layout) = input.storage_and_layout();
+        let Storage::Cuda(input_c) = &*input_storage else {
+            return Ok(None);
+        };
+        let input_s = input_c.as_cuda_slice::<f32>()?;
+        let input_at =
+            input_s.device_ptr(input_s.stream()).0 + (input_layout.start_offset() * 4) as u64;
+        let (ids_storage, ids_layout) = expert_ids.storage_and_layout();
+        let Storage::Cuda(ids_c) = &*ids_storage else {
+            return Ok(None);
+        };
+        if !ids_layout.is_contiguous() {
+            return Ok(None);
+        }
+        let ids_s = ids_c.as_cuda_slice::<u32>()?;
+        let ids_at = ids_s.device_ptr(ids_s.stream()).0 + (ids_layout.start_offset() * 4) as u64;
+        let output_at = output.device_ptr(output.stream()).0;
+        let stream = dev.cuda_stream().cu_stream() as i64;
+        // SAFETY: `input` is `rows * size_k` contiguous f32 from `input_at`,
+        // `expert_ids` `size_m` u32 from `ids_at`, `output` holds
+        // `size_m * size_n`; gate and up are the layer's weights of one type
+        // and shape — a stack alive on the card, or a bank's `where` table
+        // naming every expert — all read on the device's one stream.
+        unsafe {
+            ffi::moe_gemm_gguf_silu_where(
+                input_at as *const f32,
+                gate_ptr,
+                gate_where,
+                up_ptr,
+                up_where,
+                ids_at as *const i32,
+                output_at as *mut f32,
+                num_experts as i32,
+                topk as i32,
+                size_m as i32,
+                size_n as i32,
+                size_k as i32,
+                gguf_dtype,
+                stream,
+            );
+        }
+    }
+    let output = candle_core::CudaStorage::wrap_cuda_slice(output, dev.clone());
+    Ok(Some(Tensor::from_storage(
+        Storage::Cuda(output),
+        (size_m, size_n),
+        BackpropOp::none(),
+        false,
+    )))
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) fn gate_up_silu(
+    _input: &Tensor,
+    _gate: ExpertWeights<'_>,
+    _up: ExpertWeights<'_>,
+    _expert_ids: &Tensor,
+    _topk: usize,
+) -> Result<Option<Tensor>> {
+    Ok(None)
+}
+
 /// Whether a card layer picks its experts and sums its picks with the vendored
 /// `moe_route.cu` kernels ([`top_k_ids`], [`sum_over_picks`]) — or with
 /// candle's whole-row sort and its one-block-per-output sum, as before:

@@ -1155,6 +1155,123 @@ fn a_cards_pick_weights_are_candles_softmax_bit_for_bit() {
     assert!(moe_card::top_k_softmax(&row, 33).unwrap().is_none());
 }
 
+/// On a card a decode step's gate and up products and their SiLU are ONE
+/// launch (`moe_card::gate_up_silu`): the bits of two one-row `moe_gemm_gguf`
+/// products and `fast_math::silu_mul` after them — for every type the card
+/// kernels read that the processor quantizes, read from a stack and through
+/// `where` tables (an expert bank's addressing), one token and three, four
+/// picks each. Gate and up of different types are left to the three. Red
+/// under `SWARMLLM_MOE_GATE_UP=apart` (the fused launch is asserted to run).
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
+    use crate::inference::layers::moe_card::{self, ExpertWeights};
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    use candle_core::quantized::GgmlDType;
+    use candle_core::Storage;
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let card = crate::inference::split::loader::load_device(false);
+    if !card.is_cuda() {
+        return;
+    }
+    let (n_experts, n, k_in, topk) = (8usize, 96usize, 512usize, 4usize);
+    let stack = |dtype: GgmlDType, seed: f32| {
+        let w: Vec<f32> = (0..n_experts * n * k_in)
+            .map(|i| (i as f32 * 0.37 + seed).sin() * 0.5)
+            .collect();
+        let w = Tensor::from_vec(w, (n_experts, n, k_in), &Device::Cpu).unwrap();
+        QTensor::quantize_onto(&w, dtype, &card).unwrap()
+    };
+    // A table naming expert e at its place in `q`, as a bank's `where` row does.
+    let table = |q: &QTensor, dtype: GgmlDType| {
+        let base = q.device_ptr().unwrap() as i64;
+        let stride = (n * k_in / dtype.block_size() * dtype.type_size()) as i64;
+        let at: Vec<i64> = (0..n_experts as i64).map(|e| base + e * stride).collect();
+        Tensor::from_vec(at, n_experts, &card).unwrap()
+    };
+    let address = |t: &Tensor| -> u64 {
+        let (storage, _) = t.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            panic!("a card tensor")
+        };
+        let s = c.as_cuda_slice::<i64>().unwrap();
+        let at = s.device_ptr(s.stream()).0;
+        at
+    };
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    for dtype in [
+        GgmlDType::Q8_0,
+        GgmlDType::Q4K,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q4_0,
+        GgmlDType::Q4_1,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+    ] {
+        let (gate, up) = (stack(dtype, 0.0), stack(dtype, 1.3));
+        let (gate_table, up_table) = (table(&gate, dtype), table(&up, dtype));
+        let at = |t: &Tensor| ExpertWeights::At {
+            where_address: address(t),
+            dtype,
+            dims: (n_experts, n, k_in),
+        };
+        for tokens in [1usize, 3] {
+            let x: Vec<f32> = (0..tokens * k_in)
+                .map(|i| (i as f32 * 0.11).cos())
+                .collect();
+            let x = Tensor::from_vec(x, (tokens, k_in), &card).unwrap();
+            let ids: Vec<u32> = (0..tokens * topk)
+                .map(|r| ((r * 5 + 3) % n_experts) as u32)
+                .collect();
+            let ids = Tensor::from_vec(ids, tokens * topk, &card).unwrap();
+            for (g_w, u_w, read) in [
+                (
+                    ExpertWeights::Stack(&gate),
+                    ExpertWeights::Stack(&up),
+                    "stack",
+                ),
+                (at(&gate_table), at(&up_table), "where"),
+            ] {
+                let one =
+                    |w| moe_card::moe_gemm_gguf(&x, w, &None, None, &ids, topk, false).unwrap();
+                let want = crate::inference::fast_math::silu_mul(&one(g_w), &one(u_w)).unwrap();
+                let got = moe_card::gate_up_silu(&x, g_w, u_w, &ids, topk)
+                    .unwrap()
+                    .expect("a gate and up of one type and shape are one launch");
+                assert_eq!(got.dims(), &[tokens * topk, n]);
+                assert_eq!(
+                    bits(&got),
+                    bits(&want),
+                    "{dtype:?}, {tokens} tokens, {read}"
+                );
+            }
+        }
+    }
+    let (gate, up) = (stack(GgmlDType::Q4K, 0.0), stack(GgmlDType::Q6K, 1.3));
+    let x = Tensor::zeros((1, k_in), DType::F32, &card).unwrap();
+    let ids = Tensor::zeros(topk, DType::U32, &card).unwrap();
+    assert!(moe_card::gate_up_silu(
+        &x,
+        ExpertWeights::Stack(&gate),
+        ExpertWeights::Stack(&up),
+        &ids,
+        topk
+    )
+    .unwrap()
+    .is_none());
+}
+
 /// On a card a token's picks are added one thread an output
 /// (`moe_card::sum_over_picks`), in the order candle's `fast_sum` adds them:
 /// the same bits as `reshape((tokens, k, hidden)).sum(1)`, for every k a
