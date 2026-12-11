@@ -2354,6 +2354,7 @@
           (p.region || '') + '|' + (p.gpu_vram_mb || 0) + '|' +
           (p.hosted_models ? p.hosted_models.length : 0) + '|' +
           (p.swarm_use || '') + '|' + p.auto_manage + '|' + p.updates_itself + '|' +
+          (p.inference_held_because || '') + '|' +
           (p.ran_for_them || 0) + '|' + (p.ran_for_us || 0) + '|' +
           // Uptime to the minute: the row shows it no finer, so a peer_list
           // burst inside the same minute still skips the rebuild.
@@ -2513,6 +2514,18 @@
         if (p.updates_itself === false) {
           _flag('badge-amber', 'dashboard.peer_updates_off', 'dashboard.peer_updates_off_tip');
         }
+        // Why it takes no work for other computers just now, in its own word
+        // (`NodeCapability::inference_held_because`, #578): the table showed it
+        // online and nothing more while it refused every request.
+        var HELD_BECAUSE = {
+          graphics_gone: ['badge-orange', 'dashboard.peer_held_graphics_gone', 'dashboard.peer_held_graphics_gone_tip'],
+          stalled: ['badge-orange', 'dashboard.peer_held_stalled', 'dashboard.peer_held_stalled_tip'],
+          metered: ['badge-amber', 'dashboard.peer_held_metered', 'dashboard.peer_held_metered_tip'],
+          cooling: ['badge-amber', 'dashboard.peer_held_cooling', 'dashboard.peer_held_cooling_tip'],
+          updating: ['badge-amber', 'dashboard.peer_held_updating', 'dashboard.peer_held_updating_tip'],
+        };
+        var held = HELD_BECAUSE[p.inference_held_because];
+        if (held) _flag(held[0], held[1], held[2]);
         // At its storage limit with nothing it would give back for a new part
         // (`StorageRoom::full`, #400): the network hands it no part to fetch.
         // Not beside "Auto-download off", which already says it fetches none.
