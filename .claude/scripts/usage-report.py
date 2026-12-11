@@ -26,11 +26,14 @@ ROOT = os.path.expanduser('~/.claude/projects/' + REPO.replace('/', '-'))
 PRICE = {'opus': (4, 20, 0.20), 'sonnet': (2, 10, 0.20), 'haiku': (0.10, 0.50, 0.01),
          'fable': (10, 50, 1.0), 'mythos': (10, 50, 1.0)}
 
-READ = re.compile(r'^\s*(cd \S+\s*(&&|;)\s*)?(grep|rg|cat|head|tail|sed -n|ls|find|wc|git (log|show|diff|status|grep|blame)'
-                  r'|awk|jq|du|stat|zstdcat|python3 -c|tree)\b')
-BUILD = re.compile(r'\b(cargo|git (commit|push|add|tag)|make)\b')
-WAIT = re.compile(r'\b(sleep|until|tail -f|wait)\b')
-NET = re.compile(r'\b(curl|gh|ssh|scp)\b')
+# A Bash call is classified by its FIRST command word (after any leading `cd …&&`, `timeout N`, `VAR=…`), never
+# by a word anywhere in it: `grep -rn sleep src/` is a read, not a wait (2026-12-11 review).
+PREFIX = re.compile(r'^\s*(?:(?:cd\s+\S+\s*(?:&&|;)\s*)|(?:timeout\s+\S+\s+)|(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+))*')
+READ_WORDS = {'grep', 'rg', 'cat', 'head', 'tail', 'ls', 'find', 'wc', 'awk', 'jq', 'du', 'stat', 'zstdcat', 'less',
+              'tree', 'diff', 'file', 'readlink', 'realpath', 'test', '['}
+WAIT_WORDS = {'sleep', 'until', 'while', 'wait'}
+NET_WORDS = {'curl', 'gh', 'ssh', 'scp', 'rsync', 'wget'}
+BUILD_WORDS = {'cargo', 'make', 'rustc', 'npm', 'node'}
 
 
 def family(model):
@@ -58,21 +61,35 @@ def kind(tools):
         return 'no tool'
     n = tools[0].get('name', '')
     if n == 'Bash':
-        c = (tools[0].get('input') or {}).get('command', '')
-        for name, rx in (('Bash build/test/commit', BUILD), ('Bash wait/poll', WAIT),
-                         ('Bash curl/gh/ssh', NET), ('Bash read/search', READ)):
-            if rx.search(c):
+        words = PREFIX.sub('', (tools[0].get('input') or {}).get('command', '')).split()
+        w, w2 = (words + ['', ''])[:2]
+        if w == 'git':
+            return 'Bash build/test/commit' if w2 in ('commit', 'push', 'add', 'tag') else 'Bash read/search'
+        if w == 'sed':
+            return 'Bash read/search' if '-n' in words[1:3] else 'Bash other'
+        if w == 'tail' and w2 == '-f':
+            return 'Bash wait/poll'
+        for name, group in (('Bash read/search', READ_WORDS), ('Bash wait/poll', WAIT_WORDS),
+                            ('Bash curl/gh/ssh', NET_WORDS), ('Bash build/test/commit', BUILD_WORDS)):
+            if w in group:
                 return name
-        return 'Bash other'
+        return 'Bash python' if w.startswith('python') else 'Bash other'
     return {'Read': 'Read/Grep/Glob', 'Grep': 'Read/Grep/Glob', 'Glob': 'Read/Grep/Glob',
             'Edit': 'Edit/Write', 'Write': 'Edit/Write', 'Agent': 'Agent', 'Task': 'Agent'}.get(
         n, 'MCP' if n.startswith('mcp__') else n)
 
 
 def replies(path):
-    """{message id: (model, usage, tool_use blocks)} for replies inside the window, plus the
-    context of the first reply after each compaction and each compaction's trigger."""
-    out, post, triggers, after = {}, [], collections.Counter(), False
+    """{message id: (model, usage, tool_use blocks)} for replies inside the window; the context of the first
+    reply after each compaction; each compaction's trigger; and the session's FIRST reply's context, or None
+    when the session started before the window. Compactions count only inside the window (2026-12-11 review:
+    a session file touched in the window used to contribute every compaction it ever had)."""
+    out, post, triggers, after, start, seen_any = {}, [], collections.Counter(), False, None, False
+
+    def in_window(d):
+        ts = d.get('timestamp', '')[:19]
+        return not ts or time.mktime(time.strptime(ts, '%Y-%m-%dT%H:%M:%S')) >= CUT
+
     with open(path, errors='replace') as fh:
         for line in fh:
             if '"assistant"' not in line and 'compact_boundary' not in line:
@@ -82,23 +99,27 @@ def replies(path):
             except ValueError:
                 continue
             if d.get('subtype') == 'compact_boundary':
-                triggers[(d.get('compactMetadata') or {}).get('trigger')] += 1
-                after = True
+                if in_window(d):
+                    triggers[(d.get('compactMetadata') or {}).get('trigger')] += 1
+                    after = True
                 continue
             m = d.get('message') or {}
             mid, u = m.get('id'), m.get('usage')
             if d.get('type') != 'assistant' or not mid or not u:
                 continue
-            ts = d.get('timestamp', '')[:19]
-            if ts and time.mktime(time.strptime(ts, '%Y-%m-%dT%H:%M:%S')) < CUT:
+            first_ever = not seen_any
+            seen_any = True
+            if not in_window(d):
                 continue
             if mid not in out:
                 out[mid] = (m.get('model'), u, [])
+                if first_ever:
+                    start = context(u)
                 if after:
                     post.append(context(u))
                     after = False
             out[mid][2].extend(b for b in (m.get('content') or []) if b.get('type') == 'tool_use')
-    return out, post, triggers
+    return out, post, triggers, start
 
 
 main, sub, by_kind, by_tool = collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
@@ -108,19 +129,19 @@ calls = multi = 0
 for f in glob.glob(ROOT + '/*.jsonl'):
     if os.path.getmtime(f) < CUT:
         continue
-    rs, post, trig = replies(f)
+    rs, post, trig, start = replies(f)
     if not rs:
         continue
     post_compact += post
     triggers += trig
+    if start is not None:
+        first.append(start)
     s = 0.0
-    for n, (model, u, tools) in enumerate(rs.values()):
+    for model, u, tools in rs.values():
         c = cost(model, u)
         s += c
         main[family(model) or str(model)] += c
         ctx.append(context(u))
-        if n == 0:
-            first.append(context(u))
         fam = family(model)
         if fam:
             i, o, cr = PRICE[fam]

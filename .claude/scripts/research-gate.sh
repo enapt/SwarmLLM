@@ -254,8 +254,12 @@ try:
                     searched_web = True
                     if in_task:
                         this_task_web = True
+                # A research agent or the research-team workflow IS an outward look
+                # (2026-12-11 audit: a /research-team run was not credited).
                 if (name in ("Read", "Grep", "Glob", "Bash") and any(k in blob for k in OUTWARD_TREES)) \
-                        or (name in ("Agent", "Task") and "prior art" in blob.lower()):
+                        or (name in ("Agent", "Task") and ("prior art" in blob.lower()
+                                                           or '"researcher"' in blob)) \
+                        or (name == "Workflow" and "research-team" in blob):
                     outward = True
                     if in_task:
                         this_task_outward = True
