@@ -253,6 +253,19 @@ const TOP_K_MOST_EXPERTS: usize = 512;
 #[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))]
 const SUM_MOST_PICKS: usize = 16;
 
+/// `SWARMLLM_MOE_ROUTE_WEIGHTS=compose` leaves the picks' softmax weights to
+/// candle's `gather` and `softmax_last_dim` (two launches a layer) — the A/B
+/// for [`top_k_softmax`] inside one binary. Read once.
+#[cfg(feature = "candle-cuda")]
+fn route_weights_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_MOE_ROUTE_WEIGHTS").as_deref() != Ok("compose"))
+}
+
+/// The most picks [`top_k_softmax`] weighs: one a lane of one warp.
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))]
+const SOFTMAX_MOST_PICKS: usize = 32;
+
 /// Each row's `k` highest `scores` (f32, last dimension the experts) as u32
 /// indices, highest first — `arg_sort_last_dim(false)` then the first `k`,
 /// without sorting the row: one warp a row (vendored `moe_route.cu`). Equal
@@ -261,6 +274,36 @@ const SUM_MOST_PICKS: usize = 16;
 /// [`route_kernels`] off — and the caller sorts.
 #[cfg(feature = "candle-cuda")]
 pub(crate) fn top_k_ids(scores: &Tensor, k: usize) -> Result<Option<Tensor>> {
+    Ok(top_k_launch(scores, k, false)?.map(|(ids, _)| ids))
+}
+
+/// [`top_k_ids`] and, in the same launch, the picks' routing weights as
+/// softmax + renormalise reads them (Qwen 3 MoE, Mixtral):
+/// `softmax_last_dim(scores.gather(ids))`, bit for bit candle's — lane j
+/// holds pick j as candle's softmax kernel holds column j. Two launches a
+/// layer fewer (`gather_u32_f32`, `softmax_f32`). `None` where
+/// [`top_k_ids`] would decline, with more than [`SOFTMAX_MOST_PICKS`] picks,
+/// or under `SWARMLLM_MOE_ROUTE_WEIGHTS=compose` — the caller composes.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn top_k_softmax(scores: &Tensor, k: usize) -> Result<Option<(Tensor, Tensor)>> {
+    if !route_weights_fused() || k > SOFTMAX_MOST_PICKS {
+        return Ok(None);
+    }
+    Ok(top_k_launch(scores, k, true)?.and_then(|(ids, w)| w.map(|w| (ids, w))))
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) fn top_k_softmax(_scores: &Tensor, _k: usize) -> Result<Option<(Tensor, Tensor)>> {
+    Ok(None)
+}
+
+/// One `moe_topk_rows` launch: the ids, and the weights where `weigh`.
+#[cfg(feature = "candle-cuda")]
+fn top_k_launch(
+    scores: &Tensor,
+    k: usize,
+    weigh: bool,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
     use candle_core::cuda_backend::cudarc::driver::DevicePtr;
     use candle_core::cuda_backend::kernels::ffi;
     use candle_core::op::BackpropOp;
@@ -272,10 +315,18 @@ pub(crate) fn top_k_ids(scores: &Tensor, k: usize) -> Result<Option<Tensor>> {
     if n == 0 || n > TOP_K_MOST_EXPERTS || k == 0 || k > n || !scores.is_contiguous() {
         return Ok(None);
     }
+    if weigh && k > SOFTMAX_MOST_PICKS {
+        return Ok(None);
+    }
     let rows = scores.elem_count() / n;
     let dev = scores.device().as_cuda_device()?;
-    // Every one of the `rows * k` ids is written — no zero-fill.
+    // Every one of the `rows * k` ids (and weights) is written — no zero-fill.
     let ids = unsafe { dev.alloc::<u32>(rows * k) }?;
+    let weights = if weigh {
+        Some(unsafe { dev.alloc::<f32>(rows * k) }?)
+    } else {
+        None
+    };
     {
         let (storage, layout) = scores.storage_and_layout();
         let Storage::Cuda(c) = &*storage else {
@@ -284,13 +335,16 @@ pub(crate) fn top_k_ids(scores: &Tensor, k: usize) -> Result<Option<Tensor>> {
         let s = c.as_cuda_slice::<f32>()?;
         let at = s.device_ptr(s.stream()).0 + (layout.start_offset() * 4) as u64;
         let ids_at = ids.device_ptr(ids.stream()).0;
+        let weights_at = weights.as_ref().map_or(0, |w| w.device_ptr(w.stream()).0);
         let stream = dev.cuda_stream().cu_stream() as i64;
         // SAFETY: `scores` is `rows * n` contiguous f32 from `at`, alive for
-        // the call; `ids` holds `rows * k`; both on the device's one stream.
+        // the call; `ids` holds `rows * k`, `weights` (where given) `rows * k`
+        // with k <= 32; all on the device's one stream.
         unsafe {
             ffi::moe_topk_rows(
                 at as *const f32,
                 ids_at as *mut u32,
+                weights_at as *mut f32,
                 rows as i32,
                 n as i32,
                 k as i32,
@@ -302,13 +356,17 @@ pub(crate) fn top_k_ids(scores: &Tensor, k: usize) -> Result<Option<Tensor>> {
     if let Some(last) = dims.last_mut() {
         *last = k;
     }
-    let ids = candle_core::CudaStorage::wrap_cuda_slice(ids, dev.clone());
-    Ok(Some(Tensor::from_storage(
-        Storage::Cuda(ids),
-        dims,
-        BackpropOp::none(),
-        false,
-    )))
+    let wrap = |storage: candle_core::CudaStorage| {
+        Tensor::from_storage(
+            Storage::Cuda(storage),
+            dims.clone(),
+            BackpropOp::none(),
+            false,
+        )
+    };
+    let ids = wrap(candle_core::CudaStorage::wrap_cuda_slice(ids, dev.clone()));
+    let weights = weights.map(|w| wrap(candle_core::CudaStorage::wrap_cuda_slice(w, dev.clone())));
+    Ok(Some((ids, weights)))
 }
 
 #[cfg(not(feature = "candle-cuda"))]

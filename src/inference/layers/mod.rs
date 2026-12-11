@@ -1990,6 +1990,16 @@ pub(crate) fn topk_on_device(
         };
         return Ok((ids, w));
     }
+    // Softmax + renormalise (Qwen 3 MoE, Mixtral): the pick and its weights
+    // in ONE launch on a card, candle's bits (`moe_card::top_k_softmax`).
+    if matches!(
+        (config.gating_func, config.renormalize_weights),
+        (MoeGatingFunc::Softmax, true)
+    ) {
+        if let Some(picked) = moe_card::top_k_softmax(&scores, k)? {
+            return Ok(picked);
+        }
+    }
     // Both gates are monotonic in the raw score, so the raw order is the pick.
     let ids = first_k_by_score(&scores, k)?;
     let weights = match (config.gating_func, config.renormalize_weights) {

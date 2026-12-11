@@ -79,7 +79,15 @@ extern "C" {
     // SwarmLLM patch: a card layer's routing helpers (`src/moe/moe_route.cu`):
     // each row's k highest scores' indices, highest first (n <= 512), and the
     // sum over a token's k picks as candle's `fast_sum` adds them (k <= 16).
-    pub fn moe_topk_rows(scores: *const f32, ids: *mut u32, rows: i32, n: i32, k: i32, stream: i64);
+    pub fn moe_topk_rows(
+        scores: *const f32,
+        ids: *mut u32,
+        weights: *mut f32,
+        rows: i32,
+        n: i32,
+        k: i32,
+        stream: i64,
+    );
     pub fn moe_sum_picks(x: *const f32, out: *mut f32, tokens: i32, k: i32, hidden: i32, stream: i64);
 
     // SwarmLLM patch (FUTURE_WORK #366 (5)): one layer's step through its

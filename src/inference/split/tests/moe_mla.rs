@@ -1090,6 +1090,71 @@ fn a_cards_pick_is_the_processors_pick() {
     assert!(moe_card::top_k_ids(&row, 0).unwrap().is_none());
 }
 
+/// On a card the pick and its softmax + renormalise weights are ONE launch
+/// (`moe_card::top_k_softmax`): the ids `top_k_ids` picks and the weights
+/// candle's `gather` and `softmax_last_dim` make of them, bit for bit — rows
+/// of 32 to 512 experts, k from 1 to 32, one token and nine, ties included,
+/// a row whose scores span hundreds (the softmax's max matters). More than
+/// 32 picks are left to candle. Red under `SWARMLLM_MOE_ROUTE_WEIGHTS=compose`
+/// (the fused pair is asserted to have run).
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn a_cards_pick_weights_are_candles_softmax_bit_for_bit() {
+    use crate::inference::layers::moe_card;
+    use candle_core::D;
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let card = crate::inference::split::loader::load_device(false);
+    if !card.is_cuda() {
+        return;
+    }
+    for (n_experts, k, tokens, spread) in [
+        (128usize, 8usize, 1usize, 0.25f32),
+        (128, 8, 9, 0.25),
+        (32, 4, 9, 3.0),
+        (256, 8, 4, 40.0),
+        (512, 16, 2, 0.5),
+        (64, 1, 3, 1.0),
+        (64, 2, 3, 1.0),
+        (64, 32, 2, 0.7),
+    ] {
+        let flat: Vec<f32> = (0..tokens * n_experts)
+            .map(|i| {
+                (((i * 37 + i / n_experts * 11) % 29) as f32 - 14.0) * spread
+                    + (i % 7) as f32 * 0.013
+            })
+            .collect();
+        let scores = Tensor::from_vec(flat, (tokens, n_experts), &card).unwrap();
+        let (ids, weights) = moe_card::top_k_softmax(&scores, k)
+            .unwrap()
+            .expect("a card row of at most 512 experts and 32 picks is weighed by the kernel");
+        let want_ids = moe_card::top_k_ids(&scores, k).unwrap().unwrap();
+        let want_w =
+            candle_nn::ops::softmax_last_dim(&scores.gather(&want_ids, D::Minus1).unwrap())
+                .unwrap();
+        assert_eq!(
+            ids.to_vec2::<u32>().unwrap(),
+            want_ids.to_vec2::<u32>().unwrap(),
+            "{n_experts} experts, k={k}: the ids"
+        );
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        assert_eq!(
+            bits(&weights),
+            bits(&want_w),
+            "{n_experts} experts, k={k}, {tokens} tokens"
+        );
+    }
+    let row = Tensor::zeros((2, 64), DType::F32, &card).unwrap();
+    assert!(moe_card::top_k_softmax(&row, 33).unwrap().is_none());
+}
+
 /// On a card a token's picks are added one thread an output
 /// (`moe_card::sum_over_picks`), in the order candle's `fast_sum` adds them:
 /// the same bits as `reshape((tokens, k, hidden)).sum(1)`, for every k a

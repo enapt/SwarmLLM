@@ -63,7 +63,7 @@ Judge a change by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark
 
 ## A card between a split's forwards keeps its clocks (2026-11-20, #487)
 
-**`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's one stream, only in the worker loop's idle branch, never more than one queued. `clock_hold::starts_a_hold` is the one match for which steps start it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
+**`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker loop's idle branch, at most one queued. `clock_hold::starts_a_hold` is the one match for which steps start it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
 
 A local reply whose request offered tools (#522) holds `turn_hold_for` from the worker's next idle turn (`Hold::Turn`), read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate`; never on battery (`clock_hold::on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
 
@@ -119,13 +119,13 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## A speculative check is captured too, and a layout is uploaded once
 
-A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no causal mask is read (`SplitModel::mask_is_read`), a dense model's to 16 (`wide_check_may_be_captured`). An idle worker records every shape ahead (`model_worker::warm_check_widths`) and a reply makes no graph before that (`DecodeGraph::may_make_graph`). A/B `SWARMLLM_CUDA_GRAPH_WARM=0`, `SWARMLLM_CHECK_GRAPH_WIDE=0`.
+A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no causal mask is read (`SplitModel::mask_is_read`), a dense model's to 16 (`wide_check_may_be_captured`). An idle worker records every shape ahead (`model_worker::warm_check_widths`); a reply makes no graph before (`DecodeGraph::may_make_graph`). A/B `SWARMLLM_CUDA_GRAPH_WARM=0`, `SWARMLLM_CHECK_GRAPH_WIDE=0`.
 
 → `docs/invariants/inference.md` § "A speculative check is captured too, and a layout is uploaded once", § "A dense check of 9-16 rows is captured"
 
 ## A tree of guesses is read through ONE wrapper, each row at its own depth (#134)
 
-**`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with everything outside a kernel made before the capture. A/B `SWARMLLM_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
+**`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with all outside a kernel made before it. A/B `SWARMLLM_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
 
 → `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card: one tree kernel, captured as a graph", § "A tree's rows are read TILED over the half cache", § "A tree's context is read by flash attention, in runs", § "A tree level's rows are ranked on the card in two launches"
 
@@ -263,7 +263,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED (2026-09-25)
 
-**`split::loader::load_moe_ffn`** is the one MoE feed-forward loader, experts QUANTIZED; **`moe_card::kernel_type`** the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks and sums in vendored kernels, candle's bits (`moe_card::top_k_ids`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `SWARMLLM_MOE_ROW_READ=staged`.
+**`split::loader::load_moe_ffn`** is the one MoE feed-forward loader, experts QUANTIZED; **`moe_card::kernel_type`** the one list of types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs through **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument and chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps an expert bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs and sums in vendored kernels, candle's bits (`moe_card::top_k_ids`, `top_k_softmax`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `…_ROUTE_WEIGHTS=compose`, `…_ROW_READ=staged`.
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "The card's expert kernels read rows directly", the Gemma 4 26B-A4B, GLM-4.5 and gpt-oss sections
 

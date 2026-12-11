@@ -3342,6 +3342,25 @@ host (`topk_host`, microseconds against milliseconds of expert reads).
 **A/B**, one binary: `SWARMLLM_MOE_ROW_READ=staged` (the shared-memory kernel),
 `SWARMLLM_MOE_ROUTE_KERNELS=0` (candle's sorts and sum). Both read once.
 
+**The pick weighs too (2026-12-12).** With softmax + renormalise routing (Qwen 3 MoE, Mixtral) the
+weights were candle's `gather` of the picked scores and `softmax_last_dim` over them — two more
+launches a layer after the pick, on a token the processor's submissions bound (the 30B-A3B banked:
+the routing was ~45 µs a layer of an 18 ms step's processor time, `SWARMLLM_PROFILE=1` with sub-stages,
+2026-12-12). `moe_topk_rows` now also writes them (`moe_card::top_k_softmax`, asked first by
+`layers::topk_on_device` for that routing): lane j keeps pick j's RAW score (`gather` reads the row as
+it is, NaN included) and runs candle's `softmax<float, float>` (`reduce.cu`, launched `(1, 32)`: column
+j on lane j) expression for expression — `fmaxf` from `-inf` and its butterfly, `expf(x - max)`, the
+sum's butterfly, `1. / tmp` (a double literal, as there), `val * inv`. So k ≤ 32; more is left to
+candle. Prior art: llama.cpp's `ggml-cuda/topk-moe.cu` folds the routing softmax, the pick and the
+weights into one warp a row; it normalises before the pick, a different rounding, so we keep candle's
+order. Test `a_cards_pick_weights_are_candles_softmax_bit_for_bit` (rows of 32-512 experts, k 1-32,
+spreads to ±560 so the max matters; red under the switch). Measured on the 30B-A3B Q2_K banked
+(48 layers, 57 slots, `SWARMLLM_COUNT_KERNELS=1`, the replies identical): 823 → 727 counted launches a
+decoded token, `gather_u32_f32` and `softmax_f32` 1 → 0 a layer; three alternated pairs of 200-token
+replies, code 40.1-41.0 → 40.9-42.5 tok/s and prose 44.0-46.3 → 47.5-48.7 (one off-arm prose reply
+read 68.2, left out) — inside the box's resolution, which the count is not. A/B
+`SWARMLLM_MOE_ROUTE_WEIGHTS=compose`.
+
 ### A split's processor-held experts read a prompt on the card (2026-10-13, #138 (1))
 
 **What it replaced.** A card/processor split ran its processor layers' experts on
