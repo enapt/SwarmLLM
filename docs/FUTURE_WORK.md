@@ -1132,7 +1132,16 @@ failed "no reachable node holds layers 21-62" 1 s after a restart (before AU's p
 window, not the build (`diagnosis.md` § 3).
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
-`P1` · split / the models between (70B) · **OPEN** — 2026-12-10 (measured; nothing built) · related: #574, #484, #461, #252
+`P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · related: #574, #484, #461, #252
+
+**(a) BUILT on main 2026-12-11**: `replacement_keeps_the_card` counts a replacement's card layers over the whole
+run against the copy's, less an eighth and never the last card layer (`keeps_the_card`), instead of only among the
+held layers. `[0, 75)` over the 3060's processor-first `[2, 53)` (18 on the card, ~18 of the run there) is now
+taken; #461's `[20..48)` (22 → 10 of 28) is still refused. A/B `SWARMLLM_REPLACEMENT_CARD_BY=held`; a DIAG line
+"a replacement keeps the card as full though it moves held layers to the processor (#577 (a))" when it decides
+differently from the old count. Evidence: `docs/invariants/memory.md` § "Counted over the whole run". Residual:
+contributor 3 (a 27B's worker read as holding the room, below) and part 1; the field check needs aa3d1e66 on a
+release carrying (a), then `ab70_1211/run.sh` (the 27B, then the 70B), counting "so it is kept" by byte offset.
 
 **Measured 2026-12-10 21:17-21:28Z on this laptop** (`~/swarmllm-gate/rc339_1211/`, `ab70_1211/`, `x70_1211/`). A
 Llama 3.3 70B request failed in all four tries, after three plans each: "Not enough memory in the swarm … room for

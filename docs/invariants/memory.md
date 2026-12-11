@@ -3946,6 +3946,23 @@ Test: `a_peer_is_told_no_up_front_where_its_range_would_swap_a_card_copy_for_a_s
 judged only a run taking in every held range; its controls: a card with room for the
 whole ask allows it, and the unasked forward is replaced as before). A/B `SWARMLLM_REPLACEMENT_KEEPS_CARD=0`. Not yet checked on the
 real link: it needs the far computer on a build carrying it.
+**Counted over the whole run (2026-12-11, FUTURE_WORK #577 (a))**: the rule counted only the HELD layers a
+replacement keeps on the card, so a range widened from a copy loaded processor-first was refused though the card
+stayed as full. Llama 3.3 70B's copy `[2, 53)` on a 3060 ran its last 18 layers on the card; a re-plan asking for
+`[0, 75)` would load card-first, about 18 there, 16 of them held, and was refused two short — every re-plan of the
+request asked that computer for such a range ("so it is kept") until the request failed after a 27B ask
+(`~/swarmllm-gate/rc339_1211/`, `ab70_1211/`). Now the replacement's card layers are counted over the run
+(`held_layers_a_fresh_spawn_keeps_on_card` with the run as its own held range) against the copy's, less an eighth
+and never the last card layer (`keeps_the_card`): #461's case (22 → 10 of 28) is still refused, and a card that
+can no longer hold as many is refused as before. The cost: an idle copy's held slice can move to the processor,
+which is the plan's to route around. A/B `SWARMLLM_REPLACEMENT_CARD_BY=held` (the held count, as before);
+`SWARMLLM_REPLACEMENT_KEEPS_CARD=0` remains the upper bound. Tests:
+`a_peer_is_told_no_up_front_where_its_range_would_swap_a_card_copy_for_a_slower_one` (on a card with room for the
+held three the widened-at-its-end ask runs fewer of its layers there and is refused; on a card it fills while moving
+the held layers to the processor it is taken, where the held count refused it) and
+`a_replacement_is_weighed_by_the_card_layers_of_its_whole_run` (both field cases). Prior art: Ollama's
+`processPending` reloads a runner whose options differ and never refuses the request (`server/sched.go`). Needs
+the far holder on a build carrying it to check on the real network.
 **The placement half (2026-11-18, #461 (4))**: a far range's processor now takes its FIRST layers
 (`hybrid::RunPlace::Start`, `inference.md` § "A far range's processor run is its FIRST layers"), so the field
 case's shape — a far range widened at its START — keeps its held layers on the card wherever the card has room

@@ -4202,6 +4202,45 @@ fn add_reserved(map: &dashmap::DashMap<ModelId, u64>, model_id: &ModelId, mb: u6
     *map.entry(model_id.clone()).or_insert(0) += mb;
 }
 
+/// How [`ModelProcessPool::replacement_keeps_the_card`] counts a
+/// replacement's card layers (#577 (a)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacementCardBy {
+    /// Over the whole run it would load: the card kept as full.
+    Run,
+    /// Only among the layers the worker already holds — as before
+    /// (`SWARMLLM_REPLACEMENT_CARD_BY=held`).
+    Held,
+}
+
+impl ReplacementCardBy {
+    /// `SWARMLLM_REPLACEMENT_CARD_BY=held` → [`Self::Held`], else [`Self::Run`].
+    /// Read once.
+    fn chosen() -> Self {
+        static BY: std::sync::OnceLock<ReplacementCardBy> = std::sync::OnceLock::new();
+        *BY.get_or_init(|| {
+            if std::env::var("SWARMLLM_REPLACEMENT_CARD_BY").as_deref() == Ok("held") {
+                ReplacementCardBy::Held
+            } else {
+                ReplacementCardBy::Run
+            }
+        })
+    }
+}
+
+/// [`ModelProcessPool::replacement_keeps_the_card`]'s line: by the whole run,
+/// the replacement's card layers `run_on_card` reach the copy's `copy` less an
+/// eighth, and at least one where the copy ran any there; by the held layers,
+/// the held layers it keeps on the card (`kept_held`) reach `copy` whole.
+fn keeps_the_card(by: ReplacementCardBy, kept_held: u32, run_on_card: u32, copy: u32) -> bool {
+    match by {
+        ReplacementCardBy::Run => {
+            run_on_card >= copy.saturating_sub(copy.div_ceil(8)).max(copy.min(1))
+        }
+        ReplacementCardBy::Held => kept_held >= copy,
+    }
+}
+
 /// What a worker's guessers keep on the card beyond the ranges it was charged
 /// for, and the card-held output head it would lend a later range ending the
 /// model (`WorkerMsg::CardBeside`, #481 (5)), in MB.
@@ -10842,8 +10881,8 @@ impl ModelProcessPool {
     /// bars it from the request (#349).
     ///
     /// For the same reason it alone asks [`Self::replacement_keeps_the_card`]:
-    /// a peer that asks is told no where the replacement would run fewer of
-    /// the worker's layers on the card, and plans around the copy here; a
+    /// a peer that asks is told no where the replacement would leave the card
+    /// emptier than the worker keeps it, and plans around the copy here; a
     /// forward that arrives unasked is served as before.
     fn forward_would_load(
         &self,
@@ -10887,13 +10926,14 @@ impl ModelProcessPool {
             && self.a_fresh_spawn_fits_in_place_of_the_worker(model_id, run, requester)
     }
 
-    /// Would replacing `h` with a fresh spawn of `run` keep on the card the
-    /// layers of `h` it goes on serving — of the layers `h` holds inside
-    /// `run`, as many as `h` runs on the card now, or as a fresh spawn of just
-    /// what `h` holds would, whichever is fewer? Asked by a peer's up-front
-    /// weighing ([`Self::forward_would_load`], [`Self::peer_load_refusal`]),
-    /// beside [`Self::a_fresh_spawn_fits_in_place_of_the_worker`] (FUTURE_WORK
-    /// #461, contributor 1).
+    /// Would replacing `h` with a fresh spawn of `run` keep the card as full —
+    /// as many layers of `run` on the card as `h` runs there inside `run` now
+    /// (or as a fresh spawn of just what `h` holds would place there,
+    /// whichever is fewer), less an eighth ([`keeps_the_card`])? Asked by a
+    /// peer's up-front weighing ([`Self::forward_would_load`],
+    /// [`Self::peer_load_refusal`]), beside
+    /// [`Self::a_fresh_spawn_fits_in_place_of_the_worker`] (FUTURE_WORK #461,
+    /// contributor 1; #577 (a)).
     ///
     /// **Only up front, never at the forward.** A "no" there holds the peer
     /// to `layers_that_fit` on its re-plan, which can route around the copy
@@ -10925,6 +10965,21 @@ impl ModelProcessPool {
     /// loaded runner while it can serve (`server/sched.go` `needsReload`). A
     /// placement this node cannot price keeps nothing back. A/B
     /// `SWARMLLM_REPLACEMENT_KEEPS_CARD=0` (read once).
+    ///
+    /// **The replacement's card layers are counted over the whole run**
+    /// (#577 (a), 2026-12-11), not only among the layers `h` already holds. A
+    /// range widened from a copy loaded processor-first puts its card layers
+    /// elsewhere in the run: Llama 3.3 70B's `[2, 53)` ran its last 18 on a
+    /// 3060, and `[0, 75)` loads card-first, `[0, ~18)` — 16 of the held
+    /// layers, refused two short though the card stays as full, and every
+    /// re-plan of the request asked that computer for such a range and was
+    /// refused ("so it is kept"), until the request failed. #461's case is
+    /// still refused: `[20..48)` ran 10 of 28 on the card against the copy's
+    /// 22. The eighth absorbs a planning estimate's distance from a placed
+    /// count (#365 refits toward the card). A/B
+    /// `SWARMLLM_REPLACEMENT_CARD_BY=held` counts only the held layers, as
+    /// before. Prior art: Ollama reloads a runner whose options differ and
+    /// never refuses the request (`server/sched.go` `processPending`).
     fn replacement_keeps_the_card(
         &self,
         model_id: &ModelId,
@@ -10960,26 +11015,36 @@ impl ModelProcessPool {
             held.iter().map(|r| r.0).min().unwrap_or(run.0),
             held.iter().map(|r| r.1).max().unwrap_or(run.1),
         );
-        match (
-            // Asked only by a peer's up-front weighing: the spawn it foresees
-            // is the swarm's.
-            self.held_layers_a_fresh_spawn_keeps_on_card(
-                model_id,
-                run,
-                &held,
-                run,
-                Requester::Swarm(None),
-            ),
-            self.held_layers_a_fresh_spawn_keeps_on_card(
-                model_id,
-                hull,
-                &held,
-                run,
-                Requester::Swarm(None),
-            ),
-        ) {
-            (Some(kept), Some(kept_in_place)) => kept >= on_card_now.min(kept_in_place),
-            _ => true,
+        // Asked only by a peer's up-front weighing: the spawn it foresees is
+        // the swarm's.
+        let swarm = Requester::Swarm(None);
+        let (Some(kept_held), Some(run_on_card), Some(kept_in_place)) = (
+            self.held_layers_a_fresh_spawn_keeps_on_card(model_id, run, &held, run, swarm),
+            // Every layer of the run counted as the run's own (#577 (a)).
+            self.held_layers_a_fresh_spawn_keeps_on_card(model_id, run, &[run], run, swarm),
+            self.held_layers_a_fresh_spawn_keeps_on_card(model_id, hull, &held, run, swarm),
+        ) else {
+            return true;
+        };
+        let copy = on_card_now.min(kept_in_place);
+        let by_the_run = keeps_the_card(ReplacementCardBy::Run, kept_held, run_on_card, copy);
+        let by_held = keeps_the_card(ReplacementCardBy::Held, kept_held, run_on_card, copy);
+        if by_the_run && !by_held {
+            tracing::info!(
+                model = %model_id,
+                run = ?run,
+                held = ?held,
+                copy_on_card = copy,
+                run_on_card,
+                held_kept_on_card = kept_held,
+                counted = ?ReplacementCardBy::chosen(),
+                "DIAG: a replacement keeps the card as full though it moves held layers to the \
+                 processor (#577 (a))"
+            );
+        }
+        match ReplacementCardBy::chosen() {
+            ReplacementCardBy::Run => by_the_run,
+            ReplacementCardBy::Held => by_held,
         }
     }
 
@@ -11966,7 +12031,7 @@ impl ModelProcessPool {
         }
         let layers_that_fit = fitting - start;
         // Refused only because the copy loaded here would be replaced by one
-        // running fewer of its layers on the card (#461): say so, never in
+        // running fewer layers on the card (#461, #577 (a)): say so, never in
         // system memory's words, which read "needs about 0 MB" for it.
         if let Some(h) = worker.as_deref().filter(|h| {
             !self.busy_beside(h, beside)
@@ -11983,8 +12048,8 @@ impl ModelProcessPool {
                 layers_that_fit,
                 card_layers_now = h.layers_on_card(),
                 "DIAG: a peer's split asks this node for a range whose load would replace \
-                 the copy here with one running fewer of its layers on the graphics card — \
-                 answering no before its prompt pass (#461)"
+                 the copy here with one running fewer layers on the graphics card — \
+                 answering no before its prompt pass (#461, #577 (a))"
             );
             let message = format!(
                 "Loading layers {start}..{end} of {} here would replace the copy this node \
@@ -21394,12 +21459,15 @@ mod tests {
     /// so what still loses the card is a range widened at its END: here the
     /// worker holds three middle layers `[2..5)` on a card with room for about
     /// three and is asked for `[2..8)`. The replacement would load (its
-    /// processor share fits) with the processor run as its first layers — the
-    /// held ones. A peer asking up front is told no; the control: a card with
-    /// room for all six keeps every held layer there, and the replacement is
-    /// allowed. A forward that arrives unasked is served as before — retired
-    /// and replaced — since a refusal there would bar this node from the
-    /// request's re-plan.
+    /// processor share fits) with fewer of its layers on the card than the
+    /// copy runs there; a peer asking up front is told no. Since #577 (a) the
+    /// card's layers are counted over the run: on a card with room for the
+    /// widened run's card layers, placed where they move the held ones to the
+    /// processor, the card is as full and the replacement is taken — counting
+    /// only the held ones refused it, and every re-plan of a 70B. The control:
+    /// a card with room for all six. A forward that arrives unasked is served
+    /// as before — retired and replaced — since a refusal there would bar this
+    /// node from the request's re-plan.
     #[tokio::test]
     async fn a_peer_is_told_no_up_front_where_its_range_would_swap_a_card_copy_for_a_slower_one() {
         let model = ModelId("seventy-b-shaped-keeps-card".into());
@@ -21456,6 +21524,25 @@ mod tests {
             "fixture: a spawn of just what it holds would keep all three there"
         );
 
+        let card_of = |run: (u32, u32)| {
+            p.held_layers_a_fresh_spawn_keeps_on_card(
+                &model,
+                run,
+                &[run],
+                run,
+                Requester::Swarm(None),
+            )
+            .expect("priced from the header")
+        };
+        // On a card with room for the three held layers, the widened run
+        // loads with fewer of its layers there than the copy runs: the card
+        // emptier, refused whether its layers are counted over the run or
+        // over the held ones (#577 (a)).
+        let emptier = card_of(asked);
+        assert!(
+            !keeps_the_card(ReplacementCardBy::Run, kept, emptier, 3),
+            "fixture: the replacement leaves the card emptier ({emptier} of {asked:?})"
+        );
         assert!(!p.replacement_keeps_the_card(&model, asked, &h));
         assert!(
             !p.forward_would_load(&model, asked, Some(&h), Requester::Swarm(None), None),
@@ -21471,8 +21558,8 @@ mod tests {
         );
         // A run sharing only PART of the held range is judged on that part —
         // the narrower runs a refusal's `layers_that_fit` probes would
-        // otherwise retire the same copy: `[3..7)` keeps `[3..5)` on the card
-        // only if its own spawn does.
+        // otherwise retire the same copy: `[3..7)` against the two held
+        // layers it shares, which the worker runs on the card.
         let partial = (3, 7);
         let kept_of_partial = p
             .held_layers_a_fresh_spawn_keeps_on_card(
@@ -21483,13 +21570,45 @@ mod tests {
                 Requester::Swarm(None),
             )
             .expect("priced from the header");
-        assert!(
-            kept_of_partial < 2,
-            "fixture: [3..7)'s processor run takes held layers ({kept_of_partial})"
+        assert_eq!(
+            p.replacement_keeps_the_card(&model, partial, &h),
+            keeps_the_card(ReplacementCardBy::Run, kept_of_partial, card_of(partial), 2),
+            "[3..7): {kept_of_partial} held layers kept, {} of the run on the card",
+            card_of(partial)
         );
-        assert!(!p.replacement_keeps_the_card(&model, partial, &h));
         // A range sharing no layer with it is weighed as before.
         assert!(p.replacement_keeps_the_card(&model, (5, 8), &h));
+
+        // The field case (#577 (a)): a card with room for the widened run's
+        // card layers, placed where they move the held ones to the
+        // processor. Counted over the held layers, refused; over the run,
+        // the card is as full and the replacement is taken.
+        let widened_fills_the_card = (held_mb..=asked_mb * 2)
+            .step_by(usize::try_from((held_mb / 50).max(1)).unwrap_or(1))
+            .find(|&budget| {
+                p.set_vram_budget_mb(budget);
+                let kept = p
+                    .held_layers_a_fresh_spawn_keeps_on_card(
+                        &model,
+                        asked,
+                        &[held],
+                        asked,
+                        Requester::Swarm(None),
+                    )
+                    .expect("priced from the header");
+                kept < 3 && keeps_the_card(ReplacementCardBy::Run, kept, card_of(asked), 3)
+            });
+        let budget = widened_fills_the_card
+            .expect("fixture: some card fills with the widened run while its held layers move");
+        p.set_vram_budget_mb(budget);
+        assert!(
+            p.replacement_keeps_the_card(&model, asked, &h),
+            "at {budget} MB"
+        );
+        assert!(
+            p.forward_would_load(&model, asked, Some(&h), Requester::Swarm(None), None),
+            "up front at {budget} MB: a range keeping the card as full is taken"
+        );
 
         // Control: a card with room for the whole ask keeps every held layer
         // there, and the replacement may go ahead.
@@ -21525,6 +21644,31 @@ mod tests {
         assert!(matches!(outcome, Growth::Respawn));
         assert!(p.workers.get(&model).is_none(), "retired for a fresh spawn");
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// **A replacement is weighed by the card layers of its whole run** (#577
+    /// (a)), on the two cases measured. Llama 3.3 70B's copy `[2, 53)` on a
+    /// 3060 ran its last 18 on the card; `[0, 75)` loads card-first, about 18
+    /// there, 16 of them held: taken, where the held count refused it and the
+    /// request failed. #461's 14B copy ran 22 on the card; `[20..48)` ran 10
+    /// of 28: refused either way. The line gives an eighth, never the last
+    /// card layer.
+    #[test]
+    fn a_replacement_is_weighed_by_the_card_layers_of_its_whole_run() {
+        use ReplacementCardBy::{Held, Run};
+        // #577: 18 on the card, 16 of them held.
+        assert!(keeps_the_card(Run, 16, 18, 18));
+        assert!(!keeps_the_card(Held, 16, 18, 18));
+        // #461: 10 of 28 against 22.
+        assert!(!keeps_the_card(Run, 10, 10, 22));
+        assert!(!keeps_the_card(Held, 10, 10, 22));
+        // The eighth: 18 → 15 is the line.
+        assert!(keeps_the_card(Run, 0, 15, 18));
+        assert!(!keeps_the_card(Run, 0, 14, 18));
+        // A copy with one card layer is never replaced by one with none.
+        assert!(!keeps_the_card(Run, 0, 0, 1));
+        assert!(keeps_the_card(Run, 0, 1, 1));
+        assert_eq!(ReplacementCardBy::chosen(), Run, "the default");
     }
 
     /// **A coordinator weighs a peer's fresh load as that peer's own up-front
