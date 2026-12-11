@@ -7,6 +7,8 @@
       "Write",
       "Glob",
       "Grep",
+      "WebSearch",
+      "WebFetch",
       "Bash(cargo *)",
       "Bash(cargo)",
       "Bash(rustup *)",
@@ -59,7 +61,12 @@
       "Agent(feature-dev:code-reviewer)",
       "Agent(claude-code-guide)",
       "Agent(security-reviewer)",
-      "Agent(digest)"
+      "Agent(digest)",
+      "Agent(researcher)",
+      "Agent(design-debater)",
+      "Agent(web-fetch)",
+      "Workflow(research-team)",
+      "Workflow(design-debate)"
     ],
     "deny": [
       "Bash(cargo publish *)",
