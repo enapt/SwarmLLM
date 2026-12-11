@@ -4217,12 +4217,15 @@ pub(crate) struct CardBeside {
     lends_head_mb: AtomicU64,
     charged_mb: AtomicU64,
     /// What its guessers keep in the MACHINE's memory — a sibling drafter
-    /// beside a whole model on the processor (#541) — as reported, and as
-    /// folded into a processor worker's RAM charge.
+    /// beside a whole model on the processor (#541), or beside one split
+    /// between a card and the processor (#541 (i)) — as reported, and as
+    /// folded into the worker's RAM charge.
     machine_reported_mb: AtomicU64,
     machine_charged_mb: AtomicU64,
-    /// The room a sibling drafter would have beside its whole model on the
-    /// card, as reported (#541 (a)) — read by the download pass through
+    /// The room a sibling drafter would have where it would sit, as reported
+    /// (`SplitModel::sibling_room`): on the card beside a whole model there
+    /// (#541 (a)), in the machine's memory beside a card/processor split (#541
+    /// (i)) — read by the download pass through
     /// [`ModelProcessPool::card_room_for_a_sibling`]; never charged.
     sibling_room_mb: AtomicU64,
 }
@@ -7880,13 +7883,16 @@ impl ModelProcessPool {
         !self.card_in_play() || self.is_cpu_bound_for_lack_of_vram(model_id, requester)
     }
 
-    /// The room `target`'s live worker reported for a small sibling drafter
-    /// beside it on the card (`WorkerMsg::CardBeside`, #541 (a)), in bytes:
-    /// what its conversation budget keeps past what a sibling must leave
-    /// conversations (`SplitModel::sibling_room_on_the_card`). `None` with no
-    /// live worker, no card in play, a model not whole on the card, or no
-    /// room — read by the reply's choice, where `None` is "any": a processor
-    /// target. The download pass reads [`Self::room_a_fetched_sibling_must_fit`].
+    /// The room `target`'s live card worker reported for a small sibling
+    /// drafter (`WorkerMsg::CardBeside`), in bytes: what its conversation
+    /// budget keeps where the sibling would sit past what a sibling must leave
+    /// conversations (`SplitModel::sibling_room`) — the card beside a whole
+    /// model there (#541 (a)), the machine's memory beside a card/processor
+    /// split (#541 (i), priced there: [`Self::sibling_sits_on_the_processor`]).
+    /// `None` with no live worker, no card in play, a model on the processor,
+    /// or no room — read by the reply's choice, where `None` is "any": a
+    /// processor target. The download pass reads
+    /// [`Self::room_a_fetched_sibling_must_fit`].
     pub(crate) fn card_room_for_a_sibling(&self, target: &ModelId) -> Option<u64> {
         if !self.card_in_play() {
             return None;
@@ -7904,10 +7910,12 @@ impl ModelProcessPool {
 
     /// The room a sibling the download pass FETCHES for `target` must fit
     /// (#541 (a), `engine_drafter::sibling_to_acquire`), in bytes: what its
-    /// live worker whole on the card reports, `Some(0)` where it reports none —
-    /// and `Some(0)` with no live worker, whose placement is not known here.
+    /// live card worker reports — whole on the card, or split between the card
+    /// and the processor (#541 (i)) — `Some(0)` where it reports none, and
+    /// `Some(0)` with no live worker, whose placement is not known here.
     /// `None` (any sibling) only off the card: no card in play, or a worker
-    /// placed on the processor. Read as [`Self::card_room_for_a_sibling`]
+    /// placed on the processor. A split's worker had read as "any" too, and
+    /// refused every sibling fetched for it (`NotThisPlacement`). Read as [`Self::card_room_for_a_sibling`]
     /// reads, a want recorded while a card's worker had room stayed for
     /// `DRAFTER_WANTED_FOR`, and once that worker reported none, or was gone,
     /// its `None` read as "any" and fetched a sibling the worker then refused
@@ -7918,27 +7926,51 @@ impl ModelProcessPool {
         if !self.card_in_play() {
             return None;
         }
-        let on_the_card = self
+        let on_the_processor = self
             .workers
             .get(target)
             .filter(|h| !h.dead.load(Ordering::Acquire))
-            .map(|h| !h.short_of_the_card());
-        match on_the_card {
-            Some(false) => None,
-            Some(true) => Some(self.card_room_for_a_sibling(target).unwrap_or(0)),
+            .map(|h| h.charged_against_ram || h.placed_on_cpu_because.is_some());
+        match on_the_processor {
+            Some(true) => None,
+            Some(false) => Some(self.card_room_for_a_sibling(target).unwrap_or(0)),
             None => Some(0),
         }
     }
 
-    /// What a sibling drafter `model` would take of a card's conversation
-    /// budget, read off its header: its weights and its cache to `positions` —
-    /// the charge its worker makes (`SplitModel::attach_sibling_drafter`).
-    pub(crate) fn sibling_card_bytes(&self, model: &ModelId, positions: usize) -> Option<u64> {
+    /// Does a sibling beside `target`'s live worker sit on the processor — a
+    /// card worker whose model is split between the card and the processor
+    /// (#541 (i), `SplitModel::sibling_seat`)? What prices the sibling's cache
+    /// ([`Self::sibling_bytes`]).
+    pub(crate) fn sibling_sits_on_the_processor(&self, target: &ModelId) -> bool {
+        self.workers
+            .get(target)
+            .filter(|h| !h.dead.load(Ordering::Acquire))
+            .is_some_and(|h| {
+                !h.charged_against_ram && h.placed_on_cpu_because.is_none() && h.short_of_the_card()
+            })
+    }
+
+    /// What a sibling drafter `model` would take of its target's conversation
+    /// budget, read off its header: its weights and its cache to `positions` on
+    /// the device it would sit on (the processor's layout `on_the_processor`)
+    /// — the charge its worker makes (`SplitModel::attach_sibling_drafter`).
+    pub(crate) fn sibling_bytes(
+        &self,
+        model: &ModelId,
+        positions: usize,
+        on_the_processor: bool,
+    ) -> Option<u64> {
         let inputs = self.footprint_inputs(model, None)?;
+        let cache = if on_the_processor {
+            inputs.kv.processor
+        } else {
+            inputs.kv.card
+        };
         Some(
             inputs
                 .quantized_weight_bytes
-                .saturating_add(inputs.kv.card.bytes_for(positions)),
+                .saturating_add(cache.bytes_for(positions)),
         )
     }
 
@@ -9540,13 +9572,17 @@ impl ModelProcessPool {
     }
 
     /// Fold what `handle`'s guessers keep beyond its ranges ([`CardBeside`],
-    /// as the worker last reported it) into its charge: the worker's
-    /// `charged_mb` and the model's reservation move by the difference from
-    /// what was folded in before — on a card worker what they keep on the card
-    /// into `vram_reserved_mb`, on a processor worker what they keep in the
-    /// machine's memory (a sibling drafter, #541) into `ram_reserved_mb`. The
-    /// caller holds `spawn_lock`, the lock every other change to a live
-    /// worker's charge runs under.
+    /// as the worker last reported it) into its charge: the worker's charge and
+    /// the model's reservation move by the difference from what was folded in
+    /// before — what they keep on the card into a card worker's `charged_mb`
+    /// and `vram_reserved_mb`, what they keep in the machine's memory (a
+    /// sibling drafter, #541) into `ram_reserved_mb` and a processor worker's
+    /// `charged_mb` or a card worker's machine share (`host_share_mb`, which
+    /// its departure releases against the machine): a card worker's sibling
+    /// sits on the processor beside a card/processor split (#541 (i)), and was
+    /// folded nowhere while one device's figure stood for both. The caller
+    /// holds `spawn_lock`, the lock every other change to a live worker's
+    /// charge runs under.
     ///
     /// Without it the ledger's figure for a worker was its ranges alone:
     /// Qwen3.8-27B's first range here kept the 994 MB output head for its guess
@@ -9578,11 +9614,40 @@ impl ModelProcessPool {
         }
         let beside = &handle.card_beside;
         let on_card = handle.holds_gpu_memory();
-        let (reported, charged) = if on_card {
-            (&beside.reported_mb, &beside.charged_mb)
+        if on_card {
+            self.fold_guessers(
+                model_id,
+                handle,
+                (&beside.reported_mb, &beside.charged_mb),
+                true,
+                &handle.charged_mb,
+            );
+        }
+        let machine_held = if on_card {
+            &handle.host_share_mb
         } else {
-            (&beside.machine_reported_mb, &beside.machine_charged_mb)
+            &handle.charged_mb
         };
+        self.fold_guessers(
+            model_id,
+            handle,
+            (&beside.machine_reported_mb, &beside.machine_charged_mb),
+            false,
+            machine_held,
+        );
+    }
+
+    /// One device's half of [`Self::charge_what_its_guessers_hold`]: move the
+    /// model's reservation on that device (`on_card`) and the worker's `held`
+    /// figure by what `reported` differs from what `charged` folded in before.
+    fn fold_guessers(
+        &self,
+        model_id: &ModelId,
+        handle: &WorkerHandle,
+        (reported, charged): (&AtomicU64, &AtomicU64),
+        on_card: bool,
+        held: &AtomicU64,
+    ) {
         let reported = reported.load(Ordering::Acquire);
         let was = charged.swap(reported, Ordering::AcqRel);
         if reported == was {
@@ -9596,7 +9661,7 @@ impl ModelProcessPool {
         if reported > was {
             let more = reported - was;
             add_reserved(reserved, model_id, more);
-            handle.charged_mb.fetch_add(more, Ordering::AcqRel);
+            held.fetch_add(more, Ordering::AcqRel);
         } else {
             let less = was - reported;
             if on_card {
@@ -9605,10 +9670,8 @@ impl ModelProcessPool {
                 self.release_ram_charge(model_id, less);
             }
             // Under `spawn_lock`, where every other writer of it runs.
-            let current = handle.charged_mb.load(Ordering::Acquire);
-            handle
-                .charged_mb
-                .fetch_sub(less.min(current), Ordering::AcqRel);
+            let current = held.load(Ordering::Acquire);
+            held.fetch_sub(less.min(current), Ordering::AcqRel);
         }
         tracing::info!(
             model = %model_id,
@@ -9616,6 +9679,7 @@ impl ModelProcessPool {
             guessers_mb = reported,
             was_mb = was,
             worker_charged_mb = handle.charged_mb.load(Ordering::Acquire),
+            worker_machine_share_mb = handle.host_share_mb.load(Ordering::Acquire),
             "DIAG: the worker's charge now counts what its guessers keep beside its ranges (#481 (5), #541)"
         );
     }
@@ -24483,11 +24547,48 @@ mod tests {
         p.charge_what_guessers_hold_on_every_worker();
         assert_eq!(p.ram_committed_mb(), 9_000);
         assert_eq!(c.charged_mb.load(Ordering::Acquire), 9_000);
+        // A card worker split between the card and the processor holds its
+        // sibling on the processor (#541 (i)): that joins the machine's charge
+        // as its machine share, which its departure releases against the
+        // machine, beside a card charge its guessers' card bytes still move.
+        let split = fake_worker_handle_split(
+            false,
+            None,
+            false,
+            std::time::Instant::now(),
+            Some(CardSplit::Layers {
+                on_card: 18,
+                total: 80,
+            }),
+        )
+        .await;
+        let seventy_b = ModelId("split-seventy-b".into());
+        split.charged_mb.store(10_000, Ordering::Release);
+        split.host_share_mb.store(30_000, Ordering::Release);
+        add_reserved(&p.vram_reserved_mb, &seventy_b, 10_000);
+        add_reserved(&p.ram_reserved_mb, &seventy_b, 30_000);
+        p.workers.insert(seventy_b.clone(), split.clone());
+        split.card_beside.note_machine(1_400 * MIB);
+        p.charge_what_guessers_hold_on_every_worker();
+        assert_eq!(p.ram_committed_mb(), 9_000 + 30_000 + 1_400);
+        assert_eq!(split.host_share_mb.load(Ordering::Acquire), 31_400);
+        assert_eq!(
+            split.charged_mb.load(Ordering::Acquire),
+            10_000,
+            "the card charge is the card's"
+        );
+        assert_eq!(p.vram_committed_mb(), 4_732 + 227 + 10_000);
+        p.charge_what_guessers_hold_on_every_worker();
+        assert_eq!(p.ram_committed_mb(), 9_000 + 31_400, "folded once");
+        split.card_beside.note_machine(0);
+        p.charge_what_guessers_hold_on_every_worker();
+        assert_eq!(p.ram_committed_mb(), 9_000 + 30_000);
+        assert_eq!(split.host_share_mb.load(Ordering::Acquire), 30_000);
         // A worker replaced under its model is not the one charged.
         let replaced = fake_worker_handle_on(false, None, false).await;
         replaced.card_beside.note_report(800 * MIB, 0);
         p.charge_what_its_guessers_hold(&model, &replaced);
-        assert_eq!(p.vram_committed_mb(), 4_732 + 227);
+        assert_eq!(p.vram_committed_mb(), 4_732 + 227 + 10_000);
         assert_eq!(replaced.charged_mb.load(Ordering::Acquire), 0);
     }
 
@@ -24542,6 +24643,44 @@ mod tests {
             None,
             "on the processor"
         );
+        assert!(
+            !p.sibling_sits_on_the_processor(&target),
+            "a whole processor model"
+        );
+        // A card worker split between the card and the processor (#541 (i)):
+        // its sibling sits on the processor, fetched only within the room the
+        // worker reports there — it had read as "any", and every sibling
+        // fetched for it was refused.
+        let split = fake_worker_handle_split(
+            false,
+            None,
+            false,
+            std::time::Instant::now(),
+            Some(CardSplit::Layers {
+                on_card: 18,
+                total: 80,
+            }),
+        )
+        .await;
+        p.workers.insert(target.clone(), split.clone());
+        assert!(p.sibling_sits_on_the_processor(&target));
+        assert_eq!(
+            p.room_a_fetched_sibling_must_fit(&target),
+            Some(0),
+            "no room reported"
+        );
+        split.card_beside.note_sibling_room(1_500 * MIB);
+        assert_eq!(
+            p.room_a_fetched_sibling_must_fit(&target),
+            Some(1_500 * MIB)
+        );
+        assert_eq!(p.card_room_for_a_sibling(&target), Some(1_500 * MIB));
+        let whole = fake_worker_handle_on(false, None, false).await;
+        p.workers.insert(target.clone(), whole);
+        assert!(
+            !p.sibling_sits_on_the_processor(&target),
+            "whole on the card"
+        );
     }
 
     /// A card's whole model reports the room a sibling drafter would have
@@ -24587,12 +24726,18 @@ mod tests {
         p.test_footprint_inputs.insert(sibling.clone(), inputs);
         let positions = crate::inference::split::SIBLING_MOST_POSITIONS;
         assert_eq!(
-            p.sibling_card_bytes(&sibling, positions),
+            p.sibling_bytes(&sibling, positions, false),
             Some(500 * MIB + inputs.kv.card.bytes_for(positions))
         );
         assert!(inputs.kv.card.bytes_for(positions) > 0);
+        // On the processor beside a card/processor split (#541 (i)): its cache
+        // priced as the processor keeps it.
         assert_eq!(
-            p.sibling_card_bytes(&ModelId("no-header".into()), positions),
+            p.sibling_bytes(&sibling, positions, true),
+            Some(500 * MIB + inputs.kv.processor.bytes_for(positions))
+        );
+        assert_eq!(
+            p.sibling_bytes(&ModelId("no-header".into()), positions, false),
             None
         );
     }

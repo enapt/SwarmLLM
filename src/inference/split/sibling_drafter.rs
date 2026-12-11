@@ -37,7 +37,26 @@
 //! its memory to the cache, where vLLM keeps a draft resident even with
 //! speculation off; PyTorch's caching allocator frees what it keeps and asks
 //! once more before an out-of-memory; SGLang retracts requests for room.
+//!
+//! **Beside a card/processor split it sits on the processor** (#541 (i),
+//! [`SiblingSeat::OnTheProcessor`]): a whole model too large for its card runs
+//! most of a step on the processor — Llama 3.3 70B with 18 of 80 layers on a
+//! 3060 wrote 1.1 tokens a second guessing with n-grams alone, ~1.02 a round —
+//! where a 1B of its family guesses in a few percent of that step. It is
+//! charged to the machine's memory (the split's second budget, #262) and
+//! reported as the room there (`WorkerMsg::CardBeside`), and where the card's
+//! own guesses (`hybrid::processor_run`, `RunStandIn`) are offered too, each
+//! round goes to whichever writes faster (`model_worker::LocalSpec`).
+//! Prior art: llama.cpp places its draft model apart from a partly offloaded
+//! target (`--device-draft`, `--gpu-layers-draft`), and tries its drafters in a
+//! fixed order, the first that drafts taking the round (`common/speculative.cpp`,
+//! master `0bc838c7`) — no pace weighed; prima.cpp's home cluster took Llama 3.3
+//! 70B from 674 to 442 ms a token with speculation (arXiv 2504.08791); a
+//! Qwen3.6-35B-A3B with experts on the processor went from 38.3 to 15.9 tok/s
+//! with a 0.8B draft, the drafted check computing every expert — which the
+//! measured pace (#541 (h)) refuses, never a fixed bar.
 
+use super::kv_cache::KvHome;
 use crate::inference::split::{KvCacheStore, SplitModel};
 use crate::types::ModelId;
 
@@ -97,8 +116,11 @@ pub(crate) struct SiblingDrafter {
     pub(crate) model_id: ModelId,
     /// Token ids below this are its own (`SiblingDrafterAsk::reads`).
     pub(crate) reads: u32,
-    /// What it took of the target's conversation budget.
+    /// What it took of the target's conversation budget in [`Self::home`].
     takes: u64,
+    /// The memory it sits in, whose budget it was charged to and is given
+    /// back to ([`SplitModel::sibling_home`]).
+    home: KvHome,
     /// Times its step's graph was tried on the card and not made
     /// (`model_worker::record_sibling_step`): tried again — the card's refusal
     /// is answered by its target shedding graphs before the next try — up to
@@ -263,34 +285,146 @@ impl SiblingDrafter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SiblingAttach {
     Attached,
-    /// Not a whole model run on the processor alone, or one whose family
-    /// guesses with its own head or block drafter.
+    /// No seat for one beside this model ([`SplitModel::sibling_seat`]), or a
+    /// sibling the loader did not place whole on the seat's device.
     NotThisModel,
     /// It would not leave the target the room [`SplitModel::sibling_beside`]
     /// says it must.
     NoRoom,
 }
 
+/// Where a sibling drafter sits beside its target ([`SplitModel::sibling_seat`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiblingSeat {
+    /// On the target's own device, which runs every layer of it — the
+    /// processor, or a card ([`sibling_on_card_on`]): a card's step is ~10-25
+    /// ms, a 0.5B's on the processor ~16 ms.
+    WithItsTarget,
+    /// On the processor, beside a target split between a card and the
+    /// processor (#541 (i)): charged to the machine's memory, never the card's.
+    OnTheProcessor,
+}
+
+/// Where a whole model that may hold a sibling runs, as [`seat_for`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetRuns {
+    /// Every layer on the processor.
+    OnTheProcessor,
+    /// Every layer on one card.
+    OnACard,
+    /// Split between a card and the processor (`hybrid::LayerPlacement`).
+    OnACardAndTheProcessor,
+    /// Anything else — layers on two cards.
+    Elsewhere,
+}
+
+/// [`SplitModel::sibling_seat`]'s rule for a whole model that may hold a
+/// sibling: by where it runs, and the switches `SWARMLLM_SIBLING_ON_CARD`
+/// (`on_card`) and `SWARMLLM_SIBLING_ON_HYBRID` (`beside_a_split`).
+fn seat_for(runs: TargetRuns, on_card: bool, beside_a_split: bool) -> Option<SiblingSeat> {
+    match runs {
+        TargetRuns::OnTheProcessor => Some(SiblingSeat::WithItsTarget),
+        TargetRuns::OnACard => on_card.then_some(SiblingSeat::WithItsTarget),
+        TargetRuns::OnACardAndTheProcessor => beside_a_split.then_some(SiblingSeat::OnTheProcessor),
+        TargetRuns::Elsewhere => None,
+    }
+}
+
+impl SiblingSeat {
+    /// The memory the sibling's weights and cache live in, beside a target
+    /// whose caches' first home is `target_home`.
+    fn home(self, target_home: KvHome) -> KvHome {
+        match self {
+            Self::WithItsTarget => target_home,
+            Self::OnTheProcessor => KvHome::Host,
+        }
+    }
+}
+
 impl SplitModel {
-    /// May a sibling drafter sit beside this model (#541)? A whole model, not
-    /// a view, every layer on ONE device — the processor, or a card
-    /// ([`sibling_on_card_on`]), where the sibling sits too: a card's step is
-    /// ~10-25 ms, a 0.5B's on the processor ~16 ms — no recurrent state (a
-    /// refused guess is taken back by cutting the cache), and no guess head or
-    /// block drafter of its own, which guess where a sibling would. Never a
-    /// card/processor split. Prior art: llama.cpp puts its draft model on the
-    /// target's devices unless told otherwise (`--spec-draft-device`,
-    /// `-ngld`).
-    pub(crate) fn may_hold_a_sibling_drafter(&self) -> bool {
-        self.layer_start == 0
+    /// Where a sibling drafter may sit beside this model (#541), `None` where
+    /// none may: a whole model, not a view, no recurrent state (a refused guess
+    /// is taken back by cutting the cache), and no guess head or block drafter
+    /// of its own, which guess where a sibling would. On its own device where
+    /// that runs every layer ([`SiblingSeat::WithItsTarget`]); on the processor
+    /// beside a card/processor split ([`SiblingSeat::OnTheProcessor`], #541
+    /// (i); `SWARMLLM_SIBLING_ON_HYBRID=0` refuses it, as before). Prior art:
+    /// llama.cpp puts its draft model on the target's devices unless told
+    /// otherwise (`--spec-draft-device`, `-ngld`).
+    pub(crate) fn sibling_seat(&self) -> Option<SiblingSeat> {
+        let whole = self.layer_start == 0
             && self.layer_end == self.total_layers
             && self.output.is_some()
             && self.viewed_from().is_none()
-            && (self.device.is_cpu() || sibling_on_card_on())
-            && self.runs_whole_on(&self.device)
             && !self.carries_recurrent_state()
             && self.mtp.is_none()
-            && self.block_drafter.is_none()
+            && self.block_drafter.is_none();
+        if !whole {
+            return None;
+        }
+        let runs = if self.runs_whole_on(&self.device) {
+            if self.device.is_cpu() {
+                TargetRuns::OnTheProcessor
+            } else {
+                TargetRuns::OnACard
+            }
+        } else if self.device.is_cuda()
+            && self.layer_devices.iter().any(candle_core::Device::is_cpu)
+        {
+            TargetRuns::OnACardAndTheProcessor
+        } else {
+            TargetRuns::Elsewhere
+        };
+        seat_for(runs, sibling_on_card_on(), sibling_beside_a_split_on())
+    }
+
+    /// May a sibling drafter sit beside this model ([`Self::sibling_seat`])?
+    pub(crate) fn may_hold_a_sibling_drafter(&self) -> bool {
+        self.sibling_seat().is_some()
+    }
+
+    /// The memory a sibling beside this model lives in, and is charged to:
+    /// where its caches live for a model on one device, the machine's beside a
+    /// card/processor split. The ONE answer every room question asks
+    /// ([`Self::sibling_beside`], `model_worker::conversations_hold`).
+    pub(crate) fn sibling_home(&self) -> KvHome {
+        self.sibling_seat()
+            .unwrap_or(SiblingSeat::WithItsTarget)
+            .home(self.kv_home())
+    }
+
+    /// The device a sibling beside this model is loaded on
+    /// (`model_worker::sibling_attached`): the processor beside a
+    /// card/processor split, else this model's own.
+    pub(crate) fn sibling_device(&self) -> candle_core::Device {
+        match self.sibling_seat() {
+            Some(SiblingSeat::OnTheProcessor) => candle_core::Device::Cpu,
+            _ => self.device.clone(),
+        }
+    }
+
+    /// This model's conversation budget in `home` as it stands — the field a
+    /// sibling's charge comes off ([`Self::attach_sibling_drafter`]).
+    fn budget_slot(&mut self, home: KvHome) -> Option<&mut u64> {
+        if home == self.kv_home() {
+            self.kv_budget_bytes.as_mut()
+        } else if home == KvHome::Host {
+            self.host_kv_budget_bytes.as_mut()
+        } else {
+            None
+        }
+    }
+
+    /// What a conversation's cache costs a position in `home`, unwidened: the
+    /// figure a sibling's keep is priced by.
+    fn growth_in(&self, home: KvHome) -> super::kv_budget::KvGrowth {
+        if home == self.kv_home() {
+            self.kv_growth
+        } else if home == KvHome::Host {
+            self.host_kv_growth
+        } else {
+            super::kv_budget::KvGrowth::default()
+        }
     }
 
     /// Does every layer of this model run on `device`?
@@ -318,32 +452,54 @@ impl SplitModel {
             .map_or(0, |s| s.takes)
     }
 
-    /// The room a sibling drafter would have beside this model on its card
-    /// with no conversation held: what the conversation budget keeps, any
-    /// sibling's charge given back, past what [`Self::sibling_beside`] keeps
-    /// for conversations. Reported to the daemon (`WorkerMsg::CardBeside`),
-    /// whose download pass fetches a sibling for a card only within it
-    /// (#541 (a)): a copy fetched past it would never load. 0 off a card,
-    /// where no sibling may sit, and where the budget is unknown.
-    pub(crate) fn sibling_room_on_the_card(&self) -> u64 {
-        if !self.device.is_cuda() || !self.may_hold_a_sibling_drafter() {
+    /// The room a sibling drafter would have beside this model where it would
+    /// sit ([`Self::sibling_home`]) with no conversation held: what the
+    /// conversation budget there keeps, any sibling's charge given back, past
+    /// what [`Self::sibling_beside`] keeps for conversations. Reported to the
+    /// daemon by a card worker (`WorkerMsg::CardBeside`), whose download pass
+    /// fetches a sibling only within it (#541 (a)): a copy fetched past it
+    /// would never load. The card's room for a model whole on it, the
+    /// machine's beside a card/processor split (#541 (i)). 0 for a model on the
+    /// processor alone (the daemon reads its worker's placement instead), where
+    /// no sibling may sit, and where the budget is unknown.
+    ///
+    /// Beside a card/processor split the machine's budget is read as the
+    /// machine stands NOW, the sibling's own bytes counted back as ours: the
+    /// loader takes it before the processor-held weights are read in
+    /// (`loader::machine_room_bytes`), and for Llama 3.3 70B with 62 of 80
+    /// layers on the processor that figure is ~33 GB over what stays free.
+    pub(crate) fn sibling_room(&self) -> u64 {
+        let Some(seat) = self.sibling_seat().filter(|_| !self.device.is_cpu()) else {
             return 0;
-        }
-        self.budget_without_the_sibling()
-            .map_or(0, |b| b.saturating_sub(self.sibling_keeps_at_least(false)))
+        };
+        let budget = match seat {
+            SiblingSeat::WithItsTarget => self.budget_without_the_sibling(),
+            SiblingSeat::OnTheProcessor => self.budget_without_the_sibling().map(|without| {
+                let ours = self.sibling_drafter.as_ref().map_or(0, |s| s.takes);
+                super::kv_budget::device_free_and_total_bytes(&candle_core::Device::Cpu).map_or(
+                    without,
+                    |(free, total)| {
+                        super::kv_budget::budget_reconciled_with_device(
+                            without, ours, 0, free, total,
+                        )
+                    },
+                )
+            }),
+        };
+        budget.map_or(0, |b| b.saturating_sub(self.sibling_keeps_at_least(false)))
     }
 
-    /// What a sibling must leave this model's conversations at the least:
-    /// one of half the context where it lends ([`SIBLING_LEAVES_CONTEXT_OVER`]),
-    /// one of the whole context where it may not — the model serves runs of
-    /// itself, or `SWARMLLM_SIBLING_LENDS=0`.
+    /// What a sibling must leave this model's conversations where it sits at
+    /// the least: one of half the context where it lends
+    /// ([`SIBLING_LEAVES_CONTEXT_OVER`]), one of the whole context where it may
+    /// not — the model serves runs of itself, or `SWARMLLM_SIBLING_LENDS=0`.
     fn sibling_keeps_at_least(&self, serving_runs: bool) -> u64 {
         let positions = if sibling_lends(serving_runs) {
             self.max_seq_len / SIBLING_LEAVES_CONTEXT_OVER
         } else {
             self.max_seq_len
         };
-        self.kv_growth.bytes_for(positions)
+        self.growth_in(self.sibling_home()).bytes_for(positions)
     }
 
     /// The room a sibling is weighed against beside this model, and what it
@@ -358,7 +514,10 @@ impl SplitModel {
     /// NOW (`kv_budget_now`: a tenant that came after the load is seen) and
     /// leaves what conversations hold — allocated or promised — or one of half
     /// the context, whichever is more. Not lending, it is held to one
-    /// conversation of the whole context beside it, as before.
+    /// conversation of the whole context beside it, as before. Both in the
+    /// memory it sits in ([`Self::sibling_home`]): beside a card/processor
+    /// split, the machine's, against the conversations the processor-held
+    /// layers keep there (#541 (i)); `holds` is read in the same memory.
     pub(crate) fn sibling_beside(&self, holds: ConversationsHold) -> SiblingBeside {
         let at_least = self.sibling_keeps_at_least(holds.serving_runs);
         if !sibling_lends(holds.serving_runs) {
@@ -369,7 +528,7 @@ impl SplitModel {
         }
         // With a sibling still attached this is short by its charge (the card's
         // reading cannot give back what it holds): conservative, never more.
-        let (budget, _) = self.kv_budget_now(self.kv_home(), holds.live, holds.cached);
+        let (budget, _) = self.kv_budget_now(self.sibling_home(), holds.live, holds.cached);
         SiblingBeside {
             budget,
             keeps: at_least.max(holds.live.saturating_add(holds.promised)),
@@ -386,18 +545,21 @@ impl SplitModel {
             super::block_drafter::fits_beside_one_conversation(
                 self.budget_without_the_sibling(),
                 s.takes,
-                self.kv_growth.bytes_for(self.max_seq_len),
+                self.growth_in(s.home).bytes_for(self.max_seq_len),
             )
         })
     }
 
     /// The room the attached sibling holds in `home` and would give back
     /// ([`Self::give_back_the_sibling`]) — what a peer's question counts as
-    /// free (`model_worker::admit_prompt_in`, `Admitting::OnlyWeigh`). It sits
-    /// where its target's caches do. Nothing under `SWARMLLM_SIBLING_LENDS=0`.
-    pub(crate) fn room_the_sibling_lends_in(&self, home: super::kv_cache::KvHome) -> u64 {
+    /// free (`model_worker::admit_prompt_in`, `Admitting::OnlyWeigh`) and a
+    /// refused prompt takes back (`model_worker::admit_this_prompt`, asked in
+    /// the memory the refusal was short in). Its own memory only: the machine's
+    /// beside a card/processor split, where a card's refusal gets nothing from
+    /// it. Nothing under `SWARMLLM_SIBLING_LENDS=0`.
+    pub(crate) fn room_the_sibling_lends_in(&self, home: KvHome) -> u64 {
         match &self.sibling_drafter {
-            Some(s) if home == self.kv_home() && lending_switched_on() => s.takes,
+            Some(s) if home == s.home && lending_switched_on() => s.takes,
             _ => 0,
         }
     }
@@ -456,8 +618,14 @@ impl SplitModel {
     /// card has refused a capture memory and the process holds more than it
     /// keeps (`cuda_graph::DecodeGraph::shed_for_the_process`): the sibling holds
     /// one shape, so the room its next guess needs can only come from here.
+    /// A sibling on the processor beside a card/processor split (#541 (i))
+    /// sheds nothing: its guesses take no card memory.
     pub(crate) fn sibling_drafter_mut(&mut self) -> Option<&mut SiblingDrafter> {
-        if self.sibling_drafter.is_some() {
+        if self
+            .sibling_drafter
+            .as_ref()
+            .is_some_and(|s| s.model.device().is_cuda())
+        {
             if let crate::inference::cuda_graph::DecodeGraphSlot::On(graph) = &mut self.decode_graph
             {
                 graph.shed_for_the_process();
@@ -483,7 +651,8 @@ impl SplitModel {
     /// its cache to [`SIBLING_MOST_POSITIONS`] against this model's conversation
     /// budget, only while it leaves the room `beside` says (asked before the
     /// load, [`Self::sibling_beside`]). Refused, the drafter is dropped and
-    /// nothing is charged.
+    /// nothing is charged. The budget is the one where it sits
+    /// ([`Self::sibling_home`]): the machine's beside a card/processor split.
     pub(crate) fn attach_sibling_drafter(
         &mut self,
         drafter: SplitModel,
@@ -492,12 +661,12 @@ impl SplitModel {
         weight_bytes: u64,
         beside: SiblingBeside,
     ) -> SiblingAttach {
-        // Beside a whole model on one device, on that device: a sibling the
-        // loader placed elsewhere — a card's limit short of its layers — is
-        // not kept.
-        if !self.may_hold_a_sibling_drafter() || !drafter.runs_whole_on(&self.device) {
+        // On the device its seat names, whole: a sibling the loader placed
+        // elsewhere — a card's limit short of its layers — is not kept.
+        if !self.may_hold_a_sibling_drafter() || !drafter.runs_whole_on(&self.sibling_device()) {
             return SiblingAttach::NotThisModel;
         }
+        let home = self.sibling_home();
         let takes =
             weight_bytes.saturating_add(drafter.kv_growth.bytes_for(SIBLING_MOST_POSITIONS));
         let fits = beside.fits(takes);
@@ -506,7 +675,8 @@ impl SplitModel {
             mb = takes >> 20,
             budget_mb = ?beside.budget.map(|b| b >> 20),
             keeps_mb = beside.keeps >> 20,
-            one_conversation_mb = self.kv_growth.bytes_for(self.max_seq_len) >> 20,
+            one_conversation_mb = self.growth_in(home).bytes_for(self.max_seq_len) >> 20,
+            home = ?home,
             attached = fits,
             "sibling drafter (#541)"
         );
@@ -514,8 +684,8 @@ impl SplitModel {
             return SiblingAttach::NoRoom;
         }
         self.detach_sibling_drafter();
-        if let Some(b) = self.kv_budget_bytes.as_mut() {
-            *b -= takes;
+        if let Some(b) = self.budget_slot(home) {
+            *b = b.saturating_sub(takes);
         }
         self.sibling_drafter = Some(Box::new(SiblingDrafter {
             model: drafter,
@@ -523,6 +693,7 @@ impl SplitModel {
             model_id,
             reads,
             takes,
+            home,
             step_tries: 0,
             read_ms_per_position: None,
             held: Vec::new(),
@@ -533,7 +704,7 @@ impl SplitModel {
     /// Drop the sibling drafter, giving its charge back.
     pub(crate) fn detach_sibling_drafter(&mut self) {
         if let Some(old) = self.sibling_drafter.take() {
-            if let Some(b) = self.kv_budget_bytes.as_mut() {
+            if let Some(b) = self.budget_slot(old.home) {
                 *b = b.saturating_add(old.takes);
             }
         }
@@ -551,10 +722,16 @@ impl SplitModel {
         self.sibling_drafter = drafter;
     }
 
-    /// The conversation budget as it would be with no sibling attached.
+    /// The conversation budget where a sibling sits ([`Self::sibling_home`])
+    /// as it would be with no sibling attached.
     fn budget_without_the_sibling(&self) -> Option<u64> {
-        let given_back = self.sibling_drafter.as_ref().map_or(0, |s| s.takes);
-        self.kv_budget_bytes.map(|b| b.saturating_add(given_back))
+        let home = self.sibling_home();
+        let given_back = self
+            .sibling_drafter
+            .as_ref()
+            .filter(|s| s.home == home)
+            .map_or(0, |s| s.takes);
+        self.kv_budget(home).0.map(|b| b.saturating_add(given_back))
     }
 }
 
@@ -628,6 +805,16 @@ pub(crate) fn sibling_on_card_on() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_ON_CARD").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `SWARMLLM_SIBLING_ON_HYBRID=0`: a whole model split between a card and the
+/// processor guesses without a sibling, as before (#541 (i)) — for A/B inside
+/// one binary. Read once.
+pub(crate) fn sibling_beside_a_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_SIBLING_ON_HYBRID").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +849,45 @@ mod tests {
         // Unknown cost: at once, as before.
         assert!(sibling_may_start(5_027, None, at(0.0)));
         assert!(sibling_may_start(5_027, Some(f64::NAN), at(0.0)));
+    }
+
+    /// **What it is for** (#541 (i)): a whole model split between a card and
+    /// the processor — Llama 3.3 70B with 18 of 80 layers on a 3060, guessing
+    /// with n-grams alone at 1.02 tokens a round — has a seat for a sibling ON
+    /// THE PROCESSOR, charged to the machine's memory; its A/B switch takes the
+    /// seat away, and a model on one device keeps its own.
+    #[test]
+    fn a_model_split_between_a_card_and_the_processor_seats_its_sibling_on_the_processor() {
+        use SiblingSeat::{OnTheProcessor, WithItsTarget};
+        let split = TargetRuns::OnACardAndTheProcessor;
+        assert_eq!(seat_for(split, true, true), Some(OnTheProcessor));
+        assert_eq!(OnTheProcessor.home(KvHome::Card), KvHome::Host);
+        assert_eq!(
+            seat_for(split, true, false),
+            None,
+            "SWARMLLM_SIBLING_ON_HYBRID=0"
+        );
+        assert_eq!(
+            seat_for(split, false, true),
+            Some(OnTheProcessor),
+            "the card's switch is about a sibling ON the card"
+        );
+        assert_eq!(
+            seat_for(TargetRuns::OnACard, true, true),
+            Some(WithItsTarget)
+        );
+        assert_eq!(WithItsTarget.home(KvHome::Card), KvHome::Card);
+        assert_eq!(seat_for(TargetRuns::OnACard, false, true), None);
+        assert_eq!(
+            seat_for(TargetRuns::OnTheProcessor, false, false),
+            Some(WithItsTarget)
+        );
+        assert_eq!(WithItsTarget.home(KvHome::Host), KvHome::Host);
+        assert_eq!(
+            seat_for(TargetRuns::Elsewhere, true, true),
+            None,
+            "two cards"
+        );
     }
 
     /// **The rent is what the sibling would have saved at the reply's own

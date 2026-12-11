@@ -379,15 +379,18 @@ pub enum WorkerMsg {
     ///
     /// `machine_guessers_bytes`: what the held models' guessers keep in the
     /// machine's memory beyond the worker's charge — a sibling drafter beside a
-    /// whole model on the processor (#541) — folded into a processor worker's
-    /// RAM charge the same way. Prior art: vLLM's `determine_available_memory`
+    /// whole model on the processor (#541), or beside one split between a card
+    /// and the processor (#541 (i)) — folded into the worker's RAM charge the
+    /// same way. Prior art: vLLM's `determine_available_memory`
     /// profiles a worker after everything it loads, a draft model in the same
     /// worker included, so the drafter is in the instance's own figure.
     ///
-    /// `sibling_room_bytes`: the room a sibling drafter would have beside a
-    /// whole model on the card once one conversation of its context fits
-    /// (`SplitModel::sibling_room_on_the_card`, #541 (a)) — 0 where none may
-    /// sit. The download pass fetches a sibling for a card only within it.
+    /// `sibling_room_bytes`: the room a sibling drafter would have where it
+    /// would sit once a conversation of half its target's context fits
+    /// (`SplitModel::sibling_room`) — on the card beside a whole model there
+    /// (#541 (a)), in the machine's memory beside a card/processor split (#541
+    /// (i)); 0 where none may sit. The download pass fetches a sibling for a
+    /// card worker only within it.
     /// Prior art: llama.cpp's `--fit` counts the draft model against the
     /// target's own devices before it sizes anything (`common/fit.cpp`,
     /// `common_fit_extra_model`: "the extra model competes for the same memory").

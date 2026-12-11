@@ -3903,10 +3903,10 @@ section.
   there only at a shorter context (measured at 4,096); Llama-3.1-8B + 3.2-1B (1,252 MB) not at all. Whether a card's
   sibling may hold room the longest conversation would need — given back when a prompt needs it — is (c)'s question
   on a card. **A card node fetches one that fits** (12-03): the worker reports the room beside one conversation of its
-  card's whole model (`SplitModel::sibling_room_on_the_card` → `WorkerMsg::CardBeside::sibling_room_bytes`), the pool
+  card's whole model (`SplitModel::sibling_room` → `WorkerMsg::CardBeside::sibling_room_bytes`), the pool
   reads it (`ModelProcessPool::card_room_for_a_sibling`), `beside_a_whole_model` records the want only where it is
   reported, and the chooser and the pass take only a sibling whose weights and cache fit it (`sibling_fits_beside`,
-  `sibling_card_bytes`) — an 8 GB card's 7B at 8,192 reports 654 MB, under the 0.5B's 830, so nothing is fetched
+  `sibling_bytes`) — an 8 GB card's 7B at 8,192 reports 654 MB, under the 0.5B's 830, so nothing is fetched
   there. Tests `a_card_wants_a_sibling_only_within_the_room_its_worker_reported`,
   `a_sibling_for_a_card_must_fit_the_room_its_worker_reported`. ✅ **The pre-release review's residual** (fixed
   2026-12-03): a want recorded while a card target reported room stayed for `DRAFTER_WANTED_FOR`, and once that worker
@@ -3985,7 +3985,20 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   keeps 1.35×. A/B `SWARMLLM_SIBLING_ROUNDS=acceptance`. **Left**: the head and a block drafter still take the copies'
   rounds by acceptance — a head's guess costs about a layer and a block drafter is held to a plain step, so measure
   where one costs more before moving them to the same rule.
-- (i) **OPEN — a whole model split between a FULL card and the processor never gets a sibling** (found 2026-12-10).
+- (i) **BUILT on main 2026-12-11 — a whole model split between a FULL card and the processor gets a sibling ON THE
+  PROCESSOR** (found 2026-12-10). `SplitModel::sibling_seat` → `SiblingSeat::OnTheProcessor`, charged in the machine's
+  memory (`sibling_home`; the room report reads the machine NOW, the loader's figure being taken before the processor
+  weights load); a prompt refused for room names the memory it was short in (`PromptRefusal::home`), so the sibling
+  gives back only there; the pool folds its bytes into a card worker's machine share (`fold_guessers`,
+  `host_share_mb`) and the download pass fetches for a split only within the reported room (it had read "any", and
+  every sibling fetched for a split was refused). The plan gated the seat on the card being unable to guess; built
+  instead: where the card's stand-in guesses too, each round goes to whichever writes faster by measured acceptance
+  and guess time (`LocalSpec::sibling_before_the_card`; the card has one first try) — a card guessing over a fifth of
+  a 70B agrees ~25% of the time beside a ~900 ms step, while over most of an 8B beside a 65 ms step it can win. A/B
+  `SWARMLLM_SIBLING_ON_HYBRID=0`. Prior art read: llama.cpp tries its drafters in a fixed order, the first that
+  drafts taking the round (`common/speculative.cpp`) — no pace. Residual: the local A/B on a capped card
+  (`~/swarmllm-gate/e2e541i/run541i.sh`), and the 70B on aa3d1e66 once a release carries it. The text below is the
+  finding as written.
   Llama 3.3 70B handed whole to aa3d1e66 (RTX 3060, 18 layers on the card, the rest on its processor) guessed with
   n-grams alone, twice: "block drafter none (no drafter file there); 62 rounds wrote 64 (1.03 a round, 2 guesses
   kept)", 1.1 tok/s (this node's log, `how the computer that wrote this reply guessed`, 21:34Z and earlier). The
@@ -4009,7 +4022,8 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
     A drafted batch makes the processor compute every expert it touches.
   So it pays on a DENSE target whose processor layers are bound by memory reads, where a check of a few positions
   costs about one step. On a mixture-of-experts target with experts on the processor, (h)'s pace rule must be what
-  refuses it; test that case. A 1B draft reads ~1% of a 70B's bytes a guess, from the same memory. It needs a far holder on the new build to measure, so after a release.
+  refuses it; test that case. A 1B draft reads ~1% of a 70B's bytes a guess, from the same memory. It needs a far holder on the new build to measure, so after a
+  release. release.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)

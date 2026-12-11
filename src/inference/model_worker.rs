@@ -1014,7 +1014,7 @@ fn card_beside(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> (u
         .unwrap_or(0);
     let sibling_room = models
         .values()
-        .map(SplitModel::sibling_room_on_the_card)
+        .map(SplitModel::sibling_room)
         .max()
         .unwrap_or(0);
     (guessers, lends, machine, sibling_room)
@@ -5266,6 +5266,10 @@ struct CardGuesses {
     declined: u64,
     /// Those declines in a row, and the guesses made anyway ([`Probing`]).
     probing: Probing,
+    /// Has it been asked to guess this reply — the one first try a sibling
+    /// beside it leaves it before the two are compared
+    /// (`LocalSpec::sibling_before_the_card`, #541 (i))?
+    tried: bool,
 }
 
 impl CardGuesses {
@@ -5288,6 +5292,7 @@ impl CardGuesses {
             accepted: 0,
             declined: 0,
             probing: Probing::default(),
+            tried: false,
         })
     }
 
@@ -5362,17 +5367,19 @@ fn attach_sibling_drafter(
     state
 }
 
-/// What `model`'s conversations hold in the memory its caches live in, for the
-/// sibling's room question (#541 (c), `split::ConversationsHold`): read after
-/// the reply's own admission, so its promise is counted. `serving_runs`: does
-/// the worker hold a view of this model (`serve_from_a_loaded_copy`)?
+/// What `model`'s conversations hold in the memory a sibling would sit in
+/// (`SplitModel::sibling_home`: the machine's beside a card/processor split,
+/// #541 (i)), for the sibling's room question (#541 (c),
+/// `split::ConversationsHold`): read after the reply's own admission, so its
+/// promise is counted. `serving_runs`: does the worker hold a view of this
+/// model (`serve_from_a_loaded_copy`)?
 fn conversations_hold(
     model: &SplitModel,
     kv_store: &KvCacheStore,
     prefix_cache: &PrefixCache,
     serving_runs: bool,
 ) -> crate::inference::split::ConversationsHold {
-    let home = model.kv_home();
+    let home = model.sibling_home();
     crate::inference::split::ConversationsHold {
         live: kv_store.occupancy().allocated_in(home),
         promised: kv_store.outstanding_admission_bytes(home),
@@ -5486,9 +5493,13 @@ fn sibling_attached(
             );
             return Ok(None);
         }
-        // On the model's own device and stream (#541 (a)): the attach
-        // refuses a sibling the loader placed anywhere else.
-        let _joins = crate::inference::split::SiblingJoinsCard::of(model.device());
+        // On the seat's device — the model's own device and stream (#541 (a)),
+        // or the processor beside a card/processor split (#541 (i)): the
+        // attach refuses a sibling the loader placed anywhere else. A load on
+        // the processor turns the processor's repacked weights on for itself
+        // (`loader::load_device`); the next load on the card turns them off.
+        let seat = model.sibling_device();
+        let _joins = crate::inference::split::SiblingJoinsCard::of(&seat);
         let drafter = crate::daemon::shard_loader::load_model_range(
             &crate::daemon::shard_loader::ShardLoadParams {
                 model_dir: &dir,
@@ -5499,7 +5510,7 @@ fn sibling_attached(
                 is_first: true,
                 is_last: true,
                 manifest: &manifest,
-                force_cpu: model.device().is_cpu(),
+                force_cpu: seat.is_cpu(),
             },
         )?;
         Ok(Some((drafter, weight_bytes)))
@@ -5755,8 +5766,21 @@ impl SiblingGuesses {
 fn guesser_writes_faster_than_copies(
     step_ms: Option<f64>,
     check: &crate::inference::dsd_controller::CheckCost,
-    (alpha, guess_ms, most): (f64, Option<f64>, usize),
+    guesser: (f64, Option<f64>, usize),
     (copies_alpha, run): (f64, usize),
+) -> Option<bool> {
+    guesser_writes_faster(step_ms, check, guesser, (copies_alpha, Some(0.0), run))
+}
+
+/// Does a guesser at `(acceptance, ms a guess, most guesses)` write faster than
+/// `other` priced the same way — each at the count that writes fastest beside a
+/// step of `step_ms` and the check line? `None` until the step, the check and
+/// both guesses have been timed (`LocalSpec::sibling_before_the_card`, #541 (i)).
+fn guesser_writes_faster(
+    step_ms: Option<f64>,
+    check: &crate::inference::dsd_controller::CheckCost,
+    (alpha, guess_ms, most): (f64, Option<f64>, usize),
+    (other_alpha, other_ms, other_most): (f64, Option<f64>, usize),
 ) -> Option<bool> {
     let step = crate::inference::dsd_controller::Step::Here(step_ms?);
     let rate = |alpha: f64, most: usize, each: f64| {
@@ -5769,7 +5793,7 @@ fn guesser_writes_faster_than_copies(
         )
         .map(|(_, per_ms)| per_ms)
     };
-    Some(rate(alpha, most, guess_ms?)? > rate(copies_alpha, run, 0.0)?)
+    Some(rate(alpha, most, guess_ms?)? > rate(other_alpha, other_most, other_ms?)?)
 }
 
 /// Whether the sibling takes a round from the conversation's copies by the
@@ -8516,6 +8540,40 @@ impl LocalSpec {
         .unwrap_or(by_acceptance)
     }
 
+    /// Does the sibling take a round the card's own guesses would otherwise
+    /// take (#541 (i))? A whole model split between a card and the processor
+    /// can have both: its card guesses past the processor run through a
+    /// stand-in (`hybrid::processor_run`), and a sibling sits on the processor.
+    /// Each is priced as [`Self::sibling_writes_faster_than`] prices the
+    /// sibling against the copies — at the count that writes fastest beside a
+    /// step and the check line — each guess at its own time, and the faster
+    /// takes the round. A card guessing over few of the model's layers (its
+    /// stand-in agreed 25% of the time with 25 of Llama 3.1 8B's 32 skipped)
+    /// loses to a sibling beside a long step; over most of them, beside a
+    /// short one, it can win. The card has one first try, its guess the
+    /// cheaper to time; after that an unpriced pair goes to the sibling. No
+    /// card guesses, or `SWARMLLM_SIBLING_ROUNDS=acceptance`: the sibling first.
+    /// Prior art: llama.cpp's server tries its drafters in a fixed order, the
+    /// first that drafts taking the round (`common/speculative.cpp`) — no pace.
+    fn sibling_before_the_card(&self, room: usize) -> bool {
+        let (Some(s), Some(card)) = (self.sibling.as_ref(), self.card.as_ref()) else {
+            return true;
+        };
+        if !sibling_rounds_by_rate() {
+            return true;
+        }
+        if !card.tried && card.declined == 0 {
+            return false;
+        }
+        guesser_writes_faster(
+            self.step_ms.median(),
+            &self.check,
+            (s.acceptance.alpha(), s.guess_ms.median(), room),
+            (card.acceptance.alpha(), card.guess_ms.median(), room),
+        )
+        .unwrap_or(true)
+    }
+
     /// How many guesses the block drafter makes this round ([`BlockGuesses`]):
     /// none before a plain step has been timed, a few before a check has
     /// (`dsd_controller::first_block_guesses`), then the count that pays with
@@ -9015,6 +9073,7 @@ impl LocalSpec {
                     && (found.is_empty()
                         || worth == 0
                         || self.sibling_writes_faster_than(found.len(), room))
+                    && (!found.is_empty() || self.sibling_before_the_card(room))
                     && s.may_start(
                         model,
                         self.ctx.len(),
@@ -9086,6 +9145,7 @@ impl LocalSpec {
             }
             if gamma > 0 {
                 if let Some(card) = self.card.as_mut() {
+                    card.tried = true;
                     let started = std::time::Instant::now();
                     if let Some(Err(e)) = card.stand_in.as_mut().map(|s| s.refresh()) {
                         tracing::warn!(error = %e, "card guesses: stand-in dropped for this reply");
@@ -10351,7 +10411,7 @@ fn admit_this_prompt(
     };
     // Only where the room it lends would close the gap: a prompt too long
     // without it keeps the sibling for the next reply.
-    let lent = model.room_the_sibling_lends_in(model.kv_home());
+    let lent = model.room_the_sibling_lends_in(refused.home);
     if lent == 0 || refused.short_by > lent {
         return Err(refused);
     }
@@ -10460,6 +10520,10 @@ struct PromptRefusal {
     error: SwarmError,
     needed: u64,
     short_by: u64,
+    /// The memory it was short in: the room a sibling lends is given back
+    /// only there (`SplitModel::room_the_sibling_lends_in`, #541 (i) — beside
+    /// a card/processor split it lends the machine's, never the card's).
+    home: KvHome,
     /// Why — only [`Shortfall::TooLong`] is helped by a placement with more
     /// room for conversations (#454, [`tell_the_room_a_prompt_wanted`]).
     shortfall: Shortfall,
@@ -10816,6 +10880,7 @@ fn admit_prompt_in(
         error,
         needed,
         short_by,
+        home,
         shortfall: why,
     })
 }
@@ -10931,12 +10996,17 @@ fn admit_prompt_up_front(
             let lent: u64 = holders
                 .iter()
                 .filter_map(|key| models.get(key))
-                .map(|m| m.room_the_sibling_lends_in(m.kv_home()))
+                .map(|m| m.room_the_sibling_lends_in(refused.home))
                 .fold(0, u64::saturating_add);
             if admitting == Admitting::UpFront && lent > 0 && refused.short_by <= lent {
                 let given_back = holders
                     .iter()
-                    .filter_map(|key| models.get_mut(key)?.give_back_the_sibling())
+                    .filter_map(|key| {
+                        let model = models.get_mut(key)?;
+                        (model.room_the_sibling_lends_in(refused.home) > 0)
+                            .then(|| model.give_back_the_sibling())
+                            .flatten()
+                    })
                     .fold(0u64, u64::saturating_add);
                 if given_back > 0 {
                     tracing::info!(
@@ -18685,7 +18755,7 @@ mod sibling_state_tests {
 
 #[cfg(test)]
 mod sibling_round_tests {
-    use super::guesser_writes_faster_than_copies;
+    use super::{guesser_writes_faster, guesser_writes_faster_than_copies};
     use crate::inference::dsd_controller::CheckCost;
 
     fn line(fixed: f64, slope: f64) -> CheckCost {
@@ -18727,6 +18797,59 @@ mod sibling_round_tests {
         assert_eq!(
             guesser_writes_faster_than_copies(None, &processor, (0.95, Some(18.0), 16), (0.8, 12)),
             None
+        );
+    }
+
+    /// **What it is for** (#541 (i)): beside a card/processor split both the
+    /// card (through a stand-in for the processor run) and a sibling on the
+    /// processor can guess, and the round goes to the one that writes faster.
+    /// A 70B with a fifth of its layers on the card — a step of ~900 ms, the
+    /// card's guess agreeing a quarter of the time — gives it to the sibling;
+    /// an 8B split about 40/60 — a 65 ms step, the card guessing in 4 ms over
+    /// most of its layers — keeps it for the card. A mixture-of-experts target
+    /// whose processor computes every expert a drafted row touches (a check
+    /// line rising a step a position: a Qwen3.6-35B-A3B went 38.3 → 15.9 tok/s
+    /// with a draft) takes no guesses from the sibling at all.
+    #[test]
+    fn beside_a_split_the_round_goes_to_whichever_of_the_sibling_and_the_card_writes_faster() {
+        let seventy_b = line(900.0, 15.0);
+        assert_eq!(
+            guesser_writes_faster(
+                Some(900.0),
+                &seventy_b,
+                (0.7, Some(30.0), 8),
+                (0.25, Some(30.0), 8)
+            ),
+            Some(true),
+            "the sibling beside a long step"
+        );
+        let eight_b = line(65.0, 3.0);
+        assert_eq!(
+            guesser_writes_faster(
+                Some(65.0),
+                &eight_b,
+                (0.65, Some(25.0), 8),
+                (0.45, Some(4.0), 8)
+            ),
+            Some(false),
+            "the card's cheap guesses beside a short step"
+        );
+        assert_eq!(
+            guesser_writes_faster(Some(65.0), &eight_b, (0.65, Some(25.0), 8), (0.45, None, 8)),
+            None,
+            "the card's guess untimed: no answer"
+        );
+        let experts = line(40.0, 40.0);
+        assert_eq!(
+            crate::inference::dsd_controller::best_gamma_beside_a_step(
+                0.7,
+                Some(40.0),
+                &experts,
+                8,
+                10.0
+            ),
+            Some(0),
+            "a drafted check that computes every expert is not worth a guess"
         );
     }
 }

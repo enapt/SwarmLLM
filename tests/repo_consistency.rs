@@ -9741,6 +9741,7 @@ const WORKER_MAP_READERS_THAT_SEND_NO_WORK: &[&str] = &[
     "others_on_card_when_placed_mb",
     "card_room_for_a_sibling",
     "room_a_fetched_sibling_must_fit",
+    "sibling_sits_on_the_processor",
     "charge_what_its_guessers_hold",
 ];
 

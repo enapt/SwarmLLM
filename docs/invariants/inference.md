@@ -11671,8 +11671,10 @@ line made the arms write different replies; `stream_bench.py` now says so when i
 
 **What a change must keep.**
 - `engine_drafter::beside_a_whole_model` is the one choice, REQUIRED by `ModelProcessPool::generate` at all four
-  call sites; the worker attaches only where `SplitModel::may_hold_a_sibling_drafter` (every layer on ONE device —
-  the processor, or a card with the sibling on that card — no recurrent state, no head or block drafter of its own).
+  call sites; the worker attaches only where `SplitModel::sibling_seat` gives a seat (a whole model, no recurrent
+  state, no head or block drafter of its own: every layer on ONE device — the processor, or a card with the sibling
+  on that card — or split between a card and the processor with the sibling on the processor, #541 (i), § "Beside a
+  card/processor split, on the processor" below).
 - On a card the sibling loads on its target's device (`split::SiblingJoinsCard`, held around the load and asked by
   `loader::load_device`), is counted in the card charge (`guessers_card_bytes`), and the graph of its one-position
   step — the only shape it runs on a card — is made at attach (`model_worker::record_sibling_step`; tried again by
@@ -11688,7 +11690,8 @@ line made the arms write different replies; `stream_bench.py` now says so when i
   (`sibling_to_acquire`) — the split's size rule (a quarter of the target) would fetch a 3B for a 14B, whose guess
   reads a third of a step on one processor.
 - The pool charges it: the worker reports its bytes (`WorkerMsg::CardBeside::machine_guessers_bytes`) and
-  `ModelProcessPool::charge_what_its_guessers_hold` folds them into the processor worker's `ram_reserved_mb` — the
+  `ModelProcessPool::charge_what_its_guessers_hold` folds them into `ram_reserved_mb` — a processor worker's own
+  charge, a card worker's machine share (`host_share_mb`, released with it, #541 (i)) — the
   budget's owner sees it (`arch-worker-memory.md` § "A budget is charged by whatever owns the resource"), where the
   worker's conversation grant alone left its headroom counted free by a later admission.
 - A failure stops it for the reply and never fails one.
@@ -11756,8 +11759,8 @@ tests judge it. **Room**: at the default 8,192 context the 7B's conversation bud
 the sibling (830 MB: 639 MB of parts, its cache to `SIBLING_MOST_POSITIONS`) or one conversation (896 MB), not both, so
 it is `NoRoom` there; Llama-3.1-8B + 3.2-1B (1,252 MB) is `NoRoom` even at 4,096. A 12 GB card holds both. A/B
 `SWARMLLM_SIBLING_ON_CARD=0`. **What a card fetches**: only a sibling that fits the room its worker REPORTS beside one
-conversation (`SplitModel::sibling_room_on_the_card` → `WorkerMsg::CardBeside` → `card_room_for_a_sibling`), weighed
-as the worker charges it (`ModelProcessPool::sibling_card_bytes`: parts plus cache to `SIBLING_MOST_POSITIONS`, off
+conversation (`SplitModel::sibling_room` → `WorkerMsg::CardBeside` → `card_room_for_a_sibling`), weighed
+as the worker charges it (`ModelProcessPool::sibling_bytes`: parts plus cache to `SIBLING_MOST_POSITIONS`, off
 the header) — the want is never recorded for a card with no room, or the 8 GB card above would fetch a copy it
 refuses. Prior art: llama.cpp's `--fit` counts the draft model against the target's own devices first
 (`common/fit.cpp`, `common_fit_extra_model`).
@@ -11783,7 +11786,7 @@ reply (`sibling_drafter_mut` answers none, `SiblingGuesses::stop`). The next rep
 (`split::view`), and its admission cannot ask the root's sibling for room — so a root lending room gives it back
 before a view of it is made (`serve_from_a_loaded_copy`), and while it serves runs of itself its sibling keeps the
 whole-context rule (`ConversationsHold::serving_runs`). The state after a give-back is `NoRoom` (no new
-`SiblingState` variant: it crosses the wire). The fetch filter reads the same rule (`sibling_room_on_the_card`: the
+`SiblingState` variant: it crosses the wire). The fetch filter reads the same rule (`sibling_room`: the
 room past half the context). A/B `SWARMLLM_SIBLING_LENDS=0`. Tests:
 `a_sibling_lends_the_room_beside_half_the_context`, `a_prompt_needing_the_room_a_sibling_lends_gets_it_back`,
 `a_prompt_admitted_up_front_takes_back_the_room_a_sibling_lends`,
@@ -11904,6 +11907,41 @@ On the processor every chat turn now writes as fast as no sibling and code keeps
 helps every chat turn. The card's 90-token summary is the rent's worst case: a 0.3 s read against a 1.7 s reply, bought
 in one arm of each pair (about twice the better choice, as the rule allows). On the earlier build (keeping, rounds by
 acceptance, rent at a step; `run541k.sh`) the processor's t2 and t3 ran at 36-38 ms a token.
+
+### Beside a card/processor split, on the processor (2026-12-11, FUTURE_WORK #541 (i))
+
+**Why.** Llama 3.3 70B handed whole to a 3060 (18 of 80 layers on the card) guessed with n-grams alone: 1.02 tokens
+a round, 1.1 tok/s. The seat rule asked for every layer on ONE device ("a card's step is ~10-25 ms, a 0.5B's on the
+processor ~16 ms"), which prices a model all on its card; one mostly on the processor steps in ~900 ms, where a 1B
+of its family guesses in a few percent of that.
+
+**What it does.** `SplitModel::sibling_seat` is the one answer: `WithItsTarget` for a model on one device (as
+before), `OnTheProcessor` beside a card/processor split (`SWARMLLM_SIBLING_ON_HYBRID=0` refuses it). The sibling is
+loaded on the processor (`sibling_device`, `force_cpu`), and everything about its room is asked in `sibling_home` —
+the machine's memory, the split's second budget (#262): `sibling_beside`, `conversations_hold`, the attach's charge
+and the detach's give-back (each sibling records its `home`), `room_the_sibling_lends_in` (a prompt refused for room
+names the memory it was short in, `PromptRefusal::home`, so a card refusal never takes a processor sibling's room).
+The room it reports (`sibling_room` → `WorkerMsg::CardBeside`) reads the machine NOW: the loader takes the machine's
+figure before the processor weights load (`loader::machine_room_bytes`), ~33 GB over for the 70B. The pool folds its
+bytes into the card worker's machine share (`fold_guessers` → `host_share_mb`, released with the worker), prices its
+cache as the processor keeps it (`sibling_bytes`, `sibling_sits_on_the_processor`), and the download pass fetches for
+a split only within the reported room — it had read a split's worker as "any", and every sibling fetched was refused.
+
+**The round, not a bar.** Where the card's stand-in can guess too (`hybrid::processor_run` in the middle, a fifth or
+more of the layers on the card), each round goes to whichever writes faster, priced as #541 (h) prices the sibling
+against the copies (`LocalSpec::sibling_before_the_card` → `guesser_writes_faster`): the card has one first try, an
+unpriced pair goes to the sibling. A card guessing over a fifth of a 70B (its stand-in agreed 25% of the time with 25
+of Llama 3.1 8B's 32 skipped) loses beside a ~900 ms step; over most of an 8B beside a 65 ms step it can win
+(`beside_a_split_the_round_goes_to_whichever_of_the_sibling_and_the_card_writes_faster`). A mixture-of-experts target
+whose drafted check computes every expert is refused by the guess count itself (`best_gamma_beside_a_step` → 0).
+Prior art: llama.cpp places its draft apart from a partly offloaded target (`--device-draft`, `--gpu-layers-draft`)
+and tries its drafters in a fixed order, the first that drafts taking the round (`common/speculative.cpp`) — no pace;
+prima.cpp took Llama 3.3 70B from 674 to 442 ms a token with speculation (arXiv 2504.08791); a Qwen3.6-35B-A3B with
+experts on the processor went 38.3 → 15.9 tok/s with a 0.8B draft.
+
+**What a change must keep.** One seat answer; every room question in `sibling_home`; the sibling's graphs are never
+shed for (`sibling_drafter_mut` sheds only for a sibling on a card); a processor sibling's load turns the processor's
+repack on for itself only — every later load sets it again (`loader::load_device`).
 
 ## A card between a split's forwards keeps its clocks (2026-11-20, FUTURE_WORK #487)
 

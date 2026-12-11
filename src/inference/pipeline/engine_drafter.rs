@@ -754,7 +754,9 @@ fn held_whole_sized(state: &SharedState) -> Vec<(DrafterSize, ModelId)> {
 /// `SWARMLLM_SIBLING_DRAFTER=0`.
 ///
 /// Where the processor serves the reply (`ModelProcessPool::serves_on_cpu`,
-/// for `requester` — the one placement a worker holds a sibling in) and the
+/// for `requester`) or a card worker reports room for one
+/// (`ModelProcessPool::card_room_for_a_sibling`: on its card, #541 (a), or in
+/// the machine's memory beside a card/processor split, #541 (i)) and the
 /// owner named no drafter, the target is recorded for the download pass
 /// ([`note_whole_wanting_a_sibling`]) — found or not, so prune keeps the one
 /// it guesses with and a better one may be fetched ([`sibling_to_acquire`]).
@@ -807,12 +809,14 @@ fn sibling_held_for(state: &SharedState, target: &ModelId) -> Option<DrafterSpec
     }
 }
 
-/// Would a sibling fit beside `target` where it runs here? On a card, only
-/// one whose weights and cache fit the room its worker reported
-/// ([`ModelProcessPool::card_room_for_a_sibling`], #541 (a)) — else a larger
-/// sibling chosen there would shut out a smaller one that fits, and the pass
-/// would fetch a copy the worker refuses. Elsewhere any: the processor's
-/// worker charges what it holds (#541 (e)). `for_the_fetch`: the download
+/// Would a sibling fit beside `target` where it runs here? Beside a card
+/// worker, only one whose weights and cache fit the room that worker reported
+/// ([`ModelProcessPool::card_room_for_a_sibling`]) — on the card for a model
+/// whole there (#541 (a)), in the machine's memory for one split between the
+/// card and the processor, priced as the processor keeps its cache (#541 (i))
+/// — else a larger sibling chosen there would shut out a smaller one that
+/// fits, and the pass would fetch a copy the worker refuses. Elsewhere any: the
+/// processor's worker charges what it holds (#541 (e)). `for_the_fetch`: the download
 /// pass's question, which reads a card worker's "none" and a gone worker as no
 /// room ([`ModelProcessPool::room_a_fetched_sibling_must_fit`]); the reply's
 /// choice reads them as a processor target's "any".
@@ -830,11 +834,14 @@ fn sibling_fits_beside<'a>(
     } else {
         pool.card_room_for_a_sibling(target)
     };
+    let on_the_processor = pool.sibling_sits_on_the_processor(target);
     move |m| {
         fits_the_room(room, || {
-            state
-                .model_process_pool
-                .sibling_card_bytes(m, crate::inference::split::SIBLING_MOST_POSITIONS)
+            state.model_process_pool.sibling_bytes(
+                m,
+                crate::inference::split::SIBLING_MOST_POSITIONS,
+                on_the_processor,
+            )
         })
     }
 }
