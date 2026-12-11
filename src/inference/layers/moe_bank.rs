@@ -235,7 +235,7 @@ pub(crate) struct ExpertBank {
     raw: BankAddresses,
     /// Picks a step may carry: the fill's grid has one row each.
     most_ids: usize,
-    /// The totals `moe_bank.cu` keeps ([`BankCounts`]), i64 [5].
+    /// The totals `moe_bank.cu` keeps ([`BankCounts`]), five `i64`s.
     counts: Tensor,
     device: Device,
     /// Keeps the pinned host blocks alive as long as the bank reads them.
