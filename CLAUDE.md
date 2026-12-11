@@ -147,10 +147,12 @@ mmproj). Never edit a count without the run behind it (`completeness.md`).
 
 ## Subagents, models and usage (Max 5x plan) → evidence: `memory/model_routing.md`
 
-- **91% of plan usage is THIS session re-reading its context** (median turn 500K tokens; 61% of it on turns
-  that only read or search; 14 days to 10-10). Give bulky reading to a cheap agent with ONE question, keep the
-  answer: `digest` (Haiku: logs, gate/CI output, diffs, run-and-report), `Explore` (code search). Read yourself
-  only what you will edit; never poll from here. `/clear` at task boundaries; auto-compact is at 400K.
+- **84% of plan usage is THIS session re-reading its context**: every turn re-reads all of it (median 253K tokens,
+  74K before any work; 14 days to 12-11, `python3 .claude/scripts/usage-report.py`). 94% of tool turns made ONE
+  call, mostly a `grep` or `sed -n`: put independent reads in ONE turn (parallel calls, or one script). Give bulky
+  reading to a cheap agent with ONE question, keep the answer: `digest` (Haiku: logs, gate/CI output, diffs,
+  run-and-report), `Explore` (code search). Read yourself only what you will edit; never poll from here. `/clear`
+  at task boundaries; auto-compact is at 400K (~13 a day).
 - **Code Mode** (experimental; `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, USER settings only) runs a turn's tool calls
   as one script, so fewer turns re-read the context; it switches Claude in Chrome off. The hooks see every call inside it (`workflow.md`).
 - **The cheapest model that holds, named on every call** (`Explore`/`Plan` inherit Opus xhigh and skip CLAUDE.md, bare → sonnet):

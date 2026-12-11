@@ -77,3 +77,12 @@ differences. First, a shell call made in a folder arrives as
 `cd` cases; before that, it missed them). Second, a hook that times out or
 fails REFUSES a call made from code, so every project hook sets
 `"onFailure": "continue"` to keep failing open.
+
+## Not a hook: `usage-report.py`
+
+`python3 .claude/scripts/usage-report.py [days]` prints where this project's Claude Code plan usage went
+over the last `days` (default 14), from the session transcripts and the InstructionsLoaded log: main
+session vs subagents by model, spend by kind, context per turn, the floor at a session start and after a
+compaction, how many tool turns made more than one call, agent use, and rule bytes loaded per session.
+Run it before changing a usage rule in `CLAUDE.md` § "Subagents, models and usage"; the 2026-10-10 and
+2026-12-11 results are in memory `model_routing.md` § 1 and § 1b. Read-only, ~5 minutes on 2.4 GB.
