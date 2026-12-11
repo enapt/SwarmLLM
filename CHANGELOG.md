@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.3.339-alpha] — 2026-12-11
+
+**A computer behind a home router is reached again right after a restart.** At every start this computer's dials
+to such a peer went out a fraction of a second before its relay connection existed, and the relayed route was
+dropped; the peer was back only when it called in again — 5 seconds to well over a minute. A relayed dial now
+waits for its relay's connection and goes out the moment it exists, for up to three peers at once, and asks the
+relay once instead of up to four times (a relay allows each computer 30 such requests, then one every two
+minutes). Measured on the live node: the Australian computer holding a 27B was reached through our own relayed dial
+1.7 seconds after a restart, and a 27B asked the moment the node was ready was answered (7.5 tokens a second).
+`SWARMLLM_CIRCUIT_AWAITS_RELAY=0` turns it off. (`5f60d0d4b`, `4bbef0406`, `a6e872895`, `e6d3e3c48`, #576)
+
+**A split asked in the first seconds after a computer starts — every update restarts it — waits for its peers'
+lists of the parts they hold instead of being refused.** The list from the computer holding the rest of a model
+lands about 6 seconds after a start, and a request in between was told "no reachable node holds layers 21-62 …
+the peer that held that piece has gone" of a computer that had gone nowhere. For its first 30 seconds a computer
+now waits for those lists before saying a part is missing, and runs the request the moment they arrive.
+A request stopped during that wait ends at once. `SWARMLLM_START_HOLDERS_WAIT=0` turns it off. (`d4bb1e866`, `62f720e45`, `776c0320d`, #575)
+
+**A far computer's parts list is no longer lost when two computers meet.** On connecting, two computers swap a
+burst of catch-ups, manifests and upload claims; past the connection's 100 streams the newest were dropped, and
+the one dropped could be the list of parts a far peer holds — its graphics card then could not be planned into
+a split until the next exchange. Bulk messages now go at most 32 in flight per peer, the rest queued in order,
+and a lost catch-up is sent again once, 3 s later. `SWARMLLM_BULK_WINDOW=0` turns both off. (`cca827dd3`, `24b9edde1`, #569)
+
+**A split can start on the layers this computer already has loaded and continue on a peer holding part of the
+model.** A peer holding most of a model offered only its whole range, so the 27B split starting on this laptop's
+card — 5.2 tokens a second against 2.8 — could not be planned at all. The planner now enters such a peer's range
+where this computer's loaded layers end, as Petals' router does; never a peer holding the whole model, where
+handing it the request measured faster. `SWARMLLM_CUT_AT_HELD_HERE=0` turns it off. (`c76ead8ce`, #573)
+
+**A split is priced by the guessing it can actually do.** A split this computer drives guesses several tokens a
+round only where a guesser here reaches it — Qwen 3.5's families guess beside the first layers, so only a split
+whose first layers run here. Every split of a model was priced at one figure, so on Qwen3.8 27B a split starting
+on another computer (one token a pass) and one starting here (2.5-2.8 a round) were both priced at 1.34-1.45.
+Each shape is now counted and priced apart, a split starting elsewhere from the drafter's prior only where a
+separate drafter model guesses for it. `SWARMLLM_YIELD_BY_HEAD=0` pools them again, as before. (`490e87648`, `24b9edde1`, #573)
+
+**Layers of a split left on the processor move back to the graphics card once it frees.** When a card was busy
+at the moment a split was planned — another model's draft helper on it — the split's layers loaded on the
+processor and stayed there: later requests asked this computer for only one of the ranges its processor worker
+held, and the rule that moves a worker to the card only for a range that keeps everything it holds never let it
+move. A Qwen3.8 27B split wrote 0.65-1.6 tokens a second through four to six processor hops. A worker holding
+only processor slices of a split now moves to the card for whichever range is asked (`SWARMLLM_PROCESSOR_SLICE_PROMOTION=0`
+turns it back), and a draft helper idle for another model's request gives its card memory to a split of a
+different model (`SWARMLLM_DRAFTER_GIVES_WAY=0`). (`97a24fee6`, #570, #571)
+
+**A popular model a few layers short of running gets a computer to carry it, asked for or not.** Qwen3.6
+35B-A3B could not be asked: every part was held, but eight only by a computer with memory for seven, and with
+nobody asking, copies that carried it were given back as spare. A model people run outside the swarm whose
+holders fall short by at most one layer in eight now keeps the copies it needs and gets one computer with free
+disk room to fetch the rest; a model much further short is not pulled onto anyone for its popularity alone.
+`SWARMLLM_POPULAR_CARRYING=0` turns it back. (`7bc00d05f`, #572)
+
+**Known limit: a 70B asked within a few minutes of another large model can fail.** When the computer that would
+carry most of a Llama 3.3 70B split still has a Qwen3.8 27B loaded, the 70B request can end with "Not enough
+memory in the swarm" after three tries, though the same swarm runs it minutes later (1.1-1.3 tokens a second on
+the test swarm). This is not new in this release: v0.3.338 fails the same way. The first try leaves part of the 70B
+loaded on that computer, and its rule against swapping a copy for one that runs fewer of its layers on the
+graphics card then refuses every later try. Asking again about five minutes later works. (#577)
+
 ## [0.3.338-alpha] — 2026-12-10
 
 **A computer near its disk limit no longer fetches past it while downloads are running.** The storage reading behind

@@ -10509,6 +10509,10 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   (`DIAG: processor-held layers read a prompt on the card`), so the third chunk cost ~0.6 s, about 3.5 GB of weights
   over the bus. Per chunk, the upload is paid again: the more of the model the card holds, the slower a hybrid reads
   its prompt, and a long prompt pays it once per ~600 tokens. A layer-major pass pays it once a layer.
+  **Again 2026-12-11 (the v0.3.339 README rebench of the published v0.3.338, card idle at 698 MiB):** 27 layers on the
+  card left 1,177 MB of room, chunks of 816 tokens — three for a 1,803-token prompt — read at 530-590 tok/s, against the
+  release check's own 26 layers, 998-token chunks (two), 677-758 tok/s on the same binary; writing 15.1-16.4 against
+  14.3-15.3. An idle card holds one layer more and reads a long prompt a quarter slower.
 - **#210 — A quantized matrix-matrix kernel (tinyBLAS-style)** (archive § "Why the quantized
   matmul plateaus at ~1.5x…"). Batching plateaus at ~1.5× because there is no quantized GEMM;
   dequantize-once measured 11.8× worse. A hand-written SIMD kernel per format and instruction
