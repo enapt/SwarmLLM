@@ -72,6 +72,10 @@ pub(crate) struct PinnedHost {
     len: usize,
     /// The address a kernel reads it at (`cuMemHostGetDevicePointer`).
     device_address: u64,
+    /// The card it was pinned for: its context is bound and its stream drained
+    /// before the free ([`Drop`]).
+    #[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))]
+    card: Device,
 }
 
 // SAFETY: the allocation is plain bytes owned by this value until drop; every
@@ -107,6 +111,7 @@ impl PinnedHost {
             ptr,
             len,
             device_address,
+            card: card.clone(),
         })
     }
 
@@ -127,13 +132,35 @@ impl PinnedHost {
 }
 
 impl Drop for PinnedHost {
+    /// Freed on whichever thread drops the model — an unload's or a superseding
+    /// range's, not the loader's — so the card's context is bound first, or
+    /// `cuMemFreeHost` fails on a thread without one and the memory stays
+    /// pinned while the daemon releases its charge (release review of #366
+    /// (5), 2026-12-11); and the card's stream is drained first, so a kernel
+    /// still queued from a forward that failed mid-way never reads freed
+    /// memory (cudarc's own `PinnedHostSlice` synchronizes before its free).
     fn drop(&mut self) {
         #[cfg(feature = "candle-cuda")]
         {
             use candle_core::cuda_backend::cudarc::driver::result;
+            if let Ok(dev) = self.card.as_cuda_device() {
+                let stream = dev.cuda_stream();
+                if let Err(e) = stream.context().bind_to_thread() {
+                    tracing::error!(error = %e, "expert bank: the card's context could not be bound to free its pinned memory");
+                }
+                if let Err(e) = stream.synchronize() {
+                    tracing::error!(error = %e, "expert bank: the card's stream could not be drained before its pinned memory is freed");
+                }
+            }
             // SAFETY: `ptr` came from `malloc_host`; every view holds an `Arc`
             // to this value, so none is left.
-            let _ = unsafe { result::free_host(self.ptr as *mut _) };
+            if let Err(e) = unsafe { result::free_host(self.ptr as *mut _) } {
+                tracing::error!(
+                    mb = self.len >> 20,
+                    error = %e,
+                    "expert bank: pinned memory could not be freed — it stays pinned until this model process ends"
+                );
+            }
         }
     }
 }
