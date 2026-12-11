@@ -4017,8 +4017,13 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   whose sibling got past that round (`n_ON_1`) guessed at 39.3 ms over 61 rounds and wrote code at 14.75 tok/s
   against 12.98 and 12.41 with no sibling. That call is no longer a guess's time
   (`SiblingGuesses::a_guess_s_time`, A/B `SWARMLLM_SIBLING_FIRST_READ=priced`; prior art: llama.cpp times a draft's
-  `begin` apart from its drafting), so the pace carried is a guess's too. Residual: the A/B of both on a quiet
-  machine, and the 70B on aa3d1e66 once a release carries it. The text below is the finding as written.
+  `begin` apart from its drafting), so the pace carried is a guess's too. **Measured with both, quiet, same rig
+  (`~/swarmllm-gate/e2e541i/speed.jsonl`, replies identical)**: code 13.76 and 13.89 tok/s against 12.61 and 11.57 with
+  no sibling (+9-20%, 61-67 rounds, a guess 36.8-37.1 ms, α 0.93-0.96); a story level (10.19, 10.32 against 10.94,
+  10.09: 2-3 rounds at α 0.40-0.48, then the card's); a second code reply level (13.14, 13.2 against 12.35, 13.39) —
+  it began priced by the story's carried α and made no round. Residual: the carry is the LAST reply's, so a prose
+  reply between two code replies prices the second out until 8 replies pass; and the 70B on aa3d1e66 once a release
+  carries it. The text below is the finding as written.
   Llama 3.3 70B handed whole to aa3d1e66 (RTX 3060, 18 layers on the card, the rest on its processor) guessed with
   n-grams alone, twice: "block drafter none (no drafter file there); 62 rounds wrote 64 (1.03 a round, 2 guesses
   kept)", 1.1 tok/s (this node's log, `how the computer that wrote this reply guessed`, 21:34Z and earlier). The

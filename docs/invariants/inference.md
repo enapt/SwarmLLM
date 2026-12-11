@@ -11947,7 +11947,10 @@ that made a reply's first read (223-646 ms, often for 13-25 new positions) was t
 and wrote code at 14.75 tok/s against 12.98 and 12.41 with no sibling. `SiblingGuesses::a_guess_s_time` leaves that
 call out (`SWARMLLM_SIBLING_FIRST_READ=priced` times it again;
 `the_call_that_reads_a_replys_backlog_is_not_a_guess_s_time`); llama.cpp times a draft's `begin` apart from its
-drafting (`t_begin_us`, `t_draft_us`, `common/speculative.cpp`).
+drafting (`t_begin_us`, `t_draft_us`, `common/speculative.cpp`). With both on the same quiet rig: code 13.76 and
+13.89 tok/s against 12.61 and 11.57 with no sibling (61-67 rounds, a guess ~37 ms, α 0.93-0.96); a story level
+(2-3 rounds at α 0.40-0.48, then the card's); the code reply after the story level too, priced out by the story's
+carried α — the carry is the last reply's, whatever it was about.
 `split::SiblingPace` carries what its rounds showed (acceptance, a guess's time with its read's share) to the
 replies after; `SiblingGuesses::priced_alpha` / `priced_guess_ms` price a reply's rounds by it until the sibling
 guesses in that reply. Kept `SIBLING_PACE_KEPT_REPLIES` (8) replies without a round, then dropped so one round
