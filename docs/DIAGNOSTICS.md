@@ -3103,7 +3103,14 @@ submission COUNT, not bandwidth".
    separately: `docs/invariants/inference.md` § "Top-k shrinks the candidate
    set before anything else runs".
 2. **GPU or CPU?** `examples/decode_bound_by.py`. Costs nothing and rules out
-   half the hypotheses.
+   half the hypotheses. ⚠ Read it WITH the card's busy share: the driver
+   spin-waits on a sync, so processor time ≈ wall is also what a card-bound
+   token shows. Sample `nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits -lms 100`
+   over the reply: ~70% busy beside processor ≈ wall is processor-bound. Ask
+   this BEFORE moving card work off the card's critical path — a microbench's
+   card time is not the token's: the expert bank's copies were 9.7 ms of a
+   27 ms token on the card, and overlapping them lost 10-12% (2026-12-12,
+   FUTURE_WORK #366 (5) (e)).
 3. **How many submissions?** `examples/decode_submissions.sh`.
 3b. **Which kernels, and did my change remove the one I think?**
    `examples/kernel_count_ab.sh VAR ON OFF` runs both arms of one binary with

@@ -4334,9 +4334,19 @@ experts kept in RAM.
    a banked layer costs about what the processor takes for a layer's experts (0.7-1.0 ms on run 3's
    figures) — an estimate, not measured; (d) the load pins ~10 GB, 8.5-9 s under WSL2 (a side thread
    saved nothing, above) — fewer bytes pinned (only the experts used lately?) is the lever left;
-   (e) gpt-oss (expert biases) and Llama 4 keep by layer; a step's copies are not overlapped with its
-   products; processor computers and the Apple Silicon Mac have no bus between memory and card to save,
-   so the lever is a card's. **A peer's banks reach this node** (2026-12-11): its resident-model entry
+   (e) gpt-oss (expert biases) and Llama 4 keep by layer; processor computers and the Apple Silicon
+   Mac have no bus between memory and card to save, so the lever is a card's. A step's copies are NOT
+   what bounds a banked token here (2026-12-12): the card is busy ~70% of a reply (`nvidia-smi -lms
+   100`, p50 66-71%) and the worker's processor time equals the wall, so the copies fill the card's
+   idle time. Overlapping them was built — the layer before guesses the next layer's picks with that
+   layer's router on its own input (Eliseev & Mazur, arXiv 2312.17238) and copies them on a side
+   stream, joined before the next layer places — and it LOST 10-12% on the 30B-A3B (6 alternated arms,
+   no overlap: e.g. 43.2 → 39.1 tok/s), while it cut the real copies 7,033 → 2,239 a reply and lifted
+   picks found 92.0 → 97.4%: ~10 more submissions a layer for copies the card had room for. Kept on
+   local branch `expert-ahead`; it pays only where the card, not the processor, bounds the token (a
+   fast desktop processor on a slow bus) — measure that first. The lever here is fewer submissions
+   per banked layer (`SWARMLLM_COUNT_KERNELS=1`: 19.1 candle launches a layer, plus the bank's,
+   router's and expert products' own, uncounted). **A peer's banks reach this node** (2026-12-11): its resident-model entry
    carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point
    steps so gossip is not republished every step; `ExpertBankTotals::for_peers`), shown in
    `/api/admin/peers` — diagnostic only, nothing plans on it; it is what (a)'s pricing would first be
