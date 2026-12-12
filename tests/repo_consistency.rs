@@ -16414,6 +16414,84 @@ fn uncapped_zstd_sites(src: &str) -> Vec<usize> {
     out
 }
 
+/// Where `src` encodes a `LayerForward` itself, outside the gate (line numbers).
+fn forward_encodes_outside_the_gate(src: &str) -> Vec<usize> {
+    let code = production_code(src);
+    let mut out = Vec::new();
+    for needle in ["encode_layer_forward(", "encode_layer_forward_encrypted("] {
+        let mut from = 0;
+        while let Some(rel) = code[from..].find(needle) {
+            let at = from + rel;
+            from = at + 1;
+            let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+            let is_definition = code[..at].ends_with("fn ");
+            if !is_definition && !code[line_start..at].contains("//") {
+                out.push(code[..at].matches('\n').count() + 1);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Every `LayerForward` this node sends crosses the one sender-side gate in
+/// `network::pipeline_stream` (`encode_forward_for_wire`, or unsealed
+/// `encode_plaintext_forward_for`), which leaves out what the peer does not
+/// read (trailer `0x16`, `features::SAMPLING_EXTRAS`). The relay and plaintext
+/// sends in `network/manager/tensors.rs` encoded on their own and skipped it
+/// (security review, 2026-12-12).
+#[test]
+fn a_forward_reaches_the_wire_only_through_the_sender_gate() {
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    for path in rust_sources_under("src") {
+        if module_file_is_test_only(&path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // The gate itself, and the codec it calls.
+        if rel == "src/network/pipeline_stream.rs" || rel.starts_with("src/network/protocol/") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read source");
+        for line in forward_encodes_outside_the_gate(&src) {
+            offenders.push(format!("{rel}:{line}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a LayerForward encoded outside `pipeline_stream::encode_forward_for_wire` / \
+         `encode_plaintext_forward_for` skips the sender-side gate, so an older peer can be \
+         sent a trailer it does not read: {offenders:?}"
+    );
+}
+
+#[test]
+fn the_sender_gate_guard_catches_an_ungated_encode() {
+    let planted = r#"
+fn send(&mut self) {
+    let payload = match protocol::encode_layer_forward(
+        &forward,
+    ) {
+        Ok(p) => p,
+    };
+    let sealed = crate::network::protocol::encode_layer_forward_encrypted(&f, s);
+}
+fn one_line() { let p = protocol::encode_layer_forward(&forward); }
+pub fn encode_layer_forward(forward: &LayerForward) {}
+
+#[cfg(test)]
+mod tests {
+    fn fixture() { let _ = encode_layer_forward(&f).unwrap(); }
+}
+"#;
+    assert_eq!(forward_encodes_outside_the_gate(planted), vec![3, 8, 10]);
+}
+
 /// A peer's compressed bytes are decompressed only with a cap on the output:
 /// `allreduce::decompress_peer_bytes` (the size expected), a zstd `Decoder`
 /// read through `.take(cap)`, or `zstd::bulk::decompress(data, cap)`. zstd

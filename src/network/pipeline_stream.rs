@@ -781,12 +781,28 @@ pub fn encode_forward_for_wire(
     }
 }
 
+/// [`encode_forward_for_wire`] for a send that is not session-sealed: the
+/// relay, which seals the bytes for the target its own way, and the plaintext
+/// send with encryption off. The same sender-side gate
+/// ([`without_extras_it_cannot_read`]), no session seal. Guard
+/// `a_forward_reaches_the_wire_only_through_the_sender_gate`.
+pub(crate) fn encode_plaintext_forward_for(
+    forward: &LayerForward,
+    peer_id: &PeerId,
+    shared_state: &SharedState,
+) -> Result<Vec<u8>, SwarmError> {
+    let neutral = without_extras_it_cannot_read(forward, peer_id, shared_state);
+    protocol::encode_layer_forward(neutral.as_ref().unwrap_or(forward))
+        .map_err(|e| SwarmError::Network(format!("forward encode: {e}")))
+}
+
 /// The forward a peer is sent when it carries sampling extras
 /// (`SamplingParams::carries_extras`: `min_p`, `repetition_penalty`, `seed`)
 /// that peer does not advertise reading — the same forward with the extras
 /// neutral, so the `0x16` trailer is not written — or `None` to send it as it
 /// is. **The one sender-side gate for that trailer**: every forward to a peer
-/// is encoded through [`encode_forward_for_wire`], so no path building a
+/// is encoded through [`encode_forward_for_wire`] (or, unsealed,
+/// [`encode_plaintext_forward_for`]), so no path building a
 /// forward has to remember it (an older peer rebuilds the seal's AAD from the
 /// trailers it parsed, and an unknown one fails every encrypted forward). The
 /// copy is made only for such a peer, during a release's roll-out.

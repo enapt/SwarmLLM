@@ -1260,6 +1260,8 @@ mod tests {
             r#","min_p":2"#,
             r#","min_p":-0.1"#,
             r#","repetition_penalty":0"#,
+            // Above 0 as written, exactly 0 as the f32 the sampler divides by.
+            r#","repetition_penalty":1e-46"#,
             r#","repetition_penalty":-1"#,
             r#","repetition_penalty":11"#,
             r#","seed":"abc""#,

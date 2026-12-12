@@ -258,7 +258,11 @@ impl NetworkManager {
         // fall through to the direct send when there is no relay path.
         let connected = self.swarm.is_connected(&peer_id);
         if !connected || !self.has_direct_connection(&peer_id) {
-            match protocol::encode_layer_forward(&forward) {
+            match crate::network::pipeline_stream::encode_plaintext_forward_for(
+                &forward,
+                &peer_id,
+                &self.shared_state,
+            ) {
                 Ok(encoded) => {
                     if self.try_relay_tensor(
                         &target_peer_bytes,
@@ -340,8 +344,12 @@ impl NetworkManager {
             return;
         }
 
-        // Plaintext path — stays inline (encode_layer_forward is memcpy-cheap).
-        let payload = match protocol::encode_layer_forward(&forward) {
+        // Plaintext path — stays inline (encoding is memcpy-cheap).
+        let payload = match crate::network::pipeline_stream::encode_plaintext_forward_for(
+            &forward,
+            &peer_id,
+            &self.shared_state,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to encode tensor forward");

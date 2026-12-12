@@ -531,9 +531,11 @@ impl SettledSampling {
         }
         if let Some(v) = given("repetition_penalty") {
             let max = f64::from(crate::api::REPETITION_PENALTY_MAX);
+            // Checked as the f32 the sampler divides by: 1e-46 is above 0 as
+            // an f64 and exactly 0 once rounded (security review, 2026-12-12).
             let r = v
                 .as_f64()
-                .filter(|r| *r > 0.0 && *r <= max)
+                .filter(|r| (*r as f32) > 0.0 && *r <= max)
                 .ok_or_else(|| {
                     bad(format!(
                         "repetition_penalty must be a number above 0 and at most {max} \

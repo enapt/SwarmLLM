@@ -2708,8 +2708,11 @@ as sent for a cloud provider. A value no sampler can apply is a 400 naming the f
 **On the wire.** JSON (`RemoteGenerateRequest`) carries them as `#[serde(default)]` fields; a led split needs
 `features::SAMPLING_EXTRAS` (bit 54) of its head (`features_a_head_needs`). A `LayerForward` carries them on
 trailer `0x16`, last, AAD-bound, clamped after the AAD (`clamp_peer_sampling`); the ONE sender gate is
-`pipeline_stream::encode_forward_for_wire` — a peer without the bit is sent the forward with the extras
-neutral (`without_extras_it_cannot_read`), never a trailer it would fail the seal on. A whole-model hand-off to
+`pipeline_stream::encode_forward_for_wire` (unsealed: `encode_plaintext_forward_for` — the relay and the
+plaintext send had encoded on their own until the security review of 2026-12-12; guard
+`a_forward_reaches_the_wire_only_through_the_sender_gate`) — a peer without the bit is sent the forward with
+the extras neutral (`without_extras_it_cannot_read`), never a trailer it would fail the seal on. The door
+checks `repetition_penalty` as the f32 the sampler divides by (`1e-46` rounds to 0). A whole-model hand-off to
 an older peer still drops them, for one release's roll-out.
 
 **Prior art.** llama.cpp `src/llama-sampler.cpp` (penalties, min-p), vLLM v1 `Sampler.sample` (temperature →
