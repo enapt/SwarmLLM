@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.3.340-alpha] — 2026-12-12
+
+**A mixture-of-experts model too big for the graphics card now runs every layer on the card.** Such a model
+(Qwen3-30B-A3B on an 8 GB card, for one) used to keep whole layers' experts in system memory and compute them on
+the processor. Where the machine's memory holds every expert, each layer now runs on the card, the experts wait in
+pinned memory the card can read, and each layer keeps the experts it used lately in slots on the card — about
+91-96% of the experts a token needs are already there. Measured on one laptop (RTX 3070 8 GB, 15 GB of memory,
+Qwen3-30B-A3B Q2_K), on against off in one binary: decode 31.5-37.8 tokens a second against 25.8-27.3; the first
+token about the same. Loading takes longer, 15 s against 9.4, most of it pinning ~10 GB of memory.
+`SWARMLLM_EXPERT_BANK=0` turns it off. A computer also tells its peers how its banks serve a model (shown in
+`/api/admin/peers`, diagnostic only), and its pinned memory is freed correctly when the model is unloaded.
+(`004eef2a5`, `db62cfa78`, `7b396bb0c`, #366)
+
+**Mixture-of-experts models decode faster on graphics cards.** The kernel that multiplies each picked expert by a
+token copied every weight row into shared memory first, with 3 of 32 threads doing the copying, and then waited;
+it now reads the rows directly, as llama.cpp does — 1.4-4.7x faster a launch, +7.5% to +14% decode on the banked
+Qwen3-30B-A3B. A layer's work is also fewer launches, which is what bounds a decoded token here: the expert pick
+writes the routing weights itself (two launches fewer a layer), the gate, up and SiLU of the experts are one
+launch instead of three (prose 45.5-46.8 → 48.9-56.3 tokens a second on the same model), and the down product adds
+up each token's experts itself (one launch fewer). Every one gives the same bits as what it replaced.
+(`5668c120b`, `fbbf74cb0`, `2013f20fe`, `83fbc78a1`)
+
+**Qwen 3 and Gemma 3 decode faster on graphics cards.** Each layer normalised and rotated its query and key heads
+in four separate launches; the one-launch kernel that lays them out for attention now does both, with the same
+bits. Qwen3-1.7B: 539 → 483 launches a token, code replies 109.4-112.7 → 124.9-133.3 tokens a second.
+`SWARMLLM_HEADS_FIRST_NORM=compose` restores the old path. (`b81e505dc`)
+
+**A model split between the graphics card and the processor guesses ahead with a small model of its family.** A
+small "sibling" drafter could only sit beside a model wholly on one device; it now sits on the processor beside a
+card+processor split, charged to the machine's memory, and each round goes to whichever of it or the card guesses
+faster, measured. On Llama 3.1 8B with a 1B beside it, code replies were 9-20% faster than with no sibling. A
+sibling that lost on the last reply no longer re-reads each prompt to find out again.
+`SWARMLLM_SIBLING_ON_HYBRID=0` turns it off. (`4cfa787d4`, `030558dfb`, `23b200930`, #541)
+
+**Known limit, narrowed: a 70B asked within a few minutes of another large model can still fail.** A computer
+still holding part of a Llama 3.3 70B from an earlier try refused every wider share a re-plan asked of it, because
+that share would move its graphics-card layers, though its card stayed just as full; the request then ran out of
+plans. It now weighs a share by how many layers its card would run, so those re-plans are taken — once that
+computer runs this release. A request can still fail when another computer's memory is gone between the plan and
+its load; asking again about five minutes later works. `SWARMLLM_REPLACEMENT_CARD_BY=held` restores the old rule.
+(`2d7c49ced`, #577)
+
+**The dashboard's Activity feed groups repeated events, and the computers table says why a computer is not taking
+work.** Bursts of near-identical lines become one row with a count and its first and last time, every event
+keeps the time it really happened, and chips filter the feed by kind; a computer
+that refuses requests shows why — its graphics card stopped, it stopped receiving, a metered connection, cooling
+down or updating — in all 21 languages. (`79bc1f15d`, `829350bdc`, `1a43f8d48`, `9fcf549aa`, #578)
+
 ## [0.3.339-alpha] — 2026-12-11
 
 **A computer behind a home router is reached again right after a restart.** At every start this computer's dials
