@@ -344,7 +344,20 @@ maintenance or an idea with no user waiting on it.
 ### Wrong answers and the one-upload-per-model rule
 
 #### #589 — A node that cannot fetch a model's header renders its prompt without the model's template (gpt-oss harmony leaks)
-`P2` · api / network · **OPEN** — 2026-12-12 (field report, residual of #580)
+`P2` · api / network · **PARTIAL** — 2026-12-12 (field report, residual of #580; the slow-link half fixed 2026-12-13)
+
+**Fixed 2026-12-13 — a header on a slow link never arrived.** Since #580 every read of a missing header (the count
+before the plan, the geometry, the render, the decoder) went through `SharedState::model_header_here`, which CUT the
+fetch at `GEOMETRY_PROBE_BUDGET` (8 s total, sized for ~1 MB/s against a 6-9 MB header) and held the model off for
+`GEOMETRY_PROBE_COOLDOWN` (10 min) at `debug`: on a slower link — a LAN/Tailscale bridge — the header never landed
+and every prompt was rendered from the model's name. The fetch now runs in a task of its own, bounded by the
+download's inactivity timeout; a caller waits for it until the budget past its START (one wait for a request's
+several reads) and goes on without it, and only a FAILED fetch is held off — at `warn`, naming the model and why.
+Which of the two halves the tester's node hit is not known (its log was at `info`); a node that holds no source
+still renders from the name, now said out loud. Test `a_header_fetch_outrunning_a_callers_wait_goes_on_for_the_next`.
+Prior art: Go's `singleflight.DoChan` (a caller leaves on its timer, the shared call finishes for the next).
+
+**Open — a node that cannot reach HuggingFace at all:**
 
 A tester's node (internet through a LAN/Tailscale bridge, 7 peers, holding parts of other models) asked
 `gpt-oss-20b-q4-k-m` four times on v0.3.341: `reasoning_content` empty, `content` the analysis text followed by
@@ -355,8 +368,7 @@ reply with its OWN `PromptOpened` verdict), so a coordinator without the header 
 and never reads the reply as harmony. #580 made a pipeline path fetch a missing header (`header_data` →
 `SharedState::model_header_here`), but `fetch_model_header` asks only HuggingFace, and only for an upload
 `hf_sources` names: a node that heard of the model only from peers, or cannot reach huggingface.co, cannot fetch it,
-and the failure is logged at `debug!`. Next, in order: (1) say it — the failed fetch at `warn!` (its cooldown already
-limits it to once per model per window), and in the diagnostics report; (2) fix it — a header from a computer that
+and the failure is logged at `debug!`. Next: (1) say it — at `warn!` since 2026-12-13 (above); the diagnostics report does not list it yet; (2) fix it — a header from a computer that
 holds the model: a request/answer pair gated at the SENDER on a feature bit, the answer bounded by size (a Gemma
 header is ~16 MB) and checked against the model's tensor table (`first_header_disagreement`) and `tokenizer_hash`
 before it is used; the template is untrusted input either way (`arch-api-surfaces.md` § minijinja). Wire protocol →

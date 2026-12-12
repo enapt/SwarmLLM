@@ -296,8 +296,13 @@ pub const ACQUISITION_CLEANUP_DELAY: std::time::Duration = std::time::Duration::
 ///
 /// Sized against what it buys: the header this fetches is 6-9 MB on the models
 /// measured here (it carries the tokenizer), so this admits roughly a 1 MB/s
-/// link. A slower one loses the KV term for the first request and keeps it for
-/// every request after, because the execution path writes the same file.
+/// link. It bounds a REQUEST's wait, never the fetch (#589): the fetch runs in
+/// a task of its own, bounded by the download's inactivity timeout, and a
+/// slower link's header lands for the requests after. Until #589 the fetch was
+/// dropped here and held off for `GEOMETRY_PROBE_COOLDOWN` — since #580 every
+/// read of a missing header (the count, the geometry, the render, the
+/// decoder) comes through it, so on a link under ~1 MB/s the header never
+/// arrived and every prompt was rendered without the model's template.
 const GEOMETRY_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// How long before this node will try a failed geometry fetch again.
@@ -3779,7 +3784,10 @@ impl SharedState {
     /// condition that makes a fixed deadline honest. **Exceeding it costs
     /// nothing beyond today's behaviour**: the bound is simply absent for this
     /// one request, exactly as it is absent now.
-    pub async fn ensure_model_geometry(&self, model_id: &crate::types::ModelId) {
+    pub async fn ensure_model_geometry(
+        self: &std::sync::Arc<Self>,
+        model_id: &crate::types::ModelId,
+    ) {
         // The overwhelmingly common case: we hold the model, or a previous
         // request already fetched it. No await, no allocation.
         if self.gguf_meta_for(model_id).is_some() {
@@ -3814,15 +3822,25 @@ impl SharedState {
     /// the header aside: 51 prompt tokens, the thinking-on render, where the
     /// model's template writes 55).
     ///
-    /// One fetch per model at a time (`header_fetches`): a second caller waits
-    /// for the first and finds the file. A failed fetch is not tried again for
-    /// [`GEOMETRY_PROBE_COOLDOWN`]; a success clears that. Only from the
-    /// upload this node's manifest describes (`fetch_model_header`). Bounded by
-    /// a TOTAL [`GEOMETRY_PROBE_BUDGET`], the exception to the timeout rule
-    /// justified on `ensure_model_geometry`: `probe_gguf_file`'s retries allow
-    /// ~155 s, a request cannot wait that long, and the work is a few MB.
+    /// One fetch per model at a time (`header_fetches`), in a task of its own:
+    /// a caller waits for it until [`GEOMETRY_PROBE_BUDGET`] past its START —
+    /// the exception to the timeout rule justified on that constant — and
+    /// finds the file, or goes on without it while the fetch goes on, bounded
+    /// by the download's inactivity timeout (#589). A failed fetch is not
+    /// tried again for [`GEOMETRY_PROBE_COOLDOWN`], and says so at `warn`: a
+    /// model's prompts are rendered without its own template until it lands.
+    /// A success clears that. Only from the upload this node's manifest
+    /// describes (`fetch_model_header`).
+    ///
+    /// Until #589 the fetch itself was cut at the budget and held off for the
+    /// cooldown, at `debug`: on a link under ~1 MB/s (a 6-9 MB header) it never
+    /// finished, and a gpt-oss reply was never read as harmony (field report
+    /// 2026-12-12). Prior art: the cancellation-safe pattern of a shared
+    /// in-flight load — a request that stops waiting does not cancel the load
+    /// (Go's `singleflight.DoChan`, a `select` on the result channel and a
+    /// timer: the caller leaves, the call finishes for the next).
     pub async fn model_header_here(
-        &self,
+        self: &std::sync::Arc<Self>,
         model_id: &crate::types::ModelId,
     ) -> Option<std::path::PathBuf> {
         let path = self
@@ -3831,50 +3849,74 @@ impl SharedState {
         if path.exists() {
             return Some(path);
         }
-        // The guard is dropped at the end of this statement: never held
-        // across the await below.
-        let one_at_a_time = self
+        // The map's guard is dropped at the end of this statement: never held
+        // across an await below.
+        let fetch = self
             .models
             .header_fetches
             .entry(model_id.clone())
             .or_default()
             .clone();
-        let _fetching = one_at_a_time.lock().await;
-        if path.exists() {
-            return Some(path);
+        // No fetch running: start one, unless the last one failed lately.
+        if let Ok(running) = fetch.running.clone().try_lock_owned() {
+            if path.exists() {
+                return Some(path);
+            }
+            let held_off = self
+                .models
+                .header_fetch_retry_after
+                .get(model_id)
+                .is_some_and(|until| std::time::Instant::now() < *until);
+            if held_off {
+                return None;
+            }
+            *fetch.started.lock() = Some(tokio::time::Instant::now());
+            let (state, model) = (self.clone(), model_id.clone());
+            tokio::spawn(async move {
+                let _running = running;
+                match state.fetch_model_header(&model).await {
+                    Ok((_, source)) => {
+                        state.models.header_fetch_retry_after.remove(&model);
+                        tracing::info!(
+                            model = %model.0,
+                            repo = %source.repo_id,
+                            "Fetched this model's header — none was on this computer"
+                        );
+                    }
+                    Err(why) => {
+                        state.models.header_fetch_retry_after.insert(
+                            model.clone(),
+                            std::time::Instant::now() + GEOMETRY_PROBE_COOLDOWN,
+                        );
+                        tracing::warn!(
+                            model = %model.0,
+                            why = %why,
+                            retry_in_secs = GEOMETRY_PROBE_COOLDOWN.as_secs(),
+                            "Could not fetch this model's header: its prompts are written without \
+                             the model's own template, and its replies read without its format, \
+                             until it is fetched"
+                        );
+                    }
+                }
+            });
         }
-        let held_off = self
-            .models
-            .header_fetch_retry_after
-            .get(model_id)
-            .is_some_and(|until| std::time::Instant::now() < *until);
-        if held_off {
-            return None;
-        }
-        let failed = |why: String| {
-            self.models.header_fetch_retry_after.insert(
-                model_id.clone(),
-                std::time::Instant::now() + GEOMETRY_PROBE_COOLDOWN,
-            );
-            tracing::debug!(model = %model_id.0, why = %why, "Could not fetch this model's header");
-            None
-        };
-        match tokio::time::timeout(GEOMETRY_PROBE_BUDGET, self.fetch_model_header(model_id)).await {
-            Ok(Ok((fetched, source))) => {
-                self.models.header_fetch_retry_after.remove(model_id);
+        // The fetch running now — this caller's or another's — waited for
+        // until its budget from when it STARTED.
+        let started = *fetch.started.lock();
+        if let Some(deadline) = started.map(|at| at + GEOMETRY_PROBE_BUDGET) {
+            if tokio::time::timeout_at(deadline, fetch.running.lock())
+                .await
+                .is_err()
+            {
                 tracing::info!(
                     model = %model_id.0,
-                    repo = %source.repo_id,
-                    "Fetched this model's header — none was on this computer"
+                    budget_ms = GEOMETRY_PROBE_BUDGET.as_millis() as u64,
+                    "This model's header is still being fetched: this request goes on without \
+                     it, the fetch goes on for the next"
                 );
-                Some(fetched)
             }
-            Ok(Err(e)) => failed(e),
-            Err(_) => failed(format!(
-                "outran its {} ms budget",
-                GEOMETRY_PROBE_BUDGET.as_millis()
-            )),
         }
+        path.exists().then_some(path)
     }
 
     /// Record how long a successful segment forward took, end to end, against

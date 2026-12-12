@@ -420,6 +420,47 @@ mod tests {
         );
     }
 
+    /// #589: a caller waits for a fetch in flight only until the budget past
+    /// that fetch's START — one wait for the several reads of a request, not
+    /// one each — and a fetch it stopped waiting for has not failed: nothing
+    /// is held off, and the header it lands is the next caller's.
+    #[tokio::test(start_paused = true)]
+    async fn a_header_fetch_outrunning_a_callers_wait_goes_on_for_the_next() {
+        let state = test_state();
+        let model = ModelId("m-589".into());
+        let fetch = state
+            .models
+            .header_fetches
+            .entry(model.clone())
+            .or_default()
+            .clone();
+        // A fetch in flight, started now: its task holds `running`.
+        let running = fetch.running.clone().try_lock_owned().unwrap();
+        *fetch.started.lock() = Some(tokio::time::Instant::now());
+        let waited = tokio::time::Instant::now();
+        assert!(state.model_header_here(&model).await.is_none());
+        assert!(
+            waited.elapsed() >= super::super::GEOMETRY_PROBE_BUDGET,
+            "a caller waits for the fetch in flight up to its budget"
+        );
+        assert!(
+            !state.models.header_fetch_retry_after.contains_key(&model),
+            "a fetch a caller stopped waiting for has not failed"
+        );
+        // Past the fetch's budget, the next read of the same request does not
+        // wait again.
+        let again = tokio::time::Instant::now();
+        assert!(state.model_header_here(&model).await.is_none());
+        assert_eq!(again.elapsed(), std::time::Duration::ZERO);
+        // The fetch lands: the next caller finds the header.
+        let dir = state.model_dir(&model.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join(crate::model::shard::HEADER_FILENAME);
+        std::fs::write(&header, b"GGUF").unwrap();
+        drop(running);
+        assert_eq!(state.model_header_here(&model).await, Some(header));
+    }
+
     fn src(repo: &str, file: &str) -> HfSource {
         HfSource {
             repo_id: repo.into(),

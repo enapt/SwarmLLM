@@ -47,6 +47,19 @@ impl PartsKeptReport {
     }
 }
 
+/// A model's header fetch (`SharedState::model_header_here`, #580, #589).
+#[derive(Default)]
+pub struct HeaderFetch {
+    /// Held by the fetch's own task for as long as it runs; a caller waits
+    /// on it.
+    pub running: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// When the fetch running now — or the last one — started. A caller
+    /// waits for a fetch only until `GEOMETRY_PROBE_BUDGET` past this, so the
+    /// several reads of one request (the count, the geometry, the render)
+    /// wait that budget once between them, not once each.
+    pub started: parking_lot::Mutex<Option<tokio::time::Instant>>,
+}
+
 /// Model management: shard acquisition, auto-manage, trust gating, pruning.
 pub struct ModelMgmt {
     pub acquisition_progress:
@@ -202,23 +215,19 @@ pub struct ModelMgmt {
     /// prompt and died in attention 22 s in, with no standby (gotcha #447, and
     /// the field report of 2026-09-21).
     ///
-    /// **Only the FIRST request per model was ever exposed**: every
-    /// distributed coordinator calls `extract_model_cache`, which fetches the
-    /// same header on a miss and writes it to the same directory, so the
-    /// geometry self-heals once a request has run. `ensure_model_geometry`
-    /// simply moves that fetch to BEFORE the plan instead of after it, which
-    /// is why it costs no bytes that were not already being fetched.
-    ///
-    /// Written only by `SharedState::model_header_here`, after a fetch that
+    /// Written only by `SharedState::model_header_here`'s fetch, when it
     /// FAILED (#580: a success clears it — prune may give the header back an
-    /// hour later, and the next render must be able to fetch it again).
-    /// Absent means "may try"; `Instant` is when another attempt is allowed.
+    /// hour later, and the next render must be able to fetch it again). A
+    /// fetch that outruns a caller's wait has not failed and sets nothing: it
+    /// goes on (#589). Absent means "may try"; `Instant` is when another
+    /// attempt is allowed.
     pub header_fetch_retry_after: DashMap<crate::types::ModelId, std::time::Instant>,
-    /// One header fetch per model at a time (#580): a second caller of
-    /// `SharedState::model_header_here` waits for the first and finds the
-    /// file, rather than rendering its prompt from the model's name meanwhile.
-    /// Taken only by `model_header_here`; one entry per model asked for.
-    pub header_fetches: DashMap<crate::types::ModelId, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// One header fetch per model at a time (#580), running in a task of its
+    /// own (#589): a second caller of `SharedState::model_header_here` waits
+    /// for the first and finds the file, rather than rendering its prompt from
+    /// the model's name meanwhile. Taken only by `model_header_here`; one
+    /// entry per model asked for.
+    pub header_fetches: DashMap<crate::types::ModelId, std::sync::Arc<HeaderFetch>>,
     /// Every manifest VERSION the WHOLE SWARM was handed recently, and when:
     /// `(model, manifest_hash) → at`.
     ///
