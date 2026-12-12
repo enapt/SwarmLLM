@@ -662,14 +662,16 @@ impl NetworkManager {
                 // events, and a circuit it no longer carries ends as it opens
                 // (#586, `relay::after_relay_server_event`).
                 let relay_for = self.shared_state.relay_for_now();
-                if let Some(peer) = crate::network::relay::after_relay_server_event(
+                let ended = crate::network::relay::after_relay_server_event(
                     &event,
                     relay_for,
                     &self.own_network_reservers,
                     &mut self.reserved_here,
                     |peer| self.swarm.is_connected(peer),
                     std::time::Instant::now(),
-                ) {
+                );
+                self.publish_relay_reservations();
+                if let Some(peer) = ended {
                     tracing::info!(
                         %peer, ?relay_for,
                         "A circuit opened to a computer this node no longer relays for: ending it"
@@ -1249,7 +1251,12 @@ impl NetworkManager {
                 self.refresh_listen_multiaddrs();
             }
 
-            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+            SwarmEvent::OutgoingConnectionError {
+                peer_id,
+                error,
+                connection_id,
+            } => {
+                self.dial_sites.remove(&connection_id);
                 tracing::debug!(
                     ?peer_id, %error,
                     "Outgoing connection failed"

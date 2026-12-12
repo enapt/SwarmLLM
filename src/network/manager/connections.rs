@@ -14,8 +14,8 @@ use crate::types::SwarmMessage;
 use super::{
     NetworkManager, MAX_CONNECTION_ADDRS, MAX_CONSECUTIVE_RR_FAILURES, MAX_PEER_REMOTE_ADDRS,
     MAX_PENDING_REDIAL, MAX_PING_ENTRIES, MAX_REDIAL_ATTEMPTS, MAX_REDIAL_TRACKED_PEERS,
-    PING_SENT_TIMES_CUTOFF_SECS, REDIAL_BACKOFF_MS, REDIAL_JITTER_MIN_MS, REDIAL_JITTER_RANGE_MS,
-    RR_FAILURES_AFTER_SILENCE, RR_SILENCE_BEFORE_SHORT_RUN_COUNTS,
+    MOST_DIALS_LABELLED, PING_SENT_TIMES_CUTOFF_SECS, REDIAL_BACKOFF_MS, REDIAL_JITTER_MIN_MS,
+    REDIAL_JITTER_RANGE_MS, RR_FAILURES_AFTER_SILENCE, RR_SILENCE_BEFORE_SHORT_RUN_COUNTS,
 };
 
 /// Addresses to attempt when re-dialling a peer whose last connection just
@@ -150,6 +150,28 @@ impl NetworkManager {
         }
         self.lost_peers.note_found(&peer_id);
         let remote_addr = endpoint.get_remote_address();
+        // How this connection was made, for the peers list and the report
+        // (`PeerLinks`): a circuit names its relay in the address dialled, or,
+        // arriving, in the listen address it came in on.
+        let site = self.dial_sites.remove(&connection_id);
+        let circuit_at = match endpoint {
+            libp2p::core::ConnectedPoint::Dialer { address, .. } => address,
+            libp2p::core::ConnectedPoint::Listener { local_addr, .. } => local_addr,
+        };
+        let relayed_via = endpoint
+            .is_relayed()
+            .then(|| crate::network::relay::relay_named_by(circuit_at))
+            .flatten();
+        self.shared_state.metrics.peer_links.up(
+            peer_id,
+            crate::daemon::state::PeerLink {
+                connection: connection_id,
+                relayed_via,
+                we_dialled: endpoint.is_dialer(),
+                site,
+                since: std::time::Instant::now(),
+            },
+        );
         let is_loopback = remote_addr.iter().any(|proto| {
             matches!(proto, libp2p::multiaddr::Protocol::Ip4(ip) if ip.is_loopback())
                 || matches!(proto, libp2p::multiaddr::Protocol::Ip6(ip) if ip.is_loopback())
@@ -159,6 +181,8 @@ impl NetworkManager {
             remote_addr = %remote_addr,
             is_loopback,
             is_dialer = endpoint.is_dialer(),
+            dial_site = site.unwrap_or("-"),
+            relayed_via = ?relayed_via,
             total_established = self.swarm.network_info().connection_counters().num_established(),
             total_peers = self.swarm.connected_peers().count(),
             pending_tensor_forwards = self.pending_tensor_outbound.len(),
@@ -312,6 +336,10 @@ impl NetworkManager {
         num_established: u32,
     ) {
         let closed_addr = self.connection_addrs.remove(&connection_id);
+        self.shared_state
+            .metrics
+            .peer_links
+            .down(&peer_id, connection_id);
         // Drop the failure count with the connection it described. Also the
         // only place the map shrinks, so cap it against a churn storm.
         self.rr_failures.remove(&peer_id);
@@ -785,7 +813,18 @@ impl NetworkManager {
         // investigation has turned on that question (#404, #405) and had to
         // rebuild to answer it.
         tracing::debug!(peer_id = ?opts.get_peer_id(), site, "Dialing");
-        self.swarm.dial(opts)
+        let connection = opts.connection_id();
+        let dialled = self.swarm.dial(opts);
+        if dialled.is_ok() {
+            // Kept so the connection, once up, says which dial made it
+            // (`PeerLinks`, #586's field check). Past the bound the labels are
+            // dropped, never the dials.
+            if self.dial_sites.len() >= MOST_DIALS_LABELLED {
+                self.dial_sites.clear();
+            }
+            self.dial_sites.insert(connection, site);
+        }
+        dialled
     }
 
     /// Dial `peer_id` at `addrs` — the one by-peer dial, so every site holds a

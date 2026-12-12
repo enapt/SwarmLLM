@@ -476,6 +476,23 @@ pub fn relay_listen_addr(relay_peer_id: &PeerId, relay_addr: &Multiaddr) -> Mult
         .with(libp2p::multiaddr::Protocol::P2pCircuit)
 }
 
+/// The relay a circuit address names — the peer just before `/p2p-circuit`,
+/// whether or not the relay's own address comes first (a peer-exchange answer
+/// names a circuit bare, #586). `None` for a direct address. What a live
+/// connection is reported as (`PeerLink::relayed_via`); a dial asks
+/// [`circuit_relay`].
+pub(crate) fn relay_named_by(addr: &Multiaddr) -> Option<PeerId> {
+    let mut last_peer = None;
+    for p in addr.iter() {
+        match p {
+            libp2p::multiaddr::Protocol::P2p(pid) => last_peer = Some(pid),
+            libp2p::multiaddr::Protocol::P2pCircuit => return last_peer,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The relay a circuit address goes through, and the relay's own address:
 /// `<relay addr>/p2p/<relay>/p2p-circuit/p2p/<peer>` → `(relay, <relay addr>)`.
 /// `None` for a direct address, or a circuit that names no relay.
@@ -1009,6 +1026,31 @@ pub fn handle_relay_server_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection's circuit names its relay whatever shape it took: dialled
+    /// with the relay's address, bare as peer exchange names it, or a listen
+    /// address the circuit arrived on. A direct address names none.
+    #[test]
+    fn a_circuit_names_its_relay_in_every_shape() {
+        let (relay, target) = (PeerId::random(), PeerId::random());
+        let dialled: Multiaddr =
+            format!("/ip4/192.0.2.7/udp/8800/quic-v1/p2p/{relay}/p2p-circuit/p2p/{target}")
+                .parse()
+                .unwrap();
+        let bare: Multiaddr = format!("/p2p/{relay}/p2p-circuit/p2p/{target}")
+            .parse()
+            .unwrap();
+        let listened: Multiaddr = format!("/ip4/192.0.2.7/tcp/8810/p2p/{relay}/p2p-circuit")
+            .parse()
+            .unwrap();
+        for a in [&dialled, &bare, &listened] {
+            assert_eq!(relay_named_by(a), Some(relay), "{a}");
+        }
+        let direct: Multiaddr = format!("/ip4/192.0.2.7/udp/8800/quic-v1/p2p/{target}")
+            .parse()
+            .unwrap();
+        assert_eq!(relay_named_by(&direct), None);
+    }
 
     #[test]
     fn default_relay_config() {

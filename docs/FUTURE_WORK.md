@@ -11057,7 +11057,9 @@ grep `^| N |`).
   relaying for when it stops (not when a stranger opens a circuit to it), and made `enable_relay = false` stop
   advertising a relay too. Evidence and prior art:
   `docs/invariants/network.md` § "A computer behind NAT relays for its own network". Field check left: the
-  reporter's VM behind its bridge, once both run the next release.
+  reporter's VM behind its bridge, once both run the next release — read off the reports, which now say how each
+  peer is connected and which dial made it (`/api/admin/peers` `links`; the report's "connections:" lines;
+  2026-12-12): on the VM, its first peers "relayed via <bridge>"; on the asker, "dialled by us (pex)".
 - #584 — `P2` — **`/v1/models` listed models no computer in reach could serve — CLOSED: fixed.** Field report
   2026-12-11: a node whose only peer was its bridge listed four split models whose other parts were held by computers
   it had only heard of by gossip, each failing on first use. `ModelRegistry::model_is_servable` now counts a holder

@@ -7259,6 +7259,23 @@ Tests `a_computer_reached_over_its_own_network_is_told_from_one_on_the_internet`
 `a_node_relaying_for_its_own_network_keeps_only_those_circuits`,
 `a_node_behind_nat_relays_for_its_own_network_while_it_may_relay_automatically`.
 
+**Which dial connected is reported, not inferred (2026-12-12).** The field check (the reporter's VM behind its
+bridge) turns on which of two racing mechanisms reached the VM: a circuit a peer-exchange answer named (`pex`), or
+the relay record the bridge publishes (`relay_providers`). That fact lived only in a debug "Dialing" line on the
+computer that dialled, so the field could not answer it. Each live connection is now kept as the network manager saw
+it established (`state.metrics.peer_links`, `daemon::state::PeerLinks`): direct or a circuit through a named relay
+(`relay::relay_named_by` — the peer before `/p2p-circuit`, bare circuits included), who dialled, and the site that
+dialled it (`NetworkManager::dial_checked` keys the site by the dial's `ConnectionId`, taken at
+`ConnectionEstablished`, dropped at `OutgoingConnectionError`, at most `MOST_DIALS_LABELLED`). `/api/admin/peers`
+carries it per peer (`links`), the diagnostics report as "connections: N direct, M relayed; dialled by this node … (by
+site), by peers …" with a line per relayed connection, and the relay server's reservations beside "relaying for"
+(own-network ones counted apart). Display only. A probe joined to the live swarm read "9 direct, 1 relayed …
+99aafc41 relayed via bfbfeebc, dialled by us (circuit_after_relay)", then the hole punch's direct connection beside
+it. "libp2p" counts dials libp2p made itself (a hole punch, Kademlia, the relay client). Prior art: Kubo's
+`ipfs swarm peers -v` (each connection's address, a circuit naming its relay, and its direction). Tests
+`the_report_says_which_dial_made_each_connection`, `each_connection_is_kept_until_it_closes`,
+`a_circuit_names_its_relay_in_every_shape`.
+
 ## A hot computer takes no new work for others (2026-11-11, FUTURE_WORK #440)
 
 **What happened.** The development laptop (Ryzen 7 5800H, RTX 3070 Laptop, 8 GB)

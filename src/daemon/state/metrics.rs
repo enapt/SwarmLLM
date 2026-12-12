@@ -49,6 +49,12 @@ pub struct MetricsProviders {
     /// `SharedState::publish_request_trace`, the one place every finished
     /// request passes; read ONLY by the scheduler's candidate builder.
     pub reply_lengths: super::reply_lengths::ReplyLengths,
+    /// Each peer's live connections: direct or a circuit through a named
+    /// relay, who dialled, and the site that dialled (#586's "which dial
+    /// connected"). Written ONLY by the network manager's connection handlers;
+    /// read by `/api/admin/peers` (`links`) and the diagnostics report.
+    /// Display only (`peer_links`).
+    pub peer_links: super::peer_links::PeerLinks,
     /// How many tokens a round of each model's recent splits yielded — what
     /// the planner divides a split's per-token costs by (FUTURE_WORK #3 (d)).
     /// Written ONLY by `PipelineExecutor::execute`, once per finished attempt

@@ -846,6 +846,24 @@ what failed: it asks ip-api.com, then Cloudflare's trace page, again after 30 s,
 an hour (`region` under `[identity]` states it instead). The network map counts such a computer
 under `??` and draws it nowhere, unless it is on this computer's own network.
 
+## "How is this computer connected to that one — and which dial made it?" (2026-12-12, #586)
+
+The diagnostics report's NAT section, and `links` per peer in `/api/admin/peers`:
+
+```
+  relaying for: ItsOwnNetwork (1 circuits open, 1 reservations held, 1 of them over its own network)
+  connections: 9 direct, 1 relayed; dialled by this node 9 (bootstrap 1, libp2p 3, mdns 1, pex 3, …), by peers 1
+    99aafc41 relayed via bfbfeebc, dialled by us (pex), up 150 s
+```
+
+`site` is where this node's dial came from: `pex` (a peer-exchange answer — for a circuit, one the bridge named),
+`relay_providers` (the relay record a computer behind NAT publishes), `lost_peer_lookup`, `mdns`, `bootstrap`,
+`next_hop`, `circuit_after_relay` (a circuit held until its relay was reached, #576), `invite_code`; `libp2p` is a
+dial libp2p made itself (a hole punch, Kademlia, the relay client). The log's `DIAG: connection established` line
+carries the same `dial_site` and `relayed_via`. For a computer behind a bridge: on it, its peers should read
+"relayed via <bridge>"; on a computer that found it, "dialled by us (pex)" means the bridge's peer-exchange answer
+named it, `relay_providers` that the slower relay record did.
+
 ## "Why is this node talking to a stranger?"
 
 ```

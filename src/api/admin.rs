@@ -364,6 +364,25 @@ pub fn serialize_peer_to_json(
                 })),
             );
             o.insert("addresses".into(), serde_json::json!(peer.addresses));
+            // How this node is connected to it now (#586's field check):
+            // direct or relayed via whom, who dialled, from which site.
+            let links: Vec<serde_json::Value> = peer
+                .peer_id_bytes
+                .as_deref()
+                .and_then(|b| libp2p::PeerId::from_bytes(b).ok())
+                .map(|pid| state.metrics.peer_links.of(&pid))
+                .unwrap_or_default()
+                .iter()
+                .map(|l| {
+                    serde_json::json!({
+                        "relayed_via": l.relayed_via.map(|r| peer_short_name(state, &r)),
+                        "dialled_by": l.dialled_by(),
+                        "site": l.site,
+                        "seconds": l.since.elapsed().as_secs(),
+                    })
+                })
+                .collect();
+            o.insert("links".into(), serde_json::json!(links));
             o.insert(
                 "last_seen".into(),
                 serde_json::json!(peer.last_seen.to_rfc3339()),
@@ -578,6 +597,68 @@ const REPORT_REQUESTS_SHOWN: usize = 15;
 const REPORT_ACTIVITY_SHOWN: usize = 30;
 
 /// Say how many rows a capped list left out, where it left any.
+/// A peer as the report and the peers list name it: its node id's first 8 hex
+/// characters, as the rest of the report shows a peer, else (a relay that never
+/// identified) the last 8 of its libp2p id.
+fn peer_short_name(state: &crate::daemon::state::SharedState, peer: &libp2p::PeerId) -> String {
+    match state.peer_to_node_id_from_registry(peer) {
+        Some(node) => node.to_string().chars().take(8).collect(),
+        None => {
+            let id = peer.to_string();
+            id[id.len().saturating_sub(8)..].to_string()
+        }
+    }
+}
+
+/// How each peer is connected (#586's field check, "which dial connected"):
+/// direct and relayed counts, the dials this node made by the site that made
+/// them, and one line per relayed connection naming its relay
+/// (`SharedState::metrics.peer_links`).
+fn connection_lines(out: &mut String, ss: &crate::daemon::state::SharedState) {
+    use std::fmt::Write as _;
+    let links = ss.metrics.peer_links.all();
+    let relayed: Vec<_> = links
+        .iter()
+        .filter(|(_, l)| l.relayed_via.is_some())
+        .collect();
+    let mut by_site: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (_, l) in links.iter().filter(|(_, l)| l.we_dialled) {
+        *by_site.entry(l.site.unwrap_or("libp2p")).or_default() += 1;
+    }
+    let ours: usize = by_site.values().sum();
+    let sites = by_site
+        .iter()
+        .map(|(site, n)| format!("{site} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        out,
+        "  connections: {} direct, {} relayed; dialled by this node {ours}{}, by peers {}",
+        links.len() - relayed.len(),
+        relayed.len(),
+        if sites.is_empty() {
+            String::new()
+        } else {
+            format!(" ({sites})")
+        },
+        links.len() - ours,
+    );
+    for (peer, l) in relayed.iter().take(REPORT_LIST_ROWS) {
+        let _ = writeln!(
+            out,
+            "    {} relayed via {}, dialled by {}{}, up {} s",
+            peer_short_name(ss, peer),
+            l.relayed_via
+                .map(|r| peer_short_name(ss, &r))
+                .unwrap_or_default(),
+            l.dialled_by(),
+            l.site.map(|s| format!(" ({s})")).unwrap_or_default(),
+            l.since.elapsed().as_secs(),
+        );
+    }
+    more_rows(out, relayed.len());
+}
+
 fn more_rows(out: &mut String, listed: usize) {
     use std::fmt::Write as _;
     if listed > REPORT_LIST_ROWS {
@@ -1174,9 +1255,11 @@ pub async fn diagnostics(
         let _ = writeln!(out, "  publicly reachable: {public}");
         let _ = writeln!(
             out,
-            "  relaying for: {:?} ({} circuits open)",
+            "  relaying for: {:?} ({} circuits open, {} reservations held, {} of them over its own network)",
             ss.relay_for_now(),
-            ss.active_relay_circuits.len()
+            ss.active_relay_circuits.len(),
+            ss.relay_reservations_here.load(Ordering::Relaxed),
+            ss.relay_reservations_own_network.load(Ordering::Relaxed),
         );
         let _ = writeln!(out, "  hole punches: {ok} succeeded / {failed} failed");
         // The reading of "0 attempts" depends entirely on whether this node is
@@ -1223,6 +1306,7 @@ pub async fn diagnostics(
                  to form"
             );
         }
+        connection_lines(&mut out, ss);
     }
 
     // Remembered peer addresses, raw vs. what is actually worth dialling.
@@ -4090,5 +4174,66 @@ mod tests {
             full: Some("1".into())
         }
         .wants_full());
+    }
+
+    /// The report says how each peer is connected — direct or relayed via a
+    /// named relay, who dialled and from which site (#586's field check:
+    /// "which dial connected"), and the relay server's reservations — and
+    /// forgets a connection once it closes.
+    #[test]
+    fn the_report_says_which_dial_made_each_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = crate::daemon::SharedState::new(
+            crate::config::Config::default(),
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        let (vm, bridge, direct) = (
+            libp2p::PeerId::random(),
+            libp2p::PeerId::random(),
+            libp2p::PeerId::random(),
+        );
+        let bridge_node = crate::types::NodeId([0xab; 32]);
+        state.peer_id_map.insert(bridge_node, bridge.to_bytes());
+        let link = |c: usize, relayed_via, we_dialled, site| crate::daemon::state::PeerLink {
+            connection: libp2p::swarm::ConnectionId::new_unchecked(c),
+            relayed_via,
+            we_dialled,
+            site,
+            since: std::time::Instant::now(),
+        };
+        let links = &state.metrics.peer_links;
+        links.up(vm, link(1, Some(bridge), true, Some("pex")));
+        links.up(direct, link(2, None, true, Some("bootstrap")));
+        links.up(bridge, link(3, None, false, None));
+        state
+            .relay_reservations_here
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+
+        let mut out = String::new();
+        connection_lines(&mut out, &state);
+        assert!(
+            out.contains("connections: 2 direct, 1 relayed; dialled by this node 2 (bootstrap 1, pex 1), by peers 1"),
+            "{out}"
+        );
+        assert!(
+            out.contains("relayed via abababab, dialled by us (pex)"),
+            "the relay is named as the report names a peer: {out}"
+        );
+
+        links.down(&vm, libp2p::swarm::ConnectionId::new_unchecked(1));
+        let mut out = String::new();
+        connection_lines(&mut out, &state);
+        assert!(out.contains("connections: 2 direct, 0 relayed"), "{out}");
+        assert!(
+            !out.contains("relayed via"),
+            "a closed circuit is forgotten: {out}"
+        );
     }
 }

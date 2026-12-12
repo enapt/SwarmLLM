@@ -265,6 +265,9 @@ pub(super) fn relay_network(
 }
 /// Maximum entries in ping_sent_times before pruning stale entries.
 const MAX_PING_ENTRIES: usize = 2048;
+/// Most dials whose site is kept until their connection is up or fails
+/// (`NetworkManager::dial_sites`): a few dozen are under way at once.
+const MOST_DIALS_LABELLED: usize = 1024;
 /// How often the run loop wakes to process the pending_redial queue.
 const REDIAL_CHECK_INTERVAL_SECS: u64 = 1;
 /// Polling cadence for the Kademlia bootstrap backoff schedule.
@@ -752,6 +755,10 @@ pub struct NetworkManager {
     /// one this node stops relaying for is released at once
     /// (`relay::circuits_to_end`).
     reserved_here: std::collections::HashSet<libp2p::PeerId>,
+    /// The site each dial under way came from (`dial_checked`), taken when its
+    /// connection is established (`PeerLinks`) or fails. Bounded by
+    /// `MOST_DIALS_LABELLED`: past it the labels are dropped, never the dials.
+    dial_sites: std::collections::HashMap<libp2p::swarm::ConnectionId, &'static str>,
     /// This computer's own interface addresses, as the reservation limiter
     /// compares a computer's address with them (`relay::OwnAddresses`);
     /// written by `refresh_listen_multiaddrs`.
@@ -1169,6 +1176,7 @@ impl NetworkManager {
             relay_provider_registered: false,
             own_network_reservers,
             reserved_here: std::collections::HashSet::new(),
+            dial_sites: std::collections::HashMap::new(),
             own_addresses,
             relay_for_seen,
             upnp_watch: upnp_watch::UpnpWatch::new(enable_upnp, wsl, std::time::Instant::now()),
@@ -2662,6 +2670,7 @@ impl NetworkManager {
         // holds nothing here.
         let swarm = &self.swarm;
         self.reserved_here.retain(|peer| swarm.is_connected(peer));
+        self.publish_relay_reservations();
         let relay_for = self.shared_state.relay_for_now();
         let circuits: Vec<(libp2p::PeerId, libp2p::PeerId)> = self
             .shared_state
@@ -2688,6 +2697,18 @@ impl NetworkManager {
         for peer in ends {
             let _ = self.swarm.disconnect_peer_id(peer);
         }
+    }
+
+    /// The relay server's reservation counts, for the diagnostics report
+    /// (`SharedState::relay_reservations_here`). Display only.
+    fn publish_relay_reservations(&self) {
+        use std::sync::atomic::Ordering;
+        self.shared_state
+            .relay_reservations_here
+            .store(self.reserved_here.len(), Ordering::Relaxed);
+        self.shared_state
+            .relay_reservations_own_network
+            .store(self.own_network_reservers.len(), Ordering::Relaxed);
     }
 
     /// Save the peer cache, off this loop: the commit waits for the disk

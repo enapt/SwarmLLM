@@ -32,6 +32,7 @@ pub(crate) mod manifest_sync;
 mod metrics;
 mod models;
 pub(crate) mod peer_exchange;
+mod peer_links;
 pub(crate) mod peer_models;
 mod peer_outliers;
 pub(crate) mod peer_speed;
@@ -67,6 +68,7 @@ pub use models::{
     LocalModelsRegistered, ModelMgmt, P2pDownloadSlot, PartsKeptReport, ShardDownloadClaim,
     FOREIGN_WISHLIST_MAX_AGE_MS, MAX_FOREIGN_WISHLIST_ENTRIES,
 };
+pub use peer_links::{PeerLink, PeerLinks};
 pub use peer_outliers::PeerOutliers;
 pub use peer_speed::{PeerSpeed, PromptRead, Ranking, TimedOn, WorkKind};
 pub use prompt_admission::PeerPromptFit;
@@ -1277,6 +1279,13 @@ pub struct SharedState {
     /// public relay supply economically self-sustaining (incentive-aligned).
     pub relay_inference_bytes: AtomicU64,
     pub active_relay_circuits: DashMap<(libp2p::PeerId, libp2p::PeerId), std::time::Instant>,
+    /// Reservations this node's relay server holds now, and how many of them
+    /// were made over this node's own network (#586) — copies of the network
+    /// manager's `reserved_here` / `own_network_reservers` counts, written only
+    /// by `NetworkManager::publish_relay_reservations`; read by the
+    /// diagnostics report. Display only.
+    pub relay_reservations_here: std::sync::atomic::AtomicUsize,
+    pub relay_reservations_own_network: std::sync::atomic::AtomicUsize,
     /// Demand per `(model, region)` as this node currently believes it — the
     /// MERGED view, our own measurements blended with every peer's gossip.
     /// Read by auto-manage scoring, pruning and the wishlist, all of which want
@@ -1613,6 +1622,7 @@ impl SharedState {
                 network_coord_published: std::sync::Mutex::default(),
                 network_coord_samples: dashmap::DashMap::new(),
                 reply_lengths: reply_lengths::ReplyLengths::default(),
+                peer_links: peer_links::PeerLinks::default(),
                 split_rounds: split_rounds::SplitRounds::default(),
                 flow_balances: flow_balance::FlowBalances::default(),
                 node_stats: RwLock::new(NodeStats::default()),
@@ -1972,6 +1982,8 @@ impl SharedState {
             relay_inference_bytes: AtomicU64::new(0),
             relay_seconds_served: AtomicU64::new(0),
             active_relay_circuits: DashMap::new(),
+            relay_reservations_here: std::sync::atomic::AtomicUsize::new(0),
+            relay_reservations_own_network: std::sync::atomic::AtomicUsize::new(0),
             model_process_pool: Arc::new(crate::inference::process_pool::ModelProcessPool::new(
                 config.node.data_dir.clone(),
             )),
