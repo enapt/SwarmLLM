@@ -1075,6 +1075,45 @@ pub(super) async fn execute_request(
             adapter_id,
         )?
     } else {
+        // A prompt whose length was COUNTED, longer than every holder in reach
+        // of some part has said it serves, is refused now, in the words a
+        // holder's refusal reaches the caller in (#590). Planned, each holder
+        // was asked in turn and refused it: 433 s for a 28,089-token prompt
+        // every holder of which served 8192 (field report, 2026-12-12).
+        if let Some((tokens, (limit, layers))) = prompt_plan
+            .tokens
+            .filter(|_| prompt_plan.counted)
+            .and_then(|tokens| {
+                let parts = crate::inference::scheduler::served_context::parts_in_reach(
+                    &shared_state,
+                    model_id,
+                    request.keep,
+                )?;
+                crate::inference::scheduler::served_context::no_route_serves(
+                    &parts,
+                    tokens as usize,
+                )
+                .map(|short| (tokens, short))
+            })
+        {
+            tracing::info!(
+                request_id = %request.id,
+                model = %model_id,
+                prompt_tokens = tokens,
+                served_at_most = limit,
+                layer_start = layers.0,
+                layer_end = layers.1,
+                "DIAG: refused at once — no computer in reach holding these layers serves a \
+                 conversation this long (#590)"
+            );
+            return Err(
+                crate::inference::pipeline::distributed::longer_than_the_swarm_serves(
+                    tokens as usize,
+                    limit,
+                    layers,
+                ),
+            );
+        }
         // Wall clock, as the uptime every surface shows: a few seconds of skew
         // only moves where a 30 s window ends.
         let since_start = {

@@ -5906,6 +5906,33 @@ impl PipelineScheduler {
                 }
                 admitted.push(node_id);
             }
+            // A peer that has said it serves less than this prompt — its length
+            // COUNTED — would refuse it: planned only where no other holder of
+            // this part could take it, as an ejected peer below (#590). It was
+            // picked by speed and its limit learned from its refusal, one
+            // holder at a time.
+            let admitted = match prompt_tokens.filter(|_| prompt.counted) {
+                Some(tokens) => {
+                    let (serves, short): (Vec<NodeId>, Vec<NodeId>) =
+                        admitted.into_iter().partition(|n| {
+                            served_context::Holder::of(&self.shared_state, n, &manifest.id)
+                                .serves(tokens as usize)
+                        });
+                    if serves.is_empty() {
+                        short
+                    } else {
+                        for n in &short {
+                            left_out.note(n, || {
+                                format!(
+                                    "serves a shorter conversation than this {tokens}-token prompt"
+                                )
+                            });
+                        }
+                        serves
+                    }
+                }
+                None => admitted,
+            };
             // A peer that failed this model on consecutive requests is left
             // out of its plans for a while (`daemon::state::peer_outliers`) —
             // but never where it is the only way to this part: Envoy's panic
@@ -8421,6 +8448,7 @@ impl PipelineScheduler {
 pub(crate) mod cached_prefix;
 mod parallax;
 pub mod parallax_allocator;
+pub(crate) mod served_context;
 pub(crate) use parallax::hop_one_way_ms;
 
 /// Estimate how many layers the local node can reasonably host for `manifest`.

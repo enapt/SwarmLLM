@@ -8719,6 +8719,32 @@ the declared context the coordinator bars the peer and returns
 router re-plans it (`peer_serves_shorter_context`); a failed re-plan reports it
 unless the re-plan's own answer is a 4xx (`report_after_a_replan`, one slot shared with the memory shortfall).
 
+**Asked before the plan, not learned from refusals (2026-12-13, #590).** The failover above
+skipped a peer that advertised too short only once a plan had put it in a segment; the plan
+itself picked holders by speed, so a request learned the holders' limits one refusal at a
+time. A 28,089-token prompt to `qwen3-30b-a3b-instruct-2507` was refused "at most 8192" for
+layers 0-47 after 433 s, every holder in reach having advertised 8192 all along (field report,
+2026-12-12; which waits the 433 s were was NOT reproduced — the refusal now comes before any
+of them). **`scheduler::served_context`** is the one reading of what each part's holders in
+reach serve — this node (its own worker shrinks, never refuses), a peer's advertised figure,
+or a peer that has not said (unknown, never short) — over the reach `gather_candidates` plans
+with (connected or relayed, in the request's scope). Three readers: `/v1/models`
+(`context_reachable_holders_serve`: per part the best, over parts the least); the router,
+which refuses a prompt no holder in reach of some part serves before planning
+(`no_route_serves` → `longer_than_the_swarm_serves`, the words a failover's refusal reaches
+the caller in); and `gather_candidates`, which leaves out a holder that has said less — but
+never where it is the only way to its part, as an ejected peer (Envoy's panic threshold). Both
+weigh only a COUNTED length (`PromptPlan::counted`, set only by `cached_prefix::plan_prompt`,
+which counts every prompt estimated at 1,024 tokens or more): an estimate is off by enough to
+refuse a prompt a holder would serve. The count needs the model's header, which a node holding
+none of the model fetched only for the render, after the plan — `plan_prompt_off_thread` now
+fetches it first (`SharedState::model_header_here`, the one bounded fetch). Test:
+`a_counted_prompt_is_planned_onto_a_holder_that_serves_its_length` (the faster 8192 holder
+loses a counted 20,000-token prompt to the slower 32768 one, keeps an estimated one, and is the
+door's refusal once alone). Prior art: vLLM refuses a prompt past `max_model_len` before
+scheduling it (`_validate_model_input`), OpenAI answers `context_length_exceeded` at the door;
+a swarm has a limit per holder, so the door asks the holders.
+
 → `docs/invariants/scheduling.md` § "A prompt longer than one peer serves"
 
 ## Single-source-of-truth helpers — Scheduling, routing and failover

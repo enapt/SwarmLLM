@@ -3225,7 +3225,7 @@ fn widest_context_refusal(
 /// message tells its reader to raise `max_seq_len_override`, which here is
 /// another computer's setting (field report, 2026-09-25). This names whose
 /// limit it is and the two things the caller can actually do.
-fn longer_than_the_swarm_serves(
+pub(crate) fn longer_than_the_swarm_serves(
     tokens: usize,
     limit: usize,
     layer_range: (u32, u32),

@@ -6382,6 +6382,7 @@ fn the_next_turn_of_a_split_goes_to_the_peer_holding_its_opening() {
                 super::Purpose::Route,
                 super::cached_prefix::PromptPlan {
                     tokens: Some(2_306),
+                    counted: false,
                     cached_locally: 0,
                     split_openings,
                     reply_tokens_at_most: None,
@@ -10911,4 +10912,106 @@ fn a_peer_handed_a_prompt_is_credited_its_opening_while_it_holds_the_model() {
     // Holding part of the model, the worker that read it is gone.
     publish_resident(&state, &c, &model, (0, 16));
     assert_eq!(credited(&c), 0);
+}
+
+/// A prompt whose length was COUNTED goes to a holder that serves it, even a
+/// slower one: a holder that has said it serves less is left out (#590).
+/// Short enough for both, or only estimated, the faster takes it as before —
+/// and with only the short holder in reach the door refuses it, naming it.
+#[test]
+fn a_counted_prompt_is_planned_onto_a_holder_that_serves_its_length() {
+    let state = make_shared_state();
+    let local_id = state.identity.node_id().clone();
+    let model = ModelId("test-model".into());
+    let shard = ShardId {
+        model_id: model.clone(),
+        index: 0,
+    };
+    state.model_registry.register_manifest(make_manifest(
+        "test-model",
+        32,
+        vec![ShardInfo {
+            index: 0,
+            layer_range: (0, 32),
+            size_bytes: 2_000_000_000,
+            hash: [0u8; 32],
+            tensors: vec![],
+        }],
+    ));
+    // A fast holder that serves 8192, a slow one that serves 32768.
+    for (id, latency_ms, served) in [(2u8, 50u32, 8192u32), (3, 400, 32_768)] {
+        let node = NodeId([id; 32]);
+        let mut capability = slow_peer_capability(&node);
+        capability.context_ceiling_tokens = Some(served);
+        state
+            .model_registry
+            .record_shard_holder(shard.clone(), node.clone());
+        state.peer_registry.insert(
+            node.clone(),
+            PeerInfo {
+                node_id: node.clone(),
+                addresses: vec![],
+                capability: Some(capability),
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(latency_ms),
+                trust_score: 0.8,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+        state.connected_node_ids.insert(node);
+    }
+    let scheduler = PipelineScheduler::new(state.clone());
+    let chosen = |tokens: u32, counted: bool| {
+        let assignment = scheduler
+            .assemble_pipeline_for(
+                &model,
+                &local_id,
+                uuid::Uuid::new_v4(),
+                super::Purpose::Route,
+                super::cached_prefix::PromptPlan {
+                    tokens: Some(tokens),
+                    counted,
+                    ..Default::default()
+                },
+                crate::types::KeepAsked::Unasked,
+            )
+            .unwrap();
+        assert_eq!(assignment.segments.len(), 1);
+        assignment.segments[0].node_id.clone()
+    };
+    assert_eq!(
+        chosen(4_000, true),
+        NodeId([2; 32]),
+        "both serve it: the faster"
+    );
+    assert_eq!(
+        chosen(20_000, true),
+        NodeId([3; 32]),
+        "the faster said 8192"
+    );
+    assert_eq!(
+        chosen(20_000, false),
+        NodeId([2; 32]),
+        "an estimate is never weighed against a holder's limit"
+    );
+    // Only the short holder in reach: a counted 20,000 is refused at the door.
+    state.connected_node_ids.remove(&NodeId([3; 32]));
+    let parts =
+        super::served_context::parts_in_reach(&state, &model, crate::types::KeepAsked::Unasked)
+            .unwrap();
+    assert_eq!(
+        super::served_context::no_route_serves(&parts, 20_000),
+        Some((8192, (0, 32)))
+    );
+    assert_eq!(super::served_context::no_route_serves(&parts, 8_000), None);
+    // And the plan still has its holder: one that would refuse is never
+    // dropped where it is the only way to the part.
+    assert_eq!(chosen(20_000, true), NodeId([2; 32]));
 }

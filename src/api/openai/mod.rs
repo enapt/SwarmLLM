@@ -934,35 +934,24 @@ fn context_reachable_holders_serve(
     model_id: &str,
     own: usize,
 ) -> Option<usize> {
+    use crate::inference::scheduler::served_context::{parts_in_reach, Holder};
     let id = crate::types::ModelId(model_id.to_string());
-    let manifest = shared.model_registry.get_manifest(&id)?;
     // Described to every caller alike, so asked as a request that carries no
-    // instruction of its own, as `another_holder_could_take_part` asks.
-    let scope = crate::pool::scope::request_scope(shared, &id, crate::types::KeepAsked::Unasked);
-    let local = shared.identity.node_id();
-    let parts = manifest.shards.iter().map(|s| {
-        let shard = crate::types::ShardId {
-            model_id: id.clone(),
-            index: s.index,
-        };
-        shared
-            .model_registry
-            .shard_holders(&shard)
-            .iter()
-            .filter_map(|h| {
-                if h == local {
-                    Some(Some(own))
-                } else if shared.connected_node_ids.contains(h)
-                    && scope.as_ref().is_none_or(|allowed| allowed.contains(h))
-                {
-                    Some(shared.peer_served_context(h, &id))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    });
-    served_along_the_best_route(parts, own)
+    // instruction of its own, as `another_holder_could_take_part` asks — and
+    // over the reach a request is planned with (`served_context`, #590).
+    let parts = parts_in_reach(shared, &id, crate::types::KeepAsked::Unasked)?;
+    served_along_the_best_route(
+        parts.into_iter().map(|part| {
+            part.holders
+                .into_iter()
+                .map(|h| match h {
+                    Holder::Here => Some(own),
+                    Holder::Peer(served) => served,
+                })
+                .collect::<Vec<_>>()
+        }),
+        own,
+    )
 }
 
 /// [`context_reachable_holders_serve`]'s rule over what each part's reachable

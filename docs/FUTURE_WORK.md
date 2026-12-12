@@ -9875,19 +9875,6 @@ live A/B on every surface (OpenAI stream / non-stream, Anthropic stream / non-st
 foreground / background, MCP). Until then: choke-point helpers (`finalize_reply_text`,
 `strip_prefix_in_body`) and `.claude/rules/architecture.md` § "One invariant, N paths".
 
-#### #590 — `/v1/models` advertises the longest context a reachable holder serves; the route a request takes may serve less, learned only from a refusal
-`P2` · api / routing · **OPEN** — 2026-12-12 (field report, follow-up to #581)
-
-`qwen3-30b-a3b-instruct-2507-q4-k-m` listed 65536 (`max_model_len_for`: per part the best reachable holder, over
-parts the least) while no route served it: a 37,889-token prompt was refused at 32768 ("the computers that could
-run layers 0-18 … serve at most 32768"), and later a 28,089-token prompt at 8192 for layers 0-47 — after 433 s of
-waiting. The dashboard's context bar divides by the advertised figure, so it understates how full a conversation is
-on the route that will run it. The advertised figure is right for what it says (the best any reachable route
-could serve); what is missing is (a) a refusal AT ONCE when no route now in reach serves the prompt's length — the
-433 s were spent planning and waiting for holders whose ceilings were already known — and (b) the figure a request
-can count on now, beside the best: a second field on `/v1/models` and the admin listing (the context bar reads
-it). Read the 433 s first: which wait it was (`RequestTrace` of a reproduction through a probe node).
-
 #### #141 (b) — The Anthropic surface never shows a reasoning model's scratchpad, even when the request enables thinking
 `P4` · api · **OPEN** — 2026-10-19 (the OpenAI half closed) · history: archive row #141
 
@@ -11108,7 +11095,22 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-13** (#588, #591, #592, #593, #594, #595, #596)
+**Closed 2026-12-13** (#588, #590, #591, #592, #593, #594, #595, #596)
+- #590 — `P2` — **A prompt longer than every holder in reach serves was refused only after the holders were asked in
+  turn; `/v1/models` advertised a context the chosen route did not serve — CLOSED: fixed.** Field report 2026-12-12:
+  `qwen3-30b-a3b-instruct-2507-q4-k-m` listed 65536; a 37,889-token prompt was refused at 32768 for layers 0-18, and a
+  28,089-token one at 8192 for layers 0-47 after 433 s, every holder having advertised its limit all along. The plan
+  picked holders by speed and learned their limits from refusals. **`scheduler::served_context`** is now the one
+  reading of what each part's holders in reach serve (`/v1/models` included): the router refuses a prompt whose length
+  was COUNTED (`PromptPlan::counted`; every prompt estimated at 1,024 tokens or more) before planning where no holder
+  of some part serves it, in the failover's words (`longer_than_the_swarm_serves`, a 400), and the plan leaves out a
+  holder that has said less unless it is the only way to its part — so the advertised figure (per part the best, over
+  parts the least) is the one a counted prompt is planned to. The header the count is rendered from is fetched before
+  the plan (`plan_prompt_off_thread`), where a node holding none of the model fetched it only for the render. Which
+  waits the 433 s were was not reproduced; the refusal now precedes all of them. Test
+  `a_counted_prompt_is_planned_onto_a_holder_that_serves_its_length`; `served_context::tests`. Prior art: vLLM refuses
+  past `max_model_len` before scheduling (`_validate_model_input`). Field check left: a long prompt to a model only
+  short-context peers hold, through a probe node.
 - #588 — `P1` — **A Gemma 4 E4B upload whose shared-cache layers carry no K or V failed every request with a 500 —
   CLOSED: fixed.** Field report 2026-12-12: `gemma-4-e4b-it-artemis-q4-0`, listed ready, answered every request with
   `blk.24.attn_k: cannot find tensor info for blk.24.attn_k.weight` after 30-66 s. Its header (read here) carries no

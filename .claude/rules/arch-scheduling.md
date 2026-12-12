@@ -237,9 +237,9 @@ A peer's parts lists (`ShardAnnounce`) are disk, `resident_layers` memory; **`in
 
 ## Three consumers have now read `standbys.len()` as an answer it cannot give
 
-Never read `standbys.len()` as an answer: ask `scheduler::standby_covers`, `standby_has_room` or `peer_segment_has_standby`.
+Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the one predicate behind `segments_without_standby` and `failover_segment`'s search), `standby_has_room` or `peer_segment_has_standby`.
 
-→ `docs/invariants/scheduling.md` § "Three consumers have now read `standbys.len()` as an answer it cannot give"
+→ `docs/invariants/scheduling.md` § "Three consumers have now read `standbys.len()` as an answer it cannot give", § "A count and an outcome that disagree are two different questions"
 
 ## A standby is a capacity commitment, not just a coverage claim
 
@@ -252,12 +252,6 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers`, `stan
 **`scheduler::standby_cover_for` is the single answer to "what could take this range over"**; the segment count is read live (`the_pipelines_segment_count_is_never_cached_across_the_forward_loop`).
 
 → `docs/invariants/scheduling.md` § "A stand-in may be SEVERAL nodes, and the segment count is then read live"
-
-## A count and an outcome that disagree are two different questions
-
-`scheduler::standby_covers` is the one predicate behind `segments_without_standby` and `failover_segment`'s search.
-
-→ `docs/invariants/scheduling.md` § "A count and an outcome that disagree are two different questions"
 
 ## A wait on a peer's first answer allows for its load, on every path (2026-10-07)
 
@@ -315,7 +309,7 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers`, `stan
 
 ## A prompt longer than ONE peer serves is that peer's limit, not the request's (2026-09-25)
 
-**`error::longer_than_served` writes the refusal and `error::served_context_refusal` reads it**; the coordinator bars that peer and fails over (`SwarmError::LongerThanPeerServes`).
+**`error::longer_than_served` writes the refusal and `error::served_context_refusal` reads it**; the coordinator bars that peer and fails over (`SwarmError::LongerThanPeerServes`). Holders' advertised limits: **`scheduler::served_context`** only (`/v1/models`; a COUNTED prompt is refused at once where no holder of a part serves it, planned off a short one, #590).
 
 → `docs/invariants/scheduling.md` § "A prompt longer than ONE peer serves is that peer's limit, not the request's (2026-09-25)"
 

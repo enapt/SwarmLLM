@@ -71,6 +71,12 @@ pub struct PromptPlan {
     /// Prompt length in tokens: exact when the prompt was tokenized, else the
     /// router's estimate. `None` when the caller does not know.
     pub tokens: Option<u32>,
+    /// `tokens` was COUNTED — the prompt rendered and tokenized as every
+    /// holder renders it ([`plan_prompt`]) — not estimated. Only a counted
+    /// length is weighed against the context a holder advertises
+    /// (`served_context`, #590): an estimate is off by enough to refuse a
+    /// prompt a holder would serve.
+    pub counted: bool,
     /// Leading tokens of this prompt that THIS node's worker already holds in
     /// its prefix cache. Zero unless tokenized and matched.
     pub cached_locally: u32,
@@ -194,6 +200,12 @@ pub(crate) async fn plan_prompt_off_thread(
     {
         return None;
     }
+    // The count is rendered from the model's own header and tokenizer, both
+    // read off `gguf_header.bin`: a node holding none of the model has none
+    // until its first request fetches it for the render — after this plan,
+    // which then estimated and could weigh no holder's limit (#590). The one
+    // fetch, bounded; the render below finds the file.
+    state.model_header_here(&request.model_id).await;
     let (state, request) = (state.clone(), request.clone());
     tokio::task::spawn_blocking(move || plan_prompt(&state, &request))
         .await
@@ -283,6 +295,7 @@ pub(crate) fn plan_prompt(state: &SharedState, request: &InferenceRequest) -> Op
     };
     Some(PromptPlan {
         tokens: Some(u32::try_from(ids.len()).unwrap_or(u32::MAX)),
+        counted: true,
         cached_locally,
         split_openings: crate::inference::pipeline::held_openings(&request.model_id, &ids),
         // The caller's: `with_reply_of_at_most`, `with_head_leading` and
