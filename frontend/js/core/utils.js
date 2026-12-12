@@ -66,6 +66,18 @@
     return (mb / (1024 * 1024)).toFixed(2) + ' TB';
   }
 
+  // A whole number in the dashboard's language — `8.192` in Italian, `8,192`
+  // in English — never the browser's: a dashboard set to one language in a
+  // browser set to another mixed the two (field report 2026-12-11).
+  function formatWholeNumber(n) {
+    var lang = (window.I18n && I18n.getLang && I18n.getLang()) || undefined;
+    try {
+      return new Intl.NumberFormat(lang).format(n);
+    } catch (_) {
+      return String(n);
+    }
+  }
+
   function formatCompact(n) {
     if (!n || n === 0) return '0';
     if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
@@ -725,6 +737,8 @@
     var input = document.getElementById('chat-input');
     if (!input) return;
     var text = input.value;
+    // The context bar's lighter segment is the message being written.
+    if (App.chat && App.chat.refreshContextBar) App.chat.refreshContextBar();
     if (!text) { el.textContent = ''; el.className = 'token-counter'; return; }
     var tokens = Math.ceil(text.length / 4);
     var words = text.trim().split(/\s+/).length;
@@ -1516,6 +1530,7 @@
     translatedHint: translatedHint,
     errorHint: errorHint,
     contextLength: contextLength,
+    formatWholeNumber: formatWholeNumber,
     capitalize: capitalize,
     apiAction: apiAction,
     submitCodeForm: submitCodeForm,

@@ -129,6 +129,38 @@ fn complete_holders(
         .collect()
 }
 
+/// How the template in the header at `header_path` takes a thinking setting,
+/// where this node has that header; `None` where it has none (a model held by
+/// none of its parts here — fetched at its first request, `model_header_here`).
+/// Not a render: a pipeline renders through `PipelineExecutor::header_data`.
+/// Parsing a header reads its whole vocabulary, so each file's answer is kept,
+/// keyed by its size and change time: the model listing asks on every refresh.
+fn thinking_control_in_header(
+    header_path: &std::path::Path,
+) -> Option<crate::inference::chat_template::vars::ThinkingControl> {
+    use std::sync::LazyLock;
+    type Seen = (
+        u64,
+        std::time::SystemTime,
+        crate::inference::chat_template::vars::ThinkingControl,
+    );
+    static READ: LazyLock<dashmap::DashMap<std::path::PathBuf, Seen>> =
+        LazyLock::new(dashmap::DashMap::new);
+    let meta = std::fs::metadata(header_path).ok()?;
+    let (len, changed) = (meta.len(), meta.modified().ok()?);
+    if let Some(seen) = READ.get(header_path) {
+        if seen.0 == len && seen.1 == changed {
+            return Some(seen.2);
+        }
+    }
+    let (template, _, _) = crate::inference::pipeline::template_from_header(header_path)?;
+    let control = crate::inference::chat_template::vars::ThinkingControl::of(
+        template.as_deref().unwrap_or(""),
+    );
+    READ.insert(header_path.to_path_buf(), (len, changed, control));
+    Some(control)
+}
+
 pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::Value>> {
     let mut models: Vec<serde_json::Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -387,6 +419,21 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
             // deliberately — either alone is a number a reader will finish the
             // wrong sentence with.
             "peers_complete": peers.complete,
+            // The longest conversation a route in reach serves — the figure
+            // `/v1/models` gives (`max_model_len_for`), which the chat's
+            // context bar fills against (field report 2026-12-11).
+            "context_length": crate::api::openai::max_model_len_for(&state, id),
+            // How this model's template takes a thinking setting, where this
+            // node has its header: the chat offers Off / On for `switch`,
+            // Low / Medium / High for `effort` (field report 2026-12-11).
+            "thinking": thinking_control_in_header(
+                &state
+                    .shared_state
+                    .model_dir(id)
+                    .join(crate::model::shard::HEADER_FILENAME),
+            )
+            .filter(|c| c.switch || c.effort)
+            .map(|c| serde_json::json!({ "switch": c.switch, "effort": c.effort })),
             // Other computers that have this model in a DIFFERENT build — a
             // different upload of the same quantisation, which shares not one
             // shard hash with ours. They are excluded from `peers_hosting`

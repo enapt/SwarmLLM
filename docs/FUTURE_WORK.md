@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #583**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #584**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11022,7 +11022,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-12** (#579, #580, #581, #582)
+**Closed 2026-12-12** (#579, #580, #581, #582, #583)
+- #583 — `P2` — **The dashboard chat had no thinking choice, no sign of how full a conversation was, and a fixed
+  2048-token reply — CLOSED: fixed.** Field reports 2026-12-11: a reasoning model could spend the whole reply thinking
+  and answer nothing; past 50 messages the oldest silently stopped being sent. The chat now offers Thinking (Model's
+  default / Off / On for a template reading `enable_thinking`, Low / Medium / High for one reading `reasoning_effort`;
+  `thinking` on `/api/admin/models`, kept per model), a context bar (last reply's prompt + completion tokens over
+  `context_length`, the message being written as a lighter segment, amber past 70 %, red past 90 %, "oldest messages
+  no longer sent" past 50), numbers in the dashboard's language (`utils.formatWholeNumber`), and sends no `max_tokens`
+  (the daemon fits the reply to the context; Stop ends it). Checked on a swarm-joined dev node: Qwen3 4B with Off
+  answered "17 × 24 = 408" with no thinking; gpt-oss offered Low / Medium / High; TinyLlama hid the choice.
 - #582 — `P2` — **A model part of which NO computer holds was answered as a peer that had gone — CLOSED: fixed.** Field
   report 2026-12-11: a Gemma 4 26B build with 12 of 30 parts held, the rest held by nobody, answered "the peer that held
   that piece has gone" + `model_incomplete_in_swarm` ("may fix itself shortly") while another build of the same model was

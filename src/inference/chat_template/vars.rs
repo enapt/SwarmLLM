@@ -125,8 +125,57 @@ pub(super) fn for_render(
     (!theirs.is_empty()).then(|| minijinja::Value::from_serialize(&theirs))
 }
 
+/// How a model's own template takes a caller's thinking setting — what the
+/// dashboard's chat offers beside the message box (field report 2026-12-11:
+/// it offered nothing, and a reasoning model's thinking could spend a fixed
+/// 2048-token reply before any answer). Read off the template's source, the
+/// way llama.cpp's server reads `supports_enable_thinking` off a probe render's
+/// text: a template that never names the variable cannot be steered by it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThinkingControl {
+    /// The template reads `enable_thinking`: thinking can be turned off
+    /// (`reasoning_effort: "none"`, [`from_openai`]).
+    pub switch: bool,
+    /// The template reads `reasoning_effort`: low / medium / high (gpt-oss).
+    pub effort: bool,
+}
+
+impl ThinkingControl {
+    pub fn of(template: &str) -> Self {
+        Self {
+            switch: template.contains(ENABLE_THINKING),
+            effort: template.contains(REASONING_EFFORT),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Qwen3 reads the switch, gpt-oss the effort, Llama 3 neither.
+    #[test]
+    fn a_templates_thinking_control_is_read_off_its_source() {
+        use super::ThinkingControl;
+        let qwen3 = "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>{%- endif %}";
+        let gpt_oss =
+            "Reasoning: {{ reasoning_effort if reasoning_effort is defined else 'medium' }}";
+        let llama3 = "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>' }}";
+        assert_eq!(
+            ThinkingControl::of(qwen3),
+            ThinkingControl {
+                switch: true,
+                effort: false
+            }
+        );
+        assert_eq!(
+            ThinkingControl::of(gpt_oss),
+            ThinkingControl {
+                switch: false,
+                effort: true
+            }
+        );
+        assert_eq!(ThinkingControl::of(llama3), ThinkingControl::default());
+    }
+
     use super::*;
     use serde_json::json;
 

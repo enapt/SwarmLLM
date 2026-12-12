@@ -4105,6 +4105,49 @@ textarea.pool-code-input { min-height: 4.5em; }
 .token-counter.warn { color: var(--orange-text); }
 .token-counter.danger { color: var(--red-text); font-weight: 600; }
 
+/* The row under the message box: thinking choice, context bar, word count. */
+.chat-composer-meta {
+  max-width: 740px;
+  margin: 4px auto 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.chat-composer-meta .token-counter { margin: 0 0 0 auto; max-width: none; }
+.chat-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+.chat-thinking select { font-size: var(--fs-sm); padding: 1px 4px; }
+.chat-context {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 160px;
+  min-width: 140px;
+  font-size: var(--fs-sm);
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+.chat-context-bar {
+  display: flex;
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--border);
+}
+.chat-context-used { background: var(--accent); transition: width var(--transition); }
+.chat-context-draft { background: var(--accent); opacity: 0.35; }
+.chat-context.warn .chat-context-used { background: var(--orange); }
+.chat-context.warn .chat-context-label { color: var(--orange-text); }
+.chat-context.danger .chat-context-used { background: var(--red); }
+.chat-context.danger .chat-context-label { color: var(--red-text); font-weight: 600; }
+
 /* ---- WebSocket reconnect banner ---- */
 .ws-banner {
   position: fixed;

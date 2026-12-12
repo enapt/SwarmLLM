@@ -77,6 +77,8 @@ window.App = {
   SWARM_ANIM_KEY: 'swarmllm_swarm_animation',
   MODEL_SORT_KEY: 'swarmllm_model_sort',
   CURRENT_MODEL_KEY: 'swarmllm_current_model',
+  // The chat's thinking choice per model id (`App.chat.thinkingFor`).
+  CHAT_THINKING_KEY: 'swarmllm_chat_thinking',
   COMPARE_HISTORY_KEY: 'swarmllm_compare_history',
   CHAT_HISTORY_KEY: 'swarmllm_chat_history',
   SHARD_VIEW_KEY: 'swarmllm_shard_view',

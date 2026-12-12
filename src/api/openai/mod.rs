@@ -903,7 +903,7 @@ fn context_served_here(
 /// tester's 12 GB card held about 5,100 positions of Qwen3-14B while this
 /// said 8,192, and a client learned the difference only from refused requests
 /// (field report #035). With no worker loaded, the declared figure stands.
-fn max_model_len_for(state: &AppState, model_id: &str) -> Option<usize> {
+pub(crate) fn max_model_len_for(state: &AppState, model_id: &str) -> Option<usize> {
     use std::sync::OnceLock;
     static DECLARED: OnceLock<dashmap::DashMap<String, Option<usize>>> = OnceLock::new();
     let cache = DECLARED.get_or_init(dashmap::DashMap::new);

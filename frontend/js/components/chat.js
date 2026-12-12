@@ -9,6 +9,9 @@
   var S = App.state;
   var U = App.utils;
 
+  // How many of a conversation's latest messages a request carries.
+  var MESSAGES_SENT = 50;
+
   // --- Image Upload ---
   function addPendingImage(file) {
     if (!file.type.startsWith('image/')) return;
@@ -304,9 +307,11 @@
         header.classList.remove('visible');
         header.innerHTML = '';
         if (encBanner) encBanner.style.display = 'none';
+        App.chat.refreshComposerMeta(null);
         return;
       }
       var s = S.sessions[S.currentSessionId];
+      App.chat.refreshComposerMeta(s);
       var modelName = s.model ? U.formatModelDisplayName(s.model) : I18n.t('chat.no_model');
       var allIds = S._modelDropdownData.map(function(m) { return m.id; });
       var available = !s.model || allIds.indexOf(s.model) !== -1;
@@ -647,20 +652,25 @@
       }
 
       // ── Standard OpenAI chat completions path ──
-      var recentMessages = session.messages.slice(-50).map(function(m) {
+      var recentMessages = session.messages.slice(-MESSAGES_SENT).map(function(m) {
         if (m.images && m.images.length > 0) {
           return { role: m.role, content: buildMessageContent(m.content, m.images.map(function(url) { return { data_url: url }; })) };
         }
         return { role: m.role, content: m.content };
       });
+      // No `max_tokens`: the reply may use what the conversation leaves of the
+      // context (the daemon's `resolve_max_new_tokens`), and Stop ends it. A
+      // fixed 2048 let a reasoning model spend all of it thinking and answer
+      // nothing (field report 2026-12-11).
       var body = {
         model: model,
         messages: recentMessages,
         temperature: 0.7,
-        max_tokens: 2048,
         stream: true,
         stream_options: { include_usage: true },
       };
+      var thinking = App.chat.thinkingFor(model);
+      if (thinking) body.reasoning_effort = thinking;
 
       var fullContent = '';
       var reasoningContent = '';
@@ -902,12 +912,124 @@
           session.token_usage.input += streamUsage.prompt_tokens || streamUsage.input_tokens || 0;
           session.token_usage.output += streamUsage.completion_tokens || streamUsage.output_tokens || 0;
           App.chat.updateSessionTokens(session);
+          // What the NEXT request starts from: this one's whole conversation.
+          session.context_used = {
+            model: model,
+            tokens: (streamUsage.prompt_tokens || streamUsage.input_tokens || 0) +
+              (streamUsage.completion_tokens || streamUsage.output_tokens || 0),
+          };
+          if (session.id === S.currentSessionId) App.chat.refreshContextBar(session);
         }
         App.chat.saveSessions();
         App.chat.flashSession(session.id);
       }
 
       App.chat._endStreaming(session.id);
+    },
+
+    // The row under the message box: the thinking choice and the context
+    // bar, for the model the next message goes to — `session`'s, else the
+    // picker's (the rule `send` uses), so both show before a first message.
+    refreshComposerMeta: function(session) {
+      App.chat.refreshThinkingControl((session && session.model) || S.currentModel);
+      App.chat.refreshContextBar(session);
+    },
+
+    // What the thinking control offers for `modelId`, as its own template takes
+    // a thinking setting (`thinking` on the model list, read off the template:
+    // `switch` — it reads enable_thinking, so it can be turned off; `effort` —
+    // it reads reasoning_effort, gpt-oss's low / medium / high). Each value is
+    // what the request's `reasoning_effort` carries ('' sends none: the model's
+    // own default); [] for a model that takes neither, or whose template this
+    // computer has not read yet (field report 2026-12-11).
+    _thinkingChoices: function(modelId) {
+      var info = U.cachedModel(modelId);
+      var t = info && info.thinking;
+      if (!t || !(t.switch || t.effort)) return [];
+      var choices = [{ value: '', key: 'chat.thinking_default' }];
+      if (t.switch) choices.push({ value: 'none', key: 'chat.thinking_off' });
+      if (t.effort) {
+        choices.push({ value: 'low', key: 'chat.thinking_low' });
+        choices.push({ value: 'medium', key: 'chat.thinking_medium' });
+        choices.push({ value: 'high', key: 'chat.thinking_high' });
+      } else {
+        // Any effort but "none" turns a switch on (`chat_template::vars`).
+        choices.push({ value: 'medium', key: 'chat.thinking_on' });
+      }
+      return choices;
+    },
+
+    _storedThinking: function() {
+      try {
+        var all = JSON.parse(localStorage.getItem(App.CHAT_THINKING_KEY) || '{}');
+        return (all && typeof all === 'object') ? all : {};
+      } catch (_) {
+        return {};
+      }
+    },
+
+    // The `reasoning_effort` a request for `modelId` carries: the choice kept
+    // for that model while the model still offers it, else '' (none sent).
+    thinkingFor: function(modelId) {
+      var kept = App.chat._storedThinking()[modelId] || '';
+      var offered = App.chat._thinkingChoices(modelId).some(function(c) { return c.value === kept; });
+      return offered ? kept : '';
+    },
+
+    refreshThinkingControl: function(modelId) {
+      var wrap = document.getElementById('chat-thinking-wrap');
+      var select = document.getElementById('chat-thinking');
+      if (!wrap || !select) return;
+      var choices = modelId ? App.chat._thinkingChoices(modelId) : [];
+      if (choices.length === 0) { wrap.hidden = true; return; }
+      select.innerHTML = choices.map(function(c) {
+        return '<option value="' + U.escapeHtml(c.value) + '">' + U.escapeHtml(I18n.t(c.key)) + '</option>';
+      }).join('');
+      select.value = App.chat.thinkingFor(modelId);
+      select.setAttribute('data-model', modelId);
+      if (!select._bound) {
+        select._bound = true;
+        select.addEventListener('change', function() {
+          var model = select.getAttribute('data-model');
+          if (!model) return;
+          var all = App.chat._storedThinking();
+          if (select.value) { all[model] = select.value; } else { delete all[model]; }
+          try { localStorage.setItem(App.CHAT_THINKING_KEY, JSON.stringify(all)); } catch (_) { /* storage full or off: the choice lasts this page */ }
+        });
+      }
+      wrap.hidden = false;
+    },
+
+    // How full `session`'s conversation is for its model: the last reply's
+    // prompt plus completion tokens (`session.context_used`, kept per model)
+    // over the context a route in reach serves (`context_length`, the figure
+    // /v1/models gives), plus the message being written at four characters a
+    // token as a lighter segment. Amber past 70 %, red past 90 %; says so once
+    // the chat no longer sends its oldest messages. Hidden where the model's
+    // context is unknown — never a guess (field report 2026-12-11).
+    refreshContextBar: function(session) {
+      if (session === undefined) session = S.sessions[S.currentSessionId] || null;
+      var box = document.getElementById('chat-context');
+      if (!box) return;
+      var modelId = (session && session.model) || S.currentModel;
+      var total = modelId ? U.contextLength(U.cachedModel(modelId) || U.dropdownModel(modelId)) : 0;
+      if (!total) { box.hidden = true; return; }
+      var used = (session && session.context_used && session.context_used.model === modelId) ? (session.context_used.tokens || 0) : 0;
+      var input = document.getElementById('chat-input');
+      var draft = (input && input.value) ? Math.ceil(input.value.length / 4) : 0;
+      var usedShare = Math.min(1, used / total);
+      var draftShare = Math.min(1 - usedShare, draft / total);
+      var share = usedShare + draftShare;
+      document.getElementById('chat-context-used').style.width = (usedShare * 100).toFixed(1) + '%';
+      document.getElementById('chat-context-draft').style.width = (draftShare * 100).toFixed(1) + '%';
+      box.classList.toggle('danger', share > 0.9);
+      box.classList.toggle('warn', share > 0.7 && share <= 0.9);
+      var label = I18n.t('chat.context_used', { used: U.formatWholeNumber(used + draft), total: U.formatWholeNumber(total) });
+      if (session && session.messages.length > MESSAGES_SENT) label += ' \u00b7 ' + I18n.t('chat.context_oldest_dropped');
+      document.getElementById('chat-context-label').textContent = label;
+      box.setAttribute('aria-valuenow', String(Math.round(share * 100)));
+      box.setAttribute('aria-valuetext', label);
+      box.hidden = false;
     },
 
     updateSessionTokens: function(session) {

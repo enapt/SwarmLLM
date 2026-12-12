@@ -330,6 +330,8 @@
       // what the guard above cannot see. Fourth site of the same question
       // (report #027); it no-ops when a conversation is on screen.
       if (App.chat && App.chat.refreshEmptyState) App.chat.refreshEmptyState();
+      // The thinking choice and context bar follow the picked model too.
+      if (App.chat && App.chat.refreshComposerMeta) App.chat.refreshComposerMeta(S.sessions[S.currentSessionId] || null);
     },
 
     closeDropdown: function() {

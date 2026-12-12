@@ -1126,7 +1126,19 @@
                    get wrong. -->
               <button class="btn btn-stop" id="stop-btn" data-i18n="chat.stop" data-i18n-title="chat.stop_tip" title="Stop generating" hidden>Stop</button>
             </div>
-            <div style="max-width:740px;margin:4px auto 0">
+            <div class="chat-composer-meta">
+              <!-- How much the selected model thinks, offered as its template takes
+                   it; hidden for a model that takes no thinking setting. -->
+              <label class="chat-thinking" id="chat-thinking-wrap" hidden>
+                <span data-i18n="chat.thinking_label">Thinking</span>
+                <select id="chat-thinking" data-i18n-title="chat.thinking_tip" title="How much this model thinks before it answers. Less thinking answers sooner."></select>
+              </label>
+              <!-- How full the conversation's context is; hidden where the model's
+                   context is unknown. -->
+              <div class="chat-context" id="chat-context" role="meter" aria-valuemin="0" aria-valuemax="100" data-i18n-title="chat.context_tip" title="How much of this model's room for the conversation is in use. When it is full, start a new chat." hidden>
+                <div class="chat-context-bar"><div class="chat-context-used" id="chat-context-used"></div><div class="chat-context-draft" id="chat-context-draft"></div></div>
+                <span class="chat-context-label" id="chat-context-label"></span>
+              </div>
               <div class="token-counter" id="token-counter" data-i18n-title="chat.word_counter_tip" title="Word count for your current message"></div>
             </div>
           </div>

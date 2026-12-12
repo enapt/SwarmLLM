@@ -120,6 +120,8 @@ Issue a new API key and invalidate the old one. It takes effect when the node ne
 ### GET /api/admin/models
 List models with shard status, VRAM estimates, and acquisition state. Each model includes:
 - `mmproj` field with `available` (bool), `local` (bool), and `holders` (count) for VLM vision encoder status
+- `context_length`: the longest conversation (prompt plus reply) a route this node can reach serves for the model — the same figure `/v1/models` gives. The dashboard chat's context bar fills against it.
+- `thinking`: how the model's own chat template takes a thinking setting, where this node has read its template: `{"switch": true}` when it can be turned off (`reasoning_effort: "none"`), `{"effort": true}` when it takes low / medium / high (gpt-oss); `null` when it takes neither or the template is not here yet (it arrives with the model's first request). The dashboard chat offers its Thinking choice from it.
 - `trust_level` field: one of `"Discovered"`, `"Pinned"`, `"DemandVerified"`, or `"NetworkPopular"` indicating the model's trust status (auto-manage only downloads shards for DemandVerified+ or Pinned models, OR for any model where this node already hosts at least one shard — gap-filling exemption). R141: trusted curator publishers (meta-llama, Qwen, mistralai, bartowski, unsloth, etc.) promote at 10k HF downloads instead of 100k
 
 ### POST /api/admin/models/{id}/add
