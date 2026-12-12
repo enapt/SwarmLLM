@@ -1936,7 +1936,31 @@ impl ModelRegistry {
     /// mistyped a model name was shown four models `/v1/models` deliberately
     /// withholds, picked one, and got another failure. Measured on the live
     /// node 2026-09-16 at 19 offered against 15 listed.
+    ///
+    /// A holder counts only while this node is CONNECTED to it ([`Self::standing`]),
+    /// the test the scheduler's candidates and the dashboard's "ready"
+    /// (`SharedState::any_holder_reachable`) apply. Holder records also arrive
+    /// by gossip from computers this node has never reached: a node whose only
+    /// peer was its bridge listed four split models it could not run, each
+    /// failing on first use with "No reachable node holds layers …" (field
+    /// report 2026-12-11). Prior art: BitTorrent's availability ("distributed
+    /// copies") counts pieces among connected peers only, never the swarm the
+    /// tracker or DHT names; Petals' health monitor calls a model ready only
+    /// while every block has a reachable server.
     pub fn model_is_servable(&self, model_id: &ModelId) -> bool {
+        self.every_part_held(model_id, |holder| self.standing(holder).is_some())
+    }
+
+    /// Does every part of `model_id` have a holder on record, reached or not?
+    /// What a REQUEST asks before it is handed to the router, which looks a
+    /// holder up and dials it (`assemble_awaiting_dht`) and names a part no
+    /// computer holds (`SharedState::gap_in_the_swarm`) — never what a model
+    /// list asks: that is [`Self::model_is_servable`].
+    pub fn every_part_has_a_holder_on_record(&self, model_id: &ModelId) -> bool {
+        self.every_part_held(model_id, |_| true)
+    }
+
+    fn every_part_held(&self, model_id: &ModelId, counts: impl Fn(&NodeId) -> bool) -> bool {
         let Some(manifest) = self.get_manifest(model_id) else {
             return false;
         };
@@ -1946,12 +1970,12 @@ impl ModelRegistry {
             return false;
         }
         manifest.shards.iter().all(|shard| {
-            !self
-                .shard_holders(&ShardId {
-                    model_id: model_id.clone(),
-                    index: shard.index,
-                })
-                .is_empty()
+            self.shard_holders(&ShardId {
+                model_id: model_id.clone(),
+                index: shard.index,
+            })
+            .iter()
+            .any(&counts)
         })
     }
 
@@ -4864,6 +4888,41 @@ mod servability_tests {
             !msg.contains("no-layers"),
             "a model with no layer count must not be suggested: {msg}"
         );
+    }
+
+    /// Field report 2026-12-11: a node whose only peer was its bridge listed
+    /// split models whose other parts were held by computers it had only heard
+    /// of, and each failed on first use. A list counts a holder this node is
+    /// connected to; a request still sees every holder on record, which its
+    /// router looks up and dials.
+    #[test]
+    fn a_model_is_offered_only_while_a_connected_computer_holds_each_part() {
+        let registry = ModelRegistry::new();
+        let reached = NodeId([1u8; 32]);
+        let heard_of = NodeId([2u8; 32]);
+        let connected = reached.clone();
+        registry.set_standing_hook(Box::new(move |n| (*n == connected).then_some(0)));
+        registry.register_manifest(manifest("split", 2, 8));
+        let part = |index| ShardId {
+            model_id: ModelId("split".into()),
+            index,
+        };
+        registry.record_shard_holder(part(0), reached.clone());
+        registry.record_shard_holder(part(1), heard_of.clone());
+        let id = ModelId("split".into());
+
+        assert!(
+            !registry.model_is_servable(&id),
+            "part 1's only holder is not connected"
+        );
+        assert!(registry.every_part_has_a_holder_on_record(&id));
+        assert!(!registry
+            .model_not_found_error(&ModelId("typo".into()))
+            .to_string()
+            .contains("split"));
+
+        registry.record_shard_holder(part(1), reached);
+        assert!(registry.model_is_servable(&id));
     }
 }
 

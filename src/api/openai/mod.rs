@@ -1025,7 +1025,13 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelListRespons
         {
             continue;
         }
-        if all_shards_available(&state, &id) {
+        // Offered only while a computer this node is connected to holds each
+        // part — the same models the 404's list names and `auto` picks from.
+        if state
+            .shared_state
+            .model_registry
+            .model_is_servable(&crate::types::ModelId(id.clone()))
+        {
             seen.insert(id.clone());
             let owned_by = owned_by_for(&state, &id);
             let effective_context = max_model_len_for(&state, &id);

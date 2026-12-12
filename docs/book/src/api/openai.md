@@ -135,7 +135,7 @@ data: [DONE]
 
 ## GET /v1/models
 
-List available models.
+List available models: those loaded on this computer, and those every part of which is held by a computer this one is connected to. A model whose parts are held only by computers this one has heard of but not reached is left out until it reaches one; a request for it is still tried, and says which part no computer in reach holds.
 
 ```bash
 curl http://localhost:8800/v1/models \

@@ -2806,7 +2806,7 @@ message rather than the chat page.
 - `GET    /v1/responses/{id}/input_items` — Paginated list of the original input items (synthetic ids `item_N`)
 - `POST   /v1/messages` — Anthropic Messages API (full Claude Code compatibility — tools, tool_choice, thinking, cache_control, metadata)
 - `POST   /v1/embeddings` — always `501 Not Implemented`: this build serves no embedding model (inference runs in worker subprocesses). Kept so an SDK gets a typed error; point embeddings at a cloud provider
-- `GET    /v1/models` — List available models. Each entry carries `max_model_len`
+- `GET    /v1/models` — List available models: one loaded here, or one every part of which a computer this node is CONNECTED to holds (`ModelRegistry::model_is_servable`, the same test as the dashboard's "ready" and the 404's "Available models"; a holder only heard of by gossip does not count, field report 2026-12-11 — a request still goes to the router on holders on record, `every_part_has_a_holder_on_record`, since the router looks one up and dials it). Each entry carries `max_model_len`
   (the longest conversation — prompt plus reply — a route this node can reach
   serves: per part the most any reachable holder serves, this node its own 8192
   default or `inference.max_seq_len_override`, a peer what it advertises; the least

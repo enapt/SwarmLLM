@@ -2213,7 +2213,7 @@ could move `auto` to another model between two turns of one conversation.
 2. a `-m` whole-file model (`model_loaded`), which is also an owner's choice;
 3. `state.models.auto_model` — what `auto` answered last — while still servable;
 4. a model held whole here (`has_complete_split_model`, files checked on disk);
-5. a model the swarm can serve (`ModelRegistry::model_is_servable`);
+5. a model the swarm can serve from here — every part held by a computer this node is connected to (`ModelRegistry::model_is_servable`, 2026-12-12);
 6. anything listed. Ties by model id: never map order.
 
 **Deliberately NOT changed**: what the scan writes into `loaded_model_info`. It

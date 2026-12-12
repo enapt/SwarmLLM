@@ -114,8 +114,9 @@ const SHARD_AVAIL_CACHE_TTL_MS: u64 = 100;
 
 /// Check if all layers for a model are covered across the network (for distributed inference).
 /// This does NOT require any single node to have all shards — it only requires that every
-/// shard has at least one holder somewhere in the network so the pipeline scheduler can
-/// assemble a complete pipeline across multiple nodes.
+/// shard has at least one holder on record, reached or not, so the router can assemble a
+/// pipeline (and look up and dial a holder it has only heard of). A REQUEST asks this; a
+/// model LIST asks `ModelRegistry::model_is_servable`, which counts connected holders only.
 pub fn all_shards_available(state: &AppState, model_name: &str) -> bool {
     // Short-lived per-model cache to avoid repeated ModelId/ShardId allocations
     use std::sync::LazyLock;
@@ -140,14 +141,12 @@ pub fn all_shards_available(state: &AppState, model_name: &str) -> bool {
 
 fn all_shards_available_inner(state: &AppState, model_name: &str) -> bool {
     let model_id = ModelId(model_name.to_string());
-    // `ModelRegistry::model_is_servable` is the predicate; this wrapper adds the
-    // short cache above and the diagnosis line below. Asking the registry rather
-    // than re-deriving it here is what stopped `/v1/models` and the
-    // "Available models" list in a 404 from disagreeing about the same fact.
+    // `ModelRegistry::every_part_has_a_holder_on_record` is the predicate; this
+    // wrapper adds the short cache above and the diagnosis line below.
     let servable = state
         .shared_state
         .model_registry
-        .model_is_servable(&model_id);
+        .every_part_has_a_holder_on_record(&model_id);
     if !servable {
         tracing::debug!(
             model = %model_name,
@@ -649,6 +648,10 @@ mod tests {
         let state = node_with(|_| {});
         add_model(&state, "aaa-unservable", Held::Unservable);
         add_model(&state, "bbb-on-peer", Held::OnPeer);
+        // `auto` names a model a CONNECTED computer holds (2026-12-12).
+        state
+            .connected_node_ids
+            .insert(crate::types::NodeId([9u8; 32]));
         assert_eq!(auto_model_for(&state).await.as_deref(), Some("bbb-on-peer"));
     }
 

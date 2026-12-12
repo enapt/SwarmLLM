@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #584**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #585**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11022,7 +11022,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-12** (#579, #580, #581, #582, #583)
+**Closed 2026-12-12** (#579, #580, #581, #582, #583, #584)
+- #584 — `P2` — **`/v1/models` listed models no computer in reach could serve — CLOSED: fixed.** Field report
+  2026-12-11: a node whose only peer was its bridge listed four split models whose other parts were held by computers
+  it had only heard of by gossip, each failing on first use. `ModelRegistry::model_is_servable` now counts a holder
+  only while this node is connected to it (the standing hook, the dashboard's `any_holder_reachable` test), for
+  `/v1/models`, the 404's "Available models" and `auto`; a request still goes to the router on holders on record
+  (`every_part_has_a_holder_on_record`), which looks one up and dials it. Two probes joined to the swarm at 9 peers:
+  v0.3.340 listed 50 models, this build 49 — the one dropped, `google-gemma-4-26b-a4b-it-q4-k-m`, the model the
+  report could not route.
 - #583 — `P2` — **The dashboard chat had no thinking choice, no sign of how full a conversation was, and a fixed
   2048-token reply — CLOSED: fixed.** Field reports 2026-12-11: a reasoning model could spend the whole reply thinking
   and answer nothing; past 50 messages the oldest silently stopped being sent. The chat now offers Thinking (Model's
