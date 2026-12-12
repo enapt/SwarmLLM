@@ -4629,24 +4629,42 @@ pub(crate) fn ngram_spec_eligible(
     ngram_cfg.num_pred_tokens > 0
         && ngram_cfg.max_ngram_size >= ngram_cfg.min_ngram_size
         && !sampling.logprobs
-        // SWIFT speculates this request instead — never a reply held to JSON,
-        // whose drafts SWIFT would draw without the grammar (#336). A held
-        // reply's own checks draw every row through it (`ngram_spec_round`).
-        && !(swift_cfg.enabled && sampling.temperature == 0.0 && sampling.reply_grammar.is_none())
+        // SWIFT speculates this request instead — never a reply whose draws
+        // are held (#336, #587), whose drafts SWIFT would draw without what
+        // holds them. A held reply's own checks draw every row through it
+        // (`ngram_spec_round`).
+        && !(swift_cfg.enabled && sampling.temperature == 0.0 && !sampling.holds_the_draw())
 }
 
-/// The reply's grammar compiled for `model` (#336), or `None` for a reply held
-/// to nothing — built by both generate paths before the prompt is read, so a
-/// grammar this model cannot hold costs no prompt pass.
+/// What holds the reply's draws on `model`: its grammar compiled (#336), else
+/// its scratchpad budget spelled in the model's ids and read against how
+/// `prompt` was rendered (#587), or `None` for a reply held to nothing — built
+/// by both generate paths before the prompt is read, so a grammar this model
+/// cannot hold costs no prompt pass.
 fn held_reply_for(
     model: &SplitModel,
     sampling: &crate::types::SamplingParams,
+    prompt: &str,
 ) -> Result<Option<crate::inference::reply_grammar::HeldReply>, SwarmError> {
-    let Some(grammar) = sampling.reply_grammar.as_deref() else {
-        return Ok(None);
-    };
-    let vocab = model.grammar_vocab()?;
-    crate::inference::reply_grammar::HeldReply::new(&vocab, grammar).map(Some)
+    use crate::inference::reply_grammar::HeldReply;
+    if let Some(grammar) = sampling.reply_grammar.as_deref() {
+        let vocab = model.grammar_vocab()?;
+        return HeldReply::new(&vocab, grammar).map(Some);
+    }
+    Ok(sampling.scratchpad_budget.map(|budget| {
+        HeldReply::to_a_budget(crate::inference::scratchpad_budget::ScratchpadBudget::new(
+            budget,
+            crate::inference::PromptOpened::of(prompt),
+            |marker| {
+                model.tokenizer().map_or_else(Vec::new, |t| {
+                    t.encode_continuation(marker)
+                        .into_iter()
+                        .map(|id| id as u32)
+                        .collect()
+                })
+            },
+        ))
+    }))
 }
 
 /// Recent tokens-per-round the local speculator has been achieving, ×100, or 0
@@ -11902,7 +11920,7 @@ async fn handle_generate(
             "empty prompt after tokenization".into(),
         ));
     }
-    let mut held = held_reply_for(model, &gen.sampling)?;
+    let mut held = held_reply_for(model, &gen.sampling, &gen.prompt)?;
 
     // Assign back, so every downstream reader of `gen.sampling.max_tokens` —
     // the generation loop, the off-by-one guard, the finish-reason check — sees
@@ -13499,9 +13517,8 @@ fn slot_admission_eligible(
         return false;
     }
     // SWIFT decoding has its own self-speculative loop; not batchable v1. A
-    // reply held to JSON never runs it (#336), so it may batch.
-    if swift_cfg.enabled && gen.sampling.temperature == 0.0 && gen.sampling.reply_grammar.is_none()
-    {
+    // reply whose draws are held never runs it (#336, #587), so it may batch.
+    if swift_cfg.enabled && gen.sampling.temperature == 0.0 && !gen.sampling.holds_the_draw() {
         tracing::debug!(request_id = %gen.request_id, "slot admission refused: SWIFT-eligible");
         return false;
     }
@@ -13631,7 +13648,7 @@ async fn try_register_generate_slot(
             "empty prompt after tokenization".into(),
         )));
     }
-    let held = held_reply_for(model, &gen.sampling).map_err(SlotAdmitError::Fatal)?;
+    let held = held_reply_for(model, &gen.sampling, &gen.prompt).map_err(SlotAdmitError::Fatal)?;
     // Same resolution as the non-batched path — and this is the one that runs
     // by default, since `continuous_batching` is on. The slot copies
     // `gen.sampling.max_tokens` into `slot.max_tokens` below, so the assignment
@@ -14546,7 +14563,7 @@ async fn handle_daemon_msg(
             }
         }
         DaemonMsg::Generate(mut gen) => {
-            gen.rejoin_grammar();
+            gen.rejoin_held();
             let request_id = gen.request_id;
             // A card that has been stalling takes no more than its pace allows,
             // on EITHER path: this sits before the choice between the batched
@@ -17338,7 +17355,7 @@ mod local_speculation_tests {
             reply_grammar: held_to,
             ..greedy()
         };
-        let mut held = held_reply_for(model, &sampling).unwrap();
+        let mut held = held_reply_for(model, &sampling, "").unwrap();
         let key = model.kv_model_key().to_string();
         let pick =
             |logits: &candle_core::Tensor,

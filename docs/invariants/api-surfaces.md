@@ -2569,7 +2569,7 @@ engine never fetches one), no `lark`, no `rayon`.
   that already hands a request's sampling to a worker carries it without a new argument. Skipped
   wherever sampling is serialized, so no wire message changes and no peer is told it; the worker
   IPC carries it beside (`IpcGenerate::grammar`), written only by `IpcGenerate::new` and read only
-  by `rejoin_grammar`, the worker's first act on a generate.
+  by `rejoin_held`, the worker's first act on a generate.
 - *One draw helper, `held` REQUIRED, refusing a forgotten one* — every worker draw for a reply
   goes through `tensor_util::sample_token_with_logprob_history` (the first token through its
   history-free sibling): the mask before penalties, top-k/top-p and the logprob, the matcher told
@@ -2646,6 +2646,28 @@ and never answers a strict non-match; vLLM / llama.cpp have no unheld route to c
 `a_schema_that_is_not_a_json_schema_is_refused_strict_or_not`, `a_finished_reply_is_checked_against_the_schema`,
 `a_reply_that_does_not_match_is_answered_as_a_failure`, the stream pair in `schema_check`,
 `a_chat_stream_that_fails_partway_fails_the_response`.
+
+**A scratchpad budget is held at the same draws (2026-12-13, #587).** Anthropic's `thinking.budget_tokens` was
+checked at the door (#593) and then dropped, so a thinking model could spend a whole reply thinking — field report:
+qwen3-4b, `budget_tokens: 512`, 1,024 tokens of scratchpad and an empty answer. It now rides the grammar's road:
+`anthropic::convert::to_sampling_params` sets `SamplingParams::scratchpad_budget` (`#[serde(skip)]`, carried
+across the worker IPC beside the grammar, `IpcGenerate::scratchpad_budget` / `rejoin_held`), and
+`model_worker::held_reply_for` builds a `HeldReply` holding a `scratchpad_budget::ScratchpadBudget` where no grammar
+is (a reply held to JSON opens no scratchpad). The budget reads the reply's ids: it waits for an opener of
+`REASONING_BLOCKS` (or a harmony turn's analysis header), counts from the first token where the prompt already
+opened the block (`PromptOpened::of` over the worker's own prompt — llama.cpp's `initial_state`), stops for good
+where the model closes the block itself, lets a closer the model has begun finish, and at the budget masks every
+logit but the next of Qwen's documented "Considering the limited time by the user, I have to give the solution
+based on the thinking directly now." and the closer (a harmony turn's final-channel header after it). Because
+it lives in `HeldReply`, every draw that holds a grammar holds it — the batched table, `handle_generate`, the
+n-gram rows (`guesses_it_allows` trims a check at the forced ids) — and SWIFT stands aside through
+`SamplingParams::holds_the_draw`, the one predicate both its gates and the draw's refusal ask. Prior art:
+llama.cpp's `common/reasoning-budget.cpp` (PR #20297; a bare forced closer cost one model ten points of HumanEval,
+hence the message), vLLM's `ThinkingTokenBudgetLogitsProcessor`, SGLang's `ThinkingBudgetLogitProcessor`. Held
+where a worker here runs the model whole; a split or a peer is not told it — its scratchpad runs to `max_tokens`
+and is withheld (FUTURE_WORK #587). Tests `scratchpad_budget::tests::*` (through the real draw:
+`the_worker_draw_writes_the_message_where_the_budget_is_spent`, red with the mask off),
+`a_thinking_budget_reaches_the_sampling`, `a_generate_request_carries_its_reply_grammar_to_the_worker`.
 
 ## A caller's template variables are settled at the door and rendered under ours (2026-11-01, #391)
 

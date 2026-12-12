@@ -345,9 +345,9 @@ pub fn sample_token_with_logprob_history(
     generated_ids: &[u32],
     mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
 ) -> Result<(u32, Option<f32>), SwarmError> {
-    if params.reply_grammar.is_some() && held.is_none() {
+    if params.holds_the_draw() && held.is_none() {
         return Err(SwarmError::Internal(
-            "a reply held to JSON was drawn without its grammar".into(),
+            "a reply whose draws are held was drawn without what holds them".into(),
         ));
     }
     let logits_squeezed = logits.squeeze(0).map_err(SwarmError::internal)?;

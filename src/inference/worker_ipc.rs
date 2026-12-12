@@ -970,9 +970,14 @@ pub struct IpcGenerate {
     /// is skipped wherever `SamplingParams` is serialized (a peer is not told
     /// it), carried across this hop beside it. Built only by
     /// [`IpcGenerate::new`] and put back only by
-    /// [`IpcGenerate::rejoin_grammar`], so neither end can drop it.
+    /// [`IpcGenerate::rejoin_held`], so neither end can drop it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar: Option<crate::types::ReplyGrammar>,
+    /// The reply's scratchpad budget (#587) — `sampling.scratchpad_budget`,
+    /// skipped wherever `SamplingParams` is serialized as the grammar is, and
+    /// carried across this hop beside it the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpad_budget: Option<u32>,
     /// Other requests the daemon had in flight on this worker when it sent
     /// this one (its registered replies less this one's,
     /// `WorkerHandle::others_in_flight`). The worker's diversion gate reads
@@ -1052,6 +1057,7 @@ impl IpcGenerate {
         sibling_drafter: Option<SiblingDrafterAsk>,
     ) -> Self {
         let grammar = sampling.reply_grammar.as_deref().cloned();
+        let scratchpad_budget = sampling.scratchpad_budget;
         Self {
             request_id,
             model_id,
@@ -1063,18 +1069,23 @@ impl IpcGenerate {
             keep_here,
             reads_owner_replies,
             grammar,
+            scratchpad_budget,
             others_in_flight: 0,
             after_the_reply,
             sibling_drafter,
         }
     }
 
-    /// Put the reply grammar back into the sampling, as the daemon held it —
-    /// the worker's first act on a generate request, before either path
+    /// Put what holds the reply's draws — its grammar (#336) and its
+    /// scratchpad budget (#587) — back into the sampling, as the daemon held
+    /// them: the worker's first act on a generate request, before either path
     /// (the batched table or `handle_generate`) reads the sampling.
-    pub fn rejoin_grammar(&mut self) {
+    pub fn rejoin_held(&mut self) {
         if let Some(grammar) = self.grammar.take() {
             self.sampling.reply_grammar = Some(std::sync::Arc::new(grammar));
+        }
+        if let Some(budget) = self.scratchpad_budget.take() {
+            self.sampling.scratchpad_budget = Some(budget);
         }
     }
 }
@@ -1601,7 +1612,8 @@ mod tests {
 
     /// A reply's grammar crosses the worker IPC although every serialized
     /// `SamplingParams` skips it (#336): `IpcGenerate::new` carries it beside,
-    /// `rejoin_grammar` puts it back.
+    /// `rejoin_held` puts it back — and the scratchpad budget the same way
+    /// (#587).
     #[test]
     fn a_generate_request_carries_its_reply_grammar_to_the_worker() {
         // A continued reply's: the text it starts after crosses with it.
@@ -1611,6 +1623,7 @@ mod tests {
         });
         let sampling = SamplingParams {
             reply_grammar: Some(grammar.clone()),
+            scratchpad_budget: Some(512),
             ..Default::default()
         };
         let sent = IpcGenerate::new(
@@ -1632,11 +1645,12 @@ mod tests {
         let mut got: IpcGenerate =
             serde_json::from_slice(&serde_json::to_vec(&sent).unwrap()).unwrap();
         assert!(
-            got.sampling.reply_grammar.is_none(),
-            "the premise: the sampling alone does not carry it"
+            got.sampling.reply_grammar.is_none() && got.sampling.scratchpad_budget.is_none(),
+            "the premise: the sampling alone does not carry them"
         );
-        got.rejoin_grammar();
+        got.rejoin_held();
         assert_eq!(got.sampling.reply_grammar.as_deref(), Some(&*grammar));
+        assert_eq!(got.sampling.scratchpad_budget, Some(512));
         assert!(
             got.reads_owner_replies,
             "the owner's flag crosses too (#337)"

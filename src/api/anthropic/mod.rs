@@ -962,6 +962,34 @@ mod tests {
         assert_eq!(params.top_k, 50);
         assert_eq!(params.max_tokens, 500);
         assert_eq!(params.stop, vec!["STOP".to_string()]);
+        assert_eq!(params.scratchpad_budget, None, "no thinking, no budget");
+    }
+
+    /// `thinking.budget_tokens` of an enabled block reaches the reply's
+    /// sampling as its scratchpad budget (#587); a disabled or adaptive block
+    /// asks for none.
+    #[test]
+    fn a_thinking_budget_reaches_the_sampling() {
+        let with = |thinking: serde_json::Value| {
+            let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 2048, "messages": [], "thinking": thinking,
+            }))
+            .unwrap();
+            to_sampling_params(&req).scratchpad_budget
+        };
+        assert_eq!(
+            with(serde_json::json!({"type": "enabled", "budget_tokens": 512})),
+            Some(512)
+        );
+        assert_eq!(with(serde_json::json!({"type": "disabled"})), None);
+        assert_eq!(with(serde_json::json!({"type": "adaptive"})), None);
+        assert!(!to_sampling_params(
+            &serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 2048, "messages": [],
+            }))
+            .unwrap()
+        )
+        .holds_the_draw());
     }
 
     #[test]

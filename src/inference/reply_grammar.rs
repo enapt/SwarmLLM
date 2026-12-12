@@ -387,8 +387,9 @@ impl GrammarVocab {
     }
 }
 
-/// One reply held to its grammar: asked before every draw, told every token
-/// drawn. The worker's n-gram checks draw each row through it and stop at the
+/// One reply held at its draws — to its grammar (#336), or to its scratchpad
+/// budget (#587, `scratchpad_budget::ScratchpadBudget`): asked before every
+/// draw, told every token drawn. The worker's n-gram checks draw each row through it and stop at the
 /// first miss, so it is only ever told the reply's own tokens (llama.cpp's
 /// `common_sampler_sample_and_accept_n`; `model_worker::ngram_spec_round`),
 /// and a check carries only the guesses it allows ([`Self::guesses_it_allows`]).
@@ -398,6 +399,9 @@ pub struct HeldReply {
     /// of the JSON its format asks for ([`HeldReply::new`]).
     matcher: Option<Matcher>,
     eos: Vec<u32>,
+    /// The reply's scratchpad budget, held where no grammar is — a reply held
+    /// to JSON opens no scratchpad to bound.
+    budget: Option<crate::inference::scratchpad_budget::ScratchpadBudget>,
 }
 
 impl HeldReply {
@@ -427,12 +431,26 @@ impl HeldReply {
                 "a continued reply's text so far is not the start of the JSON its format asks \
                  for, so the rest of it is not held to the format",
             );
-            return Ok(Self { matcher: None, eos });
+            return Ok(Self {
+                matcher: None,
+                eos,
+                budget: None,
+            });
         }
         Ok(Self {
             matcher: Some(matcher),
             eos,
+            budget: None,
         })
+    }
+
+    /// A reply held only to its scratchpad budget (#587).
+    pub fn to_a_budget(budget: crate::inference::scratchpad_budget::ScratchpadBudget) -> Self {
+        Self {
+            matcher: None,
+            eos: Vec::new(),
+            budget: Some(budget),
+        }
     }
 
     /// Set every token that cannot come next to −∞: what continues the JSON,
@@ -441,6 +459,9 @@ impl HeldReply {
     /// never allowed. A mask that leaves no finite score is an error — a draw
     /// from it would pick an arbitrary token.
     pub fn mask(&mut self, logits: &mut [f32]) -> Result<(), SwarmError> {
+        if self.budget.as_ref().is_some_and(|b| b.mask(logits)) {
+            return Ok(());
+        }
         let Some(matcher) = self.matcher.as_mut() else {
             return Ok(());
         };
@@ -468,6 +489,9 @@ impl HeldReply {
     /// reply — the mask allowed it only where the JSON is whole — so there is
     /// nothing to advance past.
     pub fn took(&mut self, token: u32) -> Result<(), SwarmError> {
+        if let Some(budget) = self.budget.as_mut() {
+            budget.took(token);
+        }
         let Some(matcher) = self.matcher.as_mut() else {
             return Ok(());
         };
@@ -488,6 +512,10 @@ impl HeldReply {
     /// rather than guesses, and at an id past the grammar's vocabulary, which
     /// `validate_tokens` would answer by stopping the matcher for good.
     pub fn guesses_it_allows(&mut self, guesses: &[u32]) -> usize {
+        let guesses = match self.budget.as_ref() {
+            Some(budget) => &guesses[..budget.guesses_it_allows(guesses)],
+            None => guesses,
+        };
         let Some(matcher) = self.matcher.as_mut() else {
             return guesses.len();
         };

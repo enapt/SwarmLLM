@@ -9900,7 +9900,7 @@ client sends back (Claude Code does), then emit one for a request that enabled t
 same `InferenceOutput::reasoning`, streamed as `thinking_delta`.
 
 #### #587 — Anthropic `thinking.budget_tokens` does not bound a reasoning model's scratchpad
-`P2` · api · **PARTIAL** — 2026-12-12 (field report; the leak closed 2026-12-13) · related: #141 (b)
+`P3` · api · **PARTIAL** — 2026-12-12 (field report; the leak and the budget closed 2026-12-13) · related: #141 (b), #336
 
 **Closed half, 2026-12-13:** a reply cut by `max_tokens` inside its scratchpad came back on `/v1/messages` as ONE
 text block opening `<think>` (qwen3-4b, `thinking: {type: enabled, budget_tokens: 512}`, 1024 tokens of
@@ -9911,18 +9911,24 @@ surface, the legacy executor's too) and `messages_response_body` before it reads
 `streamed_and_unstreamed_replies_strip_the_same_scratchpad`. Such a reply is now an empty text block with
 `stop_reason: max_tokens`, as OpenAI's surface answers `content: ""` beside `reasoning_content`.
 
-**Open:** `budget_tokens` is checked at the door (#593: a whole number below `max_tokens`) and then not applied, so
-a thinking model can still spend the whole reply thinking — the one documented field still accepted and not honoured
-(refusing it would refuse every Claude Code request that enables thinking). Prior art: llama.cpp's reasoning-budget
-sampler (`common/reasoning-budget.h`: counts tokens inside the block and, at the budget, FORCES the family's closing
-tag, then lets the answer run). Two shapes here: (a) the same at the worker draw, beside the reply grammar
-(`tensor_util::sample_token_with_logprob_history`: a per-request state that forces the closer's tokens) — held where
-a worker here runs the model whole, the split tail and a peer's hand-off need it on the wire (additive field, feature
-bit); (b) route-independent: the router runs the reply capped at the budget and, if it ended inside the block,
-continues it (`InferenceRequest::continuation`, #236's machinery) after the family's closer with what is left of
-`max_tokens` — the stream must not see the first pass's finish. (b) holds on every route at the price of a second
-prompt read (a prefix-cache hit where one is kept). Then #141 (b): emit the scratchpad as a `thinking` block
-(`signature: ""`, llama.cpp's shape) for a request that enabled thinking.
+**Closed half, 2026-12-13 — the budget is held:** `budget_tokens` was checked at the door (#593) and then dropped.
+It now rides the reply grammar's road (#336): `SamplingParams::scratchpad_budget`, carried across the worker IPC
+beside the grammar, held by `HeldReply` at every worker draw (`scratchpad_budget::ScratchpadBudget`) — counted from
+the opener (from the first token where the prompt opened the block), and at the budget Qwen's documented "limited
+time" line and the closer are written for the model, then the answer runs. Prior art: llama.cpp's
+`common/reasoning-budget.cpp` (PR #20297), vLLM's `ThinkingTokenBudgetLogitsProcessor`, SGLang's
+`ThinkingBudgetLogitProcessor` (evidence: `docs/invariants/api-surfaces.md`, after § "A reply held to JSON").
+Verified on a probe node (`~/swarmllm-gate/p587/probe587.sh`, the dev build, temperature 0): qwen3-1.7b asked a
+word problem with `budget_tokens: 48` and `max_tokens: 700` → the closer written at 48 (logged), an answer,
+`end_turn`, 254 tokens; with thinking on and no budget, 700 tokens of scratchpad, an empty answer, `max_tokens` (the
+field report's shape). qwen3.5-0.8b, whose template opens the block itself, the same at 48.
+
+**Open (P3):** held only where a worker on this node runs the model whole, as the grammar is. A split's tail and a
+peer's hand-off are not told it (it is `#[serde(skip)]`): there the scratchpad runs to `max_tokens` and is withheld,
+as before. Carrying it is an additive field gated on a feature bit — on `DelegatedSplit` / the hand-off request and
+the tail's forward (beside `features::SAMPLING_EXTRAS`' trailer) — and wants the grammar carried the same way
+(#336). Then #141 (b): emit the scratchpad as a `thinking` block (`signature: ""`, llama.cpp's shape) for a request
+that enabled thinking.
 
 #### #203 — A streaming client cannot read time-to-first-token or time-per-token
 `P4` · observability · **PARTIAL** — 2026-07-26 · history: archive § "Observability: routing, performance and per-node attribution"

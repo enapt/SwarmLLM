@@ -226,6 +226,9 @@ pub(crate) fn build_sampling_params(
         // Set by the one surface that takes a reply format, after its door
         // has settled it (`ChatCompletionRequest::to_sampling_params`, #336).
         reply_grammar: None,
+        // Set by the one surface that takes a thinking budget, Anthropic's
+        // (`anthropic::convert::to_sampling_params`, #587).
+        scratchpad_budget: None,
         // Likewise the extras: only the OpenAI door takes them
         // (`SettledSampling`); every other surface draws without them.
         min_p: 0.0,

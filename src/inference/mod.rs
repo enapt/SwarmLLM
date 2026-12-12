@@ -42,6 +42,7 @@ pub mod route_override;
 pub mod router;
 pub mod sampling;
 pub mod scheduler;
+pub(crate) mod scratchpad_budget;
 pub mod segment_latency;
 pub(crate) mod shard_layout;
 pub mod slot_table;

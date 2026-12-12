@@ -219,9 +219,11 @@ pub(super) fn to_internal_messages(req: &MessagesRequest) -> Result<Vec<ChatMess
     Ok(messages)
 }
 
-/// Convert Anthropic request to SamplingParams.
+/// Convert Anthropic request to SamplingParams — with `thinking.budget_tokens`
+/// as the reply's scratchpad budget where thinking is enabled (#587; the door,
+/// `validate_anthropic_options`, has already held it below `max_tokens`).
 pub(super) fn to_sampling_params(req: &MessagesRequest) -> SamplingParams {
-    crate::api::build_sampling_params(
+    let mut params = crate::api::build_sampling_params(
         req.temperature.unwrap_or(1.0),
         req.top_p.unwrap_or(0.9),
         req.top_k.unwrap_or(crate::api::DEFAULT_TOP_K),
@@ -234,7 +236,20 @@ pub(super) fn to_sampling_params(req: &MessagesRequest) -> SamplingParams {
         0.0,
         false,
         0,
-    )
+    );
+    params.scratchpad_budget = scratchpad_budget(req);
+    params
+}
+
+/// The scratchpad budget a request's `thinking` asks for: `budget_tokens` of an
+/// `enabled` block below `max_tokens`, else none (disabled, adaptive, absent).
+fn scratchpad_budget(req: &MessagesRequest) -> Option<u32> {
+    let thinking = req.thinking.as_ref()?;
+    if thinking.get("type").and_then(|t| t.as_str()) != Some("enabled") {
+        return None;
+    }
+    let budget = thinking.get("budget_tokens")?.as_u64()?;
+    (budget >= 1 && budget < u64::from(req.max_tokens)).then_some(budget as u32)
 }
 
 /// Map internal finish reason to Anthropic stop_reason.

@@ -351,6 +351,16 @@ pub struct SamplingParams {
     /// is why it is an `Arc`: cloned per request, never per token.
     #[serde(skip)]
     pub reply_grammar: Option<std::sync::Arc<ReplyGrammar>>,
+    /// Anthropic's `thinking.budget_tokens` (#587): at most this many tokens
+    /// of the reply's scratchpad, then its closer is written for the model and
+    /// the answer runs — held, like [`Self::reply_grammar`], at every draw
+    /// where a worker on this node runs the whole model
+    /// (`inference::scratchpad_budget`). Set at the door only where it binds
+    /// (below `max_tokens`). Skipped over the wire for the same reason as the
+    /// grammar: no peer is told it, so no message changes; the worker's IPC
+    /// carries it beside (`IpcGenerate::scratchpad_budget`).
+    #[serde(skip)]
+    pub scratchpad_budget: Option<u32>,
     /// vLLM's `min_p`: a token is drawn only if its probability, at the
     /// request's temperature, is at least this fraction of the likeliest
     /// token's. `0.0` (the default) keeps every token. This and the two fields
@@ -382,6 +392,13 @@ fn neutral_repetition_penalty() -> f32 {
 }
 
 impl SamplingParams {
+    /// Is every draw of this reply held — to a grammar (#336) or to a
+    /// scratchpad budget (#587)? Such a reply is drawn only through its
+    /// `HeldReply`: SWIFT, whose drafts are drawn without it, stands aside.
+    pub fn holds_the_draw(&self) -> bool {
+        self.reply_grammar.is_some() || self.scratchpad_budget.is_some()
+    }
+
     /// Does this request ask for anything only a peer advertising
     /// `features::SAMPLING_EXTRAS` applies — `min_p`, `repetition_penalty`
     /// or `seed` away from their neutral values?
@@ -415,6 +432,7 @@ impl Default for SamplingParams {
             logprobs: false,
             top_logprobs: 0,
             reply_grammar: None,
+            scratchpad_budget: None,
             min_p: 0.0,
             repetition_penalty: 1.0,
             seed: None,

@@ -30,6 +30,16 @@
 /// recognises at a rendered prompt's end.
 pub(crate) const TURN: &str = "<|start|>assistant";
 
+/// A harmony reply's scratchpad as `scratchpad_budget` holds it (#587): the
+/// analysis message's header, the `<|end|>` that closes it, and the header of
+/// the final channel written after it when the budget is spent — so the model
+/// answers rather than opening a second analysis message.
+pub(crate) const ANALYSIS_MARKERS: (&str, &str, &str) = (
+    "<|channel|>analysis<|message|>",
+    "<|end|>",
+    "<|start|>assistant<|channel|>final<|message|>",
+);
+
 const START: &str = "<|start|>";
 const END: &str = "<|end|>";
 const MESSAGE: &str = "<|message|>";
