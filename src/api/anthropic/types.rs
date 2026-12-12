@@ -279,6 +279,9 @@ impl MessagesResponse {
         input_tokens: u32,
         output_tokens: u32,
     ) -> Self {
+        // A scratchpad the reply ended inside is withheld, never the text
+        // block (#587): every reply this surface builds as text passes here.
+        let text = crate::api::tool_parse::split_unfinished_reasoning(text).0;
         Self {
             id,
             response_type: "message",

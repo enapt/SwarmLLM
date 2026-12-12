@@ -221,8 +221,8 @@ fn qwen2_forward_with_biases() {
 
     let layer = LayerWeights {
         attention_wq: make_qmatmul(hidden_dim, hidden_dim),
-        attention_wk: make_qmatmul(hidden_dim, kv_dim),
-        attention_wv: make_qmatmul(hidden_dim, kv_dim),
+        attention_wk: Some(make_qmatmul(hidden_dim, kv_dim)),
+        attention_wv: Some(make_qmatmul(hidden_dim, kv_dim)),
         attention_wo: make_qmatmul(hidden_dim, hidden_dim),
         attention_bq: Some(Tensor::randn(0f32, 0.01, (hidden_dim,), &device).unwrap()),
         attention_bk: Some(Tensor::randn(0f32, 0.01, (kv_dim,), &device).unwrap()),

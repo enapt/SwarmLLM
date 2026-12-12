@@ -915,6 +915,12 @@ pub(super) async fn dispatch_inference(
     created: i64,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<axum::response::Response, ApiError> {
+    // The swarm's models are no more able than this machine's to return what
+    // `reject_unsupported_local_options` refuses; the handler's distributed
+    // branches reach here without passing its call (#593).
+    if let Some(err) = super::reject_unsupported_local_options(req) {
+        return Err(ApiError(err));
+    }
     if req.stream {
         router_inference_stream(state, router_tx, req, messages, request_id, created, cancel).await
     } else {
@@ -963,7 +969,10 @@ pub(super) async fn router_inference(
         output.completion_tokens,
         output.session_id,
         &output.token_logprobs,
-        &crate::api::tool_parse::RequestTools::from_definitions(tool_definitions.as_deref()),
+        &crate::api::tool_parse::RequestTools::from_definitions(
+            tool_definitions.as_deref(),
+            req.most_tool_calls(),
+        ),
         trace.as_ref(),
     );
 
@@ -1149,8 +1158,7 @@ async fn router_inference_stream(
     // task. A local model expresses tool calls as text, so this decides whether
     // the token stream is forwarded live or withheld for inspection — read off
     // the definitions the prompt carried, so `tool_choice: "none"` reads text.
-    let reply_tools =
-        crate::api::tool_parse::RequestTools::from_definitions(req.tool_definitions().as_deref());
+    let reply_tools = req.reply_tools();
 
     // Bridge the streaming token channel into SSE events
     let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
@@ -1410,21 +1418,21 @@ pub(super) async fn split_non_stream_response(
     // needs them to decide whether this model's own template renders tools or
     // whether it must be told about them in prose. `tools_requested` is derived
     // below rather than passed beside them, so the two cannot disagree.
-    tools: Option<Vec<serde_json::Value>>,
+    tools: crate::api::tool_parse::OfferedTools,
     // The caller's template variables (#391), settled at the door.
     template_vars: Option<crate::types::TemplateVars>,
     keep: crate::types::KeepAsked,
     requested_by: crate::types::RequestedBy,
     route_override: Option<crate::inference::route_override::RoutePlanOverride>,
 ) -> Result<axum::response::Response, ApiError> {
-    let reply_tools = crate::api::tool_parse::RequestTools::from_definitions(tools.as_deref());
+    let reply_tools = tools.reader();
     let output = run_split_generate(
         &state,
         &model_id,
         &messages,
         params.clone(),
         &request_id,
-        tools.as_deref(),
+        tools.definitions.as_deref(),
         template_vars.as_ref(),
         keep,
         requested_by,
@@ -1471,7 +1479,7 @@ pub(super) async fn split_stream_response(
     // needs them to decide whether this model's own template renders tools or
     // whether it must be told about them in prose. `tools_requested` is derived
     // below rather than passed beside them, so the two cannot disagree.
-    tools: Option<Vec<serde_json::Value>>,
+    tools: crate::api::tool_parse::OfferedTools,
     // The caller's template variables (#391), settled at the door.
     template_vars: Option<crate::types::TemplateVars>,
     include_usage: bool,
@@ -1479,7 +1487,7 @@ pub(super) async fn split_stream_response(
     requested_by: crate::types::RequestedBy,
     route_override: Option<crate::inference::route_override::RoutePlanOverride>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let reply_tools = crate::api::tool_parse::RequestTools::from_definitions(tools.as_deref());
+    let reply_tools = tools.reader();
     // Captured before `state` is moved into the generation task. This is the
     // LOCAL-model streaming path — the one most likely to sit in a long prefill
     // on a modest machine — so omitting progress here would leave it missing
@@ -1532,7 +1540,7 @@ pub(super) async fn split_stream_response(
             params,
             &request_id,
             Some(stream_trace.clone()),
-            tools.as_deref(),
+            tools.definitions.as_deref(),
             template_vars.as_ref(),
             keep,
             requested_by,
@@ -2015,30 +2023,7 @@ fn stream_events_to_sse(
                     Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()),
                 )
             }
-            StreamEvent::Error {
-                message,
-                error_type,
-                hint,
-                hint_key,
-            } => {
-                let mut error_obj = serde_json::json!({
-                    "message": message,
-                    "type": error_type
-                });
-                // Same two additive fields, spelled the same way, as the
-                // non-streaming envelope in `error.rs` — `hint` is English prose
-                // for any client, `hint_key` is what the dashboard looks up to say
-                // it in the reader's own language. Omitted entirely when there is
-                // no advice, rather than sent as null.
-                if let Some(h) = hint {
-                    error_obj["hint"] = serde_json::Value::String(h.to_string());
-                }
-                if let Some(k) = hint_key {
-                    error_obj["hint_key"] = serde_json::Value::String(k.to_string());
-                }
-                let error_json = serde_json::json!({ "error": error_obj });
-                Ok(Event::default().data(serde_json::to_string(&error_json).unwrap_or_default()))
-            }
+            failure @ StreamEvent::Error { .. } => Ok(Event::default().data(error_frame(&failure))),
             StreamEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
@@ -2089,6 +2074,36 @@ fn stream_events_to_sse(
     Sse::new(StreamExt::merge(stream, ticker)).keep_alive(
         KeepAlive::new().interval(std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS)),
     )
+}
+
+/// A failure frame's data, `{"error": {message, type, hint, hint_key}}` — the
+/// one spelling a chat stream fails with, for the encoder and for a reader that
+/// replaces a finish with a failure (`schema_check`). The two additive fields
+/// are spelled as the non-streaming envelope in `error.rs` spells them: `hint`
+/// is English prose for any client, `hint_key` is what the dashboard looks up
+/// to say it in the reader's own language; omitted when there is no advice,
+/// rather than sent as null. Anything but [`StreamEvent::Error`] has none.
+pub(super) fn error_frame(event: &StreamEvent) -> String {
+    let StreamEvent::Error {
+        message,
+        error_type,
+        hint,
+        hint_key,
+    } = event
+    else {
+        return String::new();
+    };
+    let mut error_obj = serde_json::json!({
+        "message": message,
+        "type": error_type
+    });
+    if let Some(h) = hint {
+        error_obj["hint"] = serde_json::Value::String(h.to_string());
+    }
+    if let Some(k) = hint_key {
+        error_obj["hint_key"] = serde_json::Value::String(k.to_string());
+    }
+    serde_json::to_string(&serde_json::json!({ "error": error_obj })).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -2395,7 +2410,7 @@ mod route_in_body_tests {
             hi(),
             SamplingParams::default(),
             ModelId("m".into()),
-            None,
+            Default::default(),
             None,
             false,
             crate::types::KeepAsked::Unasked,
@@ -2624,14 +2639,15 @@ mod route_in_body_tests {
     /// not a flag, so an integer argument arrives as a number.
     #[test]
     fn a_qwen_xml_call_is_a_tool_call_typed_by_its_schema() {
-        let tools = crate::api::tool_parse::RequestTools::from_definitions(Some(&[
-            serde_json::json!({"type": "function", "function": {
+        let tools = crate::api::tool_parse::RequestTools::from_definitions(
+            Some(&[serde_json::json!({"type": "function", "function": {
                 "name": "get_weather",
                 "parameters": {"type": "object", "properties": {
                     "city": {"type": "string"}, "days": {"type": "integer"}
                 }}
-            }}),
-        ]));
+            }})]),
+            None,
+        );
         let reply = serde_json::to_value(build_chat_completion_response(
             "id".into(),
             0,

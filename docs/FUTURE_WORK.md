@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #587**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #597**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -342,6 +342,25 @@ maintenance or an idea with no user waiting on it.
 ## Open items
 
 ### Wrong answers and the one-upload-per-model rule
+
+#### #589 — A node that cannot fetch a model's header renders its prompt without the model's template (gpt-oss harmony leaks)
+`P2` · api / network · **OPEN** — 2026-12-12 (field report, residual of #580)
+
+A tester's node (internet through a LAN/Tailscale bridge, 7 peers, holding parts of other models) asked
+`gpt-oss-20b-q4-k-m` four times on v0.3.341: `reasoning_content` empty, `content` the analysis text followed by
+`<|start|>assistant<|channel|>final <|constrain|>4`; its `/api/admin/models` showed `thinking: null` for the model —
+which is what `thinking_control_in_header` answers when NO header is on disk. The coordinator renders every prompt
+(a whole-model hand-off sends it rendered; a led split's head renders its own, but the coordinator finalises the raw
+reply with its OWN `PromptOpened` verdict), so a coordinator without the header renders gpt-oss in a fallback format
+and never reads the reply as harmony. #580 made a pipeline path fetch a missing header (`header_data` →
+`SharedState::model_header_here`), but `fetch_model_header` asks only HuggingFace, and only for an upload
+`hf_sources` names: a node that heard of the model only from peers, or cannot reach huggingface.co, cannot fetch it,
+and the failure is logged at `debug!`. Next, in order: (1) say it — the failed fetch at `warn!` (its cooldown already
+limits it to once per model per window), and in the diagnostics report; (2) fix it — a header from a computer that
+holds the model: a request/answer pair gated at the SENDER on a feature bit, the answer bounded by size (a Gemma
+header is ~16 MB) and checked against the model's tensor table (`first_header_disagreement`) and `tokenizer_hash`
+before it is used; the template is untrusted input either way (`arch-api-surfaces.md` § minijinja). Wire protocol →
+`security-reviewer`. Prior art: none of llama.cpp / vLLM / Petals fetches a header from a peer (each holds its file).
 
 #### #217 — A node can keep parts the checked holders disagree with until it restarts
 `P0` · heal · **OPEN — WATCH: nothing to build until it recurs** — 2026-10-04 (the v0.3.224 swarm reading; re-read 2026-10-15) · history: archive § "Closed after 2026-10-02" → "P0-2"
@@ -9848,6 +9867,19 @@ live A/B on every surface (OpenAI stream / non-stream, Anthropic stream / non-st
 foreground / background, MCP). Until then: choke-point helpers (`finalize_reply_text`,
 `strip_prefix_in_body`) and `.claude/rules/architecture.md` § "One invariant, N paths".
 
+#### #590 — `/v1/models` advertises the longest context a reachable holder serves; the route a request takes may serve less, learned only from a refusal
+`P2` · api / routing · **OPEN** — 2026-12-12 (field report, follow-up to #581)
+
+`qwen3-30b-a3b-instruct-2507-q4-k-m` listed 65536 (`max_model_len_for`: per part the best reachable holder, over
+parts the least) while no route served it: a 37,889-token prompt was refused at 32768 ("the computers that could
+run layers 0-18 … serve at most 32768"), and later a 28,089-token prompt at 8192 for layers 0-47 — after 433 s of
+waiting. The dashboard's context bar divides by the advertised figure, so it understates how full a conversation is
+on the route that will run it. The advertised figure is right for what it says (the best any reachable route
+could serve); what is missing is (a) a refusal AT ONCE when no route now in reach serves the prompt's length — the
+433 s were spent planning and waiting for holders whose ceilings were already known — and (b) the figure a request
+can count on now, beside the best: a second field on `/v1/models` and the admin listing (the context bar reads
+it). Read the 433 s first: which wait it was (`RequestTrace` of a reproduction through a probe node).
+
 #### #141 (b) — The Anthropic surface never shows a reasoning model's scratchpad, even when the request enables thinking
 `P4` · api · **OPEN** — 2026-10-19 (the OpenAI half closed) · history: archive row #141
 
@@ -9859,6 +9891,31 @@ this server cannot produce; llama.cpp's server emits one before the text under
 `--reasoning-format deepseek`. Next: confirm what `api/anthropic` does with a `thinking` block a
 client sends back (Claude Code does), then emit one for a request that enabled thinking, from the
 same `InferenceOutput::reasoning`, streamed as `thinking_delta`.
+
+#### #587 — Anthropic `thinking.budget_tokens` does not bound a reasoning model's scratchpad
+`P2` · api · **PARTIAL** — 2026-12-12 (field report; the leak closed 2026-12-13) · related: #141 (b)
+
+**Closed half, 2026-12-13:** a reply cut by `max_tokens` inside its scratchpad came back on `/v1/messages` as ONE
+text block opening `<think>` (qwen3-4b, `thinking: {type: enabled, budget_tokens: 512}`, 1024 tokens of
+scratchpad, both streamed and not): `ReasoningOut::Withheld` released an unfinished block as text at the end, and
+the non-streamed reply kept it in `content`. It is now withheld like a closed one — the stream's
+`StreamingToolText::pending_all`, the non-streamed `MessagesResponse::text_with_stop` (every text reply of the
+surface, the legacy executor's too) and `messages_response_body` before it reads calls — held together by
+`streamed_and_unstreamed_replies_strip_the_same_scratchpad`. Such a reply is now an empty text block with
+`stop_reason: max_tokens`, as OpenAI's surface answers `content: ""` beside `reasoning_content`.
+
+**Open:** `budget_tokens` is checked at the door (#593: a whole number below `max_tokens`) and then not applied, so
+a thinking model can still spend the whole reply thinking — the one documented field still accepted and not honoured
+(refusing it would refuse every Claude Code request that enables thinking). Prior art: llama.cpp's reasoning-budget
+sampler (`common/reasoning-budget.h`: counts tokens inside the block and, at the budget, FORCES the family's closing
+tag, then lets the answer run). Two shapes here: (a) the same at the worker draw, beside the reply grammar
+(`tensor_util::sample_token_with_logprob_history`: a per-request state that forces the closer's tokens) — held where
+a worker here runs the model whole, the split tail and a peer's hand-off need it on the wire (additive field, feature
+bit); (b) route-independent: the router runs the reply capped at the budget and, if it ended inside the block,
+continues it (`InferenceRequest::continuation`, #236's machinery) after the family's closer with what is left of
+`max_tokens` — the stream must not see the first pass's finish. (b) holds on every route at the price of a second
+prompt read (a prefix-cache hit where one is kept). Then #141 (b): emit the scratchpad as a `thinking` block
+(`signature: ""`, llama.cpp's shape) for a request that enabled thinking.
 
 #### #203 — A streaming client cannot read time-to-first-token or time-per-token
 `P4` · observability · **PARTIAL** — 2026-07-26 · history: archive § "Observability: routing, performance and per-node attribution"
@@ -11042,6 +11099,70 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-13** (#588, #591, #592, #593, #594, #595, #596)
+- #588 — `P1` — **A Gemma 4 E4B upload whose shared-cache layers carry no K or V failed every request with a 500 —
+  CLOSED: fixed.** Field report 2026-12-12: `gemma-4-e4b-it-artemis-q4-0`, listed ready, answered every request with
+  `blk.24.attn_k: cannot find tensor info for blk.24.attn_k.weight` after 30-66 s. Its header (read here) carries no
+  `attn_k`, `attn_k_norm` or `attn_v` on layers 24-41, the 18 `shared_kv_layers` that read an earlier layer's cache —
+  llama.cpp marks those `TENSOR_NOT_REQUIRED` (`models/gemma4.cpp`), and the forward here never multiplied by them
+  (`unbiased_projections` takes Q alone where `kv_source` is set). `LayerWeights::attention_wk` / `attention_wv` are
+  now `Option`: both loader paths (parallel and the shard reader's) skip them on a shared layer — also when a file
+  carries them, which no longer loads 18 layers' unread K and V — and a layer keeping its own cache without them is
+  an error, not a panic. Test: `a_shared_kv_layer_attends_its_source_layers_cache_and_never_its_own` (a shared layer answers the same
+  with new K/V weights and with none). Field check left: the model on a build carrying this, through a probe node that holds its parts.
+- #595 — `P2` — **A named `tool_choice` and `parallel_tool_calls: false` were accepted and ignored — CLOSED: fixed.**
+  Field report 2026-12-12: forcing `calculator` with `get_weather` also offered still called `get_weather` on three
+  families, on chat completions and `/v1/responses`; an unknown name and `tool_choice: "sometimes"` were answered 200;
+  `parallel_tool_calls: false` still returned two calls. `tool_parse::ToolChoice::settle` is now the one reading of
+  every spelling the three surfaces take (chat's `{type: function, function: {name}}`, the Responses API's
+  `{type: function, name}` and `allowed_tools`, Anthropic's `{type: tool, name}` / `any` / `none`): an unknown value
+  or a name that was not offered is a 400 naming it, and a named function is the only tool the prompt describes
+  (`ToolChoice::described`) — llama.cpp's reading (`common_chat_tool_choice_parse_oaicompat`: a named function is
+  `required` with that tool alone). `tool_parse::calls_allowed` reads `parallel_tool_calls: false`, Anthropic's
+  `disable_parallel_tool_use` and the Responses API's `max_tool_calls` into `RequestTools::most_calls`, and
+  `parse_tool_calls` keeps that many (`OfferedTools`, the definitions and the bound together, on every path that
+  reads a reply's calls). Tests `tool_choice_tests`, `a_named_function_is_the_only_tool_the_prompt_describes`,
+  `a_named_tool_is_the_only_one_described`.
+- #592 — `P2` — **`/v1/responses` `truncation: "auto"` changed nothing, and any value was accepted — CLOSED: fixed.**
+  Field report 2026-12-12: a 40K-token prompt against a 32K window got the same 400 with `auto` as with `disabled`,
+  and `truncation: "banana"` was answered 200. `responses::truncation::chat_in_the_window` now answers a too-long
+  conversation under `auto` as OpenAI does — the oldest turns dropped until it fits (system turns and the last turn
+  kept, the conversation opening on a user turn), reading the refusal's own numbers
+  (`error::served_context_refusal`) and asking again, at most 8 times; a stream is peeked at its start for the
+  same refusal. Any value but `auto` / `disabled` is a 400 naming the field. A single turn longer than the window is
+  still refused — there is nothing older to drop.
+- #593 — `P2` — **Documented fields accepted and silently not honoured: audio, reasoning summaries, unknown enum
+  values — CLOSED: fixed.** Field report 2026-12-12. On this computer `modalities` with `audio` (or an `audio`
+  object), a `service_tier` or `reasoning_effort` outside OpenAI's values are refused by name
+  (`reject_unsupported_local_options`, which the distributed path now runs too); a `modalities` entry other than
+  `text` / `audio`, `stream_options` that is not an object with a boolean `include_usage`, the legacy
+  `functions` / `function_call`, and on `/v1/responses` a `reasoning.summary`, `text.verbosity` or `include` entry
+  it does not know are 400s naming the field (`validate_known_fields`, `responses_fields_held_here`). A reasoning
+  model's scratchpad now comes back as a `reasoning` output item (llama.cpp's shape: `content: [{type:
+  reasoning_text}]`, empty `summary`, streamed as `response.reasoning_text.delta` at output index 0, the message at
+  1). Anthropic's `thinking.budget_tokens` must be a whole number below `max_tokens` (no 1024 floor is invented).
+- #596 — `P3` — **`top_logprobs` without `logprobs` was accepted and dropped — CLOSED: fixed.** Field report
+  2026-12-12. A `top_logprobs` without `logprobs: true` is a 400 naming both (OpenAI's rule); on `/v1/responses` a
+  nonzero `top_logprobs` or `include: ["message.output_text.logprobs"]` is refused on this computer the way
+  `logprobs` already was.
+- #594 — `P2` — **A strict `json_schema` was answered 200 when the reply broke it, and a schema that was not one was
+  accepted — CLOSED: fixed.** Field report 2026-12-12: `qwen2.5-0.5b` returned a value under a `minimum`, one outside
+  an `enum` and a forbidden extra property, each 200 under `strict: true`; `{"type": "nonsense"}` was answered 200
+  with free text. A schema that is not a JSON Schema at all (`type` outside the seven names, `required` not a list of
+  names, a subschema that is neither an object nor a boolean, …) is now a 400 naming where, strict or not
+  (`reply_grammar::settle_json_schema`). A strict schema's FINISHED reply is checked on its way out of the one chat
+  door (`api::openai::schema_check::StrictSchema`, `reply_grammar::reply_matches`: the reply read as JSON, laid out as
+  held and walked through the same grammar a worker holds it to): a reply that does not match is a 500 naming the
+  schema, and a stream's finish is replaced by a failure frame (`/v1/responses` now fails on one, where it had
+  completed). A held reply passes by construction; one stopped for its length or making a tool call is not checked.
+  Holding the reply on a split or a peer is still #336's.
+- #591 — `P3` — **Settings' "Max Disk" slider stopped at 1 TB whatever the disk — CLOSED: fixed.** Field report
+  2026-12-12. The slider now reaches the size of the disk the models are on (`/api/admin/config`
+  `models_disk_total_mb`, 1 TB where it cannot be read), never below the setting it shows (the browser clamped a
+  larger value, and Save wrote the clamp), and never past `max_disk_mb_ceiling` (the 10 TB the settings API takes);
+  the pool's device panel raises its top to the device's value the same way. The configuration reference says a
+  larger `config.toml` value is honoured as written.
 
 **Closed 2026-12-12** (#579, #580, #581, #582, #583, #584, #585, #586)
 - #586 — `P2` — **A computer that reaches the swarm only through a bridge waited minutes for peers, and its bridge

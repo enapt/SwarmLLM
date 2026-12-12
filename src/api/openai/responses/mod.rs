@@ -27,6 +27,7 @@ pub mod background;
 pub mod store;
 pub mod stream;
 pub mod translate;
+pub mod truncation;
 pub mod types;
 
 pub use types::*;
@@ -564,10 +565,11 @@ pub async fn create_response(
     // handler. Translation failures bubble up as 400 via Validation.
     let chat_req = translate::request_to_chat(&req, prior.as_ref())?;
 
-    let chat_response = crate::api::openai::chat_completions(
-        State(state.clone()),
+    let chat_response = truncation::chat_in_the_window(
+        state.clone(),
         headers.clone(),
-        JsonBody(chat_req),
+        chat_req,
+        truncation::Truncation::of(&req),
     )
     .await?;
 
@@ -789,10 +791,11 @@ async fn run_background_inference(
         }
     };
 
-    let chat_response = match crate::api::openai::chat_completions(
-        State(state.clone()),
+    let chat_response = match truncation::chat_in_the_window(
+        state.clone(),
         headers,
-        JsonBody(chat_req),
+        chat_req,
+        truncation::Truncation::of(&req),
     )
     .await
     {

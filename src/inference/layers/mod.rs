@@ -3394,12 +3394,10 @@ impl LayerVariant {
     pub(crate) fn projections_mut(&mut self) -> Vec<&mut QMatMul> {
         let (mut out, ffn): (Vec<&mut QMatMul>, &mut FfnVariant) = match self {
             LayerVariant::Dense(w) => {
-                let mut held = vec![
-                    &mut w.attention_wq,
-                    &mut w.attention_wk,
-                    &mut w.attention_wv,
-                    &mut w.attention_wo,
-                ];
+                let mut held = vec![&mut w.attention_wq];
+                held.extend(w.attention_wk.as_mut());
+                held.extend(w.attention_wv.as_mut());
+                held.push(&mut w.attention_wo);
                 if let Some(e) = w.per_layer_embedding.as_mut() {
                     held.push(&mut e.inp_gate);
                     held.push(&mut e.proj);
@@ -4579,11 +4577,11 @@ pub(crate) fn merge_projections_sharing_an_input(
     for layer in layers.iter_mut() {
         let mut card = None;
         if let LayerVariant::Dense(w) = &mut *layer {
-            if w.kv_source.is_none() {
-                let parts = [&w.attention_wq, &w.attention_wk, &w.attention_wv];
+            if let (None, Some(k), Some(v)) = (w.kv_source, &w.attention_wk, &w.attention_wv) {
+                let parts = [&w.attention_wq, k, v];
                 if let Some(Ok([q, k, v])) = join(&parts, "Q|K|V").map(<[QMatMul; 3]>::try_from) {
                     card = q.joined_weight_device().filter(Device::is_cuda);
-                    (w.attention_wq, w.attention_wk, w.attention_wv) = (q, k, v);
+                    (w.attention_wq, w.attention_wk, w.attention_wv) = (q, Some(k), Some(v));
                     attention += 1;
                 }
             }
@@ -4630,8 +4628,12 @@ pub(crate) struct DeepSeekMeta {
 #[derive(Debug, Clone)]
 pub(crate) struct LayerWeights {
     pub(crate) attention_wq: QMatMul,
-    pub(crate) attention_wk: QMatMul,
-    pub(crate) attention_wv: QMatMul,
+    /// K and V: `None` only on a layer that reads another's cache
+    /// ([`Self::kv_source`]), which never multiplies by them — not loaded, and
+    /// a file may leave them out (#588: Gemma 4's shared layers, llama.cpp's
+    /// `TENSOR_NOT_REQUIRED`).
+    pub(crate) attention_wk: Option<QMatMul>,
+    pub(crate) attention_wv: Option<QMatMul>,
     pub(crate) attention_wo: QMatMul,
     /// Qwen2 has QKV biases; for architectures without biases these are None.
     pub(crate) attention_bq: Option<Tensor>,
@@ -4894,8 +4896,11 @@ impl LayerWeights {
         self.attention_wq = self
             .attention_wq
             .narrow_tp(1, head_offset, head_len, device)?;
-        self.attention_wk = self.attention_wk.narrow_tp(1, kv_offset, kv_len, device)?;
-        self.attention_wv = self.attention_wv.narrow_tp(1, kv_offset, kv_len, device)?;
+        for kv in [&mut self.attention_wk, &mut self.attention_wv] {
+            if let Some(w) = kv.as_ref() {
+                *kv = Some(w.narrow_tp(1, kv_offset, kv_len, device)?);
+            }
+        }
 
         // Row-parallel: output projection (split input dim = dim 0)
         self.attention_wo = self
@@ -7404,10 +7409,10 @@ impl LayerWeights {
             if self.kv_source.is_some() {
                 CandleResult::Ok((self.attention_wq.forward(x)?, None))
             } else {
-                let mut out = QMatMul::forward_shared(
-                    x,
-                    &[&self.attention_wq, &self.attention_wk, &self.attention_wv],
-                )?;
+                let (Some(wk), Some(wv)) = (&self.attention_wk, &self.attention_wv) else {
+                    candle_core::bail!("a layer that keeps its own cache was loaded without K or V")
+                };
+                let mut out = QMatMul::forward_shared(x, &[&self.attention_wq, wk, wv])?;
                 let v = out.pop().expect("forward_shared returns one per weight");
                 let k = out.pop().expect("forward_shared returns one per weight");
                 let q = out.pop().expect("forward_shared returns one per weight");
@@ -8095,8 +8100,8 @@ mod batched_attention_tests {
         let sin = Tensor::zeros((128usize, rope_dim / 2), DType::F32, dev).unwrap();
         LayerWeights {
             attention_wq: qmm(hidden, hidden, dev),
-            attention_wk: qmm(hidden, kv_dim, dev),
-            attention_wv: qmm(hidden, kv_dim, dev),
+            attention_wk: Some(qmm(hidden, kv_dim, dev)),
+            attention_wv: Some(qmm(hidden, kv_dim, dev)),
             attention_wo: qmm(hidden, hidden, dev),
             attention_bq: None,
             attention_bk: None,
@@ -8477,8 +8482,8 @@ mod batched_attention_tests {
         let (hidden, kv_dim) = (n_head * head_dim, n_kv_head * head_dim);
         let mut lw = test_layer_weights(n_head, n_kv_head, head_dim, dev);
         lw.attention_wq = quantized(hidden, hidden, GgmlDType::Q8_0, dev);
-        lw.attention_wk = quantized(hidden, kv_dim, GgmlDType::Q8_0, dev);
-        lw.attention_wv = quantized(hidden, kv_dim, GgmlDType::Q8_0, dev);
+        lw.attention_wk = Some(quantized(hidden, kv_dim, GgmlDType::Q8_0, dev));
+        lw.attention_wv = Some(quantized(hidden, kv_dim, GgmlDType::Q8_0, dev));
         lw.ffn = FfnVariant::Dense(Mlp {
             ffn_gate: Some(quantized(hidden, hidden * 2, GgmlDType::Q8_0, dev)),
             ffn_down: qmm(hidden * 2, hidden, dev),
@@ -8511,7 +8516,7 @@ mod batched_attention_tests {
         };
         assert!(
             matches!(
-                together.attention_wk.inner,
+                together.attention_wk.as_ref().expect("K is kept").inner,
                 QMatMulInner::FusedSlice {
                     offset: 128,
                     len: 64,
@@ -8609,7 +8614,7 @@ mod batched_attention_tests {
         let mut value_is_key = quantized_layer(&dev);
         value_is_key.attention_wv = value_is_key.attention_wk.clone();
         let mut mixed = quantized_layer(&dev);
-        mixed.attention_wv = quantized(128, 64, GgmlDType::Q4_0, &dev);
+        mixed.attention_wv = Some(quantized(128, 64, GgmlDType::Q4_0, &dev));
         let mut shared_cache = quantized_layer(&dev);
         shared_cache.kv_source = Some(0);
         let mut dense_gate = quantized_layer(&dev);
@@ -8656,10 +8661,14 @@ mod batched_attention_tests {
         let LayerVariant::Dense(w) = &layers[0] else {
             unreachable!("a dense layer stays dense")
         };
-        let charged: usize = [&w.attention_wq, &w.attention_wk, &w.attention_wv]
-            .iter()
-            .map(|p| p.row_elems())
-            .sum();
+        let charged: usize = [
+            &w.attention_wq,
+            w.attention_wk.as_ref().expect("K is kept"),
+            w.attention_wv.as_ref().expect("V is kept"),
+        ]
+        .iter()
+        .map(|p| p.row_elems())
+        .sum();
         // 3 inputs of 128, slices 128 + 64 + 64, the product's 256 once.
         assert_eq!(charged, 3 * 128 + 256 + 256);
     }

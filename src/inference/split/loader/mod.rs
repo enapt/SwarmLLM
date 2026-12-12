@@ -2654,10 +2654,12 @@ impl SplitModel {
                     layers.push(LayerVariant::Dense(LayerWeights {
                         attention_wq: QMatMul::from_qtensor(attention_wq)
                             .map_err(SwarmError::internal)?,
-                        attention_wk: QMatMul::from_qtensor(attention_wk)
-                            .map_err(SwarmError::internal)?,
-                        attention_wv: QMatMul::from_qtensor(attention_wv)
-                            .map_err(SwarmError::internal)?,
+                        attention_wk: Some(
+                            QMatMul::from_qtensor(attention_wk).map_err(SwarmError::internal)?,
+                        ),
+                        attention_wv: Some(
+                            QMatMul::from_qtensor(attention_wv).map_err(SwarmError::internal)?,
+                        ),
                         attention_wo: QMatMul::from_qtensor(attention_wo)
                             .map_err(SwarmError::internal)?,
                         attention_bq,
@@ -2808,10 +2810,12 @@ impl SplitModel {
                 layers.push(LayerVariant::Dense(LayerWeights {
                     attention_wq: QMatMul::from_qtensor(attention_wq)
                         .map_err(SwarmError::internal)?,
-                    attention_wk: QMatMul::from_qtensor(attention_wk)
-                        .map_err(SwarmError::internal)?,
-                    attention_wv: QMatMul::from_qtensor(attention_wv)
-                        .map_err(SwarmError::internal)?,
+                    attention_wk: Some(
+                        QMatMul::from_qtensor(attention_wk).map_err(SwarmError::internal)?,
+                    ),
+                    attention_wv: Some(
+                        QMatMul::from_qtensor(attention_wv).map_err(SwarmError::internal)?,
+                    ),
                     attention_wo: QMatMul::from_qtensor(attention_wo)
                         .map_err(SwarmError::internal)?,
                     attention_bq,
@@ -3325,6 +3329,8 @@ impl SplitModel {
                                     let device_ref = &layer_device;
                                     let mut cursor = std::io::Cursor::new(mmap_ref);
                                     let prefix = format!("blk.{layer_idx}");
+                                    let kv_source =
+                                        segment_kv_source(kv_sources, layer_idx, layer_start)?;
 
                                     // Try separate Q/K/V first; fall back to fused attn_qkv
                                     // (Phi-3 uses fused attn_qkv.weight instead of separate attn_q/k/v)
@@ -3350,8 +3356,16 @@ impl SplitModel {
                                             .map_err(SwarmError::internal)?;
                                         (
                                             QMatMul::from_fused_slice(fused.clone(), 0, q_dim),
-                                            QMatMul::from_fused_slice(fused.clone(), q_dim, k_dim),
-                                            QMatMul::from_fused_slice(fused, q_dim + k_dim, k_dim),
+                                            Some(QMatMul::from_fused_slice(
+                                                fused.clone(),
+                                                q_dim,
+                                                k_dim,
+                                            )),
+                                            Some(QMatMul::from_fused_slice(
+                                                fused,
+                                                q_dim + k_dim,
+                                                k_dim,
+                                            )),
                                         )
                                     } else {
                                         let wq = ct_ref
@@ -3365,35 +3379,42 @@ impl SplitModel {
                                                     "Failed to load {prefix}.attn_q: {e}"
                                                 ))
                                             })?;
-                                        let wk = ct_ref
-                                            .tensor(
-                                                &mut cursor,
-                                                &format!("{prefix}.attn_k.weight"),
-                                                device_ref,
-                                            )
-                                            .map_err(|e| {
-                                                SwarmError::Internal(format!(
-                                                    "Failed to load {prefix}.attn_k: {e}"
-                                                ))
-                                            })?;
-                                        let wk = QMatMul::from_qtensor(wk)
-                                            .map_err(SwarmError::internal)?;
-                                        let wv = if value_is_key(ct_ref, gemma4, &prefix) {
-                                            wk.clone()
+                                        let (wk, wv) = if kv_source.is_some() {
+                                            // Never read (`LayerWeights::kv_source`), and a
+                                            // file may leave them out (#588).
+                                            (None, None)
                                         } else {
-                                            let wv = ct_ref
+                                            let wk = ct_ref
                                                 .tensor(
                                                     &mut cursor,
-                                                    &format!("{prefix}.attn_v.weight"),
+                                                    &format!("{prefix}.attn_k.weight"),
                                                     device_ref,
                                                 )
                                                 .map_err(|e| {
                                                     SwarmError::Internal(format!(
-                                                        "Failed to load {prefix}.attn_v: {e}"
+                                                        "Failed to load {prefix}.attn_k: {e}"
                                                     ))
                                                 })?;
-                                            QMatMul::from_qtensor(wv)
-                                                .map_err(SwarmError::internal)?
+                                            let wk = QMatMul::from_qtensor(wk)
+                                                .map_err(SwarmError::internal)?;
+                                            let wv = if value_is_key(ct_ref, gemma4, &prefix) {
+                                                wk.clone()
+                                            } else {
+                                                let wv = ct_ref
+                                                    .tensor(
+                                                        &mut cursor,
+                                                        &format!("{prefix}.attn_v.weight"),
+                                                        device_ref,
+                                                    )
+                                                    .map_err(|e| {
+                                                        SwarmError::Internal(format!(
+                                                            "Failed to load {prefix}.attn_v: {e}"
+                                                        ))
+                                                    })?;
+                                                QMatMul::from_qtensor(wv)
+                                                    .map_err(SwarmError::internal)?
+                                            };
+                                            (Some(wk), Some(wv))
                                         };
                                         (
                                             QMatMul::from_qtensor(wq)
@@ -3546,8 +3567,6 @@ impl SplitModel {
                                         device_ref,
                                         rms_norm_eps,
                                     )?;
-                                    let kv_source =
-                                        segment_kv_source(kv_sources, layer_idx, layer_start)?;
                                     Ok(LayerVariant::Dense(LayerWeights {
                                         attention_wq: qkv_q,
                                         attention_wk: qkv_k,
@@ -3619,6 +3638,7 @@ impl SplitModel {
                     let (cos, sin) = placement.rope_for(layer_idx);
                     let shape = shape_of(layer_idx);
                     let prefix = format!("blk.{layer_idx}");
+                    let kv_source = segment_kv_source(&kv_sources, layer_idx, layer_start)?;
                     let has_fused_qkv = ct
                         .tensor_infos
                         .contains_key(&format!("{prefix}.attn_qkv.weight"));
@@ -3631,26 +3651,37 @@ impl SplitModel {
                         let fused = QMatMul::make_fused(fused_qt).map_err(SwarmError::internal)?;
                         (
                             QMatMul::from_fused_slice(fused.clone(), 0, q_dim),
-                            QMatMul::from_fused_slice(fused.clone(), q_dim, k_dim),
-                            QMatMul::from_fused_slice(fused, q_dim + k_dim, k_dim),
+                            Some(QMatMul::from_fused_slice(fused.clone(), q_dim, k_dim)),
+                            Some(QMatMul::from_fused_slice(fused, q_dim + k_dim, k_dim)),
                         )
                     } else {
                         let wq = ct
                             .tensor(file, &format!("{prefix}.attn_q.weight"), &device)
                             .map_err(|e| SwarmError::Internal(format!("{prefix}.attn_q: {e}")))?;
-                        let wk = ct
-                            .tensor(file, &format!("{prefix}.attn_k.weight"), &device)
-                            .map_err(|e| SwarmError::Internal(format!("{prefix}.attn_k: {e}")))?;
-                        let wk = QMatMul::from_qtensor(wk).map_err(SwarmError::internal)?;
-                        let wv = if value_is_key(&ct, gemma4, &prefix) {
-                            wk.clone()
+                        // A layer reading another's cache never reads its K and V
+                        // (`LayerWeights::kv_source`); a file may leave them out
+                        // (#588: llama.cpp's TENSOR_NOT_REQUIRED on Gemma 4's
+                        // shared layers), and one that keeps them is not charged.
+                        let (wk, wv) = if kv_source.is_some() {
+                            (None, None)
                         } else {
-                            let wv = ct
-                                .tensor(file, &format!("{prefix}.attn_v.weight"), &device)
+                            let wk = ct
+                                .tensor(file, &format!("{prefix}.attn_k.weight"), &device)
                                 .map_err(|e| {
-                                    SwarmError::Internal(format!("{prefix}.attn_v: {e}"))
+                                    SwarmError::Internal(format!("{prefix}.attn_k: {e}"))
                                 })?;
-                            QMatMul::from_qtensor(wv).map_err(SwarmError::internal)?
+                            let wk = QMatMul::from_qtensor(wk).map_err(SwarmError::internal)?;
+                            let wv = if value_is_key(&ct, gemma4, &prefix) {
+                                wk.clone()
+                            } else {
+                                let wv = ct
+                                    .tensor(file, &format!("{prefix}.attn_v.weight"), &device)
+                                    .map_err(|e| {
+                                        SwarmError::Internal(format!("{prefix}.attn_v: {e}"))
+                                    })?;
+                                QMatMul::from_qtensor(wv).map_err(SwarmError::internal)?
+                            };
+                            (Some(wk), Some(wv))
                         };
                         (
                             QMatMul::from_qtensor(wq).map_err(SwarmError::internal)?,
@@ -3719,7 +3750,6 @@ impl SplitModel {
                     let output_scale = layer_output_scale(&ct, file, &prefix)?;
                     let per_layer_embedding =
                         per_layer_embedding(&ct, file, &prefix, &device, rms_norm_eps)?;
-                    let kv_source = segment_kv_source(&kv_sources, layer_idx, layer_start)?;
 
                     layers.push(LayerVariant::Dense(LayerWeights {
                         attention_wq: qkv_q,

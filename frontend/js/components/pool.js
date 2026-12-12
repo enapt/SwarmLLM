@@ -587,6 +587,10 @@
       set('device-settings-contribution-mode', s.contribution_auto === false ? 'manual' : 'auto');
       set('device-settings-contribution', s.contribution);
       set('device-settings-auto-shards', s.auto_manage_shards ? 'on' : 'off');
+      // A device may hold more than the slider's markup top (#591): raise the
+      // top first, or the browser clamps the value and Save writes the clamp.
+      var diskEl = document.getElementById('device-settings-disk');
+      if (diskEl && s.max_disk_mb > Number(diskEl.max)) diskEl.max = String(s.max_disk_mb);
       set('device-settings-disk', s.max_disk_mb);
       set('device-settings-bandwidth', s.max_bandwidth_mbps);
       set('device-settings-max-requests', s.max_concurrent_requests);

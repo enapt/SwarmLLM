@@ -321,17 +321,19 @@ pub(super) fn resolve_model(model: &str) -> &str {
 /// otherwise be told about Anthropic's tools in a format its own template
 /// already knows how to write.
 ///
-/// `tool_choice: {"type": "none"}` returns `None`: not describing the tools is
-/// the only way to hold a local model to it.
+/// The settled `tool_choice` (`tool_choice_settled`) is held by describing only
+/// what it allows — `{"type": "none"}` describes nothing, `{"type": "tool"}`
+/// only that tool (#595) — and `disable_parallel_tool_use` by reading at most
+/// one call. A choice that does not settle was refused at the door.
 pub(super) fn tool_definitions_for_template(
     req: &MessagesRequest,
-) -> Option<Vec<serde_json::Value>> {
-    let tools = req.tools.as_ref()?;
-    if tools.is_empty() || crate::api::tool_parse::tool_choice_forbids_tools(&req.tool_choice) {
-        return None;
-    }
-    let converted: Vec<serde_json::Value> = tools
+) -> crate::api::tool_parse::OfferedTools {
+    let most_calls =
+        crate::api::tool_parse::calls_allowed(None, req.tool_choice.as_ref(), None).unwrap_or(None);
+    let converted: Vec<serde_json::Value> = req
+        .tools
         .iter()
+        .flatten()
         .filter_map(|t| {
             let name = t.get("name")?.as_str()?;
             let mut function = serde_json::Map::new();
@@ -345,5 +347,24 @@ pub(super) fn tool_definitions_for_template(
             Some(serde_json::json!({"type": "function", "function": function}))
         })
         .collect();
-    (!converted.is_empty()).then_some(converted)
+    crate::api::tool_parse::OfferedTools {
+        definitions: tool_choice_settled(req)
+            .unwrap_or_default()
+            .described(converted),
+        most_calls,
+    }
+}
+
+/// `tool_choice` read against the tools offered (#595): the door refuses an
+/// `Err`, and [`tool_definitions_for_template`] describes what it allows.
+pub(super) fn tool_choice_settled(
+    req: &MessagesRequest,
+) -> Result<crate::api::tool_parse::ToolChoice, String> {
+    let offered: Vec<&str> = req
+        .tools
+        .iter()
+        .flatten()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+        .collect();
+    crate::api::tool_parse::ToolChoice::settle(req.tool_choice.as_ref(), &offered)
 }

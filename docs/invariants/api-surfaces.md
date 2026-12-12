@@ -1018,6 +1018,22 @@ and one test per surface (`a_qwen_xml_call_is_a_tool_call_typed_by_its_schema`,
 `a_qwen_xml_call_is_a_tool_use_block_typed_by_its_schema` — an integer argument arrives as a
 number); with the reader removed nine go red. The real request on main is in the commit.
 
+
+**`tool_choice` and how many calls (2026-12-13, #595).** A field report forced `calculator` with
+`get_weather` also offered and got `get_weather` on three families and both OpenAI surfaces; a name not
+offered and `tool_choice: "sometimes"` were 200s; `parallel_tool_calls: false` still returned two calls.
+Only `"none"` had ever been read (`tool_choice_forbids_tools`). `ToolChoice::settle` now reads every
+spelling — chat's `{type: function, function: {name}}`, the Responses API's `{type: function, name}` and
+`{type: allowed_tools, tools}`, Anthropic's `{type: tool, name}` / `any` / `none` — and refuses an unknown
+value, a missing or unoffered name, and `required` with no tools (400 naming the field). Prior art:
+llama.cpp's `common_chat_tool_choice_parse_oaicompat` — a named function is `required` with that tool alone
+in the prompt, which is what `ToolChoice::described` hands `build_prompt` (the template still decides how
+the model learns it, § "A model is told about its tools"). The bound on calls (`calls_allowed`: chat's
+`parallel_tool_calls: false`, Anthropic's `disable_parallel_tool_use`, the Responses API's `max_tool_calls`)
+rides in `RequestTools::most_calls`, applied by `parse_tool_calls` before ids are assigned — a reader that
+keeps the first call, as llama.cpp's `parallel_tool_calls = false` parser does. `OfferedTools` carries the
+described definitions and the bound together so no path reads one without the other.
+
 ## A tool-carrying reply streams the part that cannot be a tool call
 
 **`tool_parse::content_prefix_len`** is the single answer to "how much of this
@@ -2608,6 +2624,29 @@ node does not refuse, so a caller should ask for JSON in the prompt.
 
 
 **A continued reply is held from where its text left off (pre-release review of v0.3.262).** A reply whose machine fails mid-stream is continued (#236): its prompt is rendered again with the text the reader already has appended inside the assistant turn, and the request is a clone — grammar included. The worker compiled that grammar FRESH, so after `{"a": 1, ` it allowed only the opening of a new object: the reader got `{"a": 1, {"b"…`, invalid. It reaches a held worker whenever a split or a peer (not held) fails and the re-plan runs the model whole here, or a held reply here is retried after `LocalMemoryUnavailable`. Two paths create a continuation (the router's, `router::continuation_after`, and the pipeline's own), so the text is attached where the continued PROMPT is built beside its sampling, `PipelineExecutor::build_prompt_and_stops` (`ReplyGrammar::written`), and `HeldReply::new` advances the fresh matcher over it with llguidance's `Matcher::consume_tokens`, spelled by its own vocabulary (`tok_env().tokenize_bytes`): the grammar reads bytes, so any spelling of the same text leaves it in the same place. Only an exact spelling counts — the approximate tokenizer skips a byte its vocabulary lacks (llguidance #138) — and text the grammar cannot take as a start (an unheld split wrote prose, or another layout) is LET GO: the rest of the reply is unheld, as every reply was before #336, since holding it could only append a second document to text already sent. A let-go `HeldReply` still satisfies the draw site's "handed its grammar" check. Tests `a_continued_reply_finishes_the_json_it_began` (red without the fix: the rest opened a new object), `a_continued_reply_that_is_not_json_so_far_is_let_go`, and `a_continuation_follows_the_rendered_prompt_and_nothing_else_renders_it` (the sampling carries the text).
+
+**A strict schema is checked where it is not held, and a non-schema is refused (2026-12-13, #594).** A field
+report under `strict: true` got a value under the `minimum`, one outside the `enum` and an extra property
+past `additionalProperties: false`, all 200 — the reply ran where nothing held it — and `{"type":
+"nonsense"}` was a 200 with prose, because a non-strict compile is lenient and falls back to any JSON. Two
+changes. `settle_json_schema` first walks the schema for what the standard fixes (`type`'s seven names,
+`required` a list of names, `enum` a list, every subschema keyword an object/list of schemas) and refuses
+a violation as a 400 naming the place, strict or not; a keyword the standard does not define stays allowed.
+And a `strict` reply is checked at the one chat door AFTER the route answers (`schema_check::StrictSchema`,
+`chat_completions` → `routed`): `reply_matches` parses the finished reply, re-lays it out as the held
+layout writes (`HeldLayout`: `", "` and `": "`), and walks it through the same compiled grammar with
+`consume_tokens` + `is_accepting` — the grammar the worker would have held it to, so a held reply passes by
+construction and the check needs no route to say whether it held. A non-streamed mismatch is a 500
+(`SwarmError::Inference`, naming the schema and the route that could not hold it); a stream's `stop` finish
+for a mismatching choice is replaced by the chat failure frame (`streaming::error_frame`, now the one
+spelling), and `/v1/responses` fails on such a frame — before it, a chat stream's mid-stream failure
+COMPLETED the response on the text written so far. `length` finishes and tool calls are not checked: they are
+not finished values (OpenAI answers them as they are). Prior art: OpenAI refuses an invalid schema with a 400
+and never answers a strict non-match; vLLM / llama.cpp have no unheld route to check. Tests
+`a_schema_that_is_not_a_json_schema_is_refused_strict_or_not`, `a_finished_reply_is_checked_against_the_schema`,
+`a_reply_that_does_not_match_is_answered_as_a_failure`, the stream pair in `schema_check`,
+`a_chat_stream_that_fails_partway_fails_the_response`.
+
 ## A caller's template variables are settled at the door and rendered under ours (2026-11-01, #391)
 
 ### What it replaced
@@ -2761,6 +2800,27 @@ an older peer still drops them, for one release's roll-out.
 
 **Prior art.** llama.cpp `src/llama-sampler.cpp` (penalties, min-p), vLLM v1 `Sampler.sample` (temperature →
 min-p → top-k/top-p), OpenAI's `seed` ("best effort"), Philox counter-based streams (Salmon et al., SC'11).
+
+
+**Every other documented field, the same way (2026-12-13, #592, #593, #596).** Three field reports found
+documented fields still taken and dropped after the knobs were settled: `modalities: ["audio"]` (and
+`["banana"]`) answered with text; `reasoning: {summary: "auto"}` and `include: ["reasoning.encrypted_content"]`
+gave no reasoning item; `top_logprobs` without `logprobs` and `/v1/responses` `truncation: "banana"` were 200s,
+`truncation: "auto"` changed nothing. The door now checks each documented field it can read —
+`validate_known_fields` (chat: `tool_choice`, the call bound, `top_logprobs` needing `logprobs` as OpenAI
+requires, `stream_options`, `modalities` ⊂ {text, audio}, the legacy `functions` refused),
+`responses_fields_held_here` (`truncation`, `reasoning.summary`, `text.verbosity`, `include`, `top_logprobs`
+0-20) and `validate_anthropic_options` (`tool_choice`, `thinking.type`, `budget_tokens` a whole number below
+`max_tokens` — Anthropic's 1024 floor is theirs, not a rule a local model needs). What only a model on THIS
+computer cannot do — audio out, a `service_tier` or `reasoning_effort` outside OpenAI's values, logprobs — is
+refused in `reject_unsupported_local_options`, which the distributed path (`dispatch_inference`) had skipped
+and now runs first; a cloud provider is handed the request untouched. `truncation: "auto"` drops the oldest
+turns until the conversation fits (`responses::truncation::chat_in_the_window`: OpenAI's rule, reading the
+refusal's own numbers through `error::served_context_refusal`, system turns and the last turn kept, at most 8
+tries; a stream is peeked at its start for the same refusal). A reasoning model's scratchpad is returned as a
+`reasoning` item in llama.cpp's shape (`content: [{type: reasoning_text}]`, empty `summary`; streamed as
+`response.reasoning_text.delta` at output index 0, the message item after it) — a summary is not written,
+which the empty list says.
 
 ## Single-source-of-truth helpers — API surfaces, errors and streaming
 

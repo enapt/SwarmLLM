@@ -9,6 +9,7 @@ use crate::inference::chat_template;
 mod peer_forward;
 mod resolver;
 pub mod responses;
+mod schema_check;
 mod streaming;
 mod types;
 
@@ -39,6 +40,71 @@ static COLD_START_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_COLD_START_SLOTS));
 
 // ---- Handlers ----
+
+/// The documented chat fields every route holds the same way, so they are
+/// settled here, before any route is chosen — a cloud provider refuses each of
+/// these too. What only a model on this machine cannot do is refused in
+/// [`reject_unsupported_local_options`].
+///
+/// - `tool_choice` against the tools offered, and `parallel_tool_calls` a
+///   boolean offered only with tools (#595; OpenAI refuses both the same way);
+/// - `functions` / `function_call`, the deprecated spelling, refused naming
+///   the one this server reads — a function named in them was never called;
+/// - `top_logprobs` only with `logprobs: true` (#596, OpenAI's rule);
+/// - `stream_options.include_usage` a boolean;
+/// - `modalities` each `"text"` or `"audio"`.
+fn validate_known_fields(req: &ChatCompletionRequest) -> Result<(), crate::error::SwarmError> {
+    use crate::error::SwarmError::Validation;
+    let set = |name: &str| req.extras.get(name).filter(|v| !v.is_null());
+    req.tool_choice_settled().map_err(Validation)?;
+    crate::api::tool_parse::calls_allowed(
+        set("parallel_tool_calls"),
+        req.tool_choice.as_ref(),
+        set("max_tool_calls"),
+    )
+    .map_err(Validation)?;
+    if set("parallel_tool_calls").is_some() && req.tools.as_ref().is_none_or(|t| t.is_empty()) {
+        return Err(Validation(
+            "parallel_tool_calls is only allowed when tools are offered".into(),
+        ));
+    }
+    for legacy in ["functions", "function_call"] {
+        if set(legacy).is_some() {
+            return Err(Validation(format!(
+                "{legacy} is the deprecated spelling this server does not read — send the \
+                 functions as `tools` and the choice as `tool_choice`"
+            )));
+        }
+    }
+    if req.top_logprobs.is_some() && !req.logprobs {
+        return Err(Validation("top_logprobs requires logprobs: true".into()));
+    }
+    if let Some(options) = set("stream_options") {
+        let Some(options) = options.as_object() else {
+            return Err(Validation("stream_options must be an object".into()));
+        };
+        if options
+            .get("include_usage")
+            .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        {
+            return Err(Validation(
+                "stream_options.include_usage must be true or false".into(),
+            ));
+        }
+    }
+    if let Some(modalities) = set("modalities") {
+        let known = modalities.as_array().is_some_and(|m| {
+            m.iter()
+                .all(|v| matches!(v.as_str(), Some("text") | Some("audio")))
+        });
+        if !known {
+            return Err(Validation(format!(
+                "modalities must be a list of \"text\" and \"audio\", got {modalities}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// POST /v1/chat/completions
 /// Validate and sanitize a chat completion request.
@@ -148,6 +214,11 @@ fn validate_chat_request(
     // OpenAI's `seed`: applied, or a 400 naming the field — never accepted
     // and dropped (field report 2026-12-11).
     req.settled_sampling = types::SettledSampling::from_extras(&req.extras).map_err(ApiError)?;
+
+    // The documented fields this door settles, held or refused naming the
+    // field (field report 2026-12-12, #593, #595, #596) — each of these came
+    // back 200 and did nothing.
+    validate_known_fields(req).map_err(ApiError)?;
 
     // SEC: Cap individual message content size and total prompt size
     super::validate_content_size(req.messages.iter().map(|msg| {
@@ -307,16 +378,52 @@ async fn try_cloud_proxy(
 /// and a caller that asked for it will reach into a value that is not there.
 /// The same reasoning is why `n > 1` is refused rather than quietly answered
 /// once.
-fn reject_unsupported_local_options(
+///
+/// `modalities` with `"audio"` (or an `audio` object): no model here speaks,
+/// so a caller that asked for audio got text (#593). `service_tier` and
+/// `reasoning_effort` are checked against OpenAI's values HERE rather than at
+/// the door, because a cloud provider has its own (Groq's `on_demand`); every
+/// tier is the same tier on this machine, and the effort reaches the template.
+pub(super) fn reject_unsupported_local_options(
     req: &ChatCompletionRequest,
 ) -> Option<crate::error::SwarmError> {
+    use crate::error::SwarmError::Validation;
     if req.logprobs {
-        return Some(crate::error::SwarmError::Validation(
+        return Some(Validation(
             "logprobs are not available from a model running on this machine — \
              only cloud providers return them. Remove `logprobs` from the \
              request, or choose a cloud model."
                 .to_string(),
         ));
+    }
+    let set = |name: &str| req.extras.get(name).filter(|v| !v.is_null());
+    let asks_audio = set("modalities")
+        .and_then(|m| m.as_array())
+        .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("audio")));
+    if asks_audio || set("audio").is_some() {
+        return Some(Validation(
+            "audio output is not available from a model running on this machine — \
+             ask for `modalities: [\"text\"]`, or choose a cloud model that speaks."
+                .to_string(),
+        ));
+    }
+    const TIERS: &[&str] = &["auto", "default", "flex", "scale", "priority"];
+    if let Some(tier) = set("service_tier") {
+        if !tier.as_str().is_some_and(|t| TIERS.contains(&t)) {
+            return Some(Validation(format!(
+                "service_tier must be one of {}, got {tier}",
+                TIERS.join(", ")
+            )));
+        }
+    }
+    const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+    if let Some(effort) = set("reasoning_effort") {
+        if !effort.as_str().is_some_and(|e| EFFORTS.contains(&e)) {
+            return Some(Validation(format!(
+                "reasoning_effort must be one of {}, got {effort}",
+                EFFORTS.join(", ")
+            )));
+        }
     }
     None
 }
@@ -327,7 +434,21 @@ pub async fn chat_completions(
     crate::api::server::JsonBody(mut req): crate::api::server::JsonBody<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, ApiError> {
     validate_chat_request(&mut req, &headers)?;
+    // A strict schema's reply is checked on its way out, whatever route
+    // writes it (#594): only a worker here running the model whole holds it.
+    match schema_check::StrictSchema::of(&req) {
+        Some(schema) => schema.applied_to(routed(state, headers, req).await?).await,
+        None => routed(state, headers, req).await,
+    }
+}
 
+/// [`chat_completions`] past the door: the request settled, routed to the
+/// computers that answer it.
+async fn routed(
+    state: AppState,
+    headers: axum::http::HeaderMap,
+    mut req: ChatCompletionRequest,
+) -> Result<axum::response::Response, ApiError> {
     // Convert API messages to internal format (decode base64 images if present)
     let internal_messages = req.to_internal_messages().map_err(ApiError)?;
 
@@ -628,7 +749,7 @@ pub async fn chat_completions(
                 internal_messages.clone(),
                 params,
                 requested_mid.clone(),
-                req.tool_definitions(),
+                req.offered_tools(),
                 req.template_vars.clone(),
                 req.extras
                     .get("stream_options")
@@ -650,7 +771,7 @@ pub async fn chat_completions(
                 internal_messages.clone(),
                 params,
                 requested_mid.clone(),
-                req.tool_definitions(),
+                req.offered_tools(),
                 req.template_vars.clone(),
                 req.keep_asked(),
                 req.requested_by,
@@ -1737,6 +1858,142 @@ mod tests {
         let params = req.to_sampling_params();
         assert!(params.logprobs);
         assert_eq!(params.top_logprobs, 5);
+    }
+
+    fn chat_json(extra: serde_json::Value) -> ChatCompletionRequest {
+        let mut body = serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}]
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        serde_json::from_value(body).unwrap()
+    }
+
+    /// Every documented field the field report (2026-12-12, #593/#595/#596)
+    /// saw answered 200 and dropped is refused at the door, naming it.
+    #[test]
+    fn the_door_refuses_known_fields_it_cannot_hold_naming_them() {
+        let weather = serde_json::json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {}}},
+            {"type": "function", "function": {"name": "calculator", "parameters": {}}}
+        ]);
+        for (extra, field) in [
+            (serde_json::json!({"top_logprobs": 3}), "top_logprobs"),
+            (
+                serde_json::json!({"top_logprobs": 3, "logprobs": false}),
+                "top_logprobs",
+            ),
+            (
+                serde_json::json!({"tool_choice": "required"}),
+                "tool_choice",
+            ),
+            (
+                serde_json::json!({"tool_choice": "sometimes", "tools": weather.clone()}),
+                "tool_choice",
+            ),
+            (
+                serde_json::json!({"tools": weather.clone(),
+                "tool_choice": {"type": "function", "function": {"name": "does_not_exist"}}}),
+                "tool_choice",
+            ),
+            (
+                serde_json::json!({"parallel_tool_calls": false}),
+                "parallel_tool_calls",
+            ),
+            (
+                serde_json::json!({"parallel_tool_calls": "no", "tools": weather.clone()}),
+                "parallel_tool_calls",
+            ),
+            (
+                serde_json::json!({"functions": [{"name": "f"}], "function_call": {"name": "f"}}),
+                "functions",
+            ),
+            (
+                serde_json::json!({"function_call": "auto"}),
+                "function_call",
+            ),
+            (
+                serde_json::json!({"stream": true, "stream_options": {"include_usage": "yes"}}),
+                "include_usage",
+            ),
+            (serde_json::json!({"modalities": ["banana"]}), "modalities"),
+        ] {
+            let err =
+                validate_known_fields(&chat_json(extra.clone())).expect_err(&extra.to_string());
+            assert!(err.to_string().contains(field), "{extra}: {err}");
+        }
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"tools": weather.clone(), "parallel_tool_calls": false,
+                "tool_choice": {"type": "function", "function": {"name": "calculator"}}}),
+            serde_json::json!({"logprobs": true, "top_logprobs": 3}),
+            serde_json::json!({"stream": true, "stream_options": {"include_usage": true}}),
+            serde_json::json!({"modalities": ["text", "audio"]}),
+            serde_json::json!({"tool_choice": "none"}),
+        ] {
+            assert!(
+                validate_known_fields(&chat_json(extra.clone())).is_ok(),
+                "{extra}"
+            );
+        }
+    }
+
+    /// What no model on this machine can do, or a value only OpenAI's tiers
+    /// know, is refused where the request is answered here — never on the
+    /// cloud route, which has its own values (#593).
+    #[test]
+    fn audio_and_unknown_tiers_and_efforts_are_refused_on_this_machine() {
+        for (extra, field) in [
+            (serde_json::json!({"modalities": ["audio"]}), "audio"),
+            (
+                serde_json::json!({"modalities": ["text", "audio"], "audio": {"voice": "alloy", "format": "wav"}}),
+                "audio",
+            ),
+            (
+                serde_json::json!({"service_tier": "banana"}),
+                "service_tier",
+            ),
+            (
+                serde_json::json!({"reasoning_effort": "banana"}),
+                "reasoning_effort",
+            ),
+        ] {
+            let err = reject_unsupported_local_options(&chat_json(extra.clone()))
+                .unwrap_or_else(|| panic!("{extra} must be refused"));
+            assert!(err.to_string().contains(field), "{extra}: {err}");
+        }
+        for extra in [
+            serde_json::json!({"modalities": ["text"]}),
+            serde_json::json!({"service_tier": "auto"}),
+            serde_json::json!({"reasoning_effort": "low"}),
+            serde_json::json!({"reasoning_effort": "none"}),
+        ] {
+            assert!(
+                reject_unsupported_local_options(&chat_json(extra.clone())).is_none(),
+                "{extra}"
+            );
+        }
+    }
+
+    /// A named function describes only that tool to the model — the prompt
+    /// is where a local model learns its tools (#595: the reply called the
+    /// other tool, and the prompt was the same size as with "auto").
+    #[test]
+    fn a_named_function_is_the_only_tool_the_prompt_describes() {
+        let req = chat_json(serde_json::json!({
+            "tools": [
+                {"type": "function", "function": {"name": "get_weather", "parameters": {}}},
+                {"type": "function", "function": {"name": "calculator", "parameters": {}}}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "calculator"}},
+            "parallel_tool_calls": false
+        }));
+        let offered = req.offered_tools();
+        let defs = offered.definitions.expect("one tool");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["function"]["name"], "calculator");
+        assert_eq!(offered.most_calls, Some(1));
     }
 
     /// Asking a local model for logprobs used to answer 200 with the field

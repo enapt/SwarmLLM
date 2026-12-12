@@ -54,6 +54,14 @@
         default: return String(v);
       }
     },
+    // The top of the "Max Disk" slider in MB: the disk's size rounded up to a
+    // whole GB (1 TB where it could not be read), never below the setting it
+    // shows, never above what the daemon takes.
+    _diskSliderMax: function(diskTotalMb, currentMb, ceilingMb) {
+      var top = diskTotalMb > 0 ? Math.ceil(diskTotalMb / 1000) * 1000 : 1000000;
+      top = Math.max(top, currentMb || 0, 1000);
+      return ceilingMb > 0 ? Math.min(top, ceilingMb) : top;
+    },
     _wireSliders: function() {
       var self = this;
       document.querySelectorAll('input.slider[data-slider-format]').forEach(function(el) {
@@ -558,7 +566,13 @@
         App.settings._applyContributionMode(modeAuto);
         document.getElementById('settings-max-requests').value = data.max_concurrent_requests || 10;
         document.getElementById('settings-bandwidth').value = data.max_bandwidth_mbps || 0;
-        document.getElementById('settings-disk').value = data.max_disk_mb || 50000;
+        var diskEl = document.getElementById('settings-disk');
+        var diskMb = data.max_disk_mb || 50000;
+        // The slider reaches the disk the models are on (#591), and never
+        // stops below the value held: the browser would clamp it, and Save
+        // would write the clamp over the setting.
+        diskEl.max = String(App.settings._diskSliderMax(data.models_disk_total_mb, diskMb, data.max_disk_mb_ceiling));
+        diskEl.value = diskMb;
         var trustLanEl = document.getElementById('settings-trust-lan');
         if (trustLanEl) trustLanEl.checked = !!data.dashboard_trust_lan;
         // The willingness and whether it is actually in effect are different

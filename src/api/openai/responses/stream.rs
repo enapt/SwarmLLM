@@ -29,7 +29,6 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 
 use axum::body::to_bytes;
-use axum::extract::State;
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use bytes::{Buf, BytesMut};
@@ -39,7 +38,7 @@ use super::background::BufferedEvent;
 use super::store;
 use super::translate;
 use super::types::*;
-use crate::api::server::{AppState, JsonBody};
+use crate::api::server::AppState;
 use crate::error::ApiError;
 use crate::storage::db::Database;
 
@@ -99,11 +98,13 @@ pub async fn run_streaming(
     // lifecycle events flush before any inference setup blocks.
     let state_for_chat = state.clone();
     let headers_for_chat = headers.clone();
+    let truncation = super::truncation::Truncation::of(&req);
     let chat_future = async move {
-        crate::api::openai::chat_completions(
-            State(state_for_chat),
+        super::truncation::chat_in_the_window(
+            state_for_chat,
             headers_for_chat,
-            JsonBody(chat_req),
+            chat_req,
+            truncation,
         )
         .await
     };
@@ -226,6 +227,7 @@ where
         let mut content_part_added = false;
         let mut accumulated_text = String::new();
         let mut finish_reason: Option<String> = None;
+        let mut stream_error: Option<ResponseError> = None;
         // Keyed by tool_call `index` (chat emits fragments under a stable index).
         let mut tool_calls: HashMap<u64, StreamingToolCall> = HashMap::new();
         let mut tool_call_order: Vec<u64> = Vec::new();
@@ -236,6 +238,16 @@ where
         // What the response carries over from the chat reply: the route
         // (`swarmllm`) its finish chunk names (#251 (3)).
         let mut reply_extras: HashMap<String, serde_json::Value> = HashMap::new();
+        // A reasoning model's scratchpad streams as its own item AHEAD of the
+        // message (#593: a reply that reasoned for 150 tokens showed nothing,
+        // and one that spent its budget reasoning ended with `output: []`),
+        // as llama.cpp's server streams it: `response.reasoning_text.delta`
+        // under a `reasoning` item, `summary` empty, the text in `content`.
+        let reasoning_id = format!("rs_{}", uuid::Uuid::new_v4().simple());
+        let mut reasoning_text = String::new();
+        let mut reasoning_closed = false;
+        // Where the message item sits: after the reasoning item, if any.
+        let mut message_index: u64 = 0;
 
         // ---- response.created (V1: emitted before chat_future is awaited) ----
         yield BufferedEvent {
@@ -432,22 +444,83 @@ where
                     }
                 }
 
+                // A chat stream that fails partway says so in a frame of its
+                // own (`streaming::error_frame`): the response fails with the
+                // classified type it carries, never completes on what was
+                // written before it (#594's check replaces a finish this way).
+                if chunk.get("error").is_some() {
+                    let (message, origin_type) = parse_error_envelope(data.as_bytes());
+                    stream_error = Some(ResponseError::new(
+                        origin_type.unwrap_or_else(|| "server_error".to_string()),
+                        message,
+                    ));
+                    finish_reason = Some("error".into());
+                    break 'outer;
+                }
                 let choice = match chunk.get("choices").and_then(|c| c.get(0)) {
                     Some(c) => c,
                     None => continue,
                 };
                 let delta = choice.get("delta");
 
-                // Open the message item on the first role or content delta.
+                // Reasoning before the message opens is the reasoning item's.
+                if let Some(thought) = delta
+                    .and_then(|d| d.get("reasoning_content"))
+                    .and_then(|c| c.as_str())
+                    .filter(|t| !t.is_empty() && !item_added)
+                {
+                    if reasoning_text.is_empty() {
+                        yield BufferedEvent {
+                            sequence_number: seq,
+                            event_name: "response.output_item.added".into(),
+                            data: serde_json::json!({
+                                "type": "response.output_item.added",
+                                "sequence_number": seq,
+                                "output_index": 0,
+                                "item": {
+                                    "type": "reasoning",
+                                    "id": reasoning_id,
+                                    "summary": [],
+                                    "content": [],
+                                    "status": "in_progress",
+                                },
+                            }),
+                        };
+                        seq += 1;
+                    }
+                    reasoning_text.push_str(thought);
+                    yield BufferedEvent {
+                        sequence_number: seq,
+                        event_name: "response.reasoning_text.delta".into(),
+                        data: serde_json::json!({
+                            "type": "response.reasoning_text.delta",
+                            "sequence_number": seq,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "item_id": reasoning_id,
+                            "delta": thought,
+                        }),
+                    };
+                    seq += 1;
+                }
+
+                // Open the message item on the first text or call — not on the
+                // role chunk, which arrives before any reasoning.
                 if !item_added {
                     let has_role_or_content = delta
                         .map(|d| {
-                            d.get("role").is_some()
-                                || d.get("content").and_then(|v| v.as_str()).is_some()
+                            d.get("content").and_then(|v| v.as_str()).is_some_and(|t| !t.is_empty())
                                 || d.get("tool_calls").is_some()
                         })
                         .unwrap_or(false);
                     if has_role_or_content {
+                        if !reasoning_text.is_empty() && !reasoning_closed {
+                            for event in reasoning_done(&reasoning_id, &reasoning_text, &mut seq) {
+                                yield event;
+                            }
+                            reasoning_closed = true;
+                        }
+                        message_index = u64::from(!reasoning_text.is_empty());
                         let opening_item = serde_json::json!({
                             "type": "message",
                             "id": item_id,
@@ -462,7 +535,7 @@ where
                             serde_json::json!({
                                 "type": "response.output_item.added",
                                 "sequence_number": seq,
-                                "output_index": 0,
+                                "output_index": message_index,
                                 "item": opening_item,
                             }),
         };
@@ -487,7 +560,7 @@ where
                                 serde_json::json!({
                                     "type": "response.content_part.added",
                                     "sequence_number": seq,
-                                    "output_index": 0,
+                                    "output_index": message_index,
                                     "content_index": 0,
                                     "item_id": item_id,
                                     "part": part_shell,
@@ -505,7 +578,7 @@ where
                             serde_json::json!({
                                 "type": "response.output_text.delta",
                                 "sequence_number": seq,
-                                "output_index": 0,
+                                "output_index": message_index,
                                 "content_index": 0,
                                 "item_id": item_id,
                                 "delta": text,
@@ -555,6 +628,14 @@ where
             }
         }
 
+        // A reply that only reasoned — its budget spent before the answer —
+        // still carries what it reasoned.
+        if !reasoning_text.is_empty() && !reasoning_closed {
+            for event in reasoning_done(&reasoning_id, &reasoning_text, &mut seq) {
+                yield event;
+            }
+        }
+
         // ---- Finalize text path ----
         if content_part_added {
             yield BufferedEvent {
@@ -564,7 +645,7 @@ where
                 serde_json::json!({
                     "type": "response.output_text.done",
                     "sequence_number": seq,
-                    "output_index": 0,
+                    "output_index": message_index,
                     "content_index": 0,
                     "item_id": item_id,
                     "text": accumulated_text,
@@ -578,7 +659,7 @@ where
                 serde_json::json!({
                     "type": "response.content_part.done",
                     "sequence_number": seq,
-                    "output_index": 0,
+                    "output_index": message_index,
                     "content_index": 0,
                     "item_id": item_id,
                     "part": {
@@ -593,6 +674,11 @@ where
 
         // Build final list of output items for response.completed.
         let mut output: Vec<OutputItem> = Vec::new();
+        if !reasoning_text.is_empty() {
+            output.push(OutputItem::Typed(TypedOutputItem::Reasoning(
+                super::translate::reasoning_item(reasoning_id.clone(), &reasoning_text),
+            )));
+        }
 
         if item_added {
             // Emit output_item.done for the message (may have empty content
@@ -624,7 +710,7 @@ where
                     serde_json::json!({
                         "type": "response.output_item.done",
                         "sequence_number": seq,
-                        "output_index": 0,
+                        "output_index": message_index,
                         "item": message_item.clone(),
                     }),
         };
@@ -648,7 +734,7 @@ where
         }
 
         // ---- Tool-call items ----
-        let mut current_output_index: u64 = if output.is_empty() { 0 } else { 1 };
+        let mut current_output_index: u64 = output.len() as u64;
         for idx in &tool_call_order {
             let tc = match tool_calls.get(idx) {
                 Some(v) if !v.id.is_empty() && !v.name.is_empty() => v.clone(),
@@ -771,7 +857,7 @@ where
             // opt into via `stream_options.include_usage` above. Falls back to
             // zero only when the upstream genuinely never sent one.
             usage: final_usage.clone(),
-            error: None,
+            error: stream_error.take(),
             incomplete_details,
             previous_response_id: original.previous_response_id.clone(),
             instructions: original.instructions.clone(),
@@ -904,6 +990,37 @@ fn build_initial_response(
     created_at: i64,
 ) -> ResponsesResponse {
     super::build_response_skeleton(req, response_id, created_at, ResponseStatus::InProgress)
+}
+
+/// The two events that close a streamed reasoning item (index 0), as
+/// llama.cpp's server closes it.
+fn reasoning_done(id: &str, text: &str, seq: &mut u64) -> [BufferedEvent; 2] {
+    let first = *seq;
+    *seq += 2;
+    [
+        BufferedEvent {
+            sequence_number: first,
+            event_name: "response.reasoning_text.done".into(),
+            data: serde_json::json!({
+                "type": "response.reasoning_text.done",
+                "sequence_number": first,
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": id,
+                "text": text,
+            }),
+        },
+        BufferedEvent {
+            sequence_number: first + 1,
+            event_name: "response.output_item.done".into(),
+            data: serde_json::json!({
+                "type": "response.output_item.done",
+                "sequence_number": first + 1,
+                "output_index": 0,
+                "item": super::translate::reasoning_item(id.to_string(), text),
+            }),
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -1094,6 +1211,45 @@ mod tests {
         // We don't introspect axum::Event payloads here, but we can
         // confirm the stream finalizes (no extra events after failed)
         // and produces exactly the right count.
+    }
+
+    /// A chat stream that fails after writing some of its reply fails the
+    /// response with the failure's own type — it does not complete on what
+    /// came before (#594: a strict schema's check replaces a finish this way).
+    #[tokio::test]
+    async fn a_chat_stream_that_fails_partway_fails_the_response() {
+        use futures::StreamExt;
+
+        let chat_sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"city\\\": \"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"the reply does not match\",\"type\":\"server_error\"}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let chat_future = async move {
+            Ok::<Response, ApiError>(
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(chat_sse))
+                    .unwrap(),
+            )
+        };
+        let events: Vec<_> = run_streaming_buffered(
+            chat_future,
+            test_request(),
+            "resp_x".into(),
+            "msg_x".into(),
+            0,
+            None,
+        )
+        .collect()
+        .await;
+        let last = events.last().expect("a terminal event");
+        assert_eq!(last.event_name, "response.failed");
+        assert_eq!(last.data["response"]["status"], "failed");
+        assert_eq!(last.data["response"]["error"]["code"], "server_error");
+        assert!(last.data["response"]["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("does not match")));
     }
 
     #[test]

@@ -316,11 +316,13 @@ async fn drive_background_stream(
     if let Ok(val) = axum::http::HeaderValue::from_str(&response_id) {
         headers_for_chat.insert("x-swarmllm-cancel-token", val);
     }
+    let truncation = super::truncation::Truncation::of(&req);
     let chat_future = async move {
-        crate::api::openai::chat_completions(
-            State(state_for_chat),
+        super::truncation::chat_in_the_window(
+            state_for_chat,
             headers_for_chat,
-            crate::api::server::JsonBody(chat_req),
+            chat_req,
+            truncation,
         )
         .await
     };

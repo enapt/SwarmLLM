@@ -41,8 +41,8 @@ fn llama4_normalises_q_and_k_after_rope_where_rope_runs() {
     let dim = n_head * head_dim;
     let plain = LayerWeights {
         attention_wq: make_qmatmul(dim, dim, &device),
-        attention_wk: make_qmatmul(dim, dim, &device),
-        attention_wv: make_qmatmul(dim, dim, &device),
+        attention_wk: Some(make_qmatmul(dim, dim, &device)),
+        attention_wv: Some(make_qmatmul(dim, dim, &device)),
         attention_wo: make_qmatmul(dim, dim, &device),
         attention_bq: None,
         attention_bk: None,
@@ -137,8 +137,8 @@ fn test_partial_rope_glm4_style() {
 
     let lw = LayerWeights {
         attention_wq: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
-        attention_wk: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
-        attention_wv: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
+        attention_wk: Some(make_qmatmul(n_head * head_dim, n_head * head_dim, &device)),
+        attention_wv: Some(make_qmatmul(n_head * head_dim, n_head * head_dim, &device)),
         attention_wo: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
         attention_bq: None,
         attention_bk: None,
@@ -215,8 +215,8 @@ fn test_nope_skip_rope() {
 
     let lw = LayerWeights {
         attention_wq: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
-        attention_wk: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
-        attention_wv: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
+        attention_wk: Some(make_qmatmul(n_head * head_dim, n_head * head_dim, &device)),
+        attention_wv: Some(make_qmatmul(n_head * head_dim, n_head * head_dim, &device)),
         attention_wo: make_qmatmul(n_head * head_dim, n_head * head_dim, &device),
         attention_bq: None,
         attention_bk: None,
@@ -401,8 +401,8 @@ fn test_llama4_moe_layer_forward() {
 
         layers.push(LayerVariant::Dense(LayerWeights {
             attention_wq: make_qmatmul(hidden_dim, hidden_dim, &device),
-            attention_wk: make_qmatmul(hidden_dim, kv_dim, &device),
-            attention_wv: make_qmatmul(hidden_dim, kv_dim, &device),
+            attention_wk: Some(make_qmatmul(hidden_dim, kv_dim, &device)),
+            attention_wv: Some(make_qmatmul(hidden_dim, kv_dim, &device)),
             attention_wo: make_qmatmul(hidden_dim, hidden_dim, &device),
             attention_bq: None,
             attention_bk: None,

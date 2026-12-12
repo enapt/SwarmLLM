@@ -93,6 +93,15 @@ pub fn settle_json_schema(schema: &Value, strict: bool) -> Result<Arc<ReplyGramm
             "the reply format's schema must be a JSON object".into(),
         ));
     }
+    // Not a schema at all is refused whether or not `strict` was asked: a
+    // lenient compile would hold the reply to JSON of any shape and answer
+    // 200, and the caller's mistake would never surface (#594, `{"type":
+    // "nonsense"}`). OpenAI refuses it the same way.
+    if let Some(why) = malformed(schema, "schema") {
+        return Err(SwarmError::Validation(format!(
+            "the reply format's schema is not a valid JSON Schema: {why}"
+        )));
+    }
     let settled = with_options(schema, !strict);
     match compile_error(&settled) {
         None => Ok(Arc::new(ReplyGrammar {
@@ -113,6 +122,153 @@ pub fn settle_json_schema(schema: &Value, strict: bool) -> Result<Arc<ReplyGramm
                 written: String::new(),
             }))
         }
+    }
+}
+
+/// Where `schema` is not a JSON Schema at all, the first place and why — the
+/// keywords whose shape the standard fixes (`type`'s seven names, the
+/// subschema keywords, `required`, `enum`), walked through every subschema. A
+/// keyword the standard does not define is left alone: a schema may carry its
+/// own annotations, and the lenient compile treats an unknown one as none.
+fn malformed(schema: &Value, at: &str) -> Option<String> {
+    const TYPES: &[&str] = &[
+        "string", "number", "integer", "boolean", "object", "array", "null",
+    ];
+    let Some(members) = schema.as_object() else {
+        // `true` / `false` are schemas too (any value, no value).
+        return (!schema.is_boolean()).then(|| format!("{at} is neither an object nor a boolean"));
+    };
+    if let Some(kind) = members.get("type") {
+        let known = |v: &Value| v.as_str().is_some_and(|t| TYPES.contains(&t));
+        let fine = match kind {
+            Value::Array(kinds) => !kinds.is_empty() && kinds.iter().all(known),
+            other => known(other),
+        };
+        if !fine {
+            return Some(format!(
+                "{at}.type must be one of {} (or a list of them), got {kind}",
+                TYPES.join(", ")
+            ));
+        }
+    }
+    if let Some(required) = members.get("required") {
+        if !required
+            .as_array()
+            .is_some_and(|r| r.iter().all(Value::is_string))
+        {
+            return Some(format!("{at}.required must be a list of property names"));
+        }
+    }
+    if let Some(values) = members.get("enum") {
+        if !values.is_array() {
+            return Some(format!("{at}.enum must be a list"));
+        }
+    }
+    for keyword in ["properties", "patternProperties", "$defs", "definitions"] {
+        if let Some(map) = members.get(keyword) {
+            let Some(map) = map.as_object() else {
+                return Some(format!("{at}.{keyword} must be an object of schemas"));
+            };
+            for (name, sub) in map {
+                if let Some(why) = malformed(sub, &format!("{at}.{keyword}.{name}")) {
+                    return Some(why);
+                }
+            }
+        }
+    }
+    for keyword in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(list) = members.get(keyword) {
+            let Some(list) = list.as_array() else {
+                return Some(format!("{at}.{keyword} must be a list of schemas"));
+            };
+            for (i, sub) in list.iter().enumerate() {
+                if let Some(why) = malformed(sub, &format!("{at}.{keyword}[{i}]")) {
+                    return Some(why);
+                }
+            }
+        }
+    }
+    for keyword in [
+        "items",
+        "additionalProperties",
+        "not",
+        "contains",
+        "propertyNames",
+    ] {
+        if let Some(sub) = members.get(keyword) {
+            if let Some(why) = malformed(sub, &format!("{at}.{keyword}")) {
+                return Some(why);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a FINISHED reply is JSON `grammar`'s schema accepts — for a reply
+/// no draw held (a split, a whole model on a peer, the in-process executor:
+/// FUTURE_WORK #336), checked where the caller asked for `strict` (#594: a
+/// strict schema's violations were answered 200). The reply is read as JSON
+/// and written in the held layout, then walked through the same grammar a
+/// worker would have held it to; `Err` says why it does not match.
+pub fn reply_matches(grammar: &ReplyGrammar, text: &str) -> Result<(), String> {
+    let parsed: Value =
+        serde_json::from_str(text.trim()).map_err(|e| format!("the reply is not JSON ({e})"))?;
+    let mut laid_out = Vec::new();
+    let mut writer = serde_json::Serializer::with_formatter(&mut laid_out, HeldLayout);
+    serde::Serialize::serialize(&parsed, &mut writer).map_err(|e| e.to_string())?;
+    let factory = DOOR
+        .as_ref()
+        .map_err(|e| format!("the grammar engine did not start: {e}"))?;
+    let mut matcher = compile(factory, &grammar.schema)?;
+    let env = matcher.tok_env().map_err(|e| e.to_string())?;
+    let tokens = env.tokenize_bytes(&laid_out);
+    let consumed = matcher.consume_tokens(&tokens).is_ok() && !matcher.is_error();
+    if consumed && matcher.is_accepting().unwrap_or(false) {
+        Ok(())
+    } else {
+        // The engine's error carries its whole parser state after the first
+        // line; the caller is told the first.
+        Err(matcher.get_error().map_or_else(
+            || "the reply is not a value the schema accepts".into(),
+            |e| e.lines().next().unwrap_or_default().trim().to_string(),
+        ))
+    }
+}
+
+/// [`compile_options`]' layout as a serializer writes it: `", "` between
+/// items, `": "` after a key, nothing else.
+struct HeldLayout;
+
+impl serde_json::ser::Formatter for HeldLayout {
+    fn begin_array_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        writer.write_all(b": ")
     }
 }
 
@@ -590,6 +746,60 @@ mod tests {
         assert_eq!(loose.schema["x-guidance"]["lenient"], json!(true));
         let text = held_reply_text(&loose, &["a", "{", "}"]);
         assert!(serde_json::from_str::<Value>(&text).is_ok(), "{text}");
+    }
+
+    /// Not a schema at all is a 400 whether or not `strict` was asked (#594:
+    /// `{"type": "nonsense"}` was answered 200 with free text).
+    #[test]
+    fn a_schema_that_is_not_a_json_schema_is_refused_strict_or_not() {
+        for bad in [
+            json!({"type": "nonsense"}),
+            json!({"type": "object", "properties": {"a": {"type": ["string", "banana"]}}}),
+            json!({"type": "object", "required": "a"}),
+            json!({"type": "object", "properties": []}),
+            json!({"anyOf": [{"type": "string"}, 3]}),
+        ] {
+            for strict in [true, false] {
+                let err = settle_json_schema(&bad, strict).expect_err(&bad.to_string());
+                assert!(
+                    err.to_string().contains("not a valid JSON Schema"),
+                    "{bad}: {err}"
+                );
+            }
+        }
+        assert!(
+            settle_json_schema(&json!({"type": ["string", "null"], "x-mine": 1}), true).is_ok()
+        );
+    }
+
+    /// A reply no draw held is checked against a strict schema (#594's three
+    /// violations: below a minimum, outside an enum, an extra property).
+    #[test]
+    fn a_finished_reply_is_checked_against_the_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "enum": ["Trento", "Rome"]},
+                "temp": {"type": "integer", "minimum": 100}
+            },
+            "required": ["city", "temp"],
+            "additionalProperties": false
+        });
+        let grammar = settle_json_schema(&schema, true).unwrap();
+        for bad in [
+            r#"{"city": "Trento", "temp": 7}"#,
+            r#"{"city": "Paris", "temp": 150}"#,
+            r#"{"city": "Trento", "temp": 150, "country": "Italy"}"#,
+            "The city is Trento.",
+        ] {
+            assert!(reply_matches(&grammar, bad).is_err(), "{bad}");
+        }
+        for good in [
+            r#"{"city": "Trento", "temp": 150}"#,
+            "{\n  \"city\":\"Rome\",\n  \"temp\": 120\n}\n",
+        ] {
+            assert_eq!(reply_matches(&grammar, good), Ok(()), "{good}");
+        }
     }
 
     #[test]

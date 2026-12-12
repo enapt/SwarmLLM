@@ -6,7 +6,7 @@ use super::DEFAULT_TOP_K;
 
 // ---- Request types ----
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ApiChatMessage>,
@@ -224,7 +224,7 @@ pub struct JsonSchemaSpec {
 /// The `content` field can be either:
 /// - A plain string: `"content": "Hello"`
 /// - An array of content parts: `"content": [{"type": "text", "text": "..."}, {"type": "image_url", ...}]`
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiChatMessage {
     pub role: crate::types::Role,
     #[serde(default, deserialize_with = "deserialize_nullable_content")]
@@ -402,21 +402,61 @@ impl ChatCompletionRequest {
     /// never been trained on. `chat_template::build_prompt` owns that choice
     /// now; this method's only job is `tool_choice`.
     ///
-    /// `tool_choice: "none"` returns `None`: a local model knows its tools only
-    /// because the prompt describes them, so not describing them is the only
-    /// way to enforce it.
+    /// A local model knows its tools only because the prompt describes them,
+    /// so the settled `tool_choice` ([`Self::tool_choice_settled`]) is held by
+    /// describing only what it allows: `"none"` returns `None`, a named
+    /// function only that tool (#595).
     pub(super) fn tool_definitions(&self) -> Option<Vec<serde_json::Value>> {
         let tools = self.tools.as_ref()?;
-        if tools.is_empty() || crate::api::tool_parse::tool_choice_forbids_tools(&self.tool_choice)
-        {
-            return None;
-        }
-        Some(
+        // A choice that does not settle was refused at the door
+        // (`validate_chat_request`), so this default is never what a reply sees.
+        let choice = self.tool_choice_settled().unwrap_or_default();
+        choice.described(
             tools
                 .iter()
                 .filter_map(|t| serde_json::to_value(t).ok())
                 .collect(),
         )
+    }
+
+    /// `tool_choice` read against the tools offered (#595) — a pure function
+    /// of the request, so the door that refuses a bad one and every path that
+    /// describes the tools read ONE answer, with nothing to set or forget.
+    pub(super) fn tool_choice_settled(&self) -> Result<crate::api::tool_parse::ToolChoice, String> {
+        let offered: Vec<&str> = self
+            .tools
+            .iter()
+            .flatten()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        crate::api::tool_parse::ToolChoice::settle(self.tool_choice.as_ref(), &offered)
+    }
+
+    /// The tools a reply is read against: the ones described, and at most one
+    /// call where the caller turned parallel calls off (#595). The ONE way a
+    /// chat reply's reader is built, on every path.
+    pub(super) fn reply_tools(&self) -> crate::api::tool_parse::RequestTools {
+        self.offered_tools().reader()
+    }
+
+    /// The definitions and the call bound together, for a path that builds the
+    /// prompt and reads the reply apart.
+    pub(super) fn offered_tools(&self) -> crate::api::tool_parse::OfferedTools {
+        crate::api::tool_parse::OfferedTools {
+            definitions: self.tool_definitions(),
+            most_calls: self.most_tool_calls(),
+        }
+    }
+
+    /// At most one call where the caller turned parallel calls off (#595); a
+    /// value that is not a boolean was refused at the door.
+    pub(super) fn most_tool_calls(&self) -> Option<usize> {
+        crate::api::tool_parse::calls_allowed(
+            self.extras.get("parallel_tool_calls"),
+            self.tool_choice.as_ref(),
+            self.extras.get("max_tool_calls"),
+        )
+        .unwrap_or(None)
     }
 
     /// The parsed `swarm_route` block, for attaching to the `InferenceRequest`.
@@ -615,7 +655,7 @@ pub(crate) fn decode_image_url(url: &str) -> Result<ImageData, crate::error::Swa
     })
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StopSequence {
     Single(String),

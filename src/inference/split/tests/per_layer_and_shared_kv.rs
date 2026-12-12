@@ -66,13 +66,22 @@ fn a_shared_kv_layer_attends_its_source_layers_cache_and_never_its_own() {
     }
 
     // New K and V weights on the shared layer change nothing: they are not read.
-    dense(&mut model, 2).attention_wk = make_qmatmul(64, 64, &Device::Cpu);
-    dense(&mut model, 2).attention_wv = make_qmatmul(64, 64, &Device::Cpu);
+    dense(&mut model, 2).attention_wk = Some(make_qmatmul(64, 64, &Device::Cpu));
+    dense(&mut model, 2).attention_wv = Some(make_qmatmul(64, 64, &Device::Cpu));
     let reweighted = run(&mut model, "reweighted");
     assert_eq!(shared, reweighted, "the shared layer read its own K or V");
 
+    // Nor do none at all: a file may leave a shared layer's K and V out (#588,
+    // a Gemma 4 E4B upload whose layers 24-41 carry neither).
+    dense(&mut model, 2).attention_wk = None;
+    dense(&mut model, 2).attention_wv = None;
+    let without = run(&mut model, "without");
+    assert_eq!(shared, without, "a shared layer needed K or V weights");
+
     // The same layer keeping its own cache answers differently — the source's
-    // keys are what made the first answer.
+    // keys are what made the first answer. A layer of its own needs its K and V.
+    dense(&mut model, 2).attention_wk = Some(make_qmatmul(64, 64, &Device::Cpu));
+    dense(&mut model, 2).attention_wv = Some(make_qmatmul(64, 64, &Device::Cpu));
     dense(&mut model, 2).kv_source = None;
     let own = run(&mut model, "own");
     assert!(

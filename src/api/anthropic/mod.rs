@@ -141,6 +141,62 @@ fn to_anthropic_error_body(bytes: &[u8]) -> Option<Vec<u8>> {
 
 // ---- Handler ----
 
+/// The documented `/v1/messages` options this door settles: applied, or
+/// refused naming the field — never accepted and dropped (field report
+/// 2026-12-12, #593, #595). `tool_choice` against the tools offered (a call
+/// forced with no tools, a name not offered, an unknown type);
+/// `disable_parallel_tool_use` a boolean; `thinking.type` one of Anthropic's
+/// three, its `budget_tokens` a whole number below `max_tokens` (Anthropic's
+/// own rule; its 1,024 floor is not held, a local model has no reason for
+/// it); `service_tier` one of Anthropic's two.
+fn validate_anthropic_options(req: &MessagesRequest) -> Result<(), crate::error::SwarmError> {
+    use crate::error::SwarmError::Validation;
+    convert::tool_choice_settled(req).map_err(Validation)?;
+    crate::api::tool_parse::calls_allowed(None, req.tool_choice.as_ref(), None)
+        .map_err(Validation)?;
+    if let Some(thinking) = req.thinking.as_ref().filter(|t| !t.is_null()) {
+        match thinking.get("type").and_then(|t| t.as_str()) {
+            Some("disabled") | Some("adaptive") => {}
+            Some("enabled") => {
+                let budget = thinking.get("budget_tokens").and_then(|b| b.as_u64());
+                match budget {
+                    Some(b) if b >= 1 && b < u64::from(req.max_tokens) => {}
+                    Some(b) => {
+                        return Err(Validation(format!(
+                            "thinking.budget_tokens must be at least 1 and below max_tokens \
+                             ({}), got {b}",
+                            req.max_tokens
+                        )))
+                    }
+                    None => {
+                        return Err(Validation(
+                            "thinking.budget_tokens must be a whole number when thinking is \
+                             enabled"
+                                .into(),
+                        ))
+                    }
+                }
+            }
+            other => {
+                return Err(Validation(format!(
+                    "thinking.type must be \"enabled\", \"disabled\" or \"adaptive\", got {}",
+                    other.map_or_else(|| "nothing".to_string(), |t| format!("{t:?}"))
+                )))
+            }
+        }
+    }
+    match req.extras.get("service_tier") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(v) if matches!(v.as_str(), Some("auto") | Some("standard_only")) => {}
+        Some(v) => {
+            return Err(Validation(format!(
+                "service_tier must be \"auto\" or \"standard_only\", got {v}"
+            )))
+        }
+    }
+    Ok(())
+}
+
 /// POST /v1/messages — Anthropic Messages API endpoint.
 pub async fn messages(
     State(state): State<AppState>,
@@ -204,6 +260,8 @@ pub async fn messages(
             |t| t.get("input_schema").map(|s| s.to_string().len()),
         )?;
     }
+
+    validate_anthropic_options(&req).map_err(ApiError)?;
 
     // SEC: Cap individual message content size and total prompt size
     super::validate_content_size(req.messages.iter().map(|msg| {
@@ -388,7 +446,7 @@ pub async fn messages(
                 &bos,
                 &eos,
                 Some(model.as_str()),
-                tool_defs.as_deref(),
+                tool_defs.definitions.as_deref(),
                 template_vars.as_ref(),
             );
 
@@ -610,6 +668,89 @@ fn route_model(model: &str) -> (&str, bool) {
 mod tests {
     use super::types::{AnthropicMessage, SystemBlock, SystemContent};
     use super::*;
+
+    /// Each documented option is applied or refused naming its field (field
+    /// report 2026-12-12, #593/#595): every value below came back 200.
+    #[test]
+    fn the_door_refuses_what_it_cannot_hold_naming_the_field() {
+        let base = |extra: serde_json::Value| -> MessagesRequest {
+            let mut body = serde_json::json!({
+                "model": "m", "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            serde_json::from_value(body).unwrap()
+        };
+        for (extra, field) in [
+            (
+                serde_json::json!({"service_tier": "banana"}),
+                "service_tier",
+            ),
+            (
+                serde_json::json!({"thinking": {"type": "banana", "budget_tokens": 10}}),
+                "thinking.type",
+            ),
+            (
+                serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 100}}),
+                "budget_tokens",
+            ),
+            (
+                serde_json::json!({"thinking": {"type": "enabled"}}),
+                "budget_tokens",
+            ),
+            (
+                serde_json::json!({"tool_choice": {"type": "any"}}),
+                "tool_choice",
+            ),
+            (
+                serde_json::json!({"tools": [{"name": "a", "input_schema": {}}],
+                                "tool_choice": {"type": "tool", "name": "b"}}),
+                "tool_choice",
+            ),
+            (
+                serde_json::json!({"tools": [{"name": "a", "input_schema": {}}],
+                                "tool_choice": {"type": "auto", "disable_parallel_tool_use": "yes"}}),
+                "disable_parallel_tool_use",
+            ),
+        ] {
+            let err =
+                validate_anthropic_options(&base(extra.clone())).expect_err(&extra.to_string());
+            assert!(err.to_string().contains(field), "{extra}: {err}");
+        }
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"service_tier": "auto"}),
+            serde_json::json!({"thinking": {"type": "disabled"}}),
+            serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 3}}),
+            serde_json::json!({"tools": [{"name": "a", "input_schema": {}}],
+                               "tool_choice": {"type": "tool", "name": "a", "disable_parallel_tool_use": true}}),
+        ] {
+            assert!(
+                validate_anthropic_options(&base(extra.clone())).is_ok(),
+                "{extra}"
+            );
+        }
+    }
+
+    /// `{"type": "tool"}` describes only that tool, and
+    /// `disable_parallel_tool_use` reads one call (#595).
+    #[test]
+    fn a_named_tool_is_the_only_one_described() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "get_weather", "input_schema": {}}, {"name": "calculator", "input_schema": {}}],
+            "tool_choice": {"type": "tool", "name": "calculator", "disable_parallel_tool_use": true}
+        }))
+        .unwrap();
+        let offered = convert::tool_definitions_for_template(&req);
+        let defs = offered.definitions.expect("one tool described");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["function"]["name"], "calculator");
+        assert_eq!(offered.most_calls, Some(1));
+    }
     use crate::types::Role;
 
     #[test]

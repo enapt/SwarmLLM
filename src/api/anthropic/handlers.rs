@@ -40,9 +40,14 @@ fn build_messages_response(
 fn messages_response_body(
     request_id: String,
     model: String,
-    output: InferenceOutput,
+    mut output: InferenceOutput,
     tools: &crate::api::tool_parse::RequestTools,
 ) -> MessagesResponse {
+    // A scratchpad the reply ended inside is not the answer: this surface has
+    // no field for it, so it is withheld as a closed one is — the streamed
+    // half's `ReasoningOut::Withheld` (#587: a reply cut by `max_tokens` was
+    // one text block opening `<think>`).
+    output.content = crate::api::tool_parse::split_unfinished_reasoning(output.content).0;
     let stop_reason = super::convert::map_finish_reason_with_match(
         &output.finish_reason,
         output.matched_stop_sequence.as_deref(),
@@ -237,14 +242,14 @@ pub(super) async fn anthropic_non_stream(
     // The tool DEFINITIONS, not a flag derived from them — the prompt builder
     // needs them to choose between this model's own template and prose.
     // `tools_requested` is derived below so the two cannot disagree.
-    tools: Option<Vec<serde_json::Value>>,
+    tools: crate::api::tool_parse::OfferedTools,
     // The caller's template variables (#391): its `thinking`, settled once
     // in `messages` (`chat_template::vars::from_anthropic`).
     template_vars: Option<crate::types::TemplateVars>,
     keep: crate::types::KeepAsked,
     requested_by: crate::types::RequestedBy,
 ) -> Result<axum::response::Response, ApiError> {
-    let reply_tools = crate::api::tool_parse::RequestTools::from_definitions(tools.as_deref());
+    let reply_tools = tools.reader();
     let inference_req = InferenceRequest::local(
         ModelId(model.clone()),
         messages,
@@ -252,7 +257,7 @@ pub(super) async fn anthropic_non_stream(
         false,
         None,
         None,
-        tools.clone(),
+        tools.definitions.clone(),
         template_vars,
         keep,
         requested_by,
@@ -281,14 +286,14 @@ pub(super) async fn anthropic_stream(
     // The tool DEFINITIONS, not a flag derived from them — the prompt builder
     // needs them to choose between this model's own template and prose.
     // `tools_requested` is derived below so the two cannot disagree.
-    tools: Option<Vec<serde_json::Value>>,
+    tools: crate::api::tool_parse::OfferedTools,
     // The caller's template variables (#391): its `thinking`, settled once
     // in `messages` (`chat_template::vars::from_anthropic`).
     template_vars: Option<crate::types::TemplateVars>,
     keep: crate::types::KeepAsked,
     requested_by: crate::types::RequestedBy,
 ) -> Result<axum::response::Response, ApiError> {
-    let reply_tools = crate::api::tool_parse::RequestTools::from_definitions(tools.as_deref());
+    let reply_tools = tools.reader();
     // The request's own cancel flag: `/v1/messages` has no cancel-by-token
     // wire, but the flag is what a long wait inside the pipeline watches, so a
     // client leaving during the prompt pass stops the work instead of being
@@ -305,7 +310,7 @@ pub(super) async fn anthropic_stream(
         None,
         None,
         Some(cancel.clone()),
-        tools,
+        tools.definitions,
         template_vars,
         // `swarm_route` is a testing knob on the chat-completions surface and is
         // deliberately not part of Anthropic's `/v1/messages` contract.
@@ -556,14 +561,14 @@ pub(super) async fn anthropic_split_non_stream(
     // needs them to decide whether this model's own template renders tools or
     // whether it must be told about them in prose. `tools_requested` is derived
     // below rather than passed beside them, so the two cannot disagree.
-    tools: Option<Vec<serde_json::Value>>,
+    tools: crate::api::tool_parse::OfferedTools,
     // The caller's template variables (#391): its `thinking`, settled once
     // in `messages` (`chat_template::vars::from_anthropic`).
     template_vars: Option<crate::types::TemplateVars>,
     keep: crate::types::KeepAsked,
     requested_by: crate::types::RequestedBy,
 ) -> Result<axum::response::Response, ApiError> {
-    let reply_tools = crate::api::tool_parse::RequestTools::from_definitions(tools.as_deref());
+    let reply_tools = tools.reader();
     let requested_mid = crate::types::ModelId(model.clone());
     let output = crate::api::openai::run_split_generate(
         state,
@@ -571,7 +576,7 @@ pub(super) async fn anthropic_split_non_stream(
         messages,
         params.clone(),
         &request_id,
-        tools.as_deref(),
+        tools.definitions.as_deref(),
         template_vars.as_ref(),
         keep,
         requested_by,
@@ -603,14 +608,14 @@ pub(super) async fn anthropic_split_stream(
     // needs them to decide whether this model's own template renders tools or
     // whether it must be told about them in prose. `tools_requested` is derived
     // below rather than passed beside them, so the two cannot disagree.
-    tools: Option<Vec<serde_json::Value>>,
+    tools: crate::api::tool_parse::OfferedTools,
     // The caller's template variables (#391): its `thinking`, settled once
     // in `messages` (`chat_template::vars::from_anthropic`).
     template_vars: Option<crate::types::TemplateVars>,
     keep: crate::types::KeepAsked,
     requested_by: crate::types::RequestedBy,
 ) -> Result<axum::response::Response, ApiError> {
-    let reply_tools = crate::api::tool_parse::RequestTools::from_definitions(tools.as_deref());
+    let reply_tools = tools.reader();
     let progress_handle = Some((
         state.shared_state.clone(),
         crate::api::request_uuid(&request_id),
@@ -652,7 +657,7 @@ pub(super) async fn anthropic_split_stream(
             params,
             &rid,
             Some(stream_trace.clone()),
-            tools.as_deref(),
+            tools.definitions.as_deref(),
             template_vars.as_ref(),
             keep,
             requested_by,
@@ -1519,14 +1524,15 @@ mod tests {
     /// not a flag, so an integer argument arrives as a number.
     #[test]
     fn a_qwen_xml_call_is_a_tool_use_block_typed_by_its_schema() {
-        let tools = crate::api::tool_parse::RequestTools::from_definitions(Some(&[
-            serde_json::json!({"type": "function", "function": {
+        let tools = crate::api::tool_parse::RequestTools::from_definitions(
+            Some(&[serde_json::json!({"type": "function", "function": {
                 "name": "get_weather",
                 "parameters": {"type": "object", "properties": {
                     "city": {"type": "string"}, "days": {"type": "integer"}
                 }}
-            }}),
-        ]));
+            }})]),
+            None,
+        );
         let mut output = output_with(10, 20);
         output.content = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>".into();
         let body = serde_json::to_value(build_messages_response(
@@ -1960,7 +1966,7 @@ mod route_in_body_tests {
             crate::api::build_sampling_params(0.7, 1.0, 0, Some(8), Vec::new(), 0.0, 0.0, false, 0),
             "msg_test".into(),
             "m".into(),
-            None,
+            Default::default(),
             None,
             crate::types::KeepAsked::Unasked,
             crate::types::RequestedBy::Owner,

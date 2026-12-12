@@ -10637,6 +10637,12 @@ a `feed_forward_length` per layer — 6,144 to layer 14, 12,288 after):
    `n_layer_kv_from_start - (is_swa ? 2 : 1)` and asserts that layer has a cache (gotcha #884).
    HF searches (`kv_shared_layer_index`: the last non-shared layer of the same type), and so
    does **`split::kv_sources`** — the same answer as llama.cpp's on every real file.
+   **A file may leave a shared layer's K and V out** (2026-12-13, FUTURE_WORK #588): the
+   `gemma-4-e4b-it-artemis-q4-0` upload carries no `attn_k`, `attn_k_norm` or `attn_v` on its
+   layers 24-41, as llama.cpp's loader allows (`TENSOR_NOT_REQUIRED`), and failed every request
+   here. `LayerWeights::attention_wk` / `attention_wv` are `Option`, never loaded on a layer whose
+   `kv_source` is set (both loader paths), so a file that does carry them no longer spends memory
+   on 18 layers' unread K and V either.
 2. **Per-layer inputs.** After the feed-forward's residual, every layer adds an embedding of its
    own, gated by an input built from the prompt's TOKENS:
    `pe = cur; cur = gelu(inp_gate·cur) ⊙ input[l]; cur = post_norm(proj·cur); cur = pe + cur`,

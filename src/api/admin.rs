@@ -2034,6 +2034,12 @@ pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value
         // automatic is, so Settings names the figure rather than a guess of it.
         "max_seq_len_override": config.inference.max_seq_len_override.unwrap_or(0),
         "max_seq_len_default": crate::inference::split::DEFAULT_MAX_SEQ_LEN,
+        // How far Settings' "Max Disk" reaches (#591): the disk the models are
+        // on (0: unreadable), and the most this API takes. The slider stopped
+        // at 1 TB whatever the disk.
+        "models_disk_total_mb": crate::model::auto_manage::models_disk(&config.node.data_dir)
+            .map_or(0, |d| d.total_bytes / (1024 * 1024)),
+        "max_disk_mb_ceiling": MAX_DISK_MB,
     });
     if let (Some(all), serde_json::Value::Object(device)) = (
         result.as_object_mut(),

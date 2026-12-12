@@ -38,6 +38,88 @@ const DEFAULT_TOP_P: f32 = super::DEFAULT_TOP_P;
 // Request: Responses → Chat
 // ============================================================================
 
+/// The Responses API's own documented fields, held or refused naming the
+/// field before a model on this machine or in the swarm answers (field report
+/// 2026-12-12, #592/#593: each value below came back 200 and did nothing).
+/// Only the local path translates, so a cloud provider is never held to these
+/// lists. What the chat door settles anyway — `reasoning.effort` (as
+/// `reasoning_effort`), `service_tier`, `modalities`, `tool_choice`,
+/// `parallel_tool_calls`, `max_tool_calls` — is handed across, not repeated.
+///
+/// - `truncation`: `"auto"` or `"disabled"` (`truncation::Truncation`).
+/// - `reasoning.summary` / `generate_summary`: OpenAI's three; the reasoning
+///   comes back as its own item, its text in full (llama.cpp's shape).
+/// - `text.verbosity`: OpenAI's three.
+/// - `include`: OpenAI's values; `message.output_text.logprobs` is refused
+///   here, as `logprobs` is on the chat door, and so is `top_logprobs`
+///   (0-20) — no model here returns them.
+fn responses_fields_held_here(req: &ResponsesRequest) -> Result<(), SwarmError> {
+    use SwarmError::Validation;
+    super::truncation::Truncation::settle(req.truncation.as_deref())?;
+    let one_of = |field: &str, value: Option<&String>, allowed: &[&str]| match value {
+        Some(v) if !allowed.contains(&v.as_str()) => Err(Validation(format!(
+            "{field} must be one of {}, got {v:?}",
+            allowed.join(", ")
+        ))),
+        _ => Ok(()),
+    };
+    if let Some(reasoning) = req.reasoning.as_ref() {
+        const SUMMARIES: &[&str] = &["auto", "concise", "detailed"];
+        one_of("reasoning.summary", reasoning.summary.as_ref(), SUMMARIES)?;
+        one_of(
+            "reasoning.generate_summary",
+            reasoning.generate_summary.as_ref(),
+            SUMMARIES,
+        )?;
+    }
+    if let Some(text) = req.text.as_ref() {
+        one_of(
+            "text.verbosity",
+            text.verbosity.as_ref(),
+            &["low", "medium", "high"],
+        )?;
+    }
+    const INCLUDES: &[&str] = &[
+        "web_search_call.action.sources",
+        "code_interpreter_call.outputs",
+        "computer_call_output.output.image_url",
+        "file_search_call.results",
+        "message.input_image.image_url",
+        "message.output_text.logprobs",
+        "reasoning.encrypted_content",
+    ];
+    for asked in req.include.iter().flatten() {
+        if !INCLUDES.contains(&asked.as_str()) {
+            return Err(Validation(format!(
+                "include must list values among {}, got {asked:?}",
+                INCLUDES.join(", ")
+            )));
+        }
+        if asked == "message.output_text.logprobs" {
+            return Err(Validation(
+                "include message.output_text.logprobs: logprobs are not available from a \
+                 model running on this machine — only cloud providers return them"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(top) = req.extras.get("top_logprobs").filter(|v| !v.is_null()) {
+        if !top.as_u64().is_some_and(|n| n <= 20) {
+            return Err(Validation(format!(
+                "top_logprobs must be a whole number from 0 to 20, got {top}"
+            )));
+        }
+        if top.as_u64() != Some(0) {
+            return Err(Validation(
+                "top_logprobs: logprobs are not available from a model running on this \
+                 machine — only cloud providers return them"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Convert a Responses API request into a Chat Completions request the
 /// existing `chat_completions` handler can consume.
 ///
@@ -50,6 +132,7 @@ pub fn request_to_chat(
     req: &ResponsesRequest,
     prior: Option<&ResponsesRecord>,
 ) -> Result<ChatCompletionRequest, SwarmError> {
+    responses_fields_held_here(req)?;
     let mut messages = Vec::new();
 
     // `instructions` becomes a leading system message.
@@ -125,6 +208,25 @@ pub fn request_to_chat(
         if let Some(v) = req.extras.get(knob) {
             extras.entry(knob.to_string()).or_insert_with(|| v.clone());
         }
+    }
+    // How many calls the reply may make (#595): handed across under the chat
+    // door's names, which bound the reply's reader. `parallel_tool_calls`
+    // only with tools — the chat door refuses it without, and a Responses
+    // client may send its default either way.
+    if tools.is_some() {
+        if let Some(parallel) = req.parallel_tool_calls {
+            extras.insert("parallel_tool_calls".into(), serde_json::json!(parallel));
+        }
+    }
+    if let Some(most) = req.extras.get("max_tool_calls") {
+        extras.insert("max_tool_calls".into(), most.clone());
+    }
+    // `modalities` reaches the door that refuses audio here (#593).
+    if let Some(modalities) = req.modalities.as_ref() {
+        extras.insert("modalities".into(), serde_json::json!(modalities));
+    }
+    if let Some(tier) = req.service_tier.as_ref() {
+        extras.insert("service_tier".into(), serde_json::json!(tier));
     }
 
     Ok(ChatCompletionRequest {
@@ -619,6 +721,24 @@ pub(super) fn reply_extras_from_chat(
     extras
 }
 
+/// A reasoning model's scratchpad as a Responses output item (#593), in the
+/// shape llama.cpp's server gives it: `summary` empty — no summary is written
+/// here — and the text itself in `content` as `reasoning_text`.
+pub(super) fn reasoning_item(id: String, text: &str) -> ReasoningItem {
+    let mut extras = HashMap::new();
+    extras.insert(
+        "content".to_string(),
+        serde_json::json!([{ "type": "reasoning_text", "text": text }]),
+    );
+    ReasoningItem {
+        id: Some(id),
+        summary: Some(Vec::new()),
+        encrypted_content: None,
+        status: Some("completed".into()),
+        extras,
+    }
+}
+
 pub fn chat_response_to_responses(
     chat: &serde_json::Value,
     original: &ResponsesRequest,
@@ -685,6 +805,17 @@ pub fn chat_response_to_responses(
         .unwrap_or_default();
 
     let mut output: Vec<OutputItem> = Vec::new();
+
+    // The scratchpad first, as its own item (#593).
+    if let Some(thought) = message
+        .get("reasoning_content")
+        .and_then(|r| r.as_str())
+        .filter(|r| !r.is_empty())
+    {
+        output.push(OutputItem::Typed(TypedOutputItem::Reasoning(
+            reasoning_item(format!("rs_{}", uuid::Uuid::new_v4().simple()), thought),
+        )));
+    }
 
     // Emit a message item only when there's actual text content. Empty
     // assistant content during a tool_calls finish should NOT show up as

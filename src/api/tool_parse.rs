@@ -155,26 +155,219 @@ fn describe_arguments(schema: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether `tool_choice` forbids the model from calling a tool at all.
+/// What a request's `tool_choice` lets its reply call, settled ONCE at the
+/// door (#595) from any of the three spellings this server takes: OpenAI's chat
+/// (`"auto"`, `"none"`, `"required"`, `{"type": "function", "function":
+/// {"name"}}`, `{"type": "allowed_tools", "allowed_tools": {"mode", "tools"}}`),
+/// the Responses API's (the same, with the name and the list at the top level)
+/// and Anthropic's (`{"type": "auto" | "any" | "none" | "tool", "name"}`).
 ///
-/// A cloud provider enforces this itself. A local model only knows about its
-/// tools because [`format_tool_prompt`] puts them in the prompt, so honouring
-/// "none" means not describing them in the first place — otherwise the model
-/// is told "here are your tools" and told nothing about being forbidden, and
-/// calls one. Measured on llama-3.2-3b: `tool_choice: "none"` produced a tool
-/// call every time, because neither API layer read the field.
-///
-/// Accepts both spellings, since both layers store the raw JSON: OpenAI sends
-/// the string `"none"`, Anthropic an object `{"type": "none"}`.
-///
-/// Anything else — `"auto"`, `"required"`, a named function, or absent — leaves
-/// the tools described. "required" is not enforced here: a local model cannot be
-/// compelled, and refusing the request would be worse than letting it answer.
-pub fn tool_choice_forbids_tools(tool_choice: &Option<serde_json::Value>) -> bool {
-    match tool_choice {
-        Some(Value::String(s)) => s == "none",
-        Some(Value::Object(o)) => o.get("type").and_then(|t| t.as_str()) == Some("none"),
-        _ => false,
+/// A local model knows its tools only because the prompt describes them, so
+/// the choice is held by what the prompt describes ([`Self::offers`]): `None`
+/// describes nothing, a named function or an allowed list only those. A forced
+/// call (`Required`, or a list with `required`) is asked of the model, not
+/// compelled — no draw here is held to a call's grammar. Prior art: llama.cpp's
+/// `common_chat_tool_choice_parse_oaicompat` (`common/chat.cpp`, 0bc838c7) — a
+/// named function is "required" with only that tool allowed,
+/// `common_chat_foreach_tool` renders only the allowed ones, and an unknown
+/// name or value is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    /// No tool may be called: none is described.
+    None,
+    /// A call must be made, to any tool offered.
+    Required,
+    /// Only these tools are described; `required` says a call must be made.
+    Only { names: Vec<String>, required: bool },
+}
+
+impl ToolChoice {
+    /// `tool_choice` read against the names of the tools the request offers —
+    /// `Err` naming the field for a value of no known spelling, a name no
+    /// offered tool carries, or a call asked for with no tools to call (OpenAI
+    /// and llama.cpp refuse each). `"auto"` and `"none"` without tools are held
+    /// trivially and pass.
+    pub fn settle(tool_choice: Option<&Value>, offered: &[&str]) -> Result<Self, String> {
+        let Some(value) = tool_choice else {
+            return Ok(Self::Auto);
+        };
+        let named = |name: Option<&str>| -> Result<String, String> {
+            match name {
+                Some(n) if !n.is_empty() => Ok(n.to_string()),
+                _ => Err("tool_choice names a function without its name".to_string()),
+            }
+        };
+        fn name_in(entry: &Value) -> Option<&str> {
+            entry
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| entry.get("name"))
+                .and_then(Value::as_str)
+        }
+        let choice = match value {
+            Value::Null => Self::Auto,
+            Value::String(s) => match s.as_str() {
+                "auto" => Self::Auto,
+                "none" => Self::None,
+                "required" => Self::Required,
+                other => {
+                    return Err(format!(
+                        "tool_choice must be \"auto\", \"none\", \"required\" or an object \
+                         naming a function, got {other:?}"
+                    ))
+                }
+            },
+            Value::Object(o) => match o.get("type").and_then(Value::as_str) {
+                Some("auto") => Self::Auto,
+                Some("none") => Self::None,
+                Some("any") => Self::Required,
+                Some("tool") | Some("function") => Self::Only {
+                    names: vec![named(name_in(value))?],
+                    required: true,
+                },
+                Some("allowed_tools") => {
+                    // The chat shape nests the list; the Responses one does not.
+                    let list = o.get("allowed_tools").unwrap_or(value);
+                    let required = match list.get("mode").and_then(Value::as_str) {
+                        Some("auto") => false,
+                        Some("required") => true,
+                        _ => {
+                            return Err("tool_choice allowed_tools needs a mode of \"auto\" \
+                                        or \"required\""
+                                .to_string())
+                        }
+                    };
+                    let Some(tools) = list.get("tools").and_then(Value::as_array) else {
+                        return Err("tool_choice allowed_tools needs a tools array".to_string());
+                    };
+                    let names = tools
+                        .iter()
+                        .map(|t| named(name_in(t)))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    match (names.is_empty(), required) {
+                        (true, true) => {
+                            return Err("tool_choice allowed_tools with mode \"required\" \
+                                        must allow at least one tool"
+                                .to_string())
+                        }
+                        (true, false) => Self::None,
+                        (false, _) => Self::Only { names, required },
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "tool_choice type must be auto, none, required, function or \
+                         allowed_tools (Anthropic's: auto, any, none or tool), got {:?}",
+                        other.unwrap_or("nothing")
+                    ))
+                }
+            },
+            _ => return Err("tool_choice must be a string or an object".to_string()),
+        };
+        if matches!(choice, Self::Required | Self::Only { .. }) && offered.is_empty() {
+            return Err(
+                "tool_choice asks for a tool call, but the request offers no tools".to_string(),
+            );
+        }
+        if let Self::Only { names, .. } = &choice {
+            if let Some(unknown) = names.iter().find(|n| !offered.contains(&n.as_str())) {
+                return Err(format!(
+                    "tool_choice names {unknown:?}, which is not among the tools offered"
+                ));
+            }
+        }
+        Ok(choice)
+    }
+
+    /// Whether the prompt describes the tool `name` — the one way a local
+    /// model is held to the choice.
+    pub fn offers(&self, name: &str) -> bool {
+        match self {
+            Self::Auto | Self::Required => true,
+            Self::None => false,
+            Self::Only { names, .. } => names.iter().any(|n| n == name),
+        }
+    }
+
+    /// `definitions` (OpenAI's shape, or a bare `{"name", …}`) cut to what the
+    /// prompt describes — `None` where that is nothing. The ONE filter every
+    /// surface's tool list goes through before the prompt is built.
+    pub fn described(&self, definitions: Vec<Value>) -> Option<Vec<Value>> {
+        let kept: Vec<Value> = definitions
+            .into_iter()
+            .filter(|t| {
+                let name = t
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .or_else(|| t.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.offers(name)
+            })
+            .collect();
+        (!kept.is_empty()).then_some(kept)
+    }
+}
+
+/// How many calls one reply may make: `Some(1)` where the caller turned off
+/// parallel calls — OpenAI's `parallel_tool_calls: false`, Anthropic's
+/// `tool_choice.disable_parallel_tool_use: true` — at most the Responses API's
+/// `max_tool_calls`, `None` otherwise; `Err` for a value of the wrong kind. A
+/// reply's calls past the bound are dropped where every reply's calls are read
+/// ([`parse_tool_calls`]), as llama.cpp's parser reads one call when
+/// `parallel_tool_calls` is false.
+pub fn calls_allowed(
+    parallel_tool_calls: Option<&Value>,
+    tool_choice: Option<&Value>,
+    max_tool_calls: Option<&Value>,
+) -> Result<Option<usize>, String> {
+    let most = match max_tool_calls {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+            _ => {
+                return Err(format!(
+                    "max_tool_calls must be a whole number of 1 or more, got {v}"
+                ))
+            }
+        },
+    };
+    let one_at_a_time = match parallel_tool_calls {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(parallel)) => !parallel,
+        Some(_) => return Err("parallel_tool_calls must be true or false".to_string()),
+    };
+    let disabled_in_choice = match tool_choice.and_then(|c| c.get("disable_parallel_tool_use")) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err("tool_choice.disable_parallel_tool_use must be true or false".to_string())
+        }
+    };
+    let one = (one_at_a_time || disabled_in_choice).then_some(1);
+    Ok(match (one, most) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
+/// The tools a reply is offered, as a reply path takes them: the definitions
+/// the prompt describes (already cut to the settled `tool_choice`) and the most
+/// calls the reply may make. One value, so a path that builds the prompt from
+/// the definitions cannot read the reply past the caller's
+/// `parallel_tool_calls: false` (#595).
+#[derive(Clone, Debug, Default)]
+pub struct OfferedTools {
+    pub definitions: Option<Vec<Value>>,
+    pub most_calls: Option<usize>,
+}
+
+impl OfferedTools {
+    /// How the reply is read: [`RequestTools::from_definitions`] over both.
+    pub fn reader(&self) -> RequestTools {
+        RequestTools::from_definitions(self.definitions.as_deref(), self.most_calls)
     }
 }
 
@@ -193,6 +386,8 @@ pub struct RequestTools {
     requested: bool,
     /// Each tool's `parameters` schema, by name.
     schemas: std::collections::HashMap<String, Value>,
+    /// The most calls one reply may make ([`calls_allowed`]); `None` = any.
+    most_calls: Option<usize>,
 }
 
 impl RequestTools {
@@ -200,8 +395,10 @@ impl RequestTools {
     /// `{"type": "function", "function": {"name", "parameters"}}`, which the
     /// Anthropic surface translates its tools to first; a bare
     /// `{"name", "parameters"}` is read too. `None` or an empty list: a reply
-    /// no one asked to call anything, read as text.
-    pub fn from_definitions(tools: Option<&[Value]>) -> Self {
+    /// no one asked to call anything, read as text. `most_calls` is
+    /// [`calls_allowed`]'s answer for the request — REQUIRED, so no surface can
+    /// read a reply past a caller's `parallel_tool_calls: false` (#595).
+    pub fn from_definitions(tools: Option<&[Value]>, most_calls: Option<usize>) -> Self {
         let tools = tools.unwrap_or_default();
         let schemas = tools
             .iter()
@@ -215,6 +412,7 @@ impl RequestTools {
         Self {
             requested: !tools.is_empty(),
             schemas,
+            most_calls,
         }
     }
 
@@ -240,6 +438,7 @@ impl RequestTools {
         Self {
             requested,
             schemas: Default::default(),
+            most_calls: None,
         }
     }
 }
@@ -327,6 +526,13 @@ pub fn parse_tool_calls(text: &str, tools: &RequestTools) -> Option<Vec<ParsedTo
         .or_else(|| try_invented_wrapper(trimmed))
         .or_else(|| try_template_doubled_braces(trimmed))
         .filter(|calls| !calls.is_empty())
+        .map(|mut calls| {
+            // A caller that turned parallel calls off gets the first (#595).
+            if let Some(most) = tools.most_calls {
+                calls.truncate(most);
+            }
+            calls
+        })
         .map(assign_unique_ids)
 }
 
@@ -624,11 +830,13 @@ pub enum ReasoningOut {
     /// against 50 with `/no_think`). An unfinished block is reasoning to the
     /// end — it is never released as the answer.
     Separate,
-    /// Not shown while it streams: the surface has no field it may use.
-    /// Anthropic's `thinking` blocks exist only for a request that enabled
-    /// thinking, and carry a signature this server cannot produce. An
-    /// unfinished block is released as text at the end, exactly as the
-    /// non-streamed finaliser leaves it.
+    /// Not shown at all: the surface has no field it may use. Anthropic's
+    /// `thinking` blocks exist only for a request that enabled thinking, and
+    /// carry a signature this server cannot produce (#141 (b)). An unfinished
+    /// block is withheld too — never released as the answer: released as text
+    /// at the end, a reply cut by `max_tokens` inside its scratchpad arrived as
+    /// one text block opening `<think>` (#587). The non-streamed half is
+    /// [`split_unfinished_reasoning`], as on the surface with a field.
     Withheld,
 }
 
@@ -1135,10 +1343,10 @@ impl StreamingToolText {
         // character) — on either surface: the finaliser drops a closed block,
         // and this released it whole as the answer where the surface has no
         // field for it.
-        let closed = self.reasoning_to.is_some();
-        if self.reasoning == Reasoning::Inside
-            && (closed || self.reasoning_out == ReasoningOut::Separate)
-        {
+        //
+        // Nor, where the surface has NO field, does one the reply ended inside:
+        // it is withheld, as the closed one is (#587).
+        if self.reasoning == Reasoning::Inside {
             self.emitted = self.text.len();
             return None;
         }
@@ -3325,39 +3533,149 @@ mod array_wrapped_calls {
 
 #[cfg(test)]
 mod tool_choice_tests {
-    use super::tool_choice_forbids_tools;
+    use super::{calls_allowed, parse_tool_calls, RequestTools, ToolChoice};
     use serde_json::json;
+
+    const OFFERED: &[&str] = &["get_weather", "calculator"];
+
+    fn settle(v: serde_json::Value) -> Result<ToolChoice, String> {
+        ToolChoice::settle(Some(&v), OFFERED)
+    }
 
     /// A local model only learns about its tools from the prompt, so "none"
     /// has to mean "do not describe them" — there is nowhere else to enforce
-    /// it. Neither API layer read the field, and measured on llama-3.2-3b,
-    /// `tool_choice: "none"` produced a tool call every time.
+    /// it. Measured on llama-3.2-3b before the field was read: `tool_choice:
+    /// "none"` produced a tool call every time.
     #[test]
-    fn none_forbids_tools_in_both_spellings() {
-        assert!(tool_choice_forbids_tools(&Some(json!("none"))));
-        assert!(tool_choice_forbids_tools(&Some(json!({"type": "none"}))));
+    fn none_describes_no_tool_in_either_spelling() {
+        for v in [json!("none"), json!({"type": "none"})] {
+            let choice = settle(v).unwrap();
+            assert_eq!(choice, ToolChoice::None);
+            assert!(!choice.offers("get_weather"));
+        }
+        assert_eq!(
+            ToolChoice::None.described(vec![
+                json!({"type": "function", "function": {"name": "get_weather"}})
+            ]),
+            None
+        );
     }
 
-    /// Everything else leaves the tools described. "required" in particular is
-    /// NOT treated as forbidding them — an easy thing to invert by accident.
+    /// A named function — in chat's, the Responses API's and Anthropic's
+    /// spellings — describes ONLY that tool, so the model cannot call the other
+    /// (field report 2026-12-12, #595: `calculator` forced, `get_weather`
+    /// called on three families).
     #[test]
-    fn every_other_choice_leaves_tools_available() {
-        for tc in [
+    fn a_named_function_is_the_only_tool_described_in_every_spelling() {
+        for v in [
+            json!({"type": "function", "function": {"name": "calculator"}}),
+            json!({"type": "function", "name": "calculator"}),
+            json!({"type": "tool", "name": "calculator"}),
+            json!({"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "calculator"}}]}}),
+            json!({"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "calculator"}]}),
+        ] {
+            let choice = settle(v.clone()).unwrap();
+            assert!(choice.offers("calculator"), "{v}");
+            assert!(!choice.offers("get_weather"), "{v}");
+            let kept = choice
+                .described(vec![
+                    json!({"type": "function", "function": {"name": "get_weather"}}),
+                    json!({"type": "function", "function": {"name": "calculator"}}),
+                ])
+                .unwrap();
+            assert_eq!(kept.len(), 1, "{v}");
+            assert_eq!(kept[0]["function"]["name"], "calculator", "{v}");
+        }
+    }
+
+    /// Everything that leaves every tool described: "auto", "required",
+    /// Anthropic's "any", and an absent choice.
+    #[test]
+    fn auto_and_required_describe_every_tool() {
+        for v in [
             json!("auto"),
             json!("required"),
             json!({"type": "auto"}),
             json!({"type": "any"}),
-            json!({"type": "tool", "name": "get_weather"}),
-            json!({"type": "function", "function": {"name": "get_weather"}}),
-            json!("nonsense"),
-            json!(42),
         ] {
+            let choice = settle(v.clone()).unwrap();
             assert!(
-                !tool_choice_forbids_tools(&Some(tc.clone())),
-                "{tc} must not disable tools"
+                choice.offers("get_weather") && choice.offers("calculator"),
+                "{v}"
             );
         }
-        assert!(!tool_choice_forbids_tools(&None));
+        assert_eq!(ToolChoice::settle(None, OFFERED).unwrap(), ToolChoice::Auto);
+    }
+
+    /// Applied or refused by name, never accepted and dropped: an unknown
+    /// string, an unknown type, a name no tool carries, a call asked for with
+    /// no tools, a malformed allowed list.
+    #[test]
+    fn a_choice_that_cannot_be_held_is_refused_naming_the_field() {
+        for v in [
+            json!("sometimes"),
+            json!(42),
+            json!({"type": "banana"}),
+            json!({"type": "function", "function": {"name": "does_not_exist"}}),
+            json!({"type": "function"}),
+            json!({"type": "allowed_tools", "allowed_tools": {"mode": "sometimes", "tools": []}}),
+            json!({"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": []}}),
+        ] {
+            let err = settle(v.clone()).expect_err(&v.to_string());
+            assert!(err.contains("tool_choice"), "{v}: {err}");
+        }
+        for v in [
+            json!("required"),
+            json!({"type": "any"}),
+            json!({"type": "tool", "name": "x"}),
+        ] {
+            let err = ToolChoice::settle(Some(&v), &[]).expect_err(&v.to_string());
+            assert!(err.contains("offers no tools"), "{v}: {err}");
+        }
+        // Held trivially without tools.
+        for v in [json!("auto"), json!("none")] {
+            assert!(ToolChoice::settle(Some(&v), &[]).is_ok(), "{v}");
+        }
+    }
+
+    /// `parallel_tool_calls: false` (or Anthropic's `disable_parallel_tool_use`)
+    /// leaves a reply ONE call, its first — red with the cap in
+    /// `parse_tool_calls` removed (field report: two parallel calls either way).
+    #[test]
+    fn parallel_calls_off_leaves_the_first_call() {
+        let reply = r#"<tool_call>
+{"name": "get_weather", "arguments": {"city": "Trento"}}
+</tool_call>
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Rome"}}
+</tool_call>"#;
+        let tools = [json!({"type": "function", "function": {"name": "get_weather"}})];
+        let any = RequestTools::from_definitions(Some(&tools), None);
+        assert_eq!(parse_tool_calls(reply, &any).unwrap().len(), 2);
+        let one = calls_allowed(Some(&json!(false)), None, None).unwrap();
+        assert_eq!(one, Some(1));
+        let calls =
+            parse_tool_calls(reply, &RequestTools::from_definitions(Some(&tools), one)).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].arguments.contains("Trento"));
+        assert_eq!(
+            calls_allowed(
+                None,
+                Some(&json!({"type": "auto", "disable_parallel_tool_use": true})),
+                None
+            )
+            .unwrap(),
+            Some(1)
+        );
+        assert_eq!(calls_allowed(Some(&json!(true)), None, None).unwrap(), None);
+        assert!(calls_allowed(Some(&json!("no")), None, None).is_err());
+        assert_eq!(calls_allowed(None, None, Some(&json!(3))).unwrap(), Some(3));
+        assert_eq!(
+            calls_allowed(Some(&json!(false)), None, Some(&json!(3))).unwrap(),
+            Some(1)
+        );
+        assert!(calls_allowed(None, None, Some(&json!(-1))).is_err());
+        assert!(calls_allowed(None, None, Some(&json!(0))).is_err());
     }
 }
 
@@ -3695,6 +4013,12 @@ mod streaming_reasoning_tests {
             )
             .reasoning;
 
+            // Both surfaces' non-streamed content is the finaliser's text less a
+            // scratchpad the reply ended inside (`split_unfinished_reasoning`:
+            // `build_chat_completion_response`, and Anthropic's
+            // `messages_response_body` since #587).
+            let (content, unfinished) = split_unfinished_reasoning(whole.clone());
+
             // BOTH ways round. A reply's content must not depend on whether the
             // caller asked to stream it, and it must not depend on whether the
             // caller happened to pass `tools` either — the second half is
@@ -3702,18 +4026,15 @@ mod streaming_reasoning_tests {
             for detect_tools in [true, false] {
                 assert_eq!(
                     streamed_reply_opened(chunks, detect_tools, ReasoningOut::Withheld, opened).0,
-                    whole,
+                    content,
                     "streamed (detect_tools={detect_tools}) and non-streamed \
                      disagree on {chunks:?}, prompt {opened:?}"
                 );
             }
 
-            // And the surface with a reasoning field: its non-streamed half is
-            // the finaliser's scratchpad plus `split_unfinished_reasoning`,
-            // which is what `build_chat_completion_response` applies. Content
-            // must agree, and so must the scratchpad, closed or not — the
-            // closed one was dropped from every non-streamed reply (#141).
-            let (content, unfinished) = split_unfinished_reasoning(whole.clone());
+            // And the surface with a reasoning field: the scratchpad must agree
+            // too, closed or not — the closed one was dropped from every
+            // non-streamed reply (#141).
             let scratchpad = scratchpads_in_order(closed, unfinished).unwrap_or_default();
             for detect_tools in [true, false] {
                 let (streamed, reasoning) =
@@ -4253,17 +4574,28 @@ mod streaming_reasoning_tests {
         assert_eq!(out, "<p>hi</p>");
     }
 
-    /// A reply cut off mid-reasoning must still reach the caller rather than
-    /// vanishing. Streaming cannot tell "not finished yet" from "ended here",
-    /// so `pending_all` is the escape hatch the encoders already call.
+    /// A reply cut off mid-reasoning is a scratchpad, not a reply (#587): the
+    /// end of the stream does not release it as text, as the non-streamed reply
+    /// does not (`split_unfinished_reasoning`). Where the surface carries a
+    /// scratchpad (`Separate`), it already went out as reasoning, so nothing is
+    /// lost.
     #[test]
-    fn an_unterminated_block_is_still_released_at_the_end() {
+    fn an_unterminated_block_is_withheld_at_the_end_like_a_closed_one() {
         let (out, mut b) = stream(&["<think>", "still going when the budget ran out"]);
         assert_eq!(out, "", "nothing streamed while it looked like reasoning");
+        assert_eq!(b.pending_all(), None, "nor at the end, as the reply");
+
+        let (out, reasoning, mut b) = stream_in(
+            &["<think>", "still going when the budget ran out"],
+            true,
+            ReasoningOut::Separate,
+        );
+        assert_eq!(out, "");
+        assert_eq!(b.pending_all(), None);
         assert_eq!(
-            b.pending_all().as_deref(),
-            Some("<think>still going when the budget ran out"),
-            "but the reply is not lost"
+            reasoning.concat(),
+            "still going when the budget ran out",
+            "the scratchpad went out as reasoning"
         );
     }
 
@@ -4394,24 +4726,27 @@ mod qwen_xml_tests {
 
     /// A weather tool with a string, an integer, a boolean and an object.
     fn weather_tools() -> RequestTools {
-        RequestTools::from_definitions(Some(&[json!({
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string"},
-                        "days": {"type": "integer"},
-                        "metric": {"type": "boolean"},
-                        "where": {"type": "object"},
-                        "note": {"type": ["string", "null"]},
-                        "code": {"type": "string"}
-                    },
-                    "required": ["city"]
+        RequestTools::from_definitions(
+            Some(&[json!({
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"},
+                            "metric": {"type": "boolean"},
+                            "where": {"type": "object"},
+                            "note": {"type": ["string", "null"]},
+                            "code": {"type": "string"}
+                        },
+                        "required": ["city"]
+                    }
                 }
-            }
-        })]))
+            })]),
+            None,
+        )
     }
 
     fn arguments(call: &ParsedToolCall) -> Value {
@@ -4611,20 +4946,23 @@ mod qwen_xml_tests {
     /// an empty list, asks for no call.
     #[test]
     fn the_definitions_say_whether_a_reply_is_searched() {
-        let bare = RequestTools::from_definitions(Some(&[json!({
-            "name": "f", "parameters": {"properties": {"n": {"type": "integer"}}}
-        })]));
+        let bare = RequestTools::from_definitions(
+            Some(&[json!({
+                "name": "f", "parameters": {"properties": {"n": {"type": "integer"}}}
+            })]),
+            None,
+        );
         assert!(bare.requested());
         assert_eq!(
             bare.argument_schema("f", "n"),
             Some(&json!({"type": "integer"}))
         );
-        assert!(!RequestTools::from_definitions(None).requested());
-        assert!(!RequestTools::from_definitions(Some(&[])).requested());
+        assert!(!RequestTools::from_definitions(None, None).requested());
+        assert!(!RequestTools::from_definitions(Some(&[]), None).requested());
         let reply =
             "<tool_call>\n<function=f>\n<parameter=n>\n1\n</parameter>\n</function>\n</tool_call>";
         let mut buf = StreamingToolText::new(
-            RequestTools::from_definitions(None),
+            RequestTools::from_definitions(None, None),
             ReasoningOut::Separate,
             crate::inference::PromptOpenedSlot::default(),
             &[],

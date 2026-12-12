@@ -118,8 +118,8 @@ fn make_test_split_model_impl(
         let norm_w = Tensor::ones((hidden_dim,), DType::F32, &device).unwrap();
         layers.push(LayerVariant::Dense(LayerWeights {
             attention_wq: make_qmatmul(hidden_dim, hidden_dim, &device),
-            attention_wk: make_qmatmul(hidden_dim, hidden_dim, &device),
-            attention_wv: make_qmatmul(hidden_dim, hidden_dim, &device),
+            attention_wk: Some(make_qmatmul(hidden_dim, hidden_dim, &device)),
+            attention_wv: Some(make_qmatmul(hidden_dim, hidden_dim, &device)),
             attention_wo: make_qmatmul(hidden_dim, hidden_dim, &device),
             attention_bq: None,
             attention_bk: None,
@@ -236,8 +236,8 @@ pub(super) fn make_gqa_test_model(
         let norm_w = Tensor::ones((hidden_dim,), DType::F32, &device).unwrap();
         layers.push(LayerVariant::Dense(LayerWeights {
             attention_wq: make_qmatmul(hidden_dim, hidden_dim, &device),
-            attention_wk: make_qmatmul(hidden_dim, kv_dim, &device),
-            attention_wv: make_qmatmul(hidden_dim, kv_dim, &device),
+            attention_wk: Some(make_qmatmul(hidden_dim, kv_dim, &device)),
+            attention_wv: Some(make_qmatmul(hidden_dim, kv_dim, &device)),
             attention_wo: make_qmatmul(hidden_dim, hidden_dim, &device),
             attention_bq: None,
             attention_bk: None,
@@ -366,8 +366,8 @@ pub(super) fn make_deepseek_test_model(hidden_dim: usize) -> SplitModel {
         precompute_freqs_cis(head_dim, 10000.0, max_seq_len, &device).unwrap();
     let dense_layer = LayerVariant::Dense(LayerWeights {
         attention_wq: make_qmatmul(hidden_dim, hidden_dim, &device),
-        attention_wk: make_qmatmul(hidden_dim, hidden_dim, &device),
-        attention_wv: make_qmatmul(hidden_dim, hidden_dim, &device),
+        attention_wk: Some(make_qmatmul(hidden_dim, hidden_dim, &device)),
+        attention_wv: Some(make_qmatmul(hidden_dim, hidden_dim, &device)),
         attention_wo: make_qmatmul(hidden_dim, hidden_dim, &device),
         attention_bq: None,
         attention_bk: None,
