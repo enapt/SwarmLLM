@@ -54,32 +54,73 @@ impl SamplingContext {
     }
 }
 
-fn penalties_active(frequency_penalty: f32, presence_penalty: f32) -> bool {
-    frequency_penalty != 0.0 || presence_penalty != 0.0
+/// Does a draw's score depend on the reply's own tokens — a frequency,
+/// presence or repetition penalty away from its neutral value?
+///
+/// The one answer for every reader that must know whether a row can be drawn
+/// without the path's tokens: the card's greedy walk, a tree that flows, a
+/// coupled draw read off the card's top `k`.
+pub(crate) fn penalties_active(params: &SamplingParams) -> bool {
+    params.frequency_penalty != 0.0
+        || params.presence_penalty != 0.0
+        || params.repetition_penalty != 1.0
 }
 
 /// Does sampling for these parameters read the reply's token history at all?
 ///
-/// The history exists for ONE consumer, the repetition penalties, and they
-/// return before reading it when both are zero — the default. So this is the
-/// single answer to "must the tokens generated so far travel with a forward",
-/// asked by every path that ships them: the local worker path, the
-/// distributed send and its failover (`pipeline::distributed`). Shipping them
-/// anyway cost 4 bytes a token on the wire plus ~7 as a JSON array into the
-/// peer's worker, on EVERY step — 8 KB per forward by token 2000, more than
-/// the hidden state it rides with.
+/// Two consumers: the penalties ([`penalties_active`]), which count it, and a
+/// caller's `seed`, whose uncoupled draw is keyed by the token's place in the
+/// reply — the history's length ([`seeded_noise`]). Both are off by default.
+/// So this is the single answer to "must the tokens generated so far travel
+/// with a forward", asked by every path that ships them: the local worker
+/// path, the distributed send and its failover (`pipeline::distributed`).
+/// Shipping them anyway cost 4 bytes a token on the wire plus ~7 as a JSON
+/// array into the peer's worker, on EVERY step — 8 KB per forward by token
+/// 2000, more than the hidden state it rides with.
 pub(crate) fn sampler_reads_history(params: &SamplingParams) -> bool {
-    penalties_active(params.frequency_penalty, params.presence_penalty)
+    penalties_active(params) || params.seed.is_some()
 }
 
-/// Apply OpenAI-style frequency + presence penalties in-place.
+/// Separates a caller's `seed` from the shared noise a coordinator chooses for
+/// speculation (`coupling_seed_for`), so the two streams never coincide.
+const CALLER_SEED_DOMAIN: u64 = 0x5345_4544_4341_4C4C; // "SEEDCALL"
+
+/// The noise an UNCOUPLED draw of a seeded request takes — `None` without a
+/// `seed`. Keyed by the token's place in the reply (`generated_ids.len()`),
+/// never by how many draws came before it: a check that draws a row for each
+/// guess, a plain decode step and a worker's n-gram round all reach the same
+/// token at the same place, so a seeded reply is the same with or without
+/// speculation (Philox is counter-based, `inference::coupled_noise`).
+fn seeded_noise(params: &SamplingParams) -> Option<CoupledNoise> {
+    params
+        .seed
+        .map(|seed| CoupledNoise::new(seed ^ CALLER_SEED_DOMAIN))
+}
+
+/// The seed of a request's SHARED noise for speculation across machines
+/// (`inference::coupled_noise`): drawn at random, unless the caller named a
+/// `seed`, whose reply must then be the same each time it is asked. Every
+/// coordinator that sets `LayerForward::coupling_seed` or builds a
+/// `CoupledNoise` for a reply takes it from here.
+pub(crate) fn coupling_seed_for(params: &SamplingParams) -> u64 {
+    match params.seed {
+        Some(seed) => seed.rotate_left(17) ^ 0x434F_5550_4C45_4421, // "COUPLED!"
+        None => rand::random::<u64>(),
+    }
+}
+
+/// Apply the repetition penalties in-place: CTRL's multiplicative
+/// `repetition_penalty`, then OpenAI's frequency and presence penalties.
 ///
-/// Formula (per OpenAI API spec): for each vocab token j,
+/// For each vocab token j seen `count_j` times in `generated_ids` (the
+/// completion-so-far, NOT including prompt tokens):
+///   `logits[j] = logits[j] / r` where positive, `logits[j] * r` where not
+///   (llama.cpp's `llama_sampler_penalties_apply`: dividing a negative score
+///   would make a repeated token MORE likely), then
 ///   `logits[j] -= count_j * frequency_penalty + I[count_j > 0] * presence_penalty`
-/// where count_j is the number of occurrences of token j in `generated_ids`
-/// (the completion-so-far, NOT including prompt tokens). Both penalties
-/// expected in the documented [-2.0, 2.0] range; we don't clamp here so
-/// callers that pass out-of-range values get the documented behavior.
+/// (per OpenAI API spec). Both additive penalties expected in the documented
+/// [-2.0, 2.0] range; we don't clamp here so callers that pass out-of-range
+/// values get the documented behavior.
 ///
 /// Penalty application MUST happen BEFORE temperature scaling so the
 /// post-temperature distribution is meaningful (penalties scaled by
@@ -92,14 +133,10 @@ pub(crate) fn sampler_reads_history(params: &SamplingParams) -> bool {
 pub(crate) fn apply_repetition_penalties(
     logits: &mut [f32],
     generated_ids: &[u32],
-    frequency_penalty: f32,
-    presence_penalty: f32,
+    params: &SamplingParams,
     ctx: &mut SamplingContext,
 ) {
-    if generated_ids.is_empty()
-        || !penalties_active(frequency_penalty, presence_penalty)
-        || logits.is_empty()
-    {
+    if generated_ids.is_empty() || !penalties_active(params) || logits.is_empty() {
         return;
     }
     let vocab = logits.len();
@@ -116,11 +153,42 @@ pub(crate) fn apply_repetition_penalties(
             ctx.penalty_counts[i] = ctx.penalty_counts[i].saturating_add(1);
         }
     }
+    let repeat = params.repetition_penalty;
     for (i, &c) in ctx.penalty_counts[..vocab].iter().enumerate() {
         if c == 0 {
             continue;
         }
-        logits[i] -= (c as f32) * frequency_penalty + presence_penalty;
+        if repeat != 1.0 {
+            if logits[i] <= 0.0 {
+                logits[i] *= repeat;
+            } else {
+                logits[i] /= repeat;
+            }
+        }
+        logits[i] -= (c as f32) * params.frequency_penalty + params.presence_penalty;
+    }
+}
+
+/// vLLM's `min_p`, in place: a token whose probability at the request's
+/// `temperature` is below `min_p` times the likeliest token's is set to `-inf`.
+/// `p_i >= min_p * p_max` is `l_i / T - l_max / T >= ln(min_p)`, so the cut is
+/// read off the RAW scores as `l_i >= l_max + T * ln(min_p)` — llama.cpp's
+/// `max_logit + logf(p)` (`llama_sampler_min_p_apply`), at the temperature
+/// vLLM applies before it. The likeliest token always survives. A no-op at
+/// `min_p <= 0` and for a greedy draw (the argmax always survives).
+fn apply_min_p(logits: &mut [f32], min_p: f32, temperature: f32) {
+    if min_p <= 0.0 || temperature <= 0.0 || logits.is_empty() {
+        return;
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return;
+    }
+    let floor = max + temperature * min_p.min(1.0).ln();
+    for l in logits.iter_mut() {
+        if *l < floor {
+            *l = f32::NEG_INFINITY;
+        }
     }
 }
 
@@ -358,15 +426,17 @@ fn draws_among_top_k(params: &SamplingParams, vocab: usize) -> Option<usize> {
 
 /// Where a coupled draw ([`sample_token_coupled`]) reads only the row's `k`
 /// likeliest tokens, `Some(k)`: the request samples (temperature above 0), names
-/// a `top_k` below the vocabulary, and has no penalty that would read its
-/// history first. A drafter on a card then has those `k` ranked there
+/// a `top_k` below the vocabulary, has no penalty that would read its
+/// history first and no `min_p`. A drafter on a card then has those `k` ranked there
 /// (`tree_rank::top_k_on_the_card`) instead of reading every row back whole, and
 /// draws with [`sample_coupled_from_top_k`] — the same token.
 pub(crate) fn coupled_draw_reads_only_top_k(
     params: &SamplingParams,
     vocab: usize,
 ) -> Option<usize> {
-    (params.temperature > 0.0 && params.frequency_penalty == 0.0 && params.presence_penalty == 0.0)
+    // `min_p` is read off the whole row here ([`apply_min_p`]), so a request
+    // naming one reads the row back whole too.
+    (params.temperature > 0.0 && !penalties_active(params) && params.min_p <= 0.0)
         .then(|| draws_among_top_k(params, vocab))
         .flatten()
 }
@@ -777,18 +847,12 @@ fn sample_token_with_ctx(
     ctx: &mut SamplingContext,
     coupled: Option<(&CoupledNoise, u64)>,
 ) -> u32 {
-    // Repetition penalties (frequency + presence) MUST run before
+    // Repetition penalties (repetition, frequency, presence) MUST run before
     // temperature scaling per OpenAI spec — applying after temperature
     // would scale the penalty inversely with creativity and silently
-    // invert the user's intent. No-op when penalties are 0 or history
+    // invert the user's intent. No-op when penalties are neutral or history
     // is empty.
-    apply_repetition_penalties(
-        logits,
-        generated_ids,
-        params.frequency_penalty,
-        params.presence_penalty,
-        ctx,
-    );
+    apply_repetition_penalties(logits, generated_ids, params, ctx);
 
     // Greedy decoding when temperature is 0. Nothing else to compute: logprobs
     // are taken from `ctx.raw_logits` by the caller that wants them, so the
@@ -804,6 +868,20 @@ fn sample_token_with_ctx(
         );
         return token;
     }
+
+    apply_min_p(logits, params.min_p, params.temperature);
+
+    // A caller's `seed` makes an uncoupled draw a Gumbel-max over noise keyed
+    // by the token's place in the reply — an exact sample of the same
+    // distribution, the same one each time (`seeded_noise`). A coupled draw
+    // keeps its shared stream, itself seeded from the caller's
+    // (`coupling_seed_for`).
+    let seeded = coupled.is_none().then(|| seeded_noise(params)).flatten();
+    let coupled = coupled.or_else(|| {
+        seeded
+            .as_ref()
+            .map(|noise| (noise, generated_ids.len() as u64))
+    });
 
     if let Some(k) = draws_among_top_k(params, logits.len()) {
         sample_among_top_k(logits, params, k, ctx, simple_random, coupled)
@@ -1660,12 +1738,260 @@ mod tests {
         assert!(lp.is_none());
     }
 
+    /// The parameters of a test of the additive penalties alone.
+    fn additive(frequency_penalty: f32, presence_penalty: f32) -> SamplingParams {
+        SamplingParams {
+            frequency_penalty,
+            presence_penalty,
+            ..Default::default()
+        }
+    }
+
+    /// CTRL's repetition penalty as llama.cpp applies it: a repeated token's
+    /// positive score is divided, a negative one multiplied — never divided,
+    /// which would make a repeated token MORE likely — and a token the reply
+    /// has not written is untouched. Then the additive penalties, on the same
+    /// token (`llama_sampler_penalties_apply`).
+    #[test]
+    fn a_repetition_penalty_divides_a_positive_score_and_multiplies_a_negative_one() {
+        let mut logits = vec![4.0, 4.0, -2.0, 1.0];
+        let mut ctx = SamplingContext::new(logits.len());
+        let params = SamplingParams {
+            repetition_penalty: 2.0,
+            ..Default::default()
+        };
+        apply_repetition_penalties(&mut logits, &[1, 2, 1], &params, &mut ctx);
+        assert_eq!(logits, vec![4.0, 2.0, -4.0, 1.0]);
+
+        let mut logits = vec![4.0, 4.0];
+        let both = SamplingParams {
+            repetition_penalty: 2.0,
+            frequency_penalty: 0.5,
+            ..Default::default()
+        };
+        apply_repetition_penalties(&mut logits, &[1, 1], &both, &mut ctx);
+        assert_eq!(logits, vec![4.0, 1.0], "4 / 2, then 2 * 0.5 off");
+
+        // Below 1 it encourages repetition, as vLLM's does.
+        let mut logits = vec![4.0, 4.0];
+        let encourage = SamplingParams {
+            repetition_penalty: 0.5,
+            ..Default::default()
+        };
+        apply_repetition_penalties(&mut logits, &[1], &encourage, &mut ctx);
+        assert_eq!(logits, vec![4.0, 8.0]);
+    }
+
+    /// The report's probe (2026-12-11): a greedy reply asked to repeat itself
+    /// wrote the same tokens with `repetition_penalty` 2.0, 0.5 or none. Here
+    /// the token the reply has already written stops being the argmax.
+    #[test]
+    fn a_repetition_penalty_reaches_a_greedy_draw() {
+        let row = vec![3.0, 2.5, 0.0];
+        let mut ctx = SamplingContext::new(row.len());
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            sample_token_with_history(&mut row.clone(), &greedy, &[0], &mut ctx),
+            0
+        );
+        let penalised = SamplingParams {
+            repetition_penalty: 2.0,
+            ..greedy.clone()
+        };
+        assert_eq!(
+            sample_token_with_history(&mut row.clone(), &penalised, &[0], &mut ctx),
+            1
+        );
+        assert!(sampler_reads_history(&penalised));
+        assert!(!sampler_reads_history(&greedy));
+    }
+
+    /// `min_p` keeps a token only where its probability at the request's
+    /// temperature is at least `min_p` of the likeliest one's: at T = 1 a
+    /// score 1 below the best is e^-1 ≈ 0.37 of it.
+    #[test]
+    fn min_p_cuts_what_falls_below_its_share_of_the_likeliest_token() {
+        let mut logits = vec![5.0, 4.0, 2.0, 5.0 - 0.5];
+        apply_min_p(&mut logits, 0.3, 1.0);
+        assert_eq!(logits[2], f32::NEG_INFINITY, "e^-3 < 0.3");
+        assert_eq!(&logits[..2], &[5.0, 4.0], "e^-1 ≈ 0.37 ≥ 0.3");
+        assert_eq!(logits[3], 4.5);
+        // A hotter draw flattens the distribution: at T = 4 a gap of 3 is
+        // e^-0.75 ≈ 0.47 of the likeliest, so it stays.
+        let mut hot = vec![5.0, 2.0];
+        apply_min_p(&mut hot, 0.3, 4.0);
+        assert_eq!(hot, vec![5.0, 2.0]);
+        // Off at 0, and the likeliest always survives even at 1.
+        let mut off = vec![5.0, -50.0];
+        apply_min_p(&mut off, 0.0, 1.0);
+        assert_eq!(off, vec![5.0, -50.0]);
+        let mut all = vec![5.0, 4.999];
+        apply_min_p(&mut all, 1.0, 1.0);
+        assert_eq!(all, vec![5.0, f32::NEG_INFINITY]);
+    }
+
+    /// The report's probe for `min_p`: at a high temperature a far-behind token
+    /// is still drawn sometimes without it, and never with it.
+    #[test]
+    fn a_draw_never_lands_below_min_p() {
+        let row = vec![2.0, 1.8, -3.0];
+        let mut ctx = SamplingContext::new(row.len());
+        let params = SamplingParams {
+            temperature: 1.5,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.2,
+            ..Default::default()
+        };
+        for _ in 0..2_000 {
+            assert_ne!(
+                sample_token_with_history(&mut row.clone(), &params, &[], &mut ctx),
+                2
+            );
+        }
+        let without = SamplingParams {
+            min_p: 0.0,
+            ..params
+        };
+        let mut drawn_far = false;
+        for _ in 0..20_000 {
+            drawn_far |= sample_token_with_history(&mut row.clone(), &without, &[], &mut ctx) == 2;
+        }
+        assert!(
+            drawn_far,
+            "a temperature of 1.5 leaves the far token ~2% of the draws"
+        );
+    }
+
+    /// A seeded reply is the same each time: every draw at a place in the reply
+    /// takes the same noise there. Different seeds differ, and a draw that
+    /// changes place changes its noise.
+    #[test]
+    fn a_seed_draws_the_same_token_at_the_same_place_every_time() {
+        let row: Vec<f32> = (0..64).map(|i| ((i * 37) % 11) as f32 * 0.3).collect();
+        let mut ctx = SamplingContext::new(row.len());
+        let seeded = |seed: u64| SamplingParams {
+            temperature: 1.2,
+            top_k: 0,
+            top_p: 1.0,
+            seed: Some(seed),
+            ..Default::default()
+        };
+        let draw = |p: &SamplingParams, history: &[u32], ctx: &mut SamplingContext| {
+            sample_token_with_history(&mut row.clone(), p, history, ctx)
+        };
+        let history: Vec<u32> = vec![3, 9, 27];
+        let first = draw(&seeded(42), &history, &mut ctx);
+        for _ in 0..50 {
+            assert_eq!(draw(&seeded(42), &history, &mut ctx), first);
+        }
+        let by_seed: std::collections::HashSet<u32> = (0..40)
+            .map(|s| draw(&seeded(s), &history, &mut ctx))
+            .collect();
+        assert!(by_seed.len() > 5, "40 seeds drew only {by_seed:?}");
+        let by_place: std::collections::HashSet<u32> = (0..40)
+            .map(|n| draw(&seeded(42), &vec![0; n], &mut ctx))
+            .collect();
+        assert!(by_place.len() > 5, "40 places drew only {by_place:?}");
+        // Unseeded, the same call is not pinned.
+        let unseeded = SamplingParams {
+            seed: None,
+            ..seeded(42)
+        };
+        let free: std::collections::HashSet<u32> = (0..200)
+            .map(|_| draw(&unseeded, &history, &mut ctx))
+            .collect();
+        assert!(free.len() > 5);
+    }
+
+    /// The point of keying by place: a seeded reply checked against guesses
+    /// (`sampled_accept_reject`, a row per guess) draws the very tokens a plain
+    /// step-by-step decode draws, so speculation never changes a seeded reply.
+    #[test]
+    fn a_seeded_reply_is_the_same_with_and_without_speculation() {
+        let rows: Vec<Vec<f32>> = (0..6)
+            .map(|r| {
+                (0..32)
+                    .map(|i| (((i * 7 + r * 13) % 17) as f32) * 0.25)
+                    .collect()
+            })
+            .collect();
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: Some(7),
+            ..Default::default()
+        };
+        let mut ctx = SamplingContext::new(32);
+        let mut plain = Vec::new();
+        for row in &rows {
+            let t = sample_token_with_history(&mut row.clone(), &params, &plain, &mut ctx);
+            plain.push(t);
+        }
+        // Guess exactly what the plain decode wrote for the first five: every
+        // guess is kept and the sixth row's draw is the bonus.
+        let (kept, bonus, all) = sampled_accept_reject(&plain[..5], &rows, &params, &[], None);
+        assert!(all);
+        assert_eq!(kept, plain[..5]);
+        assert_eq!(bonus, plain[5]);
+        // A wrong second guess is replaced by the plain decode's own token.
+        let mut wrong = plain[..5].to_vec();
+        wrong[1] = (wrong[1] + 1) % 32;
+        let (kept, bonus, _) = sampled_accept_reject(&wrong, &rows, &params, &[], None);
+        assert_eq!(kept, plain[..1]);
+        assert_eq!(bonus, plain[1]);
+    }
+
+    /// A caller's seed fixes the shared noise a coordinator speculates with too;
+    /// without one it is drawn fresh.
+    #[test]
+    fn a_callers_seed_fixes_the_shared_noise_and_none_draws_it_fresh() {
+        let seeded = SamplingParams {
+            seed: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(coupling_seed_for(&seeded), coupling_seed_for(&seeded));
+        assert_ne!(coupling_seed_for(&seeded), 5);
+        let free = SamplingParams::default();
+        assert_ne!(coupling_seed_for(&free), coupling_seed_for(&free));
+    }
+
+    /// `SamplingParams::carries_extras` is what decides whether a forward
+    /// carries the `0x16` trailer; each extra alone turns it on.
+    #[test]
+    fn each_extra_alone_is_carried() {
+        let base = SamplingParams::default();
+        assert!(!base.carries_extras());
+        for p in [
+            SamplingParams {
+                min_p: 0.05,
+                ..base.clone()
+            },
+            SamplingParams {
+                repetition_penalty: 1.1,
+                ..base.clone()
+            },
+            SamplingParams {
+                seed: Some(0),
+                ..base.clone()
+            },
+        ] {
+            assert!(p.carries_extras());
+            assert!(!p.without_extras().carries_extras());
+            assert_eq!(p.without_extras().temperature, p.temperature);
+        }
+    }
+
     #[test]
     fn repetition_penalties_no_op_when_zero() {
         let mut logits = vec![1.0, 5.0, 3.0, 2.0, 4.0];
         let original = logits.clone();
         let mut ctx = SamplingContext::new(logits.len());
-        apply_repetition_penalties(&mut logits, &[1, 1, 2], 0.0, 0.0, &mut ctx);
+        apply_repetition_penalties(&mut logits, &[1, 1, 2], &additive(0.0, 0.0), &mut ctx);
         assert_eq!(logits, original);
     }
 
@@ -1674,7 +2000,7 @@ mod tests {
         let mut logits = vec![1.0, 5.0, 3.0];
         let original = logits.clone();
         let mut ctx = SamplingContext::new(logits.len());
-        apply_repetition_penalties(&mut logits, &[], 1.5, 0.5, &mut ctx);
+        apply_repetition_penalties(&mut logits, &[], &additive(1.5, 0.5), &mut ctx);
         assert_eq!(logits, original);
     }
 
@@ -1684,7 +2010,7 @@ mod tests {
         let mut logits = vec![10.0, 10.0, 10.0];
         let mut ctx = SamplingContext::new(logits.len());
         // Token 1 appears 3 times; token 2 appears once; token 0 unused.
-        apply_repetition_penalties(&mut logits, &[1, 1, 1, 2], 1.0, 0.0, &mut ctx);
+        apply_repetition_penalties(&mut logits, &[1, 1, 1, 2], &additive(1.0, 0.0), &mut ctx);
         assert!((logits[0] - 10.0).abs() < 1e-6);
         assert!((logits[1] - 7.0).abs() < 1e-6); // 10 - 3*1
         assert!((logits[2] - 9.0).abs() < 1e-6); // 10 - 1*1
@@ -1696,7 +2022,12 @@ mod tests {
         // Token 1 appears 5 times — same penalty as appearing once.
         let mut logits = vec![10.0, 10.0, 10.0];
         let mut ctx = SamplingContext::new(logits.len());
-        apply_repetition_penalties(&mut logits, &[1, 1, 1, 1, 1, 2], 0.0, 0.7, &mut ctx);
+        apply_repetition_penalties(
+            &mut logits,
+            &[1, 1, 1, 1, 1, 2],
+            &additive(0.0, 0.7),
+            &mut ctx,
+        );
         assert!((logits[0] - 10.0).abs() < 1e-6);
         assert!((logits[1] - 9.3).abs() < 1e-6);
         assert!((logits[2] - 9.3).abs() < 1e-6);
@@ -1706,7 +2037,7 @@ mod tests {
     fn frequency_and_presence_combine() {
         let mut logits = vec![10.0, 10.0];
         let mut ctx = SamplingContext::new(logits.len());
-        apply_repetition_penalties(&mut logits, &[1, 1, 1], 0.5, 0.3, &mut ctx);
+        apply_repetition_penalties(&mut logits, &[1, 1, 1], &additive(0.5, 0.3), &mut ctx);
         // Token 1: count=3, present → 10 - (3 * 0.5 + 0.3) = 8.2
         assert!((logits[0] - 10.0).abs() < 1e-6);
         assert!((logits[1] - 8.2).abs() < 1e-6);
@@ -1717,7 +2048,7 @@ mod tests {
         // Per OpenAI docs, negative values "encourage repetition".
         let mut logits = vec![10.0, 10.0];
         let mut ctx = SamplingContext::new(logits.len());
-        apply_repetition_penalties(&mut logits, &[1, 1], -1.0, -0.5, &mut ctx);
+        apply_repetition_penalties(&mut logits, &[1, 1], &additive(-1.0, -0.5), &mut ctx);
         assert!((logits[0] - 10.0).abs() < 1e-6);
         // Token 1: 10 - (2 * -1.0 + -0.5) = 12.5
         assert!((logits[1] - 12.5).abs() < 1e-6);
@@ -1729,7 +2060,7 @@ mod tests {
         let original = logits.clone();
         let mut ctx = SamplingContext::new(logits.len());
         // Token id 99 is past vocab — must NOT panic, must NOT corrupt logits.
-        apply_repetition_penalties(&mut logits, &[99, 100], 1.0, 1.0, &mut ctx);
+        apply_repetition_penalties(&mut logits, &[99, 100], &additive(1.0, 1.0), &mut ctx);
         assert_eq!(logits, original);
     }
 

@@ -567,6 +567,14 @@ pub mod features {
     /// [`DeviceSettingsAsk`]: crate::DeviceSettingsAsk
     pub const DEVICE_SETTINGS: u64 = 1 << 53;
 
+    /// Reads the sampling-extras trailer (`0x16`: `min_p`, `repetition_penalty`,
+    /// `seed`) on a `LayerForward` and applies all three where it samples. A
+    /// forward to a peer without it is encoded with the extras at their neutral
+    /// values (`pipeline_stream::encode_forward_for_wire`): an older peer
+    /// rebuilds the seal's AAD from the trailers it parsed, so an unknown one
+    /// would fail every encrypted forward.
+    pub const SAMPLING_EXTRAS: u64 = 1 << 54;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -615,7 +623,8 @@ pub mod features {
         | HOW_SERVED_WHY
         | BLOCK_TREES
         | RECURRENT_FLOW
-        | DEVICE_SETTINGS;
+        | DEVICE_SETTINGS
+        | SAMPLING_EXTRAS;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {

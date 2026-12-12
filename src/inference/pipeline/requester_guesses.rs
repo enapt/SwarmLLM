@@ -229,7 +229,7 @@ pub(super) fn start(
     // it only where it read the prompt as this many tokens.
     let coupling_seed = (sampling.temperature > 0.0
         && std::env::var("SWARMLLM_SPEC_COUPLING").as_deref() != Ok("0"))
-    .then(rand::random::<u64>);
+    .then(|| crate::inference::sampling::coupling_seed_for(sampling));
     let gamma = state.cfg().inference.guesses_per_check();
     let stop = Arc::new(AtomicBool::new(false));
     let (reply_tx, reply_rx) = watch::channel(Vec::new());

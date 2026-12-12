@@ -144,6 +144,11 @@ fn validate_chat_request(
         )));
     }
 
+    // The sampling knobs vLLM-style clients send beside OpenAI's own, and
+    // OpenAI's `seed`: applied, or a 400 naming the field — never accepted
+    // and dropped (field report 2026-12-11).
+    req.settled_sampling = types::SettledSampling::from_extras(&req.extras).map_err(ApiError)?;
+
     // SEC: Cap individual message content size and total prompt size
     super::validate_content_size(req.messages.iter().map(|msg| {
         match &msg.content {
@@ -1210,6 +1215,73 @@ mod tests {
         ));
     }
 
+    /// The field report of 2026-12-11, at the door: `top_k`, `min_p`,
+    /// `repetition_penalty` and `seed` reach the sampling parameters the reply
+    /// is drawn with (they were accepted and dropped), stay in `extras` for a
+    /// cloud provider, and a value no sampler can apply is a 400 naming it.
+    #[test]
+    fn the_sampling_knobs_reach_the_draw_or_are_refused_by_name() {
+        let parse = |extra: &str| -> ChatCompletionRequest {
+            serde_json::from_str(&format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let none = axum::http::HeaderMap::new();
+        let settled = |extra: &str| {
+            let mut req = parse(extra);
+            validate_chat_request(&mut req, &none)
+                .map(|()| req.to_sampling_params())
+                .map_err(|ApiError(e)| e)
+        };
+
+        let p = settled(r#","top_k":1,"min_p":0.05,"repetition_penalty":1.3,"seed":42"#).unwrap();
+        assert_eq!(p.top_k, 1);
+        assert_eq!(p.min_p, 0.05);
+        assert_eq!(p.repetition_penalty, 1.3);
+        assert_eq!(p.seed, Some(42));
+        assert!(p.carries_extras());
+
+        // Left out (or null): the defaults, nothing carried.
+        let p = settled("").unwrap();
+        assert_eq!(p.top_k, DEFAULT_TOP_K);
+        assert!(!p.carries_extras());
+        let p = settled(r#","seed":null,"min_p":null"#).unwrap();
+        assert!(!p.carries_extras());
+        // vLLM's "no top-k": -1 and 0.
+        assert_eq!(settled(r#","top_k":-1"#).unwrap().top_k, 0);
+        assert_eq!(settled(r#","top_k":0"#).unwrap().top_k, 0);
+        // A negative seed is its 64 bits.
+        assert_eq!(settled(r#","seed":-1"#).unwrap().seed, Some(u64::MAX));
+
+        for bad in [
+            r#","top_k":-2"#,
+            r#","top_k":1.5"#,
+            r#","min_p":2"#,
+            r#","min_p":-0.1"#,
+            r#","repetition_penalty":0"#,
+            r#","repetition_penalty":-1"#,
+            r#","repetition_penalty":11"#,
+            r#","seed":"abc""#,
+        ] {
+            let field = bad.split('"').nth(1).unwrap();
+            match settled(bad) {
+                Err(crate::error::SwarmError::Validation(m)) => {
+                    assert!(m.contains(field), "{bad}: {m}")
+                }
+                other => panic!("{bad} must be a 400 naming {field}, got {other:?}"),
+            }
+        }
+
+        // Still forwarded to a cloud provider exactly as sent.
+        let mut req = parse(r#","top_k":20,"seed":7"#);
+        assert!(validate_chat_request(&mut req, &none).is_ok());
+        let forwarded = serde_json::to_value(&req).unwrap();
+        assert_eq!(forwarded["top_k"], 20);
+        assert_eq!(forwarded["seed"], 7);
+        assert!(forwarded.get("settled_sampling").is_none());
+    }
+
     /// A LoRA adapter id is a plain name — it names a file under the adapter
     /// directory — so a path is refused before anything is routed.
     #[test]
@@ -1577,6 +1649,7 @@ mod tests {
             response_format: None,
             reply_grammar: None,
             template_vars: None,
+            settled_sampling: Default::default(),
             session_id: None,
             lora_adapter: None,
             swarm_route: None,

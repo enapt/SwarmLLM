@@ -133,6 +133,12 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 → `docs/invariants/api-surfaces.md` § "A caller's template variables are settled at the door and rendered under ours"
 
+## A sampling knob is applied or refused at the door, never accepted and dropped (2026-12-12)
+
+**`SettledSampling::from_extras`** settles `top_k`, `min_p`, `repetition_penalty` and `seed` once in `validate_chat_request` (400 naming the field); only `to_sampling_params` reads it. A seeded draw is keyed by its place in the reply (`sampling::seeded_noise`); trailer `0x16` is gated in ONE place, `pipeline_stream::encode_forward_for_wire` (`features::SAMPLING_EXTRAS`).
+
+→ `docs/invariants/api-surfaces.md` § "A sampling knob is applied or refused at the door"
+
 ## API errors must be readable by the caller
 
 Every failure is `{"error": {"message", "type", "param", "code"}}`: take bodies with `JsonBody<T>`, never axum's `Json<T>`; keep the router `.fallback()` (`unknown_route`). Choose the STATUS from the cause (`model::huggingface::probe_failure`: no such file 404, a build the engine cannot read 400, HuggingFace's trouble 502 — `admin_hf::probe_failure_error`, #394). An MCP tool that ran and failed is **`mcp::types::tool_failed`** — an `isError: true` result the model reads, the same `error_body` under `_meta` — never a JSON-RPC error, which is only for a call no tool could run (#196).

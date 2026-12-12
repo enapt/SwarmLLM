@@ -159,6 +159,7 @@ async fn tool_chat(
             logprobs: false,
             top_logprobs: 0,
             reply_grammar: None,
+            ..Default::default()
         },
         false,
         None,

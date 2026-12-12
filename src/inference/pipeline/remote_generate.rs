@@ -500,6 +500,12 @@ pub(crate) fn features_a_head_needs(request: &crate::types::InferenceRequest) ->
     if request.template_vars.is_some() {
         needed |= TEMPLATE_VARS;
     }
+    // A head that coordinates the split draws with the caller's `min_p`,
+    // `repetition_penalty` and `seed` only where it reads them; an older head
+    // would drop them without a word (field report 2026-12-11).
+    if request.sampling_params.carries_extras() {
+        needed |= crate::types::features::SAMPLING_EXTRAS;
+    }
     needed
 }
 
@@ -3389,5 +3395,38 @@ mod head_feature_tests {
         assert!(supports(older_head, plain));
         assert!(!supports(older_head, asked));
         assert!(supports(ALL, asked));
+    }
+
+    /// A request naming `min_p`, `repetition_penalty` or `seed` is led only by
+    /// a head that draws with them (field report 2026-12-11); one naming none
+    /// asks nothing new of a head.
+    #[test]
+    fn sampling_extras_are_handed_only_to_a_head_that_draws_with_them() {
+        use crate::types::features::SAMPLING_EXTRAS;
+        let request = |sampling: crate::types::SamplingParams| {
+            let mut r = InferenceRequest::local(
+                ModelId("m".into()),
+                Vec::new(),
+                Default::default(),
+                true,
+                None,
+                None,
+                None,
+                None,
+                KeepAsked::Unasked,
+                RequestedBy::Owner,
+            );
+            r.sampling_params = sampling;
+            r
+        };
+        let plain = super::features_a_head_needs(&request(Default::default()));
+        assert_eq!(plain, DELEGATED_SPLIT);
+        let seeded = super::features_a_head_needs(&request(crate::types::SamplingParams {
+            seed: Some(3),
+            ..Default::default()
+        }));
+        assert_eq!(seeded, DELEGATED_SPLIT | SAMPLING_EXTRAS);
+        assert!(!supports(ALL & !SAMPLING_EXTRAS, seeded));
+        assert!(supports(ALL, seeded));
     }
 }

@@ -2862,10 +2862,10 @@ fn refuse_draws_with_penalties(
     sampling: &crate::types::SamplingParams,
     generated_ids: &[u32],
 ) -> Result<(), SwarmError> {
-    if sampling.frequency_penalty != 0.0
-        || sampling.presence_penalty != 0.0
-        || !generated_ids.is_empty()
-    {
+    // A seed is refused too: an uncoupled seeded draw is keyed by its place in
+    // the reply, which no row of a tree knows (`sampling::sampler_reads_history`
+    // keeps such a request out of a flow at its requester, `dsd_flow::flow_possible`).
+    if crate::inference::sampling::sampler_reads_history(sampling) || !generated_ids.is_empty() {
         return Err(SwarmError::Validation(
             "a tree that flows is drawn row by row, and penalties need each path's own tokens"
                 .into(),
@@ -3797,8 +3797,7 @@ async fn handle_forward(
             if fwd.spec_walk_at_tail
                 && output_t.device().is_cuda()
                 && fwd.sampling.temperature <= 0.0
-                && fwd.sampling.frequency_penalty == 0.0
-                && fwd.sampling.presence_penalty == 0.0
+                && !crate::inference::sampling::penalties_active(&fwd.sampling)
                 && fwd.coupling_seed.is_none()
             {
                 let total: f32 = output_t

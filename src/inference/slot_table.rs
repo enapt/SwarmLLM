@@ -409,6 +409,7 @@ mod tests {
                 logprobs: false,
                 top_logprobs: 0,
                 reply_grammar: None,
+                ..Default::default()
             },
             prompt_tokens: 8,
             prompt_ids: vec![1, 2, 3, 4, 5, 6, 7, 8],
@@ -460,6 +461,7 @@ mod tests {
                 logprobs: false,
                 top_logprobs: 0,
                 reply_grammar: None,
+                ..Default::default()
             },
             prompt_tokens: prompt_len,
             prompt_ids: (1..=prompt_len as u32).collect(),

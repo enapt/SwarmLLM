@@ -2675,6 +2675,46 @@ reasoning tokens (minutes on a split).
   Anthropic's "off": the default of a local model is its maker's choice, and
   vLLM injects nothing when nothing is asked.
 
+## A sampling knob is applied or refused at the door, never accepted and dropped (2026-12-12)
+
+**What it replaced.** `/v1/chat/completions` took `top_k`, `min_p`, `repetition_penalty` and `seed` into
+`extras` (the catch-all kept for cloud providers) and nothing read them: a field report of 2026-12-11 asked
+`top_k: 1` at temperature 1.5 three times and got three different replies; `repetition_penalty` 2.0 and 0.5
+wrote the same 12 bananas as none; `min_p: 2` (out of range) was a 200; the same `seed` gave five openings.
+`n` and `logit_bias` were already refused by name — these four were the exception.
+
+**The rule.** `SettledSampling::from_extras` (`api/openai/types.rs`) reads and checks the four ONCE in
+`validate_chat_request` (vLLM's ranges: `top_k` -1/0 none or ≥ 1, `min_p` 0–1, `repetition_penalty` > 0 and
+≤ `REPETITION_PENALTY_MAX`, `seed` any integer); `to_sampling_params` is its only reader. They stay in `extras`
+as sent for a cloud provider. A value no sampler can apply is a 400 naming the field.
+
+**How each is drawn** (`inference::sampling`, the one `sample_token_with_ctx` every draw reaches):
+- `repetition_penalty` — llama.cpp's `llama_sampler_penalties_apply`: a repeated token's positive score is
+  divided, a non-positive one multiplied, then frequency/presence subtract on the same token. Counted over the
+  reply (vLLM also counts the prompt; a split's tail never holds it). `penalties_active` is the one answer to
+  "does a score depend on the reply's own tokens" (the card's greedy walk, tree flows, the coupled top-k read).
+- `min_p` — vLLM's order: on the temperature-scaled distribution, read off the raw scores as
+  `l >= l_max + T·ln(min_p)` (llama.cpp's `max_logit + logf(p)`), before top-k/top-p. A coupled draw read off
+  the card's top `k` is not taken with one (`coupled_draw_reads_only_top_k`).
+- `seed` — an uncoupled draw becomes Gumbel-max over `CoupledNoise` keyed by (seed, the token's place in the
+  reply = `generated_ids.len()`): counter-based, so a check's row for a guess, a plain step and a worker's
+  n-gram round all draw the same token at the same place — a seeded reply is the same with or without
+  speculation (`a_seeded_reply_is_the_same_with_and_without_speculation`). The history therefore travels for
+  a seed (`sampler_reads_history`); a tree that flows reads no path's history, so a seeded request does not
+  flow (refused at the tail too, `refuse_draws_with_penalties`). Shared speculation noise is seeded from the
+  caller's (`coupling_seed_for`, every coordinator that draws one). Best effort, as OpenAI's: another
+  computer's arithmetic can move a score.
+
+**On the wire.** JSON (`RemoteGenerateRequest`) carries them as `#[serde(default)]` fields; a led split needs
+`features::SAMPLING_EXTRAS` (bit 54) of its head (`features_a_head_needs`). A `LayerForward` carries them on
+trailer `0x16`, last, AAD-bound, clamped after the AAD (`clamp_peer_sampling`); the ONE sender gate is
+`pipeline_stream::encode_forward_for_wire` — a peer without the bit is sent the forward with the extras
+neutral (`without_extras_it_cannot_read`), never a trailer it would fail the seal on. A whole-model hand-off to
+an older peer still drops them, for one release's roll-out.
+
+**Prior art.** llama.cpp `src/llama-sampler.cpp` (penalties, min-p), vLLM v1 `Sampler.sample` (temperature →
+min-p → top-k/top-p), OpenAI's `seed` ("best effort"), Philox counter-based streams (Salmon et al., SC'11).
+
 ## Single-source-of-truth helpers — API surfaces, errors and streaming
 
 Each names the ONE place a decision is made. A second implementation of any of

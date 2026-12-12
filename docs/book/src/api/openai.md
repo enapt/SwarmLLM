@@ -35,6 +35,9 @@ curl http://localhost:8800/v1/chat/completions \
 | `stop` | string or array | no | — | Stop sequence(s), 1–256 chars each, max 16 |
 | `frequency_penalty` | float | no | `0.0` | Frequency penalty (-2.0 to 2.0) |
 | `presence_penalty` | float | no | `0.0` | Presence penalty (-2.0 to 2.0) |
+| `top_k` | integer | no | `40` | Draw only among the `k` likeliest tokens; `-1` or `0` for no limit (vLLM's convention). `top_k: 1` is a greedy reply at any temperature. Any other value is refused (400) |
+| `min_p` | float | no | `0.0` | vLLM's min-p (0–1): a token is drawn only if its probability, at the request's temperature, is at least this share of the likeliest token's |
+| `repetition_penalty` | float | no | `1.0` | vLLM's / Hugging Face's repetition penalty (above 0, at most 10): a token already in the reply has its score divided by it (multiplied where negative). Counted over the reply, as the frequency and presence penalties are; vLLM also counts the prompt |
 | `tools` | array | no | — | Tool/function definitions for function calling |
 | `tool_choice` | string or object | no | — | `"none"`, `"auto"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`. `"none"` is honoured for a local model by not describing its tools at all — the only place it can be enforced. Any other value leaves them available: a local model cannot be compelled to call one |
 | `logprobs` | boolean | no | `false` | Log probabilities per output token. **Cloud models only** — a request for these against a model running locally is refused with a 400 explaining why, rather than answered without them |
@@ -45,7 +48,7 @@ curl http://localhost:8800/v1/chat/completions \
 | `logit_bias` | object | no | — | Not supported; a non-empty value is refused (400) rather than ignored |
 | `response_format` | object | no | — | `{"type": "json_object"}` or `{"type": "json_schema", …}`. Where this node runs the whole model, every token is held to it: the reply is JSON (matching the schema), written on one line with `", "` and `": "`. A schema with `strict: true` that cannot be enforced is refused (400); without `strict`, keywords the engine does not support are not enforced, and a schema it cannot read at all holds the reply to JSON of any shape. A model split across computers, or answered by a peer, is only asked for it in the prompt. A reply cut short by `max_tokens` is unfinished JSON (`finish_reason: "length"`), so ask for JSON in the prompt too, as OpenAI requires for `json_object`: a model never told may write its whole answer into one string value |
 | `stream_options` | object | no | — | `{"include_usage": true}` adds a last chunk with `usage` and empty `choices` |
-| `seed` | integer | no | — | Forwarded to cloud providers; not used by local and swarm models |
+| `seed` | integer | no | — | The same seed, prompt and settings write the same reply when the same computers serve it — with or without speculation. Best effort, as OpenAI's own `seed` is: a different route can change a score. Forwarded to cloud providers as sent |
 | `lora_adapter` | string | no | — | The id of an adapter registered on this computer (`POST /api/admin/adapters`). The reply is computed on this computer alone, so it must hold the whole model; a 400 says why when it cannot be used (not registered, model not whole here, or made for a different model) |
 
 ### Response (non-streaming)

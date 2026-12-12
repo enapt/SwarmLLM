@@ -72,6 +72,13 @@ pub struct ChatCompletionRequest {
     /// from the body under this name, never serialized.
     #[serde(skip)]
     pub template_vars: Option<crate::types::TemplateVars>,
+    /// `top_k`, `min_p`, `repetition_penalty` and `seed` as the reply is drawn
+    /// with them: set ONLY by `validate_chat_request` (`SettledSampling::from_extras`),
+    /// read only by `to_sampling_params`. They stay in `extras` as sent, so a
+    /// cloud provider is handed them unchanged. Never from the body under this
+    /// name, never serialized.
+    #[serde(skip)]
+    pub settled_sampling: SettledSampling,
     /// Optional session ID for multi-turn KV-cache reuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -442,10 +449,11 @@ impl ChatCompletionRequest {
             Some(StopSequence::Multiple(v)) => v.clone(),
             None => vec![],
         };
+        let settled = &self.settled_sampling;
         let mut params = crate::api::build_sampling_params(
             self.temperature,
             self.top_p,
-            DEFAULT_TOP_K,
+            settled.top_k.unwrap_or(DEFAULT_TOP_K),
             self.max_tokens,
             stop,
             self.frequency_penalty,
@@ -454,7 +462,94 @@ impl ChatCompletionRequest {
             self.top_logprobs.unwrap_or(0),
         );
         params.reply_grammar = self.reply_grammar.clone();
+        params.min_p = settled.min_p;
+        params.repetition_penalty = settled.repetition_penalty;
+        params.seed = settled.seed;
         params
+    }
+}
+
+/// The sampling knobs OpenAI's chat API leaves out but vLLM-style clients send
+/// — `top_k`, `min_p`, `repetition_penalty` — and OpenAI's own `seed`, read
+/// from a request's `extras` and checked ONCE at the door
+/// (`validate_chat_request`). Until 2026-12-12 all four were accepted and
+/// applied nowhere (field report 2026-12-11): a caller asking `top_k: 1` for
+/// a repeatable reply got three different ones, with no error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettledSampling {
+    /// `None`: the server's default (`DEFAULT_TOP_K`). `Some(0)`: no top-k
+    /// cut — what vLLM's `-1` (and `0`) means.
+    pub top_k: Option<u32>,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub seed: Option<u64>,
+}
+
+impl Default for SettledSampling {
+    fn default() -> Self {
+        Self {
+            top_k: None,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: None,
+        }
+    }
+}
+
+impl SettledSampling {
+    /// Read and check the four knobs, as vLLM checks them: `top_k` an integer,
+    /// `-1` or `0` for none, else at least 1; `min_p` in `[0, 1]`;
+    /// `repetition_penalty` above 0 (and at most `REPETITION_PENALTY_MAX`);
+    /// `seed` any integer (a negative one is taken as its 64 bits). `null` is
+    /// the same as leaving a knob out. Anything else is a 400 naming the field.
+    pub(crate) fn from_extras(
+        extras: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<Self, crate::error::SwarmError> {
+        let bad = |msg: String| crate::error::SwarmError::Validation(msg);
+        let given = |key: &str| extras.get(key).filter(|v| !v.is_null());
+        let mut out = Self::default();
+        if let Some(v) = given("top_k") {
+            let k = v
+                .as_i64()
+                .ok_or_else(|| bad(format!("top_k must be an integer, got {v}")))?;
+            out.top_k = Some(match k {
+                -1 | 0 => 0,
+                k if k >= 1 => u32::try_from(k).unwrap_or(u32::MAX),
+                _ => {
+                    return Err(bad(format!(
+                        "top_k must be -1 or 0 (no limit) or at least 1, got {k}"
+                    )))
+                }
+            });
+        }
+        if let Some(v) = given("min_p") {
+            let p = v
+                .as_f64()
+                .filter(|p| (0.0..=1.0).contains(p))
+                .ok_or_else(|| bad(format!("min_p must be a number from 0 to 1, got {v}")))?;
+            out.min_p = p as f32;
+        }
+        if let Some(v) = given("repetition_penalty") {
+            let max = f64::from(crate::api::REPETITION_PENALTY_MAX);
+            let r = v
+                .as_f64()
+                .filter(|r| *r > 0.0 && *r <= max)
+                .ok_or_else(|| {
+                    bad(format!(
+                        "repetition_penalty must be a number above 0 and at most {max} \
+                         (1 changes nothing), got {v}"
+                    ))
+                })?;
+            out.repetition_penalty = r as f32;
+        }
+        if let Some(v) = given("seed") {
+            let seed = v
+                .as_u64()
+                .or_else(|| v.as_i64().map(|i| i as u64))
+                .ok_or_else(|| bad(format!("seed must be an integer, got {v}")))?;
+            out.seed = Some(seed);
+        }
+        Ok(out)
     }
 }
 

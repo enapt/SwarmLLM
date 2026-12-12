@@ -96,6 +96,15 @@ pub(crate) const MAX_TOOL_DESCRIPTION_LEN: usize = 32768;
 pub(crate) const MAX_STOP_SEQUENCES: usize = 16;
 pub(crate) const MAX_TOOL_SCHEMA_BYTES: usize = 65536;
 pub(crate) const DEFAULT_TOP_K: u32 = 40;
+
+/// The largest `repetition_penalty` a request may name. vLLM only requires it
+/// above zero; past 10 every repeated token is effectively barred, which is
+/// what a caller asking that much means anyway.
+pub(crate) const REPETITION_PENALTY_MAX: f32 = 10.0;
+
+/// The smallest a PEER's `repetition_penalty` is clamped to — zero would turn
+/// every repeated score into 0 or infinity. The door refuses anything ≤ 0.
+pub(crate) const REPETITION_PENALTY_FLOOR: f32 = 0.01;
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 32768;
 pub(crate) const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 15;
 
@@ -214,6 +223,11 @@ pub(crate) fn build_sampling_params(
         // Set by the one surface that takes a reply format, after its door
         // has settled it (`ChatCompletionRequest::to_sampling_params`, #336).
         reply_grammar: None,
+        // Likewise the extras: only the OpenAI door takes them
+        // (`SettledSampling`); every other surface draws without them.
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        seed: None,
     }
 }
 
@@ -234,6 +248,11 @@ pub(crate) fn clamp_peer_sampling(s: &mut crate::types::SamplingParams) {
     s.presence_penalty = finite_or(s.presence_penalty, 0.0).clamp(-2.0, 2.0);
     s.max_tokens = s.max_tokens.clamp(1, DEFAULT_MAX_TOKENS);
     s.top_logprobs = s.top_logprobs.min(20);
+    // The extras (`0x16`, a peer's JSON): the door's ranges, a neutral value
+    // for anything non-finite. A seed needs nothing — every value is one.
+    s.min_p = finite_or(s.min_p, 0.0).clamp(0.0, 1.0);
+    s.repetition_penalty = finite_or(s.repetition_penalty, 1.0)
+        .clamp(REPETITION_PENALTY_FLOOR, REPETITION_PENALTY_MAX);
     if s.stop.len() > MAX_STOP_SEQUENCES {
         s.stop.truncate(MAX_STOP_SEQUENCES);
     }

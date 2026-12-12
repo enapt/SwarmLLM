@@ -523,7 +523,11 @@ impl PipelineExecutor {
         // inside one binary.
         let noise = (self.request.sampling_params.temperature > 0.0
             && std::env::var("SWARMLLM_SPEC_COUPLING").as_deref() != Ok("0"))
-        .then(|| crate::inference::coupled_noise::CoupledNoise::new(rand::random::<u64>()));
+        .then(|| {
+            crate::inference::coupled_noise::CoupledNoise::new(
+                crate::inference::sampling::coupling_seed_for(&self.request.sampling_params),
+            )
+        });
 
         let mut acceptance_proposed: u32 = 0;
         let mut acceptance_accepted: u32 = 0;

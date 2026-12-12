@@ -346,6 +346,54 @@ pub struct SamplingParams {
     /// is why it is an `Arc`: cloned per request, never per token.
     #[serde(skip)]
     pub reply_grammar: Option<std::sync::Arc<ReplyGrammar>>,
+    /// vLLM's `min_p`: a token is drawn only if its probability, at the
+    /// request's temperature, is at least this fraction of the likeliest
+    /// token's. `0.0` (the default) keeps every token. This and the two fields
+    /// below are the EXTRAS ([`SamplingParams::carries_extras`]):
+    /// `#[serde(default)]` so an older peer's JSON reads as before, and sent on
+    /// a forward only to a peer advertising `features::SAMPLING_EXTRAS` (field
+    /// report 2026-12-11: the OpenAI door accepted `top_k`, `min_p`,
+    /// `repetition_penalty` and `seed` and applied none of them).
+    #[serde(default)]
+    pub min_p: f32,
+    /// vLLM's and Hugging Face's `repetition_penalty` (CTRL, Keskar et al.
+    /// 2019; llama.cpp's `repeat_penalty`): a token already in the reply has
+    /// its score divided by this where positive, multiplied where not. `1.0`
+    /// (the default) changes nothing. Counted over the reply, as this server's
+    /// frequency and presence penalties are; vLLM counts the prompt too.
+    #[serde(default = "neutral_repetition_penalty")]
+    pub repetition_penalty: f32,
+    /// The caller's `seed`: every draw of the reply takes its noise from a
+    /// counter-based stream keyed by this and the token's place in the reply
+    /// (`inference::coupled_noise`), so the same seed, prompt and computers
+    /// write the same reply — with or without speculation. Best effort, as
+    /// OpenAI's own `seed` is: another computer's arithmetic can move a score.
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+fn neutral_repetition_penalty() -> f32 {
+    1.0
+}
+
+impl SamplingParams {
+    /// Does this request ask for anything only a peer advertising
+    /// `features::SAMPLING_EXTRAS` applies — `min_p`, `repetition_penalty`
+    /// or `seed` away from their neutral values?
+    pub fn carries_extras(&self) -> bool {
+        self.min_p > 0.0 || self.repetition_penalty != 1.0 || self.seed.is_some()
+    }
+
+    /// The same parameters with the extras at their neutral values — what a
+    /// peer that cannot read them is sent.
+    pub fn without_extras(&self) -> Self {
+        Self {
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: None,
+            ..self.clone()
+        }
+    }
 }
 
 impl Default for SamplingParams {
@@ -362,6 +410,9 @@ impl Default for SamplingParams {
             logprobs: false,
             top_logprobs: 0,
             reply_grammar: None,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: None,
         }
     }
 }

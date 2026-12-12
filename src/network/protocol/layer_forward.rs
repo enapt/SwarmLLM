@@ -130,6 +130,7 @@ pub fn encode_layer_forward(forward: &LayerForward) -> Result<Vec<u8>, SwarmErro
     block_rows_wanted_fit(forward)?;
     append_block_rows_wanted_trailer(&mut buf, forward);
     append_flow_walk_trailer(&mut buf, forward);
+    append_sampling_extras_trailer(&mut buf, forward);
 
     Ok(buf)
 }
@@ -734,6 +735,65 @@ pub(crate) fn read_flow_walk_trailer(
     Ok(Some(walk))
 }
 
+/// Write the sampling-extras trailer: `0x16 | min_p f32 | repetition_penalty
+/// f32 | has_seed u8 | seed u64`, little-endian — 18 bytes. The caller's
+/// `min_p`, `repetition_penalty` and `seed` (`SamplingParams::carries_extras`),
+/// which the `0x0A` trailer's fixed 23 bytes have no room for: without them a
+/// split's remote tail drew as if none were asked (field report 2026-12-11).
+///
+/// Last, after `0x15`, by the ONE function the plaintext frame, the encrypted
+/// frame and the AAD all call; written only beside the sampling trailer and
+/// only where the extras are not neutral. Gated at the SENDER on
+/// `features::SAMPLING_EXTRAS` in ONE place, `pipeline_stream::encode_forward_for_wire`,
+/// which every forward to a peer is encoded through: a peer without the bit is
+/// sent the forward with the extras neutral, so this writes nothing for it.
+pub(crate) fn append_sampling_extras_trailer(buf: &mut Vec<u8>, forward: &LayerForward) {
+    let Some(s) = forward.sampling.as_ref().filter(|s| s.carries_extras()) else {
+        return;
+    };
+    buf.push(0x16);
+    buf.extend_from_slice(&s.min_p.to_le_bytes());
+    buf.extend_from_slice(&s.repetition_penalty.to_le_bytes());
+    buf.push(u8::from(s.seed.is_some()));
+    buf.extend_from_slice(&s.seed.unwrap_or(0).to_le_bytes());
+}
+
+/// Length of the sampling-extras trailer, marker included.
+const SAMPLING_EXTRAS_TRAILER_LEN: usize = 18;
+
+/// Read the sampling-extras trailer (`0x16`) at `cursor` onto `sampling` —
+/// RAW, like the `0x0A` trailer it extends (`read_sampling_trailer`): the AAD
+/// is rebuilt from these bytes before `crate::api::clamp_peer_sampling` runs.
+/// REFUSED when truncated, or with no sampling trailer beside it to extend.
+pub(crate) fn read_sampling_extras_trailer(
+    data: &[u8],
+    cursor: &mut usize,
+    sampling: Option<&mut crate::types::SamplingParams>,
+) -> Result<(), SwarmError> {
+    if data.len() <= *cursor || data[*cursor] != 0x16 {
+        return Ok(());
+    }
+    if data.len() < *cursor + SAMPLING_EXTRAS_TRAILER_LEN {
+        return Err(SwarmError::Network(
+            "sampling-extras trailer truncated".into(),
+        ));
+    }
+    let Some(sampling) = sampling else {
+        return Err(SwarmError::Network(
+            "sampling-extras trailer with no sampling trailer beside it refused".into(),
+        ));
+    };
+    let at = *cursor + 1;
+    let f32_at = |o: usize| f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    sampling.min_p = f32_at(at);
+    sampling.repetition_penalty = f32_at(at + 4);
+    let mut seed = [0u8; 8];
+    seed.copy_from_slice(&data[at + 9..at + 17]);
+    sampling.seed = (data[at + 8] != 0).then(|| u64::from_le_bytes(seed));
+    *cursor += SAMPLING_EXTRAS_TRAILER_LEN;
+    Ok(())
+}
+
 /// Write the decoded-so-far trailer: `0x08 | n(2 LE) | n × id(4 LE)`.
 ///
 /// **The field this carries never reached the wire at all until 2026-09-21.**
@@ -1180,11 +1240,9 @@ pub fn decode_layer_forward(data: &[u8]) -> Result<LayerForward, SwarmError> {
     // Either source may carry it: `0x02` for a tensor-parallel frame, `0x09`
     // for an ordinary one. Read both so neither shape can lose it.
     let pre_embedded_trailer = read_pre_embedded_trailer(data, &mut cursor);
-    // No AAD on a plain frame, so the clamp runs at once.
-    let sampling = read_sampling_trailer(data, &mut cursor).map(|mut s| {
-        crate::api::clamp_peer_sampling(&mut s);
-        s
-    });
+    // No AAD on a plain frame, so the clamp runs at once — after the extras
+    // (`0x16`, read last below) are on it.
+    let mut sampling = read_sampling_trailer(data, &mut cursor);
     let coupling_seed = read_coupling_trailer(data, &mut cursor);
     let stream_seq = read_stream_trailer(data, &mut cursor);
     let prompt_cache = read_prompt_cache_trailer(data, &mut cursor);
@@ -1197,6 +1255,10 @@ pub fn decode_layer_forward(data: &[u8]) -> Result<LayerForward, SwarmError> {
     let stream_branch = read_stream_branch_trailer(data, &mut cursor)?;
     let block_rows_wanted = read_block_rows_wanted_trailer(data, &mut cursor)?;
     let flow_walk = read_flow_walk_trailer(data, &mut cursor, draft_tree_from.is_some())?;
+    read_sampling_extras_trailer(data, &mut cursor, sampling.as_mut())?;
+    if let Some(s) = sampling.as_mut() {
+        crate::api::clamp_peer_sampling(s);
+    }
     let _ = cursor;
 
     Ok(LayerForward {
@@ -1521,6 +1583,61 @@ mod tests {
         let plain = encode_layer_forward(&f).unwrap();
         assert_eq!(plain.len(), bytes.len() - 9);
         assert_eq!(decode_layer_forward(&plain).unwrap().coupling_seed, None);
+    }
+
+    /// The caller's `min_p`, `repetition_penalty` and `seed` cross on the `0x16`
+    /// trailer, last, beside the sampling trailer; a forward whose extras are
+    /// neutral is byte-for-byte what it was before the trailer existed; a peer's
+    /// out-of-range values are clamped on the way in; and a `0x16` with no
+    /// sampling trailer, or cut short, is refused.
+    #[test]
+    fn the_sampling_extras_survive_the_wire_and_are_absent_when_neutral() {
+        let mut f = base_forward();
+        f.sampling = Some(crate::types::SamplingParams {
+            temperature: 0.9,
+            ..Default::default()
+        });
+        let plain = encode_layer_forward(&f).unwrap();
+        assert_eq!(
+            decode_layer_forward(&plain).unwrap().sampling.unwrap().seed,
+            None
+        );
+
+        f.sampling = Some(crate::types::SamplingParams {
+            temperature: 0.9,
+            min_p: 0.05,
+            repetition_penalty: 1.25,
+            seed: Some(0x0102_0304_0506_0708),
+            ..Default::default()
+        });
+        let bytes = encode_layer_forward(&f).unwrap();
+        assert_eq!(bytes.len(), plain.len() + SAMPLING_EXTRAS_TRAILER_LEN);
+        let tail = &bytes[bytes.len() - SAMPLING_EXTRAS_TRAILER_LEN..];
+        assert_eq!(tail[0], 0x16);
+        assert_eq!(tail[9], 1, "has a seed");
+        let back = decode_layer_forward(&bytes).unwrap().sampling.unwrap();
+        assert_eq!(back.min_p, 0.05);
+        assert_eq!(back.repetition_penalty, 1.25);
+        assert_eq!(back.seed, Some(0x0102_0304_0506_0708));
+        assert_eq!(back.temperature, 0.9, "the 0x0A trailer still reads");
+
+        // A peer's values outside the door's ranges are clamped, never applied.
+        let mut wild = bytes.clone();
+        let at = wild.len() - SAMPLING_EXTRAS_TRAILER_LEN + 1;
+        wild[at..at + 4].copy_from_slice(&7.0f32.to_le_bytes());
+        wild[at + 4..at + 8].copy_from_slice(&f32::NAN.to_le_bytes());
+        let back = decode_layer_forward(&wild).unwrap().sampling.unwrap();
+        assert_eq!(back.min_p, 1.0);
+        assert_eq!(back.repetition_penalty, 1.0);
+
+        // Cut short: refused, never read as absent.
+        assert!(decode_layer_forward(&bytes[..bytes.len() - 3]).is_err());
+        // With no sampling trailer to extend: refused.
+        let mut lone = base_forward();
+        lone.sampling = None;
+        let mut orphan = encode_layer_forward(&lone).unwrap();
+        orphan.extend_from_slice(tail);
+        assert!(decode_layer_forward(&orphan).is_err());
     }
 
     /// A streamed verify's number crosses the wire after the coupling seed,

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #579**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #580**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11021,6 +11021,21 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-12** (#579)
+- #579 — `P1` — **`top_k`, `min_p`, `repetition_penalty` and `seed` were accepted and did nothing — CLOSED: fixed.**
+  Field report 2026-12-11 (0.3.339, a processor node): `top_k: 1` at temperature 1.5 wrote three different replies,
+  `repetition_penalty` 2.0 and 0.5 wrote the same twelve bananas as none, `min_p: 2` answered 200, the same `seed`
+  opened five ways; only `n` and `logit_bias` were refused by name. All four rode in `extras` (kept for cloud
+  providers) and no sampler read them. **Fix**: `SettledSampling::from_extras` settles them in
+  `validate_chat_request` (vLLM's ranges; a 400 naming the field) into `SamplingParams` (`min_p`,
+  `repetition_penalty`, `seed`, `#[serde(default)]`); the one sampler applies llama.cpp's repetition penalty and
+  vLLM's min-p, and draws a seeded reply by counter-based noise keyed by the token's place in the reply, so it is
+  the same with and without speculation; trailer `0x16` (`features::SAMPLING_EXTRAS`, bit 54), gated at
+  `encode_forward_for_wire`. Verified on an isolated node with the report's own requests
+  (`~/swarmllm-gate/knobs1212/`): `top_k: 1` three times = the greedy reply, `seed` 42 three times identical and 43
+  different, both penalties change the reply, the three bad values 400 by name. Rule: `arch-api-surfaces.md` §
+  "A sampling knob is applied or refused at the door".
 
 **Closed 2026-12-11** (#576)
 - #576 — `P2` — **After a restart this node could not reach a peer behind a home router; it waited for the peer to

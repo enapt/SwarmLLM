@@ -149,6 +149,7 @@ pub fn request_to_chat(
         reply_grammar: None,
         // Settled there too, from `reasoning_effort` above (#391).
         template_vars: None,
+        settled_sampling: Default::default(),
         session_id: None,
         lora_adapter: None,
         // The Responses surface has no routing-override field of its own; the

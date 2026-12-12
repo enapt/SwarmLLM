@@ -178,6 +178,9 @@ pub fn build_layer_forward_aad(forward: &LayerForward) -> Vec<u8> {
     // The walk trailer (0x15): the row a recurrent segment keeps its
     // checkpoint at, in a tree that flows (`docs/plans/recurrent_flow.md`).
     super::layer_forward::append_flow_walk_trailer(&mut aad, forward);
+    // The sampling-extras trailer (0x16): `min_p`, `repetition_penalty` and
+    // `seed` steer the draw as much as a temperature does.
+    super::layer_forward::append_sampling_extras_trailer(&mut aad, forward);
 
     aad
 }
@@ -298,6 +301,7 @@ pub fn encode_layer_forward_encrypted(
     super::layer_forward::block_rows_wanted_fit(forward)?;
     super::layer_forward::append_block_rows_wanted_trailer(&mut buf, forward);
     super::layer_forward::append_flow_walk_trailer(&mut buf, forward);
+    super::layer_forward::append_sampling_extras_trailer(&mut buf, forward);
 
     Ok(buf)
 }
@@ -521,7 +525,7 @@ pub fn decode_layer_forward_encrypted(
     let generated_ids = super::layer_forward::read_generated_ids_trailer(data, &mut cursor);
     let pre_embedded_trailer = super::layer_forward::read_pre_embedded_trailer(data, &mut cursor);
     // RAW until the AAD below is rebuilt from it — see `read_sampling_trailer`.
-    let sampling = super::layer_forward::read_sampling_trailer(data, &mut cursor);
+    let mut sampling = super::layer_forward::read_sampling_trailer(data, &mut cursor);
     let coupling_seed = super::layer_forward::read_coupling_trailer(data, &mut cursor);
     let stream_seq = super::layer_forward::read_stream_trailer(data, &mut cursor);
     let prompt_cache = super::layer_forward::read_prompt_cache_trailer(data, &mut cursor);
@@ -539,6 +543,8 @@ pub fn decode_layer_forward_encrypted(
         super::layer_forward::read_block_rows_wanted_trailer(data, &mut cursor)?;
     let flow_walk =
         super::layer_forward::read_flow_walk_trailer(data, &mut cursor, draft_tree_from.is_some())?;
+    // RAW too, onto the sampling it extends, until the AAD is rebuilt.
+    super::layer_forward::read_sampling_extras_trailer(data, &mut cursor, sampling.as_mut())?;
     let _ = cursor;
 
     let mut forward = LayerForward {
@@ -1426,6 +1432,40 @@ mod tests {
             build_layer_forward_aad(&a).len(),
             "the trailer is exactly its 23 bytes and nothing else moved"
         );
+    }
+
+    /// The extras trailer (`0x16`) is bound into the AAD like the sampling it
+    /// extends — a rewritten seed or `min_p` is a steered reply — and read back
+    /// raw on the encrypted path, clamped only after the AAD is rebuilt.
+    #[test]
+    fn aad_authenticates_the_sampling_extras_and_clamps_them_after() {
+        let mut a = base_forward();
+        a.sampling = Some(crate::types::SamplingParams {
+            seed: Some(1),
+            ..sampling(0.5)
+        });
+        let mut b = a.clone();
+        b.sampling.as_mut().unwrap().seed = Some(2);
+        assert_ne!(build_layer_forward_aad(&a), build_layer_forward_aad(&b));
+
+        let mut wild = base_forward();
+        wild.sampling = Some(crate::types::SamplingParams {
+            min_p: 3.0,
+            repetition_penalty: 50.0,
+            seed: Some(u64::MAX),
+            ..sampling(0.5)
+        });
+        let bytes = encode_layer_forward_encrypted(&wild, vec![0u8; 16]).unwrap();
+        let (decoded, _sealed, aad) = decode_layer_forward_encrypted(&bytes).unwrap();
+        assert_eq!(
+            aad,
+            build_layer_forward_aad(&wild),
+            "AAD from the bytes as sent"
+        );
+        let got = decoded.sampling.unwrap();
+        assert_eq!(got.min_p, 1.0);
+        assert_eq!(got.repetition_penalty, crate::api::REPETITION_PENALTY_MAX);
+        assert_eq!(got.seed, Some(u64::MAX));
     }
 
     /// A peer's numbers are clamped (gotcha #96) — but only AFTER the AAD is

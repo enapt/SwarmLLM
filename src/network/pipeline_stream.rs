@@ -754,6 +754,14 @@ pub fn encode_forward_for_wire(
     peer_id: &PeerId,
     shared_state: &SharedState,
 ) -> Result<Vec<u8>, SwarmError> {
+    let neutral;
+    let forward = match without_extras_it_cannot_read(forward, peer_id, shared_state) {
+        Some(stripped) => {
+            neutral = stripped;
+            &neutral
+        }
+        None => forward,
+    };
     if let Some(node_id) = seal_for(peer_id, shared_state)? {
         // Single source of truth — `protocol::build_layer_forward_aad` is
         // shared with the RR encrypt path (`network/manager/tensors.rs`)
@@ -771,6 +779,44 @@ pub fn encode_forward_for_wire(
         protocol::encode_layer_forward(forward)
             .map_err(|e| SwarmError::Network(format!("forward encode: {e}")))
     }
+}
+
+/// The forward a peer is sent when it carries sampling extras
+/// (`SamplingParams::carries_extras`: `min_p`, `repetition_penalty`, `seed`)
+/// that peer does not advertise reading — the same forward with the extras
+/// neutral, so the `0x16` trailer is not written — or `None` to send it as it
+/// is. **The one sender-side gate for that trailer**: every forward to a peer
+/// is encoded through [`encode_forward_for_wire`], so no path building a
+/// forward has to remember it (an older peer rebuilds the seal's AAD from the
+/// trailers it parsed, and an unknown one fails every encrypted forward). The
+/// copy is made only for such a peer, during a release's roll-out.
+fn without_extras_it_cannot_read(
+    forward: &LayerForward,
+    peer_id: &PeerId,
+    shared_state: &SharedState,
+) -> Option<LayerForward> {
+    forward.sampling.as_ref().filter(|s| s.carries_extras())?;
+    let reads_them = crate::network::transport::peer_id_to_node_id(peer_id).is_some_and(|n| {
+        shared_state.peer_advertises_feature(&n, swarmllm_types::node::features::SAMPLING_EXTRAS)
+    });
+    let neutral = neutral_unless_read(forward, reads_them)?;
+    tracing::debug!(
+        request_id = %forward.request_id,
+        %peer_id,
+        "this peer reads no min_p, repetition_penalty or seed — its draws go without them"
+    );
+    Some(neutral)
+}
+
+/// [`without_extras_it_cannot_read`]'s answer once the peer's bit is known.
+fn neutral_unless_read(forward: &LayerForward, reads_them: bool) -> Option<LayerForward> {
+    let sampling = forward.sampling.as_ref().filter(|s| s.carries_extras())?;
+    if reads_them {
+        return None;
+    }
+    let mut neutral = forward.clone();
+    neutral.sampling = Some(sampling.without_extras());
+    Some(neutral)
 }
 
 /// Write a length-prefixed frame: `[len:4 LE][payload]`.
@@ -1104,6 +1150,52 @@ mod tests {
             stream_branch: None,
             flow_walk: None,
         }
+    }
+
+    /// The `0x16` trailer's one sender-side gate: a forward carrying a
+    /// caller's `min_p`, `repetition_penalty` or `seed` goes to a peer that does
+    /// not advertise `SAMPLING_EXTRAS` — here one this node knows nothing
+    /// about — with the extras neutral, so the trailer an older peer would fail
+    /// the seal on is never written; the rest of the sampling still goes.
+    #[test]
+    fn a_peer_that_reads_no_sampling_extras_is_never_sent_them() {
+        let mut config = crate::config::Config::default();
+        config.network.enable_encryption = false;
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(tempfile::tempdir().unwrap().path()).unwrap(),
+            Arc::new(Mutex::new(crate::inference::executor::ModelExecutor::new())),
+            None,
+        );
+        let peer = crate::identity::Identity::generate();
+        let peer_id = crate::network::transport::node_id_to_peer_id(peer.node_id()).unwrap();
+        let mut forward = base_layer_forward(vec![5u8; 32]);
+        forward.sampling = Some(crate::types::SamplingParams {
+            temperature: 0.8,
+            min_p: 0.1,
+            seed: Some(9),
+            ..Default::default()
+        });
+        let with_extras = protocol::encode_layer_forward(&forward).unwrap();
+        let sent = encode_forward_for_wire(&forward, &peer_id, &state).unwrap();
+        assert_ne!(sent, with_extras);
+        let got = protocol::decode_layer_forward(&sent)
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert!(!got.carries_extras(), "no 0x16 for a peer without the bit");
+        assert_eq!(got.temperature, 0.8, "the 0x0A trailer still goes");
+
+        // A peer that reads them is sent the forward as it is, extras and all.
+        assert!(neutral_unless_read(&forward, true).is_none());
+        // And a forward with nothing extra is never copied at all.
+        forward.sampling = Some(crate::types::SamplingParams::default());
+        assert!(neutral_unless_read(&forward, false).is_none());
+        assert_eq!(
+            encode_forward_for_wire(&forward, &peer_id, &state).unwrap(),
+            protocol::encode_layer_forward(&forward).unwrap()
+        );
     }
 
     #[test]
