@@ -433,8 +433,36 @@
         auto_manage_on_metered: val('settings-metered') || undefined,
         dashboard_trust_lan: !!(document.getElementById('settings-trust-lan') || {}).checked,
         relay_forwarding_auto: !!(document.getElementById('settings-relay-auto') || {}).checked,
+        relay_forwarding: !!(document.getElementById('settings-relay-always') || {}).checked,
         update_mode: val('settings-update-mode') || undefined,
+        max_seq_len_override: parseInt(val('settings-context-length'), 10),
       };
+    },
+
+    // "Longest conversation": automatic (the node's default, named) or a
+    // length, each in the dashboard's language. A length set by hand in
+    // config.toml that is not one of these is offered as itself.
+    _CONTEXT_LENGTHS: [4096, 8192, 16384, 32768, 65536, 131072],
+    _fillContextLength: function(current, automatic) {
+      var el = document.getElementById('settings-context-length');
+      if (!el) return;
+      var lengths = App.settings._CONTEXT_LENGTHS.slice();
+      if (current > 0 && lengths.indexOf(current) === -1) {
+        lengths.push(current);
+        lengths.sort(function(a, b) { return a - b; });
+      }
+      el.innerHTML = '';
+      var auto = document.createElement('option');
+      auto.value = '0';
+      auto.textContent = I18n.t('settings.context_length_auto', { tokens: U.formatWholeNumber(automatic) });
+      el.appendChild(auto);
+      lengths.forEach(function(n) {
+        var opt = document.createElement('option');
+        opt.value = String(n);
+        opt.textContent = I18n.t('settings.context_length_tokens', { tokens: U.formatWholeNumber(n) });
+        el.appendChild(opt);
+      });
+      el.value = String(current);
     },
 
     // The fields of `current` that differ from `baseline` — what `save` sends,
@@ -538,6 +566,8 @@
         // so the panel shows the second only when it is true.
         var relayEl = document.getElementById('settings-relay-auto');
         if (relayEl) relayEl.checked = data.relay_forwarding_auto !== false;
+        var relayAlwaysEl = document.getElementById('settings-relay-always');
+        if (relayAlwaysEl) relayAlwaysEl.checked = data.relay_forwarding === true;
         var relayActiveEl = document.getElementById('settings-relay-active');
         if (relayActiveEl) relayActiveEl.hidden = !data.relaying_for_others;
         var updModeEl = document.getElementById('settings-update-mode');
@@ -546,6 +576,7 @@
         document.getElementById('settings-auto-shards').value = autoManage;
         var meteredEl = document.getElementById('settings-metered');
         if (meteredEl) meteredEl.value = data.auto_manage_on_metered || 'auto';
+        App.settings._fillContextLength(data.max_seq_len_override || 0, data.max_seq_len_default);
         var isOn = autoManage === 'on';
         document.getElementById('settings-storage-info').classList.toggle('hidden', !isOn);
         if (isOn) App.settings.loadStorageInfo();

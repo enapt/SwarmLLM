@@ -21,6 +21,12 @@ const MAX_DISK_MB: u64 = 10_000_000;
 const MAX_AUTO_MANAGE_STORAGE_MB: u64 = 10_000_000;
 /// Upper bound for `batch_timeout_ms` accepted via the config API.
 const MAX_BATCH_TIMEOUT_MS: u64 = 60_000;
+/// Bounds for `max_seq_len_override` accepted via the config API (0 is
+/// automatic and passes as is): fewer positions than the shortest chat
+/// template opens with, or more than any model in the catalog declares, is a
+/// stray value rather than a choice.
+const MIN_CONTEXT_TOKENS: u32 = 512;
+const MAX_CONTEXT_TOKENS: u32 = 1_048_576;
 /// Maximum bytes accepted for the `status` filter on `list_responses`.
 const MAX_STATUS_FILTER_BYTES: usize = 256;
 
@@ -1830,7 +1836,12 @@ pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value
         // nothing. A panel offering only the willingness cannot tell an operator
         // which of those they are looking at.
         "relay_forwarding_auto": state.shared_state.cfg().network.relay_forwarding_auto,
+        "relay_forwarding": state.shared_state.cfg().network.relay_forwarding,
         "relaying_for_others": state.shared_state.relay_forwarding_enabled(),
+        // The longest conversation this node serves (0: automatic), and what
+        // automatic is, so Settings names the figure rather than a guess of it.
+        "max_seq_len_override": config.inference.max_seq_len_override.unwrap_or(0),
+        "max_seq_len_default": crate::inference::split::DEFAULT_MAX_SEQ_LEN,
     });
     if let (Some(all), serde_json::Value::Object(device)) = (
         result.as_object_mut(),
@@ -1922,6 +1933,10 @@ fn apply_numeric_limits(config: &mut crate::config::Config, body: &ConfigUpdate)
     }
     if let Some(timeout) = body.batch_timeout_ms {
         config.inference.batch_timeout_ms = timeout.min(MAX_BATCH_TIMEOUT_MS);
+    }
+    if let Some(tokens) = body.max_seq_len_override {
+        config.inference.max_seq_len_override =
+            (tokens > 0).then(|| tokens.clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS));
     }
 }
 
@@ -2142,6 +2157,13 @@ pub(crate) async fn save_and_apply_config_update(
         tracing::info!(
             enabled = relay_auto,
             "Relay donation setting changed via admin API"
+        );
+    }
+    if let Some(always) = body.relay_forwarding {
+        config.network.relay_forwarding = always;
+        tracing::info!(
+            enabled = always,
+            "Relaying whether reachable or not changed via admin API"
         );
     }
 
@@ -2504,6 +2526,18 @@ pub struct ConfigUpdate {
     /// is reachable from the internet. Defaults ON, and until 2026-09-20 could
     /// only be declined by hand-editing `config.toml`.
     pub relay_forwarding_auto: Option<bool>,
+    /// Relay for others whether or not this node is reachable from the
+    /// internet (`network.relay_forwarding`): a computer that reaches the swarm
+    /// only through this one — a machine on its network or a private overlay —
+    /// is refused a reservation otherwise. Until 2026-12-12 only a hand edit of
+    /// config.toml set it (field report 2026-12-11).
+    pub relay_forwarding: Option<bool>,
+    /// The longest conversation this node serves, in tokens; `0` is
+    /// automatic (`split::DEFAULT_MAX_SEQ_LEN`, capped by what fits). Until
+    /// 2026-12-12 only a hand edit of config.toml set it, while three refusals
+    /// told the user to raise it "in Settings" (field report 2026-12-11).
+    /// A worker already running keeps the length it started with.
+    pub max_seq_len_override: Option<u32>,
 }
 
 /// POST /api/admin/shutdown — Gracefully shut down the node.
@@ -3918,10 +3952,14 @@ mod tests {
             "auto_manage_shards": true,
             "dashboard_trust_lan": false,
             "relay_forwarding_auto": true,
+            "relay_forwarding": false,
             "update_mode": "install",
+            "max_seq_len_override": 16_384,
         });
         let update = parse_config_update(body, &live).expect("the dashboard's keys");
         assert_eq!(update.max_disk_mb, Some(50_000));
+        assert_eq!(update.relay_forwarding, Some(false));
+        assert_eq!(update.max_seq_len_override, Some(16_384));
         assert_eq!(update.update_mode.as_deref(), Some("install"));
         // An empty save is legitimate (nickname/providers go elsewhere).
         assert!(parse_config_update(serde_json::json!({}), &live).is_ok());
@@ -3980,6 +4018,27 @@ mod tests {
             config.inference.max_concurrent_requests, 1,
             "a setting with no meaning at 0 keeps its floor"
         );
+    }
+
+    /// The longest conversation is set from Settings (field report 2026-12-11:
+    /// three refusals said to raise it "in Settings", where it was not): 0 is
+    /// automatic, a choice is kept, and a stray value is held inside the bounds.
+    #[test]
+    fn the_longest_conversation_is_set_from_settings() {
+        let mut config = crate::config::Config::default();
+        let set = |config: &mut crate::config::Config, tokens: u32| {
+            let update = parse_config_update(
+                serde_json::json!({ "max_seq_len_override": tokens }),
+                config,
+            )
+            .expect("a known key");
+            apply_numeric_limits(config, &update);
+            config.inference.max_seq_len_override
+        };
+        assert_eq!(set(&mut config, 32_768), Some(32_768));
+        assert_eq!(set(&mut config, 0), None, "0 is automatic");
+        assert_eq!(set(&mut config, 7), Some(MIN_CONTEXT_TOKENS));
+        assert_eq!(set(&mut config, u32::MAX), Some(MAX_CONTEXT_TOKENS));
     }
 
     /// A dashboard save re-reads config.toml; a value a past release wrote in

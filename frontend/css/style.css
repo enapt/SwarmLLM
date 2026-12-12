@@ -4668,7 +4668,11 @@ textarea.pool-code-input { min-height: 4.5em; }
   display: inline-flex; gap: 4px; margin-left: auto; opacity: 0;
   transition: opacity 0.15s;
 }
-.chat-msg:hover .msg-actions { opacity: 1; }
+.chat-msg:hover .msg-actions,
+.chat-msg:focus-within .msg-actions { opacity: 1; }
+/* "Write again" is for the last reply only, and never while one is written. */
+.chat-messages.answering .msg-action-btn[data-action="regenerate"],
+.chat-msg:not(:last-child) .msg-action-btn[data-action="regenerate"] { display: none; }
 .msg-action-btn {
   background: none; border: none;
   color: var(--text-muted);

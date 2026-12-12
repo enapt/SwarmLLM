@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #585**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #587**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3022,6 +3022,27 @@ are. Either way a capability is a peer's claim, so it may add a holder for plann
 remove one. Measure the newcomer's first-plan delay before and after.
 
 ### Network and transport
+
+#### #586 — A computer that reaches the swarm only through a bridge waits minutes for peers, and its bridge relays for it only when told to
+`P2` · network / relay · **OPEN** — field report 2026-12-11 (a processor VM whose only way out was a home computer
+over Tailscale, that computer itself behind double NAT) · related: #464, #465, #473
+
+The bridge refused the VM's reservation: `relay_forwarding_enabled` relays automatically only while this node is
+reachable from the internet, which a NAT'd bridge never is. Fixed in part 2026-12-12 (#585): Settings → Advanced
+Settings → "Relay even when this computer cannot be reached from the internet" (`network.relay_forwarding`, now in
+`PUT /api/admin/config` and `config/default.toml`). Left:
+- **Relay for one's own network without being told.** Accept a reservation over a connection whose remote address
+  is private (LAN, loopback, an overlay's 100.64/10) while `relay_forwarding_auto` is on and the connection is not
+  metered. libp2p-relay 0.21's rate limiter sees `(peer, addr)` for a reservation but only the SOURCE for a circuit,
+  so the circuit gate cannot tell whose circuit it is: allow circuits while such a reservation is held (a circuit to
+  a peer with no reservation is refused by libp2p anyway) and keep `circuits_to_end` from ending them. A relay
+  boundary: security review before it ships. Prior art: libp2p's relay v2 spec leaves reservation admission to the
+  relay's policy; Tailscale's DERP relays only for nodes of the same tailnet.
+- **Minutes before peers arrive.** After the reservation the VM still had 1 peer for ~5 minutes: its own dials (PEX,
+  every 2 min) go to peers' direct addresses it cannot reach, and peers reach it only once its relayed address has
+  spread. Dialling a peer through the bridge needs that peer to hold a reservation ON the bridge (relay v2 refuses a
+  CONNECT to a destination without one), so the fix is on the bridge's side: name the reserving peer, by its circuit
+  address, in the bridge's next peer-exchange answers (`helpers::pex_answer`) and ask its connected peers to dial it.
 
 #### #569 — Two computers meeting fill their connection's 100 streams, and a far peer's parts list is dropped
 `P1` · network / split routing · **BUILT 2026-12-10, field check left** — found when the AU card vanished from this
@@ -11022,7 +11043,7 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-12** (#579, #580, #581, #582, #583, #584)
+**Closed 2026-12-12** (#579, #580, #581, #582, #583, #584, #585)
 - #584 — `P2` — **`/v1/models` listed models no computer in reach could serve — CLOSED: fixed.** Field report
   2026-12-11: a node whose only peer was its bridge listed four split models whose other parts were held by computers
   it had only heard of by gossip, each failing on first use. `ModelRegistry::model_is_servable` now counts a holder
@@ -11031,6 +11052,14 @@ grep `^| N |`).
   (`every_part_has_a_holder_on_record`), which looks one up and dials it. Two probes joined to the swarm at 9 peers:
   v0.3.340 listed 50 models, this build 49 — the one dropped, `google-gemma-4-26b-a4b-it-q4-k-m`, the model the
   report could not route.
+- #585 — `P2` — **Three settings only a hand edit could reach, and a reply that could not be asked for again —
+  CLOSED: fixed.** Field reports 2026-12-11. Settings gains "Longest conversation" (`max_seq_len_override`: automatic
+  names the default, then 4K-128K, a hand-set length offered as itself; three refusals already said to raise it "in
+  Settings", where it was not; applied to the pool live, so the next worker and the advertised ceiling follow — it was
+  set from the boot snapshot only) and "Relay even when this computer cannot be reached from the internet"
+  (`network.relay_forwarding`, #586). The chat's last reply gains "Write this reply again" (a failed one too: its
+  question is asked again, pictures included); the message list is `aria-busy` while a reply streams, so a screen
+  reader reads it once finished; the reply actions have names and show on keyboard focus. Copy already existed.
 - #583 — `P2` — **The dashboard chat had no thinking choice, no sign of how full a conversation was, and a fixed
   2048-token reply — CLOSED: fixed.** Field reports 2026-12-11: a reasoning model could spend the whole reply thinking
   and answer nothing; past 50 messages the oldest silently stopped being sent. The chat now offers Thinking (Model's

@@ -91,7 +91,10 @@ regions each one crossed, starting here, and whether it succeeded.
 Read or update daemon configuration. Both need the API key.
 
 `PUT` changes only the settings the dashboard exposes (contribution level, disk,
-bandwidth, concurrency, auto-manage, update mode, relaying, LAN trust, …). A key
+bandwidth, concurrency, auto-manage, update mode, relaying, LAN trust, the longest
+conversation — `max_seq_len_override` in tokens, `0` automatic, held to
+512-1,048,576, used by the next model that loads; `GET` also gives
+`max_seq_len_default`, what automatic is — …). A key
 it does not apply is refused with a 400 naming it; for a `config.toml` setting
 such as `network.enable_upnp` or `network.external_addresses`, the message says
 which section of `config.toml` to put it in.

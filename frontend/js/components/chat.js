@@ -517,28 +517,12 @@
     send: async function() {
       // Per SESSION, not per page: another chat generating must not block this
       // one, and the guard has to agree with the button the user is looking at.
-      if (App.chat._isStreaming(S.currentSessionId)) return;
-      if (!S.currentModel) {
-        App.ui.showBanner('warning', I18n.t('chat.no_model_warning'));
-        return;
-      }
-
-      if (S.currentSessionId && S.sessions[S.currentSessionId] && S.sessions[S.currentSessionId].model) {
-        var allIds = S._modelDropdownData.map(function(m) { return m.id; });
-        if (allIds.indexOf(S.sessions[S.currentSessionId].model) === -1) {
-          App.ui.showBanner('warning', I18n.t('chat.model_unavailable_new', { model: U.formatModelDisplayName(S.sessions[S.currentSessionId].model) }));
-          return;
-        }
-      }
+      if (!App.chat._mayAsk()) return;
 
       var input = document.getElementById('chat-input');
       var text = input.value.trim();
       var images = S.pendingImages.slice();
       if (!text && images.length === 0) return;
-
-      if (!S.currentSessionId || !S.sessions[S.currentSessionId]) {
-        App.chat.newSession();
-      }
 
       input.value = '';
       U.autoResizeInput();
@@ -546,6 +530,58 @@
       // under the box went on showing the sent message's (report #007).
       U.updateTokenCounter();
       clearPendingImages();
+      return App.chat._ask(text, images);
+    },
+
+    // May this chat ask its model now? Not while it is already answering, and
+    // not with no model or a model that has gone from the list.
+    _mayAsk: function() {
+      if (App.chat._isStreaming(S.currentSessionId)) return false;
+      if (!S.currentModel) {
+        App.ui.showBanner('warning', I18n.t('chat.no_model_warning'));
+        return false;
+      }
+      if (S.currentSessionId && S.sessions[S.currentSessionId] && S.sessions[S.currentSessionId].model) {
+        var allIds = S._modelDropdownData.map(function(m) { return m.id; });
+        if (allIds.indexOf(S.sessions[S.currentSessionId].model) === -1) {
+          App.ui.showBanner('warning', I18n.t('chat.model_unavailable_new', { model: U.formatModelDisplayName(S.sessions[S.currentSessionId].model) }));
+          return false;
+        }
+      }
+      return true;
+    },
+
+    // Ask the last question again for a new reply (field report 2026-12-11:
+    // a reply could be copied but not asked for again). Only the LAST reply,
+    // as every chat client offers it: a reply further up has later turns that
+    // were written after it. The question and its reply leave the
+    // conversation and the question is asked as it was, pictures included;
+    // what is in the message box stays there.
+    regenerate: function() {
+      if (!App.chat._mayAsk()) return;
+      var session = S.currentSessionId && S.sessions[S.currentSessionId];
+      if (!session) return;
+      var msgs = session.messages;
+      if (msgs.length === 0) return;
+      // A reply that failed was never kept: the question is then the last turn.
+      var drop = msgs[msgs.length - 1].role === 'assistant' ? 2 : 1;
+      var question = msgs[msgs.length - drop];
+      if (!question || question.role !== 'user') return;
+      msgs.splice(msgs.length - drop, drop);
+      var images = (question.images || []).map(function(url) { return { data_url: url }; });
+      // A message of pictures alone was stored under the placeholder.
+      var text = (images.length > 0 && question.content === I18n.t('chat.image_placeholder')) ? '' : question.content;
+      App.chat.renderMessages();
+      return App.chat._ask(text, images);
+    },
+
+    // Send `text` (and pictures, each `{data_url}`) as the next turn and write
+    // the reply in. `send` reads them off the message box; `regenerate` off
+    // the question it asks again.
+    _ask: async function(text, images) {
+      if (!S.currentSessionId || !S.sessions[S.currentSessionId]) {
+        App.chat.newSession();
+      }
 
       var session = S.sessions[S.currentSessionId];
       var displayText = text || (images.length > 0 ? I18n.t('chat.image_placeholder') : '');
@@ -1106,6 +1142,14 @@
       var stop = document.getElementById('stop-btn');
       if (send) { send.disabled = on; send.hidden = on; }
       if (stop) stop.hidden = !on;
+      // The list is a live region: busy while a reply is written, so a screen
+      // reader reads the finished reply once rather than every piece of it as
+      // it arrives (ARIA's aria-busy). `answering` hides "write again".
+      var list = document.getElementById('chat-messages');
+      if (list) {
+        list.setAttribute('aria-busy', on ? 'true' : 'false');
+        list.classList.toggle('answering', on);
+      }
     },
 
     /// Build the line shown while a reply is still being worked on.

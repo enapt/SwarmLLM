@@ -2263,6 +2263,12 @@ impl SharedState {
         // theirs, as their threads.
         self.model_process_pool
             .set_activation_compression(live.inference.activation_compression);
+        // The next worker serves conversations this long, and the capability
+        // this node advertises says so (`context_ceiling_tokens` reads the
+        // pool): set only from the boot snapshot, a change in Settings or a
+        // reload reached neither until a restart. Running workers keep theirs.
+        self.model_process_pool
+            .set_max_seq_len_override(live.inference.max_seq_len_override);
         let enabled = live.auto_manage.enabled;
         let was = self
             .models

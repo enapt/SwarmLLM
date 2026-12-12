@@ -360,8 +360,18 @@
       compareBtn.className = 'msg-action-btn'; compareBtn.dataset.action = 'compare';
       compareBtn.title = I18n.t('chat.compare_question');
       compareBtn.innerHTML = '&#8644;';
+      var regenBtn = document.createElement('button');
+      regenBtn.className = 'msg-action-btn'; regenBtn.dataset.action = 'regenerate';
+      regenBtn.title = I18n.t('chat.regenerate');
+      regenBtn.innerHTML = '&#8635;';
+      // An icon is not a name: each says what it does to a screen reader too.
+      [copyBtn, compareBtn, regenBtn].forEach(function(b) {
+        b.type = 'button';
+        b.setAttribute('aria-label', b.title);
+      });
       actions.appendChild(copyBtn);
       actions.appendChild(compareBtn);
+      actions.appendChild(regenBtn);
       roleEl.appendChild(actions);
     }
 

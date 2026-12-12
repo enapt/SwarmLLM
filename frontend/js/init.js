@@ -735,6 +735,14 @@
         }
         return;
       }
+      if (target.getAttribute('data-action') === 'regenerate') {
+        // Only the last reply is asked for again (the button shows on no other).
+        var msgEl3 = target.closest('.chat-msg');
+        var list = msgEl3 && msgEl3.parentElement;
+        var all = list ? list.querySelectorAll('.chat-msg') : [];
+        if (all.length && all[all.length - 1] === msgEl3) App.chat.regenerate();
+        return;
+      }
       if (target.getAttribute('data-action') === 'compare') {
         var msgEl2 = target.closest('.chat-msg');
         if (msgEl2) {

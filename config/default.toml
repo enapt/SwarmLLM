@@ -44,6 +44,13 @@ max_cpu_threads = 0            # 0 = auto from [node] contribution (half / three
 #   disable_default_bootstrap = true
 enable_relay = true
 enable_relay_client = true
+# Pass traffic between other computers that cannot reach each other directly.
+# Both are in the dashboard: Settings → Advanced Settings.
+# relay_forwarding_auto = true     # once this computer is reachable from the internet,
+                                   # and not while its connection is metered
+# relay_forwarding = false         # always, reachable or not: for a computer on your own
+                                   # network, or a private one such as Tailscale, that
+                                   # reaches the swarm only through this one
 # Ceiling on simultaneous peer connections. Left unset it follows
 # [node] contribution — minimal 150, moderate 300, maximum 500. Set a number
 # to override that in either direction.
