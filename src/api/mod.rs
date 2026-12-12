@@ -106,6 +106,8 @@ pub(crate) const REPETITION_PENALTY_MAX: f32 = 10.0;
 /// every repeated score into 0 or infinity. The door refuses anything ≤ 0.
 pub(crate) const REPETITION_PENALTY_FLOOR: f32 = 0.01;
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 32768;
+/// A reply nobody sized may use no more than one a caller sized could.
+const _: () = assert!(crate::types::DEFAULT_REPLY_BUDGET <= DEFAULT_MAX_TOKENS);
 pub(crate) const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 15;
 
 /// A generation streaming to a client must stop if the consumer stops reading
@@ -187,8 +189,9 @@ pub(crate) fn sse_send_live_blocking<T>(tx: &tokio::sync::mpsc::Sender<T>, ev: T
 /// - temperature: [0.0, 2.0]
 /// - top_p: (EPSILON, 1.0]
 /// - max_tokens: `None` (caller named no budget) becomes `DEFAULT_REPLY_BUDGET`
-///   with `max_tokens_explicit: false`, which lets the serving node lower it to
-///   whatever the model's real context window leaves free. `Some(n)` is clamped
+///   (32,768) with `max_tokens_explicit: false`, which lets the serving node
+///   lower it to whatever the model's real context window leaves free — so a
+///   reply nobody sized may use what the conversation leaves. `Some(n)` is clamped
 ///   to [1, DEFAULT_MAX_TOKENS] and marked explicit, so a budget the caller
 ///   chose is honoured or refused, never silently shortened.
 /// - frequency/presence penalties: [-2.0, 2.0]

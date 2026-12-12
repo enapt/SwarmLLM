@@ -87,7 +87,9 @@ mod tests {
     fn sampling_params_default() {
         let params = SamplingParams::default();
         assert!((params.temperature - 0.7).abs() < f32::EPSILON);
-        assert_eq!(params.max_tokens, 2048);
+        // What a reply nobody sized may use, lowered to fit by the serving node.
+        assert_eq!(params.max_tokens, 32_768);
+        assert!(!params.max_tokens_explicit);
         assert_eq!(params.top_k, 40);
     }
 

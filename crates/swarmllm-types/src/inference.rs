@@ -283,14 +283,19 @@ pub enum Role {
     Tool,
 }
 
-/// How many tokens a reply may use when the caller named no budget of its own.
-///
-/// Deliberately a modest constant rather than "whatever the window leaves":
-/// vLLM defaults a missing `max_tokens` to `max_model_len - prompt_tokens`, and
-/// on a long-context model that reserves enormously more KV than the reply
-/// needs — the preemption storm reported as verl#5504. The serving node lowers
-/// this to fit a small window; it never raises it to fill a large one.
-pub const DEFAULT_REPLY_BUDGET: u32 = 2048;
+/// How many tokens a reply may use when the caller named no budget of its own:
+/// what the model's context leaves, up to this — the most any caller may ask
+/// (`api::DEFAULT_MAX_TOKENS`). A ceiling, never a demand: the serving node
+/// lowers it to the room its window leaves (`resolve_max_new_tokens`), and a
+/// split's reply ends at the window with `finish_reason: "length"`. vLLM
+/// defaults a missing `max_tokens` to `max_model_len - prompt_tokens`;
+/// llama.cpp's server (`n_predict = -1`) and Ollama run to the end of the text
+/// or the context. It was 2048 until 2026-12-12, against vLLM's KV
+/// over-reservation (verl#5504) — which no longer binds here, since a reply
+/// reserves at most one growth quantum whatever its budget
+/// (`reply_reserve_positions`) — and a reasoning model asked with no budget,
+/// as the dashboard asks, could think through all 2048 and answer nothing.
+pub const DEFAULT_REPLY_BUDGET: u32 = 32_768;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SamplingParams {

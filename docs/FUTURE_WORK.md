@@ -11088,6 +11088,10 @@ grep `^| N |`).
   no longer sent" past 50), numbers in the dashboard's language (`utils.formatWholeNumber`), and sends no `max_tokens`
   (the daemon fits the reply to the context; Stop ends it). Checked on a swarm-joined dev node: Qwen3 4B with Off
   answered "17 × 24 = 408" with no thinking; gpt-oss offered Low / Medium / High; TinyLlama hid the choice.
+  **Correction (pre-release review, 2026-12-12)**: sending no `max_tokens` did NOT lift the cut — the door turned an
+  absent budget into its own 2048 (`DEFAULT_REPLY_BUDGET`), which the worker may only lower. Fixed the same day: an
+  absent budget is now what the window leaves, up to 32,768 (`docs/invariants/api-surfaces.md` § "A reply budget the
+  caller did not choose is a ceiling"; test `a_reply_nobody_sized_may_use_what_the_window_leaves`).
 - #582 — `P2` — **A model part of which NO computer holds was answered as a peer that had gone — CLOSED: fixed.** Field
   report 2026-12-11: a Gemma 4 26B build with 12 of 30 parts held, the rest held by nobody, answered "the peer that held
   that piece has gone" + `model_incomplete_in_swarm` ("may fix itself shortly") while another build of the same model was

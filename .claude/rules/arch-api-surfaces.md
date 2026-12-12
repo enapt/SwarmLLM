@@ -27,7 +27,7 @@ measured at, and what a change must keep — lives in `docs/invariants/`.
 
 ## A reply budget the caller did not choose is a ceiling, not a demand
 
-**`model_worker::resolve_max_new_tokens`** is the single answer to "how many tokens may this reply use"; both tokenization sites call it AND assign the result back to `gen.sampling.max_tokens`. An absent `max_tokens` is lowered to fit, never raised or refused; an EXPLICIT one is honoured or refused with the number that fits. `SamplingParams.max_tokens_explicit` is a `#[serde(default)]` bool, not `Option<u32>`.
+**`model_worker::resolve_max_new_tokens`** is the single answer to "how many tokens may this reply use"; both tokenization sites call it AND assign the result back to `gen.sampling.max_tokens`. An absent `max_tokens` (`DEFAULT_REPLY_BUDGET`, 32,768: what the window leaves) is lowered to fit, never raised or refused; an EXPLICIT one is honoured or refused with the number that fits. `SamplingParams.max_tokens_explicit` is a `#[serde(default)]` bool, not `Option<u32>`.
 
 → `docs/invariants/api-surfaces.md` § "A reply budget the caller did not choose is a ceiling, not a demand"
 
@@ -141,7 +141,7 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 ## A sampling knob is applied or refused at the door, never accepted and dropped (2026-12-12)
 
-**`SettledSampling::from_extras`** settles `top_k`, `min_p`, `repetition_penalty` and `seed` once in `validate_chat_request` (400 naming the field); only `to_sampling_params` reads it. A seeded draw is keyed by its place in the reply (`sampling::seeded_noise`); trailer `0x16` is gated in ONE place, `pipeline_stream::encode_forward_for_wire` (`features::SAMPLING_EXTRAS`).
+**`SettledSampling::from_extras`** settles `top_k`, `min_p`, `repetition_penalty` and `seed` once in `validate_chat_request` (400 naming the field); only `to_sampling_params` reads it. A surface translating into a chat request hands them across by `SettledSampling::KNOBS` (`/v1/responses`). A seeded draw is keyed by its place in the reply (`sampling::seeded_noise`); trailer `0x16` is gated in ONE place, `pipeline_stream::encode_forward_for_wire` (`features::SAMPLING_EXTRAS`).
 
 → `docs/invariants/api-surfaces.md` § "A sampling knob is applied or refused at the door"
 

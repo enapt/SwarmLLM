@@ -342,12 +342,26 @@ does **not** bump `PROTOCOL_VERSION`. Pinned by
 `a_peer_without_the_explicit_flag_is_read_as_not_explicit` and
 `the_wire_still_carries_a_concrete_max_tokens_for_older_peers`.
 
-**Lowered to fit, never raised to fill.** vLLM defaults a missing `max_tokens`
-to `max_model_len - prompt_tokens`; on a long-context model that reserves far
-more KV than the reply needs, which is the preemption storm reported as
-verl#5504. `DEFAULT_REPLY_BUDGET` (2048) is therefore a ceiling the serving node
-may only lower. This also preserves each surface's own default — MCP asks for
-512 and still gets 512 on a 128k model.
+**Lowered to fit, never raised to fill — and since 2026-12-12 the ceiling is
+what the window leaves.** `DEFAULT_REPLY_BUDGET` was 2048, a ceiling the serving
+node may only lower, for fear of vLLM's `max_model_len - prompt_tokens` default
+reserving far more KV than a reply needs (verl#5504). That fear stopped binding
+here on 2026-09-26: a reply's reservation is capped at one growth quantum
+whatever its budget (`reply_reserve_positions`), and the cache grows as the
+reply does. The 2048 did bind a reasoning model asked with no budget: the
+dashboard names none, and Qwen3 could think through all 2048 tokens and answer
+nothing (field report 2026-12-11). `768e0b9b2` removed the dashboard's own 2048
+and said the cut was gone; the door's default was the same number, so the cut
+stayed (pre-release review, 2026-12-12). It is now 32,768, the most a caller may
+ask (`api::DEFAULT_MAX_TOKENS`, asserted at compile time), lowered by the worker
+to the room its window leaves; a split's reply ends at the window with `length`
+(`length_finish_or_error`); the planner prices a reply by its expected length
+capped by the budget (`forward_passes`), so a larger ceiling prices nothing
+differently. Prior art: vLLM (`max_model_len - prompt_len`), llama.cpp's server
+(`n_predict = -1`, "no limit", `common.h:450` at 4b1a27f), Ollama
+(`num_predict = -1`). Each surface's own default is untouched — MCP asks for
+512 and still gets 512 on a 128k model. Test
+`a_reply_nobody_sized_may_use_what_the_window_leaves`.
 
 **An explicit budget is honoured or refused, never shortened.** Serving a
 quarter of what was asked for cannot be diagnosed from outside the server.
@@ -372,9 +386,9 @@ reader sees the budget granted, not the one asked for.
 An absent `max_tokens` is NOT a value to check against the window — it is our
 own fallback, and checking it refused every non-empty prompt on every
 2048-context model, TinyLlama included (report #001). Non-explicit is **lowered
-to fit, never raised to fill** (vLLM's `max_model_len - prompt_len` is the
-verl#5504 over-reservation trap, and raising it would also override MCP's
-deliberate 512). An **explicit** budget is honoured exactly or refused with the
+to fit, never raised to fill** (raising it would override MCP's deliberate 512);
+the chat door's own default is what the window leaves, up to 32,768, since
+2026-12-12 (above). An **explicit** budget is honoured exactly or refused with the
 number that would fit — never silently shortened.
 
 `SamplingParams.max_tokens_explicit` is a `#[serde(default)]` **bool beside the
@@ -2713,7 +2727,10 @@ wrote the same 12 bananas as none; `min_p: 2` (out of range) was a 200; the same
 **The rule.** `SettledSampling::from_extras` (`api/openai/types.rs`) reads and checks the four ONCE in
 `validate_chat_request` (vLLM's ranges: `top_k` -1/0 none or ≥ 1, `min_p` 0–1, `repetition_penalty` > 0 and
 ≤ `REPETITION_PENALTY_MAX`, `seed` any integer); `to_sampling_params` is its only reader. They stay in `extras`
-as sent for a cloud provider. A value no sampler can apply is a 400 naming the field.
+as sent for a cloud provider. A value no sampler can apply is a 400 naming the field. `/v1/responses` builds a
+chat request of its own and hands the four across from its catch-all by `SettledSampling::KNOBS` — the one list
+(`the_knobs_list_is_what_the_door_reads`); it had kept only `seed`, so `top_k`, `min_p` and `repetition_penalty`
+were accepted there and applied nowhere (pre-release review, 2026-12-12; `the_sampling_knobs_reach_the_chat_door`).
 
 **How each is drawn** (`inference::sampling`, the one `sample_token_with_ctx` every draw reaches):
 - `repetition_penalty` — llama.cpp's `llama_sampler_penalties_apply`: a repeated token's positive score is

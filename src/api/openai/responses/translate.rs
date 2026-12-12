@@ -115,6 +115,17 @@ pub fn request_to_chat(
     if let Some(effort) = req.reasoning.as_ref().and_then(|r| r.effort.as_ref()) {
         extras.insert("reasoning_effort".into(), serde_json::json!(effort));
     }
+    // The sampling knobs the chat door settles arrive here in the catch-all:
+    // each is handed across, so the door applies or refuses it as on
+    // /v1/chat/completions. Left behind, `top_k`, `min_p` and
+    // `repetition_penalty` were accepted here and applied nowhere (pre-release
+    // review, 2026-12-12). Only these: the rest of the catch-all may reach a
+    // cloud provider through the chat request's own.
+    for knob in crate::api::openai::types::SettledSampling::KNOBS {
+        if let Some(v) = req.extras.get(knob) {
+            extras.entry(knob.to_string()).or_insert_with(|| v.clone());
+        }
+    }
 
     Ok(ChatCompletionRequest {
         model: req.model.clone(),
@@ -1434,6 +1445,50 @@ mod tests {
         .unwrap();
         let chat = request_to_chat(&req, None).unwrap();
         assert_eq!(chat.messages.len(), 1);
+    }
+
+    /// The sampling knobs a Responses caller sends reach the chat door, which
+    /// applies or refuses them as on /v1/chat/completions — never accepted and
+    /// dropped (pre-release review, 2026-12-12).
+    #[test]
+    fn the_sampling_knobs_reach_the_chat_door() {
+        use crate::api::openai::types::SettledSampling;
+        let mut req = req_text("hi");
+        for (k, v) in [
+            ("top_k", json!(1)),
+            ("min_p", json!(0.25)),
+            ("repetition_penalty", json!(1.3)),
+        ] {
+            req.extras.insert(k.into(), v);
+        }
+        let chat = request_to_chat(&req, None).unwrap();
+        let settled = SettledSampling::from_extras(&chat.extras).unwrap();
+        assert_eq!(settled.top_k, Some(1));
+        assert_eq!(settled.min_p, 0.25);
+        assert!((settled.repetition_penalty - 1.3).abs() < 1e-6);
+
+        let mut bad = req_text("hi");
+        bad.extras.insert("min_p".into(), json!(2));
+        let chat = request_to_chat(&bad, None).unwrap();
+        assert!(
+            SettledSampling::from_extras(&chat.extras).is_err(),
+            "refused, as on chat"
+        );
+    }
+
+    /// Every field the door reads is on the list a translating surface hands
+    /// across: a knob added to one and not the other is accepted and dropped.
+    #[test]
+    fn the_knobs_list_is_what_the_door_reads() {
+        use crate::api::openai::types::SettledSampling;
+        for knob in SettledSampling::KNOBS {
+            let mut extras = std::collections::HashMap::new();
+            extras.insert(knob.to_string(), json!("not a number"));
+            assert!(
+                SettledSampling::from_extras(&extras).is_err(),
+                "{knob} is read by the door"
+            );
+        }
     }
 
     /// `reasoning.effort` reaches the chat door as `reasoning_effort` (#391),

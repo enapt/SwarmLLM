@@ -497,6 +497,10 @@ impl Default for SettledSampling {
 }
 
 impl SettledSampling {
+    /// The request fields [`Self::from_extras`] reads — the one list a surface
+    /// that translates into a chat request hands across (`/v1/responses`).
+    pub(crate) const KNOBS: [&'static str; 4] = ["top_k", "min_p", "repetition_penalty", "seed"];
+
     /// Read and check the four knobs, as vLLM checks them: `top_k` an integer,
     /// `-1` or `0` for none, else at least 1; `min_p` in `[0, 1]`;
     /// `repetition_penalty` above 0 (and at most `REPETITION_PENALTY_MAX`);

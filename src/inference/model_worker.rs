@@ -14883,8 +14883,8 @@ fn resolve_max_new_tokens(
 
     let asked = params.max_tokens;
     if !params.max_tokens_explicit {
-        // Our own default. Lower it to what the window leaves — never raise it,
-        // so a long-context model does not start generating to the horizon.
+        // Our own default (`DEFAULT_REPLY_BUDGET`, or a surface's own, MCP's
+        // 512): lowered to what the window leaves, never raised, never refused.
         return Ok(asked.min(room as u32));
     }
 
@@ -15288,12 +15288,29 @@ mod utf8_stream_tests {
 
     /// A budget the caller did not choose is a CEILING — lowered to fit, never
     /// raised to fill. MCP asks for 512 on a 128k model and must still get 512,
-    /// not 128k: vLLM's `max_model_len - prompt_tokens` default is what causes
-    /// the KV over-reservation in verl#5504.
+    /// not 128k.
     #[test]
     fn a_default_budget_is_never_raised_to_fill_a_large_window() {
         let got = resolve_max_new_tokens(100, &budget(512, false), 131_072, "qwen").unwrap();
         assert_eq!(got, 512);
+    }
+
+    /// A reply NOBODY sized may use what the window leaves (2026-12-12). The
+    /// dashboard names no budget; at the old 2048 a reasoning model could think
+    /// through all of it and answer nothing, on a 32K window. Still lowered to
+    /// fit a small window (report #001's TinyLlama case).
+    #[test]
+    fn a_reply_nobody_sized_may_use_what_the_window_leaves() {
+        let nobody_sized = SamplingParams::default();
+        assert!(!nobody_sized.max_tokens_explicit);
+        assert_eq!(
+            resolve_max_new_tokens(1_000, &nobody_sized, 32_768, "qwen3").unwrap(),
+            31_768
+        );
+        assert_eq!(
+            resolve_max_new_tokens(39, &nobody_sized, 2_048, "tinyllama").unwrap(),
+            2_009
+        );
     }
 
     /// A budget the caller DID choose is honoured exactly, or refused — never
