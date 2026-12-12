@@ -383,6 +383,15 @@ pub fn serialize_peer_to_json(
                 })
                 .collect();
             o.insert("links".into(), serde_json::json!(links));
+            // The protocol features this build has that it does not advertise,
+            // by name (`features::NAMED`): what a split that left it out, or a
+            // setting it was not sent, is read against. Display only.
+            o.insert(
+                "features_lacking".into(),
+                serde_json::json!(peer.capability.as_ref().map(|c| {
+                    crate::types::features::names(crate::types::features::ALL & !c.features)
+                })),
+            );
             o.insert(
                 "last_seen".into(),
                 serde_json::json!(peer.last_seen.to_rfc3339()),
@@ -610,6 +619,55 @@ fn peer_short_name(state: &crate::daemon::state::SharedState, peer: &libp2p::Pee
     }
 }
 
+/// One connected peer as the report lists it: its id, its release, how this
+/// node is connected to it, and the protocol features this build has that it
+/// lacks (`features::ALL` it does not advertise, by name) — what a split that
+/// left it out, or a setting it was not sent, is read against. Display only.
+fn peer_report_line(
+    node: &crate::types::NodeId,
+    version: Option<&str>,
+    features: Option<u64>,
+    links: &str,
+) -> String {
+    use crate::types::features;
+    let lacks = match features {
+        None => "no capability heard yet".to_string(),
+        Some(bits) => match features::names(features::ALL & !bits) {
+            missing if missing.is_empty() => "lacks nothing this build has".to_string(),
+            missing => format!("lacks {}", missing.join(", ")),
+        },
+    };
+    format!(
+        "{node}  {}  {links}  {lacks}",
+        version
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "v?".into())
+    )
+}
+
+/// A peer's live connections in a few words: "direct, by us (pex)",
+/// "relayed via abababab, by them", joined with " + ".
+fn links_phrase(
+    ss: &crate::daemon::state::SharedState,
+    links: &[crate::daemon::state::PeerLink],
+) -> String {
+    if links.is_empty() {
+        return "no connection recorded".into();
+    }
+    links
+        .iter()
+        .map(|l| {
+            let how = match l.relayed_via {
+                Some(r) => format!("relayed via {}", peer_short_name(ss, &r)),
+                None => "direct".to_string(),
+            };
+            let site = l.site.map(|s| format!(" ({s})")).unwrap_or_default();
+            format!("{how}, by {}{site}", l.dialled_by())
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 /// How each peer is connected (#586's field check, "which dial connected"):
 /// direct and relayed counts, the dials this node made by the site that made
 /// them, and one line per relayed connection naming its relay
@@ -794,6 +852,28 @@ pub async fn diagnostics(
         ss.cfg().inference.tensor_parallel,
         ss.config.inference.gpu_layers
     );
+    // The settings a field report is read against first (#585, #586): the
+    // longest conversation, private mode and the two relay switches — the
+    // verdict they make is the NAT section's "relaying for".
+    {
+        let cfg = ss.cfg();
+        let _ = writeln!(
+            out,
+            "longest conversation: {}  private_mode: {}  relay_forwarding: {}  relay_forwarding_auto: {}",
+            match cfg.inference.max_seq_len_override {
+                Some(n) if n > 0 => n.to_string(),
+                _ => format!(
+                    "automatic ({})",
+                    crate::inference::split::DEFAULT_MAX_SEQ_LEN
+                ),
+            },
+            ss.credits
+                .private_mode
+                .load(std::sync::atomic::Ordering::Relaxed),
+            cfg.network.relay_forwarding,
+            cfg.network.relay_forwarding_auto,
+        );
+    }
     // Read the runtime atomic, not the startup-frozen config. Turning
     // auto-manage off is a live toggle (`PUT /api/admin/config`), so printing
     // the config value reported it as still ON after it had been switched off —
@@ -1033,7 +1113,28 @@ pub async fn diagnostics(
         let _ = writeln!(out, "  (the first 20)");
     }
     for entry in ss.connected_node_ids.iter().take(20) {
-        let _ = writeln!(out, "  {}", entry.key());
+        let node = entry.key();
+        let (version, features, pid) = match ss.peer_registry.get(node) {
+            Some(p) => (
+                p.capability
+                    .as_ref()
+                    .map(|c| c.version.clone())
+                    .filter(|v| !v.is_empty()),
+                p.capability.as_ref().map(|c| c.features),
+                p.peer_id_bytes
+                    .as_deref()
+                    .and_then(|b| libp2p::PeerId::from_bytes(b).ok()),
+            ),
+            None => (None, None, None),
+        };
+        let links = pid
+            .map(|p| links_phrase(ss, &ss.metrics.peer_links.of(&p)))
+            .unwrap_or_else(|| "no connection recorded".into());
+        let _ = writeln!(
+            out,
+            "  {}",
+            peer_report_line(node, version.as_deref(), features, &links)
+        );
     }
 
     // Recent inference failures. The first thing to look at when a user says
@@ -4226,6 +4327,21 @@ mod tests {
             out.contains("relayed via abababab, dialled by us (pex)"),
             "the relay is named as the report names a peer: {out}"
         );
+
+        assert_eq!(
+            links_phrase(&state, &links.of(&vm)),
+            "relayed via abababab, by us (pex)"
+        );
+        assert_eq!(links_phrase(&state, &links.of(&bridge)), "direct, by them");
+        let node = crate::types::NodeId([0xcd; 32]);
+        let all = crate::types::features::ALL;
+        let line = |f| peer_report_line(&node, Some("0.3.340-alpha"), f, "direct, by us (pex)");
+        assert_eq!(
+            line(Some(all & !crate::types::features::SAMPLING_EXTRAS & !crate::types::features::PEX_CIRCUITS)),
+            "cdcdcdcdcdcdcdcd  v0.3.340-alpha  direct, by us (pex)  lacks SAMPLING_EXTRAS, PEX_CIRCUITS"
+        );
+        assert!(line(Some(all)).ends_with("lacks nothing this build has"));
+        assert!(line(None).ends_with("no capability heard yet"));
 
         links.down(&vm, libp2p::swarm::ConnectionId::new_unchecked(1));
         let mut out = String::new();

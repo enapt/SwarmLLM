@@ -7272,9 +7272,13 @@ site), by peers …" with a line per relayed connection, and the relay server's 
 (own-network ones counted apart). Display only. A probe joined to the live swarm read "9 direct, 1 relayed …
 99aafc41 relayed via bfbfeebc, dialled by us (circuit_after_relay)", then the hole punch's direct connection beside
 it. "libp2p" counts dials libp2p made itself (a hole punch, Kademlia, the relay client). Prior art: Kubo's
-`ipfs swarm peers -v` (each connection's address, a circuit naming its relay, and its direction). Tests
+`ipfs swarm peers -v` (each connection's address, a circuit naming its relay, and its direction). The report's peers section gives each peer one line: its release, its connections in
+those words, and the features this build has that it does not advertise, by name (`features::NAMED`, read against the
+bits' own definitions by `every_feature_bit_is_named`, so a new bit cannot go unnamed) — what a split that left a peer
+out, or a trailer a sender withheld, is read against; a settings line above names the longest conversation, private
+mode and both relay switches. Tests
 `the_report_says_which_dial_made_each_connection`, `each_connection_is_kept_until_it_closes`,
-`a_circuit_names_its_relay_in_every_shape`.
+`a_circuit_names_its_relay_in_every_shape`, `every_feature_bit_is_named`.
 
 ## A hot computer takes no new work for others (2026-11-11, FUTURE_WORK #440)
 

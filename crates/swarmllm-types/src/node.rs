@@ -639,6 +639,77 @@ pub mod features {
     pub fn supports(advertised: u64, needed: u64) -> bool {
         advertised & needed == needed
     }
+
+    /// Every bit by its name, lowest first — what the diagnostics report and
+    /// the peers list print, so a peer that lacks one is read without this
+    /// file. A new bit is named here too (`every_feature_bit_is_named`).
+    pub const NAMED: [(u64, &str); 56] = [
+        (RELAY, "RELAY"),
+        (TENSOR_RELAY, "TENSOR_RELAY"),
+        (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
+        (PIPELINE_CHAIN_V2, "PIPELINE_CHAIN_V2"),
+        (FORWARD_ACK, "FORWARD_ACK"),
+        (RESEND_TOKENS, "RESEND_TOKENS"),
+        (NETWORK_COORDS, "NETWORK_COORDS"),
+        (SESSION_KEY_CONFIRM, "SESSION_KEY_CONFIRM"),
+        (FORWARD_GENERATED_IDS, "FORWARD_GENERATED_IDS"),
+        (FORWARD_PRE_EMBEDDED, "FORWARD_PRE_EMBEDDED"),
+        (FORWARD_REFUSAL_REASON, "FORWARD_REFUSAL_REASON"),
+        (FORWARD_SAMPLING, "FORWARD_SAMPLING"),
+        (RESULT_STEP, "RESULT_STEP"),
+        (SPEC_WALK_AT_TAIL, "SPEC_WALK_AT_TAIL"),
+        (COUPLED_SAMPLING, "COUPLED_SAMPLING"),
+        (STREAMED_VERIFY, "STREAMED_VERIFY"),
+        (STREAM_AS_ONE_WORK, "STREAM_AS_ONE_WORK"),
+        (DELEGATED_SPLIT, "DELEGATED_SPLIT"),
+        (CHAINED_VERIFY, "CHAINED_VERIFY"),
+        (KV_HALF_ON_CARD, "KV_HALF_ON_CARD"),
+        (SPLIT_PROMPT_CACHE, "SPLIT_PROMPT_CACHE"),
+        (PROMPT_CHUNKS, "PROMPT_CHUNKS"),
+        (KV_WINDOW_SLIDES, "KV_WINDOW_SLIDES"),
+        (MANIFEST_DIGESTS, "MANIFEST_DIGESTS"),
+        (RELAY_SIGNED, "RELAY_SIGNED"),
+        (PROMPT_ADMISSION, "PROMPT_ADMISSION"),
+        (IMAGES_AT_MARKERS, "IMAGES_AT_MARKERS"),
+        (CHAINED_STREAM, "CHAINED_STREAM"),
+        (REQUESTER_GUESSES, "REQUESTER_GUESSES"),
+        (DRAFT_TREES, "DRAFT_TREES"),
+        (CARRIED_ROUTE, "CARRIED_ROUTE"),
+        (DRAFT_TREE_FLOW, "DRAFT_TREE_FLOW"),
+        (SHARD_BUSY, "SHARD_BUSY"),
+        (RECURRENT_REWIND, "RECURRENT_REWIND"),
+        (STREAM_LOOKAHEAD, "STREAM_LOOKAHEAD"),
+        (STREAM_SPARES, "STREAM_SPARES"),
+        (SERVED_TIME, "SERVED_TIME"),
+        (TEMPLATE_VARS, "TEMPLATE_VARS"),
+        (JUDGES_THE_COORDINATOR, "JUDGES_THE_COORDINATOR"),
+        (SENDS_BLOCK_ROWS, "SENDS_BLOCK_ROWS"),
+        (HOP_TIMINGS, "HOP_TIMINGS"),
+        (PROMPT_PROGRESS, "PROMPT_PROGRESS"),
+        (SERVES_SLICES, "SERVES_SLICES"),
+        (HOW_SERVED, "HOW_SERVED"),
+        (HOW_SERVED_WHY, "HOW_SERVED_WHY"),
+        (PROCESSOR_RUN_FIRST, "PROCESSOR_RUN_FIRST"),
+        (BLOCK_TREES, "BLOCK_TREES"),
+        (RECURRENT_FLOW, "RECURRENT_FLOW"),
+        (CARD_RANGES, "CARD_RANGES"),
+        (FLOW_LIVE_ROWS, "FLOW_LIVE_ROWS"),
+        (CARD_RANGES_BY_USE, "CARD_RANGES_BY_USE"),
+        (PROCESSOR_RUNS, "PROCESSOR_RUNS"),
+        (KV_HALF_ON_PROCESSOR, "KV_HALF_ON_PROCESSOR"),
+        (DEVICE_SETTINGS, "DEVICE_SETTINGS"),
+        (SAMPLING_EXTRAS, "SAMPLING_EXTRAS"),
+        (PEX_CIRCUITS, "PEX_CIRCUITS"),
+    ];
+
+    /// The names of the bits set in `bits`, lowest first.
+    pub fn names(bits: u64) -> Vec<&'static str> {
+        NAMED
+            .iter()
+            .filter(|(bit, _)| bits & bit != 0)
+            .map(|(_, name)| *name)
+            .collect()
+    }
 }
 
 /// The parts list a capability carried until #91 (2j): sent EMPTY, and its
@@ -2502,6 +2573,32 @@ mod version_compat_tests {
             serde_json::to_string(&without).unwrap(),
             r#"{"peers":[]}"#,
             "no coordinate adds nothing to the wire"
+        );
+    }
+
+    /// A report names a peer's missing features from `features::NAMED`; a bit
+    /// left out of it would be missing from every report without a sound. Read
+    /// against this file's own definitions, settings-only bits included.
+    #[test]
+    fn every_feature_bit_is_named() {
+        let src = include_str!("node.rs");
+        let module = src.split("pub mod features").nth(1).unwrap();
+        let defined = module
+            .split("pub const ALL")
+            .next()
+            .unwrap()
+            .matches(": u64 = 1 << ")
+            .count();
+        assert_eq!(features::NAMED.len(), defined, "every bit defined is named");
+        let named = features::NAMED.iter().fold(0u64, |acc, (bit, _)| {
+            assert_eq!(bit.count_ones(), 1);
+            assert_eq!(acc & bit, 0, "a bit named twice");
+            acc | bit
+        });
+        assert_eq!(features::ALL & !named, 0);
+        assert_eq!(
+            features::names(features::PEX_CIRCUITS | features::RELAY),
+            vec!["RELAY", "PEX_CIRCUITS"]
         );
     }
 

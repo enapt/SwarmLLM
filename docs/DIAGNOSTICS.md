@@ -848,6 +848,16 @@ under `??` and draws it nowhere, unless it is on this computer's own network.
 
 ## "How is this computer connected to that one — and which dial made it?" (2026-12-12, #586)
 
+The report's peers section gives each connected peer a line — its release, its connections, and the protocol
+features this build has that it does not advertise (`features::NAMED`; `features_lacking` in `/api/admin/peers`).
+A split that left a peer out, or a sampling setting it was not sent, is read against that last part:
+
+```
+longest conversation: automatic (8192)  private_mode: false  relay_forwarding: false  relay_forwarding_auto: true
+-- peers (8) --
+  99aafc41184e0fd4  v0.3.340-alpha  relayed via bfbfeebc, by us (circuit_after_relay) + direct, by them  lacks SAMPLING_EXTRAS, PEX_CIRCUITS
+```
+
 The diagnostics report's NAT section, and `links` per peer in `/api/admin/peers`:
 
 ```

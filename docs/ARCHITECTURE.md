@@ -2991,7 +2991,9 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - `GET     /api/admin/peers` — Connected peers with latency/trust. Carries
   `links` (each live connection: `relayed_via` — the relay's short id, `null` when direct —
   `dialled_by` `us`/`them`, `site` — which dial made it: `pex`, `relay_providers`, `bootstrap`, … —
-  and `seconds` up; display only, #586's field check, 2026-12-12),
+  and `seconds` up; display only, #586's field check, 2026-12-12), `features_lacking` (the protocol
+  features this build has that the peer does not advertise, by name — `features::NAMED`, guard
+  `every_feature_bit_is_named`; display only),
   `os` (the peer's operating-system FAMILY from its capability — `linux` / `windows` /
   `macos`, `null` from an older build; display only, the dashboard's OS badge, 2026-12-07),
   `ran_for_them` / `ran_for_us` (whole requests this node ran for the peer, and the
