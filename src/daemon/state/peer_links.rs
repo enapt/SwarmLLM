@@ -18,14 +18,21 @@
 
 use dashmap::DashMap;
 use libp2p::swarm::ConnectionId;
-use libp2p::PeerId;
+use libp2p::{Multiaddr, PeerId};
 
 /// One live connection to a peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerLink {
     pub connection: ConnectionId,
-    /// The relay a circuit goes through; `None` for a direct connection.
+    /// A circuit through a relay, not a direct connection.
+    pub relayed: bool,
+    /// The relay a circuit goes through, where it could be named; `None` for a
+    /// direct connection, and for a circuit whose relay no address names.
     pub relayed_via: Option<PeerId>,
+    /// The connection's remote address: a relay that dialled this node is
+    /// found by it ([`PeerLinks::peer_at`]). Never printed — the report
+    /// redacts addresses.
+    pub remote: Multiaddr,
     /// This node dialled it; else the peer did.
     pub we_dialled: bool,
     /// Where this node's dial came from — "pex", "relay_providers",
@@ -80,6 +87,20 @@ impl PeerLinks {
         }
     }
 
+    /// The peer whose direct connection has `remote` as its remote address.
+    /// An inbound circuit through a relay that dialled this node names the
+    /// relay in no address: libp2p's relay client builds the circuit's local
+    /// address from that connection's remote address alone (libp2p-relay
+    /// 0.21.1 `priv_client/transport.rs`, `relay_peer_id: _`).
+    pub fn peer_at(&self, remote: &Multiaddr) -> Option<PeerId> {
+        self.0.iter().find_map(|e| {
+            e.value()
+                .iter()
+                .any(|l| !l.relayed && &l.remote == remote)
+                .then(|| *e.key())
+        })
+    }
+
     /// `peer`'s live connections, oldest first.
     pub fn of(&self, peer: &PeerId) -> Vec<PeerLink> {
         self.0.get(peer).map(|l| l.clone()).unwrap_or_default()
@@ -112,7 +133,9 @@ mod tests {
     ) -> PeerLink {
         PeerLink {
             connection: ConnectionId::new_unchecked(connection),
+            relayed: relayed_via.is_some(),
             relayed_via,
+            remote: Multiaddr::empty(),
             we_dialled: site.is_some(),
             site,
             since: std::time::Instant::now(),
@@ -139,6 +162,27 @@ mod tests {
         links.down(&peer, ConnectionId::new_unchecked(2));
         assert!(links.of(&peer).is_empty());
         assert!(links.0.is_empty(), "a peer with no connection is forgotten");
+    }
+
+    /// A relay that dialled this node is found by the address its connection
+    /// came from — the address an inbound circuit through it arrives on — and
+    /// a circuit with that address is never taken for the relay.
+    #[test]
+    fn a_relay_is_found_by_the_address_its_connection_came_from() {
+        let links = PeerLinks::default();
+        let (relay, other) = (PeerId::random(), PeerId::random());
+        let at: Multiaddr = "/ip4/192.0.2.7/tcp/50123".parse().unwrap();
+        let mut relay_link = link(1, None, None);
+        relay_link.remote = at.clone();
+        links.up(relay, relay_link);
+        let mut circuit = link(2, Some(relay), None);
+        circuit.remote = at.clone();
+        links.up(other, circuit);
+        assert_eq!(links.peer_at(&at), Some(relay));
+        assert_eq!(
+            links.peer_at(&"/ip4/192.0.2.8/tcp/1".parse().unwrap()),
+            None
+        );
     }
 
     /// A peer that opens connection after connection keeps only the newest few.

@@ -152,21 +152,30 @@ impl NetworkManager {
         let remote_addr = endpoint.get_remote_address();
         // How this connection was made, for the peers list and the report
         // (`PeerLinks`): a circuit names its relay in the address dialled, or,
-        // arriving, in the listen address it came in on.
+        // arriving, in the listen address it came in on — except through a
+        // relay that dialled us, which is the connection whose own remote
+        // address the circuit arrived on.
         let site = self.dial_sites.remove(&connection_id);
         let circuit_at = match endpoint {
             libp2p::core::ConnectedPoint::Dialer { address, .. } => address,
             libp2p::core::ConnectedPoint::Listener { local_addr, .. } => local_addr,
         };
-        let relayed_via = endpoint
-            .is_relayed()
-            .then(|| crate::network::relay::relay_named_by(circuit_at))
-            .flatten();
+        let relayed = endpoint.is_relayed();
+        let relayed_via = if relayed {
+            crate::network::relay::relay_named_by(circuit_at).or_else(|| {
+                crate::network::relay::address_before_circuit(circuit_at)
+                    .and_then(|at| self.shared_state.metrics.peer_links.peer_at(&at))
+            })
+        } else {
+            None
+        };
         self.shared_state.metrics.peer_links.up(
             peer_id,
             crate::daemon::state::PeerLink {
                 connection: connection_id,
+                relayed,
                 relayed_via,
+                remote: remote_addr.clone(),
                 we_dialled: endpoint.is_dialer(),
                 site,
                 since: std::time::Instant::now(),
@@ -182,6 +191,7 @@ impl NetworkManager {
             is_loopback,
             is_dialer = endpoint.is_dialer(),
             dial_site = site.unwrap_or("-"),
+            relayed,
             relayed_via = ?relayed_via,
             total_established = self.swarm.network_info().connection_counters().num_established(),
             total_peers = self.swarm.connected_peers().count(),

@@ -7271,7 +7271,11 @@ carries it per peer (`links`), the diagnostics report as "connections: N direct,
 site), by peers …" with a line per relayed connection, and the relay server's reservations beside "relaying for"
 (own-network ones counted apart). Display only. A probe joined to the live swarm read "9 direct, 1 relayed …
 99aafc41 relayed via bfbfeebc, dialled by us (circuit_after_relay)", then the hole punch's direct connection beside
-it. "libp2p" counts dials libp2p made itself (a hole punch, Kademlia, the relay client). Prior art: Kubo's
+it. A circuit through a relay that DIALLED this node names the relay in no address — libp2p-relay 0.21.1's client
+builds the circuit's local address from that connection's remote address and drops the relay's id
+(`priv_client/transport.rs`, `relay_peer_id: _`) — so the relay is the peer whose direct connection has that remote
+address (`PeerLinks::peer_at`, `relay::address_before_circuit`); a circuit is counted relayed on libp2p's own word
+(`is_relayed`) whether or not its relay was named ("relayed via ?"; pre-release review, 2026-12-12). "libp2p" counts dials libp2p made itself (a hole punch, Kademlia, the relay client). Prior art: Kubo's
 `ipfs swarm peers -v` (each connection's address, a circuit naming its relay, and its direction). The report's peers section gives each peer one line: its release, its connections in
 those words, and the features this build has that it does not advertise, by name (`features::NAMED`, read against the
 bits' own definitions by `every_feature_bit_is_named`, so a new bit cannot go unnamed) — what a split that left a peer

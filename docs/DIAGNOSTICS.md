@@ -870,7 +870,8 @@ The diagnostics report's NAT section, and `links` per peer in `/api/admin/peers`
 `relay_providers` (the relay record a computer behind NAT publishes), `lost_peer_lookup`, `mdns`, `bootstrap`,
 `next_hop`, `circuit_after_relay` (a circuit held until its relay was reached, #576), `invite_code`; `libp2p` is a
 dial libp2p made itself (a hole punch, Kademlia, the relay client). The log's `DIAG: connection established` line
-carries the same `dial_site` and `relayed_via`. For a computer behind a bridge: on it, its peers should read
+carries the same `dial_site`, `relayed` and `relayed_via`. "relayed via ?" is a circuit whose relay could not be
+named — one that dialled this computer and whose own connection has since closed. For a computer behind a bridge: on it, its peers should read
 "relayed via <bridge>"; on a computer that found it, "dialled by us (pex)" means the bridge's peer-exchange answer
 named it, `relay_providers` that the slower relay record did.
 

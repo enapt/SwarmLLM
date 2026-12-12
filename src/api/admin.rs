@@ -375,6 +375,7 @@ pub fn serialize_peer_to_json(
                 .iter()
                 .map(|l| {
                     serde_json::json!({
+                        "relayed": l.relayed,
                         "relayed_via": l.relayed_via.map(|r| peer_short_name(state, &r)),
                         "dialled_by": l.dialled_by(),
                         "site": l.site,
@@ -657,9 +658,10 @@ fn links_phrase(
     links
         .iter()
         .map(|l| {
-            let how = match l.relayed_via {
-                Some(r) => format!("relayed via {}", peer_short_name(ss, &r)),
-                None => "direct".to_string(),
+            let how = match (l.relayed, l.relayed_via) {
+                (true, Some(r)) => format!("relayed via {}", peer_short_name(ss, &r)),
+                (true, None) => "relayed via ?".to_string(),
+                (false, _) => "direct".to_string(),
             };
             let site = l.site.map(|s| format!(" ({s})")).unwrap_or_default();
             format!("{how}, by {}{site}", l.dialled_by())
@@ -675,10 +677,7 @@ fn links_phrase(
 fn connection_lines(out: &mut String, ss: &crate::daemon::state::SharedState) {
     use std::fmt::Write as _;
     let links = ss.metrics.peer_links.all();
-    let relayed: Vec<_> = links
-        .iter()
-        .filter(|(_, l)| l.relayed_via.is_some())
-        .collect();
+    let relayed: Vec<_> = links.iter().filter(|(_, l)| l.relayed).collect();
     let mut by_site: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for (_, l) in links.iter().filter(|(_, l)| l.we_dialled) {
         *by_site.entry(l.site.unwrap_or("libp2p")).or_default() += 1;
@@ -708,7 +707,7 @@ fn connection_lines(out: &mut String, ss: &crate::daemon::state::SharedState) {
             peer_short_name(ss, peer),
             l.relayed_via
                 .map(|r| peer_short_name(ss, &r))
-                .unwrap_or_default(),
+                .unwrap_or_else(|| "?".into()),
             l.dialled_by(),
             l.site.map(|s| format!(" ({s})")).unwrap_or_default(),
             l.since.elapsed().as_secs(),
@@ -1112,8 +1111,15 @@ pub async fn diagnostics(
     if ss.connected_node_ids.len() > 20 {
         let _ = writeln!(out, "  (the first 20)");
     }
-    for entry in ss.connected_node_ids.iter().take(20) {
-        let node = entry.key();
+    // The ids first: each line reads two other maps, and holding this set's
+    // iterator across them nests DashMap guards (gotcha #10).
+    let listed: Vec<crate::types::NodeId> = ss
+        .connected_node_ids
+        .iter()
+        .take(20)
+        .map(|entry| entry.key().clone())
+        .collect();
+    for node in &listed {
         let (version, features, pid) = match ss.peer_registry.get(node) {
             Some(p) => (
                 p.capability
@@ -4302,12 +4308,16 @@ mod tests {
         );
         let bridge_node = crate::types::NodeId([0xab; 32]);
         state.peer_id_map.insert(bridge_node, bridge.to_bytes());
-        let link = |c: usize, relayed_via, we_dialled, site| crate::daemon::state::PeerLink {
-            connection: libp2p::swarm::ConnectionId::new_unchecked(c),
-            relayed_via,
-            we_dialled,
-            site,
-            since: std::time::Instant::now(),
+        let link = |c: usize, relayed_via: Option<libp2p::PeerId>, we_dialled, site| {
+            crate::daemon::state::PeerLink {
+                connection: libp2p::swarm::ConnectionId::new_unchecked(c),
+                relayed: relayed_via.is_some(),
+                relayed_via,
+                remote: libp2p::Multiaddr::empty(),
+                we_dialled,
+                site,
+                since: std::time::Instant::now(),
+            }
         };
         let links = &state.metrics.peer_links;
         links.up(vm, link(1, Some(bridge), true, Some("pex")));
@@ -4350,6 +4360,20 @@ mod tests {
         assert!(
             !out.contains("relayed via"),
             "a closed circuit is forgotten: {out}"
+        );
+
+        // A circuit whose relay no address names (one that dialled us and is
+        // gone) is still counted relayed, never direct.
+        let mut unnamed = link(4, None, false, None);
+        unnamed.relayed = true;
+        links.up(vm, unnamed);
+        let mut out = String::new();
+        connection_lines(&mut out, &state);
+        assert!(out.contains("connections: 2 direct, 1 relayed"), "{out}");
+        assert!(out.contains("relayed via ?, dialled by them"), "{out}");
+        assert_eq!(
+            links_phrase(&state, &links.of(&vm)),
+            "relayed via ?, by them"
         );
     }
 }

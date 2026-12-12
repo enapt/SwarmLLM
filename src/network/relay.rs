@@ -493,6 +493,21 @@ pub(crate) fn relay_named_by(addr: &Multiaddr) -> Option<PeerId> {
     None
 }
 
+/// The address a circuit goes through: everything before its `/p2p-circuit`.
+/// `None` for a direct address. An inbound circuit through a relay that
+/// dialled this node is that relay connection's own remote address
+/// (`PeerLinks::peer_at`).
+pub(crate) fn address_before_circuit(addr: &Multiaddr) -> Option<Multiaddr> {
+    let mut base = Multiaddr::empty();
+    for p in addr.iter() {
+        if p == libp2p::multiaddr::Protocol::P2pCircuit {
+            return Some(base);
+        }
+        base.push(p);
+    }
+    None
+}
+
 /// The relay a circuit address goes through, and the relay's own address:
 /// `<relay addr>/p2p/<relay>/p2p-circuit/p2p/<peer>` → `(relay, <relay addr>)`.
 /// `None` for a direct address, or a circuit that names no relay.
@@ -1046,6 +1061,14 @@ mod tests {
         for a in [&dialled, &bare, &listened] {
             assert_eq!(relay_named_by(a), Some(relay), "{a}");
         }
+        // A circuit through a relay that dialled us: its address is that
+        // connection's, ephemeral port and all, and names no relay.
+        let unnamed: Multiaddr = "/ip4/192.0.2.7/tcp/50123/p2p-circuit".parse().unwrap();
+        assert_eq!(relay_named_by(&unnamed), None);
+        assert_eq!(
+            address_before_circuit(&unnamed),
+            Some("/ip4/192.0.2.7/tcp/50123".parse().unwrap())
+        );
         let direct: Multiaddr = format!("/ip4/192.0.2.7/udp/8800/quic-v1/p2p/{target}")
             .parse()
             .unwrap();
