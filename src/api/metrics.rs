@@ -79,7 +79,7 @@ pub fn network_traffic_json(shared: &crate::daemon::SharedState) -> serde_json::
         // is the one builder all three status surfaces share, and "how much of
         // my connection is SwarmLLM using" and "how much of that is not even
         // mine" are the same question.
-        "relaying_for_others": shared.relay_forwarding_enabled(),
+        "relaying_for_others": shared.relaying_for_others_now(),
         "relay_bytes_forwarded": shared
             .relay_inference_bytes
             .load(std::sync::atomic::Ordering::Relaxed),

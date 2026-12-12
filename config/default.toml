@@ -46,11 +46,11 @@ enable_relay = true
 enable_relay_client = true
 # Pass traffic between other computers that cannot reach each other directly.
 # Both are in the dashboard: Settings → Advanced Settings.
-# relay_forwarding_auto = true     # once this computer is reachable from the internet,
-                                   # and not while its connection is metered
-# relay_forwarding = false         # always, reachable or not: for a computer on your own
-                                   # network, or a private one such as Tailscale, that
-                                   # reaches the swarm only through this one
+# relay_forwarding_auto = true     # once this computer is reachable from the internet, and
+                                   # before that for a computer on your own network (or a
+                                   # private one such as Tailscale) that reaches the swarm
+                                   # only through this one; not while metered
+# relay_forwarding = false         # always, for any computer, reachable or not, metered or not
 # Ceiling on simultaneous peer connections. Left unset it follows
 # [node] contribution — minimal 150, moderate 300, maximum 500. Set a number
 # to override that in either direction.

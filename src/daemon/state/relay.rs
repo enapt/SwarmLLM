@@ -892,9 +892,11 @@ impl super::SharedState {
     ///
     /// The single source of truth for the relay-forwarder decision — the DHT
     /// relay-service registration, the `relay_capable` capability advertisement,
-    /// the inbound forward gates and the circuit relay server
-    /// (`network::relay::OnlyWhileRelaying`) must all agree, or peers route
-    /// through a node that then refuses to forward.
+    /// the inbound forward gates and the circuit relay server must all agree,
+    /// or peers route through a node that then refuses to forward. The circuit
+    /// relay server also carries circuits for a computer that reached this
+    /// node over its own network when this answers no ([`Self::relay_for_now`],
+    /// #586); nothing else follows it there.
     ///
     /// Three ways to qualify:
     ///  - `--anchor` mode (a dedicated bootstrap/relay node),
@@ -904,6 +906,12 @@ impl super::SharedState {
     ///    `network.relay_forwarding_auto = false` AND does not hold back on a
     ///    metered connection (`metered_hold_now`, #277) — donated, not asked
     ///    for, like a download nobody asked for.
+    ///
+    /// None of them while `network.enable_relay` is off: the owner's word that
+    /// this node relays for nobody, whose relay server is then not built — so
+    /// it advertises no relay, registers none and forwards no messages either
+    /// (security review 2, 2026-12-12: before, it still advertised one whose
+    /// every reservation it refused).
     ///
     /// The settings are read LIVE: Settings writes `relay_forwarding_auto`
     /// into the live config, and until 2026-10-15 this read the boot snapshot,
@@ -917,6 +925,9 @@ impl super::SharedState {
     /// pair.
     pub fn relay_forwarding_enabled(&self) -> bool {
         let cfg = self.cfg();
+        if !cfg.network.enable_relay {
+            return false;
+        }
         if self.config.node.anchor_mode || cfg.network.relay_forwarding {
             return true;
         }
@@ -925,6 +936,44 @@ impl super::SharedState {
                 .publicly_reachable
                 .load(std::sync::atomic::Ordering::Relaxed)
             && !self.metered_hold_now()
+    }
+
+    /// Who the circuit relay server carries circuits for NOW (#586) — the one
+    /// answer its limiters and the liveness tick read
+    /// (`network::relay::RelayAdmission`). Everyone while
+    /// [`Self::relay_forwarding_enabled`]; otherwise, while the owner lets
+    /// this node relay automatically and its connection is not metered, a
+    /// computer that reached it over its own network
+    /// (`network::relay::reached_over_its_own_network`) — the one place a
+    /// computer behind NAT is any use as a relay. Nothing else changes with
+    /// it: the node advertises no relay, registers none and forwards no
+    /// messages for others (`relay_forwarding_enabled` still answers those).
+    /// Nobody while `network.enable_relay` is off — the setting that names the
+    /// circuit relay server, which libp2p builds whatever it says
+    /// (`behaviour::build_behaviour`), so its limiters are what turn it off
+    /// (security review, 2026-12-12); `relay_forwarding_enabled` reads it too.
+    pub fn relay_for_now(&self) -> crate::network::relay::RelayFor {
+        use crate::network::relay::RelayFor;
+        if !self.cfg().network.enable_relay {
+            RelayFor::Nobody
+        } else if self.relay_forwarding_enabled() {
+            RelayFor::Everyone
+        } else if self.cfg().network.relay_forwarding_auto && !self.metered_hold_now() {
+            RelayFor::ItsOwnNetwork
+        } else {
+            RelayFor::Nobody
+        }
+    }
+
+    /// Whether some of this node's traffic is other computers' passing
+    /// through, as every status surface shows it (`relaying_for_others`):
+    /// relaying for everyone ([`Self::relay_forwarding_enabled`], messages
+    /// included), or carrying a circuit while it relays for its own network
+    /// (#586). The owner sees it whenever it uses their upload.
+    pub fn relaying_for_others_now(&self) -> bool {
+        self.relay_forwarding_enabled()
+            || (self.relay_for_now() == crate::network::relay::RelayFor::ItsOwnNetwork
+                && !self.active_relay_circuits.is_empty())
     }
 
     /// Whether other computers can connect to this one directly and, if not,
@@ -1559,6 +1608,68 @@ mod tests {
             state.relay_forwarding_enabled(),
             "an explicit opt-in is the owner asking"
         );
+    }
+
+    /// A computer behind NAT relays for its own network while it may relay
+    /// automatically (#586), and for nobody once the owner turns that off or
+    /// the connection is metered; reachable, it relays for everyone.
+    #[test]
+    fn a_node_behind_nat_relays_for_its_own_network_while_it_may_relay_automatically() {
+        use crate::network::relay::RelayFor;
+        use std::sync::atomic::Ordering;
+        let state = test_state(crate::config::Config::default());
+        assert_eq!(state.relay_for_now(), RelayFor::ItsOwnNetwork);
+        assert!(
+            !state.relay_forwarding_enabled(),
+            "relaying for its own network is not relaying for the swarm"
+        );
+        assert!(
+            !state.relaying_for_others_now(),
+            "nothing to show while it carries no circuit"
+        );
+        let (src, dst) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+        state
+            .active_relay_circuits
+            .insert((src, dst), std::time::Instant::now());
+        assert!(
+            state.relaying_for_others_now(),
+            "a circuit it carries uses the owner's upload, and says so"
+        );
+        state.active_relay_circuits.clear();
+        state.publicly_reachable.store(true, Ordering::Relaxed);
+        assert_eq!(state.relay_for_now(), RelayFor::Everyone);
+        state.publicly_reachable.store(false, Ordering::Relaxed);
+
+        let mut live = (**state.cfg()).clone();
+        live.auto_manage.on_metered_connection = crate::config::MeteredConnection::Pause;
+        state.apply_live_config(live.clone());
+        assert_eq!(
+            state.relay_for_now(),
+            RelayFor::Nobody,
+            "held back on a metered connection"
+        );
+
+        live.auto_manage.on_metered_connection = crate::config::Config::default()
+            .auto_manage
+            .on_metered_connection;
+        live.network.relay_forwarding_auto = false;
+        state.apply_live_config(live.clone());
+        assert_eq!(
+            state.relay_for_now(),
+            RelayFor::Nobody,
+            "the owner turned automatic relaying off"
+        );
+
+        // The relay setting off: no circuits for anyone, even told to relay,
+        // and no relay advertised or messages forwarded either — a node must
+        // not offer what it refuses (security review 2, 2026-12-12).
+        live.network.relay_forwarding_auto = true;
+        live.network.relay_forwarding = true;
+        live.network.enable_relay = false;
+        state.apply_live_config(live);
+        assert_eq!(state.relay_for_now(), RelayFor::Nobody);
+        assert!(!state.relay_forwarding_enabled());
+        assert!(!state.relaying_for_others_now());
     }
 
     /// The scheduler's relay tier must only admit peers with a concrete path,

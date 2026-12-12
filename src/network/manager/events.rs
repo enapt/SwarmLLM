@@ -658,6 +658,24 @@ impl NetworkManager {
 
             // ── Relay server events ──
             SwarmEvent::Behaviour(SwarmBehaviourEvent::RelayServer(event)) => {
+                // The record of own-network reservers follows the server's
+                // events, and a circuit it no longer carries ends as it opens
+                // (#586, `relay::after_relay_server_event`).
+                let relay_for = self.shared_state.relay_for_now();
+                if let Some(peer) = crate::network::relay::after_relay_server_event(
+                    &event,
+                    relay_for,
+                    &self.own_network_reservers,
+                    &mut self.reserved_here,
+                    |peer| self.swarm.is_connected(peer),
+                    std::time::Instant::now(),
+                ) {
+                    tracing::info!(
+                        %peer, ?relay_for,
+                        "A circuit opened to a computer this node no longer relays for: ending it"
+                    );
+                    let _ = self.swarm.disconnect_peer_id(peer);
+                }
                 crate::network::relay::handle_relay_server_event(event, &self.shared_state);
             }
 
@@ -1498,6 +1516,24 @@ impl NetworkManager {
             .cloned()
             .chain(self.swarm.external_addresses().cloned());
         let addrs = build_reachable_multiaddr_list(candidates, local_peer_id);
+
+        // This computer's own interface addresses, for the relay's
+        // own-network check (#586): bound listeners only, never an external
+        // address a peer reported.
+        let mut own: Vec<std::net::IpAddr> = self
+            .swarm
+            .listeners()
+            .filter_map(|addr| match addr.iter().next() {
+                Some(libp2p::multiaddr::Protocol::Ip4(v4)) => Some(std::net::IpAddr::V4(v4)),
+                Some(libp2p::multiaddr::Protocol::Ip6(v6)) => {
+                    Some(std::net::IpAddr::V6(v6).to_canonical())
+                }
+                _ => None,
+            })
+            .collect();
+        own.sort_unstable();
+        own.dedup();
+        self.own_addresses.store(std::sync::Arc::new(own));
 
         // NETWORKING_PLAN Phase 3 — re-evaluate whether we can donate relay
         // capacity. Derived from the swarm's CONFIRMED external addresses only

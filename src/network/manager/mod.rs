@@ -743,6 +743,23 @@ pub struct NetworkManager {
     /// relay-service provider (only if it forwards relay traffic). Retried each
     /// discovery tick until Kademlia has peers, then latched.
     relay_provider_registered: bool,
+    /// The computers holding a reservation here made over this node's own
+    /// network — the record the circuit relay server's limiters write (#586,
+    /// `relay::RelayAdmission`).
+    own_network_reservers: crate::network::relay::OwnNetworkReservers,
+    /// Every computer holding a reservation here, whatever its network — kept
+    /// from the relay server's events (`relay::after_relay_server_event`) so
+    /// one this node stops relaying for is released at once
+    /// (`relay::circuits_to_end`).
+    reserved_here: std::collections::HashSet<libp2p::PeerId>,
+    /// This computer's own interface addresses, as the reservation limiter
+    /// compares a computer's address with them (`relay::OwnAddresses`);
+    /// written by `refresh_listen_multiaddrs`.
+    own_addresses: crate::network::relay::OwnAddresses,
+    /// Who this node relayed for at the last one-second check: a change ends
+    /// the circuits it no longer carries then, not at the next discovery tick
+    /// (security review of #586, 2026-12-12).
+    relay_for_seen: crate::network::relay::RelayFor,
     /// What UPnP has done for this node: explains a router that stays silent,
     /// and says whether there is a mapping to hand back at shutdown.
     upnp_watch: upnp_watch::UpnpWatch,
@@ -910,10 +927,17 @@ impl NetworkManager {
 
         let keypair_for_behaviour = keypair.clone();
         let relay_cfg = relay_server_config;
-        let relay_accepts: crate::network::relay::RelayGate = {
-            let state = shared_state.clone();
-            std::sync::Arc::new(move || state.relay_forwarding_enabled())
+        let relay_accepts = crate::network::relay::RelayAdmission {
+            gate: {
+                let state = shared_state.clone();
+                std::sync::Arc::new(move || state.relay_for_now())
+            },
+            reservers: std::sync::Arc::default(),
+            here: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
         };
+        let own_network_reservers = relay_accepts.reservers.clone();
+        let own_addresses = relay_accepts.here.clone();
+        let relay_for_seen = shared_state.relay_for_now();
         let enable_mdns = config.network.enable_mdns;
         let enable_autonat = config.network.enable_autonat;
         let enable_dcutr = config.network.enable_dcutr;
@@ -1143,6 +1167,10 @@ impl NetworkManager {
             lost_peer_lookups: HashMap::new(),
             next_hop_misses: commands::NextHopMisses::default(),
             relay_provider_registered: false,
+            own_network_reservers,
+            reserved_here: std::collections::HashSet::new(),
+            own_addresses,
+            relay_for_seen,
             upnp_watch: upnp_watch::UpnpWatch::new(enable_upnp, wsl, std::time::Instant::now()),
             p2p_listeners: Vec::new(),
             pending_relay_provider_query: None,
@@ -1883,6 +1911,9 @@ impl NetworkManager {
                 _ = discovery_interval.tick() => {
                     last_arm = "discovery_interval".into();
                     arm_started = loop_stall::ArmStart::now();
+                    // Whatever else the tick skips: ending a circuit this node
+                    // no longer carries costs a walk of the open circuits.
+                    self.end_circuits_it_no_longer_relays();
                     if !self.pending_tensor_outbound.is_empty() {
                         tracing::debug!(
                             pending = self.pending_tensor_outbound.len(),
@@ -1918,7 +1949,6 @@ impl NetworkManager {
                             discovery::stop_providing_relay_service(&mut self.swarm);
                             self.relay_provider_registered = false;
                         }
-                        self.end_circuits_while_not_relaying(relaying);
                         if self.count_connected_relays() < MIN_RELAY_CONNECTIONS {
                             self.pending_relay_provider_query =
                                 Some(discovery::query_relay_providers(&mut self.swarm));
@@ -2397,6 +2427,11 @@ impl NetworkManager {
                 _ = redial_interval.tick() => {
                     last_arm = "redial_interval".into();
                     arm_started = loop_stall::ArmStart::now();
+                    let relay_for = self.shared_state.relay_for_now();
+                    if relay_for != self.relay_for_seen {
+                        self.relay_for_seen = relay_for;
+                        self.end_circuits_it_no_longer_relays();
+                    }
                     // Cap queue unconditionally — push sites may race past the
                     // soft check or skip it entirely. Truncating before dispatch
                     // evicts oldest (front) first in FIFO fashion: reverse,
@@ -2614,25 +2649,41 @@ impl NetworkManager {
         )
     }
 
-    /// A relayed circuit has no limit to run out (#473 (c)), so while this node
-    /// does not relay for others — its owner's setting, a metered connection, or
-    /// no longer reachable from the internet — the circuits it still carries
-    /// end here, each by its destination's connection (`relay::circuits_to_end`).
-    fn end_circuits_while_not_relaying(&mut self, relaying: bool) {
+    /// A relayed circuit has no limit to run out (#473 (c)), so a circuit this
+    /// node no longer relays for — its owner's setting, a metered connection,
+    /// no longer reachable from the internet, or (#586) a destination that did
+    /// not reserve over this node's own network while it relays only for that
+    /// — ends here, by its destination's connection (`relay::circuits_to_end`).
+    /// Reservers past their reservation's lifetime are let go first.
+    fn end_circuits_it_no_longer_relays(&mut self) {
+        self.own_network_reservers
+            .retain(|_, held_since| crate::network::relay::own_network_reserver_holds(*held_since));
+        // A reservation lives on a connection: one whose close went unseen
+        // holds nothing here.
+        let swarm = &self.swarm;
+        self.reserved_here.retain(|peer| swarm.is_connected(peer));
+        let relay_for = self.shared_state.relay_for_now();
         let circuits: Vec<(libp2p::PeerId, libp2p::PeerId)> = self
             .shared_state
             .active_relay_circuits
             .iter()
             .map(|entry| *entry.key())
             .collect();
-        let ends = crate::network::relay::circuits_to_end(relaying, circuits.iter().copied());
+        let ends = crate::network::relay::circuits_to_end(
+            relay_for,
+            circuits.iter().copied(),
+            self.reserved_here.iter().copied(),
+            |dst| self.own_network_reservers.contains_key(dst),
+        );
         if ends.is_empty() {
             return;
         }
         tracing::info!(
             circuits = circuits.len(),
+            reservations = self.reserved_here.len(),
             peers = ends.len(),
-            "This node stopped relaying for others: ending the relayed connections it still carried"
+            ?relay_for,
+            "This node stopped relaying for some computers: ending the relayed connections and reservations it still held for them"
         );
         for peer in ends {
             let _ = self.swarm.disconnect_peer_id(peer);

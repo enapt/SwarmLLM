@@ -175,9 +175,10 @@ pub fn build_behaviour(
     local_key: &Keypair,
     relay_behaviour: relay::client::Behaviour,
     relay_server_config: Option<&RelayServerConfig>,
-    // Whether this node relays for others NOW; the circuit relay server asks
-    // it before every new reservation and circuit (`OnlyWhileRelaying`).
-    relay_accepts: crate::network::relay::RelayGate,
+    // Who this node relays for NOW, and who reserved over its own network; the
+    // circuit relay server asks it before every new reservation and circuit
+    // (`relay::ReservationsWhileRelaying`, `relay::CircuitsWhileRelaying`).
+    relay_accepts: crate::network::relay::RelayAdmission,
     enable_mdns: bool,
     enable_autonat: bool,
     enable_dcutr: bool,
@@ -372,10 +373,10 @@ pub fn build_behaviour(
     // reachability and a metered connection all change while it runs, and
     // this config does not.
     relay_config.reservation_rate_limiters.push(Box::new(
-        crate::network::relay::OnlyWhileRelaying(relay_accepts.clone()),
+        crate::network::relay::ReservationsWhileRelaying(relay_accepts.clone()),
     ));
     relay_config.circuit_src_rate_limiters.push(Box::new(
-        crate::network::relay::OnlyWhileRelaying(relay_accepts),
+        crate::network::relay::CircuitsWhileRelaying(relay_accepts),
     ));
     let relay_server = relay::Behaviour::new(local_peer_id, relay_config);
 
@@ -572,7 +573,7 @@ mod tests {
             &keypair,
             relay_behaviour,
             None,
-            std::sync::Arc::new(|| true),
+            crate::network::relay::RelayAdmission::for_everyone(),
             false,
             true,
             true,
@@ -599,7 +600,7 @@ mod tests {
             &keypair,
             relay_behaviour,
             Some(&relay_cfg),
-            std::sync::Arc::new(|| true),
+            crate::network::relay::RelayAdmission::for_everyone(),
             false,
             true,
             true,
@@ -623,7 +624,7 @@ mod tests {
             &keypair,
             relay_behaviour,
             None,
-            std::sync::Arc::new(|| true),
+            crate::network::relay::RelayAdmission::for_everyone(),
             true,
             true,
             true,
@@ -654,7 +655,7 @@ mod tests {
             &keypair,
             relay_behaviour,
             None,
-            std::sync::Arc::new(|| true),
+            crate::network::relay::RelayAdmission::for_everyone(),
             false,
             false,
             true,

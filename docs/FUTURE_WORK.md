@@ -3023,27 +3023,6 @@ remove one. Measure the newcomer's first-plan delay before and after.
 
 ### Network and transport
 
-#### #586 — A computer that reaches the swarm only through a bridge waits minutes for peers, and its bridge relays for it only when told to
-`P2` · network / relay · **OPEN** — field report 2026-12-11 (a processor VM whose only way out was a home computer
-over Tailscale, that computer itself behind double NAT) · related: #464, #465, #473
-
-The bridge refused the VM's reservation: `relay_forwarding_enabled` relays automatically only while this node is
-reachable from the internet, which a NAT'd bridge never is. Fixed in part 2026-12-12 (#585): Settings → Advanced
-Settings → "Relay even when this computer cannot be reached from the internet" (`network.relay_forwarding`, now in
-`PUT /api/admin/config` and `config/default.toml`). Left:
-- **Relay for one's own network without being told.** Accept a reservation over a connection whose remote address
-  is private (LAN, loopback, an overlay's 100.64/10) while `relay_forwarding_auto` is on and the connection is not
-  metered. libp2p-relay 0.21's rate limiter sees `(peer, addr)` for a reservation but only the SOURCE for a circuit,
-  so the circuit gate cannot tell whose circuit it is: allow circuits while such a reservation is held (a circuit to
-  a peer with no reservation is refused by libp2p anyway) and keep `circuits_to_end` from ending them. A relay
-  boundary: security review before it ships. Prior art: libp2p's relay v2 spec leaves reservation admission to the
-  relay's policy; Tailscale's DERP relays only for nodes of the same tailnet.
-- **Minutes before peers arrive.** After the reservation the VM still had 1 peer for ~5 minutes: its own dials (PEX,
-  every 2 min) go to peers' direct addresses it cannot reach, and peers reach it only once its relayed address has
-  spread. Dialling a peer through the bridge needs that peer to hold a reservation ON the bridge (relay v2 refuses a
-  CONNECT to a destination without one), so the fix is on the bridge's side: name the reserving peer, by its circuit
-  address, in the bridge's next peer-exchange answers (`helpers::pex_answer`) and ask its connected peers to dial it.
-
 #### #569 — Two computers meeting fill their connection's 100 streams, and a far peer's parts list is dropped
 `P1` · network / split routing · **BUILT 2026-12-10, field check left** — found when the AU card vanished from this
 laptop's plans after its restart (user: "i think theres an issue with the australian node") · related: #359, #415, #120
@@ -11048,7 +11027,22 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-12** (#579, #580, #581, #582, #583, #584, #585)
+**Closed 2026-12-12** (#579, #580, #581, #582, #583, #584, #585, #586)
+- #586 — `P2` — **A computer that reaches the swarm only through a bridge waited minutes for peers, and its bridge
+  relayed for it only when told to — CLOSED: fixed.** Field report 2026-12-11: a processor VM whose only way out was a
+  home computer over Tailscale, that computer behind double NAT. (a) A node not reachable from the internet now
+  relays for its own network while `relay_forwarding_auto` is on and the connection is not metered
+  (`SharedState::relay_for_now` → `ItsOwnNetwork`: a reservation over a direct connection from this host or a private
+  range this computer holds an address in — its LAN, its Tailscale — `relay::reached_over_its_own_network`; circuits
+  only while one is held, any other ended as it opens; reviewed, 2026-12-12); Settings' two relay descriptions say so in 21 languages, and every `relaying_for_others` shows it while a
+  circuit is carried. (b) The bridge names each such computer in its peer-exchange answers by a bare circuit through
+  itself, to askers with `features::PEX_CIRCUITS`, and they dial it over the connection they already have to the
+  bridge (`helpers::pex_entry_to_dial`, behind where that connection came from when the bridge opened it) — within one
+  peer-exchange round instead of ~5 min. A second review fixed that address, released a computer this node stops
+  relaying for when it stops (not when a stranger opens a circuit to it), and made `enable_relay = false` stop
+  advertising a relay too. Evidence and prior art:
+  `docs/invariants/network.md` § "A computer behind NAT relays for its own network". Field check left: the
+  reporter's VM behind its bridge, once both run the next release.
 - #584 — `P2` — **`/v1/models` listed models no computer in reach could serve — CLOSED: fixed.** Field report
   2026-12-11: a node whose only peer was its bridge listed four split models whose other parts were held by computers
   it had only heard of by gossip, each failing on first use. `ModelRegistry::model_is_servable` now counts a holder

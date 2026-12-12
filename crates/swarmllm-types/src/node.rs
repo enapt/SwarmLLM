@@ -575,6 +575,14 @@ pub mod features {
     /// would fail every encrypted forward.
     pub const SAMPLING_EXTRAS: u64 = 1 << 54;
 
+    /// Reads a peer-exchange answer's bare circuit through the peer that
+    /// answered — `/p2p/<answerer>/p2p-circuit/p2p/<reserver>`, naming a
+    /// computer that reaches the swarm only through that peer (FUTURE_WORK
+    /// #586) — and dials it over its own direct connection to the answerer. An
+    /// older node dials the bare form as given and fails (no relay address), so
+    /// the answerer names one only to an asker advertising this.
+    pub const PEX_CIRCUITS: u64 = 1 << 55;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -624,7 +632,8 @@ pub mod features {
         | BLOCK_TREES
         | RECURRENT_FLOW
         | DEVICE_SETTINGS
-        | SAMPLING_EXTRAS;
+        | SAMPLING_EXTRAS
+        | PEX_CIRCUITS;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {

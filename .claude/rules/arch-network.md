@@ -222,7 +222,7 @@ Use the patched `vendor/libp2p-upnp`; `UpnpWatch` explains a silent refusal; nev
 
 ## Every node keeps a home relay, reachable or not (2026-11-16, #464)
 
-`relay::reason_to_reserve` is the one decision; a refusal backs off and the next try asks another relay (`relay_preference`). Never in offline mode.
+`relay::reason_to_reserve` is the one decision; a refusal backs off, the next try asks another relay (`relay_preference`). Never offline.
 
 → `docs/invariants/network.md` § "Every node keeps a home relay, reachable or not"
 
@@ -318,7 +318,7 @@ Resend what someone waits on: a pool join via `pool::manager::JoinResend`, answe
 
 ## A metered connection holds back what this node uploads for others (2026-10-15, #277)
 
-Read `SharedState::metered_hold_now`; **`SharedState::relay_forwarding_enabled`** is the one relaying answer.
+Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (all), **`relay_for_now`** (circuits, #586).
 
 → `docs/invariants/network.md` § "A metered connection holds back what this node uploads for others"
 
@@ -426,7 +426,7 @@ Keep the vendored `libp2p-gossipsub` patch (**`Behaviour::send_our_subscriptions
 
 ## A counter named for an outcome may only be counting the attempt
 
-GossipSub's `sent_bytes` counts attempts; never assert `sum(topic.sent_bytes) <= out_bytes`.
+GossipSub's `sent_bytes` counts attempts; never assert `sum(sent_bytes) <= out_bytes`.
 
 → `docs/invariants/network.md` § "A counter named for an outcome may only be counting the attempt"
 

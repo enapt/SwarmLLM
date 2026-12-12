@@ -126,7 +126,7 @@ impl NetworkManager {
     /// signed by its origin). Guards backward-compat: never send a peer what it
     /// has not negotiated — an older node advertises no features (0) and is
     /// correctly skipped.
-    fn target_speaks(&self, target: &NodeId, feature: u64) -> bool {
+    pub(super) fn target_speaks(&self, target: &NodeId, feature: u64) -> bool {
         // Direct proof first: a peer that just relayed a PROVEN body to us
         // demonstrably speaks what it used, even if its capability gossip
         // hasn't populated our registry entry yet. This is the cold-start

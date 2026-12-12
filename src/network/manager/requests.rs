@@ -23,6 +23,28 @@ use super::{
 };
 
 impl NetworkManager {
+    /// The computers that reach the swarm only through this node — reserved on
+    /// it over its own network (`relay::OwnNetworkReservers`), still connected
+    /// — each as `helpers::bare_circuit_through` names it, for `asker`'s
+    /// peer-exchange answer (#586). Only while this node carries circuits, and
+    /// only to an asker that reads the bare form (`features::PEX_CIRCUITS`): an
+    /// older one would dial it as given and fail.
+    fn circuits_to_name_for(&self, asker: &libp2p::PeerId) -> Vec<String> {
+        let reads_them = self
+            .peer_to_node
+            .get(asker)
+            .map(|node| node.clone())
+            .is_some_and(|node| self.target_speaks(&node, crate::types::features::PEX_CIRCUITS));
+        crate::network::helpers::circuits_to_name(
+            self.shared_state.relay_for_now(),
+            reads_them,
+            *self.swarm.local_peer_id(),
+            asker,
+            &self.own_network_reservers,
+            |peer| self.swarm.is_connected(peer),
+        )
+    }
+
     pub(super) async fn handle_request(
         &mut self,
         peer: libp2p::PeerId,
@@ -87,8 +109,12 @@ impl NetworkManager {
                             })
                             .filter(|(_, addrs)| !addrs.is_empty())
                             .collect();
-                        let peers =
-                            crate::network::helpers::pex_answer(known, &mut rand::thread_rng());
+                        let circuits = self.circuits_to_name_for(&peer);
+                        let peers = crate::network::helpers::pex_answer(
+                            known,
+                            circuits,
+                            &mut rand::thread_rng(),
+                        );
                         // Our coordinate as it stands now: the asker times this
                         // answer and needs our position for that very sample (#91).
                         let pex_resp = SwarmMessage::PeerExchangeResponse(
@@ -119,7 +145,7 @@ impl NetworkManager {
                             tracing::debug!(%peer, "Ignoring PEX response from unregistered peer");
                         } else {
                             tracing::debug!(%peer, count = pex_resp.peers.len(), "Received PEX response (via request)");
-                            self.handle_pex_response(&pex_resp.peers);
+                            self.handle_pex_response(peer, &pex_resp.peers);
                         }
                         // ACK and return
                         let _ = self
@@ -683,7 +709,7 @@ impl NetworkManager {
                         .is_some_and(|n| self.shared_state.peer_registry.contains_key(&*n));
                     if is_registered {
                         tracing::debug!(%peer, count = pex_resp.peers.len(), "Received PEX response");
-                        self.handle_pex_response(&pex_resp.peers);
+                        self.handle_pex_response(peer, &pex_resp.peers);
                     } else {
                         tracing::debug!(%peer, "Ignoring PEX response from unregistered peer");
                     }

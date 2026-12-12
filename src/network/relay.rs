@@ -77,13 +77,146 @@ impl Default for RelayServerConfig {
     }
 }
 
-/// Whether this node relays for others NOW — `SharedState::relay_forwarding_enabled`,
-/// handed to the circuit relay server as [`OnlyWhileRelaying`].
-pub type RelayGate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+/// Who this node relays for NOW (#586) — `SharedState::relay_for_now`, the one
+/// answer, handed to the circuit relay server through [`RelayGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayFor {
+    /// Any computer: `SharedState::relay_forwarding_enabled` — reachable from
+    /// the internet and relaying automatically, told to, or an anchor.
+    Everyone,
+    /// Only a computer that reached this one over its OWN network — this host,
+    /// the LAN, or an overlay such as Tailscale ([`reached_over_its_own_network`])
+    /// — while the owner lets it relay automatically and the connection is not
+    /// metered. A computer behind NAT is no use as a relay to the internet, but
+    /// it is the only way out for a machine that reaches the swarm through it:
+    /// a VM whose only route was a home computer over Tailscale, that computer
+    /// itself behind double NAT, was refused (field report 2026-12-11).
+    ItsOwnNetwork,
+    Nobody,
+}
 
-/// A rate limiter that is a switch: the circuit relay server accepts a new
-/// reservation or circuit only while the gate says this node relays for
-/// others.
+/// [`RelayFor`] now, asked at every reservation and circuit request.
+pub type RelayGate = std::sync::Arc<dyn Fn() -> RelayFor + Send + Sync>;
+
+/// The computers holding a reservation here that they made over their own
+/// network ([`reached_over_its_own_network`]), with when they last made or
+/// renewed it — recorded whoever this node relays for, so a node that stops
+/// being reachable from the internet keeps carrying them (#586).
+pub type OwnNetworkReservers = std::sync::Arc<dashmap::DashMap<PeerId, std::time::Instant>>;
+
+/// How long a reserver stays recorded with no renewal: the reservation's own
+/// lifetime and ten minutes. An entry left past its reservation's end costs
+/// nothing — libp2p refuses a circuit to a computer holding no reservation
+/// (`NO_RESERVATION`) — so the record is let go by time, and early only when
+/// the computer leaves (a reservation ends per CONNECTION, and a computer can
+/// hold one on each).
+const OWN_NETWORK_RESERVER_LAPSE: Duration =
+    Duration::from_secs(RELAY_RESERVATION_DURATION_SECS + 600);
+
+/// Whether `held_since` is still a live record of a reservation.
+pub(crate) fn own_network_reserver_holds(held_since: std::time::Instant) -> bool {
+    held_since.elapsed() < OWN_NETWORK_RESERVER_LAPSE
+}
+
+/// The most computers [`OwnNetworkReservers`] records — libp2p-relay's own
+/// `max_reservations` default. A key costs nothing to make, so a computer on a
+/// shared network could otherwise mint identities and grow the record the
+/// circuit limiter reads at every request (security review, 2026-12-12). Full,
+/// a new computer is refused while this node relays only for its own network,
+/// and served unrecorded while it relays for everyone.
+const OWN_NETWORK_RESERVERS_MOST: usize = 128;
+
+/// The addresses of this computer's own network interfaces, each canonical —
+/// what [`reached_over_its_own_network`] compares a computer's address with.
+/// Written by the network manager from the swarm's listen addresses
+/// (`refresh_listen_multiaddrs`), never from an address a peer reported.
+pub type OwnAddresses = std::sync::Arc<arc_swap::ArcSwap<Vec<std::net::IpAddr>>>;
+
+/// A private range an address can be in ([`own_range`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnRange {
+    Loopback,
+    Private10,
+    Private172,
+    Private192,
+    LinkLocal,
+    Shared100,
+    UniqueLocal6,
+    LinkLocal6,
+}
+
+/// Which private range `ip` (read canonically: an IPv4-mapped IPv6 address
+/// is its IPv4 one) is in, if any.
+fn own_range(ip: std::net::IpAddr) -> Option<OwnRange> {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            Some(match (a, b) {
+                _ if v4.is_loopback() => OwnRange::Loopback,
+                (10, _) => OwnRange::Private10,
+                (172, 16..=31) => OwnRange::Private172,
+                (192, 168) => OwnRange::Private192,
+                (169, 254) => OwnRange::LinkLocal,
+                (100, 64..=127) => OwnRange::Shared100,
+                _ => return None,
+            })
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            Some(match first {
+                _ if v6.is_loopback() => OwnRange::Loopback,
+                _ if first & 0xfe00 == 0xfc00 => OwnRange::UniqueLocal6,
+                _ if first & 0xffc0 == 0xfe80 => OwnRange::LinkLocal6,
+                _ => return None,
+            })
+        }
+    }
+}
+
+/// Whether a computer reached this one over its OWN network: a direct
+/// connection ([`addr_is_direct_transport`] — never a circuit, over which
+/// libp2p-relay 0.21.1 relays nothing anyway) from this host, or from a private
+/// range — RFC 1918, link-local, IPv6 unique-local or link-local, or the shared
+/// space overlays such as Tailscale number from (100.64.0.0/10) — in which this
+/// computer itself holds an address (`here`, [`OwnAddresses`]). The address is
+/// read in its canonical form, so an IPv4-mapped IPv6 address is judged as its
+/// IPv4 one — coturn's loopback check was bypassed that way (CVE-2020-26262).
+///
+/// The range must be one of this computer's own: 100.64.0.0/10 is also an
+/// ISP's carrier-grade NAT, whose address sits on the ROUTER — a computer that
+/// holds one is on an overlay such as Tailscale, a computer that does not is
+/// reached from 100.64 only by a neighbour behind the same carrier (security
+/// review, 2026-12-12). It is still not proof the computer is the owner's: a
+/// hotel's or a campus's LAN is shared, and a container bridge numbers every
+/// computer it forwards (`api::dashboard_trust::is_overlay_ip` refuses the same
+/// inference for the API key). It decides only WHERE relaying is any use from
+/// a computer behind NAT; what this node then carries is what a reachable node
+/// carries for any computer on the internet. Prior art: go-libp2p's relay
+/// `ACLFilter` (`AllowReserve` is asked the peer and its address); Tailscale's
+/// peer relays serve only their own tailnet, proven by identity, which this
+/// does not claim to do.
+pub(crate) fn reached_over_its_own_network(addr: &Multiaddr, here: &[std::net::IpAddr]) -> bool {
+    use libp2p::multiaddr::Protocol;
+    use std::net::IpAddr;
+    if !addr_is_direct_transport(addr) {
+        return false;
+    }
+    let ip = match addr.iter().next() {
+        Some(Protocol::Ip4(v4)) => IpAddr::V4(v4),
+        Some(Protocol::Ip6(v6)) => IpAddr::V6(v6),
+        _ => return false,
+    };
+    match own_range(ip) {
+        None => false,
+        Some(OwnRange::Loopback) => true,
+        Some(range) => here.iter().any(|own| own_range(*own) == Some(range)),
+    }
+}
+
+/// A rate limiter that is a switch: the circuit relay server accepts a
+/// reservation only from a computer [`RelayFor`] says this node relays for,
+/// and records one made over its own network ([`OwnNetworkReservers`]).
 ///
 /// libp2p fixes a relay server's config when the swarm is built, while the
 /// answer changes as the node runs — the owner turns donation off in Settings,
@@ -96,32 +229,139 @@ pub type RelayGate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 /// and a refusal is `RESOURCE_LIMIT_EXCEEDED`, so the peer goes to another
 /// relay. A circuit already open has no limit to run out (#473 (c)), so the
 /// liveness tick ends it ([`circuits_to_end`]).
-pub struct OnlyWhileRelaying(pub RelayGate);
+///
+/// It is pushed LAST (`behaviour::build_behaviour`): libp2p asks the limiters
+/// in order and stops at the first refusal, after its own count checks, so
+/// when this one says yes the reservation is accepted — what it records is
+/// what libp2p holds, short of a failed answer (`ReservationReqAcceptFailed`).
+pub struct ReservationsWhileRelaying(pub RelayAdmission);
 
-/// The peers whose connections end the circuits this node carries while it
-/// does not relay for others: each circuit's destination, the computer that
-/// reserved here, once — closing its connection ends its circuits and its
-/// reservation, so it reserves on another relay (ours refuses it now) and the
-/// pair meets there. Nothing while this node relays. libp2p-relay 0.21.1 has
-/// no call that closes a circuit, and reports each one a closed connection
-/// ended (`CircuitClosed`), so the list `active_relay_circuits` keeps is the
-/// one that is open.
-pub(crate) fn circuits_to_end(
-    relaying: bool,
-    circuits: impl IntoIterator<Item = (PeerId, PeerId)>,
-) -> Vec<PeerId> {
-    if relaying {
-        return Vec::new();
+/// What the circuit relay server asks before a reservation or a circuit (#586):
+/// who this node relays for now, and who reserved over its own network. The
+/// manager keeps a clone — the liveness tick and the relay events read the
+/// same record the limiters write.
+#[derive(Clone)]
+pub struct RelayAdmission {
+    pub gate: RelayGate,
+    pub reservers: OwnNetworkReservers,
+    pub here: OwnAddresses,
+}
+
+#[cfg(test)]
+impl RelayAdmission {
+    /// A relay that serves every computer — the behaviour tests' relay.
+    pub(crate) fn for_everyone() -> Self {
+        Self {
+            gate: std::sync::Arc::new(|| RelayFor::Everyone),
+            reservers: std::sync::Arc::default(),
+            here: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        }
     }
-    let mut ends: Vec<PeerId> = circuits.into_iter().map(|(_src, dst)| dst).collect();
+}
+
+/// The circuit half of [`ReservationsWhileRelaying`]. libp2p hands a circuit's
+/// limiter only its SOURCE, so while this node relays only for its own network
+/// it accepts a circuit while a reservation made over it is held: libp2p
+/// itself refuses a circuit to a computer holding no reservation here, and one
+/// to a computer that reserved over the internet before this node stopped
+/// relaying for everyone is ended the moment it is accepted
+/// ([`after_relay_server_event`]); one already open then, at the change
+/// (`NetworkManager::end_circuits_it_no_longer_relays`, [`circuits_to_end`]).
+pub struct CircuitsWhileRelaying(pub RelayAdmission);
+
+/// Whether `peer`'s reservation from `addr` is accepted under `relay_for`,
+/// recording it when it came over this node's own network (and the record has
+/// room — [`OWN_NETWORK_RESERVERS_MOST`]).
+fn admit_reservation(
+    admission: &RelayAdmission,
+    relay_for: RelayFor,
+    peer: PeerId,
+    addr: &Multiaddr,
+    now: std::time::Instant,
+) -> bool {
+    let own = reached_over_its_own_network(addr, &admission.here.load());
+    match relay_for {
+        RelayFor::Nobody => return false,
+        RelayFor::ItsOwnNetwork if !own => return false,
+        _ => {}
+    }
+    if !own {
+        return true;
+    }
+    let reservers = &admission.reservers;
+    if !reservers.contains_key(&peer) && reservers.len() >= OWN_NETWORK_RESERVERS_MOST {
+        reservers.retain(|_, held_since| own_network_reserver_holds(*held_since));
+        if reservers.len() >= OWN_NETWORK_RESERVERS_MOST {
+            return relay_for == RelayFor::Everyone;
+        }
+    }
+    reservers.insert(peer, now);
+    true
+}
+
+/// Whether a circuit is accepted under `relay_for`, `own_network_held` saying
+/// whether any computer holds a reservation made over this node's own network.
+pub(crate) fn admits_circuit(relay_for: RelayFor, own_network_held: bool) -> bool {
+    match relay_for {
+        RelayFor::Everyone => true,
+        RelayFor::ItsOwnNetwork => own_network_held,
+        RelayFor::Nobody => false,
+    }
+}
+
+/// The peers whose connections end what this node carries for a computer it
+/// no longer relays for: each circuit's destination, the computer that
+/// reserved here, and each computer holding a reservation here
+/// (`reserved_here`), once — closing its connection ends its circuits and its
+/// reservation, so it reserves on another relay (ours refuses it now) and the
+/// pair meets there. Nothing while this node relays for everyone; under
+/// [`RelayFor::ItsOwnNetwork`], only a computer that did not reserve over this
+/// node's own network (`own_network_reserver`). A reservation is released when
+/// this node stops relaying for its holder, not when a stranger first opens a
+/// circuit to it — the moment is this node's, not a third party's to time
+/// (security review 2, 2026-12-12), and its holder moves to a relay that
+/// serves it at once instead of keeping a dead one until its renewal is
+/// refused. libp2p-relay 0.21.1 has no call that closes a circuit or a
+/// reservation, and reports each one a closed connection ended
+/// (`CircuitClosed`, `ReservationClosed`), so the lists kept are the ones open.
+pub(crate) fn circuits_to_end(
+    relay_for: RelayFor,
+    circuits: impl IntoIterator<Item = (PeerId, PeerId)>,
+    reserved_here: impl IntoIterator<Item = PeerId>,
+    own_network_reserver: impl Fn(&PeerId) -> bool,
+) -> Vec<PeerId> {
+    let keeps = |dst: &PeerId| match relay_for {
+        RelayFor::Everyone => true,
+        RelayFor::ItsOwnNetwork => own_network_reserver(dst),
+        RelayFor::Nobody => false,
+    };
+    let mut ends: Vec<PeerId> = circuits
+        .into_iter()
+        .map(|(_src, dst)| dst)
+        .chain(reserved_here)
+        .filter(|dst| !keeps(dst))
+        .collect();
     ends.sort();
     ends.dedup();
     ends
 }
 
-impl libp2p::relay::RateLimiter for OnlyWhileRelaying {
-    fn try_next(&mut self, _peer: PeerId, _addr: &Multiaddr, _now: std::time::Instant) -> bool {
-        (self.0)()
+impl libp2p::relay::RateLimiter for ReservationsWhileRelaying {
+    fn try_next(&mut self, peer: PeerId, addr: &Multiaddr, now: std::time::Instant) -> bool {
+        admit_reservation(&self.0, (self.0.gate)(), peer, addr, now)
+    }
+}
+
+impl libp2p::relay::RateLimiter for CircuitsWhileRelaying {
+    fn try_next(&mut self, _src: PeerId, _addr: &Multiaddr, _now: std::time::Instant) -> bool {
+        let relay_for = (self.0.gate)();
+        let own_network_held = relay_for == RelayFor::ItsOwnNetwork
+            && self
+                .0
+                .reservers
+                .iter()
+                .any(|held| own_network_reserver_holds(*held.value()));
+        admits_circuit(relay_for, own_network_held)
     }
 }
 
@@ -406,7 +646,7 @@ impl CircuitsAwaitingRelay {
 /// peers × up to four addresses), 32-61 came back RESOURCE_LIMIT_EXCEEDED and
 /// none connected — the same relay answered NO_RESERVATION to others, a check
 /// libp2p-relay 0.21.1 makes after the limits, so it was relaying
-/// (`OnlyWhileRelaying` refuses everything otherwise) and the refusals were the
+/// (`ReservationsWhileRelaying` refuses everything otherwise) and the refusals were the
 /// count. The peers past the three come back as they did before #576, when they
 /// dial us.
 pub(crate) const CIRCUITS_RELEASED_PER_RELAY: usize = 3;
@@ -619,6 +859,67 @@ pub(crate) fn addr_is_direct_transport(addr: &Multiaddr) -> bool {
     has_transport
 }
 
+/// What a relay server event changes in [`OwnNetworkReservers`] (#586) and in
+/// `reserved_here` — every computer holding a reservation here, whatever its
+/// network, which [`circuits_to_end`] releases when this node stops relaying
+/// for it — and the computer whose connection must end at once, if any:
+/// - a reservation accepted, new or renewed, is held here;
+/// - a reservation ended is no longer held here (should its computer hold
+///   another on a second connection, it is missed — never released wrongly),
+///   and lets its own-network record go once it has no connection left (a
+///   reservation ends per connection, and a computer can hold one on each);
+/// - a renewal refreshes a recorded computer's time from libp2p's own word, so
+///   the record does not depend on libp2p asking the limiters again at a
+///   renewal (0.21.1 does, `behaviour.rs`; a bump that stopped would let a
+///   live reservation's record lapse and its circuits be ended hourly);
+/// - a circuit accepted to a computer this node does not relay for now — one
+///   that reserved over the internet before it stopped relaying for everyone
+///   (the circuit limiter sees only the source) — names that computer, so the
+///   circuit ends as it opens rather than at the next tick (security review,
+///   2026-12-12).
+pub(crate) fn after_relay_server_event(
+    event: &libp2p::relay::Event,
+    relay_for: RelayFor,
+    reservers: &OwnNetworkReservers,
+    reserved_here: &mut std::collections::HashSet<PeerId>,
+    connected: impl Fn(&PeerId) -> bool,
+    now: std::time::Instant,
+) -> Option<PeerId> {
+    use libp2p::relay::Event;
+    match event {
+        Event::ReservationClosed { src_peer_id } | Event::ReservationTimedOut { src_peer_id } => {
+            reserved_here.remove(src_peer_id);
+            if !connected(src_peer_id) {
+                reservers.remove(src_peer_id);
+            }
+            None
+        }
+        Event::ReservationReqAccepted {
+            src_peer_id,
+            renewed,
+        } => {
+            reserved_here.insert(*src_peer_id);
+            if *renewed {
+                if let Some(mut held_since) = reservers.get_mut(src_peer_id) {
+                    *held_since = now;
+                }
+            }
+            None
+        }
+        Event::CircuitReqAccepted { dst_peer_id, .. } => {
+            let keeps = match relay_for {
+                RelayFor::Everyone => true,
+                RelayFor::ItsOwnNetwork => reservers
+                    .get(dst_peer_id)
+                    .is_some_and(|held_since| own_network_reserver_holds(*held_since)),
+                RelayFor::Nobody => false,
+            };
+            (!keeps).then_some(*dst_peer_id)
+        }
+        _ => None,
+    }
+}
+
 /// Handle relay server events — log reservations and circuit lifecycle.
 /// Tracks circuit open/close for relay service credit accrual.
 pub fn handle_relay_server_event(
@@ -768,12 +1069,311 @@ mod tests {
     fn a_node_that_stops_relaying_ends_its_circuits() {
         let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
         let circuits = [(a, b), (c, b), (b, c)];
-        assert!(circuits_to_end(true, circuits).is_empty());
-        let mut ends = circuits_to_end(false, circuits);
+        let none = |_: &PeerId| false;
+        assert!(circuits_to_end(RelayFor::Everyone, circuits, [b, a], none).is_empty());
+        let mut ends = circuits_to_end(RelayFor::Nobody, circuits, [b], none);
         ends.sort();
         let mut want = vec![b, c];
         want.sort();
         assert_eq!(ends, want);
+        // A computer holding a reservation and no circuit is released too.
+        let mut ends = circuits_to_end(RelayFor::Nobody, circuits, [a], none);
+        ends.sort();
+        let mut want = vec![a, b, c];
+        want.sort();
+        assert_eq!(ends, want);
+    }
+
+    /// Relaying only for its own network, a node keeps the circuits to a
+    /// computer that reserved over it and ends those to one that reserved over
+    /// the internet before (#586).
+    #[test]
+    fn a_node_relaying_for_its_own_network_keeps_only_those_circuits() {
+        let (lan, far, src) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let circuits = [(src, lan), (src, far), (lan, far)];
+        let own = |dst: &PeerId| *dst == lan;
+        let ends = circuits_to_end(RelayFor::ItsOwnNetwork, circuits, [lan], own);
+        assert_eq!(ends, vec![far]);
+        // One that reserved over the internet before, with no circuit open
+        // yet, is released when this node stops relaying for it — not when a
+        // stranger first opens one (security review 2, 2026-12-12).
+        let early = PeerId::random();
+        let ends = circuits_to_end(RelayFor::ItsOwnNetwork, [], [lan, early], own);
+        assert_eq!(ends, vec![early]);
+    }
+
+    fn addr(s: &str) -> Multiaddr {
+        s.parse().expect("a test address parses")
+    }
+
+    /// What counts as reaching this node over its own network: this host, a
+    /// LAN, an overlay's shared space or IPv6 local ranges, directly — read in
+    /// canonical form, so an IPv4-mapped address is judged as its IPv4 one.
+    /// Never a public address, a name, or a circuit through another relay.
+    #[test]
+    fn a_computer_reached_over_its_own_network_is_told_from_one_on_the_internet() {
+        // A computer on a LAN, with a container bridge, on a tailnet, with IPv6.
+        let here: Vec<std::net::IpAddr> = [
+            "192.168.1.10",
+            "10.0.0.2",
+            "172.17.0.2",
+            "100.80.1.2",
+            "169.254.3.3",
+            "fd7a:115c:a1e0::9",
+            "fe80::2",
+        ]
+        .iter()
+        .map(|ip| ip.parse().unwrap())
+        .collect();
+        for own in [
+            "/ip4/192.168.1.5/tcp/8810",
+            "/ip4/10.0.0.7/udp/8800/quic-v1",
+            "/ip4/172.16.4.1/tcp/8810",
+            "/ip4/100.101.102.103/udp/8800/quic-v1",
+            "/ip4/127.0.0.1/tcp/8810",
+            "/ip4/169.254.10.1/tcp/8810",
+            "/ip6/fd7a:115c:a1e0::1/udp/8800/quic-v1",
+            "/ip6/fe80::1/tcp/8810",
+            "/ip6/::1/tcp/8810",
+            "/ip6/::ffff:10.0.0.1/tcp/8810",
+            // The address WE dialled, naming the computer.
+            &format!("/ip4/192.168.1.5/tcp/8810/p2p/{}", PeerId::random()),
+        ] {
+            assert!(
+                reached_over_its_own_network(&addr(own), &here),
+                "{own} is its own network"
+            );
+        }
+        for far in [
+            "/ip4/8.8.8.8/tcp/8810",
+            "/ip4/100.128.0.1/tcp/8810",
+            "/ip6/2001:db8::1/udp/8800/quic-v1",
+            "/ip6/::ffff:8.8.8.8/tcp/8810",
+            "/dns4/example.com/tcp/8810",
+            "/ip4/0.0.0.0/tcp/8810",
+            "/ip6/64:ff9b::808:808/tcp/8810",
+        ] {
+            assert!(
+                !reached_over_its_own_network(&addr(far), &here),
+                "{far} is the internet"
+            );
+        }
+        // A range this computer holds no address in is not its network: a
+        // neighbour behind the same carrier-grade NAT reaches it from 100.64
+        // while its own 100.64 address sits on the router.
+        let behind_a_carrier: Vec<std::net::IpAddr> = vec!["192.168.1.10".parse().unwrap()];
+        for neighbour in [
+            "/ip4/100.101.102.103/udp/8800/quic-v1",
+            "/ip4/10.0.0.7/tcp/8810",
+            "/ip6/fd00::5/tcp/8810",
+        ] {
+            assert!(
+                !reached_over_its_own_network(&addr(neighbour), &behind_a_carrier),
+                "{neighbour} is not in a range this computer is on"
+            );
+        }
+        assert!(reached_over_its_own_network(
+            &addr("/ip4/192.168.7.7/tcp/8810"),
+            &behind_a_carrier
+        ));
+        assert!(
+            reached_over_its_own_network(&addr("/ip4/127.0.0.1/tcp/8810"), &[]),
+            "this host is always its own network"
+        );
+        let through_a_relay = format!(
+            "/ip4/10.0.0.1/tcp/8810/p2p/{}/p2p-circuit",
+            PeerId::random()
+        );
+        assert!(
+            !reached_over_its_own_network(&addr(&through_a_relay), &here),
+            "a circuit is never its own network, whatever the relay's address"
+        );
+    }
+
+    /// The limiters as libp2p asks them: a reservation over its own network
+    /// is recorded whoever the node relays for, one over the internet is
+    /// refused while it relays only for its own network, and a circuit is
+    /// accepted there only while a recorded reservation is live.
+    #[test]
+    fn the_relay_limiters_serve_its_own_network_and_record_who_reserved() {
+        use libp2p::relay::RateLimiter;
+        let relay_for = std::sync::Arc::new(std::sync::Mutex::new(RelayFor::Everyone));
+        let admission = RelayAdmission {
+            gate: {
+                let relay_for = relay_for.clone();
+                std::sync::Arc::new(move || *relay_for.lock().unwrap())
+            },
+            reservers: std::sync::Arc::default(),
+            here: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(vec!["192.168.1.10"
+                .parse()
+                .unwrap()])),
+        };
+        let mut reservations = ReservationsWhileRelaying(admission.clone());
+        let mut circuits = CircuitsWhileRelaying(admission.clone());
+        let now = std::time::Instant::now();
+        let (lan, far) = (PeerId::random(), PeerId::random());
+        let lan_addr = addr("/ip4/192.168.1.5/tcp/8810");
+        let far_addr = addr("/ip4/8.8.8.8/tcp/8810");
+
+        // Reachable: everyone is served, and the LAN reserver still recorded.
+        assert!(reservations.try_next(far, &far_addr, now));
+        assert!(reservations.try_next(lan, &lan_addr, now));
+        assert!(admission.reservers.contains_key(&lan));
+        assert!(!admission.reservers.contains_key(&far));
+
+        // Behind NAT: the internet is refused, its own network served.
+        *relay_for.lock().unwrap() = RelayFor::ItsOwnNetwork;
+        assert!(!reservations.try_next(far, &far_addr, now));
+        assert!(reservations.try_next(lan, &lan_addr, now));
+        assert!(
+            circuits.try_next(far, &far_addr, now),
+            "a circuit to the LAN reserver"
+        );
+
+        // No live reservation over its own network: no circuit.
+        admission.reservers.clear();
+        assert!(!circuits.try_next(far, &far_addr, now));
+        if let Some(long_ago) = now.checked_sub(OWN_NETWORK_RESERVER_LAPSE + Duration::from_secs(1))
+        {
+            admission.reservers.insert(lan, long_ago);
+            assert!(
+                !circuits.try_next(far, &far_addr, now),
+                "a reservation never renewed is not held"
+            );
+        }
+
+        // Relaying for nobody refuses both.
+        *relay_for.lock().unwrap() = RelayFor::Nobody;
+        assert!(!reservations.try_next(lan, &lan_addr, now));
+        admission.reservers.insert(lan, now);
+        assert!(!circuits.try_next(far, &far_addr, now));
+
+        // The record is bounded: full of live reservers, a new computer is
+        // refused while the node relays only for its own network, served
+        // unrecorded while it relays for everyone; one already recorded renews.
+        admission.reservers.clear();
+        admission.reservers.insert(lan, now);
+        for _ in 1..OWN_NETWORK_RESERVERS_MOST {
+            admission.reservers.insert(PeerId::random(), now);
+        }
+        *relay_for.lock().unwrap() = RelayFor::ItsOwnNetwork;
+        let newcomer = PeerId::random();
+        assert!(!reservations.try_next(newcomer, &lan_addr, now));
+        assert!(reservations.try_next(lan, &lan_addr, now), "a renewal");
+        *relay_for.lock().unwrap() = RelayFor::Everyone;
+        assert!(reservations.try_next(newcomer, &lan_addr, now));
+        assert!(!admission.reservers.contains_key(&newcomer));
+        assert_eq!(admission.reservers.len(), OWN_NETWORK_RESERVERS_MOST);
+        // Lapsed records make room.
+        if let Some(long_ago) = now.checked_sub(OWN_NETWORK_RESERVER_LAPSE + Duration::from_secs(1))
+        {
+            let stale: Vec<PeerId> = admission
+                .reservers
+                .iter()
+                .map(|e| *e.key())
+                .filter(|p| *p != lan)
+                .collect();
+            for peer in stale {
+                admission.reservers.insert(peer, long_ago);
+            }
+            *relay_for.lock().unwrap() = RelayFor::ItsOwnNetwork;
+            assert!(reservations.try_next(newcomer, &lan_addr, now));
+            assert_eq!(admission.reservers.len(), 2, "the two live ones");
+        }
+    }
+
+    /// The relay server's events, as the network manager hands them on: a
+    /// computer leaves the record when its reservation ends and it has no
+    /// connection left, a renewal refreshes its time, and a circuit accepted
+    /// to a computer this node does not relay for now is named to end at once.
+    #[test]
+    fn relay_events_keep_the_record_and_end_a_circuit_it_no_longer_carries() {
+        use libp2p::relay::Event;
+        let reservers = OwnNetworkReservers::default();
+        let mut reserved_here = std::collections::HashSet::new();
+        let (vm, far, src) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let now = std::time::Instant::now();
+        let earlier = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        reservers.insert(vm, earlier);
+        let mut after = |event: Event, relay_for: RelayFor, connected: bool| {
+            let end = after_relay_server_event(
+                &event,
+                relay_for,
+                &reservers,
+                &mut reserved_here,
+                |_| connected,
+                now,
+            );
+            (end, reserved_here.clone())
+        };
+        let held = |peers: &[PeerId]| {
+            peers
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+        };
+
+        // A renewal: the record's time is libp2p's word.
+        let renewal = || Event::ReservationReqAccepted {
+            src_peer_id: vm,
+            renewed: true,
+        };
+        assert_eq!(
+            after(renewal(), RelayFor::ItsOwnNetwork, true),
+            (None, held(&[vm]))
+        );
+        assert_eq!(reservers.get(&vm).map(|t| *t), Some(now));
+        // A renewal of a computer never recorded records nothing in the
+        // own-network record; it does hold a reservation here.
+        let unrecorded = Event::ReservationReqAccepted {
+            src_peer_id: far,
+            renewed: true,
+        };
+        assert_eq!(
+            after(unrecorded, RelayFor::Everyone, true),
+            (None, held(&[vm, far]))
+        );
+        assert!(!reservers.contains_key(&far));
+
+        // Circuits: to the VM kept; to a computer that reserved over the
+        // internet, ended as it opens unless this node relays for everyone.
+        let to = |dst: PeerId| Event::CircuitReqAccepted {
+            src_peer_id: src,
+            dst_peer_id: dst,
+        };
+        assert_eq!(after(to(vm), RelayFor::ItsOwnNetwork, true).0, None);
+        assert_eq!(after(to(far), RelayFor::ItsOwnNetwork, true).0, Some(far));
+        assert_eq!(after(to(far), RelayFor::Everyone, true).0, None);
+        assert_eq!(after(to(vm), RelayFor::Nobody, true).0, Some(vm));
+
+        // A reservation ending on one connection while another is open keeps
+        // the own-network record; on its last, lets it go. Either way it is
+        // no longer held here.
+        let closed = || Event::ReservationClosed { src_peer_id: vm };
+        assert_eq!(
+            after(closed(), RelayFor::ItsOwnNetwork, true),
+            (None, held(&[far]))
+        );
+        assert!(reservers.contains_key(&vm));
+        assert_eq!(after(closed(), RelayFor::ItsOwnNetwork, false).0, None);
+        assert!(!reservers.contains_key(&vm));
+        reservers.insert(vm, now);
+        let timed_out = Event::ReservationTimedOut { src_peer_id: far };
+        assert_eq!(
+            after(timed_out, RelayFor::ItsOwnNetwork, false),
+            (None, held(&[]))
+        );
+        // A new reservation (not a renewal) is held here; its own-network
+        // record is the limiter's to write, not the event's.
+        let new_one = Event::ReservationReqAccepted {
+            src_peer_id: src,
+            renewed: false,
+        };
+        assert_eq!(
+            after(new_one, RelayFor::Everyone, true),
+            (None, held(&[src]))
+        );
+        assert!(!reservers.contains_key(&src));
     }
 
     /// A circuit open for hours, or for days, is still recorded as open; only

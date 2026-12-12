@@ -454,7 +454,7 @@ pub fn start_providing_relay_service(swarm: &mut Swarm<SwarmBehaviour>) -> bool 
 /// relays for others (Settings, lost reachability, a metered connection).
 /// Local, as Kademlia's `stop_providing` is: our record is no longer
 /// republished, and the copies other nodes hold expire on their own; until
-/// then the circuit relay server refuses (`relay::OnlyWhileRelaying`).
+/// then the circuit relay server refuses (`relay::ReservationsWhileRelaying`).
 pub fn stop_providing_relay_service(swarm: &mut Swarm<SwarmBehaviour>) {
     swarm
         .behaviour_mut()

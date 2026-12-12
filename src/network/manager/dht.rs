@@ -10,7 +10,7 @@
 
 use libp2p::{Multiaddr, PeerId};
 
-use crate::network::helpers::{is_non_public_addr, target_peer_from_address};
+use crate::network::helpers::target_peer_from_address;
 
 use super::{NetworkManager, MAX_PENDING_PROVIDER_QUERIES};
 
@@ -196,16 +196,22 @@ impl NetworkManager {
     /// QUIC's one-round-trip handshake beats TCP's three or more unless UDP is
     /// blocked, the Happy Eyeballs shape (RFC 8305; go-libp2p's dial ranker
     /// dials QUIC first for the same reason).
-    pub(super) fn handle_pex_response(&mut self, peer_addrs: &[String]) {
+    pub(super) fn handle_pex_response(&mut self, answerer: PeerId, peer_addrs: &[String]) {
         const MAX_PEX_DIALS: usize = 5;
+        // SEC: an entry is dialled only where it is public, or as a circuit
+        // through the answerer over our own connection to it (#586) — never at
+        // an address the answer chose inside a private network (SSRF).
+        let answerer_at = self.direct_address_of(&answerer);
         let listed = peer_addrs.iter().filter_map(|addr_str| {
-            let addr = addr_str.parse::<Multiaddr>().ok()?;
-            // SEC: Filter out private/link-local/loopback/CGN IPs to prevent SSRF
-            if is_non_public_addr(addr_str) {
-                tracing::debug!(addr = %addr_str, "PEX: skipping private/loopback address");
-                return None;
+            let addr = crate::network::helpers::pex_entry_to_dial(
+                addr_str,
+                answerer,
+                answerer_at.as_ref(),
+            );
+            if addr.is_none() {
+                tracing::debug!(addr = %addr_str, "PEX: skipping an address this node does not dial");
             }
-            Some(addr)
+            addr
         });
         // Whose address is this? The gates below need the answer, and so does
         // the dial itself. A peer that has not yet been upgraded sends bare
@@ -293,6 +299,35 @@ impl NetworkManager {
         if dialed > 0 {
             tracing::info!(count = dialed, "PEX: dialed new peers");
         }
+    }
+
+    /// The remote address of one of this node's DIRECT connections to `peer`
+    /// — what a circuit through it named in its peer-exchange answer is dialled
+    /// behind (`helpers::pex_entry_to_dial`, #586). A connection WE dialled
+    /// names where we reached it (`connection_addrs`); one the peer opened —
+    /// every connection a bridge behind NAT has, the case #586 is for — names
+    /// where it came from (`peer_remote_addrs`): its NAT's mapping, or its
+    /// address on our LAN. Either serves: libp2p's relay client rides the
+    /// connection already open to the relay whatever address the dial names,
+    /// and dials this one only if that connection closed in between
+    /// (libp2p-relay 0.21 `priv_client.rs`), Noise-checked against the
+    /// bridge's key and through the offline gate like any dial.
+    pub(super) fn direct_address_of(&self, peer: &PeerId) -> Option<Multiaddr> {
+        let conns = self.peer_direct_conns.get(peer)?;
+        if conns.is_empty() {
+            return None;
+        }
+        conns
+            .iter()
+            .find_map(|conn| self.connection_addrs.get(conn).cloned())
+            .or_else(|| {
+                self.peer_remote_addrs
+                    .get(peer)
+                    .filter(|remote| {
+                        matches!(remote.group, crate::network::helpers::NetGroup::Direct(_))
+                    })
+                    .map(|remote| remote.addr.clone())
+            })
     }
 
     // ── S5: DHT-based shard holder resolution ──
@@ -666,5 +701,57 @@ mod proven_wrong_tests {
             &address
         ));
         assert!(!is_this_address_of("not an address", peer, &address));
+    }
+
+    /// A bridge behind NAT opened every connection it has to us, so this node
+    /// dialled none of them: the circuit its answer names is still dialled
+    /// behind where its connection came from. Red with `connection_addrs`
+    /// alone (#586 review: every circuit entry was dropped for the very
+    /// computer it was for).
+    #[tokio::test]
+    async fn a_circuit_is_dialled_behind_a_bridge_that_reached_us_first() {
+        let mut m = manager();
+        let bridge = PeerId::random();
+        assert_eq!(m.direct_address_of(&bridge), None, "no connection");
+
+        let inbound = ConnectionId::new_unchecked(7);
+        let came_from: Multiaddr = "/ip4/203.0.113.9/tcp/41022".parse().unwrap();
+        m.peer_direct_conns
+            .entry(bridge)
+            .or_default()
+            .insert(inbound);
+        m.peer_remote_addrs.insert(
+            bridge,
+            super::super::PeerRemote {
+                addr: came_from.clone(),
+                group: crate::network::helpers::NetGroup::Direct(
+                    crate::network::helpers::Network::Ipv4Slash16([203, 0]),
+                ),
+                direct: None,
+            },
+        );
+        assert_eq!(m.direct_address_of(&bridge), Some(came_from));
+
+        // One this node dialled names where it was reached instead.
+        let dialled_at: Multiaddr = "/ip4/203.0.113.9/udp/8800/quic-v1".parse().unwrap();
+        m.connection_addrs.insert(inbound, dialled_at.clone());
+        assert_eq!(m.direct_address_of(&bridge), Some(dialled_at));
+
+        // Its latest connection a circuit, and no dialled one: nothing to
+        // dial behind.
+        m.connection_addrs.clear();
+        m.peer_remote_addrs.get_mut(&bridge).unwrap().group =
+            crate::network::helpers::NetGroup::Circuit(
+                crate::network::helpers::Network::Unaddressed,
+            );
+        assert_eq!(m.direct_address_of(&bridge), None);
+
+        // No direct connection left: nothing, whatever is on record.
+        m.peer_remote_addrs.get_mut(&bridge).unwrap().group =
+            crate::network::helpers::NetGroup::Direct(
+                crate::network::helpers::Network::Unaddressed,
+            );
+        m.peer_direct_conns.get_mut(&bridge).unwrap().clear();
+        assert_eq!(m.direct_address_of(&bridge), None);
     }
 }

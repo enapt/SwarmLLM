@@ -144,19 +144,134 @@ pub(crate) const PEX_ADDRESSES_PER_PEER: usize = 2;
 /// naming it — waited on luck (India 14 min, the Australian peer longer,
 /// 2026-11-16). Prior art: Bitcoin Core answers `getaddr` with a random subset
 /// of its address manager, never a fixed prefix.
+///
+/// `circuits` are the computers that reach the swarm only through THIS node,
+/// each as [`bare_circuit_through`] names it (#586): at most
+/// `PEX_CIRCUITS_NAMED`, in a fresh random order, FIRST — a receiver dials a
+/// few entries an answer (`MAX_PEX_DIALS` in `manager/dht.rs`), and a peer it
+/// can find elsewhere does not need the slot as much as a computer nobody
+/// else can name.
 pub(crate) fn pex_answer<R: rand::Rng + ?Sized>(
     mut peers: Vec<(bool, Vec<String>)>,
+    mut circuits: Vec<String>,
     rng: &mut R,
 ) -> Vec<String> {
     use rand::seq::SliceRandom;
+    circuits.shuffle(rng);
+    circuits.truncate(PEX_CIRCUITS_NAMED);
     peers.shuffle(rng);
     // Stable: the shuffle survives within the connected and the rest.
     peers.sort_by_key(|(connected, _)| !connected);
-    peers
+    circuits
         .into_iter()
-        .flat_map(|(_, addrs)| a_peers_best_for_pex(addrs))
+        .chain(
+            peers
+                .into_iter()
+                .flat_map(|(_, addrs)| a_peers_best_for_pex(addrs)),
+        )
         .take(PEX_ANSWER_ADDRESSES)
         .collect()
+}
+
+/// The most computers one peer-exchange answer names by a circuit through the
+/// answerer (#586), leaving the receiver's last dial of an answer for the rest.
+pub(crate) const PEX_CIRCUITS_NAMED: usize = 4;
+
+/// A computer that reserved a relay slot on THIS node over its own network
+/// (`relay::OwnNetworkReservers`), as a peer-exchange answer names it (#586):
+/// `/p2p/<this node>/p2p-circuit/p2p/<it>`, with no address of this node in
+/// front. The receiver puts there the address of the connection it already
+/// has to this node ([`pex_entry_to_dial`]), so none of this node's private
+/// addresses travels — a bridge behind NAT names its Tailscale or LAN address
+/// in every circuit it listens on, which is why its reservers' own circuit
+/// addresses never pass `is_non_public_addr` and were never passed on.
+pub(crate) fn bare_circuit_through(relay: libp2p::PeerId, reserver: libp2p::PeerId) -> String {
+    use libp2p::multiaddr::Protocol;
+    Multiaddr::empty()
+        .with(Protocol::P2p(relay))
+        .with(Protocol::P2pCircuit)
+        .with(Protocol::P2p(reserver))
+        .to_string()
+}
+
+/// The computers a peer-exchange answer for `asker` names by a bare circuit
+/// through this node (#586): those reserved on it over its own network, the
+/// record live and the computer still connected, never the asker itself — and
+/// none while this node carries no circuits, or to an asker that does not read
+/// the bare form (`features::PEX_CIRCUITS`; an older node would dial it as
+/// given, and fail).
+pub(crate) fn circuits_to_name(
+    relay_for: crate::network::relay::RelayFor,
+    asker_reads_them: bool,
+    here: libp2p::PeerId,
+    asker: &libp2p::PeerId,
+    reservers: &crate::network::relay::OwnNetworkReservers,
+    connected: impl Fn(&libp2p::PeerId) -> bool,
+) -> Vec<String> {
+    if relay_for == crate::network::relay::RelayFor::Nobody || !asker_reads_them {
+        return Vec::new();
+    }
+    reservers
+        .iter()
+        .filter(|entry| {
+            entry.key() != asker
+                && crate::network::relay::own_network_reserver_holds(*entry.value())
+                && connected(entry.key())
+        })
+        .map(|entry| bare_circuit_through(here, *entry.key()))
+        .collect()
+}
+
+/// What an entry of `answerer`'s peer-exchange answer is dialled at, or `None`
+/// — the one reading of an entry (#586).
+///
+/// A circuit through `answerer` itself (`…/p2p/<answerer>/p2p-circuit/p2p/<it>`,
+/// the bare form [`bare_circuit_through`] writes) is dialled behind
+/// `answerer_at`, the remote address of this node's own DIRECT connection to
+/// the answerer, whatever address the entry put there: libp2p's relay client
+/// opens a circuit over a connection it already holds to the relay
+/// (`libp2p-relay` 0.21.1 `priv_client.rs`, `DialReq`), so the dial reaches
+/// nothing new, and if that connection has just closed it redials only the
+/// address this node already reached the answerer at. With no such connection
+/// the entry is dropped: its relay address would be the answerer's word.
+/// Every other entry is dialled only where it is public — the guard against an
+/// answer steering this node's dials into its own network.
+pub(crate) fn pex_entry_to_dial(
+    entry: &str,
+    answerer: libp2p::PeerId,
+    answerer_at: Option<&Multiaddr>,
+) -> Option<Multiaddr> {
+    use libp2p::multiaddr::Protocol;
+    let addr: Multiaddr = entry.parse().ok()?;
+    let parts: Vec<Protocol<'_>> = addr.iter().collect();
+    let circuit = parts.iter().position(|p| matches!(p, Protocol::P2pCircuit));
+    let relay = circuit
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| match parts[i] {
+            Protocol::P2p(relay) => Some(relay),
+            _ => None,
+        });
+    let (Some(at_circuit), Some(relay)) = (circuit, relay) else {
+        return (!multiaddr_is_non_public(&addr)).then_some(addr);
+    };
+    if relay != answerer {
+        return (!multiaddr_is_non_public(&addr)).then_some(addr);
+    }
+    let &[Protocol::P2p(reserver)] = &parts[at_circuit + 1..] else {
+        return None;
+    };
+    let at: Multiaddr = answerer_at?
+        .iter()
+        .take_while(|p| !matches!(p, Protocol::P2p(_) | Protocol::P2pCircuit))
+        .collect();
+    if at.is_empty() {
+        return None;
+    }
+    Some(
+        at.with(Protocol::P2p(answerer))
+            .with(Protocol::P2pCircuit)
+            .with(Protocol::P2p(reserver)),
+    )
 }
 
 /// A peer's `PEX_ADDRESSES_PER_PEER` (2) for a peer-exchange answer: its best,
@@ -668,9 +783,9 @@ mod netgroup_tests {
 #[cfg(test)]
 mod pex_address_tests {
     use super::{
-        a_peers_best_for_pex, addresses_worth_passing_on, label_address_with_peer, pex_answer,
-        target_peer_from_address, PEER_ADDRESSES_KEPT, PEX_ADDRESSES_PER_PEER,
-        PEX_ANSWER_ADDRESSES,
+        a_peers_best_for_pex, addresses_worth_passing_on, bare_circuit_through, circuits_to_name,
+        label_address_with_peer, pex_answer, pex_entry_to_dial, target_peer_from_address,
+        PEER_ADDRESSES_KEPT, PEX_ADDRESSES_PER_PEER, PEX_ANSWER_ADDRESSES, PEX_CIRCUITS_NAMED,
     };
     use libp2p::Multiaddr;
 
@@ -695,7 +810,7 @@ mod pex_address_tests {
 
     #[test]
     fn a_peer_exchange_answer_names_many_peers_a_few_addresses_each() {
-        let answer = pex_answer(registry(40), &mut rand::thread_rng());
+        let answer = pex_answer(registry(40), Vec::new(), &mut rand::thread_rng());
         assert_eq!(answer.len(), PEX_ANSWER_ADDRESSES);
         assert_eq!(
             named(&answer).len(),
@@ -733,18 +848,146 @@ mod pex_address_tests {
         let mut ever = std::collections::HashSet::new();
         let mut rng = rand::thread_rng();
         for _ in 0..200 {
-            ever.extend(named(&pex_answer(registry(40), &mut rng)));
+            ever.extend(named(&pex_answer(registry(40), Vec::new(), &mut rng)));
         }
         assert_eq!(ever.len(), 40, "some peer was never named in 200 answers");
         // Four connected peers out of 40: every answer names all four.
         for _ in 0..20 {
-            let n = named(&pex_answer(registry(4), &mut rng));
+            let n = named(&pex_answer(registry(4), Vec::new(), &mut rng));
             assert!((0..4).all(|i| n.contains(&i.to_string())), "{n:?}");
         }
     }
 
     fn addr(s: &str) -> Multiaddr {
         s.parse().expect("test multiaddr")
+    }
+
+    #[test]
+    fn an_answer_names_the_computers_behind_its_answerer_first_and_few_of_them() {
+        let bridge = libp2p::PeerId::random();
+        let behind: Vec<String> = (0..7)
+            .map(|_| bare_circuit_through(bridge, libp2p::PeerId::random()))
+            .collect();
+        let answer = pex_answer(registry(40), behind.clone(), &mut rand::thread_rng());
+        assert_eq!(answer.len(), PEX_ANSWER_ADDRESSES);
+        assert!(answer[..PEX_CIRCUITS_NAMED]
+            .iter()
+            .all(|a| behind.contains(a)));
+        assert!(answer[PEX_CIRCUITS_NAMED..]
+            .iter()
+            .all(|a| !a.contains("p2p-circuit")));
+        // None behind it: the answer is what it was.
+        let answer = pex_answer(registry(40), Vec::new(), &mut rand::thread_rng());
+        assert!(answer.iter().all(|a| !a.contains("p2p-circuit")));
+    }
+
+    #[test]
+    fn a_bridge_names_its_own_networks_reservers_only_to_an_asker_that_reads_them() {
+        use crate::network::relay::{OwnNetworkReservers, RelayFor};
+        let here = libp2p::PeerId::random();
+        let (vm, asker, gone, lapsed) = (
+            libp2p::PeerId::random(),
+            libp2p::PeerId::random(),
+            libp2p::PeerId::random(),
+            libp2p::PeerId::random(),
+        );
+        let reservers = OwnNetworkReservers::default();
+        let now = std::time::Instant::now();
+        for peer in [vm, asker, gone] {
+            reservers.insert(peer, now);
+        }
+        // Recorded long ago and never renewed: no longer a live reservation.
+        if let Some(long_ago) = now.checked_sub(std::time::Duration::from_secs(5 * 3600)) {
+            reservers.insert(lapsed, long_ago);
+        }
+        let connected = |p: &libp2p::PeerId| *p != gone;
+        let named = |relay_for, reads| {
+            circuits_to_name(relay_for, reads, here, &asker, &reservers, connected)
+        };
+        assert_eq!(
+            named(RelayFor::ItsOwnNetwork, true),
+            vec![bare_circuit_through(here, vm)],
+            "the asker itself, one gone and one lapsed are not named"
+        );
+        assert_eq!(
+            named(RelayFor::Everyone, true),
+            vec![bare_circuit_through(here, vm)]
+        );
+        assert!(
+            named(RelayFor::ItsOwnNetwork, false).is_empty(),
+            "an older asker would dial the bare form and fail"
+        );
+        assert!(
+            named(RelayFor::Nobody, true).is_empty(),
+            "a node that carries no circuits names none"
+        );
+    }
+
+    /// The field report's case (#586): the VM reaches the swarm only through the
+    /// bridge, which sits behind NAT and names the VM by a circuit; a peer
+    /// connected to the bridge dials the VM over the connection it already has.
+    #[test]
+    fn a_circuit_through_the_answerer_rides_the_connection_already_open_to_it() {
+        let bridge = libp2p::PeerId::random();
+        let vm = libp2p::PeerId::random();
+        let other = libp2p::PeerId::random();
+        let at = addr("/ip4/203.0.113.5/tcp/40312");
+        let through = format!("/ip4/203.0.113.5/tcp/40312/p2p/{bridge}/p2p-circuit/p2p/{vm}");
+        let bare = bare_circuit_through(bridge, vm);
+        assert_eq!(
+            pex_entry_to_dial(&bare, bridge, Some(&at)),
+            Some(addr(&through))
+        );
+        // Our connection's address may name the bridge already (we dialled it).
+        let dialled = addr(&format!("/ip4/203.0.113.5/tcp/40312/p2p/{bridge}"));
+        assert_eq!(
+            pex_entry_to_dial(&bare, bridge, Some(&dialled)),
+            Some(addr(&through))
+        );
+        // Whatever address the answer put in front, ours is used: an answer
+        // cannot point the dial at this node's own network.
+        let steered = format!("/ip4/192.168.1.1/tcp/22/p2p/{bridge}/p2p-circuit/p2p/{vm}");
+        assert_eq!(
+            pex_entry_to_dial(&steered, bridge, Some(&at)),
+            Some(addr(&through))
+        );
+        // No direct connection to the answerer: dropped.
+        assert_eq!(pex_entry_to_dial(&bare, bridge, None), None);
+        // A circuit through the answerer that names no one, or more than one.
+        assert_eq!(
+            pex_entry_to_dial(&format!("/p2p/{bridge}/p2p-circuit"), bridge, Some(&at)),
+            None
+        );
+        assert_eq!(
+            pex_entry_to_dial(
+                &format!("/p2p/{bridge}/p2p-circuit/p2p/{vm}/p2p/{other}"),
+                bridge,
+                Some(&at)
+            ),
+            None
+        );
+        // Through someone else: public only, as every other entry.
+        let elsewhere = format!("/ip4/8.8.8.8/tcp/8810/p2p/{other}/p2p-circuit/p2p/{vm}");
+        assert_eq!(
+            pex_entry_to_dial(&elsewhere, bridge, Some(&at)),
+            Some(addr(&elsewhere))
+        );
+        let private = format!("/ip4/10.0.0.2/tcp/8810/p2p/{other}/p2p-circuit/p2p/{vm}");
+        assert_eq!(pex_entry_to_dial(&private, bridge, Some(&at)), None);
+        assert_eq!(
+            pex_entry_to_dial(&bare_circuit_through(other, vm), bridge, Some(&at)),
+            Some(addr(&bare_circuit_through(other, vm))),
+            "a bare circuit through a third party names no address, as before"
+        );
+        assert_eq!(
+            pex_entry_to_dial("/ip4/8.8.4.4/udp/8800/quic-v1", bridge, Some(&at)),
+            Some(addr("/ip4/8.8.4.4/udp/8800/quic-v1"))
+        );
+        assert_eq!(
+            pex_entry_to_dial("/ip4/192.168.0.9/tcp/8810", bridge, Some(&at)),
+            None
+        );
+        assert_eq!(pex_entry_to_dial("not an address", bridge, Some(&at)), None);
     }
 
     /// The Melbourne peer's advertisement as a fresh probe node received it

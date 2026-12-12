@@ -1174,8 +1174,9 @@ pub async fn diagnostics(
         let _ = writeln!(out, "  publicly reachable: {public}");
         let _ = writeln!(
             out,
-            "  donating relay capacity: {}",
-            ss.relay_forwarding_enabled()
+            "  relaying for: {:?} ({} circuits open)",
+            ss.relay_for_now(),
+            ss.active_relay_circuits.len()
         );
         let _ = writeln!(out, "  hole punches: {ok} succeeded / {failed} failed");
         // The reading of "0 attempts" depends entirely on whether this node is
@@ -1837,7 +1838,7 @@ pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value
         // which of those they are looking at.
         "relay_forwarding_auto": state.shared_state.cfg().network.relay_forwarding_auto,
         "relay_forwarding": state.shared_state.cfg().network.relay_forwarding,
-        "relaying_for_others": state.shared_state.relay_forwarding_enabled(),
+        "relaying_for_others": state.shared_state.relaying_for_others_now(),
         // The longest conversation this node serves (0: automatic), and what
         // automatic is, so Settings names the figure rather than a guess of it.
         "max_seq_len_override": config.inference.max_seq_len_override.unwrap_or(0),

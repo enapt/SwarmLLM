@@ -793,7 +793,7 @@
               </label>
               <span data-i18n="settings.relay_auto">Help other computers connect to each other</span>
             </div>
-            <span class="text-muted field-hint" data-i18n="settings.relay_auto_desc">When this computer can be reached from the internet, it passes traffic between computers that cannot reach each other directly. This uses your upload allowance for other people's work. Turn it off if your connection is metered or slow.</span>
+            <span class="text-muted field-hint" data-i18n="settings.relay_auto_desc">When this computer can be reached from the internet, it passes traffic between computers that cannot reach each other directly. When it cannot, it still does so for a computer on your own network, or on a private network like Tailscale, that reaches the swarm only through this one. This uses your upload allowance for other people's work. Turn it off if your connection is metered or slow.</span>
             <span class="text-muted field-hint" id="settings-relay-active" hidden data-i18n="settings.relay_auto_active">This computer is relaying right now.</span>
           </div>
           <div class="form-group">
@@ -804,7 +804,7 @@
               </label>
               <span data-i18n="settings.relay_always">Relay even when this computer cannot be reached from the internet</span>
             </div>
-            <span class="text-muted field-hint" data-i18n="settings.relay_always_desc">For a computer that reaches the swarm only through this one, such as another machine on your network or on a private network like Tailscale: other computers can then reach it through this one. Uses your upload allowance, even on a metered connection.</span>
+            <span class="text-muted field-hint" data-i18n="settings.relay_always_desc">Passes traffic for any computer that reaches this one, not only for those on your own network, which are helped automatically. Uses your upload allowance, even on a metered connection.</span>
           </div>
           <div class="form-group">
             <label for="settings-disk">

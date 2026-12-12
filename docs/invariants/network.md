@@ -6205,7 +6205,7 @@ relay 51-73 requests (13-19 peers × up to four addresses that all ride the same
 RESOURCE_LIMIT_EXCEEDED and none connected (`ab576_1211`, first run). The same relay answered NO_RESERVATION to others,
 which libp2p-relay 0.21.1 checks after the limits, so it was relaying and the refusals were the count. **A circuit
 request is a token**: libp2p-relay 0.21.1's default `circuit_src_rate_limiters` (kept, `behaviour.rs` only adds
-`OnlyWhileRelaying`) give each source peer a bucket of 30 refilled one every 2 min, and each source IP 60 refilled one
+`ReservationsWhileRelaying` / `CircuitsWhileRelaying`) give each source peer a bucket of 30 refilled one every 2 min, and each source IP 60 refilled one
 a minute (`rate_limiter.rs`: `limit` is the bucket, `interval` the refill of ONE token). A node that spends 30 at once
 then gets one circuit every two minutes — the second A/B run found exactly one released circuit served per restart
 after the first run's burst (124). So of a peer's circuits through a CONNECTED relay only the first is dialled
@@ -7149,7 +7149,8 @@ Wiring the hold into relaying found the relay switch did less than it said:
    every reservation and circuit whatever the predicate said — the predicate
    only steered what we advertised. libp2p-relay 0.21 asks every
    `RateLimiter` on each reservation and each circuit request;
-   `network::relay::OnlyWhileRelaying` answers with the live predicate, and a
+   `network::relay::ReservationsWhileRelaying` / `CircuitsWhileRelaying` answer
+   with the live predicate (`SharedState::relay_for_now`, #586), and a
    refusal reaches the peer as `RESOURCE_LIMIT_EXCEEDED`, which its relay
    client treats as "try another relay".
 
@@ -7161,7 +7162,102 @@ connection.
 
 From the rules file (moved 2026-11-29):
 
-**Relaying**: `SharedState::relay_forwarding_enabled` is the one answer (read live; the hold stops the AUTOMATIC donation only). It reaches the server — `network::relay::OnlyWhileRelaying`, a required `build_behaviour` argument — and its DHT record is withdrawn on the falling edge (`discovery::stop_providing_relay_service`). Gotcha #861.
+**Relaying**: `SharedState::relay_forwarding_enabled` is the one answer (read live; the hold stops the AUTOMATIC donation only). It reaches the server through `SharedState::relay_for_now` — `network::relay::RelayAdmission`, a required `build_behaviour` argument, read by both limiters — and its DHT record is withdrawn on the falling edge (`discovery::stop_providing_relay_service`). Gotcha #861.
+
+### A computer behind NAT relays for its own network (2026-12-12, FUTURE_WORK #586)
+
+**What happened.** A processor VM whose only way out was a home computer, over Tailscale, asked that computer for
+a relay reservation and was refused: the home computer sat behind double NAT, so `relay_forwarding_enabled`
+(reachable from the internet, or told to) said no, and the VM could reach nothing else. A computer behind NAT is no
+use as a relay to the internet — nobody outside can dial it — but it is the only way out for a machine that reaches
+the swarm through it.
+
+**Now.** `SharedState::relay_for_now` is who the circuit relay server serves: `Everyone` while
+`relay_forwarding_enabled`; else `ItsOwnNetwork` while `relay_forwarding_auto` is on and the connection is not
+metered; else `Nobody` (and `Nobody` whenever `network.enable_relay` is off: libp2p builds the server whatever that
+setting says, so the limiters are what turn it off). Under `ItsOwnNetwork` a reservation is accepted only over a
+direct connection from this host, or from a private range — RFC 1918, link-local, IPv6 unique-local or link-local,
+100.64.0.0/10 — in which THIS computer holds an address of its own (`relay::reached_over_its_own_network`, read in
+canonical form, against `relay::OwnAddresses`, the swarm's bound listeners), and a circuit only while such a
+reservation is held.
+libp2p-relay 0.21.1 hands a circuit's limiter only its SOURCE, so the destination is checked afterwards: the
+reservation limiter records who reserved over the node's own network (`relay::OwnNetworkReservers`, written by
+`ReservationsWhileRelaying` whoever the node relays for, so a node that loses public reachability keeps carrying
+them), and a circuit to anyone else is ended as it opens (`relay::after_relay_server_event` on `CircuitReqAccepted`),
+one already open when the answer changes at the next one-second check (`relay_for_seen`), and every discovery tick
+checks again, busy or not (`relay::circuits_to_end`). A record leaves when its computer has no connection left (a
+reservation ends per connection) or a reservation's lifetime and ten minutes after its last renewal, which libp2p's
+own `ReservationReqAccepted { renewed }` refreshes; it holds at most 128 computers (`OWN_NETWORK_RESERVERS_MOST`). A
+stale one costs nothing, since libp2p refuses a circuit to a computer holding no reservation.
+Nothing else follows `ItsOwnNetwork`: the node advertises no relay, registers none in the DHT and forwards no
+messages. Every status surface's `relaying_for_others` is `relaying_for_others_now`: everyone, or a circuit carried
+for its own network.
+
+**The address is not proof of membership.** Prior art (researched 2026-12-12): go-libp2p's relay `ACLFilter` asks
+`AllowReserve(peer, addr)` and `AllowConnect(src, srcAddr, dest)`; Tailscale's peer relays serve only their own
+tailnet, proven by a control-plane-vouched key, and DERP's `verifyClient` likewise; coturn's `denied-peer-ip` /
+`allowed-peer-ip` gate by rule, and its loopback check was bypassed with an IPv4-mapped address (CVE-2020-26262). None
+admits by the requester's address range, and for a reason: 100.64.0.0/10 is also an ISP's carrier-grade NAT, and a
+port forward or container bridge numbers a stranger privately (`api::dashboard_trust::is_overlay_ip` refuses it as
+proof of a tailnet for the same reason). The security review (2026-12-12) found the first build admitted a carrier's
+other subscribers from 100.64 on every home node by default; a range now counts only where this computer itself
+holds an address in it — a Tailscale interface does, a carrier's address sits on the router. Left as accepted: a
+shared LAN (a hotel's, a campus's) is still "its own network", and a container bridge numbers every computer it
+forwards. Here the range decides only WHERE relaying is of use from behind NAT; what
+a computer that reached this one is given is what a reachable node gives any computer on the internet, bounded by
+the same limits (`server_config_for`, the per-peer and per-IP rate limiters). The second review (2026-12-12) named the
+same shape on one computer: a port forward on this host or its hypervisor — WSL2's NAT `portproxy`, `ssh -R`,
+`docker-proxy`, `socat` — hands every computer it forwards a loopback or gateway address, so a node reached only that
+way relays for whoever arrives through it while it advertises no relay; accepted on the same bound, upload alone. libp2p-relay already relays nothing over
+a relayed connection (its handler is `dummy` there), and relay v2 connects only to a computer holding a reservation,
+so an outsider cannot steer a circuit into the private network.
+
+**Peers reach it in one exchange.** The VM still had one peer for ~5 minutes after its reservation: it cannot dial
+anyone, and its own circuit address names the bridge's Tailscale address, which every peer-exchange answer drops as
+non-public (`is_non_public_addr`, the guard against an answer steering a node's dials into its own network). So the
+bridge names each live, connected own-network reserver in its answer by a bare circuit through itself,
+`/p2p/<bridge>/p2p-circuit/p2p/<reserver>` (`helpers::circuits_to_name`, `bare_circuit_through`; at most four,
+first, `pex_answer`), only while it carries circuits and only to an asker advertising `features::PEX_CIRCUITS` (an
+older one would dial the bare form as given and fail: libp2p-relay 0.21.1 needs a relay address, `MissingRelayAddr`).
+The receiver reads every entry through ONE function, `helpers::pex_entry_to_dial`: a circuit through the ANSWERER is
+dialled behind the remote address of its own direct connection to the answerer (`NetworkManager::direct_address_of`),
+whatever the entry put there, and dropped without one; any other entry only where it is public, as before. That
+address is where WE reached the answerer (`connection_addrs`, dialled connections only) or, for a connection the
+answerer opened, where it came from (`peer_remote_addrs`) — the second review (2026-12-12) found the first build read
+only the former, and a bridge behind NAT opens every connection it has, so every circuit it named was dropped by the
+very peers it was for (test `a_circuit_is_dialled_behind_a_bridge_that_reached_us_first`, red with the dialled
+address alone). libp2p's
+relay client opens a circuit over a connection it already holds to the relay (`priv_client.rs`, `DialReq`), so the
+dial reaches nothing new and no private address of the bridge travels. Each of the bridge's peers asks it within a
+peer-exchange round (2 min) and dials the VM through it. Prior art: libp2p's rendezvous protocol (a node registers at a
+point others query — the bridge's answer is that point for its reservers); go-libp2p's autorelay publishes relay
+addresses through identify and peer records, which here would carry the bridge's private address. Tests
+`a_bridge_names_its_own_networks_reservers_only_to_an_asker_that_reads_them`,
+`an_answer_names_the_computers_behind_its_answerer_first_and_few_of_them`,
+`a_circuit_through_the_answerer_rides_the_connection_already_open_to_it`. Left as accepted (review 2): a circuit
+dialled over a LAN connection to the bridge is recorded at the bridge's LAN address and reaches Kademlia like an
+mDNS-dialled LAN peer's address already does; and a node in offline mode rides a LAN connection it already holds to a
+bridge into that bridge's Tailscale reservers (`OfflineGate` judges transport dials, and the circuit makes none).
+
+**A reservation is released when this node stops relaying for its holder.** libp2p-relay 0.21.1 cannot revoke one,
+and a computer that reserved over the internet before this node stopped relaying for everyone keeps its reservation
+until the renewal the limiter refuses, up to an hour. The first build ended such a computer's connection when a
+circuit to it opened (`after_relay_server_event`) — which let any connected peer choose the moment, mid-request
+(review 2). Now the relay server's events also keep `reserved_here`, every computer holding a reservation whatever its
+network, and the flip (`relay_for_seen`) and every discovery tick release the ones no longer served with the circuits
+(`circuits_to_end`): the moment is this node's, and the holder moves to a relay that serves it at once. The
+event-time end stays for a reservation accepted in the race. `network.enable_relay = false` now turns
+`relay_forwarding_enabled` off too: no relay server is built then, and the node had still advertised one and forwarded
+messages for others.
+
+**What a change must keep.** The reservation limiter runs LAST (`behaviour::build_behaviour`: libp2p stops at the
+first refusal, so its yes is the acceptance it records). The address is canonicalised before it is classified.
+Tests `a_computer_reached_over_its_own_network_is_told_from_one_on_the_internet` (red without the canonical form),
+`the_relay_limiters_serve_its_own_network_and_record_who_reserved` (red admitting any address),
+`relay_events_keep_the_record_and_end_a_circuit_it_no_longer_carries`, `a_node_that_stops_relaying_ends_its_circuits`
+(red without `reserved_here`),
+`a_node_relaying_for_its_own_network_keeps_only_those_circuits`,
+`a_node_behind_nat_relays_for_its_own_network_while_it_may_relay_automatically`.
 
 ## A hot computer takes no new work for others (2026-11-11, FUTURE_WORK #440)
 

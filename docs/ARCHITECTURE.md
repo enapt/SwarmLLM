@@ -3047,7 +3047,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   "one peer is broken", plus a repeated-peer note counting only failures that peer
   could have caused, `failure_is_penalty_worthy`; a request its reader stopped
   is not a failure and is not listed, `router::failure_worth_listing`), **NAT traversal**
-  (`publicly reachable`, `donating relay capacity`, hole-punch success/failure
+  (`publicly reachable`, `relaying for` — everyone, its own network or nobody, #586 — and the circuits open, hole-punch success/failure
   counts with a reading of what zero means in context), peer cache (stored vs
   dialable), models (those with parts here first), **recent completed
   requests** (the newest 15 of the 50 kept: route, per-phase timings, per-segment

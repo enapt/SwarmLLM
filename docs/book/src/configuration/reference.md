@@ -66,7 +66,7 @@ value it booted with.
 | `enable_mdns` | boolean | `true` | LAN peer discovery |
 | `gossip_network_id` | string | none | Put a group of nodes on their own announcement topics and their own gossip key, so they discover each other's models separately from the public swarm. **Not an isolation boundary on its own** — which nodes hold which shards is also learned through the shared DHT, so a node can still route work outside the group. To keep work in, use a pool with `private_mode` and `private_mode_allow_lan = false`. Leave unset to join the public network |
 | `peer_exchange` | boolean | `true` | Share peer lists with connected nodes |
-| `enable_relay` | boolean | `true` | Act as relay for peers behind firewalls |
+| `enable_relay` | boolean | `true` | Act as relay for peers behind firewalls. Off, this node relays for no one: it carries no connection and no inference message for others and does not offer itself as a relay, whatever `relay_forwarding` and `relay_forwarding_auto` say |
 | `enable_relay_client` | boolean | `true` | Let THIS node hold a place on someone else's relay: its only way in when it is not directly reachable, and a fallback address when it is, so a computer that knows it only by that address can still reach it (the connection then goes direct). Turning it off leaves the node able to reach others but generally unreachable from the internet. The opposite role — relaying for others — is `enable_relay` |
 | `max_peers` | integer | *(from `contribution`)* | Max simultaneous peer connections. Unset it follows `[node] contribution` — minimal `150`, moderate `300`, maximum `500`. An explicit value wins in either direction. |
 | `auto_relay` | boolean | `true` | Hold that place automatically, from startup |
@@ -83,8 +83,8 @@ value it booted with.
 | `enable_upnp` | boolean | `true` | Ask the home router to open the peer-to-peer ports automatically, and confirm the resulting public address with the swarm. The zero-configuration path to being reachable from the internet |
 | `external_addresses` | list | `[]` | Addresses this node is reachable at from the internet, for a port-forwarded computer, a server or a dynamic-DNS name — IP or DNS multiaddrs without `/p2p/<id>` (the node appends its own), e.g. `["/dns4/node.example.net/tcp/8810", "/dns4/node.example.net/udp/8800/quic-v1"]`. Advertised to peers and put in invite codes. Empty leaves it to UPnP, AutoNAT and the relay. `external_address` is accepted too |
 | `max_connections_per_peer` | integer | `3` | Simultaneous connections to a single peer. **Must be at least 2 for NAT hole punching**: the upgrade dials a direct connection while the relayed one is still open, so `1` kills one of them |
-| `relay_forwarding` | boolean | `false` | Carry *inference* messages between two peers that cannot reach each other. Distinct from `enable_relay`, which carries the connection itself |
-| `relay_forwarding_auto` | boolean | `true` | Donate that relay capacity automatically once this node is confirmed reachable from the open internet |
+| `relay_forwarding` | boolean | `false` | Carry *inference* messages between two peers that cannot reach each other. Distinct from `enable_relay`, which carries the connection itself, and off whenever `enable_relay` is |
+| `relay_forwarding_auto` | boolean | `true` | Donate that relay capacity automatically once this node is confirmed reachable from the open internet. Before then, the connection relay still serves a computer on this node's own network (LAN, this host, or an overlay such as Tailscale) that reaches the swarm only through it. Never while the connection is metered |
 
 ## `[inference]` — AI Model Inference
 
