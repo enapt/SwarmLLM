@@ -141,9 +141,9 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 → `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
 
-## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact (2026-11-19)
+## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact
 
-On ARM `gemm` multiplies one row and several with different kernels (it fails only on CI's macOS): make every matmul it reaches order-free (`qwen35::tests::weights_of`).
+On ARM `gemm` multiplies one row and several with different kernels: make every matmul it reaches order-free (`qwen35::tests::weights_of`).
 
 → `docs/invariants/inference.md` § "A test across forward widths is exact only where every matmul is"
 
@@ -167,7 +167,7 @@ The single answer to "may this request be speculated?" (slot admission AND the d
 
 ## Partial RoPE has one implementation, and it answers with a tensor the KV cache can write
 
-**`layers::rope_over_heads`** is the one partial RoPE, its result contiguous; never a second copy (A/B `SWARMLLM_PARTIAL_ROPE=compose`). On a card Q/K/V's bias, head norm and RoPE are one launch (`heads_first::on_the_card`; A/B `SWARMLLM_HEADS_FIRST_NORM=compose`).
+**`layers::rope_over_heads`** is the one partial RoPE, its result contiguous; never a second copy (A/B `SWARMLLM_PARTIAL_ROPE=compose`). On a card Q/K/V's bias, head norm, RoPE and cache write are one launch (`heads_first::on_the_card`; A/B `SWARMLLM_HEADS_FIRST_NORM=compose`, `SWARMLLM_Q_WITH_KV=apart`).
 
 → `docs/invariants/inference.md` § "`inference::layers::rope_over_heads` — partial RoPE has one implementation, and it answers with a tensor the KV cache can write", § "Q, K and V reach attention heads-first in one launch"
 

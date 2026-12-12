@@ -5552,17 +5552,20 @@ pub(crate) fn append_to_cache(
 
 /// [`append_to_cache`] for K and V a card writes straight into its half cache
 /// in one launch (`heads_first::write_into_the_cache`, #366 (5)) — the same
-/// slot handling, the positions made in the buffer rather than copied in.
+/// slot handling, the positions made in the buffer rather than copied in —
+/// and, with `queries`, Q made in that launch, answered beside the history.
 #[cfg(feature = "candle-cuda")]
 pub(crate) fn write_into_cache(
     slot: &mut Option<LayerKv>,
     kv: &crate::inference::heads_first::KeysAndValues<'_>,
+    queries: Option<&crate::inference::heads_first::Queries<'_>>,
     index_pos: usize,
     storage: KvStorage,
     (max_seq_len, reserve_positions, sliding_window): (usize, usize, Option<usize>),
-) -> CandleResult<(Tensor, Tensor)> {
+) -> CandleResult<((Tensor, Tensor), Option<Tensor>)> {
     let (k_dims, v_dims) = kv.as_the_cache_keeps_them()?;
-    appending_to(
+    let mut q_made = None;
+    let history = appending_to(
         slot,
         index_pos,
         storage,
@@ -5570,10 +5573,12 @@ pub(crate) fn write_into_cache(
         kv.k.device(),
         |cache| {
             cache.append_written_by((&k_dims, &v_dims), kv.k.device(), |k, v| {
-                crate::inference::heads_first::write_into_the_cache(kv, k, v)
+                q_made = crate::inference::heads_first::write_into_the_cache(kv, queries, k, v)?;
+                Ok(())
             })
         },
-    )
+    )?;
+    Ok((history, q_made))
 }
 
 /// The ONE handling of a layer's cache slot before an append — a new cache
@@ -7520,17 +7525,21 @@ impl LayerWeights {
     /// the cache then holds as [`append_to_cache`] does — or `None` where that
     /// launch does not apply and the layer prepares each and copies them in: a
     /// cache kept in f32, Gemma 4's V norm, a norm after RoPE, a shape the
-    /// kernel does not take, or `SWARMLLM_KV_HEADS_FIRST=apart`.
+    /// kernel does not take, or `SWARMLLM_KV_HEADS_FIRST=apart`. Q (the
+    /// projection `q`, as [`Self::heads_first`] would prepare it) is made in
+    /// the same launch where the kernel takes it too, and answered beside —
+    /// `None` there means the caller prepares Q itself (`SWARMLLM_Q_WITH_KV=apart`).
     #[cfg(feature = "candle-cuda")]
+    #[allow(clippy::type_complexity)]
     fn keys_and_values_into_the_cache(
         &self,
-        (k, v): (&Tensor, &Tensor),
+        (q, k, v): (&Tensor, &Tensor, &Tensor),
         (index_pos, seq_len): (usize, usize),
         kv_cache: &mut Option<LayerKv>,
         device: &Device,
         (max_seq_len, kv_reserve): (usize, usize),
-    ) -> CandleResult<Option<(Tensor, Tensor)>> {
-        use crate::inference::heads_first::{KeysAndValues, Rotation};
+    ) -> CandleResult<Option<((Tensor, Tensor), Option<Tensor>)>> {
+        use crate::inference::heads_first::{KeysAndValues, Queries, Rotation};
         let storage = self.kv_storage_on(device);
         if storage != KvStorage::F16
             || self.v_rms_norm.is_some()
@@ -7561,9 +7570,16 @@ impl LayerWeights {
         if !kv.go_into_the_cache_in_one_launch() {
             return Ok(None);
         }
+        let queries = Queries {
+            q,
+            bias: self.attention_bq.as_ref(),
+            norm: self.attn_q_norm.as_ref().map(|n| n.as_head_norm()),
+            heads: self.n_head,
+        };
         write_into_cache(
             kv_cache,
             &kv,
+            queries.go_with(&kv).then_some(&queries),
             index_pos,
             storage,
             (max_seq_len, kv_reserve, self.sliding_window),
@@ -7643,33 +7659,41 @@ impl LayerWeights {
         let (q, kv) = self.unbiased_projections(x, lora)?;
 
         let __shape_t = std::time::Instant::now();
-        // Qwen 3 and Gemma 3 normalise Q and K per head before RoPE; Gemma 4
-        // normalises V.
-        let q = self.heads_first(
-            q,
-            self.attention_bq.as_ref(),
-            self.n_head,
-            HeadNorm::of(self.attn_q_norm.as_ref()),
-            Some(index_pos),
-            b_sz,
-            seq_len,
-        )?;
-        let q = self.scaled_queries(q)?;
-        // K and V straight into a half cache on the card where one launch can
-        // (#366 (5)); otherwise each is prepared here and copied in below.
+        // K and V straight into a half cache on the card where one launch can,
+        // Q made in it too where the kernel takes Q (#366 (5)); otherwise each
+        // is prepared here and K and V copied in below.
         #[cfg(feature = "candle-cuda")]
-        let written = match (&kv, cache_home) {
-            (Some((k, v)), None) => self.keys_and_values_into_the_cache(
-                (k, v),
+        let (written, q_made) = match (&kv, cache_home) {
+            (Some((k, v)), None) => match self.keys_and_values_into_the_cache(
+                (&q, k, v),
                 (index_pos, seq_len),
                 kv_cache,
                 x.device(),
                 (max_seq_len, kv_reserve),
-            )?,
-            _ => None,
+            )? {
+                Some((history, q_made)) => (Some(history), q_made),
+                None => (None, None),
+            },
+            _ => (None, None),
         };
         #[cfg(not(feature = "candle-cuda"))]
-        let written: Option<(Tensor, Tensor)> = None;
+        let (written, q_made): (Option<(Tensor, Tensor)>, Option<Tensor>) = (None, None);
+        // Qwen 3 and Gemma 3 normalise Q and K per head before RoPE; Gemma 4
+        // normalises V. Q made in the cache launch was made as this makes it
+        // (bit for bit); a norm after RoPE never takes that launch.
+        let q = match q_made {
+            Some(q) => q,
+            None => self.heads_first(
+                q,
+                self.attention_bq.as_ref(),
+                self.n_head,
+                HeadNorm::of(self.attn_q_norm.as_ref()),
+                Some(index_pos),
+                b_sz,
+                seq_len,
+            )?,
+        };
+        let q = self.scaled_queries(q)?;
         let kv = kv
             .filter(|_| written.is_none())
             .map(|(k, v)| {

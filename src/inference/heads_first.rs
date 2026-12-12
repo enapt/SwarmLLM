@@ -190,6 +190,49 @@ fn into_the_cache() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_KV_HEADS_FIRST").as_deref() != Ok("apart"))
 }
 
+/// `SWARMLLM_Q_WITH_KV=apart` makes Q's heads-first its own launch again while
+/// K and V still go into the cache in one, so making Q in that launch can be
+/// A/B'd inside one binary. Read once.
+fn queries_with_them() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_Q_WITH_KV").as_deref() != Ok("apart"))
+}
+
+/// One attention layer's Q as its projection made it, and how it is prepared —
+/// what [`write_into_the_cache`] makes in the same launch as K and V (#366
+/// (5)), as [`on_the_card`] would make it alone: `q` `[b, seq, heads * dim]`
+/// rows, its bias and head norm; the rotation is K's (one position).
+pub(crate) struct Queries<'a> {
+    pub(crate) q: &'a Tensor,
+    pub(crate) bias: Option<&'a Tensor>,
+    pub(crate) norm: Option<HeadRmsNorm<'a>>,
+    pub(crate) heads: usize,
+}
+
+impl Queries<'_> {
+    /// Whether the launch writing `kv` into the cache makes these too: the
+    /// kernel takes Q as [`on_the_card`] takes it, with K's rotation and head
+    /// width, of K's batch and length, and the switch on. The caller has
+    /// already asked [`KeysAndValues::go_into_the_cache_in_one_launch`].
+    pub(crate) fn go_with(&self, kv: &KeysAndValues<'_>) -> bool {
+        let (Ok((b, seq, _)), Ok((qb, qseq, _))) = (kv.k.dims3(), self.q.dims3()) else {
+            return false;
+        };
+        queries_with_them()
+            && (qb, qseq) == (b, seq)
+            && self.q.device().same_device(kv.k.device())
+            && kernel_takes(
+                self.q,
+                self.bias,
+                self.norm.as_ref(),
+                kv.rotation.as_ref(),
+                self.heads,
+                kv.k_dim,
+                false,
+            )
+    }
+}
+
 /// One attention layer's K and V as its projections made them, and how K is
 /// prepared — what [`write_into_the_cache`] puts straight into a half cache
 /// (#366 (5)). `k` / `v` are `[b, seq, heads * k_dim | v_dim]` rows, as
@@ -264,11 +307,34 @@ impl KeysAndValues<'_> {
 /// `reshape_and_cache` and TensorRT-LLM's `applyBiasRopeUpdateKVCache` write
 /// K (rotated, biased) and V into the cache in one kernel; llama.cpp copies
 /// the rotated K into the cache in a separate `cpy`.
+///
+/// With `queries` (asked [`Queries::go_with`]) the same launch makes Q too,
+/// bit-identical to [`on_the_card`] for it, and answers it `[b, heads, seq,
+/// dim]` — one launch a layer fewer (A/B `SWARMLLM_Q_WITH_KV=apart`).
 pub(crate) fn write_into_the_cache(
     kv: &KeysAndValues<'_>,
+    queries: Option<&Queries<'_>>,
     (k_cache, k_at): (&Tensor, usize),
     (v_cache, v_at): (&Tensor, usize),
-) -> Result<()> {
+) -> Result<Option<Tensor>> {
+    let (b, seq, _) = kv.k.dims3()?;
+    let q = queries.map(|q| QueriesOp {
+        // A view of the product K (or V) is cut from is read under the lock
+        // the pair op already holds: a second read lock on one storage from
+        // one thread may deadlock behind a waiting writer.
+        reads: if q.q.same_storage(kv.k) {
+            QReads::K
+        } else if q.q.same_storage(kv.v) {
+            QReads::V
+        } else {
+            QReads::Own(q.q.clone())
+        },
+        layout: q.q.layout().clone(),
+        bias: q.bias.cloned(),
+        norm: q.norm.as_ref().map(|n| (n.weight.clone(), n.eps)),
+        heads: q.heads,
+        made: std::cell::RefCell::new(None),
+    });
     let op = IntoTheCache {
         heads: kv.heads,
         k_dim: kv.k_dim,
@@ -281,8 +347,42 @@ pub(crate) fn write_into_the_cache(
         tables: kv.rotation.as_ref().map(|r| (r.cos.clone(), r.sin.clone())),
         k_at,
         v_at,
+        q,
     };
-    k_cache.inplace_pair(kv.k, v_cache, kv.v, &op)
+    k_cache.inplace_pair(kv.k, v_cache, kv.v, &op)?;
+    let Some(q) = op.q else {
+        return Ok(None);
+    };
+    let Some(made) = q.made.into_inner() else {
+        candle_core::bail!("into the cache: Q was asked for and not made");
+    };
+    Ok(Some(Tensor::from_storage(
+        candle_core::Storage::Cuda(made),
+        (b, q.heads, seq, kv.k_dim),
+        candle_core::op::BackpropOp::none(),
+        false,
+    )))
+}
+
+/// Which storage Q is read from in [`write_into_the_cache`]'s launch.
+enum QReads {
+    /// K's — Q is a view of the joined product K is cut from.
+    K,
+    /// V's.
+    V,
+    /// Its own, read-locked for the launch.
+    Own(Tensor),
+}
+
+/// Q as [`IntoTheCache`] makes it: where it is read and how, and the output
+/// the launch made, handed back after the pair op returns.
+struct QueriesOp {
+    reads: QReads,
+    layout: candle_core::Layout,
+    bias: Option<Tensor>,
+    norm: Option<(Tensor, f32)>,
+    heads: usize,
+    made: std::cell::RefCell<Option<candle_core::CudaStorage>>,
 }
 
 /// [`write_into_the_cache`]'s launch.
@@ -299,6 +399,8 @@ struct IntoTheCache {
     tables: Option<(Tensor, Tensor)>,
     k_at: usize,
     v_at: usize,
+    /// Q, where the launch makes it too.
+    q: Option<QueriesOp>,
 }
 
 /// A tensor of exactly `len` contiguous f32 on the card, as a launch reads it.
@@ -445,6 +547,70 @@ impl candle_core::InplacePair for IntoTheCache {
                 ))
             })
             .transpose()?;
+        // Q's input, bias, norm and output, where the launch makes Q too.
+        let q_heads = self.q.as_ref().map_or(0, |q| q.heads);
+        let q_own_held = match &self.q {
+            Some(QueriesOp {
+                reads: QReads::Own(t),
+                ..
+            }) => Some(t.storage_and_layout()),
+            _ => None,
+        };
+        let q_in = match &self.q {
+            None => None,
+            Some(q) => {
+                let Some(view) = RowView::of(&q.layout) else {
+                    candle_core::bail!("into the cache: Q must be rows of heads");
+                };
+                if q.layout.dims() != [b, seq, q_heads * k_dim]
+                    || view.width != q_heads * k_dim
+                    || view.rows != b * seq
+                {
+                    candle_core::bail!(
+                        "into the cache: Q {:?} is not {q_heads} heads of {k_dim}",
+                        q.layout.dims()
+                    );
+                }
+                let storage = match (&q.reads, &q_own_held) {
+                    (QReads::K, _) => k_src,
+                    (QReads::V, _) => v_src,
+                    (QReads::Own(_), Some((held, _))) => match &**held {
+                        candle_core::Storage::Cuda(c) => c,
+                        _ => candle_core::bail!("into the cache: Q is off the card"),
+                    },
+                    (QReads::Own(_), None) => candle_core::bail!("into the cache: Q not held"),
+                };
+                Some((
+                    storage
+                        .as_cuda_slice::<f32>()?
+                        .slice(view.start..view.start + view.extent()),
+                    view.row_stride,
+                ))
+            }
+        };
+        let q_bias_held = self
+            .q
+            .as_ref()
+            .and_then(|q| q.bias.as_ref())
+            .map(Tensor::storage_and_layout);
+        let q_norm_held = self
+            .q
+            .as_ref()
+            .and_then(|q| q.norm.as_ref())
+            .map(|(w, _)| w.storage_and_layout());
+        let q_bias = q_bias_held
+            .as_ref()
+            .map(|h| card_f32(h, q_heads * k_dim, "Q's bias"))
+            .transpose()?;
+        let q_norm = q_norm_held
+            .as_ref()
+            .map(|h| card_f32(h, k_dim, "Q's head norm"))
+            .transpose()?;
+        let q_out = match &self.q {
+            Some(_) => Some(dev.alloc_fully_overwritten::<f32>(b * q_heads * seq * k_dim)?),
+            None => None,
+        };
+
         let k_out = k_dst.as_cuda_slice_mut::<half::f16>()?;
         let mut k_out = k_out.slice_mut(k_start..);
         let v_out = v_dst.as_cuda_slice_mut::<half::f16>()?;
@@ -456,11 +622,16 @@ impl candle_core::InplacePair for IntoTheCache {
             crate::inference::fast_math::FUSED_DECODE_PTX,
         )?;
         let k_per_row = half + (k_dim - self.rope_dim);
-        let mut cfg =
-            crate::inference::fast_math::row_blocks(b, seq, 2 * heads, k_per_row.max(v_dim));
-        // K's head norm sums a head's squares with one warp, as the f32 kernel
-        // does (`heads_first_row`).
-        if norm.is_some() {
+        let mut cfg = crate::inference::fast_math::row_blocks(
+            b,
+            seq,
+            q_heads + 2 * heads,
+            k_per_row.max(v_dim),
+        );
+        // A head norm (K's or Q's) sums a head's squares with one warp, as the
+        // f32 kernel does (`heads_first_row`); the rows without one assign
+        // each element alone, at any block width.
+        if norm.is_some() || q_norm.is_some() {
             cfg.block_dim = (32, 1, 1);
         }
         let null: u64 = 0;
@@ -516,6 +687,35 @@ impl candle_core::InplacePair for IntoTheCache {
         builder.arg(&self.k_at);
         builder.arg(&v_cap);
         builder.arg(&self.v_at);
+        let q_eps = self
+            .q
+            .as_ref()
+            .and_then(|q| q.norm.as_ref())
+            .map_or(0f32, |(_, eps)| *eps);
+        let q_heads_u = q_heads as u32;
+        let no_stride = 0usize;
+        match &q_in {
+            Some((view, _)) => builder.arg(view),
+            None => builder.arg(&null),
+        };
+        match &q_bias {
+            Some(t) => builder.arg(t),
+            None => builder.arg(&null),
+        };
+        match &q_norm {
+            Some(w) => builder.arg(w),
+            None => builder.arg(&null),
+        };
+        builder.arg(&q_eps);
+        match &q_out {
+            Some(out) => builder.arg(out),
+            None => builder.arg(&null),
+        };
+        builder.arg(&q_heads_u);
+        match &q_in {
+            Some((_, stride)) => builder.arg(stride),
+            None => builder.arg(&no_stride),
+        };
         // SAFETY: ffi. Every length is checked above: the kernel reads each
         // view's `extent` of K and V (row `b * seq - 1` ends there at its
         // stride), `heads * dim` of each bias, `seq * rope_dim / 2` of cos and
@@ -523,7 +723,14 @@ impl candle_core::InplacePair for IntoTheCache {
         // positions `at .. at + seq` of each `[b, heads, cap, dim]` cache from
         // its start — inside the buffer (`cache_geometry`). The two caches are
         // distinct storages (`Tensor::inplace_pair` refuses a shared one).
+        // Q, where asked: its view's `extent` read (checked against
+        // `[b, seq, q_heads * k_dim]` above), `q_heads * k_dim` of its bias,
+        // `k_dim` of its norm, and all `b * q_heads * seq * k_dim` of its
+        // fresh output written.
         unsafe { builder.launch(cfg) }.w()?;
+        if let (Some(q), Some(out)) = (&self.q, q_out) {
+            *q.made.borrow_mut() = Some(candle_core::CudaStorage::wrap_cuda_slice(out, dev));
+        }
         Ok(())
     }
 }
@@ -1041,9 +1248,11 @@ mod tests {
     /// with the same history before them: a 7B's grouped heads with a bias on
     /// both (Qwen 2.5) at position 0 and deep in a cache, none (Llama), a head
     /// norm (Qwen 3), a prompt chunk, an interleaved, a partial and no
-    /// rotation, K and V as views of one joined product. Red under
-    /// `SWARMLLM_KV_HEADS_FIRST=apart`: every case asserts the one launch is
-    /// taken.
+    /// rotation, K and V as views of one joined product. Q, made in the same
+    /// launch (with twice K's heads, its own bias and head norm, K's
+    /// rotation), is what [`on_the_card`] makes of it alone, bit for bit. Red
+    /// under `SWARMLLM_KV_HEADS_FIRST=apart` and `SWARMLLM_Q_WITH_KV=apart`:
+    /// every case asserts the one launch is taken.
     #[test]
     fn cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them() {
         use crate::inference::layers::{append_to_cache, write_into_cache};
@@ -1075,16 +1284,29 @@ mod tests {
                 "{h} heads of {d}, rope {rope_dim} interleaved {interleaved}, bias {with_bias}, \
                  norm {with_norm}, joined {joined}, {s} positions at {at}"
             );
-            let (lin_k, lin_v) = if joined {
-                let q_width = 4 * h * d;
+            let q_heads = 2 * h;
+            let q_width = q_heads * d;
+            let (lin_q, lin_k, lin_v) = if joined {
                 let all = randn(&[b, s, q_width + 2 * h * d], 0.0);
                 (
+                    all.narrow(2, 0, q_width).unwrap(),
                     all.narrow(2, q_width, h * d).unwrap(),
                     all.narrow(2, q_width + h * d, h * d).unwrap(),
                 )
             } else {
-                (randn(&[b, s, h * d], 0.0), randn(&[b, s, h * d], 0.0))
+                (
+                    randn(&[b, s, q_width], 0.0),
+                    randn(&[b, s, h * d], 0.0),
+                    randn(&[b, s, h * d], 0.0),
+                )
             };
+            let q_bias = with_bias.then(|| randn(&[q_width], 0.0));
+            let q_norm = with_norm.then(|| {
+                crate::inference::residual_norm::RmsNorm::new(
+                    Tensor::randn(1f32, 0.3, d, &dev).unwrap(),
+                    1e-5,
+                )
+            });
             let k_bias = with_bias.then(|| randn(&[h * d], 0.0));
             let v_bias = with_bias.then(|| randn(&[h * d], 0.0));
             let norm = with_norm.then(|| {
@@ -1118,6 +1340,23 @@ mod tests {
                 v_dim: d,
             };
             assert!(kv.go_into_the_cache_in_one_launch(), "{what}: not taken");
+            let queries = Queries {
+                q: &lin_q,
+                bias: q_bias.as_ref(),
+                norm: q_norm.as_ref().map(|n| n.as_head_norm()),
+                heads: q_heads,
+            };
+            assert!(queries.go_with(&kv), "{what}: Q not taken");
+            let q_alone = on_the_card(
+                &lin_q,
+                q_bias.as_ref(),
+                q_norm.as_ref().map(|n| n.as_head_norm()),
+                rotation(),
+                q_heads,
+                d,
+            )
+            .unwrap()
+            .expect("Q alone on the card");
 
             // The two-step path: each prepared, then copied in.
             let composed = |lin: &Tensor| {
@@ -1161,7 +1400,29 @@ mod tests {
                 None,
             )
             .unwrap();
-            write_into_cache(&mut one_launch, &kv, at, KvStorage::F16, (512, 16, None)).unwrap();
+            let (_, q_made) = write_into_cache(
+                &mut one_launch,
+                &kv,
+                Some(&queries),
+                at,
+                KvStorage::F16,
+                (512, 16, None),
+            )
+            .unwrap();
+            let q_made = q_made.expect("Q made in the launch");
+            assert_eq!(q_made.dims(), q_alone.dims(), "{what}: Q's shape");
+            let f32_bits = |t: &Tensor| {
+                t.flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<u32>>()
+            };
+            let (q_got, q_want) = (f32_bits(&q_made), f32_bits(&q_alone));
+            let q_differ = q_got.iter().zip(&q_want).filter(|(a, b)| a != b).count();
+            assert_eq!(q_differ, 0, "{what}: Q differs");
 
             let bits = |slot: &Option<LayerKv>| {
                 let cache = slot.as_ref().unwrap();

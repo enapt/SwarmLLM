@@ -4386,9 +4386,10 @@ experts kept in RAM.
    build, `…_KV_HEADS_FIRST=apart` the other arm, whole on the card, `~/swarmllm-gate/kvhf1212/kcount.sh`): Qwen2.5-Coder-7B
    537 → 481 launches a decode token (−2 a layer), Llama-3.2-3B 509 → 481, Gemma-2-2B 555 → 529, Qwen3-1.7B 481 → 453
    (−1 a layer each), every reply's token ids identical; card test
-   `cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them` bit for bit (red with V's bias dropped). Next lever, −1 a layer more: Q in the same launch (it needs an op
-   with an output beside two in-place destinations); attention reads K from the cache, so the roped K need not exist
-   apart. Prior art: llama.cpp 4b1a27f fuses `RMS_NORM, MUL, ROPE, VIEW, SET_ROWS` into one launch
+   `cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them` bit for bit (red with V's bias dropped). **Q in the same launch, 2026-12-12** (−1 a layer more): the op carries Q as an output
+   beside the two in-place caches (`heads_first::Queries`, A/B `SWARMLLM_Q_WITH_KV=apart`); Qwen2.5-Coder-7B 481 → 453,
+   Llama-3.2-3B 481 → 453, Gemma-2-2B 529 → 503, Qwen3-1.7B 453 → 425, replies identical (`~/swarmllm-gate/qkv1212/kcount.sh`;
+   the card test compares Q's bits, red with Q's bias dropped). Prior art: llama.cpp 4b1a27f fuses `RMS_NORM, MUL, ROPE, VIEW, SET_ROWS` into one launch
    (`ggml-cuda.cu:3225`, `ggml_cuda_should_fuse_rope_set_rows`); vLLM's `reshape_and_cache_flash` writes K and V in
    one kernel. Bit-identity holds as for the head norm fold (`__float2half` is candle's cast). **A peer's banks reach this node** (2026-12-11): its resident-model entry
    carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point

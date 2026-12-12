@@ -428,9 +428,20 @@ extern "C" __global__ void heads_first_f32(
 // biases `[heads * dim]` or null; `cos` / `sin` `[seq, rope_dim / 2]` (unread
 // when `rope_dim` is 0); `norm_w` K's head norm `[k_dim]` or null; the caches
 // `[b, heads, cap, dim]` contiguous, `k_cap` / `v_cap` positions, this
-// forward's first at `k_at` / `v_at`. Blocks stride over `2 * heads` rows — the
-// first `heads` are K's, the rest V's, so a warp never splits across them; with
-// `norm_w` the launcher gives a block one warp (`heads_first_row`).
+// forward's first at `k_at` / `v_at`. Blocks stride over `q_heads + 2 * heads`
+// rows — Q's first, then K's, then V's, so a warp never splits across them; with
+// `norm_w` or `q_norm_w` the launcher gives a block one warp (`heads_first_row`).
+//
+// Q in the same launch (#366 (5), 2026-12-12): with `q_src` non-null its
+// `q_heads` rows are made as `heads_first_f32` makes them — `q_bias`,
+// `q_norm_w` / `q_norm_eps`, the SAME rotation (Q and K turn at one position) —
+// into `q_dst`, f32 `[b, q_heads, seq, k_dim]` contiguous, every element
+// assigned; `q_row_stride` as K's. With `q_src` null `q_heads` is 0 and the
+// launch is K and V alone. One launch a layer fewer on every decoded token where
+// it applies (`heads_first::write_into_the_cache`). Prior art: llama.cpp 4b1a27f
+// fuses only K's rope with its cache write (`ggml_cuda_should_fuse_rope_set_rows`,
+// `ggml-cuda.cu:2664`, `rope.cu`'s `set_rows_stride`) and ropes Q in a launch of
+// its own; TensorRT-LLM's `applyBiasRopeUpdateKVCache` makes Q beside the cache write.
 extern "C" __global__ void heads_first_kv_f16(
     const float *k_src,
     const float *k_bias,
@@ -454,11 +465,26 @@ extern "C" __global__ void heads_first_kv_f16(
     const size_t k_cap,
     const size_t k_at,
     const size_t v_cap,
-    const size_t v_at
+    const size_t v_at,
+    const float *q_src,
+    const float *q_bias,
+    const float *q_norm_w,
+    const float q_norm_eps,
+    float *q_dst,
+    const unsigned int q_heads,
+    const size_t q_row_stride
 ) {
     for (unsigned int bi = blockIdx.z; bi < b; bi += gridDim.z) {
         for (unsigned int t = blockIdx.y; t < seq; t += gridDim.y) {
-            for (unsigned int r = blockIdx.x; r < 2 * heads; r += gridDim.x) {
+            for (unsigned int row = blockIdx.x; row < q_heads + 2 * heads; row += gridDim.x) {
+                if (row < q_heads) {
+                    const float *in = q_src + ((size_t)bi * seq + t) * q_row_stride + (size_t)row * k_dim;
+                    const float *bias_h = q_bias == nullptr ? nullptr : q_bias + (size_t)row * k_dim;
+                    float *out = q_dst + (((size_t)bi * q_heads + row) * seq + t) * k_dim;
+                    heads_first_row(in, bias_h, cos, sin, t, k_dim, rope_dim, interleaved, q_norm_w, q_norm_eps, out);
+                    continue;
+                }
+                const unsigned int r = row - q_heads;
                 if (r < heads) {
                     const float *in = k_src + ((size_t)bi * seq + t) * k_row_stride + (size_t)r * k_dim;
                     const float *bias_h = k_bias == nullptr ? nullptr : k_bias + (size_t)r * k_dim;

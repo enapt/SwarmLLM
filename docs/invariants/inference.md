@@ -6554,6 +6554,25 @@ what it names. Prior art: vLLM's `reshape_and_cache` and TensorRT-LLM's
 llama.cpp fuses `ROPE, VIEW, SET_ROWS` (`ggml_cuda_should_fuse_rope_set_rows`). A half cache reaching the matmul path (forced-standard attention, a
 decode step with a mask) is widened per call — correct, O(history), and never on a default path.
 
+**Q is made in the same launch** (2026-12-12, #366 (5)): `heads_first_kv_f16` takes Q's rows
+before K's (`q_heads + 2 × kv_heads` rows a position) and writes Q heads-first in f32 — bias, head
+norm and RoPE through the same `heads_first_row` its own launch calls, so Q is the bits
+`heads_first::on_the_card` gives it alone. The op is vendored candle's `Tensor::inplace_pair`
+(K's and V's caches the two in-place destinations) carrying Q as an output it allocates
+(`alloc_fully_overwritten`) and hands back as `Tensor::from_storage`; where Q shares a storage
+with K or V (a merged Q|K|V projection) it is read under their lock, never locked again (a
+recursive read lock can deadlock behind a queued writer — `Tensor::same_storage`, made public in
+the vendored copy for this). `heads_first::Queries::go_with` decides it: the switch, the same
+batch and positions, the same card, and a shape `kernel_takes` takes; otherwise Q is prepared alone
+as before. −1 launch a layer on every family whose K and V take the one launch, measured with
+`SWARMLLM_COUNT_KERNELS=1` in one CUDA build, `SWARMLLM_Q_WITH_KV=apart` the other arm, whole on the
+card (`~/swarmllm-gate/qkv1212/kcount.sh`): Qwen2.5-Coder-7B 481 → 453 launches a decode token,
+Llama-3.2-3B 481 → 453, Gemma-2-2B 529 → 503, Qwen3-1.7B 453 → 425, every reply's token ids identical.
+The card test `cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them` compares Q's
+bits too, joined and not, and goes red with Q's bias dropped in the kernel (`Q differs`). Prior
+art: TensorRT-LLM's `applyBiasRopeUpdateKVCache` prepares Q beside writing K and V; llama.cpp ropes
+Q apart (its fusion is K's rope and cache write only).
+
 **The rule takes the attention kind as a required argument** (`layers::KvAttention::{Standard,
 Mla}`, from `ModelArch` via `KvAttention::of`): its first version took head geometry only, and the
 review before it shipped found admission and the coordinator's peer bound pricing DeepSeek-2's

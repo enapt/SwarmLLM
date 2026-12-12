@@ -2791,7 +2791,12 @@ impl Tensor {
         (storage, &self.layout)
     }
 
-    pub(crate) fn same_storage(&self, rhs: &Self) -> bool {
+    /// Whether the two tensors share one storage — views of one buffer do.
+    /// Public in SwarmLLM's copy (2026-12-12): a caller handing one op several
+    /// views must not read-lock the same storage twice on one thread (a
+    /// recursive read lock may deadlock behind a waiting writer), and asks
+    /// this to read them under one lock.
+    pub fn same_storage(&self, rhs: &Self) -> bool {
         let lhs: &RwLock<Storage> = self.storage.as_ref();
         let rhs: &RwLock<Storage> = rhs.storage.as_ref();
         std::ptr::eq(lhs, rhs)
