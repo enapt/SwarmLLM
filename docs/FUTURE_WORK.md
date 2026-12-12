@@ -4430,7 +4430,10 @@ experts kept in RAM.
    `SWARMLLM_NORM_Q8` / `…_SILU_Q8` / `…_ADD_INTO=apart`). **The decode clock did not move** (7B 14.41-14.49 against
    14.37-14.45 ms a step, ABBA ×2; the small models inside their spread too): a captured launch is ~1 µs and these steps
    read weights. Left, so worth less than they look: `wo`'s input (the attention combine could write it, −1 a layer)
-   and Gemma's GELU·up (one launch writing `down`'s rows, −2 a layer). **A peer's banks reach this node** (2026-12-11): its resident-model entry
+   and Gemma's GELU·up (one launch writing `down`'s rows, −2 a layer). **The ceiling, measured the same night**
+   (DIAGNOSTICS 3e, second reading): a one-row 7B step is 13.6 ms of kernels in a 13.7 ms span, 12.65 of it the
+   matvecs at ~82% of the card's bandwidth (llama.cpp's step 14.5) — a dense model's card decode is bound by the
+   weight read, so launch cuts are done here; the lever past it is tokens per weight read. **A peer's banks reach this node** (2026-12-11): its resident-model entry
    carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point
    steps so gossip is not republished every step; `ExpertBankTotals::for_peers`), shown in
    `/api/admin/peers` — diagnostic only, nothing plans on it; it is what (a)'s pricing would first be

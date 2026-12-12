@@ -3180,7 +3180,15 @@ submission COUNT, not bandwidth".
    --format csv`, find the repeating step and sum it by kernel name. Tracing doubles the WALL time
    of a step but not the kernels' durations: compare kernel sums, never traced step times. First
    reading (2026-10-19, FUTURE_WORK #309): TinyLlama 3501 µs of kernels a step against 2912, of which
-   decode attention 778 against 173 — the matvecs were faster than llama.cpp's.
+   decode attention 778 against 173 — the matvecs were faster than llama.cpp's. **Second reading
+   (2026-12-13, Qwen2.5-Coder-7B Q4_K_M, the release build of `3ec1677ab`'s tree against
+   llama.cpp-ref `build-cuda`, `~/swarmllm-gate/kprof1213/{kprof.sh,steps.py}`):** cut each trace into
+   forwards at host gaps over 150 µs and keep the one-row ones — ours 13.6 ms of kernels in a 13.7 ms
+   span (the card 99% busy), llama.cpp's 14.5 in 14.5; the matvecs 12.65 ms against 13.55, reading the
+   4.36 GiB at ~370 GB/s, ~82% of the card's 448 GB/s; everything else ~1 ms (the fused norms 0.5,
+   attention 0.36). **A dense model's card decode is at its weight-read ceiling**: 98 fewer launches a
+   token moved nothing (the same night), and a further launch cut cannot either. Past it: fewer weight
+   reads per token (guessing) or fewer bytes per weight.
 3e'. **The RELEASE is slower than a local build of the same code?** (2026-11-29, #147) Run three binaries in one
    sitting — the published one, a local build of its commit (an old one in `~/swarmllm-gate/deep/*/` will do: check
    `--version` and the commit times), the current one — so code and build separate (`deep/fr/ttft3_1129.sh`). Then
