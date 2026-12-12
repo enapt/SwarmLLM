@@ -2968,6 +2968,23 @@ the candidate against itself with one A/B switch set: `PREV_BIN=<wrapper>` where
 alone, and the switch's own mark in the log (a card's memory after, a `DIAG` line) shows it fired. At .328 that put
 the graphs-across-shapes change at 1.00x on both placements in one 15-minute run.
 
+### A split's arms differ by what held the card when each LOADED (2026-12-12)
+
+A card/processor split decides at load how many layers go to the card, from the card's free memory at that moment —
+so another program on the card while one arm loads (a browser, the desktop) gives that arm a layer or two fewer on the
+card, and the arm then reads a long prompt faster and writes slower. It is not the build. Pinned on the published
+v0.3.341 against itself (Qwen2.5-14B Q4_K_M, this laptop's 8 GB card idle at 518 MiB, `placement_ab.sh ONLY=split
+REPS=4`, both orders, 12-12 21:12-21:34Z): the candidate arm loaded beside 300 MiB held by a small program
+(`~/swarmllm-gate/layers1213/holder`, let go once the split had placed its layers) and held 22 layers on the processor
+against 20. It read every measured 1,806-token prompt in ONE forward (1,399-1,483 ms, all 8) where the other read
+it in two (the first 1,308-1,452 positions, 1,795-1,935 ms, all 8): reading 648-739 tok/s against 562-619 (medians
+717 and 591, +21%), writing 14.2-16.5 against 13.9-17.2 (medians 14.9 and 15.9, −6%). Every forward of a long prompt copies the processor-held layers' weights to the card again
+(#209), so a prompt that fits one forward skips one copy (~0.4 s here); the room for that is what the two layers left
+behind. It is what split v0.3.341's two A/Bs after its publish (gotcha #1282: AB 1.04, BA 1.18): every arm of both
+held 21 layers but the BA sitting's fourth, which held 22 and read 581-671 against 488-589. Before reading a split ratio, compare the arms' `projection_layers=` on the line
+`DIAG: processor-held layers read a prompt on the card` — `python3 -I ~/swarmllm-gate-common/split_arms.py <out dir>` prints it per arm, with each
+request's prompt forwards (sizes and ms; the chunk lines need `NODE_ARGS=-v`) — and compare only arms that agree.
+
 ### One model's decode rate on this machine, against llama.cpp (2026-10-19)
 
 `swarmllm test-split --gpu-layers 99 --model <file.gguf> --max-tokens 160 --prompt "…"`

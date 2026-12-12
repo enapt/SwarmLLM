@@ -10822,6 +10822,22 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   card left 1,177 MB of room, chunks of 816 tokens — three for a 1,803-token prompt — read at 530-590 tok/s, against the
   release check's own 26 layers, 998-token chunks (two), 677-758 tok/s on the same binary; writing 15.1-16.4 against
   14.3-15.3. An idle card holds one layer more and reads a long prompt a quarter slower.
+  **Cause, not correlation (2026-12-12 21:12-21:34Z, `DIAGNOSTICS.md` § "A split's arms differ by what held the card
+  when each LOADED"):** the published v0.3.341 against itself, both orders, the candidate loading beside 300 MiB held
+  only until its layers were placed: 22 processor-held layers read each 1,806-token prompt in one forward (1,399-1,483
+  ms), 20 in two (1,795-1,935 ms) — reading +21%, writing −6% (medians of 16 replies a side). The two placements are a trade only because the prompt
+  pass is chunk-major; a pass that reads the whole prompt with each layer's weights copied once keeps the most layers
+  on the card AND the one-copy read. **A cheaper road than streaming, to try first:** the chunk is sized by the
+  largest copied layer's per-token activations (`layers::prompt_bytes_per_token`: each projection's input and output
+  rows at f32 — on the 14B, 486 KB a token, the feed-forward's 13,824-wide rows the larger part, against ~20 KB a
+  token for the hidden state between layers). Run a copied layer's feed-forward over the chunk's rows in blocks
+  inside its one call — its weights already on the card — and the chunk's ceiling rises toward the whole prompt at
+  the same placement. Prior art: Mini-Sequence Transformer (Luo et al. 2024, arXiv 2407.15892) splits a sequence
+  into mini-sequences for the MLP and LM head to cut intermediate memory; FlexGen's zig-zag block schedule (Sheng et
+  al. 2023) reuses a layer's loaded weights across many rows before moving on; llama.cpp answers its op offload's
+  per-ubatch copy with a larger `-ub`. To measure first: the pool's growth per token against the 486 KB counted (the
+  figure errs high on purpose — its doc comment: 0.36 MB counted against 0.22-0.28 the pool grew by), so the gain is
+  predicted from what the card really takes.
 - **#210 — A quantized matrix-matrix kernel (tinyBLAS-style)** (archive § "Why the quantized
   matmul plateaus at ~1.5x…"). Batching plateaus at ~1.5× because there is no quantized GEMM;
   dequantize-once measured 11.8× worse. A hand-written SIMD kernel per format and instruction
