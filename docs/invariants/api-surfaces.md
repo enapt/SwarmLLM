@@ -2675,6 +2675,33 @@ reasoning tokens (minutes on a split).
   Anthropic's "off": the default of a local model is its maker's choice, and
   vLLM injects nothing when nothing is asked.
 
+## A prompt is rendered from the model's own header, fetched where it is missing (2026-12-12, #580)
+
+**What it replaced.** Four pipeline sites (`build_prompt`, `reply_stops`, `prompt_opened`, the distributed
+coordinator) each read `models/<id>/gguf_header.bin` themselves and none fetched it; the decoder fetched its own.
+On a computer holding none of a model, prune gives the header back an hour after the last part went
+(`shard::cleanup_orphaned_model_files`) while `gguf_meta` stays in memory — so `ensure_model_geometry`, which asks
+the geometry, never fetched it again, and every prompt was rendered from the model's NAME
+(`fallback_by_model_name`, else ChatML). Two field reports of 2026-12-11 from one such computer: Qwen3 thought
+through `reasoning_effort: "none"` (51 prompt tokens, the thinking-on render, where the template writes 55) and a
+gpt-oss reply came back as raw harmony (34 tokens of ChatML where its template writes 80; no `Harmony` verdict, so
+nothing rewrote the channels).
+
+**The rule.** `PipelineExecutor::header_data` reads the header ONCE per request (a `OnceCell`, so a render, its
+stops and its verdict agree) through `SharedState::model_header_here`: the file if present, else one fetch per
+model at a time (`header_fetches`, a second caller waits and finds the file), bounded by `GEOMETRY_PROBE_BUDGET`,
+cooldown only after a failure (`header_fetch_retry_after`; a success clears it, since prune may take the file again
+an hour later). `ensure_model_geometry` and the decoder fetch through it too.
+
+**Measured** (`~/swarmllm-gate/hdr580/probe.sh`: a second node joined to the swarm, the header removed between two
+requests): v0.3.340 — Qwen3 51 tokens and an empty reply, gpt-oss 34 tokens and `<|start|>assistant<|channel|>` in
+`content`; the fix — 55 and 80 tokens, `content` "To find the average speed…" and "4" with the reasoning apart, and
+"Fetched this model's header — none was on this computer" logged before each.
+
+**Prior art.** transformers v4.43 removed class-level default chat templates — `apply_chat_template` needs the
+tokenizer's own, because a guessed template silently mis-prompts; llama.cpp's server and vLLM render only from the
+model's own GGUF / `tokenizer_config` template.
+
 ## A sampling knob is applied or refused at the door, never accepted and dropped (2026-12-12)
 
 **What it replaced.** `/v1/chat/completions` took `top_k`, `min_p`, `repetition_penalty` and `seed` into

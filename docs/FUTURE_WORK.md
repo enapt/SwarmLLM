@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #580**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #581**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11022,7 +11022,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-12** (#579)
+**Closed 2026-12-12** (#579, #580)
+- #580 — `P1` — **A computer holding none of a model rendered its prompts from the model's name an hour after its
+  header was given back: thinking could not be turned off, and gpt-oss replies leaked raw harmony — CLOSED: fixed.**
+  Two field reports of 2026-12-11 (0.3.339, a node holding no part of Qwen3-4B or gpt-oss-20b), one cause: prune
+  reclaims a held-none model's header after an hour while its geometry stays cached, so the pre-routing fetch
+  skipped it, and the four pipeline reads of the header never fetched. **Fix**: `PipelineExecutor::header_data`, one
+  read per request through `SharedState::model_header_here` (fetch a missing header, one at a time, cooldown on
+  failure only). Reproduced and verified on a second node joined to the swarm (`~/swarmllm-gate/hdr580/`): v0.3.340
+  51 / 34 prompt tokens, an empty Qwen3 reply and raw harmony; the fix 55 / 80, answer and reasoning apart. Rule:
+  `arch-api-surfaces.md` § "A prompt is rendered from the model's own header".
 - #579 — `P1` — **`top_k`, `min_p`, `repetition_penalty` and `seed` were accepted and did nothing — CLOSED: fixed.**
   Field report 2026-12-11 (0.3.339, a processor node): `top_k: 1` at temperature 1.5 wrote three different replies,
   `repetition_penalty` 2.0 and 0.5 wrote the same twelve bananas as none, `min_p: 2` answered 200, the same `seed`

@@ -1811,7 +1811,8 @@ impl SharedState {
                 heal_verdicts: DashMap::new(),
                 heal_pass_times: parking_lot::Mutex::new((None, None)),
                 shard_download_backoff: DashMap::new(),
-                geometry_probe_retry_after: DashMap::new(),
+                header_fetch_retry_after: DashMap::new(),
+                header_fetches: DashMap::new(),
                 manifest_heard,
                 manifest_heard_changes: Default::default(),
                 manifest_sync: Default::default(),
@@ -3766,50 +3767,95 @@ impl SharedState {
         if self.gguf_meta_for(model_id).is_some() {
             return;
         }
-        // Nothing to fetch from. A model gossiped with no HuggingFace source
-        // is not a failure — it is a model whose geometry this node cannot
-        // learn this way, and retrying per request would be a request-rate
-        // probe of an answer that will not change.
-        let Some(source) = self.models.hf_sources.get(model_id).map(|s| s.clone()) else {
-            return;
-        };
-        if let Some(until) = self.models.geometry_probe_retry_after.get(model_id) {
-            if std::time::Instant::now() < *until {
-                return;
-            }
+        // The one fetch of a missing header (#580), with its budget, its
+        // one-at-a-time gate and its cooldown after a failure. A model with
+        // no HuggingFace source, or a slow link, is not a fault: routing
+        // continues with the bound this node had before.
+        if self.model_header_here(model_id).await.is_none() {
+            tracing::debug!(
+                model = %model_id.0,
+                "DIAG: no model header for routing; capacity bound will charge weights \
+                 only for this request"
+            );
         }
-        // Claim the attempt BEFORE awaiting, so concurrent requests for the
-        // same model do not each open their own transfer. The cooldown is set
-        // whatever the outcome; success is picked up by `gguf_meta_for`
-        // finding the file, not by clearing this.
-        self.models.geometry_probe_retry_after.insert(
-            model_id.clone(),
-            std::time::Instant::now() + GEOMETRY_PROBE_COOLDOWN,
-        );
-        // Only from the upload this node's manifest describes.
-        let fetch = async { self.fetch_model_header(model_id).await.ok() };
-        match tokio::time::timeout(GEOMETRY_PROBE_BUDGET, fetch).await {
-            Ok(Some(_)) => {
+    }
+
+    /// This model's GGUF header on disk — fetched first where it is not there
+    /// (#580). **The one way a header missing here is fetched for a request**:
+    /// the geometry before routing (`ensure_model_geometry`) and the template
+    /// every prompt on a pipeline path is rendered from
+    /// (`PipelineExecutor::header_data`).
+    ///
+    /// Prune gives a header back an hour after this node's last part of the
+    /// model went (`shard::cleanup_orphaned_model_files`), while the geometry
+    /// read from it stays in memory — so the fetch before routing, which asks
+    /// the geometry, never fetched it again, and every prompt after was
+    /// rendered from the model's NAME: a caller's `enable_thinking` was dropped
+    /// (Qwen3 thought through `reasoning_effort: "none"`) and a gpt-oss reply
+    /// was not read as harmony (field reports 2026-12-11; reproduced by moving
+    /// the header aside: 51 prompt tokens, the thinking-on render, where the
+    /// model's template writes 55).
+    ///
+    /// One fetch per model at a time (`header_fetches`): a second caller waits
+    /// for the first and finds the file. A failed fetch is not tried again for
+    /// [`GEOMETRY_PROBE_COOLDOWN`]; a success clears that. Only from the
+    /// upload this node's manifest describes (`fetch_model_header`). Bounded by
+    /// a TOTAL [`GEOMETRY_PROBE_BUDGET`], the exception to the timeout rule
+    /// justified on `ensure_model_geometry`: `probe_gguf_file`'s retries allow
+    /// ~155 s, a request cannot wait that long, and the work is a few MB.
+    pub async fn model_header_here(
+        &self,
+        model_id: &crate::types::ModelId,
+    ) -> Option<std::path::PathBuf> {
+        let path = self
+            .model_dir(&model_id.0)
+            .join(crate::model::shard::HEADER_FILENAME);
+        if path.exists() {
+            return Some(path);
+        }
+        // The guard is dropped at the end of this statement: never held
+        // across the await below.
+        let one_at_a_time = self
+            .models
+            .header_fetches
+            .entry(model_id.clone())
+            .or_default()
+            .clone();
+        let _fetching = one_at_a_time.lock().await;
+        if path.exists() {
+            return Some(path);
+        }
+        let held_off = self
+            .models
+            .header_fetch_retry_after
+            .get(model_id)
+            .is_some_and(|until| std::time::Instant::now() < *until);
+        if held_off {
+            return None;
+        }
+        let failed = |why: String| {
+            self.models.header_fetch_retry_after.insert(
+                model_id.clone(),
+                std::time::Instant::now() + GEOMETRY_PROBE_COOLDOWN,
+            );
+            tracing::debug!(model = %model_id.0, why = %why, "Could not fetch this model's header");
+            None
+        };
+        match tokio::time::timeout(GEOMETRY_PROBE_BUDGET, self.fetch_model_header(model_id)).await {
+            Ok(Ok((fetched, source))) => {
+                self.models.header_fetch_retry_after.remove(model_id);
                 tracing::info!(
                     model = %model_id.0,
                     repo = %source.repo_id,
-                    "DIAG: fetched a model header to price peer memory before routing"
+                    "Fetched this model's header — none was on this computer"
                 );
+                Some(fetched)
             }
-            // Both arms are ordinary, not faults: the model may not be on
-            // HuggingFace under that name any more, or the link may be slow.
-            // Routing continues with the bound this node had before.
-            Ok(None) => tracing::debug!(
-                model = %model_id.0,
-                "DIAG: could not fetch model header for routing; capacity bound \
-                 will charge weights only for this request"
-            ),
-            Err(_) => tracing::debug!(
-                model = %model_id.0,
-                budget_ms = GEOMETRY_PROBE_BUDGET.as_millis(),
-                "DIAG: model header fetch outran its routing budget; capacity \
-                 bound will charge weights only for this request"
-            ),
+            Ok(Err(e)) => failed(e),
+            Err(_) => failed(format!(
+                "outran its {} ms budget",
+                GEOMETRY_PROBE_BUDGET.as_millis()
+            )),
         }
     }
 

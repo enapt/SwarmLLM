@@ -397,6 +397,29 @@ mod tests {
         state
     }
 
+    /// #580: a header on disk is the answer as it is; with none and no source
+    /// to fetch it from, the failure is remembered — the next request does not
+    /// ask HuggingFace again — and a header that lands meanwhile is still found.
+    #[tokio::test]
+    async fn a_missing_header_is_fetched_by_one_accessor_and_a_failure_is_remembered() {
+        let state = test_state();
+        let model = ModelId("m-580".into());
+        assert!(state.model_header_here(&model).await.is_none());
+        assert!(
+            state.models.header_fetch_retry_after.contains_key(&model),
+            "a failed fetch is remembered for the cooldown"
+        );
+        let dir = state.model_dir(&model.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join(crate::model::shard::HEADER_FILENAME);
+        std::fs::write(&header, b"GGUF").unwrap();
+        assert_eq!(
+            state.model_header_here(&model).await,
+            Some(header),
+            "a header on disk is used as it is, cooldown or not"
+        );
+    }
+
     fn src(repo: &str, file: &str) -> HfSource {
         HfSource {
             repo_id: repo.into(),

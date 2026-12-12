@@ -5,7 +5,7 @@ use crate::error::SwarmError;
 use crate::inference::router::{InferenceOutput, StreamingTokenEvent, StreamingTokenTx};
 use crate::types::{LayerForward, LayerResult, NetworkCommand, NetworkFinishReason, TensorFormat};
 
-use super::prompt::{template_from_header, CachedDecoder};
+use super::prompt::CachedDecoder;
 use super::{PipelineExecutor, MAX_PENDING_LAYER_RESULTS};
 
 impl PipelineExecutor {
@@ -143,19 +143,9 @@ impl PipelineExecutor {
             return Ok(out);
         }
 
-        // Read GGUF header ONCE and cache for both prompt building and stop strings
-        let header_data: Option<(Option<String>, String, String)> = {
-            let model_id = &self.request.model_id;
-            let header_path = crate::model::shard::model_dir(
-                &self.shared_state.config.node.data_dir,
-                &model_id.0,
-            )
-            .join(crate::model::shard::HEADER_FILENAME);
-            template_from_header(&header_path)
-        };
-
-        // Build the initial prompt representation
-        let prompt = self.build_prompt_with_header(header_data.as_ref()).await;
+        // Build the initial prompt representation, from the header read once
+        // per request (`header_data`, #580).
+        let prompt = self.build_prompt().await;
         let prompt_bytes = prompt.as_bytes().to_vec();
 
         let mut generated_tokens: Vec<u32> = Vec::new();

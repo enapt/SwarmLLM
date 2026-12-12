@@ -16414,6 +16414,51 @@ fn uncapped_zstd_sites(src: &str) -> Vec<usize> {
     out
 }
 
+/// #580: every prompt, stop set and verdict on a pipeline path takes the
+/// model's template from ONE read, `PipelineExecutor::header_data`, which
+/// fetches a header this computer lacks (`SharedState::model_header_here`).
+/// Four sites read the file on their own and none fetched it: a computer whose
+/// header prune had given back rendered prompts from the model's name (a
+/// caller's `enable_thinking` dropped, gpt-oss not read as harmony).
+#[test]
+fn a_pipeline_reads_the_model_header_only_through_header_data() {
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    for path in rust_sources_under("src/inference/pipeline") {
+        if module_file_is_test_only(&path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let code = production_code(&std::fs::read_to_string(&path).expect("read source"));
+        let inside_header_data = code.find("fn header_data(").map(|at| {
+            let end = code[at..].find("\n    }\n").map_or(code.len(), |e| at + e);
+            (at, end)
+        });
+        let mut from = 0;
+        while let Some(rel_at) = code[from..].find("template_from_header(") {
+            let at = from + rel_at;
+            from = at + 1;
+            if code[..at].ends_with("fn ") {
+                continue;
+            }
+            let sanctioned = inside_header_data.is_some_and(|(s, e)| s < at && at < e);
+            if !sanctioned {
+                offenders.push(format!("{rel}:{}", code[..at].matches('\n').count() + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a pipeline path reads the model header itself instead of through \
+         `PipelineExecutor::header_data`, so a computer without the header renders \
+         from the model's name: {offenders:?}"
+    );
+}
+
 /// Where `src` encodes a `LayerForward` itself, outside the gate (line numbers).
 fn forward_encodes_outside_the_gate(src: &str) -> Vec<usize> {
     let code = production_code(src);

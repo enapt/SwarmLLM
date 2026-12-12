@@ -209,9 +209,16 @@ pub struct ModelMgmt {
     /// simply moves that fetch to BEFORE the plan instead of after it, which
     /// is why it costs no bytes that were not already being fetched.
     ///
-    /// Written only by `SharedState::ensure_model_geometry`. Absent means
-    /// "never tried"; `Instant` is when another attempt is allowed.
-    pub geometry_probe_retry_after: DashMap<crate::types::ModelId, std::time::Instant>,
+    /// Written only by `SharedState::model_header_here`, after a fetch that
+    /// FAILED (#580: a success clears it — prune may give the header back an
+    /// hour later, and the next render must be able to fetch it again).
+    /// Absent means "may try"; `Instant` is when another attempt is allowed.
+    pub header_fetch_retry_after: DashMap<crate::types::ModelId, std::time::Instant>,
+    /// One header fetch per model at a time (#580): a second caller of
+    /// `SharedState::model_header_here` waits for the first and finds the
+    /// file, rather than rendering its prompt from the model's name meanwhile.
+    /// Taken only by `model_header_here`; one entry per model asked for.
+    pub header_fetches: DashMap<crate::types::ModelId, std::sync::Arc<tokio::sync::Mutex<()>>>,
     /// Every manifest VERSION the WHOLE SWARM was handed recently, and when:
     /// `(model, manifest_hash) → at`.
     ///
@@ -1534,7 +1541,8 @@ mod tests {
             heal_verdicts: DashMap::new(),
             heal_pass_times: parking_lot::Mutex::new((None, None)),
             shard_download_backoff: DashMap::new(),
-            geometry_probe_retry_after: DashMap::new(),
+            header_fetch_retry_after: DashMap::new(),
+            header_fetches: DashMap::new(),
             manifest_heard: DashMap::new(),
             manifest_heard_changes: Default::default(),
             manifest_sync: Default::default(),

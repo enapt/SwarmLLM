@@ -175,15 +175,33 @@ fn prompt_positions(
 }
 
 impl PipelineExecutor {
-    /// Build chat prompt by reading GGUF header from disk (convenience wrapper).
+    /// Build the chat prompt from this request's model header (`header_data`).
     pub(super) async fn build_prompt(&self) -> String {
-        let model_id = &self.request.model_id;
-        let header_path = self
-            .shared_state
-            .model_dir(&model_id.0)
-            .join(crate::model::shard::HEADER_FILENAME);
-        let header_data = template_from_header(&header_path);
-        self.build_prompt_with_header(header_data.as_ref()).await
+        let header = self.header_data().await;
+        self.build_prompt_with_header(header).await
+    }
+
+    /// This request's model header — its chat template, BOS and EOS — read
+    /// once per request, and fetched first where this computer has none
+    /// (`SharedState::model_header_here`, #580). **The one source of the
+    /// template every prompt, stop set and verdict on a pipeline path is taken
+    /// from** (`build_prompt`, `reply_stops`, `prompt_opened`). Each read the
+    /// file on its own, and none fetched it: a computer holding none of the
+    /// model, whose header prune had given back, rendered every prompt from
+    /// the model's NAME — a caller's `enable_thinking` dropped, a gpt-oss reply
+    /// never read as harmony (field reports 2026-12-11). Guard
+    /// `a_pipeline_reads_the_model_header_only_through_header_data`.
+    pub(super) async fn header_data(&self) -> Option<&(Option<String>, String, String)> {
+        self.header
+            .get_or_init(|| async {
+                let path = self
+                    .shared_state
+                    .model_header_here(&self.request.model_id)
+                    .await?;
+                template_from_header(&path)
+            })
+            .await
+            .as_ref()
     }
 
     /// Every stop sequence this request's reply must be finalised against:
@@ -214,15 +232,8 @@ impl PipelineExecutor {
     pub(super) async fn reply_stops(&self) -> &[String] {
         self.reply_stops
             .get_or_init(|| async {
-                let model_id = &self.request.model_id;
-                let header_path = self
-                    .shared_state
-                    .model_dir(&model_id.0)
-                    .join(crate::model::shard::HEADER_FILENAME);
-                let header_data = template_from_header(&header_path);
-                let template = self
-                    .template_the_prompt_was_built_from(header_data.as_ref())
-                    .await;
+                let header = self.header_data().await;
+                let template = self.template_the_prompt_was_built_from(header).await;
                 self.stops_for(template.as_deref())
             })
             .await
@@ -243,13 +254,8 @@ impl PipelineExecutor {
         *self
             .prompt_opened
             .get_or_init(|| async {
-                let model_id = &self.request.model_id;
-                let header_path = self
-                    .shared_state
-                    .model_dir(&model_id.0)
-                    .join(crate::model::shard::HEADER_FILENAME);
-                let header_data = template_from_header(&header_path);
-                let prompt = self.render_messages_prompt(header_data.as_ref()).await;
+                let header = self.header_data().await;
+                let prompt = self.render_messages_prompt(header).await;
                 crate::inference::PromptOpened::of(&prompt)
             })
             .await
@@ -554,14 +560,10 @@ impl PipelineExecutor {
                 decoder,
             )
         } else {
-            // No model loaded — try loading vocab from GGUF header on disk.
-            // The header is always available from the probe/manifest exchange.
-            let header_path = crate::model::shard::model_dir(
-                &self.shared_state.config.node.data_dir,
-                &model_id.0,
-            )
-            .join(crate::model::shard::HEADER_FILENAME);
-            if header_path.exists() {
+            // No model loaded — the vocabulary from the model's header, the
+            // one fetch of a missing header first (`model_header_here`, #580:
+            // only from the upload this node's parts are).
+            if let Some(header_path) = self.shared_state.model_header_here(model_id).await {
                 match Self::decoder_from_header(&header_path) {
                     Some((eos, decoder, tokenizer_opt)) => {
                         let ptc =
@@ -594,20 +596,6 @@ impl PipelineExecutor {
                     }
                 }
             } else {
-                // No header on disk — try fetching from HuggingFace on-demand,
-                // only from the upload this node's parts are: a header from
-                // another upload describes other bytes (`fetch_model_header`).
-                tracing::info!(
-                    model = %model_id,
-                    "Fetching GGUF header from HuggingFace for remote model"
-                );
-                if let Ok((path, _)) = self.shared_state.fetch_model_header(model_id).await {
-                    if let Some((eos, decoder, tokenizer_opt)) = Self::decoder_from_header(&path) {
-                        let ptc =
-                            prompt_positions(prompt, tokenizer_opt.as_ref(), model_id, image_rows);
-                        return (ptc, eos, decoder);
-                    }
-                }
                 // Same reasoning as the branch above: with neither a loaded
                 // model nor a header there is no vocabulary to check an
                 // end-of-turn id against, and guessing Llama-2's `</s>` (id 2)

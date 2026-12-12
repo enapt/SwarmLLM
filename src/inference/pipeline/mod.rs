@@ -2119,6 +2119,9 @@ pub struct PipelineExecutor {
     /// — see `prompt_opened`. Warmed by `build_prompt_with_header` beside
     /// `reply_stops`, for the same reason (#392).
     pub(super) prompt_opened: tokio::sync::OnceCell<crate::inference::PromptOpened>,
+    /// This request's model header — template, BOS, EOS — see `header_data`
+    /// (#580). Read once, so a render, its stops and its verdict agree.
+    pub(super) header: tokio::sync::OnceCell<Option<(Option<String>, String, String)>>,
     /// What this request has generated so far — see [`PartialReply`]. Written
     /// by the shared emit helpers, read once by `keeping_the_partial`.
     pub(super) partial_reply: PartialReply,
@@ -2168,6 +2171,7 @@ impl PipelineExecutor {
             chaining_disabled: false,
             reply_stops: tokio::sync::OnceCell::new(),
             prompt_opened: tokio::sync::OnceCell::new(),
+            header: tokio::sync::OnceCell::new(),
             partial_reply: PartialReply::default(),
             hand_off_emitted: 0,
             led_elsewhere: false,

@@ -817,7 +817,10 @@ pub const DERIVED_FILES_KEPT_FOR: std::time::Duration = std::time::Duration::fro
 /// the gap measured on the live node — is extracted from `shard_000.bin` by
 /// `daemon::manifest::extract_sidecar_tensors` and re-extracted automatically
 /// at startup, so for any model whose shard 0 comes back it costs nothing; the
-/// header is ~6 MB and re-fetched on the next attempt.
+/// header is ~6 MB and fetched again by the next request that needs it
+/// (`SharedState::model_header_here`). Until #580 nothing did: the geometry
+/// stayed in memory, so the fetch before routing skipped it, and every prompt
+/// on this computer was rendered from the model's name.
 ///
 /// **Four conditions, all required, because this deletes files.** The registry
 /// must record no held shard for the model (`held_shards == 0`, which includes

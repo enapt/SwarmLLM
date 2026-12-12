@@ -56,6 +56,7 @@ Models (`state.models.*`):
 - `model_use` / `served_for_peers_at` — per-model use record; written by `AutoShardManager::watch_model_use` and `note_gave_back_unused`, read via `unused_verdict`. → `docs/invariants/memory.md` § "A model nobody runs is given back"
 - `parts_kept_by` — last prune pass's report (`PartsKeptReport`); written only by `evaluate_and_prune`.
 - `metered` — `MeteredWatch`; written only by `metered_hold`, read via `metered_hold_now`.
+- `header_fetches` / `header_fetch_retry_after` (#580) — taken and written only by `SharedState::model_header_here`, the one fetch of a missing header (cooldown after a FAILED fetch only). → `docs/invariants/api-surfaces.md` § "A prompt is rendered from the model's own header"
 - `removed_by_user` — only via helpers in `daemon/state/removed_shards.rs` (`mark_shard_removed_by_user`, `shard_removed_by_user`, `clear_shard_removed_by_user`, `clear_removed_by_user_for_model`); never write the map or tree directly.
 - `model_trust`'s `pinned_by_user` — set only by `owner_fetches`, cleared only by `let_use_decide`. → `docs/invariants/memory.md` § "Stop keeping it for me"
 - `shards_needing_repair`, `shards_pending_verification`, `ModelRegistry::origin_verified`, `AckRttEstimator`, `can_fetch_shard_from_origin`, `observed_inbound_connection`, `model_is_in_use` (the answer to "may I delete this model's files?"), and a KV-budget refusal releasing what the request took — see the evidence file.

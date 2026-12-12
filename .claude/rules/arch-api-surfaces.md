@@ -133,6 +133,12 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 → `docs/invariants/api-surfaces.md` § "A caller's template variables are settled at the door and rendered under ours"
 
+## A prompt is rendered from the model's own header, fetched where it is missing (2026-12-12, #580)
+
+**`PipelineExecutor::header_data`** is the one read of the template every render, stop set and `PromptOpened` verdict on a pipeline path takes; it fetches a missing header through **`SharedState::model_header_here`** (one fetch per model at a time, cooldown on failure only), as does `ensure_model_geometry`. Prune gives a held-none model's header back after an hour while its geometry stays cached. Guard `a_pipeline_reads_the_model_header_only_through_header_data`.
+
+→ `docs/invariants/api-surfaces.md` § "A prompt is rendered from the model's own header"
+
 ## A sampling knob is applied or refused at the door, never accepted and dropped (2026-12-12)
 
 **`SettledSampling::from_extras`** settles `top_k`, `min_p`, `repetition_penalty` and `seed` once in `validate_chat_request` (400 naming the field); only `to_sampling_params` reads it. A seeded draw is keyed by its place in the reply (`sampling::seeded_noise`); trailer `0x16` is gated in ONE place, `pipeline_stream::encode_forward_for_wire` (`features::SAMPLING_EXTRAS`).

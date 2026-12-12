@@ -157,7 +157,7 @@ impl AutoShardManager {
         state.models.hf_sources.contains_key(&m.id)
             && !state
                 .models
-                .geometry_probe_retry_after
+                .header_fetch_retry_after
                 .get(&m.id)
                 .is_some_and(|until| Instant::now() < *until)
     }
