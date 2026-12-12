@@ -5592,8 +5592,8 @@ struct SiblingGuesses {
     /// guess's catch-up read (`split::sibling_may_start`).
     decode_began: std::time::Instant,
     /// What the reply's prompt pass cost a position on the TARGET, the read's
-    /// price before the drafter's own is timed
-    /// (`split::SIBLING_PRIOR_READ_SHARE`).
+    /// price before the drafter's own is timed where it sits with its target
+    /// (`SplitModel::sibling_read_price`).
     prompt_ms_per_position: Option<f64>,
     acceptance: crate::inference::dsd_controller::AcceptanceEstimate,
     /// One guess's time, its share of the call's catch-up read included.
@@ -5731,8 +5731,8 @@ impl SiblingGuesses {
     /// May it guess now, its store holding `self.valid` of a sequence of
     /// `ctx_len`? Once it has read the reply's sequence, always; before, only
     /// once the reply has run long enough to pay for reading what its store
-    /// lacks (`split::sibling_may_start`), priced at the drafter's own timed
-    /// rate, else at a share of the target's prompt pass.
+    /// lacks (`split::sibling_may_start`), priced by
+    /// `SplitModel::sibling_read_price`.
     fn may_start(
         &self,
         model: &SplitModel,
@@ -5743,12 +5743,7 @@ impl SiblingGuesses {
         if self.read_once || self.open.is_some() {
             return true;
         }
-        let rate = model
-            .sibling_drafter()
-            .and_then(|d| d.read_ms_per_position)
-            .or(self
-                .prompt_ms_per_position
-                .map(|t| t * crate::inference::split::SIBLING_PRIOR_READ_SHARE));
+        let rate = model.sibling_read_price(self.prompt_ms_per_position);
         crate::inference::split::sibling_may_start(
             ctx_len.saturating_sub(self.valid),
             rate,

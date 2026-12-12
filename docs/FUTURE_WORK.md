@@ -4101,6 +4101,23 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   9.4 / 7.5 tok/s against 11.6 without it. The second "on" sitting's steady ~11.6 (reps 2-6, the helper idle) followed
   a sitting at the box's thermal floor (84 C): not attributed, undetermined. Next: the code arms on an idle card; and
   the read itself — it costs the reply it sits beside, and `SiblingPace` prices only rounds, never the read.
+  **The read's early start, explained and fixed 2026-12-13**: the read is priced by rent-or-buy (`sibling_may_start`),
+  and before the drafter has timed one its price was a quarter of the TARGET's prompt rate — a rate taken on the CARD
+  beside a split (#138), ~0.39 ms a position against the processor's measured 1.9-2.5. Both logged first reads began
+  2.1-2.8 s into decode, exactly where that price is paid. A processor seat is now priced by the sibling's own size
+  (`split::read_price`, 4.5 ms a position per GiB of weights; A/B `SWARMLLM_SIBLING_READ_PRIOR=target`): the 0.5B's
+  read of a 1,816-position conversation waits ~12 s of decode, so no 128-token reply pays it. **All four arms measured
+  2026-12-13 18:36-19:34Z** on an idle card (518 MiB, `~/swarmllm-gate/sib1212-{prose,code}-ab-split*-18*/19*`, the
+  published v0.3.341, decode medians of six replies): prose on 16.25 / 16.20 / 16.66 / 16.58 against off 17.29 / 16.28
+  / 17.67 / 16.48 tok/s; code on 14.81 / 14.77 / 14.66 / 15.36 against off 15.09 / 15.87 / 15.44 / 15.04 — about 3%
+  slower on both. Seven of eight "on" sittings read the conversation (1,815-2,785 positions, 3.2-5.5 s, starting
+  1.8-3.8 s into decode, one at 8.9 s); on code the n-gram alone kept ~80 of ~130 guesses a reply in every arm, and no
+  arm's rounds paid for the helper. The one cost the logs name is the mispriced read (once in a warm-up reply, so
+  partly unmeasured); the rest is inside the spread between two "off" sittings (prose 16.28-17.67). **The fix,
+  verified 19:48-20:00Z** in one CUDA release binary of the change (`~/swarmllm-gate/sib1213-prose-ab-split-1948`):
+  priced by size, the helper stayed attached and made no read and no forward in either sitting; with
+  `SWARMLLM_SIBLING_READ_PRIOR=target` both sittings read 1,814-1,821 positions 1,958-1,982 ms into decode (3.2-3.4 s).
+  Decode medians 17.34 / 16.03 against 16.67 / 16.67, within the noise.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)

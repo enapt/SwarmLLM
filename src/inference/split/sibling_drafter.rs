@@ -118,6 +118,9 @@ pub(crate) struct SiblingDrafter {
     pub(crate) reads: u32,
     /// What it took of the target's conversation budget in [`Self::home`].
     takes: u64,
+    /// Its weights' bytes, which price its read on the processor before it
+    /// has timed one ([`read_price`]).
+    weight_bytes: u64,
     /// The memory it sits in, whose budget it was charged to and is given
     /// back to ([`SplitModel::sibling_home`]).
     home: KvHome,
@@ -228,10 +231,56 @@ pub(crate) const SIBLING_TIMED_FROM: usize = 256;
 const SIBLING_SAVES: f64 = 1.0 / 3.0;
 
 /// The sibling's read cost a position as a share of its target's, before
-/// its own has been timed: Qwen2.5-0.5B Q8_0 read 2.8 ms a position on the
-/// processor where Qwen2.5-3B Q4_K_M read 13.3 (0.21); Coder-7B's 0.5B on
-/// the card ~0.06 against ~0.5 (0.12).
+/// its own has been timed, where it sits WITH its target: Qwen2.5-0.5B Q8_0
+/// read 2.8 ms a position on the processor where Qwen2.5-3B Q4_K_M read 13.3
+/// (0.21); Coder-7B's 0.5B on the card ~0.06 against ~0.5 (0.12) — both
+/// pairs on one device.
 pub(crate) const SIBLING_PRIOR_READ_SHARE: f64 = 0.25;
+
+/// What reading one position costs a sibling on the processor per GiB of its
+/// weights, before it has timed its own (#541 (i), 2026-12-13): Qwen2.5-0.5B
+/// Q8_0 (~0.49 GiB) read 1,816-1,820 positions in 3.5-4.5 s beside a
+/// card/processor split of Qwen2.5 14B (1.9-2.5 ms a position) and 2.8 ms a
+/// position beside a 3B on the processor, a Ryzen 7 5800H's 8 cores. A
+/// processor's prompt read is bound by its multiplies, which grow with the
+/// weights; a slower processor reads slower than this, and its first timed
+/// read replaces the figure.
+pub(crate) const SIBLING_PROCESSOR_READ_MS_PER_GIB: f64 = 4.5;
+
+/// The price of reading one position for [`sibling_may_start`] — the one
+/// answer (#541 (i), 2026-12-13): the drafter's own `timed` rate; before it
+/// has one, its weights at [`SIBLING_PROCESSOR_READ_MS_PER_GIB`] where it sits
+/// on the processor beside a card/processor split, and elsewhere
+/// [`SIBLING_PRIOR_READ_SHARE`] of its target's prompt rate. Beside a split
+/// the target's prompt pass is multiplied on the CARD (#138), so a share of it
+/// priced the processor's read 5-6 times low — 0.39 ms a position against
+/// 1.9-2.5 measured — and the read began 2.1-2.8 s into the first reply of
+/// every sitting, cost that reply 3.5-4.5 s and drafted no round
+/// (`~/swarmllm-gate/sib1212-prose-ab-split-0547`). Prior art: rent-or-buy
+/// (Karlin et al. 1988) keeps its bound of twice the better choice only at the
+/// true price of buying; llama.cpp's draft model reads with its target at once
+/// and prices nothing. A/B `SWARMLLM_SIBLING_READ_PRIOR=target`.
+pub(crate) fn read_price(
+    timed: Option<f64>,
+    seat: Option<SiblingSeat>,
+    weight_bytes: u64,
+    target_prompt_ms_per_position: Option<f64>,
+) -> Option<f64> {
+    timed.or_else(|| match seat {
+        Some(SiblingSeat::OnTheProcessor) if sibling_read_priced_by_its_size() => {
+            Some(weight_bytes as f64 / (1u64 << 30) as f64 * SIBLING_PROCESSOR_READ_MS_PER_GIB)
+                .filter(|p| *p > 0.0)
+        }
+        _ => target_prompt_ms_per_position.map(|t| t * SIBLING_PRIOR_READ_SHARE),
+    })
+}
+
+/// Whether [`read_price`] prices a processor seat by the sibling's own size;
+/// `SWARMLLM_SIBLING_READ_PRIOR=target` prices it off the target, as before.
+fn sibling_read_priced_by_its_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_READ_PRIOR").as_deref() != Ok("target"))
+}
 
 /// What a reply has decoded so far, the rent side of [`sibling_may_start`].
 #[derive(Clone, Copy, Debug)]
@@ -441,6 +490,22 @@ impl SplitModel {
             TargetRuns::Elsewhere
         };
         seat_for(runs, sibling_on_card_on(), sibling_beside_a_split_on())
+    }
+
+    /// What the attached sibling's read of one position is priced at
+    /// ([`read_price`]), its target's prompt pass having cost
+    /// `target_prompt_ms_per_position`.
+    pub(crate) fn sibling_read_price(
+        &self,
+        target_prompt_ms_per_position: Option<f64>,
+    ) -> Option<f64> {
+        let drafter = self.sibling_drafter.as_deref();
+        read_price(
+            drafter.and_then(|d| d.read_ms_per_position),
+            self.sibling_seat(),
+            drafter.map_or(0, |d| d.weight_bytes),
+            target_prompt_ms_per_position,
+        )
     }
 
     /// May a sibling drafter sit beside this model ([`Self::sibling_seat`])?
@@ -758,6 +823,7 @@ impl SplitModel {
             model_id,
             reads,
             takes,
+            weight_bytes,
             home,
             step_tries: 0,
             read_ms_per_position: None,
@@ -936,6 +1002,48 @@ mod tests {
         // Unknown cost: at once, as before.
         assert!(sibling_may_start(5_027, None, at(0.0)));
         assert!(sibling_may_start(5_027, Some(f64::NAN), at(0.0)));
+    }
+
+    /// **What it is for** (#541 (i), 2026-12-13): beside a card/processor
+    /// split the sibling reads on the processor while its target read its
+    /// prompt on the card. Priced at a share of the target's rate, its read of
+    /// a 1,816-position conversation began 2.1 s into a reply that never paid
+    /// it back; priced by its own size, a 128-token reply leaves it unread and
+    /// a long one still buys it. With its target, and once timed, as before.
+    #[test]
+    fn a_sibling_on_the_processor_beside_a_split_is_priced_by_its_own_size() {
+        use SiblingSeat::{OnTheProcessor, WithItsTarget};
+        let half_gib = 1u64 << 29;
+        // The 14B split read its 1,807-token prompt on the card in 2.83 s.
+        let card_prompt = Some(2_830.0 / 1_807.0);
+        let price = read_price(None, Some(OnTheProcessor), half_gib, card_prompt).unwrap();
+        assert!((2.0..2.6).contains(&price), "{price} ms a position");
+        // The split writes at ~16 tok/s, a 62 ms step.
+        let decoded = |ms: f64| Decoded {
+            ms,
+            tokens: (ms / 62.0) as usize,
+            step_ms: Some(62.0),
+        };
+        let off_the_card = card_prompt.map(|t| t * SIBLING_PRIOR_READ_SHARE);
+        assert!(
+            sibling_may_start(1_816, off_the_card, decoded(2_200.0)),
+            "the target's card rate started the read here"
+        );
+        assert!(!sibling_may_start(1_816, Some(price), decoded(2_200.0)));
+        assert!(
+            !sibling_may_start(1_816, Some(price), decoded(7_936.0)),
+            "a 128-token reply never pays it back"
+        );
+        assert!(sibling_may_start(1_816, Some(price), decoded(14_000.0)));
+        // With its target, a share of the target's rate; a timed rate wins.
+        assert_eq!(
+            read_price(None, Some(WithItsTarget), half_gib, Some(13.3)),
+            Some(13.3 * SIBLING_PRIOR_READ_SHARE)
+        );
+        assert_eq!(
+            read_price(Some(1.1), Some(OnTheProcessor), half_gib, card_prompt),
+            Some(1.1)
+        );
     }
 
     /// **What it is for** (#541 (i)): a whole model split between a card and
