@@ -11186,7 +11186,9 @@ grep `^| N |`).
   names, a subschema that is neither an object nor a boolean, …) is now a 400 naming where, strict or not
   (`reply_grammar::settle_json_schema`). A strict schema's FINISHED reply is checked on its way out of the one chat
   door (`api::openai::schema_check::StrictSchema`, `reply_grammar::reply_matches`: the reply read as JSON, laid out as
-  held and walked through the same grammar a worker holds it to): a reply that does not match is a 500 naming the
+  held — its members in the schema's order, `reply_grammar::in_schema_order`, since the grammar fixes the order and a
+  route that did not hold the reply may write another — and walked through the same grammar a worker holds it to):
+  a reply that does not match is a 500 naming the
   schema, and a stream's finish is replaced by a failure frame (`/v1/responses` now fails on one, where it had
   completed). A held reply passes by construction; one stopped for its length or making a tool call is not checked.
   Holding the reply on a split or a peer is still #336's.

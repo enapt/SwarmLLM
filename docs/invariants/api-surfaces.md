@@ -2634,7 +2634,11 @@ changes. `settle_json_schema` first walks the schema for what the standard fixes
 a violation as a 400 naming the place, strict or not; a keyword the standard does not define stays allowed.
 And a `strict` reply is checked at the one chat door AFTER the route answers (`schema_check::StrictSchema`,
 `chat_completions` → `routed`): `reply_matches` parses the finished reply, re-lays it out as the held
-layout writes (`HeldLayout`: `", "` and `": "`), and walks it through the same compiled grammar with
+layout writes (`HeldLayout`: `", "` and `": "`; every object's members in the schema's order, `in_schema_order`
+— llguidance compiles an object's `properties` then its other `required` names in the schema's order with no
+option to relax it, and JSON objects are unordered (RFC 8259 § 4), so before the release review caught it a cloud
+provider's or a split's `{"temp": 150, "city": "Rome"}` was a 500 against `properties: {city, temp}`; test
+`a_reply_in_another_order_is_the_same_value`), and walks it through the same compiled grammar with
 `consume_tokens` + `is_accepting` — the grammar the worker would have held it to, so a held reply passes by
 construction and the check needs no route to say whether it held. A non-streamed mismatch is a 500
 (`SwarmError::Inference`, naming the schema and the route that could not hold it); a stream's `stop` finish

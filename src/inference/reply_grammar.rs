@@ -208,11 +208,13 @@ fn malformed(schema: &Value, at: &str) -> Option<String> {
 /// no draw held (a split, a whole model on a peer, the in-process executor:
 /// FUTURE_WORK #336), checked where the caller asked for `strict` (#594: a
 /// strict schema's violations were answered 200). The reply is read as JSON
-/// and written in the held layout, then walked through the same grammar a
-/// worker would have held it to; `Err` says why it does not match.
+/// and written in the held layout, its members in the schema's order
+/// ([`in_schema_order`]), then walked through the same grammar a worker would
+/// have held it to; `Err` says why it does not match.
 pub fn reply_matches(grammar: &ReplyGrammar, text: &str) -> Result<(), String> {
     let parsed: Value =
         serde_json::from_str(text.trim()).map_err(|e| format!("the reply is not JSON ({e})"))?;
+    let parsed = in_schema_order(&parsed, &grammar.schema, &grammar.schema);
     let mut laid_out = Vec::new();
     let mut writer = serde_json::Serializer::with_formatter(&mut laid_out, HeldLayout);
     serde::Serialize::serialize(&parsed, &mut writer).map_err(|e| e.to_string())?;
@@ -233,6 +235,159 @@ pub fn reply_matches(grammar: &ReplyGrammar, text: &str) -> Result<(), String> {
             |e| e.lines().next().unwrap_or_default().trim().to_string(),
         ))
     }
+}
+
+/// A schema that says nothing, for a member or item no schema names.
+static ANY: Value = Value::Bool(true);
+
+/// How many `$ref`s in a row are followed: a reference naming itself would
+/// otherwise loop.
+const MOST_REFS_IN_A_ROW: usize = 32;
+
+/// `value` with each object's members in the order its schema names them, and
+/// members it does not name after them as they came — the order the held
+/// grammar writes. llguidance compiles an object as its `properties`, then its
+/// other `required` names, in the schema's order, with no option to relax it
+/// (`json::compiler::gen_json_object`, 1.9.1), so a reply walked as written
+/// failed on the order of its keys alone (the v0.3.342 pre-release review: a
+/// cloud provider's or a split's `{"temp": 150, "city": "Rome"}` against
+/// `properties: {city, temp}`). JSON objects are unordered (RFC 8259 § 4) and
+/// OpenAI's strict mode only promises the schema's order for what it writes,
+/// so the order is the grammar's to impose, never the reply's fault. Follows
+/// local `$ref`s, `allOf` parts, the `anyOf`/`oneOf` branch that names every
+/// member, `items` and `prefixItems`; anything else keeps its order.
+fn in_schema_order(value: &Value, schema: &Value, root: &Value) -> Value {
+    let schema = resolved(schema, root);
+    match value {
+        Value::Object(members) => {
+            let shapes = shapes_of(schema, root, members);
+            let member_schema = |name: &str| -> &Value {
+                shapes
+                    .iter()
+                    .find_map(|s| s.get("properties").and_then(|p| p.get(name)))
+                    .or_else(|| {
+                        shapes
+                            .iter()
+                            .find_map(|s| s.get("additionalProperties").filter(|a| a.is_object()))
+                    })
+                    .unwrap_or(&ANY)
+            };
+            let mut ordered = serde_json::Map::with_capacity(members.len());
+            for name in names_in_order(&shapes) {
+                if let Some(member) = members.get(name) {
+                    ordered.insert(
+                        name.to_string(),
+                        in_schema_order(member, member_schema(name), root),
+                    );
+                }
+            }
+            for (name, member) in members {
+                if !ordered.contains_key(name) {
+                    let member = in_schema_order(member, member_schema(name), root);
+                    ordered.insert(name.clone(), member);
+                }
+            }
+            Value::Object(ordered)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let item_schema = schema
+                        .get("prefixItems")
+                        .and_then(|p| p.get(i))
+                        .or_else(|| schema.get("items").filter(|s| s.is_object()))
+                        .unwrap_or(&ANY);
+                    in_schema_order(item, item_schema, root)
+                })
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+/// `schema` with its local `$ref`s followed (`#` and a JSON pointer).
+fn resolved<'a>(mut schema: &'a Value, root: &'a Value) -> &'a Value {
+    for _ in 0..MOST_REFS_IN_A_ROW {
+        let Some(target) = schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| r.strip_prefix('#'))
+            .and_then(|pointer| root.pointer(pointer))
+        else {
+            break;
+        };
+        schema = target;
+    }
+    schema
+}
+
+/// The schemas naming an object's members: `schema` with its `allOf` parts,
+/// or, where it names none itself, the first `anyOf`/`oneOf` branch naming
+/// every member (the branch whose grammar could write them all).
+fn shapes_of<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    members: &serde_json::Map<String, Value>,
+) -> Vec<&'a Value> {
+    let with_parts = |s: &'a Value| -> Vec<&'a Value> {
+        std::iter::once(s)
+            .chain(
+                s.get("allOf")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|part| resolved(part, root)),
+            )
+            .collect()
+    };
+    if ["properties", "required", "allOf"]
+        .iter()
+        .any(|k| schema.get(k).is_some())
+    {
+        return with_parts(schema);
+    }
+    for key in ["anyOf", "oneOf"] {
+        for branch in schema
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let shapes = with_parts(resolved(branch, root));
+            let named = names_in_order(&shapes);
+            if members.keys().all(|k| named.contains(&k.as_str())) {
+                return shapes;
+            }
+        }
+    }
+    vec![schema]
+}
+
+/// The member names `shapes` list, in the grammar's order: each one's
+/// `properties`, then its `required` names, the first mention kept.
+fn names_in_order<'a>(shapes: &[&'a Value]) -> Vec<&'a str> {
+    let mut names: Vec<&'a str> = Vec::new();
+    for shape in shapes {
+        let listed = shape
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|p| p.keys().map(String::as_str));
+        let required = shape
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        for name in listed.chain(required) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// [`compile_options`]' layout as a serializer writes it: `", "` between
@@ -828,6 +983,69 @@ mod tests {
         ] {
             assert_eq!(reply_matches(&grammar, good), Ok(()), "{good}");
         }
+    }
+
+    /// A reply whose members come in another order than the schema's is the
+    /// same value (RFC 8259 § 4): a cloud provider's, a peer's or a split's
+    /// reply is never refused for its order, nested or behind a `$ref` or an
+    /// `anyOf` branch — and a wrong value in another order is still refused.
+    #[test]
+    fn a_reply_in_another_order_is_the_same_value() {
+        let flat = settle_json_schema(
+            &json!({
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "enum": ["Trento", "Rome"]},
+                    "temp": {"type": "integer", "minimum": 100}
+                },
+                "required": ["city", "temp"],
+                "additionalProperties": false
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            reply_matches(&flat, r#"{"temp": 150, "city": "Rome"}"#),
+            Ok(())
+        );
+        assert!(reply_matches(&flat, r#"{"temp": 7, "city": "Rome"}"#).is_err());
+        let nested = settle_json_schema(
+            &json!({
+                "type": "object",
+                "properties": {
+                    "route": {"type": "string"},
+                    "stops": {"type": "array", "items": {"$ref": "#/$defs/stop"}}
+                },
+                "required": ["route", "stops"],
+                "additionalProperties": false,
+                "$defs": {"stop": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "minutes": {"type": "integer"}},
+                    "required": ["name", "minutes"],
+                    "additionalProperties": false
+                }}
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            reply_matches(
+                &nested,
+                r#"{"stops": [{"minutes": 5, "name": "A"}, {"name": "B", "minutes": 9}], "route": "7"}"#
+            ),
+            Ok(())
+        );
+        let branches = settle_json_schema(
+            &json!({"anyOf": [
+                {"type": "object", "properties": {"a": {"type": "integer"}},
+                 "required": ["a"], "additionalProperties": false},
+                {"type": "object", "properties": {"x": {"type": "string"}, "y": {"type": "string"}},
+                 "required": ["x", "y"], "additionalProperties": false}
+            ]}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(reply_matches(&branches, r#"{"y": "1", "x": "2"}"#), Ok(()));
     }
 
     #[test]
