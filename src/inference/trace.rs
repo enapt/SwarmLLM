@@ -1402,6 +1402,7 @@ pub fn error_kind(err: &crate::error::SwarmError) -> &'static str {
         E::PromptPrivacyNeedsFinalShard { .. } => "PromptPrivacyNeedsFinalShard",
         E::EmbeddingPrivacyUnavailable { .. } => "EmbeddingPrivacyUnavailable",
         E::ModelIncompleteInSwarm { .. } => "ModelIncompleteInSwarm",
+        E::ModelPartialInSwarm { .. } => "ModelPartialInSwarm",
         E::SwarmShortOfMemory { .. } => "SwarmShortOfMemory",
         E::HoldersDeclined { .. } => "HoldersDeclined",
         E::ProviderError { .. } => "ProviderError",

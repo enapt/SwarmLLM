@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #582**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #583**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11022,7 +11022,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-12** (#579, #580, #581)
+**Closed 2026-12-12** (#579, #580, #581, #582)
+- #582 — `P2` — **A model part of which NO computer holds was answered as a peer that had gone — CLOSED: fixed.** Field
+  report 2026-12-11: a Gemma 4 26B build with 12 of 30 parts held, the rest held by nobody, answered "the peer that held
+  that piece has gone" + `model_incomplete_in_swarm` ("may fix itself shortly") while another build of the same model was
+  ready. New `SwarmError::ModelPartialInSwarm` (`model_partial_in_swarm`, 21 locales), written only by
+  `SharedState::gap_in_the_swarm` where some missing part has had no holder for 10 min (`HOLDER_MAY_RETURN_WITHIN`; a
+  departure is recorded by `ModelRegistry::remove_peer_from_all_shards`): it counts the parts in reach and names a complete
+  build of the same model in reach (`quant::same_model_other_build`). Prior art: BitTorrent's availability figure;
+  Petals' `MissingBlocksError` retried only while its table fills.
 - #581 — `P2` — **`/v1/models` advertised this node's own context cap for a model only peers serve — CLOSED: fixed.**
   Field report 2026-12-11: 8192 listed while the peer serving the model took 32768 (and a peer capped below this
   node's figure would refuse what it promised). `context_reachable_holders_serve`: per part the most any reachable

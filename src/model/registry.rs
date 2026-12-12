@@ -30,6 +30,15 @@ pub(crate) const MOST_PARTS_A_HOLDER: usize = 4096;
 /// wait that doubles to at most 40 min while nothing changes (`QuietRepeat`,
 /// 2026-10-29), so ≤ 50 min; a far holder's period is its own, not ours, so the
 /// bound is the worst case. `health::monitor`'s tests hold the repeat to it.
+/// How long a part with no holder may still get one without anyone fetching
+/// it: after this node starts (holders' parts lists still arriving), or after
+/// a holder of that part left (it may reconnect). Past it, a part nobody holds
+/// is reported as held by nobody — "waiting is unlikely to help" — never as a
+/// peer that has gone (`SharedState::gap_in_the_swarm`, field report
+/// 2026-12-11: 18 of 30 parts no computer had held were reported as "the peer
+/// that held that piece has gone", with a hint that it may fix itself).
+pub(crate) const HOLDER_MAY_RETURN_WITHIN: Duration = Duration::from_secs(10 * 60);
+
 pub(crate) const STALE_HOLDER_AFTER: Duration = Duration::from_secs(3 * 10 * 10 * 30);
 
 /// How long a holder's own retraction outranks a DHT provider record naming it.
@@ -244,6 +253,13 @@ pub struct ModelRegistry {
     stale_after: Duration,
     /// Local node ID — never evicted from holder sets.
     local_node_id: Option<NodeId>,
+    /// When a holder of each part last left (a disconnect or the stale-peer
+    /// sweep: [`Self::remove_peer_from_all_shards`]); read only by
+    /// [`Self::a_holder_left_within`]. Entries older than
+    /// [`HOLDER_MAY_RETURN_WITHIN`] are swept at the next departure.
+    holder_left_at: DashMap<ShardId, Instant>,
+    /// When this registry began hearing holders: this node's start.
+    listening_since: Instant,
 }
 
 impl ModelRegistry {
@@ -263,6 +279,8 @@ impl ModelRegistry {
             standing_hook: std::sync::OnceLock::new(),
             stale_after: STALE_HOLDER_AFTER,
             local_node_id: None,
+            holder_left_at: DashMap::new(),
+            listening_since: Instant::now(),
         }
     }
 
@@ -285,6 +303,8 @@ impl ModelRegistry {
             standing_hook: std::sync::OnceLock::new(),
             stale_after: STALE_HOLDER_AFTER,
             local_node_id: Some(local_node_id),
+            holder_left_at: DashMap::new(),
+            listening_since: Instant::now(),
         }
     }
 
@@ -2088,14 +2108,32 @@ impl ModelRegistry {
 
     /// Remove a peer from all shard holder entries (e.g., peer went offline).
     /// Uses reverse index for O(shards_held) instead of O(all_shards).
+    /// Each part it held is noted as having lost a holder just now
+    /// ([`Self::a_holder_left_within`]): one that reconnects brings it back.
     pub fn remove_peer_from_all_shards(&self, node_id: &NodeId) {
         if let Some((_, shards)) = self.node_shards.remove(node_id) {
+            let now = Instant::now();
+            self.holder_left_at
+                .retain(|_, at| now.duration_since(*at) < HOLDER_MAY_RETURN_WITHIN);
             for shard_id in shards {
                 if let Some(mut holders) = self.shard_holders.get_mut(&shard_id) {
                     holders.remove(node_id);
                 }
+                self.holder_left_at.insert(shard_id, now);
             }
         }
+    }
+
+    /// Did a holder of `shard_id` leave less than `window` ago?
+    pub fn a_holder_left_within(&self, shard_id: &ShardId, window: Duration) -> bool {
+        self.holder_left_at
+            .get(shard_id)
+            .is_some_and(|at| at.elapsed() < window)
+    }
+
+    /// How long this registry has been hearing holders: this node's uptime.
+    pub fn listening_for(&self) -> Duration {
+        self.listening_since.elapsed()
     }
 
     /// Forget the holder records no claim has refreshed for

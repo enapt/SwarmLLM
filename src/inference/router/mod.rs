@@ -442,6 +442,7 @@ pub(crate) fn report_after_a_replan(
     let no_route = matches!(
         later,
         SwarmError::ModelIncompleteInSwarm { .. }
+            | SwarmError::ModelPartialInSwarm { .. }
             | SwarmError::InsufficientCapacity(_)
             | SwarmError::SwarmShortOfMemory { .. }
     );

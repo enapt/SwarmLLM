@@ -276,6 +276,39 @@ pub fn inferred_base_name(name: &str) -> String {
     core.to_string()
 }
 
+/// Are model ids `a` and `b` the same model in another build — another quant,
+/// an Unsloth dynamic (`-ud`) or imatrix (`-i1`, `-imat`) one, or the same
+/// name under one publisher word (`google-gemma-…` beside `gemma-…`)? Named to
+/// a caller whose build is missing parts (`SharedState::gap_in_the_swarm`).
+/// Never across a longer prefix: `deepseek-r1-distill-qwen…` is another model.
+pub fn same_model_other_build(a: &str, b: &str) -> bool {
+    fn core(name: &str) -> String {
+        let base = inferred_base_name(name);
+        let mut s = base.as_str();
+        for tag in ["-ud", "-i1", "-imatrix", "-imat"] {
+            if let Some(rest) = s.strip_suffix(tag) {
+                s = rest;
+            }
+        }
+        s.to_string()
+    }
+    let (a, b) = (core(a), core(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (long, short) = if a.len() > b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    long.strip_suffix(short.as_str())
+        .and_then(|prefix| prefix.strip_suffix('-'))
+        .is_some_and(|publisher| !publisher.is_empty() && !publisher.contains(['-', '.', '_']))
+}
+
 fn build_family(
     state: &SharedState,
     base_name: &str,
@@ -496,6 +529,39 @@ fn strip_trailing_quant(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Field report 2026-12-11: the Unsloth build of the same Gemma was ready
+    /// while the asked one was missing 18 of its 30 parts.
+    #[test]
+    fn another_build_of_the_same_model_is_recognised() {
+        use super::same_model_other_build as same;
+        assert!(same(
+            "google-gemma-4-26b-a4b-it-q4-k-m",
+            "gemma-4-26b-a4b-it-ud-q4-k-m"
+        ));
+        assert!(same(
+            "qwen2.5-7b-instruct-q4-k-m",
+            "qwen2.5-7b-instruct-q8-0"
+        ));
+        assert!(same(
+            "meta-llama-3.1-8b-instruct-q4-k-m",
+            "llama-3.1-8b-instruct-q4-k-m"
+        ));
+        // Another size, another tune, another family: never.
+        assert!(!same(
+            "qwen2.5-7b-instruct-q4-k-m",
+            "qwen2.5-14b-instruct-q4-k-m"
+        ));
+        assert!(!same("qwen2.5-7b-q4-k-m", "qwen2.5-7b-instruct-q4-k-m"));
+        assert!(!same(
+            "qwen2.5-7b-q4-k-m",
+            "deepseek-r1-distill-qwen2.5-7b-q4-k-m"
+        ));
+        assert!(!same(
+            "llama-3.1-8b-q4-k-m",
+            "meta-llama-3.1-8b-instruct-q4-k-m"
+        ));
+    }
+
     use super::*;
 
     /// Model IDs carry hyphenated quant tags (`q8-0`, `q4-k-m`) because id

@@ -4534,16 +4534,114 @@ impl SharedState {
                     .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.models.auto_manage_notify.notify_one();
-                return crate::error::SwarmError::ModelIncompleteInSwarm {
-                    model_id: model_id.0.clone(),
-                    layer: 0,
-                    span: crate::error::describe_missing_layers(0, manifest.num_layers.max(1)),
-                };
+                return self.gap_in_the_swarm(
+                    model_id,
+                    0,
+                    crate::error::describe_missing_layers(0, manifest.num_layers.max(1)),
+                );
             }
         }
         self.model_registry
             .reject_if_unknown_model(model_id, false)
             .unwrap_or(crate::error::SwarmError::NoModelLoaded)
+    }
+
+    /// The answer for `model_id` where no computer this node can reach holds
+    /// `span` of it, once the wait for holders is over: `ModelPartialInSwarm`
+    /// where some part it lacks has had no holder for
+    /// [`HOLDER_MAY_RETURN_WITHIN`] — nobody has it, so waiting is unlikely to
+    /// help, and the answer counts the parts in reach and names a complete
+    /// build of the same model where one is in reach — else
+    /// `ModelIncompleteInSwarm` ("may fix itself shortly"): this node started
+    /// moments ago, or a holder of every missing part left moments ago.
+    /// The one writer of `ModelPartialInSwarm` (the router after its wait,
+    /// [`Self::no_route_error`]); field report 2026-12-11: 12 of 30 parts in
+    /// reach, the rest never held, reported as a peer that had gone.
+    ///
+    /// Prior art: a BitTorrent client shows a torrent's availability
+    /// (qBittorrent's "Availability 0.400") as a fact and never calls a piece
+    /// no peer has temporary; Petals retries `MissingBlocksError` only while
+    /// its server table fills — the window this keeps.
+    ///
+    /// [`HOLDER_MAY_RETURN_WITHIN`]: crate::model::registry::HOLDER_MAY_RETURN_WITHIN
+    pub fn gap_in_the_swarm(
+        &self,
+        model_id: &crate::types::ModelId,
+        layer: u32,
+        span: String,
+    ) -> crate::error::SwarmError {
+        use crate::model::registry::HOLDER_MAY_RETURN_WITHIN;
+        let registry = &self.model_registry;
+        let parts_heard = registry.get_manifest(model_id).map(|manifest| {
+            let starting = registry.listening_for() < HOLDER_MAY_RETURN_WITHIN;
+            manifest
+                .shards
+                .iter()
+                .map(|shard| {
+                    let shard = crate::types::ShardId {
+                        model_id: model_id.clone(),
+                        index: shard.index,
+                    };
+                    PartHeard {
+                        in_reach: self.any_holder_reachable(&registry.shard_holders(&shard)),
+                        holder_may_come: starting
+                            || registry.a_holder_left_within(&shard, HOLDER_MAY_RETURN_WITHIN),
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        match parts_heard.as_deref().and_then(nobody_holds_the_rest) {
+            Some((reachable, total)) => crate::error::SwarmError::ModelPartialInSwarm {
+                model_id: model_id.0.clone(),
+                span,
+                reachable,
+                total,
+                complete_copy: self
+                    .complete_build_in_reach(model_id)
+                    .map(|id| format!(" {id} is the same model, and every part of it is in reach."))
+                    .unwrap_or_default(),
+            },
+            None => crate::error::SwarmError::ModelIncompleteInSwarm {
+                model_id: model_id.0.clone(),
+                layer,
+                span,
+            },
+        }
+    }
+
+    /// Another build of `model_id` (`auto_manage::quant::same_model_other_build`)
+    /// whose every part a computer in reach holds and which this build serves —
+    /// the first by id, so the answer does not change between two requests.
+    fn complete_build_in_reach(&self, model_id: &crate::types::ModelId) -> Option<String> {
+        let mut builds: Vec<String> = self
+            .model_registry
+            .models()
+            .into_iter()
+            .filter(|m| {
+                m.id != *model_id
+                    && m.num_layers > 0
+                    && !m.shards.is_empty()
+                    && crate::model::auto_manage::quant::same_model_other_build(
+                        &model_id.0,
+                        &m.id.0,
+                    )
+                    && !crate::inference::split::ModelArch::manifest_architecture_is_refused(
+                        &m.architecture,
+                    )
+                    && self.refused_model(&m.id).is_none()
+                    && m.shards.iter().all(|shard| {
+                        self.any_holder_reachable(&self.model_registry.shard_holders(
+                            &crate::types::ShardId {
+                                model_id: m.id.clone(),
+                                index: shard.index,
+                            },
+                        ))
+                    })
+            })
+            .map(|m| m.id.0)
+            .collect();
+        builds.sort_unstable();
+        builds.into_iter().next()
     }
 
     /// Does this node, or a computer connected to it, hold any part of
@@ -5988,6 +6086,61 @@ async fn persist_dirty_manifests(
                 Err(e) => tracing::warn!(model = %id, error = %e, "manifest persist task failed"),
             }
         }
+    }
+}
+
+/// What this node has heard of one part of a model with a gap
+/// ([`SharedState::gap_in_the_swarm`]).
+#[derive(Debug, Clone, Copy)]
+struct PartHeard {
+    /// A computer in reach holds it.
+    in_reach: bool,
+    /// A holder may still come (back) for it without anyone fetching it.
+    holder_may_come: bool,
+}
+
+/// `(parts in reach, parts)` where some part out of reach has no holder that
+/// may still come — waiting cannot complete the model — else `None`.
+fn nobody_holds_the_rest(parts: &[PartHeard]) -> Option<(usize, usize)> {
+    parts
+        .iter()
+        .any(|p| !p.in_reach && !p.holder_may_come)
+        .then(|| (parts.iter().filter(|p| p.in_reach).count(), parts.len()))
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::{nobody_holds_the_rest, PartHeard};
+
+    fn part(in_reach: bool, holder_may_come: bool) -> PartHeard {
+        PartHeard {
+            in_reach,
+            holder_may_come,
+        }
+    }
+
+    /// Field report 2026-12-11: 12 of 30 parts in reach and the rest never
+    /// held is a model nobody holds whole — not a peer that has gone.
+    #[test]
+    fn a_part_nobody_has_held_makes_the_model_partial() {
+        let mut parts = vec![part(true, false); 12];
+        parts.extend(vec![part(false, false); 18]);
+        assert_eq!(nobody_holds_the_rest(&parts), Some((12, 30)));
+        // One missing part a holder may still bring back does not make the
+        // wait worthwhile while another has nobody.
+        parts[12] = part(false, true);
+        assert_eq!(nobody_holds_the_rest(&parts), Some((12, 30)));
+    }
+
+    /// Every missing part's holder may come (back) — a start, or a peer that
+    /// just dropped — and the old answer stands: it may fix itself.
+    #[test]
+    fn a_gap_a_holder_may_still_fill_is_not_partial() {
+        let parts = [part(true, false), part(false, true), part(false, true)];
+        assert_eq!(nobody_holds_the_rest(&parts), None);
+        // Every part in reach: the gap is the plan's (scope, a barred peer).
+        assert_eq!(nobody_holds_the_rest(&[part(true, false); 4]), None);
+        assert_eq!(nobody_holds_the_rest(&[]), None);
     }
 }
 

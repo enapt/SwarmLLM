@@ -589,6 +589,21 @@ async fn retry_within_grace<T>(
     Err(latest)
 }
 
+/// A gap the wait for holders did not close, as the caller should hear it:
+/// held by nobody (`ModelPartialInSwarm`) or by a holder that may come back
+/// (`ModelIncompleteInSwarm`) — [`SharedState::gap_in_the_swarm`] decides.
+/// Any other failure passes through.
+fn the_gap_as_it_stands(shared: &SharedState, err: SwarmError) -> SwarmError {
+    match err {
+        SwarmError::ModelIncompleteInSwarm {
+            model_id,
+            layer,
+            span,
+        } => shared.gap_in_the_swarm(&crate::types::ModelId(model_id), layer, span),
+        other => other,
+    }
+}
+
 /// Did assembly fail because no node is known to hold what we need, as opposed
 /// to a real scheduling constraint?
 ///
@@ -1074,7 +1089,8 @@ pub(super) async fn execute_request(
             prompt_plan,
             since_start,
         )
-        .await?
+        .await
+        .map_err(|err| the_gap_as_it_stands(&shared_state, err))?
     };
     let schedule_ms = schedule_start.elapsed().as_millis() as u64;
 
@@ -1347,6 +1363,8 @@ pub(super) fn failure_is_penalty_worthy(err: &SwarmError, had_remote_segment: bo
         // did nothing wrong either.
         | SwarmError::EmbeddingPrivacyUnavailable { .. }
         | SwarmError::ModelIncompleteInSwarm { .. }
+        // Parts nobody holds: a swarm-wide gap that names no culprit.
+        | SwarmError::ModelPartialInSwarm { .. }
         // Raised only when NO node anywhere holds the model's mmproj shard —
         // a swarm-wide gap, the same shape as `InsufficientCapacity` and
         // `ModelIncompleteInSwarm` above it. The peer serving the text segment

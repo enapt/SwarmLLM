@@ -348,6 +348,25 @@ pub enum SwarmError {
         span: String,
     },
 
+    /// Part of this model is held by NO computer this node has heard of — not a
+    /// peer that dropped out, but parts nobody has (field report 2026-12-11:
+    /// 12 of 30 parts reachable, asked for by its exact id, answered "the peer
+    /// that held that piece has gone" with a hint that it may fix itself).
+    ///
+    /// Its own variant, not `ModelIncompleteInSwarm`, because the advice is the
+    /// opposite: waiting brings nothing back; a complete copy of the same
+    /// model, or a download of the missing parts, does. Written only by
+    /// `router::distributed_exec::nobody_holds_the_rest`, once the wait for
+    /// holders has ended. `complete_copy` is a sentence naming one, or empty.
+    #[error("No computer holds {span} of {model_id}: {reachable} of its {total} parts are on computers in reach, and no computer has held the rest in the last 10 minutes.{complete_copy}")]
+    ModelPartialInSwarm {
+        model_id: String,
+        span: String,
+        reachable: usize,
+        total: usize,
+        complete_copy: String,
+    },
+
     /// The computers holding this model do not have the memory for it between
     /// them: the search found no route inside what they offered, planned past
     /// it, and the plan was refused (FUTURE_WORK #218).
@@ -1201,7 +1220,7 @@ pub fn classify_error(err: &SwarmError) -> (StatusCode, String, &'static str) {
         // serve", exactly like its sibling `InsufficientCapacity`. It
         // answered 500 until 2026-08-11, reporting a capacity shortfall as
         // a fault in the node the user is talking to.
-        SwarmError::ModelIncompleteInSwarm { .. } => (
+        SwarmError::ModelIncompleteInSwarm { .. } | SwarmError::ModelPartialInSwarm { .. } => (
             StatusCode::SERVICE_UNAVAILABLE,
             err.to_string(),
             "server_error",
@@ -1648,6 +1667,14 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
              dashboard marks as ready, or download this one's parts from its card \
              on the Dashboard so it no longer depends on them.",
         )),
+        // Waiting cannot help, and the hint must say so — the opposite of
+        // `model_incomplete_in_swarm`, which is why these are two variants.
+        SwarmError::ModelPartialInSwarm { .. } => Some((
+            "model_partial_in_swarm",
+            "No computer has held the rest of this model recently, so waiting is unlikely \
+             to help. Pick a complete copy of the same model if the dashboard lists one as \
+             ready, or download its missing parts from the model's card on the Dashboard.",
+        )),
         SwarmError::ModelIncompleteInSwarm { .. } => Some((
             "model_incomplete_in_swarm",
             "Part of this model isn't on any machine that's reachable right now. If a peer \
@@ -1943,6 +1970,13 @@ mod tests {
                 model_id: "m".to_string(),
                 layer: 3,
                 span: crate::error::describe_missing_layers(3, 3 + 1),
+            },
+            SwarmError::ModelPartialInSwarm {
+                model_id: "m".to_string(),
+                span: crate::error::describe_missing_layers(3, 3 + 1),
+                reachable: 1,
+                total: 2,
+                complete_copy: String::new(),
             },
             SwarmError::SwarmShortOfMemory {
                 model_id: "m".into(),
