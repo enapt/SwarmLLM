@@ -8015,6 +8015,24 @@ mod batched_attention_tests {
     use super::*;
     use candle_core::quantized::GgmlDType;
 
+    /// How far a batched attention output may sit from the same rows run one
+    /// at a time: 1e-5, plus two half-precision steps of the output's scale.
+    /// The processor keeps its cache in half precision (`kv_storage`), and a
+    /// batched projection may differ from a one-row one in its last f32 bit —
+    /// on ARM, `gemm` multiplies one row and several with different kernels
+    /// (`docs/invariants/inference.md` § "A test across forward widths is
+    /// exact only where every matmul is") — which can round a cached key or
+    /// value to the next half step. CI's macOS job read 1.3e-5 where outputs
+    /// peak near 0.04, against 0 to 5e-9 on x86 (2026-12-12): a half step,
+    /// never an f32 rounding. llama.cpp's backend tests loosen their bound for
+    /// a case holding halves the same way (`test-backend-ops.cpp`
+    /// `max_nmse_err`, PR 22976). A wrong mask, position or row is off by the
+    /// output itself.
+    fn through_the_half_cache(want: &[f32]) -> f32 {
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        1e-5 + scale / 512.0
+    }
+
     fn qmm(in_d: usize, out_d: usize, dev: &Device) -> QMatMul {
         let w = Tensor::randn(0f32, 0.02, (out_d, in_d), dev).unwrap();
         QMatMul::from_qtensor(QTensor::quantize(&w, GgmlDType::F32).unwrap()).unwrap()
@@ -8251,7 +8269,7 @@ mod batched_attention_tests {
                 .map(|(x, y)| (x - y).abs())
                 .fold(0.0f32, f32::max);
             assert!(
-                worst < 1e-5,
+                worst < through_the_half_cache(&b),
                 "batch={batch} seq={seq_len} pos={index_pos}: max abs diff {worst} between \
                  batched and per-request attention"
             );
@@ -8302,7 +8320,7 @@ mod batched_attention_tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(
-            worst < 1e-5,
+            worst < through_the_half_cache(&b),
             "mixed positions {positions:?}: max abs diff {worst} between batched and \
              per-request attention — concurrent users would get different answers"
         );
@@ -8387,7 +8405,7 @@ mod batched_attention_tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(
-            worst < 1e-5,
+            worst < through_the_half_cache(&b),
             "histories {histories:?}: max abs diff {worst} — batching people with \
              different conversation lengths changed their answers"
         );

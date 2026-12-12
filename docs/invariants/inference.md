@@ -5209,6 +5209,16 @@ started from the previous row's state still reds the test (row 3, line [0, 3]). 
 equal-bits test across widths routes every matmul through weights that make it order-free, and nothing local builds
 for macOS (gotcha #1063, #1145), so CI's macOS job is part of the test.
 
+**A tolerance test across widths, through the processor's HALF cache, is bounded by the cache's step (2026-12-12).**
+`batched_attention_matches_per_request` (three rows batched against each read alone) failed CI's macOS job once at
+`236608fee` (a dashboard-only commit): 1.3e-5 against a 1e-5 bound, at outputs that peak near 0.04 — on x86 the same
+comparison reads 0 (one row) to 4.7e-9 (four rows), f32 rounding. The width-dependent gemm kernel leaves a last-bit
+difference in a key or value; the processor's cache keeps them in half precision (`kv_storage`), and a last bit can
+round to the next half step, which no f32 bound allows for. The three batched tests now allow 1e-5 plus two half
+steps of the output's scale (`through_the_half_cache`; llama.cpp's `test-backend-ops.cpp` loosens `max_nmse_err` for
+a case holding halves the same way, PR 22976). Planted check: the per-request rows compared in reverse order still
+fail at 0.064. What a change must keep: a tolerance across widths through a half cache scales with the output.
+
 ## A model's RoPE frequency factors are applied — and reach a node without shard 0 (2026-09-27, #124)
 
 **The defect.** Llama 3.1/3.2 GGUFs carry `rope_freqs.weight`: 64 per-pair
