@@ -10777,6 +10777,10 @@ room for: 1". **Next**: AU's next refusal on .332. ~356 MB after MMQ short of ro
 workspace and tries the next — never a smaller workspace for the same one); a product-sized request with no MMQ refusal → the forward's
 working set outgrew the room a hybrid segment's admission left it (`prime_pool_for_prompt` predicts a FIRST forward
 from its activations alone), and the fix is there.
+**And the fallback asks for less (2026-12-12, not yet on main):** dequantize the f16 copy a block of rows at a time
+(≤ 64 MB; llama.cpp's matmul op takes a row range of the weight), each block's GEMM writing its rows of the result in
+place. A card test with MMQ's no-room injected goes red without the blocks (the whole 1,024 × 512 weight dequantized at
+once) and green with them; it lands with a measurement of the fallback's speed.
 
 A tester's node (RTX 3060 12 GB, v0.3.278, its own 14B run recovering every refusal: asked_again 32, granted 26, 7
 forward reruns, no pin) still loaded two peers' requests with `card_mb=0` earlier that day — qwen3.8-27b at 01:01Z and
@@ -10838,6 +10842,17 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   per-ubatch copy with a larger `-ub`. To measure first: the pool's growth per token against the 486 KB counted (the
   figure errs high on purpose — its doc comment: 0.36 MB counted against 0.22-0.28 the pool grew by), so the gain is
   predicted from what the card really takes.
+  **Prior art, researched 2026-12-12 (four searches):** llama.cpp's op offload copies host weights again for every
+  ubatch (from `GGML_OP_OFFLOAD_MIN_BATCH`, 32), and its users raise `-ub` at a VRAM cost; its prefetch PRs (#7315,
+  #21067) overlap a layer's copy with the last one's compute but need pinned memory and a staging buffer. SharpInference
+  #388 is this problem, its fix tracked as one upload of each layer a prompt. Mini-Sequence Transformer's row blocks
+  are exact (rows are independent). Traps: size a block from the largest SIMULTANEOUSLY live set (gate, up, their
+  product, the casts), keep blocks whole tiles (≥ 512 rows, a multiple of 256), block attention over QUERY rows only
+  with the whole K/V held, reuse one scratch buffer in ~600 MB of room. Pinned memory is no lever here: this card's link
+  is 6.7 GB/s and pageable copies reach 6.5 (#138 (1c)). **Not the f16 weight copy either:** `mul_mat_via_f16_cublas`
+  dequantizes a whole weight (283 MB for the 14B's gate|up), but on a card with int8 tensor cores MMQ runs every
+  product of the prompt (`mmq_mma_layout`), so that copy is only MMQ's fallback (#434). What fills the 521 MB a
+  512-token forward of the copied layers takes is the first thing to measure.
 - **#210 — A quantized matrix-matrix kernel (tinyBLAS-style)** (archive § "Why the quantized
   matmul plateaus at ~1.5x…"). Batching plateaus at ~1.5× because there is no quantized GEMM;
   dequantize-once measured 11.8× worse. A hand-written SIMD kernel per format and instruction
