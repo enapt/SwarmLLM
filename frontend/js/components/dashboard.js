@@ -840,7 +840,7 @@
 
         // Update value display
         var valEl = document.getElementById(elId);
-        if (valEl) valEl.textContent = typeof value === 'number' ? value.toLocaleString() : value;
+        if (valEl) valEl.textContent = typeof value === 'number' ? value.toLocaleString(U.uiLocale()) : value;
 
         // Trend arrow
         var trendEl = document.getElementById(elId + '-trend');

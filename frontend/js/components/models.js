@@ -237,8 +237,8 @@
             var m = item.meta;
             if (m.owned_by) metaParts.push(m.owned_by);
             var ctxLen = U.contextLength(item);
-            if (ctxLen) metaParts.push(I18n.t('models.context_abbr', { n: ctxLen.toLocaleString() }));
-            if (m.max_tokens) metaParts.push(I18n.t('models.max_tokens_label', { n: m.max_tokens.toLocaleString() }));
+            if (ctxLen) metaParts.push(I18n.t('models.context_abbr', { n: ctxLen.toLocaleString(U.uiLocale()) }));
+            if (m.max_tokens) metaParts.push(I18n.t('models.max_tokens_label', { n: m.max_tokens.toLocaleString(U.uiLocale()) }));
             if (m.pricing) {
               var p = m.pricing;
               if (p.prompt !== undefined) metaParts.push(I18n.t('models.pricing_in', { price: p.prompt }));
@@ -785,9 +785,9 @@
       summaryParts.push(archTag);
     }
     if (g.quantization) summaryParts.push('<span class="meta-tag">' + U.escapeHtml(g.quantization) + '</span>');
-    if (m.context_length) summaryParts.push('<span class="meta-tag">ctx ' + m.context_length.toLocaleString() + '</span>');
+    if (m.context_length) summaryParts.push('<span class="meta-tag">ctx ' + m.context_length.toLocaleString(U.uiLocale()) + '</span>');
     if (m.block_count) summaryParts.push('<span class="meta-tag">' + I18n.t('models.meta_layers', { count: m.block_count }) + '</span>');
-    if (m.vocab_size) summaryParts.push('<span class="meta-tag">' + I18n.t('models.meta_vocab', { count: m.vocab_size.toLocaleString() }) + '</span>');
+    if (m.vocab_size) summaryParts.push('<span class="meta-tag">' + I18n.t('models.meta_vocab', { count: m.vocab_size.toLocaleString(U.uiLocale()) }) + '</span>');
     if (summaryParts.length > 0) html += '<div class="meta-summary">' + summaryParts.join('') + '</div>';
 
     // Basic params: shown by default. Cover what a non-technical user would
@@ -804,7 +804,7 @@
     html += '<table class="meta-table"><thead><tr><th colspan="2">' + U.escapeHtml(I18n.t('models.meta_model_params')) + '</th></tr></thead><tbody>';
     basicFields.forEach(function(f) {
       if (f[1] != null) {
-        var val = typeof f[1] === 'number' ? f[1].toLocaleString() : U.escapeHtml(String(f[1]));
+        var val = typeof f[1] === 'number' ? f[1].toLocaleString(U.uiLocale()) : U.escapeHtml(String(f[1]));
         html += '<tr><td class="meta-key">' + f[0] + '</td><td class="meta-val">' + val + '</td></tr>';
       }
     });
@@ -830,7 +830,7 @@
       html += '<table class="meta-table"><tbody>';
       advancedFields.forEach(function(f) {
         if (f[1] != null) {
-          var val = typeof f[1] === 'number' ? f[1].toLocaleString() : U.escapeHtml(String(f[1]));
+          var val = typeof f[1] === 'number' ? f[1].toLocaleString(U.uiLocale()) : U.escapeHtml(String(f[1]));
           html += '<tr><td class="meta-key">' + U.escapeHtml(f[0]) + '</td><td class="meta-val">' + val + '</td></tr>';
         }
       });

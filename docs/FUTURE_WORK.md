@@ -11060,6 +11060,11 @@ grep `^| N |`).
   (`network.relay_forwarding`, #586). The chat's last reply gains "Write this reply again" (a failed one too: its
   question is asked again, pictures included); the message list is `aria-busy` while a reply streams, so a screen
   reader reads it once finished; the reply actions have names and show on keyboard focus. Copy already existed.
+  Numbers and dates follow the dashboard's language, not the browser's: `utils.uiLocale()` (Arabic with Latin digits,
+  as the figures the dashboard builds itself) and `formatDecimal` behind every size, rate and count formatter, 18
+  bare `toLocale*String()` calls given it; guard `the_dashboard_formats_numbers_and_dates_in_its_own_language`.
+  Italian now reads "5,5 GB" and "32.768". Prior art: MDN `Intl.NumberFormat` takes the locale as an argument;
+  i18next's formatter and Grafana format with the interface's language.
 - #583 — `P2` — **The dashboard chat had no thinking choice, no sign of how full a conversation was, and a fixed
   2048-token reply — CLOSED: fixed.** Field reports 2026-12-11: a reasoning model could spend the whole reply thinking
   and answer nothing; past 50 messages the oldest silently stopped being sent. The chat now offers Thinking (Model's

@@ -223,7 +223,7 @@
         // Time
         var timeEl = div.querySelector('.session-time');
         if (s.created) {
-          timeEl.textContent = new Date(s.created).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+          timeEl.textContent = new Date(s.created).toLocaleTimeString(U.uiLocale(), { hour: 'numeric', minute: '2-digit' });
         }
 
         // Model badge
@@ -482,7 +482,7 @@
         if (el && msg.role === 'assistant' && msg.duration) {
           var timerEl = document.createElement('div');
           timerEl.className = 'msg-timer';
-          timerEl.textContent = I18n.t('chat.response_time', { seconds: msg.duration });
+          timerEl.textContent = I18n.t('chat.response_time', { seconds: U.formatDecimal(parseFloat(msg.duration), 2) });
           var target = el.querySelector('.msg-bubble') || el;
           target.appendChild(timerEl);
         }
@@ -907,7 +907,7 @@
       var elapsed = ((performance.now() - startTime) / 1000).toFixed(2);
       var timerEl = document.createElement('div');
       timerEl.className = 'msg-timer';
-      timerEl.textContent = I18n.t('chat.response_time', { seconds: elapsed });
+      timerEl.textContent = I18n.t('chat.response_time', { seconds: U.formatDecimal(parseFloat(elapsed), 2) });
       // Mark a cancelled reply, so a short answer that was cut off is not
       // mistaken later for one the model chose to end.
       if (stoppedByUser) timerEl.textContent += ' \u00b7 ' + I18n.t('chat.stopped');
@@ -920,7 +920,7 @@
         ? (streamUsage.completion_tokens || streamUsage.output_tokens || 0)
         : 0;
       if (outTokens > 0 && parseFloat(elapsed) > 0) {
-        var tps = (outTokens / parseFloat(elapsed)).toFixed(1);
+        var tps = U.formatDecimal(outTokens / parseFloat(elapsed), 1);
         timerEl.textContent += ' · ' + tps + ' ' + I18n.t('compare.tok_per_sec');
       }
       // Who answered. "Why was that slow" is the first thing anyone asks, and

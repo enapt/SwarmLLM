@@ -832,12 +832,12 @@
     stats.className = 'browse-result-stats';
     if (repo.downloads) {
       var s = document.createElement('span');
-      s.textContent = repo.downloads.toLocaleString() + ' ' + I18n.t('browse.downloads_short');
+      s.textContent = repo.downloads.toLocaleString(U.uiLocale()) + ' ' + I18n.t('browse.downloads_short');
       stats.appendChild(s);
     }
     if (repo.likes) {
       var s2 = document.createElement('span');
-      s2.textContent = '♥ ' + repo.likes.toLocaleString();
+      s2.textContent = '♥ ' + repo.likes.toLocaleString(U.uiLocale());
       stats.appendChild(s2);
     }
     if (repo.network_replicas) {
@@ -995,7 +995,7 @@
 
   function _fmtMs(v) {
     if (v === null || v === undefined) return '—';
-    return v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms';
+    return v >= 1000 ? U.formatDecimal(v / 1000, 1) + 's' : Math.round(v) + 'ms';
   }
 
   function _routeBadge(route) {
@@ -1024,9 +1024,9 @@
     var lifeLine = '';
     if (life.segments && life.since) {
       lifeLine = I18n.t('perf.served_lifetime', {
-        date: new Date(life.since).toLocaleDateString(),
-        tokens: (life.tokens || 0).toLocaleString(),
-        requests: (life.requests || 0).toLocaleString(),
+        date: new Date(life.since).toLocaleDateString(U.uiLocale()),
+        tokens: (life.tokens || 0).toLocaleString(U.uiLocale()),
+        requests: (life.requests || 0).toLocaleString(U.uiLocale()),
       });
     }
     html += '<h3 class="text-sm mb-1">' + I18n.t('perf.served_title') + '</h3>';
@@ -1051,12 +1051,12 @@
       // explanation belongs, so the number itself can stay comparable with
       // every other tokens-per-second figure they will see.
       var cards = [
-        ['green', '&#9650;', (served.tokens || 0).toLocaleString(), I18n.t('perf.served_tokens_label')],
+        ['green', '&#9650;', (served.tokens || 0).toLocaleString(U.uiLocale()), I18n.t('perf.served_tokens_label')],
       ];
       if (served.tokens_per_sec) {
-        cards.push(['purple', '&#9889;', served.tokens_per_sec.toFixed(1), I18n.t('compare.tok_per_sec')]);
+        cards.push(['purple', '&#9889;', U.formatDecimal(served.tokens_per_sec, 1), I18n.t('compare.tok_per_sec')]);
       }
-      cards.push(['orange', '&#9203;', ((served.compute_secs || 0) / 60).toFixed(1), I18n.t('perf.served_minutes_label')]);
+      cards.push(['orange', '&#9203;', U.formatDecimal((served.compute_secs || 0) / 60, 1), I18n.t('perf.served_minutes_label')]);
       html += '<div class="stat-strip mb-2">' + cards.map(function (c) {
         return '<div class="stat-card">'
           + '<div class="stat-icon ' + c[0] + '">' + c[1] + '</div>'
@@ -1069,7 +1069,7 @@
       html += '<div class="text-muted text-sm mb-3">' + I18n.t('perf.served_detail', {
         segments: served.segments,
         layers: served.layers,
-        per_layer: served.ms_per_layer ? served.ms_per_layer.toFixed(1) : '—',
+        per_layer: served.ms_per_layer ? U.formatDecimal(served.ms_per_layer, 1) : '—',
       }) + '</div>';
     }
     if (lifeLine) {
@@ -1095,7 +1095,7 @@
         // table was the only surface printing 16 and it read as a machine dump.
         html += '<tr><td><code>' + U.escapeHtml((p.node_id || '').slice(0, 8)) + '</code></td>'
           + '<td>' + (p.rtt_ms != null ? _fmtMs(p.rtt_ms) : '—') + '</td>'
-          + '<td>' + (p.ms_per_layer != null ? p.ms_per_layer.toFixed(1) : '—') + '</td>'
+          + '<td>' + (p.ms_per_layer != null ? U.formatDecimal(p.ms_per_layer, 1) : '—') + '</td>'
           + '<td>' + (p.ewma_ms != null ? _fmtMs(p.ewma_ms) : '—') + '</td>'
           + '<td>' + (p.samples || 0) + '</td>'
           + '<td>' + U.escapeHtml(p.region || '—') + '</td></tr>';
@@ -1113,7 +1113,7 @@
     }
     html += '<table class="table table-sm"><tbody>';
     recent.forEach(function (t) {
-      var rate = t.tok_per_sec ? t.tok_per_sec.toFixed(1) + ' ' + I18n.t('compare.tok_per_sec') : '';
+      var rate = t.tok_per_sec ? U.formatDecimal(t.tok_per_sec, 1) + ' ' + I18n.t('compare.tok_per_sec') : '';
       html += '<tr><td>' + _routeBadge(t.route) + '</td>'
         + '<td><span class="text-sm">' + U.escapeHtml(U.formatModelDisplayName(t.model || '')) + '</span></td>'
         + '<td class="text-sm">' + _fmtMs(t.total_ms) + '</td>'

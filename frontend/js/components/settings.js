@@ -49,7 +49,7 @@
         // 0 is AUTOMATIC — the cap follows the contribution level (10 / 50 /
         // none) — and was labelled "Unlimited", which it is only at Maximum (#242).
         case 'mbps': return v === 0 ? I18n.t('settings.slider_bandwidth_auto') : v + ' Mbps';
-        case 'gb': return (v / 1000).toFixed(v < 10000 ? 1 : 0) + ' GB';
+        case 'gb': return U.formatDecimal(v / 1000, v < 10000 ? 1 : 0) + ' GB';
         case 'sec-off': return v === 0 ? I18n.t('settings.slider_off') : v + ' s';
         default: return String(v);
       }
@@ -914,7 +914,7 @@
       if (freeEl) freeEl.style.width = pct(freeSlice);
 
       var fmtGb = function(mb) {
-        if (mb >= 1000) return (mb / 1000).toFixed(1) + ' GB';
+        if (mb >= 1000) return U.formatDecimal(mb / 1000, 1) + ' GB';
         return mb + ' MB';
       };
       var setText = function(id, mb) {

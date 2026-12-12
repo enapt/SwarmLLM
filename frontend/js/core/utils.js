@@ -51,7 +51,7 @@
 
   function formatMB(mb) {
     if (!mb || mb === 0) return '\u2014';
-    if (mb >= 1024) return (mb / 1024).toFixed(1) + ' GB';
+    if (mb >= 1024) return formatDecimal(mb / 1024, 1) + ' GB';
     return mb + ' MB';
   }
 
@@ -62,33 +62,62 @@
   function formatSize(mb) {
     if (mb < 1) return '< 1 MB';
     if (mb < 1024) return Math.round(mb) + ' MB';
-    if (mb < 1024 * 1024) return (mb / 1024).toFixed(1) + ' GB';
-    return (mb / (1024 * 1024)).toFixed(2) + ' TB';
+    if (mb < 1024 * 1024) return formatDecimal(mb / 1024, 1) + ' GB';
+    return formatDecimal(mb / (1024 * 1024), 2) + ' TB';
+  }
+
+  // The locale the dashboard writes numbers and dates in: its own language,
+  // never the browser's — a dashboard set to Italian in an English browser
+  // showed `8,192` and `1.5` beside Italian text (field report 2026-12-11).
+  // Arabic keeps Latin digits, as the figures the dashboard builds itself do,
+  // so one line never mixes two digit systems. Every `toLocale*String` call
+  // passes it (guard: `the_dashboard_formats_numbers_and_dates_in_its_own_language`).
+  function uiLocale() {
+    var lang = (window.I18n && I18n.getLang && I18n.getLang()) || undefined;
+    return lang === 'ar' ? 'ar-u-nu-latn' : lang;
+  }
+
+  // One formatter per (locale, decimals): building an Intl.NumberFormat costs
+  // far more than using one, and the dashboard formats on every tick.
+  var _numberFormats = {};
+  function _numberFormat(maxDigits, minDigits) {
+    var key = uiLocale() + '|' + maxDigits + '|' + minDigits;
+    if (!_numberFormats[key]) {
+      _numberFormats[key] = new Intl.NumberFormat(uiLocale(), {
+        maximumFractionDigits: maxDigits,
+        minimumFractionDigits: minDigits,
+      });
+    }
+    return _numberFormats[key];
+  }
+
+  // A number with `digits` decimals (at least `minDigits`, default `digits`)
+  // in the dashboard's language: `1,5` in Italian where `toFixed` wrote `1.5`.
+  function formatDecimal(n, digits, minDigits) {
+    try {
+      return _numberFormat(digits, minDigits === undefined ? digits : minDigits).format(n);
+    } catch (_) {
+      return Number(n).toFixed(digits);
+    }
   }
 
   // A whole number in the dashboard's language — `8.192` in Italian, `8,192`
-  // in English — never the browser's: a dashboard set to one language in a
-  // browser set to another mixed the two (field report 2026-12-11).
+  // in English.
   function formatWholeNumber(n) {
-    var lang = (window.I18n && I18n.getLang && I18n.getLang()) || undefined;
-    try {
-      return new Intl.NumberFormat(lang).format(n);
-    } catch (_) {
-      return String(n);
-    }
+    return formatDecimal(n, 0);
   }
 
   function formatCompact(n) {
     if (!n || n === 0) return '0';
-    if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
-    if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+    if (n >= 1000000) return formatDecimal(n / 1000000, 1) + 'M';
+    if (n >= 1000) return formatDecimal(n / 1000, 1) + 'K';
     return String(n);
   }
 
   function formatBytes(bytes) {
     if (!bytes || bytes === 0) return '\u2014';
-    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(1) + ' GB';
-    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
+    if (bytes >= 1073741824) return formatDecimal(bytes / 1073741824, 1) + ' GB';
+    if (bytes >= 1048576) return formatDecimal(bytes / 1048576, 1) + ' MB';
     return Math.round(bytes / 1024) + ' KB';
   }
 
@@ -97,8 +126,8 @@
   // digit by digit.
   function formatCount(n) {
     if (n === null || n === undefined) return '';
-    if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
-    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+    if (n >= 1000000) return formatDecimal(n / 1000000, 1, 0) + 'M';
+    if (n >= 1000) return formatDecimal(n / 1000, 1, 0) + 'k';
     return String(n);
   }
 
@@ -110,7 +139,7 @@
     if (bytesPerSec === null || bytesPerSec === undefined) return '\u2014';
     var mbps = bytesPerSec * 8 / 1000000;
     if (mbps < 0.1) return Math.round(bytesPerSec * 8 / 1000) + ' kbps';
-    return mbps.toFixed(2) + ' Mbps';
+    return formatDecimal(mbps, 2) + ' Mbps';
   }
 
   // A download's percent, for an acquisition status or a download-queue entry:
@@ -149,7 +178,7 @@
   }
 
   function formatSpeed(bytesPerSec) {
-    if (bytesPerSec >= 1048576) return (bytesPerSec / 1048576).toFixed(1) + ' MB/s';
+    if (bytesPerSec >= 1048576) return formatDecimal(bytesPerSec / 1048576, 1) + ' MB/s';
     if (bytesPerSec >= 1024) return Math.round(bytesPerSec / 1024) + ' KB/s';
     return bytesPerSec + ' B/s';
   }
@@ -1541,6 +1570,8 @@
     errorHint: errorHint,
     contextLength: contextLength,
     formatWholeNumber: formatWholeNumber,
+    formatDecimal: formatDecimal,
+    uiLocale: uiLocale,
     capitalize: capitalize,
     apiAction: apiAction,
     submitCodeForm: submitCodeForm,

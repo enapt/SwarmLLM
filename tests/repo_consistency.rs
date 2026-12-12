@@ -17035,3 +17035,88 @@ fn the_argmax_guard_sees_every_form_and_skips_tests_and_comments() {
         candle_argmax_sites(fine)
     );
 }
+
+/// The calls that format in the BROWSER's locale: no locale argument, `[]` or
+/// `undefined`. The dashboard writes numbers and dates in its own language
+/// through `utils.uiLocale()` — a dashboard set to Italian in an English browser
+/// showed `8,192` beside Italian text (field report 2026-12-11).
+fn browser_locale_calls(text: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        for call in [
+            "toLocaleString(",
+            "toLocaleDateString(",
+            "toLocaleTimeString(",
+        ] {
+            let mut rest = code;
+            while let Some(at) = rest.find(call) {
+                let after = rest[at + call.len()..].trim_start();
+                if after.starts_with(')')
+                    || after.starts_with("[]")
+                    || after.starts_with("undefined")
+                {
+                    found.push((i + 1, code.to_string()));
+                }
+                rest = &rest[at + call.len()..];
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_dashboard_formats_numbers_and_dates_in_its_own_language() {
+    let root = repo_root();
+    let mut stack = vec![root.join("frontend/js")];
+    let mut offenders = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            if p.is_dir() {
+                stack.push(p);
+            } else if name.ends_with(".js") && !name.ends_with(".min.js") {
+                let text = std::fs::read_to_string(&p).expect("read js");
+                for (line, code) in browser_locale_calls(&text) {
+                    let rel = p.strip_prefix(&root).unwrap_or(&p).display();
+                    offenders.push(format!("{rel}:{line}: {code}"));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "formatted in the browser's locale, not the dashboard's — pass \
+         `U.uiLocale()` (or use `U.formatWholeNumber` / `U.formatDecimal`):\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
+#[test]
+fn the_locale_guard_sees_every_browser_locale_call() {
+    let planted = "a = n.toLocaleString();\n\
+                   b = d.toLocaleTimeString([], { hour: 'numeric' });\n\
+                   c = d.toLocaleDateString( undefined );\n\
+                   // e = n.toLocaleString();\n\
+                   f = n.toLocaleString(U.uiLocale());\n";
+    let lines: Vec<usize> = browser_locale_calls(planted)
+        .iter()
+        .map(|(l, _)| *l)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![1, 2, 3],
+        "every bare call, never a comment or a passed locale"
+    );
+}

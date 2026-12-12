@@ -174,7 +174,7 @@
     _formatDate: function(epochSeconds) {
       if (!epochSeconds) return '';
       var d = new Date(epochSeconds * 1000);
-      return d.toLocaleString();
+      return d.toLocaleString(U.uiLocale());
     },
 
     retrieve: async function(id) {

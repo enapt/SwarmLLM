@@ -494,8 +494,8 @@
           (capacity.online_nodes || 0) > 1 && (peers > 0 || privateMode);
         if (showRes) {
           var fmtGB = function(mb, dp) {
-            if (mb >= 1024 * 1024) return (mb / (1024 * 1024)).toFixed(2) + ' TB';
-            return (mb / 1024).toFixed(dp) + ' GB';
+            if (mb >= 1024 * 1024) return U.formatDecimal(mb / (1024 * 1024), 2) + ' TB';
+            return U.formatDecimal(mb / 1024, dp) + ' GB';
           };
           var resParts = [];
           var nodes = capacity.online_nodes || 0;

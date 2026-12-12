@@ -223,7 +223,7 @@
 
         row.querySelector('.lb-region').textContent = c.region || '\u2014';
         row.querySelector('.lb-speed').textContent =
-          c.est_tokens_per_sec_7b ? c.est_tokens_per_sec_7b.toFixed(1) : '\u2014';
+          c.est_tokens_per_sec_7b ? U.formatDecimal(c.est_tokens_per_sec_7b, 1) : '\u2014';
         row.querySelector('.lb-shards').textContent =
           (c.shards_hosted === undefined || c.shards_hosted === null) ? '\u2014' : c.shards_hosted;
 

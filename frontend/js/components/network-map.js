@@ -709,7 +709,7 @@
               if (mName.length > 22) mName = mName.substring(0, 22) + '...';
               var demandStr = '';
               if (info.demand && info.demand[mids[i]]) {
-                demandStr = ' <span style="color:var(--accent)">' + I18n.t('map.tooltip_demand_rate', { rate: info.demand[mids[i]].toFixed(1) }) + '</span>';
+                demandStr = ' <span style="color:var(--accent)">' + I18n.t('map.tooltip_demand_rate', { rate: U.formatDecimal(info.demand[mids[i]], 1) }) + '</span>';
               }
               html += '<div class="flex-between" style="gap:12px"><span class="text-muted">' + U.escapeHtml(mName) + '</span><span class="mono">' + U.escapeHtml(String(info.models[mids[i]])) + demandStr + '</span></div>';
             }

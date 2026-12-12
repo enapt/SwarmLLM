@@ -346,7 +346,7 @@
           statusEl.title = m.online
             ? I18n.t('pool.online')
             : I18n.t('pool.offline') +
-              (m.last_seen ? ' — ' + I18n.t('pool.last_seen') + ' ' + new Date(m.last_seen).toLocaleString() : '');
+              (m.last_seen ? ' — ' + I18n.t('pool.last_seen') + ' ' + new Date(m.last_seen).toLocaleString(U.uiLocale()) : '');
         }
 
         // Joined date
@@ -364,7 +364,7 @@
           var parts = [];
           if (!m.online) {
             parts.push(I18n.t('pool.offline') +
-              (m.last_seen ? ' — ' + I18n.t('pool.last_seen') + ' ' + new Date(m.last_seen).toLocaleDateString() : ''));
+              (m.last_seen ? ' — ' + I18n.t('pool.last_seen') + ' ' + new Date(m.last_seen).toLocaleDateString(U.uiLocale()) : ''));
           }
           if (m.stats) {
             if (m.stats.vram_mb > 0) parts.push(I18n.t('pool.stats_vram', { size: U.formatMB(m.stats.vram_mb) }));
