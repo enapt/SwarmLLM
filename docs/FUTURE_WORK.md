@@ -4062,7 +4062,14 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   (medians 16.8 and 13.8 against 15.6 and 15.7 tok/s). The helper shares the processor threads the 14B's processor
   layers use. Next: A/B inside one binary, `SWARMLLM_SIBLING_ON_HYBRID=0` against the default, both orders, prose and
   code, reading which rounds went to the helper. If it costs prose, the rule that keeps it only where it is faster
-  (`SiblingPace`, (f)-(i)) is what needs fixing.
+  (`SiblingPace`, (f)-(i)) is what needs fixing. **Measured 2026-12-12, one arm of four** (`~/swarmllm-gate/sib1212`;
+  the swapped prose arm and both code arms refused: with the live node stopped the desktop held 940-1000 MiB of the
+  card at a median 20% use): prose, order off/on/on/off, decode medians 14.28, 14.21, 11.6, 14.12 tok/s. The helper
+  drafted NO round in any reply (its pace never paid on prose); it read each sitting's conversation once — 1,820
+  positions in 17 chunks, 3.5-4.5 s on the processor, starting 2.1 s into the first reply, whose decode fell to
+  9.4 / 7.5 tok/s against 11.6 without it. The second "on" sitting's steady ~11.6 (reps 2-6, the helper idle) followed
+  a sitting at the box's thermal floor (84 C): not attributed, undetermined. Next: the code arms on an idle card; and
+  the read itself — it costs the reply it sits beside, and `SiblingPace` prices only rounds, never the read.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)
