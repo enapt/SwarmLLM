@@ -3394,7 +3394,9 @@ speed after the release.
   mirror, as before 2026-10-09, instead of the half cache — FUTURE_WORK #194; it
   also stops the node advertising `features::KV_HALF_ON_CARD`),
   `SWARMLLM_KV_WRITE=compose` (write into the half cache as a candle cast + copy,
-  two launches, instead of the one-launch `kernels/kv_append.cu`).
+  two launches, instead of the one-launch `kernels/kv_append.cu`),
+  `SWARMLLM_KV_WRITE_PAIR=apart` (K and V into their half caches by a launch
+  each, instead of `kv_write_pair_f16`'s one).
   Comparing two builds compares two builds.
 - **A switch reaches the WORKER only if the worker inherits it** — prove it from
   `/proc/<worker pid>/environ`, not from the command you typed (gotcha #616).

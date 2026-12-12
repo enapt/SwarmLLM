@@ -4386,10 +4386,15 @@ experts kept in RAM.
    uncounted (FFI) fewer, every one bit-identical to what it replaced (`docs/invariants/inference.md` § "The card's
    expert kernels read rows directly"). What is left a layer (`SWARMLLM_COUNT_KERNELS=1`, 14.1 counted):
    2 quantize, 2 add+norm, 2 `heads_first` (Q, then K), 2 `kv_write_f16` (K, then V), 4 products, the attention and
-   its combine; uncounted, the pick, the bank's place and the two expert products with their quantizes. Next levers,
-   on EVERY family's decode, up to −3 a layer: K's `heads_first` writing its heads straight into the f16 cache (−1),
-   V written in the same launch (−1), Q in it too (−1); attention reads K from the cache, so the roped K need not
-   exist apart. Prior art: llama.cpp 4b1a27f fuses `RMS_NORM, MUL, ROPE, VIEW, SET_ROWS` into one launch
+   its combine; uncounted, the pick, the bank's place and the two expert products with their quantizes. **K and V
+   written in ONE launch, 2026-12-12** (every family's card decode, −1 a layer): `KvPair::append` makes room in both
+   caches, then `kv_write::write_pair_into` → `kv_write_pair_f16` (vendored candle's new `Tensor::inplace_pair`, two
+   destinations in one op). `SWARMLLM_COUNT_KERNELS=1`, one binary, `SWARMLLM_KV_WRITE_PAIR=apart` the other arm,
+   whole on the card through `test-split`: Qwen2.5-Coder-7B 565 → 537 launches a decode token, Llama-3.2-3B
+   537 → 509, Gemma-2-2B 581 → 555 (`kv_write_f16` 2.00 → 0, `kv_write_pair_f16` 1.00 a layer), every reply's token
+   ids identical; card test `the_cards_pair_write_matches_two_writes` (red with K's and V's offsets swapped). Next
+   levers, up to −2 a layer more: K's `heads_first` writing its heads straight into the f16 cache (−1), Q in it too
+   (−1); attention reads K from the cache, so the roped K need not exist apart. Prior art: llama.cpp 4b1a27f fuses `RMS_NORM, MUL, ROPE, VIEW, SET_ROWS` into one launch
    (`ggml-cuda.cu:3225`, `ggml_cuda_should_fuse_rope_set_rows`); vLLM's `reshape_and_cache_flash` writes K and V in
    one kernel. Bit-identity holds as for the head norm fold (`__float2half` is candle's cast). **A peer's banks reach this node** (2026-12-11): its resident-model entry
    carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point

@@ -351,7 +351,106 @@ pub trait InplaceOp3 {
     }
 }
 
+/// An in-place op writing TWO tensors, each from its own source, in one call
+/// (SwarmLLM patch, 2026-12-12): a decode step appends to a layer's K cache and
+/// its V cache, and a card bound by how many launches a step makes writes both
+/// in one. Prior art: vLLM's `reshape_and_cache_flash` (csrc/cache_kernels.cu)
+/// writes a step's key and value into their two caches in one kernel.
+///
+/// [`Tensor::inplace_pair`] refuses a destination that shares a storage with
+/// any other of the four: a second lock on one storage would deadlock. The
+/// two sources may share one (K and V cut from one projection); it is read
+/// under one lock.
+pub trait InplacePair {
+    fn name(&self) -> &'static str;
+
+    /// The forward pass on a cpu device: `d1` from `s1`, `d2` from `s2`.
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_fwd(
+        &self,
+        d1: &mut CpuStorage,
+        l1: &Layout,
+        s1: &CpuStorage,
+        sl1: &Layout,
+        d2: &mut CpuStorage,
+        l2: &Layout,
+        s2: &CpuStorage,
+        sl2: &Layout,
+    ) -> Result<()>;
+
+    /// The forward pass on a gpu device: `d1` from `s1`, `d2` from `s2`.
+    #[allow(clippy::too_many_arguments)]
+    fn cuda_fwd(
+        &self,
+        _: &mut CudaStorage,
+        _: &Layout,
+        _: &CudaStorage,
+        _: &Layout,
+        _: &mut CudaStorage,
+        _: &Layout,
+        _: &CudaStorage,
+        _: &Layout,
+    ) -> Result<()> {
+        Err(crate::Error::Cuda(
+            format!("no cuda implementation for {}", self.name()).into(),
+        ))
+    }
+}
+
 impl Tensor {
+    /// Applies a custom op writing `self` from `src` and `dst2` from `src2`
+    /// in place, in one call ([`InplacePair`]). Neither destination may share
+    /// a storage with any other of the four tensors (the sources may share
+    /// one), and all four must be on one device.
+    pub fn inplace_pair<C: InplacePair>(
+        &self,
+        src: &Self,
+        dst2: &Self,
+        src2: &Self,
+        c: &C,
+    ) -> Result<()> {
+        let shared = |d: &Self, others: [&Self; 3]| others.iter().any(|o| d.same_storage(o));
+        if shared(self, [src, dst2, src2]) || shared(dst2, [self, src, src2]) {
+            crate::bail!("{}: a destination shares a storage with another of its tensors", c.name());
+        }
+        let mut d1 = self.storage_mut();
+        let mut d2 = dst2.storage_mut();
+        let s1 = src.storage();
+        let s2_own = (!src.same_storage(src2)).then(|| src2.storage());
+        let s2: &crate::storage::Storage = match &s2_own {
+            Some(guard) => guard,
+            None => &s1,
+        };
+        d1.same_device(&s1, c.name())?;
+        d1.same_device(&d2, c.name())?;
+        d1.same_device(s2, c.name())?;
+        use crate::storage::Storage;
+        match (&mut *d1, &*s1, &mut *d2, s2) {
+            (Storage::Cpu(a), Storage::Cpu(b), Storage::Cpu(e), Storage::Cpu(f)) => c.cpu_fwd(
+                a,
+                self.layout(),
+                b,
+                src.layout(),
+                e,
+                dst2.layout(),
+                f,
+                src2.layout(),
+            ),
+            (Storage::Cuda(a), Storage::Cuda(b), Storage::Cuda(e), Storage::Cuda(f)) => c
+                .cuda_fwd(
+                    a,
+                    self.layout(),
+                    b,
+                    src.layout(),
+                    e,
+                    dst2.layout(),
+                    f,
+                    src2.layout(),
+                ),
+            _ => crate::bail!("{}: no implementation on this device", c.name()),
+        }
+    }
+
     /// Applies a unary custom op in place.
     pub fn inplace_op1<C: InplaceOp1>(&self, c: &C) -> Result<()> {
         self.storage_mut().inplace_op1(self.layout(), c)

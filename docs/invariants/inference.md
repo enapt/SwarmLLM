@@ -6507,7 +6507,14 @@ MLA, Qwen 3.5's attention layers), which builds a fresh cache the way the layer 
 a wire snapshot is f32 and is converted once, O(history)). The f32 K/V a step produces is written
 into the half cache in ONE launch (`split::kv_write::write_into` → `kernels/kv_append.cu`), the
 launch count `slice_set` had for the f32 cache; candle's cast + copy would have been one more per
-tensor per layer per token. A half cache reaching the matmul path (forced-standard attention, a
+tensor per layer per token. **K and V go in ONE launch together** (2026-12-12): `KvPair::append`
+makes room in both caches (`SeqCache::make_room`), writes both (`kv_write::write_pair_into` →
+`kv_write_pair_f16`, one grid over K's elements then V's, each its own layout, so a 192-wide K
+beside a 128-wide V is one launch too), then counts both held (`SeqCache::taken`) — a layer's two
+writes one, each element the bits `write_into` gives it. It needs vendored candle's
+`Tensor::inplace_pair` (two destinations in one op; a destination sharing a storage is refused,
+two sources sharing one are read under one lock — a merged projection cuts K and V from one
+tensor). Prior art: vLLM's `reshape_and_cache_flash` writes a step's key and value in one kernel. A half cache reaching the matmul path (forced-standard attention, a
 decode step with a mask) is widened per call — correct, O(history), and never on a default path.
 
 **The rule takes the attention kind as a required argument** (`layers::KvAttention::{Standard,
@@ -6575,7 +6582,7 @@ charges another width than the cache holds is #104/#447 again. The half cache on
 kernel takes every one-position call, or each token widens the history. The flash call reads the
 cache in place: a `.contiguous()` there is the O(history)-per-chunk copy the mirror existed to
 remove. A/B: `SWARMLLM_KV_F16=0` (old layout; the node also stops advertising bit 19),
-`SWARMLLM_KV_WRITE=compose`.
+`SWARMLLM_KV_WRITE=compose`, `SWARMLLM_KV_WRITE_PAIR=apart` (K and V a launch each).
 
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** `KvAttention` is a REQUIRED argument of `layers::kv_storage`: MLA is f32 everywhere, and two estimates priced it as the half cache when the rule was asked without it. F16 alone applies on a card where both kernels read it in place - flash (a transposed BHSD view, no copy) and the decode kernel (`decode_attn::card_kernel_covers`); elsewhere the old layout.
 

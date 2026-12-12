@@ -213,7 +213,33 @@ impl SeqCache {
         self.all_data.as_ref().is_some_and(|t| t.device().is_cuda())
     }
 
+    /// One tensor's append, as [`KvPair::append`] makes it for two — the
+    /// tests' way to fill one cache.
+    #[cfg(test)]
     pub(crate) fn append(&mut self, src: &Tensor) -> candle_core::Result<()> {
+        let at = self.make_room(src)?;
+        let src = src.contiguous()?;
+        super::kv_write::write_into(self.buffer()?, &src, self.dim, at)?;
+        self.taken(src.dim(self.dim)?);
+        Ok(())
+    }
+
+    /// The buffer [`Self::make_room`] made.
+    fn buffer(&self) -> candle_core::Result<&Tensor> {
+        self.all_data
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("a cache written before it had room".into()))
+    }
+
+    /// Positions `src` brings, now written at the cache's end.
+    fn taken(&mut self, seq_len: usize) {
+        self.current_seq_len += seq_len;
+    }
+
+    /// Room for `src`'s positions at the end of the buffer — allocated, slid
+    /// or grown as an append needs — and where in the buffer they go. Nothing
+    /// is counted held until [`Self::taken`].
+    fn make_room(&mut self, src: &Tensor) -> candle_core::Result<usize> {
         let seq_len = src.dim(self.dim)?;
         let dtype = self.dtype().unwrap_or(src.dtype());
         // The buffer lives as long as the conversation: on a card it comes
@@ -256,20 +282,7 @@ impl SeqCache {
             self.max_seq_len += step;
             KV_GROWTH_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        // `slice_set` refuses a non-contiguous source, and a cache is in no
-        // position to decline one: the alternative to copying is failing every
-        // request on that model. Free when the tensor is already contiguous,
-        // which is the normal case. Partial RoPE handed a view here on every
-        // Phi-4-mini request ever made — `layers::rope_over_heads` is where
-        // that is prevented now, and this is why a new producer of K or V
-        // cannot bring the whole class back.
-        //
-        // Converting as it writes when the buffer keeps another dtype — the
-        // half cache, fed f32 — in one launch on a card (`kv_write`).
-        let src = src.contiguous()?;
-        super::kv_write::write_into(ad, &src, self.dim, self.current_seq_len - self.start)?;
-        self.current_seq_len += seq_len;
-        Ok(())
+        Ok(self.current_seq_len - self.start)
     }
 
     /// Positions an append of `seq_len` at `index_pos` allocates — what
@@ -532,8 +545,29 @@ impl KvPair {
         k: &Tensor,
         v: &Tensor,
     ) -> candle_core::Result<(Tensor, Tensor)> {
-        self.k.append(k)?;
-        self.v.append(v)?;
+        // Room for both first, then K and V in ONE write — one launch on a
+        // card where both keep halves (`kv_write::write_pair_into`), a decode
+        // step's two appends a layer made one. Neither is counted held until
+        // both are written.
+        let k_at = self.k.make_room(k)?;
+        let v_at = self.v.make_room(v)?;
+        // A write refuses a non-contiguous source, and a cache is in no
+        // position to decline one: the alternative to copying is failing every
+        // request on that model. Free when the tensor is already contiguous,
+        // which is the normal case. Partial RoPE handed a view here on every
+        // Phi-4-mini request ever made — `layers::rope_over_heads` is where
+        // that is prevented now, and this is why a new producer of K or V
+        // cannot bring the whole class back.
+        //
+        // Converting as it writes when a buffer keeps another dtype — the
+        // half cache, fed f32 (`kv_write`).
+        let (k_src, v_src) = (k.contiguous()?, v.contiguous()?);
+        super::kv_write::write_pair_into(
+            (self.k.buffer()?, &k_src, self.k.dim, k_at),
+            (self.v.buffer()?, &v_src, self.v.dim, v_at),
+        )?;
+        self.k.taken(k_src.dim(self.k.dim)?);
+        self.v.taken(v_src.dim(self.v.dim)?);
         let out_k = match self.k.current_data()? {
             Some(t) => t,
             None => {

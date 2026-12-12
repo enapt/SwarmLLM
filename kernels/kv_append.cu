@@ -46,3 +46,47 @@ extern "C" __global__ void kv_write_f16(
         dst[r * dst_row_stride + dst_offset + c] = __float2half(src[i]);
     }
 }
+
+// K AND V IN ONE LAUNCH (2026-12-12)
+// ----------------------------------
+// A decode step appends one position to a layer's K cache and to its V cache:
+// two `kv_write_f16` launches a layer per token. This writes both: the grid
+// walks K's elements and then V's, each half with its own layout, so K and V
+// may differ in width (MLA's 192-wide keys beside 128-wide values). Each
+// element is `__float2half` of the same f32, landing where `kv_write_f16`
+// would put it — the same bits, one launch fewer a layer.
+//
+// Prior art: vLLM's `reshape_and_cache_flash` (csrc/cache_kernels.cu) writes
+// a step's key and value into their two caches in one kernel; llama.cpp writes
+// them with two SET_ROWS (fusing K's with its RoPE instead).
+
+extern "C" __global__ void kv_write_pair_f16(
+    const float *__restrict__ k_src,
+    __half *__restrict__ k_dst,
+    const size_t k_rows,
+    const size_t k_cols,
+    const size_t k_row_stride,
+    const size_t k_offset,
+    const float *__restrict__ v_src,
+    __half *__restrict__ v_dst,
+    const size_t v_rows,
+    const size_t v_cols,
+    const size_t v_row_stride,
+    const size_t v_offset
+) {
+    const size_t k_total = k_rows * k_cols;
+    const size_t total = k_total + v_rows * v_cols;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)blockDim.x * gridDim.x) {
+        if (i < k_total) {
+            const size_t r = i / k_cols;
+            const size_t c = i - r * k_cols;
+            k_dst[r * k_row_stride + k_offset + c] = __float2half(k_src[i]);
+        } else {
+            const size_t j = i - k_total;
+            const size_t r = j / v_cols;
+            const size_t c = j - r * v_cols;
+            v_dst[r * v_row_stride + v_offset + c] = __float2half(v_src[j]);
+        }
+    }
+}
