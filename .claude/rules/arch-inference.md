@@ -51,16 +51,15 @@ Default `cargo check` compiles no `cfg`-gated path: after changing a signature g
 
 → `docs/invariants/inference.md` § "Cross-feature compile checks"
 
-## A decode token is bound by GPU submission COUNT, not bandwidth (2026-09-22)
+## Decode was bound by launches; a captured dense step is bound by the weight read (09-22, 12-13)
 
-Judge a change by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark), not the clock.
+Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark): the clock cannot resolve one; a captured dense step is ~99% weight read (DIAGNOSTICS 3e).
 
 - A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place. A/B `SWARMLLM_NORM_Q8`, `…_SILU_Q8`, `…_ADD_INTO=apart`.
-- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined into one weight at load (`layers::merge_projections_sharing_an_input`; A/B `SWARMLLM_MERGE_PROJECTIONS=0`; on a processor `SWARMLLM_MERGE_FFN_ON_PROCESSOR=0` keeps gate|up apart) — on a card its shares are VIEWS read via `fast_math::RowView`: `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
-- ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`).
-- A card test takes `cuda_graph::card_to_itself()` first.
+- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`; A/B `SWARMLLM_MERGE_PROJECTIONS=0`, processor `…_MERGE_FFN_ON_PROCESSOR=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
+- ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`). A card test takes `cuda_graph::card_to_itself()` first.
 
-→ `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT, not bandwidth", § "Q|K|V and gate|up are ONE weight"
+→ `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT", § "Q|K|V and gate|up are ONE weight"
 
 ## A card between a split's forwards keeps its clocks (2026-11-20, #487)
 

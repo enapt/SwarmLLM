@@ -118,7 +118,8 @@ mmproj). Never edit a count without the run behind it (`completeness.md`).
 - **A far split is fast when a drafter's tree FLOWS from the far end** (#411: a 14B across two continents writes
   faster than either card alone); a chain that starts and finishes here keeps the 300 ms line (`dsd_tree::FlowDraws`)
   → `docs/plans/faster_than_local.md` § 9, `arch-scheduling.md`.
-- **Local GPU decode is bound by SUBMISSION COUNT** (one CUDA stream per device, CUDA graphs) → `arch-inference.md`.
+- **Local GPU decode: a captured dense step is bound by the WEIGHT READ** (12-13; launches were the bound before CUDA
+  graphs) — the lever past it is tokens per weight read → `arch-inference.md`.
 
 ## Releases, gates and this machine
 

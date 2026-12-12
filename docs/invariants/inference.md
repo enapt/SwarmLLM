@@ -2188,6 +2188,14 @@ same exclusion, keyed on the same neighbours llama.cpp keys it on.
 
 ## A decode token is bound by GPU submission COUNT, not bandwidth (2026-09-22)
 
+**Superseded for a captured dense model (2026-12-13).** What follows was measured before decode steps were captured
+as CUDA graphs, when 17.6 of 23 ms a token was the driver API. Captured, a one-row step of Qwen2.5-Coder-7B Q4_K_M
+is 13.6 ms of kernels in a 13.7 ms span — the card busy 99% of it, 12.65 ms the matvecs reading 4.36 GiB at ~82% of
+the card's bandwidth; llama.cpp's step on the same file is 14.5 ms (`docs/DIAGNOSTICS.md` 3e, second reading). 98
+fewer launches a token moved no clock the same night (§ "A product's input is written as Q8_1 by the kernel that
+makes it"). The count stays the instrument for judging ONE fusion (the clock cannot resolve one launch); it is no
+longer the bound, and the lever past this one is more tokens per weight read.
+
 Measured on the live release node — v0.3.197-alpha, Ryzen 7 5800H, RTX 3070
 Laptop 8 GB, WSL2 — with nsys and the worker's own forward-pass timer.
 
