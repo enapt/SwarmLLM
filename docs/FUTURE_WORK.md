@@ -4049,12 +4049,13 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   costs about one step. On a mixture-of-experts target with experts on the processor, (h)'s pace rule must be what
   refuses it; test that case. A 1B draft reads ~1% of a 70B's bytes a guess, from the same memory. It needs a far holder on the new build to measure, so after a
   release.
-  **Open, small (pre-release review, 2026-12-12)**: beside a BANKED mixture-of-experts worker (every layer on the
-  card, experts in pinned memory, #366 (5)) the worker seats a sibling on the card (`sibling_seat` → `WithItsTarget`),
-  but the daemon's `sibling_sits_on_the_processor` reads the placement as short of the card (`CardSplit::card_share`
-  prices a bank as the layers its slots hold), so the fit check prices the sibling's cache with the processor's
-  layout. The room (the worker's own report) and the charge (folded per device from the worker's report) are right;
-  only `sibling_bytes`' cache figure can differ, both f16. Fix: ask `keeps_expert_banks` there, with a test.
+  **Fixed 2026-12-12 (pre-release review's residual)**: beside a mixture-of-experts worker keeping its experts in the
+  machine's memory — banked (#366 (5)) or not (`--cpu-moe-layers`), every layer's device the card — the worker seats a
+  sibling on the card (`sibling_seat` → `WithItsTarget`), but the daemon's `sibling_sits_on_the_processor` read the
+  placement as short of the card (`CardSplit::card_share`) and priced the sibling's cache with the processor's layout.
+  It now asks what the worker asks, whole layers on the processor (`CardSplit::runs_layers_on_the_processor`); the
+  room and the charge were already the worker's own report. The review named only the banked case; the unbanked one
+  read the same way.
   **Open, to measure (v0.3.340's release check, 2026-12-12)**: the check's card+processor arm (Qwen2.5 14B whole,
   layers on both) attached `qwen2.5-0.5b-instruct-q8-0` beside it on the processor in every v0.3.340 run, and its
   decode read 0.95x of v0.3.339's (0.97 / 0.94 by pair order); a six-reply re-run with the order swapped was mixed

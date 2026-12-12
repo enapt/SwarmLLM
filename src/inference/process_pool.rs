@@ -5296,6 +5296,15 @@ impl CardSplit {
         matches!(self, Self::ExpertsInRam { bank: Some(_), .. })
     }
 
+    /// Whole layers on the processor — what seats a sibling drafter there
+    /// beside its target (`SplitModel::sibling_seat`: a layer whose device is
+    /// the processor). Experts kept in the machine's memory, banked or not,
+    /// leave every layer's device the card, and the worker seats its sibling
+    /// on the card (#541 residual, the pre-release review of 2026-12-12).
+    fn runs_layers_on_the_processor(self) -> bool {
+        matches!(self, Self::Layers { on_card, total } if on_card < total)
+    }
+
     /// Layers wholly or partly on the processor, so ever short of the card.
     fn is_short_of_the_card(self) -> bool {
         let (on_card, total) = self.card_share();
@@ -8229,15 +8238,21 @@ impl ModelProcessPool {
     }
 
     /// Does a sibling beside `target`'s live worker sit on the processor — a
-    /// card worker whose model is split between the card and the processor
-    /// (#541 (i), `SplitModel::sibling_seat`)? What prices the sibling's cache
-    /// ([`Self::sibling_bytes`]).
+    /// card worker with whole layers on the processor (#541 (i),
+    /// `SplitModel::sibling_seat`, asked the same way:
+    /// `CardSplit::runs_layers_on_the_processor`)? What prices the sibling's
+    /// cache ([`Self::sibling_bytes`]). Not "short of the card": a card worker
+    /// keeping experts in the machine's memory reads short, and seats its
+    /// sibling on the card.
     pub(crate) fn sibling_sits_on_the_processor(&self, target: &ModelId) -> bool {
         self.workers
             .get(target)
             .filter(|h| !h.dead.load(Ordering::Acquire))
             .is_some_and(|h| {
-                !h.charged_against_ram && h.placed_on_cpu_because.is_none() && h.short_of_the_card()
+                !h.charged_against_ram
+                    && h.placed_on_cpu_because.is_none()
+                    && h.card_split
+                        .is_some_and(CardSplit::runs_layers_on_the_processor)
             })
     }
 
@@ -25182,6 +25197,36 @@ mod tests {
             !p.sibling_sits_on_the_processor(&target),
             "whole on the card"
         );
+        // Experts kept in the machine's memory, banked or not: every layer's
+        // device is the card, where the worker seats its sibling — priced with
+        // the card's cache layout, not the processor's. Red asking "short of
+        // the card" (the pre-release review, 2026-12-12).
+        for bank in [
+            None,
+            Some(ExpertBankPlan {
+                slots: 16,
+                experts: 128,
+            }),
+        ] {
+            let banked = fake_worker_handle_split(
+                false,
+                None,
+                false,
+                std::time::Instant::now(),
+                Some(CardSplit::ExpertsInRam {
+                    in_ram: 48,
+                    total: 48,
+                    bank,
+                }),
+            )
+            .await;
+            assert!(banked.short_of_the_card(), "it reads short of the card");
+            p.workers.insert(target.clone(), banked);
+            assert!(
+                !p.sibling_sits_on_the_processor(&target),
+                "experts in RAM, bank {bank:?}: the sibling sits on the card"
+            );
+        }
     }
 
     /// A card's whole model reports the room a sibling drafter would have
