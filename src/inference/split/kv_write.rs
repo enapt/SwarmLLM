@@ -90,6 +90,16 @@ fn converting_write_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("SWARMLLM_KV_WRITE").as_deref() != Ok("compose"))
 }
 
+/// Whether the card writes K and V into a half cache in ONE launch — each
+/// earlier step's switch still on (`SWARMLLM_KV_WRITE=compose` and
+/// `SWARMLLM_KV_WRITE_PAIR=apart` bring their own composition back, so a write
+/// that makes K and V in the cache, `heads_first::write_into_the_cache`, steps
+/// aside for them and each A/B keeps measuring what it names).
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn pair_written_in_one_launch() -> bool {
+    converting_write_enabled() && pair_write_enabled()
+}
+
 /// PTX for `kernels/kv_append.cu`, compiled by `build.rs`.
 #[cfg(feature = "candle-cuda")]
 pub(crate) const KV_APPEND_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kv_append.ptx"));

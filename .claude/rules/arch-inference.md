@@ -113,7 +113,7 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## Card and processor keep the KV cache as f16 — `layers::kv_storage` is the one answer
 
-**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); every forward writes via `layers::append_to_cache`. Processor kernels read halves in registers (`attn_rows::chunk_partials_of`, #547). A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen`, `…_KV_WRITE_PAIR=apart`.
+**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); all writes go via `layers::appending_to`. Processor kernels read halves in registers (`attn_rows::chunk_partials_of`). A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
 
 → `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16"
 
@@ -167,7 +167,7 @@ The single answer to "may this request be speculated?" (slot admission AND the d
 
 ## Partial RoPE has one implementation, and it answers with a tensor the KV cache can write
 
-**`inference::layers::rope_over_heads`** is the one partial RoPE, its result contiguous; never a second copy (A/B `SWARMLLM_PARTIAL_ROPE=compose`). On a card Q/K/V's bias, head norm and RoPE are one launch (`heads_first::on_the_card`; A/B `SWARMLLM_HEADS_FIRST_NORM=compose`).
+**`layers::rope_over_heads`** is the one partial RoPE, its result contiguous; never a second copy (A/B `SWARMLLM_PARTIAL_ROPE=compose`). On a card Q/K/V's bias, head norm and RoPE are one launch (`heads_first::on_the_card`; A/B `SWARMLLM_HEADS_FIRST_NORM=compose`).
 
 → `docs/invariants/inference.md` § "`inference::layers::rope_over_heads` — partial RoPE has one implementation, and it answers with a tensor the KV cache can write", § "Q, K and V reach attention heads-first in one launch"
 

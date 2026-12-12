@@ -109,6 +109,22 @@ fn fusable(
     heads: usize,
     head_dim: usize,
 ) -> bool {
+    kernel_takes(lin, bias, norm, rotation, heads, head_dim, true)
+}
+
+/// [`fusable`]'s checks, `decline_a_copy` saying whether a contiguous
+/// projection with nothing to add, norm or rotate is left to the composition
+/// — as it is for attention, not for K written into the cache, where the
+/// kernel's copy IS the cache write.
+fn kernel_takes(
+    lin: &Tensor,
+    bias: Option<&Tensor>,
+    norm: Option<&HeadRmsNorm<'_>>,
+    rotation: Option<&Rotation<'_>>,
+    heads: usize,
+    head_dim: usize,
+    decline_a_copy: bool,
+) -> bool {
     if !matches!(lin.device(), Device::Cuda(_)) || !fused() {
         return false;
     }
@@ -125,7 +141,12 @@ fn fusable(
     // bias-free family's decode (TinyLlama: +3 heads-first −2 rope, 2026-10-23).
     // A view of a joined product is the exception: the composition copies it
     // twice (the reshape, then the transpose), the kernel once.
-    if bias.is_none() && norm.is_none() && rotation.is_none() && lin.is_contiguous() {
+    if decline_a_copy
+        && bias.is_none()
+        && norm.is_none()
+        && rotation.is_none()
+        && lin.is_contiguous()
+    {
         return false;
     }
     // The first kernel (`divided`) takes no norm: its A/B composes one.
@@ -158,6 +179,353 @@ fn fusable(
         && (b * seq)
             .checked_mul(width)
             .is_some_and(|n| n < u32::MAX as usize)
+}
+
+/// `SWARMLLM_KV_HEADS_FIRST=apart` makes K's heads-first and the cache write
+/// separate launches again (and V's heads-first, where V has a bias), so
+/// writing K and V straight into the half cache can be A/B'd inside one
+/// binary. Read once.
+fn into_the_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_KV_HEADS_FIRST").as_deref() != Ok("apart"))
+}
+
+/// One attention layer's K and V as its projections made them, and how K is
+/// prepared — what [`write_into_the_cache`] puts straight into a half cache
+/// (#366 (5)). `k` / `v` are `[b, seq, heads * k_dim | v_dim]` rows, as
+/// [`on_the_card`] takes a projection.
+pub(crate) struct KeysAndValues<'a> {
+    pub(crate) k: &'a Tensor,
+    pub(crate) k_bias: Option<&'a Tensor>,
+    pub(crate) k_norm: Option<HeadRmsNorm<'a>>,
+    pub(crate) rotation: Option<Rotation<'a>>,
+    pub(crate) v: &'a Tensor,
+    pub(crate) v_bias: Option<&'a Tensor>,
+    pub(crate) heads: usize,
+    pub(crate) k_dim: usize,
+    pub(crate) v_dim: usize,
+}
+
+impl KeysAndValues<'_> {
+    /// Whether ONE launch writes these into a half cache on the card: K as
+    /// [`on_the_card`] takes it, V as rows of whole heads with a `[width]` bias
+    /// or none, both of one batch and length, and the switch on.
+    pub(crate) fn go_into_the_cache_in_one_launch(&self) -> bool {
+        if !into_the_cache() || divided() || !crate::inference::split::pair_written_in_one_launch()
+        {
+            return false;
+        }
+        let (Ok((b, seq, _)), Ok((vb, vseq, v_width))) = (self.k.dims3(), self.v.dims3()) else {
+            return false;
+        };
+        let on_this_card = |t: &Tensor| {
+            t.dtype() == DType::F32 && t.is_contiguous() && t.device().same_device(self.k.device())
+        };
+        kernel_takes(
+            self.k,
+            self.k_bias,
+            self.k_norm.as_ref(),
+            self.rotation.as_ref(),
+            self.heads,
+            self.k_dim,
+            false,
+        ) && (vb, vseq) == (b, seq)
+            && self.v.dtype() == DType::F32
+            && self.v.device().same_device(self.k.device())
+            && self.v_dim > 0
+            && v_width == self.heads * self.v_dim
+            && RowView::of(self.v.layout())
+                .is_some_and(|view| view.width == v_width && view.rows == b * seq)
+            && self
+                .v_bias
+                .is_none_or(|t| on_this_card(t) && t.dims() == [v_width])
+            && (b * seq)
+                .checked_mul(v_width)
+                .is_some_and(|n| n < u32::MAX as usize)
+    }
+
+    /// The shapes K and V take in the cache, `[b, heads, seq, dim]`.
+    pub(crate) fn as_the_cache_keeps_them(&self) -> Result<([usize; 4], [usize; 4])> {
+        let (b, seq, _) = self.k.dims3()?;
+        Ok((
+            [b, self.heads, seq, self.k_dim],
+            [b, self.heads, seq, self.v_dim],
+        ))
+    }
+}
+
+/// K and V written straight into their half caches — `k_cache` / `v_cache`
+/// f16 `[b, heads, cap, dim]`, this forward's first position at `k_at` /
+/// `v_at` — in ONE `heads_first_kv_f16` launch, bit-identical to
+/// [`on_the_card`] for each and `kv_write::write_pair_into` after: where it
+/// applies ([`KeysAndValues::go_into_the_cache_in_one_launch`]) it replaces K's
+/// heads-first launch, V's where V has a bias, and the pair write — one or two
+/// launches a layer on every decoded token (#366 (5)). Prior art: vLLM's
+/// `reshape_and_cache` and TensorRT-LLM's `applyBiasRopeUpdateKVCache` write
+/// K (rotated, biased) and V into the cache in one kernel; llama.cpp copies
+/// the rotated K into the cache in a separate `cpy`.
+pub(crate) fn write_into_the_cache(
+    kv: &KeysAndValues<'_>,
+    (k_cache, k_at): (&Tensor, usize),
+    (v_cache, v_at): (&Tensor, usize),
+) -> Result<()> {
+    let op = IntoTheCache {
+        heads: kv.heads,
+        k_dim: kv.k_dim,
+        v_dim: kv.v_dim,
+        rope_dim: kv.rotation.as_ref().map_or(0, |r| r.rope_dim),
+        interleaved: kv.rotation.as_ref().is_some_and(|r| !r.contiguous_halves),
+        k_bias: kv.k_bias.cloned(),
+        v_bias: kv.v_bias.cloned(),
+        norm: kv.k_norm.as_ref().map(|n| (n.weight.clone(), n.eps)),
+        tables: kv.rotation.as_ref().map(|r| (r.cos.clone(), r.sin.clone())),
+        k_at,
+        v_at,
+    };
+    k_cache.inplace_pair(kv.k, v_cache, kv.v, &op)
+}
+
+/// [`write_into_the_cache`]'s launch.
+struct IntoTheCache {
+    heads: usize,
+    k_dim: usize,
+    v_dim: usize,
+    /// 0 = no rotation.
+    rope_dim: usize,
+    interleaved: bool,
+    k_bias: Option<Tensor>,
+    v_bias: Option<Tensor>,
+    norm: Option<(Tensor, f32)>,
+    tables: Option<(Tensor, Tensor)>,
+    k_at: usize,
+    v_at: usize,
+}
+
+/// A tensor of exactly `len` contiguous f32 on the card, as a launch reads it.
+fn card_f32<'a>(
+    held: &'a (
+        std::sync::RwLockReadGuard<'a, candle_core::Storage>,
+        &'a candle_core::Layout,
+    ),
+    len: usize,
+    what: &str,
+) -> Result<candle_core::cuda_backend::cudarc::driver::CudaView<'a, f32>> {
+    let candle_core::Storage::Cuda(c) = &*held.0 else {
+        candle_core::bail!("into the cache: {what} is off the card");
+    };
+    let Some((o, e)) = held.1.contiguous_offsets() else {
+        candle_core::bail!("into the cache: {what} must be contiguous");
+    };
+    if e - o != len {
+        candle_core::bail!("into the cache: {what} holds {} values, not {len}", e - o);
+    }
+    Ok(c.as_cuda_slice::<f32>()?.slice(o..e))
+}
+
+/// Where a cache's buffer starts, and how many positions it has room for,
+/// checked against the `[b, heads, ·, dim]` written into it from `at` for
+/// `seq` positions.
+fn cache_geometry(
+    layout: &candle_core::Layout,
+    (b, heads, dim): (usize, usize, usize),
+    at: usize,
+    seq: usize,
+    what: &str,
+) -> Result<(usize, usize)> {
+    let Some((start, _)) = layout.contiguous_offsets() else {
+        candle_core::bail!("into the cache: the {what} cache must be contiguous");
+    };
+    let &[cb, ch, cap, cd] = layout.dims() else {
+        candle_core::bail!("into the cache: the {what} cache is not [b, heads, positions, dim]");
+    };
+    if (cb, ch, cd) != (b, heads, dim) || at.checked_add(seq).is_none_or(|end| end > cap) {
+        candle_core::bail!(
+            "into the cache: {seq} positions at {at} of a {what} cache {:?} for {b}x{heads}x{dim}",
+            layout.dims()
+        );
+    }
+    Ok((start, cap))
+}
+
+impl candle_core::InplacePair for IntoTheCache {
+    fn name(&self) -> &'static str {
+        "heads-first-into-the-cache"
+    }
+
+    /// Never reached: the layer asks [`KeysAndValues::go_into_the_cache_in_one_launch`],
+    /// which is false off the card, and composes there.
+    fn cpu_fwd(
+        &self,
+        _: &mut candle_core::CpuStorage,
+        _: &candle_core::Layout,
+        _: &candle_core::CpuStorage,
+        _: &candle_core::Layout,
+        _: &mut candle_core::CpuStorage,
+        _: &candle_core::Layout,
+        _: &candle_core::CpuStorage,
+        _: &candle_core::Layout,
+    ) -> Result<()> {
+        candle_core::bail!("K and V go into the cache in one launch only on a card")
+    }
+
+    fn cuda_fwd(
+        &self,
+        k_dst: &mut candle_core::CudaStorage,
+        k_dl: &candle_core::Layout,
+        k_src: &candle_core::CudaStorage,
+        k_sl: &candle_core::Layout,
+        v_dst: &mut candle_core::CudaStorage,
+        v_dl: &candle_core::Layout,
+        v_src: &candle_core::CudaStorage,
+        v_sl: &candle_core::Layout,
+    ) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::PushKernelArg;
+        use candle_core::cuda_backend::WrapErr;
+
+        let (heads, k_dim, v_dim) = (self.heads, self.k_dim, self.v_dim);
+        let &[b, seq, k_width] = k_sl.shape().dims() else {
+            candle_core::bail!("into the cache: K must be [b, seq, heads * dim]");
+        };
+        let (Some(k_view), Some(v_view)) = (RowView::of(k_sl), RowView::of(v_sl)) else {
+            candle_core::bail!("into the cache: K and V must be rows of heads");
+        };
+        if k_width != heads * k_dim
+            || k_view.width != k_width
+            || k_view.rows != b * seq
+            || v_view.width != heads * v_dim
+            || v_view.rows != b * seq
+            || self.rope_dim > k_dim
+        {
+            candle_core::bail!(
+                "into the cache: K {:?} / V {:?} are not {heads} heads of {k_dim} / {v_dim}",
+                k_sl.dims(),
+                v_sl.dims()
+            );
+        }
+        let (k_start, k_cap) = cache_geometry(k_dl, (b, heads, k_dim), self.k_at, seq, "K")?;
+        let (v_start, v_cap) = cache_geometry(v_dl, (b, heads, v_dim), self.v_at, seq, "V")?;
+        let half = self.rope_dim / 2;
+
+        let dev = k_src.device.clone();
+        let k_in = k_src
+            .as_cuda_slice::<f32>()?
+            .slice(k_view.start..k_view.start + k_view.extent());
+        let v_in = v_src
+            .as_cuda_slice::<f32>()?
+            .slice(v_view.start..v_view.start + v_view.extent());
+        // Each input the launch reads, held for it.
+        let k_bias_held = self.k_bias.as_ref().map(Tensor::storage_and_layout);
+        let v_bias_held = self.v_bias.as_ref().map(Tensor::storage_and_layout);
+        let norm_held = self.norm.as_ref().map(|(w, _)| w.storage_and_layout());
+        let tables_held = self
+            .tables
+            .as_ref()
+            .map(|(c, s)| (c.storage_and_layout(), s.storage_and_layout()));
+        if tables_held.is_none() != (self.rope_dim == 0) {
+            candle_core::bail!("into the cache: a rotation without its tables");
+        }
+        let k_bias = k_bias_held
+            .as_ref()
+            .map(|h| card_f32(h, heads * k_dim, "K's bias"))
+            .transpose()?;
+        let v_bias = v_bias_held
+            .as_ref()
+            .map(|h| card_f32(h, heads * v_dim, "V's bias"))
+            .transpose()?;
+        let norm = norm_held
+            .as_ref()
+            .map(|h| card_f32(h, k_dim, "K's head norm"))
+            .transpose()?;
+        let tables = tables_held
+            .as_ref()
+            .map(|(c, s)| {
+                Ok::<_, candle_core::Error>((
+                    card_f32(c, seq * half, "cos")?,
+                    card_f32(s, seq * half, "sin")?,
+                ))
+            })
+            .transpose()?;
+        let k_out = k_dst.as_cuda_slice_mut::<half::f16>()?;
+        let mut k_out = k_out.slice_mut(k_start..);
+        let v_out = v_dst.as_cuda_slice_mut::<half::f16>()?;
+        let mut v_out = v_out.slice_mut(v_start..);
+
+        let func = dev.get_or_load_custom_func(
+            "heads_first_kv_f16",
+            "swarmllm_fused_decode",
+            crate::inference::fast_math::FUSED_DECODE_PTX,
+        )?;
+        let k_per_row = half + (k_dim - self.rope_dim);
+        let mut cfg =
+            crate::inference::fast_math::row_blocks(b, seq, 2 * heads, k_per_row.max(v_dim));
+        // K's head norm sums a head's squares with one warp, as the f32 kernel
+        // does (`heads_first_row`).
+        if norm.is_some() {
+            cfg.block_dim = (32, 1, 1);
+        }
+        let null: u64 = 0;
+        let eps = self.norm.as_ref().map_or(0f32, |(_, eps)| *eps);
+        let (b_u, seq_u, heads_u, k_dim_u, v_dim_u, rope_u) = (
+            b as u32,
+            seq as u32,
+            heads as u32,
+            k_dim as u32,
+            v_dim as u32,
+            self.rope_dim as u32,
+        );
+        let interleaved = i32::from(self.interleaved);
+        let (k_row_stride, v_row_stride) = (k_view.row_stride, v_view.row_stride);
+        let mut builder = func.builder();
+        builder.arg(&k_in);
+        match &k_bias {
+            Some(t) => builder.arg(t),
+            None => builder.arg(&null),
+        };
+        match &tables {
+            Some((c, s)) => {
+                builder.arg(c);
+                builder.arg(s);
+            }
+            None => {
+                builder.arg(&null);
+                builder.arg(&null);
+            }
+        }
+        match &norm {
+            Some(w) => builder.arg(w),
+            None => builder.arg(&null),
+        };
+        builder.arg(&eps);
+        builder.arg(&v_in);
+        match &v_bias {
+            Some(t) => builder.arg(t),
+            None => builder.arg(&null),
+        };
+        builder.arg(&mut k_out);
+        builder.arg(&mut v_out);
+        builder.arg(&b_u);
+        builder.arg(&seq_u);
+        builder.arg(&heads_u);
+        builder.arg(&k_dim_u);
+        builder.arg(&v_dim_u);
+        builder.arg(&rope_u);
+        builder.arg(&interleaved);
+        builder.arg(&k_row_stride);
+        builder.arg(&v_row_stride);
+        builder.arg(&k_cap);
+        builder.arg(&self.k_at);
+        builder.arg(&v_cap);
+        builder.arg(&self.v_at);
+        // SAFETY: ffi. Every length is checked above: the kernel reads each
+        // view's `extent` of K and V (row `b * seq - 1` ends there at its
+        // stride), `heads * dim` of each bias, `seq * rope_dim / 2` of cos and
+        // sin, `k_dim` of the norm's weight (with a one-warp block), and writes
+        // positions `at .. at + seq` of each `[b, heads, cap, dim]` cache from
+        // its start — inside the buffer (`cache_geometry`). The two caches are
+        // distinct storages (`Tensor::inplace_pair` refuses a shared one).
+        unsafe { builder.launch(cfg) }.w()?;
+        Ok(())
+    }
 }
 
 struct HeadsFirst {
@@ -665,5 +1033,154 @@ mod tests {
             }
         }
         assert_eq!(fused, 2 * (shapes.len() - 1));
+    }
+
+    /// K and V written straight into a half cache in one launch land exactly
+    /// what the two-step path lands — each prepared by [`on_the_card`] (pinned
+    /// to the composition above), then the cache's pair write — bit for bit,
+    /// with the same history before them: a 7B's grouped heads with a bias on
+    /// both (Qwen 2.5) at position 0 and deep in a cache, none (Llama), a head
+    /// norm (Qwen 3), a prompt chunk, an interleaved, a partial and no
+    /// rotation, K and V as views of one joined product. Red under
+    /// `SWARMLLM_KV_HEADS_FIRST=apart`: every case asserts the one launch is
+    /// taken.
+    #[test]
+    fn cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them() {
+        use crate::inference::layers::{append_to_cache, write_into_cache};
+        use crate::inference::split::kv_cache::{KvStorage, LayerKv};
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let dev = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED K and V into the cache: no CUDA device ({e})");
+                return;
+            }
+        };
+        let randn = |dims: &[usize], mean: f32| Tensor::randn(mean, 1.0f32, dims, &dev).unwrap();
+        // (heads, head_dim, rope_dim, interleaved, bias, norm, joined, seq, prefix)
+        let cases = [
+            (4, 128, 128, false, true, false, false, 1, 0),
+            (4, 128, 128, false, true, false, false, 1, 37),
+            (8, 128, 128, false, false, false, false, 1, 21),
+            (8, 128, 128, false, false, true, false, 1, 9),
+            (8, 128, 128, false, false, false, false, 7, 3),
+            (4, 64, 64, true, false, false, false, 1, 5),
+            (2, 256, 64, false, true, false, false, 2, 4),
+            (4, 64, 0, false, true, false, false, 1, 2),
+            (4, 128, 128, false, true, false, true, 1, 6),
+        ];
+        for (h, d, rope_dim, interleaved, with_bias, with_norm, joined, s, at) in cases {
+            let b = 1usize;
+            let what = format!(
+                "{h} heads of {d}, rope {rope_dim} interleaved {interleaved}, bias {with_bias}, \
+                 norm {with_norm}, joined {joined}, {s} positions at {at}"
+            );
+            let (lin_k, lin_v) = if joined {
+                let q_width = 4 * h * d;
+                let all = randn(&[b, s, q_width + 2 * h * d], 0.0);
+                (
+                    all.narrow(2, q_width, h * d).unwrap(),
+                    all.narrow(2, q_width + h * d, h * d).unwrap(),
+                )
+            } else {
+                (randn(&[b, s, h * d], 0.0), randn(&[b, s, h * d], 0.0))
+            };
+            let k_bias = with_bias.then(|| randn(&[h * d], 0.0));
+            let v_bias = with_bias.then(|| randn(&[h * d], 0.0));
+            let norm = with_norm.then(|| {
+                crate::inference::residual_norm::RmsNorm::new(
+                    Tensor::randn(1f32, 0.3, d, &dev).unwrap(),
+                    1e-6,
+                )
+            });
+            let half = rope_dim.max(2) / 2;
+            let cos_all = randn(&[64 + at + s, half], 0.0);
+            let sin_all = randn(&[64 + at + s, half], 0.0);
+            let cos = cos_all.narrow(0, at, s).unwrap();
+            let sin = sin_all.narrow(0, at, s).unwrap();
+            let rotation = || {
+                (rope_dim > 0).then_some(Rotation {
+                    cos: &cos,
+                    sin: &sin,
+                    rope_dim,
+                    contiguous_halves: !interleaved,
+                })
+            };
+            let kv = KeysAndValues {
+                k: &lin_k,
+                k_bias: k_bias.as_ref(),
+                k_norm: norm.as_ref().map(|n| n.as_head_norm()),
+                rotation: rotation(),
+                v: &lin_v,
+                v_bias: v_bias.as_ref(),
+                heads: h,
+                k_dim: d,
+                v_dim: d,
+            };
+            assert!(kv.go_into_the_cache_in_one_launch(), "{what}: not taken");
+
+            // The two-step path: each prepared, then copied in.
+            let composed = |lin: &Tensor| {
+                lin.reshape((b, s, h, d))
+                    .unwrap()
+                    .transpose(1, 2)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap()
+            };
+            let k_two = on_the_card(
+                &lin_k,
+                k_bias.as_ref(),
+                norm.as_ref().map(|n| n.as_head_norm()),
+                rotation(),
+                h,
+                d,
+            )
+            .unwrap()
+            .unwrap_or_else(|| composed(&lin_k));
+            let v_two = on_the_card(&lin_v, v_bias.as_ref(), None, None, h, d)
+                .unwrap()
+                .unwrap_or_else(|| composed(&lin_v));
+
+            let mut two_steps: Option<LayerKv> = None;
+            let mut one_launch: Option<LayerKv> = None;
+            if at > 0 {
+                let (pk, pv) = (randn(&[b, h, at, d], 0.0), randn(&[b, h, at, d], 0.0));
+                for slot in [&mut two_steps, &mut one_launch] {
+                    append_to_cache(slot, &pk, &pv, 0, KvStorage::F16, 512, 16, None).unwrap();
+                }
+            }
+            append_to_cache(
+                &mut two_steps,
+                &k_two,
+                &v_two,
+                at,
+                KvStorage::F16,
+                512,
+                16,
+                None,
+            )
+            .unwrap();
+            write_into_cache(&mut one_launch, &kv, at, KvStorage::F16, (512, 16, None)).unwrap();
+
+            let bits = |slot: &Option<LayerKv>| {
+                let cache = slot.as_ref().unwrap();
+                assert_eq!(cache.current_seq_len(), at + s, "{what}");
+                [cache.k().unwrap().unwrap(), cache.v().unwrap().unwrap()].map(|t| {
+                    t.flatten_all()
+                        .unwrap()
+                        .to_vec1::<half::f16>()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<u16>>()
+                })
+            };
+            let ([k_want, v_want], [k_got, v_got]) = (bits(&two_steps), bits(&one_launch));
+            let differ =
+                |got: &[u16], want: &[u16]| got.iter().zip(want).filter(|(a, b)| a != b).count();
+            assert_eq!(differ(&k_got, &k_want), 0, "{what}: K differs");
+            assert_eq!(differ(&v_got, &v_want), 0, "{what}: V differs");
+        }
     }
 }

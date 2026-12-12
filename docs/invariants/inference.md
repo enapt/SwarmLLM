@@ -6500,8 +6500,9 @@ accumulation order, not a different storage width — and the reference every re
 against, llama.cpp, stores f16 by default (`--cache-type-k/-v f16`); vLLM and TensorRT-LLM store
 the compute dtype. So the half cache moves us TOWARDS the reference.
 
-**Every path writes through `layers::append_to_cache`** (all four forward sites: dense, batched,
-MLA, Qwen 3.5's attention layers), which builds a fresh cache the way the layer keeps it
+**Every path writes through `layers::appending_to`** — `layers::append_to_cache` at all four
+forward sites (dense, batched, MLA, Qwen 3.5's attention layers), or `layers::write_into_cache`
+where a card makes K and V in the cache itself (below) — which builds a fresh cache the way the layer keeps it
 (`LayerKv::with_storage`) and conforms one that arrived from prefix-cache hydration
 (`LayerKv::conform_to` — a snapshot carries `n_kv_head` but not `n_head`, nor the device's choice;
 a wire snapshot is f32 and is converted once, O(history)). The f32 K/V a step produces is written
@@ -6514,7 +6515,33 @@ beside a 128-wide V is one launch too), then counts both held (`SeqCache::taken`
 writes one, each element the bits `write_into` gives it. It needs vendored candle's
 `Tensor::inplace_pair` (two destinations in one op; a destination sharing a storage is refused,
 two sources sharing one are read under one lock — a merged projection cuts K and V from one
-tensor). Prior art: vLLM's `reshape_and_cache_flash` writes a step's key and value in one kernel. A half cache reaching the matmul path (forced-standard attention, a
+tensor). Prior art: vLLM's `reshape_and_cache_flash` writes a step's key and value in one kernel.
+**K and V are MADE in the cache** (2026-12-12, #366 (5)): on the dense path, with the layer's cache
+half and on its own card, one `heads_first_kv_f16` launch adds K's bias, norms its heads, rotates
+them and writes the halves straight into the K cache, and adds V's bias (or copies V) into the V
+cache — replacing K's `heads_first_f32`, V's where V has a bias, and the pair write: −1 a layer for
+a bias-free family, −2 for a biased one (Qwen 2.5). Measured with
+`SWARMLLM_COUNT_KERNELS=1` in one CUDA build, `SWARMLLM_KV_HEADS_FIRST=apart` the other arm, whole on
+the card: Qwen2.5-Coder-7B 537 → 481 launches a decode token, Llama-3.2-3B 509 → 481, Gemma-2-2B
+555 → 529, Qwen3-1.7B 481 → 453, every reply's token ids identical; the card test
+`cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them` compares the caches bit for
+bit against the composition (nine cases: bias, head norm, partial and interleaved RoPE, offsets),
+and goes red with V's bias dropped in the kernel. The K row is ONE device function,
+`heads_first_row`, templated on what it stores, that `heads_first_f32` calls too: a second copy of
+its expressions could be contracted into FMAs differently by nvcc and differ in the last bit. Each
+stored value is `__float2half` of the f32 the two-step path would have written, so the cache holds
+the same bits (card test `cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them`,
+red with V's bias dropped from the kernel, and under `SWARMLLM_KV_HEADS_FIRST=apart`). The cache
+makes room by shape (`SeqCache::make_room_for`) and is handed to the write
+(`KvPair::append_written_by`); the slot handling — a new cache, a reset at position 0, a move to
+the layer's device, the window — is `appending_to`'s, shared with `append_to_cache`. Where it does
+not apply the two steps run as before: a cache kept in f32, Gemma 4's V norm, a norm after RoPE,
+a layer reading another's cache, a shape `heads_first::kernel_takes` refuses, the batched path
+(which composes K and V), and either earlier step's A/B (`SWARMLLM_KV_WRITE=compose`,
+`SWARMLLM_KV_WRITE_PAIR=apart`: `kv_write::pair_written_in_one_launch`), so each still measures
+what it names. Prior art: vLLM's `reshape_and_cache` and TensorRT-LLM's
+`applyBiasRopeUpdateKVCache` write the rotated, biased K and V into the cache in one kernel;
+llama.cpp fuses `ROPE, VIEW, SET_ROWS` (`ggml_cuda_should_fuse_rope_set_rows`). A half cache reaching the matmul path (forced-standard attention, a
 decode step with a mask) is widened per call — correct, O(history), and never on a default path.
 
 **The rule takes the attention kind as a required argument** (`layers::KvAttention::{Standard,
@@ -6582,7 +6609,8 @@ charges another width than the cache holds is #104/#447 again. The half cache on
 kernel takes every one-position call, or each token widens the history. The flash call reads the
 cache in place: a `.contiguous()` there is the O(history)-per-chunk copy the mirror existed to
 remove. A/B: `SWARMLLM_KV_F16=0` (old layout; the node also stops advertising bit 19),
-`SWARMLLM_KV_WRITE=compose`, `SWARMLLM_KV_WRITE_PAIR=apart` (K and V a launch each).
+`SWARMLLM_KV_WRITE=compose`, `SWARMLLM_KV_WRITE_PAIR=apart` (K and V a launch each),
+`SWARMLLM_KV_HEADS_FIRST=apart` (K and V prepared, then written).
 
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** `KvAttention` is a REQUIRED argument of `layers::kv_storage`: MLA is f32 everywhere, and two estimates priced it as the half cache when the rule was asked without it. F16 alone applies on a card where both kernels read it in place - flash (a transposed BHSD view, no copy) and the decode kernel (`decode_attn::card_kernel_covers`); elsewhere the old layout.
 

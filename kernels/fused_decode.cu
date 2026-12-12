@@ -318,6 +318,73 @@ extern "C" __global__ void rope_partial_f32(
 // elements and scales as `x * (rcp * w)`, both a different rounding from
 // candle's strided lanes and `(scale * x) * w`; we keep candle's, so the A/B
 // (`SWARMLLM_HEADS_FIRST_NORM=compose`) moves nothing but launches.
+// The value a `heads_first_*` kernel stores: f32 for attention, or the half the
+// cache keeps (`__float2half`, round to nearest even — `kv_write_pair_f16`'s).
+__device__ __forceinline__ void hf_store(float *p, const float x) { *p = x; }
+__device__ __forceinline__ void hf_store(__half *p, const float x) { *p = __float2half(x); }
+
+// One row of `heads_first_f32` — one head of one position, `in` its `head_dim`
+// values — into `out`: the bias added, the head normalised by `norm_w` (the
+// caller launched blockDim.x == 32 then), the leading `rope_dim` channels
+// rotated at position `t`, the rest copied. ONE body for the f32 kernel and the
+// one writing K straight into the half cache (`heads_first_kv_f16`), so the two
+// cannot compute a value apart: a second copy of these expressions could be
+// contracted into FMAs differently by nvcc.
+template <typename T>
+__device__ __forceinline__ void heads_first_row(
+    const float *in,
+    const float *bias_h,
+    const float *cos,
+    const float *sin,
+    const unsigned int t,
+    const unsigned int head_dim,
+    const unsigned int rope_dim,
+    const int interleaved,
+    const float *norm_w,
+    const float norm_eps,
+    T *out
+) {
+    const unsigned int half = rope_dim / 2;
+    const unsigned int per_row = half + (head_dim - rope_dim);
+    // candle's `rmsnorm` at 32 threads: `ncols` an int, as there.
+    float scale = 0.0f;
+    if (norm_w != nullptr) {
+        float tmp = 0.0f;
+        for (unsigned int col = threadIdx.x; col < head_dim; col += 32) {
+            const float xi = bias_h == nullptr ? in[col] : in[col] + bias_h[col];
+            tmp += xi * xi;
+        }
+        tmp = fd_warp_reduce_sum(tmp);
+        const int ncols = (int)head_dim;
+        const float mean = tmp / ncols;
+        scale = rsqrtf(mean + norm_eps);
+    }
+    for (unsigned int j = threadIdx.x; j < per_row; j += blockDim.x) {
+        if (j < half) {
+            const size_t i_cs = (size_t)t * half + j;
+            const float c = cos[i_cs];
+            const float s = sin[i_cs];
+            const unsigned int i1 = interleaved ? 2 * j : j;
+            const unsigned int i2 = interleaved ? i1 + 1 : i1 + half;
+            float x1 = bias_h == nullptr ? in[i1] : in[i1] + bias_h[i1];
+            float x2 = bias_h == nullptr ? in[i2] : in[i2] + bias_h[i2];
+            if (norm_w != nullptr) {
+                x1 = scale * x1 * norm_w[i1];
+                x2 = scale * x2 * norm_w[i2];
+            }
+            hf_store(&out[i1], x1 * c - x2 * s);
+            hf_store(&out[i2], x1 * s + x2 * c);
+        } else {
+            const unsigned int k = rope_dim + (j - half);
+            float x = bias_h == nullptr ? in[k] : in[k] + bias_h[k];
+            if (norm_w != nullptr) {
+                x = scale * x * norm_w[k];
+            }
+            hf_store(&out[k], x);
+        }
+    }
+}
+
 extern "C" __global__ void heads_first_f32(
     const float *src,
     const float *bias,
@@ -334,8 +401,6 @@ extern "C" __global__ void heads_first_f32(
     const float *norm_w,
     const float norm_eps
 ) {
-    const unsigned int half = rope_dim / 2;
-    const unsigned int per_row = half + (head_dim - rope_dim);
     // A block per row of `dst` (head across the grid's x, position down its y, batch along its z,
     // each striding past the grid), its threads across the row: nothing is divided.
     for (unsigned int bi = blockIdx.z; bi < b; bi += gridDim.z) {
@@ -344,41 +409,68 @@ extern "C" __global__ void heads_first_f32(
                 const float *in = src + ((size_t)bi * seq + t) * row_stride + (size_t)h * head_dim;
                 const float *bias_h = bias == nullptr ? nullptr : bias + (size_t)h * head_dim;
                 float *out = dst + (((size_t)bi * heads + h) * seq + t) * head_dim;
-                // candle's `rmsnorm` at 32 threads: `ncols` an int, as there.
-                float scale = 0.0f;
-                if (norm_w != nullptr) {
-                    float tmp = 0.0f;
-                    for (unsigned int col = threadIdx.x; col < head_dim; col += 32) {
-                        const float xi = bias_h == nullptr ? in[col] : in[col] + bias_h[col];
-                        tmp += xi * xi;
-                    }
-                    tmp = fd_warp_reduce_sum(tmp);
-                    const int ncols = (int)head_dim;
-                    const float mean = tmp / ncols;
-                    scale = rsqrtf(mean + norm_eps);
-                }
-                for (unsigned int j = threadIdx.x; j < per_row; j += blockDim.x) {
-                    if (j < half) {
-                        const size_t i_cs = (size_t)t * half + j;
-                        const float c = cos[i_cs];
-                        const float s = sin[i_cs];
-                        const unsigned int i1 = interleaved ? 2 * j : j;
-                        const unsigned int i2 = interleaved ? i1 + 1 : i1 + half;
-                        float x1 = bias_h == nullptr ? in[i1] : in[i1] + bias_h[i1];
-                        float x2 = bias_h == nullptr ? in[i2] : in[i2] + bias_h[i2];
-                        if (norm_w != nullptr) {
-                            x1 = scale * x1 * norm_w[i1];
-                            x2 = scale * x2 * norm_w[i2];
-                        }
-                        out[i1] = x1 * c - x2 * s;
-                        out[i2] = x1 * s + x2 * c;
-                    } else {
-                        const unsigned int k = rope_dim + (j - half);
-                        float x = bias_h == nullptr ? in[k] : in[k] + bias_h[k];
-                        if (norm_w != nullptr) {
-                            x = scale * x * norm_w[k];
-                        }
-                        out[k] = x;
+                heads_first_row(in, bias_h, cos, sin, t, head_dim, rope_dim, interleaved, norm_w, norm_eps, out);
+            }
+        }
+    }
+}
+
+// A layer's K and V written straight into its HALF cache in one launch (#366
+// (5)): K as `heads_first_f32` makes it (`heads_first_row`, the same body), V
+// with its bias added (or copied), each element `__float2half` where
+// `kv_write_pair_f16` would have landed it. Where it applies it replaces K's
+// `heads_first_f32`, V's when V has a bias, and the pair write — and is
+// bit-identical to them (`cuda_keys_and_values_go_into_the_cache_as_the_composition_puts_them`).
+//
+// LAYOUT: `k_src` / `v_src` are `[b, seq, heads, k_dim | v_dim]`, each
+// position's row `k_row_stride` / `v_row_stride` elements after the last (a
+// projection's own, or its share of one joined product read in place); the
+// biases `[heads * dim]` or null; `cos` / `sin` `[seq, rope_dim / 2]` (unread
+// when `rope_dim` is 0); `norm_w` K's head norm `[k_dim]` or null; the caches
+// `[b, heads, cap, dim]` contiguous, `k_cap` / `v_cap` positions, this
+// forward's first at `k_at` / `v_at`. Blocks stride over `2 * heads` rows — the
+// first `heads` are K's, the rest V's, so a warp never splits across them; with
+// `norm_w` the launcher gives a block one warp (`heads_first_row`).
+extern "C" __global__ void heads_first_kv_f16(
+    const float *k_src,
+    const float *k_bias,
+    const float *cos,
+    const float *sin,
+    const float *norm_w,
+    const float norm_eps,
+    const float *v_src,
+    const float *v_bias,
+    __half *k_cache,
+    __half *v_cache,
+    const unsigned int b,
+    const unsigned int seq,
+    const unsigned int heads,
+    const unsigned int k_dim,
+    const unsigned int v_dim,
+    const unsigned int rope_dim,
+    const int interleaved,
+    const size_t k_row_stride,
+    const size_t v_row_stride,
+    const size_t k_cap,
+    const size_t k_at,
+    const size_t v_cap,
+    const size_t v_at
+) {
+    for (unsigned int bi = blockIdx.z; bi < b; bi += gridDim.z) {
+        for (unsigned int t = blockIdx.y; t < seq; t += gridDim.y) {
+            for (unsigned int r = blockIdx.x; r < 2 * heads; r += gridDim.x) {
+                if (r < heads) {
+                    const float *in = k_src + ((size_t)bi * seq + t) * k_row_stride + (size_t)r * k_dim;
+                    const float *bias_h = k_bias == nullptr ? nullptr : k_bias + (size_t)r * k_dim;
+                    __half *out = k_cache + (((size_t)bi * heads + r) * k_cap + k_at + t) * k_dim;
+                    heads_first_row(in, bias_h, cos, sin, t, k_dim, rope_dim, interleaved, norm_w, norm_eps, out);
+                } else {
+                    const unsigned int h = r - heads;
+                    const float *in = v_src + ((size_t)bi * seq + t) * v_row_stride + (size_t)h * v_dim;
+                    const float *bias_h = v_bias == nullptr ? nullptr : v_bias + (size_t)h * v_dim;
+                    __half *out = v_cache + (((size_t)bi * heads + h) * v_cap + v_at + t) * v_dim;
+                    for (unsigned int j = threadIdx.x; j < v_dim; j += blockDim.x) {
+                        out[j] = __float2half(bias_h == nullptr ? in[j] : in[j] + bias_h[j]);
                     }
                 }
             }

@@ -240,16 +240,33 @@ impl SeqCache {
     /// or grown as an append needs — and where in the buffer they go. Nothing
     /// is counted held until [`Self::taken`].
     fn make_room(&mut self, src: &Tensor) -> candle_core::Result<usize> {
-        let seq_len = src.dim(self.dim)?;
-        let dtype = self.dtype().unwrap_or(src.dtype());
+        self.make_room_for(src.dims(), src.dtype(), src.device())
+    }
+
+    /// [`Self::make_room`] for positions shaped `dims` (the source's shape,
+    /// `src_dtype` its dtype) on `device` — for a write that makes them in
+    /// the buffer itself (`heads_first::write_into_the_cache`).
+    fn make_room_for(
+        &mut self,
+        dims: &[usize],
+        src_dtype: DType,
+        device: &candle_core::Device,
+    ) -> candle_core::Result<usize> {
+        let Some(&seq_len) = dims.get(self.dim) else {
+            candle_core::bail!(
+                "a cache on dim {} handed positions shaped {dims:?}",
+                self.dim
+            );
+        };
+        let dtype = self.dtype().unwrap_or(src_dtype);
         // The buffer lives as long as the conversation: on a card it comes
         // from the caches' own pool, never between a forward's temporaries
         // (#367 (d), `cuda_pool::give_caches_their_own_pool`).
         if self.all_data.is_none() {
-            let mut shape = src.dims().to_vec();
+            let mut shape = dims.to_vec();
             shape[self.dim] = self.max_seq_len;
             self.all_data = Some(candle_core::long_lived::allocating_long_lived(|| {
-                Tensor::zeros(shape, dtype, src.device())
+                Tensor::zeros(shape, dtype, device)
             })?);
         }
         let ad = self
@@ -273,10 +290,10 @@ impl SeqCache {
         let needed = self.current_seq_len - self.start + seq_len;
         while needed > self.max_seq_len {
             let step = growth_step(self.keep, self.grow_by, self.max_seq_len, needed);
-            let mut shape = src.dims().to_vec();
+            let mut shape = dims.to_vec();
             shape[self.dim] = step;
             *ad = candle_core::long_lived::allocating_long_lived(|| {
-                let next_ad = Tensor::zeros(shape, dtype, src.device())?;
+                let next_ad = Tensor::zeros(shape, dtype, device)?;
                 Tensor::cat(&[&*ad, &next_ad], self.dim)
             })?;
             self.max_seq_len += step;
@@ -568,21 +585,50 @@ impl KvPair {
         )?;
         self.k.taken(k_src.dim(self.k.dim)?);
         self.v.taken(v_src.dim(self.v.dim)?);
+        self.held_now((k.dims(), v.dims()), k.dtype(), k.device())
+    }
+
+    /// Room for positions shaped `k_dims` / `v_dims` (as [`Self::append`]
+    /// takes them) in both, filled by `write` — handed each buffer and where
+    /// its new positions start — then both counted held and the full (K, V)
+    /// answered as [`Self::append`] answers it. How a card writes K and V
+    /// straight into its half cache in one launch
+    /// (`heads_first::write_into_the_cache`, #366 (5)).
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn append_written_by(
+        &mut self,
+        (k_dims, v_dims): (&[usize], &[usize]),
+        device: &candle_core::Device,
+        write: impl FnOnce((&Tensor, usize), (&Tensor, usize)) -> candle_core::Result<()>,
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        let k_at = self.k.make_room_for(k_dims, DType::F32, device)?;
+        let v_at = self.v.make_room_for(v_dims, DType::F32, device)?;
+        write((self.k.buffer()?, k_at), (self.v.buffer()?, v_at))?;
+        self.k.taken(k_dims[self.k.dim]);
+        self.v.taken(v_dims[self.v.dim]);
+        self.held_now((k_dims, v_dims), DType::F32, device)
+    }
+
+    /// Everything both caches hold — zero-length tensors shaped like the
+    /// positions just written when they hold none, as candle's cache answers.
+    fn held_now(
+        &self,
+        (k_dims, v_dims): (&[usize], &[usize]),
+        dtype: DType,
+        device: &candle_core::Device,
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        let empty = |dims: &[usize], dim: usize| {
+            let mut shape = dims.to_vec();
+            shape[dim] = 0;
+            Tensor::zeros(shape, dtype, device)
+        };
         let out_k = match self.k.current_data()? {
             Some(t) => t,
-            None => {
-                let mut shape = k.dims().to_vec();
-                shape[self.k.dim] = 0;
-                Tensor::zeros(shape, k.dtype(), k.device())?
-            }
+            None => empty(k_dims, self.k.dim)?,
         };
         let out_v = match self.v.current_data()? {
             Some(t) => t,
-            None => {
-                let mut shape = v.dims().to_vec();
-                shape[self.v.dim] = 0;
-                Tensor::zeros(shape, v.dtype(), v.device())?
-            }
+            None => empty(v_dims, self.v.dim)?,
         };
         Ok((out_k, out_v))
     }
@@ -979,6 +1025,22 @@ impl LayerKv {
         }
         self.main = converted;
         Ok(())
+    }
+
+    /// A half cache's new positions written by `write` into its buffers
+    /// (`KvPair::append_written_by`) — only a half cache: it keeps no mirror
+    /// to hold in step.
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn append_written_by(
+        &mut self,
+        dims: (&[usize], &[usize]),
+        device: &candle_core::Device,
+        write: impl FnOnce((&Tensor, usize), (&Tensor, usize)) -> candle_core::Result<()>,
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        if !self.holds_half() {
+            candle_core::bail!("only a half cache takes positions written in place");
+        }
+        self.main.append_written_by(dims, device, write)
     }
 
     /// Append new positions, updating the mirror in the same call.

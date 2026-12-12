@@ -5540,12 +5540,60 @@ pub(crate) fn append_to_cache(
     reserve_positions: usize,
     sliding_window: Option<usize>,
 ) -> CandleResult<(Tensor, Tensor)> {
+    appending_to(
+        slot,
+        index_pos,
+        storage,
+        (max_seq_len, reserve_positions, sliding_window),
+        k.device(),
+        |cache| cache.append(k, v),
+    )
+}
+
+/// [`append_to_cache`] for K and V a card writes straight into its half cache
+/// in one launch (`heads_first::write_into_the_cache`, #366 (5)) — the same
+/// slot handling, the positions made in the buffer rather than copied in.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn write_into_cache(
+    slot: &mut Option<LayerKv>,
+    kv: &crate::inference::heads_first::KeysAndValues<'_>,
+    index_pos: usize,
+    storage: KvStorage,
+    (max_seq_len, reserve_positions, sliding_window): (usize, usize, Option<usize>),
+) -> CandleResult<(Tensor, Tensor)> {
+    let (k_dims, v_dims) = kv.as_the_cache_keeps_them()?;
+    appending_to(
+        slot,
+        index_pos,
+        storage,
+        (max_seq_len, reserve_positions, sliding_window),
+        kv.k.device(),
+        |cache| {
+            cache.append_written_by((&k_dims, &v_dims), kv.k.device(), |k, v| {
+                crate::inference::heads_first::write_into_the_cache(kv, k, v)
+            })
+        },
+    )
+}
+
+/// The ONE handling of a layer's cache slot before an append — a new cache
+/// for an empty slot (kept only once the append succeeded), or the held one
+/// started over at position 0, moved to `device` and told the layer's window
+/// — then `append` on it.
+fn appending_to<T>(
+    slot: &mut Option<LayerKv>,
+    index_pos: usize,
+    storage: KvStorage,
+    (max_seq_len, reserve_positions, sliding_window): (usize, usize, Option<usize>),
+    device: &Device,
+    append: impl FnOnce(&mut LayerKv) -> CandleResult<T>,
+) -> CandleResult<T> {
     match slot {
         None => {
             let mut cache = new_kv_cache(max_seq_len, storage, reserve_positions, sliding_window);
-            let kv = cache.append(k, v)?;
+            let out = append(&mut cache)?;
             *slot = Some(cache);
-            Ok(kv)
+            Ok(out)
         }
         Some(cache) => {
             if index_pos == 0 {
@@ -5553,9 +5601,9 @@ pub(crate) fn append_to_cache(
             }
             // The rows' device is where the layer computes NOW: a held cache
             // written under an earlier placement follows it there.
-            cache.conform_to(storage, k.device())?;
+            cache.conform_to(storage, device)?;
             cache.slide_beyond(sliding_window);
-            cache.append(k, v)
+            append(cache)
         }
     }
 }
@@ -7467,6 +7515,62 @@ impl LayerWeights {
         }
     }
 
+    /// K and V straight into this layer's half cache on the card in ONE launch
+    /// (`heads_first::write_into_the_cache`, #366 (5)), answering the history
+    /// the cache then holds as [`append_to_cache`] does — or `None` where that
+    /// launch does not apply and the layer prepares each and copies them in: a
+    /// cache kept in f32, Gemma 4's V norm, a norm after RoPE, a shape the
+    /// kernel does not take, or `SWARMLLM_KV_HEADS_FIRST=apart`.
+    #[cfg(feature = "candle-cuda")]
+    fn keys_and_values_into_the_cache(
+        &self,
+        (k, v): (&Tensor, &Tensor),
+        (index_pos, seq_len): (usize, usize),
+        kv_cache: &mut Option<LayerKv>,
+        device: &Device,
+        (max_seq_len, kv_reserve): (usize, usize),
+    ) -> CandleResult<Option<(Tensor, Tensor)>> {
+        use crate::inference::heads_first::{KeysAndValues, Rotation};
+        let storage = self.kv_storage_on(device);
+        if storage != KvStorage::F16
+            || self.v_rms_norm.is_some()
+            || self.qk_rms_norm_after_rope.is_some()
+        {
+            return Ok(None);
+        }
+        let tables = match self.skip_rope {
+            true => None,
+            false => Some(self.rope_tables(seq_len, index_pos)?),
+        };
+        let kv = KeysAndValues {
+            k,
+            k_bias: self.attention_bk.as_ref(),
+            k_norm: self.attn_k_norm.as_ref().map(|n| n.as_head_norm()),
+            rotation: tables.as_ref().map(|(cos, sin)| Rotation {
+                cos,
+                sin,
+                rope_dim: self.rope_dim.min(self.head_dim),
+                contiguous_halves: self.use_rope_contiguous,
+            }),
+            v,
+            v_bias: self.attention_bv.as_ref(),
+            heads: self.n_kv_head,
+            k_dim: self.head_dim,
+            v_dim: self.head_dim,
+        };
+        if !kv.go_into_the_cache_in_one_launch() {
+            return Ok(None);
+        }
+        write_into_cache(
+            kv_cache,
+            &kv,
+            index_pos,
+            storage,
+            (max_seq_len, kv_reserve, self.sliding_window),
+        )
+        .map(Some)
+    }
+
     /// K and V for `b_sz × seq_len` positions shaped as the cache keeps them
     /// (BHSD): K normalised by `attn_k_norm` (Qwen3, per head, before RoPE),
     /// V by [`Self::v_rms_norm`]. Not yet turned: each entry point applies
@@ -7551,7 +7655,23 @@ impl LayerWeights {
             seq_len,
         )?;
         let q = self.scaled_queries(q)?;
+        // K and V straight into a half cache on the card where one launch can
+        // (#366 (5)); otherwise each is prepared here and copied in below.
+        #[cfg(feature = "candle-cuda")]
+        let written = match (&kv, cache_home) {
+            (Some((k, v)), None) => self.keys_and_values_into_the_cache(
+                (k, v),
+                (index_pos, seq_len),
+                kv_cache,
+                x.device(),
+                (max_seq_len, kv_reserve),
+            )?,
+            _ => None,
+        };
+        #[cfg(not(feature = "candle-cuda"))]
+        let written: Option<(Tensor, Tensor)> = None;
         let kv = kv
+            .filter(|_| written.is_none())
             .map(|(k, v)| {
                 CandleResult::Ok((
                     self.heads_first(
@@ -7587,8 +7707,9 @@ impl LayerWeights {
         // the executor handed over as `kv_cache`.
         let (k, v, mirror, window_left, key_origin) = match cache_home {
             None => {
-                let (k, v) = match kv {
-                    Some((k, v)) => append_to_cache(
+                let (k, v) = match (written, kv) {
+                    (Some(history), _) => history,
+                    (None, Some((k, v))) => append_to_cache(
                         kv_cache,
                         &k,
                         &v,
@@ -7598,7 +7719,7 @@ impl LayerWeights {
                         kv_reserve,
                         self.sliding_window,
                     )?,
-                    None => shared_history(kv_cache, index_pos, seq_len)?,
+                    (None, None) => shared_history(kv_cache, index_pos, seq_len)?,
                 };
                 // The f16 BSHD mirror, if this cache is maintaining one — lets
                 // the CUDA flash arm skip converting the whole history every
