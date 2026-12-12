@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.3.341-alpha] — 2026-12-12
+
+**A computer that reaches the swarm only through another on its own network now joins by itself.** A virtual machine
+behind a home computer, or a computer behind double NAT that sees the swarm only through a machine beside it, waited
+about five minutes for its first peers, and the machine beside it relayed for it only when told to. A computer that
+cannot be reached from the internet now relays for its own network on its own (its LAN, its Tailscale; never over a
+metered connection), names the computers it relays for when peers ask who it knows, and lets go of them at once when
+it stops. Settings also gains "Relay even when this computer cannot be reached from the internet", and turning
+`network.enable_relay` off now turns every form of relaying off. (`a4be16953`, `2b9a61115`, #586, #585)
+
+**A reply nobody gave a length may now run as long as the conversation leaves room for.** A request without
+`max_tokens` stopped at 2,048 tokens, so a reasoning model could spend all of it thinking and answer nothing; the
+dashboard's chat asks without one. It now may use what the model's context leaves, up to 32,768 tokens, as vLLM,
+llama.cpp's server and Ollama do, and Stop ends it. A length you send is honoured exactly, as before. (`43cfab80a`)
+
+**The dashboard chat has a Thinking choice and shows how full the conversation is.** For a model whose template
+takes it, Thinking offers Off / On (Qwen 3, 3.5, 3.6) or Low / Medium / High (gpt-oss), kept per model. A bar under
+the message box shows how much of the model's room the conversation uses, amber past 70 % and red past 90 %, and says
+so once the oldest messages are no longer sent. The last reply can be written again, a failed one too, and screen
+readers hear a reply once it is finished. Numbers and dates follow the dashboard's language, not the browser's.
+Settings gains "Longest conversation" (automatic, or 4K to 128K tokens), which three error messages already pointed
+to. (`768e0b9b2`, `2b9a61115`, `236608fee`, #583, #585)
+
+**`top_k`, `min_p`, `repetition_penalty` and `seed` now change the reply.** They were accepted and ignored. They are
+applied as vLLM and llama.cpp apply them, a seeded reply is the same with or without speculation, and a value no
+sampler can use is refused with the field's name — on `/v1/chat/completions` and `/v1/responses` alike. Peers that
+run this release apply them on a split too; an older peer is never sent what it cannot read. (`9c8d5151a`,
+`37b129984`, `43cfab80a`, #579)
+
+**Qwen 3 and gpt-oss replies are written in the right format on a computer that holds none of the model.** About an
+hour after such a computer cleaned up a model's small header file, it built prompts from a guess: turning thinking
+off did nothing on Qwen 3, and gpt-oss answers came back with raw channel markers. The header is now fetched again
+whenever a prompt needs it. (`ba16e37ce`, #580)
+
+**`/v1/models` lists what can be served, with the context it is served at.** It listed models whose parts were held
+only by computers this one had never reached, each failing on first use; it now lists a model only while connected
+computers hold every part. Its `context_length` was this computer's own cap even where peers serve more or less; it
+is now what the computers that would serve the model take. (`15bd31a59`, `c2fed7163`, #584, #581)
+
+**Asking for a model part of which no computer holds says so.** It was answered "the peer that held that piece has
+gone", with a hint that it might fix itself. After ten minutes with no holder, the answer says how many parts are in
+reach, that waiting is unlikely to help, and names another build of the same model that is complete. (`6137e1e68`,
+#582)
+
+**Graphics cards decode with fewer launches.** A card's decode is bound by how many launches each token makes. Each
+layer's keys and values are now prepared and written into the cache in one launch instead of three or four, with the
+same bits: Qwen2.5-Coder-7B 565 → 481 launches a token, Llama-3.2-3B 537 → 481, Gemma-2-2B 581 → 529.
+`SWARMLLM_KV_HEADS_FIRST=apart` and `SWARMLLM_KV_WRITE_PAIR=apart` restore the old path. (`89e48541e`, `b28492765`, #366)
+
+**A mixture-of-experts model keeping its experts in memory gets its small guessing helper where there is room.** The
+room for the helper was priced as if it sat on the processor; it sits on the card. (`b730221d6`, #541)
+
+**A diagnostics report says how this computer reaches each peer, and what each peer cannot do.** Each peer now gets a
+line with its release, how it is connected (directly, or relayed through which computer; who dialled, and which
+mechanism found it: a peer-exchange answer, a relay record, the bootstrap list, the local network…) and the protocol
+features this release has that it lacks. The NAT section counts direct and relayed connections and the reservations
+this computer holds as a relay, and a settings line names the longest conversation, private mode and both relay
+switches. `/api/admin/peers` carries the same per peer (`links`, `features_lacking`). Nothing routes on it; it is
+there so a field report answers "which way did it connect" without another round. (`73988236a`, `026551f31`, `83f0ab8d8`, #586)
+
 ## [0.3.340-alpha] — 2026-12-12
 
 **A mixture-of-experts model too big for the graphics card now runs every layer on the card.** Such a model
