@@ -208,11 +208,27 @@ impl Residual {
     pub(crate) fn add_norm(self, norm: &RmsNorm) -> Result<(Tensor, Tensor)> {
         match self {
             Self::Ready(x) => {
-                let normed = norm.forward(&x)?;
+                let normed = rms_norm_holding_q8(&x, norm)?;
                 Ok((x, normed))
             }
             Self::Pending { delta, base } => add_rms_norm(&delta, &base, norm),
         }
+    }
+
+    /// This residual written into `dest`, a tensor of its shape made outside
+    /// a graph capture (`cuda_graph::DecodeGraph::boundaries`): a pending sum
+    /// is added straight into it on a card — one `add_into_f32` launch where
+    /// the sum and its copy were two — anything else taken, then copied.
+    /// A/B `SWARMLLM_ADD_INTO=apart`.
+    pub(crate) fn write_into(self, dest: &Tensor) -> Result<()> {
+        #[cfg(feature = "candle-cuda")]
+        if let Self::Pending { delta, base } = &self {
+            if add_into_on_cuda(delta, base, dest) {
+                return dest.inplace_op3(delta, base, &cuda::AddInto);
+            }
+        }
+        let value = self.into_tensor()?;
+        dest.slice_set(&value, 0, 0)
     }
 
     /// The residual as a plain tensor — the add the loop used to do at the end
@@ -245,15 +261,16 @@ fn fuse_add_rms_norm_on_cuda() -> bool {
 pub(crate) fn add_rms_norm(a: &Tensor, b: &Tensor, norm: &RmsNorm) -> Result<(Tensor, Tensor)> {
     #[cfg(feature = "candle-cuda")]
     if fusable_on_cuda(a, b, norm) {
-        let both = a.apply_op3_no_bwd(
-            b,
-            &norm.weight,
-            &cuda::AddRmsNorm {
-                eps: norm.eps as f32,
-            },
-        )?;
+        let op = cuda::AddRmsNorm {
+            eps: norm.eps as f32,
+            q8: q8_rows_wanted(a).then(std::sync::Mutex::default),
+        };
+        let both = a.apply_op3_no_bwd(b, &norm.weight, &op)?;
         let normed = both.narrow(0, 0, 1)?.reshape(a.shape())?;
         let sum = both.narrow(0, 1, 1)?.reshape(a.shape())?;
+        if let Some(rows) = op.q8.and_then(|made| made.into_inner().ok().flatten()) {
+            q8_rows::hold(&normed, rows);
+        }
         return Ok((sum, normed));
     }
     let sum = (a + b)?;
@@ -287,12 +304,149 @@ fn fusable_on_cuda(a: &Tensor, b: &Tensor, norm: &RmsNorm) -> bool {
         && norm.weight.device().same_device(a.device())
 }
 
+/// Whether the fused norm also writes its rows as Q8_1 for the products that
+/// read them (`add_rmsnorm_q8_f32`, FUTURE_WORK #366 (5)): only for the rows a
+/// decode step or a small check multiplies on candle's vector kernels (at most
+/// 8 — more go to MMQ, which reads another layout and quantizes its own).
+/// `SWARMLLM_NORM_Q8=apart` keeps the norm and the quantize as two launches —
+/// the A/B in one binary.
+#[cfg(feature = "candle-cuda")]
+fn q8_rows_wanted(a: &Tensor) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("SWARMLLM_NORM_Q8").as_deref() != Ok("apart"));
+    let ncols = a.dims().last().copied().unwrap_or(0);
+    on && ncols > 0 && (1..=8).contains(&(a.elem_count() / ncols))
+}
+
+/// `norm` of a residual that is already one tensor — on a card, where
+/// `q8_rows_wanted`, through `rmsnorm_q8_f32`, which also writes the rows as
+/// Q8_1 for its products ([`q8_rows`]); bit-identical to [`RmsNorm::forward`]
+/// (the same kernel at the same `norm_block` geometry).
+fn rms_norm_holding_q8(x: &Tensor, norm: &RmsNorm) -> Result<Tensor> {
+    #[cfg(feature = "candle-cuda")]
+    if norm_q8_on_cuda(x, norm) {
+        let op = cuda::RmsNormQ8 {
+            eps: norm.eps as f32,
+            q8: std::sync::Mutex::default(),
+        };
+        let normed = x.apply_op2_no_bwd(&norm.weight, &op)?;
+        if let Some(rows) = op.q8.into_inner().ok().flatten() {
+            q8_rows::hold(&normed, rows);
+        }
+        return Ok(normed);
+    }
+    norm.forward(x)
+}
+
+/// [`rms_norm_holding_q8`]'s preconditions: what `rmsnorm_q8_f32` indexes.
+#[cfg(feature = "candle-cuda")]
+fn norm_q8_on_cuda(x: &Tensor, norm: &RmsNorm) -> bool {
+    use candle_core::DType;
+    let Some(&ncols) = x.dims().last() else {
+        return false;
+    };
+    matches!(x.device(), Device::Cuda(_))
+        && q8_rows_wanted(x)
+        && x.dtype() == DType::F32
+        && norm.weight.dtype() == DType::F32
+        && norm.weight.dims() == [ncols]
+        && x.is_contiguous()
+        && norm.weight.is_contiguous()
+        && norm.weight.device().same_device(x.device())
+}
+
+/// [`Residual::write_into`]'s preconditions: two contiguous f32 operands of
+/// `dest`'s shape, all on one card. `SWARMLLM_ADD_INTO=apart` adds, then copies.
+#[cfg(feature = "candle-cuda")]
+fn add_into_on_cuda(a: &Tensor, b: &Tensor, dest: &Tensor) -> bool {
+    use candle_core::DType;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("SWARMLLM_ADD_INTO").as_deref() != Ok("apart"));
+    on && matches!(dest.device(), Device::Cuda(_))
+        && [a, b, dest].iter().all(|t| {
+            t.dtype() == DType::F32
+                && t.is_contiguous()
+                && t.dims() == dest.dims()
+                && t.device().same_device(dest.device())
+        })
+        && dest.elem_count() > 0
+}
+
+/// The Q8_1 rows the fused norm made, held for the products of its output.
+///
+/// **Held by the activation's identity, never its address**: the entry keeps
+/// the normed tensor itself, so its memory cannot be freed and reused while
+/// held, and a product takes the rows only for that very tensor — the same
+/// storage, offset, width and size ([`q8_rows::with_rows_made_for`]). It is TAKEN by
+/// the first group of products that matches (the merged Q|K|V or gate|up, or
+/// candle's shared group), and dropped by the next norm, at a graph group's
+/// cut and at the end of a capture ([`q8_rows::forget`]) — memory a captured group made
+/// never outlives that group (`cuda_graph::Cutter::cut`).
+pub(crate) mod q8_rows {
+    use candle_core::Tensor;
+
+    #[cfg(feature = "candle-cuda")]
+    std::thread_local! {
+        static HELD: std::cell::RefCell<Option<(Tensor, candle_core::quantized::cuda::Q8Rows)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn hold(normed: &Tensor, rows: candle_core::quantized::cuda::Q8Rows) {
+        HELD.with(|h| *h.borrow_mut() = Some((normed.clone(), rows)));
+    }
+
+    /// What is held, taken — for a test to read the rows a kernel made.
+    #[cfg(all(test, feature = "candle-cuda"))]
+    pub(crate) fn taken_for_a_test() -> Option<(Tensor, candle_core::quantized::cuda::Q8Rows)> {
+        HELD.with(|h| h.borrow_mut().take())
+    }
+
+    /// Drop what is held, unread.
+    pub(crate) fn forget() {
+        #[cfg(feature = "candle-cuda")]
+        HELD.with(|h| *h.borrow_mut() = None);
+    }
+
+    /// Run `f` — the products of `xs` — with the rows made for `xs`, if any.
+    pub(crate) fn with_rows_made_for<T>(xs: &Tensor, f: impl FnOnce() -> T) -> T {
+        #[cfg(feature = "candle-cuda")]
+        {
+            let held = HELD.with(|h| {
+                let mut h = h.borrow_mut();
+                let same = h.as_ref().is_some_and(|(made, _)| {
+                    made.same_storage(xs)
+                        && made.is_contiguous()
+                        && xs.is_contiguous()
+                        && made.layout().start_offset() == xs.layout().start_offset()
+                        && made.elem_count() == xs.elem_count()
+                        && made.dims().last() == xs.dims().last()
+                });
+                if same {
+                    h.take()
+                } else {
+                    None
+                }
+            });
+            if let Some((_made, rows)) = held {
+                return candle_core::quantized::cuda::with_quantized_activation(&rows, f);
+            }
+        }
+        #[cfg(not(feature = "candle-cuda"))]
+        let _ = xs;
+        f()
+    }
+}
+
 #[cfg(feature = "candle-cuda")]
 mod cuda {
     use candle_core::{CpuStorage, CustomOp3, Layout, Result, Shape};
 
     pub(super) struct AddRmsNorm {
         pub(super) eps: f32,
+        /// `Some` when the launch also writes the normed rows as Q8_1
+        /// (`add_rmsnorm_q8_f32`), which it leaves here for the caller.
+        pub(super) q8: Option<std::sync::Mutex<Option<candle_core::quantized::cuda::Q8Rows>>>,
     }
 
     impl CustomOp3 for AddRmsNorm {
@@ -372,13 +526,54 @@ mod cuda {
                 block_dim: (block_size, 1, 1),
                 shared_mem_bytes: 0,
             };
+            let ncols_i = ncols as i32;
+            let block_i = block_size as i32;
+            if let Some(made) = &self.q8 {
+                use candle_core::quantized::cuda::Q8Rows;
+                // Every byte assigned: the kernel's second loop covers each
+                // row's padded columns (`add_rmsnorm_q8_f32`'s LAYOUT note).
+                let mut q8 = dev.alloc_fully_overwritten::<u8>(Q8Rows::bytes_for(ncols, nrows))?;
+                let padded_i = Q8Rows::padded_cols(ncols) as i32;
+                let func = dev.get_or_load_custom_func(
+                    "add_rmsnorm_q8_f32",
+                    "swarmllm_fused_decode",
+                    crate::inference::fast_math::FUSED_DECODE_PTX,
+                )?;
+                {
+                    let (mut normed, mut sum) = out.split_at_mut(numel);
+                    let mut builder = func.builder();
+                    builder.arg(&a);
+                    builder.arg(&b);
+                    builder.arg(&alpha);
+                    builder.arg(&mut normed);
+                    builder.arg(&mut sum);
+                    builder.arg(&mut q8);
+                    builder.arg(&ncols_i);
+                    builder.arg(&padded_i);
+                    builder.arg(&block_i);
+                    builder.arg(&self.eps);
+                    // SAFETY: ffi. As below, plus `q8` sized by
+                    // `Q8Rows::bytes_for(ncols, nrows)`: `nrows` rows of
+                    // `padded_cols(ncols) / 32` blocks, every one written.
+                    unsafe { builder.launch(cfg) }.w()?;
+                }
+                let rows = Q8Rows::new(q8, ncols, nrows)?;
+                if let Ok(mut slot) = made.lock() {
+                    *slot = Some(rows);
+                }
+                let mut out_dims = Vec::with_capacity(dims.len() + 1);
+                out_dims.push(2);
+                out_dims.extend_from_slice(dims);
+                return Ok((
+                    candle_core::CudaStorage::wrap_cuda_slice(out, dev),
+                    Shape::from_dims(&out_dims),
+                ));
+            }
             let func = dev.get_or_load_custom_func(
                 "add_rmsnorm_f32",
                 "swarmllm_fused_decode",
                 crate::inference::fast_math::FUSED_DECODE_PTX,
             )?;
-            let ncols_i = ncols as i32;
-            let block_i = block_size as i32;
             {
                 // `&mut`: cudarc implements `PushKernelArg` for a
                 // `CudaViewMut` only by mutable reference (0.19.9, launch.rs).
@@ -405,6 +600,165 @@ mod cuda {
                 candle_core::CudaStorage::wrap_cuda_slice(out, dev),
                 Shape::from_dims(&out_dims),
             ))
+        }
+    }
+
+    /// `rmsnorm_q8_f32`: the norm of a tensor, its rows also written as Q8_1,
+    /// left in `q8` for the caller ([`super::rms_norm_holding_q8`]).
+    pub(super) struct RmsNormQ8 {
+        pub(super) eps: f32,
+        pub(super) q8: std::sync::Mutex<Option<candle_core::quantized::cuda::Q8Rows>>,
+    }
+
+    impl candle_core::CustomOp2 for RmsNormQ8 {
+        fn name(&self) -> &'static str {
+            "rms-norm-q8"
+        }
+
+        /// Never reached: [`super::rms_norm_holding_q8`] sends every other
+        /// device to [`super::RmsNorm::forward`].
+        fn cpu_fwd(
+            &self,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            candle_core::bail!("rms-norm-q8 is CUDA-only")
+        }
+
+        /// One block per row of [`super::norm_block`]'s threads, as
+        /// [`super::RmsNorm::forward`] launches candle's `rmsnorm` — the
+        /// geometry the reduction's bits depend on.
+        fn cuda_fwd(
+            &self,
+            s1: &candle_core::CudaStorage,
+            l1: &Layout,
+            s2: &candle_core::CudaStorage,
+            l2: &Layout,
+        ) -> Result<(candle_core::CudaStorage, Shape)> {
+            use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+            use candle_core::cuda_backend::WrapErr;
+            use candle_core::quantized::cuda::Q8Rows;
+
+            let dev = s1.device.clone();
+            let (Some((xo, xe)), Some((wo, we))) =
+                (l1.contiguous_offsets(), l2.contiguous_offsets())
+            else {
+                candle_core::bail!("rms-norm-q8: inputs must be contiguous");
+            };
+            let dims = l1.shape().dims();
+            let numel = xe - xo;
+            let ncols = *dims.last().unwrap_or(&0);
+            if numel == 0 || ncols == 0 || numel % ncols != 0 || we - wo != ncols {
+                candle_core::bail!("rms-norm-q8: bad shape {dims:?} alpha={}", we - wo);
+            }
+            let nrows = numel / ncols;
+            let x = s1.as_cuda_slice::<f32>()?.slice(xo..xe);
+            let alpha = s2.as_cuda_slice::<f32>()?.slice(wo..we);
+            let mut normed = dev.alloc_fully_overwritten::<f32>(numel)?;
+            let mut q8 = dev.alloc_fully_overwritten::<u8>(Q8Rows::bytes_for(ncols, nrows))?;
+            let block_size = super::norm_block(ncols);
+            let cfg = LaunchConfig {
+                grid_dim: (nrows as u32, 1, 1),
+                block_dim: (block_size, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let func = dev.get_or_load_custom_func(
+                "rmsnorm_q8_f32",
+                "swarmllm_fused_decode",
+                crate::inference::fast_math::FUSED_DECODE_PTX,
+            )?;
+            let ncols_i = ncols as i32;
+            let padded_i = Q8Rows::padded_cols(ncols) as i32;
+            let block_i = block_size as i32;
+            let mut builder = func.builder();
+            builder.arg(&x);
+            builder.arg(&alpha);
+            builder.arg(&mut normed);
+            builder.arg(&mut q8);
+            builder.arg(&ncols_i);
+            builder.arg(&padded_i);
+            builder.arg(&block_i);
+            builder.arg(&self.eps);
+            // SAFETY: ffi. Contiguity and lengths checked above; the kernel
+            // reads `nrows * ncols` of `x` and `ncols` of `alpha`, writes
+            // `nrows * ncols` of `normed` and every byte of `q8`
+            // (`Q8Rows::bytes_for`).
+            unsafe { builder.launch(cfg) }.w()?;
+            let rows = Q8Rows::new(q8, ncols, nrows)?;
+            if let Ok(mut slot) = self.q8.lock() {
+                *slot = Some(rows);
+            }
+            Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(normed, dev),
+                l1.shape().clone(),
+            ))
+        }
+    }
+
+    /// `add_into_f32`: `dest = a + b` in place ([`super::Residual::write_into`]).
+    pub(super) struct AddInto;
+
+    impl candle_core::InplaceOp3 for AddInto {
+        fn name(&self) -> &'static str {
+            "add-into"
+        }
+
+        /// Never reached: [`super::Residual::write_into`] adds, then copies,
+        /// off a card.
+        fn cpu_fwd(
+            &self,
+            _: &mut CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+            _: &CpuStorage,
+            _: &Layout,
+        ) -> Result<()> {
+            candle_core::bail!("add-into is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s1: &mut candle_core::CudaStorage,
+            l1: &Layout,
+            s2: &candle_core::CudaStorage,
+            l2: &Layout,
+            s3: &candle_core::CudaStorage,
+            l3: &Layout,
+        ) -> Result<()> {
+            use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+            use candle_core::cuda_backend::WrapErr;
+
+            let (Some((oo, oe)), Some((ao, ae)), Some((bo, be))) = (
+                l1.contiguous_offsets(),
+                l2.contiguous_offsets(),
+                l3.contiguous_offsets(),
+            ) else {
+                candle_core::bail!("add-into: operands must be contiguous");
+            };
+            let numel = oe - oo;
+            if ae - ao != numel || be - bo != numel || numel == 0 {
+                candle_core::bail!("add-into: sizes {} {} {}", numel, ae - ao, be - bo);
+            }
+            let dev = s1.device.clone();
+            let a = s2.as_cuda_slice::<f32>()?.slice(ao..ae);
+            let b = s3.as_cuda_slice::<f32>()?.slice(bo..be);
+            let mut out = s1.as_cuda_slice_mut::<f32>()?.slice_mut(oo..oe);
+            let func = dev.get_or_load_custom_func(
+                "add_into_f32",
+                "swarmllm_fused_decode",
+                crate::inference::fast_math::FUSED_DECODE_PTX,
+            )?;
+            let mut builder = func.builder();
+            builder.arg(&numel);
+            builder.arg(&a);
+            builder.arg(&b);
+            builder.arg(&mut out);
+            // SAFETY: ffi. Three contiguous ranges of `numel` f32s, checked above.
+            unsafe { builder.launch(LaunchConfig::for_num_elems(numel as u32)) }.w()?;
+            Ok(())
         }
     }
 
@@ -630,6 +984,146 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The fused norm's Q8_1 rows are `quantize_q8_1`'s of its normed output,
+    /// byte for byte — at a width that pads (2304), one normed by 32 threads
+    /// (384) and by 1024, one row and several — and a product of that output
+    /// READS them: it takes the held rows, answers as the product that
+    /// quantizes for itself, bit for bit, and answers otherwise when the rows
+    /// held for it are another tensor's (so it is not ignoring them).
+    ///
+    /// ⚠ Gated: `cargo test --features candle-cuda --lib residual_norm -- --nocapture`.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn cuda_the_norms_q8_rows_are_quantize_q8_1s() {
+        use candle_core::quantized::cuda::Q8Rows;
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let dev = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED norm q8 rows: no CUDA device ({e})");
+                return;
+            }
+        };
+        let Device::Cuda(card) = &dev else {
+            unreachable!("new_cuda made a card device")
+        };
+        let held = q8_rows::taken_for_a_test;
+        for shape in [
+            vec![1usize, 1, 3584],
+            vec![1, 1, 2304],
+            vec![3, 1, 2048],
+            vec![2, 1, 384],
+            vec![8, 1, 896],
+        ] {
+            let ncols = *shape.last().unwrap();
+            let n = norm(ncols, &dev);
+            let a = Tensor::randn(0f32, 1.0, shape.as_slice(), &dev).unwrap();
+            let b = Tensor::randn(0f32, 3.0, shape.as_slice(), &dev).unwrap();
+            q8_rows::forget();
+            let (_, normed) = add_rms_norm(&a, &b, &n).unwrap();
+            let (made, rows) = held().unwrap_or_else(|| panic!("{shape:?}: no rows held"));
+            assert!(
+                made.same_storage(&normed),
+                "{shape:?}: held for another tensor"
+            );
+            let got = rows.to_host(card).unwrap();
+            let want = Q8Rows::quantize(&normed).unwrap().to_host(card).unwrap();
+            assert_eq!(got.len(), want.len(), "{shape:?}");
+            if let Some(i) = got.iter().zip(&want).position(|(g, w)| g != w) {
+                panic!(
+                    "{shape:?}: byte {i} (block {}) differs: norm {} vs quantize_q8_1 {}",
+                    i / 36,
+                    got[i],
+                    want[i]
+                );
+            }
+
+            let w = Tensor::randn(0f32, 0.05, (64, ncols), &dev).unwrap();
+            let proj = crate::inference::layers::QMatMul::from_qtensor(
+                QTensor::quantize(&w, GgmlDType::Q4_0).unwrap(),
+            )
+            .unwrap();
+            let (_, normed) = add_rms_norm(&a, &b, &n).unwrap();
+            let read = proj.forward(&normed).unwrap();
+            assert!(
+                held().is_none(),
+                "{shape:?}: the product left the rows held"
+            );
+            let own = proj.forward(&normed.copy().unwrap()).unwrap();
+            assert_eq!(
+                bits(&read),
+                bits(&own),
+                "{shape:?}: the held rows changed the product"
+            );
+
+            // A residual that is already one tensor (after a graph group
+            // boundary): `rmsnorm_q8_f32`, the plain norm's bits, its rows.
+            let x = Tensor::randn(0f32, 2.0, shape.as_slice(), &dev).unwrap();
+            let (_, normed) = Residual::Ready(x.clone()).add_norm(&n).unwrap();
+            assert_eq!(
+                bits(&normed),
+                bits(&n.forward(&x).unwrap()),
+                "{shape:?}: the ready norm moved"
+            );
+            let (made, rows) =
+                held().unwrap_or_else(|| panic!("{shape:?}: no rows held for the ready norm"));
+            assert!(made.same_storage(&normed));
+            assert_eq!(
+                rows.to_host(card).unwrap(),
+                Q8Rows::quantize(&normed).unwrap().to_host(card).unwrap(),
+                "{shape:?}: the ready norm's rows"
+            );
+
+            // Rows of another tensor, held for this one: the product follows them.
+            let (_, normed) = add_rms_norm(&a, &b, &n).unwrap();
+            let other = Tensor::randn(0f32, 1.0, shape.as_slice(), &dev).unwrap();
+            q8_rows::hold(&normed, Q8Rows::quantize(&other).unwrap());
+            let planted = proj.forward(&normed).unwrap();
+            assert_ne!(
+                bits(&planted),
+                bits(&own),
+                "{shape:?}: the product never read the rows"
+            );
+        }
+        q8_rows::forget();
+    }
+
+    /// A group boundary's pending sum added straight into the parked state is
+    /// the sum taken and copied there, bit for bit; a ready residual is copied.
+    ///
+    /// ⚠ Gated: `cargo test --features candle-cuda --lib residual_norm -- --nocapture`.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn cuda_a_pending_sum_written_into_place_is_the_sum_copied() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let dev = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED write_into: no CUDA device ({e})");
+                return;
+            }
+        };
+        for shape in [vec![1usize, 1, 3584], vec![1, 5, 2304]] {
+            let a = Tensor::randn(0f32, 1.0, shape.as_slice(), &dev).unwrap();
+            let b = Tensor::randn(0f32, 3.0, shape.as_slice(), &dev).unwrap();
+            let parked = Tensor::zeros(shape.as_slice(), candle_core::DType::F32, &dev).unwrap();
+            assert!(
+                add_into_on_cuda(&a, &b, &parked),
+                "{shape:?} should add in place"
+            );
+            Residual::pending(a.clone(), b.clone())
+                .write_into(&parked)
+                .unwrap();
+            assert_eq!(
+                bits(&parked),
+                bits(&(&a + &b).unwrap()),
+                "{shape:?}: the parked sum"
+            );
+            Residual::Ready(a.clone()).write_into(&parked).unwrap();
+            assert_eq!(bits(&parked), bits(&a), "{shape:?}: the parked copy");
         }
     }
 

@@ -4410,7 +4410,15 @@ experts kept in RAM.
    Llama-3.2-3B 481 → 453, Gemma-2-2B 529 → 503, Qwen3-1.7B 453 → 425, replies identical (`~/swarmllm-gate/qkv1212/kcount.sh`;
    the card test compares Q's bits, red with Q's bias dropped). Prior art: llama.cpp 4b1a27f fuses `RMS_NORM, MUL, ROPE, VIEW, SET_ROWS` into one launch
    (`ggml-cuda.cu:3225`, `ggml_cuda_should_fuse_rope_set_rows`); vLLM's `reshape_and_cache_flash` writes K and V in
-   one kernel. Bit-identity holds as for the head norm fold (`__float2half` is candle's cast). **A peer's banks reach this node** (2026-12-11): its resident-model entry
+   one kernel. Bit-identity holds as for the head norm fold (`__float2half` is candle's cast). **A product's input written as Q8_1 by the kernel that makes it, 2026-12-13** (−3.5 a dense layer): the add+norm,
+   the boundary's plain norm and SiLU·up write `quantize_q8_1`'s rows beside their values, taken by the product that
+   reads that tensor (`residual_norm::q8_rows`), and a group boundary's sum is added in place (`add_into_f32`).
+   Qwen2.5-Coder-7B 453 → 355 launches a decode token, Llama-3.2-3B 453 → 355, Qwen3-1.7B 425 → 327, Gemma-2-2B
+   503 → 438, replies identical (`docs/invariants/inference.md` § "A product's input is written as Q8_1"; A/B
+   `SWARMLLM_NORM_Q8` / `…_SILU_Q8` / `…_ADD_INTO=apart`). **The decode clock did not move** (7B 14.41-14.49 against
+   14.37-14.45 ms a step, ABBA ×2; the small models inside their spread too): a captured launch is ~1 µs and these steps
+   read weights. Left, so worth less than they look: `wo`'s input (the attention combine could write it, −1 a layer)
+   and Gemma's GELU·up (one launch writing `down`'s rows, −2 a layer). **A peer's banks reach this node** (2026-12-11): its resident-model entry
    carries `expert_banks` (layers, slots, the decode picks found in a slot / copied in, in 5-point
    steps so gossip is not republished every step; `ExpertBankTotals::for_peers`), shown in
    `/api/admin/peers` — diagnostic only, nothing plans on it; it is what (a)'s pricing would first be
@@ -11110,7 +11118,9 @@ grep `^| N |`).
   now `Option`: both loader paths (parallel and the shard reader's) skip them on a shared layer — also when a file
   carries them, which no longer loads 18 layers' unread K and V — and a layer keeping its own cache without them is
   an error, not a panic. Test: `a_shared_kv_layer_attends_its_source_layers_cache_and_never_its_own` (a shared layer answers the same
-  with new K/V weights and with none). Field check left: the model on a build carrying this, through a probe node that holds its parts.
+  with new K/V weights and with none). Its reproduction — the upload's header over zero weights (`truncate -s`) — loads its
+  42 layers and decodes on a build carrying this (2026-12-13), where v0.3.341 refused `blk.24.attn_k`. Field check left:
+  the model itself, through a probe node that holds its parts.
 - #595 — `P2` — **A named `tool_choice` and `parallel_tool_calls: false` were accepted and ignored — CLOSED: fixed.**
   Field report 2026-12-12: forcing `calculator` with `get_weather` also offered still called `get_weather` on three
   families, on chat completions and `/v1/responses`; an unknown name and `tool_choice: "sometimes"` were answered 200;

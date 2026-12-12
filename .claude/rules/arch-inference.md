@@ -55,6 +55,7 @@ Default `cargo check` compiles no `cfg`-gated path: after changing a signature g
 
 Judge a change by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark), not the clock.
 
+- A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place. A/B `SWARMLLM_NORM_Q8`, `…_SILU_Q8`, `…_ADD_INTO=apart`.
 - **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined into one weight at load (`layers::merge_projections_sharing_an_input`; A/B `SWARMLLM_MERGE_PROJECTIONS=0`; on a processor `SWARMLLM_MERGE_FFN_ON_PROCESSOR=0` keeps gate|up apart) — on a card its shares are VIEWS read via `fast_math::RowView`: `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
 - ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`).
 - A card test takes `cuda_graph::card_to_itself()` first.
@@ -185,7 +186,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `SWARMLLM_MTP=0`); `split::block_drafter` (`SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (#541 (i), `…_ON_HYBRID=0`; rounds: `sibling_before_the_card`), and lends room (#541 (c)): `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). It keeps its conversation, reads once the pace paid, rounds only where faster, first priced by the last reply (`SiblingPace`, `…_PACE_CARRIED=0`; #541 (f)-(i)).
+Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `SWARMLLM_MTP=0`); `split::block_drafter` (`SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (#541 (i), `…_ON_HYBRID=0`), and lends room (#541 (c)): `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). Its pace: `SiblingPace` (`…_PACE_CARRIED=0`; #541 (f)-(i)).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 
@@ -263,7 +264,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED (2026-09-25)
 
-**`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids`, `top_k_softmax`, `gate_up_silu`, `down_and_sum`, `sum_over_picks`); A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`, `…_ROUTE_WEIGHTS=compose`, `…_GATE_UP=apart`, `…_DOWN_SUM=apart`, `…_ROW_READ=staged`.
+**`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0` and the evidence's).
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "The card's expert kernels read rows directly", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 

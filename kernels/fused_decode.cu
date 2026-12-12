@@ -220,6 +220,224 @@ extern "C" __global__ void add_rmsnorm_f32(
     }
 }
 
+// `add_rmsnorm_f32` that ALSO writes its normed rows as the Q8_1 blocks the
+// next quantized product reads — the `quantize_q8_1` launch that followed it,
+// gone (FUTURE_WORK #366 (5): 2 of a dense layer's ~16 decode launches).
+//
+// ⚠ **Bit-identical to the pair it replaces.** The first loop, the reduction
+// and every `normed` value are `add_rmsnorm_f32`'s, expression for expression;
+// each 32-column block is then quantized as candle's `quantize_q8_1`
+// (`candle-kernels/src/quantized.cu`) does it: the block's 32 values are one
+// warp's lanes (`block_size` is 32 or 1024, so a pass's column `col` sits at
+// lane `col % 32` of a whole warp), `amax` and `sum` by the same xor-shuffle
+// reductions, `d = amax / 127`, `q = roundf(x / d)`, `ds = (half(d), half(sum))`.
+// Columns past `ncols` up to `ncols_padded` (a multiple of 512, candle's
+// `MATRIX_ROW_PADDING`) are zeros, as there. Pinned on the card by
+// `cuda_the_norms_q8_rows_are_quantize_q8_1s`.
+//
+// LAYOUT: `q8` holds `rows * ncols_padded / 32` blocks of 36 bytes
+// (`block_q8_1`: half2 ds, then 32 int8), row r's from block r * ncols_padded / 32
+// — every byte assigned, so it may come from `alloc_fully_overwritten`.
+struct fd_block_q8_1 {
+    half2 ds;
+    int8_t qs[32];
+};
+
+static __device__ __forceinline__ float fd_warp_reduce_max(float x) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, mask, 32));
+    }
+    return x;
+}
+
+// Lane `i_padded % 32` of the warp quantizing the Q8_1 block `i_padded / 32`
+// holds `xi`: the block written as candle's `quantize_q8_1` writes it
+// (`candle-kernels/src/quantized.cu`) — amax and sum by the same xor-shuffle
+// reductions, d = amax / 127, q = roundf(x / d), ds = (half(d), half(sum)).
+// Every lane of the warp must call it, for the same block.
+static __device__ __forceinline__ void fd_quantize_q8_1_lane(
+    const float xi, fd_block_q8_1 *q8, const size_t i_padded
+) {
+    float amax = fabsf(xi);
+    float bsum = xi;
+    amax = fd_warp_reduce_max(amax);
+    bsum = fd_warp_reduce_sum(bsum);
+    const float d = amax / 127;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    fd_block_q8_1 *y = q8 + i_padded / 32;
+    y->qs[i_padded % 32] = q;
+    if (i_padded % 32 == 0) {
+        reinterpret_cast<half&>(y->ds.x) = d;
+        reinterpret_cast<half&>(y->ds.y) = bsum;
+    }
+}
+
+extern "C" __global__ void add_rmsnorm_q8_f32(
+    const float *a,
+    const float *b,
+    const float *alpha,
+    float *normed,
+    float *sum,
+    fd_block_q8_1 *q8,
+    const int ncols,
+    const int ncols_padded,
+    const int block_size,
+    const float eps
+) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    float tmp = 0.0f; // partial sum for thread in warp
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = a[row*ncols + col] + b[row*ncols + col];
+        sum[row*ncols + col] = xi;
+        tmp += xi * xi;
+    }
+
+    // sum up partial sums
+    tmp = fd_warp_reduce_sum(tmp);
+    if (block_size > 32) {
+        __shared__ float s_sum[32];
+        int warp_id = threadIdx.x / 32;
+        int lane_id = threadIdx.x % 32;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = s_sum[lane_id];
+        tmp = fd_warp_reduce_sum(tmp);
+    }
+
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    // `ncols_padded` and `block_size` are multiples of 32, so this bound is
+    // the same for every lane of a warp: the shuffles below see all 32.
+    for (int col = tid; col < ncols_padded; col += block_size) {
+        float xi = 0.0f;
+        if (col < ncols) {
+            float al = alpha[col];
+            xi = scale * sum[row*ncols + col] * al;
+            normed[row*ncols + col] = xi;
+        }
+        fd_quantize_q8_1_lane(xi, q8, (size_t)row*ncols_padded + col);
+    }
+}
+
+// candle's `rmsnorm_f32` (`candle-kernels/src/reduce.cu`) over a residual that
+// is already one tensor — a layer's input after a graph group boundary, or the
+// first layer's — writing its rows as Q8_1 too, as `add_rmsnorm_q8_f32` does for
+// a pending sum. Bit-identical to that kernel at `residual_norm::norm_block`'s
+// geometry (the one `RmsNorm::forward` launches it with) and to `quantize_q8_1`;
+// pinned by `cuda_the_norms_q8_rows_are_quantize_q8_1s`.
+extern "C" __global__ void rmsnorm_q8_f32(
+    const float *x,
+    const float *alpha,
+    float *normed,
+    fd_block_q8_1 *q8,
+    const int ncols,
+    const int ncols_padded,
+    const int block_size,
+    const float eps
+) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    float tmp = 0.0f; // partial sum for thread in warp
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x[row*ncols + col];
+        tmp += xi * xi;
+    }
+
+    // sum up partial sums
+    tmp = fd_warp_reduce_sum(tmp);
+    if (block_size > 32) {
+        __shared__ float s_sum[32];
+        int warp_id = threadIdx.x / 32;
+        int lane_id = threadIdx.x % 32;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = s_sum[lane_id];
+        tmp = fd_warp_reduce_sum(tmp);
+    }
+
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols_padded; col += block_size) {
+        float xi = 0.0f;
+        if (col < ncols) {
+            float a = alpha[col];
+            xi = scale * x[row*ncols + col] * a;
+            normed[row*ncols + col] = xi;
+        }
+        fd_quantize_q8_1_lane(xi, q8, (size_t)row*ncols_padded + col);
+    }
+}
+
+// `silu_mul_rows_f32` that ALSO writes its rows as the Q8_1 blocks the down
+// projection reads — the `quantize_q8_1` launch that followed it, gone
+// (FUTURE_WORK #366 (5), beside `add_rmsnorm_q8_f32`). Each value is
+// `silu_mul_rows_f32`'s expression; each 32-column block one warp's lanes
+// (`blockDim.x` 256, `width_padded` a multiple of 512). Columns past `width` to
+// `width_padded` are zeros. Pinned by `cuda_silu_mul_writes_quantize_q8_1s_rows`.
+//
+// LAYOUT: as `silu_mul_rows_f32`; `q8` holds `rows * width_padded / 32` blocks,
+// row r's from block r * width_padded / 32, every byte assigned. Launched by
+// `fast_math::rows_grid(rows, width_padded)`.
+extern "C" __global__ void silu_mul_rows_q8_f32(
+    const size_t rows,
+    const size_t width,
+    const size_t width_padded,
+    const float *gate,
+    const size_t gate_stride,
+    const float *up,
+    const size_t up_stride,
+    float *out,
+    fd_block_q8_1 *q8
+) {
+    for (size_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const float *gate_row = gate + r * gate_stride;
+        const float *up_row = up + r * up_stride;
+        float *out_row = out + r * width;
+        for (size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x; c < width_padded;
+             c += (size_t)blockDim.x * gridDim.x) {
+            float xi = 0.0f;
+            if (c < width) {
+                const float g = gate_row[c];
+                xi = (g / (1.0f + expf(-g))) * up_row[c];
+                out_row[c] = xi;
+            }
+            fd_quantize_q8_1_lane(xi, q8, r * width_padded + c);
+        }
+    }
+}
+
+// The residual's pending sum `a + b` written straight into `out` — memory made
+// outside a graph capture, where a group's last layer parks the hidden state
+// for the next group (`cuda_graph::DecodeGraph::boundaries`). It was
+// `badd_f32` into a new buffer, then `copy2d_f32` into the parked one: two
+// launches and an allocation at every group boundary (13 a decode step on a
+// 28-layer model at two layers a group). `out[i] = a[i] + b[i]` is candle's
+// `badd` expression, so the parked state is bit-identical
+// (`cuda_a_pending_sum_written_into_place_is_the_sum_copied`).
+extern "C" __global__ void add_into_f32(
+    const size_t numel,
+    const float *a,
+    const float *b,
+    float *out
+) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel;
+         i += (size_t)blockDim.x * gridDim.x) {
+        out[i] = a[i] + b[i];
+    }
+}
+
 // Partial RoPE — rotate the leading `rope_dim` of every head, copy the rest —
 // as ONE kernel.
 //

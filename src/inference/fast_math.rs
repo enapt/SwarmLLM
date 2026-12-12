@@ -368,6 +368,19 @@ fn fuse_silu_mul_on_cuda() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_FUSE_SILU_MUL").as_deref() != Ok("0"))
 }
 
+/// Whether [`silu_mul`] on a card also writes its rows as Q8_1 for the down
+/// projection (`silu_mul_rows_q8_f32`, `residual_norm::q8_rows`): for the rows
+/// candle's vector kernels multiply (at most 8), as the norm's
+/// (`residual_norm::q8_rows_wanted`). `SWARMLLM_SILU_Q8=apart` keeps the
+/// quantize a launch of its own — the A/B in one binary.
+#[cfg(feature = "candle-cuda")]
+fn silu_q8_wanted(gate: &Tensor) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("SWARMLLM_SILU_Q8").as_deref() != Ok("apart"));
+    let width = gate.dims().last().copied().unwrap_or(0);
+    on && width > 0 && (1..=8).contains(&(gate.elem_count() / width))
+}
+
 /// `SWARMLLM_SILU_ROWS=divided` launches the first `silu_mul_rows` kernel back, the one that
 /// found each element's row by dividing its index, so the grid-indexed one can be A/B'd inside
 /// one binary. The two evaluate one expression and are bit-identical:
@@ -545,6 +558,14 @@ pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
                     && RowView::of(gate.layout()).is_some()
                     && RowView::of(up.layout()).is_some() =>
             {
+                if silu_q8_wanted(gate) {
+                    let op = SiluMulQ8::default();
+                    let out = gate.apply_op2_no_bwd(up, &op)?;
+                    if let Some(rows) = op.q8.into_inner().ok().flatten() {
+                        crate::inference::residual_norm::q8_rows::hold(&out, rows);
+                    }
+                    return Ok(out);
+                }
                 return gate.apply_op2_no_bwd(up, &SiluMul);
             }
             _ => {}
@@ -806,6 +827,91 @@ impl CustomOp2 for GeluMul {
 
 #[derive(Debug, Clone)]
 struct SiluMul;
+
+/// [`SiluMul`] on a card whose rows are also written as Q8_1
+/// (`silu_mul_rows_q8_f32`), left in `q8` for [`silu_mul`].
+#[cfg(feature = "candle-cuda")]
+#[derive(Default)]
+struct SiluMulQ8 {
+    q8: std::sync::Mutex<Option<candle_core::quantized::cuda::Q8Rows>>,
+}
+
+#[cfg(feature = "candle-cuda")]
+impl CustomOp2 for SiluMulQ8 {
+    fn name(&self) -> &'static str {
+        "silu-mul-q8"
+    }
+
+    /// Never reached: [`silu_mul`] asks for it on a card only.
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("silu-mul-q8 is CUDA-only")
+    }
+
+    /// `silu_mul_rows_f32`'s launch over the padded width, every value its
+    /// expression, every row also written as Q8_1.
+    fn cuda_fwd(
+        &self,
+        s1: &candle_core::CudaStorage,
+        l1: &Layout,
+        s2: &candle_core::CudaStorage,
+        l2: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::PushKernelArg;
+        use candle_core::cuda_backend::WrapErr;
+        use candle_core::quantized::cuda::Q8Rows;
+
+        let dev = s1.device.clone();
+        let (Some(gv), Some(uv)) = (RowView::of(l1), RowView::of(l2)) else {
+            candle_core::bail!("silu-mul-q8: inputs must be rows");
+        };
+        if (gv.rows, gv.width) != (uv.rows, uv.width) {
+            candle_core::bail!("silu-mul-q8: shape mismatch {gv:?} vs {uv:?}");
+        }
+        let g = s1
+            .as_cuda_slice::<f32>()?
+            .slice(gv.start..gv.start + gv.extent());
+        let u = s2
+            .as_cuda_slice::<f32>()?
+            .slice(uv.start..uv.start + uv.extent());
+        let (rows, width, gs, us) = (gv.rows, gv.width, gv.row_stride, uv.row_stride);
+        let padded = Q8Rows::padded_cols(width);
+        let mut out = dev.alloc_fully_overwritten::<f32>(rows * width)?;
+        let mut q8 = dev.alloc_fully_overwritten::<u8>(Q8Rows::bytes_for(width, rows))?;
+        let func = dev.get_or_load_custom_func(
+            "silu_mul_rows_q8_f32",
+            "swarmllm_fused_decode",
+            FUSED_DECODE_PTX,
+        )?;
+        let mut builder = func.builder();
+        builder.arg(&rows);
+        builder.arg(&width);
+        builder.arg(&padded);
+        builder.arg(&g);
+        builder.arg(&gs);
+        builder.arg(&u);
+        builder.arg(&us);
+        builder.arg(&mut out);
+        builder.arg(&mut q8);
+        // SAFETY: ffi. Each input slice is its view's `extent`; the kernel
+        // writes `rows * width` of `out` and every byte of `q8`
+        // (`Q8Rows::bytes_for(width, rows)`: `rows` rows of `padded / 32` blocks).
+        unsafe { builder.launch(rows_grid(rows, padded)) }.w()?;
+        let made = Q8Rows::new(q8, width, rows)?;
+        if let Ok(mut slot) = self.q8.lock() {
+            *slot = Some(made);
+        }
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(out, dev),
+            Shape::from_dims(l1.shape().dims()),
+        ))
+    }
+}
 
 impl CustomOp2 for SiluMul {
     fn name(&self) -> &'static str {
@@ -1409,6 +1515,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// SiLU·up on a card for a decode's rows also writes them as Q8_1 for the
+    /// down projection: the values are the composed path's bit for bit, the
+    /// rows `quantize_q8_1`'s byte for byte (a width that pads, 8960; shares
+    /// of one product read in place), and a product of the output takes them.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn cuda_silu_mul_writes_quantize_q8_1s_rows() {
+        use candle_core::quantized::cuda::Q8Rows;
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let dev = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED silu q8 rows: no CUDA device ({e})");
+                return;
+            }
+        };
+        let Device::Cuda(card) = &dev else {
+            unreachable!("new_cuda made a card device")
+        };
+        let held = || crate::inference::residual_norm::q8_rows::taken_for_a_test();
+        for (rows, cols, apart) in [
+            (1usize, 18944usize, false),
+            (1, 8960, true),
+            (3, 4864, true),
+            (8, 1024, false),
+        ] {
+            let (gate, up) = if apart {
+                let both = Tensor::randn(0f32, 3.0, (1, rows, 2 * cols), &dev).unwrap();
+                (
+                    both.narrow(2, 0, cols).unwrap(),
+                    both.narrow(2, cols, cols).unwrap(),
+                )
+            } else {
+                (
+                    Tensor::randn(0f32, 3.0, (1, rows, cols), &dev).unwrap(),
+                    Tensor::randn(0f32, 1.0, (1, rows, cols), &dev).unwrap(),
+                )
+            };
+            crate::inference::residual_norm::q8_rows::forget();
+            let out = silu_mul(&gate, &up).unwrap();
+            let want = (candle_nn::ops::silu(&gate).unwrap() * &up).unwrap();
+            let bits = |t: &Tensor| -> Vec<u32> {
+                t.flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            };
+            assert_eq!(
+                bits(&out),
+                bits(&want),
+                "{rows}x{cols}: values differ from the composed path"
+            );
+            let (made, q8) = held().unwrap_or_else(|| panic!("{rows}x{cols}: no rows held"));
+            assert!(
+                made.same_storage(&out),
+                "{rows}x{cols}: held for another tensor"
+            );
+            let got = q8.to_host(card).unwrap();
+            let want = Q8Rows::quantize(&out).unwrap().to_host(card).unwrap();
+            assert_eq!(got.len(), want.len());
+            if let Some(i) = got.iter().zip(&want).position(|(g, w)| g != w) {
+                panic!(
+                    "{rows}x{cols}: byte {i} differs: silu {} vs quantize_q8_1 {}",
+                    got[i], want[i]
+                );
+            }
+            let w = Tensor::randn(0f32, 0.05, (64, cols), &dev).unwrap();
+            let down = crate::inference::layers::QMatMul::from_qtensor(
+                candle_core::quantized::QTensor::quantize(
+                    &w,
+                    candle_core::quantized::GgmlDType::Q4_0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let out = silu_mul(&gate, &up).unwrap();
+            let read = down.forward(&out).unwrap();
+            assert!(
+                held().is_none(),
+                "{rows}x{cols}: the product left the rows held"
+            );
+            let own = down.forward(&out.copy().unwrap()).unwrap();
+            assert_eq!(
+                bits(&read),
+                bits(&own),
+                "{rows}x{cols}: the held rows changed the product"
+            );
+        }
+        crate::inference::residual_norm::q8_rows::forget();
     }
 
     /// What a card kernel may read in place: a contiguous tensor, or one

@@ -359,16 +359,18 @@ impl QMatMul {
         xs.to_device(&Device::Cpu).map(Some)
     }
 
-    /// The product on the device that holds the weight.
+    /// The product on the device that holds the weight — reading the Q8_1
+    /// rows the norm that made `xs` wrote, where it did
+    /// (`residual_norm::q8_rows`).
     fn forward_here(&self, xs: &Tensor) -> CandleResult<Tensor> {
-        match &self.inner {
+        crate::inference::residual_norm::q8_rows::with_rows_made_for(xs, || match &self.inner {
             QMatMulInner::Standard(m) => m.forward(xs),
             QMatMulInner::FusedSlice { fused, offset, len } => {
                 let full = fused.forward(xs)?;
                 full.narrow(candle_core::D::Minus1, *offset, *len)?
                     .contiguous()
             }
-        }
+        })
     }
 
     /// Run several weight matrices against ONE activation, doing the work that
@@ -442,8 +444,20 @@ impl QMatMul {
         }
     }
 
-    /// [`Self::forward_shared`] on the device that holds the weights.
+    /// [`Self::forward_shared`] on the device that holds the weights, reading
+    /// the Q8_1 rows the norm that made `xs` wrote, where it did
+    /// (`residual_norm::q8_rows`).
     fn forward_shared_here(
+        xs: &Tensor,
+        ws: &[&Self],
+        views_on_processor: bool,
+    ) -> CandleResult<Vec<Tensor>> {
+        crate::inference::residual_norm::q8_rows::with_rows_made_for(xs, || {
+            Self::forward_shared_each(xs, ws, views_on_processor)
+        })
+    }
+
+    fn forward_shared_each(
         xs: &Tensor,
         ws: &[&Self],
         views_on_processor: bool,

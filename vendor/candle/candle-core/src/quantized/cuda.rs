@@ -659,6 +659,7 @@ fn mul_mat_vec_via_q8_1(
 ///
 /// → `docs/invariants/inference.md` § "A decode token is bound by GPU
 ///   submission COUNT, not bandwidth"
+#[derive(Clone)]
 struct SharedQ8 {
     ncols: usize,
     b_size: usize,
@@ -724,18 +725,117 @@ fn shared_put(ncols: usize, b_size: usize, layout: i32, buf: &std::sync::Arc<Cud
 /// share; [`crate::quantized::QMatMul::forward_shared`] is the only public way
 /// in, and it holds that invariant by owning the loop.
 pub(crate) fn with_shared_activation<T>(f: impl FnOnce() -> T) -> T {
-    /// Clears the slot however the group ends. **Not cosmetic**: on a panic an
-    /// early return would leave a quantized activation visible to the next
+    with_entries(Vec::new(), f)
+}
+
+/// The group's slot for `f`, holding `seed` beside whatever an enclosing group
+/// (of the SAME activation: [`with_quantized_activation`] wraps the products
+/// of one input) already holds, and put back as it was when `f` ends.
+fn with_entries<T>(seed: Vec<SharedQ8>, f: impl FnOnce() -> T) -> T {
+    /// Restores the slot however the group ends. **Not cosmetic**: on a panic
+    /// an early return would leave a quantized activation visible to the next
     /// matmul on this thread, and a stale reuse is a silently wrong reply.
-    struct Clear;
-    impl Drop for Clear {
+    struct Restore(Option<Vec<SharedQ8>>);
+    impl Drop for Restore {
         fn drop(&mut self) {
-            SHARED_Q8.with(|s| *s.borrow_mut() = None);
+            let before = self.0.take();
+            SHARED_Q8.with(|s| *s.borrow_mut() = before);
         }
     }
-    SHARED_Q8.with(|s| *s.borrow_mut() = Some(Vec::new()));
-    let _clear = Clear;
+    let before = SHARED_Q8.with(|s| s.borrow_mut().take());
+    let mut entries = before.clone().unwrap_or_default();
+    entries.extend(seed);
+    SHARED_Q8.with(|s| *s.borrow_mut() = Some(entries));
+    let _restore = Restore(before);
     f()
+}
+
+/// SwarmLLM patch: an activation's Q8_1 rows as candle's vector kernels read
+/// them (`quantize_q8_1`'s layout: each row `pad(ncols, 512)` columns of
+/// 36-byte blocks), made by the kernel that made the activation — SwarmLLM's
+/// `add_rmsnorm_q8_f32`, which normalises a row and quantizes it in one launch
+/// (FUTURE_WORK #366 (5)). [`with_quantized_activation`] hands them to the
+/// products of that activation, in place of their own `quantize_q8_1`.
+pub struct Q8Rows {
+    ncols: usize,
+    rows: usize,
+    buf: std::sync::Arc<CudaSlice<u8>>,
+}
+
+impl Q8Rows {
+    /// The columns a row is padded to.
+    pub fn padded_cols(ncols: usize) -> usize {
+        pad(ncols, MATRIX_ROW_PADDING)
+    }
+
+    /// The bytes `rows` rows of `ncols` take.
+    pub fn bytes_for(ncols: usize, rows: usize) -> usize {
+        rows * Self::padded_cols(ncols) * GgmlDType::Q8_1.type_size() / GgmlDType::Q8_1.block_size()
+    }
+
+    /// Rows already written into `buf`; refused unless `buf` is exactly their size.
+    pub fn new(buf: CudaSlice<u8>, ncols: usize, rows: usize) -> Result<Self> {
+        if ncols == 0 || rows == 0 || buf.len() != Self::bytes_for(ncols, rows) {
+            crate::bail!(
+                "q8 rows: {} bytes for {rows} rows of {ncols} (want {})",
+                buf.len(),
+                Self::bytes_for(ncols, rows)
+            )
+        }
+        Ok(Self {
+            ncols,
+            rows,
+            buf: std::sync::Arc::new(buf),
+        })
+    }
+
+    /// `xs`'s rows (contiguous f32 on a card) quantized by candle's own
+    /// `quantize_q8_1` — the reference another kernel's rows are checked
+    /// against.
+    pub fn quantize(xs: &crate::Tensor) -> Result<Self> {
+        let ncols = xs.dims().last().copied().unwrap_or(0);
+        if ncols == 0 || xs.dtype() != crate::DType::F32 {
+            crate::bail!("q8 rows: want f32 rows, got {:?} {:?}", xs.dims(), xs.dtype())
+        }
+        let rows = xs.elem_count() / ncols;
+        let (storage, layout) = xs.storage_and_layout();
+        let crate::Storage::Cuda(s) = &*storage else {
+            crate::bail!("q8 rows: not on a card")
+        };
+        let Some((o1, o2)) = layout.contiguous_offsets() else {
+            crate::bail!("q8 rows: not contiguous")
+        };
+        let y = s.as_cuda_slice::<f32>()?.slice(o1..o2);
+        let dev = &s.device;
+        let mut buf = dev.alloc_zeros::<u8>(Self::bytes_for(ncols, rows))?;
+        quantize_q8_1(&y, &mut buf, ncols, rows, dev)?;
+        Self::new(buf, ncols, rows)
+    }
+
+    /// The rows' bytes, copied off the card.
+    pub fn to_host(&self, dev: &CudaDevice) -> Result<Vec<u8>> {
+        dev.clone_dtoh(&*self.buf)
+    }
+}
+
+/// SwarmLLM patch: run `f`, whose quantized products all read the activation
+/// `q8` was made from, with `q8` as that activation's Q8_1 rows — a product of
+/// `q8`'s width and rows on the vector kernels takes them instead of
+/// quantizing again (`shared_take`); one in another layout (MMQ, the row
+/// kernels) quantizes its own as before. The caller answers for "`f` reads only
+/// that activation" exactly as [`crate::quantized::QMatMul::forward_shared`]
+/// does: SwarmLLM checks it by the activation tensor's identity, held for the
+/// call.
+pub fn with_quantized_activation<T>(q8: &Q8Rows, f: impl FnOnce() -> T) -> T {
+    with_entries(
+        vec![SharedQ8 {
+            ncols: q8.ncols,
+            b_size: q8.rows,
+            layout: Q8_1_ROWS,
+            buf: q8.buf.clone(),
+        }],
+        f,
+    )
 }
 
 /// SwarmLLM patch: whether a product of `rows` activation rows against a

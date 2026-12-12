@@ -448,6 +448,9 @@ impl Cutter<'_> {
     /// copied into memory made OUTSIDE the capture ([`DecodeGraph::boundaries`]).
     /// An `Err` (`GROUP_REFUSED`) means stop the forward.
     pub(crate) fn cut(&mut self) -> Result<(), SwarmError> {
+        // Rows a norm of this group quantized for its products are this
+        // group's memory: never read, nor freed, by the next.
+        crate::inference::residual_norm::q8_rows::forget();
         let began = std::time::Instant::now();
         #[cfg(feature = "candle-cuda")]
         let cut = self.session.cut();
@@ -2623,9 +2626,13 @@ mod cuda {
             all_updated: true,
             refused_updates: Vec::new(),
         };
+        // Nothing a step before made is held into the capture, nor anything
+        // the capture made out of it (`residual_norm::q8_rows`).
+        crate::inference::residual_norm::q8_rows::forget();
         session.begin()?;
         let mut cutter = super::Cutter { session };
         let ran = forward(&mut cutter);
+        crate::inference::residual_norm::q8_rows::forget();
         let mut session = cutter.session;
         if let Some(r) = session.refusal.take() {
             return Err(r);

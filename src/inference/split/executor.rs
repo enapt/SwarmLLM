@@ -1943,7 +1943,8 @@ impl SplitModel {
             // made outside the capture, launch what is recorded, and carry on
             // recording from the parked copy — so the card runs this group
             // while the next is recorded. The sum a layer leaves pending is
-            // taken here (one add) rather than fused into the next norm.
+            // added into the parked memory here rather than fused into the
+            // next norm (`Residual::write_into`).
             let mut crossed = 0usize;
             let mut at_layer_end = |layer_idx: usize, hidden: Residual| {
                 let mut hidden = hidden;
@@ -1960,11 +1961,9 @@ impl SplitModel {
                 }
                 let parked = &boundaries[crossed % 2];
                 crossed += 1;
-                let value = hidden.into_tensor().map_err(SwarmError::internal)?;
-                parked
-                    .slice_set(&value, 0, 0)
-                    .map_err(SwarmError::internal)?;
-                drop(value);
+                // The pending sum added straight into the parked state (one
+                // launch where the sum and its copy were two).
+                hidden.write_into(parked).map_err(SwarmError::internal)?;
                 cutter.cut()?;
                 Ok(Residual::Ready(parked.clone()))
             };

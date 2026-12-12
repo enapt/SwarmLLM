@@ -2762,6 +2762,40 @@ every thread — candle's three passes and llama.cpp's `ggml_scale` → `ggml_ta
 (greedy 64 tokens, 4 threads, `reply_sc_*`). Test `the_processors_softcap_is_candles_composition_bit_for_bit` (a signed
 zero, a saturated logit, every chunk edge).
 
+### A product's input is written as Q8_1 by the kernel that makes it (2026-12-13)
+
+Every quantized product on a card (`mul_mat_vec_*_q8_1`) reads its input as Q8_1 rows, and the input was made in
+f32 by one launch and quantized by another (`quantize_q8_1`): 113 of a Qwen2.5-Coder-7B decode token's 453 launches
+— the attention norm's output for Q|K|V, the attention output for `wo`, the FFN norm's for gate|up, SiLU·up's for
+`down` (4 a layer), and the final norm's for the head. Now the kernels that make three of the four write the rows
+too: the fused add+norm (`add_rmsnorm_q8_f32`), the plain norm a graph group's boundary needs
+(`rmsnorm_q8_f32`, `Residual::add_norm`'s Ready arm) and SiLU·up (`silu_mul_rows_q8_f32`, which reads the merged
+gate|up's two views in place). Each writes the f32 values as before and, per warp of 32 columns, the block's
+`d = amax / 127`, `q = round(x / d)` and `sum` — `quantize_q8_1`'s own arithmetic (`fd_quantize_q8_1_lane`, the
+same `-O3` without fast math), padding columns to `pad(ncols, 512)` written as zeros by the same launch, since a
+capture admits no memset. The rows are HELD for that one tensor (`residual_norm::q8_rows`, thread-local, matched by
+storage, offset, element count and last dimension) and TAKEN by the product that reads it
+(`layers::QMatMul::forward` / `forward_shared` → vendored `quantized::cuda::with_quantized_activation`, which seeds
+the `SHARED_Q8` slot `with_shared_activation` already kept); anything else runs as before. They are forgotten at
+every graph cut and at a capture's start and end (`cuda_graph::Cutter::cut`), because a group may not read memory
+an earlier group allocated. And a group boundary's pending sum is added straight into the parked state
+(`add_into_f32`, `Residual::write_into`), where it was summed, then copied (`badd` + `copy2d`).
+
+Measured 2026-12-13 (`SWARMLLM_COUNT_KERNELS=1`, one CUDA build, every switch `=apart` the other arm, whole on the
+card through `test-split`, ``~/swarmllm-gate/nq81212/kcount.sh``): Qwen2.5-Coder-7B 453 → 355 launches a decode token
+(`quantize_q8_1` 113 → 28: only `wo`'s input is still quantized apart; `badd` 13 + `copy2d` 14 → `add_into` 13 +
+`copy2d` 1), Llama-3.2-3B 453 → 355, Qwen3-1.7B 425 → 327, Gemma-2-2B 503 → 438 (its GELU·up is two launches, so
+`down`'s input is still quantized apart too) — every reply's token ids identical in both arms. Card tests
+`cuda_the_norms_q8_rows_are_quantize_q8_1s` (held rows byte for byte `quantize_q8_1`'s, at widths that pad, batches
+of 1-8 rows; a product reading them bit for bit one that quantizes; rows planted for another tensor change the
+product, so the match is not vacuous), `cuda_silu_mul_writes_quantize_q8_1s_rows` (shares of one product read in
+place), `cuda_a_pending_sum_written_into_place_is_the_sum_copied`; with the block sum written wrong in the shared
+helper both quantize tests go red. A/B `SWARMLLM_NORM_Q8=apart`, `SWARMLLM_SILU_Q8=apart`, `SWARMLLM_ADD_INTO=apart`.
+Prior art: llama.cpp keeps `quantize_q8_1` a launch of its own (its fusions are rms_norm+mul(+add), PR #14800, and
+GLU/bias on the weight side, #16715); vLLM fuses add+RMSNorm with its activation quantization
+(`csrc/layernorm_quant_kernels.cu`). **The clock did not move** (decode after the first 8 steps, 160 tokens, arms A B B A twice, the same rig): Qwen2.5-Coder-7B 14.41-14.49 ms a step against 14.37-14.45 apart, Llama-3.2-3B 7.44-7.48 against 7.46-7.56, Qwen3-1.7B 6.39-6.66 against 6.44-6.66, Gemma-2-2B 6.69-7.38 against 6.97-7.27 — a captured step's launch costs about a microsecond, and these steps are bound by the weights read, so a cut of 98 launches is under the spread. It is kept for what is exact and cheap (bit-identical, one launch fewer where a step is recorded rather than replayed); a submission cut is judged by the count, the clock decides whether the next one is worth building. Next on the same line: the attention combine writing `wo`'s rows
+(−1 a layer, every family) and Gemma's GELU·up as one launch writing `down`'s (−2 a layer).
+
 ### What a change must keep
 
 - **Read the kernel before calling `alloc_fully_overwritten`.** The bound it
