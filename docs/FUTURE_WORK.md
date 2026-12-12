@@ -4055,6 +4055,13 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   prices a bank as the layers its slots hold), so the fit check prices the sibling's cache with the processor's
   layout. The room (the worker's own report) and the charge (folded per device from the worker's report) are right;
   only `sibling_bytes`' cache figure can differ, both f16. Fix: ask `keeps_expert_banks` there, with a test.
+  **Open, to measure (v0.3.340's release check, 2026-12-12)**: the check's card+processor arm (Qwen2.5 14B whole,
+  layers on both) attached `qwen2.5-0.5b-instruct-q8-0` beside it on the processor in every v0.3.340 run, and its
+  decode read 0.95x of v0.3.339's (0.97 / 0.94 by pair order); a six-reply re-run with the order swapped was mixed
+  (medians 16.8 and 13.8 against 15.6 and 15.7 tok/s). The helper shares the processor threads the 14B's processor
+  layers use. Next: A/B inside one binary, `SWARMLLM_SIBLING_ON_HYBRID=0` against the default, both orders, prose and
+  code, reading which rounds went to the helper. If it costs prose, the rule that keeps it only where it is faster
+  (`SiblingPace`, (f)-(i)) is what needs fixing.
 
 #### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
 `P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)
