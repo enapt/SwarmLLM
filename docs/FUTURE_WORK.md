@@ -4107,7 +4107,7 @@ many of a plan's ranges it holds (`lent_once`, the same review). An 8 GB
   2.1-2.8 s into decode, exactly where that price is paid. A processor seat is now priced by the sibling's own size
   (`split::read_price`, 4.5 ms a position per GiB of weights; A/B `SWARMLLM_SIBLING_READ_PRIOR=target`): the 0.5B's
   read of a 1,816-position conversation waits ~12 s of decode, so no 128-token reply pays it. **All four arms measured
-  2026-12-13 18:36-19:34Z** on an idle card (518 MiB, `~/swarmllm-gate/sib1212-{prose,code}-ab-split*-18*/19*`, the
+  2026-12-12 18:36-19:34Z** on an idle card (518 MiB, `~/swarmllm-gate/sib1212-{prose,code}-ab-split*-18*/19*`, the
   published v0.3.341, decode medians of six replies): prose on 16.25 / 16.20 / 16.66 / 16.58 against off 17.29 / 16.28
   / 17.67 / 16.48 tok/s; code on 14.81 / 14.77 / 14.66 / 15.36 against off 15.09 / 15.87 / 15.44 / 15.04 — about 3%
   slower on both. Seven of eight "on" sittings read the conversation (1,815-2,785 positions, 3.2-5.5 s, starting

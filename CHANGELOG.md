@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.3.342-alpha] — 2026-12-13
+
+**Requests that name a tool now get that tool, and fields this computer cannot honour are refused instead of
+ignored.** `tool_choice` naming a function restricts the model to it (as llama.cpp does: only that tool is described);
+an unknown name or value is a 400 that names it. `parallel_tool_calls: false`, Anthropic's
+`disable_parallel_tool_use` and `max_tool_calls` bound how many calls a reply keeps. `/v1/responses` now honours
+`truncation: "auto"` — a conversation too long for the model loses its oldest turns and is asked again, as OpenAI's
+does — and returns a reasoning model's scratchpad as a reasoning item. Audio output, unknown service tiers and
+reasoning efforts, `top_logprobs` without `logprobs`, and unknown `include` or summary values are refused by name on
+every surface. (`b0e205458`, #592, #593, #595, #596)
+
+**A strict JSON schema is checked whatever computer wrote the reply.** A reply held to a schema on this computer
+cannot break it; one written by a split or by another computer was only ASKED for it, and a reply that broke a
+`strict` schema came back as a success. It is now checked on its way out and answered as a failure (500, or a
+failure frame at the end of a stream), and a schema that is not a valid JSON Schema is a 400, strict or not. A
+`/v1/responses` stream that fails partway now ends `response.failed`, not `completed`. (`b0e205458`, `0dc5dbd56`, #594)
+
+**`/v1/messages` no longer answers with a reasoning model's unfinished scratchpad.** A reply that ran out of
+`max_tokens` while still thinking came back as one text block opening `<think>`, streamed or not; it is now withheld
+as a finished scratchpad is (the reply is empty, `stop_reason: max_tokens`). (`b0e205458`, #587)
+
+**`/v1/messages` honours a thinking budget.** `thinking.budget_tokens` was checked and then ignored, so a reasoning
+model could spend a whole reply thinking and answer nothing. Where the model runs whole on this computer, its
+scratchpad is now cut at the budget: the model is told it must answer now, its thinking block is closed for it, and
+the answer follows — as llama.cpp's and vLLM's reasoning budgets do. A reply written by a split or by another computer
+is not held to it yet. (`3ec1677ab`, #587)
+
+**The "Artemis" build of Gemma 4 E4B loads.** It failed every request with a missing-tensor error: its layers that
+read an earlier layer's cache carry no key or value weights, as llama.cpp allows. Those weights are never read, so
+they are no longer loaded on any Gemma 4 E-model — which also saves their memory where a file does carry them.
+(`b0e205458`, #588)
+
+**A conversation longer than every computer holding the model serves is refused at once, and a long one goes to a
+computer that serves it.** Each computer says how long a conversation it serves; a request was planned onto the fastest
+holder and learned its limit from its refusal, one holder at a time — a 28,089-token conversation was refused only
+after seven minutes, every holder having said 8192 all along. A conversation whose length is counted (any over about a
+thousand tokens) is now refused before anything is asked, with the same message naming the limit, and is planned only
+onto holders that serve its length where one is in reach; `/v1/models` reads the same figure. (`6baf20f1c`, #590)
+
+**A model's own prompt format reaches a computer on a slow connection.** A computer holding none of a model fetches
+the model's header (its prompt template and vocabulary) before writing a prompt for it. The fetch was cut after 8
+seconds and not tried again for ten minutes, so on a connection under about 1 MB/s it never finished, and every prompt
+was written without the model's template — a gpt-oss reply came back with its channel markers in the text. The fetch
+now carries on in the background while a request waits at most those 8 seconds, and a fetch that fails is logged as a
+warning. (`c5db08e56`, #589)
+
+**The Max Disk slider reaches the size of your disk.** It stopped at 1 TB whatever the disk. (`b0e205458`, #591)
+
+**A model split between your graphics card and your processor no longer stalls its first reply to brief its helper.**
+Such a model is helped by a small model of its family on the processor, which first reads the conversation. That read
+was priced off the card's speed, five to six times too cheap, so it began about two seconds into the first reply after
+the model loaded and took 3.5-4.5 seconds of it (Qwen2.5 14B beside Qwen2.5 0.5B, a 1,800-token conversation) — and on
+prose the helper then guessed nothing. It is now priced at the processor's own pace, so a short reply leaves it unread
+and a long one still buys it. (`ca5a17063`, #541)
+
+**On a graphics card a decode token makes about a fifth fewer launches, with the same replies and the same speed.**
+Each layer's queries are now made in the launch that writes its keys and values to the cache (`b6b5a7ad2`), and the
+norms and the feed-forward's activation write the quantized input the next matrix product reads (`42fbf9b25`):
+Qwen2.5-Coder-7B and Llama-3.2-3B 481 → 355 launches a token, Qwen3-1.7B 453 → 327, Gemma-2-2B 529 → 438, every reply
+token for token the same. The speed did not move, and the same night's measurement says why: a 7B decode step keeps
+the card busy 99% of the time, 12.65 of its 13.6 ms reading the model's weights at about 82% of the card's bandwidth
+(llama.cpp's step on the same file: 14.5 ms). On a dense model the card is at its ceiling, and launches no longer limit
+it.
+
 ## [0.3.341-alpha] — 2026-12-12
 
 **A computer that reaches the swarm only through another on its own network now joins by itself.** A virtual machine

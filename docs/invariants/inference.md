@@ -12199,7 +12199,7 @@ processor's read at ~0.39 ms a position where the 0.5B read 1,816-1,820 position
 read began 2.1-2.8 s into every sitting's first reply (DIAG `sibling drafter's first read`, `after_decoding_ms` 2139
 and 2768, `~/swarmllm-gate/sib1212-prose-ab-split-0547`), cost it the decode (9.4 / 7.5 tok/s against 11.6) and drafted
 no round. Priced by size, the read waits ~12 s of decode at the split's 62 ms step: a 128-token reply never buys it, a
-long one still does. Verified on the 14B split in one binary (2026-12-13 19:48Z): no read and no sibling forward in
+long one still does. Verified on the 14B split in one binary (2026-12-12 19:48Z): no read and no sibling forward in
 either sitting priced by size, a 3.2-3.4 s read ~1.97 s into decode in both priced off the target. Test
 `a_sibling_on_the_processor_beside_a_split_is_priced_by_its_own_size`; A/B `SWARMLLM_SIBLING_READ_PRIOR=target`. **Prior art**: llama.cpp's draft
 model reads every position its target reads, in the same batches (`common/speculative.cpp` `process`), and its server
