@@ -799,6 +799,68 @@ fn another_holder_could_take_part(shared: &crate::daemon::SharedState, model_id:
     })
 }
 
+/// The longest conversation some route this node can reach serves for
+/// `model_id`, where `own` is what this node serves (field report 2026-12-11:
+/// `/v1/models` said 8192, this node's own cap, while the peer that answered
+/// served 32768 — and a peer capped BELOW this node's figure would refuse what
+/// it promised). For each part, the most any computer holding it serves — this
+/// node `own`, a connected peer in scope what it advertises
+/// (`SharedState::peer_served_context`; one that says nothing, an older build,
+/// counts as `own`) — and the least of those over the parts, since a reply
+/// passes through every part. `None` where no part has a reachable holder.
+fn context_reachable_holders_serve(
+    shared: &crate::daemon::SharedState,
+    model_id: &str,
+    own: usize,
+) -> Option<usize> {
+    let id = crate::types::ModelId(model_id.to_string());
+    let manifest = shared.model_registry.get_manifest(&id)?;
+    // Described to every caller alike, so asked as a request that carries no
+    // instruction of its own, as `another_holder_could_take_part` asks.
+    let scope = crate::pool::scope::request_scope(shared, &id, crate::types::KeepAsked::Unasked);
+    let local = shared.identity.node_id();
+    let parts = manifest.shards.iter().map(|s| {
+        let shard = crate::types::ShardId {
+            model_id: id.clone(),
+            index: s.index,
+        };
+        shared
+            .model_registry
+            .shard_holders(&shard)
+            .iter()
+            .filter_map(|h| {
+                if h == local {
+                    Some(Some(own))
+                } else if shared.connected_node_ids.contains(h)
+                    && scope.as_ref().is_none_or(|allowed| allowed.contains(h))
+                {
+                    Some(shared.peer_served_context(h, &id))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    served_along_the_best_route(parts, own)
+}
+
+/// [`context_reachable_holders_serve`]'s rule over what each part's reachable
+/// holders serve (`None`: a holder that has not said, counted as `own`): the
+/// least, over the parts that have a holder, of the most any of them serves.
+fn served_along_the_best_route(
+    parts: impl Iterator<Item = Vec<Option<usize>>>,
+    own: usize,
+) -> Option<usize> {
+    parts
+        .filter_map(|holders| {
+            holders
+                .into_iter()
+                .map(|served| served.unwrap_or(own))
+                .max()
+        })
+        .min()
+}
+
 /// The context a model has HERE: the declared figure (already capped by the
 /// owner's override), lowered to what this node's memory holds — but only
 /// while no other computer could take part, since a prompt longer than this
@@ -876,8 +938,14 @@ fn max_model_len_for(state: &AppState, model_id: &str) -> Option<usize> {
         .inference
         .max_seq_len_override
         .map(|v| v as usize);
-    let declared =
-        declared.map(|d| crate::inference::split::effective_context_length_with(d, override_cap));
+    // What a route this node can reach serves, never this node's own cap
+    // alone — a model is usually served by its holders (field report
+    // 2026-12-11), and never past what the model declares.
+    let declared = declared.map(|d| {
+        let own = crate::inference::split::effective_context_length_with(d, override_cap);
+        context_reachable_holders_serve(&state.shared_state, model_id, own)
+            .map_or(own, |served| served.min(d))
+    });
     // The cheap question first: a peer walk only for a model loaded here.
     let fits_here = state
         .shared_state
@@ -1447,6 +1515,44 @@ mod tests {
         assert!(!another_holder_could_take_part(&state, "q14b"));
         // A model this node has no manifest for has no holders to ask.
         assert!(!another_holder_could_take_part(&state, "unheard-of"));
+    }
+
+    /// Field report 2026-12-11: `/v1/models` said 8192 (this node's cap) while
+    /// the peer that served the model took 32768. Each part is served as far as
+    /// its best reachable holder goes; the route as far as its weakest part.
+    #[test]
+    fn a_models_context_is_what_its_reachable_holders_serve() {
+        let own = 8192;
+        // One part, held by a peer serving 32768: the route serves 32768.
+        assert_eq!(
+            served_along_the_best_route([vec![Some(32768)]].into_iter(), own),
+            Some(32768)
+        );
+        // Two parts: 32768 on one, 16384 on the other — 16384.
+        assert_eq!(
+            served_along_the_best_route([vec![Some(32768)], vec![Some(16384)]].into_iter(), own),
+            Some(16384)
+        );
+        // A second holder of that part serving more lifts the route.
+        assert_eq!(
+            served_along_the_best_route(
+                [vec![Some(32768)], vec![Some(16384), Some(32768)]].into_iter(),
+                own
+            ),
+            Some(32768)
+        );
+        // A peer capped below this node's figure is what the route serves.
+        assert_eq!(
+            served_along_the_best_route([vec![Some(4096)]].into_iter(), own),
+            Some(4096)
+        );
+        // A holder that has not said counts as this node's own figure, and a
+        // part nobody reachable holds says nothing.
+        assert_eq!(
+            served_along_the_best_route([vec![None], vec![]].into_iter(), own),
+            Some(own)
+        );
+        assert_eq!(served_along_the_best_route(std::iter::empty(), own), None);
     }
 
     /// OpenClaw's self-hosted discovery reads `context_length`; vLLM-style

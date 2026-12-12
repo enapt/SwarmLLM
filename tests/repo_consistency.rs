@@ -9024,6 +9024,8 @@ const KEEP_UNASKED_IS_THE_ANSWER: &[(&str, &str)] = &[
     ("src/api/keep_here.rs", "*"),
     ("src/api/openai/types.rs", "keep_asked"),
     ("src/api/openai/mod.rs", "another_holder_could_take_part"),
+    // `/v1/models`' context figure, described to every caller alike (2026-12-12).
+    ("src/api/openai/mod.rs", "context_reachable_holders_serve"),
     ("src/api/admin_models/listing.rs", "list_models"),
     ("src/api/admin_models/listing.rs", "pipeline_plan"),
     (

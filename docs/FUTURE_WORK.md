@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #581**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #582**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11022,7 +11022,13 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-12** (#579, #580)
+**Closed 2026-12-12** (#579, #580, #581)
+- #581 — `P2` — **`/v1/models` advertised this node's own context cap for a model only peers serve — CLOSED: fixed.**
+  Field report 2026-12-11: 8192 listed while the peer serving the model took 32768 (and a peer capped below this
+  node's figure would refuse what it promised). `context_reachable_holders_serve`: per part the most any reachable
+  holder in scope serves (`peer_served_context`; one that says nothing counts as this node's own), the least over the
+  parts, never past the declared context. Live, a probe node joined to the swarm: v0.3.340 listed 8192 for 48 of 49
+  models; the fix 32768 for Qwen2.5-0.5B (the report's model) and 65536 for Llama-3.1-8B, as their holders serve.
 - #580 — `P1` — **A computer holding none of a model rendered its prompts from the model's name an hour after its
   header was given back: thinking could not be turned off, and gpt-oss replies leaked raw harmony — CLOSED: fixed.**
   Two field reports of 2026-12-11 (0.3.339, a node holding no part of Qwen3-4B or gpt-oss-20b), one cause: prune

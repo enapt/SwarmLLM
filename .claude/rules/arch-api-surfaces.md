@@ -198,7 +198,7 @@ A failure is `StreamEvent::Error` typed through `classify_error` with no finish 
 A second implementation of any of these is this codebase's most-repeated defect (`architecture.md` § "One invariant, N paths").
 
 - **`api::metrics::network_traffic_json`** — traffic in every status payload (THREE surfaces; `every_stats_surface_carries_the_traffic_figure`).
-- **`api::openai::max_model_len_for`** — a model's context on `/v1/models`: declared, override-capped, lowered to what this node holds (`ModelProcessPool::context_fits`) only while no connected holder in scope could take part (`context_served_here`, #252 (1)); never raised. → § "A model's context on `/v1/models` is what this node holds".
+- **`api::openai::max_model_len_for`** — a model's context on `/v1/models`: declared, capped by what its reachable holders serve (`context_reachable_holders_serve`: per part the best holder, over parts the least; 2026-12-11), lowered to what this node holds (`ModelProcessPool::context_fits`) only while no connected holder in scope could take part (`context_served_here`, #252 (1)); never raised. → § "A model's context on `/v1/models` is what this node holds".
 - **`inference::trace::TraceSnapshot::route_summary`** — which computers served a request, in every reply form (headers, `swarmllm.route`, MCP `_meta`).
 - **`api::mcp::dispatch::spawn_model_call_task`** — whether a fan-out call **answered**, and its route.
 - **`inference::model_worker::resolve_max_new_tokens`** — a reply's token budget.

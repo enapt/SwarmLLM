@@ -225,8 +225,10 @@ curl http://localhost:8800/v1/chat/completions \
 ```
 
 `max_model_len` and `context_length` are
-the same number — the longest conversation this node will serve, after the
-shipped 8192-token default and any `inference.max_seq_len_override`. The
+the same number — the longest conversation a route this node can reach will
+serve: for each part of the model, the most any computer holding it serves (its
+own 8192-token default or `inference.max_seq_len_override`), and the least of
+those over the parts, never past what the model declares. The
 first is the name vLLM clients read, the second the name OpenClaw's model
 discovery reads. Both are omitted when the model's declared context cannot be
 read, rather than guessed. Up to v0.3.224 that is every model no part of which

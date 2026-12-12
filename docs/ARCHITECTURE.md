@@ -2807,8 +2807,10 @@ message rather than the chat page.
 - `POST   /v1/messages` — Anthropic Messages API (full Claude Code compatibility — tools, tool_choice, thinking, cache_control, metadata)
 - `POST   /v1/embeddings` — always `501 Not Implemented`: this build serves no embedding model (inference runs in worker subprocesses). Kept so an SDK gets a typed error; point embeddings at a cloud provider
 - `GET    /v1/models` — List available models. Each entry carries `max_model_len`
-  (the effective context this node will serve for that model — prompt plus reply,
-  after the shipped 8192 default and any `inference.max_seq_len_override`), which
+  (the longest conversation — prompt plus reply — a route this node can reach
+  serves: per part the most any reachable holder serves, this node its own 8192
+  default or `inference.max_seq_len_override`, a peer what it advertises; the least
+  over the parts — `context_reachable_holders_serve`, field report 2026-12-11), which
   is the field vLLM added for the same purpose, and the identical figure as
   `context_length`, the name OpenClaw's self-hosted model discovery reads (with
   it absent OpenClaw assumes 128,000 — 2026-09-02). `ModelInfo::new` sets both
