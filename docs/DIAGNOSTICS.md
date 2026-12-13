@@ -323,6 +323,15 @@ plan{request_id=…}: … DIAG: pipeline candidate  node= est_tokens_per_sec= ha
          layers, the same on every line of one plan: ~0.28 for a 30B-A3B
          Q4_K_M, ~2.3 for a dense 32B; 1 = unknown (no header here, or no
          `expert_used_count`) or `SWARMLLM_LAYER_PRICE=reference`, #250)
+plan{request_id=…}: … DIAG: pipeline candidate's own word  node= ram_available_mb= ram_model_budget_mb= capability_heard_s_ago= names_this_model_loaded= served_this_model_s_ago=
+        (WHAT DID THAT PEER LAST SAY ABOUT ITSELF? #577, 2026-12-13: one line per
+         peer candidate, beside its candidate line (that one is at tracing's
+         field cap). A refusal for memory after the plan read room: compare
+         `ram_available_mb` and how old the report was — a drop since, or a
+         stale reading. `served_this_model_s_ago` under 900 with
+         `names_this_model_loaded=Some(false)` from a report heard after it:
+         the peer's own word wins and it is priced to load
+         (`peer_model_is_warm`; A/B `SWARMLLM_WARM_BY_ITS_WORD=0`).)
 plan{request_id=…}: … DIAG: the cheapest split this plan passed over — one computer runs the whole model
         chosen_ms= split_ms= split=[(node, (start, end)), …]
         (WHY DID A SPLIT LOSE? #3 (j4), 2026-11-13: once per plan that chose ONE
@@ -588,6 +597,12 @@ it as it was. Read it before anything else when a node keeps parts the swarm dis
 - `no upload verified with HuggingFace this pass` / `could not compare its parts with
   HuggingFace` — judged by the checked holders instead (`settle_by_checked_holders`).
 - `replacing parts: …` — the repair is acting; disputed parts wait while the model is in use.
+
+The report's `-- models (N) --` list marks a model with parts here and no `gguf_header.bin`
+with `— no header here: its parts do not load (#589)`. The header is fetched from HuggingFace
+or, since v0.3.343, from the computers holding the model's parts against the hash its
+description carries; a model loaded from a local file carries no such hash, so only
+HuggingFace or the file itself can give it back.
 
 ## "Which copy of this model does this node hold?" — one upload per model (2026-10-02, #151)
 
