@@ -3750,8 +3750,17 @@ so — `P::WeightsToCard` times copies, it does not count them (gotcha #1288).
 (`QMatMul::weights_copied_to`: a fused gate|up once, its two slices still one
 product by `Arc::ptr_eq`) when every one of them is processor-held and given
 the card `xs` is on, and the blocks run on those copies; an adapter, an `xs`
-on the processor or a refused copy keeps the old path. One set of copies is
-live at a time, as before, so the peak does not move. Prior art: llama.cpp's
+on the processor or a refused copy keeps the old path. ✗ Corrected the same
+day: the peak DOES move. Before, a projection's copy was freed when its own
+product ended, so gate|up's and down's never lived at once; now all three
+live across the blocks, about one weight more (~58-80 MB on the 14B) in a
+blocked forward. The chunk sizing should absorb it — its slope errs high on
+purpose (`prompt_bytes_per_token`'s doc: 0.36 MB counted a token against
+0.22-0.28 the pool grew by) and charges a chunk's tokens past the block
+their feed-forward rows (~42 MB at 1,417 tokens, ~123 at 1,806) — and the
+next forward measures again. The A/B checks it: no arm may log
+`DIAG: a processor-held layer could not read a prompt chunk on the card`.
+Prior art: llama.cpp's
 scheduler copies a host weight once per ubatch and never cuts a ubatch again
 inside the op (`ggml_backend_sched_compute_splits`, 4b1a27f); a block here is
 that cut. A/B `SWARMLLM_FFN_BLOCK_COPIES=each`; the line
