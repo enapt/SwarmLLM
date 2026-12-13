@@ -95,8 +95,10 @@ model list is discovered from the node:
 ```
 
 For a node on another machine, add a provider block **and** the `swarmllm/*`
-wildcard — without the wildcard OpenClaw takes the block's own `models:` list
-as the catalog and skips discovery:
+wildcard. OpenClaw (2026.12 and later) refuses a provider block that names no
+models, so name each model you will use with its `contextWindow`: the
+`context_length` the node's `/v1/models` lists for it. Without it OpenClaw
+assumes a window of 200,000 tokens, which the node does not serve:
 
 ```json5
 {
@@ -111,6 +113,9 @@ as the catalog and skips discovery:
         // and a reply that might be a tool call arrives in one piece at the
         // end — so OpenClaw can legitimately see nothing for a long time.
         timeoutSeconds: 1800,
+        models: [
+          { id: "meta-llama-3.1-8b-instruct-q4-k-m", name: "Llama 3.1 8B", contextWindow: 65536 },
+        ],
       },
     },
   },
@@ -179,8 +184,8 @@ your machine could not hold alone is what the swarm is for.
   `curl` to `/v1/models` with the same key works.** One gateway showed this for
   the bundled `ollama` provider too, so it is the gateway's shared discovery
   path rather than this plugin. Declare the models by hand for now:
-  `models.providers.swarmllm` with a `models:` array (`id` and `contextWindow`
-  per model, as `/v1/models` reports them) and `agents.defaults.model.primary`
+  `models.providers.swarmllm` with a `models:` array (`id`, `name` and
+  `contextWindow` per model, as `/v1/models` reports them) and `agents.defaults.model.primary`
   set to `swarmllm/<id>`. Requests then reach the node normally.
 - **The turn takes ages and then times out.** Three different causes, and
   they are easy to tell apart from the node's own log.
