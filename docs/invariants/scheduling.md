@@ -3378,6 +3378,24 @@ Absence of a model from a REPORTING peer's list is also not proof it is cold:
 gossip is up to 30 s old, so a model just loaded is missing from it, and the call
 site falls back to the recency signal rather than charging in full.
 
+**Unless that list was built AFTER the serve the recency signal rests on
+(2026-12-13, #577's field reading).** The lag argument holds only for a
+capability that may predate the serve. One heard more than `TRANSIT_ALLOWANCE`
+(5 s) after this node last saw the peer serve the model (`peer_model_warm_at`,
+`PeerWorkerUses::capability_built_after`) was built after the model was
+demonstrably loaded, so naming none of it (`peer_says_none_of_it_is_loaded`)
+means its worker has gone. `SharedState::peer_model_is_warm` answers so for
+all three readers: the planner's `PeerResidency`, the scheduler's weight
+charge and `LoadAllowance`. What it fixed, on the live swarm
+(`~/swarmllm-gate/f577_1213/`): the 3060 in Australia ran the 70B in a split
+(here `[0, 8)` → it `[8, 74)` → 96842635 `[74, 78)` → here), then the 27B in its
+room, and its capability named only the 27B. The 70B asked 41 s later read it
+warm. Its whole-model hand-off was priced with `cold_load_ms` 0 at 56.5 s,
+against the split's 80.8 s (36.7 s of it a load). The hand-off took 106.9 s
+(first token 65.2 s, decode 1.15 tok/s); the split had taken 67.0 s (1.77
+tok/s). A/B `SWARMLLM_WARM_BY_ITS_WORD=0`. Test
+`a_peers_word_built_after_its_serve_outranks_the_serve`.
+
 Petals publishes the same fact for the same reason — its servers announce the
 blocks they are actively serving, not the ones they could load
 (<https://arxiv.org/pdf/2209.01188>).

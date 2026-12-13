@@ -2953,16 +2953,57 @@ impl SharedState {
     /// Has this peer served this model recently enough that it is probably
     /// still loaded? `false` means a forward may have to wait for a model load
     /// and must be given a correspondingly larger budget.
+    ///
+    /// **Unless the peer said otherwise since.** A capability of its BUILT
+    /// after it last served the model ([`Self::note_peer_model_resident`]) that
+    /// names none of it loaded (`scheduler::peer_says_none_of_it_is_loaded`) is
+    /// its own word that the worker has gone — another model's took the room.
+    /// Only a capability built after the serve counts: one built before it
+    /// (gossip is up to ~30 s old) misses a model just loaded, and the serve
+    /// stands. Measured (FUTURE_WORK #577's field reading, 2026-12-13): the
+    /// 3060 in Australia ran the 70B in a split, then the 27B in its room and
+    /// said so; the next 70B ask read it warm, priced its hand-off with no
+    /// load (`cold_load_ms` 0) at 56.5 s against the split's 80.8, and took
+    /// 106.9 s, the split 67.0 s. Prior art: Petals' sequence manager re-reads
+    /// each server's latest announcement before it routes (`update()`), and
+    /// it replaces what the client believed. One answer for the planner's
+    /// residency, the scheduler's weight charge and the first answer's load
+    /// allowance. A/B `SWARMLLM_WARM_BY_ITS_WORD=0` (read once): the serve
+    /// alone, as before.
     pub fn peer_model_is_warm(
         &self,
         node_id: &crate::types::NodeId,
         model_id: &crate::types::ModelId,
         ttl: std::time::Duration,
     ) -> bool {
-        self.metrics
+        static BY_THE_SERVE_ALONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let Some(served_at) = self
+            .metrics
             .peer_model_warm_at
             .get(&(node_id.clone(), model_id.clone()))
-            .is_some_and(|t| t.elapsed() <= ttl)
+            .map(|t| *t)
+        else {
+            return false;
+        };
+        if served_at.elapsed() > ttl {
+            return false;
+        }
+        if *BY_THE_SERVE_ALONE
+            .get_or_init(|| std::env::var("SWARMLLM_WARM_BY_ITS_WORD").is_ok_and(|v| v == "0"))
+        {
+            return true;
+        }
+        let said_since = self
+            .metrics
+            .peer_worker_uses
+            .capability_built_after(node_id, served_at);
+        !(said_since
+            && self.peer_registry.get(node_id).is_some_and(|peer| {
+                crate::inference::scheduler::peer_says_none_of_it_is_loaded(
+                    peer.capability.as_ref(),
+                    &model_id.0,
+                )
+            }))
     }
 
     /// Drop speed estimates and warm-marks for peers that have gone quiet.
@@ -9255,5 +9296,125 @@ mod rtt_minima_tests {
             .private_mode
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(peers(&state), [far]);
+    }
+}
+
+#[cfg(test)]
+mod warm_by_its_word_tests {
+    use super::SharedState;
+    use crate::types::{ModelId, NodeId};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn test_state() -> Arc<SharedState> {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = SharedState::new(
+            crate::config::Config::default(),
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        state
+    }
+
+    /// A peer whose last capability names `resident` loaded.
+    fn put_peer(state: &SharedState, node: &NodeId, resident: serde_json::Value) {
+        let capability: crate::types::NodeCapability = serde_json::from_value(serde_json::json!({
+            "node_id": node.0.to_vec(),
+            "ram_total_mb": 0,
+            "ram_available_mb": 0,
+            "disk_available_mb": 0,
+            "bandwidth_mbps": 0.0,
+            "hosted_shards": [],
+            "max_contribution": "Moderate",
+            "uptime_seconds": 0,
+            "version": "0.3.342-alpha",
+            "resident_layers": resident,
+        }))
+        .expect("a capability as a peer sends it");
+        state.peer_registry.insert(
+            node.clone(),
+            crate::types::PeerInfo {
+                node_id: node.clone(),
+                addresses: vec![],
+                capability: Some(capability),
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(140),
+                trust_score: 0.5,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+    }
+
+    /// #577's field reading (2026-12-13): a peer that served the 70B and
+    /// then said, in a capability built after that serve, that only the 27B
+    /// is loaded is not warm for the 70B. A capability that may predate the
+    /// serve (heard within the transit allowance), one naming the 70B, or none
+    /// heard at all leaves the serve standing, as before.
+    #[test]
+    fn a_peers_word_built_after_its_serve_outranks_the_serve() {
+        let state = test_state();
+        let node = NodeId([9u8; 32]);
+        let big = ModelId("llama-70b".into());
+        let ttl = Duration::from_secs(900);
+        let served = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("a minute ago");
+        state
+            .metrics
+            .peer_model_warm_at
+            .insert((node.clone(), big.clone()), served);
+        let only_the_27b = serde_json::json!([{"model_id": "qwen-27b", "layers": 64}]);
+        put_peer(&state, &node, only_the_27b.clone());
+        assert!(
+            state.peer_model_is_warm(&node, &big, ttl),
+            "no capability heard since: the serve stands"
+        );
+        state
+            .metrics
+            .peer_worker_uses
+            .note_heard_at(&node, served + Duration::from_secs(3));
+        assert!(
+            state.peer_model_is_warm(&node, &big, ttl),
+            "heard within the transit allowance: it may have been built before the serve"
+        );
+        state
+            .metrics
+            .peer_worker_uses
+            .note_heard_at(&node, served + Duration::from_secs(20));
+        assert!(
+            !state.peer_model_is_warm(&node, &big, ttl),
+            "built after the serve and naming only the 27B: the 70B's worker has gone"
+        );
+        put_peer(
+            &state,
+            &node,
+            serde_json::json!([{"model_id": "llama-70b", "layers": 66}]),
+        );
+        assert!(
+            state.peer_model_is_warm(&node, &big, ttl),
+            "its word names the 70B: warm"
+        );
+        put_peer(&state, &node, only_the_27b);
+        state.metrics.peer_model_warm_at.insert(
+            (node.clone(), big.clone()),
+            served + Duration::from_secs(30),
+        );
+        assert!(
+            state.peer_model_is_warm(&node, &big, ttl),
+            "served again after that capability: the newer serve stands"
+        );
     }
 }

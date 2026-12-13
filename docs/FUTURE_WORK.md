@@ -1185,8 +1185,12 @@ release carrying (a), then `ab70_1211/run.sh` (the 27B, then the 70B), counting 
 "Not enough memory".** It does NOT verify (a): 5bfbd36e (contributor 1) was not connected and nothing was refused.
 27B both times a hand-off to aa3d1e66 (10.8, 8.3 tok/s). 70B round 1 a split, here `[0, 8)` → aa3d1e66 `[8, 74)` →
 96842635 `[74, 78)` → here: 1.77 tok/s, first token 40.5 s; round 2 (aa3d1e66 had just run the 27B again) a hand-off
-of all 80 layers to aa3d1e66: 1.15 tok/s, first token 65.2 s. One request each, in different states: a reading for
-#481/#574 (the planner preferred the hand-off a split had just beaten), not a measurement.
+of all 80 layers to aa3d1e66: 1.15 tok/s, first token 65.2 s. **Why round 2 chose the hand-off — FIXED on main
+2026-12-13**: aa3d1e66 had served the 70B 41 s before, so `peer_model_is_warm` read it loaded and the hand-off was
+priced with NO load (`cold_load_ms` 0, 56.5 s against the split's 80.8 s, 36.7 s of it a load) — though its own
+capability, heard after that serve, named only the 27B, which had taken the room. A capability built after the serve
+(heard > 5 s after it) now outranks it (`docs/invariants/scheduling.md` § "Absence of a model from a REPORTING
+peer's list", A/B `SWARMLLM_WARM_BY_ITS_WORD=0`). Live check pending: the same 27B → 70B sequence on a build with it.
 
 **Measured 2026-12-10 21:17-21:28Z on this laptop** (`~/swarmllm-gate/rc339_1211/`, `ab70_1211/`, `x70_1211/`). A
 Llama 3.3 70B request failed in all four tries, after three plans each: "Not enough memory in the swarm … room for

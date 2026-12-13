@@ -1109,11 +1109,12 @@ enum PeerResidency {
 
 /// Whether a peer's own last capability says it has NOTHING of `model_id`
 /// loaded — it names no resident layers of it (#549 (b)). The chat line's
-/// reading ("Loading the model…" while a hand-off waits on such a peer),
-/// never the planner's: a model the peer loaded since its last capability
-/// (up to ~30 s ago) is missing from it, and pricing that as cold would route
-/// around the best-placed machine, so [`PeerResidency`] keeps the recency
-/// fallback. On the chat line the same lag costs a moment's "Loading" before
+/// reading ("Loading the model…" while a hand-off waits on such a peer), and
+/// the planner's only from a capability BUILT after the peer last served the
+/// model (`SharedState::peer_model_is_warm`): a model the peer loaded since
+/// its last capability (up to ~30 s ago) is missing from it, and pricing that
+/// as cold would route around the best-placed machine. On the chat line the
+/// same lag costs a moment's "Loading" before
 /// the peer's read report or first token replaces it. Not silence: every
 /// computer this node still talks to publishes the list (it dates from
 /// 2026-09-11, and a build two releases behind is cut off,
@@ -6424,7 +6425,9 @@ impl PipelineScheduler {
                 // that reports residency but does not name this model tells
                 // us nothing about it — gossip is up to 30 s old, so a model
                 // it has just loaded would be missing — and falls back to
-                // the recency signal, which is what this did before.
+                // the recency signal, which is what this did before; unless
+                // that capability was built after the serve the signal rests
+                // on (`peer_model_is_warm`, #577's field reading).
                 let reported_resident = reported.as_ref().map(|r| r.layers);
                 let residency = match reported_resident {
                     Some(layers) => PeerResidency::Layers(layers),

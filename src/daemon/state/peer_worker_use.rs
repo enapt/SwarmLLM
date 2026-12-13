@@ -185,6 +185,16 @@ impl PeerWorkerUses {
         self.capability_heard_at.retain(|_, at| kept(at));
     }
 
+    /// Was a capability of `node`'s heard here that was BUILT after `at` —
+    /// heard more than [`TRANSIT_ALLOWANCE`] after it? Read by
+    /// `SharedState::peer_model_is_warm`: such a capability is the peer's
+    /// word on what it holds since then.
+    pub(super) fn capability_built_after(&self, node: &NodeId, at: Instant) -> bool {
+        self.capability_heard_at
+            .get(node)
+            .is_some_and(|heard| heard.saturating_duration_since(at) > TRANSIT_ALLOWANCE)
+    }
+
     #[cfg(test)]
     pub(crate) fn note_ended_at(&self, peer: &NodeId, model: &ModelId, at: Instant) {
         self.uses.insert(
