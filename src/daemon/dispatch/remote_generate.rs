@@ -203,6 +203,26 @@ pub(super) fn refuse_request(
     });
 }
 
+/// The sampling a peer handed this node, as this node will run it — the one
+/// reading both receivers ask (a whole model, a delegated split): clamped to
+/// the door's ranges (`api::clamp_peer_sampling`, gotcha #96), with what holds
+/// the reply's draws rejoined (#587) — the grammar settled again HERE
+/// (`reply_grammar::settle_from_a_peer`: our compiler options, our bounds) and
+/// the scratchpad budget kept only where it binds, below the clamped
+/// `max_tokens`, as the door sets it. Sent only by a peer that saw
+/// `features::HELD_DRAW` advertised.
+fn sampling_as_handed(req: &mut RemoteGenerateRequest) {
+    crate::api::clamp_peer_sampling(&mut req.sampling);
+    req.sampling.reply_grammar = req
+        .reply_grammar
+        .take()
+        .and_then(crate::inference::reply_grammar::settle_from_a_peer);
+    req.sampling.scratchpad_budget = req
+        .scratchpad_budget
+        .take()
+        .filter(|budget| *budget < req.sampling.max_tokens);
+}
+
 pub(super) async fn handle_remote_generate_request(
     shared_state: Arc<SharedState>,
     network_tx: mpsc::Sender<NetworkCommand>,
@@ -233,7 +253,7 @@ pub(super) async fn handle_remote_generate_request(
     // RemoteGenerateRequest arrives over the wire from peers and bypasses
     // that. Without this clamp a malicious peer can pin a worker for hours
     // with `max_tokens = u32::MAX`, or NaN-poison `temperature/top_p`.
-    crate::api::clamp_peer_sampling(&mut req.sampling);
+    sampling_as_handed(&mut req);
 
     tracing::info!(
         %request_id,
@@ -716,7 +736,7 @@ pub(super) async fn handle_delegated_split(
     let serve_start = std::time::Instant::now();
     // The same clamp as the whole-model path: these parameters came off the
     // wire and bypass the API's own `build_sampling_params`.
-    crate::api::clamp_peer_sampling(&mut req.sampling);
+    sampling_as_handed(&mut req);
 
     tracing::info!(
         %request_id,
@@ -1123,5 +1143,128 @@ mod serve_range_tests {
         let covered = [(0usize, 28usize)];
         assert!(!range_is_covered(&covered, (5, 5)));
         assert!(!range_is_covered(&covered, (9, 4)));
+    }
+}
+
+#[cfg(test)]
+mod held_draw_tests {
+    use super::sampling_as_handed;
+    use crate::inference::reply_grammar::{MOST_SCHEMA_BYTES, MOST_WRITTEN_BYTES_FROM_A_PEER};
+    use crate::types::{ModelId, RemoteGenerateRequest, ReplyGrammar, SamplingParams};
+
+    fn handed(grammar: Option<ReplyGrammar>, budget: Option<u32>) -> RemoteGenerateRequest {
+        let sampling = SamplingParams {
+            max_tokens: 700,
+            ..Default::default()
+        };
+        RemoteGenerateRequest {
+            request_id: uuid::Uuid::from_u128(587),
+            model_id: ModelId("m".into()),
+            layer_range: (0, 28),
+            prompt: "p".into(),
+            sampling,
+            session_id: None,
+            delegation: None,
+            wants_prompt_progress: false,
+            reply_grammar: grammar,
+            scratchpad_budget: budget,
+            sender_peer_bytes: None,
+        }
+    }
+
+    fn options(grammar: &ReplyGrammar) -> serde_json::Value {
+        grammar.schema["x-guidance"].clone()
+    }
+
+    /// #587: what a peer hands with a request holds the draw here — the
+    /// grammar settled with THIS node's compiler options, never the peer's,
+    /// and the budget where it binds.
+    #[test]
+    fn a_handed_grammar_is_settled_here_and_the_budget_kept_where_it_binds() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+            "x-guidance": {"whitespace_flexible": true, "lenient": true},
+        });
+        let mut req = handed(
+            Some(ReplyGrammar {
+                schema,
+                written: "{\"a\": ".into(),
+            }),
+            Some(48),
+        );
+        sampling_as_handed(&mut req);
+        let held = req.sampling.reply_grammar.as_deref().expect("held");
+        assert_eq!(held.schema["required"], serde_json::json!(["a"]));
+        assert_eq!(
+            options(held)["whitespace_flexible"],
+            serde_json::json!(false),
+            "our layout, not the peer's: {}",
+            held.schema
+        );
+        assert_eq!(held.written, "{\"a\": ");
+        assert_eq!(req.sampling.scratchpad_budget, Some(48));
+        assert!(req.reply_grammar.is_none() && req.scratchpad_budget.is_none());
+
+        // A budget at or past the reply's whole length binds nothing.
+        let mut req = handed(None, Some(700));
+        sampling_as_handed(&mut req);
+        assert_eq!(req.sampling.scratchpad_budget, None);
+        // Nor past the clamp: `max_tokens` is the door's ceiling first.
+        let mut req = handed(None, Some(u32::MAX - 1));
+        req.sampling.max_tokens = u32::MAX;
+        sampling_as_handed(&mut req);
+        assert!(req.sampling.max_tokens < u32::MAX - 1);
+        assert_eq!(req.sampling.scratchpad_budget, None);
+        // Nothing handed, nothing held.
+        let mut req = handed(None, None);
+        sampling_as_handed(&mut req);
+        assert!(!req.sampling.holds_the_draw());
+    }
+
+    /// A schema that is not one, or too large, holds the reply to JSON of any
+    /// shape — never less than before, never a refusal a peer can cause; a
+    /// continued reply's text past the bound lets the rest go.
+    #[test]
+    fn a_handed_grammar_past_what_this_node_holds_is_held_to_any_json() {
+        let any_json = |req: &RemoteGenerateRequest| {
+            let held = req.sampling.reply_grammar.as_deref().expect("held");
+            let mut schema = held.schema.clone();
+            schema.as_object_mut().unwrap().remove("x-guidance");
+            schema == serde_json::json!({})
+        };
+        let mut req = handed(
+            Some(ReplyGrammar {
+                schema: serde_json::json!({"type": "nonsense"}),
+                written: String::new(),
+            }),
+            None,
+        );
+        sampling_as_handed(&mut req);
+        assert!(any_json(&req), "{:?}", req.sampling.reply_grammar);
+
+        let wide: serde_json::Map<String, serde_json::Value> = (0..MOST_SCHEMA_BYTES / 16)
+            .map(|i| (format!("k{i:08}"), serde_json::json!({"type": "string"})))
+            .collect();
+        let mut req = handed(
+            Some(ReplyGrammar {
+                schema: serde_json::json!({"type": "object", "properties": wide}),
+                written: String::new(),
+            }),
+            None,
+        );
+        sampling_as_handed(&mut req);
+        assert!(any_json(&req), "a schema past the bound is not compiled");
+
+        let mut req = handed(
+            Some(ReplyGrammar {
+                schema: serde_json::json!({"type": "object"}),
+                written: "x".repeat(MOST_WRITTEN_BYTES_FROM_A_PEER + 1),
+            }),
+            None,
+        );
+        sampling_as_handed(&mut req);
+        assert!(req.sampling.reply_grammar.is_none());
     }
 }

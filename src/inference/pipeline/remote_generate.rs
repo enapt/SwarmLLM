@@ -552,6 +552,24 @@ pub(crate) fn request_may_be_led_by_its_head(
     crate::pool::scope::request_scope(state, &request.model_id, request.keep).is_none()
 }
 
+/// What a hand-off carries of the draw its reply is held to (#336, #587): the
+/// JSON grammar and the scratchpad budget, both or neither — to a peer
+/// advertising `features::HELD_DRAW` only. An older peer would ignore both and
+/// write the reply unheld, as every hand-off did before; the receiver settles
+/// both again before a draw is held to them (`dispatch::remote_generate`).
+fn held_draw_for(
+    sampling: &crate::types::SamplingParams,
+    peer_holds: bool,
+) -> (Option<crate::types::ReplyGrammar>, Option<u32>) {
+    if !peer_holds {
+        return (None, None);
+    }
+    (
+        sampling.reply_grammar.as_deref().cloned(),
+        sampling.scratchpad_budget,
+    )
+}
+
 /// Will the whole-model hand-off take this plan? The single answer — the n-gram
 /// loop, which runs earlier in `execute_distributed`, asks it too and stands
 /// aside for every plan this says yes to.
@@ -1407,6 +1425,19 @@ impl PipelineExecutor {
                 }),
             ),
         };
+        // What holds the reply's draws (#336, #587), only to a peer that reads it.
+        let peer_holds = self
+            .shared_state
+            .peer_advertises_feature(&segment.node_id, crate::types::features::HELD_DRAW);
+        let (reply_grammar, scratchpad_budget) = held_draw_for(&sampling, peer_holds);
+        if sampling.holds_the_draw() && !peer_holds {
+            tracing::info!(
+                request_id = %self.request.id,
+                peer = %segment.node_id,
+                "This reply's format or thinking budget is not held: the computer it is handed to \
+                 runs a version that cannot hold them"
+            );
+        }
         let msg = crate::types::SwarmMessage::RemoteGenerateRequest(RemoteGenerateRequest {
             request_id: wire_id,
             model_id: segment.shard_id.model_id.clone(),
@@ -1416,6 +1447,8 @@ impl PipelineExecutor {
             session_id: self.request.session_id.clone(),
             delegation,
             wants_prompt_progress: prompt_progress.is_some(),
+            reply_grammar,
+            scratchpad_budget,
             sender_peer_bytes: None,
         });
         if self
@@ -3428,5 +3461,32 @@ mod head_feature_tests {
         assert_eq!(seeded, DELEGATED_SPLIT | SAMPLING_EXTRAS);
         assert!(!supports(ALL & !SAMPLING_EXTRAS, seeded));
         assert!(supports(ALL, seeded));
+    }
+}
+
+#[cfg(test)]
+mod held_draw_tests {
+    use super::held_draw_for;
+    use crate::types::{ReplyGrammar, SamplingParams};
+
+    /// #587: a hand-off carries the grammar and the budget only to a peer
+    /// advertising `features::HELD_DRAW`, both or neither.
+    #[test]
+    fn a_held_draw_is_handed_only_to_a_peer_that_reads_it() {
+        let grammar = ReplyGrammar {
+            schema: serde_json::json!({"type": "object"}),
+            written: String::new(),
+        };
+        let sampling = SamplingParams {
+            reply_grammar: Some(std::sync::Arc::new(grammar.clone())),
+            scratchpad_budget: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(held_draw_for(&sampling, true), (Some(grammar), Some(64)));
+        assert_eq!(held_draw_for(&sampling, false), (None, None));
+        assert_eq!(
+            held_draw_for(&SamplingParams::default(), true),
+            (None, None)
+        );
     }
 }

@@ -125,6 +125,42 @@ pub fn settle_json_schema(schema: &Value, strict: bool) -> Result<Arc<ReplyGramm
     }
 }
 
+/// The most reply text a peer may say the reader already has, for a continued
+/// reply (`ReplyGrammar::written`): eight bytes for every token of a reply's
+/// default budget, twice a typical piece. The worker walks the grammar over
+/// every byte of it before the prompt is read, so a peer is held to what a
+/// reply can be (security review, 2026-12-13); past it the rest of the reply is
+/// let go, never refused.
+pub const MOST_WRITTEN_BYTES_FROM_A_PEER: usize = crate::types::DEFAULT_REPLY_BUDGET as usize * 8;
+
+/// A grammar a PEER handed this node with a request (#587), settled again
+/// here as the door settles a caller's: a peer is not a caller this node
+/// validated (gotcha #96). Its compiler options are replaced with ours (as
+/// [`with_options`] replaces a caller's); it is compiled leniently — the
+/// asker's door already refused a strict schema it could not hold, and a
+/// schema that compiled strictly compiles to the same grammar leniently — and
+/// one that is not a schema, will not compile or is larger than a caller may
+/// send ([`MOST_SCHEMA_BYTES`]) is held to JSON of any shape — never less than
+/// the reply got before a peer was told the grammar. `None`
+/// where its `written` text is past [`MOST_WRITTEN_BYTES_FROM_A_PEER`]: the
+/// rest of that reply is let go, as [`HeldReply::new`] lets go a continued
+/// reply whose text is not the start of its JSON.
+pub fn settle_from_a_peer(carried: ReplyGrammar) -> Option<Arc<ReplyGrammar>> {
+    if carried.written.len() > MOST_WRITTEN_BYTES_FROM_A_PEER {
+        return None;
+    }
+    let small_enough =
+        serde_json::to_vec(&carried.schema).is_ok_and(|bytes| bytes.len() <= MOST_SCHEMA_BYTES);
+    let settled = small_enough
+        .then(|| settle_json_schema(&carried.schema, false).ok())
+        .flatten()
+        .map_or_else(|| with_options(&json!({}), true), |s| s.schema.clone());
+    Some(Arc::new(ReplyGrammar {
+        schema: settled,
+        written: carried.written,
+    }))
+}
+
 /// Where `schema` is not a JSON Schema at all, the first place and why — the
 /// keywords whose shape the standard fixes (`type`'s seven names, the
 /// subschema keywords, `required`, `enum`), walked through every subschema. A
@@ -490,6 +526,10 @@ fn values_in(schema: &Value, most: usize) -> usize {
 /// at the door ([`compile_error`]) and in the worker ([`HeldReply::new`]): a
 /// schema past [`MOST_SCHEMA_VALUES`] is refused before the engine sees it, and
 /// the engine runs on a stack of [`COMPILE_STACK_BYTES`], never the caller's.
+/// The caller waits on it as a generation loop waits
+/// (`without_starving_the_runtime`): a 64 KiB schema can take a second to
+/// compile, and an async caller (the door, a peer's hand-off) would otherwise
+/// hold a runtime thread for it.
 fn compile(factory: &ParserFactory, schema: &Value) -> Result<Matcher, String> {
     if values_in(schema, MOST_SCHEMA_VALUES) > MOST_SCHEMA_VALUES {
         return Err(format!(
@@ -497,14 +537,16 @@ fn compile(factory: &ParserFactory, schema: &Value) -> Result<Matcher, String> {
              JSON values)"
         ));
     }
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("reply-grammar".into())
-            .stack_size(COMPILE_STACK_BYTES)
-            .spawn_scoped(scope, || compile_here(factory, schema))
-            .map_err(|e| format!("the grammar compiler could not start: {e}"))?
-            .join()
-            .map_err(|_| "the grammar compiler failed on this schema".to_string())?
+    crate::inference::executor::without_starving_the_runtime(|| {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("reply-grammar".into())
+                .stack_size(COMPILE_STACK_BYTES)
+                .spawn_scoped(scope, || compile_here(factory, schema))
+                .map_err(|e| format!("the grammar compiler could not start: {e}"))?
+                .join()
+                .map_err(|_| "the grammar compiler failed on this schema".to_string())?
+        })
     })
 }
 

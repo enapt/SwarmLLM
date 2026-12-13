@@ -37,6 +37,8 @@ fn relay_round_trip_relay_blind_target_recovers() {
         session_id: None,
         delegation: None,
         wants_prompt_progress: false,
+        reply_grammar: None,
+        scratchpad_budget: None,
         sender_peer_bytes: None,
     });
 

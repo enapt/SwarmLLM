@@ -2567,7 +2567,8 @@ engine never fetches one), no `lark`, no `rayon`.
   token-by-token grammar can rule out a reply matching two `oneOf` branches.
 - *In `SamplingParams`, `#[serde(skip)]`* — vLLM's place for it (`structured_outputs`): every path
   that already hands a request's sampling to a worker carries it without a new argument. Skipped
-  wherever sampling is serialized, so no wire message changes and no peer is told it; the worker
+  wherever sampling is serialized, so no wire message changes for it. A request handed to a peer
+  whole carries it beside (`RemoteGenerateRequest::reply_grammar`, #587, below); the worker
   IPC carries it beside (`IpcGenerate::grammar`), written only by `IpcGenerate::new` and read only
   by `rejoin_held`, the worker's first act on a generate.
 - *One draw helper, `held` REQUIRED, refusing a forgotten one* — every worker draw for a reply
@@ -2690,10 +2691,42 @@ n-gram rows (`guesses_it_allows` trims a check at the forced ids) — and SWIFT 
 `SamplingParams::holds_the_draw`, the one predicate both its gates and the draw's refusal ask. Prior art:
 llama.cpp's `common/reasoning-budget.cpp` (PR #20297; a bare forced closer cost one model ten points of HumanEval,
 hence the message), vLLM's `ThinkingTokenBudgetLogitsProcessor`, SGLang's `ThinkingBudgetLogitProcessor`. Held
-where a worker here runs the model whole; a split or a peer is not told it — its scratchpad runs to `max_tokens`
-and is withheld (FUTURE_WORK #587). Tests `scratchpad_budget::tests::*` (through the real draw:
+where a worker runs the model whole: here, or on a peer handed the request whole (next paragraph). A split's tail
+is not told it, so its scratchpad runs to `max_tokens` and is withheld (FUTURE_WORK #587). Tests `scratchpad_budget::tests::*` (through the real draw:
 `the_worker_draw_writes_the_message_where_the_budget_is_spent`, red with the mask off),
 `a_thinking_budget_reaches_the_sampling`, `a_generate_request_carries_its_reply_grammar_to_the_worker`.
+
+**A peer handed a request whole holds its draw too (2026-12-13, #587).** `RemoteGenerateRequest` carries
+`reply_grammar` and `scratchpad_budget` beside the sampling (`#[serde(default)]`, skipped when absent). It carries them
+only to a peer advertising `features::HELD_DRAW` (`remote_generate::held_draw_for`). An older peer would drop the fields
+unread and run the reply unheld, so it is handed neither and the asker logs it.
+
+The receiver settles both in ONE place, `dispatch::remote_generate::sampling_as_handed`, which runs where
+`clamp_peer_sampling` ran (the hand-off and a delegated split's head). A peer is not a caller this node validated
+(gotcha #96):
+- The grammar's compiler options are replaced with ours, and it is compiled leniently. The asker's door already
+  refused a strict schema it could not hold.
+- A schema past `MOST_SCHEMA_BYTES`, or one that will not compile, is held to JSON of any shape. That is never less
+  than the reply got before a peer was told.
+- A `written` text past 256 KiB (`MOST_WRITTEN_BYTES_FROM_A_PEER`, eight bytes a token of `DEFAULT_REPLY_BUDGET`) lets
+  the rest of the reply go, as `HeldReply::new` lets go a continuation that is not the start of its JSON. The worker
+  walks the grammar over every byte of it before the prompt is read. 1 MiB at first; the security review held it to
+  what a reply can be.
+- A budget is kept only below the clamped `max_tokens`.
+
+Tests: `a_held_draw_is_handed_only_to_a_peer_that_reads_it` (asker), and on the receiver
+`a_handed_grammar_is_settled_here_and_the_budget_kept_where_it_binds` and
+`a_handed_grammar_past_what_this_node_holds_is_held_to_any_json`. Each is red with its check removed (the budget
+filter, the replaced options, the byte bound). Checked end to end on two nodes in a private network namespace (`~/swarmllm-gate/h587/rig.sh`, qwen3-1.7b
+whole on B, A holding only its header, temperature 0). The user's message said "Do not answer in JSON. Write two
+plain sentences about the sea." under a schema allowing only `{"zq_code": 1000}`, and a word problem asked for a
+thinking budget of 48:
+- B on this build: exactly `{"zq_code": 1000}`, and the closer written at the budget, 254 tokens, `end_turn`.
+- B on v0.3.342: two sentences about the sea; 700 tokens of scratchpad, an empty answer, `max_tokens`. A logged
+  twice that the computer could not hold them.
+
+The first JSON prompt ("Say hello") could not tell the two apart: the schema is also in the prompt, and asked,
+the model wrote the JSON unheld.
 
 ## A caller's template variables are settled at the door and rendered under ours (2026-11-01, #391)
 

@@ -583,6 +583,14 @@ pub mod features {
     /// the answerer names one only to an asker advertising this.
     pub const PEX_CIRCUITS: u64 = 1 << 55;
 
+    /// Holds a handed-off reply's draws as its asker would (#587): reads a
+    /// `RemoteGenerateRequest`'s `reply_grammar` (the JSON the reply is held
+    /// to, #336) and `scratchpad_budget` (Anthropic's `thinking.budget_tokens`)
+    /// and holds every draw to them. An older node ignores both fields and
+    /// writes the reply unheld, so a hand-off sends them only to a node
+    /// advertising this.
+    pub const HELD_DRAW: u64 = 1 << 56;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -633,7 +641,8 @@ pub mod features {
         | RECURRENT_FLOW
         | DEVICE_SETTINGS
         | SAMPLING_EXTRAS
-        | PEX_CIRCUITS;
+        | PEX_CIRCUITS
+        | HELD_DRAW;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {
@@ -643,7 +652,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 56] = [
+    pub const NAMED: [(u64, &str); 57] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -700,6 +709,7 @@ pub mod features {
         (DEVICE_SETTINGS, "DEVICE_SETTINGS"),
         (SAMPLING_EXTRAS, "SAMPLING_EXTRAS"),
         (PEX_CIRCUITS, "PEX_CIRCUITS"),
+        (HELD_DRAW, "HELD_DRAW"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

@@ -1742,6 +1742,18 @@ pub struct RemoteGenerateRequest {
     /// `features::PROMPT_PROGRESS`; an older peer never sees it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_prompt_progress: bool,
+    /// The JSON the reply is held to (#336) — `sampling.reply_grammar`, which
+    /// `SamplingParams` skips on every wire, carried beside it on this one
+    /// message (#587). Sent only to a peer advertising `features::HELD_DRAW`,
+    /// which settles it again with its OWN compiler options and bounds before
+    /// a draw is held to it; an older peer would ignore it and write the reply
+    /// unheld.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_grammar: Option<ReplyGrammar>,
+    /// The reply's scratchpad budget (#587) — `sampling.scratchpad_budget`,
+    /// carried beside it as [`Self::reply_grammar`] is, to the same peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpad_budget: Option<u32>,
     /// Populated locally after receiving from the network — never on the wire.
     #[serde(skip)]
     pub sender_peer_bytes: Option<Vec<u8>>,
@@ -2189,6 +2201,8 @@ mod delegated_split_wire_tests {
             session_id: None,
             delegation,
             wants_prompt_progress: false,
+            reply_grammar: None,
+            scratchpad_budget: None,
             sender_peer_bytes: None,
         }
     }
@@ -2219,6 +2233,33 @@ mod delegated_split_wire_tests {
         assert_eq!(json["wants_prompt_progress"], serde_json::json!(true));
         let back: RemoteGenerateRequest = serde_json::from_value(json).unwrap();
         assert!(back.wants_prompt_progress);
+    }
+
+    /// #587: a request whose draws are not held is encoded exactly as before
+    /// the fields existed; one whose are carries the grammar and the budget
+    /// across unchanged — `SamplingParams` itself still skips both.
+    #[test]
+    fn a_held_draw_crosses_beside_the_sampling_only_when_there_is_one() {
+        let json = serde_json::to_value(request(None)).unwrap();
+        assert!(json.get("reply_grammar").is_none(), "{json}");
+        assert!(json.get("scratchpad_budget").is_none(), "{json}");
+        let mut held = request(None);
+        let grammar = ReplyGrammar {
+            schema: serde_json::json!({"type": "object", "required": ["a"]}),
+            written: "{\"a\": ".into(),
+        };
+        held.reply_grammar = Some(grammar.clone());
+        held.scratchpad_budget = Some(48);
+        held.sampling.reply_grammar = Some(std::sync::Arc::new(grammar.clone()));
+        let json = serde_json::to_value(&held).unwrap();
+        assert!(
+            json["sampling"].get("reply_grammar").is_none(),
+            "the sampling itself never carries it: {json}"
+        );
+        let back: RemoteGenerateRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back.reply_grammar, Some(grammar));
+        assert_eq!(back.scratchpad_budget, Some(48));
+        assert!(back.sampling.reply_grammar.is_none());
     }
 
     /// A delegated split carries the conversation and the tools as given.

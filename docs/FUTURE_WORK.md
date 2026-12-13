@@ -9937,7 +9937,7 @@ client sends back (Claude Code does), then emit one for a request that enabled t
 same `InferenceOutput::reasoning`, streamed as `thinking_delta`.
 
 #### #587 — Anthropic `thinking.budget_tokens` does not bound a reasoning model's scratchpad
-`P3` · api · **PARTIAL** — 2026-12-12 (field report; the leak and the budget closed 2026-12-13) · related: #141 (b), #336
+`P3` · api · **PARTIAL** — 2026-12-12 (field report; the leak, the budget and the hand-off closed 2026-12-13) · related: #141 (b), #336
 
 **Closed half, 2026-12-13:** a reply cut by `max_tokens` inside its scratchpad came back on `/v1/messages` as ONE
 text block opening `<think>` (qwen3-4b, `thinking: {type: enabled, budget_tokens: 512}`, 1024 tokens of
@@ -9960,12 +9960,32 @@ word problem with `budget_tokens: 48` and `max_tokens: 700` → the closer writt
 `end_turn`, 254 tokens; with thinking on and no budget, 700 tokens of scratchpad, an empty answer, `max_tokens` (the
 field report's shape). qwen3.5-0.8b, whose template opens the block itself, the same at 48.
 
-**Open (P3):** held only where a worker on this node runs the model whole, as the grammar is. A split's tail and a
-peer's hand-off are not told it (it is `#[serde(skip)]`): there the scratchpad runs to `max_tokens` and is withheld,
-as before. Carrying it is an additive field gated on a feature bit — on `DelegatedSplit` / the hand-off request and
-the tail's forward (beside `features::SAMPLING_EXTRAS`' trailer) — and wants the grammar carried the same way
-(#336). Then #141 (b): emit the scratchpad as a `thinking` block (`signature: ""`, llama.cpp's shape) for a request
-that enabled thinking.
+**Closed half, 2026-12-13 — a request handed to a peer whole carries both:**
+- `RemoteGenerateRequest` gains `reply_grammar` and `scratchpad_budget`. Both are `#[serde(default)]` and skipped
+  when absent.
+- They are sent only to a peer advertising `features::HELD_DRAW` (bit 56; `remote_generate::held_draw_for`). An older
+  peer is handed neither, runs as before, and the asker logs it.
+- The peer settles both again (`dispatch::remote_generate::sampling_as_handed`, on the hand-off and on a delegated
+  split's head), because a peer is not a caller this node validated (gotcha #96).
+- The grammar goes through `reply_grammar::settle_from_a_peer`: our compiler options, compiled leniently. A schema
+  past `MOST_SCHEMA_BYTES` (the door's 64 KiB) or one that will not compile is held to JSON of any shape. A `written`
+  text past 256 KiB (eight bytes a token of the default reply budget) lets the rest go.
+- The budget is kept only below the clamped `max_tokens`.
+
+Verified on two isolated nodes (qwen3-1.7b, `~/swarmllm-gate/h587/rig.sh`):
+- A peer on this build held a schema the user's message argued against ("Do not answer in JSON") to exactly
+  `{"zq_code": 1000}`, and closed a 48-token scratchpad: 254 tokens, `end_turn`.
+- A peer on v0.3.342 wrote prose and 700 tokens of scratchpad, and the asker logged that neither was held.
+
+Bounding the peer's schema found that a wide schema's compile could overflow a 2 MiB stack and end the process. Every
+compile now runs on a 64 MiB stack of its own (`reply_grammar::compile`; evidence:
+`docs/invariants/api-surfaces.md`). Prior art: #391's template variables, which reach a led split the same way
+(`DelegatedSplit::template_vars`, `features::TEMPLATE_VARS`).
+
+**Open (P3):** a split's tail is still not told. The grammar and the budget would ride the tail's forward, beside
+`features::SAMPLING_EXTRAS`' trailer `0x16`. Until then a split's scratchpad runs to `max_tokens` and is withheld,
+and a JSON reply is only asked for. After that, #141 (b): emit the scratchpad as a `thinking` block (`signature: ""`,
+llama.cpp's shape) for a request that enabled thinking.
 
 #### #203 — A streaming client cannot read time-to-first-token or time-per-token
 `P4` · observability · **PARTIAL** — 2026-07-26 · history: archive § "Observability: routing, performance and per-node attribution"
