@@ -1516,6 +1516,21 @@ impl ModelRegistry {
         heard.push((hash, size));
     }
 
+    /// Has `tag` been heard for `shard_id` only at sizes other than `size`? A
+    /// part known only at another size is another upload's (another quant mix,
+    /// another tensor layout), never this one's bytes damaged in transit — a
+    /// transfer that changes data keeps the size (huggingface/huggingface_hub#3643).
+    /// `false` where the tag was never heard: unknown is not "other".
+    pub fn tag_heard_only_at_other_sizes(&self, shard_id: &ShardId, tag: u64, size: u64) -> bool {
+        self.heard_part_hashes.get(shard_id).is_some_and(|heard| {
+            let mut with_tag = heard
+                .iter()
+                .filter(|(h, _)| swarmllm_types::build_tag_from_hash(h) == tag)
+                .peekable();
+            with_tag.peek().is_some() && with_tag.all(|(_, s)| *s != size)
+        })
+    }
+
     /// A full hash some manifest has carried for `shard_id` whose build tag is
     /// `tag`, for a part of `size` bytes — what a part fetched to match that
     /// tag is checked against.

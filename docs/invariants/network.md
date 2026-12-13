@@ -1811,6 +1811,18 @@ From the rules file (moved 2026-11-29):
 
 **`ModelRegistry::mismatch_policy`** is the single answer to "may this node quarantine its own copy?" — only when `expected` is the hash from the model's ORIGIN; `ShardStore::verify_shard` takes `OnMismatch` as a required parameter. A gossiped hash is a claim about the claimant's build; a disagreement is kept and served, NOT settled (`docs/FUTURE_WORK.md` § "A disputed shard is kept but the disagreement is never settled"). The one deletion on peers' word is the heal on a node with no origin to ask (`settle_by_checked_holders`, below).
 
+**A download from the origin is voted on only by holders of the same upload (2026-12-13).** `SharedState::accept_origin_part`
+keeps a HuggingFace part when a connected holder that CHECKED its copy holds the same bytes, or the previous download
+brought them (#217: transfers that arrive the right size with other bytes, huggingface_hub#3643). It counted every
+checked holder — and one model id is often uploaded by several publishers (Qwen's own `qwen2.5-0.5b-instruct-q4_k_m.gguf`,
+491.4 MB, and another publisher's Q4_K_M, 397.8 MB, both `qwen2.5-0.5b-instruct-q4-k-m`). A test node fetching the
+canonical upload had its 485.5 MB part 0 discarded because a holder had checked a 391.9 MB part of the other upload, and
+the owner's download ended "try again". A holder whose tag is heard only at another SIZE now casts no vote
+(`ModelRegistry::tag_heard_only_at_other_sizes`): a damaged transfer keeps the size, another upload's part rarely does.
+Test `a_holder_of_another_uploads_part_does_not_vote_on_this_one`. What a change must keep: a same-size disagreement
+still costs one download (#217's defence); unknown size is not "other". Residual: two uploads of one size (an imatrix
+and a plain quant) still vote on each other — the announcement does not name the upload a holder checked against.
+
 ## One writer per shard file, and finishing one shard says nothing about the others
 
 *Rule: `.claude/rules/arch-network.md` § "One writer per shard file, and

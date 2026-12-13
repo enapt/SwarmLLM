@@ -183,9 +183,25 @@ impl SharedState {
         shard_id: &ShardId,
         part: crate::model::huggingface::DownloadedPart,
     ) -> bool {
-        let checked = self
+        // A holder that checked a part of ANOTHER size holds another upload's
+        // part — the same model id fetched from another publisher, which the
+        // canonical choice is still moving the swarm off — so it cannot vote on
+        // this download either way. The vote exists for bytes damaged on the
+        // way, which arrive at the right size. Field rig 2026-12-13: Qwen's own
+        // 485 MB part of Qwen2.5-0.5B Q4_K_M, the canonical upload, discarded
+        // because a holder had checked a 392 MB part of another upload.
+        let size = std::fs::metadata(&part.path).map(|m| m.len()).ok();
+        let checked: Vec<u64> = self
             .model_registry
-            .checked_holder_tags(shard_id, |n| self.peer_registry.contains_key(n));
+            .checked_holder_tags(shard_id, |n| self.peer_registry.contains_key(n))
+            .into_iter()
+            .filter(|&tag| {
+                !size.is_some_and(|size| {
+                    self.model_registry
+                        .tag_heard_only_at_other_sizes(shard_id, tag, size)
+                })
+            })
+            .collect();
         let previous = self
             .models
             .uncorroborated_origin_parts
@@ -217,7 +233,7 @@ impl SharedState {
                             "download",
                             "origin_part_unstable",
                             format!(
-                                "{}: part {} came out different on two downloads from HuggingFace —                                  discarded and fetched again. If this keeps happening, this computer's                                  disk or connection may be damaging data.",
+                                "{}: part {} came out different on two downloads from HuggingFace — discarded and fetched again. If this keeps happening, this computer's disk or connection may be damaging data.",
                                 self.model_registry.display_name(&shard_id.model_id),
                                 crate::types::ShardId::display_index_short(shard_id.index),
                             ),
@@ -695,6 +711,70 @@ mod tests {
                 &crate::model::parts_checked::FileStamp::of(&path).unwrap()
             ),
             "a part kept is recorded as checked, so a start does not read it again (#477)"
+        );
+    }
+
+    /// **A holder of another upload's part does not vote on this one** (field
+    /// rig 2026-12-13): a checked holder whose part is known only at another
+    /// size holds the same model id from another publisher, so a download of
+    /// the canonical upload is kept at once — while a holder of this size still
+    /// votes, as #217 needs.
+    #[test]
+    fn a_holder_of_another_uploads_part_does_not_vote_on_this_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = state_in(temp.path());
+        let hash = |b: &[u8]| -> [u8; 32] { *blake3::hash(b).as_bytes() };
+        // The other upload's part 3: 250 bytes, heard in its manifest.
+        let other_upload = [7u8; 250];
+        register_with_hash(&state, hash(&other_upload));
+        let checker = crate::types::NodeId([7u8; 32]);
+        state.model_registry.record_shard_holder_with_build(
+            sid(),
+            checker.clone(),
+            swarmllm_types::build_tag_from_hash(&hash(&other_upload)),
+            Some(true),
+        );
+        state.peer_registry.insert(
+            checker.clone(),
+            crate::types::PeerInfo {
+                node_id: checker.clone(),
+                addresses: vec![],
+                capability: None,
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(50),
+                trust_score: 0.5,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+        let path = temp.path().join("part.bin");
+        let arrive = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            state.accept_origin_part(
+                &sid(),
+                crate::model::huggingface::DownloadedPart {
+                    path: path.clone(),
+                    hash: hash(bytes),
+                    stamp: None,
+                },
+            )
+        };
+        // This upload's part is 300 bytes: kept on the first download.
+        assert!(arrive(&[1u8; 300]), "another upload's holder is no vote");
+        assert_eq!(
+            state.model_registry.origin_verified_hash(&sid()),
+            Some(hash(&[1u8; 300]))
+        );
+        // Bytes of the holder's own size that differ from its are still doubted.
+        assert!(
+            !arrive(&[2u8; 250]),
+            "a same-size disagreement still costs a download"
         );
     }
 
