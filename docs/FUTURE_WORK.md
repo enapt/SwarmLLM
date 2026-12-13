@@ -374,6 +374,23 @@ header is ~16 MB) and checked against the model's tensor table (`first_header_di
 before it is used; the template is untrusted input either way (`arch-api-surfaces.md` § minijinja). Wire protocol →
 `security-reviewer`. Prior art: none of llama.cpp / vLLM / Petals fetches a header from a peer (each holds its file).
 
+**Tried 2026-12-13 and set aside — a proof against part 0's hash.** Built (local branch `peer-header-589`, never
+pushed): a holder sends the header with the BLAKE3 chaining values of the rest of part 0, the asker merges them to
+the part's hash in its manifest (Bao / iroh `bao-tree`; BitTorrent v2's piece proofs). The premise was wrong: parts
+are cut by LAYER and each begins with its first tensor (`CanonicalBuild::shard_first_tensor`), so no part contains
+the header, and the proof can never verify on a real node. The two-node run caught it (the holder could not parse a
+header from its own `shard_000.bin`). The unit tests did not, because their synthetic part 0 opened with a header,
+and the security review did not either. The premise came from `ensure_gguf_header`'s comment ("shard_000.bin … the
+first 512MB of the GGUF"), which describes a retired byte-range layout. Its shard-0 branch can no longer parse a
+part, and it returns that parse error instead of trying `source_path`. `tokenizer_hash` anchors nothing either: it
+is written as zero everywhere. **Next:** the header's BLAKE3 and size go in the MANIFEST beside the parts' hashes,
+as a .torrent names every file's hash. A node holding the upload's header from HuggingFace fills them
+(`CanonicalBuild::header_hash`), they merge as part hashes do (unknown → known, a contradiction kept as a dispute),
+and the branch's transport is kept: paced pieces, BUSY, the holder choice, HuggingFace tried alone for 6 s and then
+the holders beside it (its refused connections are retried for minutes), an atomic write, and the load started when
+the header lands. It then checks the assembled header against the manifest. Manifest fields and their merge →
+`security-reviewer`.
+
 #### #217 — A node can keep parts the checked holders disagree with until it restarts
 `P0` · heal · **OPEN — WATCH: nothing to build until it recurs** — 2026-10-04 (the v0.3.224 swarm reading; re-read 2026-10-15) · history: archive § "Closed after 2026-10-02" → "P0-2"
 
