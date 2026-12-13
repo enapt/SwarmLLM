@@ -7205,15 +7205,16 @@ fn the_readme_speeds_guard_catches_a_release_that_did_not_refresh_them() {
     );
 }
 
-/// What the README's top says about speed in words, and the table in its speed
-/// section that says it in numbers. The top stays qualitative so it cannot go
-/// stale by itself (user, 2026-11-09); the tables age out
-/// (`README_SPEED_MAX_AGE_DAYS`), and a claim left standing after its table
-/// went would be a claim nothing measures (2026-12-13, the README rewritten
-/// for people who star it to run it).
+/// What the README's top claims about speed, and the table in its speed
+/// section that measures it. The tables age out (`README_SPEED_MAX_AGE_DAYS`),
+/// and a claim left standing after its table went would be a claim nothing
+/// measures (2026-12-13, the README rewritten for people who star it to run
+/// it). The headline's figures have their own guard below.
 const README_CLAIMS_AND_THEIR_TABLES: &[(&str, &str)] = &[
     ("faster than llama.cpp", "**Against llama.cpp.**"),
+    ("the speed of llama.cpp", "**Against llama.cpp.**"),
     ("faster than it can alone", "**Across computers.**"),
+    ("faster together", "**Across computers.**"),
 ];
 
 /// Each claim the README makes outside its speed section about speed, with the
@@ -7269,6 +7270,123 @@ fn the_readme_claims_guard_catches_a_claim_left_without_its_table() {
     );
     // A claim INSIDE the speed section is the table's own prose, never checked.
     assert!(readme_claims_without_their_tables(&page("", "faster than llama.cpp")).is_empty());
+}
+
+/// Every figure the README's headline gives above its download links is one
+/// its speed section shows in visible text (user, 2026-12-13: "HEADLINE CLAIMS
+/// at the top … WHY (with stats)"). The top had stayed qualitative because
+/// nothing checked a number there (user, 2026-11-09); now each one quotes the
+/// section below, which ages out at `README_SPEED_MAX_AGE_DAYS`, so a figure
+/// leaves the top when its table leaves the section. Prior art: this README
+/// once quoted a 12.9x faster first word that testers could not reproduce.
+/// A measurement comment's numbers do not count — a reader cannot see them. A model's size
+/// (`14B`) is a name, not a figure, and so is a number joined to a word
+/// (`Qwen2.5`).
+fn readme_headline_figures_not_in_the_speed_section(readme: &str) -> Vec<String> {
+    let block = |begin: &str, end: &str| -> Option<&str> {
+        let b = readme.find(begin)?;
+        let e = b + readme[b..].find(end)?;
+        Some(&readme[b..e])
+    };
+    let (Some(headline), Some(speeds)) = (
+        block("<!-- headline:begin", "<!-- headline:end -->"),
+        block("<!-- speeds:begin", "<!-- speeds:end -->"),
+    ) else {
+        return vec![
+            "README.md needs a `<!-- headline:begin` … `<!-- headline:end -->` block above its \
+             download links and a `<!-- speeds:begin` … `<!-- speeds:end -->` section."
+                .into(),
+        ];
+    };
+    let shown = readme_figures(&without_html_comments(speeds));
+    let mut missing: Vec<String> = Vec::new();
+    for figure in readme_figures(&without_html_comments(headline)) {
+        if !shown.contains(&figure) && !missing.contains(&figure) {
+            missing.push(figure);
+        }
+    }
+    missing
+        .into_iter()
+        .map(|figure| {
+            format!(
+                "README.md's headline says {figure}, which its speed section does not show: \
+                 quote a figure the section's tables or their sentences give, or take it out \
+                 of the headline."
+            )
+        })
+        .collect()
+}
+
+/// The numbers a reader sees in `text`: `89`, `3.5`, `2,230`. Not a model's
+/// size (`70B`) and not a number joined to a word or a version (`Qwen2.5`,
+/// `v0.3.343`).
+fn readme_figures(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut figures = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let starts = chars[i].is_ascii_digit()
+            && (i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '.' | ',')));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len()
+            && (chars[j].is_ascii_digit()
+                || (matches!(chars[j], '.' | ',')
+                    && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit())))
+        {
+            j += 1;
+        }
+        if chars.get(j) != Some(&'B') {
+            figures.push(chars[i..j].iter().collect());
+        }
+        i = j;
+    }
+    figures
+}
+
+#[test]
+fn the_readme_headline_figures_come_from_its_speed_section() {
+    let readme = std::fs::read_to_string(repo_root().join("README.md")).expect("README.md");
+    let problems = readme_headline_figures_not_in_the_speed_section(&readme);
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+}
+
+/// The guard above fires on a headline figure the speed section does not show,
+/// and only then.
+#[test]
+fn the_readme_headline_guard_catches_a_figure_the_speed_section_does_not_show() {
+    let page = |head: &str, speeds: &str| {
+        format!(
+            "# x\n<!-- headline:begin. note -->\n{head}\n<!-- headline:end -->\nmid\n\
+             <!-- speeds:begin, reviewed -->\n{speeds}\n<!-- speeds:end -->\n"
+        )
+    };
+    let speeds = "| card | 89–91 | 64 |\nabout 1.4× as fast; code 3–3.5× as fast\n\
+                  <!-- measured on: 77 -->";
+    let check = readme_headline_figures_not_in_the_speed_section;
+    assert!(check(&page(
+        "**1.4× llama.cpp.** 89–91 to 64; 3–3.5× together.",
+        speeds
+    ))
+    .is_empty());
+    // Names, not figures.
+    assert!(check(&page("a 14B and a 70B, Qwen2.5 and v0.3.343", speeds)).is_empty());
+    // A figure only a measurement comment gives.
+    let hidden = check(&page("77 a second", speeds));
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    assert!(hidden[0].contains("77"));
+    // Half a range the section does not give.
+    assert_eq!(check(&page("3–4× together", speeds)).len(), 1);
+    // The same missing figure twice is one problem.
+    assert_eq!(check(&page("12 and 12 again", speeds)).len(), 1);
+    // No headline at all.
+    assert_eq!(
+        check("# x\n<!-- speeds:begin -->\n<!-- speeds:end -->").len(),
+        1
+    );
 }
 
 /// The guard above must actually fire on the shape it forbids — including the

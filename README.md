@@ -13,6 +13,19 @@ server for your code, agents and Claude Code — running open models (Llama,
 Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
 **No account · No subscription · No ads · No crypto · Open source · Updates itself**
 
+<!-- headline:begin. Every number here must appear in the speed section's visible text below: the_readme_headline_figures_come_from_its_speed_section -->
+- **1.4× the speed of llama.cpp.** On an 8 GB laptop graphics card it writes
+  89–91 tokens a second to llama.cpp's 64; on the processor alone it reads a
+  document 2× as fast. ([The numbers](#how-fast-is-it))
+- **3× faster together.** A 14B model shared between a laptop in Thailand and a
+  volunteer's computer in Australia writes code 3–3.5× as fast as the laptop
+  can alone.
+- **Models bigger than your computer.** Computers that each hold part of a
+  model run it together, up to 70B.
+- **A free OpenAI- and Anthropic-compatible API.** Your code, agents and Claude
+  Code on open models, with no per-token bill. ([How](#use-it-as-an-api))
+<!-- headline:end -->
+
 **Download it for your computer:**
 
 | Windows | Mac | Linux |
@@ -29,7 +42,9 @@ downloads for older computers are on the [release page](https://github.com/enapt
 **Building something?** The same install is a drop-in API on `localhost:8800`:
 chat completions, the Responses API, Anthropic Messages, embeddings,
 streaming, tool calls, JSON schemas and an MCP server — with no per-token bill,
-and models bigger than your machine behind the same URL.
+and models bigger than your machine behind the same URL. It works with the
+OpenAI SDK, Claude Code, Continue, Cline, Open WebUI, agent frameworks and
+Home Assistant.
 
 ```python
 from openai import OpenAI
@@ -53,18 +68,8 @@ More in [Use it as an API](#use-it-as-an-api).
 
 ## Why people run it
 
-- **It's fast.** On the same computer it writes replies faster than llama.cpp,
-  on a graphics card and on the processor alone. ([The numbers](#how-fast-is-it))
-- **It runs models bigger than your computer.** Computers in the swarm each
-  hold part of a big model and answer together — up to Llama 3.3 70B. Teamed
-  with a computer on another continent, a laptop writes a 14-billion-parameter
-  model's code several times faster than it can alone.
 - **There's nothing to set up.** Install it, pick a model, chat. The app shows
   which models fit your computer and keeps itself up to date.
-- **It's a drop-in OpenAI and Anthropic server.** Point the OpenAI SDK,
-  Claude Code, Continue, Cline, Open WebUI, an agent framework or Home
-  Assistant at it — tool calls, JSON schemas and MCP included.
-  ([How](#use-it-as-an-api))
 - **It's hackable.** Open source (MIT/Apache-2.0), written in Rust, one
   program with a config file and a command line; run it on a desktop, a
   home server or in Docker. ([Under the hood](#under-the-hood))
@@ -271,8 +276,8 @@ such replies ran a tenth to a quarter slower, since a random pick is harder to
 guess.
 
 On its own this laptop writes the 14B's code at 16.5–16.7 tokens a second and
-its prose at 13.3–14.1, so the two continents together write code three
-to three and a half times as fast, and prose one and a half to two times as fast. Code is easier to
+its prose at 13.3–14.1, so the two continents together write code 3–3.5×
+as fast, and prose one and a half to two times as fast. Code is easier to
 guess, and the guesses keep the long link busy ([how](docs/plans/faster_than_local.md)).
 "Start and finish on this computer" is that fast only while its small helper
 model fits on this laptop's card beside the 14B: with other programs holding a
@@ -288,9 +293,9 @@ the graphics card, asked the same way as SwarmLLM, through its own server:
 | Qwen2.5 Coder 7B, the graphics card | 89–91 | 64 | 2,250–2,330 | 2,120–2,130 |
 | Llama 3.2 3B, the processor only | 19–22 | 15–16 | 148–152 | 76–77 |
 
-On the card SwarmLLM writes about two fifths faster and reads the document a
-little faster. On the processor it writes about a third faster and reads the
-document about twice as fast.
+On the card SwarmLLM writes about 1.4× as fast and reads the document a
+little faster. On the processor it writes about 1.3× as fast and reads the
+document about 2× as fast.
 <!-- measured on: both programs in one sitting, 12-12 20:30-20:43Z (~/swarmllm-gate-common/vs_llamacpp.sh, ~/swarmllm-gate/deep/vsllama-1212-2030/), the card idle at 518 MiB with the live node stopped: SwarmLLM the published v0.3.341 as the release check runs it (its own 1,812-token document, 128 tokens written, the reply store off, two runs of two replies, range across all four; its runs before and after llama.cpp: card writing 88.7 / 90.0-90.9, processor 19.1-19.9 / 19.0-22.5); on the card llama.cpp 4b1a27f's llama-server (-ngl 99, flash attention on, no prompt cache) asked by the SAME client, nonces and warm-up (reading 2,116-2,128, writing 63.5-64.2) — llama-bench reads back to back and never meets the card's clock drop after ~2 s idle (flash attention on: it read 2,367-2,379 and wrote 64.9-65.1; off: read 1,973-1,978, one sample of 884 set aside, and wrote 59.7-60.7); on the processor llama.cpp's CPU-only build in llama-bench, 8 threads (4: reading 51.5-52.2, writing 12.4-14.3). 0 driver events. -->
 
 **Deep into a conversation.** With about 8,000 tokens of conversation already

@@ -30,6 +30,8 @@ The README's "How fast is it?" shows what users can DOWNLOAD: it changes only in
 commit, current figures only, no version or month visible (user, 2026-11-09). Never type a figure —
 `examples/readme_speeds.py` writes the one-computer table from the last release check; across-computer
 rows and the llama.cpp table age out after 7 days. Guard: `the_readme_speeds_are_reviewed_at_every_release`.
+The headline above the downloads quotes that section (user, 2026-12-13): each of its numbers must appear in the
+section's visible text, so it leaves with its table (`the_readme_headline_figures_come_from_its_speed_section`).
 The full procedure is in `memory/release_gate.md` § "README speeds — the full procedure".
 
 ## Error types
