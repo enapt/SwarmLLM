@@ -1180,6 +1180,13 @@ taken; #461's `[20..48)` (22 → 10 of 28) is still refused. A/B `SWARMLLM_REPLA
 differently from the old count. Evidence: `docs/invariants/memory.md` § "Counted over the whole run". Residual:
 contributor 3 (a 27B's worker read as holding the room, below) and part 1; the field check needs aa3d1e66 on a
 release carrying (a), then `ab70_1211/run.sh` (the 27B, then the 70B), counting "so it is kept" by byte offset.
+**Field reading 2026-12-13 06:43-06:48Z (v0.3.342 on all six peers, `~/swarmllm-gate/f577_1213/run.sh`; uptime
+18.9 h): the 27B then the 70B, twice, from this laptop: all four ran, "so it is kept" 0, (a)'s DIAG 0, no
+"Not enough memory".** It does NOT verify (a): 5bfbd36e (contributor 1) was not connected and nothing was refused.
+27B both times a hand-off to aa3d1e66 (10.8, 8.3 tok/s). 70B round 1 a split, here `[0, 8)` → aa3d1e66 `[8, 74)` →
+96842635 `[74, 78)` → here: 1.77 tok/s, first token 40.5 s; round 2 (aa3d1e66 had just run the 27B again) a hand-off
+of all 80 layers to aa3d1e66: 1.15 tok/s, first token 65.2 s. One request each, in different states: a reading for
+#481/#574 (the planner preferred the hand-off a split had just beaten), not a measurement.
 
 **Measured 2026-12-10 21:17-21:28Z on this laptop** (`~/swarmllm-gate/rc339_1211/`, `ab70_1211/`, `x70_1211/`). A
 Llama 3.3 70B request failed in all four tries, after three plans each: "Not enough memory in the swarm … room for
