@@ -760,6 +760,36 @@ for its small matrices: `onerow_ab.sh`); the allocator (the kernel bench `~/swar
 on mimalloc: mimalloc speeds the PLAIN stream 3-4% and leaves the repacked one where it was: `r4cold_alloc.sh`). That
 bench now shows the gap by itself — the repacked 7B gate|up streams 1-6% slower than plain at 2, 4 and 8 threads on
 either allocator — so the next attempt can iterate there, not on a node.
+**A software prefetch closes it where at most half the cores decode — and costs where all do** (2026-12-13, live
+node stopped). Under mimalloc the gap was even across kinds and grew with the threads (1.04-1.06× at 4, 1.01-1.07× at
+8, level at 2: `~/swarmllm-ref/q5small`, `ALIGN=<threads>`), which points at how many reads one core keeps in
+flight: the plain kernel walks four rows' streams a thread, the repacked one stream. llama.cpp prefetches two blocks
+ahead in `ggml_vec_dot_q4_0_q8_0` (its k-quant kernels and ik_llama.cpp's do not); software prefetch lifts a Zen 2
+matrix-vector product 1.02-1.58× (arXiv 2412.16001). A `_mm_prefetch` of each block `d` bytes ahead in the one-row
+Q4_K / Q5_K loop (`repack::avx2::dot_as`), swept on the 1.5B's 28 cold layers (repacked/plain, all layers): d = 0
+1.016-1.037 / 1.026-1.032 / 1.070-1.094 at 2 / 4 / 8 threads; 704 0.83 / 0.98-0.99 / 1.06; **1408 0.78-0.79 /
+0.98-0.99 / 1.01-1.03**; 2816 0.79 / 0.99-1.00 / 1.02; 5632 0.80-0.82 / 1.00 / 1.03-1.05 (`night1213/q5/pf.sh`) —
+at 2 threads every projection 15-26% faster than the FILE's layout. On the node (`test-split --gpu-layers 0`, 200
+decoded tokens, one binary, `SWARMLLM_REPACK_PREFETCH` 0 against 1408 on every pool, alternating, min of four;
+`night1213/pfnode/`), ms a token: at 2 threads Qwen2.5-1.5B Q5_K_M 35.4 → 29.5 (1.20×), Llama-3.2-3B Q4_K_M 56.6 →
+51.6 (1.10×); at 4 the 1.5B 27.4 → 26.7, Qwen2.5-Coder-7B Q4_K_M 99.6 → 97.9, the 3B level (46.2 / 45.9); at 8 —
+every core of the 5800H, the width the calibration kept — the three 4-9% SLOWER (28.9 → 30.2, 102.3 → 111.0, 49.5 → 52.7): with every core
+streaming, the prefetches queue beside the loads they were meant to hide. Replies the same bits. The microbench read
+8 threads the other way (1.01-1.03 against 1.07-1.09), so it does not stand in for the node at every core. So the
+distance is a THREAD's (`repack::set_one_row_prefetch`, a thread-local the AVX2 kernel reads), set by each decode
+pool's `start_handler` from one rule, `cpu_pools::one_row_prefetch_for`: 1408 bytes on a pool of at most half the
+physical cores, none wider — the owner's wider pools and a node at Maximum keep the hardware prefetcher alone.
+`SWARMLLM_REPACK_PREFETCH=0` is the off arm. **The shipped rule against it** (the same rig, `pfab.sh`, every run's
+calibration line naming the distance its pool used): at 4 threads — the live node's width — the 1.5B 27.19-27.47 →
+26.56-27.69 ms (min 2.3% faster), the 7B and the 3B level (98.99 / 98.50, 45.75 / 46.24); at 8 the pools kept 8
+and no prefetch, and all three read level (29.05-29.12 / 28.94-29.13; 49.03-49.65 / 48.56-49.20; the 7B's medians
+103.2 / 103.9 with one 110 outlier). The Q5_K decode residual at 4 threads is now 0.9% (the file's layout for
+Q5_K, `SWARMLLM_CPU_REPACK=no-q5k`, 26.38-26.51 against 26.62-26.70), from 3-4%. Tests: a one-row product on prefetching threads is the file's bits
+(`a_one_row_product_on_prefetching_threads_is_the_same_bits`, run through `~/swarmllm-ref/x86test-pf` — candle-core's
+own tests are not runnable from this workspace; red with a fault planted on the prefetch path); a pool's threads
+read the rule's distance (`a_decode_pool_on_half_the_cores_or_fewer_asks_for_its_weights_ahead`, red without the
+handler). ARM is unchanged: Apple's cores prefetch aggressively in hardware and no ARM machine is here to measure a
+NEON counterpart (the Mac peer's served speed after a release is the way).
 **Q4_K's share was the UNROLLED group loop — closed 2026-12-10.** LLVM unrolls `block`'s loop over a block's eight
 known groups (ik's compiled kernel keeps a loop). Kept a loop (`black_box` on the count, `avx2::rolled_one_row`), the
 `r4cold` bench streams the repacked 7B gate|up at or below plain — 0.93-0.96× at 2 threads, 0.96-1.00 at 4, 1.00-1.01

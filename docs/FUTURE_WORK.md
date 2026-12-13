@@ -7497,8 +7497,15 @@ repacked/plain at 4 threads `q` 1.040-1.044, `o` 1.048-1.064, gate|up 1.027-1.04
 0.997-1.048; at 8 1.006-1.074; at 2 0.971-1.031, level. Alignment is not it (under glibc the `o` copies at offset 0
 were the slowest, 1.10-1.17×). A gap that appears with threads and not at 2 points at memory-level parallelism
 rather than a core's arithmetic: the plain kernel reads four rows' streams per thread, the repacked one stream.
-Next: a software prefetch ahead in the repacked one-row loop, A/B in one binary; results
-`~/swarmllm-gate/night1213/q5/align/`. **Residual 4
+**Prefetch BUILT the same night:** a one-row Q4_K / Q5_K product asks for its weights 1408 bytes ahead, on a
+decode pool of at most half the physical cores only (`cpu_pools::one_row_prefetch_for`, a per-thread distance
+`repack::set_one_row_prefetch` each pool sets on its threads; A/B `SWARMLLM_REPACK_PREFETCH=0`). Prior art:
+llama.cpp's `ggml_vec_dot_q4_0_q8_0` prefetches two blocks ahead; arXiv 2412.16001. At 2 threads the 1.5B decodes
+35.4 → 29.5 ms a token, Llama-3.2-3B Q4_K_M 56.6 → 51.6; at 4 the 1.5B 2.3% faster and the Q5_K residual 0.9%
+(from 3-4%), Q4_K_M 7B and 3B level; at every core a prefetch cost 4-9%, so a pool that wide keeps none (level).
+The invariants section has the sweep and both A/Bs. Left: the Q6_K, Q2_K, Q3_K and Q8_0 one-row kernels take no
+prefetch yet (a Q4_K_M file's output head and half its `ffn_down` are Q6_K); ARM unmeasured; and at 8 of 8 threads
+repacked Q5_K is still 1.07× plain in the microbench. **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
 `to_ref`, five switch + counter statics, the loader's `RepackKinds`, two print sites, five copies of the cfg dispatch
 ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. **DONE 2026-12-09 night:**

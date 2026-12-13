@@ -45,7 +45,7 @@ Heading = rule, text = what to do; read the named section of `docs/invariants/in
 
 ## Cross-feature compile checks
 
-Default `cargo check` compiles no `cfg`-gated path: after changing a signature gated code calls, run `cargo check --features llama` and `--features flash-attn --all-targets` (`CANDLE_FLASH_ATTN_CHECK_ONLY=1`, #1205). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card build's `SplitModel` is `Send` not `Sync`.
+Default `cargo check` compiles no `cfg`-gated path: after changing a signature gated code calls, run `cargo check --features llama` and `--features flash-attn --all-targets` (`CANDLE_FLASH_ATTN_CHECK_ONLY=1`). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card build's `SplitModel` is `Send` not `Sync`.
 
 `CANDLE_FLASH_ATTN_BUILD_DIR` (`.flash-attn-build`, the CUTLASS kernels OUTSIDE `target/`) must exist; an empty env var is not unset.
 
@@ -65,13 +65,13 @@ Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark
 
 **`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker loop's idle branch, at most one queued. `clock_hold::starts_a_hold` is the one match for which steps start it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
 
-A local reply whose request offered tools (#522) holds `turn_hold_for` from the worker's next idle turn (`Hold::Turn`), read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate`; never on battery (`clock_hold::on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
+A local reply whose request offered tools holds `turn_hold_for` from the worker's next idle turn (`Hold::Turn`), read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate`; never on battery (`clock_hold::on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
 
 → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks"
 
 ## A processor weight may be repacked (#559)
 
-Its bytes leave via `QStorage::data()` or `QTensor::rows_bytes` (a few rows), never `as_ptr`. One kernel at every width. Opt-in: `split::repack_processor_weights_here`; A/B `SWARMLLM_CPU_REPACK=0`.
+Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One kernel at every width. Opt-in: `split::repack_processor_weights_here` (A/B `SWARMLLM_CPU_REPACK=0`); one-row prefetch: `cpu_pools::one_row_prefetch_for` (A/B `SWARMLLM_REPACK_PREFETCH=0`).
 
 → `docs/invariants/inference.md` § "A processor weight repacked"
 
@@ -137,7 +137,7 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (2026-10-19, #179)
 
-**`inference::attn_rows`** computes a row for both processor kernels; `key_origin` is REQUIRED. A new processor attention path calls it; a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt (#546; A/B `SWARMLLM_DECODE_PV=keys`).
+**`inference::attn_rows`** computes a row for both processor kernels; `key_origin` is REQUIRED. A new processor attention path calls it; a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt (A/B `SWARMLLM_DECODE_PV=keys`).
 
 → `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
 
@@ -185,7 +185,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `SWARMLLM_MTP=0`); `split::block_drafter` (`SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (#541 (i), `…_ON_HYBRID=0`), and lends room (#541 (c)): `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). Its pace: `SiblingPace` (`…_PACE_CARRIED=0`; #541 (f)-(i)).
+Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `SWARMLLM_MTP=0`); `split::block_drafter` (`SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (`…_ON_HYBRID=0`), and lends room: `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). Its pace: `SiblingPace` (`…_PACE_CARRIED=0`).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 
@@ -263,13 +263,13 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED (2026-09-25)
 
-**`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0` and the evidence's).
+**`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`).
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized" and its subsections, § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (2026-10-13, #138 (1)/(1b)/(1c))
 
-A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE for the call, its token blocks too (`Mlp::copied_for_blocks`), cut at **`Mlp::copied_block_tokens`** (forward AND slope, #209); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_FFN_BLOCK_COPIES=each`, `…_COPIED_FFN_BLOCK=budget`.
+A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE for the call, its token blocks too (`Mlp::copied_for_blocks`), cut at **`Mlp::copied_block_tokens`** (forward AND slope); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_FFN_BLOCK_COPIES=each`, `…_COPIED_FFN_BLOCK=budget`.
 
 → `docs/invariants/inference.md` § "A split's processor-held experts read a prompt on the card" and its two siblings (projections, layers)
 
