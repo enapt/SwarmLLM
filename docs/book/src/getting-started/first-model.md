@@ -31,6 +31,16 @@ terminal:
 ./swarmllm get-model standard --all    # "Get all of it"
 ```
 
+**Any HuggingFace GGUF repository**, from a terminal — the same form llama.cpp
+(`-hf`) and Ollama (`hf.co/…`) take, so a repository's **Use this model** line
+works here too:
+
+```bash
+./swarmllm get-model Qwen/Qwen3-4B-GGUF          # Q4_K_M, or the closest it offers
+./swarmllm get-model Qwen/Qwen3-4B-GGUF:Q8_0     # a quantisation by name
+./swarmllm get-model Qwen/Qwen3-4B-GGUF --all    # every part, to answer on its own
+```
+
 **Any other model:** open the **Models** tab and choose **Search HuggingFace**
 (or click **Find models** on the Dashboard), search for a model — try
 `TinyLlama` for a small, fast one — and check its badge: **✓ Runs locally**,

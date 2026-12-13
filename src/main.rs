@@ -119,10 +119,12 @@ enum Commands {
         #[arg(long)]
         full: bool,
     },
-    /// Download a shared reference / test model (smoke, standard, or stress).
-    /// Run with no tier to see what's available. Needs a running daemon to fetch.
+    /// Download a shared reference / test model (smoke, standard, or stress), or
+    /// any HuggingFace GGUF repository (owner/repo[:QUANT]). Run with nothing to
+    /// see the tiers. Needs a running daemon to fetch.
     GetModel {
-        /// Tier to fetch: smoke, standard, or stress. Omit to list them.
+        /// Tier to fetch (smoke, standard, stress), or a HuggingFace repository:
+        /// owner/repo[:QUANT], e.g. Qwen/Qwen3-4B-GGUF:Q4_K_M. Omit to list the tiers.
         tier: Option<String>,
         /// Download every shard (the whole model), not just this node's fair share.
         #[arg(long)]

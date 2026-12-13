@@ -108,6 +108,96 @@ pub(super) fn model_files(siblings: Vec<HfFileInfo>) -> Vec<HfFileInfo> {
         .collect()
 }
 
+/// The file of `repo_id` a fetch by repository takes, for
+/// `swarmllm get-model user/repo[:QUANT]` — the form HuggingFace's "Use this
+/// model" hands a local app. `quant` names the quantisation (any case); without
+/// it, the search's own pick ([`super::offered_quant`]: Q4_K_M, else a Q4, else
+/// the lightest). Only a file this node could host ([`cannot_host`]): one
+/// split across several files, in a folder or of an unreadable quantisation is
+/// never chosen, and the refusal says what the repository does offer.
+///
+/// Prior art: llama.cpp's `-hf user/repo[:quant]` and Ollama's
+/// `hf.co/user/repo[:quant]` — the quant is optional and case-insensitive,
+/// Q4_K_M when it is left out, else another file of the repository.
+pub async fn file_for_quant(repo_id: &str, quant: Option<&str>) -> Result<String, FileChoice> {
+    let (files, _) = fetch_gguf_files(&HF_META_CLIENT, repo_id)
+        .await
+        .map_err(|e| {
+            // HuggingFace answers 401 for a repository that does not exist (or
+            // is private) when asked without a token, 404 with one.
+            if e.starts_with(&format!("{LISTING_REFUSED}401"))
+                || e.starts_with(&format!("{LISTING_REFUSED}404"))
+            {
+                FileChoice::NoSuchRepository(format!(
+                    "HuggingFace has no public repository named {repo_id}: check the name \
+                     (owner/repo, as its page shows it)"
+                ))
+            } else {
+                FileChoice::Listing(e)
+            }
+        })?;
+    let names: Vec<&str> = files.iter().map(|f| f.rfilename.as_str()).collect();
+    choose_file(repo_id, &names, quant).map_err(FileChoice::NoneFits)
+}
+
+/// Why [`file_for_quant`] chose no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChoice {
+    /// No public repository of that name (or a private one).
+    NoSuchRepository(String),
+    /// HuggingFace could not list it — its own trouble or the network's.
+    Listing(String),
+    /// The repository is listed and no file of it fits the ask.
+    NoneFits(String),
+}
+
+/// [`file_for_quant`]'s choice among a repository's model files (`names`, as
+/// [`model_files`] lists them).
+pub(crate) fn choose_file(
+    repo_id: &str,
+    names: &[&str],
+    quant: Option<&str>,
+) -> Result<String, String> {
+    let hostable: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|f| is_the_model_file(f) && cannot_host(f).is_none())
+        .collect();
+    let mut offered: Vec<String> = hostable
+        .iter()
+        .filter_map(|f| extract_quant_tag(f))
+        .collect();
+    offered.sort();
+    offered.dedup();
+    let want = match quant {
+        Some(q) => q.trim().to_ascii_uppercase(),
+        None => super::offered_quant(names.iter().copied()).ok_or_else(|| {
+            if names.is_empty() {
+                format!("{repo_id} has no GGUF model file")
+            } else {
+                format!(
+                    "None of {repo_id}'s GGUF files can be fetched by this computer: each is split \
+                     across several files, in a folder, or in a quantisation it cannot read"
+                )
+            }
+        })?,
+    };
+    hostable
+        .iter()
+        .find(|f| extract_quant_tag(f).as_deref() == Some(want.as_str()))
+        .map(|f| f.to_string())
+        .ok_or_else(|| {
+            if offered.is_empty() {
+                format!("{repo_id} has no GGUF file in {want} that this computer can fetch")
+            } else {
+                format!(
+                    "{repo_id} has no GGUF file in {want} that this computer can fetch; it offers {}",
+                    offered.join(", ")
+                )
+            }
+        })
+}
+
 /// A quantization tag this engine cannot read: a type
 /// `split::UNREADABLE_GGML_TYPES` lists, or any `IQ*` / `TQ*` but the IQ types
 /// candle reads (`split::READABLE_IQ_TYPES`: IQ4_NL, IQ4_XS, #404) — a file
@@ -198,6 +288,10 @@ pub async fn search_gguf_models(query: &str) -> Result<Vec<HfModelResult>, Strin
     Ok(results)
 }
 
+/// How [`fetch_gguf_files`] words HuggingFace refusing the listing, before
+/// the status code ([`file_for_quant`] reads it back).
+const LISTING_REFUSED: &str = "File list returned ";
+
 /// Fetch the list of GGUF files in a HuggingFace repo, and the model family
 /// HuggingFace read off its header (`gguf.architecture`, in the same reply).
 async fn fetch_gguf_files(
@@ -213,7 +307,7 @@ async fn fetch_gguf_files(
         .map_err(|e| format!("File list request failed: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("File list returned {}", resp.status()));
+        return Err(format!("{LISTING_REFUSED}{}", resp.status().as_u16()));
     }
 
     let detail: HfModelDetail = resp

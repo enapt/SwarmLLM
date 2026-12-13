@@ -444,3 +444,44 @@ fn a_file_name_is_refused_for_every_type_the_header_check_refuses() {
         assert_eq!(cannot_host(&format!("m-{name}.gguf")), None, "{name}");
     }
 }
+
+/// `swarmllm get-model user/repo[:QUANT]` takes the file a quantisation names,
+/// in any case, or the search's own pick without one — and only a file this
+/// node could host; a refusal names what the repository does offer.
+#[test]
+fn a_fetch_by_repository_takes_the_file_its_quantisation_names() {
+    use super::search::choose_file;
+    let files = [
+        "Qwen3-4B-Q8_0.gguf",
+        "Qwen3-4B-Q4_K_M.gguf",
+        "Qwen3-4B-IQ2_XS.gguf",
+        "mmproj-Qwen3-4B-f16.gguf",
+        "Q5_K_M/Qwen3-4B-Q5_K_M.gguf",
+    ];
+    let repo = "Qwen/Qwen3-4B-GGUF";
+    assert_eq!(
+        choose_file(repo, &files, None).as_deref(),
+        Ok("Qwen3-4B-Q4_K_M.gguf")
+    );
+    assert_eq!(
+        choose_file(repo, &files, Some("q8_0")).as_deref(),
+        Ok("Qwen3-4B-Q8_0.gguf")
+    );
+    // In a folder, and unreadable: never chosen, and the refusal lists the rest.
+    for quant in ["Q5_K_M", "IQ2_XS"] {
+        let refusal = choose_file(repo, &files, Some(quant)).unwrap_err();
+        assert!(refusal.contains(quant), "{refusal}");
+        assert!(refusal.contains("it offers Q4_K_M, Q8_0"), "{refusal}");
+    }
+    // Only a split upload: nothing this node could fetch, said as such.
+    let split = [
+        "m-Q4_K_M-00001-of-00002.gguf",
+        "m-Q4_K_M-00002-of-00002.gguf",
+    ];
+    assert!(choose_file("o/m", &split, None)
+        .unwrap_err()
+        .contains("can be fetched by this computer"));
+    assert!(choose_file("o/m", &[], None)
+        .unwrap_err()
+        .contains("no GGUF"));
+}

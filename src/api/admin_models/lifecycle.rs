@@ -643,6 +643,7 @@ pub async fn enable_model_privacy(
         JsonBody(crate::api::admin_hf::HfShardDownloadRequest {
             repo_id: source.repo_id.clone(),
             filename: source.filename.clone(),
+            quant: None,
             shards: needed.clone(),
             // Merge into the existing model directory rather than deriving a new
             // model id from the filename — these are pieces of a model we already

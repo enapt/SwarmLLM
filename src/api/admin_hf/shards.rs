@@ -11,7 +11,15 @@ use super::{gguf_filename_to_model_id, progress::spawn_progress_updater, validat
 #[derive(Debug, Deserialize)]
 pub struct HfShardDownloadRequest {
     pub repo_id: String,
+    /// The GGUF file of `repo_id`. Left out (or empty), the repository's own
+    /// listing chooses it by `quant` (`huggingface::file_for_quant`): what
+    /// `swarmllm get-model user/repo[:QUANT]` sends.
+    #[serde(default)]
     pub filename: String,
+    /// The quantisation to fetch when `filename` is left out (`Q4_K_M`,
+    /// `q8_0`, …); without it, the search's own pick. Ignored with a filename.
+    #[serde(default)]
+    pub quant: Option<String>,
     /// Which shard indices to download (e.g. `[0, 1, 2]` for the first 3 shards).
     ///
     /// Required unless `peer_fair_share` or `all_shards` is set — a request
@@ -167,6 +175,42 @@ fn settle_finished_download(
     }
 }
 
+/// The file of `repo_id` to fetch for `quant` (`huggingface::file_for_quant`),
+/// or the failure: no such repository, or none of its files fits, is 404 (the
+/// second naming what it offers); HuggingFace's own trouble is 502.
+async fn file_of_the_repository(repo_id: &str, quant: Option<&str>) -> Result<String, ApiError> {
+    if !super::is_valid_hf_repo_id(repo_id) {
+        return Err(ApiError(crate::error::SwarmError::Validation(
+            "Invalid repo_id format. Expected: owner/repo (alphanumeric, hyphens, dots, underscores)"
+                .into(),
+        )));
+    }
+    if quant.is_some_and(|q| q.len() > 32) {
+        return Err(ApiError(crate::error::SwarmError::Validation(
+            "quant must be 32 characters or fewer".into(),
+        )));
+    }
+    use crate::model::huggingface::FileChoice;
+    match crate::model::huggingface::file_for_quant(repo_id, quant).await {
+        Ok(file) => {
+            tracing::info!(repo = %repo_id, quant = ?quant, file = %file, "Chose the repository's file to fetch");
+            Ok(file)
+        }
+        Err(FileChoice::Listing(message)) => {
+            Err(ApiError(crate::error::SwarmError::ProviderError {
+                status: 502,
+                body: format!(
+                    "HuggingFace could not list {repo_id}: {}",
+                    crate::api::scrub_truncate_error(&message)
+                ),
+            }))
+        }
+        Err(FileChoice::NoSuchRepository(message) | FileChoice::NoneFits(message)) => {
+            Err(ApiError(crate::error::SwarmError::NotFound(message)))
+        }
+    }
+}
+
 pub async fn hf_download_shards(
     State(state): State<AppState>,
     JsonBody(body): JsonBody<HfShardDownloadRequest>,
@@ -177,6 +221,11 @@ pub async fn hf_download_shards(
     let peer_fair_share = body.peer_fair_share;
     let all_shards = body.all_shards;
 
+    // A repository without a file: its listing chooses one, by the quantisation
+    // asked for (llama.cpp's `-hf user/repo[:quant]`).
+    if filename.is_empty() && !repo_id.is_empty() {
+        filename = file_of_the_repository(&repo_id, body.quant.as_deref()).await?;
+    }
     validate_hf_inputs(&repo_id, &filename)?;
 
     // Exactly one way of naming the work. peer_fair_share and all_shards are
@@ -267,6 +316,10 @@ pub async fn hf_download_shards(
     }
 
     let dest_dir = state.model_dir(&safe_name);
+    // What is fetched, as the answer names it: the repository's chosen file
+    // where none was named, the swarm's shared upload where it outranks the one
+    // asked for.
+    let fetched = serde_json::json!({ "repo_id": repo_id.clone(), "filename": filename.clone() });
 
     tracing::info!(
         repo = %repo_id,
@@ -1141,6 +1194,8 @@ pub async fn hf_download_shards(
         "model_id": response_model_id,
         "shards": response_shards,
         "peer_fair_share": peer_fair_share,
+        "repo_id": fetched["repo_id"],
+        "filename": fetched["filename"],
     })))
 }
 

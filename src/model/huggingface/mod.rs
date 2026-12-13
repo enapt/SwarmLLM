@@ -17,8 +17,8 @@ pub use probe::{
     ProbeFailure,
 };
 pub use search::{
-    cannot_host, extract_quant_tag, is_the_model_file, quant_is_unreadable, search_gguf_models,
-    CannotHost,
+    cannot_host, extract_quant_tag, file_for_quant, is_the_model_file, quant_is_unreadable,
+    search_gguf_models, CannotHost, FileChoice,
 };
 pub use shards::{download_shard, parse_retry_after, DownloadedPart};
 pub use watcher::{
