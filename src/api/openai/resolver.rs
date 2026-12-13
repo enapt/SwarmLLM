@@ -556,6 +556,7 @@ mod tests {
                 license: "MIT".into(),
                 mmproj: None,
                 context_length: None,
+                header: None,
             });
         let me = state.identity.node_id().clone();
         let peer = crate::types::NodeId([9u8; 32]);

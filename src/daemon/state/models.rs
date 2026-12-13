@@ -228,6 +228,18 @@ pub struct ModelMgmt {
     /// the model's name meanwhile. Taken only by `model_header_here`; one
     /// entry per model asked for.
     pub header_fetches: DashMap<crate::types::ModelId, std::sync::Arc<HeaderFetch>>,
+    /// #589: header pieces asked of a holder of part 0, by request id —
+    /// inserted only by `SharedState::ask_header_piece` before it sends the
+    /// ask (and taken back by its guard), resolved only by the network
+    /// manager (`model_header::model_header_answered`) with the holder's
+    /// answer, `Declined` on a failed request.
+    pub pending_header_fetches:
+        DashMap<uuid::Uuid, tokio::sync::oneshot::Sender<crate::types::HeaderAnswer>>,
+    /// #589: the network loop's command queue, held weakly and set once at
+    /// start (`daemon::run`), so `fetch_model_header_from_peers` asks a peer
+    /// without a sender threaded through every reader of a header.
+    pub header_asks:
+        std::sync::OnceLock<tokio::sync::mpsc::WeakSender<crate::types::NetworkCommand>>,
     /// Every manifest VERSION the WHOLE SWARM was handed recently, and when:
     /// `(model, manifest_hash) → at`.
     ///
@@ -1552,6 +1564,8 @@ mod tests {
             shard_download_backoff: DashMap::new(),
             header_fetch_retry_after: DashMap::new(),
             header_fetches: DashMap::new(),
+            pending_header_fetches: DashMap::new(),
+            header_asks: std::sync::OnceLock::new(),
             manifest_heard: DashMap::new(),
             manifest_heard_changes: Default::default(),
             manifest_sync: Default::default(),

@@ -292,6 +292,7 @@ pub fn build_manifest_from_gguf(p: ManifestFromGguf) -> ModelManifest {
         license: "Unknown".to_string(),
         mmproj: None,
         context_length: p.context_length,
+        header: None,
     };
     manifest.manifest_hash = manifest.compute_hash();
     manifest
@@ -1192,6 +1193,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 

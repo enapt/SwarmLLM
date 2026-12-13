@@ -371,6 +371,13 @@ pub(super) async fn handle_layer_forward(
     // RAII, so the count survives the several early returns below (worker
     // failure, and the TP branch's encoding failures).
     let _serving_guard = crate::daemon::state::ServingGuard::new(&shared_state, model_id.clone());
+    // A request's first forward finds the header the parts here are read by,
+    // before a worker that needs it loads (#589): a node that holds no part 0
+    // and cannot reach HuggingFace asks a computer holding part 0, the header
+    // proven against that part's hash. One `exists()` once it is here.
+    if sequence_num == 0 {
+        shared_state.header_for_a_load(&model_id).await;
+    }
     // A request a peer asked of this node, counted once — at its prompt pass's
     // first forward — toward the demand this node gossips (#389 (a)). The
     // requester is the coordinator, never the previous hop (`requester_of`);
@@ -1803,6 +1810,7 @@ mod chaining_tests {
                 license: String::new(),
                 mmproj: None,
                 context_length: None,
+                header: None,
             });
         state.model_registry.record_shard_holder(
             crate::types::ShardId {

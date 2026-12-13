@@ -1336,6 +1336,7 @@ mod tests {
             license: String::new(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
         state.model_registry.register_manifest(manifest);
         for s in &shards {
@@ -2041,6 +2042,7 @@ mod tests {
                 license: String::new(),
                 mmproj: None,
                 context_length: None,
+                header: None,
             });
         let reply = |route: Route, segments, tokens: u32, outcome: Outcome| {
             let trace = RequestTrace::new(uuid::Uuid::new_v4(), "m", "chat");

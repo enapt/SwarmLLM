@@ -216,6 +216,15 @@ pub struct CanonicalBuild {
 }
 
 impl CanonicalBuild {
+    /// The upload's header as this node found it on HuggingFace — what a
+    /// header from a peer must match (#589).
+    pub fn header_digest(&self) -> crate::types::HeaderDigest {
+        crate::types::HeaderDigest {
+            size_bytes: self.header_size,
+            hash: self.header_hash,
+        }
+    }
+
     /// The build a probe of `source` describes, with `header` the upload's
     /// header bytes.
     pub fn from_probe(

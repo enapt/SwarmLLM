@@ -206,6 +206,11 @@ pub struct ModelRegistry {
     /// that travels over the network is just another assertion, and forgeable.
     /// A node trusts only what IT fetched from the origin.
     origin_verified: DashMap<ShardId, crate::types::Blake3Hash>,
+    /// Each model's header digest as THIS node found it on HuggingFace (the
+    /// canonical upload it verified, `SharedState::adopt_canonical_build`,
+    /// #589). Outranks any gossiped `ModelManifest::header`, and is put on the
+    /// manifest stored here, so the manifest this node gossips carries it.
+    origin_headers: DashMap<ModelId, crate::types::HeaderDigest>,
     /// Parts THIS node holds whose bytes do not hash to what its own manifest
     /// says, with the hash the bytes DO have (`None` when the check that found
     /// the disagreement computed none — a size mismatch). Kept and served
@@ -271,6 +276,7 @@ impl ModelRegistry {
             global_holder_count: DashMap::new(),
             retracted_claims: DashMap::new(),
             origin_verified: DashMap::new(),
+            origin_headers: DashMap::new(),
             bytes_disputed: DashMap::new(),
             withheld_models: dashmap::DashSet::new(),
             origin_checked_models: dashmap::DashSet::new(),
@@ -295,6 +301,7 @@ impl ModelRegistry {
             global_holder_count: DashMap::new(),
             retracted_claims: DashMap::new(),
             origin_verified: DashMap::new(),
+            origin_headers: DashMap::new(),
             bytes_disputed: DashMap::new(),
             withheld_models: dashmap::DashSet::new(),
             origin_checked_models: dashmap::DashSet::new(),
@@ -344,6 +351,28 @@ impl ModelRegistry {
         if hash != [0u8; 32] {
             self.origin_verified.insert(shard_id, hash);
         }
+    }
+
+    /// Pin `model_id`'s header digest to the one this node found on
+    /// HuggingFace (#589), on the manifest stored here too. The ONE writer of
+    /// `origin_headers`: the canonical upload's adoption and its restore at
+    /// start.
+    pub fn pin_origin_header(&self, model_id: &ModelId, digest: crate::types::HeaderDigest) {
+        self.origin_headers.insert(model_id.clone(), digest);
+        if let Some(mut manifest) = self.manifests.get_mut(model_id) {
+            manifest.header = Some(digest);
+        }
+    }
+
+    /// The digest `model_id`'s header must match (#589): this node's own
+    /// finding on HuggingFace, else the one its manifest carries — the
+    /// single answer for a header taken from a peer and for one served to a
+    /// peer.
+    pub fn header_digest(&self, model_id: &ModelId) -> Option<crate::types::HeaderDigest> {
+        if let Some(pin) = self.origin_headers.get(model_id) {
+            return Some(*pin);
+        }
+        self.manifests.get(model_id).and_then(|m| m.header)
     }
 
     /// Forget every origin-derived hash of one model, returning the shards it
@@ -637,6 +666,16 @@ impl ModelRegistry {
                 {
                     manifest.context_length = prev.context_length;
                 }
+                // The header digest (#589) goes unknown → known, and a known
+                // one is kept over a peer's contradicting one — as a part's
+                // hash is (`keep_known_hashes_over_contradicting_ones`): a
+                // header is taken from peers by it. This node's own finding on
+                // HuggingFace outranks both, below.
+                if prev.header.is_some()
+                    && !Self::describes_a_different_build(prev.value(), &manifest)
+                {
+                    manifest.header = prev.header;
+                }
                 let contested = if Self::describes_a_different_build(prev.value(), &manifest) {
                     0
                 } else {
@@ -658,6 +697,9 @@ impl ModelRegistry {
                 (0, 0, pin_set_aside)
             }
         };
+        if let Some(pin) = self.origin_headers.get(&manifest.id) {
+            manifest.header = Some(*pin);
+        }
         if pin_set_aside {
             tracing::debug!(
                 model = %manifest.id,
@@ -2608,6 +2650,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 
@@ -2678,6 +2721,79 @@ mod tests {
         let round: ModelManifest =
             serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
         assert_eq!(round.context_length, Some(8192));
+    }
+
+    /// #589: a model's header digest goes unknown → known, and a known one is
+    /// kept over a peer's contradicting one — a header is taken from peers by
+    /// it, as a part is by its hash. This node's own finding on HuggingFace
+    /// outranks both, on the manifest it gossips too; another build brings its
+    /// own. Outside the manifest's hash and optional on the wire.
+    #[test]
+    fn a_header_digest_goes_unknown_to_known_and_this_nodes_own_outranks_a_peers() {
+        use crate::model::manifest::ModelManifestExt;
+        use crate::types::HeaderDigest;
+        let digest = |b: u8| HeaderDigest {
+            size_bytes: 1000 + u64::from(b),
+            hash: [b; 32],
+        };
+        let with = |d: Option<HeaderDigest>| {
+            let mut m = test_manifest("m", "M");
+            m.header = d;
+            m
+        };
+        let id = ModelId("m".into());
+        let registry = ModelRegistry::new();
+        registry.register_manifest(with(None));
+        assert_eq!(registry.header_digest(&id), None);
+        registry.register_manifest(with(Some(digest(1))));
+        assert_eq!(
+            registry.header_digest(&id),
+            Some(digest(1)),
+            "unknown → known"
+        );
+        registry.register_manifest(with(None));
+        assert_eq!(
+            registry.header_digest(&id),
+            Some(digest(1)),
+            "an older node erased it"
+        );
+        registry.register_manifest(with(Some(digest(2))));
+        assert_eq!(
+            registry.header_digest(&id),
+            Some(digest(1)),
+            "a peer's contradicting digest replaced a known one"
+        );
+
+        registry.pin_origin_header(&id, digest(3));
+        assert_eq!(registry.header_digest(&id), Some(digest(3)));
+        assert_eq!(
+            registry.get_manifest(&id).unwrap().header,
+            Some(digest(3)),
+            "the manifest this node gossips carries its own finding"
+        );
+        registry.register_manifest(with(Some(digest(2))));
+        assert_eq!(registry.get_manifest(&id).unwrap().header, Some(digest(3)));
+
+        // Another build brings its own (the pin is kept apart, and wins).
+        let fresh = ModelRegistry::new();
+        fresh.register_manifest(with(Some(digest(1))));
+        let mut other = with(Some(digest(4)));
+        other.total_size_bytes = 9_999;
+        fresh.register_manifest(other);
+        assert_eq!(fresh.header_digest(&id), Some(digest(4)));
+
+        let plain = with(None);
+        let mut told = plain.clone();
+        told.header = Some(digest(1));
+        assert_eq!(plain.compute_hash(), told.compute_hash());
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(
+            json.get("header").is_none(),
+            "an unknown digest is not sent"
+        );
+        let round: ModelManifest =
+            serde_json::from_value(serde_json::to_value(&told).unwrap()).unwrap();
+        assert_eq!(round.header, Some(digest(1)));
     }
 
     /// "Does anyone hold a part" is not "can the swarm run it": the model
@@ -4780,6 +4896,7 @@ mod servability_tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 
@@ -4959,6 +5076,7 @@ mod checked_holder_tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 

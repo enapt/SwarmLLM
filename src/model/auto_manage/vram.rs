@@ -2305,6 +2305,7 @@ mod tests {
             license: "gemma".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
 
         let e2b = manifest(vec![

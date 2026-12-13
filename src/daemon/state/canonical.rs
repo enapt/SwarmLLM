@@ -71,6 +71,8 @@ impl SharedState {
         {
             tracing::warn!(model = %model_id, error = %e, "Could not persist the canonical upload — it is re-checked after a restart");
         }
+        self.model_registry
+            .pin_origin_header(model_id, build.header_digest());
         self.models
             .canonical_builds
             .insert(model_id.clone(), build.clone());

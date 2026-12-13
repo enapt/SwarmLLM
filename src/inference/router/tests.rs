@@ -1599,6 +1599,7 @@ async fn an_embedding_model_is_refused_before_it_is_queued() {
             license: "apache-2.0".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         });
     let state = router.shared_state.clone();
     let header_says = |pooling_type: u32| {

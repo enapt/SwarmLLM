@@ -993,6 +993,7 @@ mod tests {
                 license: "MIT".into(),
                 mmproj: None,
                 context_length: None,
+                header: None,
             });
 
         // THE CONTROL: private mode off, nothing kept → the cloud may answer.

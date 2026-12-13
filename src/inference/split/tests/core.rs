@@ -178,6 +178,7 @@ fn available_layer_ranges_from_manifest_basic() {
         license: "MIT".into(),
         mmproj: None,
         context_length: None,
+        header: None,
     };
 
     // Single shard

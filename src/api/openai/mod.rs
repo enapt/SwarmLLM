@@ -1524,6 +1524,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: ctx,
+            header: None,
         };
         state
             .model_registry
@@ -1605,6 +1606,7 @@ mod tests {
                 license: "MIT".into(),
                 mmproj: None,
                 context_length: Some(8192),
+                header: None,
             });
         let shard = |i| crate::types::ShardId {
             model_id: mid.clone(),

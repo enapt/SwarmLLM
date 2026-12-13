@@ -550,6 +550,19 @@ pub async fn check_and_load_model(
         return;
     }
 
+    // No part loads without the header it is read by: cut from a file that
+    // begins with it (the model held whole, its source GGUF), else fetched —
+    // from HuggingFace, or from a computer holding its parts, checked against
+    // the digest its manifest names (#589). Without one every load below
+    // fails; a peer's next forward or this node's next request asks again.
+    if !shared.header_for_a_load(model_id).await {
+        tracing::info!(
+            model = %model_id,
+            "Not loading this model's parts yet: no header to read them by (asked of HuggingFace and of the computers holding its parts)"
+        );
+        return;
+    }
+
     // Note: we don't short-circuit here even if some segments are already loaded,
     // because the node may have additional non-contiguous ranges to load.
 

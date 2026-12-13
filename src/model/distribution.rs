@@ -70,6 +70,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 

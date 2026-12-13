@@ -32,6 +32,7 @@ pub(crate) mod manifest_sync;
 mod metrics;
 mod models;
 pub(crate) mod peer_exchange;
+mod peer_header;
 mod peer_links;
 pub(crate) mod peer_models;
 mod peer_outliers;
@@ -312,6 +313,12 @@ const GEOMETRY_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_sec
 /// enough that a model nobody can fetch is not probed per request; short
 /// enough that a transient outage costs one cooldown, not a restart.
 const GEOMETRY_PROBE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How soon a header is asked for again when neither HuggingFace answered nor
+/// a computer holding the model's parts was there to ask (#589): at a start,
+/// before the holders connect and the header's digest is gossiped. Per gotcha
+/// #1285 this holds the next fetch, never a caller's wait.
+const HEADER_HOLDERS_AWAITED: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long after a segment promised to copy a prompt behind its answer (#433)
 /// a decode step that started may have waited for that copy: generous against
@@ -1540,6 +1547,7 @@ impl SharedState {
                 for (model_id_str, build) in entries {
                     let mid = crate::types::ModelId(model_id_str);
                     hf_sources.insert(mid.clone(), build.source.clone());
+                    model_registry.pin_origin_header(&mid, build.header_digest());
                     map.insert(mid, build);
                 }
             }
@@ -1828,6 +1836,8 @@ impl SharedState {
                 shard_download_backoff: DashMap::new(),
                 header_fetch_retry_after: DashMap::new(),
                 header_fetches: DashMap::new(),
+                pending_header_fetches: DashMap::new(),
+                header_asks: std::sync::OnceLock::new(),
                 manifest_heard,
                 manifest_heard_changes: Default::default(),
                 manifest_sync: Default::default(),
@@ -3874,24 +3884,45 @@ impl SharedState {
             let (state, model) = (self.clone(), model_id.clone());
             tokio::spawn(async move {
                 let _running = running;
-                match state.fetch_model_header(&model).await {
-                    Ok((_, source)) => {
+                // HuggingFace first; a computer holding the model's parts
+                // beside it where it is slow or out of reach (#589), the
+                // header checked against the digest this node's manifest
+                // names.
+                let fetched = state.fetch_model_header_anywhere(&model).await;
+                match fetched {
+                    Ok(from) => {
                         state.models.header_fetch_retry_after.remove(&model);
                         tracing::info!(
                             model = %model.0,
-                            repo = %source.repo_id,
+                            from = %from,
                             "Fetched this model's header — none was on this computer"
                         );
-                    }
-                    Err(why) => {
-                        state.models.header_fetch_retry_after.insert(
+                        // The parts held here are read by it: a load that found
+                        // none (`check_and_load_model`) starts now, rather than
+                        // at the next request (a no-op where none are held).
+                        crate::model::auto_manage::spawn_check_and_load(
+                            state.clone(),
                             model.clone(),
-                            std::time::Instant::now() + GEOMETRY_PROBE_COOLDOWN,
                         );
+                    }
+                    Err((why, asked)) => {
+                        // Nobody to ask yet (the holders of its parts not
+                        // connected, its digest not yet gossiped) is a moment
+                        // after a start: tried again soon, not after a
+                        // failure's cooldown.
+                        let hold = if asked {
+                            GEOMETRY_PROBE_COOLDOWN
+                        } else {
+                            HEADER_HOLDERS_AWAITED
+                        };
+                        state
+                            .models
+                            .header_fetch_retry_after
+                            .insert(model.clone(), std::time::Instant::now() + hold);
                         tracing::warn!(
                             model = %model.0,
                             why = %why,
-                            retry_in_secs = GEOMETRY_PROBE_COOLDOWN.as_secs(),
+                            retry_in_secs = hold.as_secs(),
                             "Could not fetch this model's header: its prompts are written without \
                              the model's own template, and its replies read without its format, \
                              until it is fetched"
@@ -6232,6 +6263,7 @@ mod manifest_persist_tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 
@@ -6394,6 +6426,7 @@ mod parts_servable_tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 
@@ -7791,6 +7824,7 @@ mod encrypted_pipeline_precedence_tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         }
     }
 

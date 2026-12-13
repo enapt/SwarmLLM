@@ -1996,22 +1996,30 @@ pub fn save_gguf_header(gguf_or_shard0_path: &Path, output_path: &Path) -> Resul
     Ok(())
 }
 
-/// Try to extract the GGUF header from shard_000.bin if it exists in the model directory.
-/// This enables shard-only operation without needing the full GGUF or a `source_path`.
+/// Cut `gguf_header.bin` from a file in the model directory that begins with
+/// the GGUF: `shard_000.bin` where the model is held as ONE part, the whole
+/// file, or the GGUF `source_path` names.
+///
+/// A part cut at its layers' tensors (every model of more than one part)
+/// begins with its first tensor and holds no header (#589): its parse fails
+/// and the source path is tried next. Such a node takes the header from
+/// HuggingFace or a holder (`SharedState::model_header_here`).
 pub fn ensure_gguf_header(model_dir: &Path) -> Result<(), SwarmError> {
     let header_path = model_dir.join(crate::model::shard::HEADER_FILENAME);
     if header_path.exists() {
         return Ok(());
     }
 
-    // shard_000.bin contains the GGUF header (first ~6MB of the file)
     let shard0_path = model_dir.join("shard_000.bin");
     if shard0_path.exists() {
-        tracing::info!(
-            model_dir = %model_dir.display(),
-            "Extracting GGUF header from shard_000.bin"
-        );
-        return save_gguf_header(&shard0_path, &header_path);
+        match save_gguf_header(&shard0_path, &header_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => tracing::debug!(
+                model_dir = %model_dir.display(),
+                error = %e,
+                "shard_000.bin does not begin with the GGUF header: a part cut at its layers"
+            ),
+        }
     }
 
     // Try source_path as a fallback (with path containment check)

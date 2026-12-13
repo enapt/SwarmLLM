@@ -869,6 +869,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
         for id in ["held-whole", "held-in-part", "heard-of", "strangers"] {
             state.model_registry.register_manifest(two_parts(id));

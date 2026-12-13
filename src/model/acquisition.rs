@@ -436,6 +436,7 @@ impl AcquisitionManager {
                             license: String::new(),
                             mmproj: None,
                             context_length: None,
+                            header: None,
                         },
                         status,
                         shard_bytes: HashMap::new(),
@@ -1171,6 +1172,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
         state.model_registry.register_manifest(manifest.clone());
         let mut status =

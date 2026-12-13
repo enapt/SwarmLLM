@@ -72,6 +72,7 @@ fn make_manifest(model_id: &str, num_layers: u32, shards: Vec<ShardInfo>) -> Mod
         license: "MIT".into(),
         mmproj: None,
         context_length: None,
+        header: None,
     }
 }
 

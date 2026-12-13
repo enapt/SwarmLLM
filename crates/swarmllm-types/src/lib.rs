@@ -38,20 +38,20 @@ pub use inference::{
     VisionEncodeResponse, DEFAULT_REPLY_BUDGET,
 };
 pub use model::{
-    MmprojInfo, ModelArchitecture, ModelManifest, ModelTrustInfo, ModelTrustLevel, Quantization,
-    ShardInfo, ShardTensorEntry, VisionConfig,
+    HeaderDigest, MmprojInfo, ModelArchitecture, ModelManifest, ModelTrustInfo, ModelTrustLevel,
+    Quantization, ShardInfo, ShardTensorEntry, VisionConfig,
 };
 pub use network::{
     build_tag_from_hash, build_tags_conflict, AuthenticatedMessage, CancelInference,
     DeviceSettingsAnswer, DeviceSettingsAsk, DeviceSettingsOutcome, DownloadState,
-    EphemeralKeyExchange, HeldAsHop, HfSourceGossip, HopTimings, LayersCounted, ManifestDigest,
-    ManifestPull, ManifestVersion, MessageTransport, ModelDemandGossip, NetworkCommand,
-    PoolModelAvailability, PrefixBlockEntry, PrefixCacheAnnounce, PromptAdmissionAnswer,
-    PromptAdmissionAsk, PromptAdmissionVerdict, PromptProgress, PruneEvent, RebalanceEvent,
-    RegionShardSummary, RelayedEnvelope, RequesterGuesses, ResendTokens, SessionKeyConfirm,
-    ShardAnnounce, ShardDownloadProgress, ShardRequest, ShardResponse, SwarmMessage,
-    WishlistAnnouncement, WishlistAnnouncementEntry, BUILD_TAG_UNKNOWN, MAX_REQUESTER_GUESSES,
-    MAX_SHARDS_PER_ANNOUNCE,
+    EphemeralKeyExchange, HeaderAnswer, HeaderPiece, HeldAsHop, HfSourceGossip, HopTimings,
+    LayersCounted, ManifestDigest, ManifestPull, ManifestVersion, MessageTransport,
+    ModelDemandGossip, NetworkCommand, PoolModelAvailability, PrefixBlockEntry,
+    PrefixCacheAnnounce, PromptAdmissionAnswer, PromptAdmissionAsk, PromptAdmissionVerdict,
+    PromptProgress, PruneEvent, RebalanceEvent, RegionShardSummary, RelayedEnvelope,
+    RequesterGuesses, ResendTokens, SessionKeyConfirm, ShardAnnounce, ShardDownloadProgress,
+    ShardRequest, ShardResponse, SwarmMessage, WishlistAnnouncement, WishlistAnnouncementEntry,
+    BUILD_TAG_UNKNOWN, MAX_REQUESTER_GUESSES, MAX_SHARDS_PER_ANNOUNCE,
 };
 pub use node::{
     features, ContributionLevel, CpuInfo, ExpertBanks, GivesWay, GpuInfo, LatencyObservation,

@@ -1062,6 +1062,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
         serde_json::to_vec(&m).expect("serialise ModelManifest")
     }

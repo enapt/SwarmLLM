@@ -753,6 +753,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
 
         // Two variants of "llama-2-7b": Q4_K_M (~4 GB) and Q8_0 (~7 GB)
@@ -820,6 +821,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
 
         for (id, name, want) in [
@@ -876,6 +878,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
         assert_eq!(parse_quant_from_manifest(&m), Quantization::Q5KS);
     }

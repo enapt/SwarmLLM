@@ -40,6 +40,20 @@ pub struct ModelManifest {
     /// and new nodes agree on every manifest's hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u32>,
+    /// The upload's header (`gguf_header.bin`) as a node that checked the
+    /// upload on HuggingFace found it (#589): a node that cannot reach
+    /// HuggingFace takes the header from a computer holding the model's parts
+    /// and keeps it only if it matches. Outside `manifest_hash`, like
+    /// `context_length`: `None` from an older node, ignored by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<HeaderDigest>,
+}
+
+/// A model header's size and BLAKE3 (`ModelManifest::header`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderDigest {
+    pub size_bytes: u64,
+    pub hash: Blake3Hash,
 }
 
 /// A vision encoder pinned by the model's origin (#422): what every copy is

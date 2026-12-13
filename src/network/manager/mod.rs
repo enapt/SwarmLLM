@@ -34,6 +34,7 @@ pub(crate) use events::addr_is_remotely_reachable;
 mod identify;
 mod loop_stall;
 mod lost_peers;
+mod model_header;
 mod receipts;
 mod relay;
 mod requests;
@@ -801,6 +802,20 @@ pub struct NetworkManager {
             request_response::ResponseChannel<SwarmResponse>,
         ),
     >,
+    /// #589: header asks this node is serving, by ticket — the asker's
+    /// request id, when it was taken, and the channel the piece goes back on
+    /// (`model_header::serve_model_header`). Swept with the prefix-KV ones.
+    pending_model_header_inbound: HashMap<
+        uuid::Uuid,
+        (
+            uuid::Uuid,
+            std::time::Instant,
+            request_response::ResponseChannel<SwarmResponse>,
+        ),
+    >,
+    /// #589: header asks this node sent, libp2p's id → the asker's request id
+    /// in `state.models.pending_header_fetches`.
+    pending_model_header_outbound: HashMap<OutboundRequestId, uuid::Uuid>,
     /// Inbound shard-transfer reply channels. Manager stashes the
     /// `ResponseChannel` here keyed by a fresh ticket Uuid, spawns a task
     /// that does the disk read + bandwidth-throttle sleep OFF the swarm
@@ -1184,6 +1199,8 @@ impl NetworkManager {
             pending_relay_provider_query: None,
             pending_prefix_kv_outbound: HashMap::new(),
             pending_prefix_kv_inbound: HashMap::new(),
+            pending_model_header_inbound: HashMap::new(),
+            pending_model_header_outbound: HashMap::new(),
             pending_shard_responses: HashMap::new(),
             internal_cmd_tx,
             internal_cmd_rx,
@@ -2206,6 +2223,11 @@ impl NetworkManager {
                             "Swept stale pending_prefix_kv_inbound tickets"
                         );
                     }
+                    // And for header asks (#589): one whose task died would
+                    // hold a place among the few served at once.
+                    self.pending_model_header_inbound.retain(|_, (_, inserted, _)| {
+                        inserted.elapsed().as_secs() < MAX_TENSOR_FORWARD_SECS
+                    });
                     // Same defence for shard-serve tickets: if the spawned
                     // task panicked or its DeliverShardResponse was dropped
                     // because internal_cmd_tx was full, the channel here

@@ -347,6 +347,17 @@ impl NetworkManager {
             NetworkCommand::StopProviding(shards) => {
                 crate::network::discovery::stop_providing_shards(&mut self.swarm, &shards);
             }
+            NetworkCommand::SendModelHeaderFetch {
+                target_peer_bytes,
+                request_id,
+                model_id,
+                offset,
+            } => self.send_model_header_fetch(target_peer_bytes, request_id, model_id, offset),
+            NetworkCommand::DeliverModelHeaderResponse {
+                ticket,
+                request_id,
+                answer,
+            } => self.deliver_model_header(ticket, request_id, answer),
             NetworkCommand::DeliverPrefixKvResponse {
                 ticket,
                 request_id,
@@ -660,6 +671,8 @@ pub(super) fn command_name(cmd: &NetworkCommand) -> &'static str {
         NetworkCommand::SendPrefixKvFetch { .. } => "SendPrefixKvFetch",
         NetworkCommand::DeliverPrefixKvResponse { .. } => "DeliverPrefixKvResponse",
         NetworkCommand::DeliverShardResponse { .. } => "DeliverShardResponse",
+        NetworkCommand::SendModelHeaderFetch { .. } => "SendModelHeaderFetch",
+        NetworkCommand::DeliverModelHeaderResponse { .. } => "DeliverModelHeaderResponse",
     }
 }
 

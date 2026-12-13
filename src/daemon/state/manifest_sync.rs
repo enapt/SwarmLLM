@@ -999,6 +999,7 @@ mod tests {
             license: String::new(),
             mmproj: None,
             context_length,
+            header: None,
         };
         let d = digest_of(&[manifest("a", 9, Some(4096)), manifest("b", 3, None)]);
         assert_eq!(

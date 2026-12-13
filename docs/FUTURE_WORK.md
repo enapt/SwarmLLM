@@ -344,7 +344,7 @@ maintenance or an idea with no user waiting on it.
 ### Wrong answers and the one-upload-per-model rule
 
 #### #589 — A node that cannot fetch a model's header renders its prompt without the model's template (gpt-oss harmony leaks)
-`P2` · api / network · **PARTIAL** — 2026-12-12 (field report, residual of #580; the slow-link half fixed 2026-12-13)
+`P3` · api / network · **PARTIAL** — 2026-12-12 (field report, residual of #580; both halves fixed 2026-12-13 — open: the report)
 
 **Fixed 2026-12-13 — a header on a slow link never arrived.** Since #580 every read of a missing header (the count
 before the plan, the geometry, the render, the decoder) went through `SharedState::model_header_here`, which CUT the
@@ -357,39 +357,29 @@ Which of the two halves the tester's node hit is not known (its log was at `info
 still renders from the name, now said out loud. Test `a_header_fetch_outrunning_a_callers_wait_goes_on_for_the_next`.
 Prior art: Go's `singleflight.DoChan` (a caller leaves on its timer, the shared call finishes for the next).
 
-**Open — a node that cannot reach HuggingFace at all:**
+**Fixed 2026-12-13 — a node that cannot reach HuggingFace at all.** A tester's node (internet through a
+LAN/Tailscale bridge, 7 peers) asked `gpt-oss-20b-q4-k-m` on v0.3.341: `reasoning_content` empty, `content` the
+analysis followed by `<|start|>assistant<|channel|>final <|constrain|>4`, `thinking: null` in `/api/admin/models` —
+no header on disk. `fetch_model_header` asks only HuggingFace, for an upload `hf_sources` names; a node that heard
+of the model from peers, or cannot reach huggingface.co, rendered every prompt from the model's name, and a node
+holding parts loaded NONE of them (the loader reads every segment by the header). The manifest now names the
+header's size and BLAKE3 (`ModelManifest::header`, outside `manifest_hash`), pinned by every node that verified the
+upload on HuggingFace (`ModelRegistry::pin_origin_header`); the node asks a computer holding any part
+(`SharedState::fetch_model_header_from_peers`, beside HuggingFace after 6 s, and before a load:
+`header_for_a_load`) and keeps the header only once the whole matches (`ModelRegistry::header_digest`) — as
+trusted as the part hashes from the same manifest. A node with no digest asks those holders for their manifest
+(`ManifestPull`): gossip never repeats a manifest whose hash did not change. Gated at the SENDER on `features::SERVES_MODEL_HEADER`; wire tag
+`0x07`. The tensor-table check still runs at every load (`first_header_disagreement`). Evidence:
+`docs/invariants/network.md` § "One upload per model id" (the #589 paragraph). Tests
+`a_peers_header_is_kept_only_when_it_matches_the_digest`, `a_header_is_served_only_where_it_matches_the_digest`,
+`a_header_digest_goes_unknown_to_known_and_this_nodes_own_outranks_a_peers`, `a_header_frame_shaped_wrong_is_refused_unread`.
+Prior art: BitTorrent BEP 9 (`ut_metadata`: metadata fetched from peers in pieces, the whole checked against the
+info-hash); none of llama.cpp / vLLM / Petals fetches a header from a peer. A proof against part 0's hash was built
+first and dropped — no part holds the header (the invariants paragraph says why); `ensure_gguf_header` now falls
+through to `source_path` when part 0 does not begin with one.
 
-A tester's node (internet through a LAN/Tailscale bridge, 7 peers, holding parts of other models) asked
-`gpt-oss-20b-q4-k-m` four times on v0.3.341: `reasoning_content` empty, `content` the analysis text followed by
-`<|start|>assistant<|channel|>final <|constrain|>4`; its `/api/admin/models` showed `thinking: null` for the model —
-which is what `thinking_control_in_header` answers when NO header is on disk. The coordinator renders every prompt
-(a whole-model hand-off sends it rendered; a led split's head renders its own, but the coordinator finalises the raw
-reply with its OWN `PromptOpened` verdict), so a coordinator without the header renders gpt-oss in a fallback format
-and never reads the reply as harmony. #580 made a pipeline path fetch a missing header (`header_data` →
-`SharedState::model_header_here`), but `fetch_model_header` asks only HuggingFace, and only for an upload
-`hf_sources` names: a node that heard of the model only from peers, or cannot reach huggingface.co, cannot fetch it,
-and the failure is logged at `debug!`. Next: (1) say it — at `warn!` since 2026-12-13 (above); the diagnostics report does not list it yet; (2) fix it — a header from a computer that
-holds the model: a request/answer pair gated at the SENDER on a feature bit, the answer bounded by size (a Gemma
-header is ~16 MB) and checked against the model's tensor table (`first_header_disagreement`) and `tokenizer_hash`
-before it is used; the template is untrusted input either way (`arch-api-surfaces.md` § minijinja). Wire protocol →
-`security-reviewer`. Prior art: none of llama.cpp / vLLM / Petals fetches a header from a peer (each holds its file).
-
-**Tried 2026-12-13 and set aside — a proof against part 0's hash.** Built (local branch `peer-header-589`, never
-pushed): a holder sends the header with the BLAKE3 chaining values of the rest of part 0, the asker merges them to
-the part's hash in its manifest (Bao / iroh `bao-tree`; BitTorrent v2's piece proofs). The premise was wrong: parts
-are cut by LAYER and each begins with its first tensor (`CanonicalBuild::shard_first_tensor`), so no part contains
-the header, and the proof can never verify on a real node. The two-node run caught it (the holder could not parse a
-header from its own `shard_000.bin`). The unit tests did not, because their synthetic part 0 opened with a header,
-and the security review did not either. The premise came from `ensure_gguf_header`'s comment ("shard_000.bin … the
-first 512MB of the GGUF"), which describes a retired byte-range layout. Its shard-0 branch can no longer parse a
-part, and it returns that parse error instead of trying `source_path`. `tokenizer_hash` anchors nothing either: it
-is written as zero everywhere. **Next:** the header's BLAKE3 and size go in the MANIFEST beside the parts' hashes,
-as a .torrent names every file's hash. A node holding the upload's header from HuggingFace fills them
-(`CanonicalBuild::header_hash`), they merge as part hashes do (unknown → known, a contradiction kept as a dispute),
-and the branch's transport is kept: paced pieces, BUSY, the holder choice, HuggingFace tried alone for 6 s and then
-the holders beside it (its refused connections are retried for minutes), an atomic write, and the load started when
-the header lands. It then checks the assembled header against the manifest. Manifest fields and their merge →
-`security-reviewer`.
+**Open:** the diagnostics report does not list a model with no header (the `warn!` names it). A model with no
+HuggingFace upload (a local file) carries no digest, so its header is not served.
 
 #### #217 — A node can keep parts the checked holders disagree with until it restarts
 `P0` · heal · **OPEN — WATCH: nothing to build until it recurs** — 2026-10-04 (the v0.3.224 swarm reading; re-read 2026-10-15) · history: archive § "Closed after 2026-10-02" → "P0-2"

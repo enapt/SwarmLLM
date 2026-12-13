@@ -223,6 +223,7 @@ impl NetworkManager {
                         SwarmRequest::ShardTransfer(_) => "shard",
                         SwarmRequest::TensorPayload(_) => "tensor",
                         SwarmRequest::PrefixKvFetch(_) => "prefix_kv_fetch",
+                        SwarmRequest::ModelHeaderFetch(_) => "model_header_fetch",
                         SwarmRequest::RelayedTensor(_) => "relayed_tensor",
                     };
                     // debug, not info: this fires for EVERY request_response
@@ -245,6 +246,7 @@ impl NetworkManager {
                         SwarmResponse::Dropped => "dropped",
                         SwarmResponse::TensorPayload(_) => "tensor",
                         SwarmResponse::PrefixKvData(_) => "prefix_kv_data",
+                        SwarmResponse::ModelHeaderData(_) => "model_header_data",
                     };
                     let was_tensor = self.pending_tensor_outbound.contains_key(&request_id);
                     tracing::debug!(
@@ -515,6 +517,8 @@ impl NetworkManager {
                         self.shared_state.streaming_token_txs.remove(&uuid);
                     }
                 }
+                // #589: and a header ask.
+                self.model_header_failed(&request_id);
                 // Item 8 Phase 2: unblock a pending prefix-KV fetch on failure.
                 if let Some(uuid) = self.pending_prefix_kv_outbound.remove(&request_id) {
                     if let Some((_, tx)) = self.shared_state.pending_prefix_kv_fetches.remove(&uuid)

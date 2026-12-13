@@ -63,6 +63,10 @@ pub fn sanitize_path_component(s: &str) -> String {
 
 // Well-known filenames within a model directory.
 pub const HEADER_FILENAME: &str = "gguf_header.bin";
+/// The longest header a node takes from or serves to a peer (#589). Its
+/// vocabulary is most of a header: the largest on the live node (2026-12-13, a
+/// Gemma 4 with a 262K-token vocabulary) is 15.8 MB; this is four times it.
+pub const MOST_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MANIFEST_FILENAME: &str = "manifest.json";
 pub const MMPROJ_FILENAME: &str = "mmproj.gguf";
 pub const HF_SOURCE_FILENAME: &str = "hf_source.json";

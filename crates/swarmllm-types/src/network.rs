@@ -1159,6 +1159,50 @@ pub enum NetworkCommand {
         data: Vec<u8>,
         total_size: u64,
     },
+    /// #589: ask `target_peer_bytes` (a holder of a part of `model_id`
+    /// advertising `features::SERVES_MODEL_HEADER`) for the piece of its
+    /// header at `offset`. The caller installs a oneshot in
+    /// `state.models.pending_header_fetches` keyed by `request_id` BEFORE
+    /// sending this; NetworkManager resolves it with the holder's
+    /// [`HeaderAnswer`], `Declined` on a failed request.
+    SendModelHeaderFetch {
+        target_peer_bytes: Vec<u8>,
+        request_id: uuid::Uuid,
+        model_id: ModelId,
+        offset: u64,
+    },
+    /// #589: deliver an inbound-served header piece — the serving task checks
+    /// and reads the header off the event loop, then posts this; NetworkManager
+    /// answers on the stored channel by `ticket`.
+    DeliverModelHeaderResponse {
+        ticket: uuid::Uuid,
+        request_id: uuid::Uuid,
+        answer: HeaderAnswer,
+    },
+}
+
+/// #589: a holder's answer to a header ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeaderAnswer {
+    /// The piece asked for.
+    Piece(HeaderPiece),
+    /// Too many asks served at once, or the upload limit spoken for: ask
+    /// again soon — never counted as the holder failing (a part's BUSY, #335).
+    Busy,
+    /// Not served here: no header held that matches the model's manifest,
+    /// the model kept on this computer, a metered connection, an unknown
+    /// asker — or the request failed.
+    Declined,
+}
+
+/// #589: bytes `[offset, offset + bytes.len())` of a model's `header_len`-byte
+/// header. The sender's word until the whole header matches the digest in the
+/// asker's manifest (`ModelManifest::header`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderPiece {
+    pub header_len: u64,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
 }
 
 /// Events that trigger shard rebalancing.

@@ -207,6 +207,7 @@ pub(crate) fn request_kind(req: &SwarmRequest) -> &'static str {
         SwarmRequest::TensorPayload(_) => "TensorPayload",
         SwarmRequest::RelayedTensor(_) => "RelayedTensor",
         SwarmRequest::PrefixKvFetch(_) => "PrefixKvFetch",
+        SwarmRequest::ModelHeaderFetch(_) => "ModelHeaderFetch",
     }
 }
 
@@ -219,6 +220,7 @@ pub(crate) fn response_kind(resp: &SwarmResponse) -> &'static str {
         SwarmResponse::Dropped => "Dropped",
         SwarmResponse::TensorPayload(_) => "TensorPayload",
         SwarmResponse::PrefixKvData(_) => "PrefixKvData",
+        SwarmResponse::ModelHeaderData(_) => "ModelHeaderData",
     }
 }
 
@@ -258,7 +260,8 @@ fn counts_as_inference(req: &SwarmRequest) -> bool {
         ),
         SwarmRequest::ShardTransfer(_)
         | SwarmRequest::RelayedTensor(_)
-        | SwarmRequest::PrefixKvFetch(_) => false,
+        | SwarmRequest::PrefixKvFetch(_)
+        | SwarmRequest::ModelHeaderFetch(_) => false,
     }
 }
 
@@ -295,6 +298,11 @@ pub enum SwarmRequest {
     /// `KvSnapshot` as a binary frame so the large reply avoids JSON
     /// inflation.
     PrefixKvFetch(PrefixKvFetchReq),
+    /// #589: a piece of a model's header (`gguf_header.bin`). JSON-encoded (a
+    /// model id and an offset); the answer is `SwarmResponse::ModelHeaderData`,
+    /// a binary frame. Sent only to a holder of a part of the model advertising
+    /// `features::SERVES_MODEL_HEADER`.
+    ModelHeaderFetch(ModelHeaderFetchReq),
 }
 
 /// NETWORKING_PLAN tensor relay envelope (`SwarmRequest::RelayedTensor`). Carries
@@ -374,7 +382,31 @@ pub enum SwarmResponse {
     /// the serving peer doesn't hold the requested block (negative cache).
     /// `Some(bytes)` is a serialized `KvSnapshot` (see `KV_SNAPSHOT_MAGIC`).
     PrefixKvData(PrefixKvDataResp),
+    /// #589: the answer to `SwarmRequest::ModelHeaderFetch` — `None` where the
+    /// peer does not serve it (no part 0, the model kept on that computer, a
+    /// metered connection, too many asks at once).
+    ModelHeaderData(ModelHeaderDataResp),
 }
+
+/// #589: ask a holder of a model's parts for the piece of its header starting
+/// at `offset` (0 first: that answer says how long the header is).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ModelHeaderFetchReq {
+    pub request_id: uuid::Uuid,
+    pub model_id: crate::types::ModelId,
+    pub offset: u64,
+}
+
+/// #589: the answer to a [`ModelHeaderFetchReq`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelHeaderDataResp {
+    pub request_id: uuid::Uuid,
+    pub answer: crate::types::HeaderAnswer,
+}
+
+/// #589: the most bytes one [`crate::types::HeaderPiece`] carries — a shard
+/// chunk's.
+pub const MODEL_HEADER_PIECE_BYTES: u64 = SHARD_CHUNK_SIZE;
 
 /// Phase 2: wire request for a cross-node prefix KV fetch.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -422,6 +454,16 @@ const WIRE_TAG_PREFIX_KV: u8 = 0x04;
 /// support, so an older node never receives an unknown tag.
 const WIRE_TAG_RELAYED_TENSOR: u8 = 0x06;
 
+/// #589: a [`ModelHeaderDataResp`] frame:
+/// `[16B request_id][1B flag: 0 declined, 1 a piece, 2 busy]` then, flag 1 only,
+/// `[8B header_len LE][8B offset LE][bytes…]`.
+/// Response-only, and an answer to a request only a node advertising
+/// `features::SERVES_MODEL_HEADER` is sent, so no older node reads it.
+const WIRE_TAG_MODEL_HEADER: u8 = 0x07;
+
+/// The fixed part of a [`WIRE_TAG_MODEL_HEADER`] piece's body before its bytes.
+const MODEL_HEADER_FIXED_LEN: usize = 16 + 1 + 8 + 8;
+
 /// Fixed header length of a `WIRE_TAG_RELAYED_TENSOR` frame body (everything
 /// before `sealed`): 32 + 32 + 16 + 1 + 32.
 const RELAYED_TENSOR_HEADER_LEN: usize = 32 + 32 + 16 + 1 + 32;
@@ -444,6 +486,7 @@ const RESPONSE_LARGE_TAGS: &[u8] = &[
     WIRE_TAG_TENSOR_COMPRESSED,
     WIRE_TAG_SHARD,
     WIRE_TAG_PREFIX_KV,
+    WIRE_TAG_MODEL_HEADER,
 ];
 
 /// Read a wire frame header (tag byte + 4-byte BE length) and body from a stream.
@@ -463,7 +506,11 @@ async fn read_wire_frame<T: AsyncRead + Unpin + Send>(
     let len = u32::from_be_bytes(len_buf) as usize;
     tracing::trace!(tag = tag_buf[0], len, "DIAG: codec {label} header");
 
-    let max_for_tag = if large_tags.contains(&tag_buf[0]) {
+    // A header piece is never past its own cap, so it is not read past it
+    // either (#589, security review 2026-12-13).
+    let max_for_tag = if tag_buf[0] == WIRE_TAG_MODEL_HEADER && large_tags.contains(&tag_buf[0]) {
+        MODEL_HEADER_FIXED_LEN + MODEL_HEADER_PIECE_BYTES as usize
+    } else if large_tags.contains(&tag_buf[0]) {
         MAX_MESSAGE_SIZE
     } else {
         MAX_JSON_MSG_SIZE
@@ -684,6 +731,9 @@ impl request_response::Codec for SwarmCodec {
                     payload,
                 }))
             }
+            WIRE_TAG_MODEL_HEADER => {
+                decode_model_header_frame(&buf).map(SwarmResponse::ModelHeaderData)
+            }
             unknown => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unknown wire tag: 0x{:02x}", unknown),
@@ -816,6 +866,7 @@ impl request_response::Codec for SwarmCodec {
                 frame.extend_from_slice(&body);
                 frame
             }
+            SwarmResponse::ModelHeaderData(ref resp) => encode_model_header_frame(resp)?,
             other => build_json_frame(&other, "response")?,
         };
         let frame_len = frame.len();
@@ -895,6 +946,7 @@ impl serde::Serialize for SwarmRequest {
             Message { data: &'a SwarmMessage },
             ShardTransfer { data: &'a ShardRequest },
             PrefixKvFetch { data: &'a PrefixKvFetchReq },
+            ModelHeaderFetch { data: &'a ModelHeaderFetchReq },
         }
         match self {
             SwarmRequest::Message(m) => Inner::Message { data: m }.serialize(serializer),
@@ -903,6 +955,9 @@ impl serde::Serialize for SwarmRequest {
             }
             SwarmRequest::PrefixKvFetch(r) => {
                 Inner::PrefixKvFetch { data: r }.serialize(serializer)
+            }
+            SwarmRequest::ModelHeaderFetch(r) => {
+                Inner::ModelHeaderFetch { data: r }.serialize(serializer)
             }
             SwarmRequest::TensorPayload(_) => Err(serde::ser::Error::custom(
                 "TensorPayload should not be JSON-serialized",
@@ -923,11 +978,13 @@ impl<'de> serde::Deserialize<'de> for SwarmRequest {
             Message { data: SwarmMessage },
             ShardTransfer { data: ShardRequest },
             PrefixKvFetch { data: PrefixKvFetchReq },
+            ModelHeaderFetch { data: ModelHeaderFetchReq },
         }
         match Inner::deserialize(deserializer)? {
             Inner::Message { data } => Ok(SwarmRequest::Message(Box::new(data))),
             Inner::ShardTransfer { data } => Ok(SwarmRequest::ShardTransfer(data)),
             Inner::PrefixKvFetch { data } => Ok(SwarmRequest::PrefixKvFetch(data)),
+            Inner::ModelHeaderFetch { data } => Ok(SwarmRequest::ModelHeaderFetch(data)),
         }
     }
 }
@@ -947,9 +1004,11 @@ impl serde::Serialize for SwarmResponse {
             SwarmResponse::ShardData(s) => Inner::ShardData { data: s }.serialize(serializer),
             SwarmResponse::Ack => Inner::Ack.serialize(serializer),
             SwarmResponse::Dropped => Inner::Dropped.serialize(serializer),
-            SwarmResponse::TensorPayload(_) | SwarmResponse::PrefixKvData(_) => Err(
-                serde::ser::Error::custom("binary response variants should not be JSON-serialized"),
-            ),
+            SwarmResponse::TensorPayload(_)
+            | SwarmResponse::PrefixKvData(_)
+            | SwarmResponse::ModelHeaderData(_) => Err(serde::ser::Error::custom(
+                "binary response variants should not be JSON-serialized",
+            )),
         }
     }
 }
@@ -972,6 +1031,70 @@ impl<'de> serde::Deserialize<'de> for SwarmResponse {
             Inner::Dropped => Ok(SwarmResponse::Dropped),
         }
     }
+}
+
+// ---- A model's header, from a peer (#589) ----
+
+/// Build a [`WIRE_TAG_MODEL_HEADER`] frame — see the tag for its layout.
+fn encode_model_header_frame(resp: &ModelHeaderDataResp) -> io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(MODEL_HEADER_FIXED_LEN);
+    body.extend_from_slice(resp.request_id.as_bytes());
+    match &resp.answer {
+        crate::types::HeaderAnswer::Declined => body.push(0),
+        crate::types::HeaderAnswer::Busy => body.push(2),
+        crate::types::HeaderAnswer::Piece(piece) => {
+            body.reserve(8 * 2 + piece.bytes.len());
+            body.push(1);
+            body.extend_from_slice(&piece.header_len.to_le_bytes());
+            body.extend_from_slice(&piece.offset.to_le_bytes());
+            body.extend_from_slice(&piece.bytes);
+        }
+    }
+    let len = u32::try_from(body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a header piece too long"))?;
+    let mut frame = Vec::with_capacity(1 + 4 + body.len());
+    frame.push(WIRE_TAG_MODEL_HEADER);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Read a [`WIRE_TAG_MODEL_HEADER`] frame body. Every length is the sender's
+/// word, and sizes nothing here: the bytes are those present, and a piece
+/// longer than [`MODEL_HEADER_PIECE_BYTES`] is refused.
+fn decode_model_header_frame(buf: &[u8]) -> io::Result<ModelHeaderDataResp> {
+    let bad = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ModelHeader frame: {why}"),
+        )
+    };
+    if buf.len() < 17 {
+        return Err(bad("too short"));
+    }
+    let request_id = uuid::Uuid::from_bytes(buf[..16].try_into().map_err(|_| bad("id"))?);
+    let answered = |answer| Ok(ModelHeaderDataResp { request_id, answer });
+    match buf[16] {
+        0 if buf.len() == 17 => return answered(crate::types::HeaderAnswer::Declined),
+        2 if buf.len() == 17 => return answered(crate::types::HeaderAnswer::Busy),
+        1 => {}
+        _ => return Err(bad("unknown flag or a refusal with bytes")),
+    }
+    if buf.len() < MODEL_HEADER_FIXED_LEN {
+        return Err(bad("too short for a piece"));
+    }
+    let u64_at = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().unwrap_or([0; 8]));
+    let (header_len, offset) = (u64_at(17), u64_at(25));
+    if (buf.len() - MODEL_HEADER_FIXED_LEN) as u64 > MODEL_HEADER_PIECE_BYTES {
+        return Err(bad("a piece longer than any answer carries"));
+    }
+    answered(crate::types::HeaderAnswer::Piece(
+        crate::types::HeaderPiece {
+            header_len,
+            offset,
+            bytes: buf[MODEL_HEADER_FIXED_LEN..].to_vec(),
+        },
+    ))
 }
 
 // ---- Tensor Compression (zstd) ----
@@ -2532,5 +2655,67 @@ mod tests {
         assert_eq!(got_id, req_id);
         assert_eq!(flag, 0, "miss frames always use flag=0");
         assert!(recovered.is_none());
+    }
+    /// #589: a header piece crosses the wire whole — the header's length, the
+    /// piece's offset and bytes — and a refusal or a busy answer as itself; the frame's
+    /// own header is the one `read_wire_frame` strips (tag, then its body's
+    /// length).
+    #[test]
+    fn a_header_piece_and_a_refusal_cross_the_wire_unchanged() {
+        use crate::types::HeaderAnswer;
+        let piece = HeaderAnswer::Piece(crate::types::HeaderPiece {
+            header_len: 6 << 20,
+            offset: 1 << 20,
+            bytes: vec![7; 4096],
+        });
+        for answer in [piece, HeaderAnswer::Declined, HeaderAnswer::Busy] {
+            let resp = ModelHeaderDataResp {
+                request_id: uuid::Uuid::new_v4(),
+                answer,
+            };
+            let frame = encode_model_header_frame(&resp).unwrap();
+            assert_eq!(frame[0], WIRE_TAG_MODEL_HEADER);
+            assert!(RESPONSE_LARGE_TAGS.contains(&WIRE_TAG_MODEL_HEADER));
+            let len = u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize;
+            assert_eq!(len, frame.len() - 5);
+            assert_eq!(decode_model_header_frame(&frame[5..]).unwrap(), resp);
+        }
+    }
+
+    /// #589: what a peer may send wrongly in a header frame is refused, never
+    /// sized from: a piece past the cap, a short frame, an unknown flag, a
+    /// refusal carrying bytes.
+    #[test]
+    fn a_header_frame_shaped_wrong_is_refused_unread() {
+        let good = encode_model_header_frame(&ModelHeaderDataResp {
+            request_id: uuid::Uuid::nil(),
+            answer: crate::types::HeaderAnswer::Piece(crate::types::HeaderPiece {
+                header_len: 10,
+                offset: 0,
+                bytes: vec![2; 10],
+            }),
+        })
+        .unwrap();
+        let body = &good[5..];
+        assert!(decode_model_header_frame(body).is_ok());
+        assert!(decode_model_header_frame(&body[..MODEL_HEADER_FIXED_LEN - 1]).is_err());
+        assert!(decode_model_header_frame(&body[..16]).is_err());
+        let mut flag = body.to_vec();
+        flag[16] = 3;
+        assert!(decode_model_header_frame(&flag).is_err());
+        for refusal in [0u8, 2] {
+            let mut with_bytes = body[..17].to_vec();
+            with_bytes[16] = refusal;
+            with_bytes.push(0);
+            assert!(decode_model_header_frame(&with_bytes).is_err());
+        }
+        let mut long = body[..MODEL_HEADER_FIXED_LEN].to_vec();
+        long.resize(
+            MODEL_HEADER_FIXED_LEN + MODEL_HEADER_PIECE_BYTES as usize + 1,
+            0,
+        );
+        assert!(decode_model_header_frame(&long).is_err());
+        long.pop();
+        assert!(decode_model_header_frame(&long).is_ok());
     }
 }

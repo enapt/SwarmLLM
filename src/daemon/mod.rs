@@ -358,6 +358,8 @@ impl Daemon {
         // acquisition_tx  → AcquisitionManager (model download commands from API)
         //
         let (network_tx, network_rx) = mpsc::channel::<NetworkCommand>(1024);
+        // So a missing header can be asked of a peer holding part 0 (#589).
+        let _ = shared_state.models.header_asks.set(network_tx.downgrade());
         let (network_out_tx, mut network_out_rx) = mpsc::channel::<AuthenticatedMessage>(1024);
         // So the stall report can tell a wedged dispatcher from an idle one
         // (`MetricsProviders::dispatch_stalled_for`).

@@ -87,7 +87,7 @@ Gate an `emit_activity` event on a state change, one entry per event not per ite
 
 ## One upload per model id, on every node (2026-10-02)
 
-**`model::canonical`** answers which file IS a model; never reorder `TRUSTED_HF_PUBLISHERS`; peer manifests pass `SharedState::judge_peer_manifest`.
+**`model::canonical`** answers which file IS a model; never reorder `TRUSTED_HF_PUBLISHERS`; peer manifests pass `SharedState::judge_peer_manifest`. A peer's header must match `ModelRegistry::header_digest` (#589).
 
 → `docs/invariants/network.md` § "A vision encoder is fetched by its own origin, and pinned"
 → `docs/invariants/network.md` § "One upload per model id, on every node"
@@ -354,7 +354,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## A part is asked of the holder with the most upload to spare for it (2026-11-29, #517)
 
-**`SharedState::select_best_allowed_peer`** ranks by `NodeCapability::part_upload_mbps`, capped by what the holder was MEASURED delivering (`part_source_share_kbps`), shared among what each already sends us, then nearness; mid-part `faster_part_source` moves the rest to one twice as fast (#517 C). A newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`, `SWARMLLM_PART_RATE_SWITCH=0`.
+**`SharedState::select_best_allowed_peer`** ranks by upload to spare (`part_upload_mbps`, capped by `part_source_share_kbps`, shared among what each already sends us), then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`, `SWARMLLM_PART_RATE_SWITCH=0`.
 
 → `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it"
 

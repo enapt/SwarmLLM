@@ -5094,6 +5094,72 @@ From the rules file (moved 2026-11-29):
 
 **A node vouches only for bytes that are the swarm's upload:** announced tags are the tags of the BYTES (`ModelRegistry::announced_build_tag`); verdicts reach the dispute only through `SharedState::note_shard_disputed` / `note_shard_verified` (`ModelRegistry::note_bytes_checked`); a pass never clears a dispute outright (#224). A copy waiting to be replaced is WITHHELD: `SharedState::note_canonical_holding` is the one writer of `canonical_holding` and `ModelRegistry::set_model_withheld`. A peer's part is byte-checked (`auto_manage::canonical::part_is_from`).
 
+**A header from a peer matches the digest the manifest names (2026-12-13, FUTURE_WORK #589).** A
+node that cannot reach HuggingFace (a LAN or Tailscale bridge, offline mode) fetched no header: it
+loaded no segment of a model whose parts it held, and rendered every prompt from the model's NAME (a
+gpt-oss reply never read as harmony). `ModelManifest::header` now carries the header's size and
+BLAKE3 (`HeaderDigest`), outside `manifest_hash` like `context_length`, so old and new nodes agree on
+every manifest's hash. **Where it comes from**: a node that verified the upload on HuggingFace pins
+it (`ModelRegistry::pin_origin_header`, from `CanonicalBuild::header_digest`, at the adoption and at
+start), and the pin outranks any gossiped value and is put on the manifest it gossips. A gossiped one
+goes unknown → known and a known one is kept over a contradicting one, as a part's hash is; a
+manifest of another build brings its own. **`ModelRegistry::header_digest`** is the one answer to
+"what must this model's header match" — the pin, else the manifest's — for a header taken from a peer
+and one served to a peer. So a header taken this way is exactly as trusted as the part hashes beside
+it: both come from the same manifest. A node asks a computer holding any part of the model that
+advertises `features::SERVES_MODEL_HEADER` (`SwarmRequest::ModelHeaderFetch`, answered in 8 MiB
+pieces on wire tag `0x07`), after HuggingFace failed or was slow (`SharedState::model_header_here`) and
+before a load (`header_for_a_load`: a part landing, a peer's first forward of a request), assembles
+the pieces and keeps the header only if the whole matches, checked BEFORE the one atomic write. A
+header that does not match is dropped whole, its one sender counted as failed and the next holder
+asked. A holder serves only a `gguf_header.bin` that matches its own `header_digest` (checked once per
+file and kept, a mismatch too, `CHECKED`, re-checked when the file changes), books nothing for one it
+does not hold or holds another of (a stat and the kept verdict BEFORE the upload limit, as a part's
+answer stats first — the security review of 2026-12-13 found a peer naming headers held nowhere here
+booking the limit and sending nothing), reads no frame under tag `0x07` past a piece's own cap, and
+serves only what it would serve as a part
+(authenticated, the swarm's upload, not kept on this computer, not metered), each piece booked on the
+one upload limit (#335), BUSY past it or past two asks at once. The asker asks only a holder a part
+may come from (`permitted_part_sources`, private mode's set), never counts a busy holder as a failure
+(asked again in a minute), takes no piece under 256 KiB short of the end (a holder's share is never
+under 500 KB), never sizes anything by a peer's length (the buffer is the digest's size, at most
+`MOST_HEADER_BYTES`, 64 MiB; the largest header on the live node is 15.8 MB), resolves an ask on ANY
+answer (one of another kind is a refusal), and waits for one holder a minute plus the header at 32
+KB/s — the security review of the first design found each of those open: one answering in slivers
+held the model's one fetch for millions of round trips. A header that lands starts the load it was
+missing (`spawn_check_and_load`). The holders are asked BESIDE HuggingFace, not after it
+(`fetch_model_header_anywhere`, a hedged request): the origin alone for 6 s, then the holders too, the
+first checked header kept. A refused or unresolvable connection is a transient error to the
+HuggingFace probe, retried after 5, 30 and 120 s, so behind a blocked link the origin alone took
+minutes to fail; the two-node run of 2026-12-13 (HuggingFace behind a dead proxy) sent the split to
+the asker while it was still waiting, and the forward failed with no header. While no holder is known
+yet (just after a start) they are looked for again every 10 s for a minute, or while HuggingFace is
+still tried. **Tried first and dropped**: a proof that the header is the start of part 0, against the
+part's hash (Bao / iroh `bao-tree`, BitTorrent v2's piece proofs) — a part is cut at its layers'
+tensors (`CanonicalBuild::shard_first_tensor`), so no part holds the header and the proof never
+verifies on a real node; the unit tests passed on a synthetic part 0 that opened with a header, and
+only the two-node run caught it. Rejected: a quorum of holders announcing a header hash
+(self-asserted, still a vote) and `tokenizer_hash` (written as zero everywhere). Prior art:
+BitTorrent's metadata exchange (BEP 9, `ut_metadata`): a peer with only the info-hash fetches the
+metadata from peers in pieces and keeps it once the WHOLE hashes to it. **A digest is ASKED for, not
+waited for**: gossip repeats a manifest only when its hash changes, and the digest is outside the
+hash, so a node whose manifest settled before any holder pinned one is never told it — the first
+two-node run (2026-12-13) had the holder pin it 30 s after the asker held the manifest, and its
+broadcast was held for the day (quiet window 86,400 s). A node with no digest sends the holders it
+would ask a `ManifestPull` for the model (`ask_holders_for_the_manifest`, the `getdata` of
+announce-then-pull), answered as any catch-up and merged unknown → known; a holder answers one peer
+the same model once per `ANSWER_AGAIN_AFTER` (10 min), so a pull that lands before the holder's FIRST
+pin is answered again only then (a pin is restored at every later start). **Verified (2026-12-13,
+`~/swarmllm-gate/h589/rig.sh`)**: B holding Llama-3.2-3B's parts 1-3 and its manifest, no header, no
+source, HuggingFace behind a dead proxy; A holding everything and reaching HuggingFace. B pulled A's
+manifest, fetched the 7,837,984-byte header in two paced pieces (5.0 + 2.8 MB) 24 s after its start,
+byte-equal to the upload's, loaded layers 3-27 by it and answered `Paris.` as the second segment of a
+split A coordinated. Limit: a model with no HuggingFace upload (a local file) has no digest, so its
+header is not served.
+Tests `a_peers_header_is_kept_only_when_it_matches_the_digest`,
+`a_header_is_served_only_where_it_matches_the_digest`,
+`a_header_digest_goes_unknown_to_known_and_this_nodes_own_outranks_a_peers`.
+
 ## A key derived while ANSWERING an exchange waits until the peer proves it has it
 
 A rekey is two messages and the second can be lost, so a responder that installs

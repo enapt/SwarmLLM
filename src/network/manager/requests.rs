@@ -440,6 +440,7 @@ impl NetworkManager {
                     }
                 });
             }
+            SwarmRequest::ModelHeaderFetch(req) => self.serve_model_header(peer, req, channel),
             SwarmRequest::PrefixKvFetch(req) => {
                 // Item 8 Phase 2b: inbound cross-node prefix KV fetch.
                 // Authenticated-peer gate mirrors TensorPayload. Spawn a
@@ -632,6 +633,11 @@ impl NetworkManager {
         response: SwarmResponse,
     ) {
         self.refresh_peer_last_seen(&peer);
+        // A header ask (#589) is resolved by ANY answer — one of another kind
+        // is a refusal, never a wait for the asker's timeout.
+        if self.model_header_arrived(request_id, &response) {
+            return;
+        }
         match response {
             SwarmResponse::Message(msg) => {
                 // Handle PEX response inline
@@ -1393,6 +1399,8 @@ impl NetworkManager {
                 // pending-send entry was still in hand (`events.rs`).
                 tracing::debug!(%peer, "Received Dropped — the peer could not take the message");
             }
+            // Answered above, or an answer for no ask (timed out).
+            SwarmResponse::ModelHeaderData(_) => {}
             SwarmResponse::PrefixKvData(resp) => {
                 // Item 8 Phase 2: route to the caller's oneshot via the
                 // Uuid→libp2p OutboundRequestId mapping. SharedState owns

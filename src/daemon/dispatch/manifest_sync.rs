@@ -201,6 +201,7 @@ mod tests {
             license: String::new(),
             mmproj: None,
             context_length: Some(4096),
+            header: None,
         }
     }
 

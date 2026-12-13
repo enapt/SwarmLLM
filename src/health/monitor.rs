@@ -4214,6 +4214,7 @@ pub(crate) mod tests {
                 license: String::new(),
                 mmproj: None,
                 context_length: Some(4096),
+                header: None,
             });
     }
 
@@ -4523,6 +4524,7 @@ pub(crate) mod tests {
                 license: String::new(),
                 mmproj: None,
                 context_length: Some(4096),
+                header: None,
             });
         connect_peer(&state, 1, crate::types::features::ALL);
         connect_peer(&state, 2, 0);

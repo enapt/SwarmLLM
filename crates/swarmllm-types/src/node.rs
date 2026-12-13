@@ -590,6 +590,13 @@ pub mod features {
     /// writes the reply unheld, so a hand-off sends them only to a node
     /// advertising this.
     pub const HELD_DRAW: u64 = 1 << 56;
+    /// Serves a model's header in pieces (`SwarmRequest::ModelHeaderFetch`,
+    /// #589) to a node that cannot fetch it from the model's origin. The asker
+    /// checks the whole header against the header hash and size in its
+    /// manifest (`ModelManifest::header`), which bind it to the same upload as
+    /// the parts. An older node cannot decode the request, so a node asks only
+    /// a holder advertising this.
+    pub const SERVES_MODEL_HEADER: u64 = 1 << 57;
 
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
@@ -642,7 +649,8 @@ pub mod features {
         | DEVICE_SETTINGS
         | SAMPLING_EXTRAS
         | PEX_CIRCUITS
-        | HELD_DRAW;
+        | HELD_DRAW
+        | SERVES_MODEL_HEADER;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {
@@ -652,7 +660,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 57] = [
+    pub const NAMED: [(u64, &str); 58] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -710,6 +718,7 @@ pub mod features {
         (SAMPLING_EXTRAS, "SAMPLING_EXTRAS"),
         (PEX_CIRCUITS, "PEX_CIRCUITS"),
         (HELD_DRAW, "HELD_DRAW"),
+        (SERVES_MODEL_HEADER, "SERVES_MODEL_HEADER"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

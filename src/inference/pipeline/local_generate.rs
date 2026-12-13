@@ -386,6 +386,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         });
         for index in 0..shard_count {
             state.model_registry.record_shard_holder(

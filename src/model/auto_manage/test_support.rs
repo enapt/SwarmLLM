@@ -144,6 +144,7 @@ pub(super) fn register_manifest_with_sized_shards(
         license: "MIT".into(),
         mmproj: None,
         context_length: None,
+        header: None,
     };
     let id = manifest.id.clone();
     state.model_registry.register_manifest(manifest);

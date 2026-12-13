@@ -3303,6 +3303,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
         assert_eq!(super::parts_in_order(&manifest).map(|p| p.len()), Some(9));
         assert_eq!(super::parts_touching(&manifest, (24, 32)), vec![6, 7, 8]);

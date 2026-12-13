@@ -453,6 +453,7 @@ mod tests {
                 license: "apache-2.0".into(),
                 mmproj: None,
                 context_length: None,
+                header: None,
             });
         state.model_registry.record_shard_holder(
             ShardId {

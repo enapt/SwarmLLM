@@ -1226,6 +1226,7 @@ mod tests {
             license: "MIT".into(),
             mmproj: None,
             context_length: None,
+            header: None,
         };
         state.model_registry.register_manifest(manifest.clone());
         let part = |index| ShardId {
