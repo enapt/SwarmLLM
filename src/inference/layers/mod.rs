@@ -543,6 +543,12 @@ impl QMatMul {
     /// The copies [`Self::on_the_card`] multiplies: each of `ws` on `card` (a
     /// fused weight once), and `xs` there.
     fn copied_to(card: &Device, xs: &Tensor, ws: &[&Self]) -> CandleResult<(Vec<Self>, Tensor)> {
+        Ok((Self::weights_copied_to(card, ws)?, sent_to_card(xs, card)?))
+    }
+
+    /// Each of `ws` copied to `card` for a prompt chunk, a fused weight once
+    /// however many of its slices are in `ws`.
+    fn weights_copied_to(card: &Device, ws: &[&Self]) -> CandleResult<Vec<Self>> {
         type Fused = std::sync::Arc<candle_core::quantized::QMatMul>;
         let mut fused_copies: Vec<(*const candle_core::quantized::QMatMul, Fused)> = Vec::new();
         let mut copies = Vec::with_capacity(ws.len());
@@ -568,7 +574,7 @@ impl QMatMul {
             };
             copies.push(Self::wrap(inner));
         }
-        Ok((copies, sent_to_card(xs, card)?))
+        Ok(copies)
     }
 
     /// `m` copied to `card`, keeping the f32 accumulator this projection was
@@ -582,6 +588,7 @@ impl QMatMul {
         let mut copy = match m {
             Q::QTensor(q) => {
                 note_how_prompt_copies_run(card);
+                PROMPT_WEIGHT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let storage = if prompt_copies_run_beside() {
                     QStorage::from_data_beside(q.data()?, card, q.dtype())?
                 } else {
@@ -717,16 +724,68 @@ impl Mlp {
         }
 
         let mut parts: Vec<Tensor> = Vec::with_capacity(tokens.div_ceil(block));
+        let copied = self.copied_for_blocks(xs, lora.is_some());
+        let mlp = copied.as_ref().unwrap_or(self);
         let mut start = 0usize;
         while start < tokens {
             let len = block.min(tokens - start);
             // Narrowing yields a strided view; the projections' matmul rejects
             // those on some backends, and a block is only a few MiB.
             let slice = xs.narrow(token_dim, start, len)?.contiguous()?;
-            parts.push(self.forward_block(&slice, lora)?);
+            parts.push(mlp.forward_block(&slice, lora)?);
             start += len;
         }
         Tensor::cat(&parts, token_dim)
+    }
+
+    /// This feed-forward with its weights copied ONCE to the card `xs` is on,
+    /// for a prompt chunk read in token blocks — a processor-held layer read on
+    /// the card ([`LayerOnTheCard`]). `None` where its weights are not copied
+    /// for `xs` (held on the card, `xs` on the processor), with an adapter, or
+    /// when the copy fails (each block then copies, or stays, as before).
+    /// Each block's projections copied their weights again before (#209): the
+    /// 14B's 1,806-token forward moved its gate|up and down twice, ~3 GB.
+    /// Prior art: llama.cpp copies a RAM-held weight once per ubatch, and a
+    /// ubatch is never cut again inside the op (`ggml_backend_sched`, read at
+    /// `4b1a27f`); a block here is that cut, so it must share the copy.
+    fn copied_for_blocks(&self, xs: &Tensor, adapter: bool) -> Option<Self> {
+        if adapter || xs.device().is_cpu() {
+            return None;
+        }
+        let card = prompt_card_for(self.ffn_up.prompt_card.as_ref(), xs)?;
+        let ws: Vec<&QMatMul> = self
+            .ffn_gate
+            .iter()
+            .chain([&self.ffn_up, &self.ffn_down])
+            .collect();
+        let all_copied_here = ws.iter().all(|w| {
+            w.weight_is_on_the_processor()
+                && w.prompt_card.as_ref().is_some_and(|c| c.same_device(card))
+        });
+        if !all_copied_here {
+            return None;
+        }
+        let one_copy = ffn_blocks_share_one_copy();
+        note_how_ffn_blocks_copy(one_copy);
+        if !one_copy {
+            return None;
+        }
+        let copies =
+            crate::inference::prof::timed!(P::WeightsToCard, QMatMul::weights_copied_to(card, &ws));
+        let mut copies = match copies {
+            Ok(c) => c.into_iter(),
+            Err(e) => {
+                note_projection_stayed_on_the_processor(&e);
+                return None;
+            }
+        };
+        let mut on_card = self.clone();
+        if on_card.ffn_gate.is_some() {
+            on_card.ffn_gate = copies.next();
+        }
+        on_card.ffn_up = copies.next()?;
+        on_card.ffn_down = copies.next()?;
+        Some(on_card)
     }
 
     /// One block's worth of the feed-forward computation — the whole thing when
@@ -1772,6 +1831,38 @@ mod copies_beside_tests {
             ring >> 20
         );
     }
+}
+
+/// Quantized weights copied to a card for a prompt chunk in this process
+/// ([`QMatMul::weight_on`]): how a test sees how many times a weight crossed.
+static PROMPT_WEIGHT_COPIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// [`PROMPT_WEIGHT_COPIES`] now — read by the card tests only.
+#[cfg(all(test, feature = "candle-cuda"))]
+pub(crate) fn prompt_weight_copies() -> usize {
+    PROMPT_WEIGHT_COPIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a processor-held feed-forward read in token blocks on the card
+/// copies its weights once for all the blocks ([`Mlp::copied_for_blocks`]).
+/// `SWARMLLM_FFN_BLOCK_COPIES=each` copies them again for every block, the A/B.
+fn ffn_blocks_share_one_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FFN_BLOCK_COPIES").as_deref() != Ok("each"))
+}
+
+/// Logged once per process, at the first processor-held feed-forward read in
+/// token blocks on the card: whether its blocks share one copy of its weights
+/// (#209) — `one_copy = false` under `SWARMLLM_FFN_BLOCK_COPIES=each`.
+fn note_how_ffn_blocks_copy(one_copy: bool) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            one_copy,
+            "DIAG: how a processor-held feed-forward's token blocks copy its weights"
+        )
+    });
 }
 
 /// Logged once per process: whether a split's prompt copies run beside the
@@ -10731,6 +10822,68 @@ mod card_quantized_products {
                 ((*seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
             })
             .collect()
+    }
+
+    /// A processor-held feed-forward read in token blocks on the card copies
+    /// each weight ONCE for the chunk (#209): before, every block's projections
+    /// copied theirs again, the 14B's gate|up and down twice in a 1,806-token
+    /// forward. The blocked product is the whole one's (rows are independent).
+    #[test]
+    fn a_blocked_feed_forward_copies_each_processor_weight_to_the_card_once() {
+        use super::{Activation, Mlp, QMatMul as Projection};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let (hidden, inter, tokens) = (256usize, 512usize, 512usize);
+        let mut held = |out: usize, inp: usize| {
+            let w =
+                Tensor::from_vec(values(&mut seed, out * inp), (out, inp), &Device::Cpu).unwrap();
+            let mut p =
+                Projection::from_qtensor(QTensor::quantize(&w, GgmlDType::Q4K).unwrap()).unwrap();
+            p.prompt_card = Some(card.clone());
+            p
+        };
+        let mlp = Mlp {
+            ffn_gate: Some(held(inter, hidden)),
+            ffn_up: held(inter, hidden),
+            ffn_down: held(hidden, inter),
+            activation: Activation::SiLU,
+        };
+        let x =
+            Tensor::from_vec(values(&mut seed, tokens * hidden), (tokens, hidden), &card).unwrap();
+        let run = |budget: usize| {
+            let before = super::prompt_weight_copies();
+            let out = mlp.forward_with_budget(&x, None, budget).unwrap();
+            (
+                out.to_vec2::<f32>().unwrap(),
+                super::prompt_weight_copies() - before,
+            )
+        };
+        let (whole, copied_whole) = run(usize::MAX);
+        let (blocked, copied_blocked) = run(128 * inter);
+        assert_eq!(
+            copied_whole, 3,
+            "the whole chunk did not copy gate, up and down once each"
+        );
+        assert_eq!(
+            copied_blocked, 3,
+            "four blocks copied the feed-forward's weights again"
+        );
+        let scale = whole.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = whole
+            .iter()
+            .flatten()
+            .zip(blocked.iter().flatten())
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            worst / scale < 1e-2,
+            "blocked off whole by {} of the largest",
+            worst / scale
+        );
     }
 
     /// A product that finds no card memory for MMQ's buffers goes to the older

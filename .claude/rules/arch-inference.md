@@ -127,7 +127,7 @@ A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no cau
 
 **`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with all outside a kernel made before it. A/B `SWARMLLM_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
 
-→ `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card: one tree kernel, captured as a graph", § "A tree's rows are read TILED over the half cache", § "A tree's context is read by flash attention, in runs", § "A tree level's rows are ranked on the card in two launches"
+→ `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card: one tree kernel, captured as a graph" and the two after it, § "A tree level's rows are ranked on the card in two launches"
 
 ## Attention kernel choice and the query-length cliff (2026-08-23)
 
@@ -269,7 +269,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A card/processor split multiplies a prompt on the card (2026-10-13, #138 (1)/(1b)/(1c))
 
-A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card for the call; **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage, so `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`.
+A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE for the call, its token blocks too (`Mlp::copied_for_blocks`, #209); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_FFN_BLOCK_COPIES=each`.
 
 → `docs/invariants/inference.md` § "A split's processor-held experts read a prompt on the card" and its two siblings (projections, layers)
 

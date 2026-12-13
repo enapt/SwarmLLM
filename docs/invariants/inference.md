@@ -3736,6 +3736,34 @@ copies it into one host buffer from there (`llama-context.cpp`, `embd`). Test
 (card only; three processor layers given the card, 520 positions cut 512 + 8,
 two layers' rows kept): red on v0.3.299's code with the gate's exact error.
 
+**A long chunk's feed-forward blocks share one copy** (2026-12-13, #209 step 1).
+*What it replaced*: `Mlp::forward` cuts a chunk past `MLP_INTERMEDIATE_BUDGET_ELEMS`
+over the intermediate width (16 Mi / 13,824 = 1,213 tokens on Qwen2.5-14B)
+into token blocks, and each block called its projections' `forward` — which
+on a processor-held layer read on the card copies the weight FOR THAT CALL
+(`QMatMul::on_the_card` → `weight_on`). The 14B's timed 1.8K prompt goes in
+1,368-1,417 + ~400 tokens at 20 processor-held layers and 1,806 whole at 22
+(gotcha #1287's rig), so either placement moved gate|up and down twice a layer:
+~120-140 MB × 20-22 layers, ~2.4-3 GB more over a 6.7 GB/s link. Nothing said
+so — `P::WeightsToCard` times copies, it does not count them (gotcha #1288).
+*Now*: `Mlp::copied_for_blocks` copies gate, up and down once
+(`QMatMul::weights_copied_to`: a fused gate|up once, its two slices still one
+product by `Arc::ptr_eq`) when every one of them is processor-held and given
+the card `xs` is on, and the blocks run on those copies; an adapter, an `xs`
+on the processor or a refused copy keeps the old path. One set of copies is
+live at a time, as before, so the peak does not move. Prior art: llama.cpp's
+scheduler copies a host weight once per ubatch and never cuts a ubatch again
+inside the op (`ggml_backend_sched_compute_splits`, 4b1a27f); a block here is
+that cut. A/B `SWARMLLM_FFN_BLOCK_COPIES=each`; the line
+`DIAG: how a processor-held feed-forward's token blocks copy its weights`
+(`one_copy`) says which ran.
+Test `a_blocked_feed_forward_copies_each_processor_weight_to_the_card_once`
+(card only, copies counted by `layers::prompt_weight_copies()`): 3 copies read
+whole and in four blocks, the blocked product within 1% of the whole; 12 under
+`=each`. *Speed*: not yet measured — the rig (`~/swarmllm-gate/ffn1213/run.sh`,
+one binary against itself, both orders) found another program on the card at
+01:46Z and measured nothing.
+
 ### A split's prompt copies run beside the card's work, through a ring (2026-10-13, #138 (1d))
 
 **What it replaced.** After (1c) a processor-held layer's weights still crossed

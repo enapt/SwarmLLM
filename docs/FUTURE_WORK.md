@@ -10853,6 +10853,15 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   dequantizes a whole weight (283 MB for the 14B's gate|up), but on a card with int8 tensor cores MMQ runs every
   product of the prompt (`mmq_mma_layout`), so that copy is only MMQ's fallback (#434). What fills the 521 MB a
   512-token forward of the copied layers takes is the first thing to measure.
+  **Step 1 done 2026-12-13 (on main, not in a release yet):** a long chunk's feed-forward blocks share ONE copy of a
+  processor-held layer's gate, up and down (`Mlp::copied_for_blocks`; A/B `SWARMLLM_FFN_BLOCK_COPIES=each`). Before, a
+  chunk past 1,213 tokens on the 14B copied them once a block — the timed 1.8K prompt's first forward at either
+  placement (gotcha #1288; `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the
+  card"). Copies counted by a card test; the speed A/B still has to run on an idle card (`~/swarmllm-gate/ffn1213/run.sh`).
+  **Step 2, next:** with one copy, a copied layer's feed-forward block can be SMALL (only launches cost), so the chunk
+  slope (`layers::prompt_bytes_per_token`, which charges the 13,824-wide rows per token) should charge them only up to
+  the block, and the chunk grows to what attention and the residual cost — the whole 1.8K prompt in one forward at the
+  20-layer placement. Decompose what the pool takes per forward (`begin_prompt_measure`) before sizing.
 - **#210 — A quantized matrix-matrix kernel (tinyBLAS-style)** (archive § "Why the quantized
   matmul plateaus at ~1.5x…"). Batching plateaus at ~1.5× because there is no quantized GEMM;
   dequantize-once measured 11.8× worse. A hand-written SIMD kernel per format and instruction
