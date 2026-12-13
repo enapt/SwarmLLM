@@ -1474,15 +1474,28 @@ pub async fn diagnostics(
         } else {
             ""
         };
+        // A model with parts here but no header loads none of them and renders
+        // its prompts without its own template (#589): said here, where a
+        // report reader looks, not only in the log's `warn!`.
+        let no_header = !held.is_empty()
+            && !ss
+                .model_dir(&m.id.0)
+                .join(crate::model::shard::HEADER_FILENAME)
+                .exists();
         let _ = writeln!(
             out,
-            "  {}{}: {}/{} shards local {:?}, {} layers",
+            "  {}{}: {}/{} shards local {:?}, {} layers{}",
             m.id.0,
             tag,
             held.len(),
             m.shard_count,
             held,
-            m.num_layers
+            m.num_layers,
+            if no_header {
+                " — no header here: its parts do not load (#589)"
+            } else {
+                ""
+            }
         );
     }
     more_rows(&mut out, listed);

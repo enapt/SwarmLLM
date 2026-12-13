@@ -378,8 +378,9 @@ info-hash); none of llama.cpp / vLLM / Petals fetches a header from a peer. A pr
 first and dropped — no part holds the header (the invariants paragraph says why); `ensure_gguf_header` now falls
 through to `source_path` when part 0 does not begin with one.
 
-**Open:** the diagnostics report does not list a model with no header (the `warn!` names it). A model with no
-HuggingFace upload (a local file) carries no digest, so its header is not served.
+**Report (on main 2026-12-13)**: the diagnostics report's models list marks a model with parts here and no header
+("no header here: its parts do not load"). **Open:** a model with no HuggingFace upload (a local file) carries no
+digest, so its header is not served.
 
 #### #217 — A node can keep parts the checked holders disagree with until it restarts
 `P0` · heal · **OPEN — WATCH: nothing to build until it recurs** — 2026-10-04 (the v0.3.224 swarm reading; re-read 2026-10-15) · history: archive § "Closed after 2026-10-02" → "P0-2"
