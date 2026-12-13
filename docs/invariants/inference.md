@@ -784,11 +784,20 @@ calibration line naming the distance its pool used): at 4 threads — the live n
 26.56-27.69 ms (min 2.3% faster), the 7B and the 3B level (98.99 / 98.50, 45.75 / 46.24); at 8 the pools kept 8
 and no prefetch, and all three read level (29.05-29.12 / 28.94-29.13; 49.03-49.65 / 48.56-49.20; the 7B's medians
 103.2 / 103.9 with one 110 outlier). The Q5_K decode residual at 4 threads is now 0.9% (the file's layout for
-Q5_K, `SWARMLLM_CPU_REPACK=no-q5k`, 26.38-26.51 against 26.62-26.70), from 3-4%. Tests: a one-row product on prefetching threads is the file's bits
-(`a_one_row_product_on_prefetching_threads_is_the_same_bits`, run through `~/swarmllm-ref/x86test-pf` — candle-core's
+Q5_K, `SWARMLLM_CPU_REPACK=no-q5k`, 26.38-26.51 against 26.62-26.70), from 3-4%. Tests: a one-row product of every kind on prefetching threads is the
+file's bits (`a_one_row_product_on_prefetching_threads_is_the_same_bits`, run through `~/swarmllm-ref/x86test-pf` — candle-core's
 own tests are not runnable from this workspace; red with a fault planted on the prefetch path); a pool's threads
 read the rule's distance (`a_decode_pool_on_half_the_cores_or_fewer_asks_for_its_weights_ahead`, red without the
-handler). ARM is unchanged: Apple's cores prefetch aggressively in hardware and no ARM machine is here to measure a
+handler). **Every repacked kind since, the same night:** Q6_K, Q2_K, Q3_K and Q8_0 take the same prefetch
+(`prefetch_block` in each AVX2 kernel), each measured against its own control in one binary (`q6kab.sh`,
+`moreab.sh`, a temporary switch since removed), ms a token, control → prefetch: at 4 threads level — Q6_K's share
+in the 1.5B 26.54-26.80 → 26.45-26.65 and the 7B 98.4-100.1 → 99.1-100.0, Qwen3-1.7B Q8_0 41.92-42.67 →
+42.30-42.38 — and Qwen2.5-3B Q2_K (Q2_K 144 weights, Q3_K 72, Q4_K 36) 31.01-31.21 → 30.40-30.60; at 2 threads
+Q6_K's share in the 7B 111.8-114.5 → 105.5-107.5, the 1.5B 29.4-29.8 → 28.0-28.9, the 3B 52.1-52.8 → 50.5-54.0,
+Q8_0 49.2-50.4 → 44.6-45.8, Q2_K 43.1-44.4 → 40.4-41.2. **The final build against `SWARMLLM_REPACK_PREFETCH=0`**
+(`finalab.sh`, 2 threads, min of three, the same replies byte for byte): Qwen2.5-1.5B Q5_K_M 35.0 → 28.2 ms (1.24×),
+Qwen2.5-Coder-7B Q4_K_M 123.7 → 104.1 (1.19×), Llama-3.2-3B Q4_K_M 57.7 → 51.2 (1.13×), Qwen3-1.7B Q8_0 48.9 →
+44.9 (1.09×), Qwen2.5-3B Q2_K 44.3 → 39.7 (1.11×). ARM is unchanged: Apple's cores prefetch aggressively in hardware and no ARM machine is here to measure a
 NEON counterpart (the Mac peer's served speed after a release is the way).
 **Q4_K's share was the UNROLLED group loop — closed 2026-12-10.** LLVM unrolls `block`'s loop over a block's eight
 known groups (ik's compiled kernel keeps a loop). Kept a loop (`black_box` on the count, `avx2::rolled_one_row`), the

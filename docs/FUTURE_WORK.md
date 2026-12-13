@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #599**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #600**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3867,6 +3867,23 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
+#### #599 — A processor offered every core decodes on all of them where half are 4.5-8% faster
+`P3` · inference / processor · **OPEN** — 2026-12-13 (seen in #559's prefetch A/B)
+
+`cpu_pools`' calibration moves decode off the widest offered width only for a median 15% faster
+(`CALIBRATION_MARGIN_PCT`, sized for the flat i5 of 2026-08-22, where 3% let noise pick a width), and its paired
+re-check asks the same 15% of a narrower pick (`record_confirming`). On the Ryzen 7 5800H (8 cores, `test-split
+--gpu-layers 0`, 200 decoded tokens, `~/swarmllm-gate/night1213/pfnode/out{,3}/`) all 48 runs at
+`RAYON_NUM_THREADS=8` kept 8, and the same models decode faster at 4 (min of four, the shipped build): Qwen2.5-1.5B
+Q5_K_M 26.6 against 29.0 ms a token, Qwen2.5-Coder-7B Q4_K_M 98.5 against 103.3, Llama-3.2-3B Q4_K_M 46.2 against
+48.6. Their calibration medians said so too (e.g. the 3B 8:49-50 against 4:45-47), short of 15%; the one re-check
+that ran (4:26 against 8:30, 13%) kept 8. Who pays: a node at Maximum, and the owner's decode of experts in RAM
+(#399), whose default is the widest. The re-check is far quieter than the search (its medians agreed within 0-4% in
+#399's six), so the lever is probably a smaller narrowing margin for the re-check, entered from a smaller search
+margin — the i5's flips came from the SEARCH's single samples. Next: replay the i5's and this laptop's calibration
+timings against candidate margins before changing either, then a node A/B at Maximum (`SWARMLLM_DECODE_CONFIRM` /
+`_PROVE` stay the off arms).
+
 #### #548 — A processor's tensor-parallel step dispatches its parallel work from outside the thread pool
 `P3` · perf-local · **OPEN (measured, not built)** — 2026-12-04 · found measuring #547 · evidence: `docs/DIAGNOSTICS.md`
 (`attn_bench`'s row), `docs/invariants/inference.md` § "The processor keeps its KV cache as f16"
@@ -7503,9 +7520,10 @@ decode pool of at most half the physical cores only (`cpu_pools::one_row_prefetc
 llama.cpp's `ggml_vec_dot_q4_0_q8_0` prefetches two blocks ahead; arXiv 2412.16001. At 2 threads the 1.5B decodes
 35.4 → 29.5 ms a token, Llama-3.2-3B Q4_K_M 56.6 → 51.6; at 4 the 1.5B 2.3% faster and the Q5_K residual 0.9%
 (from 3-4%), Q4_K_M 7B and 3B level; at every core a prefetch cost 4-9%, so a pool that wide keeps none (level).
-The invariants section has the sweep and both A/Bs. Left: the Q6_K, Q2_K, Q3_K and Q8_0 one-row kernels take no
-prefetch yet (a Q4_K_M file's output head and half its `ffn_down` are Q6_K); ARM unmeasured; and at 8 of 8 threads
-repacked Q5_K is still 1.07× plain in the microbench. **Residual 4
+Q6_K, Q2_K, Q3_K and Q8_0 took it too the same night: level at 4 threads (Q2_K 2% faster), 3-10% faster at 2;
+the final build at 2 threads 1.09-1.24× faster than with no prefetch on five models. The
+invariants section has the sweep and every A/B. Left: ARM unmeasured; at 8 of 8 threads repacked Q5_K is still
+1.07× plain in the microbench, and a node offered every core keeps them all (#599). **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
 `to_ref`, five switch + counter statics, the loader's `RepackKinds`, two print sites, five copies of the cfg dispatch
 ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. **DONE 2026-12-09 night:**

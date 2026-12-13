@@ -859,7 +859,7 @@ fn pool_for(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
 }
 
 /// How far ahead, in bytes, a decode pool on at most half the physical cores
-/// asks for its one-row Q4_K / Q5_K weights (`repack::set_one_row_prefetch`,
+/// asks for its one-row weights, every repacked kind (`repack::set_one_row_prefetch`,
 /// #559). Two Q5_K groups of four rows; a sweep of 704-5632 bytes put
 /// 1408-2816 best.
 ///
@@ -870,7 +870,9 @@ fn pool_for(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
 /// binary, alternating, min of four; `night1213/pfnode/`): at 4 threads
 /// Qwen2.5-1.5B Q5_K_M 27.4 → 26.7 ms a token, Qwen2.5-Coder-7B Q4_K_M 99.6 →
 /// 97.9, Llama-3.2-3B Q4_K_M level; at 2 the 1.5B 35.4 → 29.5 and the 3B 56.6 →
-/// 51.6; at all 8 cores the three 4-9% SLOWER.
+/// 51.6; at all 8 cores the three 4-9% SLOWER. Those were Q4_K and Q5_K; Q6_K,
+/// Q2_K, Q3_K and Q8_0 added the same way read level at 4 threads (Q2_K 2%
+/// faster) and 3-10% faster at 2 (`night1213/pfnode/{q6k,more}ab.sh`).
 /// Replies the same bits. Prior art: llama.cpp prefetches two blocks ahead in
 /// `ggml_vec_dot_q4_0_q8_0`; software prefetch lifts a Zen 2 matrix-vector
 /// product 1.02-1.58× (arXiv 2412.16001).

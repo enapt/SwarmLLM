@@ -208,13 +208,13 @@ thread_local! {
     static ONE_ROW_PREFETCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// This thread's one-row Q4_K / Q5_K products ask for their weights `bytes` ahead with a
-/// software prefetch from now on; 0, every thread's start, leaves the stream to the hardware
-/// prefetcher. Per THREAD, so a pool's `start_handler` decides it for every product the pool
-/// runs: on a Ryzen 7 5800H it pays at 2-4 decode threads and costs at all 8 cores (#559), so
-/// the node sets it on decode pools of at most half the physical cores. Read by the AVX2 kernel; elsewhere kept and
-/// read by nothing. Prior art: llama.cpp prefetches two blocks ahead in
-/// `ggml_vec_dot_q4_0_q8_0` (SSSE3); its k-quant kernels and ik_llama.cpp's have none.
+/// This thread's one-row products, every repacked kind, ask for their weights `bytes` ahead
+/// with a software prefetch from now on; 0, every thread's start, leaves the stream to the
+/// hardware prefetcher. Per THREAD, so a pool's `start_handler` decides it for every product
+/// the pool runs: on a Ryzen 7 5800H it pays at 2-4 decode threads and costs at all 8 cores
+/// (#559), so the node sets it on decode pools of at most half the physical cores. Read by the
+/// AVX2 kernels; elsewhere kept and read by nothing. Prior art: llama.cpp prefetches two blocks
+/// ahead in `ggml_vec_dot_q4_0_q8_0` (SSSE3); its k-quant kernels and ik_llama.cpp's have none.
 pub fn set_one_row_prefetch(bytes: usize) {
     ONE_ROW_PREFETCH.with(|c| c.set(bytes))
 }
@@ -1322,6 +1322,19 @@ mod avx2 {
         *ROLLED.get_or_init(|| std::env::var("SWARMLLM_REPACK_ROLLED").map_or(true, |v| v != "0"))
     }
 
+    /// Ask for the whole block `ahead` bytes past `b`, a line at a time
+    /// ([`super::set_one_row_prefetch`]). A prefetch never faults: past the weight's end it
+    /// asks for nothing useful.
+    #[inline(always)]
+    unsafe fn prefetch_block<B>(b: &B, ahead: usize) {
+        let p = (b as *const B as *const i8).wrapping_add(ahead);
+        let mut at = 0;
+        while at < std::mem::size_of::<B>() {
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(at));
+            at += 64;
+        }
+    }
+
     #[inline(always)]
     unsafe fn dot_as<const NY: usize, B: LowFour, const ROLLED: bool>(
         x: &[B],
@@ -1333,13 +1346,7 @@ mod avx2 {
         let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
         for (ibl, b) in x.iter().enumerate() {
             if ahead != 0 {
-                // A prefetch never faults: past the weight's end it asks for nothing useful.
-                let p = (b as *const B as *const i8).wrapping_add(ahead);
-                let mut at = 0;
-                while at < std::mem::size_of::<B>() {
-                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(at));
-                    at += 64;
-                }
+                prefetch_block(b, ahead);
             }
             block::<NY, B, ROLLED>(b, ibl, ys, sums, &mut acc);
         }
@@ -1453,7 +1460,11 @@ mod avx2 {
         let m1 = _mm256_set1_epi16(1);
         let shuff = _mm256_loadu_si256(Q6K_SCALES.as_ptr() as *const __m256i);
         let mut acc = [_mm256_setzero_ps(); NY];
+        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
         for (ibl, b) in x.iter().enumerate() {
+            if ahead != 0 {
+                prefetch_block(b, ahead);
+            }
             let dl = _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i));
             let d4 = _mm256_set_m128(dl, dl);
             let min = _mm256_mul_ps(d4, _mm256_set1_ps(-32.0));
@@ -1528,7 +1539,11 @@ mod avx2 {
         let mut acc = [_mm256_setzero_ps(); NY];
         let mut isum = [_mm256_setzero_si256(); NY];
         let mut scales = [0u8; 64];
+        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
         for (ibl, b) in x.iter().enumerate() {
+            if ahead != 0 {
+                prefetch_block(b, ahead);
+            }
             let dm = _mm256_cvtph_ps(_mm_loadu_si128(b.d.as_ptr() as *const __m128i));
             let d4 = _mm256_set_m128(_mm256_castps256_ps128(dm), _mm256_castps256_ps128(dm));
             let m4 = _mm256_mul_ps(_mm256_set_m128(_mm256_extractf128_ps(dm, 1), _mm256_extractf128_ps(dm, 1)), _mm256_set1_ps(-1.0));
@@ -1607,7 +1622,11 @@ mod avx2 {
         let mut acc = [_mm256_setzero_ps(); NY];
         let mut isum = [_mm256_setzero_si256(); NY];
         let mut scales = [0i8; 64];
+        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
         for (ibl, b) in x.iter().enumerate() {
+            if ahead != 0 {
+                prefetch_block(b, ahead);
+            }
             let dl = _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i));
             let d4 = _mm256_set_m128(dl, dl);
             // The 64 scales minus 32, `is` order: bytes 0-31 of `scales1`, 32-63 of `scales2`.
@@ -1689,7 +1708,11 @@ mod avx2 {
     pub(super) unsafe fn dot_q80<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY], out: &mut [[f32; 4]; NY]) {
         let m1 = _mm256_set1_epi16(1);
         let mut acc = [_mm_setzero_ps(); NY];
+        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
         for (ib, b) in x.iter().enumerate() {
+            if ahead != 0 {
+                prefetch_block(b, ahead);
+            }
             let dx = _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i));
             let q = b.qs.as_ptr() as *const __m256i;
             let w = [_mm256_loadu_si256(q), _mm256_loadu_si256(q.add(1)), _mm256_loadu_si256(q.add(2)), _mm256_loadu_si256(q.add(3))];
@@ -2867,8 +2890,8 @@ mod tests {
         }
     }
 
-    /// A one-row product on threads that prefetch ([`set_one_row_prefetch`], as a node's
-    /// narrower decode pools are built) gives the bits of threads that do not — the hint moves
+    /// A one-row product of every kind on threads that prefetch ([`set_one_row_prefetch`], as a
+    /// node's narrower decode pools are built) gives the bits of threads that do not — the hint moves
     /// no arithmetic — and asking past a weight's last block is harmless. The distance is the
     /// pool's own: its threads read it, the thread that built the pool does not.
     #[test]
@@ -2896,6 +2919,10 @@ mod tests {
         assert_eq!(one_row_prefetch(), 0, "a thread nobody set prefetches nothing");
         one_row::<KindQ4K>(&weight::<BlockQ4K>(24, 1024, 31), 24, 1024);
         one_row::<KindQ5K>(&weight::<BlockQ5K>(24, 1024, 31), 24, 1024);
+        one_row::<KindQ6K>(&weight::<BlockQ6K>(24, 1024, 31), 24, 1024);
+        one_row::<KindQ2K>(&weight::<BlockQ2K>(24, 1024, 31), 24, 1024);
+        one_row::<KindQ3K>(&weight::<BlockQ3K>(24, 1024, 31), 24, 1024);
+        one_row::<KindQ80>(&weight::<BlockQ8_0>(24, 1024, 31), 24, 1024);
     }
 
     /// `matmul_rows` (the experts' path) gives `matmul_t`'s bits, column-major.
