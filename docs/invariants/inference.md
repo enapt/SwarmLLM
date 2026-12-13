@@ -784,8 +784,8 @@ calibration line naming the distance its pool used): at 4 threads — the live n
 26.56-27.69 ms (min 2.3% faster), the 7B and the 3B level (98.99 / 98.50, 45.75 / 46.24); at 8 the pools kept 8
 and no prefetch, and all three read level (29.05-29.12 / 28.94-29.13; 49.03-49.65 / 48.56-49.20; the 7B's medians
 103.2 / 103.9 with one 110 outlier). The Q5_K decode residual at 4 threads is now 0.9% (the file's layout for
-Q5_K, `SWARMLLM_CPU_REPACK=no-q5k`, 26.38-26.51 against 26.62-26.70), from 3-4%. Tests: a product of every kind, one row or several, on prefetching threads
-is the file's bits (`a_product_on_prefetching_threads_is_the_same_bits`, run through `~/swarmllm-ref/x86test-pf` — candle-core's
+Q5_K, `SWARMLLM_CPU_REPACK=no-q5k`, 26.38-26.51 against 26.62-26.70), from 3-4%. Tests: a product of every kind, one row, several, or past one pass, on
+prefetching threads is the file's bits, and gives its threads their distance back (`a_product_on_prefetching_threads_is_the_same_bits`, run through `~/swarmllm-ref/x86test-pf` — candle-core's
 own tests are not runnable from this workspace; red with a fault planted on the prefetch path); a pool's threads
 read the rule's distance (`a_decode_pool_on_half_the_cores_or_fewer_asks_for_its_weights_ahead`, red without the
 handler). **Every repacked kind since, the same night:** Q6_K, Q2_K, Q3_K and Q8_0 take the same prefetch
@@ -802,7 +802,16 @@ Qwen2.5-Coder-7B Q4_K_M 123.7 → 104.1 (1.19×), Llama-3.2-3B Q4_K_M 57.7 → 5
 min of seven, ms a forward, without → with): at 2 threads Qwen2.5-Coder-7B Q4_K_M two rows 131.0-132.4 → 120.1-120.7,
 four 174.6-176.8 → 169.0-171.2, eight 308.2-313.4 → 308.2-310.4; Llama-3.2-3B two 61.6-61.9 → 56.0-56.8, four 83.4 →
 79.2-80.2, eight 132.5-134.2 → 132.2-132.6; at 4 threads the 7B level to 2% (eight 168.7-170.3 → 166.5-166.9), the 3B
-1.5-2.5% (eight 75.0-77.8 → 73.2-74.2). No width slower, so the distance applies at every width. ARM is unchanged: Apple's cores prefetch aggressively in hardware and no ARM machine is here to measure a
+1.5-2.5% (eight 75.0-77.8 → 73.2-74.2). No width slower, so the distance applies at every width. The same A/B read a
+64-token prompt 1-1.3% SLOWER with it (7B at 2 threads 26.64-26.88 → 26.38-26.42 tok/s, the 3B at 4 120.2-120.5 →
+118.7-119.2): a product of more rows than one pass of eight re-reads each weight group from cache, so it is not a
+stream, and such a product pauses the prefetch (`repack::PrefetchPaused`, in `product`). **The final build against
+no prefetch** (`pauseab.sh`, `SWARM_BENCH_PREFETCH=0` vs 1408, A B B A, min of two) is noisier and smaller: at 2
+threads the 7B's two rows 117.5 → 114.9, four 172.1 → 169.5, eight level, the 3B two rows 56.1 → 55.8, four and eight
+level; at 4 threads level, the 3B's two rows 46.6 both; the prompt level at 2 threads, the 7B's at 4 threads 50.1-50.7
+→ 49.5-49.6 (inside the run-to-run spread, which here reached 5% between sessions). The bench's own one-row decode
+barely moves at 2 threads (103.1 → 102.5) where the node's path moved 1.19× (`finalab.sh`): the node's path is the
+one users run, and its no-prefetch baseline was slower than the bench's (123.7 against 103.1); why is open. ARM is unchanged: Apple's cores prefetch aggressively in hardware and no ARM machine is here to measure a
 NEON counterpart (the Mac peer's served speed after a release is the way).
 **Q4_K's share was the UNROLLED group loop — closed 2026-12-10.** LLVM unrolls `block`'s loop over a block's eight
 known groups (ik's compiled kernel keeps a loop). Kept a loop (`black_box` on the count, `avx2::rolled_one_row`), the

@@ -7522,8 +7522,10 @@ llama.cpp's `ggml_vec_dot_q4_0_q8_0` prefetches two blocks ahead; arXiv 2412.160
 (from 3-4%), Q4_K_M 7B and 3B level; at every core a prefetch cost 4-9%, so a pool that wide keeps none (level).
 Q6_K, Q2_K, Q3_K and Q8_0 took it too the same night: level at 4 threads (Q2_K 2% faster), 3-10% faster at 2;
 the final build at 2 threads 1.09-1.24× faster than with no prefetch on five models. A 2-8 row check prefetches
-too (`prefill_bench` `SWARM_BENCH_PREFETCH`, min of seven): two rows 8-9% faster at 2 threads, four 2-5%, eight
-level; 1-2% at 4. The
+too (`prefill_bench` `SWARM_BENCH_PREFETCH`): two rows 0.5-9% faster at 2 threads over two A/Bs, no width slower; a
+product past one pass of eight rows (a prompt) pauses it (`repack::PrefetchPaused`). Open: `prefill_bench`'s
+one-row decode at 2 threads barely moves with the prefetch (103.1 → 102.5 ms) where the node's path moved 123.7 →
+104.1 — the node's baseline is the slower one, and why is not known. The
 invariants section has the sweep and every A/B. Left: ARM unmeasured; at 8 of 8 threads repacked Q5_K is still
 1.07× plain in the microbench, and a node offered every core keeps them all (#599). **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /

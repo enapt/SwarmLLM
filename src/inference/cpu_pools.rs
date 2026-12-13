@@ -874,8 +874,10 @@ fn pool_for(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
 /// Q2_K, Q3_K and Q8_0 added the same way read level at 4 threads (Q2_K 2%
 /// faster) and 3-10% faster at 2 (`night1213/pfnode/{q6k,more}ab.sh`). Those
 /// were one-row decodes; a check of 2-8 rows prefetching too (`prefill_bench`,
-/// min of seven) read level or better everywhere — at 2 threads two rows 8-9%
-/// faster, four 2-5%, eight level; at 4 threads 1-2% (`rowsab.sh`).
+/// min of seven) read level or better — at 2 threads two rows 0.5-9% faster
+/// over two A/Bs, four 2-5% in one and level in the other, eight level; at 4
+/// threads level to 2% (`rowsab.sh`, `pauseab.sh`). A product past one pass
+/// of eight rows (a prompt) does not prefetch (`repack::PrefetchPaused`).
 /// Replies the same bits. Prior art: llama.cpp prefetches two blocks ahead in
 /// `ggml_vec_dot_q4_0_q8_0`; software prefetch lifts a Zen 2 matrix-vector
 /// product 1.02-1.58× (arXiv 2412.16001).

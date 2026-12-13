@@ -224,6 +224,29 @@ pub fn weight_prefetch() -> usize {
     WEIGHT_PREFETCH.with(|c| c.get())
 }
 
+/// No prefetch on this thread while it lives; the thread's distance comes back when it drops.
+/// A product of more activation rows than one kernel pass takes reads each weight group again
+/// for every further pass, from cache, so the weight is not streamed once and a prefetch only
+/// queues beside the loads: a 64-token prompt read 1-1.3% slower on a prefetching pool where a
+/// check of 2-8 rows read 2-9% faster (#559, `rowsab.sh`). Prior art: BLIS and OpenBLAS GEMM
+/// prefetch the panel they will reuse, not the matrix-vector stream; llama.cpp's one prefetch is
+/// in a one-row dot. Held only inside one task's product, which starts no other work.
+struct PrefetchPaused(usize);
+
+impl PrefetchPaused {
+    fn pause() -> Self {
+        let was = weight_prefetch();
+        set_weight_prefetch(0);
+        Self(was)
+    }
+}
+
+impl Drop for PrefetchPaused {
+    fn drop(&mut self) {
+        set_weight_prefetch(self.0)
+    }
+}
+
 /// Four Q4_K rows' blocks of 256, interleaved (ik_llama.cpp `block_q4_k_r4`): `d[0..4]` the
 /// rows' scales, `d[4..8]` their mins' scales; `scales_l[4 * ib + r]` the low 4 bits of row
 /// `r`'s 6-bit scale (low nibble) and min (high nibble) for its 32-weight group `ib`, the top
@@ -2351,6 +2374,7 @@ impl<K: Kind> Repacked<K> {
     /// rows of `kb` blocks), outputs handed to `put(activation row, weight row - first, v)`,
     /// in blocks of `k_quants::row_block_for` activation rows (kept in L2).
     fn product(&self, ys: &[K::Act], sums: &[[f32; 8]], m: usize, first: usize, width: usize, mut put: impl FnMut(usize, usize, f32)) {
+        let _streamed_once = (m > ROWS_A_PASS).then(PrefetchPaused::pause);
         let kb = self.kb;
         let row_block = super::k_quants::row_block_for::<K::Plain>(kb).max(1);
         let mut base = 0;
@@ -2890,7 +2914,7 @@ mod tests {
         }
     }
 
-    /// A product of every kind, one row or several, on threads that prefetch
+    /// A product of every kind, one row, several, or more than a pass takes, on threads that prefetch
     /// ([`set_weight_prefetch`], as a node's narrower decode pools are built) gives the bits of
     /// threads that do not — the hint moves no arithmetic — and asking past a weight's last block
     /// is harmless. The distance is the pool's own: its threads read it, the thread that built the
@@ -2898,7 +2922,7 @@ mod tests {
     #[test]
     fn a_product_on_prefetching_threads_is_the_same_bits() {
         fn one_row<K: Kind>(q: &[K::Plain], n: usize, k: usize) {
-            for m in [1, 2, 5] {
+            for m in [1, 2, 5, 12] {
                 rows::<K>(q, m, n, k);
             }
         }
@@ -2915,6 +2939,8 @@ mod tests {
                 assert_eq!(pool.install(|| rayon::broadcast(|_| weight_prefetch())), vec![ahead; 2]);
                 let mut out = vec![0f32; m * n];
                 pool.install(|| r.matmul_t((m, k, n), &lhs, &mut out)).unwrap();
+                // A product past one pass pauses the prefetch and gives it back.
+                assert_eq!(pool.install(|| rayon::broadcast(|_| weight_prefetch())), vec![ahead; 2]);
                 out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };
             let without = run(0);
