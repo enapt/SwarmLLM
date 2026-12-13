@@ -31,18 +31,24 @@ SGLang providers, so it gives you:
    The daemon reads the same variable as its own key override, so one export
    serves both sides.
 
-2. **A context window larger than the shipped 8192-token default.** Measured
-   on a fresh OpenClaw workspace: the first turn's prompt is **14,633 tokens**,
-   and OpenClaw also reserves its `maxTokens` (8192 by default) for the reply,
-   so the node must accept about 23k. In SwarmLLM's `config.toml`:
+2. **A context window far larger than the shipped 8192-token default.**
+   Measured on a fresh OpenClaw 2026.12.10 workspace: the first turn's prompt
+   is **40,191 tokens** with the default `full` tool profile (39,732 with
+   `coding`, 35,581 with `minimal`), and OpenClaw also reserves its
+   `maxTokens` for the reply, so the node must accept about 48k. In
+   SwarmLLM's `config.toml`:
 
    ```toml
    [inference]
-   max_seq_len_override = 32768
+   max_seq_len_override = 65536
    ```
 
    This is a config-file setting (not a dashboard control, not an environment
-   variable). Restart the node afterwards.
+   variable). Restart the node afterwards. It raises the limit of the models
+   **this computer runs**: a model split across other computers is held to
+   theirs, and the node's refusal says so (*"the computers that could run
+   layers 0-47 of this model right now serve at most 8192"*). Pick a model
+   your computer runs whole, with room on its card for the longer cache.
 
 ## Install
 
@@ -64,7 +70,10 @@ Interactive:
 openclaw configure        # pick SwarmLLM, accept the default URL, paste or confirm the key, choose a model
 ```
 
-Non-interactive:
+Non-interactive (it writes a provider block for the one model, with
+OpenClaw's 128k default window rather than the node's — delete
+`models.providers.swarmllm` from `~/.openclaw/openclaw.json` afterwards and
+the plugin discovers every model with its real window, as below):
 
 ```bash
 openclaw onboard --non-interactive --accept-risk --skip-health \
@@ -123,10 +132,12 @@ openclaw agent exec "Say hello" --model swarmllm/meta-llama-3.1-8b-instruct-q4-k
 
 ## What to expect on a small graphics card
 
-Verified end to end against a live node with OpenClaw 2026.8.2: install,
-onboarding, discovery of every model the node serves, and a turn that reaches
-the node and streams. The honest numbers from an RTX 3070 (8 GB) running a
-3B model: OpenClaw's 14,633-token first turn is read in about 15 s, but the
+Checked against a live node with OpenClaw 2026.12.10: install, onboarding,
+discovery of all 31 models the node served with each one's real window (8k,
+66k), and a turn through the gateway that reaches the node — refused there,
+on a node left at the 8192-token default. With OpenClaw 2026.8.2 a turn
+streamed end to end, and the honest numbers from it, on an RTX 3070 (8 GB)
+running a 3B model: that version's 14,633-token first turn was read in about 15 s, but the
 KV cache for that many tokens is 5 GB beside the weights and fills the card,
 and a reply to a 30-tool agent prompt then came back at about one token per
 second (it streams as it is written since v0.3.154; before that it

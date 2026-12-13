@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #597**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #599**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -9857,6 +9857,34 @@ off). The 6-hourly "a part wants a place here" toast already says the owner's do
 decide whether a node holding many whole models should give one up for a wanted part.
 
 ### API surface
+
+#### #597 — A streamed request refused before its first token answers HTTP 200 and an error event, so agent clients retry it
+`P1` · api · **OPEN** — 2026-12-13 · found checking the OpenClaw plugin against OpenClaw 2026.12.10
+
+On the live node (v0.3.343), Gemma 2 2B with a 12,009-token prompt against its 8,192 limit: unstreamed, **HTTP 400**
+`invalid_request_error` in 2.5 s; streamed, **HTTP 200** `text/event-stream` in 0.19 s, a role chunk, then a
+`data: {"error": …}` carrying the same message. A client reads the status: OpenClaw's gateway took the 200-then-error as
+a server fault and asked again 8 times, 18 s apart, each with its 40,191-token prompt, before telling its user "The
+AI service is having trouble" — the same refusal its one-off `agent exec` mode surfaced at once as a 400. Every
+refusal decided before the first token (length, a model no route serves, a key, a sampling knob) reaches a streaming
+client the same way. **Fix**: settle what can be refused before the response head goes out — the length check needs
+the rendered prompt's token count, which the stream path computes after opening — and answer those with
+`classify_error`'s status; keep the open-at-once stream (its queued/planning status, #251 (3)) for everything after.
+Prior art: OpenAI answers `context_length_exceeded` with HTTP 400 before any stream; vLLM's OpenAI server runs
+`_validate_input` (prompt + `max_tokens` against `max_model_len`) before it builds the `StreamingResponse`, so a
+too-long streamed request is a 400 there too. A test: a streamed over-long prompt answers 400 on both surfaces.
+
+#### #598 — `/v1/models` gave a model 65,536 tokens while the route planner found only computers serving 8,192
+`P2` · api/scheduling · **OPEN** — 2026-12-13 · found with #597
+
+The live node listed `qwen3-30b-a3b-instruct-2507-q4-k-m` at `context_length` 65,536 (the other 30 models at 8,192)
+and refused a 40,191-token turn for it: *"the computers that could run layers 0-47 of this model right now serve at
+most 8192"*. `max_model_len_for` already caps a model by what its reachable holders serve
+(`context_reachable_holders_serve`, #590), so its holder set and the planner's "could run right now" set differ —
+the one-invariant-N-paths shape (`architecture.md`). A client sizes its prompts from `/v1/models` (OpenClaw's
+discovery reads `context_length`), so it was told a turn would fit that the node then refused. **Next**: log both
+sets for this model on the live node and make the listing ask the planner's own question (`scheduler::served_context`
+over the holders the planner would consider now), pinned by a test where one holder serves more but cannot run now.
 
 #### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
 `P3` · inference/api · **PARTIAL** — 2026-12-04 (half (a) closed the same day) · found fixing #544

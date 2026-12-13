@@ -33,8 +33,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "clawhub": "latest",
-    "openclaw": "2026.8.2",
+    "clawhub": "^0.28.0",
+    "openclaw": "2026.12.10",
     "typescript": "^5.9.0",
     "vitest": "^3.2.0"
   },
@@ -47,7 +47,7 @@
       "pluginApi": ">=2026.8.2"
     },
     "build": {
-      "openclawVersion": "2026.8.2"
+      "openclawVersion": "2026.12.10"
     },
     "install": {
       "clawhubSpec": "clawhub:openclaw-plugin-swarmllm",

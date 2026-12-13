@@ -74,10 +74,17 @@ describe("swarmllm provider registration", () => {
 
   it("returns no catalog without a key, and the configured base URL with one", async () => {
     const provider = registerProvider();
+    // This case checks the provider block the catalog builds, not discovery
+    // (the next suite runs that against a fake node). Since OpenClaw
+    // 2026.12 the catalog really fetches `<baseUrl>/models` unless the env it
+    // is handed says it runs under test, so a request already aborted keeps
+    // it off the network: the LAN address below took 5.7 s to give up on, and
+    // the default one is whatever node this machine runs.
     const run = (apiKey: string | undefined, config: Record<string, unknown>) =>
       provider.catalog!.run({
         config,
         env: {},
+        signal: AbortSignal.abort(),
         resolveProviderApiKey: () => ({ apiKey, discoveryApiKey: apiKey }),
         resolveProviderAuth: () => ({ apiKey, mode: "api_key", source: "env" }),
       } as never);
