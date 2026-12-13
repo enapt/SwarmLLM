@@ -205,23 +205,23 @@ pub fn cpu_repack() -> bool {
 }
 
 thread_local! {
-    static ONE_ROW_PREFETCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WEIGHT_PREFETCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// This thread's one-row products, every repacked kind, ask for their weights `bytes` ahead
-/// with a software prefetch from now on; 0, every thread's start, leaves the stream to the
+/// This thread's products, every repacked kind at every width, ask for their weights `bytes`
+/// ahead with a software prefetch from now on; 0, every thread's start, leaves the stream to the
 /// hardware prefetcher. Per THREAD, so a pool's `start_handler` decides it for every product
 /// the pool runs: on a Ryzen 7 5800H it pays at 2-4 decode threads and costs at all 8 cores
 /// (#559), so the node sets it on decode pools of at most half the physical cores. Read by the
 /// AVX2 kernels; elsewhere kept and read by nothing. Prior art: llama.cpp prefetches two blocks
 /// ahead in `ggml_vec_dot_q4_0_q8_0` (SSSE3); its k-quant kernels and ik_llama.cpp's have none.
-pub fn set_one_row_prefetch(bytes: usize) {
-    ONE_ROW_PREFETCH.with(|c| c.set(bytes))
+pub fn set_weight_prefetch(bytes: usize) {
+    WEIGHT_PREFETCH.with(|c| c.set(bytes))
 }
 
-/// This thread's [`set_one_row_prefetch`].
-pub fn one_row_prefetch() -> usize {
-    ONE_ROW_PREFETCH.with(|c| c.get())
+/// This thread's [`set_weight_prefetch`].
+pub fn weight_prefetch() -> usize {
+    WEIGHT_PREFETCH.with(|c| c.get())
 }
 
 /// Four Q4_K rows' blocks of 256, interleaved (ik_llama.cpp `block_q4_k_r4`): `d[0..4]` the
@@ -1323,7 +1323,7 @@ mod avx2 {
     }
 
     /// Ask for the whole block `ahead` bytes past `b`, a line at a time
-    /// ([`super::set_one_row_prefetch`]). A prefetch never faults: past the weight's end it
+    /// ([`super::set_weight_prefetch`]). A prefetch never faults: past the weight's end it
     /// asks for nothing useful.
     #[inline(always)]
     unsafe fn prefetch_block<B>(b: &B, ahead: usize) {
@@ -1343,7 +1343,7 @@ mod avx2 {
         out: &mut [[f32; 4]; NY],
     ) {
         let mut acc = [_mm256_setzero_ps(); NY];
-        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
+        let ahead = super::weight_prefetch();
         for (ibl, b) in x.iter().enumerate() {
             if ahead != 0 {
                 prefetch_block(b, ahead);
@@ -1460,7 +1460,7 @@ mod avx2 {
         let m1 = _mm256_set1_epi16(1);
         let shuff = _mm256_loadu_si256(Q6K_SCALES.as_ptr() as *const __m256i);
         let mut acc = [_mm256_setzero_ps(); NY];
-        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
+        let ahead = super::weight_prefetch();
         for (ibl, b) in x.iter().enumerate() {
             if ahead != 0 {
                 prefetch_block(b, ahead);
@@ -1539,7 +1539,7 @@ mod avx2 {
         let mut acc = [_mm256_setzero_ps(); NY];
         let mut isum = [_mm256_setzero_si256(); NY];
         let mut scales = [0u8; 64];
-        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
+        let ahead = super::weight_prefetch();
         for (ibl, b) in x.iter().enumerate() {
             if ahead != 0 {
                 prefetch_block(b, ahead);
@@ -1622,7 +1622,7 @@ mod avx2 {
         let mut acc = [_mm256_setzero_ps(); NY];
         let mut isum = [_mm256_setzero_si256(); NY];
         let mut scales = [0i8; 64];
-        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
+        let ahead = super::weight_prefetch();
         for (ibl, b) in x.iter().enumerate() {
             if ahead != 0 {
                 prefetch_block(b, ahead);
@@ -1708,7 +1708,7 @@ mod avx2 {
     pub(super) unsafe fn dot_q80<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY], out: &mut [[f32; 4]; NY]) {
         let m1 = _mm256_set1_epi16(1);
         let mut acc = [_mm_setzero_ps(); NY];
-        let ahead = if NY == 1 { super::one_row_prefetch() } else { 0 };
+        let ahead = super::weight_prefetch();
         for (ib, b) in x.iter().enumerate() {
             if ahead != 0 {
                 prefetch_block(b, ahead);
@@ -2890,33 +2890,39 @@ mod tests {
         }
     }
 
-    /// A one-row product of every kind on threads that prefetch ([`set_one_row_prefetch`], as a
-    /// node's narrower decode pools are built) gives the bits of threads that do not — the hint moves
-    /// no arithmetic — and asking past a weight's last block is harmless. The distance is the
-    /// pool's own: its threads read it, the thread that built the pool does not.
+    /// A product of every kind, one row or several, on threads that prefetch
+    /// ([`set_weight_prefetch`], as a node's narrower decode pools are built) gives the bits of
+    /// threads that do not — the hint moves no arithmetic — and asking past a weight's last block
+    /// is harmless. The distance is the pool's own: its threads read it, the thread that built the
+    /// pool does not.
     #[test]
-    fn a_one_row_product_on_prefetching_threads_is_the_same_bits() {
+    fn a_product_on_prefetching_threads_is_the_same_bits() {
         fn one_row<K: Kind>(q: &[K::Plain], n: usize, k: usize) {
+            for m in [1, 2, 5] {
+                rows::<K>(q, m, n, k);
+            }
+        }
+        fn rows<K: Kind>(q: &[K::Plain], m: usize, n: usize, k: usize) {
             let r = Repacked::<K>::new(n, k / K::Plain::BLCK_SIZE, q);
             let mut rnd = xorshift(21);
-            let lhs: Vec<f32> = (0..k).map(|_| rnd()).collect();
+            let lhs: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
             let run = |ahead: usize| {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(2)
-                    .start_handler(move |_| set_one_row_prefetch(ahead))
+                    .start_handler(move |_| set_weight_prefetch(ahead))
                     .build()
                     .unwrap();
-                assert_eq!(pool.install(|| rayon::broadcast(|_| one_row_prefetch())), vec![ahead; 2]);
-                let mut out = vec![0f32; n];
-                pool.install(|| r.matmul_t((1, k, n), &lhs, &mut out)).unwrap();
+                assert_eq!(pool.install(|| rayon::broadcast(|_| weight_prefetch())), vec![ahead; 2]);
+                let mut out = vec![0f32; m * n];
+                pool.install(|| r.matmul_t((m, k, n), &lhs, &mut out)).unwrap();
                 out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };
             let without = run(0);
             for ahead in [64, 1408, 1 << 20] {
-                assert_eq!(run(ahead), without, "{:?} {ahead} bytes ahead", K::DTYPE);
+                assert_eq!(run(ahead), without, "{:?} {m} rows {ahead} bytes ahead", K::DTYPE);
             }
         }
-        assert_eq!(one_row_prefetch(), 0, "a thread nobody set prefetches nothing");
+        assert_eq!(weight_prefetch(), 0, "a thread nobody set prefetches nothing");
         one_row::<KindQ4K>(&weight::<BlockQ4K>(24, 1024, 31), 24, 1024);
         one_row::<KindQ5K>(&weight::<BlockQ5K>(24, 1024, 31), 24, 1024);
         one_row::<KindQ6K>(&weight::<BlockQ6K>(24, 1024, 31), 24, 1024);

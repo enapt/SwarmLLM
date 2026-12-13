@@ -71,7 +71,7 @@ A local reply whose request offered tools holds `turn_hold_for` from the worker'
 
 ## A processor weight may be repacked (#559)
 
-Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One kernel at every width. Opt-in: `split::repack_processor_weights_here` (A/B `SWARMLLM_CPU_REPACK=0`); one-row prefetch: `cpu_pools::one_row_prefetch_for` (A/B `SWARMLLM_REPACK_PREFETCH=0`).
+Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One kernel at every width. Opt-in: `split::repack_processor_weights_here` (A/B `SWARMLLM_CPU_REPACK=0`); weight prefetch: `cpu_pools::weight_prefetch_for` (A/B `SWARMLLM_REPACK_PREFETCH=0`).
 
 → `docs/invariants/inference.md` § "A processor weight repacked"
 

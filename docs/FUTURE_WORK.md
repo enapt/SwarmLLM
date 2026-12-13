@@ -7515,13 +7515,15 @@ repacked/plain at 4 threads `q` 1.040-1.044, `o` 1.048-1.064, gate|up 1.027-1.04
 were the slowest, 1.10-1.17×). A gap that appears with threads and not at 2 points at memory-level parallelism
 rather than a core's arithmetic: the plain kernel reads four rows' streams per thread, the repacked one stream.
 **Prefetch BUILT the same night:** a one-row Q4_K / Q5_K product asks for its weights 1408 bytes ahead, on a
-decode pool of at most half the physical cores only (`cpu_pools::one_row_prefetch_for`, a per-thread distance
-`repack::set_one_row_prefetch` each pool sets on its threads; A/B `SWARMLLM_REPACK_PREFETCH=0`). Prior art:
+decode pool of at most half the physical cores only (`cpu_pools::weight_prefetch_for`, a per-thread distance
+`repack::set_weight_prefetch` each pool sets on its threads; A/B `SWARMLLM_REPACK_PREFETCH=0`). Prior art:
 llama.cpp's `ggml_vec_dot_q4_0_q8_0` prefetches two blocks ahead; arXiv 2412.16001. At 2 threads the 1.5B decodes
 35.4 → 29.5 ms a token, Llama-3.2-3B Q4_K_M 56.6 → 51.6; at 4 the 1.5B 2.3% faster and the Q5_K residual 0.9%
 (from 3-4%), Q4_K_M 7B and 3B level; at every core a prefetch cost 4-9%, so a pool that wide keeps none (level).
 Q6_K, Q2_K, Q3_K and Q8_0 took it too the same night: level at 4 threads (Q2_K 2% faster), 3-10% faster at 2;
-the final build at 2 threads 1.09-1.24× faster than with no prefetch on five models. The
+the final build at 2 threads 1.09-1.24× faster than with no prefetch on five models. A 2-8 row check prefetches
+too (`prefill_bench` `SWARM_BENCH_PREFETCH`, min of seven): two rows 8-9% faster at 2 threads, four 2-5%, eight
+level; 1-2% at 4. The
 invariants section has the sweep and every A/B. Left: ARM unmeasured; at 8 of 8 threads repacked Q5_K is still
 1.07× plain in the microbench, and a node offered every core keeps them all (#599). **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /

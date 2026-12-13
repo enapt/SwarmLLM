@@ -155,8 +155,17 @@ fn main() -> anyhow::Result<()> {
     if std::env::var("SWARM_BENCH_CALLER").as_deref() == Ok("outside") {
         return run_bench();
     }
+    // A node's decode pools on at most half the physical cores ask for their
+    // weights ahead (`cpu_pools::weight_prefetch_for`, #559); this pool asks
+    // `SWARM_BENCH_PREFETCH=<bytes>` ahead (unset or 0: none), so a bench can
+    // stand for such a pool.
+    let ahead: usize = std::env::var("SWARM_BENCH_PREFETCH")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
     rayon::ThreadPoolBuilder::new()
         .num_threads(rayon::current_num_threads())
+        .start_handler(move |_| candle_core::quantized::repack::set_weight_prefetch(ahead))
         .build()?
         .install(run_bench)
 }

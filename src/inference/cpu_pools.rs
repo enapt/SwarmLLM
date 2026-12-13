@@ -506,10 +506,10 @@ impl Calibration {
             ),
             _ => String::new(),
         };
-        let prefetch_bytes = one_row_prefetch_for(
+        let prefetch_bytes = weight_prefetch_for(
             self.candidates[final_idx],
             num_cpus::get_physical(),
-            env_one_row_prefetch(),
+            env_weight_prefetch(),
         );
         tracing::info!(
             decode_threads = self.candidates[final_idx],
@@ -839,11 +839,11 @@ fn pool_for(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
     guard
         .entry(threads)
         .or_insert_with(|| {
-            let ahead = one_row_prefetch_for(threads, num_cpus::get_physical(), env_one_row_prefetch());
+            let ahead = weight_prefetch_for(threads, num_cpus::get_physical(), env_weight_prefetch());
             match rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(move |i| format!("swarm-decode{threads}-{i}"))
-                .start_handler(move |_| candle_core::quantized::repack::set_one_row_prefetch(ahead))
+                .start_handler(move |_| candle_core::quantized::repack::set_weight_prefetch(ahead))
                 .build()
             {
                 Ok(p) => Some(Arc::new(p)),
@@ -859,8 +859,8 @@ fn pool_for(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
 }
 
 /// How far ahead, in bytes, a decode pool on at most half the physical cores
-/// asks for its one-row weights, every repacked kind (`repack::set_one_row_prefetch`,
-/// #559). Two Q5_K groups of four rows; a sweep of 704-5632 bytes put
+/// asks for its weights, every repacked kind at every width
+/// (`repack::set_weight_prefetch`, #559). Two Q5_K groups of four rows; a sweep of 704-5632 bytes put
 /// 1408-2816 best.
 ///
 /// A prefetch puts more of a core's reads in flight: worth it while the cores
@@ -872,28 +872,31 @@ fn pool_for(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
 /// 97.9, Llama-3.2-3B Q4_K_M level; at 2 the 1.5B 35.4 → 29.5 and the 3B 56.6 →
 /// 51.6; at all 8 cores the three 4-9% SLOWER. Those were Q4_K and Q5_K; Q6_K,
 /// Q2_K, Q3_K and Q8_0 added the same way read level at 4 threads (Q2_K 2%
-/// faster) and 3-10% faster at 2 (`night1213/pfnode/{q6k,more}ab.sh`).
+/// faster) and 3-10% faster at 2 (`night1213/pfnode/{q6k,more}ab.sh`). Those
+/// were one-row decodes; a check of 2-8 rows prefetching too (`prefill_bench`,
+/// min of seven) read level or better everywhere — at 2 threads two rows 8-9%
+/// faster, four 2-5%, eight level; at 4 threads 1-2% (`rowsab.sh`).
 /// Replies the same bits. Prior art: llama.cpp prefetches two blocks ahead in
 /// `ggml_vec_dot_q4_0_q8_0`; software prefetch lifts a Zen 2 matrix-vector
 /// product 1.02-1.58× (arXiv 2412.16001).
-const ONE_ROW_PREFETCH_BYTES: usize = 1408;
+const WEIGHT_PREFETCH_BYTES: usize = 1408;
 
-/// `SWARMLLM_REPACK_PREFETCH=<bytes>` sets [`ONE_ROW_PREFETCH_BYTES`]; `0` is
+/// `SWARMLLM_REPACK_PREFETCH=<bytes>` sets [`WEIGHT_PREFETCH_BYTES`]; `0` is
 /// the off arm — no decode pool prefetches, the behaviour before — for A/B
 /// inside one binary.
-fn env_one_row_prefetch() -> usize {
+fn env_weight_prefetch() -> usize {
     static AHEAD: OnceLock<usize> = OnceLock::new();
     *AHEAD.get_or_init(|| {
         std::env::var("SWARMLLM_REPACK_PREFETCH")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(ONE_ROW_PREFETCH_BYTES)
+            .unwrap_or(WEIGHT_PREFETCH_BYTES)
     })
 }
 
 /// The prefetch distance a decode pool of `threads` sets on its threads:
 /// `ahead` on at most half the `physical` cores, none wider.
-fn one_row_prefetch_for(threads: usize, physical: usize, ahead: usize) -> usize {
+fn weight_prefetch_for(threads: usize, physical: usize, ahead: usize) -> usize {
     if threads * 2 <= physical {
         ahead
     } else {
@@ -1884,20 +1887,18 @@ mod tests {
     /// asserted on what each pool's own threads read, not on a speed.
     #[test]
     fn a_decode_pool_on_half_the_cores_or_fewer_asks_for_its_weights_ahead() {
-        assert_eq!(one_row_prefetch_for(4, 8, 1408), 1408);
-        assert_eq!(one_row_prefetch_for(5, 8, 1408), 0);
-        assert_eq!(one_row_prefetch_for(8, 8, 1408), 0, "every core streaming");
-        assert_eq!(one_row_prefetch_for(1, 1, 1408), 0, "one core has no half");
-        assert_eq!(one_row_prefetch_for(2, 8, 0), 0, "the off arm");
+        assert_eq!(weight_prefetch_for(4, 8, 1408), 1408);
+        assert_eq!(weight_prefetch_for(5, 8, 1408), 0);
+        assert_eq!(weight_prefetch_for(8, 8, 1408), 0, "every core streaming");
+        assert_eq!(weight_prefetch_for(1, 1, 1408), 0, "one core has no half");
+        assert_eq!(weight_prefetch_for(2, 8, 0), 0, "the off arm");
         let read = |pool: Arc<rayon::ThreadPool>| {
-            pool.install(|| {
-                rayon::broadcast(|_| candle_core::quantized::repack::one_row_prefetch())
-            })
+            pool.install(|| rayon::broadcast(|_| candle_core::quantized::repack::weight_prefetch()))
         };
         let physical = num_cpus::get_physical();
         let widest = swarm_check_threads();
         let at = read(pool_for(widest).expect("the default width got no pool"));
-        let want = one_row_prefetch_for(widest, physical, env_one_row_prefetch());
+        let want = weight_prefetch_for(widest, physical, env_weight_prefetch());
         assert!(
             at.iter().all(|&b| b == want),
             "{at:?} at {widest} of {physical} cores"
@@ -1905,12 +1906,12 @@ mod tests {
         if physical >= 2 {
             let half = read(pool_for(physical / 2).expect("half the cores got no pool"));
             assert!(
-                half.iter().all(|&b| b == env_one_row_prefetch()),
+                half.iter().all(|&b| b == env_weight_prefetch()),
                 "{half:?} — the pool's threads never set the distance"
             );
         }
         assert_eq!(
-            candle_core::quantized::repack::one_row_prefetch(),
+            candle_core::quantized::repack::weight_prefetch(),
             0,
             "the test's own thread"
         );
