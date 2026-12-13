@@ -3896,7 +3896,7 @@ impl SplitModel {
         // `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_MOE_PROMPT_CARD=0`.
         // What each prompt token costs those layers on the card sizes their
         // chunks (#138 (1e), `SplitModel::prompt_reader`); 0 when none copies.
-        let (mut prompt_bytes_per_token, mut prompt_stack_bytes) = (0, 0);
+        let (mut prompt_activations, mut prompt_stack_bytes) = (Default::default(), 0);
         if let Some(card) = placement.card_beside_the_processor(layers.len()) {
             let given = crate::inference::layers::let_processor_layers_read_prompts_on(
                 &mut layers,
@@ -3904,13 +3904,15 @@ impl SplitModel {
                 std::env::var("SWARMLLM_PROMPT_CARD_PROJECTIONS").as_deref() != Ok("0"),
                 std::env::var("SWARMLLM_MOE_PROMPT_CARD").as_deref() != Ok("0"),
             );
-            prompt_bytes_per_token = crate::inference::layers::prompt_bytes_per_token(&mut layers);
+            prompt_activations = crate::inference::layers::prompt_bytes_per_token(&mut layers);
             prompt_stack_bytes = crate::inference::layers::prompt_stack_bytes(&layers);
             tracing::info!(
                 projection_layers = given.projection_layers,
                 expert_layers = given.expert_layers,
                 min_tokens = crate::inference::layers::PROMPT_ON_CARD_MIN_TOKENS,
-                activation_kb_per_token = prompt_bytes_per_token >> 10,
+                activation_kb_per_token = prompt_activations.within_a_block() >> 10,
+                past_block_kb_per_token = prompt_activations.per_token >> 10,
+                ffn_block_tokens = prompt_activations.block_tokens,
                 expert_stacks_mb = prompt_stack_bytes >> 20,
                 "DIAG: processor-held layers read a prompt on the card"
             );
@@ -3984,7 +3986,7 @@ impl SplitModel {
             batch_stats_reported_at: None,
             decode_graph: Default::default(),
             prompt_room: super::model::PromptRoom {
-                bytes_per_token: prompt_bytes_per_token,
+                activations: prompt_activations,
                 stack_bytes: prompt_stack_bytes,
                 last: None,
             },

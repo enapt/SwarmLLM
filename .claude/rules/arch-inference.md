@@ -35,7 +35,7 @@ paths:
 
 # Inference kernels, caches and the tokenizer
 
-Each heading is the rule, the text what to do; the evidence is in `docs/invariants/inference.md` — read the section named before changing code a rule names.
+Heading = rule, text = what to do; read the named section of `docs/invariants/inference.md` before changing code a rule names.
 
 ## A context that will not fit is shrunk, not refused
 
@@ -97,7 +97,7 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 `inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps a graph per topology, for every shape (`cuda::GroupGraphs`; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`, `SWARMLLM_GRAPH_EXECS=per-shape`). A memory refusal sheds (`after_running_out`; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`).
 
-→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", "A graph pays only when it is updated", "A layer group keeps a graph per topology", "A rest is weighed on the card's timeline", "Qwen 3.5's decode steps are captured too", "A mixture-of-experts layer stacked on the card is captured too"
+→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", "A graph pays only when it is updated" and the next, "A layer group keeps a graph per topology", "Qwen 3.5's decode steps are captured too", "A mixture-of-experts layer stacked on the card is captured too"
 
 ## A head width reaches the card only after the flash kernel is checked at it
 
@@ -265,11 +265,11 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 **`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE (#366 (5)): **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0` and the evidence's).
 
-→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized", § "Placed by use: expert banks", § "The card's expert kernels read rows directly", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
+→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized" and its subsections, § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (2026-10-13, #138 (1)/(1b)/(1c))
 
-A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE for the call, its token blocks too (`Mlp::copied_for_blocks`, #209); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_FFN_BLOCK_COPIES=each`.
+A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE for the call, its token blocks too (`Mlp::copied_for_blocks`), cut at **`Mlp::copied_block_tokens`** (forward AND slope, #209); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_FFN_BLOCK_COPIES=each`, `…_COPIED_FFN_BLOCK=budget`.
 
 → `docs/invariants/inference.md` § "A split's processor-held experts read a prompt on the card" and its two siblings (projections, layers)
 

@@ -238,10 +238,11 @@ pub struct SplitModel {
 /// and the last prompt forward the card's memory pool measured.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PromptRoom {
-    /// `layers::prompt_bytes_per_token`: the largest copying layer's
-    /// activations a token. 0 where no processor-held layer copies its
-    /// weights — nothing is then measured or sized.
-    pub(crate) bytes_per_token: u64,
+    /// `layers::prompt_bytes_per_token`: the largest copying layers'
+    /// activations — every token's, and a copied feed-forward's wide rows up
+    /// to its block (#209 step 2). Nothing where no processor-held layer
+    /// copies its weights — nothing is then measured or sized.
+    pub(crate) activations: crate::inference::layers::PromptActivationBytes,
     /// `layers::prompt_stack_bytes`: what the forward's expert stacks hold —
     /// what a first forward is predicted to take before its tokens.
     pub(crate) stack_bytes: u64,
@@ -279,8 +280,8 @@ pub(super) struct PromptMeasure {
 /// What each further prompt token costs a forward on the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PromptTokenBytes {
-    /// The largest copying layer's activations.
-    pub(crate) activations: u64,
+    /// The largest copying layers' activations.
+    pub(crate) activations: crate::inference::layers::PromptActivationBytes,
     /// What the card-held layers' caches keep of it.
     pub(crate) kept: u64,
     /// What one card-run processor layer pulls up of its cache per position
@@ -292,8 +293,9 @@ pub(crate) struct PromptTokenBytes {
 impl MeasuredPrompt {
     /// The card memory a prompt forward of `tokens` starting at `index_pos`
     /// will take beyond what is in use as it begins, predicted from this one:
-    /// its measured take, plus or minus `per`'s activations for each token and
-    /// its history for each position of history it differs by, the
+    /// its measured take, plus or minus `per`'s activations for the tokens it
+    /// differs by (a copied feed-forward's wide rows only up to its block,
+    /// #209 step 2) and its history for each position of history, the
     /// difference in causal masks — f32 `[tokens, index_pos + tokens]`,
     /// counted twice for the copy a card-run processor layer takes of it
     /// (`SplitModel::causal_mask`), the one term that grows faster than the
@@ -305,8 +307,8 @@ impl MeasuredPrompt {
         index_pos: usize,
     ) -> u64 {
         let mask = |t: usize, at: usize| 8 * t as i128 * (at + t) as i128;
-        let took = i128::from(self.took_bytes)
-            + (tokens as i128 - self.tokens as i128) * i128::from(per.activations)
+        let took = i128::from(self.took_bytes) + i128::from(per.activations.of(tokens))
+            - i128::from(per.activations.of(self.tokens))
             + tokens as i128 * i128::from(per.kept)
             + ((index_pos + tokens) as i128 - (self.index_pos + self.tokens) as i128)
                 * i128::from(per.history)
@@ -339,7 +341,9 @@ fn note_prompt_chunk_sized(
             room_mb = room >> 20,
             budget_mb = budget >> 20,
             last_forward_took_mb = last_took >> 20,
-            activation_kb_per_token = per.activations >> 10,
+            activation_kb_per_token = per.activations.within_a_block() >> 10,
+            past_block_kb_per_token = per.activations.per_token >> 10,
+            ffn_block_tokens = per.activations.block_tokens,
             kept_kb_per_token = per.kept >> 10,
             history_kb_per_position = per.history >> 10,
             "DIAG: a split's prompt chunk sized from the card's room"
@@ -636,7 +640,7 @@ impl SplitModel {
 
     /// The card bytes a prompt forward's every further token costs this
     /// segment: the largest copying layer's activations
-    /// (`PromptRoom::bytes_per_token`) and what the card-held layers' caches
+    /// (`PromptRoom::activations`) and what the card-held layers' caches
     /// keep of it.
     fn prompt_bytes_per_token_on_card(&self) -> PromptTokenBytes {
         // `kv_growth` is the card-held layers' figure (the loader's budget
@@ -648,7 +652,7 @@ impl SplitModel {
         let on_card = self.layer_devices.iter().filter(|d| d.is_cuda()).count() as u64;
         let per_layer_kv = kept / on_card.max(1);
         PromptTokenBytes {
-            activations: self.prompt_room.bytes_per_token,
+            activations: self.prompt_room.activations,
             kept,
             // A card-run processor layer pulls its cache history up for the
             // chunk (#138 (1c)): as f32 and again as the attention kernel's
@@ -679,7 +683,7 @@ impl SplitModel {
         seq_len: usize,
         index_pos: usize,
     ) -> Option<PromptMeasure> {
-        if self.prompt_room.bytes_per_token == 0
+        if self.prompt_room.activations.is_nothing()
             || seq_len < crate::inference::layers::PROMPT_ON_CARD_MIN_TOKENS
         {
             return None;

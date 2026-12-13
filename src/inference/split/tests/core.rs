@@ -2139,9 +2139,8 @@ fn a_prompts_processor_projections_read_on_the_card_give_the_processors_answer()
     );
     assert!(!model.reads_prompts_on_card());
     assert_eq!(model.prompt_reader(0), PromptReader::Processor);
-    assert_eq!(
-        prompt_bytes_per_token(&mut model.layers),
-        0,
+    assert!(
+        prompt_bytes_per_token(&mut model.layers).is_nothing(),
         "no layer copies"
     );
     assert_eq!(
@@ -2161,10 +2160,16 @@ fn a_prompts_processor_projections_read_on_the_card_give_the_processors_answer()
     // #138 (1e): the slope its chunks are sized by is each projection's input
     // and output rows at f32 — attention's four 256 + 256, the feed-forward's
     // three 256 + 1,024 — and with no card to read the room of, the floor.
+    // #209 step 2: the copied feed-forward's blocks hold its wide rows for 512
+    // tokens at most, so past that a token costs only its narrow ones — the
+    // input, the blocks' outputs and their join, three rows of 256.
+    let slope = prompt_bytes_per_token(&mut model.layers);
     assert_eq!(
-        prompt_bytes_per_token(&mut model.layers),
+        slope.within_a_block(),
         4 * (4 * (256 + 256) + 3 * (256 + 1024))
     );
+    assert_eq!(slope.per_token, 4 * (4 * (256 + 256) + 3 * 256));
+    assert_eq!(slope.block_tokens, 512);
     assert_eq!(
         model.prompt_reader(0),
         PromptReader::CardCopyingWeights { room_tokens: 0 }
@@ -2184,6 +2189,7 @@ fn a_prompts_processor_projections_read_on_the_card_give_the_processors_answer()
 /// the forward reads, not for the difference.
 #[test]
 fn a_prompt_forward_is_predicted_from_the_last_one_measured() {
+    use crate::inference::layers::PromptActivationBytes;
     use crate::inference::split::model::{MeasuredPrompt, PromptTokenBytes};
     let last = MeasuredPrompt {
         tokens: 512,
@@ -2191,7 +2197,10 @@ fn a_prompt_forward_is_predicted_from_the_last_one_measured() {
         took_bytes: 900 << 20,
     };
     let per = PromptTokenBytes {
-        activations: 300 << 10,
+        activations: PromptActivationBytes {
+            per_token: 300 << 10,
+            ..Default::default()
+        },
         kept: 80 << 10,
         history: 24 << 10,
     };
@@ -2226,6 +2235,57 @@ fn a_prompt_forward_is_predicted_from_the_last_one_measured() {
         ..last
     };
     assert_eq!(small.predicted_bytes(per, 32, 0), 0);
+}
+
+/// #209 step 2: a copied feed-forward's blocks share one copy of its weights,
+/// so they are cut small and hold its wide rows for at most a block's tokens.
+/// A chunk is priced the same way: past the block a token costs only its
+/// narrow rows, and a measured forward shorter than the block is charged the
+/// rest of the block at the full figure.
+#[test]
+fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
+    use crate::inference::layers::PromptActivationBytes;
+    use crate::inference::split::model::{MeasuredPrompt, PromptTokenBytes};
+    let act = PromptActivationBytes {
+        per_token: 200 << 10,
+        per_block_token: 300 << 10,
+        block_tokens: 512,
+    };
+    assert_eq!(act.within_a_block(), 500 << 10);
+    assert_eq!(act.of(256), 256 * (500 << 10));
+    assert_eq!(act.of(2048), 2048 * (200 << 10) + 512 * (300 << 10));
+    let per = PromptTokenBytes {
+        activations: act,
+        kept: 0,
+        history: 0,
+    };
+    let mask = |t: u64, at: u64| 8 * t * (at + t);
+    let last = MeasuredPrompt {
+        tokens: 512,
+        index_pos: 0,
+        took_bytes: 266 << 20,
+    };
+    assert_eq!(
+        last.predicted_bytes(per, 2048, 0),
+        (266 << 20) + 1536 * (200 << 10) + mask(2048, 0) - mask(512, 0),
+        "past the block, the narrow rows alone"
+    );
+    let short = MeasuredPrompt {
+        tokens: 256,
+        ..last
+    };
+    assert_eq!(
+        short.predicted_bytes(per, 2048, 0),
+        (266 << 20) + 256 * (500 << 10) + 1536 * (200 << 10) + mask(2048, 0) - mask(256, 0),
+        "the rest of the block at the full figure, then the narrow rows"
+    );
+    // Without a block (the A/B, or no copied feed-forward) it is the line it was.
+    let flat = PromptActivationBytes {
+        per_token: 500 << 10,
+        ..Default::default()
+    };
+    assert_eq!(flat.of(2048), 2048 * (500 << 10));
+    assert!(PromptActivationBytes::default().is_nothing());
 }
 
 /// A processor layer of a prompt chunk runs whole on the card it was given

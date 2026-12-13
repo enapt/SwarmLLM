@@ -704,28 +704,31 @@ impl Mlp {
         }
         let token_dim = rank - 2;
         let tokens = xs.dim(token_dim)?;
-        if tokens < MLP_MIN_TOKENS_TO_BLOCK {
-            return self.forward_block(xs, lora);
-        }
-
-        // Read the intermediate width off the weight instead of assuming an
-        // expansion ratio — it varies from ~2.7x to ~8x of hidden across
-        // architectures, and a guess would either under-bound (defeating the
-        // fix) or over-block (needless launches). It was measured with a
-        // one-token projection until 2026-10-13: on a split's processor layer
-        // that one row stays on the processor (under the 32 the card takes), a
-        // product per layer per long chunk — 0.26 s of a 14B's 2.8 s forward.
-        let intermediate = self.ffn_up.out_features()?;
-        let block = budget_elems
-            .checked_div(intermediate)
-            .map_or(tokens, |b| b.clamp(1, tokens));
+        // The card this feed-forward's weights are copied to for `xs` — a
+        // prompt chunk of 32 tokens or more on a processor-held layer read on
+        // the card — and whether its blocks are cut small (#209 step 2).
+        let card = self.card_copying_for(xs, lora.is_some());
+        let small = card.is_some() && copied_ffn_blocks_small();
+        let block = if tokens < MLP_MIN_TOKENS_TO_BLOCK {
+            tokens
+        } else {
+            self.token_block(tokens, budget_elems, small)?
+        };
+        // Cut small, a copied feed-forward reads ANY chunk — one block or a
+        // short one — on its one copy, so every forward the chunk sizer
+        // measures holds gate|up and down at once, as the forwards predicted
+        // from it do: copied for each projection's own product alone they never
+        // met, ~58 MB less on the 14B. Under the A/B only a cut chunk shares
+        // a copy (step 1 alone).
+        let copied = card
+            .filter(|_| small || block < tokens)
+            .and_then(|card| self.copied_for_blocks(card));
+        let mlp = copied.as_ref().unwrap_or(self);
         if block >= tokens {
-            return self.forward_block(xs, lora);
+            return mlp.forward_block(xs, lora);
         }
 
         let mut parts: Vec<Tensor> = Vec::with_capacity(tokens.div_ceil(block));
-        let copied = self.copied_for_blocks(xs, lora.is_some());
-        let mlp = copied.as_ref().unwrap_or(self);
         let mut start = 0usize;
         while start < tokens {
             let len = block.min(tokens - start);
@@ -738,44 +741,122 @@ impl Mlp {
         Tensor::cat(&parts, token_dim)
     }
 
-    /// This feed-forward with its weights copied ONCE to the card `xs` is on,
-    /// for a prompt chunk read in token blocks — a processor-held layer read on
-    /// the card ([`LayerOnTheCard`]). `None` where its weights are not copied
-    /// for `xs` (held on the card, `xs` on the processor), with an adapter, or
-    /// when the copy fails (each block then copies, or stays, as before).
+    /// The tokens one block of a `tokens`-long chunk holds: the budget's
+    /// block, cut to [`Self::copied_block_tokens`] where the weights are
+    /// copied and blocks are cut `small` — its blocks then read ONE copy, so a
+    /// block costs only its launches and the chunk's further tokens cost the
+    /// card only their narrow rows (#209 step 2).
+    fn token_block(&self, tokens: usize, budget_elems: usize, small: bool) -> CandleResult<usize> {
+        // Read the intermediate width off the weight instead of assuming an
+        // expansion ratio — it varies from ~2.7x to ~8x of hidden across
+        // architectures, and a guess would either under-bound (defeating the
+        // fix) or over-block (needless launches). It was measured with a
+        // one-token projection until 2026-10-13: on a split's processor layer
+        // that one row stays on the processor (under the 32 the card takes), a
+        // product per layer per long chunk — 0.26 s of a 14B's 2.8 s forward.
+        let intermediate = self.ffn_up.out_features()?;
+        let block = budget_elems
+            .checked_div(intermediate)
+            .map_or(tokens, |b| b.clamp(1, tokens));
+        Ok(
+            match small.then(|| Self::copied_block_tokens(intermediate, budget_elems)) {
+                Some(Some(cut)) => block.min(cut),
+                _ => block,
+            },
+        )
+    }
+
+    /// The card this feed-forward's weights are copied to for `xs`: every
+    /// projection processor-held and given the card `xs` is already on — a
+    /// processor-held layer read on the card ([`LayerOnTheCard`]). `None` where
+    /// they are held on the card, `xs` is on the processor, or an adapter reads
+    /// them.
+    fn card_copying_for<'a>(&'a self, xs: &Tensor, adapter: bool) -> Option<&'a Device> {
+        if adapter || xs.device().is_cpu() {
+            return None;
+        }
+        let card = prompt_card_for(self.ffn_up.prompt_card.as_ref(), xs)?;
+        let all_copied_here = self.projections().iter().all(|w| {
+            w.weight_is_on_the_processor()
+                && w.prompt_card.as_ref().is_some_and(|c| c.same_device(card))
+        });
+        all_copied_here.then_some(card)
+    }
+
+    /// Gate (where there is one), up and down, in that order.
+    fn projections(&self) -> Vec<&QMatMul> {
+        self.ffn_gate
+            .iter()
+            .chain([&self.ffn_up, &self.ffn_down])
+            .collect()
+    }
+
+    /// The token block a feed-forward `intermediate` wide is read in when its
+    /// weights are copied to the card for a prompt chunk and its blocks share
+    /// that copy (#209 step 2): [`COPIED_FFN_BLOCK_TOKENS`], or the budget's
+    /// block where that is smaller. `None` where blocks are not cut small (the
+    /// A/B, or one copy a block). The ONE answer for the forward
+    /// ([`Self::forward_with_budget`]) and the chunk slope
+    /// ([`prompt_bytes_per_token`]), so the bytes a chunk is sized by are the
+    /// rows its blocks hold.
+    fn copied_block_tokens(intermediate: usize, budget_elems: usize) -> Option<usize> {
+        if !copied_ffn_blocks_small() {
+            return None;
+        }
+        Some(
+            budget_elems
+                .checked_div(intermediate)
+                .map_or(COPIED_FFN_BLOCK_TOKENS, |b| {
+                    b.clamp(1, COPIED_FFN_BLOCK_TOKENS)
+                }),
+        )
+    }
+
+    /// [`Self::copied_block_tokens`] for this feed-forward where the loader
+    /// gave every projection a card to copy its weight to
+    /// ([`let_processor_layers_read_prompts_on`]), at the forward's own budget —
+    /// what the chunk slope reads ([`prompt_bytes_per_token`]).
+    fn copied_block(&self) -> Option<usize> {
+        let given = self
+            .projections()
+            .iter()
+            .all(|w| w.weight_is_on_the_processor() && w.prompt_card.is_some());
+        if !given {
+            return None;
+        }
+        Self::copied_block_tokens(
+            self.ffn_up.out_features().ok()?,
+            MLP_INTERMEDIATE_BUDGET_ELEMS,
+        )
+    }
+
+    /// This feed-forward with its weights copied ONCE to `card`
+    /// ([`Self::card_copying_for`]), for a prompt chunk of at least
+    /// `MLP_MIN_TOKENS_TO_BLOCK` tokens, read in one or more token blocks.
+    /// `None` under `SWARMLLM_FFN_BLOCK_COPIES=each` or when the copy fails
+    /// (each block then copies, or stays, as before).
     /// Each block's projections copied their weights again before (#209): the
     /// 14B's 1,806-token forward moved its gate|up and down twice, ~3 GB.
     /// Prior art: llama.cpp copies a RAM-held weight once per ubatch, and a
     /// ubatch is never cut again inside the op (`ggml_backend_sched`, read at
     /// `4b1a27f`); a block here is that cut, so it must share the copy.
-    fn copied_for_blocks(&self, xs: &Tensor, adapter: bool) -> Option<Self> {
-        if adapter || xs.device().is_cpu() {
-            return None;
-        }
-        let card = prompt_card_for(self.ffn_up.prompt_card.as_ref(), xs)?;
-        let ws: Vec<&QMatMul> = self
-            .ffn_gate
-            .iter()
-            .chain([&self.ffn_up, &self.ffn_down])
-            .collect();
-        let all_copied_here = ws.iter().all(|w| {
-            w.weight_is_on_the_processor()
-                && w.prompt_card.as_ref().is_some_and(|c| c.same_device(card))
-        });
-        if !all_copied_here {
-            return None;
-        }
+    fn copied_for_blocks(&self, card: &Device) -> Option<Self> {
         let one_copy = ffn_blocks_share_one_copy();
         note_how_ffn_blocks_copy(one_copy);
         if !one_copy {
             return None;
         }
+        let ws = self.projections();
         let copies =
             crate::inference::prof::timed!(P::WeightsToCard, QMatMul::weights_copied_to(card, &ws));
         let mut copies = match copies {
             Ok(c) => c.into_iter(),
+            // Not a fallback to the processor: each projection then copies its
+            // own weight for its product, one weight on the card at a time, and
+            // only a refusal THERE counts (`note_projection_stayed_on_the_processor`,
+            // which stops chunks being sized past 512 for the worker's life).
             Err(e) => {
-                note_projection_stayed_on_the_processor(&e);
+                note_ffn_copy_refused(&e);
                 return None;
             }
         };
@@ -1558,33 +1639,81 @@ pub(crate) fn let_processor_layers_read_prompts_on(
     given
 }
 
-/// Card bytes each token of a prompt chunk costs the largest processor-held
-/// layer that reads its prompt on the card ([`LayerVariant::reads_its_prompt_on_a_card`]),
-/// or 0 when none does — the slope `SplitModel::prompt_reader` sizes a chunk
-/// by (#138 (1e)). Each projection's input and output rows at f32, a
-/// mixture-of-experts layer's chosen experts once per slot (`n_experts_used`)
-/// and its router. Measured against the 14B's card pool (`~/swarmllm-138c/ab1e.sh`):
-/// 0.36 MB a token here against 0.22-0.28 the pool grew by (its KV aside) —
-/// the figure errs high, which is the side a card that spills silently
-/// (gotcha #826) needs it on. Takes `&mut` only because
+/// What a prompt chunk's tokens cost the card in the largest processor-held
+/// layers that read their prompt on it — the slope `SplitModel::prompt_reader`
+/// sizes a chunk by (#138 (1e), #209 step 2). All zero when none does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PromptActivationBytes {
+    /// Bytes every token of a chunk costs: each projection's input and output
+    /// rows at f32 — of a copied feed-forward cut small, only its narrow ones
+    /// (its input, its blocks' outputs and their join).
+    pub(crate) per_token: u64,
+    /// Bytes each of a chunk's first [`Self::block_tokens`] tokens costs on
+    /// top: a copied feed-forward's wide rows, which its blocks hold for at
+    /// most that many tokens at once ([`Mlp::copied_block_tokens`]).
+    pub(crate) per_block_token: u64,
+    /// That feed-forward's token block; 0 where none is cut small.
+    pub(crate) block_tokens: usize,
+}
+
+impl PromptActivationBytes {
+    /// The bytes a chunk of `tokens` costs.
+    pub(crate) fn of(&self, tokens: usize) -> u64 {
+        self.per_token * tokens as u64 + self.per_block_token * tokens.min(self.block_tokens) as u64
+    }
+
+    /// What one token costs while the chunk is within a block: every
+    /// projection's rows, the figure the slope was before #209 step 2.
+    pub(crate) fn within_a_block(&self) -> u64 {
+        self.of(1)
+    }
+
+    /// No layer copies its weights for a prompt: nothing is measured or sized.
+    pub(crate) fn is_nothing(&self) -> bool {
+        self.within_a_block() == 0
+    }
+}
+
+/// [`PromptActivationBytes`] of the processor-held layers that read their
+/// prompt on the card ([`LayerVariant::reads_its_prompt_on_a_card`]): each
+/// projection's input and output rows at f32, a mixture-of-experts layer's
+/// chosen experts once per slot (`n_experts_used`) and its router; a copied
+/// dense feed-forward's wide rows only up to its block
+/// ([`Mlp::copied_block`]). Each figure is the largest any layer has.
+/// Measured against the 14B's card pool (`~/swarmllm-138c/ab1e.sh`): 0.36 MB
+/// a token here against 0.22-0.28 the pool grew by (its KV aside) — the
+/// figure errs high, which is the side a card that spills silently (gotcha
+/// #826) needs it on. Takes `&mut` only because
 /// [`LayerVariant::projections_mut`] does.
-pub(crate) fn prompt_bytes_per_token(layers: &mut [LayerVariant]) -> u64 {
-    let mut most = 0usize;
+pub(crate) fn prompt_bytes_per_token(layers: &mut [LayerVariant]) -> PromptActivationBytes {
+    let mut most = PromptActivationBytes::default();
     for layer in layers {
         if !layer.reads_its_prompt_on_a_card() {
             continue;
         }
         let mut elems: usize = layer.projections_mut().iter().map(|p| p.row_elems()).sum();
-        if let FfnVariant::MoE(moe) = layer.ffn_mut() {
-            if let Some(e) = moe.experts.first() {
-                elems += moe.n_experts_used
-                    * (e.gate.row_elems() + e.up.row_elems() + e.down.row_elems());
+        let (mut blocked, mut block) = (0usize, 0usize);
+        match layer.ffn_mut() {
+            FfnVariant::MoE(moe) => {
+                if let Some(e) = moe.experts.first() {
+                    elems += moe.n_experts_used
+                        * (e.gate.row_elems() + e.up.row_elems() + e.down.row_elems());
+                }
+                elems += moe.gate.dims().iter().take(2).sum::<usize>();
             }
-            elems += moe.gate.dims().iter().take(2).sum::<usize>();
+            FfnVariant::Dense(mlp) => {
+                if let (Some(b), Ok(hidden)) = (mlp.copied_block(), mlp.ffn_down.out_features()) {
+                    let ffn: usize = mlp.projections().iter().map(|p| p.row_elems()).sum();
+                    blocked = ffn.saturating_sub(3 * hidden);
+                    block = b;
+                }
+            }
         }
-        most = most.max(elems);
+        most.per_token = most.per_token.max(4 * elems.saturating_sub(blocked) as u64);
+        most.per_block_token = most.per_block_token.max(4 * blocked as u64);
+        most.block_tokens = most.block_tokens.max(block);
     }
-    (most as u64) * 4
+    most
 }
 
 /// Card bytes a prompt's expert stacks hold for the largest processor-held
@@ -1852,8 +1981,45 @@ fn ffn_blocks_share_one_copy() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_FFN_BLOCK_COPIES").as_deref() != Ok("each"))
 }
 
-/// Logged once per process, at the first processor-held feed-forward read in
-/// token blocks on the card: whether its blocks share one copy of its weights
+/// Logged once per process: a copied feed-forward's one copy of its weights
+/// for a chunk was refused (out of the card's memory, most likely), so each
+/// projection copied its own weight for its product instead (#209).
+fn note_ffn_copy_refused(e: &candle_core::Error) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            error = %e,
+            "DIAG: a feed-forward's one copy for a prompt chunk was refused; each projection copied its own"
+        )
+    });
+}
+
+/// A copied feed-forward's token block (#209 step 2,
+/// [`Mlp::copied_block_tokens`]): with ONE copy of its weights for the chunk a
+/// block costs only its launches, so it is small, and a chunk's further
+/// tokens cost the card only their narrow rows ([`prompt_bytes_per_token`]).
+/// 512 rows keep the tensor-core tiles whole (≥ 512, a multiple of 256).
+/// Prior art: Mini-Sequence Transformer (Luo et al. 2024, arXiv 2407.15892)
+/// runs an MLP over mini-sequences to cut its intermediates, exactly (rows
+/// are independent); FlexGen (Sheng et al. 2023) reuses a loaded layer's
+/// weights across many rows before moving on — FUTURE_WORK #209.
+const COPIED_FFN_BLOCK_TOKENS: usize = 512;
+
+/// Whether a copied feed-forward is read in [`COPIED_FFN_BLOCK_TOKENS`]
+/// blocks and the chunk slope charges its wide rows up to one block only
+/// (#209 step 2). Only with one copy for all the blocks
+/// ([`ffn_blocks_share_one_copy`]), or every small block would copy the
+/// weights again. `SWARMLLM_COPIED_FFN_BLOCK=budget` blocks it by the memory
+/// budget as any feed-forward, the A/B.
+fn copied_ffn_blocks_small() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ffn_blocks_share_one_copy()
+        && *ON.get_or_init(|| std::env::var("SWARMLLM_COPIED_FFN_BLOCK").as_deref() != Ok("budget"))
+}
+
+/// Logged once per process, at the first processor-held feed-forward a prompt
+/// chunk of 512 tokens or more reads on the card: whether its blocks share one
+/// copy of its weights
 /// (#209) — `one_copy = false` under `SWARMLLM_FFN_BLOCK_COPIES=each`.
 fn note_how_ffn_blocks_copy(one_copy: bool) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -10873,6 +11039,91 @@ mod card_quantized_products {
             copied_blocked, 3,
             "four blocks copied the feed-forward's weights again"
         );
+        let scale = whole.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = whole
+            .iter()
+            .flatten()
+            .zip(blocked.iter().flatten())
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            worst / scale < 1e-2,
+            "blocked off whole by {} of the largest",
+            worst / scale
+        );
+    }
+
+    /// A copied feed-forward reads a long chunk in blocks of 512 tokens on one
+    /// copy (#209 step 2) — the block the chunk slope prices — where its own
+    /// budget alone would read these 1,100 tokens whole; with an adapter, or
+    /// the input on the processor, its weights are not copied for the layer
+    /// and the budget's block stands. The blocked product is the whole one's
+    /// (rows are independent). Red under `SWARMLLM_COPIED_FFN_BLOCK=budget`
+    /// and `SWARMLLM_FFN_BLOCK_COPIES=each`.
+    #[test]
+    fn a_copied_feed_forward_reads_a_long_chunk_in_small_blocks_on_one_copy() {
+        use super::{Activation, Mlp, QMatMul as Projection, MLP_INTERMEDIATE_BUDGET_ELEMS};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let (hidden, inter, tokens) = (256usize, 512usize, 1100usize);
+        let mut held = |out: usize, inp: usize| {
+            let w =
+                Tensor::from_vec(values(&mut seed, out * inp), (out, inp), &Device::Cpu).unwrap();
+            let mut p =
+                Projection::from_qtensor(QTensor::quantize(&w, GgmlDType::Q4K).unwrap()).unwrap();
+            p.prompt_card = Some(card.clone());
+            p
+        };
+        let mlp = Mlp {
+            ffn_gate: Some(held(inter, hidden)),
+            ffn_up: held(inter, hidden),
+            ffn_down: held(hidden, inter),
+            activation: Activation::SiLU,
+        };
+        let x =
+            Tensor::from_vec(values(&mut seed, tokens * hidden), (tokens, hidden), &card).unwrap();
+        let budget = MLP_INTERMEDIATE_BUDGET_ELEMS;
+        assert!(
+            mlp.card_copying_for(&x, false)
+                .is_some_and(|c| c.same_device(&card)),
+            "the weights are copied for an input on their card"
+        );
+        assert_eq!(
+            mlp.token_block(tokens, budget, super::copied_ffn_blocks_small())
+                .unwrap(),
+            512,
+            "the copied feed-forward's block"
+        );
+        assert!(
+            mlp.card_copying_for(&x, true).is_none(),
+            "an adapter reads the weights where they are"
+        );
+        let on_the_processor = x.to_device(&Device::Cpu).unwrap();
+        assert!(
+            mlp.card_copying_for(&on_the_processor, false).is_none(),
+            "an input on the processor sends each product, not the layer"
+        );
+        assert_eq!(
+            mlp.token_block(tokens, budget, false).unwrap(),
+            tokens,
+            "not copied, the budget's block: here the whole chunk"
+        );
+        let before = super::prompt_weight_copies();
+        let blocked = mlp.forward(&x, None).unwrap().to_vec2::<f32>().unwrap();
+        assert_eq!(
+            super::prompt_weight_copies() - before,
+            3,
+            "three blocks did not share one copy of gate, up and down"
+        );
+        let whole = mlp
+            .forward_block(&x, None)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
         let scale = whole.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
         let worst = whole
             .iter()

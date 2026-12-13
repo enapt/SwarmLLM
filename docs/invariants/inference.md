@@ -3773,6 +3773,49 @@ whole and in four blocks, the blocked product within 1% of the whole; 12 under
 one binary against itself, both orders) found another program on the card at
 01:46Z and measured nothing.
 
+**A copied feed-forward's blocks are cut small, and a chunk is priced by
+them** (2026-12-13, #209 step 2). *What it replaced*: with step 1 a copied
+feed-forward's blocks shared its weights, yet the chunk slope
+(`layers::prompt_bytes_per_token`) still charged every token of a chunk its
+gate|up and down rows — 338 of the 14B's 486 KB a token — and the blocks were
+cut at the memory budget (1,213 tokens). The card's room ran out near
+1,200-1,400 tokens, so at 20 processor-held layers the timed 1.8K prompt took
+two forwards; at 22 it took one and read 21% faster (gotcha #1287). *Now*:
+`Mlp::copied_block_tokens` is the ONE block for the forward
+(`Mlp::token_block`) and the slope (`Mlp::copied_block`): 512 rows
+(`COPIED_FFN_BLOCK_TOKENS`, whole tensor-core tiles), or the budget's block
+where that is smaller. `PromptActivationBytes` charges every token
+`per_token` (216 KB on the 14B: attention's rows, and the feed-forward's
+input, block outputs and join) and only the first 512 `per_block_token`
+(276 KB, its wide rows); `MeasuredPrompt::predicted_bytes` takes the
+difference of `of(tokens)`. A copied feed-forward reads ANY chunk of 32
+tokens or more on its single copy — one block, or a short chunk — so every
+forward the sizer measures holds gate|up and down at once as the longer
+ones predicted from it do (on per-projection copies they never met: ~58 MB
+less, and one overshoot pins a worker's chunks at 512 for its life). A
+refused hoisted copy is NOT a processor fallback: that chunk's projections
+copy their own weights, one on the card at a time, and only a refusal there
+counts (`DIAG: a feed-forward's one copy for a prompt chunk was refused; each projection copied its own`;
+before the review of step 2 it counted as one, and stopped chunk sizing). Predicted from the 20-layer arm's own
+figures — a 512-token forward ~266 MB, ~324 with the copies held together;
+budgets ~604 MB at the warm-up and ~710 for the timed requests (back-solved
+from their 1,417-token chunks) — ~1,700-2,200 tokens a forward, so the timed
+prompt in one where the budget is the timed requests'. The copied layer's rows fall too: one
+512-token block (~85 MB) beside its copies, against 1,213 tokens' (~201 MB).
+Prior art: Mini-Sequence Transformer (exact row blocks for the MLP), FlexGen
+(a loaded layer's weights reused across many rows), and the traps in
+FUTURE_WORK #209 (blocks ≥ 512 rows, a multiple of 256). A/B
+`SWARMLLM_COPIED_FFN_BLOCK=budget` (step 1 alone); off with step 1
+(`SWARMLLM_FFN_BLOCK_COPIES=each`), where small blocks would each copy
+again. The loader's and the chunk sizer's DIAG lines show `ffn_block_tokens`
+and `past_block_kb_per_token`. Tests:
+`a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block`,
+`a_copied_feed_forward_reads_a_long_chunk_in_small_blocks_on_one_copy` (card:
+1,100 tokens at the forward's own budget cut at 512 on 3 copies; an adapter
+or an input on the processor keeps the budget's block), and the loader
+pass's slope in `split::tests::core`. *Speed*: not yet measured —
+`~/swarmllm-gate/ffn1213/run2.sh` (one binary, both steps, both orders).
+
 ### A split's prompt copies run beside the card's work, through a ring (2026-10-13, #138 (1d))
 
 **What it replaced.** After (1c) a processor-held layer's weights still crossed
