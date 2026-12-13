@@ -1238,7 +1238,9 @@ minutes**. Every one of the four failures followed a 27B ask by under a minute.
 - Part 1: the advertisement already follows live memory. **Logged on main 2026-12-13**: `DIAG: pipeline candidate's
   own word` beside each peer's candidate line — its `ram_available_mb`, `ram_model_budget_mb`, how long ago its
   capability arrived, whether it names this model loaded, and when it last served it — so the next such refusal tells
-  a drop from a stale reading. Open: why the admission question to 5bfbd36e went unanswered within its budget (#252).
+  a drop from a stale reading. Seen firing on the live node with final main swapped in (08:28Z, 6 lines over a 27B
+  and a 70B ask; `~/swarmllm-gate/f577_1213/diag-0825/`). Open: why the admission question to 5bfbd36e went unanswered
+  within its budget (#252).
 - The final class is SwarmShortOfMemory, reported by `report_after_a_replan` as designed (refusals counted the
   layers that LOAD). The words "not enough memory in the swarm" are wrong for a swarm that ran the model minutes
   later, so the class should become HoldersDeclined-shaped when the refusing holder's veto is a kept copy.
