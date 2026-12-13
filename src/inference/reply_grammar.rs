@@ -444,10 +444,74 @@ fn compile_error(schema: &Value) -> Option<String> {
     compile(factory, schema).err()
 }
 
-/// Compile `schema` into a matcher on `factory`'s vocabulary. The engine
-/// catches its own panics inside a matcher's calls, not inside the compile;
-/// a panic here is turned into the request's error, never the worker's end.
+/// The largest schema, written out, that a caller or a peer may hand this node
+/// to hold a reply to. A path that takes a schema from outside checks it here
+/// FIRST: the compile's time grows with the square of an object's width (60 ms
+/// at 1,000 properties, 0.8 s at 4,000, 2.6 s at 8,000, 15.8 s at 32,000; debug
+/// build, 2026-12-13). The door's cap since before #336.
+pub const MOST_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// The most JSON values a schema may hold to be compiled — every object,
+/// array, string, number, `true`, `false` and `null` in it, keys aside: the
+/// backstop for a path that did not check [`MOST_SCHEMA_BYTES`]. It refuses no
+/// schema within those bytes (a value takes two of them with its separator).
+/// Past it the schema is one the engine cannot hold: a `strict` caller's 400,
+/// a best effort's JSON of any shape.
+pub const MOST_SCHEMA_VALUES: usize = 32_768;
+
+/// The stack a grammar is compiled on. The compile recurses once per property
+/// of an object: a 2 MiB stack (a tokio worker's, a test thread's) overflowed
+/// between 4,000 and 8,000 properties in a debug build, and a stack overflow
+/// ends the whole PROCESS. On 64 MiB a schema at [`MOST_SCHEMA_VALUES`] (32,000
+/// properties) compiled without one (2026-12-13); only the pages the compile
+/// touches are committed.
+const COMPILE_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many JSON values `schema` holds, counted without recursion and only up
+/// to `most + 1` (the caller asks only whether it is past `most`).
+fn values_in(schema: &Value, most: usize) -> usize {
+    let mut seen = 0usize;
+    let mut left = vec![schema];
+    while let Some(value) = left.pop() {
+        seen += 1;
+        if seen > most {
+            break;
+        }
+        match value {
+            Value::Array(items) => left.extend(items),
+            Value::Object(members) => left.extend(members.values()),
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// Compile `schema` into a matcher on `factory`'s vocabulary — the one compile,
+/// at the door ([`compile_error`]) and in the worker ([`HeldReply::new`]): a
+/// schema past [`MOST_SCHEMA_VALUES`] is refused before the engine sees it, and
+/// the engine runs on a stack of [`COMPILE_STACK_BYTES`], never the caller's.
 fn compile(factory: &ParserFactory, schema: &Value) -> Result<Matcher, String> {
+    if values_in(schema, MOST_SCHEMA_VALUES) > MOST_SCHEMA_VALUES {
+        return Err(format!(
+            "the schema is larger than this server holds a reply to (more than {MOST_SCHEMA_VALUES} \
+             JSON values)"
+        ));
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("reply-grammar".into())
+            .stack_size(COMPILE_STACK_BYTES)
+            .spawn_scoped(scope, || compile_here(factory, schema))
+            .map_err(|e| format!("the grammar compiler could not start: {e}"))?
+            .join()
+            .map_err(|_| "the grammar compiler failed on this schema".to_string())?
+    })
+}
+
+/// [`compile`]'s work, on the stack it chose. The engine catches its own
+/// panics inside a matcher's calls, not inside the compile; a panic here is
+/// turned into the request's error, never the worker's end.
+fn compile_here(factory: &ParserFactory, schema: &Value) -> Result<Matcher, String> {
     let grammar = TopLevelGrammar::from_json_schema(schema.clone());
     let parser = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         factory.create_parser(grammar)
@@ -731,6 +795,42 @@ mod tests {
             .map(|(id, n)| (id != start && id != end).then(|| n.as_bytes().to_vec()))
             .collect();
         (pieces, names, vec![end as u32])
+    }
+
+    /// A schema eight thousand properties wide overflowed a 2 MiB stack — a
+    /// tokio worker's, so the daemon's — while it compiled, and a stack
+    /// overflow ends the PROCESS (2026-12-13). The compile runs on a stack of
+    /// its own: this test thread's 2 MiB is the stack that overflowed.
+    #[test]
+    fn a_wide_schema_compiles_on_a_stack_of_its_own() {
+        let wide: serde_json::Map<String, Value> = (0..8_000)
+            .map(|i| (format!("k{i:05}"), json!({"type": "string"})))
+            .collect();
+        let schema = json!({"type": "object", "properties": wide, "required": ["k00000"]});
+        assert!(values_in(&schema, MOST_SCHEMA_VALUES) <= MOST_SCHEMA_VALUES);
+        let settled = settle_json_schema(&schema, true).expect("held");
+        assert_eq!(settled.schema["required"], json!(["k00000"]));
+    }
+
+    /// A schema past `MOST_SCHEMA_VALUES` is never handed to the engine: a
+    /// `strict` caller is refused, saying why; a best effort is held to JSON
+    /// of any shape.
+    #[test]
+    fn a_schema_past_the_most_values_is_not_compiled() {
+        let names: Vec<Value> = (0..MOST_SCHEMA_VALUES)
+            .map(|i| json!(format!("v{i}")))
+            .collect();
+        let schema = json!({"type": "string", "enum": names});
+        assert!(values_in(&schema, MOST_SCHEMA_VALUES) > MOST_SCHEMA_VALUES);
+        let refused = settle_json_schema(&schema, true).unwrap_err().to_string();
+        assert!(
+            refused.contains("larger than this server holds"),
+            "{refused}"
+        );
+        let best = settle_json_schema(&schema, false).expect("held to any JSON");
+        let mut any = best.schema.clone();
+        any.as_object_mut().unwrap().remove("x-guidance");
+        assert_eq!(any, json!({}));
     }
 
     /// Draw greedily from scores that prefer anything BUT valid JSON, under

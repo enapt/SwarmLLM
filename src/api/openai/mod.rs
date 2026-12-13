@@ -281,7 +281,8 @@ fn validate_chat_request(
         req.response_format
     {
         const MAX_SCHEMA_NAME_BYTES: usize = 256;
-        const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+        // The one bound on a schema from outside: a peer's hand-off reads it too.
+        const MAX_SCHEMA_BYTES: usize = crate::inference::reply_grammar::MOST_SCHEMA_BYTES;
         if json_schema.name.len() > MAX_SCHEMA_NAME_BYTES {
             return Err(ApiError(crate::error::SwarmError::Validation(format!(
                 "response_format.json_schema.name exceeds {MAX_SCHEMA_NAME_BYTES} bytes"

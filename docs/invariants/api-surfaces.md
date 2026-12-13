@@ -2651,6 +2651,28 @@ and never answers a strict non-match; vLLM / llama.cpp have no unheld route to c
 `a_reply_that_does_not_match_is_answered_as_a_failure`, the stream pair in `schema_check`,
 `a_chat_stream_that_fails_partway_fails_the_response`.
 
+**A grammar compiles on a stack of its own, and only up to a size (2026-12-13).** The compile recurses once per
+property of an object. A schema 8,000 properties wide (240 KB) overflowed a 2 MiB stack in a debug build, where
+4,000 (120 KB) compiled in 0.8 s, and a stack overflow ends the whole PROCESS. The door was never exposed. Its
+64 KiB cap (`reply_grammar::MOST_SCHEMA_BYTES`, until then a constant inside `validate_chat_request`) and
+serde_json's nesting limit of 128 kept every schema it admitted below the overflow. Four shapes up to 61 KB compiled
+on a tokio worker in the released and the debug build: 5,500 properties, 4,000 `anyOf` branches, a 12,000-value
+enum, and 3,300 required properties. The overflow was found while bounding what a peer may hand over (#587), whose
+first bound, 256 KiB, was above it.
+
+Every compile (the door's `compile_error`, the worker's `HeldReply::new`) goes through `reply_grammar::compile`:
+- A schema past `MOST_SCHEMA_VALUES` (32,768 JSON values) is never handed to the engine. That limit refuses nothing
+  within 64 KiB, because a value takes at least two bytes with its separator.
+- The engine runs on a scoped thread with a 64 MiB stack. 32,000 properties compiled on it in 15.8 s (debug), and
+  only the touched pages are committed.
+
+The compile's time grows with the square of an object's width: 60 ms at 1,000 properties, 0.8 s at 4,000, 2.6 s at
+8,000 (debug). So every path that takes a schema from outside checks `MOST_SCHEMA_BYTES` first. OpenAI refuses past
+5,000 object properties. llguidance's `ParserLimits` bound the grammar, not the recursion that builds it. Prior art:
+rustc's `stacker::maybe_grow`. Tests:
+- `a_wide_schema_compiles_on_a_stack_of_its_own`, which aborts if the compile runs on the caller's stack.
+- `a_schema_past_the_most_values_is_not_compiled`.
+
 **A scratchpad budget is held at the same draws (2026-12-13, #587).** Anthropic's `thinking.budget_tokens` was
 checked at the door (#593) and then dropped, so a thinking model could spend a whole reply thinking — field report:
 qwen3-4b, `budget_tokens: 512`, 1,024 tokens of scratchpad and an empty answer. It now rides the grammar's road:
