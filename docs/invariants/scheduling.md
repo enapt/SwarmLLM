@@ -3393,7 +3393,12 @@ room, and its capability named only the 27B. The 70B asked 41 s later read it
 warm. Its whole-model hand-off was priced with `cold_load_ms` 0 at 56.5 s,
 against the split's 80.8 s (36.7 s of it a load). The hand-off took 106.9 s
 (first token 65.2 s, decode 1.15 tok/s); the split had taken 67.0 s (1.77
-tok/s). A/B `SWARMLLM_WARM_BY_ITS_WORD=0`. Test
+tok/s). **Verified live (07:11-07:19Z, `5bb7b4ab2` swapped in as the live node,
+`~/swarmllm-gate/f577_1213/swap.sh`):** the same sequence twice. The second 70B,
+asked after the 3060 had served the 70B and then the 27B again, priced it at
+`cold_load_ms` 52,470 (the old binary: 0) and kept the split, here `[0, 23)` →
+it `[23, 80)`: 2.20 tok/s, first token 35.8 s (the first 70B: 1.75, 35.3 s).
+A/B `SWARMLLM_WARM_BY_ITS_WORD=0`. Test
 `a_peers_word_built_after_its_serve_outranks_the_serve`.
 
 Petals publishes the same fact for the same reason — its servers announce the

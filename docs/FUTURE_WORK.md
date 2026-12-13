@@ -1190,7 +1190,8 @@ of all 80 layers to aa3d1e66: 1.15 tok/s, first token 65.2 s. **Why round 2 chos
 priced with NO load (`cold_load_ms` 0, 56.5 s against the split's 80.8 s, 36.7 s of it a load) — though its own
 capability, heard after that serve, named only the 27B, which had taken the room. A capability built after the serve
 (heard > 5 s after it) now outranks it (`docs/invariants/scheduling.md` § "Absence of a model from a REPORTING
-peer's list", A/B `SWARMLLM_WARM_BY_ITS_WORD=0`). Live check pending: the same 27B → 70B sequence on a build with it.
+peer's list", A/B `SWARMLLM_WARM_BY_ITS_WORD=0`). Verified live 07:19Z: the second 70B priced the 3060's load at 52.5 s
+(was 0) and kept the split: 2.20 tok/s, first token 35.8 s, against the hand-off's 1.15 and 65.2 s.
 
 **Measured 2026-12-10 21:17-21:28Z on this laptop** (`~/swarmllm-gate/rc339_1211/`, `ab70_1211/`, `x70_1211/`). A
 Llama 3.3 70B request failed in all four tries, after three plans each: "Not enough memory in the swarm … room for
