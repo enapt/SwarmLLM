@@ -3816,6 +3816,32 @@ or an input on the processor keeps the budget's block), and the loader
 pass's slope in `split::tests::core`. *Speed*: not yet measured —
 `~/swarmllm-gate/ffn1213/run2.sh` (one binary, both steps, both orders).
 
+**The copy ring is priced once, never in a forward's take** (2026-12-13,
+#209). *What it replaced*: `end_prompt_measure`'s take — the forward pool's
+peak beyond what was in use as the forward began — counted the 256 MB copy
+ring whenever the measured forward was the one that MADE it: in the .341
+layers rig one 14B arm of four took 521 MB for a 512-token forward, the
+others ~266, and that arm sized its next chunk at 543 tokens against 925.
+The other way round was the costly one: an idle trim (`cuda_pool::trim`)
+gives the ring back, and the next prompt's first forward makes it again,
+256 MB its prediction (from a take measured with the ring held) left out —
+most of the 410 MB margin of an 8 GB card, where one overshoot falls back to
+the processor and pins the worker's chunks at 512 for its life. *Now*:
+`split::model::forward_take` subtracts the ring's growth during the forward,
+`PromptRoom::copy_ring` keeps the ring as last seen, and
+`PromptRoom::copy_ring_to_make` adds it to the chunk sizer's prediction and
+to the pool's prime only while the card holds none
+(`cuda_pool::copy_ring_bytes`). Prior art: vLLM's `memory_profiling`
+(`vllm/utils/mem_utils.py`) keeps memory a profile run leaves behind
+(`non_torch_increase`) out of the run's peak (`torch_peak_increase`) and
+charges it apart, once. A worker's first forward still primes without it
+(the ring is unseen until a forward makes it; that forward is not sized by
+room). DIAG lines: `a measured prompt forward made the copy ring; its take
+leaves it out`, `a split's prompt chunk priced the copy ring it makes
+again`, and `ring_to_make_mb` on the sizer's. Test:
+`the_copy_ring_is_priced_once_never_in_a_forwards_take` (red with the
+subtraction off: 521 MB against 265).
+
 ### A split's prompt copies run beside the card's work, through a ring (2026-10-13, #138 (1d))
 
 **What it replaced.** After (1c) a processor-held layer's weights still crossed

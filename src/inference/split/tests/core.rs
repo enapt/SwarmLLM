@@ -2288,6 +2288,43 @@ fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
     assert!(PromptActivationBytes::default().is_nothing());
 }
 
+/// The card's copy ring is one buffer a forward makes and keeps, not part of
+/// what a forward takes (#209): a measured forward that MADE it leaves it out
+/// of its take — one in four 14B rig arms took 521 MB for 512 tokens, the
+/// others ~266 — and a prediction adds it back only while it is absent, as
+/// after an idle trim gave it back; never one never seen.
+#[test]
+fn the_copy_ring_is_priced_once_never_in_a_forwards_take() {
+    use crate::inference::split::model::{forward_take, PromptRoom};
+    let ring = 256u64 << 20;
+    assert_eq!(
+        forward_take(1100 << 20, 579 << 20, 0, 0, ring),
+        265 << 20,
+        "a forward that made the ring left it in its take"
+    );
+    assert_eq!(
+        forward_take(1100 << 20, 835 << 20, 0, ring, ring),
+        265 << 20,
+        "a ring held before and after is in neither the peak's rise nor the take"
+    );
+    assert_eq!(
+        forward_take(1100 << 20, 579 << 20, 40 << 20, 0, ring),
+        225 << 20,
+        "the cache it added comes off as before"
+    );
+    let room = PromptRoom {
+        copy_ring: ring,
+        ..Default::default()
+    };
+    assert_eq!(room.copy_ring_to_make(0), ring, "an idle trim gave it back");
+    assert_eq!(room.copy_ring_to_make(ring), 0, "the card still holds it");
+    assert_eq!(
+        PromptRoom::default().copy_ring_to_make(0),
+        0,
+        "a ring never seen is never priced"
+    );
+}
+
 /// A processor layer of a prompt chunk runs whole on the card it was given
 /// (#138 (1c)): norms, biases and the RoPE rows the chunk reads copied over,
 /// the cache kept where it lives. The processor stands in for the card, so

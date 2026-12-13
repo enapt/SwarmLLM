@@ -248,6 +248,47 @@ pub(crate) struct PromptRoom {
     pub(crate) stack_bytes: u64,
     /// The last prompt forward measured on the card.
     pub(crate) last: Option<MeasuredPrompt>,
+    /// The card's copy ring as a measured forward last saw it
+    /// (`cuda_pool::copy_ring_bytes`, 0 until one has): what the next forward
+    /// makes again where an idle trim gave it back — never in a take
+    /// ([`forward_take`]), so added to a prediction only while it is absent
+    /// ([`PromptRoom::copy_ring_to_make`]).
+    pub(crate) copy_ring: u64,
+}
+
+impl PromptRoom {
+    /// The copy ring a prompt forward will make on top of its predicted take,
+    /// the card holding `ring_now` of it: the ring last seen where an idle
+    /// trim gave it back, else nothing. One persistent buffer, priced once
+    /// and apart from what a forward takes — vLLM's `memory_profiling` keeps
+    /// the memory a profile run leaves behind (`non_torch_increase`) out of
+    /// its peak the same way. Before this (#209) one forward in four on the
+    /// 14B rig made it inside its measure (521 MB for 512 tokens, against
+    /// ~266 for the others, so 543-token chunks against 925), and a forward
+    /// after an idle trim made it unpredicted: 256 MB of a 410 MB margin.
+    pub(crate) fn copy_ring_to_make(&self, ring_now: u64) -> u64 {
+        if ring_now == 0 {
+            self.copy_ring
+        } else {
+            0
+        }
+    }
+}
+
+/// What a prompt forward took on the card ([`MeasuredPrompt::took_bytes`]):
+/// the pool's `peak` beyond what was `in_use` as it began, less the cache it
+/// `cache_added` and the copy ring it made (`ring_before` → `ring_after`,
+/// priced apart by [`PromptRoom::copy_ring_to_make`]).
+pub(crate) fn forward_take(
+    peak: u64,
+    in_use: u64,
+    cache_added: u64,
+    ring_before: u64,
+    ring_after: u64,
+) -> u64 {
+    peak.saturating_sub(in_use)
+        .saturating_sub(cache_added)
+        .saturating_sub(ring_after.saturating_sub(ring_before))
 }
 
 /// One prompt forward as the card's memory pool saw it.
@@ -264,17 +305,19 @@ pub(crate) struct MeasuredPrompt {
     /// position it was admitted for and its later chunks none (#292), so a
     /// take counting it charged each later chunk the whole reservation again.
     /// Where the cache has a pool of its own (#367 (d)) the pool read holds
-    /// none of it, and nothing is taken off.
+    /// none of it, and nothing is taken off. The copy ring a forward makes is
+    /// left out too ([`forward_take`]).
     pub(crate) took_bytes: u64,
 }
 
 /// What [`SplitModel::begin_prompt_measure`] hands
-/// [`SplitModel::end_prompt_measure`]: the pool's use as the forward began and
-/// the request's cache on the card then.
+/// [`SplitModel::end_prompt_measure`]: the pool's use as the forward began,
+/// the request's cache on the card then and the copy ring.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PromptMeasure {
     in_use: u64,
     cache_bytes: u64,
+    ring: u64,
 }
 
 /// What each further prompt token costs a forward on the card.
@@ -333,7 +376,11 @@ fn note_prompt_chunk_sized(
     budget: u64,
     last_took: u64,
     per: PromptTokenBytes,
+    ring_to_make: u64,
 ) {
+    if ring_to_make > 0 {
+        note_copy_ring_priced(tokens, ring_to_make);
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::info!(
@@ -346,7 +393,35 @@ fn note_prompt_chunk_sized(
             ffn_block_tokens = per.activations.block_tokens,
             kept_kb_per_token = per.kept >> 10,
             history_kb_per_position = per.history >> 10,
+            ring_to_make_mb = ring_to_make >> 20,
             "DIAG: a split's prompt chunk sized from the card's room"
+        )
+    });
+}
+
+/// Logged once per process: a prompt chunk sized with the copy ring an idle
+/// trim gave back added to its prediction ([`PromptRoom::copy_ring_to_make`]).
+fn note_copy_ring_priced(tokens: usize, ring: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            tokens,
+            ring_mb = ring >> 20,
+            "DIAG: a split's prompt chunk priced the copy ring it makes again"
+        )
+    });
+}
+
+/// Logged once per process: a measured prompt forward made the card's copy
+/// ring, and its take leaves the ring out ([`forward_take`]).
+fn note_copy_ring_left_out(tokens: usize, ring: u64, took: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            tokens,
+            ring_mb = ring >> 20,
+            took_mb = took >> 20,
+            "DIAG: a measured prompt forward made the copy ring; its take leaves it out"
         )
     });
 }
@@ -621,7 +696,14 @@ impl SplitModel {
         };
         let budget = room.saturating_sub(super::kv_budget::device_free_margin_bytes(total));
         let per_token = self.prompt_bytes_per_token_on_card();
-        let fits = |t: usize| last.predicted_bytes(per_token, t, index_pos) <= budget;
+        let ring = self
+            .prompt_room
+            .copy_ring_to_make(crate::inference::cuda_pool::copy_ring_bytes(card));
+        let fits = |t: usize| {
+            last.predicted_bytes(per_token, t, index_pos)
+                .saturating_add(ring)
+                <= budget
+        };
         let (mut fit, mut over) = (CARD_CHUNK_TOKENS, COPIED_CHUNK_MAX_TOKENS + 1);
         if !fits(fit) {
             return 0;
@@ -634,7 +716,7 @@ impl SplitModel {
                 over = mid;
             }
         }
-        note_prompt_chunk_sized(fit, room, budget, last.took_bytes, per_token);
+        note_prompt_chunk_sized(fit, room, budget, last.took_bytes, per_token, ring);
         fit
     }
 
@@ -705,6 +787,7 @@ impl SplitModel {
         Some(PromptMeasure {
             in_use: crate::inference::cuda_pool::usage(card)?.used,
             cache_bytes: store.allocated_bytes_of(cache_key, KvHome::Card),
+            ring: crate::inference::cuda_pool::copy_ring_bytes(card),
         })
     }
 
@@ -743,7 +826,14 @@ impl SplitModel {
             kept: 0,
             ..self.prompt_bytes_per_token_on_card()
         };
-        let scratch = baseline.predicted_bytes(per, seq_len, index_pos);
+        // The copy ring comes out of the forward pool too: primed for where an
+        // idle trim gave it back, so its making grows nothing mid-forward.
+        let scratch = baseline
+            .predicted_bytes(per, seq_len, index_pos)
+            .saturating_add(
+                self.prompt_room
+                    .copy_ring_to_make(crate::inference::cuda_pool::copy_ring_bytes(card)),
+            );
         // Each pool is primed for what lands in it: the caches' new buffers
         // come from a pool of their own where the card has one (#367 (d),
         // `cuda_pool::give_caches_their_own_pool`).
@@ -831,12 +921,16 @@ impl SplitModel {
                 .allocated_bytes_of(cache_key, KvHome::Card)
                 .saturating_sub(began.cache_bytes)
         };
+        let ring = crate::inference::cuda_pool::copy_ring_bytes(card);
+        let took_bytes = forward_take(peak, began.in_use, cache_added, began.ring, ring);
+        if ring > began.ring {
+            note_copy_ring_left_out(seq_len, ring - began.ring, took_bytes);
+        }
+        self.prompt_room.copy_ring = self.prompt_room.copy_ring.max(ring);
         self.prompt_room.last = Some(MeasuredPrompt {
             tokens: seq_len,
             index_pos,
-            took_bytes: peak
-                .saturating_sub(began.in_use)
-                .saturating_sub(cache_added),
+            took_bytes,
         });
     }
 

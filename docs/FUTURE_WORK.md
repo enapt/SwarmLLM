@@ -10863,11 +10863,12 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   only up to one block (`PromptActivationBytes`: 216 KB a token past the block on the 14B against 486 before); A/B
   `SWARMLLM_COPIED_FFN_BLOCK=budget`. Predicted ~1,700-2,200 tokens a forward at the 20-layer placement. The speed A/B
   of both steps is still to run on an idle card (`~/swarmllm-gate/ffn1213/run2.sh`).
-  **Open, small:** a measured forward that MAKES the 256 MB copy ring counts it (`end_prompt_measure` = pool peak −
-  in use at begin; one of four .341 rig arms took 521 MB for 512 tokens, the others ~266), and a forward after an idle
-  trim re-makes it unpredicted. Subtract the ring's growth from `took`, add it to a prediction when it is absent
-  (`CudaDevice::copy_ring_bytes`). No fallback seen in 501 split-arm logs. Then past one chunk: a layer-major pass
-  for prompts the card's room cannot hold in one forward.
+  **Copy ring priced once, done 2026-12-13 (on main, not in a release yet):** a measured forward that made the 256 MB
+  ring counted it (one .341 arm took 521 MB for 512 tokens, the others ~266) and a forward after an idle trim made it
+  unpredicted; `split::model::forward_take` now leaves it out of a take and `PromptRoom::copy_ring_to_make` adds it to
+  a prediction and the prime only while the card holds none (invariants § "The copy ring is priced once"). Residual:
+  a worker's first forward primes without it (unseen until made). **Next past one chunk:** a layer-major pass for
+  prompts the card's room cannot hold in one forward.
 - **#210 — A quantized matrix-matrix kernel (tinyBLAS-style)** (archive § "Why the quantized
   matmul plateaus at ~1.5x…"). Batching plateaus at ~1.5× because there is no quantized GEMM;
   dequantize-once measured 11.8× worse. A hand-written SIMD kernel per format and instruction

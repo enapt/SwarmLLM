@@ -462,6 +462,19 @@ pub(crate) fn peak_use(device: &Device) -> Option<u64> {
     None
 }
 
+/// Bytes `device`'s copy ring holds now (#138 (1d)): forward-pool memory in
+/// use while the ring exists — made by the first copy beside the card's work,
+/// given back by an idle [`trim`], made again by the next copy. 0 on the
+/// processor.
+pub(crate) fn copy_ring_bytes(device: &Device) -> u64 {
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        return dev.copy_ring_bytes();
+    }
+    let _ = device;
+    0
+}
+
 /// Bytes this process may allocate on `device` from memory its pool already
 /// holds — added to `cuMemGetInfo`'s free figure wherever this process asks
 /// "how much room do I have". Zero when unknown: conservative, never larger

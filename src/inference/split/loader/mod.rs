@@ -3989,6 +3989,7 @@ impl SplitModel {
                 activations: prompt_activations,
                 stack_bytes: prompt_stack_bytes,
                 last: None,
+                copy_ring: 0,
             },
             mtp,
             block_drafter: None,
