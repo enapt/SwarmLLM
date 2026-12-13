@@ -1817,11 +1817,16 @@ brought them (#217: transfers that arrive the right size with other bytes, huggi
 checked holder — and one model id is often uploaded by several publishers (Qwen's own `qwen2.5-0.5b-instruct-q4_k_m.gguf`,
 491.4 MB, and another publisher's Q4_K_M, 397.8 MB, both `qwen2.5-0.5b-instruct-q4-k-m`). A test node fetching the
 canonical upload had its 485.5 MB part 0 discarded because a holder had checked a 391.9 MB part of the other upload, and
-the owner's download ended "try again". A holder whose tag is heard only at another SIZE now casts no vote
-(`ModelRegistry::tag_heard_only_at_other_sizes`): a damaged transfer keeps the size, another upload's part rarely does.
-Test `a_holder_of_another_uploads_part_does_not_vote_on_this_one`. What a change must keep: a same-size disagreement
-still costs one download (#217's defence); unknown size is not "other". Residual: two uploads of one size (an imatrix
-and a plain quant) still vote on each other — the announcement does not name the upload a holder checked against.
+the owner's download ended "try again". Fixed there (`3fb44cd57`), the rig then showed the SAME vote on a second path:
+the heal (`auto_manage::canonical`, `checked_holders_disagree=[0]`) deleted the kept part 24 s later and fetched it
+again — one invariant, three paths (the origin download's vote, the heal's dispute, the offline heal's quorum). So the
+filter lives at the choke point: **`ModelRegistry::checked_holder_tags` takes the judged part's size as a REQUIRED
+argument** and drops a holder whose tag is heard only at another size (`DownloadedPart::size` for a download, the
+manifest's part size in the heal). A damaged transfer keeps the size; another upload's part rarely does. Tests
+`a_checked_holder_of_another_uploads_part_is_no_vote` (the helper) and `a_holder_of_another_uploads_part_does_not_vote_on_this_one`,
+both red with the filter off. What a change must keep: a same-size disagreement still costs one download (#217's
+defence); a tag no manifest named is unknown, not "other", and still votes. Residual: two uploads of one size (an
+imatrix and a plain quant) still vote on each other — the announcement does not name the upload a holder checked.
 
 ## One writer per shard file, and finishing one shard says nothing about the others
 

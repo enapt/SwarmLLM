@@ -82,6 +82,16 @@ fn outvoted_by_checked_holders(ours: u64, checked: &[u64]) -> Option<u64> {
     .then_some(first)
 }
 
+/// The size of part `index` as `manifest` describes it — what a checked
+/// holder's vote on it is matched against.
+fn part_size(manifest: Option<&crate::types::ModelManifest>, index: u32) -> Option<u64> {
+    manifest?
+        .shards
+        .iter()
+        .find(|s| s.index == index)
+        .map(|s| s.size_bytes)
+}
+
 /// For a node that CAN ask the origin: does every checked holder of this part
 /// hold other bytes than ours? One is enough — the dispute is settled by the
 /// upload's own bytes, never by the peer, so a wrong vote costs one download.
@@ -746,9 +756,16 @@ async fn settle(
             model_id: model.clone(),
             index,
         };
+        // A part the manifest gives no size is not judged: a vote is matched
+        // to the part's size (`ModelRegistry::checked_holder_tags`).
+        let Some(size) = part_size(manifest.as_ref(), index) else {
+            continue;
+        };
         if !disputed_by_checked_holders(
             state.model_registry.announced_build_tag(&sid),
-            &state.model_registry.checked_holder_tags(&sid, connected),
+            &state
+                .model_registry
+                .checked_holder_tags(&sid, size, connected),
         ) {
             continue;
         }
@@ -938,17 +955,14 @@ async fn settle_by_checked_holders(
         if state.models.shards_pending_verification.contains(&sid) {
             continue;
         }
-        let ours = state.model_registry.announced_build_tag(&sid);
-        let checked = state.model_registry.checked_holder_tags(&sid, connected);
-        let Some(theirs) = outvoted_by_checked_holders(ours, &checked) else {
+        let Some(size) = part_size(Some(manifest), index) else {
             continue;
         };
-        let Some(size) = manifest
-            .shards
-            .iter()
-            .find(|s| s.index == index)
-            .map(|s| s.size_bytes)
-        else {
+        let ours = state.model_registry.announced_build_tag(&sid);
+        let checked = state
+            .model_registry
+            .checked_holder_tags(&sid, size, connected);
+        let Some(theirs) = outvoted_by_checked_holders(ours, &checked) else {
             continue;
         };
         match state.model_registry.heard_hash_with_tag(&sid, theirs, size) {

@@ -1479,12 +1479,22 @@ impl ModelRegistry {
     /// The tags OTHER holders announce for `shard_id` that also said they
     /// checked it against the model's origin — one per holder, only known tags,
     /// only holders `include` accepts (the caller's "connected now").
+    ///
+    /// `part_size` is the size of the part being judged, REQUIRED: a holder
+    /// whose tag is heard only at other sizes checked ANOTHER upload's part
+    /// (another publisher's file under the same model id) and is no vote on
+    /// this one, either way. Every vote reads this — the origin download's
+    /// (`SharedState::accept_origin_part`) and the heal's two
+    /// (`auto_manage::canonical`) — so none can count it (2026-12-13: a
+    /// correct part of the canonical upload was deleted twice, once by each).
     pub fn checked_holder_tags(
         &self,
         shard_id: &ShardId,
+        part_size: u64,
         include: impl Fn(&NodeId) -> bool,
     ) -> Vec<u64> {
-        self.shard_holders
+        let tags: Vec<u64> = self
+            .shard_holders
             .get(shard_id)
             .map(|holders| {
                 holders
@@ -1499,7 +1509,22 @@ impl ModelRegistry {
                     .map(|(_, rec)| rec.build)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        tags.into_iter()
+            .filter(|&tag| {
+                let other_upload = self.tag_heard_only_at_other_sizes(shard_id, tag, part_size);
+                if other_upload {
+                    tracing::debug!(
+                        model = %shard_id.model_id,
+                        shard = shard_id.index,
+                        holder_build = %format!("{tag:016x}"),
+                        part_size,
+                        "DIAG: a holder that checked another upload's part (another size) is no vote on this one"
+                    );
+                }
+                !other_upload
+            })
+            .collect()
     }
 
     fn note_heard_part_hash(&self, shard_id: ShardId, hash: crate::types::Blake3Hash, size: u64) {
@@ -1521,7 +1546,7 @@ impl ModelRegistry {
     /// another tensor layout), never this one's bytes damaged in transit — a
     /// transfer that changes data keeps the size (huggingface/huggingface_hub#3643).
     /// `false` where the tag was never heard: unknown is not "other".
-    pub fn tag_heard_only_at_other_sizes(&self, shard_id: &ShardId, tag: u64, size: u64) -> bool {
+    fn tag_heard_only_at_other_sizes(&self, shard_id: &ShardId, tag: u64, size: u64) -> bool {
         self.heard_part_hashes.get(shard_id).is_some_and(|heard| {
             let mut with_tag = heard
                 .iter()
@@ -5119,18 +5144,54 @@ mod checked_holder_tests {
         // A DHT merge of the same holder says nothing about checking.
         registry.record_shard_holder(sid(0), a.clone());
         assert_eq!(
-            registry.checked_holder_tags(&sid(0), |_| true),
+            registry.checked_holder_tags(&sid(0), 250, |_| true),
             vec![t, t],
             "a and c: not ourselves, not the unchecked b"
         );
         assert_eq!(
-            registry.checked_holder_tags(&sid(0), |n| *n == c),
+            registry.checked_holder_tags(&sid(0), 250, |n| *n == c),
             vec![t],
             "only holders the caller accepts (connected now)"
         );
         // A newer announcement from c that no longer lists the model clears it.
         registry.record_shard_holder_with_build(sid(0), c.clone(), t, Some(false));
-        assert_eq!(registry.checked_holder_tags(&sid(0), |_| true), vec![t]);
+        assert_eq!(
+            registry.checked_holder_tags(&sid(0), 250, |_| true),
+            vec![t]
+        );
+    }
+
+    /// A holder that checked a part of ANOTHER size checked another upload's
+    /// part, and is no vote on a part of this size; one heard at this size, or
+    /// never heard at all, still is (2026-12-13).
+    #[test]
+    fn a_checked_holder_of_another_uploads_part_is_no_vote() {
+        let registry = ModelRegistry::with_local_node(NodeId([1u8; 32]));
+        let (a, b) = (NodeId([2u8; 32]), NodeId([3u8; 32]));
+        let (other, same) = ([7u8; 32], [8u8; 32]);
+        registry.note_heard_part_hash(sid(0), other, 392);
+        registry.note_heard_part_hash(sid(0), same, 485);
+        let (t_other, t_same) = (build_tag_from_hash(&other), build_tag_from_hash(&same));
+        registry.record_shard_holder_with_build(sid(0), a, t_other, Some(true));
+        registry.record_shard_holder_with_build(sid(0), b, t_same, Some(true));
+        assert_eq!(
+            registry.checked_holder_tags(&sid(0), 485, |_| true),
+            vec![t_same]
+        );
+        let mut at_392 = registry.checked_holder_tags(&sid(0), 392, |_| true);
+        at_392.sort_unstable();
+        assert_eq!(at_392, vec![t_other], "and the other way round");
+        assert_eq!(
+            registry.checked_holder_tags(&sid(1), 485, |_| true),
+            Vec::<u64>::new()
+        );
+        // A tag no manifest named is unknown, not "other": it still counts.
+        let unheard = build_tag_from_hash(&[9u8; 32]);
+        registry.record_shard_holder_with_build(sid(1), NodeId([4u8; 32]), unheard, Some(true));
+        assert_eq!(
+            registry.checked_holder_tags(&sid(1), 485, |_| true),
+            vec![unheard]
+        );
     }
 
     /// The hash a fetch is checked against must be HEARD even when this node's

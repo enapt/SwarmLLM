@@ -145,6 +145,9 @@ pub struct DownloadedPart {
     /// BLAKE3 of the bytes as they arrived — equal to the file's, checked
     /// after the file was synced to disk.
     pub hash: [u8; 32],
+    /// The part's size in bytes, as it arrived — what a holder's vote on it is
+    /// matched against (`ModelRegistry::checked_holder_tags`).
+    pub size: u64,
     /// The file's stamp when that read-back began, if it was still the same
     /// file once renamed into place — what `accept_origin_part` records as
     /// checked (#477), so the next start does not read the part again.
@@ -695,6 +698,7 @@ pub async fn download_shard(
     Ok(DownloadedPart {
         path: dest_path,
         hash: sent,
+        size: actual_size,
         stamp,
     })
 }

@@ -183,25 +183,12 @@ impl SharedState {
         shard_id: &ShardId,
         part: crate::model::huggingface::DownloadedPart,
     ) -> bool {
-        // A holder that checked a part of ANOTHER size holds another upload's
-        // part — the same model id fetched from another publisher, which the
-        // canonical choice is still moving the swarm off — so it cannot vote on
-        // this download either way. The vote exists for bytes damaged on the
-        // way, which arrive at the right size. Field rig 2026-12-13: Qwen's own
-        // 485 MB part of Qwen2.5-0.5B Q4_K_M, the canonical upload, discarded
-        // because a holder had checked a 392 MB part of another upload.
-        let size = std::fs::metadata(&part.path).map(|m| m.len()).ok();
-        let checked: Vec<u64> = self
+        // Only holders of a part this size vote: a holder of another upload's
+        // part (the same model id from another publisher) is none (field rig
+        // 2026-12-13, `ModelRegistry::checked_holder_tags`).
+        let checked = self
             .model_registry
-            .checked_holder_tags(shard_id, |n| self.peer_registry.contains_key(n))
-            .into_iter()
-            .filter(|&tag| {
-                !size.is_some_and(|size| {
-                    self.model_registry
-                        .tag_heard_only_at_other_sizes(shard_id, tag, size)
-                })
-            })
-            .collect();
+            .checked_holder_tags(shard_id, part.size, |n| self.peer_registry.contains_key(n));
         let previous = self
             .models
             .uncorroborated_origin_parts
@@ -655,6 +642,7 @@ mod tests {
                 crate::model::huggingface::DownloadedPart {
                     path: path.clone(),
                     hash: hash(bytes),
+                    size: bytes.len() as u64,
                     stamp: crate::model::parts_checked::FileStamp::of(&path),
                 },
             )
@@ -761,6 +749,7 @@ mod tests {
                 crate::model::huggingface::DownloadedPart {
                     path: path.clone(),
                     hash: hash(bytes),
+                    size: bytes.len() as u64,
                     stamp: None,
                 },
             )
@@ -793,6 +782,7 @@ mod tests {
             crate::model::huggingface::DownloadedPart {
                 path: path.clone(),
                 hash,
+                size: 5,
                 stamp: None,
             },
         ));
