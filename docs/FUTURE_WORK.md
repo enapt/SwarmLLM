@@ -7485,7 +7485,15 @@ read them, 37 MB a layer — now read in place (`QMatMul::forward_shared_rows`, 
 bits): 115.9-118.5 → 120.1-122.6 tok/s, the 7B Q4_K_M 39.0-40.2 → 40.1-41.2. ik_llama.cpp: 139-143. **Q5_K BUILT 2026-12-09** (a sixth `Kind`, ik's `Q5_K_R4` on our Q4_K kernels): Qwen2.5-1.5B
 Q5_K_M's 951-token prompt 70-71 → 158-160 tok/s at 4 threads, but decode ~7% SLOWER at 4 threads (30.1-30.8 → 32.3-34.4
 ms a step, `n1209/q5k_dec.sh`) and ~11% at 8 (30.3-31.0 → 33.7-34.5, `q5k_dec8.sh`; the plain layout is at the memory
-wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. **Residual 4
+wall, the repacked one is not) — the largest one-row cost of the six; the decode residual below now leads with it. **Narrowed 2026-12-13
+(benches, live node stopped):** streaming a 7B's gate|up in Q5_K cold (`~/swarmllm-ref/q5cold`), repacked is LEVEL at
+4 threads (1.004-1.010×) and 8 (0.973-0.998×), 5% slower only at 2, where one core's arithmetic is the limit; on the
+1.5B's own shapes, 28 cold layers (`~/swarmllm-ref/q5small`), 1.031-1.050× at 4 and 1.015-1.020× at 8 — half the
+node's gap. Per kind the clue is placement, not arithmetic: `o` and `q` have the SAME shape (1536 × 1536), and `o`
+reads 1.02-1.15× slower repacked in every run while `q` swings 0.93-1.39×; the 256-row `k`/`v` are 13-24% FASTER
+repacked, so no fixed cost per call. The kernel's one-row loop is ~43 vector instructions a 32-weight group of four
+rows (LLVM keeps it rolled for Q5_K), ~28 GB/s a core — not the wall. Next: the repacked weights' addresses (where the
+`o` copies land against the `q` ones) before any kernel change; results `~/swarmllm-gate/night1213/q5/`. **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
 `to_ref`, five switch + counter statics, the loader's `RepackKinds`, two print sites, five copies of the cfg dispatch
 ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. **DONE 2026-12-09 night:**
