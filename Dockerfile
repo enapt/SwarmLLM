@@ -120,6 +120,9 @@ ENV SWARMLLM_LOGGING_LEVEL=info
 #   8800/tcp  — HTTP API + admin dashboard
 #   8810/tcp  — P2P (Noise+Yamux, primary transport)
 #   8800/udp  — P2P (QUIC, optional)
+# Proves to the official MCP Registry that this image is the server named in
+# server.json (its OCI ownership check): .github/workflows/mcp-registry.yml.
+LABEL io.modelcontextprotocol.server.name="io.github.enapt/swarmllm"
 EXPOSE 8800/tcp 8810/tcp 8800/udp
 
 # Persistent data volume

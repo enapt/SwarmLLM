@@ -1,0 +1,65 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.enapt/swarmllm",
+  "title": "SwarmLLM",
+  "description": "Open LLMs on your computer and a peer-to-peer swarm: chat, compare models, fan out prompts",
+  "repository": {
+    "url": "https://github.com/enapt/SwarmLLM",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/enapt/SwarmLLM",
+  "version": "0.3.343-alpha",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/enapt/swarmllm:0.3.343-alpha",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:8800/mcp",
+        "headers": [
+          {
+            "name": "Authorization",
+            "value": "Bearer {SWARMLLM_API_KEY}",
+            "description": "The node's API key, the same value as SWARMLLM_API_KEY",
+            "isRequired": true,
+            "isSecret": true
+          }
+        ]
+      },
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "-p",
+          "value": "8800:8800",
+          "description": "The HTTP API, the dashboard and the MCP endpoint"
+        },
+        {
+          "type": "named",
+          "name": "-p",
+          "value": "8810:8810",
+          "description": "Peer-to-peer connections (TCP)"
+        },
+        {
+          "type": "named",
+          "name": "-p",
+          "value": "8800:8800/udp",
+          "description": "Peer-to-peer connections (QUIC)"
+        },
+        {
+          "type": "named",
+          "name": "-v",
+          "value": "swarmllm-data:/data",
+          "description": "Models, settings and the node's identity, kept between runs"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SWARMLLM_API_KEY",
+          "description": "A long random string: the node takes it as its API key, and the MCP client sends it",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

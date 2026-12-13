@@ -1,0 +1,83 @@
+name: MCP Registry
+
+# Lists each published release's Docker image in the official MCP Registry
+# (registry.modelcontextprotocol.io), from which MCP clients and other
+# directories find servers. Runs after the Docker workflow has pushed a
+# release's image, because the registry checks the image itself: its
+# `io.modelcontextprotocol.server.name` label (set in both Dockerfiles) must
+# equal `name` in server.json. Signs in with this workflow's GitHub identity
+# (OIDC), which may publish names under `io.github.enapt/`; no secret is kept.
+#
+# The steps follow the registry's own GitHub Actions guide
+# (docs/modelcontextprotocol-io/github-actions.mdx): mcp-publisher pinned to a
+# release and checked against its Sigstore bundle before it runs.
+on:
+  workflow_run:
+    workflows: ["Docker"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A published release tag whose image carries the label (e.g. v0.3.344-alpha)"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to the MCP Registry
+    # A release's image only: the Docker workflow's manual runs push dev tags.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'release')
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.26
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set the release's version and image in server.json
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::'$TAG' is not a release tag"; exit 1 ;;
+          esac
+          version="${TAG#v}"
+          jq --arg v "$version" --arg image "ghcr.io/enapt/swarmllm:$version" \
+            '.version = $v | .packages[0].identifier = $image' server.json > server.tmp
+          mv server.tmp server.json
+          jq -r '"\(.name) \(.version) \(.packages[0].identifier)"' server.json
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Sign in to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish
+        run: ./mcp-publisher publish
