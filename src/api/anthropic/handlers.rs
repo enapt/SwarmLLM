@@ -518,32 +518,25 @@ pub(super) async fn anthropic_stream(
                 // exactly what to change, arrived here as a clean empty turn and
                 // the reason never left the daemon.
                 Ok(Err(e)) => {
-                    let _ = crate::api::sse_send_live(
-                        &sse_tx,
-                        AnthropicSseEvent::Error {
-                            error_type: crate::error::classify_error(&e).2,
-                            message: e.to_string(),
-                        },
-                    )
-                    .await;
+                    let _ =
+                        crate::api::sse_send_live(&sse_tx, AnthropicSseEvent::from_error(&e)).await;
                 }
                 Err(_) => {
-                    let _ = crate::api::sse_send_live(
-                        &sse_tx,
-                        AnthropicSseEvent::Error {
-                            error_type: "api_error",
-                            message: "The inference pipeline stopped without \
-                                      returning a result. Nothing was generated."
-                                .to_string(),
-                        },
-                    )
-                    .await;
+                    // As the chat surface says the same (`router_inference_stream`).
+                    let died = crate::error::SwarmError::Internal(
+                        "The inference pipeline stopped without returning a result. Nothing \
+                         was generated."
+                            .to_string(),
+                    );
+                    let _ =
+                        crate::api::sse_send_live(&sse_tx, AnthropicSseEvent::from_error(&died))
+                            .await;
                 }
             }
         }
     });
 
-    Ok(build_anthropic_sse_response(sse_rx, progress_handle))
+    Ok(build_anthropic_sse_response(sse_rx, progress_handle).await)
 }
 
 /// Direct split-model non-streaming generation for Anthropic Messages API.
@@ -782,6 +775,7 @@ pub(super) async fn anthropic_split_stream(
                     AnthropicSseEvent::Error {
                         error_type: reason.error_type,
                         message: reason.message,
+                        status: reason.status,
                     },
                 )
                 .await;
@@ -832,7 +826,7 @@ pub(super) async fn anthropic_split_stream(
         .await;
     });
 
-    Ok(build_anthropic_sse_response(sse_rx, progress_handle))
+    Ok(build_anthropic_sse_response(sse_rx, progress_handle).await)
 }
 
 /// What the router's final result contributes to a streamed reply's epilogue:
@@ -932,7 +926,7 @@ pub(super) async fn anthropic_to_openai_proxy(
 
         // Cloud proxy: the wait is the upstream provider's, not ours, and there
         // is no local trace to report on. Keep-alive only.
-        return Ok(build_anthropic_sse_response(sse_rx, None));
+        return Ok(build_anthropic_sse_response(sse_rx, None).await);
     }
 
     // Non-streaming: read full JSON response.
@@ -1994,6 +1988,37 @@ mod route_in_body_tests {
             1,
             "only message_delta carries it: {events:?}"
         );
+    }
+
+    /// **A streamed Anthropic request refused before its first token answers
+    /// the HTTP failure its unstreamed sibling does** (#597), in the canonical
+    /// body `anthropic_error_envelope` rewrites into Anthropic's — not a 200
+    /// carrying an `error` event.
+    #[tokio::test]
+    async fn a_streamed_anthropic_refusal_before_its_first_token_answers_its_status() {
+        let app = test_app();
+        let response = anthropic_stream(
+            &app.state,
+            crate::api::route_test_support::fake_refusing_router("", || {
+                crate::error::SwarmError::Validation("This conversation is too long".into())
+            }),
+            Vec::new(),
+            crate::api::build_sampling_params(0.7, 1.0, 0, Some(8), Vec::new(), 0.0, 0.0, false, 0),
+            "msg_test".into(),
+            "m".into(),
+            Default::default(),
+            None,
+            crate::types::KeepAsked::Unasked,
+            crate::types::RequestedBy::Owner,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.0));
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
     }
 
     /// The reply that is not streamed carries the same object in its body, from

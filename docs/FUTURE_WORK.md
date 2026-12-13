@@ -9858,22 +9858,6 @@ decide whether a node holding many whole models should give one up for a wanted 
 
 ### API surface
 
-#### #597 — A streamed request refused before its first token answers HTTP 200 and an error event, so agent clients retry it
-`P1` · api · **OPEN** — 2026-12-13 · found checking the OpenClaw plugin against OpenClaw 2026.12.10
-
-On the live node (v0.3.343), Gemma 2 2B with a 12,009-token prompt against its 8,192 limit: unstreamed, **HTTP 400**
-`invalid_request_error` in 2.5 s; streamed, **HTTP 200** `text/event-stream` in 0.19 s, a role chunk, then a
-`data: {"error": …}` carrying the same message. A client reads the status: OpenClaw's gateway took the 200-then-error as
-a server fault and asked again 8 times, 18 s apart, each with its 40,191-token prompt, before telling its user "The
-AI service is having trouble" — the same refusal its one-off `agent exec` mode surfaced at once as a 400. Every
-refusal decided before the first token (length, a model no route serves, a key, a sampling knob) reaches a streaming
-client the same way. **Fix**: settle what can be refused before the response head goes out — the length check needs
-the rendered prompt's token count, which the stream path computes after opening — and answer those with
-`classify_error`'s status; keep the open-at-once stream (its queued/planning status, #251 (3)) for everything after.
-Prior art: OpenAI answers `context_length_exceeded` with HTTP 400 before any stream; vLLM's OpenAI server runs
-`_validate_input` (prompt + `max_tokens` against `max_model_len`) before it builds the `StreamingResponse`, so a
-too-long streamed request is a 400 there too. A test: a streamed over-long prompt answers 400 on both surfaces.
-
 #### #598 — `/v1/models` gave a model 65,536 tokens while the route planner found only computers serving 8,192
 `P2` · api/scheduling · **OPEN** — 2026-12-13 · found with #597
 
@@ -11250,7 +11234,30 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-13** (#588, #590, #591, #592, #593, #594, #595, #596)
+**Closed 2026-12-13** (#588, #590, #591, #592, #593, #594, #595, #596, #597)
+- #597 — `P1` — **A streamed request refused before its first token answered HTTP 200 and an `error` event, so agent
+  clients asked again — CLOSED: fixed.** Found checking the OpenClaw plugin against OpenClaw 2026.12.10: Gemma 2 2B with
+  a 12,009-token prompt against 8,192 was a 400 unstreamed and, streamed, a 200 + role chunk + `data: {"error": …}`;
+  OpenClaw's gateway read it as a server fault and asked again 8 times, 18 s apart, with its 40,191-token prompt. A
+  stream's response head now waits for its first word, at most `api::sse::HEAD_WAITS_AT_MOST` (the 15 s keep-alive
+  interval): **`api::sse::hold_the_head`**, called by BOTH encoders (`stream_events_to_sse`,
+  `build_anthropic_sse_response`), holds the opening frames (role chunk, `message_start`) and answers an `error` frame
+  that comes before any word as the failure its unstreamed sibling is — `StreamEvent::Error` / `AnthropicSseEvent::Error`
+  carry `classify_error`'s status, and `error::error_object` / `failure_response` build the same body `ApiError` does
+  (the `/v1/messages` middleware rewrites it into Anthropic's). `/v1/responses` awaits the chat answer before opening
+  its own stream; `truncation: "auto"` reads a refusal's numbers off the failure as it did off the stream. A request
+  silent past the bound opens as before with its first status line at once (`sse::first_tick`), so the dashboard's
+  "reading the prompt" line comes when it did. Reproduced first on the live node (v0.3.343): streamed 200 + error event.
+  After, on an isolated node (dev build, Gemma 2 2B whole, 19,613 tokens against 8,192): chat, messages and responses,
+  streamed and not, cold and warm, all 400 with the unstreamed body; a short streamed reply 200 at 0.17 s
+  (`~/swarmllm-gate/night1213/p597/run-fix.out`). Tests `head_tests` (three), a refusal on the chat and Anthropic
+  router streams (red with the refusal arm disabled), a failure after the first token kept in the stream, the
+  truncation reader. Prior art: llama.cpp's server waits for a streamed request's first result before its head and
+  answers an error first result as a plain failure (PR #16486); vLLM validates before it builds the
+  `StreamingResponse`, Ollama loads first; llama.cpp holds without a bound — ours is bounded because nothing can keep a
+  client alive before its head (undici's `headersTimeout` is 300 s). A refusal decided past 15 s (a cold load of a
+  large model before its worker counts the prompt) still rides the stream — evidence: `docs/invariants/api-surfaces.md`
+  § "A refusal before a stream's first word is answered as an HTTP failure".
 - #590 — `P2` — **A prompt longer than every holder in reach serves was refused only after the holders were asked in
   turn; `/v1/models` advertised a context the chosen route did not serve — CLOSED: fixed.** Field report 2026-12-12:
   `qwen3-30b-a3b-instruct-2507-q4-k-m` listed 65536; a 37,889-token prompt was refused at 32768 for layers 0-18, and a

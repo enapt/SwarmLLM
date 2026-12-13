@@ -1480,6 +1480,18 @@ macro_rules! log_at_level {
 /// `utils.js::extractErrorMessage`, which needs `hint_key` present either way.
 pub fn error_body(err: &SwarmError) -> serde_json::Value {
     let (_status, message, error_type) = classify_error(err);
+    error_object(&message, error_type, error_hint_with_key(err))
+}
+
+/// [`error_body`] from its parts, for a failure that reached the answer
+/// already classified: a stream refused before its first word is answered with
+/// the status and object its non-streamed sibling would have had (#597), and
+/// by then the typed error is a frame's fields.
+pub fn error_object(
+    message: &str,
+    error_type: &str,
+    hint: Option<(&str, &str)>,
+) -> serde_json::Value {
     let mut error_obj = serde_json::json!({
         "message": message,
         "type": error_type,
@@ -1490,11 +1502,17 @@ pub fn error_body(err: &SwarmError) -> serde_json::Value {
     // for anything that cannot translate. `hint_key` is additive: it is
     // what the dashboard looks up to show the same advice in the user's own
     // language, and what a client can branch on without matching prose.
-    if let Some((key, hint_text)) = error_hint_with_key(err) {
+    if let Some((key, hint_text)) = hint {
         error_obj["hint"] = serde_json::Value::String(hint_text.to_string());
         error_obj["hint_key"] = serde_json::Value::String(key.to_string());
     }
     error_obj
+}
+
+/// A failure answered as one: `status` and `{"error": object}`, the shape
+/// [`ApiError`]'s response has (built by [`error_object`]).
+pub fn failure_response(status: StatusCode, object: serde_json::Value) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": object }))).into_response()
 }
 
 impl IntoResponse for ApiError {
@@ -1513,11 +1531,7 @@ impl IntoResponse for ApiError {
             "API request failed"
         );
 
-        (
-            status,
-            Json(serde_json::json!({ "error": error_body(&self.0) })),
-        )
-            .into_response()
+        failure_response(status, error_body(&self.0))
     }
 }
 

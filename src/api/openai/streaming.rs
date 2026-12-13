@@ -1,7 +1,6 @@
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::Json;
-use futures::stream::Stream;
 use std::convert::Infallible;
 use tokio_stream::StreamExt;
 
@@ -168,12 +167,14 @@ fn build_chat_completion_response(
 pub struct StreamFailure {
     pub message: String,
     pub error_type: &'static str,
+    /// The status the non-streamed sibling answers with (#597).
+    pub status: axum::http::StatusCode,
 }
 
 impl StreamFailure {
     /// Classify at the point of failure, where the typed error is still in hand.
     pub fn from_error(err: &crate::error::SwarmError) -> Self {
-        let (_status, _message, error_type) = crate::error::classify_error(err);
+        let (status, _message, error_type) = crate::error::classify_error(err);
         // `err.to_string()`, not the classified message: that one is
         // deliberately redacted to "An internal error occurred" for the
         // catch-all, and this slot feeds an operator-facing log as well as the
@@ -181,6 +182,7 @@ impl StreamFailure {
         StreamFailure {
             message: err.to_string(),
             error_type,
+            status,
         }
     }
 }
@@ -1396,7 +1398,7 @@ async fn router_inference_stream(
         stream_session_id,
         progress_handle,
     )
-    .into_response())
+    .await)
 }
 
 /// Direct split-model generation (non-streaming).
@@ -1486,7 +1488,7 @@ pub(super) async fn split_stream_response(
     keep: crate::types::KeepAsked,
     requested_by: crate::types::RequestedBy,
     route_override: Option<crate::inference::route_override::RoutePlanOverride>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> axum::response::Response {
     let reply_tools = tools.reader();
     // Captured before `state` is moved into the generation task. This is the
     // LOCAL-model streaming path — the one most likely to sit in a long prefill
@@ -1660,6 +1662,7 @@ pub(super) async fn split_stream_response(
                         error_type: reason.error_type,
                         hint: None,
                         hint_key: None,
+                        status: reason.status,
                     },
                 )
                 .await;
@@ -1733,7 +1736,7 @@ pub(super) async fn split_stream_response(
         );
     });
 
-    stream_events_to_sse(rx, request_id, created, model_name, None, progress_handle)
+    stream_events_to_sse(rx, request_id, created, model_name, None, progress_handle).await
 }
 
 pub(super) async fn stream_response(
@@ -1743,7 +1746,7 @@ pub(super) async fn stream_response(
     model_name: String,
     prompt: String,
     params: SamplingParams,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
     // Captured before `state` moves into the generation task below.
     let progress_handle = Some((
@@ -1827,7 +1830,7 @@ pub(super) async fn stream_response(
         );
     });
 
-    stream_events_to_sse(rx, request_id, created, model_name, None, progress_handle)
+    stream_events_to_sse(rx, request_id, created, model_name, None, progress_handle).await
 }
 
 /// Convert a StreamEvent receiver into an SSE stream of OpenAI-format chat completion chunks.
@@ -1847,14 +1850,32 @@ pub(super) async fn stream_response(
 /// purpose — a streaming path added later inherits it without its author
 /// having to know (see `.claude/rules/architecture.md` § "One invariant, N
 /// paths").
-fn stream_events_to_sse(
+///
+/// **Its head waits for the stream's first word** (`api::sse::hold_the_head`,
+/// #597): a refusal before any token is answered as the HTTP failure its
+/// non-streamed sibling is, not as a 200 carrying an `error` event.
+async fn stream_events_to_sse(
     rx: tokio::sync::mpsc::Receiver<StreamEvent>,
     request_id: String,
     created: i64,
     model_name: String,
     session_id: Option<String>,
     progress: Option<(std::sync::Arc<crate::daemon::SharedState>, uuid::Uuid)>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+) -> axum::response::Response {
+    let (held, rest, waited_out) = match crate::api::sse::hold_the_head(
+        rx,
+        StreamEvent::first_word,
+        crate::api::sse::HEAD_WAITS_AT_MOST,
+    )
+    .await
+    {
+        crate::api::sse::Head::Refused(answer) => return answer,
+        crate::api::sse::Head::Open {
+            held,
+            rest,
+            waited_out,
+        } => (held, rest, waited_out),
+    };
     let mut json_buf = Vec::with_capacity(512);
     // Set when the terminal frame is emitted, so the progress ticker below
     // knows to stop. `merge` ends only when BOTH sides end, so without this the
@@ -1894,164 +1915,164 @@ fn stream_events_to_sse(
             })
         },
     };
-    let stream =
-        futures::StreamExt::inspect(tokio_stream::wrappers::ReceiverStream::new(rx), move |_| {
-            activity.note()
-        })
-        .map(move |event| match event {
-            StreamEvent::Delta { content, role } => {
-                let chunk = ChatCompletionChunk {
-                    id: request_id.clone(),
-                    object: "chat.completion.chunk",
-                    created,
-                    model: model_name.clone(),
-                    choices: vec![ChunkChoice {
-                        index: 0,
-                        delta: Delta {
-                            role,
-                            content,
-                            reasoning_content: None,
-                            tool_calls: None,
-                        },
-                        finish_reason: None,
-                        logprobs: None,
-                    }],
-                    session_id: None,
-                    usage: None,
-                    swarmllm: None,
-                };
-                json_buf.clear();
-                let json = if serde_json::to_writer(&mut json_buf, &chunk).is_ok() {
-                    // R108: per-token. Move the buffer into String without
-                    // copying; serde_json::to_writer guarantees valid UTF-8 so
-                    // `from_utf8` cannot fail. Re-prime json_buf for the next
-                    // event with the same starting capacity.
-                    let taken = std::mem::take(&mut json_buf);
-                    json_buf = Vec::with_capacity(512);
-                    String::from_utf8(taken).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                Ok::<_, Infallible>(Event::default().data(json))
-            }
-            // The finish chunk: the reply's last word on itself — the session
-            // to send back, and which computers served it (#251 (3)).
-            StreamEvent::Finish { reason, route } => {
-                let chunk = ChatCompletionChunk {
-                    id: request_id.clone(),
-                    object: "chat.completion.chunk",
-                    created,
-                    model: model_name.clone(),
-                    choices: vec![ChunkChoice {
-                        index: 0,
-                        delta: Delta {
-                            role: None,
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: None,
-                        },
-                        finish_reason: Some(reason),
-                        logprobs: None,
-                    }],
-                    session_id: session_id.clone(),
-                    usage: None,
-                    swarmllm: crate::api::SwarmllmReply::for_route(route),
-                };
-                json_buf.clear();
-                let json = if serde_json::to_writer(&mut json_buf, &chunk).is_ok() {
-                    // R108: per-token. Move the buffer into String without
-                    // copying; serde_json::to_writer guarantees valid UTF-8 so
-                    // `from_utf8` cannot fail. Re-prime json_buf for the next
-                    // event with the same starting capacity.
-                    let taken = std::mem::take(&mut json_buf);
-                    json_buf = Vec::with_capacity(512);
-                    String::from_utf8(taken).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                Ok::<_, Infallible>(Event::default().data(json))
-            }
-            StreamEvent::ToolCalls { calls } => {
-                // One chunk carrying the whole tool-call set, with content null —
-                // the shape a client expects alongside finish_reason "tool_calls".
-                let chunk = ChatCompletionChunk {
-                    id: request_id.clone(),
-                    object: "chat.completion.chunk",
-                    created,
-                    model: model_name.clone(),
-                    choices: vec![ChunkChoice {
-                        index: 0,
-                        delta: Delta {
-                            role: None,
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: Some(calls),
-                        },
-                        finish_reason: None,
-                        logprobs: None,
-                    }],
-                    session_id: None,
-                    usage: None,
-                    swarmllm: None,
-                };
-                Ok::<_, Infallible>(
-                    Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()),
-                )
-            }
-            StreamEvent::Reasoning { text } => {
-                let chunk = ChatCompletionChunk {
-                    id: request_id.clone(),
-                    object: "chat.completion.chunk",
-                    created,
-                    model: model_name.clone(),
-                    choices: vec![ChunkChoice {
-                        index: 0,
-                        delta: Delta {
-                            role: None,
-                            content: None,
-                            reasoning_content: Some(text),
-                            tool_calls: None,
-                        },
-                        finish_reason: None,
-                        logprobs: None,
-                    }],
-                    session_id: None,
-                    usage: None,
-                    swarmllm: None,
-                };
-                Ok::<_, Infallible>(
-                    Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()),
-                )
-            }
-            failure @ StreamEvent::Error { .. } => Ok(Event::default().data(error_frame(&failure))),
-            StreamEvent::Usage {
-                prompt_tokens,
-                completion_tokens,
-            } => {
-                // OpenAI 2024+ stream_options.include_usage: emit one extra
-                // chunk with empty `choices: []` and the usage object filled,
-                // immediately before `[DONE]`.
-                let chunk = ChatCompletionChunk {
-                    id: request_id.clone(),
-                    object: "chat.completion.chunk",
-                    created,
-                    model: model_name.clone(),
-                    choices: Vec::new(),
-                    session_id: None,
-                    usage: Some(crate::api::openai::types::Usage::from_counts(
-                        prompt_tokens,
-                        completion_tokens,
-                    )),
-                    swarmllm: None,
-                };
-                let json = serde_json::to_string(&chunk).unwrap_or_default();
-                Ok(Event::default().data(json))
-            }
-            StreamEvent::Done => {
-                let _ = finished_tx.send(true);
-                Ok(Event::default().data("[DONE]"))
-            }
-        });
+    let stream = futures::StreamExt::inspect(
+        futures::stream::iter(held).chain(tokio_stream::wrappers::ReceiverStream::new(rest)),
+        move |_| activity.note(),
+    )
+    .map(move |event| match event {
+        StreamEvent::Delta { content, role } => {
+            let chunk = ChatCompletionChunk {
+                id: request_id.clone(),
+                object: "chat.completion.chunk",
+                created,
+                model: model_name.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: Delta {
+                        role,
+                        content,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                session_id: None,
+                usage: None,
+                swarmllm: None,
+            };
+            json_buf.clear();
+            let json = if serde_json::to_writer(&mut json_buf, &chunk).is_ok() {
+                // R108: per-token. Move the buffer into String without
+                // copying; serde_json::to_writer guarantees valid UTF-8 so
+                // `from_utf8` cannot fail. Re-prime json_buf for the next
+                // event with the same starting capacity.
+                let taken = std::mem::take(&mut json_buf);
+                json_buf = Vec::with_capacity(512);
+                String::from_utf8(taken).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Ok::<_, Infallible>(Event::default().data(json))
+        }
+        // The finish chunk: the reply's last word on itself — the session
+        // to send back, and which computers served it (#251 (3)).
+        StreamEvent::Finish { reason, route } => {
+            let chunk = ChatCompletionChunk {
+                id: request_id.clone(),
+                object: "chat.completion.chunk",
+                created,
+                model: model_name.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: None,
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    },
+                    finish_reason: Some(reason),
+                    logprobs: None,
+                }],
+                session_id: session_id.clone(),
+                usage: None,
+                swarmllm: crate::api::SwarmllmReply::for_route(route),
+            };
+            json_buf.clear();
+            let json = if serde_json::to_writer(&mut json_buf, &chunk).is_ok() {
+                // R108: per-token. Move the buffer into String without
+                // copying; serde_json::to_writer guarantees valid UTF-8 so
+                // `from_utf8` cannot fail. Re-prime json_buf for the next
+                // event with the same starting capacity.
+                let taken = std::mem::take(&mut json_buf);
+                json_buf = Vec::with_capacity(512);
+                String::from_utf8(taken).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Ok::<_, Infallible>(Event::default().data(json))
+        }
+        StreamEvent::ToolCalls { calls } => {
+            // One chunk carrying the whole tool-call set, with content null —
+            // the shape a client expects alongside finish_reason "tool_calls".
+            let chunk = ChatCompletionChunk {
+                id: request_id.clone(),
+                object: "chat.completion.chunk",
+                created,
+                model: model_name.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: None,
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(calls),
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                session_id: None,
+                usage: None,
+                swarmllm: None,
+            };
+            Ok::<_, Infallible>(
+                Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()),
+            )
+        }
+        StreamEvent::Reasoning { text } => {
+            let chunk = ChatCompletionChunk {
+                id: request_id.clone(),
+                object: "chat.completion.chunk",
+                created,
+                model: model_name.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: None,
+                        content: None,
+                        reasoning_content: Some(text),
+                        tool_calls: None,
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                session_id: None,
+                usage: None,
+                swarmllm: None,
+            };
+            Ok::<_, Infallible>(
+                Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()),
+            )
+        }
+        failure @ StreamEvent::Error { .. } => Ok(Event::default().data(error_frame(&failure))),
+        StreamEvent::Usage {
+            prompt_tokens,
+            completion_tokens,
+        } => {
+            // OpenAI 2024+ stream_options.include_usage: emit one extra
+            // chunk with empty `choices: []` and the usage object filled,
+            // immediately before `[DONE]`.
+            let chunk = ChatCompletionChunk {
+                id: request_id.clone(),
+                object: "chat.completion.chunk",
+                created,
+                model: model_name.clone(),
+                choices: Vec::new(),
+                session_id: None,
+                usage: Some(crate::api::openai::types::Usage::from_counts(
+                    prompt_tokens,
+                    completion_tokens,
+                )),
+                swarmllm: None,
+            };
+            let json = serde_json::to_string(&chunk).unwrap_or_default();
+            Ok(Event::default().data(json))
+        }
+        StreamEvent::Done => {
+            let _ = finished_tx.send(true);
+            Ok(Event::default().data("[DONE]"))
+        }
+    });
 
     // Interleave progress comments with the token stream. A merged ticker
     // rather than a timeout on the receiver, because it has to keep firing
@@ -2068,12 +2089,18 @@ fn stream_events_to_sse(
         progress,
         finished_rx,
         std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS),
+        crate::api::sse::first_tick(
+            waited_out,
+            std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS),
+        ),
         Some(idle),
     );
 
-    Sse::new(StreamExt::merge(stream, ticker)).keep_alive(
-        KeepAlive::new().interval(std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS)),
-    )
+    Sse::new(StreamExt::merge(stream, ticker))
+        .keep_alive(
+            KeepAlive::new().interval(std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS)),
+        )
+        .into_response()
 }
 
 /// A failure frame's data, `{"error": {message, type, hint, hint_key}}` — the
@@ -2089,6 +2116,7 @@ pub(super) fn error_frame(event: &StreamEvent) -> String {
         error_type,
         hint,
         hint_key,
+        ..
     } = event
     else {
         return String::new();
@@ -2162,6 +2190,76 @@ mod route_in_body_tests {
                 .count(),
             1,
             "only the finish chunk carries it: {chunks:?}"
+        );
+    }
+
+    /// **A streamed request refused before its first token answers the HTTP
+    /// failure its unstreamed sibling does** (#597): OpenClaw read the old 200
+    /// carrying an `error` event as a server fault and asked again 8 times.
+    /// Driven through the real stream task and encoder.
+    #[tokio::test]
+    async fn a_streamed_request_refused_before_its_first_token_answers_its_status() {
+        let app = test_app();
+        let response = router_inference_stream(
+            &app.state,
+            crate::api::route_test_support::fake_refusing_router("", || {
+                crate::error::SwarmError::Validation("This conversation is too long".into())
+            }),
+            &chat_request(),
+            Vec::new(),
+            "swarm-test".into(),
+            0,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.0));
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("too long")),
+            "{body}"
+        );
+    }
+
+    /// A failure AFTER the first token can only be said in the stream: 200,
+    /// the text, then the error event — never a finish.
+    #[tokio::test]
+    async fn a_failure_after_the_first_token_stays_in_the_stream() {
+        let app = test_app();
+        let response = router_inference_stream(
+            &app.state,
+            crate::api::route_test_support::fake_refusing_router("Par", || {
+                crate::error::SwarmError::Validation("This conversation is too long".into())
+            }),
+            &chat_request(),
+            Vec::new(),
+            "swarm-test".into(),
+            0,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.0));
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let payloads = sse_payloads(response).await;
+        let chunks: Vec<serde_json::Value> = payloads
+            .iter()
+            .filter(|p| *p != "[DONE]")
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect();
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "Par", "{chunks:?}");
+        assert!(
+            chunks.iter().any(|c| c.get("error").is_some()),
+            "the failure is said: {chunks:?}"
         );
     }
 

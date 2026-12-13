@@ -108,6 +108,40 @@ pub(crate) fn fake_router(reply: &'static str) -> tokio::sync::mpsc::Sender<Rout
     router_tx
 }
 
+/// A router that answers a streamed request with `failure`, after writing
+/// `written` first (empty: refused before its first word, #597) — what the
+/// router does when the plan or a worker refuses (`StreamSubmit`'s
+/// `result_tx`, the token sender dropped).
+pub(crate) fn fake_refusing_router(
+    written: &'static str,
+    failure: fn() -> crate::error::SwarmError,
+) -> tokio::sync::mpsc::Sender<RouterCommand> {
+    let (router_tx, mut router_rx) = tokio::sync::mpsc::channel::<RouterCommand>(4);
+    tokio::spawn(async move {
+        let Some(RouterCommand::StreamSubmit {
+            request,
+            result_tx,
+            token_tx,
+        }) = router_rx.recv().await
+        else {
+            return;
+        };
+        let token_tx = token_tx.with_trace(two_computer_trace(request.id));
+        if !written.is_empty() {
+            let _ = token_tx
+                .send(StreamingTokenEvent {
+                    text: written.to_string(),
+                    finish_reason: None,
+                    matched_stop_sequence: None,
+                })
+                .await;
+        }
+        drop(token_tx);
+        let _ = result_tx.send(Err(failure()));
+    });
+    router_tx
+}
+
 /// The `data:` payloads of an SSE body, read to its end.
 pub(crate) async fn sse_payloads(response: axum::response::Response) -> Vec<String> {
     let bytes = tokio::time::timeout(

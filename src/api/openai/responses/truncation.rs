@@ -57,8 +57,9 @@ const MOST_RETRIES: usize = 8;
 
 /// The ONE way the Responses API asks the chat door for its reply: with
 /// `truncation: "auto"`, a refusal for length drops the oldest turns and asks
-/// again. A streamed reply is read up to its first generated text first —
-/// the refusal arrives inside the stream, before any token — and handed on
+/// again. A streamed reply's refusal before its first token is an HTTP failure
+/// (the chat door holds its head for it, #597), or — past that hold — inside
+/// the stream, which is read up to its first generated text and handed on
 /// whole, nothing of it lost or repeated.
 pub async fn chat_in_the_window(
     state: AppState,
@@ -116,6 +117,21 @@ async fn refusal_at_the_start(
     Option<crate::error::ServedContextRefusal>,
 ) {
     let (parts, body) = response.into_parts();
+    // Refused before its first word: the chat door answered the HTTP failure
+    // its unstreamed sibling is (#597), the error object as the whole body.
+    if !parts.status.is_success() {
+        let bytes = axum::body::to_bytes(body, super::MAX_UPSTREAM_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let refusal = match StartOfStream::of(&String::from_utf8_lossy(&bytes)) {
+            StartOfStream::Refused(message) => crate::error::served_context_refusal(&message),
+            _ => None,
+        };
+        return (
+            Ok(Response::from_parts(parts, axum::body::Body::from(bytes))),
+            refusal,
+        );
+    }
     let mut rest = body.into_data_stream();
     let mut read: Vec<Bytes> = Vec::new();
     let mut pending = BytesMut::new();
@@ -284,6 +300,29 @@ mod tests {
         let mut alone = vec![turn(Role::System, "s"), turn(Role::User, &long)];
         assert!(!drop_oldest_turns(&mut alone, 10_000));
         assert_eq!(alone.len(), 2);
+    }
+
+    /// A streamed chat request refused before its first token is now the HTTP
+    /// failure (#597): `truncation: "auto"` still reads its numbers off it,
+    /// and the failure is handed on whole.
+    #[tokio::test]
+    async fn a_streamed_refusal_answered_as_a_failure_is_read_for_its_numbers() {
+        let message = "Validation error: This conversation is too long for m: 19613 tokens of \
+                       prompt against a limit of 8192, which leaves no room for a reply.";
+        let failure = crate::error::failure_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            crate::error::error_object(message, "invalid_request_error", None),
+        );
+        let (answer, refusal) = refusal_at_the_start(failure).await;
+        let refusal = refusal.expect("the refusal's numbers are read");
+        assert_eq!((refusal.tokens, refusal.limit), (19613, 8192));
+        let answer = answer.unwrap_or_else(|e| panic!("{}", e.0));
+        assert_eq!(answer.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], message);
     }
 
     #[test]

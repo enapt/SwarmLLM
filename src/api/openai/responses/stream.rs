@@ -51,18 +51,15 @@ use super::MAX_UPSTREAM_BODY_BYTES;
 
 /// Entry point for streaming `/v1/responses` on the local-inference path.
 ///
-/// V1 (responses_api_v2): the chat-completions handler is *not* awaited
-/// before the SSE stream opens. We yield `response.created` and
-/// `response.in_progress` immediately, then await the inference future
-/// inside the generator. This shaves the chat handler's preflight latency
-/// (model resolution, worker probe, template build, etc.) off the
-/// first-token timing — `response.created` arrives within a few ms of the
-/// HTTP handler entering the route.
+/// The chat-completions handler IS awaited before this stream opens (#597):
+/// it answers once the reply's first word is known or its head's hold ends
+/// (`api::sse::HEAD_WAITS_AT_MOST`), so a refusal before any token is answered
+/// as the HTTP failure the unstreamed request gets. (It was not awaited
+/// before — `response.created` went out within a few ms — and an over-long
+/// prompt reached an agent client as a 200 carrying `response.failed`.)
 ///
-/// Errors from chat_completions (whether sync `ApiError` or non-success
-/// `Response`) surface as `response.failed` events in the open SSE stream
-/// rather than HTTP error responses, since by the time the future resolves
-/// the SSE response has already been sent.
+/// A failure after that point surfaces as `response.failed` in the open
+/// stream, since by then the SSE response has already been sent.
 pub async fn run_streaming(
     state: AppState,
     headers: axum::http::HeaderMap,
@@ -99,15 +96,25 @@ pub async fn run_streaming(
     let state_for_chat = state.clone();
     let headers_for_chat = headers.clone();
     let truncation = super::truncation::Truncation::of(&req);
-    let chat_future = async move {
-        super::truncation::chat_in_the_window(
-            state_for_chat,
-            headers_for_chat,
-            chat_req,
-            truncation,
-        )
-        .await
-    };
+    // The chat answer is awaited BEFORE this stream opens (#597): the chat
+    // door holds its own head until the reply's first word (at most
+    // `api::sse::HEAD_WAITS_AT_MOST`), so a refusal before any token — a
+    // prompt longer than the model serves — comes back here as its HTTP
+    // failure, and is answered as one rather than as a 200 carrying
+    // `response.failed`, which an agent client reads as a server fault and
+    // asks again. A request still silent at the bound opens as before, and a
+    // later failure rides the stream.
+    let chat_answer = super::truncation::chat_in_the_window(
+        state_for_chat,
+        headers_for_chat,
+        chat_req,
+        truncation,
+    )
+    .await?;
+    if !chat_answer.status().is_success() {
+        return Ok(chat_answer);
+    }
+    let chat_future = async move { Ok::<_, ApiError>(chat_answer) };
 
     let buffered_stream = build_response_event_stream(
         chat_future,

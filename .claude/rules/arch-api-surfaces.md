@@ -171,7 +171,7 @@ Every failure is `{"error": {"message", "type", "param", "code"}}`: take bodies 
 
 ## A stream that fails must say so (2026-09-01)
 
-A failure is `StreamEvent::Error` typed through `classify_error` with no finish delta (Anthropic: `AnthropicSseEvent::Error`) — never a natural `stop` / `end_turn`. Guard: `a_stream_that_fails_never_pretends_the_model_chose_to_stop`, on BOTH surfaces.
+A failure is `StreamEvent::Error` typed through `classify_error` with no finish delta (Anthropic: `AnthropicSseEvent::Error`) — never a natural `stop` / `end_turn`. Guard: `a_stream_that_fails_never_pretends_the_model_chose_to_stop`, on BOTH surfaces. Before its first word it is no stream: **`api::sse::hold_the_head`** (both encoders) answers it as the HTTP failure, ≤ 15 s (#597, § "A refusal before a stream's first word").
 
 → `docs/invariants/api-surfaces.md` § "A stream that fails must say so (2026-09-01)"
 

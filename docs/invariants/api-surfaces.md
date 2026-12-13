@@ -1423,6 +1423,47 @@ handlers}.rs`. It scanned only the OpenAI one until 2026-09-14; the Anthropic
 sibling was correct by hand-inspection and unguarded, which is how the OpenAI
 one came to need the guard in the first place.
 
+## A refusal before a stream's first word is answered as an HTTP failure (2026-12-13, #597)
+
+**The rule.** A streamed request is not yet a stream until it has said something: its response head waits for
+the first word, at most `api::sse::HEAD_WAITS_AT_MOST` (the keep-alive interval, 15 s). `api::sse::hold_the_head`
+is the one place that decides it, and both encoders call it (`openai::streaming::stream_events_to_sse`,
+`anthropic::sse::build_anthropic_sse_response`) — a new streaming path inherits it by using either. Each surface
+says what an event is (`StreamEvent::first_word`, `AnthropicSseEvent::first_word`): the opening frames every
+reply sends, refused or not (the role chunk, an empty delta; `message_start`, an empty text block) are held with
+the head; an `error` frame before anything else is the answer, with the status `classify_error` gave it (carried
+on the frame, `StreamEvent::Error::status`) and the body `error::error_object` builds, the same as `ApiError`'s;
+anything else opens the stream with everything held, in order. A stream silent at the bound opens as before
+with its first status line due at once (`sse::first_tick`), so a watching client sees it when it did before.
+`/v1/responses` awaits the chat answer before opening its own stream, and `truncation: "auto"` reads a refusal's
+numbers off the failure (`refusal_at_the_start`) as it reads them off a stream.
+
+**Why.** Checking the OpenClaw plugin against OpenClaw 2026.12.10 on the live node (v0.3.343): Gemma 2 2B with a
+12,009-token prompt against 8,192 answered **400** unstreamed in 2.5 s and, streamed, **200** in 0.19 s, a role
+chunk and `data: {"error": …}`. OpenClaw's gateway took the 200-then-error for a server fault and asked again 8
+times, 18 s apart, each with its 40,191-token prompt, before telling its user "The AI service is having trouble".
+A client reads the status; OpenAI's SDKs raise a streamed error object without retrying, but an agent's own loop
+retries a 200 that broke.
+
+**Prior art.** llama.cpp's server waits for a streamed request's first result before it sends the head and
+answers an error first result as a plain failure ("in streaming mode, the first error must be treated as
+non-stream response", PR #16486: "no way to return non-200 status code once you call
+`set_chunked_content_provider`"). vLLM renders and validates the request before it builds the
+`StreamingResponse`; Ollama schedules (loads) the model before writing its first NDJSON line. llama.cpp holds the
+head without a bound, through the whole prompt read — ours is bounded, because nothing can keep a client alive
+before its head: undici's `headersTimeout` (300 s, not reset by any byte) and a proxy's idle timeout apply.
+
+**Measured** (isolated node, dev build, Gemma 2 2B whole, 19,613 tokens against 8,192,
+`~/swarmllm-gate/night1213/p597/rig.sh`): chat, messages and responses, streamed and not, the first one cold
+(load + refusal in 3.6 s), all **400** with the unstreamed body (Anthropic's shape on `/v1/messages`, rewritten
+by `anthropic_error_envelope`); a short streamed reply 200 at 0.17 s.
+
+**What a change must keep.** (1) Never hold the head past the bound, and never send a frame before deciding —
+an SSE head cannot be taken back. (2) A refusal decided AFTER the bound (a large model's cold load before its
+worker counts the prompt) still rides the stream as `StreamEvent::Error`: the rule above, "a stream that fails
+must say so", still applies to it. (3) The held refusal is built from the frame's own status and fields — never
+by mapping an error type back to a status, which would be a second classifier.
+
 ## Two counters both called "tokens" — write down which event each one counts
 
 `StreamReassembler::truncated()` is the single answer to "did tokens the peer

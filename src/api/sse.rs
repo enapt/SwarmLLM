@@ -86,6 +86,10 @@ pub enum StreamEvent {
         error_type: &'static str,
         hint: Option<&'static str>,
         hint_key: Option<&'static str>,
+        /// The status its non-streamed sibling answers with: a refusal that
+        /// comes before the stream's first word is answered with it, as an
+        /// HTTP failure (`hold_the_head`, #597).
+        status: axum::http::StatusCode,
     },
     /// A complete set of tool calls recovered from a local model's output.
     ///
@@ -138,11 +142,13 @@ impl StreamEvent {
             Some((key, text)) => (Some(key), Some(text)),
             None => (None, None),
         };
+        let (status, _message, error_type) = crate::error::classify_error(err);
         StreamEvent::Error {
             message: err.to_string(),
-            error_type: crate::error::classify_error(err).2,
+            error_type,
             hint,
             hint_key,
+            status,
         }
     }
 }
@@ -156,6 +162,134 @@ pub async fn send_role_preamble(tx: &mpsc::Sender<StreamEvent>) -> bool {
     })
     .await
     .is_ok()
+}
+
+/// How long a stream's response head waits for its first word (#597): the
+/// keep-alive interval, so a client is never kept from anything it would have
+/// been sent before its first keep-alive, and far inside the 300 s a Node
+/// client (undici's `headersTimeout`) allows a head.
+pub(crate) const HEAD_WAITS_AT_MOST: std::time::Duration =
+    std::time::Duration::from_secs(crate::api::SSE_KEEPALIVE_INTERVAL_SECS);
+
+/// What one event of a stream says about its first word.
+pub(crate) enum FirstWord {
+    /// Framing every reply opens with, refused or not (the role chunk,
+    /// `message_start`): held back with the head.
+    Opening,
+    /// The request was refused before it wrote anything: this is the answer,
+    /// an HTTP failure with its non-streamed sibling's status and body.
+    Refused(axum::response::Response),
+    /// Anything else: the head goes out, with what was held before it.
+    Spoke,
+}
+
+/// A stream's head, once its first word is known.
+pub(crate) enum Head<E> {
+    /// Refused before a word: answer this instead of a stream.
+    Refused(axum::response::Response),
+    /// Open the stream: the events held so far, in order, then the rest.
+    Open {
+        held: Vec<E>,
+        rest: mpsc::Receiver<E>,
+        /// The stream said nothing within the hold: its first status line
+        /// goes out with the head ([`first_tick`]).
+        waited_out: bool,
+    },
+}
+
+/// When an opened stream's first status line is due: at once where its head
+/// waited out the hold — the line a client was sent one keep-alive interval in
+/// before #597, sent at the same moment — else one interval in.
+pub(crate) fn first_tick(waited_out: bool, interval: std::time::Duration) -> std::time::Duration {
+    if waited_out {
+        std::time::Duration::ZERO
+    } else {
+        interval
+    }
+}
+
+/// Hold a stream's response head until its first word, at most `at_most`.
+///
+/// A refusal decided before the first token — a prompt longer than the model
+/// serves, a model no computer can run — used to reach a streaming client as
+/// HTTP 200 and an `error` event, while the same request unstreamed was a
+/// 400/404/503. Agent clients read the status: OpenClaw took the 200-then-error
+/// for a server fault and asked again eight times, each with its 40,191-token
+/// prompt (FUTURE_WORK #597). Held here, the refusal is answered as its
+/// sibling's failure; a request still silent at `at_most` (a queue, a long
+/// load, a long prompt read) opens as before, and a later refusal rides the
+/// stream. Both encoders call this, so a new streaming path inherits it.
+///
+/// Prior art: llama.cpp's server waits for a streamed request's first result
+/// before it sends the head and answers an error first result as a plain
+/// failure ("in streaming mode, the first error must be treated as non-stream
+/// response", PR #16486); vLLM and Ollama validate or load before they build
+/// the streaming response. llama.cpp holds the head without a bound, through
+/// the whole prompt read — the bound is ours, since nothing can keep a client
+/// alive before its head.
+pub(crate) async fn hold_the_head<E>(
+    mut rx: mpsc::Receiver<E>,
+    read: impl Fn(&E) -> FirstWord,
+    at_most: std::time::Duration,
+) -> Head<E> {
+    let deadline = tokio::time::Instant::now() + at_most;
+    let mut held = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            // Silent past the bound: open as before, its status due now.
+            Err(_) => {
+                return Head::Open {
+                    held,
+                    rest: rx,
+                    waited_out: true,
+                }
+            }
+            // Ended without a word: what it said goes out as it was.
+            Ok(None) => {
+                return Head::Open {
+                    held,
+                    rest: rx,
+                    waited_out: false,
+                }
+            }
+            Ok(Some(event)) => match read(&event) {
+                FirstWord::Opening => held.push(event),
+                FirstWord::Refused(answer) => return Head::Refused(answer),
+                FirstWord::Spoke => {
+                    held.push(event);
+                    return Head::Open {
+                        held,
+                        rest: rx,
+                        waited_out: false,
+                    };
+                }
+            },
+        }
+    }
+}
+
+impl StreamEvent {
+    /// The chat surface's reading for [`hold_the_head`]: the role chunk (and
+    /// an empty delta) opens every reply; an error before anything else is the
+    /// answer.
+    pub(crate) fn first_word(&self) -> FirstWord {
+        match self {
+            StreamEvent::Delta { content, .. } if content.as_deref().unwrap_or("").is_empty() => {
+                FirstWord::Opening
+            }
+            StreamEvent::Error {
+                message,
+                error_type,
+                hint,
+                hint_key,
+                status,
+            } => FirstWord::Refused(crate::error::failure_response(
+                *status,
+                crate::error::error_object(message, error_type, hint_key.zip(*hint)),
+            )),
+            _ => FirstWord::Spoke,
+        }
+    }
 }
 
 /// One-line human-readable progress note for an SSE comment frame.
@@ -323,6 +457,9 @@ pub(crate) fn progress_ticker(
     // millisecond scale and assert exactly, instead of either waiting out a
     // real interval or pulling in tokio's `test-util` clock.
     interval: std::time::Duration,
+    // When the FIRST tick is due: `interval`, or at once where the stream's
+    // head waited out its hold (`first_tick`, #597).
+    first_after: std::time::Duration,
     // REQUIRED, not defaulted: a surface decides whether it has a data event
     // its clients can safely be sent, and says `None` if it has not.
     idle: Option<IdleKeepAlive>,
@@ -330,10 +467,10 @@ pub(crate) fn progress_ticker(
        + Send
        + 'static {
     futures::stream::unfold(
-        (progress, finished, idle),
-        move |(p, mut finished, idle)| async move {
+        (progress, finished, idle, first_after),
+        move |(p, mut finished, idle, wait)| async move {
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::time::sleep(wait) => {}
                 changed = finished.changed() => {
                     // Err means the sender is gone with the token stream.
                     if changed.is_err() {
@@ -366,7 +503,7 @@ pub(crate) fn progress_ticker(
                 .into_iter()
                 .fold(base, |e, line| e.comment(line));
 
-            Some((Ok(event), (p, finished, idle)))
+            Some((Ok(event), (p, finished, idle, interval)))
         },
     )
 }
@@ -393,6 +530,7 @@ mod error_frame_tests {
                 error_type,
                 hint,
                 hint_key,
+                ..
             } => {
                 assert!(
                     message.contains("llama-3.2-3b"),
@@ -430,6 +568,120 @@ mod error_frame_tests {
                 _ => panic!("from_error must build an Error frame"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+    use crate::error::SwarmError;
+    use std::time::Duration;
+
+    fn role() -> StreamEvent {
+        StreamEvent::Delta {
+            content: None,
+            role: Some("assistant".into()),
+        }
+    }
+
+    fn text(t: &str) -> StreamEvent {
+        StreamEvent::Delta {
+            content: Some(t.into()),
+            role: None,
+        }
+    }
+
+    fn too_long() -> SwarmError {
+        SwarmError::Validation("This conversation is too long for m".into())
+    }
+
+    async fn body_json(answer: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// **A refusal before the stream's first word is answered as its
+    /// unstreamed sibling is** (#597): the status and body `ApiError` gives
+    /// the same failure, not a 200 with an `error` event an agent client
+    /// reads as a server fault and asks again.
+    #[tokio::test]
+    async fn a_refusal_before_the_first_word_is_answered_as_a_failure() {
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(role()).await.unwrap();
+        tx.send(StreamEvent::from_error(&too_long())).await.unwrap();
+        let Head::Refused(answer) =
+            hold_the_head(rx, StreamEvent::first_word, Duration::from_secs(5)).await
+        else {
+            panic!("a refusal before any word must not open the stream");
+        };
+        let sibling =
+            axum::response::IntoResponse::into_response(crate::error::ApiError(too_long()));
+        assert_eq!(answer.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(answer.status(), sibling.status());
+        assert_eq!(body_json(answer).await, body_json(sibling).await);
+    }
+
+    /// A stream that wrote something opens with everything held, in order;
+    /// a failure after it stays in the stream, where it can only be said now.
+    #[tokio::test]
+    async fn a_stream_that_spoke_opens_with_what_it_held() {
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(role()).await.unwrap();
+        tx.send(text("Par")).await.unwrap();
+        tx.send(StreamEvent::from_error(&too_long())).await.unwrap();
+        let Head::Open {
+            held,
+            mut rest,
+            waited_out,
+        } = hold_the_head(rx, StreamEvent::first_word, Duration::from_secs(5)).await
+        else {
+            panic!("a stream that wrote must open");
+        };
+        assert!(!waited_out);
+        assert!(
+            matches!(&held[..], [StreamEvent::Delta { role: Some(_), .. }, StreamEvent::Delta { content: Some(t), .. }] if t == "Par")
+        );
+        assert!(matches!(rest.recv().await, Some(StreamEvent::Error { .. })));
+    }
+
+    /// A request silent past the bound — a queue, a long load or prompt read —
+    /// opens as before, its first status line due at once; one that ended
+    /// without a word sends what it said.
+    #[tokio::test]
+    async fn a_silent_stream_opens_at_the_bound_with_its_status_due() {
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(role()).await.unwrap();
+        let Head::Open {
+            held, waited_out, ..
+        } = hold_the_head(rx, StreamEvent::first_word, Duration::from_millis(50)).await
+        else {
+            panic!("silence is not a refusal");
+        };
+        assert!(waited_out);
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            first_tick(waited_out, Duration::from_secs(15)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            first_tick(false, Duration::from_secs(15)),
+            Duration::from_secs(15)
+        );
+        drop(tx);
+
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(role()).await.unwrap();
+        drop(tx);
+        let Head::Open {
+            held, waited_out, ..
+        } = hold_the_head(rx, StreamEvent::first_word, Duration::from_secs(5)).await
+        else {
+            panic!("an ended stream opens");
+        };
+        assert!(!waited_out);
+        assert_eq!(held.len(), 1);
     }
 }
 
@@ -517,7 +769,13 @@ mod ticker_tests {
         state.active_traces.insert(rid, trace);
 
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let ticker = progress_ticker(Some((state, rid)), rx, Duration::from_millis(5), None);
+        let ticker = progress_ticker(
+            Some((state, rid)),
+            rx,
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            None,
+        );
         futures::pin_mut!(ticker);
         let event = tokio::time::timeout(Duration::from_secs(5), ticker.next())
             .await
@@ -549,7 +807,13 @@ mod ticker_tests {
     #[tokio::test]
     async fn a_finished_response_ends_the_ticker_without_waiting_out_the_interval() {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let ticker = progress_ticker(None, rx, Duration::from_secs(3600), None);
+        let ticker = progress_ticker(
+            None,
+            rx,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            None,
+        );
         futures::pin_mut!(ticker);
 
         tx.send(true).expect("receiver is alive");
@@ -568,7 +832,13 @@ mod ticker_tests {
     #[tokio::test]
     async fn an_unfinished_response_still_gets_keep_alives() {
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let ticker = progress_ticker(None, rx, Duration::from_millis(20), None);
+        let ticker = progress_ticker(
+            None,
+            rx,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            None,
+        );
         futures::pin_mut!(ticker);
         for i in 0..3 {
             let item = tokio::time::timeout(Duration::from_secs(5), ticker.next())
@@ -599,6 +869,7 @@ mod ticker_tests {
         let ticker = progress_ticker(
             None,
             rx,
+            Duration::from_millis(20),
             Duration::from_millis(20),
             Some(idle_keep_alive(&activity)),
         );
@@ -640,6 +911,7 @@ mod ticker_tests {
             None,
             rx,
             Duration::from_millis(1000),
+            Duration::from_millis(1000),
             Some(idle_keep_alive(&activity)),
         );
         futures::pin_mut!(ticker);
@@ -664,7 +936,13 @@ mod ticker_tests {
     #[tokio::test]
     async fn a_dropped_stream_ends_the_ticker() {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let ticker = progress_ticker(None, rx, Duration::from_secs(3600), None);
+        let ticker = progress_ticker(
+            None,
+            rx,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            None,
+        );
         futures::pin_mut!(ticker);
         drop(tx);
         let ended = tokio::time::timeout(Duration::from_millis(500), ticker.next())

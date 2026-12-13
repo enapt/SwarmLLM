@@ -79,7 +79,48 @@ pub(super) enum AnthropicSseEvent {
     Error {
         error_type: &'static str,
         message: String,
+        /// The status its non-streamed sibling answers with: a refusal before
+        /// the stream's first word is answered with it (#597).
+        status: axum::http::StatusCode,
     },
+}
+
+impl AnthropicSseEvent {
+    /// A failure frame from the typed error — kind and status both from
+    /// `classify_error`, the one answer.
+    pub(super) fn from_error(err: &crate::error::SwarmError) -> Self {
+        let (status, _message, error_type) = crate::error::classify_error(err);
+        AnthropicSseEvent::Error {
+            error_type,
+            message: err.to_string(),
+            status,
+        }
+    }
+
+    /// This surface's reading for `api::sse::hold_the_head` (#597):
+    /// `message_start` and an empty text block open every reply; an error
+    /// before anything else is answered as an HTTP failure, in the canonical
+    /// body `anthropic_error_envelope` rewrites into Anthropic's.
+    fn first_word(&self) -> crate::api::sse::FirstWord {
+        use crate::api::sse::FirstWord;
+        match self {
+            AnthropicSseEvent::MessageStart { .. }
+            | AnthropicSseEvent::ContentBlockStart { .. }
+            | AnthropicSseEvent::ContentBlockStop { .. } => FirstWord::Opening,
+            AnthropicSseEvent::ContentBlockDelta { text, .. } if text.is_empty() => {
+                FirstWord::Opening
+            }
+            AnthropicSseEvent::Error {
+                error_type,
+                message,
+                status,
+            } => FirstWord::Refused(crate::error::failure_response(
+                *status,
+                crate::error::error_object(message, error_type, None),
+            )),
+            _ => FirstWord::Spoke,
+        }
+    }
 }
 
 /// Translate our canonical error type into one the Anthropic API defines.
@@ -205,6 +246,7 @@ pub(super) fn serialize_anthropic_event(event: &AnthropicSseEvent) -> (&'static 
         AnthropicSseEvent::Error {
             error_type,
             message,
+            ..
         } => (
             "error",
             serde_json::json!({
@@ -222,10 +264,27 @@ pub(super) fn serialize_anthropic_event(event: &AnthropicSseEvent) -> (&'static 
 /// the OpenAI encoder gives, so a long prefill reads as progress on this API
 /// too rather than as an idle socket. Pass `None` where no trace exists (a
 /// cloud proxy stream, for instance, whose latency is not ours to explain).
-pub(super) fn build_anthropic_sse_response(
+///
+/// **Its head waits for the stream's first word** (`api::sse::hold_the_head`,
+/// #597): a refusal before any text is answered as an HTTP failure.
+pub(super) async fn build_anthropic_sse_response(
     sse_rx: tokio::sync::mpsc::Receiver<AnthropicSseEvent>,
     progress: Option<(std::sync::Arc<crate::daemon::SharedState>, uuid::Uuid)>,
 ) -> axum::response::Response {
+    let (held, rest, waited_out) = match crate::api::sse::hold_the_head(
+        sse_rx,
+        AnthropicSseEvent::first_word,
+        crate::api::sse::HEAD_WAITS_AT_MOST,
+    )
+    .await
+    {
+        crate::api::sse::Head::Refused(answer) => return answer,
+        crate::api::sse::Head::Open {
+            held,
+            rest,
+            waited_out,
+        } => (held, rest, waited_out),
+    };
     // `watch` rather than an `AtomicBool`: the ticker waits on this — see
     // `api::sse::progress_ticker`.
     let (finished_tx, finished_rx) = tokio::sync::watch::channel(false);
@@ -241,7 +300,11 @@ pub(super) fn build_anthropic_sse_response(
                 .data(serde_json::json!({ "type": "ping" }).to_string())
         }),
     };
-    let stream = tokio_stream::wrappers::ReceiverStream::new(sse_rx).map(move |event| {
+    let stream = tokio_stream::StreamExt::chain(
+        futures::stream::iter(held),
+        tokio_stream::wrappers::ReceiverStream::new(rest),
+    )
+    .map(move |event| {
         activity.note();
         let (event_type, data) = serialize_anthropic_event(&event);
         // `message_stop` is Anthropic's terminal frame; after it the ticker
@@ -259,6 +322,10 @@ pub(super) fn build_anthropic_sse_response(
         progress,
         finished_rx,
         std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS),
+        crate::api::sse::first_tick(
+            waited_out,
+            std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS),
+        ),
         Some(idle),
     );
     Sse::new(tokio_stream::StreamExt::merge(stream, ticker))
@@ -440,6 +507,7 @@ mod block_sequencing_tests {
         let (name, data) = serialize_anthropic_event(&AnthropicSseEvent::Error {
             error_type: "invalid_request_error",
             message: "This conversation is too long".into(),
+            status: axum::http::StatusCode::BAD_REQUEST,
         });
         assert_eq!(name, "error", "must use the SSE `error` event name");
         let v: serde_json::Value = serde_json::from_str(&data).expect("valid JSON");
