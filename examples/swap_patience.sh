@@ -112,6 +112,9 @@ cat > "$DIR/config.toml" <<'EOF'
 enable_mdns = false
 bootstrap_peers = []
 
+[ui]
+open_browser_on_start = false
+
 [auto_manage]
 enabled = false
 prune_enabled = false

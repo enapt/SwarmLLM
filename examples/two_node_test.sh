@@ -60,6 +60,9 @@ disable_default_bootstrap = true
 gossip_network_id = "swarmllm-twonode-test"
 enable_mdns = false
 
+[ui]
+open_browser_on_start = false
+
 [auto_manage]
 enabled = false
 CFG
@@ -99,6 +102,9 @@ bootstrap_peers = ["$SERVER_ADDR"]
 disable_default_bootstrap = true
 gossip_network_id = "swarmllm-twonode-test"
 enable_mdns = false
+
+[ui]
+open_browser_on_start = false
 
 [auto_manage]
 enabled = false

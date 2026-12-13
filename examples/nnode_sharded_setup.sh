@@ -84,6 +84,9 @@ for i in $(seq 0 "$HOLDERS"); do
     # The coordinator holds no part of the model; it must share another.
     [ "$i" = 0 ] && rig_share "${PREFIX}_0"
     cat > "${PREFIX}_$i/config.toml" <<CFG
+[ui]
+open_browser_on_start = false
+
 [auto_manage]
 enabled = false
 prune_enabled = false

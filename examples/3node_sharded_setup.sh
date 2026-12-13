@@ -135,6 +135,9 @@ done
 #   looks like and those nodes must not be stranded.
 for label in a b c; do
     cat > /tmp/swarm_bench_$label/config.toml <<'CFG'
+[ui]
+open_browser_on_start = false
+
 [auto_manage]
 enabled = false
 

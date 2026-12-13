@@ -54,6 +54,9 @@ write_config() {  # $1 = budget in MB
 [resources]
 max_ram_mb = $1
 
+[ui]
+open_browser_on_start = false
+
 [auto_manage]
 enabled = false
 

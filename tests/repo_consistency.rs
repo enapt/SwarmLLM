@@ -17120,3 +17120,173 @@ fn the_locale_guard_sees_every_browser_locale_call() {
         "every bare call, never a comment or a passed locale"
     );
 }
+
+/// Does this line of a shell script start a node (`… run -p` / `run --port`)?
+/// A comment never does.
+fn starts_a_node(line: &str) -> bool {
+    !line.trim_start().starts_with('#')
+        && [" run -p", " run --port"].iter().any(|form| {
+            line.match_indices(form).any(|(at, _)| {
+                line[at + form.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c == ' ' || c == '"' || c == '=')
+            })
+        })
+}
+
+/// Where a node this script starts would open a browser tab, as 1-based line
+/// numbers: each config it WRITES (`> …config.toml`, by heredoc or `printf`)
+/// without `open_browser_on_start = false`, and — where it writes none — each
+/// node it starts, which then reads a config not its own (the live node's opens
+/// a tab). A stub `xdg-open` first on PATH (`nobrowser`) covers every node the
+/// script starts: on Linux it is the node's only way to open one
+/// (`daemon::helpers::open_browser`). An append (`>>`) adds to a config already
+/// written, so it is not a config of its own.
+fn browser_tab_openings(script: &str) -> Vec<usize> {
+    let lines: Vec<&str> = script.lines().collect();
+    let code = |l: &str| !l.trim_start().starts_with('#');
+    if lines.iter().any(|l| code(l) && l.contains("nobrowser")) {
+        return Vec::new();
+    }
+    let switch = "open_browser_on_start = false";
+    let mut open = Vec::new();
+    let mut writes = 0usize;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let to_a_config = code(line) && line.contains("config.toml") && !line.contains(">>");
+        if let Some(at) = line
+            .find("<<")
+            .filter(|&at| to_a_config && line[..at].contains('>'))
+        {
+            let term: String = line[at + 2..]
+                .trim_start_matches('-')
+                .trim_start()
+                .trim_start_matches(['\'', '"'])
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            writes += 1;
+            let mut held = false;
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim() != term {
+                held |= lines[j].contains(switch);
+                j += 1;
+            }
+            if !held {
+                open.push(i + 1);
+            }
+            i = j + 1;
+            continue;
+        }
+        if to_a_config && line.trim_start().starts_with("printf") && line.contains('>') {
+            writes += 1;
+            if !line.contains(switch) {
+                open.push(i + 1);
+            }
+        }
+        i += 1;
+    }
+    if writes == 0 {
+        open.extend(
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| starts_a_node(l))
+                .map(|(n, _)| n + 1),
+        );
+    }
+    open
+}
+
+/// A node a test starts never opens a browser tab. 25 dashboard tabs, one per
+/// rig restart, held 8.5 GB of this machine (gotcha #839); on 2026-12-13 two
+/// rigs copied from `two_node_test.sh`, which lacked the switch, opened one at
+/// every node start, as did eight other scripts here.
+#[test]
+fn no_test_node_opens_a_browser_tab() {
+    let dir = repo_root().join("examples");
+    let mut offenders = Vec::new();
+    let mut starting = 0usize;
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {dir:?}: {e}")) {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_none_or(|x| x != "sh") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a script");
+        if text.lines().any(starts_a_node) {
+            starting += 1;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        offenders.extend(
+            browser_tab_openings(&text)
+                .into_iter()
+                .map(|line| format!("examples/{name}:{line}")),
+        );
+    }
+    assert!(
+        starting >= 20,
+        "the scan saw {starting} scripts that start a node; it no longer reads how they start one"
+    );
+    offenders.sort();
+    assert!(
+        offenders.is_empty(),
+        "a node started here would open a browser tab — put `[ui]` + `open_browser_on_start = \
+         false` in every config the script writes, or a stub `xdg-open` (`nobrowser`) first on \
+         PATH where the node reads a config not its own:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
+#[test]
+fn the_browser_tab_guard_sees_every_way_a_script_opens_one() {
+    let start = "\"$BIN\" run -p 8931 > log 2>&1 &\n";
+    assert_eq!(
+        browser_tab_openings(start),
+        vec![1],
+        "a node on a config not its own"
+    );
+    assert_eq!(
+        browser_tab_openings("nohup $B run --port $p --data-dir $D > $L 2>&1 &\n"),
+        vec![1],
+        "the long flag"
+    );
+    assert!(
+        browser_tab_openings("# \"$BIN\" run -p 1\n").is_empty(),
+        "a comment"
+    );
+    assert!(
+        browser_tab_openings(&format!("export PATH=\"$OUT/nobrowser:$PATH\"\n{start}")).is_empty(),
+        "the stub covers every start"
+    );
+    let heredoc = |body: &str| {
+        format!(
+            "cat > \"$D/config.toml\" <<'CFG'\n[auto_manage]\nenabled = false\n{body}CFG\n{start}"
+        )
+    };
+    assert_eq!(
+        browser_tab_openings(&heredoc("")),
+        vec![1],
+        "a config without the switch"
+    );
+    assert!(
+        browser_tab_openings(&heredoc("[ui]\nopen_browser_on_start = false\n")).is_empty(),
+        "a config with it"
+    );
+    assert_eq!(
+        browser_tab_openings(&format!(
+            "printf '[auto_manage]\\nenabled = false\\n' > \"$D/config.toml\"\n{start}"
+        )),
+        vec![1],
+        "a printf config without the switch"
+    );
+    assert_eq!(
+        browser_tab_openings(&format!(
+            "{}cat >> \"$D/config.toml\" <<EOF\n[inference]\nEOF\n",
+            heredoc("[ui]\nopen_browser_on_start = false\n")
+        )),
+        Vec::<usize>::new(),
+        "an append adds to a config already written"
+    );
+}

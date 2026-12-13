@@ -57,6 +57,10 @@ PROMPT="${PROMPT:-Count from one to twenty in words.}"
 [ -f "$KEY_FILE" ] || { echo "no api key at $KEY_FILE"; exit 2; }
 KEY=$(cat "$KEY_FILE")
 mkdir -p "$OUT"
+# This node runs on the live data directory, whose config opens a dashboard tab
+# on every start: a stub xdg-open first on PATH keeps a test from opening one (gotcha #839).
+mkdir -p "$OUT/nobrowser" && printf '#!/bin/sh\nexit 0\n' > "$OUT/nobrowser/xdg-open" \
+  && chmod +x "$OUT/nobrowser/xdg-open" && export PATH="$OUT/nobrowser:$PATH"
 
 stop_nodes() {
   # By /proc/PID/exe, never a cmdline pattern: `pgrep -f` matches shell
