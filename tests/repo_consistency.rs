@@ -7205,6 +7205,72 @@ fn the_readme_speeds_guard_catches_a_release_that_did_not_refresh_them() {
     );
 }
 
+/// What the README's top says about speed in words, and the table in its speed
+/// section that says it in numbers. The top stays qualitative so it cannot go
+/// stale by itself (user, 2026-11-09); the tables age out
+/// (`README_SPEED_MAX_AGE_DAYS`), and a claim left standing after its table
+/// went would be a claim nothing measures (2026-12-13, the README rewritten
+/// for people who star it to run it).
+const README_CLAIMS_AND_THEIR_TABLES: &[(&str, &str)] = &[
+    ("faster than llama.cpp", "**Against llama.cpp.**"),
+    ("faster than it can alone", "**Across computers.**"),
+];
+
+/// Each claim the README makes outside its speed section about speed, with the
+/// table inside it that must still be there.
+fn readme_claims_without_their_tables(readme: &str) -> Vec<String> {
+    let (Some(begin), Some(end)) = (
+        readme.find("<!-- speeds:begin"),
+        readme.find("<!-- speeds:end -->"),
+    ) else {
+        return vec![
+            "README.md has no `<!-- speeds:begin` … `<!-- speeds:end -->` section.".into(),
+        ];
+    };
+    let outside = format!("{}{}", &readme[..begin], &readme[end..]);
+    let inside = &readme[begin..end];
+    README_CLAIMS_AND_THEIR_TABLES
+        .iter()
+        .filter(|(claim, table)| outside.contains(claim) && !inside.contains(table))
+        .map(|(claim, table)| {
+            format!(
+                "README.md says \"{claim}\" outside its speed section, but the speed section has no \
+                 {table} table any more: measure it again on the current release, or take the claim \
+                 out of the README's top."
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_readmes_speed_claims_keep_their_tables() {
+    let readme = std::fs::read_to_string(repo_root().join("README.md")).expect("README.md");
+    let problems = readme_claims_without_their_tables(&readme);
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+}
+
+/// The guard above fires on a claim whose table went, and only then.
+#[test]
+fn the_readme_claims_guard_catches_a_claim_left_without_its_table() {
+    let page = |top: &str, tables: &str| {
+        format!("# x\n{top}\n<!-- speeds:begin, reviewed -->\n{tables}\n<!-- speeds:end -->\nmore")
+    };
+    let both = "**Across computers.** rows\n**Against llama.cpp.** rows";
+    let claims = "faster than llama.cpp and faster than it can alone";
+    assert!(readme_claims_without_their_tables(&page(claims, both)).is_empty());
+    assert!(readme_claims_without_their_tables(&page("no claims", "")).is_empty());
+    let one_gone = readme_claims_without_their_tables(&page(claims, "**Across computers.** rows"));
+    assert_eq!(one_gone.len(), 1, "{one_gone:?}");
+    assert!(one_gone[0].contains("llama.cpp"));
+    assert_eq!(
+        readme_claims_without_their_tables(&page(claims, "")).len(),
+        2,
+        "both claims, neither table"
+    );
+    // A claim INSIDE the speed section is the table's own prose, never checked.
+    assert!(readme_claims_without_their_tables(&page("", "faster than llama.cpp")).is_empty());
+}
+
 /// The guard above must actually fire on the shape it forbids — including the
 /// one rustfmt produces, which is what four guards in this file could not see
 /// before 2026-08-30.

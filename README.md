@@ -4,52 +4,52 @@
 [![Discord](https://img.shields.io/badge/discord-join%20chat-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/nq9be3u828)
 [![GitHub stars](https://img.shields.io/github/stars/enapt/SwarmLLM?style=flat&label=stars)](https://github.com/enapt/SwarmLLM)
 [![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
-[![CI](https://github.com/enapt/SwarmLLM/actions/workflows/ci.yml/badge.svg)](https://github.com/enapt/SwarmLLM/actions/workflows/ci.yml)
-[![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange.svg)](https://www.rust-lang.org/)
 
-## Run AI on your own computer. Run bigger AI together.
+**Free AI on your own computer — and when a model is too big for it,
+computers team up over the internet to run it together.**
 
-SwarmLLM is a free app that gives you a ChatGPT-style assistant running on
-your own computer, using open AI models from Meta, Google, OpenAI, Alibaba,
-Mistral and others. When a model is too big for one machine, computers running
-SwarmLLM team up over the internet and run it together, each holding part of
-it. Teamed with a computer on another continent, a laptop runs a 14-billion-
-parameter model faster than it can alone, and models no home computer can
-hold, like Llama 3.3 70B, run across several.
-
+A ChatGPT-style assistant that runs open AI models — Llama, Qwen, Gemma,
+gpt-oss, Mistral and more — on your own Windows, Mac or Linux computer.
 **No account · No subscription · No ads · No crypto · Open source · Updates itself**
 
-**[Download](#get-started)** · **[What people use it for](#what-people-use-it-for)** · **[Join the Discord](https://discord.gg/nq9be3u828)** · **[Get help](#get-help)** · **[For developers](#for-developers)**
+**Download it for your computer:**
+
+| Windows | Mac | Linux |
+|---|---|---|
+| **[With an NVIDIA RTX 30-series card or newer](https://github.com/enapt/SwarmLLM/releases/latest/download/swarmllm-windows-x86_64-gpu.zip)** | **[With an Apple chip (M1 or newer)](https://github.com/enapt/SwarmLLM/releases/latest/download/swarmllm-macos-aarch64.tar.gz)** | **[With an NVIDIA RTX 30-series card or newer](https://github.com/enapt/SwarmLLM/releases/latest/download/swarmllm-linux-x86_64-cuda.AppImage)** |
+| **[Any other Windows computer](https://github.com/enapt/SwarmLLM/releases/latest/download/swarmllm-windows-x86_64-cpu.zip)** | **[With an Intel chip](https://github.com/enapt/SwarmLLM/releases/latest/download/swarmllm-macos-x86_64.tar.gz)** | **[Any other Linux computer](https://github.com/enapt/SwarmLLM/releases/latest/download/swarmllm-linux-x86_64.AppImage)** |
+
+Not sure about your graphics card? Take **"Any other"**: it runs on any computer, on the processor.
+Then open it, pick a model and chat — [step by step below](#get-started). Docker, `.deb`/`.rpm` and
+downloads for older computers are on the [release page](https://github.com/enapt/SwarmLLM/releases/latest).
 
 ![The SwarmLLM chat: two everyday questions, each answered by Llama 3.2 3B on this computer in about a second](docs/images/chat.png)
 
-> [!IMPORTANT]
-> **Keep automatic updates on, or your computer drops off the swarm.** New
-> versions come out often, sometimes more than one a day, and **a computer two
-> or more releases behind is disconnected until it updates.** Updates are on
-> unless you turned them off: **Settings → Software updates** should say
-> *Install automatically and restart when idle*. The `.deb`/`.rpm` packages and
-> the Docker images can't update themselves — install the new package, or pull
-> the new image, when a release comes out.
+## Why people run it
+
+- **It's fast.** On the same computer it writes replies faster than llama.cpp,
+  on a graphics card and on the processor alone. ([The numbers](#how-fast-is-it))
+- **It runs models bigger than your computer.** Computers in the swarm each
+  hold part of a big model and answer together — up to Llama 3.3 70B. Teamed
+  with a computer on another continent, a laptop writes a 14-billion-parameter
+  model's code several times faster than it can alone.
+- **There's nothing to set up.** Install it, pick a model, chat. The app shows
+  which models fit your computer and keeps itself up to date.
+- **It's a free API for your tools.** OpenAI- and Anthropic-compatible: point
+  Claude Code, Continue, Cline, Open WebUI or Home Assistant at it.
+  ([How](#use-it-as-an-api))
+- **It's safe to leave running.** Other computers can't run programs on yours —
+  they only exchange parts of AI models and the numbers the AI works with — and
+  you choose how much of your computer it may use, and when.
 
 ## Get started
 
-Pick the download for your computer from the
-[latest release page](https://github.com/enapt/SwarmLLM/releases/latest):
+**1. Download** the file for your computer [from the table above](#swarmllm).
 
-| Your computer | Download | Runs models on |
-|---|---|---|
-| Windows with an NVIDIA RTX 30-series card or newer | `swarmllm-windows-x86_64-gpu.zip` | the graphics card and the processor |
-| Windows, any other (AMD or Intel graphics, no card, not sure) | `swarmllm-windows-x86_64-cpu.zip` | the processor |
-| Mac with an Apple chip (M1 or newer) | `swarmllm-macos-aarch64.tar.gz` | the processor, for now |
-| Mac with an Intel chip (2013 or newer) | `swarmllm-macos-x86_64.tar.gz` | the processor |
-| Linux with an NVIDIA RTX 30-series card or newer | `swarmllm-linux-x86_64-cuda.AppImage` | the graphics card and the processor |
-| Linux, any other | `swarmllm-linux-x86_64.AppImage` | the processor |
+**2. Open it.**
 
-A Windows or Linux computer with a processor from before 2013 needs the
-download with `-baseline` in its name, which runs on the processor only.
-
-**Windows**
+<details>
+<summary><b>Windows</b></summary>
 
 1. Right-click the downloaded file and choose **Extract All**.
 2. Open the extracted folder and double-click **`swarmllm.exe`**. If Windows
@@ -60,7 +60,10 @@ download with `-baseline` in its name, which runs on the processor only.
    open** (minimising is fine) — closing it switches SwarmLLM off. The app
    opens in your web browser by itself.
 
-**Mac**
+</details>
+
+<details>
+<summary><b>Mac</b></summary>
 
 1. Double-click the download to unpack it, and keep the folder in
    **Documents** or **Downloads** — not in Applications, where it can't update
@@ -71,7 +74,10 @@ download with `-baseline` in its name, which runs on the processor only.
 3. A Terminal window opens — that's SwarmLLM running, so leave it open. The
    app appears in your web browser.
 
-**Linux**
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
 
 1. Make the download runnable: right-click it, choose **Properties →
    Permissions** and tick **Allow executing file as program** (or run
@@ -81,30 +87,42 @@ download with `-baseline` in its name, which runs on the processor only.
    file where you can change it, such as **Downloads**: it updates itself by
    replacing that file.
 
-Rather use a terminal? The `.tar.gz` downloads hold the same program: unpack
-one and run `./swarmllm run`.
+Rather use a terminal? The `.tar.gz` downloads on the release page hold the
+same program: unpack one and run `./swarmllm run`.
 
-**Then pick a model and start chatting.** The app shows which models fit your
+</details>
+
+<details>
+<summary><b>Docker, or a Linux package</b></summary>
+
+```bash
+curl -LO https://raw.githubusercontent.com/enapt/SwarmLLM/main/docker-compose.yml
+docker compose up -d                 # add --profile gpu for an NVIDIA card
+docker exec swarmllm cat /data/api_key   # the access key the app asks for
+```
+
+Then open `localhost:8800`. The `.deb`/`.rpm` packages (which run as a
+background service) are on the
+[release page](https://github.com/enapt/SwarmLLM/releases/latest). Neither
+these nor the Docker images update themselves: install the new package, or
+pull the new image, when a release comes out. Step-by-step help for every
+system is in the
+**[installation guide](https://enapt.github.io/SwarmLLM/getting-started/installation.html)**.
+
+</details>
+
+**3. Pick a model and start chatting.** The app shows which models fit your
 computer. Your first one is a one-time download of a few gigabytes. If the
 browser doesn't open by itself, type `localhost:8800` into its address bar.
 
 ![The Models tab: search for a model, see its size and whether it runs on your computer, and download it](docs/images/models.png)
 
-**And leave it running, and tell someone near you.** While SwarmLLM is open,
+**Then leave it running, and tell someone near you.** While SwarmLLM is open,
 your computer helps the swarm with what it can spare, and every computer nearby
 makes bigger models faster for everyone around it —
-[here's why](#help-build-the-swarm).
-
-<details>
-<summary>Docker or Linux packages?</summary>
-
-The `.deb`/`.rpm` packages (which run as a background service and don't
-update themselves) are on the same release page, the Docker images are
-`ghcr.io/enapt/swarmllm:latest` (`:latest-cuda` for an NVIDIA card), and
-step-by-step help for every system is in the
-**[installation guide](https://enapt.github.io/SwarmLLM/getting-started/installation.html)**.
-
-</details>
+[here's why](#help-build-the-swarm). Keep automatic updates on (they are unless
+you switch them off): a computer two or more releases behind can't use the
+swarm until it updates.
 
 ## What people use it for
 
@@ -235,30 +253,6 @@ conversation about half as fast again.
 <!-- measured on: v0.3.340 — timed on main `83fbc78a1` (the code it ships; its processor code is v0.3.339's) in one sitting 2026-12-11 22:33-22:58Z, live node stopped, 10 threads, no card, arms llama.cpp/ours/ours/llama.cpp per model (~/swarmllm-gate/pv546/depth.sh, out depth_340.out): ours `prefill_bench` PROMPT=8000 DECODE=32 (decode 76.9/76.4 and 126.7/125.1 ms a token at ~8,016 positions; prefill 105.6/105.1 and 52.6/51.9 tok/s), llama.cpp `llama-batched-bench` 4b1a27f `-c 8200 -npp 8000 -ntg 32 -npl 1 -t 10 -ngl 0` (S_TG 8.10/7.41 and 5.18/5.24, S_PP 65.37/65.41 and 33.80/33.84). Reading rose from the 12-04 sitting (69-70 and 33-34) with the processor prompt work of v0.3.334 and v0.3.336; llama.cpp level with it. Evidence: docs/invariants/inference.md § #179 (#546 paragraph). -->
 <!-- speeds:end -->
 
-## Help build the swarm
-
-How big a model the swarm can run, and how fast, is set by who is online. A
-model too big for one computer answers fastest when the computers holding it
-are **near each other**, because every word of the reply passes through all of
-them. Computers on different continents work together too, but nearby is
-faster.
-
-So the swarm needs **more computers, and enough of them close together.** No
-amount of code can do that part — only people can.
-
-![The network map, lighting up the countries with SwarmLLM computers online](docs/images/network-map.png)
-
-- **Install it, leave it running, and bring someone near you** — a friend
-  across town, a housemate, your office. They don't need to set anything up:
-  they install it too, and the computers find each other.
-- **[Find people near you on Discord](https://discord.gg/nq9be3u828)** and
-  team up.
-- **Star this page** so others can find it.
-
-Computers near each other already share out a big model's parts and run it
-together on their own, and where there aren't enough of them nearby, the swarm
-teams up computers further away.
-
 ## Is it private?
 
 It depends on where the model runs, so here's the straight answer:
@@ -289,6 +283,30 @@ It depends on where the model runs, so here's the straight answer:
 The model list in the app shows which models are **on this computer**. The
 details are in the
 [security guide](https://enapt.github.io/SwarmLLM/architecture/security.html).
+
+## Help build the swarm
+
+How big a model the swarm can run, and how fast, is set by who is online. A
+model too big for one computer answers fastest when the computers holding it
+are **near each other**, because every word of the reply passes through all of
+them. Computers on different continents work together too, but nearby is
+faster.
+
+So the swarm needs **more computers, and enough of them close together.** No
+amount of code can do that part — only people can.
+
+![The network map, lighting up the countries with SwarmLLM computers online](docs/images/network-map.png)
+
+- **Install it, leave it running, and bring someone near you** — a friend
+  across town, a housemate, your office. They don't need to set anything up:
+  they install it too, and the computers find each other.
+- **[Find people near you on Discord](https://discord.gg/nq9be3u828)** and
+  team up.
+- **Star this page** so others can find it.
+
+Computers near each other already share out a big model's parts and run it
+together on their own, and where there aren't enough of them nearby, the swarm
+teams up computers further away.
 
 ## Get help
 
@@ -341,8 +359,8 @@ others](https://enapt.github.io/SwarmLLM/comparison.html).)
 
 **What do I need?** A Windows, Linux or Apple-chip Mac computer, ideally with
 8 GB of memory or more, and a few gigabytes of free disk space per model. A
-graphics card makes it much faster but isn't required; the table in
-[Get started](#get-started) shows which ones it uses. A Mac runs models on the
+graphics card makes it much faster but isn't required; the
+[download table](#swarmllm) shows which ones it uses. A Mac runs models on the
 processor for now — slower than a PC with a gaming card, but a MacBook Air runs
 the smaller models.
 
@@ -389,6 +407,11 @@ your computer, or the swarm, can actually run.
 ## For developers
 
 *(You can skip this part if you just want to chat.)*
+
+[![CI](https://github.com/enapt/SwarmLLM/actions/workflows/ci.yml/badge.svg)](https://github.com/enapt/SwarmLLM/actions/workflows/ci.yml)
+[![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange.svg)](https://www.rust-lang.org/)
+
+### Use it as an API
 
 **A free OpenAI- and Anthropic-compatible endpoint on your own machine.** Point
 any agent, coding assistant or chat app at `http://localhost:8800` — no
