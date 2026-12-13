@@ -485,3 +485,41 @@ fn a_fetch_by_repository_takes_the_file_its_quantisation_names() {
         .unwrap_err()
         .contains("no GGUF"));
 }
+
+/// The Hub's "Use this model" commands pass the label its pages show
+/// (`owner/repo:UD-Q4_K_XL` for an Unsloth dynamic quant), which keeps the `UD-`
+/// a bare quantisation tag drops; a file's exact name is taken too, and a
+/// refusal offers the labels a person can copy.
+#[test]
+fn a_fetch_by_repository_takes_the_label_the_hub_shows() {
+    use super::search::choose_file;
+    let files = [
+        "Qwen3-8B-Q4_K_M.gguf",
+        "Qwen3-8B-UD-Q4_K_XL.gguf",
+        "Qwen3-8B-UD-IQ1_S.gguf",
+    ];
+    let repo = "unsloth/Qwen3-8B-GGUF";
+    for asked in [
+        "UD-Q4_K_XL",
+        "ud-q4_k_xl",
+        "Q4_K_XL",
+        "qwen3-8b-ud-q4_k_xl.gguf",
+    ] {
+        assert_eq!(
+            choose_file(repo, &files, Some(asked)).as_deref(),
+            Ok("Qwen3-8B-UD-Q4_K_XL.gguf"),
+            "{asked}"
+        );
+    }
+    assert_eq!(
+        choose_file(repo, &files, Some("Q4_K_M")).as_deref(),
+        Ok("Qwen3-8B-Q4_K_M.gguf")
+    );
+    // A plain file is never handed out for a `UD-` ask: they are different weights.
+    assert!(choose_file(repo, &["m-Q4_K_XL.gguf"], Some("UD-Q4_K_XL")).is_err());
+    let refusal = choose_file(repo, &files, Some("Q8_0")).unwrap_err();
+    assert!(
+        refusal.contains("it offers Q4_K_M, UD-Q4_K_XL"),
+        "{refusal}"
+    );
+}

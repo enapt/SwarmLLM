@@ -17,7 +17,8 @@ pub struct HfShardDownloadRequest {
     #[serde(default)]
     pub filename: String,
     /// The quantisation to fetch when `filename` is left out (`Q4_K_M`,
-    /// `q8_0`, …); without it, the search's own pick. Ignored with a filename.
+    /// `q8_0`, the Hub's `UD-Q4_K_XL`, or a file's own name); without it, the
+    /// search's own pick. Ignored with a filename.
     #[serde(default)]
     pub quant: Option<String>,
     /// Which shard indices to download (e.g. `[0, 1, 2]` for the first 3 shards).
@@ -185,9 +186,10 @@ async fn file_of_the_repository(repo_id: &str, quant: Option<&str>) -> Result<St
                 .into(),
         )));
     }
-    if quant.is_some_and(|q| q.len() > 32) {
+    // Long enough for a file's own name, which `quant` may carry.
+    if quant.is_some_and(|q| q.len() > 128) {
         return Err(ApiError(crate::error::SwarmError::Validation(
-            "quant must be 32 characters or fewer".into(),
+            "quant must be 128 characters or fewer".into(),
         )));
     }
     use crate::model::huggingface::FileChoice;

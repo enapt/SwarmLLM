@@ -152,7 +152,8 @@ pub enum FileChoice {
 }
 
 /// [`file_for_quant`]'s choice among a repository's model files (`names`, as
-/// [`model_files`] lists them).
+/// [`model_files`] lists them). An asked quantisation is read as the Hub names
+/// it ([`hub_quant_label`]), as the file's own name, or as its bare tag.
 pub(crate) fn choose_file(
     repo_id: &str,
     names: &[&str],
@@ -163,15 +164,28 @@ pub(crate) fn choose_file(
         .copied()
         .filter(|f| is_the_model_file(f) && cannot_host(f).is_none())
         .collect();
-    let mut offered: Vec<String> = hostable
-        .iter()
-        .filter_map(|f| extract_quant_tag(f))
-        .collect();
+    let mut offered: Vec<String> = hostable.iter().filter_map(|f| hub_quant_label(f)).collect();
     offered.sort();
     offered.dedup();
-    let want = match quant {
-        Some(q) => q.trim().to_ascii_uppercase(),
-        None => super::offered_quant(names.iter().copied()).ok_or_else(|| {
+    let none_in = |want: &str| {
+        if offered.is_empty() {
+            format!("{repo_id} has no GGUF file in {want} that this computer can fetch")
+        } else {
+            format!(
+                "{repo_id} has no GGUF file in {want} that this computer can fetch; it offers {}",
+                offered.join(", ")
+            )
+        }
+    };
+    let by = |pick: &dyn Fn(&str) -> bool| {
+        hostable
+            .iter()
+            .copied()
+            .find(|f| pick(f))
+            .map(str::to_string)
+    };
+    let Some(asked) = quant else {
+        let want = super::offered_quant(names.iter().copied()).ok_or_else(|| {
             if names.is_empty() {
                 format!("{repo_id} has no GGUF model file")
             } else {
@@ -180,22 +194,33 @@ pub(crate) fn choose_file(
                      across several files, in a folder, or in a quantisation it cannot read"
                 )
             }
-        })?,
+        })?;
+        return by(&|f| extract_quant_tag(f).as_deref() == Some(want.as_str()))
+            .ok_or_else(|| none_in(&want));
     };
-    hostable
-        .iter()
-        .find(|f| extract_quant_tag(f).as_deref() == Some(want.as_str()))
-        .map(|f| f.to_string())
-        .ok_or_else(|| {
-            if offered.is_empty() {
-                format!("{repo_id} has no GGUF file in {want} that this computer can fetch")
-            } else {
-                format!(
-                    "{repo_id} has no GGUF file in {want} that this computer can fetch; it offers {}",
-                    offered.join(", ")
-                )
-            }
-        })
+    let want = asked.trim().to_ascii_uppercase();
+    // The Hub's own label first (`UD-Q4_K_XL`), then the file's exact name, then
+    // the bare tag, so `Q4_K_XL` still finds an Unsloth file named only `UD-`.
+    by(&|f| hub_quant_label(f).as_deref() == Some(want.as_str()))
+        .or_else(|| by(&|f| f.to_ascii_uppercase() == want))
+        .or_else(|| by(&|f| extract_quant_tag(f).as_deref() == Some(want.as_str())))
+        .ok_or_else(|| none_in(&want))
+}
+
+/// The quantisation HuggingFace's pages name `filename` by, which its "Use this
+/// model" commands pass as `owner/repo:<label>`: [`extract_quant_tag`]'s, with an
+/// Unsloth dynamic quant's `UD-` prefix kept (`UD-Q4_K_XL`), since a repository
+/// may hold both. Prior art: huggingface.js `packages/tasks/src/gguf.ts`,
+/// `GGUF_QUANT_RE` = `(?<prefix>UD-)?(?<quant>…)`, the label llama.cpp's `-hf`
+/// and Ollama's `hf.co/` resolve too.
+fn hub_quant_label(filename: &str) -> Option<String> {
+    let tag = extract_quant_tag(filename)?;
+    let ud = format!("UD-{tag}");
+    Some(if filename.to_ascii_uppercase().contains(&ud) {
+        ud
+    } else {
+        tag
+    })
 }
 
 /// A quantization tag this engine cannot read: a type
