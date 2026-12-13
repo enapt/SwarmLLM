@@ -7489,11 +7489,16 @@ wall, the repacked one is not) — the largest one-row cost of the six; the deco
 (benches, live node stopped):** streaming a 7B's gate|up in Q5_K cold (`~/swarmllm-ref/q5cold`), repacked is LEVEL at
 4 threads (1.004-1.010×) and 8 (0.973-0.998×), 5% slower only at 2, where one core's arithmetic is the limit; on the
 1.5B's own shapes, 28 cold layers (`~/swarmllm-ref/q5small`), 1.031-1.050× at 4 and 1.015-1.020× at 8 — half the
-node's gap. Per kind the clue is placement, not arithmetic: `o` and `q` have the SAME shape (1536 × 1536), and `o`
-reads 1.02-1.15× slower repacked in every run while `q` swings 0.93-1.39×; the 256-row `k`/`v` are 13-24% FASTER
-repacked, so no fixed cost per call. The kernel's one-row loop is ~43 vector instructions a 32-weight group of four
-rows (LLVM keeps it rolled for Q5_K), ~28 GB/s a core — not the wall. Next: the repacked weights' addresses (where the
-`o` copies land against the `q` ones) before any kernel change; results `~/swarmllm-gate/night1213/q5/`. **Residual 4
+node's gap. **Corrected 18:45Z, same night:** both benches ran on glibc's allocator, not the node's mimalloc,
+and the per-kind clue read there (`o` slower than `q`, which has the same shape; `k`/`v` faster) was glibc's
+placement. Rebuilt with mimalloc (`--features mi`, `ALIGN=<threads>` times each layer inside the cold pass), every
+repacked and plain buffer starts on a 64-byte line in all 28 layers, and the gap is EVEN across kinds:
+repacked/plain at 4 threads `q` 1.040-1.044, `o` 1.048-1.064, gate|up 1.027-1.042, down 1.036-1.049, `k`/`v`
+0.997-1.048; at 8 1.006-1.074; at 2 0.971-1.031, level. Alignment is not it (under glibc the `o` copies at offset 0
+were the slowest, 1.10-1.17×). A gap that appears with threads and not at 2 points at memory-level parallelism
+rather than a core's arithmetic: the plain kernel reads four rows' streams per thread, the repacked one stream.
+Next: a software prefetch ahead in the repacked one-row loop, A/B in one binary; results
+`~/swarmllm-gate/night1213/q5/align/`. **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
 `to_ref`, five switch + counter statics, the loader's `RepackKinds`, two print sites, five copies of the cfg dispatch
 ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. **DONE 2026-12-09 night:**
