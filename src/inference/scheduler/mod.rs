@@ -7082,6 +7082,47 @@ impl PipelineScheduler {
                 cost_total_ms = whole.total(),
                 "DIAG: pipeline candidate"
             );
+            // A peer's own word beside it, in a line of its own (the one above
+            // holds tracing's 32 values): the room it advertised and how old
+            // that word is, and when it last served this model. Without them
+            // a room that dropped between the plan and the load could not be
+            // told from a plan that read a stale capability (FUTURE_WORK #577
+            // part 1), nor a peer read warm from a serve from one whose word
+            // since says otherwise (`SharedState::peer_model_is_warm`).
+            if &c.node_id != local_node_id {
+                let (ram_available_mb, ram_model_budget_mb, names_this_model) = self
+                    .shared_state
+                    .peer_registry
+                    .get(&c.node_id)
+                    .and_then(|p| {
+                        p.capability.as_ref().map(|cap| {
+                            (
+                                Some(cap.ram_available_mb),
+                                cap.ram_model_budget_mb,
+                                Some(!peer_says_none_of_it_is_loaded(Some(cap), &manifest.id.0)),
+                            )
+                        })
+                    })
+                    .unwrap_or((None, None, None));
+                let served_s_ago = self
+                    .shared_state
+                    .metrics
+                    .peer_model_warm_at
+                    .get(&(c.node_id.clone(), manifest.id.clone()))
+                    .map(|at| at.elapsed().as_secs());
+                route_info!(purpose,
+                    node = %c.node_id,
+                    ram_available_mb = ?ram_available_mb,
+                    ram_model_budget_mb = ?ram_model_budget_mb,
+                    capability_heard_s_ago = ?self
+                        .shared_state
+                        .capability_heard_ago(&c.node_id)
+                        .map(|d| d.as_secs()),
+                    names_this_model_loaded = ?names_this_model,
+                    served_this_model_s_ago = ?served_s_ago,
+                    "DIAG: pipeline candidate's own word"
+                );
+            }
         }
 
         // Sort: pool members first (free + trusted), then reachability tier,

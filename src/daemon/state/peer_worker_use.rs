@@ -222,6 +222,18 @@ impl super::SharedState {
             .insert(node.clone(), Instant::now());
     }
 
+    /// How long ago `node`'s last capability arrived; `None` when none has in
+    /// the last [`KEPT_FOR`]. Shown beside the planner's candidate line
+    /// (FUTURE_WORK #577 part 1: a peer's room read 30 s before its refusal
+    /// could not be told from a stale reading).
+    pub fn capability_heard_ago(&self, node: &NodeId) -> Option<Duration> {
+        self.metrics
+            .peer_worker_uses
+            .capability_heard_at
+            .get(node)
+            .map(|at| at.elapsed())
+    }
+
     /// An attempt of this node's starts on `peers`' workers of `model` (this
     /// node left out). Taken ONLY by `PipelineExecutor::execute`, the one way
     /// an attempt reaches a peer.

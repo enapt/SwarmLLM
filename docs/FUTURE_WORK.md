@@ -1234,9 +1234,10 @@ minutes**. Every one of the four failures followed a 27B ask by under a minute.
   `needsReload` keeps a loaded runner. Petals' router plans spans on the blocks each server has loaded.
 - A plan that fails on its first forward should not leave a slice behind that vetoes the next plan. Either undo
   what it loaded on peers, or re-plan around their loaded copies.
-- Part 1: the advertisement already follows live memory. Next, log each candidate's gossiped `ram_model_budget_mb`,
-  `ram_available_mb` and the capability's AGE beside the `pipeline candidate` DIAG, to tell a drop from a stale
-  reading. And see why the admission question to 5bfbd36e went unanswered within its budget (#252).
+- Part 1: the advertisement already follows live memory. **Logged on main 2026-12-13**: `DIAG: pipeline candidate's
+  own word` beside each peer's candidate line — its `ram_available_mb`, `ram_model_budget_mb`, how long ago its
+  capability arrived, whether it names this model loaded, and when it last served it — so the next such refusal tells
+  a drop from a stale reading. Open: why the admission question to 5bfbd36e went unanswered within its budget (#252).
 - The final class is SwarmShortOfMemory, reported by `report_after_a_replan` as designed (refusals counted the
   layers that LOAD). The words "not enough memory in the swarm" are wrong for a swarm that ran the model minutes
   later, so the class should become HoldersDeclined-shaped when the refusing holder's veto is a kept copy.
