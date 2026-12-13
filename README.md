@@ -8,8 +8,9 @@
 **Free AI on your own computer — and when a model is too big for it,
 computers team up over the internet to run it together.**
 
-A ChatGPT-style assistant that runs open AI models — Llama, Qwen, Gemma,
-gpt-oss, Mistral and more — on your own Windows, Mac or Linux computer.
+A ChatGPT-style app for everyone, and an OpenAI- and Anthropic-compatible
+server for your code, agents and Claude Code — running open models (Llama,
+Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
 **No account · No subscription · No ads · No crypto · Open source · Updates itself**
 
 **Download it for your computer:**
@@ -25,6 +26,31 @@ downloads for older computers are on the [release page](https://github.com/enapt
 
 ![The SwarmLLM chat: two everyday questions, each answered by Llama 3.2 3B on this computer in about a second](docs/images/chat.png)
 
+**Building something?** The same install is a drop-in API on `localhost:8800`:
+chat completions, the Responses API, Anthropic Messages, embeddings,
+streaming, tool calls, JSON schemas and an MCP server — with no per-token bill,
+and models bigger than your machine behind the same URL.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8800/v1", api_key="<Settings → Access Token>")
+reply = client.chat.completions.create(
+    model="auto",  # or any model id the app lists
+    messages=[{"role": "user", "content": "Write a haiku about peer-to-peer AI."}],
+)
+print(reply.choices[0].message.content)
+```
+
+```bash
+# Claude Code on open models
+ANTHROPIC_BASE_URL=http://localhost:8800 ANTHROPIC_AUTH_TOKEN=<your key> \
+  claude --model qwen2.5-coder-7b-instruct-q4-k-m
+```
+
+Headless on a server? Run `swarmllm run`, or use [Docker](#get-started).
+More in [Use it as an API](#use-it-as-an-api).
+
 ## Why people run it
 
 - **It's fast.** On the same computer it writes replies faster than llama.cpp,
@@ -35,9 +61,13 @@ downloads for older computers are on the [release page](https://github.com/enapt
   model's code several times faster than it can alone.
 - **There's nothing to set up.** Install it, pick a model, chat. The app shows
   which models fit your computer and keeps itself up to date.
-- **It's a free API for your tools.** OpenAI- and Anthropic-compatible: point
-  Claude Code, Continue, Cline, Open WebUI or Home Assistant at it.
+- **It's a drop-in OpenAI and Anthropic server.** Point the OpenAI SDK,
+  Claude Code, Continue, Cline, Open WebUI, an agent framework or Home
+  Assistant at it — tool calls, JSON schemas and MCP included.
   ([How](#use-it-as-an-api))
+- **It's hackable.** Open source (MIT/Apache-2.0), written in Rust, one
+  program with a config file and a command line; run it on a desktop, a
+  home server or in Docker. ([Under the hood](#under-the-hood))
 - **It's safe to leave running.** Other computers can't run programs on yours —
   they only exchange parts of AI models and the numbers the AI works with — and
   you choose how much of your computer it may use, and when.
@@ -175,6 +205,30 @@ idea, applied to running AI instead of sharing files.)
   fits and you want to run it yourself.
 - **Every part is checked.** Model parts are verified when they arrive and
   each time SwarmLLM starts, so a bad copy is caught and replaced.
+
+## Under the hood
+
+For the technically curious — the details are in the
+[architecture guide](docs/ARCHITECTURE.md):
+
+- **Pipeline-parallel across the internet.** A planner prices the ways to
+  cut a model across the computers that hold its parts — each one's measured
+  speed, memory and distance — and runs the cheapest; a computer that drops out
+  mid-reply is replaced and the reply continues.
+- **Speculation built for long links.** A small model guesses a tree of
+  likely next words and the big model checks them all in one pass, so each
+  trip across a slow link brings back several words.
+- **Peer-to-peer networking on libp2p.** QUIC and TCP, hole punching and
+  relays to get through home routers, a Kademlia index of who holds which
+  parts, and encrypted connections between computers.
+- **Models arrive in parts, not whole.** GGUF models from Hugging Face are cut
+  into parts; a computer fetches only the parts it serves — from Hugging Face or
+  from other computers — and each part is checked against its hash.
+- **Its own inference engine.** Built on Candle with CUDA kernels of our own
+  for NVIDIA cards, and hand-tuned processor code for x86 and Apple chips.
+- **One binary, no runtime.** No Python, no services to install: the app,
+  the API and the dashboard come in one download that updates itself, with
+  releases signed by the project.
 
 ## How fast is it?
 
