@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.3.343-alpha] — 2026-12-13
+
+**A computer that cannot reach HuggingFace now gets a model's header from the computers that hold the model.** A
+computer whose internet does not reach huggingface.co (a LAN or Tailscale bridge, offline mode) could not fetch a
+model's header, the small file at the front of the model that names its layers, vocabulary and prompt format. The parts
+it held never loaded, and its prompts were written without the model's own template: gpt-oss replies showed their
+channel markers. A model's description now carries its header's size and hash, filled in by a computer that checked the
+model's upload. A computer missing the header asks those holding the model's parts, in pieces paced by each holder's
+upload limit, and keeps it only if the whole matches the hash. Computers on older versions are never asked. Checked on
+two computers: one holding Llama-3.2-3B's later layers, with HuggingFace unreachable, had the 7.8 MB header 24 s after
+starting and served its half of a split. The diagnostics report now marks a model whose parts are here but whose header
+is not. (`3a78156bb`, `6ea0b62c1`, #589)
+
+**A request handed to another computer keeps its JSON format and its thinking budget.** `response_format` and
+Anthropic's `thinking.budget_tokens` were held only where this computer ran the model itself. Handed whole to another
+computer, the reply ran free: prose instead of the schema's JSON, and a scratchpad that ran on to `max_tokens`. The
+hand-off now carries both to a computer on this release, which holds them at every draw as it does for its own
+requests; an older computer is sent neither. Checked on two computers with Qwen3-1.7B: a schema allowing only
+`{"zq_code": 1000}` came back as exactly that, and a 48-token thinking budget closed the scratchpad and answered in 254
+tokens, where v0.3.342 wrote prose and 700 tokens of scratchpad with an empty answer. A model split across computers
+is still not held to them. (`7fc62a895`, #587)
+
+**A 70B asked right after another model goes back to the split that runs it fastest.** A computer that had served a
+model in the last 15 minutes was priced as still having it loaded, even when its own report since said another model had
+taken its memory. On the live swarm a 70B asked after a 27B was handed whole to such a computer, priced with no load,
+and took 106.9 s, 65 s of it waiting for the load, where the split it had just run took 67 s. A report a computer sends
+after it last served a model now outranks that serve: the same sequence kept the split, 2.2 tokens a second and a first
+token at 35.8 s, against 1.15 and 65.2 s. (`5bb7b4ab2`)
+
+**A long prompt on a model split between your graphics card and your processor copies less to the card.** Each
+processor-held feed-forward weight is copied to the card once for a whole prompt piece rather than once per block, and
+is read 512 tokens at a time, so a long prompt goes to the card in bigger pieces. A prompt after an idle pause no longer
+overshoots the card when its copy buffer is made again; an overshoot sent the prompt to the processor and kept that
+worker's pieces small until it restarted. Replies are unchanged; what it does to the speed is not measured yet.
+(`7faa137ab`, `9981af619`, `b9c126663`, #209)
+
+**A reply schema compiles on a thread of its own.** Holding a reply to a JSON schema compiles the schema first, and a
+schema with thousands of properties could exhaust the stack it compiled on. No released path admitted one that large
+(the chat API's 64 KiB cap kept them well below it); it was found while adding the hand-off above, which takes a schema
+from another computer. Every compile now runs on a 64 MiB stack, and a schema of more than 32,768 JSON values is never
+compiled. (`f3abe46ca`)
+
+**The planner's log says what each computer last said about itself.** Beside each computer it weighs, a line gives
+its advertised memory, how long ago that report arrived, whether it names the model loaded and when it last served it,
+so a memory refusal can be told apart from a stale reading. (`923c955aa`, #577)
+
 ## [0.3.342-alpha] — 2026-12-13
 
 **Requests that name a tool now get that tool, and fields this computer cannot honour are refused instead of
