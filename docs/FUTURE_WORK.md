@@ -10896,21 +10896,20 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   dequantizes a whole weight (283 MB for the 14B's gate|up), but on a card with int8 tensor cores MMQ runs every
   product of the prompt (`mmq_mma_layout`), so that copy is only MMQ's fallback (#434). What fills the 521 MB a
   512-token forward of the copied layers takes is the first thing to measure.
-  **Step 1 done 2026-12-13 (on main, not in a release yet):** a long chunk's feed-forward blocks share ONE copy of a
+  **Step 1 done 2026-12-13 (v0.3.343):** a long chunk's feed-forward blocks share ONE copy of a
   processor-held layer's gate, up and down (`Mlp::copied_for_blocks`; A/B `SWARMLLM_FFN_BLOCK_COPIES=each`). Before, a
   chunk past 1,213 tokens on the 14B copied them once a block — the timed 1.8K prompt's first forward at either
   placement (gotcha #1288; `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the
-  card"). Copies counted by a card test; the speed A/B still has to run on an idle card (`~/swarmllm-gate/ffn1213/run.sh`).
-  **Step 2 done 2026-12-13 (on main, not in a release yet):** a copied feed-forward is cut in 512-token blocks
+  card"). Copies counted by a card test.
+  **Step 2 done 2026-12-13 (v0.3.343):** a copied feed-forward is cut in 512-token blocks
   (`Mlp::copied_block_tokens`, the one answer for the forward and the slope) and the chunk slope charges its wide rows
   only up to one block (`PromptActivationBytes`: 216 KB a token past the block on the 14B against 486 before); A/B
-  `SWARMLLM_COPIED_FFN_BLOCK=budget`. Predicted ~1,700-2,200 tokens a forward at the 20-layer placement. The speed A/B
-  of both steps is still to run on an idle card (`~/swarmllm-gate/ffn1213/run2.sh`).
-  **Copy ring priced once, done 2026-12-13 (on main, not in a release yet):** a measured forward that made the 256 MB
+  `SWARMLLM_COPIED_FFN_BLOCK=budget`. Predicted ~1,700-2,200 tokens a forward at the 20-layer placement.
+  **Copy ring priced once, done 2026-12-13 (v0.3.343):** a measured forward that made the 256 MB
   ring counted it (one .341 arm took 521 MB for 512 tokens, the others ~266) and a forward after an idle trim made it
   unpredicted; `split::model::forward_take` now leaves it out of a take and `PromptRoom::copy_ring_to_make` adds it to
   a prediction and the prime only while the card holds none (invariants § "The copy ring is priced once"). Residual:
-  a worker's first forward primes without it (unseen until made). **Next past one chunk:** a layer-major pass for
+  a worker's first forward primes without it (unseen until made). **Speed of the three together**: the v0.3.343 release check, A/B/B/A against v0.3.342 on the downloaded builds (all three #209 changes together; nothing else in .343 touches a local split's prompt), the 14B split at 21 processor layers in every arm, a 1,800-token document: reading 540-609 → 701-745 tokens a second, **1.29x** (AB 1.27x, BA 1.31x, first-of-pair 1.01x), writing 1.05x; mechanism seen in both candidate arms (`one_copy=true`, `ffn_block_tokens=512`, the ring's DIAG line, no fallback) and in neither previous arm (`~/swarmllm-gate/v0.3.343-alpha/out/speed.verdict`). Each step alone is still unmeasured (`~/swarmllm-gate/ffn1213/run2.sh`). **Next past one chunk:** a layer-major pass for
   prompts the card's room cannot hold in one forward.
 - **#210 — A quantized matrix-matrix kernel (tinyBLAS-style)** (archive § "Why the quantized
   matmul plateaus at ~1.5x…"). Batching plateaus at ~1.5× because there is no quantized GEMM;

@@ -33,8 +33,10 @@ token at 35.8 s, against 1.15 and 65.2 s. (`5bb7b4ab2`)
 processor-held feed-forward weight is copied to the card once for a whole prompt piece rather than once per block, and
 is read 512 tokens at a time, so a long prompt goes to the card in bigger pieces. A prompt after an idle pause no longer
 overshoots the card when its copy buffer is made again; an overshoot sent the prompt to the processor and kept that
-worker's pieces small until it restarted. Replies are unchanged; what it does to the speed is not measured yet.
-(`7faa137ab`, `9981af619`, `b9c126663`, #209)
+worker's pieces small until it restarted. Replies are unchanged. Measured after this entry was published, in the
+release's own check against v0.3.342: Qwen2.5 14B split between the card and the processor reads an 1,800-token
+document **1.29x as fast** (540-609 → 701-745 tokens a second) and writes 1.05x as fast. (`7faa137ab`, `9981af619`,
+`b9c126663`, #209)
 
 **A reply schema compiles on a thread of its own.** Holding a reply to a JSON schema compiles the schema first, and a
 schema with thousands of properties could exhaust the stack it compiled on. No released path admitted one that large

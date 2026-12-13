@@ -3769,9 +3769,7 @@ that cut. A/B `SWARMLLM_FFN_BLOCK_COPIES=each`; the line
 Test `a_blocked_feed_forward_copies_each_processor_weight_to_the_card_once`
 (card only, copies counted by `layers::prompt_weight_copies()`): 3 copies read
 whole and in four blocks, the blocked product within 1% of the whole; 12 under
-`=each`. *Speed*: not yet measured — the rig (`~/swarmllm-gate/ffn1213/run.sh`,
-one binary against itself, both orders) found another program on the card at
-01:46Z and measured nothing.
+`=each`. *Speed*, with step 2 and the ring: the v0.3.343 release check, A/B/B/A against v0.3.342 on the downloaded builds (all three #209 changes together; nothing else in .343 touches a local split's prompt), the 14B split at 21 processor layers in every arm, a 1,800-token document: reading 540-609 → 701-745 tokens a second, **1.29x** (AB 1.27x, BA 1.31x, first-of-pair 1.01x), writing 1.05x; mechanism seen in both candidate arms (`one_copy=true`, `ffn_block_tokens=512`, the ring's DIAG line, no fallback) and in neither previous arm (`~/swarmllm-gate/v0.3.343-alpha/out/speed.verdict`). Each step alone is still unmeasured (`~/swarmllm-gate/ffn1213/run2.sh`).
 
 **A copied feed-forward's blocks are cut small, and a chunk is priced by
 them** (2026-12-13, #209 step 2). *What it replaced*: with step 1 a copied
@@ -3813,8 +3811,8 @@ and `past_block_kb_per_token`. Tests:
 `a_copied_feed_forward_reads_a_long_chunk_in_small_blocks_on_one_copy` (card:
 1,100 tokens at the forward's own budget cut at 512 on 3 copies; an adapter
 or an input on the processor keeps the budget's block), and the loader
-pass's slope in `split::tests::core`. *Speed*: not yet measured —
-`~/swarmllm-gate/ffn1213/run2.sh` (one binary, both steps, both orders).
+pass's slope in `split::tests::core`. *Speed*, with step 1 and the ring: see § "A long chunk's feed-forward
+blocks share one copy" — 1.29x reading on the 14B split (v0.3.343's release check).
 
 **The copy ring is priced once, never in a forward's take** (2026-12-13,
 #209). *What it replaced*: `end_prompt_measure`'s take — the forward pool's
