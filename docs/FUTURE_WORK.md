@@ -7525,7 +7525,13 @@ the final build at 2 threads 1.09-1.24× faster than with no prefetch on five mo
 too (`prefill_bench` `SWARM_BENCH_PREFETCH`): two rows 0.5-9% faster at 2 threads over two A/Bs, no width slower; a
 product past one pass of eight rows (a prompt) pauses it (`repack::PrefetchPaused`). Open: `prefill_bench`'s
 one-row decode at 2 threads barely moves with the prefetch (103.1 → 102.5 ms) where the node's path moved 123.7 →
-104.1 — the node's baseline is the slower one, and why is not known. The
+104.1 — the node's baseline is the slower one, and why is not known (NOT huge pages: both processes hold ~60% of
+their memory on 2 MB pages, read from `smaps` mid-decode; side by side, both decode at ~124-128 ms without it).
+**2 MB pages, tried 2026-12-14 and not adopted:** a 7B Q4_K_M's repacked weights sit in mimalloc arenas marked for
+huge pages yet ~40% on 4 KB pages (WSL memory fragmented). `MADV_COLLAPSE` on each repacked weight (Prior art:
+ik_llama.cpp's `-thp`; patch kept as `night1213/pfnode/thp.patch`) read 0.6-2.6% faster on the 7B at 2/4/8 threads,
+level on Llama-3.2-3B, but the coverage did not rise (largest AnonHugePages 2.7-4.5 GB in both arms,
+`pfnode/thpab.sh`): the mechanism is not shown, so it stays out. The
 invariants section has the sweep and every A/B. Left: ARM unmeasured; at 8 of 8 threads repacked Q5_K is still
 1.07× plain in the microbench, and a node offered every core keeps them all (#599). **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
