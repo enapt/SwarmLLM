@@ -8768,6 +8768,22 @@ door's refusal once alone). Prior art: vLLM refuses a prompt past `max_model_len
 scheduling it (`_validate_model_input`), OpenAI answers `context_length_exceeded` at the door;
 a swarm has a limit per holder, so the door asks the holders.
 
+**A refusal outranks the advertisement (2026-12-13, #598).** A computer advertises ONE ceiling for every model
+(`context_ceiling_tokens`), and its worker may load a model with a smaller window (it shrinks a context its memory
+cannot hold rather than refuse to load). On the live swarm (v0.3.343, 11:39-11:40Z) the Australian computer
+advertised more than 40,191 tokens for Qwen3-30B-A3B and refused three successive turns (40,191, 35,581, 39,732) at
+8,192 — the first after a 20 s load — because the refusal barred it for that request only, while `/v1/models` kept
+listing 65,536. **`daemon::state::served_lengths::ServedLengths`** keeps the length each (computer, model) refused
+past, 10 minutes, the lower figure standing while kept, written only by **`SharedState::note_peer_refused_past`**
+(the hand-off's `longer_than_this_peer_serves`, a segment's and a stand-in's refusal in `distributed.rs`), and read
+only inside **`SharedState::peer_served_context`**, which answers the lesser of the two — so the listing, the door and
+the planner's filter all see it at once, through the reading they already share. The health tick drops aged figures.
+Test: `a_holder_that_refused_a_length_is_planned_by_its_refusal_not_its_advertisement`. Prior art: path MTU discovery
+(RFC 1191 § 6.3): a "fragmentation needed" names the size the path carries; the sender keeps it per path and ages it
+after ~10 minutes, so a path that grew is found again — a worker loaded again with more room is found the same way.
+What a change must keep: the refusal's figure is a fact the computer stated about ONE model; never apply it to the
+computer's other models, never let it RAISE what is served, and never keep it past its age without a new refusal.
+
 → `docs/invariants/scheduling.md` § "A prompt longer than one peer serves"
 
 ## Single-source-of-truth helpers — Scheduling, routing and failover

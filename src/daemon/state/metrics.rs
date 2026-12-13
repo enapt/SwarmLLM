@@ -238,6 +238,11 @@ pub struct MetricsProviders {
     /// `gather_candidates`, which still admits an ejected peer for a part
     /// nobody else holds.
     pub peer_outliers: super::PeerOutliers,
+    /// The length each (peer, model) last REFUSED past, kept 10 minutes
+    /// (`served_lengths`, #598). Written ONLY by
+    /// `SharedState::note_peer_refused_past`, read ONLY inside
+    /// `SharedState::peer_served_context`; aged out by the health tick.
+    pub served_lengths: super::ServedLengths,
     /// Heads that declined to lead a model's split, passed over as its leader
     /// for a wait that doubles while they keep declining (`declined_leads`).
     /// Written ONLY by `SharedState::note_head_declined_to_lead` /

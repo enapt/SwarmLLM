@@ -1953,6 +1953,11 @@ impl PipelineExecutor {
                                     "DIAG: remote segment serves a shorter conversation than this \
                                      one — trying a standby that may serve more"
                                 );
+                                self.shared_state.note_peer_refused_past(
+                                    &segment.node_id,
+                                    &segment.shard_id.model_id,
+                                    refusal.limit,
+                                );
                                 self.shared_state
                                     .blacklist_holder_for_request(request_id, &segment.node_id);
                             }
@@ -3162,6 +3167,11 @@ impl PipelineExecutor {
                         .blacklist_holder_for_request(request_id, &backup.node_id);
                 }
                 if let Some(r) = crate::error::served_context_refusal(err_msg) {
+                    self.shared_state.note_peer_refused_past(
+                        &backup.node_id,
+                        &backup.shard_id.model_id,
+                        r.limit,
+                    );
                     context_refusal = widest_context_refusal(context_refusal, r);
                 }
                 tracing::warn!(

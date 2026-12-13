@@ -11016,3 +11016,108 @@ fn a_counted_prompt_is_planned_onto_a_holder_that_serves_its_length() {
     // dropped where it is the only way to the part.
     assert_eq!(chosen(20_000, true), NodeId([2; 32]));
 }
+
+/// **A holder that REFUSED a length is taken at its refusal, not its
+/// advertisement** (FUTURE_WORK #598, field report 2026-12-13): Australia's card
+/// advertised 65,536 and its worker loaded the 30B with 8,192 positions; the door,
+/// the plan and `/v1/models` all read the advertisement, so every 40,191-token turn
+/// was handed to it, loaded for 20 s and refused. Once it has refused, every
+/// reader of `peer_served_context` sees the length it refused past.
+#[test]
+fn a_holder_that_refused_a_length_is_planned_by_its_refusal_not_its_advertisement() {
+    let state = make_shared_state();
+    let local_id = state.identity.node_id().clone();
+    let model = ModelId("test-model".into());
+    let shard = ShardId {
+        model_id: model.clone(),
+        index: 0,
+    };
+    state.model_registry.register_manifest(make_manifest(
+        "test-model",
+        32,
+        vec![ShardInfo {
+            index: 0,
+            layer_range: (0, 32),
+            size_bytes: 2_000_000_000,
+            hash: [0u8; 32],
+            tensors: vec![],
+        }],
+    ));
+    // Both advertise 65,536; the fast one's worker serves 8,192.
+    for (id, latency_ms) in [(2u8, 50u32), (3, 400)] {
+        let node = NodeId([id; 32]);
+        let mut capability = slow_peer_capability(&node);
+        capability.context_ceiling_tokens = Some(65_536);
+        state
+            .model_registry
+            .record_shard_holder(shard.clone(), node.clone());
+        state.peer_registry.insert(
+            node.clone(),
+            PeerInfo {
+                node_id: node.clone(),
+                addresses: vec![],
+                capability: Some(capability),
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(latency_ms),
+                trust_score: 0.8,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+        state.connected_node_ids.insert(node);
+    }
+    let fast = NodeId([2; 32]);
+    let scheduler = PipelineScheduler::new(state.clone());
+    let chosen = |tokens: u32| {
+        let assignment = scheduler
+            .assemble_pipeline_for(
+                &model,
+                &local_id,
+                uuid::Uuid::new_v4(),
+                super::Purpose::Route,
+                super::cached_prefix::PromptPlan {
+                    tokens: Some(tokens),
+                    counted: true,
+                    ..Default::default()
+                },
+                crate::types::KeepAsked::Unasked,
+            )
+            .unwrap();
+        assignment.segments[0].node_id.clone()
+    };
+    assert_eq!(chosen(40_191), fast, "taken at its word before it refused");
+    assert_eq!(state.peer_served_context(&fast, &model), Some(65_536));
+
+    state.note_peer_refused_past(&fast, &model, 8192);
+    assert_eq!(state.peer_served_context(&fast, &model), Some(8192));
+    assert_eq!(
+        chosen(40_191),
+        NodeId([3; 32]),
+        "the one that refused is left out"
+    );
+    assert_eq!(
+        chosen(4_000),
+        fast,
+        "a prompt it serves still goes to the faster"
+    );
+    // Per model: the same computer's advertisement still stands for another.
+    assert_eq!(
+        state.peer_served_context(&fast, &ModelId("other".into())),
+        Some(65_536)
+    );
+    // With only the one that refused in reach, the door refuses at its figure.
+    state.connected_node_ids.remove(&NodeId([3; 32]));
+    let parts =
+        super::served_context::parts_in_reach(&state, &model, crate::types::KeepAsked::Unasked)
+            .unwrap();
+    assert_eq!(
+        super::served_context::no_route_serves(&parts, 40_191),
+        Some((8192, (0, 32)))
+    );
+}

@@ -309,9 +309,9 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 ## A prompt longer than ONE peer serves is that peer's limit, not the request's (2026-09-25)
 
-**`error::longer_than_served` writes the refusal and `error::served_context_refusal` reads it**; the coordinator bars that peer and fails over (`SwarmError::LongerThanPeerServes`). Holders' advertised limits: **`scheduler::served_context`** only (`/v1/models`; a COUNTED prompt is refused at once where no holder of a part serves it, planned off a short one, #590).
+**`error::longer_than_served` writes the refusal and `error::served_context_refusal` reads it**; the coordinator bars that peer and fails over (`SwarmError::LongerThanPeerServes`). Served: **`SharedState::peer_served_context`** (less once refused, 10 min, #598) via `scheduler::served_context` only (`/v1/models`; a COUNTED prompt is refused at once where no holder of a part serves it, planned off a short one, #590).
 
-→ `docs/invariants/scheduling.md` § "A prompt longer than ONE peer serves is that peer's limit, not the request's (2026-09-25)"
+→ `docs/invariants/scheduling.md` § "A prompt longer than ONE peer serves"
 
 ## Single-source-of-truth helpers — Scheduling, routing and failover
 

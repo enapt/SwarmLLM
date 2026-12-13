@@ -50,6 +50,7 @@ pub(crate) mod request_owners;
 pub(crate) mod requester_guesses;
 pub(crate) mod retained_activations;
 pub(crate) mod retained_replies;
+mod served_lengths;
 pub(crate) mod split_rounds;
 pub(crate) mod swarm_use;
 mod tp_allreduce;
@@ -76,6 +77,7 @@ pub use prompt_admission::PeerPromptFit;
 pub use relay::{
     LocalMemoryRefusal, PeerServe, RelayForwardCounter, RelayProvenFeatures, RelayRoute, ServeKind,
 };
+pub use served_lengths::ServedLengths;
 pub use tp_allreduce::TpAllReduceCollector;
 
 // ---- Main SharedState ----
@@ -1691,6 +1693,7 @@ impl SharedState {
                 stats_building: std::sync::atomic::AtomicBool::new(false),
                 peer_speed: DashMap::new(),
                 peer_outliers: Default::default(),
+                served_lengths: Default::default(),
                 declined_leads: Default::default(),
                 declined_guesses: Default::default(),
                 hop_reports_awaited: Default::default(),
@@ -3624,22 +3627,48 @@ impl SharedState {
     ///
     /// `None` for a peer that advertises nothing — an older build — and `None`
     /// is UNKNOWN: never a reason to skip it.
+    ///
+    /// **A refusal outranks the advertisement** (#598): where the peer refused a
+    /// conversation for this model as longer than it serves, within
+    /// `served_lengths::KEPT_FOR`, the lesser of the two figures — one ceiling
+    /// is advertised for every model, and a worker may load one with less. The
+    /// listing, the door's check and the planner all read it here.
     pub fn peer_served_context(
         &self,
         node: &crate::types::NodeId,
         model_id: &crate::types::ModelId,
     ) -> Option<usize> {
-        let ceiling = self
-            .peer_registry
-            .get(node)?
-            .capability
-            .as_ref()?
-            .context_ceiling_tokens? as usize;
+        let advertised = self.peer_registry.get(node).and_then(|peer| {
+            peer.capability
+                .as_ref()
+                .and_then(|c| c.context_ceiling_tokens)
+                .map(|c| c as usize)
+        });
+        let refused = self.metrics.served_lengths.refused_past(node, model_id);
+        let ceiling = match (advertised, refused) {
+            (Some(a), Some(r)) => a.min(r),
+            (a, r) => a.or(r)?,
+        };
         let declared = self.model_declared_context(model_id);
         Some(match declared {
             Some(d) => crate::inference::split::effective_context_length_with(d, Some(ceiling)),
             None => ceiling,
         })
+    }
+
+    /// `node` refused a conversation for `model_id` as longer than the `limit`
+    /// it serves: kept for a while and read through [`Self::peer_served_context`]
+    /// (#598). Called where a peer's refusal for length is read — the
+    /// whole-model hand-off and a segment's or a stand-in's refusal.
+    pub fn note_peer_refused_past(
+        &self,
+        node: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        limit: usize,
+    ) {
+        self.metrics
+            .served_lengths
+            .note_refused_past(node, model_id, limit);
     }
 
     /// The context `model_id` itself declares, when this node has its header.

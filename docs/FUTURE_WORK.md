@@ -9858,18 +9858,6 @@ decide whether a node holding many whole models should give one up for a wanted 
 
 ### API surface
 
-#### #598 — `/v1/models` gave a model 65,536 tokens while the route planner found only computers serving 8,192
-`P2` · api/scheduling · **OPEN** — 2026-12-13 · found with #597
-
-The live node listed `qwen3-30b-a3b-instruct-2507-q4-k-m` at `context_length` 65,536 (the other 30 models at 8,192)
-and refused a 40,191-token turn for it: *"the computers that could run layers 0-47 of this model right now serve at
-most 8192"*. `max_model_len_for` already caps a model by what its reachable holders serve
-(`context_reachable_holders_serve`, #590), so its holder set and the planner's "could run right now" set differ —
-the one-invariant-N-paths shape (`architecture.md`). A client sizes its prompts from `/v1/models` (OpenClaw's
-discovery reads `context_length`), so it was told a turn would fit that the node then refused. **Next**: log both
-sets for this model on the live node and make the listing ask the planner's own question (`scheduler::served_context`
-over the holders the planner would consider now), pinned by a test where one holder serves more but cannot run now.
-
 #### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
 `P3` · inference/api · **PARTIAL** — 2026-12-04 (half (a) closed the same day) · found fixing #544
 
@@ -11234,7 +11222,30 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-13** (#588, #590, #591, #592, #593, #594, #595, #596, #597)
+**Closed 2026-12-13** (#588, #590, #591, #592, #593, #594, #595, #596, #597, #598)
+- #598 — `P2` — **A computer that refused a conversation as too long was given the next one too, and `/v1/models` kept
+  its advertised length — CLOSED: fixed.** Found with #597. The live node listed `qwen3-30b-a3b-instruct-2507-q4-k-m` at `context_length` 65,536 and refused a 40,191-token turn
+  for it: *"the computers that could run layers 0-47 of this model right now serve at most 8192"*. The log of that
+  afternoon (11:39-11:40Z, v0.3.343) shows what happened: the planner handed three successive turns (40,191, 35,581 and
+  39,732 tokens) whole to the Australian computer `aa3d1e66`, which refused each at 8,192 — the first after a 20 s load.
+  A computer advertises ONE ceiling for every model (`NodeCapability::context_ceiling_tokens`), but the window its
+  worker loads a model with can be smaller (a worker shrinks a context its memory cannot hold rather than refuse to
+  load), and its refusal barred it for that request only (`blacklist_holder_for_request`). So the door's length check
+  (#590), the planner's filter and the listing all kept reading the advertisement.
+  **Fixed:** a refusal is remembered. `daemon::state::served_lengths::ServedLengths` keeps the length each (computer,
+  model) refused past, for 10 minutes, the lower figure standing while kept; `SharedState::note_peer_refused_past` is
+  its one writer (the whole-model hand-off's `longer_than_this_peer_serves`, a segment's refusal and a stand-in's in
+  `distributed.rs`), and `SharedState::peer_served_context` — the one reading of what a computer serves for a model,
+  behind `/v1/models`, the door and the planner — answers the lesser of the advertisement and the refusal. The health
+  tick drops what has aged. `/api/admin/peers` now shows each computer's advertised ceiling (`context_ceiling_tokens`).
+  Tests: `served_lengths::tests` (kept, then aged; the lower stands), `a_holder_that_refused_a_length_is_planned_by_its_refusal_not_its_advertisement`
+  (the faster holder that refused 8,192 loses a counted 40,191-token prompt to the slower one, keeps a 4,000-token one,
+  another model keeps its advertisement, and the door refuses at 8,192 once it is alone) — red without the fix.
+  Prior art: path MTU discovery (RFC 1191 § 6.3) — a router's "fragmentation needed" names the size it carries, the
+  sender keeps it for that path and ages it out after about 10 minutes, so a path that grew is found again.
+  **Residual:** a computer still advertises one ceiling for all models; advertising the window each loaded model
+  actually got (a `ResidentModelLayers` field, gated on a feature bit) would let a planner skip it BEFORE the first
+  refusal. And the listing does not ask whether the holders have ROOM now (7c10 + this node held 47 of 48 layers' room).
 - #597 — `P1` — **A streamed request refused before its first token answered HTTP 200 and an `error` event, so agent
   clients asked again — CLOSED: fixed.** Found checking the OpenClaw plugin against OpenClaw 2026.12.10: Gemma 2 2B with
   a 12,009-token prompt against 8,192 was a 400 unstreamed and, streamed, a 200 + role chunk + `data: {"error": …}`;

@@ -1163,6 +1163,8 @@ impl HealthMonitor {
                             "Evicted stale peer-speed entries"
                         );
                     }
+                    // A length a peer refused past is kept 10 minutes (#598).
+                    self.shared_state.metrics.served_lengths.evict_aged();
                     let prefetch_evicted = self
                         .shared_state
                         .metrics

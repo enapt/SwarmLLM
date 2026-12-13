@@ -320,6 +320,11 @@ pub fn serialize_peer_to_json(
         "reports_how_served": peer.capability.as_ref().map(|c| {
             crate::types::features::supports(c.features, crate::types::features::HOW_SERVED)
         }),
+        // The longest conversation it says it serves, one figure for every
+        // model (`NodeCapability::context_ceiling_tokens`); what it REFUSED
+        // past for a model outranks it for 10 minutes
+        // (`SharedState::peer_served_context`, #598).
+        "context_ceiling_tokens": peer.capability.as_ref().and_then(|c| c.context_ceiling_tokens),
         // How its last model workers ended, oldest first, in its own word
         // (`NodeCapability::worker_ends`, #551): `stopped` by it, or `exited`,
         // `fatal` (most often its card out of memory) or `lost_contact`; `at`

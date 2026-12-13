@@ -1039,6 +1039,12 @@ impl PipelineExecutor {
         if super::every_holder_would_refuse(err_msg, declared).is_some() {
             return None;
         }
+        // Kept past this request (#598): the next one is not handed to it.
+        self.shared_state.note_peer_refused_past(
+            &segment.node_id,
+            &segment.shard_id.model_id,
+            refusal.limit,
+        );
         self.shared_state
             .blacklist_holder_for_request(self.request.id, &segment.node_id);
         tracing::info!(
@@ -3487,6 +3493,67 @@ mod held_draw_tests {
         assert_eq!(
             held_draw_for(&SamplingParams::default(), true),
             (None, None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod refused_length_tests {
+    use crate::types::{
+        InferenceRequest, KeepAsked, ModelId, NodeId, PipelineAssignment, PipelineSegment,
+        RequestedBy, ShardId,
+    };
+
+    /// #598: a peer's refusal of a whole-model hand-off for length outlives the
+    /// request — every later plan reads it through `peer_served_context` — while
+    /// the peer is still barred from this request's retry.
+    #[test]
+    fn a_hand_off_refused_for_length_is_remembered_for_that_peer_and_model() {
+        let state = crate::inference::pipeline::tests::make_test_state();
+        let request = InferenceRequest::local(
+            ModelId("m".into()),
+            Vec::new(),
+            Default::default(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            KeepAsked::Unasked,
+            RequestedBy::Owner,
+        );
+        let request_id = request.id;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let peer = NodeId([9; 32]);
+        let model = ModelId("m".into());
+        let segment = PipelineSegment {
+            node_id: peer.clone(),
+            shard_id: ShardId {
+                model_id: model.clone(),
+                index: 0,
+            },
+            layer_range: (0, 32),
+        };
+        let assignment = PipelineAssignment {
+            request_id,
+            segments: vec![segment.clone()],
+            standbys: vec![],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        let exec = super::PipelineExecutor::new(state.clone(), tx, request, assignment);
+        assert_eq!(state.peer_served_context(&peer, &model), None);
+
+        let refusal = crate::error::longer_than_served(40_191, 8192).to_string();
+        assert!(exec
+            .longer_than_this_peer_serves(&refusal, &segment)
+            .is_some());
+        assert_eq!(state.peer_served_context(&peer, &model), Some(8192));
+        assert!(state.holder_blacklisted_for_request(request_id, &peer));
+        assert_eq!(
+            state.peer_served_context(&peer, &ModelId("other".into())),
+            None,
+            "a fact about this model only"
         );
     }
 }

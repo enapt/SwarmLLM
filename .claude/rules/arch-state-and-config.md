@@ -81,6 +81,7 @@ Root and other sub-structs:
 
 Metrics (`state.metrics.*`) and events (`state.events.*`):
 - `peer_outliers` — fed only by `record_peer_delivery`, reset by `note_peer_completed_request`. → `docs/invariants/scheduling.md` § "A peer that fails a model on every request"
+- `served_lengths` (#598) — written only by `note_peer_refused_past`, read only inside `peer_served_context` (the lesser of advertised and refused, 10 min). → `docs/invariants/scheduling.md` § "A prompt longer than ONE peer serves"
 - `hop_reports_awaited` (#427) — written by `expect_hop_reports`, taken by `note_hop_report`. → `docs/invariants/scheduling.md` § "A chain hop's own report prices it"
 - `peer_worker_uses` (#484) — written by `using_peer_workers` (`PipelineExecutor::execute`) and `note_capability_installed` (dispatch), read only via `own_use_of_peer_worker`. → `docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR"
 - `peer_links` (#586) — each peer's live connections (direct / relayed via, who dialled, the dial's site); written only by the network manager's connection handlers, read by `/api/admin/peers` and the report; display only. Root `relay_reservations_here` / `relay_reservations_own_network` — written only by `publish_relay_reservations`. → `docs/invariants/network.md` § "A computer behind NAT relays for its own network"
