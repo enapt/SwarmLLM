@@ -11253,7 +11253,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-14** (#599)
+**Closed 2026-12-14** (#599, #600)
+- #600 — `P2` — **A model its owner fetched arrived a part every five minutes where the parts took seconds — CLOSED:
+  fixed.** Found running the HuggingFace local-apps PR's test plan on v0.3.344: `get-model` of a 4-part model on a
+  computer with no peer took 608 s, its parts 9 s each. The auto-manage loop DROPPED a notify inside its 60 s cooldown
+  (a finished part's notify, on any fast connection) and the pass its 60 s peer warm-up turned away; nothing asked again
+  until the 300 s tick. Now both are OWED a pass at the time they name (`manager::notify_verdict`, `owe_a_pass`, the
+  earliest kept; `AutoShardManager::peer_warmup_left`, the one warm-up answer); the rate cap is unchanged. Prior art:
+  client-go's `workqueue.AddAfter` (delays, never drops, keeps the earliest ready time), lodash's trailing-edge
+  `throttle`. Measured in one binary: 188 s with passes owed, 608 s with `SWARMLLM_OWED_PASS=0` (the A/B).
+  Evidence: `docs/invariants/memory.md` § "A pass the cooldown or the peer warm-up held back is owed, never dropped".
 - #599 — `P3` — **A processor offered every core decoded on all of them where half are 4.5-8% faster — CLOSED: fixed.**
   The calibration's search asked a narrower width for a median 15% faster before the side-by-side re-check ever ran; on
   an 8-core laptop the search scatters 0-16% for a true 4.6-8.3%, so 51 of 51 runs kept 8. Now, where the re-check runs,

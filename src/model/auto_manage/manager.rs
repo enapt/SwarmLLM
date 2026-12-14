@@ -18,6 +18,60 @@ const AUTO_MANAGE_NOTIFY_COOLDOWN_SECS: u64 = 60;
 /// Settle delay after a notify before evaluating — gives gossip time to fan out
 /// and peers time to announce their own downloads so our score is up-to-date.
 const AUTO_MANAGE_NOTIFY_SETTLE_SECS: u64 = 15;
+/// How long a computer with no peers holds its download pass back after it
+/// starts, so a fresh install learns which parts peers already hold before it
+/// fetches any from the origin ([`AutoShardManager::peer_warmup_left`]).
+const PEER_WARMUP_SECS: u64 = 60;
+
+/// What a notify that wakes the run loop gets: a pass now, or one OWED at the
+/// end of the cooldown — never nothing (2026-12-14, FUTURE_WORK #600).
+///
+/// The cooldown keeps a burst of gossip from running the catalogue scan once a
+/// message. It used to DROP the notify that fell inside it, and nothing asked
+/// again until the interval tick, up to 300 s later. A finished part notifies
+/// here; on a fast connection the next part's notify came inside the cooldown
+/// and was lost, so a model fetched a part a pass waited minutes between parts
+/// (v0.3.344: an owner's 4-part model on a computer with no peers took 608 s,
+/// its parts 9 s each).
+///
+/// Prior art: a rate-limited work queue delays an item and never drops it —
+/// client-go's `util/workqueue` `AddAfter` merges a key already waiting and
+/// keeps the EARLIEST ready time ([`owe_a_pass`] does the same); a throttle
+/// with a trailing edge runs once at the window's end for whatever came during
+/// it (lodash `throttle`, `trailing: true`, which fires only if a call came in
+/// the window — here the owed deadline is that flag). The rate cap is the same:
+/// one notify-driven pass a cooldown.
+#[derive(Debug, PartialEq, Eq)]
+enum NotifyVerdict {
+    RunNow,
+    OweIn(Duration),
+}
+
+fn notify_verdict(
+    since_last: Option<Duration>,
+    cooldown: Duration,
+    p2p_failures: bool,
+) -> NotifyVerdict {
+    match since_last {
+        // A part that exhausted its peers needs its origin fetch now, not at
+        // the cooldown's end.
+        Some(since) if since < cooldown && !p2p_failures => {
+            NotifyVerdict::OweIn(cooldown.saturating_sub(since))
+        }
+        _ => NotifyVerdict::RunNow,
+    }
+}
+
+/// Keeps the earlier of a pass already owed and a new one.
+fn owe_a_pass(owed: &mut Option<tokio::time::Instant>, at: tokio::time::Instant) {
+    *owed = Some(owed.map_or(at, |o| o.min(at)));
+}
+
+/// `SWARMLLM_OWED_PASS=0` drops a pass the cooldown or the peer warm-up held
+/// back, as before 2026-12-14 (the A/B); anything else keeps it owed.
+fn owed_passes_kept() -> bool {
+    std::env::var("SWARMLLM_OWED_PASS").map_or(true, |v| v != "0")
+}
 /// EMA decay weight for model request popularity scoring.
 /// A spike of 100 requests persists ~30min and drops to noise after ~2h.
 pub(super) const EMA_DECAY_WEIGHT: f64 = 0.85;
@@ -669,6 +723,9 @@ impl AutoShardManager {
         // shuts the daemon down, so a node started at login could die at startup.
         let notify_cooldown = Duration::from_secs(AUTO_MANAGE_NOTIFY_COOLDOWN_SECS);
         let mut last_notify_eval: Option<std::time::Instant> = None;
+        // A pass the cooldown or the peer warm-up held back, run when it ends
+        // ([`NotifyVerdict`], #600). `None` when nothing is owed.
+        let mut owed_pass: Option<tokio::time::Instant> = None;
 
         let mut config_watch_rx = self.shared_state.config_watch_rx();
 
@@ -773,7 +830,10 @@ impl AutoShardManager {
 
                     // Re-check enabled -- admin API can toggle at runtime
                     if self.shared_state.models.auto_manage_enabled.load(std::sync::atomic::Ordering::Acquire) {
+                        // This is the pass anything owed was waiting for.
+                        owed_pass = None;
                         self.evaluate().await;
+                        self.owe_what_the_warmup_held(&mut owed_pass).await;
                     }
                 }
                 _ = self.notify.notified() => {
@@ -801,23 +861,49 @@ impl AutoShardManager {
                     // is pending.
                     self.verify_pending_shards().await;
                     self.complete_pending_shard_fetches().await;
-                    // Cooldown: skip if we evaluated recently (prevents cascading
-                    // re-evaluations from shard progress gossip between peers).
-                    // Exception: bypass when P2P has exhausted for one or more
-                    // shards — those need HF fallback picked up ASAP, not in 45s.
-                    let since_last = last_notify_eval.map_or(Duration::MAX, |t| t.elapsed());
+                    // Cooldown: one notify-driven pass a cooldown (a burst of
+                    // shard progress gossip between peers runs one scan). A
+                    // notify inside it is OWED a pass at its end, never dropped
+                    // (#600). Exception: bypass when P2P has exhausted for one
+                    // or more shards — those need HF fallback picked up ASAP.
                     let has_p2p_failures = !self.shared_state.models.shard_p2p_failed.is_empty();
-                    if since_last < notify_cooldown && !has_p2p_failures {
+                    if let NotifyVerdict::OweIn(left) = notify_verdict(
+                        last_notify_eval.map(|t| t.elapsed()),
+                        notify_cooldown,
+                        has_p2p_failures,
+                    ) {
+                        let kept = owed_passes_kept();
+                        if kept {
+                            owe_a_pass(&mut owed_pass, tokio::time::Instant::now() + left);
+                        }
                         tracing::debug!(
-                            remaining_secs = notify_cooldown.saturating_sub(since_last).as_secs(),
-                            "AutoShardManager: notify cooldown active, skipping evaluation"
+                            remaining_secs = left.as_secs(),
+                            owed = kept,
+                            "AutoShardManager: notify cooldown active, the pass is owed at its end"
                         );
                         continue;
                     }
                     if self.shared_state.models.auto_manage_enabled.load(std::sync::atomic::Ordering::Acquire) {
                         tracing::info!("AutoShardManager: triggered by new HF source or manifest");
                         last_notify_eval = Some(std::time::Instant::now());
+                        owed_pass = None;
                         self.evaluate().await;
+                        self.owe_what_the_warmup_held(&mut owed_pass).await;
+                    }
+                }
+                _ = tokio::time::sleep_until(owed_pass.unwrap_or_else(tokio::time::Instant::now)),
+                    if owed_pass.is_some() =>
+                {
+                    owed_pass = None;
+                    if self.shared_state.models.auto_manage_enabled.load(std::sync::atomic::Ordering::Acquire) {
+                        tracing::info!(
+                            "AutoShardManager: running the pass a notify was owed (#600)"
+                        );
+                        // It counts against the cooldown as the notify's own
+                        // pass would have.
+                        last_notify_eval = Some(std::time::Instant::now());
+                        self.evaluate().await;
+                        self.owe_what_the_warmup_held(&mut owed_pass).await;
                     }
                 }
                 _ = request_reset_interval.tick() => {
@@ -1275,6 +1361,39 @@ impl AutoShardManager {
         }
     }
 
+    /// How long the peer warm-up still holds the download pass back: `Some`
+    /// while this computer has no peers, has run under [`PEER_WARMUP_SECS`] and
+    /// no part has exhausted its peers (then the owner waits on the origin
+    /// fetch), `None` once the pass may run. The one answer for
+    /// `evaluate_and_download`'s early return and for the run loop, which owes
+    /// a pass at the warm-up's end (#600): a computer with no peer to send a
+    /// word waited for the interval tick, 300 s, where 60 was meant.
+    async fn peer_warmup_left(&self) -> Option<Duration> {
+        if !self.shared_state.peer_registry.is_empty()
+            || !self.shared_state.models.shard_p2p_failed.is_empty()
+        {
+            return None;
+        }
+        let stats = self.shared_state.metrics.node_stats.read().await;
+        let uptime_secs = (chrono::Utc::now() - stats.uptime_start)
+            .num_seconds()
+            .max(0) as u64;
+        drop(stats);
+        (uptime_secs < PEER_WARMUP_SECS)
+            .then(|| Duration::from_secs(PEER_WARMUP_SECS - uptime_secs))
+    }
+
+    /// After a pass: if the peer warm-up held its downloads back, owe the run
+    /// loop a pass at the warm-up's end (`SWARMLLM_OWED_PASS=0`: not).
+    async fn owe_what_the_warmup_held(&self, owed: &mut Option<tokio::time::Instant>) {
+        if !owed_passes_kept() {
+            return;
+        }
+        if let Some(left) = self.peer_warmup_left().await {
+            owe_a_pass(owed, tokio::time::Instant::now() + left);
+        }
+    }
+
     /// Download under-replicated shards based on geo-aware scoring.
     pub(super) async fn evaluate_and_download(&self) {
         // The storage budget is read live inside `remaining_budget`
@@ -1303,24 +1422,13 @@ impl AutoShardManager {
         // Peer warmup grace period: if we have zero peers and just started,
         // wait for peer discovery before evaluating. Prevents a fresh node
         // from immediately downloading everything from HF before it learns
-        // that peers already hold shards.
-        let peers = self.shared_state.peer_registry.len();
-        if peers == 0 {
-            let stats = self.shared_state.metrics.node_stats.read().await;
-            let uptime_secs = (chrono::Utc::now() - stats.uptime_start)
-                .num_seconds()
-                .max(0) as u64;
-            drop(stats);
-            // Exception: if a shard has already exhausted P2P in this session,
-            // the user is waiting on the HF fallback path — don't delay 60s.
-            let p2p_exhausted = !self.shared_state.models.shard_p2p_failed.is_empty();
-            if uptime_secs < 60 && !p2p_exhausted {
-                tracing::info!(
-                    uptime_secs,
-                    "AutoShardManager: waiting for peer discovery before evaluation (no peers yet)"
-                );
-                return;
-            }
+        // that peers already hold shards. The run loop owes a pass at its end.
+        if let Some(left) = self.peer_warmup_left().await {
+            tracing::info!(
+                wait_secs = left.as_secs(),
+                "AutoShardManager: waiting for peer discovery before evaluation (no peers yet)"
+            );
+            return;
         }
 
         // Discover HF sources from hf_source.json files alongside manifests
@@ -1860,6 +1968,58 @@ mod phase_offset_tests {
         );
         assert_eq!(phase_offset_secs(&node, 300, 40), expected);
         assert!(expected < 300);
+    }
+}
+
+#[cfg(test)]
+mod owed_pass_tests {
+    use super::{notify_verdict, owe_a_pass, NotifyVerdict};
+    use std::time::Duration;
+
+    /// A notify inside the cooldown is owed a pass at the cooldown's end — it
+    /// used to be dropped, and the next pass waited for the interval tick
+    /// (#600). One outside it, the first one, or one a part that exhausted its
+    /// peers waits on runs now.
+    #[test]
+    fn a_notify_inside_the_cooldown_is_owed_a_pass_at_its_end_never_dropped() {
+        let cooldown = Duration::from_secs(60);
+        let secs = Duration::from_secs;
+        assert_eq!(
+            notify_verdict(Some(secs(21)), cooldown, false),
+            NotifyVerdict::OweIn(secs(39))
+        );
+        assert_eq!(
+            notify_verdict(Some(Duration::ZERO), cooldown, false),
+            NotifyVerdict::OweIn(cooldown)
+        );
+        assert_eq!(
+            notify_verdict(Some(cooldown), cooldown, false),
+            NotifyVerdict::RunNow
+        );
+        assert_eq!(
+            notify_verdict(Some(secs(61)), cooldown, false),
+            NotifyVerdict::RunNow
+        );
+        assert_eq!(notify_verdict(None, cooldown, false), NotifyVerdict::RunNow);
+        assert_eq!(
+            notify_verdict(Some(secs(21)), cooldown, true),
+            NotifyVerdict::RunNow
+        );
+    }
+
+    /// Owed twice, the pass runs at the EARLIER time: a later notify never
+    /// pushes it back (client-go's `AddAfter` keeps the earliest ready time).
+    #[test]
+    fn an_owed_pass_keeps_its_earliest_time() {
+        let now = tokio::time::Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        let mut owed = None;
+        owe_a_pass(&mut owed, at(39));
+        assert_eq!(owed, Some(at(39)));
+        owe_a_pass(&mut owed, at(50));
+        assert_eq!(owed, Some(at(39)));
+        owe_a_pass(&mut owed, at(5));
+        assert_eq!(owed, Some(at(5)));
     }
 }
 

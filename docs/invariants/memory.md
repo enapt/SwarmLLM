@@ -2285,6 +2285,45 @@ offset protected.
 announced parts list at startup. Tests `a_computer_that_cannot_use_the_swarm_yet_waits_no_offset`,
 `parts_on_disk_counts_the_parts_of_every_model_and_nothing_else`.
 
+## A pass the cooldown or the peer warm-up held back is owed, never dropped (2026-12-14, #600)
+
+**What it replaced.** The auto-manage loop runs its catalogue pass on the interval tick (300 s) and on a notify — a new
+manifest or HuggingFace source, or a part that finished downloading — after a 15 s settle, at most once a minute
+(`AUTO_MANAGE_NOTIFY_COOLDOWN_SECS`). A notify inside that minute was DROPPED (`continue`), and so was the pass a
+computer with no peers made in its first 60 s (`evaluate_and_download` returned for "peer discovery"): in both cases
+nothing asked again until the next tick.
+
+**What it cost.** A model the owner fetches arrives a part a pass (Minimal contribution: one part a cycle), each part's
+completion notifying the next. Where a part downloads in under ~45 s the next notify lands inside the cooldown and is
+lost. Measured on v0.3.344 (`~/swarmllm-gate/n1214/complete/first344/`: the release binary in its own network namespace,
+HuggingFace only, no peer, default auto-manage, `get-model bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M`, 4 parts of
+~500 MB at ~9 s each): part 1 at +18 s (the request's seed); the warm-up turned the +28 s pass away; part 2 at the
+5-minute tick (+308 s), part 3 by notify 20 s later, its own notify dropped ("remaining_secs=39"), part 4 at the next
+tick: **608 s** for a model whose parts took 36 s. With peers the warm-up does not apply, but the dropped notify does.
+
+**The rule.** `manager::notify_verdict` answers a notify inside the cooldown `OweIn(remaining)`, never nothing; the run
+loop keeps ONE owed deadline (`owe_a_pass`, the earliest kept) and a `select!` arm runs the pass at it, counting against
+the cooldown as the notify's own pass would — the rate cap is unchanged. `AutoShardManager::peer_warmup_left` is the
+one answer to "is the warm-up holding the pass back", read by `evaluate_and_download`'s early return AND after every
+pass (`owe_what_the_warmup_held`), which owes a pass at the warm-up's end. The interval tick clears what is owed (it is
+that pass). A/B `SWARMLLM_OWED_PASS=0` drops them, as before.
+
+**Measured** (2026-12-14, `~/swarmllm-gate/n1214/complete/ab600.sh`: the same rig, ONE dev binary, the owner's 4-part
+model, no peer): owed passes kept — parts at +18, +68, +128, +188 s, **188 s** (the warm-up turned the +28 s pass away,
+`wait_secs=31`; "running the pass a notify was owed (#600)" 31 s later; then a part a cooldown); `SWARMLLM_OWED_PASS=0` —
+dropped as before — parts at +18, +308, +338, +608 s, **608 s** ("owed=false" on the
+cooldown line), exactly the v0.3.344 release's. Both answered "Paris.". The rest is the rate cap, unchanged: one notify-driven pass a minute, one part a
+pass at Minimal contribution.
+
+**Prior art.** client-go's `util/workqueue` delays an item and never drops it: `AddAfter` merges a key already waiting
+and keeps the EARLIEST ready time; lodash's `throttle` with `trailing: true` runs once at the window's end if a call
+came during it. Both checked against source (12-14). The failure has no common name; Elastic's `rate_limit` processor
+discards by design, which is the behaviour this removes.
+
+**What a change must keep.** A new early return in a pass that means "not yet" owes the pass at the time it names,
+through `owe_a_pass`; a later owed time never pushes an earlier one back. Tests
+`a_notify_inside_the_cooldown_is_owed_a_pass_at_its_end_never_dropped`, `an_owed_pass_keeps_its_earliest_time`.
+
 ## A computer short of the parts it needs to use the swarm fetches them, and prune never takes it under (2026-11-29, #518)
 
 **What happened.** The first-hour rig for #515 (above) started the dev binary on a fresh data dir against the real
