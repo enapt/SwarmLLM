@@ -7045,6 +7045,15 @@ prompt read back from disk keeps its 8-bit rows (`saved_prompts`), and where a l
 saved is on the card at the restore, hydration appends those rows to a card cache that mirrors (`F32Mirrored`, a flash
 build where the half cache does not apply) — the mirror, made from the input, held bytes as numbers and was wider than
 a row. Guard: `a_mirror_holds_the_values_of_8bit_rows_it_was_handed`.
+
+**Measured beyond the two needle models (2026-12-15).** Five more families scored against llama.cpp (Gemma 2 2B,
+Phi-3.5 mini, Phi-4 mini, Qwen3 1.7B, Mistral 7B v0.3; `~/swarmllm-gate/n1214/q8_families/`): 582 of 604 reply tokens
+at llama.cpp's first choice against the half cache's 584 of 608, every miss of either cache a near-tie or a
+SentencePiece re-tokenisation artifact. At 10 threads (one binary, ABBA, 8K deep): Llama 3.2 3B decode 70.2-70.7 ms
+against 80.9-86.0, Qwen2.5 Coder 7B 131.2-131.7 against 134.2-140.8; prompts within 2%. **A decode reads in registers
+even at two register tiles** — the 7B's 7 query heads a KV head: widened first 12.2-13.7 ms, in registers 10.5-11.1
+(`attn_bench` `28,4,128,28`, 8K) — so `q8_widened_first` stays at 16 rows; a scratch round trip costs more than
+widening twice.
 The disk tier (#605) keeps the rows byte for byte (`"q8"`, `an_8bit_cache_is_saved_and_restored_byte_for_byte`).
 
 **Priced by peers as held.** A node keeping 8-bit rows advertises `features::KV_Q8_ON_PROCESSOR` beside

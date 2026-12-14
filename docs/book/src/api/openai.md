@@ -151,8 +151,8 @@ curl http://localhost:8800/v1/models \
       "object": "model",
       "created": 1756000000,
       "owned_by": "local",
-      "max_model_len": 8192,
-      "context_length": 8192
+      "max_model_len": 32768,
+      "context_length": 32768
     }
   ]
 }

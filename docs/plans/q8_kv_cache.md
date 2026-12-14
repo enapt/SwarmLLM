@@ -16,6 +16,16 @@ llama.cpp's CPU path (`vec_dot_q8_0_q8_0` over a query quantised by `q_to_vec_do
 kernel gives the same bits by construction and #179 holds — then `Σ_b (s_q·s_k)·isum_b` in block order; V's scale
 folded into the weight, `o += (p·s_b)·i`. That gives up "bit-exact against the f32 kernel over the values" for "every
 kernel exactly the portable arithmetic", and changes x86's arithmetic too: re-measure both.
+**Step 1b, prior art read 2026-12-15** (ggml `ggml-cpu/ops.cpp` flash_attn_ext_f16_one_chunk, `arch/arm/quants.c`
+`ggml_vec_dot_q8_0_q8_0`; ik_llama.cpp `HelperQ80`; LLVM `AArch64Processors.td`): ggml does quantise the query for a
+q8_0 K (`q_to_vec_dot`) and dots it with `vdotq_s32` (M1 has dotprod), but it reads V by dequantising each row to a
+scratch row and a second multiply-add pass, and its split-KV decode and tiled paths take only f16/f32 caches. So
+llama.cpp's own q8_0 cache is on its slow path on a processor, and no published ARM-processor benchmark of q8_0 against
+f16 exists to copy (CUDA and RDNA4 report q8_0 decode slightly SLOWER than f16, #7527, #27796). Take ggml's K
+path, NOT its V path (fold the scale into p, one pass); i8mm (`vmmlaq_s32`, M2 and later) serves only matrix-shaped
+work (`nrc == 2`), never one query row, so it is no decode lever. The quality trap to measure: a large query channel
+coarsens its whole 32-block once the query is quantised (key outliers sit in fixed channels, QServe 2405.04532;
+SageAttention 2410.02367 smooths K for this) — score a Qwen model, whose keys carry such channels, before adopting.
 
 **Step 1, measured** (Ryzen 7 5800H, `attn_bench` in Llama-3.2-3B's decode shape `24,8,128,28`, ABBA × 4 inside one
 binary, the live node stopped; minimum of each arm): at 32,768 positions the 8-bit cache's attention took **61.2 ms

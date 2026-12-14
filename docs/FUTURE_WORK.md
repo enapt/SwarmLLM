@@ -3867,6 +3867,22 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
+#### #607 — Every request renders its chat template twice before the first forward: ~0.1 s at 5,800 tokens, more for an agent's 40K
+`P2` · perf-local / agents · **OPEN (measure first)** — 2026-12-15 · found in the #605 × #606 restart rig's debug log
+
+A request that the router plans (the whole-model local route included: `distributed_exec`, one local segment) renders
+the conversation through the chat template while it is scheduled, and the pipeline renders it again in
+`pipeline::prompt::build_prompt`: two `DIAG: chat template applied` lines per request. In the rig
+(`~/swarmllm-gate/n1214/saved_prompts/n_disk/log`, Llama 3.2 1B, 5,863 tokens, 26,976 characters, a processor
+node) the first render took ~35 ms, ~34 ms more passed before the scheduler's candidates, and the second render ~33
+ms: about 0.1 s of request-path work before a turn restored from disk spent 0.08 s reading its 5,844 positions back.
+For an agent (OpenClaw: 6-40K-token turns, each one more tool call) the same work at 40K tokens is likely several
+hundred ms a turn, on every turn, on the processor that then reads the prompt. **Measure first**: time each render and
+the tokenisation at 6K, 20K and 40K tokens (a debug span around each), and check what the first render is FOR (the
+token count the planner prices with?) before carrying its result to `build_prompt` — the rule "one invariant, N paths"
+applies: the fast paths render once, and every path must still render the same text (`chat_template`'s guards).
+Prior art: vLLM and llama.cpp's server tokenise a request once, on arrival, and pass the token ids on.
+
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
 `P2` · perf-local · **OPEN (steps 1-3 done: on by default in x86 AVX2 builds since 2026-12-15; residual: ARM (step
 1b) and the card (step 4))** — 2026-12-14 · design debate
@@ -3883,9 +3899,26 @@ query quantised too and K's dot in integers (`sdot`), V's scale folded into the 
 needs values through `kv_write::values_of`. In Llama 3.2 3B on the 5800H: decode **−17% at 12K positions** (77.7-79.5
 against 94.1-94.7 ms), −10% at 8K, the cache 733 MB against 1,380 at 12K; the prompt read level with the half cache
 once a many-row call widens each chunk once (83.7-84.2 against 84.4-84.5 tok/s at 8K).
-**Step 3, 2026-12-15**: **Quality, measured (step 3, 2026-12-15; `~/swarmllm-gate/n1214/q8_quality/`)**: a code hidden at 10%, 50% and 90% of a prompt, asked for at the end, on processor-only nodes in a network namespace, half cache against 8-bit, each reply scored token by token against llama.cpp on the same prompt (`score_against_reference.py`). Llama 3.2 3B at 8,837 tokens and Qwen2.5 Coder 7B at 5,023: all 12 replies found the code (and 5 of 5 at 14,625 tokens before a heat stop); the 8-bit replies matched llama.cpp's first choice at **272 of 276 tokens** against the half cache's 303 of 304, the other four its second, within 0.019, 0.194, 0.015 and 0.303 logits — near-ties, inside the scorer's bar for a correct path (97% and 0.35). Two 8-bit replies were word for word the half cache's; one (3B at 50%) was llama.cpp's own reply where the half cache's was not. ON by default in x86 AVX2 builds
-(`layers::Q8_CACHE_BY_DEFAULT`; `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves). **Residual**: ARM keeps halves until step
-1b (the query quantised, K's dot in integers); the card (step 4).
+**Step 3, 2026-12-15 — quality, measured** (`~/swarmllm-gate/n1214/q8_quality/`, `q8_families/`): processor-only
+nodes in a network namespace, half cache against 8-bit, each reply scored token by token against llama.cpp on the
+same prompt (`score_against_reference.py`). A code hidden at 10%, 50% and 90% of the prompt — Llama 3.2 3B at 8,837
+tokens, Qwen2.5 Coder 7B at 5,023: all 12 replies found it (5 of 5 at 14,625 before a heat stop), the 8-bit replies at
+llama.cpp's first choice for **272 of 276 tokens** (half: 303 of 304), the other four its second within 0.019-0.303
+logits. Five more families (a ~2,400-token document with the code in it, and a short question; Gemma 2 2B, Phi-3.5
+mini, Phi-4 mini, Qwen3 1.7B, Mistral 7B v0.3): **582 of 604 tokens rank 1 against the half cache's 584 of 608**,
+every miss of either a rank-2/3 near-tie or a SentencePiece re-tokenisation artifact the scorer documents (largest
+gaps 1.55 and 1.44, both on SentencePiece models); every 8-bit reply found the code (Qwen3.5 2B too, unscored).
+**ON by default in x86 AVX2 builds** (`layers::Q8_CACHE_BY_DEFAULT`; `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves).
+**At 10 threads, one binary, ABBA** (`~/swarmllm-gate/pv546/ab10.out`, 8K deep, 2026-12-14 21:45-22:06Z): Llama 3.2
+3B decode **70.2-70.7 ms against 80.9-86.0 (−13 to −18%)**, Qwen2.5 Coder 7B 131.2-131.7 against 134.2-140.8 (its 4
+KV heads make the cache a smaller share of each step); the prompt read 1.6% slower on the 3B (97.6 against 99.2
+tok/s), level on the 7B (49.0 against 48.8). `attn_bench` in the 7B's shape (`28,4,128,28`, 10 threads): 8-bit
+**0.73× the half cache's attention at 8K, 0.75× at 16K**. Widening each chunk first does NOT help a decode's rows: at
+the 7B's 7 query heads a KV head (two register tiles) it took 12.2-13.7 ms against 10.5-11.1 in registers, at the 3B's 3
+16.1-18.7 against 14.0-14.5 — so only a prompt task (16+ rows) widens first. A saved prompt (#605) is written as the rows:
+Llama 3.2 1B, 5,844 positions, **101.8 MB against 191.5**, restored in 82 ms, the turn after a restart 1.69 s, the
+same reply (`n1214/saved_prompts/rig_q8.out`). **Residual**: ARM keeps halves until step 1b (the query quantised, K's
+dot in integers; prior art in the plan); the card (step 4).
 
 **What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
 114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K

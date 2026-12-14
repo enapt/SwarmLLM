@@ -2972,6 +2972,15 @@ tokens" (commit `550fe5685`) and was withdrawn the same night. **Check a referen
 comparing to it** — weights + cache bytes ÷ the box's bandwidth is the fastest a decode step can be; a run under it is
 broken, whichever program it is.
 
+**A depth figure from another night is not a baseline** (2026-12-14). The same code (`83fbc78a1`) wrote at 8,000
+tokens in 76.4-76.9 ms a token on 12-11 and 82.0-85.7 on 12-14 (Windows up 11.7 h), while main's own arms ranged
+79.5-86.0 that night; one sitting, 12-11's build beside main's (`~/swarmllm-gate/pv546/abbase.sh`), settled it: no
+code regression. Before blaming a change for a slower depth figure, build the older commit
+(`git worktree add`, `CARGO_TARGET_DIR` = this tree's `target/` so only the crate and `vendor/` recompile, ~5 min) and
+run both ABBA in one sitting. And since v0.3.345 `prefill_bench`'s timed steps include the decode-width search
+(`cpu_pools`, #599): 32 steps read ~3% slower with it (82.9-83.6 against 80.4-81.0 ms, `abcal.sh`) — pin
+`SWARMLLM_DECODE_CALIBRATE=0` to compare with a figure taken before it.
+
 ### The release check's speed step cannot read a 5% change (2026-12-04)
 
 `examples/release_gate.sh` step 7 times each placement A/B/B/A with 2 replies an arm, so a ratio rests on 4 samples a
