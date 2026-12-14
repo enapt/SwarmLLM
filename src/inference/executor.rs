@@ -1382,15 +1382,16 @@ mod tests {
 
     use crate::inference::split::DEFAULT_MAX_SEQ_LEN;
 
-    /// The reported failure, as arithmetic. A Qwen3-8B declares 40,960 tokens;
-    /// at 36 layers x 8 KV heads x 128 dims in f16 that is 144 KB a token, so
-    /// asking llama.cpp for the whole training window wants 5.6 GB of KV cache
-    /// on a 6 GB card that has ~1.3 GB left after the weights — and context
-    /// creation fails outright. Capped, the same model needs 1.1 GB.
+    /// The reported failure, as arithmetic. A model declaring 131,072 tokens
+    /// (Llama 3.1 8B) at 32 layers x 8 KV heads x 128 dims in f16 is 128 KB a
+    /// token, so asking llama.cpp for the whole training window wants 16 GB of
+    /// KV cache up front — context creation fails outright on any card here.
+    /// Capped at the default it asks for 8 GB, and `context_retry_ladder`
+    /// halves from there to what the card takes.
     #[test]
     fn a_large_training_window_is_capped_to_what_this_node_serves() {
         assert_eq!(
-            effective_llama_context(40_960),
+            effective_llama_context(131_072),
             DEFAULT_MAX_SEQ_LEN as u32,
             "the model's training window is not a statement about this machine"
         );

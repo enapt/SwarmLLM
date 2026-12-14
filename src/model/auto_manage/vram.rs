@@ -224,9 +224,12 @@ const _: () = assert!(CPU_PROCESS_OVERHEAD_BYTES < CUDA_PROCESS_OVERHEAD_BYTES);
 /// statement about a typical working conversation. Tying them would mean raising
 /// the default silently re-broke the case above.
 ///
-/// **The CPU estimator does NOT apply this cap**, because there is no runtime
-/// head-room check on a CPU worker to catch the difference — under-charging
-/// there would mean swapping, which degrades every request on the machine.
+/// **The CPU estimator applies it too** ([`KvCharge::positions`]): a processor
+/// worker is handed a runtime budget at spawn — this typical charge plus the RAM
+/// nothing else has claimed (`ModelProcessPool::record_cpu_kv_budget`,
+/// `--kv-budget-bytes`) — and a cache that would grow past it is refused with a
+/// 503 that re-routes, before it would swap. That is why the shipped context
+/// ceiling could rise to 65,536 (2026-12-14, #604) without moving any admission.
 pub const ADMISSION_KV_CONTEXT: u64 = 4096;
 
 /// How many positions of conversation a worker's load is charged KV cache for.

@@ -227,7 +227,7 @@ curl http://localhost:8800/v1/chat/completions \
 `max_model_len` and `context_length` are
 the same number — the longest conversation a route this node can reach will
 serve: for each part of the model, the most any computer holding it serves (its
-own 8192-token default or `inference.max_seq_len_override`), and the least of
+own 65,536-token default or `inference.max_seq_len_override`), and the least of
 those over the parts, never past what the model declares. The
 first is the name vLLM clients read, the second the name OpenClaw's model
 discovery reads. Both are omitted when the model's declared context cannot be
@@ -375,11 +375,12 @@ Two requirements, both on the SwarmLLM side:
 - **A real key.** OpenClaw accepts a non-secret marker such as `"ollama-local"`
   for loopback servers, but a marker sends no `Authorization` header at all,
   and every `/v1` route here requires one.
-- **A context window above the 8192-token default.** Measured with OpenClaw
+- **A context window that holds an agent's turn.** Measured with OpenClaw
   2026.12.10, an agent's first turn is 6,000-8,000 tokens when OpenClaw defers
   its tool schemas behind Tool Search, and 40,191 when it sends them all, before
-  the reply it reserves. Set `max_seq_len_override = 65536` under `[inference]`
-  in `config.toml` (config file only — it is not a dashboard setting or an
+  the reply it reserves. A node after v0.3.345 serves 65,536 by default; on
+  v0.3.345 or older, set `max_seq_len_override = 65536` under `[inference]` in
+  `config.toml` (config file only — it is not a dashboard setting or an
   environment variable) and restart the node.
 
 Model ids are whatever `GET /v1/models` lists, referenced as

@@ -2,7 +2,8 @@
 //! a fact it stated, which outranks the ceiling it advertises (FUTURE_WORK #598).
 //!
 //! A peer advertises one ceiling for every model (`NodeCapability::
-//! context_ceiling_tokens`: its `max_seq_len_override`, else the shipped 8192),
+//! context_ceiling_tokens`: its `max_seq_len_override`, else the shipped default,
+//! 65,536 since 2026-12-14),
 //! but the window its worker LOADS a model with can be smaller: a worker shrinks
 //! a context its memory cannot hold rather than refuse to load. Field report
 //! (2026-12-13, v0.3.343): Australia's 12 GB card advertised 65,536; its worker

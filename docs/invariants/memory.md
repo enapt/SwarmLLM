@@ -394,9 +394,10 @@ and was loaded on the CPU — measured at 396 s of prompt processing and a therm
 warning (external report 2026-08-17). Pre-paying at load bought nothing the runtime
 check was not already enforcing.
 **Deliberately NOT `DEFAULT_MAX_SEQ_LEN`.** That is a product default and moves with
-the audience — it went 4096 → 8192 the same day — while this is a statement about a
-typical working conversation. Tying them would mean raising the default silently
-re-broke the case above. `raising_the_context_no_longer_costs_a_model_its_place_on_the_gpu`
+the audience — it went 4096 → 8192 the same day, and 8192 → 65,536 on 2026-12-14
+(#604: OpenClaw's first turn is 6-40K tokens; the decoupling here is what let it move
+without re-pricing any admission) — while this is a statement about a typical working
+conversation. Tying them would mean raising the default silently re-broke the case above. `raising_the_context_no_longer_costs_a_model_its_place_on_the_gpu`
 and `the_cap_is_inert_at_the_context_it_was_derived_from` pin both halves.
 
 ## `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`

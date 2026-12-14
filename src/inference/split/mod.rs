@@ -133,11 +133,40 @@ pub(crate) use self::token_embedding::table_supports_row_gather;
 ///   silently pushed models off GPUs, which is the exact failure the cap was
 ///   added to end.
 ///
-/// It DOES raise the CPU admission estimate, which prices the whole ceiling
-/// because nothing bounds a CPU worker at runtime. That is the safe direction —
-/// it refuses rather than swaps — and is why the raise is to 8192 and not
-/// higher. Users needing more set `inference.max_seq_len_override`.
-pub(crate) const DEFAULT_MAX_SEQ_LEN: usize = 8192;
+/// **65,536 since 2026-12-14, because 8192 refused every OpenClaw first turn**
+/// (FUTURE_WORK #604): OpenClaw 2026.12.10 opens at 6,000-8,000 tokens with its
+/// tool schemas deferred and 40,191 with every schema, plus the reply it
+/// reserves, so the plugin's README had to tell every new user to edit
+/// `config.toml` before the first reply — and a user who raised their own
+/// ceiling still found no peer that would serve the conversation, since every
+/// computer on the default advertised 8192. The reason that kept it at 8192 had
+/// gone: the CPU admission estimate stopped pricing the ceiling (it charges
+/// `ADMISSION_KV_CONTEXT`, like the card's — `vram::KvCharge::positions`), and a
+/// growing cache is refused at runtime against the worker's budget on EVERY
+/// memory home, card included (`SplitExecutor` → `claim_room` →
+/// `SwarmError::LocalMemoryUnavailable`, which the router re-plans). What the
+/// ceiling still sizes is the RoPE tables (`ctx × rope_dim/2 × 8` bytes a set:
+/// ~34 MB at 65,536 for a 128-wide head, ~67 MB a set for Gemma's 256), the
+/// figure `/v1/models` reports, and the ceiling peers plan by.
+///
+/// Prior art: llama.cpp's server defaults `-c` to the model's declared context
+/// and shrinks it to fit memory (`--fit`, a 4096 floor); vLLM takes the declared
+/// `max_model_len`; Ollama tiers by memory (4K / 32K / 256K) and recommends at
+/// least 64K for agents. All of them reserve the cache up front, which is why
+/// they shrink; ours grows on demand, so the ceiling only bounds a conversation
+/// and stays a fixed figure. Never Ollama's silent truncation: a longer prompt
+/// is refused out loud (`error::longer_than_served`). Users wanting more still
+/// set `inference.max_seq_len_override`; the guard is
+/// `the_default_context_holds_an_agents_first_turn`.
+pub(crate) const DEFAULT_MAX_SEQ_LEN: usize = 65_536;
+
+/// The context assumed for a file whose header states none. Kept at the 8192
+/// that used to be the default rather than following it up: positions past what
+/// a model was trained on degrade it, and a file that does not say cannot be
+/// trusted to reach 65,536 (llama.cpp refuses such a file outright).
+pub(crate) const UNDECLARED_CONTEXT_LENGTH: usize = 8192;
+// A file that states no context is never trusted to the default's length.
+const _: () = assert!(UNDECLARED_CONTEXT_LENGTH < DEFAULT_MAX_SEQ_LEN);
 
 /// How long a conversation this node will actually serve for a model that
 /// declares `declared` tokens of context.
@@ -538,15 +567,30 @@ mod range_placement_tests {
 mod effective_context_tests {
     use super::{effective_context_length_with, DEFAULT_MAX_SEQ_LEN};
 
-    /// The shipped default caps a model that declares more, the way llama.cpp's
-    /// `-c` does — a 32k-capable model is served at the default unless asked
-    /// otherwise. Asserted against the constant rather than a literal, so
-    /// changing the default is a one-line change and not a test hunt.
+    /// The shipped default caps a model that declares more — a 128k-capable
+    /// model is served at the default unless asked otherwise. Asserted against
+    /// the constant rather than a literal, so changing the default is a one-line
+    /// change and not a test hunt.
     #[test]
     fn a_long_context_model_is_capped_by_default() {
         assert_eq!(
-            effective_context_length_with(32768, None),
+            effective_context_length_with(131_072, None),
             DEFAULT_MAX_SEQ_LEN
+        );
+    }
+
+    /// An agent's first turn fits the shipped default, on a model that declares
+    /// enough (#604): OpenClaw 2026.12.10 sends 40,191 tokens with every tool
+    /// schema and reserves its reply (8,192 here, the plugin README's figure), so
+    /// a node on the default must serve at least ~48K. At 8192 every new
+    /// OpenClaw user was refused before the first reply.
+    #[test]
+    fn the_default_context_holds_an_agents_first_turn() {
+        const OPENCLAW_FULL_SCHEMA_TURN: usize = 40_191;
+        const REPLY_RESERVED: usize = 8_192;
+        assert!(
+            effective_context_length_with(131_072, None)
+                >= OPENCLAW_FULL_SCHEMA_TURN + REPLY_RESERVED
         );
     }
 
@@ -577,7 +621,7 @@ mod effective_context_tests {
     #[test]
     fn zero_means_unset_not_zero_context() {
         assert_eq!(
-            effective_context_length_with(32768, Some(0)),
+            effective_context_length_with(131_072, Some(0)),
             DEFAULT_MAX_SEQ_LEN
         );
     }

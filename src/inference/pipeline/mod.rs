@@ -73,8 +73,9 @@ pub use prompt::template_from_header;
 ///
 /// **Except a prompt longer than THAT node serves.** How long a conversation a
 /// node serves is the model's declared context capped by the node's OWN
-/// ceiling (`max_seq_len_override`, else the shipped 8192), so a machine on the
-/// default refuses what one raised to 65536 would run. Reported from the field
+/// ceiling (`max_seq_len_override`, else the shipped default — 8192 until
+/// 2026-12-14, 65,536 since, #604), so a machine on a lower ceiling refuses what
+/// one raised higher would run. Reported from the field
 /// 2026-09-25: a segment with a standby was abandoned because an 8192 peer
 /// refused an 8560-token prompt the coordinator itself served at 65536. Such a
 /// refusal is one only when its limit is the MODEL's (`declared_context`) — no

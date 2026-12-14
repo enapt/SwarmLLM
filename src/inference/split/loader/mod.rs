@@ -24,6 +24,7 @@ use super::{
     Activation, DeepSeekMeta, DeltaNetWeights, FfnVariant, GroupedValueHeads, InputProjections,
     KernelOrder, LayerVariant, LayerWeights, MlaWeights, Mlp, ModelArch, MoeFfn, MoeGatingFunc,
     MoeRoutingConfig, QMatMul, Qwen35AttnWeights, ValueHeadOrder, DEFAULT_MAX_SEQ_LEN,
+    UNDECLARED_CONTEXT_LENGTH,
 };
 
 /// Per-call options for [`SplitModel::load_model_from_content`]. Bundles the
@@ -1713,7 +1714,7 @@ impl SplitModel {
 
         let mut context_length = md_get("context_length")
             .and_then(|v| v.to_u32().map_err(SwarmError::internal))
-            .unwrap_or(DEFAULT_MAX_SEQ_LEN as u32) as usize;
+            .unwrap_or(UNDECLARED_CONTEXT_LENGTH as u32) as usize;
         // One rule, in `split::effective_context_length`; the branches below only
         // decide what to SAY about it. Computing it here as well is how the
         // loader, the VRAM estimator and `/v1/models` would come to disagree
@@ -1731,11 +1732,12 @@ impl SplitModel {
         } else {
             // No explicit override. Two independent reductions apply, in order.
             //
-            // 1. A default target, the way llama.cpp's `-c` defaults to 4096
-            //    rather than to whatever the model advertises. This bounds how
-            //    far a conversation may grow, and with it how large the KV
-            //    cache can get: a 128K declaration lets one conversation grow
-            //    to a 128K cache.
+            // 1. A default ceiling (65,536 since 2026-12-14, #604: an agent's
+            //    first turn is 6-40K tokens). This bounds how far a conversation
+            //    may grow, and with it how large the KV cache can get: a 128K
+            //    declaration lets one conversation grow to a 128K cache. The
+            //    cache's GROWTH is budgeted at runtime (2. below), so the
+            //    ceiling is a bound, not a reservation.
             //
             //    Until 2026-08-07 it was worse than that — the cache allocated
             //    `max_seq_len` on its first append, so a 128K declaration was a
@@ -1752,9 +1754,8 @@ impl SplitModel {
                     gguf_context_length = context_length,
                     default_context = DEFAULT_MAX_SEQ_LEN,
                     "Using the default {DEFAULT_MAX_SEQ_LEN}-token context — this model declares \
-                     {context_length}, and letting one conversation grow that far would claim \
-                     several GB of KV cache for no gain at typical conversation lengths. Raise \
-                     it with inference.max_seq_len_override",
+                     {context_length}; the cache grows only as a conversation does, within this \
+                     worker's memory. Raise it with inference.max_seq_len_override",
                 );
                 context_length = effective;
             }
