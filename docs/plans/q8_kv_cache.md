@@ -37,8 +37,9 @@ into a Q8 cache and a Q8 cache converted back (`conform_to`) both go through it;
 processor-held cache (`cache_home`, `LayerOnTheCard`) keeps its 8-bit cache and sends up the half values it holds (no
 card kernel reads 8-bit rows; keeping the half cache there instead would flip the cache at every prompt/decode change
 and price it as 8-bit while it held halves);
-the disk tier (#605) keeps Q8 rows byte for byte (`"q8"`); no feature bit — a peer prices this node's processor cache
-as the half cache it advertises, which over-charges a Q8 node, the safe direction.
+the disk tier (#605) keeps Q8 rows byte for byte (`"q8"`); peers price it through `features::KV_Q8_ON_PROCESSOR`
+(advertised beside the half cache's bit; a node without it is charged the half cache, which over-charges, the safe
+direction).
 
 **Step 2, measured** (`docs/invariants/inference.md` § "The processor's KV cache as 8-bit rows" has the figures):
 Llama 3.2 3B decode 77.7-79.5 ms against 94.1-94.7 at ~12,000 positions, 70.9-71.1 against 78.6-79.2 at ~8,000; the

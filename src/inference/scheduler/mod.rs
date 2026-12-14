@@ -1429,6 +1429,7 @@ fn kv_bytes_per_position_per_layer(
     let storage = crate::inference::layers::kv_storage_as_advertised(
         device.on_card,
         device.keeps_half,
+        device.keeps_8bit,
         crate::inference::layers::KvAttention::of(
             &crate::inference::model_arch::ModelArch::from_gguf_arch(&meta.architecture),
         ),
@@ -1470,6 +1471,7 @@ fn prompt_kv_bytes_per_layer(
             meta.block_count,
             device.on_card,
             device.keeps_half,
+            device.keeps_8bit,
             device.slides_windows,
         )
         .bytes_for(positions as usize)
@@ -1477,12 +1479,14 @@ fn prompt_kv_bytes_per_layer(
 }
 
 /// Where a node keeps a model's KV cache, as far as pricing it goes: on its
-/// card or not, whether it keeps the half cache THERE, and whether its
-/// sliding-window layers keep only their window.
+/// card or not, whether it keeps the half cache THERE, whether its processor
+/// keeps 8-bit rows (#606), and whether its sliding-window layers keep only
+/// their window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KvDevice {
     on_card: bool,
     keeps_half: bool,
+    keeps_8bit: bool,
     slides_windows: bool,
 }
 
@@ -1492,13 +1496,14 @@ impl KvDevice {
     const PROCESSOR: Self = Self {
         on_card: false,
         keeps_half: false,
+        keeps_8bit: false,
         slides_windows: false,
     };
 
     /// What `capability` says — the processor when it says nothing.
     fn advertised(capability: Option<&swarmllm_types::NodeCapability>) -> Self {
         use swarmllm_types::features::{
-            supports, KV_HALF_ON_CARD, KV_HALF_ON_PROCESSOR, KV_WINDOW_SLIDES,
+            supports, KV_HALF_ON_CARD, KV_HALF_ON_PROCESSOR, KV_Q8_ON_PROCESSOR, KV_WINDOW_SLIDES,
         };
         capability.map_or(Self::PROCESSOR, |c| {
             let on_card = c.models_run_on_card();
@@ -1512,6 +1517,7 @@ impl KvDevice {
                         KV_HALF_ON_PROCESSOR
                     },
                 ),
+                keeps_8bit: !on_card && supports(c.features, KV_Q8_ON_PROCESSOR),
                 slides_windows: supports(c.features, KV_WINDOW_SLIDES),
             }
         })

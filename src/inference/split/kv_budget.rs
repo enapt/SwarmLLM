@@ -380,7 +380,7 @@ impl KvLayout {
     /// What a conversation's cache costs a PEER over the model's first
     /// `layers`, kept as it advertises it keeps one
     /// (`layers::kv_storage_as_advertised`: on its card or not, the half cache
-    /// or not) — a windowed layer charged its window only where the peer says
+    /// or not, 8-bit rows on its processor or not) — a windowed layer charged its window only where the peer says
     /// its caches slide (`features::KV_WINDOW_SLIDES`), handed forwards as
     /// wide as such a peer reads a prompt ([`windows_advertised`]'s promise).
     /// What a coordinator's bound on that peer charges (#281 (4)).
@@ -389,6 +389,7 @@ impl KvLayout {
         layers: usize,
         on_card: bool,
         keeps_half: bool,
+        keeps_8bit: bool,
         slides: bool,
     ) -> KvGrowth {
         let (attention, head_count) = (self.attention, self.head_count);
@@ -396,6 +397,7 @@ impl KvLayout {
             crate::inference::layers::kv_storage_as_advertised(
                 on_card,
                 keeps_half,
+                keeps_8bit,
                 attention,
                 head_count,
                 shape.n_kv_head,

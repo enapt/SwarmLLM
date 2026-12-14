@@ -6135,9 +6135,7 @@ pub(crate) fn kv_storage(
         return KvStorage::F32;
     }
     if !on_card {
-        return if kv_q8_on_processor_enabled()
-            && head_dim.is_multiple_of(crate::inference::attn_rows::Q8_BLOCK)
-        {
+        return if kv_q8_on_processor_enabled() && rows_8bit_fit(head_dim) {
             KvStorage::Q8
         } else if kv_half_on_processor_enabled() {
             KvStorage::F16
@@ -6202,10 +6200,19 @@ impl Drop for WithoutFlashLayout {
     }
 }
 
+/// Whether a head `head_dim` wide can be kept as 8-bit rows (#606): whole
+/// blocks of `attn_rows::Q8_BLOCK`. The one answer for this node's cache
+/// ([`kv_storage`]) and a peer's price ([`kv_storage_as_advertised`]), so a
+/// coordinator never charges 8-bit rows a peer keeps as halves.
+fn rows_8bit_fit(head_dim: usize) -> bool {
+    head_dim.is_multiple_of(crate::inference::attn_rows::Q8_BLOCK)
+}
+
 /// [`kv_storage`] for ANOTHER node, from what it advertises: whether its
 /// models run on its card (`NodeCapability::models_run_on_card`) and whether
 /// it keeps the half cache there (`features::KV_HALF_ON_CARD`, or
-/// `features::KV_HALF_ON_PROCESSOR` off a card, #174). What a
+/// `features::KV_HALF_ON_PROCESSOR` off a card, #174), or 8-bit rows on its
+/// processor (`features::KV_Q8_ON_PROCESSOR`, #606). What a
 /// coordinator charges a peer for a prompt's cache (`scheduler`), so a peer is
 /// planned the conversation its own budget will admit — the half cache's
 /// third where it keeps one, the f32 cache and its mirror where it does not
@@ -6213,6 +6220,7 @@ impl Drop for WithoutFlashLayout {
 pub(crate) fn kv_storage_as_advertised(
     on_card: bool,
     keeps_half: bool,
+    keeps_8bit: bool,
     attention: KvAttention,
     n_head: usize,
     n_kv_head: usize,
@@ -6222,7 +6230,9 @@ pub(crate) fn kv_storage_as_advertised(
         return KvStorage::F32;
     }
     if !on_card {
-        return if keeps_half {
+        return if keeps_half && keeps_8bit && rows_8bit_fit(head_dim) {
+            KvStorage::Q8
+        } else if keeps_half {
             KvStorage::F16
         } else {
             KvStorage::F32
@@ -10366,23 +10376,60 @@ mod cuda_attention_routing {
         );
         // A peer is priced by what it SAYS, never by this build's own switches.
         assert_eq!(
-            kv_storage_as_advertised(true, true, KvAttention::Standard, GQA.0, GQA.1, 128),
+            kv_storage_as_advertised(true, true, false, KvAttention::Standard, GQA.0, GQA.1, 128),
             KvStorage::F16
         );
         assert_eq!(
-            kv_storage_as_advertised(false, true, KvAttention::Standard, GQA.0, GQA.1, 128),
+            kv_storage_as_advertised(false, true, false, KvAttention::Standard, GQA.0, GQA.1, 128),
             KvStorage::F16,
             "a processor that advertises the half cache keeps it (#174)"
         );
         assert_eq!(
-            kv_storage_as_advertised(false, false, KvAttention::Standard, GQA.0, GQA.1, 128),
+            kv_storage_as_advertised(
+                false,
+                false,
+                false,
+                KvAttention::Standard,
+                GQA.0,
+                GQA.1,
+                128
+            ),
             KvStorage::F32,
             "a processor that does not, keeps f32"
         );
         assert_ne!(
-            kv_storage_as_advertised(true, false, KvAttention::Standard, GQA.0, GQA.1, 128),
+            kv_storage_as_advertised(true, false, false, KvAttention::Standard, GQA.0, GQA.1, 128),
             KvStorage::F16,
             "a peer that does not advertise the half cache keeps the f32 one"
+        );
+        // 8-bit rows (#606) where a processor says so and its heads are whole
+        // blocks of 32 — the rule its own cache follows — and never on a card.
+        let advertised_8bit = |on_card, head_dim| {
+            kv_storage_as_advertised(
+                on_card,
+                true,
+                true,
+                KvAttention::Standard,
+                GQA.0,
+                GQA.1,
+                head_dim,
+            )
+        };
+        assert_eq!(advertised_8bit(false, 128), KvStorage::Q8);
+        assert_eq!(
+            advertised_8bit(false, 80),
+            KvStorage::F16,
+            "a head that is not whole blocks of 32 stays half"
+        );
+        assert_eq!(advertised_8bit(true, 128), KvStorage::F16);
+        assert_eq!(
+            kv_storage_as_advertised(false, false, true, KvAttention::Standard, GQA.0, GQA.1, 128),
+            KvStorage::F32,
+            "8-bit rows are kept only where the half cache would be"
+        );
+        assert_eq!(
+            kv_storage_as_advertised(false, true, true, KvAttention::Mla, 16, 16, 192),
+            KvStorage::F32
         );
         // MLA keeps f32 wherever it runs, whatever the node advertises — a
         // DeepSeek-V2-Lite-shaped model (16 heads, key width 192) would pass the
@@ -10392,11 +10439,11 @@ mod cuda_attention_routing {
             KvStorage::F32
         );
         assert_eq!(
-            kv_storage_as_advertised(true, true, KvAttention::Mla, 16, 16, 192),
+            kv_storage_as_advertised(true, true, false, KvAttention::Mla, 16, 16, 192),
             KvStorage::F32
         );
         assert_eq!(
-            kv_storage_as_advertised(false, true, KvAttention::Mla, 16, 16, 192),
+            kv_storage_as_advertised(false, true, false, KvAttention::Mla, 16, 16, 192),
             KvStorage::F32
         );
     }

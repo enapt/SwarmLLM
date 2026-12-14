@@ -7036,8 +7036,11 @@ error. Guards: `the_matmul_path_reads_an_8bit_cache_as_its_values`,
 `an_8bit_cache_keeps_rows_and_hands_back_the_values_they_hold` — each red with its mechanism removed (2026-12-14).
 The disk tier (#605) keeps the rows byte for byte (`"q8"`, `an_8bit_cache_is_saved_and_restored_byte_for_byte`).
 
-**No feature bit.** A peer prices this node's processor cache by `features::KV_HALF_ON_PROCESSOR` as the half cache:
-it over-charges an 8-bit node, the safe direction. A bit is for when the switch is on by default.
+**Priced by peers as held.** A node keeping 8-bit rows advertises `features::KV_Q8_ON_PROCESSOR` beside
+`KV_HALF_ON_PROCESSOR`, and a coordinator charges its processor layers the 8-bit cache (`kv_storage_as_advertised`,
+`KvDevice::keeps_8bit`) at the head widths its own cache would take them — one geometry answer for both,
+`layers::rows_8bit_fit`, so a coordinator never charges 8-bit rows a peer keeps as halves. An older node that keeps
+8-bit rows says nothing and is charged the half cache: over-charged, the safe direction.
 
 **Proof it fired.** The first 8-bit planes a kernel reads log `DIAG: a processor kernel read an 8-bit KV cache`
 (`decode_attn::kv_planes`; tests count them, `q8_planes_read`).

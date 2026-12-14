@@ -598,11 +598,22 @@ pub mod features {
     /// a holder advertising this.
     pub const SERVES_MODEL_HEADER: u64 = 1 << 57;
 
+    /// Keeps its processor-held KV cache as 8-bit rows with an f16 scale per
+    /// 32 values (FUTURE_WORK #606, llama.cpp's `q8_0`): 17 bytes for every
+    /// 16 values where the half cache keeps 32, at every head width that is
+    /// whole blocks of 32. NOT in [`ALL`]: advertised, beside
+    /// [`KV_HALF_ON_PROCESSOR`], only where the node's settings keep it so. A
+    /// coordinator charges such a peer's processor layers the 8-bit cache; a
+    /// peer without it is charged the half cache, which over-charges an older
+    /// node that keeps 8-bit rows — the safe direction.
+    pub const KV_Q8_ON_PROCESSOR: u64 = 1 << 58;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
-    /// [`FLOW_LIVE_ROWS`], [`CARD_RANGES_BY_USE`], [`PROCESSOR_RUNS`] and
-    /// [`KV_HALF_ON_PROCESSOR`] beside it where they apply.
+    /// [`FLOW_LIVE_ROWS`], [`CARD_RANGES_BY_USE`], [`PROCESSOR_RUNS`],
+    /// [`KV_HALF_ON_PROCESSOR`] and [`KV_Q8_ON_PROCESSOR`] beside it where
+    /// they apply.
     pub const ALL: u64 = RELAY
         | TENSOR_RELAY
         | PIPELINE_CHAIN
@@ -660,7 +671,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 58] = [
+    pub const NAMED: [(u64, &str); 59] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -719,6 +730,7 @@ pub mod features {
         (PEX_CIRCUITS, "PEX_CIRCUITS"),
         (HELD_DRAW, "HELD_DRAW"),
         (SERVES_MODEL_HEADER, "SERVES_MODEL_HEADER"),
+        (KV_Q8_ON_PROCESSOR, "KV_Q8_ON_PROCESSOR"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

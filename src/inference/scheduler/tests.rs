@@ -5699,6 +5699,7 @@ fn a_peers_room_for_a_prompt_charges_a_windowed_layer_its_window() {
     let mirrored = |slides_windows| super::KvDevice {
         on_card: true,
         keeps_half: false,
+        keeps_8bit: false,
         slides_windows,
     };
     assert_eq!(
@@ -5726,11 +5727,13 @@ fn a_prompt_position_is_priced_like_the_worker_charges_it() {
     let card_f32 = super::KvDevice {
         on_card: true,
         keeps_half: false,
+        keeps_8bit: false,
         slides_windows: false,
     };
     let card_half = super::KvDevice {
         on_card: true,
         keeps_half: true,
+        keeps_8bit: false,
         slides_windows: false,
     };
     let meta = crate::inference::split::GgufTensorMeta {
@@ -5768,6 +5771,25 @@ fn a_prompt_position_is_priced_like_the_worker_charges_it() {
     assert_eq!(
         super::kv_bytes_per_position_per_layer(&meta, super::KvDevice::PROCESSOR),
         2 * 4 * 256 * 4
+    );
+    // A processor advertising 8-bit rows (#606): 17 bytes for every 16 values.
+    let processor_8bit = super::KvDevice {
+        keeps_half: true,
+        keeps_8bit: true,
+        ..super::KvDevice::PROCESSOR
+    };
+    assert_eq!(
+        super::kv_bytes_per_position_per_layer(&meta, processor_8bit),
+        2 * 4 * 256 * 17 / 16
+    );
+    let capability = |features| crate::types::NodeCapability {
+        features,
+        ..slow_peer_capability(&NodeId([7; 32]))
+    };
+    use swarmllm_types::features::{KV_HALF_ON_PROCESSOR, KV_Q8_ON_PROCESSOR};
+    assert_eq!(
+        super::KvDevice::advertised(Some(&capability(KV_HALF_ON_PROCESSOR | KV_Q8_ON_PROCESSOR))),
+        processor_8bit
     );
     // An MHA model keeps no mirror on a card without the half cache, and the
     // half cache on one with it.
