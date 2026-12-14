@@ -7039,7 +7039,12 @@ values it holds — unless the "card" is a processor standing in, which reads th
 `to_dtype` on an 8-bit cache reads its bytes as numbers: plausible, wrong attention, never an
 error. Guards: `the_matmul_path_reads_an_8bit_cache_as_its_values`,
 `an_8bit_snapshot_goes_out_as_the_values_its_rows_hold`,
-`an_8bit_cache_keeps_rows_and_hands_back_the_values_they_hold` — each red with its mechanism removed (2026-12-14).
+`an_8bit_cache_keeps_rows_and_hands_back_the_values_they_hold` — each red with its mechanism removed (2026-12-14). **The
+card's f16 mirror (`LayerKv::append`) is cut from the rows the cache stored, never the input** (2026-12-15): a saved
+prompt read back from disk keeps its 8-bit rows (`saved_prompts`), and where a layer kept on the processor when it was
+saved is on the card at the restore, hydration appends those rows to a card cache that mirrors (`F32Mirrored`, a flash
+build where the half cache does not apply) — the mirror, made from the input, held bytes as numbers and was wider than
+a row. Guard: `a_mirror_holds_the_values_of_8bit_rows_it_was_handed`.
 The disk tier (#605) keeps the rows byte for byte (`"q8"`, `an_8bit_cache_is_saved_and_restored_byte_for_byte`).
 
 **Priced by peers as held.** A node keeping 8-bit rows advertises `features::KV_Q8_ON_PROCESSOR` beside

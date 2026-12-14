@@ -1115,9 +1115,16 @@ impl LayerKv {
                 } else if have > before {
                     shadow.truncate(before);
                 }
-                // Then only what is being added — this is the point of the mirror.
+                // Then only what is being added — this is the point of the
+                // mirror — read off the rows the f32 cache just took, never
+                // the input: 8-bit rows (#606, a saved prompt restored onto a
+                // layer now on the card) are bytes, and only the cache's
+                // write widens them to the values they hold.
+                let added = out.0.dim(2)? - before;
+                let k_new = out.0.narrow(2, before, added)?;
+                let v_new = out.1.narrow(2, before, added)?;
                 shadow
-                    .append(&Self::to_bshd_f16(k)?, &Self::to_bshd_f16(v)?)
+                    .append(&Self::to_bshd_f16(&k_new)?, &Self::to_bshd_f16(&v_new)?)
                     .map(|_| ())
             })();
             if let Err(e) = caught_up {
@@ -4287,6 +4294,42 @@ mod tests {
             .to_scalar::<f32>()
             .unwrap();
         assert_eq!(diff, 0.0, "mirror diverged from the f32 cache it mirrors");
+    }
+
+    /// A mirror is made from the values the f32 cache holds, not from what it
+    /// was handed: 8-bit rows (#606, a saved prompt restored onto a layer that
+    /// moved to the card) read as numbers would be wrong, and wider than a row.
+    #[test]
+    fn a_mirror_holds_the_values_of_8bit_rows_it_was_handed() {
+        let dev = candle_core::Device::Cpu;
+        let values = t(&dev, 1, 2, 3, 32);
+        let rows = crate::inference::decode_attn::q8_cache_of(&values)
+            .unwrap()
+            .expect("32 values a row are one block");
+        assert_eq!(rows.dtype(), DType::U8);
+        let mut kv = LayerKv::with_storage(2, 64, 64, KvStorage::F32Mirrored);
+        kv.force_shadow_for_test();
+        kv.append(&rows, &rows).unwrap();
+        let main = kv.k().unwrap().unwrap();
+        assert_eq!(main.dims(), &[1, 2, 3, 32]);
+        let expect = main
+            .transpose(1, 2)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let (mk, _) = kv.flash_operands().expect("the mirror is in step");
+        assert_eq!(mk.dims(), expect.dims());
+        let as_f32 = |x: &Tensor| -> Vec<f32> {
+            x.to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap()
+        };
+        assert_eq!(as_f32(&mk), as_f32(&expect));
     }
 
     /// Decode steps leave the mirror behind — nothing reads it until the next
