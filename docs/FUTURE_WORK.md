@@ -3867,6 +3867,21 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
+#### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
+`P2` · perf-local · **OPEN (designed, not built)** — 2026-12-14 · design debate 2026-12-14 · plan:
+`docs/plans/q8_kv_cache.md`
+
+**What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
+114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K
+positions it reads 3.6 GB of cache per token against ~2 GB of weights (~146 ms/token, 6.8 tok/s), at 64K ~232 ms. An
+agent's conversation lives there (OpenClaw sends 6-40K tokens a turn, #604). **Plan:** an 8-bit cache read in
+registers (one U8 tensor a row with its f16 block scales, 17/16 B a value; exact against the f32 kernel on the
+dequantised rows, so #179 holds) — ESTIMATED 32K 146 → ~106 ms, 64K 232 → ~152 ms, the cache at 64K 7.5 → 4.0 GB; on
+the core group's three cards the card step is what keeps a 16K turn of a 27-35B on cards. **First step is a
+falsifier**: the kernels and an `attn_bench` arm, killed if Q8 attention is above 0.8× of f16's at 32K on x86 or not
+faster at 8K on ARM. Prior art: llama.cpp `-ctk q8_0 -ctv q8_0`, Ollama `OLLAMA_KV_CACHE_TYPE=q8_0`, vLLM
+`kv_cache_dtype=fp8`.
+
 #### #548 — A processor's tensor-parallel step dispatches its parallel work from outside the thread pool
 `P3` · perf-local · **OPEN (measured, not built)** — 2026-12-04 · found measuring #547 · evidence: `docs/DIAGNOSTICS.md`
 (`attn_bench`'s row), `docs/invariants/inference.md` § "The processor keeps its KV cache as f16"
