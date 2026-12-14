@@ -805,13 +805,16 @@ four 174.6-176.8 → 169.0-171.2, eight 308.2-313.4 → 308.2-310.4; Llama-3.2-3
 1.5-2.5% (eight 75.0-77.8 → 73.2-74.2). No width slower, so the distance applies at every width. The same A/B read a
 64-token prompt 1-1.3% SLOWER with it (7B at 2 threads 26.64-26.88 → 26.38-26.42 tok/s, the 3B at 4 120.2-120.5 →
 118.7-119.2): a product of more rows than one pass of eight re-reads each weight group from cache, so it is not a
-stream, and such a product pauses the prefetch (`repack::PrefetchPaused`, in `product`). **The final build against
-no prefetch** (`pauseab.sh`, `SWARM_BENCH_PREFETCH=0` vs 1408, A B B A, min of two) is noisier and smaller: at 2
-threads the 7B's two rows 117.5 → 114.9, four 172.1 → 169.5, eight level, the 3B two rows 56.1 → 55.8, four and eight
-level; at 4 threads level, the 3B's two rows 46.6 both; the prompt level at 2 threads, the 7B's at 4 threads 50.1-50.7
-→ 49.5-49.6 (inside the run-to-run spread, which here reached 5% between sessions). The bench's own one-row decode
-barely moves at 2 threads (103.1 → 102.5) where the node's path moved 1.19× (`finalab.sh`): the node's path is the
-one users run, and its no-prefetch baseline was slower than the bench's (123.7 against 103.1); why is open. ARM is unchanged: Apple's cores prefetch aggressively in hardware and no ARM machine is here to measure a
+stream, and such a product pauses the prefetch (`repack::PrefetchPaused`, in `product`); what the pause gives a
+prompt back is NOT measured. **CORRECTION 2026-12-14: `pauseab.sh` measured nothing.** It was meant to set the final
+build against no prefetch with `SWARM_BENCH_PREFETCH=0` vs 1408, but that knob set only the bench's OUTER pool, and
+`SplitModel::forward` runs on the node's own decode pool (`cpu_pools::in_phase_pool`), whose threads took 1408 from
+`SWARMLLM_REPACK_PREFETCH` in both arms (gotcha #1298). Its 2-5% differences are the bench's run-to-run spread, and
+the "bench's one-row decode barely moves" it reported was the prefetch on in both arms; with the node's switch off as
+well (`SWARMLLM_REPACK_PREFETCH=0`) the bench decoded the 7B at 124.0 ms at 2 threads and the node's path 127.9 in
+the same sitting (beside the idle live node, `scratchpad/thpcheck.sh`) — no gap between them. `rowsab.sh` stands: its arms differed by a switch inside the kernels. Nor is it the cores the threads
+share: the node's path pinned to one core's two siblings (`taskset -c 2,3`) or to two cores (`2,4`) decodes alike —
+123.8-128.6 against 122.9-127.6 ms without the prefetch, 104.5-106.2 against 107.9-115.5 with it (`smtab.sh`). ARM is unchanged: Apple's cores prefetch aggressively in hardware and no ARM machine is here to measure a
 NEON counterpart (the Mac peer's served speed after a release is the way).
 **Q4_K's share was the UNROLLED group loop — closed 2026-12-10.** LLVM unrolls `block`'s loop over a block's eight
 known groups (ik's compiled kernel keeps a loop). Kept a loop (`black_box` on the count, `avx2::rolled_one_row`), the

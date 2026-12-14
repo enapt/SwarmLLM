@@ -7522,11 +7522,11 @@ llama.cpp's `ggml_vec_dot_q4_0_q8_0` prefetches two blocks ahead; arXiv 2412.160
 (from 3-4%), Q4_K_M 7B and 3B level; at every core a prefetch cost 4-9%, so a pool that wide keeps none (level).
 Q6_K, Q2_K, Q3_K and Q8_0 took it too the same night: level at 4 threads (Q2_K 2% faster), 3-10% faster at 2;
 the final build at 2 threads 1.09-1.24× faster than with no prefetch on five models. A 2-8 row check prefetches
-too (`prefill_bench` `SWARM_BENCH_PREFETCH`): two rows 0.5-9% faster at 2 threads over two A/Bs, no width slower; a
-product past one pass of eight rows (a prompt) pauses it (`repack::PrefetchPaused`). Open: `prefill_bench`'s
-one-row decode at 2 threads barely moves with the prefetch (103.1 → 102.5 ms) where the node's path moved 123.7 →
-104.1 — the node's baseline is the slower one, and why is not known (NOT huge pages: both processes hold ~60% of
-their memory on 2 MB pages, read from `smaps` mid-decode; side by side, both decode at ~124-128 ms without it).
+too (`rowsab.sh`, a switch inside the kernels): two rows 8-9% faster at 2 threads and 0.6-1.5% at 4, no width
+slower; a product past one pass of eight rows (a prompt) pauses it (`repack::PrefetchPaused`; what that gives a
+prompt back is not measured). A second A/B (`pauseab.sh`) compared two identical builds — its knob never reached the
+node's decode pool (gotcha #1298) — and the "bench barely moves" question it raised was that; not huge pages either
+(both processes hold ~60% of their memory on 2 MB pages), nor threads sharing a core (`smtab.sh`).
 **2 MB pages, tried 2026-12-14 and not adopted:** a 7B Q4_K_M's repacked weights sit in mimalloc arenas marked for
 huge pages yet ~40% on 4 KB pages (WSL memory fragmented). `MADV_COLLAPSE` on each repacked weight (Prior art:
 ik_llama.cpp's `-thp`; patch kept as `night1213/pfnode/thp.patch`) read 0.6-2.6% faster on the 7B at 2/4/8 threads,
