@@ -8,7 +8,11 @@ import {
   SWARMLLM_DEFAULT_BASE_URL,
   SWARMLLM_DOCS_URL,
 } from "./defaults.js";
-import entry, { buildSwarmLlmUnknownModelHint } from "./index.js";
+import entry, {
+  buildSwarmLlmUnknownModelHint,
+  prepareSwarmLlmDynamicModel,
+  SWARMLLM_PLUGIN_DESCRIPTION,
+} from "./index.js";
 
 /**
  * A real node's `GET /v1/models` body. `context_length` is what OpenClaw's
@@ -63,6 +67,7 @@ describe("swarmllm provider registration", () => {
     expect(provider.wizard?.setup?.choiceId).toBe("swarmllm");
     expect(provider.catalog).toBeDefined();
     expect(provider.buildUnknownModelHint).toBe(buildSwarmLlmUnknownModelHint);
+    expect(provider.prepareDynamicModel).toBeDefined();
   });
 
   it("tells a user with an unresolvable model ref where the key and the model list are", () => {
@@ -70,6 +75,21 @@ describe("swarmllm provider registration", () => {
     expect(hint).toContain(SWARMLLM_DEFAULT_API_KEY_ENV_VAR);
     expect(hint).toContain(`${SWARMLLM_DEFAULT_BASE_URL}/models`);
     expect(hint).toContain(SWARMLLM_DOCS_URL);
+  });
+
+  it("does not tell a user who set the key to set it, and points at the node they configured", () => {
+    const hint = buildSwarmLlmUnknownModelHint({
+      env: { [SWARMLLM_DEFAULT_API_KEY_ENV_VAR]: FIXTURE_KEY },
+      baseUrl: "http://192.168.1.20:8800/v1",
+    });
+    expect(hint).not.toContain(`Set ${SWARMLLM_DEFAULT_API_KEY_ENV_VAR}`);
+    expect(hint).toContain("http://192.168.1.20:8800/v1/models");
+    expect(hint).toContain("openclaw models list --refresh --provider swarmllm");
+  });
+
+  it("describes itself as what it is, not as one of OpenClaw's bundled plugins", () => {
+    expect(entry.description).toBe(SWARMLLM_PLUGIN_DESCRIPTION);
+    expect(entry.description).not.toMatch(/bundled/i);
   });
 
   it("returns no catalog without a key, and the configured base URL with one", async () => {
@@ -163,6 +183,37 @@ describe("model discovery against a SwarmLLM node", () => {
     expect(byId.get("qwen2.5-14b-instruct-q4-k-m")?.contextWindow).toBe(128000);
     expect(byId.get("llama-3.2-3b-instruct-q4-k-m")?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
     expect(seenAuthorization.at(-1)).toBe(`Bearer ${FIXTURE_KEY}`);
+  });
+
+  // `openclaw agent exec` starts from an empty state directory, so a
+  // discovered model is not in its catalog: the hook asks the node instead.
+  // Without it the ref fails as "Unknown model" (OpenClaw 2026.12.10).
+  const dynamicContext = (modelId: string) =>
+    ({ provider: "swarmllm", modelId, providerConfig: { baseUrl: `${baseUrl}/` } }) as never;
+  const withKey = (key: string | undefined) => ({ resolveKey: async () => key, env: {} });
+
+  it("resolves a model the catalog does not hold from the node's own list", async () => {
+    const model = (await prepareSwarmLlmDynamicModel(
+      dynamicContext("llama-3.2-3b-instruct-q4-k-m"),
+      withKey(FIXTURE_KEY),
+    )) as Record<string, unknown> | undefined;
+    expect(model).toBeDefined();
+    expect(model?.id).toBe("llama-3.2-3b-instruct-q4-k-m");
+    expect(model?.provider).toBe("swarmllm");
+    expect(model?.api).toBe("openai-completions");
+    expect(model?.baseUrl).toBe(baseUrl);
+    // The node's context_length, as `models list` shows it — not a guess.
+    expect(model?.contextWindow).toBe(8192);
+    expect(seenAuthorization.at(-1)).toBe(`Bearer ${FIXTURE_KEY}`);
+  });
+
+  it("resolves nothing for a model the node does not serve, or without a key", async () => {
+    expect(await prepareSwarmLlmDynamicModel(dynamicContext("not-served-here"), withKey(FIXTURE_KEY))).toBeUndefined();
+    const asked = seenAuthorization.length;
+    expect(
+      await prepareSwarmLlmDynamicModel(dynamicContext("llama-3.2-3b-instruct-q4-k-m"), withKey(undefined)),
+    ).toBeUndefined();
+    expect(seenAuthorization.length).toBe(asked);
   });
 
   it("sends no header for one of OpenClaw's non-secret markers, so the node's 401 empties the list", async () => {

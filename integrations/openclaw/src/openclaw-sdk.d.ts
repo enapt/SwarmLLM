@@ -1,8 +1,9 @@
-// Type declarations for the two plugin-sdk subpaths this plugin uses.
+// Type declarations for the three plugin-sdk subpaths this plugin uses.
 //
 // The published `openclaw` package ships `.d.ts` files for
 // `plugin-sdk/plugin-entry` (all the plugin and provider types) but not for
-// `plugin-sdk/provider-model-shared` or `plugin-sdk/provider-setup`, so without
+// `plugin-sdk/provider-model-shared`, `plugin-sdk/provider-setup` or
+// `plugin-sdk/provider-auth-runtime`, so without
 // these tsc sees an implicit `any` and refuses under `strict`. The shapes are
 // transcribed from OpenClaw's source at the version pinned in package.json;
 // they add nothing the runtime does not already have.
@@ -31,7 +32,14 @@ declare module "openclaw/plugin-sdk/provider-model-shared" {
   ): ReturnType<typeof definePluginEntry>;
 
   export type BuildProviderReplayFamilyHooksOptions = {
-    family: "openai-compatible" | "anthropic" | "google-gemini" | (string & {});
+    family:
+      | "openai-compatible"
+      | "mistral"
+      | "anthropic-by-model"
+      | "native-anthropic-by-model"
+      | "hybrid-anthropic-openai"
+      | "google-gemini"
+      | "passthrough-gemini";
     dropReasoningFromHistory?: boolean;
     sanitizeToolCallIds?: boolean;
     duplicateToolCallIdStyle?: string;
@@ -78,4 +86,24 @@ declare module "openclaw/plugin-sdk/provider-setup" {
   export function discoverOpenAICompatibleLocalModels(
     params: OpenAICompatibleLocalModelsParams,
   ): Promise<DiscoveredModel[] | { kind: string }>;
+}
+
+declare module "openclaw/plugin-sdk/provider-auth-runtime" {
+  import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
+
+  export type ResolvedProviderAuth = {
+    apiKey?: string;
+    profileId?: string;
+    source: string;
+    mode: "api-key" | "oauth" | "token" | "aws-sdk";
+  };
+
+  /** OpenClaw's own answer to "which key does this provider use": env var, config, or a stored login. */
+  export function resolveApiKeyForProvider(input: {
+    provider: string;
+    cfg?: OpenClawConfig;
+    agentDir?: string;
+    workspaceDir?: string;
+    profileId?: string;
+  }): Promise<ResolvedProviderAuth>;
 }

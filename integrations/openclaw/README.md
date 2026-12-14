@@ -10,7 +10,7 @@ SGLang providers, so it gives you:
 
 - an entry in `openclaw onboard` / `openclaw configure` (**SwarmLLM** under
   "Peer-to-peer inference network"),
-- live model discovery from the node — `openclaw models list --provider swarmllm`
+- live model discovery from the node — `openclaw models list --refresh --provider swarmllm`
   shows what the swarm can serve you right now, with each model's real context
   window,
 - model refs of the form `swarmllm/<model-id>`.
@@ -32,11 +32,14 @@ SGLang providers, so it gives you:
    serves both sides.
 
 2. **A context window far larger than the shipped 8192-token default.**
-   Measured on a fresh OpenClaw 2026.12.10 workspace: the first turn's prompt
-   is **40,191 tokens** with the default `full` tool profile (39,732 with
-   `coding`, 35,581 with `minimal`), and OpenClaw also reserves its
-   `maxTokens` for the reply, so the node must accept about 48k. In
-   SwarmLLM's `config.toml`:
+   Measured with OpenClaw 2026.12.10: when OpenClaw defers its tool schemas
+   behind Tool Search, as `agent exec` and a fresh profile did, the first
+   turn's prompt is **6,000-8,000 tokens**, already past 8192 once the reply
+   is reserved. When it sends every schema, it is **40,191 tokens** with the
+   `full` tool profile (39,732 with `coding`, 35,581 with `minimal`), so with
+   OpenClaw's `maxTokens` reserved for the reply the node must accept about
+   48k. Every turn adds its history and tool output. In SwarmLLM's
+   `config.toml`:
 
    ```toml
    [inference]
@@ -52,10 +55,18 @@ SGLang providers, so it gives you:
 
 ## Install
 
-Not yet published to ClawHub or npm, so `openclaw plugins install clawhub:…`
-and `npm:…` will not find it. Install it from a checkout of the SwarmLLM
-repository (a local archive is outside ClawHub's review, so OpenClaw asks for
-`--force`, and the provider capability needs consent):
+From ClawHub (OpenClaw's default source), or the same package from npm:
+
+```bash
+openclaw plugins install clawhub:openclaw-plugin-swarmllm
+openclaw plugins install npm:openclaw-plugin-swarmllm      # the same package, from npm
+```
+
+OpenClaw asks you to accept the provider capability the plugin declares
+(`--accept-capabilities` accepts it up front, for scripts).
+
+From a checkout of the SwarmLLM repository instead (a local archive is outside
+ClawHub's review, so OpenClaw asks for `--force`):
 
 ```bash
 cd integrations/openclaw && npm install && npm run build && npm pack --pack-destination /tmp
@@ -131,18 +142,29 @@ assumes a window of 200,000 tokens, which the node does not serve:
 Then:
 
 ```bash
-openclaw models list --provider swarmllm
+openclaw models list --refresh --provider swarmllm
 openclaw agent exec "Say hello" --model swarmllm/meta-llama-3.1-8b-instruct-q4-k-m
 ```
 
-## What to expect on a small graphics card
+Without `--refresh`, `models list` shows OpenClaw's cached list, which stays
+empty until a refresh or a running Gateway fills it. `agent exec` needs neither:
+it starts from an empty state directory, so the plugin asks the node for the
+model you name.
 
-Checked against a live node with OpenClaw 2026.12.10: install, onboarding,
-discovery of all 31 models the node served with each one's real window (8k,
-66k), and a turn through the gateway that reaches the node — refused there,
-on a node left at the 8192-token default. With OpenClaw 2026.8.2 a turn
-streamed end to end, and the honest numbers from it, on an RTX 3070 (8 GB)
-running a 3B model: that version's 14,633-token first turn was read in about 15 s, but the
+## What to expect
+
+Checked end to end with OpenClaw 2026.12.10 against a SwarmLLM node running on
+its processor only, with 1-2B models and the context override above. Every
+command in this README worked as written: install from the package; discovery
+with each model's real window (66k); `agent exec` in a fresh state directory,
+where the plugin asks the node for the model; a turn through the Gateway; and
+non-interactive onboarding. In a tool call, Qwen3.5-2B ran a shell command and
+reported its output, in 86 s and two requests of about 7,200 prompt tokens
+each. Such small models follow an agent prompt poorly: a 1B one may answer
+with OpenClaw's own instructions, or write until the reply cap.
+
+On a small graphics card (OpenClaw 2026.8.2, an RTX 3070 with 8 GB, a 3B
+model): that version's 14,633-token first turn was read in about 15 s, but the
 KV cache for that many tokens is 5 GB beside the weights and fills the card,
 and a reply to a 30-tool agent prompt then came back at about one token per
 second (it streams as it is written since v0.3.154; before that it
@@ -181,12 +203,18 @@ your machine could not hold alone is what the swarm is for.
   set it, as in step 2 above) and changes only after the node restarts. The
   model's native window does not matter until the node is allowed to use it.
 - **`openclaw models list --provider swarmllm` says "No models found" although
-  `curl` to `/v1/models` with the same key works.** One gateway showed this for
-  the bundled `ollama` provider too, so it is the gateway's shared discovery
-  path rather than this plugin. Declare the models by hand for now:
-  `models.providers.swarmllm` with a `models:` array (`id`, `name` and
-  `contextWindow` per model, as `/v1/models` reports them) and `agents.defaults.model.primary`
-  set to `swarmllm/<id>`. Requests then reach the node normally.
+  `curl` to `/v1/models` with the same key works.** Without `--refresh` and with
+  no Gateway running, OpenClaw prints its cached list ("Showing the local cached
+  model catalog"), which is empty on a fresh install. Run
+  `openclaw models list --refresh --provider swarmllm`. If that is empty too,
+  declare the models by hand: `models.providers.swarmllm` with a `models:` array
+  (`id`, `name` and `contextWindow` per model, as `/v1/models` reports them) and
+  `agents.defaults.model.primary` set to `swarmllm/<id>`.
+- **"Unknown model: swarmllm/…" from `openclaw agent exec`.** Plugin 0.1.0 asks
+  the node for the model when OpenClaw's catalog does not hold it, so this means
+  the node does not serve that id right now (check `/v1/models`) or no key
+  reached the plugin (`SWARMLLM_API_KEY`, or the key `openclaw configure`
+  stored).
 - **The turn takes ages and then times out.** Three different causes, and
   they are easy to tell apart from the node's own log.
   - *A model split across machines, and the node is v0.3.153 or older.* Look
@@ -213,17 +241,21 @@ your machine could not hold alone is what the swarm is for.
 ```bash
 npm install
 npm run build     # tsc → dist/ (what the package ships and OpenClaw loads)
-npm test          # vitest: registration + wizard wiring, and discovery against a real node's /v1/models body
-                  # Needs Node 22.5+ — OpenClaw's own state DB imports `node:sqlite`,
-                  # so on Node 20 the suite fails to load with
+npm test          # vitest: registration + wizard wiring, and discovery and the model lookup agent exec uses,
+                  # against a real node's /v1/models body
+                  # Use the Node OpenClaw itself needs (24.16+, or 26.1+): its state DB
+                  # imports `node:sqlite`, so on Node 20 the suite fails to load with
                   # `No such built-in module: node:sqlite` before any test runs.
 npm run validate  # build + `clawhub package validate`
 ```
 
 The plugin is intentionally small: `src/index.ts` calls
-`defineSelfHostedOpenAICompatibleProvider` with SwarmLLM's defaults and adds a
-hint for unknown model refs. Everything else — auth prompts, discovery, the
-wizard — is OpenClaw's own, shared with its bundled self-hosted providers.
+`defineSelfHostedOpenAICompatibleProvider` with SwarmLLM's defaults, adds a
+hint for unknown model refs, and answers OpenClaw's `prepareDynamicModel` hook
+by asking the node for a model the catalog does not hold, as OpenClaw's bundled
+llama.cpp and LM Studio providers do. Everything else — auth prompts,
+discovery, the wizard — is OpenClaw's own, shared with its bundled self-hosted
+providers.
 
 ## Publishing
 

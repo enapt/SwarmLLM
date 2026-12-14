@@ -21,7 +21,9 @@
   "files": [
     "dist",
     "openclaw.plugin.json",
-    "README.md"
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "peerDependencies": {
     "openclaw": ">=2026.8.2"

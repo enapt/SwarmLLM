@@ -3,6 +3,9 @@
   "name": "SwarmLLM",
   "description": "Use models served by a SwarmLLM node \u2014 a peer-to-peer inference network on your own machine \u2014 as an OpenClaw model provider.",
   "version": "0.1.0",
+  "categories": [
+    "models"
+  ],
   "activation": {
     "onStartup": true,
     "providers": [
