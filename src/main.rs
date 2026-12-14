@@ -240,6 +240,11 @@ enum Commands {
         /// Minimum prefix tokens for cache to engage (default 32)
         #[arg(long, default_value = "32")]
         prefix_cache_min_tokens: u32,
+        /// Also keep the owner's saved prompts on disk, for a turn after the
+        /// worker is retired (FUTURE_WORK #605). Off deletes them (default
+        /// false: a worker started without the daemon's word writes nothing)
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        prefix_cache_on_disk: bool,
         /// Enable SWIFT self-speculative decoding inside handle_generate
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         swift_self_speculative: bool,
@@ -526,6 +531,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
             prefix_cache_max_mb,
             prefix_cache_block_tokens,
             prefix_cache_min_tokens,
+            prefix_cache_on_disk,
             swift_self_speculative,
             swift_calibration_tokens,
             swift_gamma,
@@ -554,6 +560,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
                 max_bytes: prefix_cache_max_mb as usize * 1024 * 1024,
                 block_tokens: prefix_cache_block_tokens as usize,
                 min_tokens: prefix_cache_min_tokens as usize,
+                on_disk: prefix_cache_on_disk,
             };
             let swift_cfg = swarmllm::inference::swift::SwiftConfig {
                 enabled: swift_self_speculative,

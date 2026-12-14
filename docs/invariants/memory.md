@@ -7852,9 +7852,51 @@ while the host read 15,991 / 12,423. The live node's own scope has no limit and 
 - Process RSS (`api::process_memory::resident_bytes`) is a different question — what a process
   holds, not what the machine allows — and stays where it is.
 
+## The owner's saved prompts outlive their worker, on disk (2026-12-14, FUTURE_WORK #605)
+
+**What it replaced.** A saved prompt (`PrefixCache`) lived only inside the worker process, card or host memory, and
+the idle unload (`auto_manage.idle_unload_secs`, 300 s, `prune::try_idle_vram_unload`) retires EVERY worker, card and
+processor alike, once its model is idle — so an agent that paused five minutes, and every node at each auto-update
+restart, read its whole prompt again on the next turn. Measured on the OpenClaw rig (2026-12-14, Llama-3.2-1B Q8_0 on
+the processor): the first turn's 7,614 tokens took 63 s, the next turn from a saved prompt 0.75 s. Nothing survived the
+process: no disk copy, no hand-over (`KV_SNAPSHOT_VERSION` framed only the peer format).
+
+**The rule.** `split::saved_prompts::DiskTier`, attached to the worker's `PrefixCache` at start
+(`inference.prefix_cache_on_disk`, default true; `SWARMLLM_SAVED_PROMPTS=0` the A/B):
+- **Only the owner's conversations are written** (`save_prompt_opening`, `KvCacheStore::serves_the_owner`) and only
+  the owner's requests read one back (`restore_saved_prompt`): a prompt read for another computer never reaches this
+  disk. The folder is the account's alone (0700).
+- **Written at the conversation's PAUSE**, not at the worker's end: `unload_model` sends `Shutdown` and drops the
+  handle at once (`kill_on_drop`), and a crash or an update restart gives no notice. The worker's idle branch writes the
+  pending saves once 30 s pass without a save (`PAUSE_BEFORE_WRITING`) — AHEAD of the card pool's trim, whose 60 s
+  wait any message starts, or the write comes a minute late (gotcha #1299); each layer asks `ipc_rx.is_empty()`, and a
+  message stops the write (no file, no temporary left) until the next pause. The daemon sends an idle worker no
+  periodic message, so a pause does come.
+- **Read before the peer probe**, after a local miss, on both generate paths; seeded through
+  `hydrate_request_from_snapshot` (each layer back to its device via `KvSnapshot::restore_to`), then
+  `reconcile_hydrated_prefix`. Any failed check deletes the file and reads the prompt in full.
+- **Keyed strictly**: model id, layer range (`kv_model_key`), blake3 of the model's `gguf_header.bin` (another upload
+  is a miss), each layer's element type and shape, the format version; a blake3 trailer over the whole file is checked
+  before anything is used, every size against the file's length.
+- **Bounded**: 512 tokens at least (`DISK_MIN_TOKENS`), 8 files and `prefix_cache_max_mb` per model, a conversation's
+  next turn replacing its last, 4 GB of disk left free, a day unused at most (`KEPT_FOR`), killed writes' temporaries
+  swept after 10 minutes.
+
+**Measured** (2026-12-14, `~/swarmllm-gate/n1214/saved_prompts`, isolated, Llama-3.2-1B Q8_0 on the processor, the
+node restarted between two turns): the second turn 1.68 s against 45.73 s with `SWARMLLM_SAVED_PROMPTS=0`, the same
+reply; 5,844 positions written in 329 ms (191.5 MB), read back in 102 ms.
+
+**Prior art** (FUTURE_WORK #470's reading of vLLM, LMCache, SGLang HiCache, llama.cpp; Unsloth #7204, erllama, Ollama
+#17247): none of them weighs a disk read against reading the prompt again, and only erllama checks a file's content.
+**Left open**: the read is not yet weighed against the prompt pass it replaces (a fresh worker has no measured prompt
+rate); a split's chain-keyed entries and a recurrent or slid snapshot are not written; the wire format is untouched.
+
 ## Moved from arch-worker-memory.md (trim of 2026-11-17)
 
 Detail the rules file no longer carries, kept here so the evidence stays greppable. Each entry names the rules-file heading it belongs to.
+
+### The download pass fetches only what prune would keep — card ranges (trim of 2026-12-14)
+- Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`** (asked for, served within the quiet window, or worth trying), never `asked_for` alone; for an unasked model only a `features::CARD_RANGES_BY_USE` computer follows, into FREE room only (`coverage::RoomTaken`, REQUIRED by `room_to_fetch_bytes`; #537). A/B `SWARMLLM_CARD_RANGES=0`, `SWARMLLM_CARD_RANGES_FOR=asked`. A card's run is sized by **`NodeCapability::card_budget_mb`** (`vram::node_card_budget_mb`: least other programs over 6 h), never its whole memory. A processor computer (`features::PROCESSOR_RUNS`, #532) is planned one run AFTER every card and only beside a card PLANNED a run, toward one copy, trimmed to what it lifts (`trimmed_to_what_it_lifts`); A/B `SWARMLLM_PROCESSOR_RUNS=0`.
 
 ### A budget is charged by whatever owns the resource
 - A split fills the share its LOAD takes: `hybrid::split_room_bytes` reads `kv_budget::weights_and_caches_room`, never the budget less the forward reserve alone — which gave a 12 GB card's 70B 9,912 MB where the load allowed 9,676 (#364).

@@ -11010,7 +11010,10 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   `llama-bench -t 4` against ours by op) before another kernel is guessed; (b) Q4_K / Q6_K against
   the repack, with a llama-bench model, not the perf case; ours is level only at 8 threads on the
   3B (README).
-- **#470 — Keep a saved prompt on disk when memory needs its room (a third tier)** (2026-11-17, from llm-d 1.0's
+- **#470 — Keep a saved prompt on disk when memory needs its room (a third tier)** — **NARROWED 2026-12-14 by #605**:
+  the owner's conversations are now written to disk at each pause (`split::saved_prompts`), so one evicted from
+  memory afterwards is read back from there; what is left is a write AT eviction for a prompt read for another
+  computer (never written, by design) and the restore weighed against the prompt pass. (2026-11-17, from llm-d 1.0's
   announcement, asked about on Discord). A saved prompt (`PrefixCache`) lives on the card or in host RAM and is dropped
   when room is wanted; reading a 20-50k-token agent prompt again takes minutes on a processor or a split. llm-d tiers
   it card → host → SSD (vLLM's OffloadingConnector, Mooncake, SGLang's HiCache; LMCache likewise) and reports first
@@ -11271,7 +11274,20 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-14** (#599, #600, #601, #602, #603, #604)
+**Closed 2026-12-14** (#599, #600, #601, #602, #603, #604, #605)
+- #605 — `P1` — **An agent's conversation read its whole prompt again after every pause and every restart — CLOSED:
+  fixed.** A saved prompt lived only in the worker process, and the idle unload (300 s) retires every worker, card and
+  processor alike; a restart (every auto-update) did the same. An agent that paused five minutes paid its whole prompt
+  again: 63 s for OpenClaw's 7,614-token turn on the processor, against 0.75 s from a saved prompt. Now the owner's
+  conversations are written to disk at each pause (`split::saved_prompts::DiskTier`, 30 s after the last save, giving
+  way to any message) and read back before the swarm is asked, on both generate paths: keyed by model, layer range and
+  the upload's header, checked whole by a blake3 trailer, 8 per model and `prefix_cache_max_mb`, a day unused at most;
+  a prompt read for another computer never reaches the disk. `inference.prefix_cache_on_disk` (default on) and
+  `SWARMLLM_SAVED_PROMPTS=0` switch it off. **Verified 2026-12-14** (`~/swarmllm-gate/n1214/saved_prompts`, isolated
+  network, Llama-3.2-1B Q8_0 on the processor, the node stopped and started between two turns of one conversation):
+  the next turn after the restart took **1.68 s against 45.73 s** with the tier switched off (same reply): written 30 s after the turn (5,844 positions, 191.5 MB, 329 ms, its folder 0700), read back in 102 ms (174 ms with seeding the caches). The first run wrote nothing: the write sat behind the card pool's 60 s trim in the worker's idle loop (gotcha #1299), now ahead of it. Prior art: FUTURE_WORK #470's reading of vLLM's OffloadingConnector, LMCache, SGLang HiCache and llama.cpp's
+  `--slot-save-path` (save and restore are explicit there); Unsloth #7204 saves before an idle unload; erllama checks a
+  CRC trailer; Ollama #17247 is the same request, open.
 - #604 — `P1` — **An agent's first turn was refused on a node left as it came — CLOSED: fixed.** A node served at most
   8,192 tokens of context unless its owner edited `config.toml`, and an agent's turn is larger: OpenClaw 2026.12.10 sends
   6-8K tokens when it defers its tool schemas and 35-40K when it sends them all, and every turn adds its history. The

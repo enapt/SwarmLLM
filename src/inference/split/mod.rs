@@ -22,6 +22,7 @@ mod mtp;
 mod per_layer;
 mod prefix_cache;
 mod rope;
+pub(crate) mod saved_prompts;
 mod shard_reader;
 mod sibling_drafter;
 mod stand_in;

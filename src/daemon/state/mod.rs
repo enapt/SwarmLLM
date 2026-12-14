@@ -2026,6 +2026,9 @@ impl SharedState {
             state.config.inference.prefix_cache_min_tokens,
             state.config.inference.prefix_cache_max_mb,
         );
+        state
+            .model_process_pool
+            .set_prefix_cache_on_disk(state.config.inference.prefix_cache_on_disk);
         state.model_process_pool.set_swift_config(
             state.config.inference.swift_self_speculative,
             state.config.inference.swift_calibration_tokens,

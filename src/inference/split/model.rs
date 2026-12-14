@@ -1275,6 +1275,15 @@ impl SplitModel {
             .collect()
     }
 
+    /// The device each of this segment's layers keeps its cache on, in layer
+    /// order — where a snapshot read from disk goes back to
+    /// (`saved_prompts::DiskTier::restore`, `KvSnapshot::restore_to`).
+    pub(crate) fn cache_devices(&self) -> Vec<Device> {
+        (0..self.layers.len())
+            .map(|i| self.layer_devices.get(i).unwrap_or(&self.device).clone())
+            .collect()
+    }
+
     /// The KV budget as the device can honour it NOW, for a decision about to
     /// take memory: the load-time figure capped by what the KV cache already
     /// holds (`live_bytes` in the store, `cached_bytes` of prefix-cache

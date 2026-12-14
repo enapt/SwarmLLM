@@ -837,7 +837,8 @@ model — see `docs/invariants/inference.md`), `kv_write.rs` (writing a step's K
 into a cache of another dtype),
 `entry.rs` (model entry + LRU eviction),
 `gguf_meta.rs` (GGUF header parsing), `shard_reader.rs` (multi-shard virtual reader),
-`rope.rs` (RoPE precomputation), `prefix_cache.rs` (cross-request prefix-KV reuse),
+`rope.rs` (RoPE precomputation), `prefix_cache.rs` (cross-request prefix-KV reuse), `saved_prompts.rs` (its disk tier: the owner's saved prompts
+written at a conversation's pause, read back after the worker is retired, #605),
 `per_layer.rs` (Gemma 4 E2B/E4B's per-layer inputs, built beside the token
 embedding from a table kept in the machine's memory), `stand_in.rs` (what stands in
 for the processor's run while a card/processor split's card guesses alone: a

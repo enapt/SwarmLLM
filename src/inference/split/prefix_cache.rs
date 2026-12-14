@@ -1004,6 +1004,10 @@ pub struct PrefixCache {
     /// cross-node announcing); local narrowing lookups are unaffected.
     block_tokens: usize,
     enabled: bool,
+    /// The owner's saved prompts on this computer's disk (FUTURE_WORK #605),
+    /// attached once at the worker's start; unset in tests and where the
+    /// setting is off.
+    disk: std::sync::OnceLock<super::saved_prompts::DiskTier>,
 }
 
 impl PrefixCache {
@@ -1026,7 +1030,48 @@ impl PrefixCache {
             max_prompt_tokens,
             block_tokens,
             enabled,
+            disk: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Keep the owner's saved prompts on disk too (FUTURE_WORK #605). Once:
+    /// a second tier is ignored.
+    pub(crate) fn attach_disk_tier(&self, tier: super::saved_prompts::DiskTier) {
+        let _ = self.disk.set(tier);
+    }
+
+    /// The disk tier, where one is attached and the cache is on.
+    pub(crate) fn disk_tier(&self) -> Option<&super::saved_prompts::DiskTier> {
+        self.disk.get().filter(|_| self.enabled)
+    }
+
+    /// The snapshot kept for `tokens` — from the token-keyed entry that starts
+    /// with them, narrowed to them where it is longer — and how many of them
+    /// it covers (a snapshot keeps a long prompt's opening). For the disk
+    /// tier's write (FUTURE_WORK #605); `None` once no entry holds them.
+    pub(crate) fn snapshot_of_tokens(
+        &self,
+        model_key: &str,
+        tokens: &[u32],
+    ) -> Option<(Arc<KvSnapshot>, usize)> {
+        let inner = self.inner.read().ok()?;
+        let entry = inner
+            .per_model
+            .get(model_key)?
+            .iter()
+            .filter(|e| e.chain.is_empty() && !e.tokens.is_empty())
+            .filter(|e| e.tokens.starts_with(tokens) || tokens.starts_with(&e.tokens))
+            .max_by_key(|e| e.snapshot.token_count.min(tokens.len()))?;
+        let covered = entry.snapshot.token_count.min(tokens.len());
+        if covered == 0 || covered < entry.snapshot.serves_from {
+            return None;
+        }
+        if covered == entry.snapshot.token_count {
+            return Some((entry.snapshot.clone(), covered));
+        }
+        narrow_snapshot(&entry.snapshot, covered)
+            .ok()
+            .map(|s| (Arc::new(s), covered))
     }
 
     /// Bump the logical clock and return the new tick. Used as the
@@ -2794,7 +2839,10 @@ fn enumerate_manifest_locked(bucket: &[Entry], block_size: usize) -> Vec<PrefixB
 /// Returns a fresh snapshot with independent tensors (contiguous copies),
 /// so the caller can safely serialize + ship it without aliasing the
 /// source. `target_tokens` must be `<= snap.token_count`.
-fn narrow_snapshot(snap: &KvSnapshot, target_tokens: usize) -> Result<KvSnapshot, SwarmError> {
+pub(super) fn narrow_snapshot(
+    snap: &KvSnapshot,
+    target_tokens: usize,
+) -> Result<KvSnapshot, SwarmError> {
     if target_tokens > snap.token_count {
         return Err(SwarmError::Internal(format!(
             "narrow_snapshot: target {} > current {}",

@@ -218,6 +218,12 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 
 → `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees (2026-09-28)", § "A buffer that outlives its forward has a pool of its own"
 
+## The owner's saved prompts outlive their worker, on disk (#605)
+
+**`split::saved_prompts::DiskTier`** on `PrefixCache`: `save_prompt_opening` (`model_id` REQUIRED) notes the OWNER's saves, written at a 30 s pause, read by `restore_saved_prompt`; never at a worker's end (killed). A/B `SWARMLLM_SAVED_PROMPTS=0`.
+
+→ `docs/invariants/memory.md` § "The owner's saved prompts outlive their worker, on disk"
+
 ## Under WSL2 a card's saved prompts live in host RAM (2026-10-13, #257)
 
 **`prefix_cache::SnapshotHome::for_device`** is the one answer to where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
@@ -255,7 +261,7 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 - A computer short of `PARTS_TO_USE_THE_SWARM` parts fetches them and prune never takes it under (`SharedState::parts_short_of_using_the_swarm`; #518).
 - `SharedState::metered_hold` is asked before every automatic download (guard `every_automatic_download_asks_whether_the_connection_is_metered`).
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560); layers loaded outside its segment go back after the conversation gap (`near_chain::loaded_outside_near_segment`), held off longer per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `SWARMLLM_NEAR_VS_FAR=0`, `SWARMLLM_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
-- Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`** (asked for, served within the quiet window, or worth trying), never `asked_for` alone; for an unasked model only a `features::CARD_RANGES_BY_USE` computer follows, into FREE room only (`coverage::RoomTaken`, REQUIRED by `room_to_fetch_bytes`; #537). A/B `SWARMLLM_CARD_RANGES=0`, `SWARMLLM_CARD_RANGES_FOR=asked`. A card's run is sized by **`NodeCapability::card_budget_mb`** (`vram::node_card_budget_mb`: least other programs over 6 h), never its whole memory. A processor computer (`features::PROCESSOR_RUNS`, #532) is planned one run AFTER every card and only beside a card PLANNED a run, toward one copy, trimmed to what it lifts (`trimmed_to_what_it_lifts`); A/B `SWARMLLM_PROCESSOR_RUNS=0`.
+- Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`**, not `asked_for` alone; an unasked one only into FREE room (`coverage::RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**; a processor run (#532) follows the cards (`trimmed_to_what_it_lifts`). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `SWARMLLM_PROCESSOR_RUNS=0`.
 - **The owner's own download comes first**: while an acquisition with `trigger` "user" runs (`scoring::owners_downloads`, 3 h cap), the cycle hands on no part of another model but one the owner needs to use the swarm — applied at `gather_candidates`' return (`owner_first`), one list for selection and room. → `docs/invariants/memory.md` § Card ranges (#506)
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"

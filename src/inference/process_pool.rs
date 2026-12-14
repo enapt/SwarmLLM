@@ -6099,6 +6099,8 @@ pub struct ModelProcessPool {
     prefix_cache_max_mb: std::sync::atomic::AtomicU32,
     prefix_cache_block_tokens: std::sync::atomic::AtomicU32,
     prefix_cache_min_tokens: std::sync::atomic::AtomicU32,
+    /// The owner's saved prompts also go to disk (FUTURE_WORK #605).
+    prefix_cache_on_disk: std::sync::atomic::AtomicBool,
     /// SWIFT (arxiv 2410.06916) self-speculative decoding settings applied
     /// to future-spawned workers.
     swift_self_speculative: std::sync::atomic::AtomicBool,
@@ -6408,6 +6410,7 @@ impl ModelProcessPool {
             prefix_cache_max_mb: std::sync::atomic::AtomicU32::new(2048),
             prefix_cache_block_tokens: std::sync::atomic::AtomicU32::new(64),
             prefix_cache_min_tokens: std::sync::atomic::AtomicU32::new(32),
+            prefix_cache_on_disk: std::sync::atomic::AtomicBool::new(true),
             swift_self_speculative: std::sync::atomic::AtomicBool::new(false),
             swift_calibration_tokens: std::sync::atomic::AtomicU32::new(32),
             swift_gamma: std::sync::atomic::AtomicU32::new(4),
@@ -13273,6 +13276,13 @@ impl ModelProcessPool {
         )
     }
 
+    /// Whether future-spawned workers also keep the owner's saved prompts on
+    /// disk (`inference.prefix_cache_on_disk`, FUTURE_WORK #605).
+    pub fn set_prefix_cache_on_disk(&self, on_disk: bool) {
+        self.prefix_cache_on_disk
+            .store(on_disk, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Apply the prefix-cache section of inference config to future-spawned workers.
     pub fn set_prefix_cache_config(
         &self,
@@ -14537,6 +14547,12 @@ impl ModelProcessPool {
             args.push("--prefix-cache-min-tokens".to_string());
             args.push(
                 self.prefix_cache_min_tokens
+                    .load(Ordering::Relaxed)
+                    .to_string(),
+            );
+            args.push("--prefix-cache-on-disk".to_string());
+            args.push(
+                self.prefix_cache_on_disk
                     .load(Ordering::Relaxed)
                     .to_string(),
             );

@@ -73,6 +73,10 @@ pub struct PrefixCacheConfig {
     pub max_bytes: usize,
     pub block_tokens: usize,
     pub min_tokens: usize,
+    /// The owner's saved prompts also go to this computer's disk, for a turn
+    /// after this worker is retired or the node restarts (FUTURE_WORK #605,
+    /// `inference.prefix_cache_on_disk`). Off, the worker deletes them.
+    pub on_disk: bool,
 }
 
 impl Default for PrefixCacheConfig {
@@ -84,6 +88,7 @@ impl Default for PrefixCacheConfig {
             max_bytes: 2048 * 1024 * 1024,
             block_tokens: 64,
             min_tokens: 32,
+            on_disk: true,
         }
     }
 }
@@ -289,11 +294,28 @@ pub async fn run_worker(
             freed
         }));
     }
+    // The owner's saved prompts also go to disk, for a turn after this worker
+    // is retired or the node restarts (FUTURE_WORK #605).
+    {
+        use crate::inference::split::saved_prompts::{switched_on_here, DiskTier, DISK_MIN_TOKENS};
+        if switched_on_here() {
+            if prefix_cfg.enabled && prefix_cfg.on_disk {
+                prefix_cache.attach_disk_tier(DiskTier::new(
+                    &data_dir,
+                    prefix_cfg.max_bytes as u64,
+                    DISK_MIN_TOKENS.max(prefix_cfg.min_tokens),
+                ));
+            } else {
+                DiskTier::delete_all(&data_dir);
+            }
+        }
+    }
     tracing::info!(
         enabled = prefix_cfg.enabled,
         max_entries = prefix_cfg.max_entries,
         block_tokens = prefix_cfg.block_tokens,
         min_tokens = prefix_cfg.min_tokens,
+        on_disk = prefix_cache.disk_tier().is_some(),
         "model-worker: prefix-cache configured"
     );
     tracing::info!(
@@ -584,6 +606,27 @@ pub async fn run_worker(
                                 &|| ipc_rx.is_empty(),
                             )
                         });
+                        continue;
+                    }
+                }
+            } else if let Some(wait) = prefix_cache.disk_tier().and_then(|d| d.write_due_in()) {
+                // The owner's conversation paused: its saved prompt goes to
+                // disk, giving way to the next message (FUTURE_WORK #605).
+                // Ahead of the pool's trim: after any message that waits a
+                // minute (`cuda_pool::IDLE_TRIM`), and a write behind it came
+                // a minute after the pause, never at it — the rig's 50 s
+                // pause wrote nothing.
+                match tokio::time::timeout(wait, ipc_rx.recv()).await {
+                    Ok(m) => m,
+                    Err(_paused) => {
+                        if let Some(disk) = prefix_cache.disk_tier() {
+                            tokio::task::block_in_place(|| {
+                                disk.write_pending(
+                                    &|key, tokens| prefix_cache.snapshot_of_tokens(key, tokens),
+                                    &|| ipc_rx.is_empty(),
+                                )
+                            });
+                        }
                         continue;
                     }
                 }
@@ -4568,6 +4611,74 @@ async fn try_remote_prefix_hydrate(
         }
         Err(e) => {
             tracing::warn!(error = %e, "prefix-fetch: hydrate from bytes failed");
+            0
+        }
+    }
+}
+
+/// The owner's saved prompt read back from this computer's disk where the
+/// prompt cache in memory had none (FUTURE_WORK #605): the worker that held it
+/// was retired, memory needed its room, or the node restarted. Seeds the
+/// request's caches as a local hit does and returns the positions seeded — 0
+/// for a miss or any failure, and the prompt is then read in full. Only the
+/// owner's request reads one, as only the owner's conversations are written
+/// (`save_prompt_opening`); a recurrent model's state is never on disk.
+#[allow(clippy::too_many_arguments)]
+fn restore_saved_prompt(
+    model: &SplitModel,
+    kv_store: &Arc<KvCacheStore>,
+    prefix_cache: &PrefixCache,
+    model_id: &crate::types::ModelId,
+    model_key: &str,
+    req_id_str: &str,
+    prompt_ids: &[u32],
+    prompt_tokens: usize,
+) -> usize {
+    let Some(disk) = prefix_cache.disk_tier() else {
+        return 0;
+    };
+    if !kv_store.serves_the_owner(req_id_str) || model.carries_recurrent_state() {
+        return 0;
+    }
+    let started = std::time::Instant::now();
+    let devices = model.cache_devices();
+    let Some((snap, bytes)) =
+        tokio::task::block_in_place(|| disk.restore(&model_id.0, model_key, prompt_ids, &devices))
+    else {
+        return 0;
+    };
+    let read_ms = started.elapsed().as_millis() as u64;
+    let seeded = tokio::task::block_in_place(|| {
+        prefix_cache.hydrate_request_from_snapshot(
+            kv_store,
+            model_key,
+            req_id_str,
+            snap,
+            &model.cache_layouts(),
+        )
+    });
+    match seeded {
+        Ok(n) => {
+            let n = reconcile_hydrated_prefix(
+                kv_store,
+                model.kv_model_key(),
+                req_id_str,
+                n,
+                prompt_tokens,
+            );
+            tracing::info!(
+                matched_tokens = n,
+                total_tokens = prompt_tokens,
+                bytes,
+                read_ms,
+                ms = started.elapsed().as_millis() as u64,
+                "DIAG: saved prompt restored from disk"
+            );
+            n
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "saved prompts: restore failed — the prompt is read in full");
+            kv_store.clear_request(model.kv_model_key(), req_id_str);
             0
         }
     }
@@ -10240,6 +10351,7 @@ fn save_prompt_opening(
     model: &SplitModel,
     kv_store: &KvCacheStore,
     prefix_cache: &PrefixCache,
+    model_id: &crate::types::ModelId,
     model_key: &str,
     req_id: &str,
     tokens: &[u32],
@@ -10258,6 +10370,13 @@ fn save_prompt_opening(
     // A snapshot kept beside the live cache is device memory the head-room
     // guard must see.
     reserve_beside_live(kv_store, prefix_cache);
+    // The owner's conversation goes to disk too, once it pauses (#605); a
+    // prompt read for someone else never does.
+    if let Some(disk) = prefix_cache.disk_tier() {
+        if kv_store.serves_the_owner(req_id) {
+            disk.note_owner_save(&model_id.0, model_key, tokens);
+        }
+    }
     manifest
 }
 
@@ -11974,6 +12093,19 @@ async fn handle_generate(
         prompt_tokens,
     );
     if prefix_len == 0 {
+        // The owner's saved prompt on this computer's disk next (#605).
+        prefix_len = restore_saved_prompt(
+            model,
+            kv_store,
+            prefix_cache,
+            &model_id,
+            &model_key_string,
+            &req_id_str,
+            &prompt_ids,
+            prompt_tokens,
+        );
+    }
+    if prefix_len == 0 {
         // Only probe when the local cache missed — avoids wasting a round
         // trip when we already have a good hydration source.
         prefix_len = try_remote_prefix_hydrate(
@@ -12094,6 +12226,7 @@ async fn handle_generate(
                 model,
                 kv_store,
                 prefix_cache,
+                &model_id,
                 &model_key_string,
                 &req_id_str,
                 &prompt_ids[..at],
@@ -12177,6 +12310,7 @@ async fn handle_generate(
             model,
             kv_store,
             prefix_cache,
+            &model_id,
             &model_key_string,
             &req_id_str,
             &prompt_ids,
@@ -12512,6 +12646,7 @@ async fn handle_generate(
             model,
             kv_store,
             prefix_cache,
+            &model_id,
             &model_key_string,
             &req_id_str,
             &prompt_ids,
@@ -13720,6 +13855,19 @@ async fn try_register_generate_slot(
     );
     admission_done(card_pace);
     if prefix_len == 0 {
+        // The owner's saved prompt on this computer's disk next (#605).
+        prefix_len = restore_saved_prompt(
+            model,
+            kv_store,
+            prefix_cache,
+            &model_id,
+            &model_key_string,
+            &req_id_str,
+            &prompt_ids,
+            prompt_tokens,
+        );
+    }
+    if prefix_len == 0 {
         // Item 8 Phase 2b: probe cross-node only when local missed.
         prefix_len = try_remote_prefix_hydrate(
             writer,
@@ -14057,6 +14205,7 @@ async fn step_decode_pool(
                         model,
                         kv_store,
                         prefix_cache,
+                        &slot.model_id,
                         &slot.model_key,
                         &slot.req_id_str,
                         &slot.prompt_ids[..read_to],
@@ -14339,6 +14488,7 @@ async fn save_slot_prompt_when_done(
         model,
         kv_store,
         prefix_cache,
+        &slot.model_id,
         &slot.model_key,
         &slot.req_id_str,
         &slot.prompt_ids[..slot.prompt_tokens],

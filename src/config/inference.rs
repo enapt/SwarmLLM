@@ -465,6 +465,17 @@ pub struct InferenceConfig {
     /// Prompts shorter than this aren't worth caching. Default 32.
     #[serde(default = "default_prefix_cache_min_tokens")]
     pub prefix_cache_min_tokens: u32,
+    /// Also keep this computer's OWN conversations' saved prompts on its disk
+    /// (`<data dir>/saved_prompts/`, FUTURE_WORK #605), so a turn after a pause
+    /// longer than `auto_manage.idle_unload_secs` — or after the node restarts
+    /// into an update — reads its opening back instead of the whole prompt
+    /// again (minutes on a processor for an agent's 10-40K tokens). Written
+    /// when a conversation pauses 30 s; one file per conversation, at most
+    /// `prefix_cache_max_mb` and 8 files per model, deleted after a day unused.
+    /// Prompts read for other computers never reach the disk. Default `true`;
+    /// `false` deletes what is there at the next model load.
+    #[serde(default = "default_true")]
+    pub prefix_cache_on_disk: bool,
     /// Whether this node offers its prompt prefix cache to other nodes.
     ///
     /// **Default `false`, and the default is the point.** Sharing a prefix
@@ -1194,6 +1205,7 @@ impl Default for InferenceConfig {
             prefix_cache_max_prompt_tokens: default_prefix_cache_max_prompt_tokens(),
             prefix_cache_block_tokens: default_prefix_cache_block_tokens(),
             prefix_cache_min_tokens: default_prefix_cache_min_tokens(),
+            prefix_cache_on_disk: true,
             share_prefix_cache_with_peers: false,
             cross_node_prefix_trust_min: default_cross_node_prefix_trust_min(),
             swift_self_speculative: false,
