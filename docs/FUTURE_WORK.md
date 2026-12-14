@@ -3880,9 +3880,33 @@ Q5_K_M 26.6 against 29.0 ms a token, Qwen2.5-Coder-7B Q4_K_M 98.5 against 103.3,
 that ran (4:26 against 8:30, 13%) kept 8. Who pays: a node at Maximum, and the owner's decode of experts in RAM
 (#399), whose default is the widest. The re-check is far quieter than the search (its medians agreed within 0-4% in
 #399's six), so the lever is probably a smaller narrowing margin for the re-check, entered from a smaller search
-margin — the i5's flips came from the SEARCH's single samples. Next: replay the i5's and this laptop's calibration
-timings against candidate margins before changing either, then a node A/B at Maximum (`SWARMLLM_DECODE_CONFIRM` /
-`_PROVE` stay the off arms).
+margin — the i5's flips came from the SEARCH's single samples.
+
+**Replay (2026-12-14, the 51 runs at 8 offered in `pfnode/out*/`, calibration line medians):** all 51 kept 8 and none
+reached the re-check (`rechecked=` empty in every one). The best narrower width's search median read 0-16% faster than
+8 (Q5_K_M 1.5B 3.6-16.1%, median 10.3; 7B 0-14.9%, median 8.4; 3B 2.0-15.1%, median 8.1) where the true gain is
+4.6-8.3%: the search reads up to 5 points under the truth and 10 over it, so a 15% bar sits at the noise ceiling and passes only the
+luckiest reading, and the paired re-check — the quiet instrument (equal widths 0-4% apart, #399's six) — is never
+asked. The search's best was 6 in 16 of the 51 runs and 4 in 33; 4 is the one measured end to end.
+
+**Prior art:** no engine found tunes decode threads at run time — llama.cpp, ONNX Runtime and Firefox fix physical
+(or performance) cores; Arm's decode roofline shows the same "extra threads wait on the same memory" fall past 2-4
+threads. Choosing among a few configurations from noisy timings is racing (irace/F-race, Hoeffding races) and
+benchmark comparison (Criterion, zenbench): a cheap screen only NOMINATES, and a paired, interleaved comparison decides
+with a small floor sized to its own spread (±1% after a bootstrap test in the benchmark tools; 95% after ≥ 5 blocks in
+irace). None uses a fixed 15% on unpaired medians.
+
+**Design (to build after v0.3.344):** with the re-check on (the default), the search screens at 5% on medians — any
+narrower width that much ahead is nominated, no worst-sample condition — and the re-check takes a narrower pick at
+5% side by side, `WIDEN_MARGIN_PCT`'s figure (2× the 0-4% paired spread, a floor of ≥ 5% per the racing
+literature), so a wrong pick costs at most ~1%. With the re-check off the search keeps today's 15% rule and its
+worst-sample condition (the off arm's test, "9% is inside the spread", unchanged). A/B switch
+`SWARMLLM_DECODE_SCREEN=strict` (today's margins with the re-check). The owner's test "a narrower width than the
+contribution's still needs the full margin" assumed a 9% search reading is noise; under this design a 9% win measured
+side by side is taken, so it becomes: a flat machine whose SEARCH reads 2 threads 9% ahead but whose side-by-side reads
+them equal keeps 4. Cost: 10 of the user's tokens more often (on a flat machine, at most a few % slower for those 10).
+Measure: this laptop at 8 offered (`RAYON_NUM_THREADS=8`, `test-split --gpu-layers 0`, the three models of the replay,
+ABBA, live node stopped), the chosen width and end-to-end ms a token per arm; the 4-offered default must not move.
 
 #### #548 — A processor's tensor-parallel step dispatches its parallel work from outside the thread pool
 `P3` · perf-local · **OPEN (measured, not built)** — 2026-12-04 · found measuring #547 · evidence: `docs/DIAGNOSTICS.md`

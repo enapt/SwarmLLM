@@ -40,7 +40,7 @@ on at most half its physical cores now asks memory for its weights before the ke
 processor, on two threads: Qwen2.5 1.5B Q5_K_M 1.24× faster (35.0 → 28.2 ms a word piece), Qwen2.5 Coder 7B Q4_K_M
 1.19×, Llama 3.2 3B Q4_K_M 1.13×, Qwen2.5 3B Q2_K 1.11×, Qwen3 1.7B Q8_0 1.09×. On four threads Q5_K_M models are 2%
 faster and the others level. On every core the same reads made decoding 4-9% slower, so a node decoding that wide does
-not use them. A speculative check of two to eight guessed word pieces reads ahead too (0.5-9% faster at two, never
+not use them. A speculative check of two to eight guessed word pieces reads ahead too (up to 9% faster on two threads, never
 slower); a prompt pass does not, as its weights are read again from cache. Replies are unchanged. Apple Silicon Macs
 are unchanged. (`fd92dded8`, `4b5d603e6`, `2b240fc4f`, `41127d2d7`, #559)
 
