@@ -2324,6 +2324,34 @@ discards by design, which is the behaviour this removes.
 through `owe_a_pass`; a later owed time never pushes an earlier one back. Tests
 `a_notify_inside_the_cooldown_is_owed_a_pass_at_its_end_never_dropped`, `an_owed_pass_keeps_its_earliest_time`.
 
+### A part the owner waits on starts the next pass when it lands (2026-12-14, FUTURE_WORK #602)
+
+**What it replaced.** `swarmllm get-model` on a computer no other holds the model on fetches one part (its fair
+share's seed); its entry then reads complete and auto-manage fetches the rest as the swarm's work — one part a pass
+(`select_within_budget`'s per-cycle cap at Minimal and Moderate contribution), a notify-driven pass a cooldown (60 s),
+each after a 15 s settle. The owner could not run the model until the last part landed, and the link sat idle ~54 s
+of every minute: 188 s for a 4-part 3B after #600, ~18 min for an 18-part 14B on a link that moves a part in 6 s.
+
+**Now** a pass that starts a part no computer holds (`holder_count` 0) of a model the owner chose
+(`SharedState::owner_chose`) remembers it (`manager::parts_the_owner_waits_on`). A notify while one is remembered
+settles 2 s, not 15; if the part has landed (or failed: no longer `is_shard_in_progress`), the pass runs at once, past
+the cooldown, and notes the next. One such part is in flight at a time, so a slow link is never split many ways; a part
+a peer holds, and every model the owner did not choose, keep the swarm's pace. Not `RoomFor::Hole`: that needs request
+demand (`asked_for`), which an owner waiting for a download to finish has not made. Prior art: Windows' BITS runs a
+FOREGROUND job at full speed and paces only BACKGROUND jobs to idle bandwidth (`scoring::owner_first`'s reasoning).
+A/B `SWARMLLM_OWNER_PACE=0`.
+
+**Measured** (2026-12-14, `~/swarmllm-gate/n1214/complete/ab602.sh`: the #600 rig — one dev binary, `get-model` of
+the 4-part Llama-3.2-3B on a computer with no peer, HuggingFace through the allow-list proxy — then
+`SWARMLLM_OWNER_PACE=0`): the owner's pace had the model whole at **+88 s** (parts at +18/+68/+78/+88: the seed, the
+60 s peer warm-up, then one part ~8 s after the last), the swarm's pace at **+188 s** (+18/+68/+128/+188, #600's
+figure). The #602 line fired 3 times, 0 in the paced arm; the parts themselves took the same (16.4 s against 15.8 s
+in all). Both answered "Paris.".
+
+**What a change must keep.** Only a part nobody holds of a model the owner chose; a stale list runs one pass at most
+(taken when found landed). Tests `owner_pace_tests::{the_owner_waits_only_on_a_part_nobody_holds_of_a_model_the_owner_chose,
+a_part_the_owner_waits_on_has_landed_only_once_nothing_is_in_progress}`.
+
 ## A computer short of the parts it needs to use the swarm fetches them, and prune never takes it under (2026-11-29, #518)
 
 **What happened.** The first-hour rig for #515 (above) started the dev binary on a fresh data dir against the real

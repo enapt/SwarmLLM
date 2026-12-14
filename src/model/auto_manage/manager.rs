@@ -22,6 +22,11 @@ const AUTO_MANAGE_NOTIFY_SETTLE_SECS: u64 = 15;
 /// starts, so a fresh install learns which parts peers already hold before it
 /// fetches any from the origin ([`AutoShardManager::peer_warmup_left`]).
 const PEER_WARMUP_SECS: u64 = 60;
+/// The settle after a notify while the owner waits on a part no computer
+/// holds ([`AutoShardManager::owner_waits_on_a_landed_part`], #602): long
+/// enough for the part's own landing to clear its progress entry, not the
+/// 15 s a burst of gossip needs.
+const OWNER_PART_SETTLE: Duration = Duration::from_secs(2);
 
 /// What a notify that wakes the run loop gets: a pass now, or one OWED at the
 /// end of the cooldown — never nothing (2026-12-14, FUTURE_WORK #600).
@@ -71,6 +76,44 @@ fn owe_a_pass(owed: &mut Option<tokio::time::Instant>, at: tokio::time::Instant)
 /// back, as before 2026-12-14 (the A/B); anything else keeps it owed.
 fn owed_passes_kept() -> bool {
     std::env::var("SWARMLLM_OWED_PASS").map_or(true, |v| v != "0")
+}
+
+/// The parts of a pass's selection the owner waits on: parts no computer holds
+/// (`holder_count` 0) of a model the owner chose
+/// (`SharedState::owner_chose`). Until such a part lands the model cannot run
+/// anywhere, so its next part is the owner's foreground, not the swarm's
+/// background (#602). Not `RoomFor::Hole`: that needs the model ASKED for
+/// (`asked_for`, request demand), which an owner who fetched a model and waits
+/// for it to finish has not done yet.
+///
+/// Prior art: Windows' Background Intelligent Transfer Service runs a
+/// FOREGROUND job at full speed and paces only BACKGROUND jobs to idle
+/// bandwidth; `scoring::owner_first` already keeps other models' parts out of
+/// such a cycle on the same reasoning.
+fn parts_the_owner_waits_on(
+    selected: &[ShardCandidate],
+    owner_chose: impl Fn(&ModelId) -> bool,
+) -> Vec<ShardId> {
+    selected
+        .iter()
+        .filter(|c| c.holder_count == 0 && owner_chose(&c.model_id))
+        .map(|c| ShardId {
+            model_id: c.model_id.clone(),
+            index: c.shard_index,
+        })
+        .collect()
+}
+
+/// Whether a list of parts the owner waits on has landed: some were started
+/// and none is still in progress.
+fn owner_parts_landed(parts: &[ShardId], in_progress: impl Fn(&ShardId) -> bool) -> bool {
+    !parts.is_empty() && !parts.iter().any(in_progress)
+}
+
+/// `SWARMLLM_OWNER_PACE=0` paces the owner's waited-on parts like the swarm's
+/// (the A/B arm, #602). Read each time, as `owed_passes_kept` is.
+fn owner_pace_kept() -> bool {
+    std::env::var("SWARMLLM_OWNER_PACE").map_or(true, |v| v != "0")
 }
 /// EMA decay weight for model request popularity scoring.
 /// A spike of 100 requests persists ~30min and drops to noise after ~2h.
@@ -254,6 +297,10 @@ pub struct AutoShardManager {
     /// Which part the download pass last said wants room here, and when
     /// ([`Self::room_report_due`]).
     last_room_report: std::sync::Mutex<Option<((ModelId, u32), std::time::Instant)>>,
+    /// The parts the last pass started that the owner waits on — parts no
+    /// computer holds of a model the owner chose (`parts_the_owner_waits_on`,
+    /// #602); taken by the first notify that finds them landed.
+    owner_hole_parts: std::sync::Mutex<Vec<ShardId>>,
     /// Each model's processor cost curve, kept a few minutes (`coverage`, #231):
     /// it parses the model's header, and prune asks about every part it holds.
     pub(super) carry_curves: dashmap::DashMap<ModelId, (std::time::Instant, Option<(u64, u64)>)>,
@@ -511,6 +558,7 @@ impl AutoShardManager {
             last_kept_report: std::sync::Mutex::new(None),
             last_uses_report: std::sync::Mutex::new(None),
             last_room_report: std::sync::Mutex::new(None),
+            owner_hole_parts: std::sync::Mutex::new(Vec::new()),
             carry_curves: dashmap::DashMap::new(),
             carrier_leases: dashmap::DashMap::new(),
             carriers_passed_over: dashmap::DashMap::new(),
@@ -841,9 +889,16 @@ impl AutoShardManager {
                     // to settle and peers to announce their downloads before evaluating.
                     // Race the settle window against shutdown so a daemon stop fired
                     // mid-sleep doesn't add 15s to the supervisor's exit window.
+                    // While the owner waits on a part, its landing is the news:
+                    // a short settle, then the check below (#602).
                     let mut shutdown_rx = self.shutdown_rx.clone();
+                    let settle = if self.owner_waits_on_a_part() {
+                        OWNER_PART_SETTLE
+                    } else {
+                        Duration::from_secs(AUTO_MANAGE_NOTIFY_SETTLE_SECS)
+                    };
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(AUTO_MANAGE_NOTIFY_SETTLE_SECS)) => {}
+                        _ = tokio::time::sleep(settle) => {}
                         _ = shutdown_rx.changed() => {
                             if *shutdown_rx.borrow() { break; }
                         }
@@ -867,10 +922,19 @@ impl AutoShardManager {
                     // (#600). Exception: bypass when P2P has exhausted for one
                     // or more shards — those need HF fallback picked up ASAP.
                     let has_p2p_failures = !self.shared_state.models.shard_p2p_failed.is_empty();
+                    // And when a part the owner waits on has landed, the next
+                    // pass runs now: the owner's download is the foreground,
+                    // the cooldown paces the swarm's (#602).
+                    let owner_waits = self.owner_waits_on_a_landed_part();
+                    if owner_waits {
+                        tracing::info!(
+                            "AutoShardManager: a part the owner waits on has landed — the next pass runs now (#602)"
+                        );
+                    }
                     if let NotifyVerdict::OweIn(left) = notify_verdict(
                         last_notify_eval.map(|t| t.elapsed()),
                         notify_cooldown,
-                        has_p2p_failures,
+                        has_p2p_failures || owner_waits,
                     ) {
                         let kept = owed_passes_kept();
                         if kept {
@@ -1565,9 +1629,56 @@ impl AutoShardManager {
         );
 
         // 4. Trigger downloads
+        self.note_owner_hole_parts(&selected);
         for candidate in &selected {
             self.trigger_download(candidate).await;
         }
+    }
+
+    /// Remember which of the parts this pass starts the owner waits on
+    /// (`parts_the_owner_waits_on`), so the notify their landing sends runs
+    /// the next pass at once (#602). Replaced by each pass that starts parts.
+    fn note_owner_hole_parts(&self, selected: &[ShardCandidate]) {
+        if !owner_pace_kept() {
+            return;
+        }
+        let parts = parts_the_owner_waits_on(selected, |m| self.shared_state.owner_chose(m));
+        *self
+            .owner_hole_parts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = parts;
+    }
+
+    /// Did the last pass start a part the owner waits on?
+    fn owner_waits_on_a_part(&self) -> bool {
+        owner_pace_kept()
+            && !self
+                .owner_hole_parts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    /// Has every part the owner waits on landed (or failed: no longer in
+    /// progress)? Taking the answer clears the list, so a stale one runs one
+    /// pass at most; the pass it runs notes the next part.
+    fn owner_waits_on_a_landed_part(&self) -> bool {
+        if !owner_pace_kept() {
+            return false;
+        }
+        let mut parts = self
+            .owner_hole_parts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let landed = owner_parts_landed(&parts, |part| {
+            self.shared_state
+                .models
+                .is_shard_in_progress(&part.model_id, part.index)
+        });
+        if landed {
+            parts.clear();
+        }
+        landed
     }
 
     /// Decay model request counts with EMA and feed into region_demand.
@@ -1968,6 +2079,69 @@ mod phase_offset_tests {
         );
         assert_eq!(phase_offset_secs(&node, 300, 40), expected);
         assert!(expected < 300);
+    }
+}
+
+#[cfg(test)]
+mod owner_pace_tests {
+    use super::{owner_parts_landed, parts_the_owner_waits_on, ShardCandidate};
+    use crate::types::{ModelId, ShardId};
+
+    fn part(model: &str, index: u32, holder_count: usize) -> ShardCandidate {
+        ShardCandidate {
+            model_id: ModelId(model.to_string()),
+            model_name: model.to_string(),
+            shard_index: index,
+            shard_size_bytes: 1 << 29,
+            holder_count,
+            score: 1.0,
+            asks_room: None,
+            to_use_the_swarm: false,
+        }
+    }
+
+    /// The owner waits only on a part NO computer holds or fetches, of a model
+    /// the owner chose: a part a peer holds can be served from there, and a
+    /// part of a model the owner did not choose is the swarm's work, paced as
+    /// before (#602). Not asked for yet (no `RoomFor`): the owner fetched it
+    /// and waits.
+    #[test]
+    fn the_owner_waits_only_on_a_part_nobody_holds_of_a_model_the_owner_chose() {
+        let selected = vec![
+            part("mine", 0, 0),
+            part("mine", 1, 1),
+            part("mine", 2, 2),
+            part("theirs", 0, 0),
+        ];
+        let waits = parts_the_owner_waits_on(&selected, |m| m.0 == "mine");
+        assert_eq!(
+            waits,
+            vec![ShardId {
+                model_id: ModelId("mine".into()),
+                index: 0
+            }]
+        );
+        assert!(parts_the_owner_waits_on(&selected, |_| false).is_empty());
+    }
+
+    /// Landed means started and none still in progress — an empty list never
+    /// runs a pass early.
+    #[test]
+    fn a_part_the_owner_waits_on_has_landed_only_once_nothing_is_in_progress() {
+        let one = ShardId {
+            model_id: ModelId("mine".into()),
+            index: 0,
+        };
+        let two = ShardId {
+            model_id: ModelId("mine".into()),
+            index: 1,
+        };
+        assert!(!owner_parts_landed(&[], |_| false));
+        assert!(!owner_parts_landed(std::slice::from_ref(&one), |_| true));
+        assert!(!owner_parts_landed(&[one.clone(), two.clone()], |p| p
+            .index
+            == 1));
+        assert!(owner_parts_landed(&[one, two], |_| false));
     }
 }
 

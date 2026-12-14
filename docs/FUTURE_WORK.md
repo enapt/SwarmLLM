@@ -11256,7 +11256,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-14** (#599, #600, #601)
+**Closed 2026-12-14** (#599, #600, #601, #602)
+- #602 — `P2` — **An owner who fetched a model waited a minute a part for the rest — CLOSED: fixed.** `get-model`
+  fetched one part, then the rest came as the swarm's work: one part a pass, a pass a cooldown (60 s), after a 15 s
+  settle — 188 s for a 4-part 3B after #600, ~18 min for an 18-part 14B, with the link idle ~54 s of every minute. Now
+  a pass that starts a part no computer holds of a model the owner chose remembers it; the notify its landing sends
+  settles 2 s and runs the next pass at once, past the cooldown. One such part at a time; every other part keeps the
+  swarm's pace. Measured in one binary: whole at +88 s against +188 s with `SWARMLLM_OWNER_PACE=0`. Prior art:
+  Windows BITS runs a foreground job at full speed and paces only background jobs. Evidence:
+  `docs/invariants/memory.md` § "A part the owner waits on starts the next pass when it lands".
 - #601 — `P3` — **Every part fetched from HuggingFace re-read the upload's header twice — CLOSED: fixed.** Found in the
   #600 rig's log: each auto-manage part probed the upload afresh (a HEAD and a 16 MB range read) and fetched the 7.8 MB
   header again before the part — 5 probes and 4 header fetches for a 4-part model. Now `probe_for_parts` keeps each
