@@ -11307,7 +11307,9 @@ grep `^| N |`).
   its own stream, for at most the same bound (`responses::stream::opening`; the pre-release review found the first
   version awaited it whole, and under `truncation: "auto"` that read the chat stream to its first word, holding the
   Responses head for a whole prompt read — test `a_streamed_responses_head_waits_for_the_chat_answer_at_most_the_bound`,
-  red without the bound); past it the same call is awaited inside the open stream. `truncation: "auto"` reads a
+  red without the bound; on an isolated node, Gemma 2 2B on the processor, a streamed ~6.5K-token request with
+  `truncation: "auto"` sent its head at 43.2 s before and 16.7 s after, the same events to the end,
+  `~/swarmllm-gate/night1213/p597b/`); past it the same call is awaited inside the open stream. `truncation: "auto"` reads a
   refusal's numbers off the failure as it did off the stream. A request
   silent past the bound opens as before with its first status line at once (`sse::first_tick`), so the dashboard's
   "reading the prompt" line comes when it did. Reproduced first on the live node (v0.3.343): streamed 200 + error event.

@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.3.344-alpha] — 2026-12-14
+
+**A request the node refuses before the reply starts now gets a real HTTP error, even when it asked for a stream.**
+An agent client that asked for a streamed reply and was refused before the model wrote anything (a prompt longer than
+the model serves, a model nobody runs) got `200 OK`, an error event and an end marker. Clients read that as a reply
+that broke, not a request that was refused: OpenClaw resent the same 40,191-token turn eight times. The same request
+without streaming got its 400 at once. Both streaming formats (OpenAI's chat and completions, Anthropic's messages) now
+wait for the first word, at most 15 seconds, before they answer: a refusal in that time is the HTTP error the
+unstreamed request gets, with the same status and body. A reply that has started, or that is still on its way after
+15 seconds, streams as before. Measured on Gemma 2 2B: a 12,000-token streamed chat, message and Responses request
+each answer 400 in 3.6 s instead of 200 at 5 ms; a short streamed chat still starts at 0.17 s. (`93c301a9f`, #597)
+
+**A computer that refused a conversation as too long for a model is not handed the next one.** A computer advertises
+one context length, but a worker short of memory loads a model with a smaller window. On the live swarm one computer
+advertising more than 40,000 tokens for Qwen3-30B-A3B refused three 35,000-40,000-token turns at 8,192 within a minute,
+and was picked again each time. The length a computer refused past is now remembered for 10 minutes, per model, and
+read wherever the node asks what that computer serves: the planner, the check at the door and `/v1/models`. Other
+computers holding the model are tried first. `/api/admin/peers` shows each computer's advertised ceiling.
+(`b8991f795`, #598)
+
+**`swarmllm get-model owner/repo[:QUANT]` fetches any HuggingFace GGUF repository.** `swarmllm get-model
+bartowski/Qwen2.5-7B-Instruct-GGUF:Q5_K_M`, or an `hf.co/` or `huggingface.co/` link, fetches that repository's file in
+that quantisation, Q4_K_M when none is named: the form llama.cpp's `-hf` and Ollama take. The node fetches parts as for
+any other model and never the whole file. A repository that does not exist, or has no file in the quantisation asked
+for, is refused with the quantisations it does offer. The quantisation is read as HuggingFace's pages label it, Unsloth's `UD-Q4_K_XL` included, or as a file's own name. `POST /api/admin/hf/download-shards` now takes a repository with
+an optional `quant` in place of a file name, and answers with the file it chose. (`47dd89333`, `23f3e1980`)
+
+**A correct part downloaded from HuggingFace is no longer deleted because a computer holding another upload disagrees.**
+One model name is often published by several uploaders: Qwen's own Qwen2.5-0.5B Q4_K_M is 491 MB, another publisher's
+398 MB. The check that guards against data damaged in transit counted every computer that had checked its copy,
+whatever upload that copy was. A fresh download of the upload this node uses was thrown away, and when it was kept,
+the copy repair deleted it 24 s later and fetched it again. Only computers holding a part of the same size now count,
+which a transfer that damages data keeps. Checked on a node in the live swarm: the other upload's holder was set
+aside at every repair pass, and the part stayed. (`3fb44cd57`, `4c168f866`)
+
+**A processor that decodes on few cores reads its weights ahead: 1.1-1.24× faster on two threads.** A node decoding
+on at most half its physical cores now asks memory for its weights before the kernel reaches them. On an 8-core laptop
+processor, on two threads: Qwen2.5 1.5B Q5_K_M 1.24× faster (35.0 → 28.2 ms a word piece), Qwen2.5 Coder 7B Q4_K_M
+1.19×, Llama 3.2 3B Q4_K_M 1.13×, Qwen2.5 3B Q2_K 1.11×, Qwen3 1.7B Q8_0 1.09×. On four threads Q5_K_M models are 2%
+faster and the others level. On every core the same reads made decoding 4-9% slower, so a node decoding that wide does
+not use them. A speculative check of two to eight guessed word pieces reads ahead too (0.5-9% faster at two, never
+slower); a prompt pass does not, as its weights are read again from cache. Replies are unchanged. Apple Silicon Macs
+are unchanged. (`fd92dded8`, `4b5d603e6`, `2b240fc4f`, `41127d2d7`, #559)
+
+**OpenClaw plugin and MCP listings.** The OpenClaw plugin works with OpenClaw 2026.12.10, and its setup asks for the
+64K context a first OpenClaw turn needs. Its setup for a node on another computer now names each model with its context
+window: OpenClaw 2026.12 refuses a provider that names none, and without the window it assumed 200,000 tokens
+(checked through OpenClaw's own gateway: a 9,070-token first turn completes with the node's 65,536). From this release on, each release's Docker image is listed in the official
+MCP Registry and on Glama. (`80abe458b`, `cfe905371`, `a922046c4`, `6c2f473e3`)
+
 ## [0.3.343-alpha] — 2026-12-13
 
 **A computer that cannot reach HuggingFace now gets a model's header from the computers that hold the model.** A
