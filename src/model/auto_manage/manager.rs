@@ -86,13 +86,19 @@ fn owed_passes_kept() -> bool {
 /// (`asked_for`, request demand), which an owner who fetched a model and waits
 /// for it to finish has not done yet.
 ///
+/// Only a part that STARTED (`started`, read after `trigger_download`) is
+/// waited on: one that did not is not in progress either, and would read as
+/// landed at the next notify.
+///
 /// Prior art: Windows' Background Intelligent Transfer Service runs a
 /// FOREGROUND job at full speed and paces only BACKGROUND jobs to idle
 /// bandwidth; `scoring::owner_first` already keeps other models' parts out of
-/// such a cycle on the same reasoning.
+/// such a cycle on the same reasoning. client-go's workqueue likewise counts
+/// an item as processing only once a worker has taken it, never when queued.
 fn parts_the_owner_waits_on(
     selected: &[ShardCandidate],
     owner_chose: impl Fn(&ModelId) -> bool,
+    started: impl Fn(&ShardId) -> bool,
 ) -> Vec<ShardId> {
     selected
         .iter()
@@ -101,6 +107,7 @@ fn parts_the_owner_waits_on(
             model_id: c.model_id.clone(),
             index: c.shard_index,
         })
+        .filter(|p| started(p))
         .collect()
 }
 
@@ -1629,20 +1636,34 @@ impl AutoShardManager {
         );
 
         // 4. Trigger downloads
-        self.note_owner_hole_parts(&selected);
         for candidate in &selected {
             self.trigger_download(candidate).await;
         }
+        // After, not before: a part `trigger_download` did not start (the
+        // download slots full, the upload not settled, a claim lost) is not
+        // in progress, so it would read as landed and run a pass past the
+        // cooldown at every notify while it stays unstarted.
+        self.note_owner_hole_parts(&selected);
     }
 
-    /// Remember which of the parts this pass starts the owner waits on
+    /// Remember which of the parts this pass started the owner waits on
     /// (`parts_the_owner_waits_on`), so the notify their landing sends runs
-    /// the next pass at once (#602). Replaced by each pass that starts parts.
+    /// the next pass at once (#602). Replaced by each pass that selects parts.
+    /// Called after `trigger_download`: a started part's claim is held for its
+    /// whole download, so "in progress" here means it started.
     fn note_owner_hole_parts(&self, selected: &[ShardCandidate]) {
         if !owner_pace_kept() {
             return;
         }
-        let parts = parts_the_owner_waits_on(selected, |m| self.shared_state.owner_chose(m));
+        let parts = parts_the_owner_waits_on(
+            selected,
+            |m| self.shared_state.owner_chose(m),
+            |p| {
+                self.shared_state
+                    .models
+                    .is_shard_in_progress(&p.model_id, p.index)
+            },
+        );
         *self
             .owner_hole_parts
             .lock()
@@ -2113,7 +2134,7 @@ mod owner_pace_tests {
             part("mine", 2, 2),
             part("theirs", 0, 0),
         ];
-        let waits = parts_the_owner_waits_on(&selected, |m| m.0 == "mine");
+        let waits = parts_the_owner_waits_on(&selected, |m| m.0 == "mine", |_| true);
         assert_eq!(
             waits,
             vec![ShardId {
@@ -2121,7 +2142,25 @@ mod owner_pace_tests {
                 index: 0
             }]
         );
-        assert!(parts_the_owner_waits_on(&selected, |_| false).is_empty());
+        assert!(parts_the_owner_waits_on(&selected, |_| false, |_| true).is_empty());
+    }
+
+    /// A part the pass selected but `trigger_download` did not start (the
+    /// download slots full, the upload not settled) is not waited on: it is
+    /// not in progress, so it would read as landed and run a pass past the
+    /// cooldown at every notify (found in the v0.3.345 pre-release review).
+    #[test]
+    fn a_part_that_did_not_start_is_not_waited_on() {
+        let selected = vec![part("mine", 0, 0), part("mine", 3, 0)];
+        let waits = parts_the_owner_waits_on(&selected, |_| true, |p| p.index == 3);
+        assert_eq!(
+            waits,
+            vec![ShardId {
+                model_id: ModelId("mine".into()),
+                index: 3
+            }]
+        );
+        assert!(parts_the_owner_waits_on(&selected, |_| true, |_| false).is_empty());
     }
 
     /// Landed means started and none still in progress — an empty list never

@@ -2348,9 +2348,13 @@ the 4-part Llama-3.2-3B on a computer with no peer, HuggingFace through the allo
 figure). The #602 line fired 3 times, 0 in the paced arm; the parts themselves took the same (16.4 s against 15.8 s
 in all). Both answered "Paris.".
 
-**What a change must keep.** Only a part nobody holds of a model the owner chose; a stale list runs one pass at most
-(taken when found landed). Tests `owner_pace_tests::{the_owner_waits_only_on_a_part_nobody_holds_of_a_model_the_owner_chose,
-a_part_the_owner_waits_on_has_landed_only_once_nothing_is_in_progress}`.
+**What a change must keep.** Only a part nobody holds of a model the owner chose, and only one that STARTED: the list
+is noted after `trigger_download`, whose early returns (download slots full, the upload not settled, a claim lost)
+leave a part not in progress — read as landed, it ran a pass past the cooldown at every notify (found by the
+v0.3.345 pre-release review; re-measured after the fix: whole at +86 s, the #602 line 3 times). A stale list runs
+one pass at most (taken when found landed). Tests `owner_pace_tests::{the_owner_waits_only_on_a_part_nobody_holds_of_a_model_the_owner_chose,
+a_part_the_owner_waits_on_has_landed_only_once_nothing_is_in_progress,
+a_part_that_did_not_start_is_not_waited_on}`.
 
 ## A computer short of the parts it needs to use the swarm fetches them, and prune never takes it under (2026-11-29, #518)
 
