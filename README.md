@@ -237,25 +237,24 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.345-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.346-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.343 release check, timed on the downloaded release -->
+<!-- from the v0.3.345 release check's speed step, timed again on the published release with the machine idle, the check's own figures set aside -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 90 | 2,220–2,230 |
-| Qwen2.5 14B | card and processor (too big for the card) | 15.4–15.6 | 710–740 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 34 | 260 |
-| Llama 3.2 3B | the processor only | 20.4–20.5 | 140–150 |
+| Qwen2.5 Coder 7B | the graphics card | 85–93 | 2,140–2,170 |
+| Qwen2.5 14B | card and processor (too big for the card) | 14.3–15.3 | 730–750 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 32–33 | 250 |
+| Llama 3.2 3B | the processor only | 19.5–19.7 | 140 |
 <!-- release-check:end -->
-<!-- release-check:skipped v0.3.344 — Chrome held the card through its whole release check -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
 computer in Australia with a 12 GB RTX 3060 card, about 115-135 ms there and back.
@@ -310,7 +309,7 @@ read, on the processor only, each program timed by its own benchmark tool:
 That far into a conversation SwarmLLM writes about two-thirds faster than
 llama.cpp on the 3B and half as fast again on the 7B, and reads the
 conversation about half as fast again.
-<!-- measured on: v0.3.340 — timed on main `83fbc78a1` (the code it ships; its processor code is v0.3.339's) in one sitting 2026-12-11 22:33-22:58Z, live node stopped, 10 threads, no card, arms llama.cpp/ours/ours/llama.cpp per model (~/swarmllm-gate/pv546/depth.sh, out depth_340.out): ours `prefill_bench` PROMPT=8000 DECODE=32 (decode 76.9/76.4 and 126.7/125.1 ms a token at ~8,016 positions; prefill 105.6/105.1 and 52.6/51.9 tok/s), llama.cpp `llama-batched-bench` 4b1a27f `-c 8200 -npp 8000 -ntg 32 -npl 1 -t 10 -ngl 0` (S_TG 8.10/7.41 and 5.18/5.24, S_PP 65.37/65.41 and 33.80/33.84). Reading rose from the 12-04 sitting (69-70 and 33-34) with the processor prompt work of v0.3.334 and v0.3.336; llama.cpp level with it. Evidence: docs/invariants/inference.md § #179 (#546 paragraph). -->
+<!-- measured on: v0.3.340 — timed on main `83fbc78a1` (the code it ships; its processor code is v0.3.339's) in one sitting 2026-12-11 22:33-22:58Z, live node stopped, 10 threads, no card, arms llama.cpp/ours/ours/llama.cpp per model (~/swarmllm-gate/pv546/depth.sh, out depth_340.out): ours `prefill_bench` PROMPT=8000 DECODE=32 (decode 76.9/76.4 and 126.7/125.1 ms a token at ~8,016 positions; prefill 105.6/105.1 and 52.6/51.9 tok/s), llama.cpp `llama-batched-bench` 4b1a27f `-c 8200 -npp 8000 -ntg 32 -npl 1 -t 10 -ngl 0` (S_TG 8.10/7.41 and 5.18/5.24, S_PP 65.37/65.41 and 33.80/33.84). Reading rose from the 12-04 sitting (69-70 and 33-34) with the processor prompt work released between the two; llama.cpp level with it. Evidence: docs/invariants/inference.md § #179 (#546 paragraph). -->
 <!-- speeds:end -->
 
 ## Is it private?
@@ -531,7 +530,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5309 lib tests + 80 integration tests) before it ships, and regular
+(5337 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

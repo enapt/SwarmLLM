@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.3.346-alpha] — 2026-12-15
+
+**An agent's first turn is served without editing a setting.** A node served at most 8,192 tokens of conversation
+unless its owner raised the limit in config.toml. OpenClaw opens with 6,000-8,000 tokens (40,191 when it sends every
+tool schema) plus the reply it reserves, so every new OpenClaw user was refused before the first reply, and raising
+their own limit did not help either, because every computer on the default advertised 8,192. A node now serves 65,536
+tokens by default, or the model's own context where it is shorter: a growing conversation is checked against the
+worker's memory as it grows and is sent elsewhere before it could crowd the computer. A file that states no context of
+its own is still served 8,192, and a longer prompt is still refused out loud, never cut. On 0.3.345 OpenClaw's
+13,669-token third turn was refused at 8,192; with the new default it was answered in 77 s. (`46c5aa6dd`,
+`7cb6d6f68`, #604)
+
+**An agent's conversation survives a pause and a restart without reading its prompt again.** A node kept a
+conversation's saved prompt only inside the model's worker, which the five-minute idle unload retires, and so does a
+restart (every auto-update): the next turn after a pause read the whole prompt again, 63 s for a 7,614-token agent turn
+on a processor. Your own conversations are now also written to the data directory once a conversation pauses for 30 s,
+and a fresh worker reads one back before it reads the prompt or asks another computer for it. Each file is tied to the
+model, its layers and the exact upload, checked whole before use (a damaged one is deleted and the prompt read in
+full), at most 8 per model, deleted after a day unused; a prompt read for another computer is never written. With a
+restart between two turns, the second took 1.68 s against 45.73 s, with the same reply. Setting:
+`inference.prefix_cache_on_disk` (on). (`6de3ea9b3`, #605)
+
+**A processor node writes long replies faster: its conversation cache takes half the memory.** Deep into a long
+conversation, a processor spends much of each word re-reading the conversation's cache, kept as 16-bit numbers. An x86
+processor node now keeps it as 8-bit numbers with a scale for every 32 (as llama.cpp's `q8_0` cache does). On an
+8-core Ryzen laptop, 8,000 tokens into a conversation, Llama 3.2 3B writes each word in 70.2-70.7 ms against
+80.9-86.0 (13-18% faster) and Qwen2.5 Coder 7B in 131.2-131.7 against 134.2-140.8; 12,000 tokens deep the 3B's cache
+takes 733 MB where it took 1,380; prompts read within 2% of before. Replies were checked against llama.cpp on seven
+model families: with the 8-bit cache 582 of 604 reply tokens were llama.cpp's own first choice (with 16-bit numbers
+584 of 608), and every reply found a code hidden in a long document. A saved prompt (above) is half the size on disk
+too. Other computers charge such a node the memory it really uses for a conversation, so it is offered longer ones.
+Apple Silicon and other ARM processors keep 16-bit numbers for now: there the 8-bit cache read 1.25x slower.
+`SWARMLLM_KV_Q8_PROCESSOR=0` keeps 16-bit numbers. (`9a3a92743`, `0024677e6`, `28d010deb`, `13e32ea19`, `cae711e12`,
+#606)
+
+**Apple Silicon reads a long prompt's attention faster.** A processor's prompt attention converted each cached
+16-bit value 32 times over, once for every four query rows; on ARM processors a prompt pass now converts each chunk
+of the cache once. On CI's Apple M1 the attention kernel over the 16-bit cache took 0.98-0.99 of the 32-bit kernel's
+time against 1.09-1.12 before; replies are unchanged, bit for bit. (`f7a3537a7`)
+
+**A Gemma-sized model's output head is kept beside its first part again.** A node holding a model's first part keeps
+a copy of the output head that part carries, so it can still finish the model if the part is pruned later. A fixed
+512 MB cap refused every Gemma-sized head (Gemma 4 12B's is 826 MB, Gemma 3 27B's about 1.1 GB): 70 refusals on one
+node since 12-12. The copy now streams, checked against the bytes actually present, and lands through a synced staging
+file, so a crash mid-copy no longer leaves a short head that is never made again. Fetching the same head from
+HuggingFace held it in memory twice (about 1.65 GB for Gemma 4 12B); it now streams to disk. (`df4c76e25`, #603)
+
 ## [0.3.345-alpha] — 2026-12-14
 
 **A model you download yourself is ready in 88 s, not 10 minutes.** `swarmllm get-model` fetched one part, then
