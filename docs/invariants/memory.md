@@ -3368,7 +3368,7 @@ bandwidth-bound shape, and llama.cpp gives every decode step `common_cpu_get_num
 in a calibration of its own, whose DEFAULT is the contribution's width (`Calibration::base`). Every
 calibration now ends the same way: a width other than the default is taken only after a paired
 re-check against it — default, pick, pick, default, `CONFIRM_SAMPLES` = 5 each — 15% faster to go
-narrower, `WIDEN_MARGIN_PCT` = 5% to go wider. The search alone could not be trusted with either:
+narrower (5% since #599, below), `WIDEN_MARGIN_PCT` = 5% to go wider. The search alone could not be trusted with either:
 the widest always takes a worker's first decode step, which on a step alternating card and
 processor reads slow (58-128 ms against a steady 36-57), so one sample moved the choice. On the
 gate's MoE arm 16 workers had picked 4 threads 8 times, 3 threads 7 and 2 once, while 4 pinned
@@ -3393,8 +3393,33 @@ NOT established (the re-check samples 5 steps early in a reply; a reply runs 256
 has to WIN, by a margin above the re-check's own spread (0-4% across six near-equal pairs). Tests:
 `a_tie_keeps_the_contributions_width` (asserts the widest-default rule keeps 8 on the same timings,
 so it is red without `base`), `a_wider_width_that_wins_side_by_side_is_taken` (red at a 15% widen
-margin), `a_narrower_width_than_the_contributions_still_needs_the_full_margin`,
+margin), `a_narrower_width_than_the_contributions_needs_a_side_by_side_win`,
 `a_narrower_pick_is_taken_only_when_it_wins_side_by_side` (#396, red with the re-check off).
+
+**The search only nominates a narrower width; the side-by-side re-check decides it at 5%** (2026-12-14,
+`cpu_pools::SCREEN_MARGIN_PCT`, `NARROW_MARGIN_PCT`, FUTURE_WORK #599). A node offered every core kept them all: in 51
+runs at 8 offered (`~/swarmllm-gate/night1213/pfnode/out*/`) the search read the best narrower width 0-16% ahead of 8
+where it is 4.6-8.3% faster end to end, so its 15% passed only the luckiest reading, and the re-check never ran.
+Where the re-check runs (the default) the search now nominates any narrower width whose median is 5% ahead, with no
+worst-timing condition, and the re-check takes it at 5% side by side — about twice its own 0-4% spread, so a wrong
+pick costs at most ~1%; the early settle asks the same 5%. With the re-check off the search keeps 15% and its
+worst-timing condition. A/B: `SWARMLLM_DECODE_SCREEN=strict` (the 15% screen and re-check). Prior art: no engine tunes
+decode threads at run time (llama.cpp, ONNX Runtime, Firefox fix physical or performance cores); racing (irace/F-race)
+and benchmark comparison (Criterion, zenbench) let a cheap screen nominate and a paired, interleaved comparison decide
+with a floor sized to its own spread.
+
+Measured 2026-12-14, one CUDA build, live node stopped, 0 driver events, `test-split --gpu-layers 0`, 300 tokens,
+`RAYON_NUM_THREADS=8`, loose/strict/strict/loose ×2 (`~/swarmllm-gate/n1214/screen/` rig): Qwen2.5-1.5B Q5_K_M
+— loose took 4 in all four runs (re-checked e.g. "8:32ms against 4:28ms"), 29.0-30.5 ms a step against strict's
+31.7-35.2 (1.09-1.14×), the 4-offered run 29.2; Llama-3.2-3B Q4_K_M — loose took 4 in the second repetition (54 → 47,
+53 → 50 side by side), 49.4/51.3 against strict's 52.9/61.8, the 4-offered run 50.1, and in the first nominated nothing
+(the search read 4 under 5% ahead) and kept 8 like strict; Qwen2.5-Coder-7B Q4_K_M — nominated nothing in all four
+(8 as fast as 4 in this sitting: 4 offered 111.2, 8 offered 110.7-121.2), the same width as strict. No run that moved
+decoded slower than its strict neighbours. The width at 4 also turns on the weight prefetch (`weight_prefetch_for`:
+threads ≤ half the physical cores), so the two gains compound. Tests: `a_modest_win_is_nominated_by_the_search_and_taken_side_by_side`
+and `a_search_reading_noise_is_not_taken_once_timed_side_by_side` (both red with the screen off), the owner's
+`a_narrower_width_than_the_contributions_needs_a_side_by_side_win` (a 9% SEARCH reading that the side-by-side reads as
+equal keeps 4).
 
 **A wider pick is proved in blocks before it is kept** (2026-11-14, `cpu_pools::PROVE_BLOCK_STEPS`,
 FUTURE_WORK #453). The step-by-step re-check did not hold over a reply on the release checks' MoE

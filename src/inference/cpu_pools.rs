@@ -178,7 +178,9 @@ const SAMPLES_PER_CANDIDATE: usize = 5;
 /// is flat, as on the i5 (23.7 vs 22.5 tok/s across four widths, ~7% end to
 /// end), a small margin just lets sampling noise pick a winner, and the choice
 /// came out differently on two consecutive runs of the same model. 3% did
-/// exactly that.
+/// exactly that. Where the paired re-check runs, the search only screens at
+/// [`SCREEN_MARGIN_PCT`] and the re-check decides (#599); this margin is the
+/// search's own decision where none runs.
 const CALIBRATION_MARGIN_PCT: u64 = 15;
 
 /// After one full cycle, a candidate this much slower than the best so far is
@@ -237,6 +239,33 @@ const CONFIRM_SAMPLES: usize = 5;
 /// widest as the default that tie kept 8, at 19.8 tok/s; with this rule it
 /// keeps 4, at 21.4 — level with the build before (21.2).
 const WIDEN_MARGIN_PCT: u64 = 5;
+
+/// How much faster a narrower width's SEARCH median must read before the
+/// paired re-check is asked about it (#599), where a re-check runs.
+///
+/// The search only nominates. Its medians come from widths timed at different
+/// moments, and on the 8-core laptop they read the best narrower width 0-16%
+/// ahead of 8 where it is 4.6-8.3% faster end to end. Asked for
+/// [`CALIBRATION_MARGIN_PCT`], 51 runs of 51 kept 8 and none reached the
+/// re-check, the quiet instrument. Racing and benchmark comparison work this
+/// way (irace, Criterion): a cheap screen nominates, a paired comparison
+/// decides with a floor sized to its own spread. The search's 15% and its
+/// worst-timing condition stay where no re-check runs
+/// (`SWARMLLM_DECODE_CONFIRM=0`) and in the A/B arm
+/// `SWARMLLM_DECODE_SCREEN=strict`. Measured: `docs/invariants/memory.md` § "The
+/// search only nominates a narrower width".
+const SCREEN_MARGIN_PCT: u64 = 5;
+
+/// How much faster, timed side by side, a width NARROWER than the default
+/// must be before decode takes it, where the search screened at
+/// [`SCREEN_MARGIN_PCT`] (#599).
+///
+/// The paired re-check's medians for equal widths differ by 0-4% (#399's six),
+/// so 5% — about twice that spread, the floor the racing literature sets —
+/// takes a pick at worst ~1% slower, where [`CALIBRATION_MARGIN_PCT`] asked a
+/// gain the laptop's real 4.6-8.3% never reaches. [`WIDEN_MARGIN_PCT`]'s
+/// figure, for the same reason.
+const NARROW_MARGIN_PCT: u64 = 5;
 
 /// Plain steps in each block of the run that PROVES a wider pick before decode
 /// keeps it (#453): pick, default, default, pick — each width timed over two
@@ -342,6 +371,13 @@ struct Calibration {
     /// for the owner's ([`calibration_for`]), so a wider width earns its cores
     /// ([`WIDEN_MARGIN_PCT`]).
     base: usize,
+    /// Whether the search only screens a narrower width
+    /// ([`SCREEN_MARGIN_PCT`]) and the re-check decides
+    /// ([`NARROW_MARGIN_PCT`]), #599. Off — no re-check, or
+    /// `SWARMLLM_DECODE_SCREEN=strict` — the search asks
+    /// [`CALIBRATION_MARGIN_PCT`] and a candidate's worst timing below the
+    /// widest's typical one, and the re-check asks the same margin.
+    loose: bool,
 }
 
 /// A pick's paired re-check against the default width ([`CONFIRM_SAMPLES`]).
@@ -445,6 +481,17 @@ impl Calibration {
             prove: confirm,
             for_the_owner: false,
             base: 0,
+            loose: confirm,
+        }
+    }
+
+    /// How much faster than the widest the search's best must read to go on:
+    /// to the re-check where the screen is loose (#599), to the pick where not.
+    fn search_margin(&self) -> u64 {
+        if self.loose {
+            SCREEN_MARGIN_PCT
+        } else {
+            CALIBRATION_MARGIN_PCT
         }
     }
 
@@ -635,7 +682,7 @@ impl Calibration {
                 .filter_map(|(_, ns)| *ns)
                 .min();
             if let (Some(w), Some(b)) = (medians[0], best_live) {
-                if b * 100 > w * (100 - CALIBRATION_MARGIN_PCT) {
+                if b * 100 > w * (100 - self.search_margin()) {
                     self.conclude(&mut st, 0, &medians);
                     return;
                 }
@@ -679,6 +726,8 @@ impl Calibration {
         // happened to be a proxy for it on one machine.
         let pick_worst = st.samples_ns[pick_idx].iter().max().copied();
         let keep_widest = match (widest_ns, pick_worst) {
+            // A loose screen only nominates: the re-check decides (#599).
+            (Some(w), _) if self.loose => pick_ns * 100 > w * (100 - SCREEN_MARGIN_PCT),
             (Some(w), Some(worst)) => {
                 pick_ns * 100 > w * (100 - CALIBRATION_MARGIN_PCT) || worst >= w
             }
@@ -715,6 +764,8 @@ impl Calibration {
         );
         let margin = if self.candidates[pick] > self.candidates[base] {
             WIDEN_MARGIN_PCT
+        } else if self.loose {
+            NARROW_MARGIN_PCT
         } else {
             CALIBRATION_MARGIN_PCT
         };
@@ -874,10 +925,12 @@ fn pool_for(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
 /// Q2_K, Q3_K and Q8_0 added the same way read level at 4 threads (Q2_K 2%
 /// faster) and 3-10% faster at 2 (`night1213/pfnode/{q6k,more}ab.sh`). Those
 /// were one-row decodes; a check of 2-8 rows prefetching too (`prefill_bench`,
-/// min of seven) read level or better — at 2 threads two rows 0.5-9% faster
-/// over two A/Bs, four 2-5% in one and level in the other, eight level; at 4
-/// threads level to 2% (`rowsab.sh`, `pauseab.sh`). A product past one pass
-/// of eight rows (a prompt) does not prefetch (`repack::PrefetchPaused`).
+/// a switch inside the kernels, min of seven) read level or better — at 2
+/// threads two rows 8-9% faster, four 2.6-4.5%, eight level; at 4 threads
+/// level to 2.5% (`rowsab.sh`). A product past one pass of eight rows (a
+/// prompt) does not prefetch (`repack::PrefetchPaused`): with the prefetch a
+/// 64-token prompt read 1-1.3% slower; what the pause gives back is not
+/// measured.
 /// Replies the same bits. Prior art: llama.cpp prefetches two blocks ahead in
 /// `ggml_vec_dot_q4_0_q8_0`; software prefetch lifts a Zen 2 matrix-vector
 /// product 1.02-1.58× (arXiv 2412.16001).
@@ -939,6 +992,8 @@ struct Calibrations {
     for_the_owner: bool,
     /// Each depth's `Calibration::base`.
     base: usize,
+    /// Each depth's `Calibration::loose`.
+    loose: bool,
     by_depth: Mutex<HashMap<usize, Arc<Calibration>>>,
 }
 
@@ -950,6 +1005,7 @@ impl Calibrations {
             prove: confirm && prove,
             for_the_owner,
             base: 0,
+            loose: confirm,
             by_depth: Mutex::new(HashMap::new()),
         }
     }
@@ -968,6 +1024,7 @@ impl Calibrations {
                     c.prove = self.prove;
                     c.for_the_owner = self.for_the_owner;
                     c.base = self.base;
+                    c.loose = self.loose;
                     Arc::new(c)
                 })
                 .clone(),
@@ -1006,6 +1063,7 @@ fn calibration_for(cpu_layers: usize, owner_wide: bool) -> Option<Arc<Calibratio
             env_confirm_enabled(),
             env_prove_enabled(),
         );
+        c.loose = c.confirm && env_loose_screen();
         if for_the_owner {
             c.base = owner_default_index(&c.candidates, decode_threads(offered, physical));
         }
@@ -1082,6 +1140,19 @@ fn env_confirm_enabled() -> bool {
         !matches!(
             std::env::var("SWARMLLM_DECODE_CONFIRM").ok().as_deref(),
             Some("0")
+        )
+    })
+}
+
+/// `SWARMLLM_DECODE_SCREEN=strict` asks the search for
+/// [`CALIBRATION_MARGIN_PCT`] before a narrower width is re-checked, and the
+/// re-check for the same — the behaviour before #599, for A/B inside one binary.
+fn env_loose_screen() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_DECODE_SCREEN").ok().as_deref(),
+            Some("strict")
         )
     })
 }
@@ -2247,18 +2318,95 @@ mod tests {
         assert_eq!(r.ns[1].len(), CONFIRM_SAMPLES);
     }
 
-    /// Narrower than the default still needs the search's margin: a 2-thread
-    /// win of ~9% over the contribution's 4 is noise on a flat machine.
+    /// Narrower than the default is taken only where it wins side by side: a
+    /// flat machine whose search reads 2 threads ~9% ahead of the
+    /// contribution's 4, and whose steady steps read them equal, keeps 4.
     #[test]
-    fn a_narrower_width_than_the_contributions_still_needs_the_full_margin() {
-        let flat = |threads: usize, step: usize| match (threads, step) {
+    fn a_narrower_width_than_the_contributions_needs_a_side_by_side_win() {
+        let search = |threads: usize, step: usize| match (threads, step) {
             (8, 0..=5) => 90_000_000,
             (8, _) => 60_000_000,
             (6, _) => 58_000_000,
             (4, _) => 55_000_000,
             _ => 50_000_000,
         };
-        assert_eq!(run_until_settled(&owner_calibration(), flat), 4);
+        let flat = |threads: usize| if threads == 8 { 60_000_000 } else { 55_000_000 };
+        let c = owner_calibration();
+        assert_eq!(run_search_then_paired(&c, search, flat), 4);
+        let st = c.state.lock().unwrap();
+        let r = st
+            .confirming
+            .as_ref()
+            .expect("the search nominated 2, the re-check ran");
+        assert_eq!((r.base, r.pick), (2, 3), "2 timed against 4");
+    }
+
+    /// Drive a calibration as [`run_until_settled`] does, timing a step by
+    /// `search` until the paired re-check begins and by `paired` once it has:
+    /// a machine whose search reads differently from its steady steps (#599).
+    fn run_search_then_paired(
+        c: &Calibration,
+        search: impl Fn(usize, usize) -> u64,
+        paired: impl Fn(usize) -> u64,
+    ) -> usize {
+        for step in 0..200 {
+            let confirming = c.state.lock().unwrap().confirming.is_some();
+            let idx = c.next_index();
+            let threads = c.candidates[idx];
+            let ns = if confirming {
+                paired(threads)
+            } else {
+                search(threads, step)
+            };
+            c.record(idx, ns);
+            let chosen = c.chosen.load(Ordering::Relaxed);
+            if chosen != 0 {
+                return chosen;
+            }
+        }
+        panic!("never settled");
+    }
+
+    /// **The search nominates, the side-by-side re-check decides** (#599). The
+    /// 8-core laptop: 4 threads decode ~7% faster than 8 and the search reads
+    /// it so — under the search's 15% it never reached the re-check and 8 was
+    /// kept (the strict arm, `SWARMLLM_DECODE_SCREEN=strict`); screened at 5%,
+    /// the re-check times 4 against 8 and takes it.
+    #[test]
+    fn a_modest_win_is_nominated_by_the_search_and_taken_side_by_side() {
+        let laptop = |threads: usize| match threads {
+            8 => 100_000_000,
+            6 => 96_000_000,
+            4 => 93_000_000,
+            _ => 118_000_000,
+        };
+        let loose = Calibration::new(vec![8, 6, 4, 2], true);
+        assert_eq!(run_search_then_paired(&loose, |t, _| laptop(t), laptop), 4);
+        let mut strict = Calibration::new(vec![8, 6, 4, 2], true);
+        strict.loose = false;
+        assert_eq!(run_search_then_paired(&strict, |t, _| laptop(t), laptop), 8);
+        assert!(
+            strict.state.lock().unwrap().confirming.is_none(),
+            "the strict search never asked the re-check"
+        );
+    }
+
+    /// A flat machine whose search reads a narrower width ahead by noise keeps
+    /// the widest: the re-check, timing both side by side, reads them equal.
+    #[test]
+    fn a_search_reading_noise_is_not_taken_once_timed_side_by_side() {
+        let noisy = |threads: usize, _step: usize| match threads {
+            8 => 60_000_000,
+            6 => 58_000_000,
+            4 => 57_000_000,
+            _ => 55_000_000,
+        };
+        let c = Calibration::new(vec![8, 6, 4, 2], true);
+        assert_eq!(run_search_then_paired(&c, noisy, |_| 60_000_000), 8);
+        assert!(
+            c.state.lock().unwrap().confirming.is_some(),
+            "the screen nominated and the re-check ran"
+        );
     }
 
     /// Drive a calibration as [`run_until_settled`] does, timing a step by

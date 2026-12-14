@@ -3867,47 +3867,6 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
-#### #599 — A processor offered every core decodes on all of them where half are 4.5-8% faster
-`P3` · inference / processor · **OPEN** — 2026-12-13 (seen in #559's prefetch A/B)
-
-`cpu_pools`' calibration moves decode off the widest offered width only for a median 15% faster
-(`CALIBRATION_MARGIN_PCT`, sized for the flat i5 of 2026-08-22, where 3% let noise pick a width), and its paired
-re-check asks the same 15% of a narrower pick (`record_confirming`). On the Ryzen 7 5800H (8 cores, `test-split
---gpu-layers 0`, 200 decoded tokens, `~/swarmllm-gate/night1213/pfnode/out{,3}/`) all 48 runs at
-`RAYON_NUM_THREADS=8` kept 8, and the same models decode faster at 4 (min of four, the shipped build): Qwen2.5-1.5B
-Q5_K_M 26.6 against 29.0 ms a token, Qwen2.5-Coder-7B Q4_K_M 98.5 against 103.3, Llama-3.2-3B Q4_K_M 46.2 against
-48.6. Their calibration medians said so too (e.g. the 3B 8:49-50 against 4:45-47), short of 15%; the one re-check
-that ran (4:26 against 8:30, 13%) kept 8. Who pays: a node at Maximum, and the owner's decode of experts in RAM
-(#399), whose default is the widest. The re-check is far quieter than the search (its medians agreed within 0-4% in
-#399's six), so the lever is probably a smaller narrowing margin for the re-check, entered from a smaller search
-margin — the i5's flips came from the SEARCH's single samples.
-
-**Replay (2026-12-14, the 51 runs at 8 offered in `pfnode/out*/`, calibration line medians):** all 51 kept 8 and none
-reached the re-check (`rechecked=` empty in every one). The best narrower width's search median read 0-16% faster than
-8 (Q5_K_M 1.5B 3.6-16.1%, median 10.3; 7B 0-14.9%, median 8.4; 3B 2.0-15.1%, median 8.1) where the true gain is
-4.6-8.3%: the search reads up to 5 points under the truth and 10 over it, so a 15% bar sits at the noise ceiling and passes only the
-luckiest reading, and the paired re-check — the quiet instrument (equal widths 0-4% apart, #399's six) — is never
-asked. The search's best was 6 in 16 of the 51 runs and 4 in 33; 4 is the one measured end to end.
-
-**Prior art:** no engine found tunes decode threads at run time — llama.cpp, ONNX Runtime and Firefox fix physical
-(or performance) cores; Arm's decode roofline shows the same "extra threads wait on the same memory" fall past 2-4
-threads. Choosing among a few configurations from noisy timings is racing (irace/F-race, Hoeffding races) and
-benchmark comparison (Criterion, zenbench): a cheap screen only NOMINATES, and a paired, interleaved comparison decides
-with a small floor sized to its own spread (±1% after a bootstrap test in the benchmark tools; 95% after ≥ 5 blocks in
-irace). None uses a fixed 15% on unpaired medians.
-
-**Design (to build after v0.3.344):** with the re-check on (the default), the search screens at 5% on medians — any
-narrower width that much ahead is nominated, no worst-sample condition — and the re-check takes a narrower pick at
-5% side by side, `WIDEN_MARGIN_PCT`'s figure (2× the 0-4% paired spread, a floor of ≥ 5% per the racing
-literature), so a wrong pick costs at most ~1%. With the re-check off the search keeps today's 15% rule and its
-worst-sample condition (the off arm's test, "9% is inside the spread", unchanged). A/B switch
-`SWARMLLM_DECODE_SCREEN=strict` (today's margins with the re-check). The owner's test "a narrower width than the
-contribution's still needs the full margin" assumed a 9% search reading is noise; under this design a 9% win measured
-side by side is taken, so it becomes: a flat machine whose SEARCH reads 2 threads 9% ahead but whose side-by-side reads
-them equal keeps 4. Cost: 10 of the user's tokens more often (on a flat machine, at most a few % slower for those 10).
-Measure: this laptop at 8 offered (`RAYON_NUM_THREADS=8`, `test-split --gpu-layers 0`, the three models of the replay,
-ABBA, live node stopped), the chosen width and end-to-end ms a token per arm; the 4-offered default must not move.
-
 #### #548 — A processor's tensor-parallel step dispatches its parallel work from outside the thread pool
 `P3` · perf-local · **OPEN (measured, not built)** — 2026-12-04 · found measuring #547 · evidence: `docs/DIAGNOSTICS.md`
 (`attn_bench`'s row), `docs/invariants/inference.md` § "The processor keeps its KV cache as f16"
@@ -7557,7 +7516,7 @@ ik_llama.cpp's `-thp`; patch kept as `night1213/pfnode/thp.patch`) read 0.6-2.6%
 level on Llama-3.2-3B, but the coverage did not rise (largest AnonHugePages 2.7-4.5 GB in both arms,
 `pfnode/thpab.sh`): the mechanism is not shown, so it stays out. The
 invariants section has the sweep and every A/B. Left: ARM unmeasured; at 8 of 8 threads repacked Q5_K is still
-1.07× plain in the microbench, and a node offered every core keeps them all (#599). **Residual 4
+1.07× plain in the microbench (a node offered every core narrows where 4 decode faster since #599). **Residual 4
 (sweep 2026-12-09):** the six kinds are listed by hand in ~8 places — `for_products` / `joined` arms, `Kind::of` /
 `to_ref`, five switch + counter statics, the loader's `RepackKinds`, two print sites, five copies of the cfg dispatch
 ladder — so a seventh kind missing one `for_products` arm silently keeps the file's layout. **DONE 2026-12-09 night:**
@@ -11293,6 +11252,18 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-14** (#599)
+- #599 — `P3` — **A processor offered every core decoded on all of them where half are 4.5-8% faster — CLOSED: fixed.**
+  The calibration's search asked a narrower width for a median 15% faster before the side-by-side re-check ever ran; on
+  an 8-core laptop the search scatters 0-16% for a true 4.6-8.3%, so 51 of 51 runs kept 8. Now, where the re-check runs,
+  the search nominates at 5% and the re-check takes a narrower width at 5% side by side (`cpu_pools::SCREEN_MARGIN_PCT`,
+  `NARROW_MARGIN_PCT`; A/B `SWARMLLM_DECODE_SCREEN=strict`). Measured at 8 offered: Qwen2.5-1.5B 1.09-1.14× (4 threads
+  every run), Llama-3.2-3B 1.07× where nominated, Qwen2.5-Coder-7B unchanged (nothing nominated: 8 as fast as 4 that
+  sitting); no moved run slower. Prior art: racing (irace) and Criterion/zenbench — a screen nominates, a paired
+  comparison decides. Evidence: `docs/invariants/memory.md` § "The search only nominates a narrower width".
+  Residual: the search nominates its best width, so where 6 reads best but 4 is faster the re-check compares 6 with 8
+  only (16 of the 51 replayed runs read 6 best); not seen to cost here — every nominated run took 4.
 
 **Closed 2026-12-13** (#588, #590, #591, #592, #593, #594, #595, #596, #597, #598)
 - #598 — `P2` — **A computer that refused a conversation as too long was given the next one too, and `/v1/models` kept
