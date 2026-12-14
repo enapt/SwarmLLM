@@ -416,8 +416,10 @@ pub(crate) fn chunk_keys(key_origin: usize, s_len: usize, ac: usize) -> Range<us
 /// whichever forward it is in. Q stays f32; llama.cpp rounds it to f16 for the
 /// dot (`ggml-cpu/ops.cpp`, `q_to_vec_dot`).
 ///
-/// The scratch path stays for builds without the vector kernels and as the
-/// A/B (`SWARMLLM_HALF_ATTN=widen`, [`half_widened_first`]).
+/// That holds for a decode step's few rows. On 64-bit ARM a prompt task's
+/// many rows widen the chunk into scratch first ([`half_widened_first`]):
+/// their score tiles would widen each half again for every four rows. The
+/// scratch path is also the whole answer in builds without the vector kernels.
 ///
 /// Prior art: IPEX's paged attention (`PagedAttentionKrnl.cpp`, `_reduce_head`)
 /// converts with `_mm512_cvtph_ps` straight into the FMA, and llama.cpp's
@@ -440,7 +442,7 @@ pub(crate) fn chunk_partials_half<'m>(
 ) {
     let s_len = k.len() / d;
     assert!(v.len() >= s_len * d);
-    if HALF_KERNELS && !half_widened_first() {
+    if HALF_KERNELS && !half_widened_first(seen.len()) {
         let keys = KeysFrom {
             k,
             v,
@@ -472,11 +474,26 @@ const HALF_KERNELS: bool = cfg!(any(
     target_arch = "aarch64"
 ));
 
-/// `SWARMLLM_HALF_ATTN=widen`: widen each chunk of a half cache into scratch
-/// before the f32 kernels read it, as before #547 — the A/B.
-fn half_widened_first() -> bool {
-    static WIDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WIDEN.get_or_init(|| std::env::var("SWARMLLM_HALF_ATTN").as_deref() == Ok("widen"))
+/// Whether a call of `rows` query rows widens a chunk of the half cache into
+/// scratch before the f32 kernels read it, as before #547. On 64-bit ARM a
+/// call of [`WIDEN_FIRST_ROWS`] rows or more does: its score tiles cover four
+/// rows, so a prompt task's 128 would widen each half again 32 times, and on
+/// CI's Apple M1 the prompt kernel over a half cache took 0.98-0.99 of the f32
+/// kernel's time widened first against 1.09-1.12 read in registers (each arm
+/// against the f32 run beside it, `attn_bench`, 2026-12-14). An x86 build
+/// reads in registers: there Llama 3.2 3B read an 8K prompt at 83.8-84.0
+/// tok/s against 82.9-83.6 widened first (`prefill_bench`, ABBA). A decode
+/// step's few rows read in registers everywhere (#547). The same bits either
+/// way (`a_half_chunk_read_in_registers_is_the_widened_chunk_exactly`).
+/// `SWARMLLM_HALF_ATTN=widen` widens every call, `=registers` none — the A/B.
+fn half_widened_first(rows: usize) -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("SWARMLLM_HALF_ATTN").as_deref() {
+        Ok("widen") => Some(true),
+        Ok("registers") => Some(false),
+        _ => None,
+    });
+    forced.unwrap_or(cfg!(target_arch = "aarch64") && rows >= WIDEN_FIRST_ROWS)
 }
 
 /// [`chunk_partials_half`] the way it ran before #547: the chunk's keys and
@@ -578,9 +595,10 @@ pub(crate) fn chunk_partials_of<'m>(
     }
 }
 
-/// Rows from which a chunk of the 8-bit cache is widened into scratch once
-/// rather than read in registers ([`q8_widened_first`]).
-const Q8_WIDEN_ROWS: usize = 16;
+/// Rows from which a chunk of the half or 8-bit cache is widened into scratch
+/// once rather than read in registers ([`half_widened_first`],
+/// [`q8_widened_first`]).
+const WIDEN_FIRST_ROWS: usize = 16;
 
 /// Whether a call of `rows` query rows reads a chunk of the 8-bit cache
 /// (#606) widened into scratch first. A tile of the kernels covers a few rows,
@@ -600,7 +618,7 @@ fn q8_widened_first(rows: usize) -> bool {
         Ok("widen") => Some(true),
         _ => None,
     });
-    forced.unwrap_or(rows >= Q8_WIDEN_ROWS)
+    forced.unwrap_or(rows >= WIDEN_FIRST_ROWS)
 }
 
 /// [`chunk_partials_of`] over a chunk of the 8-bit cache widened first: its
@@ -1902,7 +1920,7 @@ mod tests {
     fn an_8bit_chunk_is_the_chunk_over_its_values_exactly() {
         // A decode step's few rows read the rows in registers; a prompt task's
         // many widen the chunk first (`q8_widened_first`): the same bits.
-        for nr in [6usize, Q8_WIDEN_ROWS + 4] {
+        for nr in [6usize, WIDEN_FIRST_ROWS + 4] {
             an_8bit_chunk_of_rows_is_the_chunk_over_its_values(nr);
         }
     }

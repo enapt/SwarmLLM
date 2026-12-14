@@ -123,6 +123,29 @@ fn grouped_long_context(kv_lens: &str) {
                 .expect("in scope"),
             )
         });
+        // The same chunk over the half cache a node keeps (#174): its chunks
+        // read in registers or widened into scratch first, as
+        // `SWARMLLM_HALF_ATTN` says (`registers` / `widen`; unset, a prompt
+        // task's many rows widen) — the A/B runs this binary once per arm.
+        let (k16, v16) = (
+            k.to_dtype(DType::F16).unwrap(),
+            v.to_dtype(DType::F16).unwrap(),
+        );
+        bench("WHOLE: key-tiled kernel, half cache", 2.0 * macs, || {
+            Ok(
+                swarmllm::inference::prefill_attn::gqa_prefill_attention_cpu(
+                    &q_heads,
+                    &k16,
+                    &v16,
+                    Some(&mask),
+                    scale as f32,
+                    None,
+                    0,
+                    None,
+                )?
+                .expect("in scope"),
+            )
+        });
         // One decode step against the same cache: the single-position kernel
         // (`decode_attn`), which shares the prompt kernel's per-row arithmetic
         // (`attn_rows`, #179). Run it at the decode width a node uses

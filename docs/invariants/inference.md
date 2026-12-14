@@ -6920,7 +6920,12 @@ the one the f32 kernels make from the widened copy, in the same order
 `a_half_chunk_read_in_registers_is_the_widened_chunk_exactly`, both red under a mutated load). A build
 without the vector kernels (the pre-2013 baseline) and the A/B `SWARMLLM_HALF_ATTN=widen` widen the CHUNK's rows
 `c0..c1` of K and V into a per-thread f32 scratch first, as before #547 (`chunk_partials_widened`, `half`'s
-`convert_to_f32_slice`); `SWARMLLM_ATTN_PREFETCH=0` drops the prefetch. **Measured end to end** (`prefill_bench`, one
+`convert_to_f32_slice`); `SWARMLLM_ATTN_PREFETCH=0` drops the prefetch. **On 64-bit ARM a call of 16+ rows — a
+prompt task — widens its chunk first (`attn_rows::half_widened_first`, 2026-12-15)**: its 4-row score tiles would widen
+each half again 32 times a task, and on CI's Apple M1 the prompt kernel over a half cache took 0.98-0.99 of the f32
+kernel's time widened first against 1.09-1.12 in registers (each arm against the f32 run beside it; `attn_bench`'s
+half-cache arm, the runner's own noise ±25%). An x86 build keeps registers: Llama 3.2 3B read an 8K prompt at 83.8-84.0
+tok/s in registers against 82.9-83.6 widened (ABBA, 6 threads). `SWARMLLM_HALF_ATTN=registers` forces registers. **Measured end to end** (`prefill_bench`, one
 binary, an 8,000-token prompt then 32 tokens, 10 threads, Ryzen 7 5800H, live node stopped, arms alternated twice):
 decode at ~8,016 positions Llama-3.2-3B 76.0-76.3 ms a token against the scratch's 78.0-81.4, Qwen2.5-Coder-7B
 125.2-128.3 against 132.0 (both arms) — 3-5% a token; prompt reading level (71.5-72.7 and 35.0-35.4 tok/s in every

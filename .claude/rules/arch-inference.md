@@ -113,7 +113,7 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## How a layer keeps its KV cache — `layers::kv_storage` is the one answer
 
-**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); all writes go via `layers::appending_to`. Processor kernels read halves and 8-bit rows in registers (`attn_rows::chunk_partials_of`). 8-bit rows (#606, on in AVX2 builds: `…_KV_Q8_PROCESSOR=0|1`): what needs VALUES calls `kv_write::values_of`. A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
+**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); all writes go via `layers::appending_to`. Processor kernels read halves and 8-bit rows in registers (`attn_rows::chunk_partials_of`). 8-bit rows (#606, on in AVX2 builds: `…_KV_Q8_PROCESSOR=0|1`): what needs VALUES calls `kv_write::values_of`. A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen|registers`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
 
 → `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16", § "The processor's KV cache as 8-bit rows"
 
