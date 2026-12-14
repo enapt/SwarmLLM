@@ -59,11 +59,12 @@ From ClawHub (OpenClaw's default source), or the same package from npm:
 
 ```bash
 openclaw plugins install clawhub:openclaw-plugin-swarmllm
-openclaw plugins install npm:openclaw-plugin-swarmllm      # the same package, from npm
+openclaw plugins install npm:openclaw-plugin-swarmllm --force   # the same package, from npm
 ```
 
 OpenClaw asks you to accept the provider capability the plugin declares
-(`--accept-capabilities` accepts it up front, for scripts).
+(`--accept-capabilities` accepts it up front, for scripts). An npm source is
+outside ClawHub's review, so OpenClaw installs it only with `--force`.
 
 From a checkout of the SwarmLLM repository instead (a local archive is outside
 ClawHub's review, so OpenClaw asks for `--force`):

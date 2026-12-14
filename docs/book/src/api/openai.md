@@ -337,7 +337,17 @@ curl -N http://localhost:8800/v1/chat/completions \
 server as a model provider. The simplest route is the SwarmLLM plugin in
 [`integrations/openclaw`](https://github.com/enapt/SwarmLLM/tree/main/integrations/openclaw):
 it adds SwarmLLM to OpenClaw's setup wizard and discovers every model the node
-serves with its real context window. Without it, export your key as
+serves with its real context window:
+
+```bash
+openclaw plugins install clawhub:openclaw-plugin-swarmllm
+openclaw models list --refresh --provider swarmllm
+```
+
+The same package is on npm as `npm:openclaw-plugin-swarmllm`; OpenClaw installs
+an npm source, which is outside ClawHub's review, only with `--force`.
+
+Without the plugin, export your key as
 `SWARMLLM_API_KEY` (the daemon reads the same variable) and add a `swarmllm`
 provider to `~/.openclaw/openclaw.json`:
 

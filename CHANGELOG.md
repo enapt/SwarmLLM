@@ -25,6 +25,13 @@ unchanged (8 threads were as fast as 4). Replies are unchanged. (`7c15f7336`, #5
 feed-forward, 356 MB for a 27B's. It is made 64 MB at a time now: the card's peak 320 MB lower on an 8B, prompt speed
 unchanged (0.997x). (`13f14b9e6`, #434)
 
+**SwarmLLM is a model provider for OpenClaw.** `openclaw plugins install clawhub:openclaw-plugin-swarmllm` adds
+it (the same package is on npm as `npm:openclaw-plugin-swarmllm`, which OpenClaw installs with `--force`); `openclaw
+models list --refresh --provider swarmllm` lists what your node serves, each model with its real context window.
+Checked end to end with OpenClaw 2026.12.10, including `openclaw agent exec` (which finds the node's models from a
+fresh state directory) and a tool call. The node needs a larger context than its 8192 default for an agent's first
+turn: `integrations/openclaw/README.md`. (`42744bcfd`)
+
 ## [0.3.344-alpha] — 2026-12-14
 
 **A request the node refuses before the reply starts now gets a real HTTP error, even when it asked for a stream.**
