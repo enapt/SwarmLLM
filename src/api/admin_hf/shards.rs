@@ -388,7 +388,9 @@ pub async fn hf_download_shards(
     );
     // Cut as every manifest of this upload is (`model::canonical`, #151).
     let shard_size = crate::model::canonical::canonical_shard_size_bytes();
-    let info = crate::model::huggingface::probe_gguf_file(&repo_id, &filename, shard_size)
+    // The probe the parts fetched next are cut by (`probe_for_parts`): kept, so
+    // auto-manage's later parts of this upload skip its 16 MB re-read.
+    let probe = crate::model::huggingface::probe_for_parts(&repo_id, &filename, shard_size)
         .await
         .map_err(|e| {
             // Consult the same predicate the status does, BEFORE choosing a
@@ -407,6 +409,8 @@ pub async fn hf_download_shards(
             // learned to tell the two apart.
             super::probe_failure_error(&e)
         })?;
+    let header_digest = probe.header_digest;
+    let info = probe.info.clone();
 
     // Never mix two uploads in one model directory. A node holding parts of
     // another upload switches them by itself (`auto_manage::canonical`).
@@ -610,11 +614,12 @@ pub async fn hf_download_shards(
         }
 
         // Download GGUF header (~6MB) — needed for manifest generation
-        if let Err(e) = crate::model::huggingface::download_gguf_header(
+        if let Err(e) = crate::model::huggingface::ensure_gguf_header(
             &repo_id,
             &filename,
             &dest_dir,
             info.header_size,
+            header_digest,
         )
         .await
         {

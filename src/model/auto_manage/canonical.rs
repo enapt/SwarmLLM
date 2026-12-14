@@ -589,7 +589,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn hash_matches(path: &Path, expected: &[u8; 32]) -> bool {
-    std::fs::read(path).is_ok_and(|b| blake3::hash(&b) == blake3::Hash::from_bytes(*expected))
+    crate::model::huggingface::file_hashes_to(path, expected)
 }
 
 fn set_holding(state: &SharedState, model: &ModelId, holding: Holding) {

@@ -12,9 +12,9 @@ pub mod watcher;
 
 pub use download::{download_model, download_url};
 pub use probe::{
-    download_gguf_header, download_sidecar_tensors, hf_failure_log_level, probe_failure,
-    probe_failure_is_user_fixable, probe_gguf_file, probe_public_upload, read_public_range,
-    ProbeFailure,
+    download_gguf_header, download_sidecar_tensors, ensure_gguf_header, file_hashes_to,
+    hf_failure_log_level, probe_failure, probe_failure_is_user_fixable, probe_for_parts,
+    probe_gguf_file, probe_public_upload, read_public_range, PartsProbe, ProbeFailure,
 };
 pub use search::{
     cannot_host, extract_quant_tag, file_for_quant, is_the_model_file, quant_is_unreadable,

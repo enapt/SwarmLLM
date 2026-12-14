@@ -531,14 +531,16 @@ impl AutoShardManager {
                     // Probe to get shard layouts, then download the specific shard.
                     // Cut at the canonical size, as every manifest of this upload
                     // is — any other size would cut other parts.
-                    let probe_result = crate::model::huggingface::probe_gguf_file(
+                    // Kept per upload while its HEAD names the same bytes, so a
+                    // model's later parts skip the 16 MB re-read (`probe_for_parts`).
+                    let probe_result = crate::model::huggingface::probe_for_parts(
                         &repo_id,
                         &filename,
                         crate::model::canonical::canonical_shard_size_bytes(),
                     )
                     .await;
-                    let info = match probe_result {
-                        Ok(info) => info,
+                    let probe = match probe_result {
+                        Ok(probe) => probe,
                         Err(e) => {
                             // Transient (network / rate-limit) — back off so we
                             // don't re-probe the same shard every eval cycle.
@@ -573,6 +575,7 @@ impl AutoShardManager {
                             return;
                         }
                     };
+                    let info = &probe.info;
                     // Check this build would run it before downloading.
                     if let Some(refusal) = info.tensor_meta.refusal() {
                         report_refused_model(&shared, &model_id, &refusal);
@@ -656,12 +659,14 @@ impl AutoShardManager {
                         }
                     };
 
-                    // Download header + tied output weight (if weight-tied) + shard
-                    if let Err(e) = crate::model::huggingface::download_gguf_header(
+                    // Header (once per model: skipped when the one here is this
+                    // upload's) + tied output weight (if weight-tied) + shard
+                    if let Err(e) = crate::model::huggingface::ensure_gguf_header(
                         &repo_id,
                         &filename,
                         &dest,
                         info.header_size,
+                        probe.header_digest,
                     )
                     .await
                     {

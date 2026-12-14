@@ -5177,6 +5177,35 @@ Tests `a_peers_header_is_kept_only_when_it_matches_the_digest`,
 `a_header_is_served_only_where_it_matches_the_digest`,
 `a_header_digest_goes_unknown_to_known_and_this_nodes_own_outranks_a_peers`.
 
+### A part fetched from HuggingFace is cut by the probe its upload already had (2026-12-14, FUTURE_WORK #601)
+
+**What it replaced.** Every part a computer fetched from HuggingFace by itself (auto-manage's per-part path) probed the
+upload afresh — a HEAD, then a 16 MB range read of the header (`GGUF_HEADER_PROBE_SIZE`) parsed into the layouts — and
+then fetched the header again (`download_gguf_header`, 7,837,984 bytes for Llama-3.2-3B) before the part itself: three
+requests and ~24 MB to HuggingFace ahead of every part, the same bytes each time. The #600 rig's logs read 5 probes and
+4 header fetches for a 4-part model; each auto-manage part took 5.6-8.4 s from its start to its last byte.
+
+**Now** `model::huggingface::probe_for_parts` keeps each upload's probe (by repo, file and part size; the 16 latest) with
+the ETag its HEAD answered — HuggingFace's CDN names the file's content there (`4cb1444f…` on every HEAD of the 3B's
+upload, checked twice 12-14) — and uses it again only while a fresh HEAD answers the same ETag and size; no ETag, or
+another, probes afresh. The HEAD stays per part, so a re-uploaded file is still seen at its next part, as before.
+`ensure_gguf_header` fetches the header only when the one beside the parts does not hash (BLAKE3) to the bytes the
+probe read. Both per-part paths call them (auto-manage's `download.rs`, the owner's `admin_hf/shards.rs`), and the
+owner's call seeds the store auto-manage reads. Prior art: llama.cpp's `common_download_file_single_online` keeps its
+HEAD and re-downloads only when the ETag differs from the one stored beside the cached file; huggingface_hub HEADs a
+cached file on `main` too. A/B `SWARMLLM_PARTS_PROBE_KEPT=0` (probe and header every part, as before).
+
+**Measured** (2026-12-14, `~/swarmllm-gate/n1214/complete/ab601.sh`: the #600 rig — one dev binary, the owner's 4-part
+Llama-3.2-3B, no peer, HuggingFace through the allow-list proxy — kept, then `SWARMLLM_PARTS_PROBE_KEPT=0`): kept, **2
+probes and 1 header fetch** (the owner's call and the canonical check probe; every auto-manage part read "The upload is
+the one already probed" and "The header here is this upload's"); probed afresh, 5 and 4 — 71 MB and 6 requests fewer for
+a 2 GB model. The three auto-manage parts took 17.8 s against 20.8 s, about 1 s a part, within one pair's noise (the
+arms fetched different parts). Both answered "Paris.".
+
+**What a change must keep.** A kept probe answers only the upload its HEAD names (ETag AND size); a header is skipped
+only on a hash match. Tests `parts_probe_tests::{a_kept_probe_answers_only_the_upload_it_read,
+the_oldest_kept_probe_goes_first, a_header_already_here_is_not_fetched_again}`.
+
 ## A key derived while ANSWERING an exchange waits until the peer proves it has it
 
 A rekey is two messages and the second can be lost, so a responder that installs

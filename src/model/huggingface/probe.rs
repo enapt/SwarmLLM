@@ -113,6 +113,157 @@ pub async fn probe_gguf_file(
         .map(|(info, _)| info)
 }
 
+/// A probe of an upload whose parts this node fetches, with the digest of the
+/// header it read — what each part's fetch needs before the part itself.
+#[derive(Debug)]
+pub struct PartsProbe {
+    pub info: GgufFileInfo,
+    /// BLAKE3 of the header's bytes, when the probe's read covered them.
+    pub header_digest: Option<[u8; 32]>,
+}
+
+/// A probe kept for the parts still to come, and the upload it read.
+struct KeptProbe {
+    etag: String,
+    total_size: u64,
+    probe: std::sync::Arc<PartsProbe>,
+    kept_at: std::time::Instant,
+}
+
+/// Uploads whose probes are kept: the few models being fetched at once.
+const PARTS_PROBES_KEPT: usize = 16;
+
+static PARTS_PROBES: std::sync::LazyLock<dashmap::DashMap<ProbeKey, KeptProbe>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// `SWARMLLM_PARTS_PROBE_KEPT=0` probes afresh and fetches the header for every
+/// part, as before (the A/B arm). Read each time: a test flips it.
+fn parts_probes_kept() -> bool {
+    std::env::var("SWARMLLM_PARTS_PROBE_KEPT").map_or(true, |v| v != "0")
+}
+
+/// The probe a part's fetch from HuggingFace is cut by. Every part used to
+/// probe afresh — a HEAD and a 16 MB read of the header — and then fetch the
+/// header again (7.8 MB for a 3B Llama): 1.4 s of a 6.6 s part on a fast
+/// connection, and two more requests to HuggingFace for every part. Now the
+/// HEAD stays, and while it names the upload a kept probe read (same ETag and
+/// size), that probe is used again; any other answer, or none, probes afresh.
+///
+/// Prior art: llama.cpp's `common_download_file_single_online` keeps the HEAD,
+/// compares its ETag with the one stored beside the cached file and fetches
+/// again only on a mismatch; huggingface_hub's `hf_hub_download` also HEADs a
+/// cached file on `main` (its `local_dir` copy is matched by ETag).
+pub async fn probe_for_parts(
+    repo_id: &str,
+    filename: &str,
+    shard_size: u64,
+) -> Result<std::sync::Arc<PartsProbe>, String> {
+    let url = download_url(repo_id, filename)?;
+    let credentials = Credentials::IfConfigured;
+    let head = head_of_upload(&url, repo_id, filename, credentials).await?;
+    let key = (repo_id.to_string(), filename.to_string(), shard_size);
+    let keep = parts_probes_kept();
+    if keep {
+        if let Some(etag) = head.etag.as_deref() {
+            if let Some(probe) = kept_probe_in(&PARTS_PROBES, &key, etag, head.total_size) {
+                tracing::debug!(
+                    repo = %repo_id,
+                    file = %filename,
+                    "The upload is the one already probed — its probe is used again"
+                );
+                return Ok(probe);
+            }
+        }
+    }
+    let (info, bytes) = probe_after_head(
+        &url,
+        repo_id,
+        filename,
+        shard_size,
+        credentials,
+        head.total_size,
+    )
+    .await?;
+    let header_digest = header_within(&info, &bytes).map(|h| *blake3::hash(h).as_bytes());
+    let probe = std::sync::Arc::new(PartsProbe {
+        info,
+        header_digest,
+    });
+    if let (true, Some(etag)) = (keep, head.etag) {
+        keep_probe_in(
+            &PARTS_PROBES,
+            key,
+            KeptProbe {
+                etag,
+                total_size: head.total_size,
+                probe: probe.clone(),
+                kept_at: std::time::Instant::now(),
+            },
+        );
+    }
+    Ok(probe)
+}
+
+type ProbeKey = (String, String, u64);
+
+/// The probe kept for `key`, only when it read the upload this HEAD names.
+fn kept_probe_in(
+    probes: &dashmap::DashMap<ProbeKey, KeptProbe>,
+    key: &ProbeKey,
+    etag: &str,
+    total_size: u64,
+) -> Option<std::sync::Arc<PartsProbe>> {
+    probes
+        .get(key)
+        .filter(|k| k.etag == etag && k.total_size == total_size)
+        .map(|k| k.probe.clone())
+}
+
+/// Keep a probe, letting the oldest go past `PARTS_PROBES_KEPT` uploads.
+fn keep_probe_in(probes: &dashmap::DashMap<ProbeKey, KeptProbe>, key: ProbeKey, kept: KeptProbe) {
+    if probes.len() >= PARTS_PROBES_KEPT && !probes.contains_key(&key) {
+        let oldest = probes
+            .iter()
+            .min_by_key(|e| e.kept_at)
+            .map(|e| e.key().clone());
+        if let Some(oldest) = oldest {
+            probes.remove(&oldest);
+        }
+    }
+    probes.insert(key, kept);
+}
+
+/// Whether the file at `path` hashes (BLAKE3) to `expected`. Reads the whole
+/// file: call it off the async runtime.
+pub fn file_hashes_to(path: &std::path::Path, expected: &[u8; 32]) -> bool {
+    std::fs::read(path).is_ok_and(|b| blake3::hash(&b) == blake3::Hash::from_bytes(*expected))
+}
+
+/// Put the upload's header beside its parts unless the one there is already
+/// it (`header_digest`, from the probe) — fetched once per model, not once per
+/// part. With no digest it is fetched, as before.
+pub async fn ensure_gguf_header(
+    repo_id: &str,
+    filename: &str,
+    dest_dir: &std::path::Path,
+    header_size: u64,
+    header_digest: Option<[u8; 32]>,
+) -> Result<(), String> {
+    if let (true, Some(digest)) = (parts_probes_kept(), header_digest) {
+        let path = dest_dir.join(crate::model::shard::HEADER_FILENAME);
+        let here = tokio::task::spawn_blocking(move || file_hashes_to(&path, &digest))
+            .await
+            .unwrap_or(false);
+        if here {
+            tracing::debug!(repo = %repo_id, file = %filename, "The header here is this upload's — not fetched again");
+            return Ok(());
+        }
+    }
+    download_gguf_header(repo_id, filename, dest_dir, header_size)
+        .await
+        .map(|_| ())
+}
+
 /// Whether a request may carry this node's HuggingFace token.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Credentials {
@@ -144,9 +295,14 @@ pub async fn probe_public_upload(
     shard_size: u64,
 ) -> Result<(GgufFileInfo, Option<Vec<u8>>), String> {
     let (info, bytes) = probe(repo_id, filename, shard_size, Credentials::Anonymous).await?;
-    let header = (info.header_size > 0 && (info.header_size as usize) <= bytes.len())
-        .then(|| bytes[..info.header_size as usize].to_vec());
+    let header = header_within(&info, &bytes).map(<[u8]>::to_vec);
     Ok((info, header))
+}
+
+/// The header's bytes, when the probe's read covered all of them.
+fn header_within<'a>(info: &GgufFileInfo, probe_bytes: &'a [u8]) -> Option<&'a [u8]> {
+    (info.header_size > 0 && (info.header_size as usize) <= probe_bytes.len())
+        .then(|| &probe_bytes[..info.header_size as usize])
 }
 
 /// Read `len` bytes of an upload from `offset`, anonymously. Enough to tell
@@ -229,13 +385,38 @@ async fn probe(
     shard_size: u64,
     credentials: Credentials,
 ) -> Result<(GgufFileInfo, bytes::Bytes), String> {
-    let client = &*HF_META_CLIENT;
-
     let url = download_url(repo_id, filename)?;
+    let head = head_of_upload(&url, repo_id, filename, credentials).await?;
+    probe_after_head(
+        &url,
+        repo_id,
+        filename,
+        shard_size,
+        credentials,
+        head.total_size,
+    )
+    .await
+}
 
+/// What a HEAD of an upload says: its size, and the ETag of the bytes served
+/// at the end of the redirect — HuggingFace's CDN names the file's CONTENT
+/// there (the same value on every HEAD of one upload, another for any other),
+/// so a matching ETag is the upload a probe already read.
+struct UploadHead {
+    total_size: u64,
+    etag: Option<String>,
+}
+
+async fn head_of_upload(
+    url: &str,
+    repo_id: &str,
+    filename: &str,
+    credentials: Credentials,
+) -> Result<UploadHead, String> {
+    let client = &*HF_META_CLIENT;
     // HEAD request to get total file size — retry on transient errors.
-    let total_size = retry_hf("HEAD", || async {
-        let head_resp = with_credentials(client.head(&url), credentials)
+    retry_hf("HEAD", || async {
+        let head_resp = with_credentials(client.head(url), credentials)
             .send()
             .await
             .map_err(|e| (format!("HEAD request failed: {e}"), true))?;
@@ -272,10 +453,26 @@ async fn probe(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(|| ("Server did not return Content-Length".to_string(), false))?;
-        Ok(total_size)
+        let etag = head_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok(UploadHead { total_size, etag })
     })
-    .await?;
+    .await
+}
 
+/// The probe's read and parse of the header, once the HEAD gave the size.
+async fn probe_after_head(
+    url: &str,
+    repo_id: &str,
+    filename: &str,
+    shard_size: u64,
+    credentials: Credentials,
+    total_size: u64,
+) -> Result<(GgufFileInfo, bytes::Bytes), String> {
+    let client = &*HF_META_CLIENT;
     if total_size == 0 {
         return Err("Server returned Content-Length: 0 (empty file)".to_string());
     }
@@ -283,7 +480,7 @@ async fn probe(
     let range_end = (probe_size - 1).min(total_size - 1);
 
     let probe_bytes = retry_hf("Range-probe", || async {
-        let probe_resp = with_credentials(client.get(&url), credentials)
+        let probe_resp = with_credentials(client.get(url), credentials)
             .header("Range", format!("bytes=0-{range_end}"))
             .send()
             .await
@@ -491,6 +688,95 @@ pub async fn download_sidecar_tensors(
         Ok(written)
     } else {
         Err(failures.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod parts_probe_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn probe_of(total_size: u64) -> Arc<PartsProbe> {
+        let tensor_meta = serde_json::from_value(serde_json::json!({
+            "tensors": {}, "tensor_data_offset": 8, "head_count": 1, "head_count_kv": 1,
+            "block_count": 1, "embedding_length": 8, "head_dim": 8, "rope_dim": 8,
+            "rope_freq_base": 10000.0, "rms_norm_eps": 1e-5, "expert_count": 0,
+            "expert_used_count": 0, "architecture": "llama", "context_length": 2048,
+            "pooling_type": 0, "shared_kv_layers": 0
+        }))
+        .expect("a tensor table");
+        Arc::new(PartsProbe {
+            info: GgufFileInfo {
+                total_size,
+                header_size: 8,
+                tensor_meta,
+                layouts: Vec::new(),
+            },
+            header_digest: None,
+        })
+    }
+
+    fn kept(etag: &str, total_size: u64, probe: &Arc<PartsProbe>) -> KeptProbe {
+        KeptProbe {
+            etag: etag.to_string(),
+            total_size,
+            probe: probe.clone(),
+            kept_at: std::time::Instant::now(),
+        }
+    }
+
+    fn key(n: u64) -> ProbeKey {
+        (
+            "someone/model-GGUF".to_string(),
+            "model.gguf".to_string(),
+            n,
+        )
+    }
+
+    /// A part is cut by a kept probe only while the HEAD names the upload that
+    /// probe read: another ETag or size is another upload, probed afresh.
+    #[test]
+    fn a_kept_probe_answers_only_the_upload_it_read() {
+        let probes = dashmap::DashMap::new();
+        let read = probe_of(1_000);
+        keep_probe_in(&probes, key(1), kept("\"a\"", 1_000, &read));
+        let again = kept_probe_in(&probes, &key(1), "\"a\"", 1_000);
+        assert!(again.is_some_and(|p| Arc::ptr_eq(&p, &read)));
+        assert!(kept_probe_in(&probes, &key(1), "\"b\"", 1_000).is_none());
+        assert!(kept_probe_in(&probes, &key(1), "\"a\"", 1_001).is_none());
+        assert!(kept_probe_in(&probes, &key(2), "\"a\"", 1_000).is_none());
+    }
+
+    /// The store keeps the latest uploads, the oldest let go first.
+    #[test]
+    fn the_oldest_kept_probe_goes_first() {
+        let probes = dashmap::DashMap::new();
+        let read = probe_of(1);
+        for n in 0..=PARTS_PROBES_KEPT as u64 {
+            keep_probe_in(&probes, key(n), kept("\"e\"", 1, &read));
+        }
+        assert_eq!(probes.len(), PARTS_PROBES_KEPT);
+        assert!(!probes.contains_key(&key(0)));
+        assert!(probes.contains_key(&key(PARTS_PROBES_KEPT as u64)));
+    }
+
+    /// A header already here as this upload's is not fetched again; any other
+    /// is (an unfetchable name fails before a request, so `Err` = it tried).
+    #[tokio::test]
+    async fn a_header_already_here_is_not_fetched_again() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let header = b"GGUF and the rest of this upload's header";
+        std::fs::write(
+            dir.path().join(crate::model::shard::HEADER_FILENAME),
+            header,
+        )
+        .expect("a header");
+        let this_upload = *blake3::hash(header).as_bytes();
+        let another = *blake3::hash(b"another upload's header").as_bytes();
+        let fetch = |digest| ensure_gguf_header("not a repo", "x.gguf", dir.path(), 41, digest);
+        assert_eq!(fetch(Some(this_upload)).await, Ok(()));
+        assert!(fetch(Some(another)).await.is_err());
+        assert!(fetch(None).await.is_err());
     }
 }
 

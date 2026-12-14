@@ -11256,7 +11256,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-14** (#599, #600)
+**Closed 2026-12-14** (#599, #600, #601)
+- #601 — `P3` — **Every part fetched from HuggingFace re-read the upload's header twice — CLOSED: fixed.** Found in the
+  #600 rig's log: each auto-manage part probed the upload afresh (a HEAD and a 16 MB range read) and fetched the 7.8 MB
+  header again before the part — 5 probes and 4 header fetches for a 4-part model. Now `probe_for_parts` keeps each
+  upload's probe while its HEAD answers the same ETag and size, and `ensure_gguf_header` skips a header that already
+  hashes to the probe's: 2 probes and 1 header fetch, 71 MB and 6 requests fewer for a 2 GB model, about 1 s a part
+  on a fast link. Prior art: llama.cpp's downloader keeps its HEAD and fetches again only on an ETag change. A/B
+  `SWARMLLM_PARTS_PROBE_KEPT=0`. Evidence: `docs/invariants/network.md` § "A part fetched from HuggingFace is cut by the
+  probe its upload already had".
 - #600 — `P2` — **A model its owner fetched arrived a part every five minutes where the parts took seconds — CLOSED:
   fixed.** Found running the HuggingFace local-apps PR's test plan on v0.3.344: `get-model` of a 4-part model on a
   computer with no peer took 608 s, its parts 9 s each. The auto-manage loop DROPPED a notify inside its 60 s cooldown
