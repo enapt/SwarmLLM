@@ -83,7 +83,7 @@ Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows to llama.cpp's 
 
 ## A prompt pass on the card multiplies quantized weights on the tensor cores (2026-09-29)
 
-At ≥ 64 rows `mul_mat_via_f16_cublas`; `prefill_pacer::prompt_chunk_ceiling` is the one chunk answer. f16 accumulation except `ModelArch::accumulates_outputs_in_f32` weights (llama.cpp's `GGML_PREC_F32`). Judge replies against llama.cpp, never byte-equality. A/B `SWARMLLM_QMATMUL_CUBLAS=0`.
+At ≥ 64 rows `mul_mat_via_f16_cublas`, its f16 weight made ≤ 64 MB at a time (A/B `SWARMLLM_F16_WEIGHT_BLOCK_MB=0`); `prefill_pacer::prompt_chunk_ceiling` is the one chunk answer. f16 accumulation except `accumulates_outputs_in_f32` weights (`GGML_PREC_F32`). A/B `SWARMLLM_QMATMUL_CUBLAS=0`.
 
 → `docs/invariants/inference.md` § "A prompt pass on the card multiplies quantized weights on the tensor cores"
 

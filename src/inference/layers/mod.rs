@@ -11052,6 +11052,93 @@ mod card_quantized_products {
         );
     }
 
+    /// A product MMQ found no room for falls to the older kernels, and at 64
+    /// rows or more that is the f16 cuBLAS product — which asked for the WHOLE
+    /// weight dequantized to f16 at the moment the card had just refused
+    /// MMQ's far smaller buffers (a 27B's merged gate|up: 356 MB, FUTURE_WORK
+    /// #434). A weight past the block is dequantized a block of rows at a time
+    /// (`f16_weight_rows_per_block`), each block's rows written in place: the
+    /// product is the whole weight's, and no dequantization is larger than a
+    /// block. Prior art: llama.cpp's matmul op takes a `[row_low, row_high)`
+    /// range of the weight, so its f16 conversion is bounded by the range.
+    #[test]
+    fn a_fallback_product_dequantizes_a_large_weight_a_block_of_rows_at_a_time() {
+        use candle_core::quantized::cuda as qc;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        // The rule, at the shapes it is for: the 14B's merged gate|up (283 MB
+        // of f16 whole) in 64 MB blocks of 6,400 rows; its down projection in
+        // 2,304; a weight that fits, or a block of 0, whole; never under 256
+        // rows, never more than the weight has.
+        const MB: usize = 1 << 20;
+        assert_eq!(qc::f16_weight_rows_per_block(27_648, 5_120, 64 * MB), 6_400);
+        assert_eq!(qc::f16_weight_rows_per_block(5_120, 13_824, 64 * MB), 2_304);
+        assert_eq!(qc::f16_weight_rows_per_block(5_120, 5_120, 64 * MB), 5_120);
+        assert_eq!(qc::f16_weight_rows_per_block(27_648, 5_120, 0), 27_648);
+        assert_eq!(qc::f16_weight_rows_per_block(4_096, 1 << 20, 64 * MB), 256);
+        assert_eq!(qc::f16_weight_rows_per_block(100, 1 << 20, 64 * MB), 100);
+
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let (k, rows) = (512usize, 96usize);
+        let x = Tensor::from_vec(values(&mut seed, rows * k), (rows, k), &card).unwrap();
+        // Whole tiles of 256 rows; a last block of 232 (1,000 = 3 × 256 + 232),
+        // its rows written at 768; and a weight that accumulates in f32, which
+        // writes the result straight, with no f16 result to widen.
+        for (n, in_f32) in [(1_024usize, false), (1_000, false), (1_000, true)] {
+            let w = Tensor::from_vec(values(&mut seed, n * k), (n, k), &card).unwrap();
+            let mut mm =
+                QMatMul::from_qtensor(QTensor::quantize(&w, GgmlDType::Q4K).unwrap()).unwrap();
+            if in_f32 {
+                assert!(mm.accumulate_in_f32(), "the weight could not be marked");
+            }
+            // The fallback, its weight dequantized whole (a block of 0) and in
+            // blocks of 256 rows (a block of 384 rows' bytes, cut to whole tiles).
+            let fallback = |block_bytes: usize| {
+                let no_room = qc::mmq_mma_no_room();
+                qc::take_most_f16_dequantized_on_this_thread();
+                qc::fail_the_next_mmq_allocation();
+                let product = qc::with_f16_weight_block_bytes(block_bytes, || {
+                    mm.forward(&x).unwrap().to_vec2::<f32>().unwrap()
+                });
+                assert!(
+                    qc::mmq_mma_no_room() > no_room,
+                    "the injected no-room was never taken"
+                );
+                (product, qc::take_most_f16_dequantized_on_this_thread())
+            };
+            let (whole, most_whole) = fallback(0);
+            let (blocked, most_blocked) = fallback(384 * k * 2);
+            assert_eq!(
+                most_whole,
+                n * k,
+                "{n} rows: the fallback did not dequantize the weight to f16 — not the cuBLAS route, nothing below means anything"
+            );
+            assert_eq!(
+                most_blocked,
+                256 * k,
+                "{n} rows: a dequantization larger than one block of rows"
+            );
+            let scale = whole.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+            let worst = whole
+                .iter()
+                .flatten()
+                .zip(blocked.iter().flatten())
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            // cuBLAS may pick another kernel for 256 rows than for 1,024, and
+            // an f16 accumulate rounds differently in each; a row written to
+            // the wrong place is off by the order of the values themselves.
+            assert!(
+                worst / scale < 1e-2,
+                "{n} rows (f32 accumulate: {in_f32}): the blocked product is off the whole one by {} of the largest",
+                worst / scale
+            );
+        }
+    }
+
     /// A copied feed-forward reads a long chunk in blocks of 512 tokens on one
     /// copy (#209 step 2) — the block the chunk slope prices — where its own
     /// budget alone would read these 1,100 tokens whole; with an adapter, or

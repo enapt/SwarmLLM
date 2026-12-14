@@ -10851,10 +10851,13 @@ room for: 1". **Next**: AU's next refusal on .332. ~356 MB after MMQ short of ro
 workspace and tries the next — never a smaller workspace for the same one); a product-sized request with no MMQ refusal → the forward's
 working set outgrew the room a hybrid segment's admission left it (`prime_pool_for_prompt` predicts a FIRST forward
 from its activations alone), and the fix is there.
-**And the fallback asks for less (2026-12-12, not yet on main):** dequantize the f16 copy a block of rows at a time
+**And the fallback asks for less (2026-12-14, on main):** the f16 copy is dequantized a block of rows at a time
 (≤ 64 MB; llama.cpp's matmul op takes a row range of the weight), each block's GEMM writing its rows of the result in
-place. A card test with MMQ's no-room injected goes red without the blocks (the whole 1,024 × 512 weight dequantized at
-once) and green with them; it lands with a measurement of the fallback's speed.
+place (`SWARMLLM_F16_WEIGHT_BLOCK_MB=0`: whole, the A/B). A card test with MMQ's no-room injected goes red without the
+blocks and green with them. Measured with every prompt product on that route (`SWARMLLM_QMATMUL_MMQ=dp4a`, an 8B whole
+on this card, four alternating pairs): prompt speed 0.997×, the card's peak 320 MiB lower — evidence in
+`docs/invariants/inference.md` § "A prompt pass on the card multiplies quantized weights on the tensor cores". What
+stays open here is AU's next refusal: whether this request was the one the card turned down.
 
 A tester's node (RTX 3060 12 GB, v0.3.278, its own 14B run recovering every refusal: asked_again 32, granted 26, 7
 forward reruns, no pin) still loaded two peers' requests with `card_mb=0` earlier that day — qwen3.8-27b at 01:01Z and

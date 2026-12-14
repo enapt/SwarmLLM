@@ -228,6 +228,63 @@ fn dequantize_f16_slice(
     elem_count: usize,
     dev: &CudaDevice,
 ) -> Result<CudaSlice<f16>> {
+    dequantize_f16_from(data, dtype, 0, elem_count, dev)
+}
+
+thread_local! {
+    /// SwarmLLM patch: the most f16 elements one dequantization on this thread
+    /// has made — how a test proves [`mul_mat_via_f16_cublas`] dequantized a
+    /// weight in blocks. Per thread, so card tests running beside each other
+    /// do not see each other's.
+    static MOST_F16_DEQUANTIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// SwarmLLM patch: [`with_f16_weight_block_bytes`]'s block on this thread.
+    static F16_WEIGHT_BLOCK_HERE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// SwarmLLM patch: the most f16 elements one dequantization made on this
+/// thread since the last call, and the count started again — how a card test
+/// proves a weight was dequantized a block at a time.
+pub fn take_most_f16_dequantized_on_this_thread() -> usize {
+    MOST_F16_DEQUANTIZED.with(|m| m.replace(0))
+}
+
+/// SwarmLLM patch: run `f` with [`f16_weight_block_bytes`] read as `bytes` on
+/// this thread — a test's way to block a weight smaller than a real block.
+pub fn with_f16_weight_block_bytes<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            F16_WEIGHT_BLOCK_HERE.with(|b| b.set(self.0));
+        }
+    }
+    let _restore = Restore(F16_WEIGHT_BLOCK_HERE.with(|b| b.replace(Some(bytes))));
+    f()
+}
+
+/// SwarmLLM patch: [`dequantize_f16_slice`] of the `elem_count` elements
+/// starting at `first_elem`, which must open a quantization block. Every block
+/// type's size is a multiple of its struct's alignment, so the kernel reads
+/// from a block boundary as it reads from the start.
+fn dequantize_f16_from(
+    data: &PaddedCudaSlice,
+    dtype: GgmlDType,
+    first_elem: usize,
+    elem_count: usize,
+    dev: &CudaDevice,
+) -> Result<CudaSlice<f16>> {
+    if first_elem % dtype.block_size() != 0 {
+        crate::bail!("dequantize from {first_elem}: not on a {dtype:?} block boundary")
+    }
+    let first_byte = first_elem / dtype.block_size() * dtype.type_size();
+    let bytes = elem_count.div_ceil(dtype.block_size()) * dtype.type_size();
+    if first_byte + bytes > data.len {
+        crate::bail!(
+            "dequantize {elem_count} from {first_elem}: past the weight's {} bytes",
+            data.len
+        )
+    }
+    MOST_F16_DEQUANTIZED.with(|m| m.set(m.get().max(elem_count)));
+    let src = data.inner.slice(first_byte..);
     let nb = elem_count.div_ceil(256);
     let (kernel_name, is_k, block_dim, num_blocks) = match dtype {
         GgmlDType::Q4_0 => ("dequantize_block_q4_0_f16", false, 32, nb),
@@ -266,7 +323,7 @@ fn dequantize_f16_slice(
 
     if is_k {
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&src);
         builder.arg(&dst);
         unsafe { builder.launch(cfg) }.w()?;
     } else {
@@ -275,12 +332,63 @@ fn dequantize_f16_slice(
             _ => elem_count / 32,
         };
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&src);
         builder.arg(&dst);
         barg!(builder, nb32 as i32);
         unsafe { builder.launch(cfg) }.w()?;
     }
     Ok(dst)
+}
+
+/// SwarmLLM patch: the f16 bytes [`mul_mat_via_f16_cublas`] dequantizes of a
+/// weight at once — a weight whose f16 copy is larger goes in blocks of rows.
+/// Where llama.cpp's tensor-core MMQ runs ([`mmq_mma_layout`]: every row count
+/// on a card with int8 tensor cores) this path is the fallback — a product MMQ
+/// found no room for, an MXFP4 weight, a card without int8 tensor cores — and
+/// there the whole copy was the largest request of the call: a 27B's merged
+/// gate|up asked for 356 MB right after MMQ found no room for a 22 MB buffer,
+/// the likeliest request a 3060 refused (SwarmLLM FUTURE_WORK #434). NOT what
+/// sizes a card+processor split's prompt chunk on an Ampere card: MMQ runs
+/// those products (checked 2026-12-13).
+///
+/// Prior art: llama.cpp's matmul op takes a `[row_low, row_high)` range of the
+/// weight (`ggml_cuda_op_mul_mat_t`, its rows split across cards), so its f16
+/// conversion is bounded by the range; here the range is the block, on one card.
+/// Its newer MMQ (int8 tensor cores) avoids the copy altogether; ours has no
+/// such kernel (see [`cublas_min_rows`]).
+///
+/// Measured 2026-12-14 (RTX 3070 Laptop, every prompt product on this route
+/// with `SWARMLLM_QMATMUL_MMQ=dp4a`, Llama-3.1-8B whole on the card, a
+/// 2,048-token prompt, four alternating pairs in one binary): the merged
+/// gate|up dequantized 8,192 rows at a time instead of 28,672, prompt speed
+/// 0.997× (pairs 0.989-1.004), the card's peak 320 MiB lower. gpt-oss's MXFP4
+/// experts (2,880 × 2,880 each, 16 MB of f16) are under a block: unchanged.
+///
+/// `SWARMLLM_F16_WEIGHT_BLOCK_MB` sets it; `0` dequantizes every weight whole,
+/// as before (the A/B arm). Read once.
+fn f16_weight_block_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("SWARMLLM_F16_WEIGHT_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64)
+            << 20
+    })
+}
+
+/// SwarmLLM patch: how many of a weight's `x_rows` rows of `k` columns
+/// [`mul_mat_via_f16_cublas`] dequantizes at once for a block of `block_bytes`
+/// f16 bytes: all of them when the whole fits (or `block_bytes` is 0), else
+/// the most that fit, cut to a multiple of 256 so cuBLAS keeps whole tiles
+/// (Sarathi-Serve measured a 257-row chunk 32% slower than 256), never fewer
+/// than 256.
+pub fn f16_weight_rows_per_block(x_rows: usize, k: usize, block_bytes: usize) -> usize {
+    let row_bytes = k * std::mem::size_of::<f16>();
+    if block_bytes == 0 || row_bytes == 0 || x_rows.saturating_mul(row_bytes) <= block_bytes {
+        return x_rows;
+    }
+    (block_bytes / row_bytes / 256 * 256).max(256).min(x_rows)
 }
 
 /// SwarmLLM patch: the fewest activation rows for which a quantized matmul
@@ -347,9 +455,11 @@ fn cublas_min_rows(dev: &CudaDevice) -> Option<usize> {
 /// activation to 8 bits (`q8_1`), this path to f16, so replies may move by a
 /// near-tie between the two; judge them against a reference, not each other.
 ///
-/// Temporary memory: the f16 weight (`x_rows · x_cols · 2` bytes — 117 MB for
-/// an 8B's feed-forward) and the f16 activation, both freed on return into the
-/// card's pool, which keeps them for the next matmul (`inference::cuda_pool`).
+/// Temporary memory: the f16 weight — whole up to [`f16_weight_block_bytes`],
+/// else one block of its rows at a time, each freed in stream order before the
+/// next is made (one stream per device) — the f16 activation, and the result,
+/// all freed on return into the card's pool, which keeps them for the next
+/// matmul (`inference::cuda_pool`).
 fn mul_mat_via_f16_cublas(
     data: &PaddedCudaSlice,
     y: &CudaView<f32>,
@@ -360,6 +470,44 @@ fn mul_mat_via_f16_cublas(
     f16_accumulate: bool,
     dev: &CudaDevice,
 ) -> Result<CudaStorage> {
+    let block_bytes = F16_WEIGHT_BLOCK_HERE
+        .with(|b| b.get())
+        .unwrap_or_else(f16_weight_block_bytes);
+    let rows_per_block = f16_weight_rows_per_block(x_rows, x_cols, block_bytes);
+    mul_mat_via_f16_cublas_in_blocks(
+        data,
+        y,
+        dtype,
+        (x_rows, x_cols, y_cols),
+        rows_per_block,
+        f16_accumulate,
+        dev,
+    )
+}
+
+/// SwarmLLM patch: [`mul_mat_via_f16_cublas`] with the weight dequantized
+/// `rows_per_block` rows at a time. Each block's GEMM writes its rows of every
+/// output row in place: the result is column-major `x_rows × y_cols` to cuBLAS,
+/// so a block starting at weight row `r0` is the sub-matrix at `r0` with the
+/// leading dimension `x_rows`. The `k` reduction of each output element is the
+/// same arithmetic whatever the block; cuBLAS may still pick another kernel for
+/// another `M`, so a blocked result is judged against the whole one within the
+/// precision, not bit for bit.
+///
+/// Only the WEIGHT's f16 copy is bounded by the block. The activation's f16
+/// copy (`y16`), the f32 result (`dst`) and, accumulating in f16, the f16
+/// result (`dst16`) stay whole: at a 14B's merged gate|up (27,648 rows) and a
+/// 4,096-row chunk the two results are 453 MB and 226 MB, where the weight's
+/// f16 copy was 283 MB.
+fn mul_mat_via_f16_cublas_in_blocks(
+    data: &PaddedCudaSlice,
+    y: &CudaView<f32>,
+    dtype: GgmlDType,
+    (x_rows, x_cols, y_cols): (usize, usize, usize),
+    rows_per_block: usize,
+    f16_accumulate: bool,
+    dev: &CudaDevice,
+) -> Result<CudaStorage> {
     use cudarc::cublas::sys;
     use cudarc::driver::{DevicePtr, DevicePtrMut};
 
@@ -367,7 +515,9 @@ fn mul_mat_via_f16_cublas(
     if y.len() != k * y_cols {
         crate::bail!("unexpected y size {}, {k} {y_cols}", y.len())
     }
-    let w = dequantize_f16_slice(data, dtype, x_rows * k, dev)?;
+    if rows_per_block == 0 {
+        crate::bail!("a block of no weight rows")
+    }
 
     let el = y.len();
     let mut y16 = dev.alloc_fully_overwritten::<f16>(el)?;
@@ -386,11 +536,12 @@ fn mul_mat_via_f16_cublas(
     // cuBLAS is column-major: with `W` row-major [x_rows, k] read as a k×x_rows
     // column-major matrix, op(A) = Aᵀ is the x_rows×k weight; `y` row-major
     // [y_cols, k] is k×y_cols column-major, op(B) = B. C is x_rows×y_cols
-    // column-major, i.e. row-major [y_cols, x_rows] — MMQ's layout.
+    // column-major, i.e. row-major [y_cols, x_rows] — MMQ's layout. A block of
+    // `rows` weight rows from `r0` is op(A) of `rows` × k, and its C the
+    // sub-matrix starting `r0` elements in, leading dimension still `x_rows`.
     let mut dst = dev.alloc_fully_overwritten::<f32>(x_rows * y_cols)?;
     let stream = dst.stream().clone();
     let blas = dev.cublas_handle();
-    let (a, _ga) = w.device_ptr(&stream);
     let (b, _gb) = y16.device_ptr(&stream);
     if f16_accumulate {
         // llama.cpp's own default on NVIDIA (`ggml_cuda_mul_mat_cublas`): f16
@@ -399,14 +550,19 @@ fn mul_mat_via_f16_cublas(
         let mut dst16 = dev.alloc_fully_overwritten::<f16>(x_rows * y_cols)?;
         let alpha = f16::ONE;
         let beta = f16::ZERO;
-        {
+        let mut r0 = 0;
+        while r0 < x_rows {
+            let rows = rows_per_block.min(x_rows - r0);
+            let w = dequantize_f16_from(data, dtype, r0 * k, rows * k, dev)?;
+            let (a, _ga) = w.device_ptr(&stream);
             let (c, _gc) = dst16.device_ptr_mut(&stream);
+            let c = c + (r0 * std::mem::size_of::<f16>()) as u64;
             unsafe {
                 cudarc::cublas::result::gemm_ex(
                     *blas.handle(),
                     sys::cublasOperation_t::CUBLAS_OP_T,
                     sys::cublasOperation_t::CUBLAS_OP_N,
-                    x_rows as i32,
+                    rows as i32,
                     y_cols as i32,
                     k as i32,
                     (&alpha) as *const f16 as *const _,
@@ -425,6 +581,7 @@ fn mul_mat_via_f16_cublas(
                 )
             }
             .w()?;
+            r0 += rows;
         }
         let el = x_rows * y_cols;
         let func = dev.get_or_load_func("cast_f16_f32", &candle_kernels::CAST)?;
@@ -437,31 +594,39 @@ fn mul_mat_via_f16_cublas(
     } else {
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
-        let (c, _gc) = dst.device_ptr_mut(&stream);
-        unsafe {
-            cudarc::cublas::result::gemm_ex(
-                *blas.handle(),
-                sys::cublasOperation_t::CUBLAS_OP_T,
-                sys::cublasOperation_t::CUBLAS_OP_N,
-                x_rows as i32,
-                y_cols as i32,
-                k as i32,
-                (&alpha) as *const f32 as *const _,
-                a as *const _,
-                sys::cudaDataType_t::CUDA_R_16F,
-                k as i32,
-                b as *const _,
-                sys::cudaDataType_t::CUDA_R_16F,
-                k as i32,
-                (&beta) as *const f32 as *const _,
-                c as *mut _,
-                sys::cudaDataType_t::CUDA_R_32F,
-                x_rows as i32,
-                sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-            )
+        let mut r0 = 0;
+        while r0 < x_rows {
+            let rows = rows_per_block.min(x_rows - r0);
+            let w = dequantize_f16_from(data, dtype, r0 * k, rows * k, dev)?;
+            let (a, _ga) = w.device_ptr(&stream);
+            let (c, _gc) = dst.device_ptr_mut(&stream);
+            let c = c + (r0 * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cudarc::cublas::result::gemm_ex(
+                    *blas.handle(),
+                    sys::cublasOperation_t::CUBLAS_OP_T,
+                    sys::cublasOperation_t::CUBLAS_OP_N,
+                    rows as i32,
+                    y_cols as i32,
+                    k as i32,
+                    (&alpha) as *const f32 as *const _,
+                    a as *const _,
+                    sys::cudaDataType_t::CUDA_R_16F,
+                    k as i32,
+                    b as *const _,
+                    sys::cudaDataType_t::CUDA_R_16F,
+                    k as i32,
+                    (&beta) as *const f32 as *const _,
+                    c as *mut _,
+                    sys::cudaDataType_t::CUDA_R_32F,
+                    x_rows as i32,
+                    sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                )
+            }
+            .w()?;
+            r0 += rows;
         }
-        .w()?;
     }
     Ok(CudaStorage::wrap_cuda_slice(dst, dev.clone()))
 }

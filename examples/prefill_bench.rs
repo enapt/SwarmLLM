@@ -374,6 +374,18 @@ fn run_bench() -> anyhow::Result<()> {
         let prefill = t.elapsed().as_secs_f64();
         best_prefill = best_prefill.min(prefill);
         drop(logits);
+        // The most f16 elements one dequantization made during the prompt —
+        // proof of which route an f16 A/B took: the WHOLE largest weight on the
+        // cuBLAS route at `SWARMLLM_F16_WEIGHT_BLOCK_MB=0`, one block of its
+        // rows otherwise, 0 where MMQ ran every product. Counted per thread, so
+        // it reads only a forward on this thread: a model held whole on the
+        // card (`cpu_pools::in_phase_pool` runs one with no processor layers
+        // in place).
+        #[cfg(feature = "candle-cuda")]
+        println!(
+            "          largest f16 dequantization: {} elements",
+            candle_core::quantized::cuda::take_most_f16_dequantized_on_this_thread()
+        );
 
         // `SWARM_BENCH_BATCH=N` decodes N independent slots per step through
         // `forward_batch`, which is what a node serving N users does. Reported

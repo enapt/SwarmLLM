@@ -5633,6 +5633,27 @@ cover, `SWARMLLM_QMATMUL_MMQ=dp4a`, or after a failed launch.
 
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** Where MMQ does not run, >= 64 activation rows go to `mul_mat_via_f16_cublas` (tensor cores) instead of the old dp4a MMQ; decode never reaches it. f16 accumulation has been the default since 2026-10-09 (#147), judged at 4K tokens on eight families.
 
+**Its f16 weight is made a block of rows at a time (2026-12-14, FUTURE_WORK #434).** The route dequantized the WHOLE
+weight to f16 before one GEMM: 235 MB for an 8B's merged gate|up, 356 MB for a 27B's — on a card with int8 tensor
+cores the request it makes right after MMQ found no room for a 22 MB buffer, the likeliest refusal behind #434's
+pinned 27B. Now a weight whose f16 copy passes `SWARMLLM_F16_WEIGHT_BLOCK_MB` (64) is dequantized
+`f16_weight_rows_per_block` rows at a time — the most that fit, cut to a multiple of 256 so cuBLAS keeps whole tiles,
+never under 256 — each block's GEMM writing its rows of the column-major result in place (leading dimension still the
+weight's rows). Only the WEIGHT's copy is bounded; the activation's f16 copy and the result stay whole. Prior art:
+llama.cpp's matmul op takes a `[row_low, row_high)` range of the weight (`ggml_cuda_op_mul_mat_t`), so its f16
+conversion is bounded by the range. **Measured** (RTX 3070 Laptop, `SWARMLLM_QMATMUL_MMQ=dp4a` so every prompt product
+takes this route — as on a card without int8 tensor cores — Llama-3.1-8B whole on the card, a 2,048-token prompt,
+`prefill_bench` 3 reps an arm, four alternating pairs in one binary, `~/swarmllm-gate/n1214/f16ab/`): the bench's
+per-thread readout of the largest dequantization read 117,440,512 elements whole and 33,554,432 blocked (the
+mechanism fired in all 8 arms); prompt speed blocked/whole 0.989, 1.004, 0.990, 1.004 by pair (the card warmed from
+1,910 to 1,819 tok/s across the run and the second arm of each pair read lower, which alternation cancels): **0.997×,
+no change; the card's peak 6,857 → 6,537 MiB (−320 MiB)**. gpt-oss's MXFP4 experts are 2,880 × 2,880 products (16 MB of
+f16 each), under a block: its MXFP4 prompt pass is unchanged by construction (its header's shapes, `gguf_big.py`
+2026-12-14). Its 1.1 GB Q8_0 output head reads one row in a prompt pass; a check of 64 or more rows on a card without
+int8 tensor cores is the one gpt-oss product now made in blocks. Test
+`a_fallback_product_dequantizes_a_large_weight_a_block_of_rows_at_a_time` (MMQ's no-room injected): red with whole
+dequantization, green blocked, with a partial last block and an f32-accumulating weight.
+
 ## A card multiplies several rows with llama.cpp's int8 tensor-core MMQ (2026-10-21, #325)
 
 **What it replaced.** A tree check carries 16-64 rows through every machine of a split, a prompt
