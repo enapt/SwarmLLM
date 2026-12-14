@@ -31,15 +31,18 @@ SGLang providers, so it gives you:
    The daemon reads the same variable as its own key override, so one export
    serves both sides.
 
-2. **A context window far larger than the shipped 8192-token default.**
-   Measured with OpenClaw 2026.12.10: when OpenClaw defers its tool schemas
-   behind Tool Search, as `agent exec` and a fresh profile did, the first
-   turn's prompt is **6,000-8,000 tokens**, already past 8192 once the reply
-   is reserved. When it sends every schema, it is **40,191 tokens** with the
-   `full` tool profile (39,732 with `coding`, 35,581 with `minimal`), so with
-   OpenClaw's `maxTokens` reserved for the reply the node must accept about
-   48k. Every turn adds its history and tool output. In SwarmLLM's
-   `config.toml`:
+2. **A context window that holds an agent's turn.** Measured with OpenClaw
+   2026.12.10: when OpenClaw defers its tool schemas behind Tool Search, as
+   `agent exec` and a fresh profile did, the first turn's prompt is
+   **6,000-8,000 tokens**. When it sends every schema, it is **40,191 tokens**
+   with the `full` tool profile (39,732 with `coding`, 35,581 with `minimal`),
+   so with OpenClaw's `maxTokens` reserved for the reply the node must accept
+   about 48k. Every turn adds its history and tool output.
+
+   SwarmLLM releases after 0.3.345 serve **65,536 tokens by default** (or the
+   model's own limit, if smaller), so there is nothing to set. On 0.3.345 or
+   older the default was 8192, which refuses that first turn; raise it in
+   SwarmLLM's `config.toml` and restart the node:
 
    ```toml
    [inference]
@@ -47,11 +50,12 @@ SGLang providers, so it gives you:
    ```
 
    This is a config-file setting (not a dashboard control, not an environment
-   variable). Restart the node afterwards. It raises the limit of the models
-   **this computer runs**: a model split across other computers is held to
-   theirs, and the node's refusal says so (*"the computers that could run
-   layers 0-47 of this model right now serve at most 8192"*). Pick a model
-   your computer runs whole, with room on its card for the longer cache.
+   variable). Either way it is the limit of the models **this computer runs**:
+   a model split across other computers is held to theirs, and the node's
+   refusal says so (*"the computers that could run layers 0-47 of this model
+   right now serve at most 8192"*) — a computer still on an older release
+   serves 8192 until it updates. A model your computer runs whole avoids that,
+   if its card has room for the longer cache.
 
 ## Install
 
@@ -192,17 +196,17 @@ your machine could not hold alone is what the swarm is for.
   should list models.
 - **"Context overflow: prompt too large for the model"** (OpenClaw), or in the
   node's own words *"This conversation is too long … the model's limit is
-  8192"*. The context override above is not set, or the node was not restarted
-  after setting it. OpenClaw's auto-compaction cannot help on a first turn —
-  there is nothing to compact yet.
+  8192"*. The node is on 0.3.345 or older and the context override above is
+  not set (or the node was not restarted after setting it). OpenClaw's
+  auto-compaction cannot help on a first turn — there is nothing to compact yet.
 - **Every model shows a 128000 context window.** The node predates
   v0.3.148, whose `/v1/models` reports `context_length`; upgrade it, or set
   `contextWindow` by hand in a `models:` block.
 - **`context_length` reads 8192 for every model.** That figure is the NODE's
-  configured context, not the model's: it reports whatever
-  `max_seq_len_override` in the node's `config.toml` allows (8192 until you
-  set it, as in step 2 above) and changes only after the node restarts. The
-  model's native window does not matter until the node is allowed to use it.
+  configured context, not the model's: the node is on 0.3.345 or older, whose
+  default was 8192, or `max_seq_len_override` in its `config.toml` says 8192.
+  It changes only after the node restarts (or updates). A split model also
+  reads the least that the computers holding its parts serve.
 - **`openclaw models list --provider swarmllm` says "No models found" although
   `curl` to `/v1/models` with the same key works.** Without `--refresh` and with
   no Gateway running, OpenClaw prints its cached list ("Showing the local cached

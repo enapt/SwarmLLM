@@ -11256,7 +11256,20 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-14** (#599, #600, #601, #602, #603)
+**Closed 2026-12-14** (#599, #600, #601, #602, #603, #604)
+- #604 — `P1` — **An agent's first turn was refused on a node left as it came — CLOSED: fixed.** A node served at most
+  8,192 tokens of context unless its owner edited `config.toml`, and an agent's turn is larger: OpenClaw 2026.12.10 sends
+  6-8K tokens when it defers its tool schemas and 35-40K when it sends them all, and every turn adds its history. The
+  8,192 default dated from when a worker reserved its whole context up front; since admission prices 4,096 positions
+  (`ADMISSION_KV_CONTEXT`) and caches grow only as a conversation does, inside `kv_budget_now`, the ceiling held nothing
+  back but the agent. Now `DEFAULT_MAX_SEQ_LEN` is 65,536 (or the model's own, if smaller), a file stating no context
+  gets 8,192 (`UNDECLARED_CONTEXT_LENGTH`, asserted below the default; llama.cpp refuses such a file outright), and
+  `the_default_context_holds_an_agents_first_turn` pins 40,191 + 8,192. **Verified 2026-12-14**
+  (`~/swarmllm-gate/n1214/claw_default`, isolated network, no setting changed, Llama-3.2-1B Q8_0 on the processor): the
+  published release refused OpenClaw's third turn — *"13669 tokens of prompt against a limit of 8192"* — and the new
+  build answered it in 77 s, its `/v1/models` reading `context_length` 65,536. Prior art: llama.cpp's server serves
+  the model's declared context by default (`-c 0`) and fits it to memory (`--fit`); vLLM takes `max_model_len` from the
+  model; Ollama's 4K-256K tiers truncate silently, the trap a refusal avoids.
 - #603 — `P2` — **A Gemma's tied output head was never saved beside its first part — CLOSED: fixed.** Found in the
   live node's log after a reboot: `extract_sidecar_tensors` refused Gemma 4 12B's tied head (825,753,600 bytes) at a
   fixed 512 MB cap, 70 times since 12-12 — every Gemma-sized tied head (Gemma 3 27B's is ~1.1 GB) — so a node that later
