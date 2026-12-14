@@ -334,8 +334,12 @@ curl -N http://localhost:8800/v1/chat/completions \
 ### OpenClaw
 
 [OpenClaw](https://github.com/openclaw/openclaw) accepts any OpenAI-compatible
-server as a model provider. Export your key as `SWARMLLM_API_KEY` (the daemon
-reads the same variable) and add a `swarmllm` provider to `~/.openclaw/openclaw.json`:
+server as a model provider. The simplest route is the SwarmLLM plugin in
+[`integrations/openclaw`](https://github.com/enapt/SwarmLLM/tree/main/integrations/openclaw):
+it adds SwarmLLM to OpenClaw's setup wizard and discovers every model the node
+serves with its real context window. Without it, export your key as
+`SWARMLLM_API_KEY` (the daemon reads the same variable) and add a `swarmllm`
+provider to `~/.openclaw/openclaw.json`:
 
 ```json5
 {
@@ -347,7 +351,7 @@ reads the same variable) and add a `swarmllm` provider to `~/.openclaw/openclaw.
         api: "openai-completions",
         timeoutSeconds: 300,
         models: [{ id: "meta-llama-3.1-8b-instruct-q4-k-m", name: "SwarmLLM Llama 3.1 8B",
-                   contextWindow: 32768, maxTokens: 4096,
+                   contextWindow: 65536, maxTokens: 4096,
                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
       },
     },
@@ -361,11 +365,12 @@ Two requirements, both on the SwarmLLM side:
 - **A real key.** OpenClaw accepts a non-secret marker such as `"ollama-local"`
   for loopback servers, but a marker sends no `Authorization` header at all,
   and every `/v1` route here requires one.
-- **A context window above the 8192-token default.** OpenClaw's system prompt
-  alone is larger than that, and its context guard refuses a model below
-  4k tokens and warns below 8k. Set `max_seq_len_override = 32768` under
-  `[inference]` in `config.toml` (config file only — it is not a dashboard
-  setting or an environment variable).
+- **A context window above the 8192-token default.** Measured with OpenClaw
+  2026.12.10, an agent's first turn is 6,000-8,000 tokens when OpenClaw defers
+  its tool schemas behind Tool Search, and 40,191 when it sends them all, before
+  the reply it reserves. Set `max_seq_len_override = 65536` under `[inference]`
+  in `config.toml` (config file only — it is not a dashboard setting or an
+  environment variable) and restart the node.
 
 Model ids are whatever `GET /v1/models` lists, referenced as
 `swarmllm/<id>`. Each entry carries `context_length`, which is the field
