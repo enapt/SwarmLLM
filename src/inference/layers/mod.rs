@@ -5966,12 +5966,14 @@ pub(crate) fn kv_half_on_processor_enabled() -> bool {
         })
 }
 
-/// Does a processor cache keep 8-bit rows (#606, [`kv_storage`])? OFF until
-/// measured (`docs/plans/q8_kv_cache.md`): `SWARMLLM_KV_Q8_PROCESSOR=1` turns
-/// it on where the half cache would be kept — both processor kernels on, and a
-/// processor that widens the rows' f16 scales in hardware. A test never reads
-/// the variable: it asks on its own thread (`cache_kept_8bit`, test builds only), so a suite
-/// run with it set prices every fixture as before.
+/// Does a processor cache keep 8-bit rows (#606, [`kv_storage`])? Where the
+/// half cache would be kept — both processor kernels on, a processor that
+/// widens the rows' f16 scales in hardware — and by default only in a build
+/// whose kernels read the rows with AVX2 ([`Q8_CACHE_BY_DEFAULT`]).
+/// `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves, `=1` keeps 8-bit rows on any
+/// processor that would keep halves. A test never reads either: it asks on
+/// its own thread (`cache_kept_8bit`, test builds only), so a suite run with
+/// the variable set prices every fixture as before.
 pub(crate) fn kv_q8_on_processor_enabled() -> bool {
     #[cfg(test)]
     {
@@ -5981,14 +5983,36 @@ pub(crate) fn kv_q8_on_processor_enabled() -> bool {
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         kv_half_on_processor_enabled()
-            && *ENABLED.get_or_init(|| {
-                matches!(
-                    std::env::var("SWARMLLM_KV_Q8_PROCESSOR").as_deref(),
-                    Ok("1") | Ok("on") | Ok("true")
-                )
-            })
+            && *ENABLED.get_or_init(
+                || match std::env::var("SWARMLLM_KV_Q8_PROCESSOR").as_deref() {
+                    Ok("1") | Ok("on") | Ok("true") => true,
+                    Ok("0") | Ok("off") | Ok("false") => false,
+                    _ => Q8_CACHE_BY_DEFAULT,
+                },
+            )
     }
 }
+
+/// Whether a processor keeps 8-bit rows unless told otherwise
+/// ([`kv_q8_on_processor_enabled`]): an x86-64 build whose kernels read them
+/// with AVX2, FMA and F16C — every x86 release but `-baseline`. There, in
+/// Llama 3.2 3B on a Ryzen 7 5800H, decode at ~12,000 positions took 17% less
+/// time and the cache half the bytes, the prompt read level; replies 5,000 to
+/// 8,800 tokens deep matched llama.cpp's first choice at 272 of 276 tokens
+/// (the half cache's: 303 of 304), the other four its second within 0.31
+/// logits, inside the scorer's bar for a correct path (97% and 0.35), and
+/// found a code hidden anywhere in the prompt every time, as the half cache
+/// did (Llama 3.2 3B and Qwen2.5 Coder 7B, 2026-12-15). A 64-bit ARM
+/// processor keeps halves: its attention is bound by arithmetic, and reading
+/// 8-bit rows was 1.25x slower on an Apple M1 (the plan's step 1b).
+/// `docs/invariants/inference.md` § "The processor's KV cache as 8-bit rows".
+#[cfg(not(test))]
+const Q8_CACHE_BY_DEFAULT: bool = cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma",
+    target_feature = "f16c"
+));
 
 #[cfg(test)]
 thread_local! {

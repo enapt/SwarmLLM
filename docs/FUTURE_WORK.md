@@ -3868,8 +3868,8 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 ### Speed on one computer
 
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
-`P2` · perf-local · **OPEN (steps 1-2 of 4 built, the cache behind `SWARMLLM_KV_Q8_PROCESSOR=1`; quality not yet
-measured)** — 2026-12-14 · design debate
+`P2` · perf-local · **OPEN (steps 1-3 done: on by default in x86 AVX2 builds since 2026-12-15; residual: ARM (step
+1b) and the card (step 4))** — 2026-12-14 · design debate
 2026-12-14 · plan: `docs/plans/q8_kv_cache.md`
 
 **Step 1, 2026-12-14**: both processor kernels read an 8-bit cache in registers, bit-exact against the f32 kernels on
@@ -3882,8 +3882,10 @@ query quantised too and K's dot in integers (`sdot`), V's scale folded into the 
 **Step 2, 2026-12-14**: the cache itself, behind the switch — kept as 8-bit rows, priced as held, every reader that
 needs values through `kv_write::values_of`. In Llama 3.2 3B on the 5800H: decode **−17% at 12K positions** (77.7-79.5
 against 94.1-94.7 ms), −10% at 8K, the cache 733 MB against 1,380 at 12K; the prompt read level with the half cache
-once a many-row call widens each chunk once (83.7-84.2 against 84.4-84.5 tok/s at 8K). Next: quality against
-llama.cpp (step 3), then the default on x86 processors; ARM waits for step 1b.
+once a many-row call widens each chunk once (83.7-84.2 against 84.4-84.5 tok/s at 8K).
+**Step 3, 2026-12-15**: **Quality, measured (step 3, 2026-12-15; `~/swarmllm-gate/n1214/q8_quality/`)**: a code hidden at 10%, 50% and 90% of a prompt, asked for at the end, on processor-only nodes in a network namespace, half cache against 8-bit, each reply scored token by token against llama.cpp on the same prompt (`score_against_reference.py`). Llama 3.2 3B at 8,837 tokens and Qwen2.5 Coder 7B at 5,023: all 12 replies found the code (and 5 of 5 at 14,625 tokens before a heat stop); the 8-bit replies matched llama.cpp's first choice at **272 of 276 tokens** against the half cache's 303 of 304, the other four its second, within 0.019, 0.194, 0.015 and 0.303 logits — near-ties, inside the scorer's bar for a correct path (97% and 0.35). Two 8-bit replies were word for word the half cache's; one (3B at 50%) was llama.cpp's own reply where the half cache's was not. ON by default in x86 AVX2 builds
+(`layers::Q8_CACHE_BY_DEFAULT`; `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves). **Residual**: ARM keeps halves until step
+1b (the query quantised, K's dot in integers); the card (step 4).
 
 **What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
 114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K

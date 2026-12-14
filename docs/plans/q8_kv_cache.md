@@ -2,7 +2,8 @@
 
 Status: **step 1 built and measured 2026-12-14 — the falsifier PASSED on x86 and FAILED on ARM** (CI's Apple M1:
 the 8-bit cache 1.22-1.25× SLOWER than the half cache); **step 2 (the cache, behind the switch) built and measured in
-a real model** (decode −17% at 12K positions, prompt read level; below); steps 3-4 not.
+a real model** (decode −17% at 12K positions, prompt read level; below); **step 3 (quality against llama.cpp)
+done 2026-12-15 — on by default in x86 AVX2 builds**; step 1b (ARM) and step 4 (the card) not.
 
 **ARM, measured** (CI's macos-15 runner, Apple M1 virtual, 3 threads; `attn_bench` built with no native CPU flags as
 the Mac's binary, the 3B shape, ABBA × 4, two sittings, minimums): at 8,192 positions **32.8 ms with the 8-bit cache
@@ -71,7 +72,8 @@ weights. The lever left is fewer bytes per position — llama.cpp's `-ctk q8_0 -
 - **#179 holds by construction**: an int8 times an f16 scale is exact in f32 (7 + 11 bits), so the Q8 kernel must
   equal the f32 kernel run on the dequantised cache, bit for bit — a one-line test, and prompt-cache hits stay
   identical to a fresh read.
-- **Off by default** behind `SWARMLLM_KV_Q8_PROCESSOR=1` until measured; `KvStorage::Q8` with `bytes_of(elems)` =
+- **On by default in x86 AVX2 builds since step 3 (2026-12-15)**, `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves, `=1`
+  keeps 8-bit rows on any processor (was: off behind `=1` until measured); `KvStorage::Q8` with `bytes_of(elems)` =
   elems × 17/16 in `kv_budget::KvLayout` (the one price); quantise in `layers::appending_to` (the one write).
 - **The card stays f16 for now**; its decode kernel is step 2, ahead of any wire change.
 

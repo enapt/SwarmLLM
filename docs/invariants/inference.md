@@ -7006,8 +7006,9 @@ then, read a large gap on a capped reply's last token as that first.**
 
 ## The processor's KV cache as 8-bit rows (2026-12-14, FUTURE_WORK #606)
 
-**What.** Under `SWARMLLM_KV_Q8_PROCESSOR=1` (OFF by default until its quality is measured,
-`docs/plans/q8_kv_cache.md` step 3) a processor layer's cache is `KvStorage::Q8`: one `u8` tensor per K and per V,
+**What.** By default in an x86-64 build whose kernels read the rows with AVX2, FMA and F16C — every x86 release
+but `-baseline` (`layers::Q8_CACHE_BY_DEFAULT`, since 2026-12-15) — and on any processor under
+`SWARMLLM_KV_Q8_PROCESSOR=1` (`=0` keeps halves), a processor layer's cache is `KvStorage::Q8`: one `u8` tensor per K and per V,
 `[b, kv_heads, S, q8_row_len(d)]`, each row its `d` int8 values and then an f16 scale for every 32 (llama.cpp's
 `q8_0`: 136 bytes a row at d = 128 against 256 as halves). `layers::kv_storage` chooses it where the half cache would
 be kept (`kv_q8_on_processor_enabled`: both processor kernels on, f16 widened in hardware) and the head width is whole
@@ -7056,6 +7057,11 @@ and the 8K prompt reads at **83.7 / 84.2 tok/s against the half cache's 84.4 / 8
 decode step's 3-8 rows keep reading in registers. Rigs: `~/swarmllm-gate/n1214/q8_depth/` (`rig.out`, `rig_pf.out`).
 Reading a 16K prompt at 8 threads held this laptop's thermal zone at 95.9 C and the safety kit stopped the run
 (gotcha #1300).
+
+**Quality, measured (step 3, 2026-12-15; `~/swarmllm-gate/n1214/q8_quality/`)**: a code hidden at 10%, 50% and 90% of a prompt, asked for at the end, on processor-only nodes in a network namespace, half cache against 8-bit, each reply scored token by token against llama.cpp on the same prompt (`score_against_reference.py`). Llama 3.2 3B at 8,837 tokens and Qwen2.5 Coder 7B at 5,023: all 12 replies found the code (and 5 of 5 at 14,625 tokens before a heat stop); the 8-bit replies matched llama.cpp's first choice at **272 of 276 tokens** against the half cache's 303 of 304, the other four its second, within 0.019, 0.194, 0.015 and 0.303 logits — near-ties, inside the scorer's bar for a correct path (97% and 0.35). Two 8-bit replies were word for word the half cache's; one (3B at 50%) was llama.cpp's own reply where the half cache's was not.
+
+**Why not on ARM.** A 64-bit ARM processor keeps halves: there attention is bound by arithmetic, not memory, and the
+8-bit rows read 1.22-1.25× slower than halves on CI's Apple M1 (`docs/plans/q8_kv_cache.md` § ARM, step 1b).
 
 Prior art: llama.cpp `-ctk q8_0 -ctv q8_0` (`GGML_TYPE_Q8_0`; its CPU attention converts a q8_0 V row per position,
 `ggml-cpu/ops.cpp` `v_to_float`), Ollama `OLLAMA_KV_CACHE_TYPE=q8_0`.
