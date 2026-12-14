@@ -1,7 +1,20 @@
 # An 8-bit KV cache on the processor (FUTURE_WORK #606)
 
-Status: **step 1 built and measured 2026-12-14 — the falsifier PASSED on x86**; the ARM half waits on CI's Apple
-runner; steps 2-4 not built.
+Status: **step 1 built and measured 2026-12-14 — the falsifier PASSED on x86 and FAILED on ARM** (CI's Apple M1:
+the 8-bit cache 1.22-1.25× SLOWER than the half cache); **step 2 (the cache, behind the switch) built and measured in
+a real model** (decode −17% at 12K positions, prompt read level; below); steps 3-4 not.
+
+**ARM, measured** (CI's macos-15 runner, Apple M1 virtual, 3 threads; `attn_bench` built with no native CPU flags as
+the Mac's binary, the 3B shape, ABBA × 4, two sittings, minimums): at 8,192 positions **32.8 ms with the 8-bit cache
+against 26.3 with the half cache** (both sittings), at 2,048 8.2 against 6.7-6.9. The kill line for ARM was "not
+faster at 8K", so the exact-arithmetic kernel is NOT the ARM answer: there the attention is bound by arithmetic, not
+memory (as #547 found for halves), and the NEON load spends two `sxtl`, an `scvtf`, an `fmul` and a scale load + `fcvtl`
+per four values against the half cache's one `fcvtl`. Next for ARM (step 1b), from the plan's own fallback and
+llama.cpp's CPU path (`vec_dot_q8_0_q8_0` over a query quantised by `q_to_vec_dot`): the query row quantised per
+32-value block too, K's dot taken in integers (NEON `sdot`, AVX2 `pmaddwd`) — integer partial sums are exact, so every
+kernel gives the same bits by construction and #179 holds — then `Σ_b (s_q·s_k)·isum_b` in block order; V's scale
+folded into the weight, `o += (p·s_b)·i`. That gives up "bit-exact against the f32 kernel over the values" for "every
+kernel exactly the portable arithmetic", and changes x86's arithmetic too: re-measure both.
 
 **Step 1, measured** (Ryzen 7 5800H, `attn_bench` in Llama-3.2-3B's decode shape `24,8,128,28`, ABBA × 4 inside one
 binary, the live node stopped; minimum of each arm): at 32,768 positions the 8-bit cache's attention took **61.2 ms
@@ -21,9 +34,17 @@ a per-head mask, a layout it cannot read — reaches), the snapshot export (`ser
 `snapshot_is_finite`) and a history crossing to a card (`history_beside_queries`); one quantising write
 (`kv_write::write_into`, a buffer's row width following its dtype in `SeqCache::make_room_for`), so a snapshot hydrated
 into a Q8 cache and a Q8 cache converted back (`conform_to`) both go through it; a layer the CARD attends from a
-processor-held cache (`cache_home`, `LayerOnTheCard`) keeps the half cache, since no card kernel reads 8-bit rows;
+processor-held cache (`cache_home`, `LayerOnTheCard`) keeps its 8-bit cache and sends up the half values it holds (no
+card kernel reads 8-bit rows; keeping the half cache there instead would flip the cache at every prompt/decode change
+and price it as 8-bit while it held halves);
 the disk tier (#605) keeps Q8 rows byte for byte (`"q8"`); no feature bit — a peer prices this node's processor cache
 as the half cache it advertises, which over-charges a Q8 node, the safe direction.
+
+**Step 2, measured** (`docs/invariants/inference.md` § "The processor's KV cache as 8-bit rows" has the figures):
+Llama 3.2 3B decode 77.7-79.5 ms against 94.1-94.7 at ~12,000 positions, 70.9-71.1 against 78.6-79.2 at ~8,000; the
+cache half the bytes. The prompt read was 14% slower until a call of 16+ query rows widened each chunk into scratch
+once (`attn_rows::q8_widened_first`): a prompt task's 128 rows had re-widened every value for each kernel tile. A
+16K/32K arm could not run here: a prompt read past ~5 min holds the laptop at 96 C and the safety kit stops it.
 
 ## Why
 

@@ -3281,12 +3281,12 @@ pub fn serialize_snapshot_with_block_size(
             layer_meta.push(None);
             continue;
         };
-        let k_f32 = k
-            .to_dtype(candle_core::DType::F32)
+        // The wire carries values: an 8-bit cache's rows go as the values
+        // they hold (#606), never as bytes cast to floats.
+        let k_f32 = super::kv_write::values_of(&k, candle_core::DType::F32)
             .and_then(|t| t.contiguous())
             .map_err(|e| SwarmError::Internal(format!("serialize_snapshot k cast: {e}")))?;
-        let v_f32 = v
-            .to_dtype(candle_core::DType::F32)
+        let v_f32 = super::kv_write::values_of(&v, candle_core::DType::F32)
             .and_then(|t| t.contiguous())
             .map_err(|e| SwarmError::Internal(format!("serialize_snapshot v cast: {e}")))?;
         let k_shape: Vec<usize> = k_f32.shape().dims().to_vec();
@@ -3342,8 +3342,9 @@ pub fn serialize_snapshot_with_block_size(
 pub fn snapshot_is_finite(snap: &KvSnapshot) -> bool {
     for (k, v) in snap.segments.iter().flat_map(|s| s.layers.iter()).flatten() {
         for tensor in [k, v] {
-            let flat: Vec<f32> = match tensor
-                .to_dtype(candle_core::DType::F32)
+            // An 8-bit cache's rows as their values (#606): a scale that is
+            // not finite is caught, its bytes never read as numbers.
+            let flat: Vec<f32> = match super::kv_write::values_of(tensor, candle_core::DType::F32)
                 .and_then(|t| t.flatten_all())
                 .and_then(|t| t.to_vec1::<f32>())
             {
@@ -4841,6 +4842,51 @@ mod tests {
         let last = h.last().unwrap();
         // Off-boundary count (e.g. 5 with block_size=4) must be rejected.
         assert!(!verify_token_hash_chain(&tokens, 4, 5, &last.block_hash));
+    }
+
+    /// A snapshot of an 8-bit cache (#606) goes to a peer as the values its
+    /// rows hold — what the wire has always carried — never its bytes cast to
+    /// floats, which `snapshot_is_finite` could not tell from values.
+    #[test]
+    fn an_8bit_snapshot_goes_out_as_the_values_its_rows_hold() {
+        use super::super::kv_write::values_of;
+        use candle_core::{DType, Device};
+        let device = Device::Cpu;
+        let rows = |seed: f32| {
+            let v: Vec<f32> = (0..2 * 4 * 32)
+                .map(|i| seed + (i as f32 * 0.61).cos())
+                .collect();
+            let t = Tensor::from_vec(v, (1usize, 2, 4, 32), &device).unwrap();
+            crate::inference::decode_attn::q8_cache_of(&t)
+                .unwrap()
+                .unwrap()
+        };
+        let (k, v) = (rows(0.0), rows(2.0));
+        let snap = KvSnapshot {
+            token_count: 4,
+            segments: SnapshotSegment::whole(vec![Some((k.clone(), v.clone()))], 4),
+            dim: 2,
+            max_seq_len: 4096,
+            restore_to: Vec::new(),
+            held_from: Vec::new(),
+            serves_from: 0,
+            ssm: Vec::new(),
+        };
+        assert!(snapshot_is_finite(&snap));
+        let bytes = serialize_snapshot_with_block_size(&snap, &[1, 2, 3, 4], None).unwrap();
+        let (decoded, _) = deserialize_snapshot(&bytes, &device).unwrap();
+        let (dk, dv) = decoded.segments[0].layers[0].as_ref().unwrap();
+        let flat = |t: &Tensor| -> Vec<f32> {
+            t.to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap()
+        };
+        assert_eq!(dk.dims(), &[1, 2, 4, 32]);
+        assert_eq!(flat(dk), flat(&values_of(&k, DType::F32).unwrap()));
+        assert_eq!(flat(dv), flat(&values_of(&v, DType::F32).unwrap()));
     }
 
     #[test]

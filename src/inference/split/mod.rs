@@ -13,7 +13,7 @@ mod gguf_meta;
 pub(crate) mod hybrid;
 pub(crate) mod kv_budget;
 pub(crate) mod kv_cache;
-mod kv_write;
+pub(crate) mod kv_write;
 #[cfg(feature = "candle-cuda")]
 pub(crate) use kv_write::pair_written_in_one_launch;
 mod loader;

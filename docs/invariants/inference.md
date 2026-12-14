@@ -7004,6 +7004,59 @@ stop, so the scorer read `(` where the model wrote `([`. Fixed 2026-12-04 (#542,
 § "A reply ends alike, streamed or not"): a capped reply now keeps the start of a stop. **On a reply scored before
 then, read a large gap on a capped reply's last token as that first.**
 
+## The processor's KV cache as 8-bit rows (2026-12-14, FUTURE_WORK #606)
+
+**What.** Under `SWARMLLM_KV_Q8_PROCESSOR=1` (OFF by default until its quality is measured,
+`docs/plans/q8_kv_cache.md` step 3) a processor layer's cache is `KvStorage::Q8`: one `u8` tensor per K and per V,
+`[b, kv_heads, S, q8_row_len(d)]`, each row its `d` int8 values and then an f16 scale for every 32 (llama.cpp's
+`q8_0`: 136 bytes a row at d = 128 against 256 as halves). `layers::kv_storage` chooses it where the half cache would
+be kept (`kv_q8_on_processor_enabled`: both processor kernels on, f16 widened in hardware) and the head width is whole
+blocks of 32; MLA and every card never. Priced as held: `KvStorage::bytes_of` = 17 bytes for every 16 values in the
+one price (`kv_budget::kv_bytes_per_token`) — 60,928 bytes a position for Llama 3.2 3B against 114,688
+(`the_8bit_cache_is_priced_as_it_is_held`).
+
+**How it is read.** Both processor kernels read the rows in registers (`attn_rows`' `CacheElem for u8`: AVX2
+`cvtepi8_epi32` → `cvtepi32_ps` × the broadcast scale, NEON `sxtl` twice → `scvtf` × the scale widened by `fcvtl`) —
+bit-exact against the f32 kernels over the values the rows hold, since an int8 times an f16 scale is exact in f32, so
+#179 holds (`the_8bit_cache_reads_as_the_values_it_holds_bit_for_bit`, and the #179 guard runs over the 8-bit cache).
+
+**One quantising write, one widening.** `kv_write::write_into` quantises what an 8-bit buffer is handed
+(`decode_attn::q8_cache_of`, the one quantiser) and widens 8-bit rows written into a wider buffer; a buffer's row is
+as wide as its dtype keeps it (`kv_write::stored_width`, in `SeqCache::make_room_for`). So a snapshot hydrated into
+an 8-bit cache and an 8-bit cache converted by `conform_to` both go through it. Everything that needs VALUES —
+not the kernels — reads through **`kv_write::values_of`**: the matmul attention a kernel's decline reaches
+(`standard_attention`: a per-head mask, a layout it cannot read, SWIFT's forced standard path), the snapshot sent to
+a peer (`serialize_snapshot_with_block_size`, `snapshot_is_finite`) and a history crossing to a card
+(`history_beside_queries`; `LayerOnTheCard`'s history, which stays 8-bit where it is kept and goes up as the half
+values it holds — unless the "card" is a processor standing in, which reads the rows: a half cannot hold every
+8-bit value times its scale, `a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer` runs both caches).
+`to_dtype` on an 8-bit cache reads its bytes as numbers: plausible, wrong attention, never an
+error. Guards: `the_matmul_path_reads_an_8bit_cache_as_its_values`,
+`an_8bit_snapshot_goes_out_as_the_values_its_rows_hold`,
+`an_8bit_cache_keeps_rows_and_hands_back_the_values_they_hold` — each red with its mechanism removed (2026-12-14).
+The disk tier (#605) keeps the rows byte for byte (`"q8"`, `an_8bit_cache_is_saved_and_restored_byte_for_byte`).
+
+**No feature bit.** A peer prices this node's processor cache by `features::KV_HALF_ON_PROCESSOR` as the half cache:
+it over-charges an 8-bit node, the safe direction. A bit is for when the switch is on by default.
+
+**Proof it fired.** The first 8-bit planes a kernel reads log `DIAG: a processor kernel read an 8-bit KV cache`
+(`decode_attn::kv_planes`; tests count them, `q8_planes_read`).
+
+**Measured in a real model (2026-12-14, Ryzen 7 5800H, Llama 3.2 3B Q4_K_M through `prefill_bench`, 6 threads,
+the live node stopped, one binary, the switch as the A/B)**: decode at ~12,000 positions **77.7 / 79.5 ms a token
+against the half cache's 94.1 / 94.7** (ABBA, −17%), at ~8,000 **70.9 / 71.1 against 79.2 / 78.6** (−10%); the cache
+**733 MB against 1,380** at 12K. The prompt read first came out 14% SLOWER (61.8 / 60.9 tok/s against 71.7 / 71.4 at
+12K): a prompt task holds 128 query rows and a kernel tile a few, so every 8-bit value was re-widened 16-32 times. A
+call of `Q8_WIDEN_ROWS` (16) rows or more now widens each chunk into scratch once (`attn_rows::q8_widened_first`, the
+same bits — `an_8bit_chunk_is_the_chunk_over_its_values_exactly` runs both; A/B `SWARMLLM_Q8_ATTN=registers|widen`),
+and the 8K prompt reads at **83.7 / 84.2 tok/s against the half cache's 84.4 / 84.5** (registers: 75.5 / 75.6). A
+decode step's 3-8 rows keep reading in registers. Rigs: `~/swarmllm-gate/n1214/q8_depth/` (`rig.out`, `rig_pf.out`).
+Reading a 16K prompt at 8 threads held this laptop's thermal zone at 95.9 C and the safety kit stopped the run
+(gotcha #1300).
+
+Prior art: llama.cpp `-ctk q8_0 -ctv q8_0` (`GGML_TYPE_Q8_0`; its CPU attention converts a q8_0 V row per position,
+`ggml-cpu/ops.cpp` `v_to_float`), Ollama `OLLAMA_KV_CACHE_TYPE=q8_0`.
+
 ## A decode step's graph is recorded in groups, launched as it is recorded (2026-09-30)
 
 The whole-step graph above cut ~4 ms of card-side gaps from a 7B token and then spent the same

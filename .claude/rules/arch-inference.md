@@ -61,7 +61,7 @@ Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark
 
 → `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT", § "Q|K|V and gate|up are ONE weight"
 
-## A card between a split's forwards keeps its clocks (2026-11-20, #487)
+## A card between a split's forwards keeps its clocks (#487)
 
 **`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker loop's idle branch, at most one queued. `clock_hold::starts_a_hold` is the one match for which steps start it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
 
@@ -75,19 +75,19 @@ Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One
 
 → `docs/invariants/inference.md` § "A processor weight repacked"
 
-## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (2026-10-21, #325)
+## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (#325)
 
 Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)` says where fewer). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `SWARMLLM_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` proves it fired. Few rows of large k-quant weights go to `mul_mat_via_rows_tc` first (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); never add 12.x.
 
 → `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ" and its subsections
 
-## A prompt pass on the card multiplies quantized weights on the tensor cores (2026-09-29)
+## A prompt pass on the card multiplies quantized weights on the tensor cores
 
 At ≥ 64 rows `mul_mat_via_f16_cublas`, its f16 weight made ≤ 64 MB at a time (A/B `SWARMLLM_F16_WEIGHT_BLOCK_MB=0`); `prefill_pacer::prompt_chunk_ceiling` is the one chunk answer. f16 accumulation except `accumulates_outputs_in_f32` weights (`GGML_PREC_F32`). A/B `SWARMLLM_QMATMUL_CUBLAS=0`.
 
 → `docs/invariants/inference.md` § "A prompt pass on the card multiplies quantized weights on the tensor cores"
 
-## Every prompt pass is cut at the chunk ceiling — a lone request's too (2026-11-15, #456)
+## Every prompt pass is cut at the chunk ceiling — a lone request's too (#456)
 
 A prompt pass with no chunk of its own goes through **`SplitModel::forward_prompt_keeping`**; never `forward` / `forward_keeping` over a whole prompt. Test `a_lone_requests_prompt_pass_is_cut_where_the_budget_says_a_forward_ends`; A/B `SWARMLLM_PROMPT_PASS=whole`.
 
@@ -113,9 +113,9 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## Card and processor keep the KV cache as f16 — `layers::kv_storage` is the one answer
 
-**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); all writes go via `layers::appending_to`. Processor kernels read halves in registers (`attn_rows::chunk_partials_of`). A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
+**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND estimated (`kv_budget::KvLayout`); all writes go via `layers::appending_to`. Processor kernels read halves and 8-bit rows in registers (`attn_rows::chunk_partials_of`). 8-bit rows (#606, off: `…_KV_Q8_PROCESSOR=1`): what needs VALUES calls `kv_write::values_of`. A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
 
-→ `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16"
+→ `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16", § "The processor's KV cache as 8-bit rows"
 
 ## A speculative check is captured too, and a layout is uploaded once
 
@@ -171,13 +171,13 @@ The single answer to "may this request be speculated?" (slot admission AND the d
 
 → `docs/invariants/inference.md` § "`inference::layers::rope_over_heads` — partial RoPE has one implementation, and it answers with a tensor the KV cache can write", § "Q, K and V reach attention heads-first in one launch"
 
-## A GGUF tensor the loader ignores is a feature silently missing (2026-09-27)
+## A GGUF tensor the loader ignores is a feature silently missing
 
 Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sidecar_tensors`**; add to it, never a new producer. Diff a new architecture's tensor names against what the loader reads.
 
 → `docs/invariants/inference.md` § "A model's RoPE frequency factors are applied — and reach a node without shard 0"
 
-## A recurrent state is taken back into its last check by replaying the rows it kept, or not speculated (2026-10-06; 2026-10-25, #228 (5))
+## A recurrent state is taken back into its last check by replaying the rows it kept, or not speculated (#228 (5))
 
 `SsmState` keeps its last step's inputs for ≤ `SsmState::MOST_ROWS_KEPT` positions; a truncate into it replays them, a wider one is refused. Every other speculation path asks first: **`pipeline::checks_can_be_taken_back`**.
 
@@ -189,7 +189,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 
-## Qwen 3.5's delta rule is ONE op per layer (2026-10-11)
+## Qwen 3.5's delta rule is ONE op per layer
 
 `layers::qwen35::forward_deltanet` runs the recurrence as **`delta_rule_cpu`**, on a card **`delta_rule_cuda`**; not bit-identical to `delta_rule` (A/B `SWARMLLM_DELTA_RULE=steps`). A Qwen3-Next file's value heads are reordered at load (`GroupedValueHeads::kernel_order`), never a second order in a kernel.
 
@@ -199,15 +199,15 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 **`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it once for both attention entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Read per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure is the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer, and a new path that splits or pre-embeds asks it.
 
-→ `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B: shared caches and per-layer inputs" (nine sections in a row)
+→ `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B: shared caches and per-layer inputs"
 
-## A split's first segment keeps its token table in system memory (2026-11-27, #507)
+## A split's first segment keeps its token table in system memory (#507)
 
 **`split::token_table_in_system_memory`** is the one answer for the loader, `segment_weight_bytes` and `ModelWeights::segment`; a captured step is handed rows made before the capture (`Prepared::Embedded`). A/B `SWARMLLM_TOKEN_TABLE=card`.
 
 → `docs/invariants/inference.md` § "A split's first segment keeps its token table in system memory"
 
-## A model that cannot write replies is refused off its header (2026-10-15)
+## A model that cannot write replies is refused off its header
 
 **`GgufTensorMeta::refusal`** (→ `ModelRefusal`) says no loader for the family, or an embedding model; every path running or fetching a model asks it.
 

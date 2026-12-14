@@ -79,13 +79,16 @@ pub(crate) fn stored_row_len(dtype: candle_core::DType, d: usize) -> Option<usiz
     }
 }
 
-/// `t`, `[b, h, S, d]`, as the 8-bit cache keeps it (#606): `[b, h, S,
-/// q8_row_len(d)]` bytes, each row written by `attn_rows::quantize_q8_row`.
-/// `None` when `d` is not a whole number of its blocks. The kernels read it
-/// as they read the half cache; nothing builds a model's cache this way yet
-/// (`docs/plans/q8_kv_cache.md`, step 2) — `attn_bench` and the tests do.
+/// `t`, `[.., d]`, as the 8-bit cache keeps it (#606): `[.., q8_row_len(d)]`
+/// bytes, each row written by `attn_rows::quantize_q8_row`, on `t`'s device.
+/// `None` when `d` is not a whole number of its blocks. The one quantising of
+/// a cache: what a write into an 8-bit cache makes of its positions
+/// (`split::kv_write::write_into`); `attn_bench` and the tests call it too.
 pub fn q8_cache_of(t: &Tensor) -> Result<Option<Tensor>> {
-    let (b, h, s, d) = t.dims4()?;
+    let mut dims = t.dims().to_vec();
+    let Some(d) = dims.last().copied() else {
+        return Ok(None);
+    };
     if d == 0 || !d.is_multiple_of(attn_rows::Q8_BLOCK) {
         return Ok(None);
     }
@@ -95,11 +98,34 @@ pub fn q8_cache_of(t: &Tensor) -> Result<Option<Tensor>> {
         .contiguous()?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let mut out = vec![0u8; b * h * s * rs];
+    let mut out = vec![0u8; x.len() / d * rs];
     out.par_chunks_mut(rs)
         .zip(x.par_chunks(d))
         .for_each(|(o, row)| attn_rows::quantize_q8_row(row, o));
-    Ok(Some(Tensor::from_vec(out, (b, h, s, rs), &Device::Cpu)?))
+    *dims.last_mut().expect("dims has a last") = rs;
+    Ok(Some(
+        Tensor::from_vec(out, dims, &Device::Cpu)?.to_device(t.device())?,
+    ))
+}
+
+/// The values an 8-bit cache's rows hold (#606), `[.., q8_row_len(d)]` bytes
+/// as `[.., d]` of `dtype`, on `rows`' device — the inverse of
+/// [`q8_cache_of`], exact in f32. An error for a width no row has.
+pub(crate) fn values_of_q8_cache(rows: &Tensor, dtype: candle_core::DType) -> Result<Tensor> {
+    let mut dims = rows.dims().to_vec();
+    let rs = dims.last().copied().unwrap_or(0);
+    let Some(d) = attn_rows::q8_values_in(rs).filter(|&d| d > 0) else {
+        candle_core::bail!("an 8-bit cache row of {rs} bytes holds no whole number of blocks");
+    };
+    let bytes = rows.contiguous()?.flatten_all()?.to_vec1::<u8>()?;
+    let mut out = vec![0f32; bytes.len() / rs * d];
+    out.par_chunks_mut(d)
+        .zip(bytes.par_chunks(rs))
+        .for_each(|(o, row)| attn_rows::q8_row_values(row, o));
+    *dims.last_mut().expect("dims has a last") = d;
+    Tensor::from_vec(out, dims, &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(rows.device())
 }
 
 /// `SWARMLLM_DECODE_ATTN=standard` → never use the kernel (A/B switch).
@@ -161,9 +187,33 @@ pub(crate) fn kv_planes<'a>(storage: &'a Storage, layout: &Layout) -> Option<KvP
     match storage {
         Storage::Cpu(CpuStorage::F32(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::F32),
         Storage::Cpu(CpuStorage::F16(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::F16),
-        Storage::Cpu(CpuStorage::U8(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::Q8),
+        Storage::Cpu(CpuStorage::U8(v)) => {
+            let planes = dense_planes(v.as_slice(), layout).map(KvPlanes::Q8);
+            if planes.is_some()
+                && Q8_PLANES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+            {
+                tracing::info!(
+                    target: "swarmllm::inference::decode_attn",
+                    "DIAG: a processor kernel read an 8-bit KV cache (first in this process; \
+                     SWARMLLM_KV_Q8_PROCESSOR, #606)"
+                );
+            }
+            planes
+        }
         _ => None,
     }
+}
+
+/// Planes of an 8-bit cache the processor kernels have read in this process
+/// (K and V each count) — the proof a run's attention read the 8-bit cache
+/// (#606), not a cache widened somewhere first.
+static Q8_PLANES_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`Q8_PLANES_READ`]; in production the first read's DIAG line is the
+/// proof.
+#[cfg(test)]
+pub(crate) fn q8_planes_read() -> u64 {
+    Q8_PLANES_READ.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn dense_planes<'a, T>(data: &'a [T], layout: &Layout) -> Option<Planes<'a, T>> {

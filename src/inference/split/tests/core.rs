@@ -2335,8 +2335,18 @@ fn the_copy_ring_is_priced_once_never_in_a_forwards_take() {
 /// the executor falls back to the processor on any error and would hide one;
 /// `attend` takes its cache-home branch even here, where the "card" is the
 /// processor.
+///
+/// Over the 8-bit cache too (#606): a processor standing in for the card reads
+/// its rows, never the halves a card is sent, which cannot hold every value.
 #[test]
 fn a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer() {
+    for eight_bit in [false, true] {
+        let _kept = eight_bit.then(crate::inference::layers::cache_kept_8bit);
+        a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer_with(eight_bit);
+    }
+}
+
+fn a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer_with(eight_bit: bool) {
     use crate::inference::layers::{
         let_processor_layers_read_prompts_on, LayerOnTheCard, PROMPT_ON_CARD_MIN_TOKENS,
     };
@@ -2383,7 +2393,7 @@ fn a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer() {
         LayerOnTheCard::card_for(&lw, chunk, true).is_none(),
         "an adapter's weights stay where they were loaded"
     );
-    assert_eq!(run(&mut model, "card"), processor);
+    assert_eq!(run(&mut model, "card"), processor, "8-bit {eight_bit}");
 
     let causal = |query: usize, keys: usize| -> Tensor {
         let offset = keys - query;
@@ -2418,8 +2428,18 @@ fn a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer() {
         let got = on_card
             .forward_attn(x, Some(&mask), pos, &mut there, 128, 0)
             .unwrap();
-        assert_eq!(flat(&got), flat(&want), "chunk {i}, the layer itself");
-        assert_eq!(kept(&there), kept(&here), "chunk {i}, the cache it kept");
+        assert_eq!(
+            flat(&got),
+            flat(&want),
+            "chunk {i}, the layer itself, 8-bit {eight_bit}"
+        );
+        assert_eq!(
+            kept(&there),
+            kept(&here),
+            "chunk {i}, the cache it kept, 8-bit {eight_bit}"
+        );
+        let held = here.as_ref().unwrap().k().unwrap().unwrap().dtype();
+        assert_eq!(held == candle_core::DType::U8, eight_bit, "{held:?}");
     }
 }
 

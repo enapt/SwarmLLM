@@ -68,17 +68,17 @@ pub(crate) const VRAM_HEADROOM_PCT: u64 = 85;
 /// mirror has to be counted**: this figure is what the runtime head-room check
 /// charges a request for, so omitting it let a GQA model on a card claim 50%
 /// more memory than the budget believed and then run out for real, trading a
-/// clean 503 that reroutes to a peer for an OOM), or the half cache a card
-/// keeps (2; FUTURE_WORK #194).
+/// clean 503 that reroutes to a peer for an OOM), the half cache a card
+/// keeps (2; FUTURE_WORK #194), or the 8-bit cache (17 for every 16, #606).
 pub(crate) fn kv_bytes_per_token(
     layers: usize,
     k_elems: usize,
     v_elems: usize,
     storage: crate::inference::split::kv_cache::KvStorage,
 ) -> u64 {
-    (layers as u64)
-        .saturating_mul((k_elems as u64).saturating_add(v_elems as u64))
-        .saturating_mul(storage.bytes_per_element())
+    storage
+        .bytes_of((k_elems as u64).saturating_add(v_elems as u64))
+        .saturating_mul(layers as u64)
 }
 
 /// What a conversation's KV cache costs as it grows, over the layers one

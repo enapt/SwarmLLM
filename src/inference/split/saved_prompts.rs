@@ -521,6 +521,8 @@ fn dtype_name(dtype: DType) -> Option<&'static str> {
         DType::F16 => Some("f16"),
         DType::BF16 => Some("bf16"),
         DType::F32 => Some("f32"),
+        // The 8-bit cache's rows (#606), kept byte for byte.
+        DType::U8 => Some("q8"),
         _ => None,
     }
 }
@@ -530,6 +532,7 @@ fn dtype_of(name: &str) -> Option<DType> {
         "f16" => Some(DType::F16),
         "bf16" => Some(DType::BF16),
         "f32" => Some(DType::F32),
+        "q8" => Some(DType::U8),
         _ => None,
     }
 }
@@ -682,6 +685,7 @@ fn write_tensor(out: &mut impl Write, t: &Tensor) -> std::io::Result<()> {
         DType::F16 => values!(half::f16),
         DType::BF16 => values!(half::bf16),
         DType::F32 => values!(f32),
+        DType::U8 => values!(u8),
         other => return Err(io_error(format!("a {other:?} cache is not kept"))),
     }
     Ok(())
@@ -909,6 +913,33 @@ mod tests {
             assert_eq!(values(&k), values(&wk.narrow(2, 0, 8).unwrap()));
             assert_eq!(values(&v), values(&wv.narrow(2, 0, 8).unwrap()));
         }
+    }
+
+    /// The 8-bit cache's rows (#606) are kept byte for byte: what a
+    /// restore hands back is the rows saved, never values cast.
+    #[test]
+    fn an_8bit_cache_is_saved_and_restored_byte_for_byte() {
+        let (_dir, tier) = tier_with_header(b"h");
+        let tokens: Vec<u32> = (0..10).collect();
+        let rows = |seed: f32| {
+            let v: Vec<f32> = (0..2 * 10 * 32)
+                .map(|i| seed + (i as f32 * 0.37).sin())
+                .collect();
+            let t = Tensor::from_vec(v, (1, 2, 10, 32), &Device::Cpu).unwrap();
+            crate::inference::decode_attn::q8_cache_of(&t)
+                .unwrap()
+                .unwrap()
+        };
+        let mut snap = snapshot(10, 0.0);
+        snap.segments = SnapshotSegment::whole(vec![Some((rows(0.0), rows(1.0))), None], 10);
+        tier.note_owner_save(MODEL, KEY, &tokens);
+        tier.write_pending(&of(snap), &|| true);
+        let (back, _) = tier.restore(MODEL, KEY, &tokens, &TWO).expect("a hit");
+        let (k, v) = back.joined_layer(0).unwrap().unwrap();
+        let bytes = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<u8>().unwrap();
+        assert_eq!(k.dtype(), DType::U8);
+        assert_eq!(bytes(&k), bytes(&rows(0.0).narrow(2, 0, 9).unwrap()));
+        assert_eq!(bytes(&v), bytes(&rows(1.0).narrow(2, 0, 9).unwrap()));
     }
 
     #[test]

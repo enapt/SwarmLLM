@@ -5937,7 +5937,14 @@ fn history_beside_queries(
     if k.device().same_device(queries) {
         return Ok((k, v, mirror));
     }
-    let moved = |t: &Tensor| -> CandleResult<Tensor> { t.force_contiguous()?.to_device(queries) };
+    // No card kernel reads 8-bit rows (#606): they cross as the half values
+    // they hold.
+    let moved = |t: &Tensor| -> CandleResult<Tensor> {
+        if t.dtype() == DType::U8 && !queries.is_cpu() {
+            return crate::inference::split::kv_write::values_of(t, DType::F16)?.to_device(queries);
+        }
+        t.force_contiguous()?.to_device(queries)
+    };
     Ok((moved(&k)?, moved(&v)?, None))
 }
 
@@ -5957,6 +5964,56 @@ pub(crate) fn kv_half_on_processor_enabled() -> bool {
                     Ok("0") | Ok("off") | Ok("false")
                 )
         })
+}
+
+/// Does a processor cache keep 8-bit rows (#606, [`kv_storage`])? OFF until
+/// measured (`docs/plans/q8_kv_cache.md`): `SWARMLLM_KV_Q8_PROCESSOR=1` turns
+/// it on where the half cache would be kept — both processor kernels on, and a
+/// processor that widens the rows' f16 scales in hardware. A test never reads
+/// the variable: it asks on its own thread (`cache_kept_8bit`, test builds only), so a suite
+/// run with it set prices every fixture as before.
+pub(crate) fn kv_q8_on_processor_enabled() -> bool {
+    #[cfg(test)]
+    {
+        kv_half_on_processor_enabled() && KEPT_8BIT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        kv_half_on_processor_enabled()
+            && *ENABLED.get_or_init(|| {
+                matches!(
+                    std::env::var("SWARMLLM_KV_Q8_PROCESSOR").as_deref(),
+                    Ok("1") | Ok("on") | Ok("true")
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEPT_8BIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it drops, this thread's [`kv_storage`] keeps a processor cache as
+/// 8-bit rows where the switch would ([`kv_q8_on_processor_enabled`]) — a
+/// test's `SWARMLLM_KV_Q8_PROCESSOR=1`, on its own thread only (as
+/// [`cache_kept_as_without_flash`]).
+#[cfg(test)]
+pub(crate) fn cache_kept_8bit() -> Kept8Bit {
+    Kept8Bit(KEPT_8BIT.with(|k| k.replace(true)))
+}
+
+/// Puts this thread's choice back as it was ([`cache_kept_8bit`]).
+#[cfg(test)]
+pub(crate) struct Kept8Bit(bool);
+
+#[cfg(test)]
+impl Drop for Kept8Bit {
+    fn drop(&mut self) {
+        let was = self.0;
+        KEPT_8BIT.with(|k| k.set(was));
+    }
 }
 
 /// Does this processor widen f16 to f32 in hardware — F16C on x86-64, FP16 on
@@ -5985,7 +6042,7 @@ fn widens_half_in_hardware() -> bool {
 /// pricing one states instead of a literal.
 #[cfg(test)]
 pub(crate) fn processor_kv_element_bytes() -> u64 {
-    kv_storage(false, KvAttention::Standard, 1, 1, 128).bytes_per_element()
+    kv_storage(false, KvAttention::Standard, 1, 1, 128).bytes_of(1)
 }
 
 /// Is the half KV cache on for this binary and process — a card build with
@@ -6050,7 +6107,10 @@ impl KvAttention {
 ///   conversation held twice llama.cpp's memory, whose processor cache is f16
 ///   by default. f32 under `SWARMLLM_KV_F16_PROCESSOR=0`, with either kernel
 ///   switched off, or on a processor that cannot widen f16 in hardware
-///   ([`kv_half_on_processor_enabled`]); MLA keeps f32.
+///   ([`kv_half_on_processor_enabled`]); MLA keeps f32. **8-bit rows** where
+///   `SWARMLLM_KV_Q8_PROCESSOR=1` and the head width is whole blocks of 32
+///   ([`kv_q8_on_processor_enabled`], #606) — read in place by the same
+///   kernels, widened through `kv_write::values_of` by anything else.
 /// - **Card, the half cache: f16 only** — where the flash kernel is built in
 ///   and the card's decode kernel covers the geometry
 ///   (`decode_attn::card_kernel_covers`), which together are every attention
@@ -6075,7 +6135,11 @@ pub(crate) fn kv_storage(
         return KvStorage::F32;
     }
     if !on_card {
-        return if kv_half_on_processor_enabled() {
+        return if kv_q8_on_processor_enabled()
+            && head_dim.is_multiple_of(crate::inference::attn_rows::Q8_BLOCK)
+        {
+            KvStorage::Q8
+        } else if kv_half_on_processor_enabled() {
             KvStorage::F16
         } else {
             KvStorage::F32
@@ -6473,12 +6537,15 @@ pub(crate) fn standard_attention(
     // widened here: the whole history, on every such call. `kv_storage` keeps
     // the half cache to geometries the kernels cover, so the default paths
     // never come here with one.
+    // An 8-bit cache (#606) too, as the values its rows hold
+    // (`kv_write::values_of`): its bytes read as numbers would be plausible,
+    // wrong attention.
     let (k_wide, v_wide);
     let (k, v) = if k.dtype() == DType::F32 && v.dtype() == DType::F32 {
         (k, v)
     } else {
-        k_wide = k.to_dtype(DType::F32)?;
-        v_wide = v.to_dtype(DType::F32)?;
+        k_wide = crate::inference::split::kv_write::values_of(k, DType::F32)?;
+        v_wide = crate::inference::split::kv_write::values_of(v, DType::F32)?;
         (&k_wide, &v_wide)
     };
     matmul_attention(
@@ -8058,13 +8125,21 @@ impl LayerWeights {
                 let held_from = kv_cache.as_ref().map_or(0, LayerKv::held_from);
                 let (k, v, _, window_left, key_origin) =
                     self.keys_in_window(seq_len, k, v, None, held_from)?;
-                (
-                    sent_to_card(&k.force_contiguous()?, x.device())?,
-                    sent_to_card(&v.force_contiguous()?, x.device())?,
-                    None,
-                    window_left,
-                    key_origin,
-                )
+                // No card kernel reads 8-bit rows (#606): the cache stays as
+                // it is kept here, priced and decoded as such, and what goes
+                // up is the half values its rows hold. A processor standing in
+                // for the card reads the rows themselves, as
+                // `history_beside_queries` leaves them: a half cannot hold
+                // every 8-bit value times its scale, and the answer would
+                // move.
+                let up = |t: &Tensor| -> CandleResult<Tensor> {
+                    if t.dtype() == DType::U8 && !x.device().is_cpu() {
+                        let half = crate::inference::split::kv_write::values_of(t, DType::F16)?;
+                        return sent_to_card(&half, x.device());
+                    }
+                    sent_to_card(&t.force_contiguous()?, x.device())
+                };
+                (up(&k)?, up(&v)?, None, window_left, key_origin)
             }
         };
 
@@ -8517,6 +8592,125 @@ mod batched_attention_tests {
         let mut refs: Vec<&mut Option<LayerKv>> = owned.iter_mut().collect();
         lw.forward_attn_batched(&xb, None, &[0, 5], &mut refs, 64, &[], None)
             .expect("partial-RoPE batched decode at mixed positions");
+    }
+
+    /// The 8-bit cache (#606) is a processor's only where its switch is on —
+    /// and only at a head width of whole 32-value blocks; MLA and a card never
+    /// keep it.
+    #[test]
+    fn only_a_processor_under_its_switch_keeps_the_8bit_cache() {
+        let std = KvAttention::Standard;
+        assert_ne!(
+            kv_storage(false, std, 32, 8, 128),
+            KvStorage::Q8,
+            "off unless asked"
+        );
+        let _on = cache_kept_8bit();
+        let want = if kv_half_on_processor_enabled() {
+            KvStorage::Q8
+        } else {
+            KvStorage::F32
+        };
+        assert_eq!(kv_storage(false, std, 32, 8, 128), want);
+        assert_eq!(kv_storage(false, std, 32, 8, 64), want);
+        assert_ne!(
+            kv_storage(false, std, 32, 8, 80),
+            KvStorage::Q8,
+            "80 is no whole number of blocks"
+        );
+        assert_eq!(
+            kv_storage(false, KvAttention::Mla, 32, 8, 128),
+            KvStorage::F32
+        );
+        assert_ne!(kv_storage(true, std, 32, 8, 128), KvStorage::Q8);
+    }
+
+    /// A kernel's decline — here a mask that differs by head — reaches the
+    /// matmul path, which reads an 8-bit cache as the values its rows hold
+    /// (#606, `kv_write::values_of`): the answer it gives handed those values,
+    /// never its bytes read as numbers.
+    #[test]
+    fn the_matmul_path_reads_an_8bit_cache_as_its_values() {
+        use crate::inference::split::kv_write::values_of;
+        let dev = Device::Cpu;
+        // As many KV heads as query heads: the matmul path groups none, so a
+        // mask of its own per head applies there, and the kernels decline it.
+        let (n_head, n_kv_head, d, s, q_len) = (2usize, 2usize, 64usize, 40usize, 3usize);
+        let q = Tensor::randn(0f32, 1., (1, n_head, q_len, d), &dev).unwrap();
+        let rows = |_| {
+            let t = Tensor::randn(0f32, 1., (1, n_kv_head, s, d), &dev).unwrap();
+            crate::inference::decode_attn::q8_cache_of(&t)
+                .unwrap()
+                .unwrap()
+        };
+        let (k8, v8) = (rows(0), rows(1));
+        let mask = Tensor::zeros((1, n_head, q_len, s), DType::F32, &dev).unwrap();
+        let read = |k: &Tensor, v: &Tensor| {
+            standard_attention(&q, k, v, Some(&mask), d, n_head, n_kv_head, None, 0, None)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        };
+        let (kv, vv) = (
+            values_of(&k8, DType::F32).unwrap(),
+            values_of(&v8, DType::F32).unwrap(),
+        );
+        assert_eq!(read(&k8, &v8), read(&kv, &vv));
+    }
+
+    /// A layer's prompt and its decode steps under the switch keep an 8-bit
+    /// cache and the processor kernels read it in place (#606) — the answer
+    /// within the 8-bit cache's rounding of the half cache's.
+    #[test]
+    fn a_layer_under_the_switch_attends_its_8bit_cache_in_place() {
+        if !kv_half_on_processor_enabled() {
+            return; // no half cache here, so no 8-bit cache either
+        }
+        let dev = Device::Cpu;
+        let (n_head, n_kv_head, head_dim) = (4usize, 2, 64);
+        let hidden = n_head * head_dim;
+        let lw = test_layer_weights(n_head, n_kv_head, head_dim, &dev);
+        let prompt = Tensor::randn(0f32, 1., (1usize, 6usize, hidden), &dev).unwrap();
+        let steps: Vec<Tensor> = (0..3)
+            .map(|_| Tensor::randn(0f32, 1., (1usize, 1usize, hidden), &dev).unwrap())
+            .collect();
+        let run = |eight_bit: bool| {
+            let _on = eight_bit.then(cache_kept_8bit);
+            let mut cache: Option<LayerKv> = None;
+            let mut out = vec![lw
+                .forward_attn(&prompt, None, 0, &mut cache, 64, 0, None)
+                .unwrap()];
+            for (i, x) in steps.iter().enumerate() {
+                out.push(
+                    lw.forward_attn(x, None, 6 + i, &mut cache, 64, 0, None)
+                        .unwrap(),
+                );
+            }
+            let held = cache.unwrap().k().unwrap().unwrap().dtype();
+            (Tensor::cat(&out, 1).unwrap(), held)
+        };
+        let read_before = crate::inference::decode_attn::q8_planes_read();
+        let (eight, held) = run(true);
+        assert_eq!(held, DType::U8, "the cache keeps 8-bit rows");
+        assert!(
+            crate::inference::decode_attn::q8_planes_read() >= read_before + 8,
+            "the kernels read the 8-bit planes: a prompt and three steps, K and V"
+        );
+        let (half, held) = run(false);
+        assert_eq!(held, DType::F16);
+        let gap = (eight - &half).unwrap().abs().unwrap().max_all().unwrap();
+        let scale = half.abs().unwrap().max_all().unwrap();
+        let (gap, scale) = (
+            gap.to_scalar::<f32>().unwrap(),
+            scale.to_scalar::<f32>().unwrap(),
+        );
+        assert!(
+            gap > 0.0,
+            "precondition: 8-bit rows round differently from halves"
+        );
+        assert!(gap < scale * 0.05, "{gap} against outputs up to {scale}");
     }
 
     /// Batching the weight-shared projections must change speed and nothing

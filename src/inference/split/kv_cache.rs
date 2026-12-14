@@ -259,6 +259,17 @@ impl SeqCache {
             );
         };
         let dtype = self.dtype().unwrap_or(src_dtype);
+        // A row as the buffer keeps it: an 8-bit cache's bytes for values, or
+        // the values an 8-bit source holds (#606, `kv_write::stored_width`).
+        let mut dims = dims.to_vec();
+        if let Some(last) = dims.last_mut() {
+            *last = super::kv_write::stored_width(dtype, src_dtype, *last).ok_or_else(|| {
+                candle_core::Error::Msg(format!(
+                    "a {dtype:?} KV cache cannot keep {src_dtype:?} rows {last} wide"
+                ))
+            })?;
+        }
+        let dims = dims.as_slice();
         // The buffer lives as long as the conversation: on a card it comes
         // from the caches' own pool, never between a forward's temporaries
         // (#367 (d), `cuda_pool::give_caches_their_own_pool`).
@@ -681,16 +692,25 @@ pub(crate) enum KvStorage {
     /// f16 BHSD and nothing else — a card, read in place by the flash kernel
     /// and the card's decode kernel. What llama.cpp stores by default.
     F16,
+    /// 8-bit rows, `u8` `[b, kv_heads, S, q8_row_len(d)]` — a processor under
+    /// `SWARMLLM_KV_Q8_PROCESSOR=1` (#606), read in place by both processor
+    /// kernels (`attn_rows`' `CacheElem for u8`); written quantised and read
+    /// as values elsewhere through `kv_write`. llama.cpp's `-ctk q8_0 -ctv
+    /// q8_0`: a 32-value block, an f16 scale.
+    Q8,
 }
 
 impl KvStorage {
-    /// Bytes ONE cached element costs, every copy counted: 4 for f32, 6 with the
-    /// f16 mirror beside it, 2 for the half cache.
-    pub(crate) fn bytes_per_element(self) -> u64 {
+    /// Bytes `elements` cached elements cost, every copy counted: 4 an element
+    /// for f32, 6 with the f16 mirror beside it, 2 for the half cache, 17 for
+    /// every 16 in the 8-bit cache (a 32-value block and its 2-byte scale —
+    /// exact for the widths it keeps, multiples of 32).
+    pub(crate) fn bytes_of(self, elements: u64) -> u64 {
         match self {
-            Self::F32 => 4,
-            Self::F32Mirrored => 6,
-            Self::F16 => 2,
+            Self::F32 => elements.saturating_mul(4),
+            Self::F32Mirrored => elements.saturating_mul(6),
+            Self::F16 => elements.saturating_mul(2),
+            Self::Q8 => elements.saturating_add(elements / 16),
         }
     }
 }
@@ -863,6 +883,7 @@ impl LayerKv {
             KvStorage::F16 => (Some(DType::F16), false),
             KvStorage::F32 => (Some(DType::F32), false),
             KvStorage::F32Mirrored => (Some(DType::F32), dim == 2),
+            KvStorage::Q8 => (Some(DType::U8), false),
         };
         Self {
             main: KvPair::with_capacity_in(dim, initial, growth, dtype),
@@ -950,6 +971,11 @@ impl LayerKv {
                 self.shadow = None;
                 self.convert_main(DType::F32, device)
             }
+            KvStorage::Q8 => {
+                self.mirrorable = false;
+                self.shadow = None;
+                self.convert_main(DType::U8, device)
+            }
             KvStorage::F32Mirrored => self.convert_main(DType::F32, device),
         })
     }
@@ -991,7 +1017,7 @@ impl LayerKv {
             let held_bytes = [&k, &v]
                 .iter()
                 .filter_map(|t| t.as_ref())
-                .map(|t| t.elem_count() * dtype.size_in_bytes())
+                .map(|t| t.elem_count() * t.dtype().size_in_bytes())
                 .sum::<usize>();
             tracing::info!(
                 target: "swarmllm::inference::split::kv_cache",
@@ -4941,8 +4967,98 @@ mod tests {
         assert_eq!(bytes(&half) * 2, bytes(&full));
         assert_eq!(
             bytes(&half),
-            16 * 2 * 4 * 2 * KvStorage::F16.bytes_per_element(),
+            KvStorage::F16.bytes_of(16 * 2 * 4 * 2),
             "two tensors of 16 positions x 2 heads x 4, at 2 bytes"
+        );
+    }
+
+    // ── The 8-bit cache (FUTURE_WORK #606) ──
+
+    /// The 8-bit cache keeps what it is handed as the rows the one quantiser
+    /// makes (`kv_write::write_into` → `decode_attn::q8_cache_of`), hands its
+    /// history back as those rows — through a growth past its first
+    /// allocation — and every reader that needs values gets the values they
+    /// hold (`kv_write::values_of`), also when it is converted to the half
+    /// cache (prefix-cache hydration where the switch is off) and back.
+    #[test]
+    fn an_8bit_cache_keeps_rows_and_hands_back_the_values_they_hold() {
+        use crate::inference::attn_rows::{q8_row_len, q8_value};
+        use crate::inference::split::kv_write::values_of;
+        let d = 64;
+        let bytes = |t: &Tensor| -> Vec<u8> { t.flatten_all().unwrap().to_vec1::<u8>().unwrap() };
+        let rows_of = |t: &Tensor| {
+            bytes(
+                &crate::inference::decode_attn::q8_cache_of(t)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        // What each row holds, worked out apart from `values_of`.
+        let held = |t: &Tensor| -> Vec<f32> {
+            let rs = t.dims4().unwrap().3;
+            bytes(t)
+                .chunks(rs)
+                .flat_map(|r| (0..d).map(move |x| q8_value(r, x, d)).collect::<Vec<_>>())
+                .collect()
+        };
+
+        let mut kv = LayerKv::with_storage(2, 8, 8, KvStorage::Q8);
+        let (k1, v1) = (noisy(1, 2, 5, d), noisy(1, 2, 5, d));
+        let (k, v) = kv.append(&k1, &v1).unwrap();
+        assert_eq!((k.dtype(), v.dtype()), (DType::U8, DType::U8));
+        assert_eq!(k.dims4().unwrap(), (1, 2, 5, q8_row_len(d)));
+        assert_eq!(bytes(&k), rows_of(&k1));
+        assert_eq!(bytes(&v), rows_of(&v1));
+        assert_eq!(flat32(&values_of(&k, DType::F32).unwrap()), held(&k));
+        assert!(kv.flash_operands().is_none(), "no mirror beside it");
+
+        // Past its first allocation (8 positions): it grows, as rows.
+        let (k2, v2) = (noisy(1, 2, 6, d), noisy(1, 2, 6, d));
+        let (k, v) = kv.append(&k2, &v2).unwrap();
+        assert_eq!(k.dims4().unwrap(), (1, 2, 11, q8_row_len(d)));
+        assert_eq!(bytes(&k.narrow(2, 5, 6).unwrap()), rows_of(&k2));
+        assert_eq!(bytes(&v.narrow(2, 0, 5).unwrap()), rows_of(&v1));
+
+        // To the half cache: the values the rows hold, rounded once.
+        let q8_history = k.force_contiguous().unwrap();
+        kv.conform_to(KvStorage::F16, &Device::Cpu).unwrap();
+        assert!(kv.holds_half());
+        let half = kv.k().unwrap().unwrap();
+        assert_eq!(half.dims4().unwrap(), (1, 2, 11, d));
+        assert_eq!(
+            flat32(&half),
+            flat32(&values_of(&q8_history, DType::F16).unwrap())
+        );
+
+        // And back: rows again, each value within a step of what it held.
+        kv.conform_to(KvStorage::Q8, &Device::Cpu).unwrap();
+        let (k, _) = kv.append(&k2, &v2).unwrap();
+        assert_eq!(k.dims4().unwrap(), (1, 2, 17, q8_row_len(d)));
+        let back = flat32(&values_of(&k.narrow(2, 0, 11).unwrap(), DType::F32).unwrap());
+        for (b, h) in back.iter().zip(held(&q8_history)) {
+            assert!((b - h).abs() <= h.abs() / 64.0 + 1e-3, "{b} against {h}");
+        }
+    }
+
+    /// What the 8-bit cache costs is priced as it is held: 17 bytes for every
+    /// 16 values — Llama 3.2 3B's 28 layers of 8 KV heads × 128 at 60,928
+    /// bytes a position, against 114,688 in halves.
+    #[test]
+    fn the_8bit_cache_is_priced_as_it_is_held() {
+        use crate::inference::split::kv_budget::kv_bytes_per_token;
+        assert_eq!(kv_bytes_per_token(28, 1024, 1024, KvStorage::Q8), 60_928);
+        assert_eq!(kv_bytes_per_token(28, 1024, 1024, KvStorage::F16), 114_688);
+        let mut kv = LayerKv::with_storage(2, 16, 16, KvStorage::Q8);
+        let k = noisy(1, 8, 3, 128);
+        kv.append(&k, &k).unwrap();
+        let buffer = |c: &SeqCache| {
+            let t = c.all_data().as_ref().unwrap();
+            (t.elem_count() * t.dtype().size_in_bytes()) as u64
+        };
+        assert_eq!(
+            buffer(kv.main.k_cache()) + buffer(kv.main.v_cache()),
+            KvStorage::Q8.bytes_of(16 * 8 * 128 * 2),
+            "the buffers hold what the price says"
         );
     }
 

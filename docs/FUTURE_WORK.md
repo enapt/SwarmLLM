@@ -3868,13 +3868,22 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 ### Speed on one computer
 
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
-`P2` · perf-local · **OPEN (step 1 of 4 built: the kernels; x86 falsifier PASSED)** — 2026-12-14 · design debate
+`P2` · perf-local · **OPEN (steps 1-2 of 4 built, the cache behind `SWARMLLM_KV_Q8_PROCESSOR=1`; quality not yet
+measured)** — 2026-12-14 · design debate
 2026-12-14 · plan: `docs/plans/q8_kv_cache.md`
 
 **Step 1, 2026-12-14**: both processor kernels read an 8-bit cache in registers, bit-exact against the f32 kernels on
 its values; `attn_bench` (3B shape, ABBA × 4, one binary) put its attention at **0.47-0.53× of the half cache's at
 32,768 positions** (61.2 against 129.3 ms on 16 threads, 52.2 against 97.7 on 8) — well under the 0.8× kill line. Not
-yet: the ARM timing (CI's Apple runner), the cache itself (step 2), quality (step 3), the card (step 4).
+yet: the cache itself (step 2), quality (step 3), the card (step 4).
+**ARM FAILED the falsifier** (CI's Apple M1, 3 threads): 32.8 ms against the half cache's 26.3 at 8,192 positions —
+there attention is bound by arithmetic, and the exact kernel does ~3× the half cache's work a value. Step 1b: the
+query quantised too and K's dot in integers (`sdot`), V's scale folded into the weight (the plan's § ARM).
+**Step 2, 2026-12-14**: the cache itself, behind the switch — kept as 8-bit rows, priced as held, every reader that
+needs values through `kv_write::values_of`. In Llama 3.2 3B on the 5800H: decode **−17% at 12K positions** (77.7-79.5
+against 94.1-94.7 ms), −10% at 8K, the cache 733 MB against 1,380 at 12K; the prompt read level with the half cache
+once a many-row call widens each chunk once (83.7-84.2 against 84.4-84.5 tok/s at 8K). Next: quality against
+llama.cpp (step 3), then the default on x86 processors; ARM waits for step 1b.
 
 **What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
 114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K

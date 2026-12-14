@@ -11,8 +11,42 @@
 //! direction the card never takes — converts with candle and copies, which is
 //! correct everywhere and only ever runs off the per-token path (a hydrated
 //! snapshot, a test).
+//!
+//! **The 8-bit cache too** (`KvStorage::Q8`, FUTURE_WORK #606): a buffer of
+//! `u8` keeps each row of `d` values as `q8_row_len(d)` bytes, so a write into
+//! one quantises ([`write_into`]), a buffer's row is as wide as its dtype
+//! keeps it ([`stored_width`]), and anything that needs a cache's VALUES —
+//! not its kernels — reads them through [`values_of`], the one widening: a
+//! byte read as a number is plausible wrong attention, never an error.
 
-use candle_core::{Result, Tensor};
+use candle_core::{DType, Result, Tensor};
+
+/// `t`'s values as `dtype` — `to_dtype`, except that an 8-bit cache's rows
+/// (`u8`, #606) come back as the `[.., d]` values they hold. The one way a
+/// consumer that needs values reads a cache that may be 8-bit: the matmul
+/// attention a kernel's decline reaches, a snapshot sent to a peer, a history
+/// crossing to a card.
+pub(crate) fn values_of(t: &Tensor, dtype: DType) -> Result<Tensor> {
+    if t.dtype() == DType::U8 {
+        return crate::inference::decode_attn::values_of_q8_cache(t, dtype);
+    }
+    t.to_dtype(dtype)
+}
+
+/// The last dim a buffer of `buffer` dtype gives rows a source of `src`
+/// dtype hands it `src_width` wide: an 8-bit cache's row bytes for values
+/// (`q8_row_len`), the values for an 8-bit source written into a wider cache,
+/// otherwise the same. `None` for a width the 8-bit cache cannot hold.
+pub(crate) fn stored_width(buffer: DType, src: DType, src_width: usize) -> Option<usize> {
+    use crate::inference::attn_rows::{q8_row_len, q8_values_in, Q8_BLOCK};
+    match (buffer == DType::U8, src == DType::U8) {
+        (true, false) => src_width
+            .is_multiple_of(Q8_BLOCK)
+            .then(|| q8_row_len(src_width)),
+        (false, true) => q8_values_in(src_width),
+        _ => Some(src_width),
+    }
+}
 
 /// Write `src` into `buffer` at `offset` along `dim`, converting to `buffer`'s
 /// dtype — `Tensor::slice_set`'s contract (both contiguous, equal on every
@@ -20,6 +54,21 @@ use candle_core::{Result, Tensor};
 pub(crate) fn write_into(buffer: &Tensor, src: &Tensor, dim: usize, offset: usize) -> Result<()> {
     if src.dtype() == buffer.dtype() {
         return buffer.slice_set(src, dim, offset);
+    }
+    // Into an 8-bit cache: its rows, quantised (#606). Out of one into a
+    // wider cache (`conform_to`, a snapshot hydrated where the switch is
+    // off): the values they hold.
+    if buffer.dtype() == DType::U8 {
+        let Some(rows) = crate::inference::decode_attn::q8_cache_of(src)? else {
+            candle_core::bail!(
+                "an 8-bit KV cache cannot keep rows {} wide",
+                src.dims().last().copied().unwrap_or(0)
+            );
+        };
+        return buffer.slice_set(&rows, dim, offset);
+    }
+    if src.dtype() == DType::U8 {
+        return buffer.slice_set(&values_of(src, buffer.dtype())?, dim, offset);
     }
     #[cfg(feature = "candle-cuda")]
     if buffer.device().is_cuda()

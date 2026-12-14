@@ -299,6 +299,35 @@ pub(crate) fn quantize_q8_row(x: &[f32], out: &mut [u8]) {
     }
 }
 
+/// The values of a row of the 8-bit cache, `out.len()` of them — the
+/// inverse of [`quantize_q8_row`], exact (an int8 times an f16 scale is an
+/// f32). What a consumer that needs a cache's values rather than its kernels
+/// reads (`kv_write::values_of`).
+pub(crate) fn q8_row_values(row: &[u8], out: &mut [f32]) {
+    let d = out.len();
+    assert!(d.is_multiple_of(Q8_BLOCK) && row.len() == q8_row_len(d));
+    let (values, scales) = row.split_at(d);
+    let (qs, _) = values.as_chunks::<Q8_BLOCK>();
+    let (outs, _) = out.as_chunks_mut::<Q8_BLOCK>();
+    let (ss, _) = scales.as_chunks::<2>();
+    for ((qb, ob), s) in qs.iter().zip(outs.iter_mut()).zip(ss) {
+        let s = half::f16::from_le_bytes(*s).to_f32();
+        for (o, &q) in ob.iter_mut().zip(qb) {
+            *o = f32::from(q as i8) * s;
+        }
+    }
+}
+
+/// How many values a row of `row_len` bytes of the 8-bit cache holds — the
+/// inverse of [`q8_row_len`]; `None` for a length no row has.
+pub(crate) const fn q8_values_in(row_len: usize) -> Option<usize> {
+    // A row is 34 bytes for every 32 values.
+    if !row_len.is_multiple_of(Q8_BLOCK + 2) {
+        return None;
+    }
+    Some(row_len / (Q8_BLOCK + 2) * Q8_BLOCK)
+}
+
 /// Value `x` of an 8-bit row of `d` values, worked out apart from every
 /// kernel: what the tests hold the kernels to.
 #[cfg(test)]
@@ -528,6 +557,11 @@ pub(crate) fn chunk_partials_of<'m>(
             q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
         ),
         (Plane::Q8(k), Plane::Q8(v)) => {
+            if q8_widened_first(seen.len()) {
+                return chunk_partials_q8_widened(
+                    q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
+                );
+            }
             let s_len = k.len() / q8_row_len(d);
             let keys = KeysFrom {
                 k,
@@ -542,6 +576,83 @@ pub(crate) fn chunk_partials_of<'m>(
         }
         _ => unreachable!("a layer's keys and values are kept in one storage"),
     }
+}
+
+/// Rows from which a chunk of the 8-bit cache is widened into scratch once
+/// rather than read in registers ([`q8_widened_first`]).
+const Q8_WIDEN_ROWS: usize = 16;
+
+/// Whether a call of `rows` query rows reads a chunk of the 8-bit cache
+/// (#606) widened into scratch first. A tile of the kernels covers a few rows,
+/// so each 8-bit value is widened again for every tile — two sign-extensions,
+/// a conversion and a scale where a half takes one `cvtph`: a decode step's
+/// few rows gain from the smaller read, a prompt task's 128 pay it 16-32
+/// times (Llama 3.2 3B read a 12K prompt at 61.8 tok/s against the half
+/// cache's 71.7, 2026-12-14). Widened, a chunk costs its conversion once. The
+/// same bits either way: the kernels over the rows ARE the f32 kernels over
+/// their values (`an_8bit_chunk_is_the_chunk_over_its_values_exactly`), so
+/// #179 does not see the choice. `SWARMLLM_Q8_ATTN=registers` / `=widen`
+/// force one for the A/B.
+fn q8_widened_first(rows: usize) -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("SWARMLLM_Q8_ATTN").as_deref() {
+        Ok("registers") => Some(false),
+        Ok("widen") => Some(true),
+        _ => None,
+    });
+    forced.unwrap_or(rows >= Q8_WIDEN_ROWS)
+}
+
+/// [`chunk_partials_of`] over a chunk of the 8-bit cache widened first: its
+/// keys' and values' rows made f32 in this thread's scratch
+/// ([`q8_row_values`], exact), then the f32 kernels — as
+/// [`chunk_partials_widened`] does for halves.
+#[allow(clippy::too_many_arguments)]
+fn chunk_partials_q8_widened<'m>(
+    q: &[f32],
+    seen: &[Range<usize>],
+    k: &[u8],
+    v: &[u8],
+    d: usize,
+    key_origin: usize,
+    ac: usize,
+    mask: &dyn Fn(usize) -> Option<&'m [f32]>,
+    scale: f32,
+    softcap: Option<f32>,
+    scores: &mut [f32],
+    part: &mut [f32],
+) {
+    let rs = q8_row_len(d);
+    let s_len = k.len() / rs;
+    let c = chunk_keys(key_origin, s_len, ac);
+    let n = c.len() * d;
+    WIDE.with(|wide| {
+        let (k32, v32) = &mut *wide.borrow_mut();
+        if k32.len() < n {
+            k32.resize(n, 0.0);
+            v32.resize(n, 0.0);
+        }
+        let rows = |plane: &[u8], out: &mut [f32]| {
+            for (row, o) in plane[c.start * rs..c.end * rs]
+                .chunks_exact(rs)
+                .zip(out.chunks_exact_mut(d))
+            {
+                q8_row_values(row, o);
+            }
+        };
+        rows(k, &mut k32[..n]);
+        rows(v, &mut v32[..n]);
+        let keys = KeysFrom {
+            k: &k32[..n],
+            v: &v32[..n],
+            first: c.start,
+            s_len,
+            in_memory: false,
+        };
+        chunk_partials_at(
+            q, seen, keys, d, key_origin, ac, mask, scale, softcap, scores, part,
+        );
+    });
 }
 
 thread_local! {
@@ -1789,7 +1900,15 @@ mod tests {
     /// starting mid-chunk.
     #[test]
     fn an_8bit_chunk_is_the_chunk_over_its_values_exactly() {
-        let (d, nr, s_len, key_origin) = (128usize, 6usize, 700usize, 100usize);
+        // A decode step's few rows read the rows in registers; a prompt task's
+        // many widen the chunk first (`q8_widened_first`): the same bits.
+        for nr in [6usize, Q8_WIDEN_ROWS + 4] {
+            an_8bit_chunk_of_rows_is_the_chunk_over_its_values(nr);
+        }
+    }
+
+    fn an_8bit_chunk_of_rows_is_the_chunk_over_its_values(nr: usize) {
+        let (d, s_len, key_origin) = (128usize, 900usize, 100usize);
         let q = noise(nr * d, 1);
         let k8 = q8_rows(&noise(s_len * d, 2), d);
         let v8 = q8_rows(&noise(s_len * d, 3), d);
@@ -1847,7 +1966,7 @@ mod tests {
                     assert_eq!(
                         bits(&got),
                         bits(&want),
-                        "chunk {ac} softcap={softcap:?} masked={masked}"
+                        "{nr} rows, chunk {ac} softcap={softcap:?} masked={masked}"
                     );
                 }
             }
