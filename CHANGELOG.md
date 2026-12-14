@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.3.345-alpha] — 2026-12-14
+
+**A model you download yourself is ready in 88 s, not 10 minutes.** `swarmllm get-model` fetched one part, then
+left the rest to the computer's background pass: one part a minute at best, and a wake-up inside that limit was thrown
+away, so on a fast connection every other part waited for the five-minute tick. That wake-up is now kept, and a part
+no other computer holds of a model you chose starts the next one the moment it lands. A 4-part 3B model on a computer
+with no peers: 608 s, then 188 s, now 88 s. (`56622233e`, #600; `1c55cd298`, `311ad24a3`, #602)
+
+**Each part fetched from HuggingFace no longer re-reads the model's header.** A computer fetching a model part by part
+probed the upload (a 16 MB read) and downloaded its header again before every part. It now keeps the probe while
+HuggingFace reports the same file, and keeps the header it already has: for a 4-part 3B model, 71 MB and 6 requests
+fewer. (`4925afae0`, #601)
+
+**A processor offered every core decodes on fewer where fewer are faster.** A node at Maximum (or an owner's
+decode of experts kept in memory) times its first decode steps at several thread counts; it used to move off all
+its cores only for a 15% gain, which an 8-core laptop's real 5-8% never showed, so it kept all eight. It now tries
+any width that looks 5% faster side by side against all its cores and keeps it only if it is 5% faster there.
+On an 8-core laptop at Maximum: Qwen2.5 1.5B 1.09-1.14× faster, Llama 3.2 3B 1.07× where it moved, Qwen2.5 Coder 7B
+unchanged (8 threads were as fast as 4). Replies are unchanged. (`7c15f7336`, #599)
+
+**A card's fallback matrix product asks for 64 MB at a time.** Where llama.cpp's MMQ does not run a prompt's product
+(no card memory for it, or a card it does not cover), the weight's 16-bit copy was made whole — 235 MB for an 8B's
+feed-forward, 356 MB for a 27B's. It is made 64 MB at a time now: the card's peak 320 MB lower on an 8B, prompt speed
+unchanged (0.997x). (`13f14b9e6`, #434)
+
 ## [0.3.344-alpha] — 2026-12-14
 
 **A request the node refuses before the reply starts now gets a real HTTP error, even when it asked for a stream.**
