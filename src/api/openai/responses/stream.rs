@@ -96,25 +96,31 @@ pub async fn run_streaming(
     let state_for_chat = state.clone();
     let headers_for_chat = headers.clone();
     let truncation = super::truncation::Truncation::of(&req);
-    // The chat answer is awaited BEFORE this stream opens (#597): the chat
-    // door holds its own head until the reply's first word (at most
-    // `api::sse::HEAD_WAITS_AT_MOST`), so a refusal before any token — a
-    // prompt longer than the model serves — comes back here as its HTTP
-    // failure, and is answered as one rather than as a 200 carrying
-    // `response.failed`, which an agent client reads as a server fault and
-    // asks again. A request still silent at the bound opens as before, and a
-    // later failure rides the stream.
-    let chat_answer = super::truncation::chat_in_the_window(
+    // The chat answer is awaited BEFORE this stream opens, for at most
+    // `api::sse::HEAD_WAITS_AT_MOST` (#597, [`opening`]): the chat door holds
+    // its own head until the reply's first word for as long, so a refusal
+    // before any token — a prompt longer than the model serves — comes back
+    // here as its HTTP failure, and is answered as one rather than as a 200
+    // carrying `response.failed`, which an agent client reads as a server
+    // fault and asks again. A request still silent at the bound opens as
+    // before, the same call awaited inside the stream, and a later failure
+    // rides the stream.
+    let chat = super::truncation::chat_in_the_window(
         state_for_chat,
         headers_for_chat,
         chat_req,
         truncation,
-    )
-    .await?;
-    if !chat_answer.status().is_success() {
-        return Ok(chat_answer);
-    }
-    let chat_future = async move { Ok::<_, ApiError>(chat_answer) };
+    );
+    let chat_future = match opening(chat, crate::api::sse::HEAD_WAITS_AT_MOST).await {
+        Opening::Answered(answer) => {
+            let answer = answer?;
+            if !answer.status().is_success() {
+                return Ok(answer);
+            }
+            futures::future::Either::Left(futures::future::ready(Ok::<_, ApiError>(answer)))
+        }
+        Opening::StillWaiting(chat) => futures::future::Either::Right(chat),
+    };
 
     let buffered_stream = build_response_event_stream(
         chat_future,
@@ -212,6 +218,27 @@ struct StreamingToolCall {
     id: String,
     name: String,
     arguments_so_far: String,
+}
+
+/// What a streamed response opens on: the chat answer, if it came within the bound, or the
+/// chat call still running.
+enum Opening<F: std::future::Future> {
+    Answered(F::Output),
+    StillWaiting(std::pin::Pin<Box<F>>),
+}
+
+/// The chat answer awaited at most `bound` before the response head is sent (#597): a refusal
+/// in that time is answered as its HTTP failure. A chat call still running at the bound is
+/// handed back and awaited INSIDE the opened stream, after `response.created`, as before #597.
+/// With `truncation: "auto"` that call reads the chat stream up to its first generated text,
+/// unbounded, so awaiting it whole before the head held a Responses client's head for a whole
+/// prompt read, past a Node client's 300 s `headersTimeout` (the v0.3.344 pre-release review).
+async fn opening<F: std::future::Future>(chat: F, bound: std::time::Duration) -> Opening<F> {
+    let mut chat = Box::pin(chat);
+    match tokio::time::timeout(bound, &mut chat).await {
+        Ok(answer) => Opening::Answered(answer),
+        Err(_) => Opening::StillWaiting(chat),
+    }
 }
 
 fn build_response_event_stream<F>(
@@ -1188,6 +1215,28 @@ mod tests {
         let e = resp.error.expect("error populated");
         assert_eq!(e.code, "invalid_request_error");
         assert_eq!(e.message, "bad model");
+    }
+
+    /// **A streamed response's head waits for the chat answer at most the bound**: a chat call
+    /// still running then (a long prompt read; `truncation: "auto"` reads up to the first
+    /// generated text) is handed back to be awaited inside the open stream, and an answer within
+    /// the bound is answered at once — a refusal as its HTTP failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_responses_head_waits_for_the_chat_answer_at_most_the_bound() {
+        let bound = std::time::Duration::from_secs(15);
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            7
+        };
+        let started = tokio::time::Instant::now();
+        let Opening::StillWaiting(rest) = opening(slow, bound).await else {
+            panic!("a ten-minute first token held the head");
+        };
+        assert_eq!(started.elapsed(), bound);
+        assert_eq!(rest.await, 7, "the same call goes on inside the stream");
+
+        let quick = async { 3 };
+        assert!(matches!(opening(quick, bound).await, Opening::Answered(3)));
     }
 
     /// V1 contract: feeding the generator a chat_future that errors

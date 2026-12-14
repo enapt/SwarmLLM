@@ -11304,7 +11304,11 @@ grep `^| N |`).
   that comes before any word as the failure its unstreamed sibling is — `StreamEvent::Error` / `AnthropicSseEvent::Error`
   carry `classify_error`'s status, and `error::error_object` / `failure_response` build the same body `ApiError` does
   (the `/v1/messages` middleware rewrites it into Anthropic's). `/v1/responses` awaits the chat answer before opening
-  its own stream; `truncation: "auto"` reads a refusal's numbers off the failure as it did off the stream. A request
+  its own stream, for at most the same bound (`responses::stream::opening`; the pre-release review found the first
+  version awaited it whole, and under `truncation: "auto"` that read the chat stream to its first word, holding the
+  Responses head for a whole prompt read — test `a_streamed_responses_head_waits_for_the_chat_answer_at_most_the_bound`,
+  red without the bound); past it the same call is awaited inside the open stream. `truncation: "auto"` reads a
+  refusal's numbers off the failure as it did off the stream. A request
   silent past the bound opens as before with its first status line at once (`sse::first_tick`), so the dashboard's
   "reading the prompt" line comes when it did. Reproduced first on the live node (v0.3.343): streamed 200 + error event.
   After, on an isolated node (dev build, Gemma 2 2B whole, 19,613 tokens against 8,192): chat, messages and responses,
