@@ -48,8 +48,8 @@
 //! are (gotcha #253: the x86-64-v3 and native builds have both), and NEON on
 //! 64-bit ARM; every other build runs the portable twin. Each build is
 //! invariant in itself; two builds need not agree with each other. Every kernel
-//! reads f32 or the half cache ([`CacheElem`]), widening a half where it is
-//! loaded (#547).
+//! reads f32, the half cache or the 8-bit cache ([`CacheElem`]), widening a
+//! half, or an int8 times its block's scale, where it is loaded (#547, #606).
 //!
 //! What it does not cover: the matmul paths (`layers::matmul_attention`, where
 //! a kernel declines, and every card) and the card's kernels. A card keeps
@@ -149,34 +149,49 @@ pub(crate) struct KeysFrom<'a, T> {
     pub(crate) in_memory: bool,
 }
 
-/// What a cache plane holds — f32, or the half cache (#174) — as every kernel
-/// here reads it: as f32. Widening a half is exact, so a kernel reading
-/// halves makes the very products, in the very order, it makes from their
-/// widened copies (#547).
+/// What a cache plane holds — f32, the half cache (#174) or the 8-bit cache
+/// (#606) — as every kernel here reads it: as f32, a row of `d` values at a
+/// time. Widening a half is exact, and so is an int8 times its block's f16
+/// scale (8 + 11 significant bits), so a kernel reading either makes the very
+/// products, in the very order, it makes from their widened copies (#547).
+///
+/// A row is addressed by where it STARTS, never by an element: an 8-bit row
+/// keeps its scales after its values, so its rows are [`CacheElem::row_len`]
+/// elements apart, not `d`.
 pub(crate) trait CacheElem: Copy {
-    fn widen(self) -> f32;
-    /// Eight elements from `p` as eight f32 lanes.
+    /// Elements a row of `d` values is stored in.
+    fn row_len(d: usize) -> usize;
+    /// Value `x` of the row of `d` values at `row`.
     ///
     /// # Safety
-    /// `p` must point at eight readable elements.
+    /// `row` must point at a whole row ([`CacheElem::row_len`]); `x < d`.
+    unsafe fn value(row: *const Self, x: usize, d: usize) -> f32;
+    /// Values `x..x + 8` of the row of `d` values at `row`, as eight f32 lanes.
+    ///
+    /// # Safety
+    /// `row` must point at a whole row; `x` is a multiple of eight, `x + 8 <= d`.
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
         target_feature = "fma"
     ))]
-    unsafe fn load8(p: *const Self) -> std::arch::x86_64::__m256;
-    /// Four elements from `p` as four f32 lanes.
+    unsafe fn load8(row: *const Self, x: usize, d: usize) -> std::arch::x86_64::__m256;
+    /// Values `x..x + 4` of the row of `d` values at `row`, as four f32 lanes.
     ///
     /// # Safety
-    /// `p` must point at four readable elements.
+    /// `row` must point at a whole row; `x` is a multiple of four, `x + 4 <= d`.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn load4(p: *const Self) -> std::arch::aarch64::float32x4_t;
+    unsafe fn load4(row: *const Self, x: usize, d: usize) -> std::arch::aarch64::float32x4_t;
 }
 
 impl CacheElem for f32 {
     #[inline(always)]
-    fn widen(self) -> f32 {
-        self
+    fn row_len(d: usize) -> usize {
+        d
+    }
+    #[inline(always)]
+    unsafe fn value(row: *const f32, x: usize, _d: usize) -> f32 {
+        *row.add(x)
     }
     #[cfg(all(
         target_arch = "x86_64",
@@ -184,20 +199,24 @@ impl CacheElem for f32 {
         target_feature = "fma"
     ))]
     #[inline(always)]
-    unsafe fn load8(p: *const f32) -> std::arch::x86_64::__m256 {
-        std::arch::x86_64::_mm256_loadu_ps(p)
+    unsafe fn load8(row: *const f32, x: usize, _d: usize) -> std::arch::x86_64::__m256 {
+        std::arch::x86_64::_mm256_loadu_ps(row.add(x))
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    unsafe fn load4(p: *const f32) -> std::arch::aarch64::float32x4_t {
-        std::arch::aarch64::vld1q_f32(p)
+    unsafe fn load4(row: *const f32, x: usize, _d: usize) -> std::arch::aarch64::float32x4_t {
+        std::arch::aarch64::vld1q_f32(row.add(x))
     }
 }
 
 impl CacheElem for half::f16 {
     #[inline(always)]
-    fn widen(self) -> f32 {
-        self.to_f32()
+    fn row_len(d: usize) -> usize {
+        d
+    }
+    #[inline(always)]
+    unsafe fn value(row: *const half::f16, x: usize, _d: usize) -> f32 {
+        (*row.add(x)).to_f32()
     }
     #[cfg(all(
         target_arch = "x86_64",
@@ -205,8 +224,9 @@ impl CacheElem for half::f16 {
         target_feature = "fma"
     ))]
     #[inline(always)]
-    unsafe fn load8(p: *const half::f16) -> std::arch::x86_64::__m256 {
+    unsafe fn load8(row: *const half::f16, x: usize, _d: usize) -> std::arch::x86_64::__m256 {
         use std::arch::x86_64::*;
+        let p = row.add(x);
         // F16C's VCVTPH2PS: eight halves to eight singles, exact. Every
         // processor with AVX2 has it; a build that leaves it out widens one
         // element at a time to the same values (and `HALF_KERNELS` sends its
@@ -223,9 +243,9 @@ impl CacheElem for half::f16 {
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    unsafe fn load4(p: *const half::f16) -> std::arch::aarch64::float32x4_t {
+    unsafe fn load4(row: *const half::f16, x: usize, _d: usize) -> std::arch::aarch64::float32x4_t {
         use std::arch::aarch64::*;
-        let h = vld1_u16(p.cast::<u16>());
+        let h = vld1_u16(row.add(x).cast::<u16>());
         let w: float32x4_t;
         // FCVTL: four halves to four singles, exact — base ARMv8 Advanced
         // SIMD, the instruction the `half` crate widens with
@@ -238,6 +258,113 @@ impl CacheElem for half::f16 {
             options(pure, nomem, nostack)
         );
         w
+    }
+}
+
+/// Values per scale in the 8-bit cache (#606): llama.cpp's `QK8_0`.
+pub(crate) const Q8_BLOCK: usize = 32;
+
+/// Bytes a row of `d` values takes in the 8-bit cache (#606): its `d` int8
+/// values, then a little-endian f16 scale for each [`Q8_BLOCK`] of them — 136
+/// at `d = 128`, against 256 as halves.
+pub(crate) const fn q8_row_len(d: usize) -> usize {
+    d + 2 * (d / Q8_BLOCK)
+}
+
+/// `x`, `d` values (`d` a multiple of [`Q8_BLOCK`]), as a row of the 8-bit
+/// cache (#606). Per block: the scale `s = f16(amax / 127)`, at least f16's
+/// smallest normal (2⁻¹⁴: no subnormal scale, so a row read back and written
+/// again is the same row), and each value `clamp(round_ties_even(x / s),
+/// ±127)` — by the f16 scale it is read back with. A block's largest value
+/// lands on ±127 whichever way `s` rounded (within 2⁻¹¹ of `amax / 127`). A
+/// NaN is written as 0.
+///
+/// Prior art: llama.cpp's `quantize_row_q8_0_ref` (`ggml-quants.c`): the same
+/// block and scale, but its values rounded by `127 / amax`, before the scale
+/// was rounded to f16.
+pub(crate) fn quantize_q8_row(x: &[f32], out: &mut [u8]) {
+    let d = x.len();
+    assert!(d.is_multiple_of(Q8_BLOCK) && out.len() == q8_row_len(d));
+    let (values, scales) = out.split_at_mut(d);
+    let (blocks, _) = x.as_chunks::<Q8_BLOCK>();
+    let (qs, _) = values.as_chunks_mut::<Q8_BLOCK>();
+    for (b, (block, qb)) in blocks.iter().zip(qs.iter_mut()).enumerate() {
+        let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let s = half::f16::from_f32(amax / 127.0).max(half::f16::MIN_POSITIVE);
+        let sf = s.to_f32();
+        for (q, &v) in qb.iter_mut().zip(block) {
+            *q = (v / sf).round_ties_even().clamp(-127.0, 127.0) as i8 as u8;
+        }
+        scales[2 * b..2 * b + 2].copy_from_slice(&s.to_le_bytes());
+    }
+}
+
+/// Value `x` of an 8-bit row of `d` values, worked out apart from every
+/// kernel: what the tests hold the kernels to.
+#[cfg(test)]
+pub(crate) fn q8_value(row: &[u8], x: usize, d: usize) -> f32 {
+    let s = d + 2 * (x / Q8_BLOCK);
+    f32::from(row[x] as i8) * half::f16::from_le_bytes([row[s], row[s + 1]]).to_f32()
+}
+
+/// The f16 scale of value `x`'s block in the 8-bit row of `d` values at `row`.
+///
+/// # Safety
+/// `row` must point at a whole row ([`q8_row_len`]); `x < d`.
+#[inline(always)]
+unsafe fn q8_scale(row: *const u8, x: usize, d: usize) -> half::f16 {
+    half::f16::from_le_bytes(row.add(d + 2 * (x / Q8_BLOCK)).cast::<[u8; 2]>().read())
+}
+
+/// A byte of the 8-bit cache (#606): a row is `d` int8 values, then their
+/// blocks' f16 scales ([`q8_row_len`], written by [`quantize_q8_row`]); value
+/// `x` is its int8 times its block's scale, exactly. The kernels read the
+/// bytes themselves, as they read halves (#547): widened into scratch first,
+/// the half cache took 12.7 ms a step against a 7.2 ms read floor.
+impl CacheElem for u8 {
+    #[inline(always)]
+    fn row_len(d: usize) -> usize {
+        q8_row_len(d)
+    }
+    #[inline(always)]
+    unsafe fn value(row: *const u8, x: usize, d: usize) -> f32 {
+        f32::from(*row.add(x) as i8) * q8_scale(row, x, d).to_f32()
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    #[inline(always)]
+    unsafe fn load8(row: *const u8, x: usize, d: usize) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        // Eight bytes, sign-extended to eight int32 and made singles (exact),
+        // times the block's scale (exact: 8 + 11 significant bits).
+        let w = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(row.add(x).cast())));
+        let s = q8_scale(row, x, d);
+        #[cfg(target_feature = "f16c")]
+        let s = _mm256_cvtph_ps(_mm_set1_epi16(s.to_bits() as i16));
+        #[cfg(not(target_feature = "f16c"))]
+        let s = _mm256_set1_ps(s.to_f32());
+        _mm256_mul_ps(w, s)
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn load4(row: *const u8, x: usize, d: usize) -> std::arch::aarch64::float32x4_t {
+        use std::arch::aarch64::*;
+        // Four bytes, sign-extended twice (SXTL) and made singles (SCVTF),
+        // times the block's scale widened by FCVTL in every lane.
+        let q = vreinterpret_s8_u32(vdup_n_u32(row.add(x).cast::<u32>().read_unaligned()));
+        let w = vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(q))));
+        let h = vdup_n_u16(q8_scale(row, x, d).to_bits());
+        let s: float32x4_t;
+        std::arch::asm!(
+            "fcvtl {0:v}.4s, {1:v}.4h",
+            out(vreg) s,
+            in(vreg) h,
+            options(pure, nomem, nostack)
+        );
+        vmulq_f32(w, s)
     }
 }
 
@@ -367,15 +494,17 @@ fn chunk_partials_widened<'m>(
     });
 }
 
-/// One group's keys or values as the cache stores them: f32, or the half
-/// cache (#174).
+/// One group's keys or values as the cache stores them: f32, the half cache
+/// (#174), or the 8-bit cache's rows (#606, [`q8_row_len`] bytes each).
 #[derive(Clone, Copy)]
 pub(crate) enum Plane<'a> {
     F32(&'a [f32]),
     F16(&'a [half::f16]),
+    Q8(&'a [u8]),
 }
 
-/// [`chunk_partials`] or [`chunk_partials_half`], as `k` and `v` are stored.
+/// [`chunk_partials`], [`chunk_partials_half`] or the 8-bit cache's
+/// [`chunk_partials_at`], as `k` and `v` are stored.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn chunk_partials_of<'m>(
     q: &[f32],
@@ -398,6 +527,19 @@ pub(crate) fn chunk_partials_of<'m>(
         (Plane::F16(k), Plane::F16(v)) => chunk_partials_half(
             q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
         ),
+        (Plane::Q8(k), Plane::Q8(v)) => {
+            let s_len = k.len() / q8_row_len(d);
+            let keys = KeysFrom {
+                k,
+                v,
+                first: 0,
+                s_len,
+                in_memory: true,
+            };
+            chunk_partials_at(
+                q, seen, keys, d, key_origin, ac, mask, scale, softcap, scores, part,
+            )
+        }
         _ => unreachable!("a layer's keys and values are kept in one storage"),
     }
 }
@@ -409,7 +551,8 @@ thread_local! {
         const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
-/// [`chunk_partials`] over keys held from `keys.first` on, f32 or half.
+/// [`chunk_partials`] over keys held from `keys.first` on: f32, half or 8-bit
+/// rows ([`CacheElem::row_len`] elements apart).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
     q: &[f32],
@@ -433,11 +576,13 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
     } = keys_from;
     let nr = seen.len();
     let w = partial_len(d);
+    // Elements from one key's row to the next: `d`, or an 8-bit row's.
+    let rs = T::row_len(d);
     // This chunk's keys, as indices into the group: `c0..c1`; `k` and `v`
     // hold them from `first`.
     let Range { start: c0, end: c1 } = chunk_keys(key_origin, s_len, ac);
     assert!(first <= c0 && q.len() >= nr * d);
-    assert!(k.len() >= (c1 - first) * d && v.len() >= (c1 - first) * d);
+    assert!(k.len() >= (c1 - first) * rs && v.len() >= (c1 - first) * rs);
     assert!(scores.len() >= nr * CHUNK && part.len() >= nr * w);
     // The keys of this chunk row `r` reads, as indices into `k`; empty for a
     // row that sees none of them or (below) whose every one is masked.
@@ -478,7 +623,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
             let kn = (tile.end - kt).min(KEY_TILE);
             if fetch_ahead && kt + kn > fetched_to {
                 let from = kt.max(fetched_to);
-                prefetch_l2(&v[(from - first) * d..(kt + kn - first) * d]);
+                prefetch_l2(&v[(from - first) * rs..(kt + kn - first) * rs]);
                 fetched_to = kt + kn;
             }
             let mut rr = r;
@@ -490,7 +635,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
                     qk_rows::<T>(
                         &q[rr * d..(rr + rb) * d],
                         rb,
-                        &k[(from - first) * d..(to - first) * d],
+                        &k[(from - first) * rs..(to - first) * rs],
                         to - from,
                         d,
                         &mut scores[rr * CHUNK + from - c0..],
@@ -548,7 +693,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
         // The old decode loop, kept for the A/B: each value row read once, in
         // order, and added into every row that sees it in memory.
         for j in span {
-            let vj = &v[(j - first) * d..(j - first + 1) * d];
+            let vj = &v[(j - first) * rs..(j - first + 1) * rs];
             for (i, rk) in keys.iter().enumerate() {
                 if rk.contains(&j) {
                     axpy(
@@ -577,7 +722,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
                 pv_rows::<T>(
                     &scores[r * CHUNK + a - c0..],
                     rb,
-                    &v[(a - first) * d..(b - first) * d],
+                    &v[(a - first) * rs..(b - first) * rs],
                     b - a,
                     d,
                     &mut part[r * w + 2..],
@@ -589,7 +734,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
                     for j in a.max(rk.start)..b.min(rk.end) {
                         axpy(
                             scores[i * CHUNK + j - c0],
-                            &v[(j - first) * d..(j - first + 1) * d],
+                            &v[(j - first) * rs..(j - first + 1) * rs],
                             o,
                         );
                     }
@@ -788,7 +933,9 @@ pub(crate) fn finish_row(acc: &[f32], o: &mut [f32]) {
 /// processor has one. THE value-sum step: every `Σ p·v` here is this, in key
 /// order — over f32 values or the half cache's, widened as read.
 pub(crate) fn axpy<T: CacheElem>(a: f32, x: &[T], y: &mut [f32]) {
-    let n = x.len().min(y.len());
+    // `x` is one whole row of `y.len()` values.
+    let n = y.len();
+    assert!(x.len() >= T::row_len(n));
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
@@ -811,23 +958,24 @@ pub(crate) fn axpy<T: CacheElem>(a: f32, x: &[T], y: &mut [f32]) {
         ),
         target_arch = "aarch64"
     )))]
-    portable::axpy(a, &x[..n], &mut y[..n])
+    portable::axpy(a, x, y)
 }
 
 /// `out[r * CHUNK + j] = dot(q_r, k_j)` for `rb` rows (≤ 4) and keys `0..keys`.
 fn qk_rows<T: CacheElem>(q: &[f32], rb: usize, k: &[T], keys: usize, d: usize, out: &mut [f32]) {
-    assert!(q.len() >= rb * d && k.len() >= keys * d);
+    let rs = T::row_len(d);
+    assert!(q.len() >= rb * d && k.len() >= keys * rs);
     assert!(rb >= 1 && out.len() >= (rb - 1) * CHUNK + keys);
     // As many keys a call as keep the products in eight vector registers.
     macro_rules! rows {
         ($r:literal; $full:literal; $($c:literal),*) => {{
             let mut j = 0;
             while j + $full <= keys {
-                qk::<T, $r, $full>(&q[..$r * d], &k[j * d..], d, &mut out[j..]);
+                qk::<T, $r, $full>(&q[..$r * d], &k[j * rs..], d, &mut out[j..]);
                 j += $full;
             }
             match keys - j {
-                $($c => qk::<T, $r, $c>(&q[..$r * d], &k[j * d..], d, &mut out[j..]),)*
+                $($c => qk::<T, $r, $c>(&q[..$r * d], &k[j * rs..], d, &mut out[j..]),)*
                 _ => {}
             }
         }};
@@ -844,7 +992,7 @@ fn qk_rows<T: CacheElem>(q: &[f32], rb: usize, k: &[T], keys: usize, d: usize, o
 /// `R × C` scores (`R · C ≤ 8`): `out[r * CHUNK + c] = dot(q_r, k_c)`.
 #[inline(always)]
 fn qk<T: CacheElem, const R: usize, const C: usize>(q: &[f32], k: &[T], d: usize, out: &mut [f32]) {
-    assert!(R * C <= 8 && q.len() >= R * d && k.len() >= C * d);
+    assert!(R * C <= 8 && q.len() >= R * d && k.len() >= C * T::row_len(d));
     assert!(out.len() >= (R - 1) * CHUNK + C);
     #[cfg(all(
         target_arch = "x86_64",
@@ -888,7 +1036,7 @@ fn pv_rows<T: CacheElem>(
     if keys == 0 {
         return;
     }
-    assert!((1..=4).contains(&rb) && v.len() >= keys * d);
+    assert!((1..=4).contains(&rb) && v.len() >= keys * T::row_len(d));
     assert!(p.len() >= (rb - 1) * CHUNK + keys && o.len() >= (rb - 1) * o_stride + d);
     macro_rules! go {
         ($r:literal) => {{
@@ -964,25 +1112,33 @@ mod portable {
     /// dimensions past the last eight, in order. 64-bit ARM runs `neon::qk`
     /// instead; tests compare the two.
     pub(super) fn dot<T: CacheElem>(q: &[f32], k: &[T]) -> f32 {
-        let d = q.len().min(k.len());
+        // `k` is one whole row of `q.len()` values.
+        let d = q.len();
+        assert!(k.len() >= T::row_len(d));
+        // SAFETY: `k` holds a whole row (asserted); every `x` read is `< d`.
+        let at = |x: usize| unsafe { T::value(k.as_ptr(), x, d) };
         let lanes = d / 8;
         let mut acc = [0f32; 8];
         for b in 0..lanes {
             for (i, a) in acc.iter_mut().enumerate() {
-                *a = madd(q[b * 8 + i], k[b * 8 + i].widen(), *a);
+                *a = madd(q[b * 8 + i], at(b * 8 + i), *a);
             }
         }
         let mut tail = 0f32;
-        for x in lanes * 8..d {
-            tail = madd(q[x], k[x].widen(), tail);
+        for (x, &qx) in q.iter().enumerate().skip(lanes * 8) {
+            tail = madd(qx, at(x), tail);
         }
         ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail
     }
 
     /// 64-bit ARM runs `neon::axpy` instead; tests compare the two.
     pub(super) fn axpy<T: CacheElem>(a: f32, x: &[T], y: &mut [f32]) {
-        for (yi, &xi) in y.iter_mut().zip(x) {
-            *yi = madd(a, xi.widen(), *yi);
+        // `x` is one whole row of `y.len()` values.
+        let d = y.len();
+        assert!(x.len() >= T::row_len(d));
+        for (i, yi) in y.iter_mut().enumerate() {
+            // SAFETY: `x` holds a whole row (asserted); `i < d`.
+            *yi = madd(a, unsafe { T::value(x.as_ptr(), i, d) }, *yi);
         }
     }
 
@@ -992,9 +1148,10 @@ mod portable {
         d: usize,
         out: &mut [f32],
     ) {
+        let rs = T::row_len(d);
         for r in 0..R {
             for c in 0..C {
-                out[r * super::CHUNK + c] = dot(&q[r * d..(r + 1) * d], &k[c * d..(c + 1) * d]);
+                out[r * super::CHUNK + c] = dot(&q[r * d..(r + 1) * d], &k[c * rs..(c + 1) * rs]);
             }
         }
     }
@@ -1008,10 +1165,11 @@ mod portable {
         o: &mut [f32],
         o_stride: usize,
     ) {
+        let rs = T::row_len(d);
         for j in 0..keys {
             for r in 0..R {
                 let row = &mut o[r * o_stride..r * o_stride + d];
-                axpy(p[r * super::CHUNK + j], &v[j * d..(j + 1) * d], row);
+                axpy(p[r * super::CHUNK + j], &v[j * rs..(j + 1) * rs], row);
             }
         }
     }
@@ -1054,11 +1212,12 @@ mod avx {
         out: *mut f32,
     ) {
         let lanes = d / 8;
+        let rs = T::row_len(d);
         let mut acc = [[_mm256_setzero_ps(); C]; R];
         for b in 0..lanes {
             let mut kv = [_mm256_setzero_ps(); C];
             for (c, kc) in kv.iter_mut().enumerate() {
-                *kc = T::load8(k.add(c * d + b * 8));
+                *kc = T::load8(k.add(c * rs), b * 8, d);
             }
             for (r, acc_r) in acc.iter_mut().enumerate() {
                 let qv = _mm256_loadu_ps(q.add(r * d + b * 8));
@@ -1079,7 +1238,7 @@ mod avx {
             for c in 0..C {
                 let mut tail = 0f32;
                 for x in lanes * 8..d {
-                    tail = (*q.add(r * d + x)).mul_add((*k.add(c * d + x)).widen(), tail);
+                    tail = (*q.add(r * d + x)).mul_add(T::value(k.add(c * rs), x, d), tail);
                 }
                 *out.add(r * CHUNK + c) = sums[r * C + c] + tail;
             }
@@ -1097,6 +1256,7 @@ mod avx {
         o: *mut f32,
         o_stride: usize,
     ) {
+        let rs = T::row_len(d);
         let mut x = 0;
         while x + 16 <= d {
             let mut acc = [[_mm256_setzero_ps(); 2]; R];
@@ -1105,8 +1265,8 @@ mod avx {
                 a[1] = _mm256_loadu_ps(o.add(r * o_stride + x + 8));
             }
             for j in 0..keys {
-                let v0 = T::load8(v.add(j * d + x));
-                let v1 = T::load8(v.add(j * d + x + 8));
+                let v0 = T::load8(v.add(j * rs), x, d);
+                let v1 = T::load8(v.add(j * rs), x + 8, d);
                 for (r, a) in acc.iter_mut().enumerate() {
                     let pr = _mm256_broadcast_ss(&*p.add(r * CHUNK + j));
                     a[0] = _mm256_fmadd_ps(pr, v0, a[0]);
@@ -1125,7 +1285,7 @@ mod avx {
                 *a = _mm256_loadu_ps(o.add(r * o_stride + x));
             }
             for j in 0..keys {
-                let v0 = T::load8(v.add(j * d + x));
+                let v0 = T::load8(v.add(j * rs), x, d);
                 for (r, a) in acc.iter_mut().enumerate() {
                     let pr = _mm256_broadcast_ss(&*p.add(r * CHUNK + j));
                     *a = _mm256_fmadd_ps(pr, v0, *a);
@@ -1140,7 +1300,7 @@ mod avx {
             for j in 0..keys {
                 for r in 0..R {
                     let y = o.add(r * o_stride + xx);
-                    *y = (*p.add(r * CHUNK + j)).mul_add((*v.add(j * d + xx)).widen(), *y);
+                    *y = (*p.add(r * CHUNK + j)).mul_add(T::value(v.add(j * rs), xx, d), *y);
                 }
             }
         }
@@ -1152,12 +1312,12 @@ mod avx {
         let av = _mm256_set1_ps(a);
         let mut i = 0;
         while i + 8 <= n {
-            let r = _mm256_fmadd_ps(av, T::load8(x.add(i)), _mm256_loadu_ps(y.add(i)));
+            let r = _mm256_fmadd_ps(av, T::load8(x, i, n), _mm256_loadu_ps(y.add(i)));
             _mm256_storeu_ps(y.add(i), r);
             i += 8;
         }
         while i < n {
-            *y.add(i) = a.mul_add((*x.add(i)).widen(), *y.add(i));
+            *y.add(i) = a.mul_add(T::value(x, i, n), *y.add(i));
             i += 1;
         }
     }
@@ -1195,12 +1355,12 @@ mod neon {
         while i + 4 <= n {
             vst1q_f32(
                 y.add(i),
-                vfmaq_f32(vld1q_f32(y.add(i)), av, T::load4(x.add(i))),
+                vfmaq_f32(vld1q_f32(y.add(i)), av, T::load4(x, i, n)),
             );
             i += 4;
         }
         while i < n {
-            *y.add(i) = a.mul_add((*x.add(i)).widen(), *y.add(i));
+            *y.add(i) = a.mul_add(T::value(x, i, n), *y.add(i));
             i += 1;
         }
     }
@@ -1217,12 +1377,13 @@ mod neon {
         out: *mut f32,
     ) {
         let lanes = d / 8;
+        let rs = T::row_len(d);
         let mut acc = [[[vdupq_n_f32(0.0); 2]; C]; R];
         for b in 0..lanes {
             let mut kv = [[vdupq_n_f32(0.0); 2]; C];
             for (c, kc) in kv.iter_mut().enumerate() {
-                let at = k.add(c * d + b * 8);
-                *kc = [T::load4(at), T::load4(at.add(4))];
+                let row = k.add(c * rs);
+                *kc = [T::load4(row, b * 8, d), T::load4(row, b * 8 + 4, d)];
             }
             for (r, acc_r) in acc.iter_mut().enumerate() {
                 let at = q.add(r * d + b * 8);
@@ -1240,7 +1401,7 @@ mod neon {
                 let tree = vgetq_lane_f32::<0>(quads) + vgetq_lane_f32::<1>(quads);
                 let mut tail = 0f32;
                 for x in lanes * 8..d {
-                    tail = (*q.add(r * d + x)).mul_add((*k.add(c * d + x)).widen(), tail);
+                    tail = (*q.add(r * d + x)).mul_add(T::value(k.add(c * rs), x, d), tail);
                 }
                 *out.add(r * CHUNK + c) = tree + tail;
             }
@@ -1257,6 +1418,7 @@ mod neon {
         o: *mut f32,
         o_stride: usize,
     ) {
+        let rs = T::row_len(d);
         let mut x = 0;
         while x + 16 <= d {
             let mut acc = [[vdupq_n_f32(0.0); 4]; R];
@@ -1266,12 +1428,12 @@ mod neon {
                 }
             }
             for j in 0..keys {
-                let at = v.add(j * d + x);
+                let row = v.add(j * rs);
                 let vj = [
-                    T::load4(at),
-                    T::load4(at.add(4)),
-                    T::load4(at.add(8)),
-                    T::load4(at.add(12)),
+                    T::load4(row, x, d),
+                    T::load4(row, x + 4, d),
+                    T::load4(row, x + 8, d),
+                    T::load4(row, x + 12, d),
                 ];
                 for (r, a) in acc.iter_mut().enumerate() {
                     let pr = vdupq_n_f32(*p.add(r * CHUNK + j));
@@ -1293,7 +1455,7 @@ mod neon {
                 *a = vld1q_f32(o.add(r * o_stride + x));
             }
             for j in 0..keys {
-                let vj = T::load4(v.add(j * d + x));
+                let vj = T::load4(v.add(j * rs), x, d);
                 for (r, a) in acc.iter_mut().enumerate() {
                     *a = vfmaq_f32(*a, vdupq_n_f32(*p.add(r * CHUNK + j)), vj);
                 }
@@ -1307,7 +1469,7 @@ mod neon {
             for r in 0..R {
                 let mut y = *o.add(r * o_stride + x);
                 for j in 0..keys {
-                    y = (*p.add(r * CHUNK + j)).mul_add((*v.add(j * d + x)).widen(), y);
+                    y = (*p.add(r * CHUNK + j)).mul_add(T::value(v.add(j * rs), x, d), y);
                 }
                 *o.add(r * o_stride + x) = y;
             }
@@ -1498,6 +1660,181 @@ mod tests {
                         &seen,
                         &k,
                         &v,
+                        d,
+                        key_origin,
+                        ac,
+                        &mask,
+                        0.088,
+                        softcap,
+                        &mut scores,
+                        &mut want,
+                    );
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "chunk {ac} softcap={softcap:?} masked={masked}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn q8_rows(x: &[f32], d: usize) -> Vec<u8> {
+        let mut out = vec![0u8; x.len() / d * q8_row_len(d)];
+        for (row, o) in x.chunks_exact(d).zip(out.chunks_exact_mut(q8_row_len(d))) {
+            quantize_q8_row(row, o);
+        }
+        out
+    }
+
+    fn q8_values(rows: &[u8], d: usize) -> Vec<f32> {
+        rows.chunks_exact(q8_row_len(d))
+            .flat_map(|row| (0..d).map(move |x| q8_value(row, x, d)))
+            .collect()
+    }
+
+    /// The kernels reading an 8-bit cache themselves (#606) make exactly the
+    /// products and sums the f32 kernels make from the values it holds — at
+    /// every block shape the dispatch uses and at two, three, four and eight
+    /// blocks a row.
+    #[test]
+    fn the_kernels_read_8bit_rows_as_their_values_exactly() {
+        for d in [64usize, 96, 128, 256] {
+            let rs = q8_row_len(d);
+            let q = noise(4 * d, d as u32);
+            let k8 = q8_rows(&noise(8 * d, 7 + d as u32), d);
+            let k32 = q8_values(&k8, d);
+            for rb in 1..=4usize {
+                for keys in 1..=8usize {
+                    let mut got = vec![f32::NAN; 4 * CHUNK];
+                    qk_rows(&q[..rb * d], rb, &k8[..keys * rs], keys, d, &mut got);
+                    let mut want = vec![f32::NAN; 4 * CHUNK];
+                    qk_rows(&q[..rb * d], rb, &k32[..keys * d], keys, d, &mut want);
+                    assert_eq!(bits(&got), bits(&want), "qk d={d} rows={rb} keys={keys}");
+                }
+            }
+            let keys = 37;
+            let p = noise(4 * CHUNK, 3 + d as u32);
+            let v8 = q8_rows(&noise(keys * d, 11 + d as u32), d);
+            let v32 = q8_values(&v8, d);
+            let w = partial_len(d);
+            let start = noise(4 * w, 5);
+            for rb in 1..=4usize {
+                let mut got = start.clone();
+                pv_rows(&p, rb, &v8, keys, d, &mut got, w);
+                let mut want = start.clone();
+                pv_rows(&p, rb, &v32, keys, d, &mut want, w);
+                assert_eq!(bits(&got), bits(&want), "pv d={d} rows={rb}");
+                // And the portable arithmetic the vector kernels must equal.
+                let mut plain = start.clone();
+                match rb {
+                    1 => portable::pv::<u8, 1>(&p, &v8, keys, d, &mut plain, w),
+                    2 => portable::pv::<u8, 2>(&p, &v8, keys, d, &mut plain, w),
+                    3 => portable::pv::<u8, 3>(&p, &v8, keys, d, &mut plain, w),
+                    _ => portable::pv::<u8, 4>(&p, &v8, keys, d, &mut plain, w),
+                }
+                assert_eq!(bits(&got), bits(&plain), "portable pv d={d} rows={rb}");
+            }
+            let mut got = start[..d].to_vec();
+            axpy(0.37, &v8[..rs], &mut got);
+            let mut want = start[..d].to_vec();
+            axpy(0.37, &v32[..d], &mut want);
+            assert_eq!(bits(&got), bits(&want), "axpy d={d}");
+            let mut one = [0f32; 1];
+            portable::qk::<u8, 1, 1>(&q, &k8, d, &mut one);
+            let mut vec_one = vec![f32::NAN; CHUNK];
+            qk_rows(&q[..d], 1, &k8[..rs], 1, d, &mut vec_one);
+            assert_eq!(one[0].to_bits(), vec_one[0].to_bits(), "portable qk d={d}");
+        }
+    }
+
+    /// The 8-bit row (#606): each block's largest value lands on ±127, every
+    /// value within half a step of what was written, a zero or a tiny block's
+    /// scale is f16's smallest normal, and a row read back and written again
+    /// is the same bytes.
+    #[test]
+    fn an_8bit_row_keeps_each_value_within_half_a_step_and_writes_back_the_same() {
+        let d = 128;
+        let mut x = noise(d, 9);
+        x[32..64].iter_mut().for_each(|v| *v *= 1e-7); // a tiny block
+        x[64..96].iter_mut().for_each(|v| *v = 0.0); // a zero block
+        x[96] = 300.0; // an outlier owns its block's scale
+        let mut row = vec![0u8; q8_row_len(d)];
+        quantize_q8_row(&x, &mut row);
+        assert_eq!(row.len(), 136);
+        let back: Vec<f32> = (0..d).map(|i| q8_value(&row, i, d)).collect();
+        for b in 0..d / Q8_BLOCK {
+            let s = half::f16::from_le_bytes([row[d + 2 * b], row[d + 2 * b + 1]]);
+            assert!(s >= half::f16::MIN_POSITIVE, "block {b}'s scale is normal");
+            let block = b * Q8_BLOCK..(b + 1) * Q8_BLOCK;
+            let qmax = row[block.clone()]
+                .iter()
+                .map(|&q| (q as i8).unsigned_abs())
+                .max();
+            if b == 0 || b == 3 {
+                assert_eq!(qmax, Some(127), "block {b}'s largest value is ±127");
+            }
+            for i in block {
+                assert!((x[i] - back[i]).abs() <= s.to_f32() / 2.0, "value {i}");
+            }
+        }
+        assert!(back[64..96].iter().all(|&v| v == 0.0));
+        let mut again = vec![0u8; q8_row_len(d)];
+        quantize_q8_row(&back, &mut again);
+        assert_eq!(again, row, "a row read back writes back the same");
+    }
+
+    /// A whole chunk over an 8-bit cache is the chunk over its values, bit for
+    /// bit: rows seeing different spans of the chunk, a mask, a soft-cap, keys
+    /// starting mid-chunk.
+    #[test]
+    fn an_8bit_chunk_is_the_chunk_over_its_values_exactly() {
+        let (d, nr, s_len, key_origin) = (128usize, 6usize, 700usize, 100usize);
+        let q = noise(nr * d, 1);
+        let k8 = q8_rows(&noise(s_len * d, 2), d);
+        let v8 = q8_rows(&noise(s_len * d, 3), d);
+        let (k32, v32) = (q8_values(&k8, d), q8_values(&v8, d));
+        let w = partial_len(d);
+        let seen: Vec<Range<usize>> = (0..nr).map(|r| 0..s_len - (nr - 1 - r) * 37).collect();
+        let masks: Vec<Vec<f32>> = (0..nr)
+            .map(|r| {
+                (0..s_len)
+                    .map(|j| {
+                        if j >= seen[r].end {
+                            f32::NEG_INFINITY
+                        } else {
+                            (j % 5) as f32 * -0.25
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for softcap in [None, Some(30.0f32)] {
+            for masked in [false, true] {
+                let mask = |r: usize| masked.then(|| masks[r].as_slice());
+                for ac in chunks_spanned(key_origin, s_len) {
+                    let mut scores = vec![0f32; nr * CHUNK];
+                    let mut got = vec![f32::NAN; nr * w];
+                    chunk_partials_of(
+                        &q,
+                        &seen,
+                        Plane::Q8(&k8),
+                        Plane::Q8(&v8),
+                        d,
+                        key_origin,
+                        ac,
+                        &mask,
+                        0.088,
+                        softcap,
+                        &mut scores,
+                        &mut got,
+                    );
+                    let mut want = vec![f32::NAN; nr * w];
+                    chunk_partials(
+                        &q,
+                        &seen,
+                        &k32,
+                        &v32,
                         d,
                         key_origin,
                         ac,

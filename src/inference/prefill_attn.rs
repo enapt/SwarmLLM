@@ -37,7 +37,7 @@ use candle_core::{CpuStorage, Device, Layout, Result, Storage, Tensor};
 use rayon::prelude::*;
 
 use crate::inference::attn_rows;
-use crate::inference::decode_attn::{cache_dtypes_read, kv_planes};
+use crate::inference::decode_attn::{cache_dtypes_read, kv_planes, stored_row_len};
 
 /// `SWARMLLM_PREFILL_ATTN=standard` → never use the kernel (A/B switch).
 pub fn prefill_kernel_enabled() -> bool {
@@ -181,10 +181,15 @@ pub fn gqa_prefill_attention_cpu(
         return Ok(None);
     }
     let (kb, n_kv_head, s_len, kd) = k.dims4()?;
-    if kb != b || kd != d || n_kv_head == 0 || n_head % n_kv_head != 0 || s_len == 0 {
+    if kb != b
+        || Some(kd) != stored_row_len(k.dtype(), d)
+        || n_kv_head == 0
+        || n_head % n_kv_head != 0
+        || s_len == 0
+    {
         return Ok(None);
     }
-    if v.dims4()? != (b, n_kv_head, s_len, d) {
+    if v.dims4()? != (b, n_kv_head, s_len, kd) {
         return Ok(None);
     }
     let n_rep = n_head / n_kv_head;
@@ -506,70 +511,81 @@ mod tests {
             (8, 2, 900, None, Some(300)),
         ] {
             let d = 128;
-            let k = Tensor::randn(0f32, 1.0, (1, n_kv_head, s_len, d), &dev).unwrap();
-            let v = Tensor::randn(0f32, 1.0, (1, n_kv_head, s_len, d), &dev).unwrap();
+            let k32 = Tensor::randn(0f32, 1.0, (1, n_kv_head, s_len, d), &dev).unwrap();
+            let v32 = Tensor::randn(0f32, 1.0, (1, n_kv_head, s_len, d), &dev).unwrap();
             let q_all = Tensor::randn(0f32, 1.0, (1, n_head, s_len, d), &dev).unwrap();
-            let scale = 1.0 / (d as f32).sqrt();
-            // Positions `from..to` as ONE forward, its keys cut and handed over
-            // as a layer hands them: from the first query's window
-            // (`layers::window_start`), with that position as their origin. A
-            // lone position reads no mask, as a decode step reads none.
-            let forward = |from: usize, to: usize| -> Vec<Vec<u32>> {
-                let q_len = to - from;
-                let cut = window
-                    .and_then(|w| crate::inference::layers::window_start(w, from, q_len))
-                    .unwrap_or(0);
-                let q = q_all.narrow(2, from, q_len).unwrap();
-                let kk = k.narrow(2, cut, to - cut).unwrap();
-                let vv = v.narrow(2, cut, to - cut).unwrap();
-                let out = if q_len == 1 {
-                    crate::inference::decode_attn::gqa_decode_attention_cpu(
-                        &q, &kk, &vv, None, scale, softcap, cut, None,
-                    )
-                } else {
-                    let m: Vec<f32> = (from..to)
-                        .flat_map(|p| {
-                            (cut..to).map(move |j| {
-                                if j > p || window.is_some_and(|w| p - j >= w) {
-                                    f32::NEG_INFINITY
-                                } else {
-                                    0.0
-                                }
-                            })
-                        })
-                        .collect();
-                    let m = Tensor::from_vec(m, (q_len, to - cut), &dev).unwrap();
-                    gqa_prefill_attention_cpu(&q, &kk, &vv, Some(&m), scale, softcap, cut, None)
-                }
-                .unwrap()
-                .expect("a kernel takes these inputs");
-                // [position][head × d] as bits, so rows compare by position.
-                (0..q_len)
-                    .map(|i| {
-                        out.narrow(2, i, 1)
-                            .unwrap()
-                            .flatten_all()
-                            .unwrap()
-                            .to_vec1::<f32>()
-                            .unwrap()
-                            .iter()
-                            .map(|x| x.to_bits())
-                            .collect()
-                    })
-                    .collect()
+            // The f32 cache and the 8-bit one (#606): each holds #179 itself.
+            let q8 = |t: &Tensor| {
+                crate::inference::decode_attn::q8_cache_of(t)
+                    .unwrap()
+                    .unwrap()
             };
-            let case = format!("{n_head}/{n_kv_head} S={s_len} window={window:?}");
-            let whole = forward(0, s_len);
-            let split_at = s_len / 2 + 3;
-            for (i, row) in forward(split_at, s_len).iter().enumerate() {
-                let p = split_at + i;
-                assert_eq!(row, &whole[p], "{case}: position {p} in a later piece");
-            }
-            for (p, row) in forward(0, s_len - 1).iter().enumerate() {
-                assert_eq!(row, &whole[p], "{case}: position {p} in a shorter prompt");
-            }
-            for p in [1, s_len / 3, s_len - 1] {
-                assert_eq!(forward(p, p + 1)[0], whole[p], "{case}: position {p} alone");
+            for (store, k, v) in [
+                ("f32", k32.clone(), v32.clone()),
+                ("8-bit", q8(&k32), q8(&v32)),
+            ] {
+                let scale = 1.0 / (d as f32).sqrt();
+                // Positions `from..to` as ONE forward, its keys cut and handed over
+                // as a layer hands them: from the first query's window
+                // (`layers::window_start`), with that position as their origin. A
+                // lone position reads no mask, as a decode step reads none.
+                let forward = |from: usize, to: usize| -> Vec<Vec<u32>> {
+                    let q_len = to - from;
+                    let cut = window
+                        .and_then(|w| crate::inference::layers::window_start(w, from, q_len))
+                        .unwrap_or(0);
+                    let q = q_all.narrow(2, from, q_len).unwrap();
+                    let kk = k.narrow(2, cut, to - cut).unwrap();
+                    let vv = v.narrow(2, cut, to - cut).unwrap();
+                    let out = if q_len == 1 {
+                        crate::inference::decode_attn::gqa_decode_attention_cpu(
+                            &q, &kk, &vv, None, scale, softcap, cut, None,
+                        )
+                    } else {
+                        let m: Vec<f32> = (from..to)
+                            .flat_map(|p| {
+                                (cut..to).map(move |j| {
+                                    if j > p || window.is_some_and(|w| p - j >= w) {
+                                        f32::NEG_INFINITY
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                            })
+                            .collect();
+                        let m = Tensor::from_vec(m, (q_len, to - cut), &dev).unwrap();
+                        gqa_prefill_attention_cpu(&q, &kk, &vv, Some(&m), scale, softcap, cut, None)
+                    }
+                    .unwrap()
+                    .expect("a kernel takes these inputs");
+                    // [position][head × d] as bits, so rows compare by position.
+                    (0..q_len)
+                        .map(|i| {
+                            out.narrow(2, i, 1)
+                                .unwrap()
+                                .flatten_all()
+                                .unwrap()
+                                .to_vec1::<f32>()
+                                .unwrap()
+                                .iter()
+                                .map(|x| x.to_bits())
+                                .collect()
+                        })
+                        .collect()
+                };
+                let case = format!("{store} {n_head}/{n_kv_head} S={s_len} window={window:?}");
+                let whole = forward(0, s_len);
+                let split_at = s_len / 2 + 3;
+                for (i, row) in forward(split_at, s_len).iter().enumerate() {
+                    let p = split_at + i;
+                    assert_eq!(row, &whole[p], "{case}: position {p} in a later piece");
+                }
+                for (p, row) in forward(0, s_len - 1).iter().enumerate() {
+                    assert_eq!(row, &whole[p], "{case}: position {p} in a shorter prompt");
+                }
+                for p in [1, s_len / 3, s_len - 1] {
+                    assert_eq!(forward(p, p + 1)[0], whole[p], "{case}: position {p} alone");
+                }
             }
         }
     }

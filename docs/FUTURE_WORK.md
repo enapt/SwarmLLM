@@ -3868,8 +3868,13 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 ### Speed on one computer
 
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
-`P2` · perf-local · **OPEN (designed, not built)** — 2026-12-14 · design debate 2026-12-14 · plan:
-`docs/plans/q8_kv_cache.md`
+`P2` · perf-local · **OPEN (step 1 of 4 built: the kernels; x86 falsifier PASSED)** — 2026-12-14 · design debate
+2026-12-14 · plan: `docs/plans/q8_kv_cache.md`
+
+**Step 1, 2026-12-14**: both processor kernels read an 8-bit cache in registers, bit-exact against the f32 kernels on
+its values; `attn_bench` (3B shape, ABBA × 4, one binary) put its attention at **0.47-0.53× of the half cache's at
+32,768 positions** (61.2 against 129.3 ms on 16 threads, 52.2 against 97.7 on 8) — well under the 0.8× kill line. Not
+yet: the ARM timing (CI's Apple runner), the cache itself (step 2), quality (step 3), the card (step 4).
 
 **What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
 114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K

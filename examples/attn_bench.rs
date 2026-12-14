@@ -282,7 +282,9 @@ fn time_ms<T>(f: impl Fn() -> T) -> f64 {
 /// attention. Then the half cache's widening alone: the `half` crate's slice
 /// conversion against a plain F16C loop, over one chunk of keys and values.
 /// `SWARM_ATTN_DECODE=4096,8192` (Qwen2.5-3B: 16 heads, 2 KV heads, d 128,
-/// 36 layers; `SWARM_ATTN_GEOM=32,8,128,32` for Llama-3.1-8B).
+/// 36 layers; `SWARM_ATTN_GEOM=32,8,128,32` for Llama-3.1-8B). The 8-bit
+/// cache's falsifier (#606): `SWARM_ATTN_DECODE=8192,32768
+/// SWARM_ATTN_GEOM=24,8,128,28 SWARM_ATTN_ARMS=half,q8 SWARM_ATTN_ABBA=4`.
 fn decode_half_cache(kv_lens: &str) {
     use swarmllm::inference::decode_attn::gqa_decode_attention_cpu;
     let geom: Vec<usize> = std::env::var("SWARM_ATTN_GEOM")
@@ -301,23 +303,33 @@ fn decode_half_cache(kv_lens: &str) {
         .filter_map(|s| s.trim().parse::<usize>().ok())
     {
         // One cache per layer, as a step reads them: a layer's planes are
-        // not in the core's cache when its turn comes.
-        let caches: Vec<(Tensor, Tensor)> = (0..layers)
-            .map(|_| {
-                let k = Tensor::randn(0f32, 1., (1, n_kv, kv + 256, d), &dev).unwrap();
-                let v = Tensor::randn(0f32, 1., (1, n_kv, kv + 256, d), &dev).unwrap();
-                (k, v)
-            })
-            .collect();
-        let half: Vec<(Tensor, Tensor)> = caches
-            .iter()
-            .map(|(k, v)| {
-                (
+        // not in the core's cache when its turn comes. `SWARM_ATTN_ARMS`
+        // picks the caches built (default `f32,half`; `half,q8` for the 8-bit
+        // cache, #606): at 32,768 positions a 3B's f32 cache alone is 7.6 GB.
+        let arms = std::env::var("SWARM_ATTN_ARMS").unwrap_or_else(|_| "f32,half".into());
+        let want = |a: &str| arms.split(',').any(|x| x.trim() == a);
+        let (mut caches, mut half, mut q8) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..layers {
+            let k = Tensor::randn(0f32, 1., (1, n_kv, kv + 256, d), &dev).unwrap();
+            let v = Tensor::randn(0f32, 1., (1, n_kv, kv + 256, d), &dev).unwrap();
+            if want("half") {
+                half.push((
                     k.to_dtype(DType::F16).unwrap(),
                     v.to_dtype(DType::F16).unwrap(),
-                )
-            })
-            .collect();
+                ));
+            }
+            if want("q8") {
+                let rows = |t: &Tensor| {
+                    swarmllm::inference::decode_attn::q8_cache_of(t)
+                        .unwrap()
+                        .expect("an 8-bit cache needs d in whole blocks of 32")
+                };
+                q8.push((rows(&k), rows(&v)));
+            }
+            if want("f32") {
+                caches.push((k, v));
+            }
+        }
         let q = Tensor::randn(0f32, 1., (1, n_head, 1, d), &dev).unwrap();
         let step = |cs: &[(Tensor, Tensor)]| -> candle_core::Result<Tensor> {
             let mut last = None;
@@ -329,8 +341,31 @@ fn decode_half_cache(kv_lens: &str) {
         };
         let macs = (layers * n_head * kv * d * 2) as f64;
         println!("  {kv} positions:");
-        bench("f32 cache", macs, || step(&caches));
-        bench("half cache", macs, || step(&half));
+        // `SWARM_ATTN_ABBA=4`: half, 8-bit, 8-bit, half, four times over —
+        // the falsifier's order (`docs/plans/q8_kv_cache.md`), so a drift in
+        // the machine's speed lands on both arms alike.
+        let abba: usize = std::env::var("SWARM_ATTN_ABBA")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if abba > 0 && !half.is_empty() && !q8.is_empty() {
+            for _ in 0..abba {
+                bench("half cache", macs, || step(&half));
+                bench("8-bit cache", macs, || step(&q8));
+                bench("8-bit cache", macs, || step(&q8));
+                bench("half cache", macs, || step(&half));
+            }
+        } else {
+            for (label, cs) in [
+                ("f32 cache", &caches),
+                ("half cache", &half),
+                ("8-bit cache", &q8),
+            ] {
+                if !cs.is_empty() {
+                    bench(label, macs, || step(cs));
+                }
+            }
+        }
     }
     // The widening alone: one chunk of keys (256 x d).
     let n = 256 * d;

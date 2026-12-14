@@ -58,13 +58,48 @@ pub(crate) fn tree_kernel_enabled() -> bool {
     })
 }
 
-/// Does a processor kernel read these: f32 queries over an f32 cache or the
-/// half cache (#174), keys and values alike.
+/// Does a processor kernel read these: f32 queries over an f32 cache, the
+/// half cache (#174) or the 8-bit cache (#606), keys and values alike.
 pub(crate) fn cache_dtypes_read(q: &Tensor, k: &Tensor, v: &Tensor) -> bool {
     use candle_core::DType;
     q.dtype() == DType::F32
         && k.dtype() == v.dtype()
-        && matches!(k.dtype(), DType::F32 | DType::F16)
+        && matches!(k.dtype(), DType::F32 | DType::F16 | DType::U8)
+}
+
+/// The last dimension a cache stored as `dtype` has for `d`-wide heads: `d`,
+/// or an 8-bit row's values and scales (#606, `attn_rows::q8_row_len`, for a
+/// `d` that is a whole number of its blocks). `None`: no kernel reads it.
+pub(crate) fn stored_row_len(dtype: candle_core::DType, d: usize) -> Option<usize> {
+    use candle_core::DType;
+    match dtype {
+        DType::F32 | DType::F16 => Some(d),
+        DType::U8 if d.is_multiple_of(attn_rows::Q8_BLOCK) => Some(attn_rows::q8_row_len(d)),
+        _ => None,
+    }
+}
+
+/// `t`, `[b, h, S, d]`, as the 8-bit cache keeps it (#606): `[b, h, S,
+/// q8_row_len(d)]` bytes, each row written by `attn_rows::quantize_q8_row`.
+/// `None` when `d` is not a whole number of its blocks. The kernels read it
+/// as they read the half cache; nothing builds a model's cache this way yet
+/// (`docs/plans/q8_kv_cache.md`, step 2) — `attn_bench` and the tests do.
+pub fn q8_cache_of(t: &Tensor) -> Result<Option<Tensor>> {
+    let (b, h, s, d) = t.dims4()?;
+    if d == 0 || !d.is_multiple_of(attn_rows::Q8_BLOCK) {
+        return Ok(None);
+    }
+    let rs = attn_rows::q8_row_len(d);
+    let x = t
+        .to_dtype(candle_core::DType::F32)?
+        .contiguous()?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let mut out = vec![0u8; b * h * s * rs];
+    out.par_chunks_mut(rs)
+        .zip(x.par_chunks(d))
+        .for_each(|(o, row)| attn_rows::quantize_q8_row(row, o));
+    Ok(Some(Tensor::from_vec(out, (b, h, s, rs), &Device::Cpu)?))
 }
 
 /// `SWARMLLM_DECODE_ATTN=standard` → never use the kernel (A/B switch).
@@ -86,10 +121,12 @@ pub(crate) struct Planes<'a, T = f32> {
     pub(crate) strides: [usize; 4],
 }
 
-/// A cache's planes as it stores them: f32, or the half cache (#174).
+/// A cache's planes as it stores them: f32, the half cache (#174), or the
+/// 8-bit cache's rows (#606).
 pub(crate) enum KvPlanes<'a> {
     F32(Planes<'a, f32>),
     F16(Planes<'a, half::f16>),
+    Q8(Planes<'a, u8>),
 }
 
 impl<'a> KvPlanes<'a> {
@@ -110,16 +147,21 @@ impl<'a> KvPlanes<'a> {
                 let at = p.offset + bi * p.strides[0] + h * p.strides[1];
                 attn_rows::Plane::F16(&p.data[at..at + s_len * d])
             }
+            Self::Q8(p) => {
+                let at = p.offset + bi * p.strides[0] + h * p.strides[1];
+                attn_rows::Plane::Q8(&p.data[at..at + s_len * attn_rows::q8_row_len(d)])
+            }
         }
     }
 }
 
-/// A processor cache's planes, f32 or half; `None` for any other storage or
-/// a layout whose `(S, d)` planes are not dense.
+/// A processor cache's planes, f32, half or 8-bit; `None` for any other
+/// storage or a layout whose `(S, row)` planes are not dense.
 pub(crate) fn kv_planes<'a>(storage: &'a Storage, layout: &Layout) -> Option<KvPlanes<'a>> {
     match storage {
         Storage::Cpu(CpuStorage::F32(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::F32),
         Storage::Cpu(CpuStorage::F16(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::F16),
+        Storage::Cpu(CpuStorage::U8(v)) => dense_planes(v.as_slice(), layout).map(KvPlanes::Q8),
         _ => None,
     }
 }
@@ -173,10 +215,15 @@ pub fn gqa_decode_attention_cpu(
         return Ok(None);
     }
     let (kb, n_kv_head, s_len, kd) = k.dims4()?;
-    if kb != b || kd != d || n_kv_head == 0 || n_head % n_kv_head != 0 || s_len == 0 {
+    if kb != b
+        || Some(kd) != stored_row_len(k.dtype(), d)
+        || n_kv_head == 0
+        || n_head % n_kv_head != 0
+        || s_len == 0
+    {
         return Ok(None);
     }
-    if v.dims4()? != (b, n_kv_head, s_len, d) {
+    if v.dims4()? != (b, n_kv_head, s_len, kd) {
         return Ok(None);
     }
     let n_rep = n_head / n_kv_head;
@@ -1731,6 +1778,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `t`, an 8-bit cache, as the f32 values its rows hold.
+    fn q8_values(t: &Tensor, d: usize) -> Tensor {
+        let (b, h, s, rs) = t.dims4().unwrap();
+        let bytes = t.flatten_all().unwrap().to_vec1::<u8>().unwrap();
+        let x: Vec<f32> = bytes
+            .chunks_exact(rs)
+            .flat_map(|row| (0..d).map(move |i| attn_rows::q8_value(row, i, d)))
+            .collect();
+        Tensor::from_vec(x, (b, h, s, d), &Device::Cpu).unwrap()
+    }
+
+    /// **The 8-bit cache reads as the values it holds, bit for bit** (#606):
+    /// both processor kernels over a U8 cache give exactly what they give over
+    /// its values in f32 — a decode step and a prompt chunk, one chunk of keys
+    /// and several, keys from past position 0, sinks and a softcap, at head
+    /// widths of two, three and four blocks. An int8 times its f16 scale is
+    /// exact in f32, so the 8-bit cache changes what is stored, never the
+    /// arithmetic.
+    #[test]
+    fn the_8bit_cache_reads_as_the_values_it_holds_bit_for_bit() {
+        use crate::inference::prefill_attn::gqa_prefill_attention_cpu;
+        let dev = Device::Cpu;
+        let bits = |t: Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        let sinks = [0.5f32, -1.0, 2.0, 0.0, 0.3, -0.2, 1.0, 0.0];
+        for (d, s_len, key_origin) in [(64usize, 37usize, 0usize), (96, 700, 0), (128, 600, 300)] {
+            let (n_head, n_kv) = (8usize, 2usize);
+            let cache = || {
+                let x = Tensor::randn(0f32, 1.0, (1, n_kv, s_len, d), &dev).unwrap();
+                let q8 = q8_cache_of(&x).unwrap().expect("d is whole blocks");
+                let x8 = q8_values(&q8, d);
+                (q8, x8)
+            };
+            let ((k8, k32), (v8, v32)) = (cache(), cache());
+            assert_eq!(k8.dims4().unwrap().3, attn_rows::q8_row_len(d));
+            for (sink, softcap) in [(None, None), (Some(&sinks[..]), Some(30.0f32))] {
+                let q = Tensor::randn(0f32, 1.0, (1, n_head, 1, d), &dev).unwrap();
+                let step = |k: &Tensor, v: &Tensor| {
+                    gqa_decode_attention_cpu(&q, k, v, None, 0.125, softcap, key_origin, sink)
+                        .unwrap()
+                        .expect("the decode kernel reads either cache")
+                };
+                assert_eq!(
+                    bits(step(&k8, &v8)),
+                    bits(step(&k32, &v32)),
+                    "a decode step, d={d}, over {s_len} keys from {key_origin}"
+                );
+                let q_len = 5;
+                let q = Tensor::randn(0f32, 1.0, (1, n_head, q_len, d), &dev).unwrap();
+                let mask: Vec<f32> = (0..q_len)
+                    .flat_map(|i| {
+                        (0..s_len).map(move |j| {
+                            if j <= s_len - q_len + i {
+                                0.0
+                            } else {
+                                f32::NEG_INFINITY
+                            }
+                        })
+                    })
+                    .collect();
+                let mask = Tensor::from_vec(mask, (q_len, s_len), &dev).unwrap();
+                let chunk = |k: &Tensor, v: &Tensor| {
+                    gqa_prefill_attention_cpu(
+                        &q,
+                        k,
+                        v,
+                        Some(&mask),
+                        0.125,
+                        softcap,
+                        key_origin,
+                        sink,
+                    )
+                    .unwrap()
+                    .expect("the prompt kernel reads either cache")
+                };
+                assert_eq!(
+                    bits(chunk(&k8, &v8)),
+                    bits(chunk(&k32, &v32)),
+                    "a prompt chunk, d={d}, over {s_len} keys from {key_origin}"
+                );
+            }
+        }
+        // A head width that is not whole blocks has no 8-bit cache, and a U8
+        // tensor of the wrong width is declined, never misread.
+        let x = Tensor::randn(0f32, 1.0, (1, 2, 9, 80), &dev).unwrap();
+        assert!(q8_cache_of(&x).unwrap().is_none());
+        let q = Tensor::randn(0f32, 1.0, (1, 4, 1, 64), &dev).unwrap();
+        let wrong = Tensor::zeros((1, 2, 9, 64), candle_core::DType::U8, &dev).unwrap();
+        assert!(
+            gqa_decode_attention_cpu(&q, &wrong, &wrong, None, 0.125, None, 0, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// The largest gap, NaN if any gap is: `f32::max` drops a NaN, so a kernel

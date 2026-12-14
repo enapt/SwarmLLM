@@ -1,6 +1,29 @@
 # An 8-bit KV cache on the processor (FUTURE_WORK #606)
 
-Status: **designed 2026-12-14, not built.** The first step is a falsifier (a kernel bench) before any plumbing.
+Status: **step 1 built and measured 2026-12-14 — the falsifier PASSED on x86**; the ARM half waits on CI's Apple
+runner; steps 2-4 not built.
+
+**Step 1, measured** (Ryzen 7 5800H, `attn_bench` in Llama-3.2-3B's decode shape `24,8,128,28`, ABBA × 4 inside one
+binary, the live node stopped; minimum of each arm): at 32,768 positions the 8-bit cache's attention took **61.2 ms
+against the half cache's 129.3 ms (0.47×)** on 16 threads and **52.2 against 97.7 (0.53×)** on 8; at 8,192, 16.0
+against 32.1 (0.50×) and 13.7 against 25.3 (0.54×). The kill line was 0.8× at 32K, the prediction ≤ 0.6×: the read
+follows the bytes (136 against 256 a row), so the kernels' extra widening is hidden under the memory. Both kernels
+read the 8-bit rows in registers (`attn_rows`'s `CacheElem for u8`: AVX2 `cvtepi8_epi32` → `cvtepi32_ps` × the
+broadcast scale; NEON `sxtl` twice → `scvtf` × the scale widened by `fcvtl`), bit-exact against the f32 kernels over
+the values the rows hold (`the_8bit_cache_reads_as_the_values_it_holds_bit_for_bit`, #179's guard over the 8-bit cache
+too), on x86 and as aarch64 under QEMU (`~/swarmllm-gate/n1214/q8_neon/run.sh`); each red with its scale dropped. The
+row-addressed kernels left the half cache's speed where it was: the same bench built before and after, ABBA × 2 in one
+sitting, 25.5 → 25.6 ms at 8K and 49.4 → 48.4 at 16K on 8 threads, 32.9 → 31.8 and 64.1 → 62.8 on 16 (minimums).
+
+**Step 2's handling, from a map of every reader of a layer's cache (2026-12-14)**: one widening, `kv_write`'s, which
+every consumer that needs values goes through — the matmul fallback (`standard_attention`, which a kernel's decline —
+a per-head mask, a layout it cannot read — reaches), the snapshot export (`serialize_snapshot_with_block_size`,
+`snapshot_is_finite`) and a history crossing to a card (`history_beside_queries`); one quantising write
+(`kv_write::write_into`, a buffer's row width following its dtype in `SeqCache::make_room_for`), so a snapshot hydrated
+into a Q8 cache and a Q8 cache converted back (`conform_to`) both go through it; a layer the CARD attends from a
+processor-held cache (`cache_home`, `LayerOnTheCard`) keeps the half cache, since no card kernel reads 8-bit rows;
+the disk tier (#605) keeps Q8 rows byte for byte (`"q8"`); no feature bit — a peer prices this node's processor cache
+as the half cache it advertises, which over-charges a Q8 node, the safe direction.
 
 ## Why
 
