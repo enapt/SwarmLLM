@@ -64,17 +64,17 @@ pub fn download_url(repo_id: &str, filename: &str) -> Result<String, String> {
 /// cap takes its partial file with it on every return path, and no sweep has to
 /// guess whose it is (#419). Prior art: tempfile's `TempPath`, removed on drop
 /// unless kept or persisted.
-struct StagingFile {
+pub(super) struct StagingFile {
     path: std::path::PathBuf,
     armed: bool,
 }
 
 impl StagingFile {
-    fn new(path: std::path::PathBuf) -> Self {
+    pub(super) fn new(path: std::path::PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn landed(mut self) {
+    pub(super) fn landed(mut self) {
         self.armed = false;
     }
 }

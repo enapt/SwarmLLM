@@ -620,6 +620,61 @@ pub async fn download_gguf_header(
     Ok(dest_path)
 }
 
+/// Stream `body` into `dest_dir/filename` through a `.tmp` sibling, refusing a
+/// body longer or shorter than `expected`. Nothing is buffered whole: a Gemma's
+/// tied head (0.8-1.2 GB) was held in memory TWICE here until 2026-12-14 (the
+/// reply, then a copy for the write). Synced before the rename (#217), and the
+/// staging file goes on every failure (`StagingFile`) — the same shape as
+/// `download::download_vision_encoder`'s loop.
+async fn stream_to_file_atomically<S, B, E>(
+    mut body: S,
+    dest_dir: &std::path::Path,
+    filename: &str,
+    expected: u64,
+) -> Result<std::path::PathBuf, String>
+where
+    S: futures::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    tokio::fs::create_dir_all(dest_dir)
+        .await
+        .map_err(|e| format!("Failed to create dir: {e}"))?;
+    let dest = dest_dir.join(filename);
+    let tmp = dest_dir.join(format!("{filename}.tmp"));
+    // Declared before the file, so it drops after it.
+    let staging = super::download::StagingFile::new(tmp.clone());
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| format!("cannot create {filename}.tmp: {e}"))?;
+    let mut received: u64 = 0;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| format!("cannot read bytes: {e}"))?;
+        let chunk = chunk.as_ref();
+        received = received.saturating_add(chunk.len() as u64);
+        if received > expected {
+            return Err(format!("longer than the {expected} bytes asked for"));
+        }
+        file.write_all(chunk)
+            .await
+            .map_err(|e| format!("cannot write {filename}.tmp: {e}"))?;
+    }
+    if received != expected {
+        return Err(format!("got {received} bytes, expected {expected}"));
+    }
+    file.sync_all()
+        .await
+        .map_err(|e| format!("cannot sync {filename}.tmp: {e}"))?;
+    drop(file);
+    tokio::fs::rename(&tmp, &dest)
+        .await
+        .map_err(|e| format!("cannot rename {filename}: {e}"))?;
+    staging.landed();
+    Ok(dest)
+}
+
 /// Fetch every sidecar tensor this model has (`GgufTensorMeta::sidecar_tensors`:
 /// the tied output head, the RoPE frequency factors) by byte range, so a node
 /// that holds no part of shard 0 can still load its layers. Each is its own
@@ -656,7 +711,10 @@ pub async fn download_sidecar_tensors(
             what = spec.what,
             "Downloading a sidecar tensor by byte range"
         );
-        let range_end = abs_offset + size - 1;
+        let Some(range_end) = abs_offset.checked_add(size - 1) else {
+            failures.push(format!("{} lies past any file", spec.what));
+            continue;
+        };
         let fetched = async {
             let resp = hf_headers(client.get(&url))
                 .header("Range", format!("bytes={abs_offset}-{range_end}"))
@@ -666,14 +724,7 @@ pub async fn download_sidecar_tensors(
             if resp.status().as_u16() != 206 && !resp.status().is_success() {
                 return Err(format!("download returned {}", resp.status()));
             }
-            let data = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("cannot read bytes: {e}"))?;
-            if (data.len() as u64) != size {
-                return Err(format!("got {} bytes, expected {size}", data.len()));
-            }
-            atomic_write_blocking(dest_dir.to_path_buf(), spec.filename, data.to_vec()).await
+            stream_to_file_atomically(resp.bytes_stream(), dest_dir, spec.filename, size).await
         }
         .await;
         match fetched {
@@ -837,5 +888,44 @@ mod hf_failure_level_tests {
             probe_failure("HTTP 429 Too Many Requests"),
             ProbeFailure::Upstream
         );
+    }
+}
+
+#[cfg(test)]
+mod sidecar_stream_tests {
+    use super::stream_to_file_atomically;
+
+    fn body(chunks: &[&[u8]]) -> impl futures::Stream<Item = Result<Vec<u8>, String>> + Unpin {
+        futures::stream::iter(chunks.iter().map(|c| Ok(c.to_vec())).collect::<Vec<_>>())
+    }
+
+    /// The bytes land whole, chunk by chunk, and the staging file is renamed away.
+    #[tokio::test]
+    async fn a_streamed_sidecar_lands_whole_through_its_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stream_to_file_atomically(body(&[b"abc", b"defg"]), dir.path(), "s.bin", 7)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"abcdefg");
+        assert!(!dir.path().join("s.bin.tmp").exists());
+    }
+
+    /// A reply longer than asked for is refused at the first byte past it, and
+    /// a short one at its end; neither leaves a file the `exists()` skip would
+    /// then keep for good.
+    #[tokio::test]
+    async fn a_streamed_sidecar_of_the_wrong_length_leaves_nothing() {
+        for (chunks, want) in [
+            (&[&b"abcd"[..], &b"efgh"[..]][..], "longer than"),
+            (&[&b"abc"[..]][..], "got 3 bytes"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let err = stream_to_file_atomically(body(chunks), dir.path(), "s.bin", 7)
+                .await
+                .unwrap_err();
+            assert!(err.contains(want), "{err}");
+            assert!(!dir.path().join("s.bin").exists());
+            assert!(!dir.path().join("s.bin.tmp").exists());
+        }
     }
 }

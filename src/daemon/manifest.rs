@@ -371,6 +371,19 @@ pub(super) fn regenerate_manifest_from_header(
 /// the tied head, harmlessly only because a node holding shard 0 never reads
 /// the sidecar (2026-09-27). A tensor absent from the table, or whose size
 /// disagrees with the header, is refused rather than guessed at.
+///
+/// **The copy is streamed, and its size is checked only against the bytes
+/// present**: the header's figure must agree with shard 0's own table and lie
+/// inside `shard_000.bin`, and nothing is allocated by it. A fixed 512 MB cap
+/// stood here until 2026-12-14 and refused every Gemma-sized tied head (Gemma 4
+/// 12B's is 825,753,600 bytes; Gemma 3 27B's ~1.1 GB), so a node that later lost
+/// shard 0 could not finish such a model's last segment. The file lands through
+/// a `.tmp` sibling, synced before its rename, so a crash mid-copy never leaves
+/// a short sidecar that the `exists()` check above would keep for good.
+/// Prior art: llama.cpp's `gguf-split` (`copy_file_to_file`) sizes one buffer to
+/// the whole tensor and caps nothing, trusting its own input; its TODO asks for
+/// `copy_file_range`, which `std::io::copy` over `Take<File>` → `File` already
+/// uses on Linux.
 pub(super) fn extract_sidecar_tensors(
     shard0_path: &std::path::Path,
     shard0_entries: &[crate::types::ShardTensorEntry],
@@ -378,10 +391,6 @@ pub(super) fn extract_sidecar_tensors(
     meta: &crate::inference::split::GgufTensorMeta,
 ) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
-
-    // Cap a sidecar's size to prevent OOM from a crafted GGUF header. The tied
-    // head is the large one (a vocabulary's embedding table).
-    const MAX_SIDECAR_SIZE: u64 = 512 * 1024 * 1024; // 512 MB
 
     let mut failures = Vec::new();
     for spec in meta.sidecar_tensors() {
@@ -402,29 +411,42 @@ pub(super) fn extract_sidecar_tensors(
                 ));
             }
             let abs_offset = entry.shard_offset;
-            if size > MAX_SIDECAR_SIZE {
-                return Err(format!("too large: {size} bytes (max {MAX_SIDECAR_SIZE})"));
-            }
             let mut file = std::fs::File::open(shard0_path)
                 .map_err(|e| format!("cannot open shard_000.bin: {e}"))?;
             let file_len = file
                 .metadata()
                 .map_err(|e| format!("cannot stat shard_000.bin: {e}"))?
                 .len();
-            let end = abs_offset + size;
-            if end > file_len {
+            if abs_offset
+                .checked_add(size)
+                .is_none_or(|end| end > file_len)
+            {
                 return Err(format!(
-                    "extends beyond shard_000.bin (need {end} bytes, have {file_len})"
+                    "extends beyond shard_000.bin ({size} bytes at {abs_offset}, have {file_len})"
                 ));
             }
             file.seek(SeekFrom::Start(abs_offset))
                 .map_err(|e| format!("cannot seek in shard_000.bin: {e}"))?;
-            let mut tensor_bytes = vec![0u8; size as usize];
-            file.read_exact(&mut tensor_bytes)
-                .map_err(|e| format!("cannot read shard_000.bin: {e}"))?;
-            std::fs::write(&dest_path, &tensor_bytes)
-                .map_err(|e| format!("cannot write {}: {e}", spec.filename))?;
-            Ok(tensor_bytes.len())
+            let tmp_path = model_dir.join(format!("{}.tmp", spec.filename));
+            let copied = (|| -> std::io::Result<u64> {
+                let mut out = std::fs::File::create(&tmp_path)?;
+                let n = std::io::copy(&mut (&mut file).take(size), &mut out)?;
+                out.sync_all()?;
+                Ok(n)
+            })();
+            match copied {
+                Ok(n) if n == size => std::fs::rename(&tmp_path, &dest_path)
+                    .map_err(|e| format!("cannot rename {}: {e}", spec.filename))
+                    .map(|()| n as usize),
+                Ok(n) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    Err(format!("shard_000.bin gave {n} of {size} bytes"))
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    Err(format!("cannot copy out of shard_000.bin: {e}"))
+                }
+            }
         })();
         match result {
             Ok(len) => tracing::info!(
@@ -517,6 +539,70 @@ mod sidecar_extraction_tests {
         std::fs::write(&shard0, vec![0x3Fu8; 8192]).unwrap();
         let err = extract_sidecar_tensors(&shard0, &[], dir.path(), &meta()).unwrap_err();
         assert!(err.contains("not in shard 0's tensor table"), "{err}");
+        assert!(!dir.path().join(ROPE_FREQS_FILENAME).exists());
+    }
+
+    /// A weight-tied model (no `output.weight`) whose embedding is `size` bytes.
+    fn tied_meta(size: u64) -> GgufTensorMeta {
+        serde_json::from_value(serde_json::json!({
+            "tensors": { "token_embd.weight": { "offset": 0, "size": size } },
+            "tensor_data_offset": HEADER_LEN,
+            "model_name": null,
+            "head_count": 8, "head_count_kv": 8, "block_count": 2,
+            "embedding_length": 64, "rope_dim": 128,
+            "rope_freq_base": 10000.0, "rms_norm_eps": 1e-6,
+        }))
+        .unwrap()
+    }
+
+    /// Gemma 4 12B's tied head is 825,753,600 bytes; a fixed 512 MB cap
+    /// refused it, so a node that later lost shard 0 could not finish the
+    /// model. The shard here is SPARSE: only its marked first and last bytes
+    /// are written, so the test copies holes, not 600 MB of data.
+    #[test]
+    fn a_tied_head_past_half_a_gigabyte_is_extracted_byte_for_byte() {
+        use crate::inference::split::TIED_OUTPUT_FILENAME;
+        use std::io::{Seek, SeekFrom, Write};
+        const SIZE: u64 = 600 * 1024 * 1024;
+        const AT: u64 = 4096; // the head sits past another tensor in the packed shard
+        let dir = tempfile::tempdir().unwrap();
+        let shard0 = dir.path().join("shard_000.bin");
+        let mut f = std::fs::File::create(&shard0).unwrap();
+        f.set_len(AT + SIZE + 64).unwrap();
+        f.seek(SeekFrom::Start(AT)).unwrap();
+        f.write_all(b"HEAD").unwrap();
+        f.seek(SeekFrom::Start(AT + SIZE - 4)).unwrap();
+        f.write_all(b"TAIL").unwrap();
+        drop(f);
+        let entries = vec![entry("token_embd.weight", HEADER_LEN, AT, SIZE)];
+        extract_sidecar_tensors(&shard0, &entries, dir.path(), &tied_meta(SIZE)).unwrap();
+        let out = dir.path().join(TIED_OUTPUT_FILENAME);
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), SIZE);
+        let mut got = std::fs::File::open(&out).unwrap();
+        let mut four = [0u8; 4];
+        std::io::Read::read_exact(&mut got, &mut four).unwrap();
+        assert_eq!(&four, b"HEAD");
+        got.seek(SeekFrom::Start(SIZE - 4)).unwrap();
+        std::io::Read::read_exact(&mut got, &mut four).unwrap();
+        assert_eq!(&four, b"TAIL");
+        assert!(
+            !dir.path()
+                .join(format!("{TIED_OUTPUT_FILENAME}.tmp"))
+                .exists(),
+            "the staging file is renamed into place"
+        );
+    }
+
+    /// A shard offset near `u64::MAX` is refused as past the file — it must
+    /// not wrap (release) or panic (debug) on the way to the length check.
+    #[test]
+    fn a_sidecar_whose_end_overflows_is_refused_not_wrapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard0 = dir.path().join("shard_000.bin");
+        std::fs::write(&shard0, vec![0x3Fu8; 8192]).unwrap();
+        let entries = vec![entry("rope_freqs.weight", HEADER_LEN, u64::MAX - 8, 256)];
+        let err = extract_sidecar_tensors(&shard0, &entries, dir.path(), &meta()).unwrap_err();
+        assert!(err.contains("extends beyond shard_000.bin"), "{err}");
         assert!(!dir.path().join(ROPE_FREQS_FILENAME).exists());
     }
 }
