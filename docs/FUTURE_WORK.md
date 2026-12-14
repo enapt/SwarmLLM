@@ -3867,22 +3867,6 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
-#### #607 — Every request renders its chat template twice before the first forward: ~0.1 s at 5,800 tokens, more for an agent's 40K
-`P2` · perf-local / agents · **OPEN (measure first)** — 2026-12-15 · found in the #605 × #606 restart rig's debug log
-
-A request that the router plans (the whole-model local route included: `distributed_exec`, one local segment) renders
-the conversation through the chat template while it is scheduled, and the pipeline renders it again in
-`pipeline::prompt::build_prompt`: two `DIAG: chat template applied` lines per request. In the rig
-(`~/swarmllm-gate/n1214/saved_prompts/n_disk/log`, Llama 3.2 1B, 5,863 tokens, 26,976 characters, a processor
-node) the first render took ~35 ms, ~34 ms more passed before the scheduler's candidates, and the second render ~33
-ms: about 0.1 s of request-path work before a turn restored from disk spent 0.08 s reading its 5,844 positions back.
-For an agent (OpenClaw: 6-40K-token turns, each one more tool call) the same work at 40K tokens is likely several
-hundred ms a turn, on every turn, on the processor that then reads the prompt. **Measure first**: time each render and
-the tokenisation at 6K, 20K and 40K tokens (a debug span around each), and check what the first render is FOR (the
-token count the planner prices with?) before carrying its result to `build_prompt` — the rule "one invariant, N paths"
-applies: the fast paths render once, and every path must still render the same text (`chat_template`'s guards).
-Prior art: vLLM and llama.cpp's server tokenise a request once, on arrival, and pass the token ids on.
-
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
 `P2` · perf-local · **OPEN (steps 1-3 done: on by default in x86 AVX2 builds since 2026-12-15; residual: ARM (step
 1b) and the card (step 4))** — 2026-12-14 · design debate
@@ -11322,6 +11306,16 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-15** (#607)
+- #607 — `P2` — **Every request renders its chat template twice before the first forward — CLOSED: measured, not a
+  cost; the entry (`b441176e3`) read the first request after a start as every request.** A warm node renders once, on
+  the fast path, and hands the worker the prompt in 1-2 ms at 5,000, 19,500 and 38,955 tokens (163,806 characters;
+  `~/swarmllm-gate/n1215/render607/`, Llama 3.2 1B on the processor, a namespaced node): `chat template applied` →
+  `non-stream built prompt` in 0-2 ms, the worker's first chunk under way 4 ms later. The two renders and the ~35 ms
+  gaps in the #605 rig's log were the FIRST request after a start, which takes the router (`distributed_exec`) while
+  the startup pass registers the models (~150 ms, logged as `request waited for the startup pass`) and the standalone
+  tokenizer loads from `gguf_header.bin` — once per start, not per turn.
 
 **Closed 2026-12-14** (#599, #600, #601, #602, #603, #604, #605)
 - #605 — `P1` — **An agent's conversation read its whole prompt again after every pause and every restart — CLOSED:
