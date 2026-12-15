@@ -1256,6 +1256,11 @@ capability, heard after that serve, named only the 27B, which had taken the room
 (heard > 5 s after it) now outranks it (`docs/invariants/scheduling.md` § "Absence of a model from a REPORTING
 peer's list", A/B `SWARMLLM_WARM_BY_ITS_WORD=0`). Verified live 07:19Z: the second 70B priced the 3060's load at 52.5 s
 (was 0) and kept the split: 2.20 tok/s, first token 35.8 s, against the hand-off's 1.15 and 65.2 s.
+**Field reading 2026-12-15 21:31-21:39Z (v0.3.346 on every peer; #427's tier run, `~/swarmllm-gate/n1216/tiers/`):
+three 70B asks from this laptop, right after the 14B's on aa3d1e66, all served, `refused=0` on every admission ask,
+"so it is kept" 0, no "Not enough memory".** Route: aa3d1e66 `[0, 75)` → 96842635 `[75, 78)` → here `[78, 80)` the
+first time, then here `[0, 1)` → aa3d1e66 `[1, 75)` → 96842635 → here; 2.5 tok/s code, 1.7 prose. Still not a check
+of (a): nothing was refused, so its path did not run.
 
 **Measured 2026-12-10 21:17-21:28Z on this laptop** (`~/swarmllm-gate/rc339_1211/`, `ab70_1211/`, `x70_1211/`). A
 Llama 3.3 70B request failed in all four tries, after three plans each: "Not enough memory in the swarm … room for
@@ -2178,6 +2183,10 @@ with it (`seeds_a_part`: a roomless SOLE holder keeps the part, a fetch in fligh
 on the live swarm once a release carries it — the 27B and 35B should elect a carrier (the Swiss `b78f364b` has
 13.9 GB budget and 5 TB of room) and answer; a card node's full card stays counted at its ceiling
 (`ram_model_budget_mb` is `None` there).
+Weighed 2026-12-15, not changed: the planner reads the peer's stated 0 as "told us nothing" (`usable_bytes_for_layers`,
+gotcha #330 — builds before v0.3.103 sent a zero for unknown; all are cut off now), plans it at its ceiling and is
+refused in 0.4 s before the same 503. Honouring a stated 0 at the face-value rungs would not stop it: the
+`PeersAtCeiling` rung exists for unreliable figures and would still ask. The carrier removes the need for the ask.
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246

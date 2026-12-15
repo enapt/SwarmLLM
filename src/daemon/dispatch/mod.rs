@@ -5244,6 +5244,30 @@ mod heard_before_known_tests {
     /// dispatcher had dropped it and refused the computer's requests as "not
     /// heard from" until its next quiet repeat, up to 40 min. An entry that
     /// already has a capability keeps its own.
+    /// A capability installed notes the room it states (#550): carrying reads
+    /// it from `models.stated_room`, written only as a capability is
+    /// installed — here, the catch-up of one heard before its computer.
+    #[test]
+    fn an_installed_capability_notes_the_room_it_states() {
+        let state = test_state();
+        let mut held = crate::daemon::state::swarm_use::HeardBeforeKnown::default();
+        let origin = crate::types::NodeId([7u8; 32]);
+        let mut cap = gossiped(&origin);
+        cap.ram_model_budget_mb = Some(1234);
+        held.hold(cap, std::time::Instant::now());
+        state
+            .peer_registry
+            .insert(origin.clone(), blank_entry(&origin));
+        install_capability_heard_before_known(&state, &mut held, &origin);
+        assert_eq!(
+            state
+                .models
+                .stated_room
+                .room_lately_mb(&origin, std::time::Instant::now()),
+            Some(1234)
+        );
+    }
+
     #[test]
     fn a_capability_gossiped_before_its_computer_was_filed_is_installed_with_it() {
         let state = test_state();
