@@ -10454,6 +10454,19 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
    over 60 s, the largest 874 s — the long reload is priced when a route is chosen, not measured after. Counting
    real waits needs the peer's load time on the wire (an optional `HopTimings` field, `#[serde(default)]`): next
    step if this hypothesis is taken up, not built.
+   **DEBATED 2026-12-15 (design debate, Opus + Sonnet drafts, Opus judge) — NOT BUILT, the evidence says
+   no on this node.** Verdict: a merged design — a keep of `max(configured, min(3600, 60 × LoadRate × charged
+   GiB))`, released on card OR RAM pressure from another program, a user-written `idle_unload_secs` keeping
+   its hard-timer meaning — gated on experiments, default unchanged. The judge's catch: the ~180 s above was a
+   LOAD-AHEAD in a tier run (`load_ms=0 layers_from="loaded"`), never a reload after an idle unload; a reload
+   within the hour may come from the page cache. Its drop line: under ~10% of unloads reused within the keep.
+   **Measured** (this node's `node.log` 10-31 → 12-15, `Idle unload` → next `Model loaded` of the same model):
+   775 pairs (27 never reloaded) — reloaded within 5 min 45, 5-15 min 117, 15-60 min 274, over an hour 339;
+   the scaled keep would have avoided **22 of 775 (2.8%)**, 177 s of loading in six weeks. Its large models
+   reload in 1-15 s here (the 70B's part 1.2-15.6 s) and come back hours apart. Below the line: dropped for a
+   home machine. Left open only for a FAR peer whose reload is minutes — judged only once its load time is on
+   the wire (above). Risks the judge named for any later build: a full card hides a game (free memory never
+   moves), a far part held mostly in RAM, a warm peer still priced cold by its advertised rate.
 
 ### Packaging, release and operations
 
