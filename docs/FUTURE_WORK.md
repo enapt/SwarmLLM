@@ -11329,6 +11329,12 @@ grep `^| N |`).
   SGLang size the cache by memory, never by `max_model_len`, and recompute or retract on exhaustion. None re-places
   layers for a long request by itself — #454's reload, now for splits too, is ours. llama.cpp's fit leaves its draft
   model out of the accounting; ours charges the drafter at the planned context.
+  **Verified on the card 2026-12-15** (CUDA build of `6425b5bf0` against the published previous release, one sitting,
+  prev/cand/cand/prev, the card idle at 834 MiB; `~/swarmllm-gate/v0.3.346-alpha-ab-{card,split,moe}-*`): the 7B
+  90.8/90.8 tok/s against 86.6/87.2 with its drafter loaded (`keeps_mb=224`), the 14B split 14.5/15.1 against 14.4/15.3,
+  the 30B-A3B 32.0/32.4 against 31.9/28.0. Long turns on the same build (`~/swarmllm-gate/n1215/long608/`, card shared
+  ~1.1 GB): the 14B split refused a 19,308-token turn, reloaded 22 → 17 card layers and answered it; the 7B answered a
+  22,811-token turn first time and its drafter came back for the turns after.
 - #607 — `P2` — **Every request renders its chat template twice before the first forward — CLOSED: measured, not a
   cost; the entry (`b441176e3`) read the first request after a start as every request.** A warm node renders once, on
   the fast path, and hands the worker the prompt in 1-2 ms at 5,000, 19,500 and 38,955 tokens (163,806 characters;
