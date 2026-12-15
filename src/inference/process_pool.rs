@@ -250,6 +250,12 @@ struct WholeRefit {
 /// has stopped. See [`ModelProcessPool::notify_every_worker`].
 const WORKER_NOTIFY_TIMEOUT_MS: u64 = 2000;
 
+/// How long a finished split reply's keep waits for each worker's answer
+/// (`ModelProcessPool::keep_reply`, FUTURE_WORK #433 (3)): the copy of a long
+/// conversation, behind any forward still queued. Past it the worker is
+/// cancelled, which releases the request as before.
+const KEEP_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Exponential backoff for repeat worker-spawn failures: 1s, 2s, 4s, 8s,
 /// 16s, 32s, capped at 60s. The arriving request gets `ModelNotAvailable`
 /// during the cooldown window, so a permanently-broken model can't drown
@@ -2027,6 +2033,7 @@ fn worker_msg_request_id(msg: &WorkerMsg) -> Option<Uuid> {
         | WorkerMsg::Drafted { request_id, .. }
         | WorkerMsg::PromptAdmitted { request_id }
         | WorkerMsg::PromptRefused { request_id, .. }
+        | WorkerMsg::ReplyKept { request_id, .. }
         // Sent just before that request's `Error`, which its reader (the
         // generate) needs it beside (#454).
         | WorkerMsg::PromptRoomWanted { request_id, .. }
@@ -16635,38 +16642,130 @@ impl ModelProcessPool {
         if workers.is_empty() {
             return Vec::new();
         }
+        let reached =
+            futures::future::join_all(workers.iter().map(|(model_id, worker)| async move {
+                Self::send_bounded(model_id, worker, msg, what)
+                    .await
+                    .then(|| worker.clone())
+            }))
+            .await;
+        reached.into_iter().flatten().collect()
+    }
+
+    /// One best-effort message to one worker, by [`Self::notify_every_worker`]'s
+    /// two bounds: a busy writer stands down, a socket that will not take the
+    /// message marks the worker dead. Answers whether it was sent.
+    async fn send_bounded(
+        model_id: &ModelId,
+        worker: &WorkerHandle,
+        msg: &DaemonMsg,
+        what: &'static str,
+    ) -> bool {
         let timeout = std::time::Duration::from_millis(WORKER_NOTIFY_TIMEOUT_MS);
-        let reached = futures::future::join_all(workers.iter().map(|(model_id, worker)| async move {
-            let Ok(mut writer) = tokio::time::timeout(timeout, worker.writer.lock()).await else {
-                tracing::debug!(
+        let Ok(mut writer) = tokio::time::timeout(timeout, worker.writer.lock()).await else {
+            tracing::debug!(
+                model = %model_id,
+                what,
+                "Worker writer busy — skipping this best-effort notification"
+            );
+            return false;
+        };
+        match tokio::time::timeout(timeout, send_daemon(&mut *writer, msg, &[])).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::debug!(model = %model_id, what, error = %e, "Worker notification failed");
+                false
+            }
+            Err(_) => {
+                worker.dead.store(true, Ordering::Release);
+                tracing::warn!(
                     model = %model_id,
                     what,
-                    "Worker writer busy — skipping this best-effort notification"
+                    timeout_ms = WORKER_NOTIFY_TIMEOUT_MS,
+                    "Worker stopped reading its socket — marking it dead. It is \
+                     being retired rather than left holding a half-written \
+                     message no later message could be parsed after."
                 );
-                return None;
-            };
-            match tokio::time::timeout(timeout, send_daemon(&mut *writer, msg, &[])).await {
-                Ok(Ok(())) => Some(worker.clone()),
-                Ok(Err(e)) => {
-                    tracing::debug!(model = %model_id, what, error = %e, "Worker notification failed");
-                    None
-                }
-                Err(_) => {
-                    worker.dead.store(true, Ordering::Release);
-                    tracing::warn!(
-                        model = %model_id,
-                        what,
-                        timeout_ms = WORKER_NOTIFY_TIMEOUT_MS,
-                        "Worker stopped reading its socket — marking it dead. It is \
-                         being retired rather than left holding a half-written \
-                         message no later message could be parsed after."
-                    );
-                    None
+                false
+            }
+        }
+    }
+
+    /// Keep a finished split reply on every worker holding the request, then
+    /// release it there (FUTURE_WORK #433 (3)) — what `cancel_request` does,
+    /// with the conversation stored first. SENT now, bounded as
+    /// [`Self::notify_every_worker`] is, so a release sent after it reaches each
+    /// worker behind it; the answers come with the returned future, which a
+    /// caller spawns — a copy is never waited for by the dispatch loop or a
+    /// reply. A worker that does not answer within [`KEEP_ANSWER_WAIT`] is
+    /// cancelled as a cancel would have done (its question's guard), so the
+    /// request is released however the keep went.
+    pub async fn keep_reply(
+        &self,
+        request_id: Uuid,
+        block_tokens: u32,
+        keys: Vec<[u8; 32]>,
+    ) -> impl std::future::Future<Output = Vec<((u32, u32), u32)>> + Send + 'static {
+        self.forget_conversation_everywhere(request_id);
+        let msg = DaemonMsg::KeepReply(crate::inference::worker_ipc::IpcKeepReply {
+            request_id,
+            block_tokens,
+            keys,
+        });
+        // Collect handles before awaiting — never hold a DashMap ref across an
+        // await point.
+        let workers: Vec<(ModelId, Arc<WorkerHandle>)> = self
+            .workers
+            .iter()
+            .filter(|e| !e.value().dead.load(Ordering::Acquire))
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        // Every question registered first, then every send at once: the
+        // fan-out is bounded by one timeout, not one per worker, as
+        // `notify_every_worker`'s is — it runs inline in the dispatch loop
+        // (gotchas #74, #89).
+        let asked: Vec<_> = workers
+            .iter()
+            .map(|(_, worker)| {
+                let (tx, rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
+                (worker.register_question(request_id, tx).0, rx)
+            })
+            .collect();
+        let reached =
+            futures::future::join_all(workers.iter().map(|(model_id, worker)| {
+                Self::send_bounded(model_id, worker, &msg, "keep reply")
+            }))
+            .await;
+        // A worker the keep did not reach is cancelled by its guard's drop.
+        let waits: Vec<_> = asked
+            .into_iter()
+            .zip(reached)
+            .filter_map(|(wait, sent)| sent.then_some(wait))
+            .collect();
+        async move {
+            let deadline = tokio::time::Instant::now() + KEEP_ANSWER_WAIT;
+            let mut kept = Vec::new();
+            for (mut guard, mut rx) in waits {
+                loop {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some((
+                            WorkerMsg::ReplyKept {
+                                request_id: rid,
+                                kept: k,
+                            },
+                            _,
+                        ))) if rid == request_id => {
+                            guard.disarm();
+                            kept.extend(k);
+                            break;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) | Err(_) => break,
+                    }
                 }
             }
-        }))
-        .await;
-        reached.into_iter().flatten().collect()
+            kept
+        }
     }
 
     /// Run every worker's steps at `pause_permille` (`inference::pace`, #440

@@ -608,6 +608,16 @@ pub mod features {
     /// node that keeps 8-bit rows — the safe direction.
     pub const KV_Q8_ON_PROCESSOR: u64 = 1 << 58;
 
+    /// Keeps a finished split reply with its prompt (FUTURE_WORK #433 (3)): it
+    /// takes `SwarmMessage::KeepReply` from the request's coordinator in place
+    /// of `CancelInference` — the request's cache stored under the keys of its
+    /// prompt and reply before it is released, never past where its last
+    /// forward began — and answers `SwarmMessage::ReplyKept` with the blocks
+    /// it stored. A coordinator sends `KeepReply` only to a segment
+    /// advertising this; any other is released as before, and a later turn
+    /// reads the reply again there.
+    pub const KEEPS_REPLY: u64 = 1 << 59;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -661,7 +671,8 @@ pub mod features {
         | SAMPLING_EXTRAS
         | PEX_CIRCUITS
         | HELD_DRAW
-        | SERVES_MODEL_HEADER;
+        | SERVES_MODEL_HEADER
+        | KEEPS_REPLY;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {
@@ -671,7 +682,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 59] = [
+    pub const NAMED: [(u64, &str); 60] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -731,6 +742,7 @@ pub mod features {
         (HELD_DRAW, "HELD_DRAW"),
         (SERVES_MODEL_HEADER, "SERVES_MODEL_HEADER"),
         (KV_Q8_ON_PROCESSOR, "KV_Q8_ON_PROCESSOR"),
+        (KEEPS_REPLY, "KEEPS_REPLY"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

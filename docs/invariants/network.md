@@ -7000,6 +7000,46 @@ of an agent conversation (2,306 prompt tokens) took 7.1 s and 8.2 s with the cac
 llama.cpp: on moved at one 0.067-logit near-tie, ranks ≤ 2 like off. `docs/plans/split_prompt_cache.md`
 § Measured.
 
+### A finished reply is kept with its prompt (2026-12-15, FUTURE_WORK #433 (3))
+
+A turn stored only its prompt, so the next turn read the previous reply again with its own question — the
+part of an agent's conversation that grows fastest. Prior art: SGLang's `cache_finished_req` stores
+`(origin_input_ids + output_ids)[:kv_committed_len]` (PR #16521 fixed a regression that kept only the prompt);
+llama.cpp's slot keeps its generated tokens; vLLM caches full decode blocks. The detail taken is the COMMITTED
+length, never the reply's.
+
+- **What is kept**: the prompt and the reply but its last token, whose row no forward wrote, as the chain a
+  prompt pass carries (`split_prompt_cache::reply_keep_keys`), from the GENERATED ids — a turn that re-tokenizes
+  the reply differently misses from that block, never matches wrong text. At most `KeepReply::MOST_KEYS` (2048,
+  131K positions): a key is ~130 bytes of JSON and a relayed message is sealed and re-encoded as a byte array
+  (~3.5x), under the 4 MB control frame where `PromptCacheHint::MAX_KEYS` (a binary trailer) is not; a longer
+  conversation keeps its prompt only, never a shorter chain over a longer one.
+- **What a segment knows**: not everything its cache holds — a chain check's rejected rows stay until the next
+  forward's truncate, a tree's rows are in tree order. Every forward relies on `[0, where it began)` being the
+  conversation, so the worker marks that (`KvCacheEntry::forward_began`, set after a successful compute at
+  `min(draft_tree_from, index_pos)`, lowered by every truncate) and stores no further
+  (`KvCacheStore::known_conversation`, also never past a flowing tree's skipped rows, `LiveRows::tree_start`).
+- **Ordering**: the keep is SENT in place of the cancel (`release_request_on_peers`), and to this node's own
+  workers before the release on the same ordered stream (`keep_reply_here` → `release_request_kv`), so nothing
+  waits: the answers are believed in a task of their own. A worker takes the keep in order (unlike a cancel,
+  which its reader marks at once): a forward queued ahead runs first, and the store sees its mark.
+- **Who may send it**: only the request's owner, exactly as a cancel (`end_request_here` is both arms, #512);
+  only to a peer advertising `features::KEEPS_REPLY`, an older one still gets `CancelInference`. `ReplyKept` is
+  believed only for a keep this node sent, of the plan's segment of that exact range on the computer answering,
+  and never as less (`note_reply_kept`); a lie costs one `PromptCacheMiss` re-read.
+- **Security review (2026-12-15)**: no finding above Low. Fixed: the keep's worker fan-out was sequential (one
+  wedged worker cost each after it a timeout, inside the dispatch loop) — now one `join_all` under one bound, as
+  `notify_every_worker`; the log lines name the message. Left, pre-existing since #10: a chain entry on a segment
+  is not bound to the coordinator that stored it, so a chain member that later coordinates through the same
+  segment can present another coordinator's keys and replace that entry (FUTURE_WORK #433 (4)).
+- **A/B**: `SWARMLLM_KEEP_REPLY=0` (the single-computer path reads the same switch). Rig: `split_rig.sh splitcache
+  TURNS=5 REPLIES=real MAX_TOKENS=96`, both arms (each in `unshare -rnmpf --mount-proc` with `RIG_IN_NETNS=1`: the rig
+  refuses while any other node's process is visible).
+- **Measured (2026-12-15, Llama-3.2-3B, A shard 0 → B shards 1-3, both on the processor)**: turns 3-5 resumed 64 / 128 /
+  128 positions past the prompt the turn before held (`SWARMLLM_KEEP_REPLY=0`: 0), A and B each kept 4 replies (turn 1's
+  short reply added no whole block), turns 2-5 took 6.4 / 6.9 / 7.2 / 7.3 s against 6.5 / 7.8 / 9.1 / 9.2 s — the gap
+  grows with the conversation — and all five replies were identical between the arms.
+
 ## A split reads its prompt in pieces, every machine at once (2026-10-10, FUTURE_WORK #171)
 
 `pipeline::prompt_chunks` is the coordinator's half; the plan is

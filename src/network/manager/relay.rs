@@ -45,6 +45,7 @@ impl NetworkManager {
             SwarmMessage::RemoteGenerateRequest(_)
                 | SwarmMessage::StreamingToken(_)
                 | SwarmMessage::CancelInference(_)
+                | SwarmMessage::KeepReply(_)
                 | SwarmMessage::ResendTokens(_)
                 | SwarmMessage::RequesterGuesses(_)
         )
@@ -56,6 +57,7 @@ impl NetworkManager {
             SwarmMessage::RemoteGenerateRequest(r) => r.request_id,
             SwarmMessage::StreamingToken(t) => t.request_id,
             SwarmMessage::CancelInference(c) => c.request_id,
+            SwarmMessage::KeepReply(k) => k.request_id,
             SwarmMessage::ResendTokens(r) => r.request_id,
             SwarmMessage::RequesterGuesses(g) => g.request_id,
             _ => uuid::Uuid::new_v4(),

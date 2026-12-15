@@ -210,6 +210,13 @@ pub enum SwarmMessage {
     // `features::DEVICE_SETTINGS`.
     DeviceSettingsAsk(DeviceSettingsAsk),
     DeviceSettingsAnswer(DeviceSettingsAnswer),
+
+    // A split's coordinator, at a reply's end, to a segment advertising
+    // `features::KEEPS_REPLY`, in place of `CancelInference` (#433 (3)): keep
+    // the conversation, then release it. And the segment's answer, straight
+    // back to the coordinator. Point to point.
+    KeepReply(KeepReply),
+    ReplyKept(ReplyKept),
 }
 
 impl SwarmMessage {
@@ -266,6 +273,8 @@ impl SwarmMessage {
             Self::PromptProgress(_) => "PromptProgress",
             Self::DeviceSettingsAsk(_) => "DeviceSettingsAsk",
             Self::DeviceSettingsAnswer(_) => "DeviceSettingsAnswer",
+            Self::KeepReply(_) => "KeepReply",
+            Self::ReplyKept(_) => "ReplyKept",
         }
     }
 }
@@ -305,6 +314,53 @@ pub struct RelayedEnvelope {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CancelInference {
     pub request_id: uuid::Uuid,
+}
+
+/// A split's reply is over: keep this request's conversation, then release it
+/// as [`CancelInference`] does (#433 (3)). Sent by the request's coordinator
+/// in place of that cancel, only to a segment advertising
+/// `features::KEEPS_REPLY`, and acted on only from the computer that owns the
+/// request, as a cancel is (#512).
+///
+/// The keys name the conversation's whole blocks — its prompt and its reply
+/// but the reply's last token, whose row no forward wrote — in the chain a
+/// prompt pass carries (`PromptCacheHint::keys`), so the next turn's prompt
+/// pass resumes from them where its text is the same. A segment stores only
+/// what it KNOWS is the conversation: never past where its last forward began
+/// (a check's rows past it may be guesses, a tree's rows are in tree order),
+/// nor past the first row it skipped of a flowing tree. Prior art: SGLang's
+/// `cache_finished_req` stores `(origin_input_ids + output_ids)[:kv_committed_len]`
+/// (PR #16521, which fixed a regression that kept only the prompt); the
+/// committed length is the part taken.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeepReply {
+    pub request_id: uuid::Uuid,
+    pub block_tokens: u32,
+    /// At most [`KeepReply::MOST_KEYS`]; a longer list is refused whole and
+    /// the request released as by a cancel.
+    pub keys: Vec<[u8; 32]>,
+}
+
+impl KeepReply {
+    /// The most keys a keep carries: 131,072 positions at 64 a block. A key is
+    /// ~130 bytes of JSON, and a relayed message is sealed and re-encoded as a
+    /// JSON byte array (~3.5x), so this stays near 1 MB under the 4 MB control
+    /// frame where `PromptCacheHint::MAX_KEYS` (a binary trailer) would not. A
+    /// longer conversation keeps its prompt only — a keep never replaces a
+    /// longer stored chain with a shorter one.
+    pub const MOST_KEYS: usize = 2048;
+}
+
+/// A segment's answer to [`KeepReply`]: how many of its keys' blocks it holds
+/// for `layer_range` — what its coordinator may resume from there next turn.
+/// The segment's word about itself: believed only of the coordinator's own
+/// plan's segment of that range on the sending computer, and only for a keep
+/// that coordinator sent; a lie costs its own next turn a read from position 0.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplyKept {
+    pub request_id: uuid::Uuid,
+    pub layer_range: (u32, u32),
+    pub blocks: u32,
 }
 
 /// How long one hop of a chained split held a request's forwards, said by the

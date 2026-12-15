@@ -263,6 +263,12 @@
 #          held (a turn adding under a block resumes where the last one did),
 #          B hit each time. TURN_GAP=<s> waits s seconds before each later turn
 #          (75 lets B's card trim and pack at idle between turns, #367 (d)).
+#          REPLIES=real (#433 (3)): each later turn carries the model's REAL
+#          reply, not a written one, so a reply kept with its prompt can be
+#          resumed past; MAX_TOKENS=<n> sets its length (default 32). PASS =
+#          every turn resumed from at least what the turn before held; run
+#          once more with SWARMLLM_KEEP_REPLY=0 — the control, resuming at the
+#          prompt only — and compare `past the prompt by`.
 #   remote  A holds NONE of the model (the header only) and REMOTE_NODES (2,
 #          default, or 3) other nodes hold it between them in contiguous parts
 #          — B the first, then C (and D) — the shape a user who stores nothing
@@ -2406,7 +2412,7 @@ if [ "$MODE" = splitcache ]; then
   # Two turns of an agent-shaped conversation through the split A -> B: a long
   # system prompt sent unchanged every turn, then the history grows.
   python3 - "$MODEL" "$OUT" "${TURNS:-2}" <<'PY'
-import json, sys
+import json, os, sys
 model, out = sys.argv[1], sys.argv[2]
 system = "You are a careful coding agent working in a user's repository. " + " ".join(
     f"Rule {i}: read the file before you change it, keep every change small, run the tests after "
@@ -2422,8 +2428,8 @@ for k in range(3, int(sys.argv[3]) + 1):
                                          f"change small. Rule {k + 1}: run the tests after each change."},
         {"role": "user", "content": f"Now explain rule {k + 10} in two sentences, and say why it matters."}])
 for i, msgs in enumerate(turns, 1):
-    json.dump({"model": model, "max_tokens": 32, "temperature": 0, "messages": msgs},
-              open(f"{out}/turn{i}.json", "w"))
+    json.dump({"model": model, "max_tokens": int(os.environ.get("MAX_TOKENS", "32")), "temperature": 0,
+               "messages": msgs}, open(f"{out}/turn{i}.json", "w"))
 PY
   ask_turn() { # name
     local t
@@ -2451,13 +2457,27 @@ PY
       # card pool's 60 s idle trim, B's worker trims (and packs, #367 (d))
       # between turns as a reader's pause would let it.
       [ "$i" -gt 1 ] && [ -n "${TURN_GAP:-}" ] && sleep "$TURN_GAP"
+      if [ "$i" -gt 1 ] && [ "${REPLIES:-}" = real ]; then
+        # The history as it was really said: the last turn's request, its
+        # reply, then this turn's question.
+        python3 - "$OUT" "$i" <<'PY'
+import json, sys
+out, i = sys.argv[1], int(sys.argv[2])
+prev = json.load(open(f"{out}/turn{i - 1}.json"))
+reply = json.load(open(f"{out}/turn{i - 1}.body"))["choices"][0]["message"]["content"]
+question = json.load(open(f"{out}/turn{i}.json"))["messages"][-1]
+prev["messages"] += [{"role": "assistant", "content": reply}, question]
+json.dump(prev, open(f"{out}/turn{i}.json", "w"))
+PY
+      fi
       echo "$(wc -l < "$BASE/A/node.log") $(wc -l < "$BASE/B/node.log")" >> "$OUT/turn_from.txt"
       ask_turn "turn$i"
     done
     sleep 3
     echo "$(wc -l < "$BASE/A/node.log") $(wc -l < "$BASE/B/node.log")" >> "$OUT/turn_from.txt"
-    python3 - "$BASE/A/node.log" "$BASE/B/node.log" "$OUT" <<'PY'
+    python3 - "$BASE/A/node.log" "$BASE/B/node.log" "$OUT" "${REPLIES:-}" <<'PY'
 import json, re, sys
+real = sys.argv[4] == "real"
 a = open(sys.argv[1], errors="replace").read().splitlines()
 b = open(sys.argv[2], errors="replace").read().splitlines()
 out = sys.argv[3]
@@ -2486,7 +2506,15 @@ if len(passes) > 1 and passes[0][1] and passes[1][0]:
 for i in range(1, len(passes)):
     resumed, _, hits = passes[i]
     held = passes[i - 1][1]
+    if real and block is not None and held is not None and resumed is not None:
+        # A kept reply resumes past what the turn before's prompt pass held.
+        print(f"splitcache turn{i + 1}: past the prompt by {resumed - held * block} positions")
+        ok = ok and resumed >= held * block and hits >= 1
+        continue
     ok = ok and block is not None and held is not None and resumed == held * block and hits >= 1
+if real:
+    kept = [sum("finished reply kept with its prompt" in l for l in log) for log in (a, b)]
+    print(f"splitcache: replies kept — A {kept[0]}, B {kept[1]}")
 print(f"splitcache: block of {block} positions")
 print(f"splitcache [{len(turns)} turns]: {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 1)

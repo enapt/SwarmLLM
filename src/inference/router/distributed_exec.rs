@@ -38,8 +38,11 @@ pub(super) async fn finalize_request(
     output: &Result<InferenceOutput, SwarmError>,
     escrow_id: Option<uuid::Uuid>,
 ) {
+    // A finished split reply is kept with its prompt where it ran, sent in
+    // place of the release (FUTURE_WORK #433 (3)).
+    let keep = crate::inference::pipeline::take_reply_keep(request.id);
     if let Some(network_tx) = network_tx {
-        release_request_on_peers(shared_state, network_tx, request.id);
+        release_request_on_peers(shared_state, network_tx, request.id, keep.as_ref());
     }
     if let Err(ref e) = output {
         crate::log_failure!(
@@ -235,6 +238,9 @@ pub(super) async fn finalize_request(
     // turns then refuse the next prompt — reported live with `live_mb`
     // identical across three refusals spanning two conversations, one of them
     // already finished (report #019).
+    if let Some(keep) = keep.filter(|k| k.reaches(shared_state.identity.node_id())) {
+        crate::inference::pipeline::keep_reply_here(shared_state, request.id, &keep).await;
+    }
     shared_state
         .model_process_pool
         .release_request_kv(request.id)
@@ -267,22 +273,38 @@ pub(super) async fn finalize_request(
 /// after its last attempt: a cancel by request id reaches every worker, and a
 /// retry under the same id must never meet one (gotcha #749). Best effort and
 /// never waits: a full network queue only leaves the peer to its timers.
+///
+/// Where the reply registered a keep (FUTURE_WORK #433 (3)), a peer holding a
+/// segment of its plan that advertises `features::KEEPS_REPLY` is sent
+/// `KeepReply` instead: the same end, with the conversation stored first.
 pub(super) fn release_request_on_peers(
     shared_state: &SharedState,
     network_tx: &mpsc::Sender<NetworkCommand>,
     request_id: uuid::Uuid,
+    keep: Option<&crate::inference::pipeline::ReplyKeep>,
 ) {
     let peers = shared_state.take_request_peers(request_id);
     let mut told = 0usize;
+    let mut kept = 0usize;
     for peer in &peers {
         let Some(target_peer_bytes) = shared_state.resolve_peer_id_bytes(peer) else {
             continue;
         };
-        let sent = network_tx.try_send(NetworkCommand::SendDirectMessage {
-            target_peer_bytes,
-            message: crate::types::SwarmMessage::CancelInference(swarmllm_types::CancelInference {
+        let message = match keep.filter(|k| {
+            k.reaches(peer)
+                && shared_state.peer_advertises_feature(peer, swarmllm_types::features::KEEPS_REPLY)
+        }) {
+            Some(keep) => {
+                kept += 1;
+                crate::types::SwarmMessage::KeepReply(keep.message(request_id))
+            }
+            None => crate::types::SwarmMessage::CancelInference(swarmllm_types::CancelInference {
                 request_id,
             }),
+        };
+        let sent = network_tx.try_send(NetworkCommand::SendDirectMessage {
+            target_peer_bytes,
+            message,
             delivery_request_id: None,
         });
         told += usize::from(sent.is_ok());
@@ -292,6 +314,7 @@ pub(super) fn release_request_on_peers(
             %request_id,
             peers = peers.len(),
             told,
+            kept,
             "Told the peers this request ran on that it is over, so they free its memory"
         );
     }

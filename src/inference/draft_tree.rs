@@ -559,6 +559,12 @@ impl SentBefore {
 }
 
 impl LiveRows {
+    /// The tree's first position: before it the cache holds every position in
+    /// order, from it only the rows this segment computed.
+    pub(crate) fn tree_start(&self) -> usize {
+        self.from
+    }
+
     /// Where the requester's position `pos` sits in this segment's cache:
     /// before the tree, where it is; in it, past the rows computed before it.
     pub(crate) fn local_position(&self, pos: usize) -> usize {

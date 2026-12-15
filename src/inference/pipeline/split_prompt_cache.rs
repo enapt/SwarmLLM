@@ -201,8 +201,14 @@ pub(crate) fn held_openings(model: &ModelId, ids: &[u32]) -> Vec<HeldOpening> {
 
 /// What a segment said it stored: the first `blocks` keys of `hint`.
 pub(super) fn note_stored(segment: &PipelineSegment, hint: &PromptCacheHint, blocks: u32) {
+    note_stored_keys(segment, &hint.keys, blocks);
+}
+
+/// What a segment said it stored: the first `blocks` of `keys` — nothing
+/// believed of it where `blocks` is 0.
+fn note_stored_keys(segment: &PipelineSegment, keys: &[[u8; 32]], blocks: u32) {
     let key = belief_key(segment);
-    let blocks = (blocks as usize).min(hint.keys.len());
+    let blocks = (blocks as usize).min(keys.len());
     let map = beliefs();
     if blocks == 0 {
         map.remove(&key);
@@ -211,7 +217,7 @@ pub(super) fn note_stored(segment: &PipelineSegment, hint: &PromptCacheHint, blo
     if map.len() >= MAX_BELIEFS && !map.contains_key(&key) {
         map.clear();
     }
-    let chain = hint.keys[..blocks].to_vec();
+    let chain = keys[..blocks].to_vec();
     let mut entry = map.entry(key).or_default();
     // A chain this one extends is covered by it — a growing conversation keeps
     // one — and the newest goes to the back.
@@ -262,7 +268,183 @@ pub(super) fn may_keep_the_prompt(
     sequence_num == 0 && !vision && !pre_embedded && segments >= 2 && !tensor_parallel
 }
 
+/// `SWARMLLM_KEEP_REPLY=0` releases a split's segments at a reply's end as
+/// before, keeping only the prompt (the A/B arm of FUTURE_WORK #433 (3)); the
+/// same switch the single-computer path reads. Read once.
+fn reply_keeping_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_KEEP_REPLY").as_deref() != Ok("0"))
+}
+
+/// A finished reply's conversation to keep on the segments of the plan as it
+/// ended (FUTURE_WORK #433 (3)): the keys of its whole blocks, prompt and
+/// reply. Registered by the executor as the reply ends (`keep_the_reply`),
+/// taken by the request's release (`router::finalize_request`), which sends
+/// it to every segment holding it in place of a cancel, then kept a while for
+/// their answers ([`note_reply_kept`]).
+#[derive(Debug, Clone)]
+pub(crate) struct ReplyKeep {
+    keys: Vec<[u8; 32]>,
+    segments: Vec<PipelineSegment>,
+    at: std::time::Instant,
+}
+
+impl ReplyKeep {
+    /// Does this keep reach `node` — does it hold a segment of the plan?
+    pub(crate) fn reaches(&self, node: &NodeId) -> bool {
+        self.segments.iter().any(|s| s.node_id == *node)
+    }
+
+    /// The message a segment on another computer is sent.
+    pub(crate) fn message(&self, request_id: uuid::Uuid) -> swarmllm_types::KeepReply {
+        swarmllm_types::KeepReply {
+            request_id,
+            block_tokens: BLOCK_TOKENS,
+            keys: self.keys.clone(),
+        }
+    }
+}
+
+/// Keeps registered, or sent and waiting for answers, at most this many; and
+/// each at most [`KEEP_LIFETIME`] — a release follows its reply at once, an
+/// answer the copy behind it.
+const MOST_KEEPS: usize = 1024;
+const KEEP_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn registered_keeps() -> &'static DashMap<uuid::Uuid, ReplyKeep> {
+    static K: OnceLock<DashMap<uuid::Uuid, ReplyKeep>> = OnceLock::new();
+    K.get_or_init(DashMap::new)
+}
+
+fn sent_keeps() -> &'static DashMap<uuid::Uuid, ReplyKeep> {
+    static K: OnceLock<DashMap<uuid::Uuid, ReplyKeep>> = OnceLock::new();
+    K.get_or_init(DashMap::new)
+}
+
+fn hold_keep(map: &DashMap<uuid::Uuid, ReplyKeep>, request_id: uuid::Uuid, keep: ReplyKeep) {
+    map.retain(|_, k| k.at.elapsed() < KEEP_LIFETIME);
+    if map.len() >= MOST_KEEPS {
+        map.clear();
+    }
+    map.insert(request_id, keep);
+}
+
+/// The keys of the conversation a finished reply leaves in every segment's
+/// cache: its prompt and its reply but the reply's last token, whose row no
+/// forward wrote. `None` where that is no whole block past the prompt's own —
+/// the prompt pass stored those — or more than a keep carries.
+fn reply_keep_keys(prompt: &[u32], reply: &[u32], block_tokens: u32) -> Option<Vec<[u8; 32]>> {
+    let bt = block_tokens as usize;
+    let written = reply.len().checked_sub(1)?;
+    if bt == 0 || (prompt.len() + written) / bt <= prompt.len() / bt {
+        return None;
+    }
+    let ids: Vec<u32> = prompt.iter().chain(&reply[..written]).copied().collect();
+    let keys = chain_keys(&ids, block_tokens);
+    (keys.len() <= swarmllm_types::KeepReply::MOST_KEYS).then_some(keys)
+}
+
+/// The keep a request's release sends, if its reply registered one: moved to
+/// wait for the segments' answers, which [`note_reply_kept`] believes.
+pub(crate) fn take_reply_keep(request_id: uuid::Uuid) -> Option<ReplyKeep> {
+    let (_, keep) = registered_keeps().remove(&request_id)?;
+    if keep.at.elapsed() >= KEEP_LIFETIME {
+        return None;
+    }
+    hold_keep(sent_keeps(), request_id, keep.clone());
+    Some(keep)
+}
+
+/// A segment's answer to a keep this node sent: it holds `blocks` of the keep's
+/// blocks for `layer_range`. Believed only of the plan's segment of that range
+/// on the computer that answered, for a keep still waiting, and never as less
+/// than before: a keep that stored nothing leaves the prompt's own belief, which
+/// the segment's earlier entry still answers. Answers whether it was believed.
+pub(crate) fn note_reply_kept(
+    from: &NodeId,
+    request_id: uuid::Uuid,
+    layer_range: (u32, u32),
+    blocks: u32,
+) -> bool {
+    let Some(keep) = sent_keeps()
+        .get(&request_id)
+        .filter(|k| k.at.elapsed() < KEEP_LIFETIME)
+        .map(|k| k.clone())
+    else {
+        return false;
+    };
+    let Some(segment) = keep
+        .segments
+        .iter()
+        .find(|s| s.node_id == *from && s.layer_range == layer_range)
+    else {
+        return false;
+    };
+    if blocks == 0 {
+        return false;
+    }
+    note_stored_keys(segment, &keep.keys, blocks);
+    tracing::debug!(
+        %request_id,
+        node = %from,
+        ?layer_range,
+        blocks,
+        "DIAG: a split segment kept the reply with its prompt"
+    );
+    true
+}
+
+/// Keep a finished reply on this node's own segments of its plan: SENT to the
+/// workers now, ahead of the release that follows on the same streams
+/// (`router::finalize_request`), their answers believed as they come in a task
+/// of their own — a reply never waits for a copy.
+pub(crate) async fn keep_reply_here(
+    state: &crate::daemon::SharedState,
+    request_id: uuid::Uuid,
+    keep: &ReplyKeep,
+) {
+    let answers = state
+        .model_process_pool
+        .keep_reply(request_id, BLOCK_TOKENS, keep.keys.clone())
+        .await;
+    let me = state.identity.node_id().clone();
+    tokio::spawn(async move {
+        for (layer_range, blocks) in answers.await {
+            note_reply_kept(&me, request_id, layer_range, blocks);
+        }
+    });
+}
+
 impl super::PipelineExecutor {
+    /// Register this finished reply's keep (FUTURE_WORK #433 (3)), where its
+    /// prompt pass kept the prompt on every segment: prompt and reply on the
+    /// plan as it ended. The ids are the standard loop's record, else the
+    /// guess-checking paths' (`partial_reply`).
+    pub(super) fn keep_the_reply(&mut self) {
+        let Some(prompt) = self.kept_prompt_ids.take() else {
+            return;
+        };
+        if !switched_on() || !reply_keeping_on() {
+            return;
+        }
+        let reply = self
+            .reply_ids
+            .take()
+            .unwrap_or_else(|| self.partial_reply.ids());
+        let Some(keys) = reply_keep_keys(&prompt, &reply, BLOCK_TOKENS) else {
+            return;
+        };
+        hold_keep(
+            registered_keeps(),
+            self.request.id,
+            ReplyKeep {
+                keys,
+                segments: self.assignment.segments.clone(),
+                at: std::time::Instant::now(),
+            },
+        );
+    }
+
     /// The prompt's ids, when this pass should keep its prompt: a prompt pass
     /// of a plain split — no image, nothing pre-embedded, no tensor-parallel
     /// group — of two or more segments, every one of them this node's or a
@@ -319,7 +501,7 @@ impl super::PipelineExecutor {
         let first = self
             .kept_prompt_pass(request_id, &ids, keys.clone(), resume, generated_ids)
             .await;
-        match first {
+        let passed = match first {
             Err(e) if resume > 0 && is_cache_miss(&e) => {
                 tracing::info!(
                     %request_id,
@@ -340,7 +522,10 @@ impl super::PipelineExecutor {
                     .await
             }
             other => other,
-        }
+        };
+        // What the reply is kept after, once it ends (`keep_the_reply`).
+        self.kept_prompt_ids = passed.is_ok().then_some(ids);
+        passed
     }
 
     async fn kept_prompt_pass(
@@ -548,6 +733,83 @@ mod tests {
         assert_eq!(resume_at(&plan, &keys, 100, 64), 0);
         forget(&b);
         assert_eq!(resume_at(&plan, &keys, ids.len(), 64), 0);
+    }
+
+    /// A finished reply is kept as the prompt and the reply but its last token
+    /// — whose row no forward wrote — in the chain the prompt's keys begin, and
+    /// only where that adds a whole block (FUTURE_WORK #433 (3)).
+    #[test]
+    fn a_reply_is_kept_after_its_prompt_but_its_last_token() {
+        let prompt: Vec<u32> = (0..130).collect();
+        let reply: Vec<u32> = (500..564).collect();
+        let keys = reply_keep_keys(&prompt, &reply, 64).expect("a third block");
+        let mut written = prompt.clone();
+        written.extend(&reply[..63]);
+        assert_eq!(keys, chain_keys(&written, 64));
+        assert_eq!(keys.len(), 3);
+        assert_eq!(
+            keys[..2],
+            chain_keys(&prompt, 64)[..],
+            "the prompt's keys begin it"
+        );
+        // 128 + 63 written positions are still two blocks: the 64th reply
+        // token, which would make the third, has no row.
+        let even: Vec<u32> = (0..128).collect();
+        assert_eq!(reply_keep_keys(&even, &reply, 64), None);
+        assert!(reply_keep_keys(&even, &(500..565).collect::<Vec<_>>(), 64).is_some());
+        assert_eq!(reply_keep_keys(&prompt, &[], 64), None, "no reply");
+        assert_eq!(reply_keep_keys(&prompt, &reply, 0), None);
+    }
+
+    /// A segment's answer to a keep extends what this node believes of it —
+    /// so the next turn resumes past the reply — only for a keep it sent, only
+    /// of the plan's segment of that range on the computer that answered, and
+    /// an answer of nothing leaves the prompt's own belief standing.
+    #[test]
+    fn a_kept_reply_is_believed_only_of_the_segment_that_kept_it() {
+        let prompt: Vec<u32> = (0..256).map(|i| i + 7).collect();
+        let reply: Vec<u32> = (0..200).map(|i| i + 9000).collect();
+        let (a, b) = (seg(41, (0, 12)), seg(42, (12, 28)));
+        let hint = PromptCacheHint {
+            block_tokens: 64,
+            keys: chain_keys(&prompt, 64),
+            resume_at: 0,
+        };
+        note_stored(&a, &hint, 4);
+        note_stored(&b, &hint, 4);
+        let keys = reply_keep_keys(&prompt, &reply, 64).expect("blocks past the prompt");
+        assert_eq!(keys.len(), 7);
+        let rid = uuid::Uuid::new_v4();
+        let keep = ReplyKeep {
+            keys: keys.clone(),
+            segments: vec![a.clone(), b.clone()],
+            at: std::time::Instant::now(),
+        };
+        assert!(keep.reaches(&a.node_id) && !keep.reaches(&NodeId([43; 32])));
+        assert_eq!(keep.message(rid).keys, keys);
+        // Not sent yet: nothing to believe.
+        assert!(!note_reply_kept(&a.node_id, rid, (0, 12), 7));
+        hold_keep(registered_keeps(), rid, keep);
+        assert!(take_reply_keep(rid).is_some());
+        assert!(take_reply_keep(rid).is_none(), "taken once");
+        // Another computer, or another range, is not believed.
+        assert!(!note_reply_kept(&NodeId([43; 32]), rid, (0, 12), 7));
+        assert!(!note_reply_kept(&a.node_id, rid, (0, 13), 7));
+        // An answer of nothing believes nothing new, and forgets nothing.
+        assert!(!note_reply_kept(&b.node_id, rid, (12, 28), 0));
+        let mut next = prompt.clone();
+        next.extend(&reply);
+        next.extend(5000..5100);
+        let next_keys = chain_keys(&next, 64);
+        let plan = vec![a.clone(), b.clone()];
+        assert_eq!(resume_at(&plan, &next_keys, next.len(), 64), 4 * 64);
+        assert!(note_reply_kept(&a.node_id, rid, (0, 12), 7));
+        assert!(note_reply_kept(&b.node_id, rid, (12, 28), 6));
+        assert_eq!(
+            resume_at(&plan, &next_keys, next.len(), 64),
+            6 * 64,
+            "the next turn resumes past the reply, at what every segment kept"
+        );
     }
 
     /// The next turn's prompt shares the opening: it resumes from it, and a

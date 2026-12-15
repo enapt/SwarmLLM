@@ -1409,7 +1409,7 @@ async fn a_finished_request_tells_each_of_its_peers_once() {
     state.note_request_peers(rid, [b.clone(), a.clone()]);
 
     let (tx, mut rx) = mpsc::channel(8);
-    super::distributed_exec::release_request_on_peers(&state, &tx, rid);
+    super::distributed_exec::release_request_on_peers(&state, &tx, rid, None);
     let mut told = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
@@ -1431,7 +1431,7 @@ async fn a_finished_request_tells_each_of_its_peers_once() {
         "each peer once, never this node"
     );
 
-    super::distributed_exec::release_request_on_peers(&state, &tx, rid);
+    super::distributed_exec::release_request_on_peers(&state, &tx, rid, None);
     assert!(rx.try_recv().is_err(), "told once: the record was taken");
 }
 

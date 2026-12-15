@@ -153,6 +153,13 @@ pub enum DaemonMsg {
     /// Best-effort and idempotent, like `CancelRequest`: an unknown id is a
     /// no-op.
     ReleaseRequestKv { request_id: Uuid },
+    /// A split's reply is over (FUTURE_WORK #433 (3)): keep the request's
+    /// conversation under `keys` on every range that holds it — never past
+    /// where its last forward began, nor past a row it skipped — then release
+    /// it as `ReleaseRequestKv` and a cancel do. Answered with
+    /// `WorkerMsg::ReplyKept`. Handled in the main loop, in order: a release
+    /// sent after it finds the request already gone.
+    KeepReply(IpcKeepReply),
     /// Pause after each step for `pause_permille` thousandths of the step's
     /// own time; `0` is full speed (#440 step 4, `inference::pace`). The daemon
     /// sends it while the computer is held back for heat, and again when it
@@ -287,6 +294,13 @@ pub enum WorkerMsg {
         /// One per guess where `IpcDraft::runner_ups` asked; else empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         runner_ups: Vec<RunnerUp>,
+    },
+    /// What a `DaemonMsg::KeepReply` kept: the blocks stored for each layer
+    /// range that held the request (none where none did). Sent only in answer
+    /// to that message, so only to a daemon that reads it.
+    ReplyKept {
+        request_id: Uuid,
+        kept: Vec<((u32, u32), u32)>,
     },
     /// A `DaemonMsg::AdmitPrompt` fitted: the request's cache is promised over
     /// every range it named, and their forwards ask nothing more. Sent only in
@@ -558,6 +572,15 @@ impl ProgressPhase {
             ProgressPhase::Prefill => "prefill",
         }
     }
+}
+
+/// `DaemonMsg::KeepReply`'s body: the request, and the keys of its
+/// conversation's whole blocks (`swarmllm_types::KeepReply`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcKeepReply {
+    pub request_id: Uuid,
+    pub block_tokens: u32,
+    pub keys: Vec<[u8; 32]>,
 }
 
 /// `DaemonMsg::AdmitPrompt`'s body: one request's prompt, and every layer range
@@ -1362,6 +1385,7 @@ enum WorkerMsgTag {
     Drafted,
     PromptAdmitted,
     PromptRefused,
+    ReplyKept,
     Token,
     GenerateDone,
     CardAllocationProbe,
@@ -1743,6 +1767,7 @@ mod tests {
                 WorkerMsg::Drafted { .. } => WorkerMsgTag::Drafted,
                 WorkerMsg::PromptAdmitted { .. } => WorkerMsgTag::PromptAdmitted,
                 WorkerMsg::PromptRefused { .. } => WorkerMsgTag::PromptRefused,
+                WorkerMsg::ReplyKept { .. } => WorkerMsgTag::ReplyKept,
                 WorkerMsg::Token { .. } => WorkerMsgTag::Token,
                 WorkerMsg::GenerateDone { .. } => WorkerMsgTag::GenerateDone,
                 WorkerMsg::CardAllocationProbe { .. } => WorkerMsgTag::CardAllocationProbe,
@@ -1808,6 +1833,10 @@ mod tests {
             WorkerMsg::PromptRoomWanted {
                 request_id: Uuid::nil(),
                 positions: 8_000,
+            },
+            WorkerMsg::ReplyKept {
+                request_id: Uuid::nil(),
+                kept: vec![((0, 14), 9)],
             },
         ] {
             let written = serde_json::to_value(&m).unwrap()["t"].clone();

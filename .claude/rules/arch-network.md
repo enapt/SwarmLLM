@@ -110,9 +110,9 @@ Streaming rr sends MUST set `SendDirectMessage.delivery_request_id = Some(uuid)`
 
 → `docs/invariants/network.md` § "A connection that just died is not a peer that stopped answering"
 
-## A split keeps its conversation's prompt between turns (2026-10-09, #10)
+## A split keeps its conversation's prompt between turns (2026-10-09, #10; reply: #433 (3))
 
-**`pipeline::split_prompt_cache`** decides, only if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A/B `SWARMLLM_SPLIT_PROMPT_CACHE=0`.
+**`pipeline::split_prompt_cache`** decides, only if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A reply's end sends `KeepReply` for the cancel (`KEEPS_REPLY`, owner-checked; cut at `known_conversation`). A/B `…_SPLIT_PROMPT_CACHE=0`, `SWARMLLM_KEEP_REPLY=0`.
 
 → `docs/invariants/network.md` § "A split keeps its conversation's prompt between turns"
 
@@ -360,8 +360,6 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## Centralised Wire-Format Helpers
 
-Single sources of truth that break silently at the wire if duplicated.
-
 - `network::protocol::build_layer_forward_aad`: the AAD; gate new trailers at the SENDER.
 - `network::pipeline_stream::chunk_layer_forward`: chunked sends.
 - `SharedState::resolve_pending_layer_result`: only way into `pending_layer_results`.
@@ -370,7 +368,6 @@ Single sources of truth that break silently at the wire if duplicated.
 - `storage::Database::with_write_table`: write wrapper.
 - `swarmllm_types::ShardResponse::empty()`, `ShardResponse::busy(retry_after_ms)`, `swarmllm_types::LayerResult::error(request_id, reason)`: refusals.
 - `network/manager/connections::try_enqueue_redial`: redial dedup and cap.
-- `responses::types::raw_tool_kind_or_unknown`, `cli::bail_if_no_api_key`, `cli::exit_daemon_unreachable`: error wording.
 - `model::auto_manage::spawn_check_and_load`: landed, reload, refresh.
 - `pool::invite::{encode_invite_code, decode_invite_code, addresses_for_invite}`: `swarmpool://` v2 codec.
 

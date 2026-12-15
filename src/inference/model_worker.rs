@@ -4214,6 +4214,16 @@ async fn handle_forward(
     };
 
     let mut result = compute_result.map_err(SwarmError::Internal)?;
+    // Everything before where this forward began is the conversation — the
+    // forward relied on it — so a finished reply may be kept up to here
+    // (FUTURE_WORK #433 (3)); a tree's start where it carried one.
+    kv_store.note_forward_began(
+        &model_key,
+        &req_id_str,
+        fwd.draft_tree_from
+            .unwrap_or(fwd.index_pos)
+            .min(fwd.index_pos) as usize,
+    );
     if let Some(plan) = live_rows {
         let rows_served = plan.rows.len();
         let (token_ids, keep) = plan
@@ -4399,6 +4409,70 @@ async fn handle_forward(
     }
 
     Ok(())
+}
+
+/// Keep a finished split reply's conversation on every range of this worker
+/// that holds the request (FUTURE_WORK #433 (3)): its cache stored under the
+/// coordinator's keys — prompt and reply — as a prompt pass stores its prompt
+/// (`plan_chain_insert`, the copy only what the entry it replaces lacks), but
+/// never past what the cache is KNOWN to hold of the conversation
+/// (`KvCacheStore::known_conversation`: where its last forward began). Answers
+/// the blocks kept per range; nothing for a range not holding the request.
+/// A tensor-parallel rank keeps nothing, as its prompt pass keeps nothing.
+fn keep_finished_reply(
+    keep: &crate::inference::worker_ipc::IpcKeepReply,
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+) -> Vec<((u32, u32), u32)> {
+    let mut kept = Vec::new();
+    let bt = keep.block_tokens as usize;
+    if bt == 0 || keep.keys.len() > swarmllm_types::KeepReply::MOST_KEYS {
+        return kept;
+    }
+    let req_id_str = keep.request_id.to_string();
+    for (&(ls, le, rank, size), model) in models {
+        if (rank, size) != (0, 1) {
+            continue;
+        }
+        let model_key = model.kv_model_key();
+        let Some(known) = kv_store.known_conversation(model_key, &req_id_str) else {
+            continue;
+        };
+        let keys = &keep.keys[..(known / bt).min(keep.keys.len())];
+        let held = kv_store.request_positions(model_key, &req_id_str);
+        let plan = prefix_cache.plan_chain_insert(
+            model_key,
+            &req_id_str,
+            kv_store,
+            keep.block_tokens,
+            keys,
+            |let_go| {
+                snapshot_room(
+                    model,
+                    kv_store,
+                    prefix_cache,
+                    held,
+                    ReplyAhead::Done,
+                    let_go,
+                )
+            },
+        );
+        let segmenting =
+            Segmenting::for_model(model.any_cache_slides(), model.carries_recurrent_state());
+        let blocks = prefix_cache.finish_chain_insert(kv_store, plan, segmenting);
+        reserve_beside_live(kv_store, prefix_cache);
+        tracing::info!(
+            request_id = %keep.request_id,
+            layers = format!("[{ls}..{le})"),
+            known,
+            offered = keep.keys.len(),
+            blocks,
+            "DIAG: a split's finished reply kept with its prompt"
+        );
+        kept.push(((ls as u32, le as u32), blocks));
+    }
+    kept
 }
 
 /// `SWARMLLM_SPLIT_PROMPT_SAVE=before-answer`: copy a split's prompt before
@@ -10402,6 +10476,55 @@ fn prompt_saved_when_done(model: &SplitModel) -> bool {
     !at_prompt_end && !model.any_cache_slides()
 }
 
+/// What a reply saved at its end ([`prompt_saved_when_done`]) leaves for the
+/// conversation's next turn: the prompt, then the reply's tokens but its last
+/// (#433 (3), here on one computer). The next turn's prompt repeats this one's
+/// and the reply, and a snapshot that ended at the prompt made every turn read
+/// the previous reply again — an agent's turn, hundreds of tokens of tool calls
+/// each time. The last token was sampled and never read back, and after a
+/// check of guesses its position can hold a rejected guess's row; every
+/// position before it is a token the reply kept. The lookup matches token by
+/// token (`PrefixCache::lookup`), so a template that writes the reply back
+/// differently still finds the prompt and the reply up to where they part, and
+/// the save copies only what the entry it replaces lacks (`Segmenting`).
+///
+/// The prompt alone for a reply that failed, for a model whose recurrent state
+/// is saved short of the prompt's end and restored whole, and under
+/// `SWARMLLM_KEEP_REPLY=0` — the A/B.
+///
+/// Prior art: llama.cpp's server keeps a slot's generated tokens in its cache
+/// for the next request on it (`server-context.cpp`, the slot's prompt cache);
+/// SGLang's `cache_finished_req` inserts `(origin_input_ids +
+/// output_ids)[:kv_committed_len]` into its radix tree; vLLM caches full decode
+/// blocks. Each stops at what the cache committed — the cut here at the last
+/// token is that bound.
+fn opening_after_the_reply(
+    model: &SplitModel,
+    prompt: &[u32],
+    reply: &[u32],
+    failed: bool,
+) -> Vec<u32> {
+    static PROMPT_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let prompt_only =
+        *PROMPT_ONLY.get_or_init(|| std::env::var("SWARMLLM_KEEP_REPLY").as_deref() == Ok("0"));
+    reply_kept_after(
+        prompt,
+        reply,
+        !prompt_only && !failed && !model.carries_recurrent_state(),
+    )
+}
+
+/// [`opening_after_the_reply`]'s tokens: `prompt`, then `reply` but its last
+/// where `keep`.
+fn reply_kept_after(prompt: &[u32], reply: &[u32], keep: bool) -> Vec<u32> {
+    let kept = if keep {
+        &reply[..reply.len().saturating_sub(1)]
+    } else {
+        &[]
+    };
+    [prompt, kept].concat()
+}
+
 /// Are a request's caches still whole after its reply ended with `error`, so
 /// a prompt snapshot left for the reply's end ([`prompt_saved_when_done`]) is
 /// still taken? Yes for every error this worker survives — a cancel landing
@@ -12337,6 +12460,8 @@ async fn handle_generate(
     let mut finished_stand_in: Option<crate::inference::split::RunStandIn> = None;
     // How the reply was guessed ahead, for its last frame (`HowGuessed`).
     let mut how_guessed: Option<crate::types::HowGuessed> = None;
+    // The reply's tokens, for the save at its end ([`opening_after_the_reply`]).
+    let mut reply_ids: Vec<u32> = Vec::new();
     let replied: Result<(), SwarmError> = async {
         let use_logprobs = gen.sampling.logprobs;
         let (mut next_token, mut token_logprob) =
@@ -12615,6 +12740,7 @@ async fn handle_generate(
         }
 
         let expert_bank = expert_bank_report(model);
+        reply_ids.clone_from(&generated);
 
         // Send GenerateDone
         send_worker(
@@ -12639,9 +12765,11 @@ async fn handle_generate(
     // The prompt's snapshot, copied now that the reply is out — or has ended
     // any way this worker survives ([`prompt_outlives`]). Its first
     // `prompt_tokens` positions are the prompt pass's: decode only appends
-    // and a rejected guess is cut back no further than the prompt's end.
+    // and a rejected guess is cut back no further than the prompt's end. A
+    // reply that finished is kept after it ([`opening_after_the_reply`]).
     let failure = replied.as_ref().err().map(ToString::to_string);
     if save_when_done && prompt_outlives(failure.as_deref()) {
+        let opening = opening_after_the_reply(model, &prompt_ids, &reply_ids, failure.is_some());
         let blocks = save_prompt_opening(
             model,
             kv_store,
@@ -12649,7 +12777,7 @@ async fn handle_generate(
             &model_id,
             &model_key_string,
             &req_id_str,
-            &prompt_ids,
+            &opening,
             keep,
             ReplyAhead::Done,
         );
@@ -14484,6 +14612,15 @@ async fn save_slot_prompt_when_done(
     let Some(model) = model.filter(|_| slot.save_when_done) else {
         return;
     };
+    // A slot that finished keeps its reply after the prompt
+    // ([`opening_after_the_reply`]); an abandoned one too — its positions are
+    // the tokens it sampled — and one that failed keeps the prompt.
+    let opening = opening_after_the_reply(
+        model,
+        &slot.prompt_ids[..slot.prompt_tokens],
+        &slot.generated_ids,
+        slot.error_message.is_some(),
+    );
     let blocks = save_prompt_opening(
         model,
         kv_store,
@@ -14491,7 +14628,7 @@ async fn save_slot_prompt_when_done(
         &slot.model_id,
         &slot.model_key,
         &slot.req_id_str,
-        &slot.prompt_ids[..slot.prompt_tokens],
+        &opening,
         KeepAsked::kept_if(slot.keep_here),
         ReplyAhead::Done,
     );
@@ -14841,6 +14978,26 @@ async fn handle_daemon_msg(
                     freed_mb = (before - after) / (1024 * 1024),
                     "model-worker: released a finished request's KV cache"
                 );
+            }
+        }
+        DaemonMsg::KeepReply(keep) => {
+            // A split's reply is over (FUTURE_WORK #433 (3)): its conversation
+            // is kept where it is known, then the request is released as a
+            // cancelled one is — its cache, its flows, and any forward that
+            // arrives BEHIND this skipped by the mark. Unlike a cancel, which
+            // the reader marks at once, a keep comes in order: a forward
+            // queued ahead of it runs first, and the store sees its mark.
+            let request_id = keep.request_id;
+            let kept = keep_finished_reply(&keep, models, kv_store, prefix_cache);
+            cancelled.insert(request_id, std::time::Instant::now());
+            kv_store.cleanup_request_id(&request_id.to_string());
+            flow_sessions.release(&request_id);
+            far_runs.release(&request_id, models);
+            block_drafts.release(&request_id);
+            if let Err(e) =
+                send_worker(writer, &WorkerMsg::ReplyKept { request_id, kept }, &[]).await
+            {
+                tracing::warn!(%request_id, error = %e, "model-worker: could not answer a reply's keep");
             }
         }
         DaemonMsg::Unload {
@@ -19041,6 +19198,22 @@ mod prompt_outlives_tests {
         assert!(!prompt_outlives(Some(
             "Forward: Cuda(DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\"))"
         )));
+    }
+
+    /// A finished reply is saved after its prompt but its last token, which
+    /// was sampled and never read back (#433 (3)); a reply of one token keeps
+    /// nothing past the prompt, and where it is not kept the prompt is saved
+    /// alone, as before.
+    #[test]
+    fn a_finished_reply_is_saved_after_its_prompt_but_its_last_token() {
+        use super::reply_kept_after;
+        assert_eq!(
+            reply_kept_after(&[1, 2, 3], &[7, 8, 9], true),
+            [1, 2, 3, 7, 8]
+        );
+        assert_eq!(reply_kept_after(&[1, 2, 3], &[7], true), [1, 2, 3]);
+        assert_eq!(reply_kept_after(&[1, 2, 3], &[], true), [1, 2, 3]);
+        assert_eq!(reply_kept_after(&[1, 2, 3], &[7, 8, 9], false), [1, 2, 3]);
     }
 }
 

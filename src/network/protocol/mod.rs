@@ -255,6 +255,8 @@ fn counts_as_inference(req: &SwarmRequest) -> bool {
                 | crate::types::SwarmMessage::ResendTokens(_)
                 | crate::types::SwarmMessage::RequesterGuesses(_)
                 | crate::types::SwarmMessage::CancelInference(_)
+                | crate::types::SwarmMessage::KeepReply(_)
+                | crate::types::SwarmMessage::ReplyKept(_)
                 | crate::types::SwarmMessage::HopTimings(_)
                 | crate::types::SwarmMessage::PromptProgress(_)
         ),

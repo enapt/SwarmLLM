@@ -207,5 +207,6 @@ A second implementation of any of these is this codebase's most-repeated defect 
 - **`crate::error::failure_log_level` + `log_failure!`** — log loudness.
 - **`crate::error::error_hint_with_key`** — the hint as `(key, english)`.
 - **`AnthropicSseEvent::Error`** — the ONLY Anthropic streaming failure.
+- **`responses::types::raw_tool_kind_or_unknown`**, **`cli::bail_if_no_api_key`**, **`cli::exit_daemon_unreachable`** — error wording (evidence: `invariants/network.md` § "Centralised Wire-Format Helpers").
 
 → `docs/invariants/api-surfaces.md` § "Single-source-of-truth helpers — API surfaces, errors and streaming"

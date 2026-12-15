@@ -3912,6 +3912,15 @@ Llama 3.2 1B, 5,844 positions, **101.8 MB against 191.5**, restored in 82 ms, th
 same reply (`n1214/saved_prompts/rig_q8.out`). **Residual**: ARM keeps halves until step 1b (the query quantised, K's
 dot in integers; prior art in the plan); the card (step 4).
 
+**Step 1b BUILT 2026-12-15** (`attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`, default integers on ARM
+only). Decode attention, Llama-3.2-3B's shape, min of 32 (CI `ubuntu-24.04-arm`, 4 threads; the M1 found no runner
+twice): 2,048 / 8,192 / 16,384 positions — half 11.3 / 44.6 / 87.9 ms, 8-bit over values 13.3 / 52.0 / 103.9, 8-bit
+in integers **10.8 / 42.2 / 84.2** — the 8-bit cache goes from 17% slower than halves to ~5% faster, at half their
+memory. On x86 integers save nothing in a step and cost ~6% of a prompt (plan § Step 1b), so x86 stays on values.
+**Left before ARM turns the cache on**: the prompt pass on ARM (`attn_bench` `SWARM_ATTN_ROWS=512`; x86's ~6% is the
+shape to check — a prompt task widens K once for all its rows, integers read K as bytes per row), the M1 itself, and
+the reply-quality rig (the integer lanes are exact and kernel-independent, so x86's scores hold on ARM bit for bit).
+
 **What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
 114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K
 positions it reads 3.6 GB of cache per token against ~2 GB of weights (~146 ms/token, 6.8 tok/s), at 64K ~232 ms. An
@@ -8226,32 +8235,24 @@ prefix cache". Prior art: llama.cpp's server saves a slot's prompt at slot reuse
 2. **The restore copy** (`hydrate_request_from_snapshot`, 110-180 ms per 450 MB on the rig) is still before the
    forward, in every segment. Removing it means the stored blocks ARE the live cache's (vLLM's paged blocks,
    SGLang's radix tree, referenced, never copied) — a redesign of `LayerKv`.
-3. **The reply is never kept.** A turn stores only its prompt, so the next reads the previous reply again with
-   its own question. llama.cpp's slot keeps the generated tokens; SGLang's `cache_finished_req` inserts prompt AND
-   output when a request ends; vLLM caches full decode blocks. Here a segment learns a reply ended only from
-   `CancelInference` and never sees token ids: keeping the reply needs the coordinator to send the reply's block
-   keys at the end — a new message behind a feature bit (`architecture.md` § "Additive Protocol Evolution").
-   **Designed 2026-11-12 (not built — too much to prove before that night's cut).** Prior art read at the source:
-   SGLang's `cache_finished_req` stores `(origin_input_ids + output_ids)[:kv_committed_len]` — PR #16521 (merged
-   2026-02-10) fixed the regression where only the prompt was kept ("forces unnecessary prefill over
-   already-generated continuation tokens"); the detail that transfers is the COMMITTED length, never the reply's.
-   What a segment holds at a reply's end (code map, 2026-11-12): NOT only the committed path — a chain check's
-   rejected rows stay until the next forward's `truncate_kv_to` (`dsd.rs` `pending_truncate`), a tree's off-path
-   rows past `rows_in_place`, a flow's rows in sent order, a stream's last chunk; nothing cuts them at the end
-   (`send_kv_truncate_to_segments` only for a stop string with a `session_id`). So the bound must be a MARK the
-   segment keeps itself, one rule at `handle_forward` whatever the path: every forward at `index_pos` (after its
-   truncate) relies on `[0, index_pos)` being the committed conversation, and a forward carrying a tree on `[0,
-   draft_tree_from)` — the mark is that start, kept per request entry. The store is then `plan_chain_insert` with
-   `held.positions` capped at the mark and keys `chain_keys(prompt ids ++ reply ids)` (content-keyed: a turn that
-   re-tokenizes the reply differently only misses from that block, never matches wrong text). The coordinator
-   counts the blocks from the segment's ANSWER (`note_stored`): a belief past what is held is a miss, and a miss
-   re-reads from 0. **Ordering is the hard part**: the release is fire-and-forget (`finalize_request` →
-   `release_request_on_peers`, `CancelInference`; a worker drops a cancelled request's cache), and this node's own
-   worker is released on its own path — the keep must reach each worker before its release, so the release waits
-   for the keep's answer (bounded) in a task of its own, never the reply's end. Also: a `KeepReply` names a
-   request id a middle peer knows, so only the peer that ran the request's forwards may send it (it also ends the
-   request) — `security-reviewer`. Rig: `split_rig.sh splitcache TURNS=5`, prompt pass per turn on/off, replies
-   identical.
+3. **The reply is kept — BUILT 2026-12-15** (both paths; A/B `SWARMLLM_KEEP_REPLY=0`). A turn stored only its
+   prompt, so the next read the previous reply again with its own question. One computer: the save after a reply
+   keeps `prompt ++ reply[..n-1]` (`model_worker::opening_after_the_reply`); rig (qwen2.5-0.5b, 3 turns) — turn 2
+   resumed at 163 = 101 + 63 − 1, turn 3 at 302 = 183 + 120 − 1, against 101 and 183 with it off; turn 3 0.34 s
+   against 0.55 s. A split: the coordinator sends `KeepReply` (feature `KEEPS_REPLY`) in place of the cancel,
+   each segment stores the chain only as far as its last forward began (`KvCacheStore::known_conversation`) and
+   answers `ReplyKept`, which the coordinator believes as it believes a prompt pass's answer. Prior art and the
+   design as built: `docs/invariants/network.md` § "A finished reply is kept with its prompt". Rig (`split_rig.sh
+   splitcache TURNS=5 REPLIES=real MAX_TOKENS=96`, Llama-3.2-3B A [0] → B [1-3] on the processor, each arm in its own
+   namespaces): turns 3-5 resumed 64 / 128 / 128 positions past the prompt (control: 0), both segments kept 4 replies,
+   turns 2-5 6.4 / 6.9 / 7.2 / 7.3 s against 6.5 / 7.8 / 9.1 / 9.2 s, all five replies identical. The 11-12 design's
+   "the release waits for the keep's answer" proved unneeded: the keep is SENT first on the same ordered stream.
+4. **A chain entry on a segment is not bound to the coordinator that stored it** (security review 2026-12-15,
+   pre-existing since #10, `P3`). A node that is a segment of coordinator A's plan sees A's keys (every
+   `PromptCacheHint`, and now `KeepReply`); if it later coordinates its own request through a segment S it shares
+   with A, it can present A's keys and `plan_chain_insert`'s replace overwrites A's entry on S with its own rows —
+   A's next turn resumes from wrong KV. Keys are keyed by a per-process secret, so a stranger cannot name a chain.
+   Close it by recording the storing owner's `NodeId` on the entry and refusing a replace from another.
 
 #### #448 — A long prompt read by a split's later machines lost the earlier segments' caches at 10 minutes
 `P2` · perf-split · **PARTIAL** (the cause fixed 2026-11-12; two residuals, one minor) — 2026-11-12 · history: #430 (the hour-long wait), #235 (the worker's TTL sweep)

@@ -32,7 +32,10 @@ pub(crate) mod remote_generate;
 mod requester_guesses;
 mod speculative;
 mod split_prompt_cache;
-pub(crate) use split_prompt_cache::{believes_any_of, held_openings, HeldOpening};
+pub(crate) use split_prompt_cache::{
+    believes_any_of, held_openings, keep_reply_here, note_reply_kept, take_reply_keep, HeldOpening,
+    ReplyKeep,
+};
 mod tensor_parallel;
 mod vision;
 
@@ -1285,6 +1288,15 @@ impl PartialReply {
             .prompt_tokens = prompt_tokens;
     }
 
+    /// The reply's ids so far, left in place.
+    fn ids(&self) -> Vec<u32> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ids
+            .clone()
+    }
+
     /// The reply so far, or `None` if nothing has been generated.
     fn taken(&self) -> Option<(String, Vec<u32>, u32)> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2143,6 +2155,16 @@ pub struct PipelineExecutor {
     /// that pass carries. Set and cleared around the pass by
     /// `forward_through_segments`; `None` otherwise.
     pub(super) prompt_cache_hint: Option<crate::types::PromptCacheHint>,
+    /// The prompt's ids, once a split's prompt pass kept them on every segment
+    /// (`prompt_pass_keeping_the_prompt`): what a finished reply is kept after
+    /// (`keep_the_reply`, FUTURE_WORK #433 (3)). `None` where the pass kept
+    /// nothing.
+    pub(super) kept_prompt_ids: Option<Vec<u32>>,
+    /// Every token the standard decode loop generated, recorded at its end.
+    /// The guess-checking paths record theirs in [`Self::partial_reply`]
+    /// through the shared emit helpers, which the standard loop does not call;
+    /// `keep_the_reply` reads this first, then that.
+    pub(super) reply_ids: Option<Vec<u32>>,
     /// The positions each picture's rows take in this request's prompt, for a
     /// family that reads them both ways (`image_spans_for`, #115 (2b)). Set
     /// once before the prompt pass; every forward of that pass carries it, to
@@ -2177,6 +2199,8 @@ impl PipelineExecutor {
             hand_off_emitted: 0,
             led_elsewhere: false,
             prompt_cache_hint: None,
+            kept_prompt_ids: None,
+            reply_ids: None,
             image_spans: Vec::new(),
             block_rows: None,
         }
@@ -2407,6 +2431,11 @@ impl PipelineExecutor {
         if !self.led_elsewhere {
             self.shared_state
                 .note_request_peers(self.request.id, planned.into_iter().chain(ended_with));
+            // A finished reply is kept with its prompt on the segments that
+            // hold it, as the release reaches them (FUTURE_WORK #433 (3)).
+            if outcome.is_ok() {
+                self.keep_the_reply();
+            }
         }
         outcome
     }

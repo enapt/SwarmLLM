@@ -346,6 +346,7 @@ pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> Hold {
         | DaemonMsg::AdmitPrompt(_)
         | DaemonMsg::CancelRequest { .. }
         | DaemonMsg::ReleaseRequestKv { .. }
+        | DaemonMsg::KeepReply(_)
         | DaemonMsg::Pace { .. }
         | DaemonMsg::CardBusyBeside { .. }
         | DaemonMsg::Shutdown => Hold::No,

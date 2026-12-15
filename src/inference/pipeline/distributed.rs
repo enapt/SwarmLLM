@@ -658,6 +658,10 @@ impl PipelineExecutor {
             }
         }
 
+        // What a finished reply is kept after on the split's segments
+        // (`keep_the_reply`, FUTURE_WORK #433 (3)): every token, as generated.
+        self.reply_ids = Some(generated_tokens.clone());
+
         // Strip EOS tokens before decoding (loaded from GGUF metadata)
         let eos_tokens = cached_eos.unwrap_or_default();
         let clean_tokens: Vec<u32> = generated_tokens

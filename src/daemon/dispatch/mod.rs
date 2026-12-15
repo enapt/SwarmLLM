@@ -3696,98 +3696,50 @@ pub(crate) async fn dispatch_network_messages(
                                             tracing::debug!("Dropping unauthenticated CancelInference");
                                             continue;
                                         };
-                                        // Only the computer that owns the conversation may end it
-                                        // here (#512): a hand-off's originator, a split's
-                                        // coordinator. Another computer of the same chain sees the
-                                        // request id on the wire and must not be able to stop the
-                                        // reply or drop its cache.
-                                        let originator_asked = shared_state
-                                            .inbound_generate_aborts
-                                            .get(&cancel.request_id)
-                                            .map(|entry| {
-                                                crate::network::transport::node_id_of_peer_bytes(&entry.1)
-                                                    .is_some_and(|originator| originator == *canceller)
-                                            });
-                                        let coordinator = shared_state.request_owners.cancel_from(
-                                            &cancel.request_id,
+                                        end_request_here(
+                                            shared_state,
+                                            &network_tx,
                                             canceller,
-                                            std::time::Instant::now(),
-                                        );
-                                        if !cancel_is_the_owners(originator_asked, coordinator) {
-                                            tracing::warn!(
-                                                request_id = %cancel.request_id,
-                                                sender = %canceller,
-                                                ?coordinator,
-                                                "CancelInference from a computer that does not own the request — ignored"
-                                            );
+                                            transport,
+                                            cancel.request_id,
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    // A split's reply is over (#433 (3)): its owner asks
+                                    // this node to keep the conversation, then end the
+                                    // request as a cancel does — the same checks, the
+                                    // same release, with the store first.
+                                    SwarmMessage::KeepReply(keep) => {
+                                        let Some(canceller) = authenticated_sender.as_ref() else {
+                                            tracing::debug!("Dropping unauthenticated KeepReply");
                                             continue;
-                                        }
-                                        shared_state.request_owners.forget(&cancel.request_id);
-                                        let mut aborted_something = false;
-                                        if let Some((_, (abort, _))) = shared_state
-                                            .inbound_generate_aborts
-                                            .remove(&cancel.request_id)
-                                        {
-                                            tracing::info!(
-                                                request_id = %cancel.request_id,
-                                                sender = ?authenticated_sender,
-                                                "CancelInference: aborting inbound remote-generate"
+                                        };
+                                        let request_id = keep.request_id;
+                                        end_request_here(
+                                            shared_state,
+                                            &network_tx,
+                                            canceller,
+                                            transport,
+                                            request_id,
+                                            Some(keep),
+                                        )
+                                        .await;
+                                    }
+                                    // A segment's answer to a keep this node sent at a
+                                    // reply's end (#433 (3)): point to point, believed
+                                    // only of this node's own plan, for a keep it is
+                                    // still waiting on.
+                                    SwarmMessage::ReplyKept(answer)
+                                        if transport == crate::types::MessageTransport::Direct =>
+                                    {
+                                        if let Some(from) = authenticated_sender.as_ref() {
+                                            crate::inference::pipeline::note_reply_kept(
+                                                from,
+                                                answer.request_id,
+                                                answer.layer_range,
+                                                answer.blocks,
                                             );
-                                            abort.abort();
-                                            aborted_something = true;
-                                        }
-                                        // The segment-forward sibling. Until this existed, a
-                                        // coordinator that had given up on a segment told us so and
-                                        // we ignored it: the handler found no remote-generate,
-                                        // logged "no in-flight decode", and we computed the whole
-                                        // abandoned prefill anyway while every other request queued
-                                        // behind it.
-                                        let forwards = shared_state.abort_inbound_forwards(&cancel.request_id);
-                                        if forwards > 0 {
-                                            tracing::info!(
-                                                request_id = %cancel.request_id,
-                                                sender = ?authenticated_sender,
-                                                forwards,
-                                                "CancelInference: abandoning inbound segment forward"
-                                            );
-                                            aborted_something = true;
-                                        }
-                                        if !aborted_something {
-                                            tracing::debug!(
-                                                request_id = %cancel.request_id,
-                                                "CancelInference: nothing in flight for request"
-                                            );
-                                        }
-                                        // Also reach the worker directly. Two
-                                        // cases need this beyond the abort
-                                        // handle above:
-                                        //   - a LayerForward already dispatched
-                                        //     to the worker has no abort handle — the
-                                        //     coordinator simply stopped
-                                        //     waiting, and without this the
-                                        //     worker computes a reply nobody
-                                        //     will read;
-                                        //   - the abort fires between the
-                                        //     worker receiving the request and
-                                        //     the daemon-side future being
-                                        //     dropped.
-                                        // Idempotent on the worker side.
-                                        shared_state
-                                            .model_process_pool
-                                            .cancel_request(cancel.request_id)
-                                            .await;
-                                        // The reply is over: a chain hop tells its
-                                        // coordinator how long it held the request's
-                                        // steps (#427). Asked by its own cancel, never gossip;
-                                        // the network manager answers only the
-                                        // coordinator the steps were held for.
-                                        if transport == crate::types::MessageTransport::Direct {
-                                            if let Some(by) = authenticated_sender.clone() {
-                                                let _ = network_tx.try_send(NetworkCommand::ReportHopTimings {
-                                                    request_id: cancel.request_id,
-                                                    by,
-                                                });
-                                            }
                                         }
                                     }
                                     // Other messages handled by NetworkManager
@@ -3896,6 +3848,175 @@ mod manifest_sync;
 mod prompt_admission;
 pub(crate) mod remote_generate;
 mod vision;
+
+/// End a request served here, at the word of the computer that owns it
+/// (#512): abort what runs of it here, release its caches, and — the reply
+/// being over — tell its coordinator how long this hop held its steps (#427).
+/// `keep`, a finished split reply's keep (#433 (3)), stores the conversation
+/// before the release; the two arms share this so a keep ends a request
+/// exactly as a cancel does.
+async fn end_request_here(
+    shared_state: &Arc<SharedState>,
+    network_tx: &mpsc::Sender<NetworkCommand>,
+    canceller: &crate::types::NodeId,
+    transport: crate::types::MessageTransport,
+    request_id: uuid::Uuid,
+    keep: Option<swarmllm_types::KeepReply>,
+) {
+    // Which message ended it, in every line below: a refused keep reads as one.
+    let what = if keep.is_some() {
+        "KeepReply"
+    } else {
+        "CancelInference"
+    };
+    // Only the computer that owns the conversation may end it
+    // here (#512): a hand-off's originator, a split's
+    // coordinator. Another computer of the same chain sees the
+    // request id on the wire and must not be able to stop the
+    // reply or drop its cache.
+    let originator_asked = shared_state
+        .inbound_generate_aborts
+        .get(&request_id)
+        .map(|entry| {
+            crate::network::transport::node_id_of_peer_bytes(&entry.1)
+                .is_some_and(|originator| originator == *canceller)
+        });
+    let coordinator =
+        shared_state
+            .request_owners
+            .cancel_from(&request_id, canceller, std::time::Instant::now());
+    if !cancel_is_the_owners(originator_asked, coordinator) {
+        tracing::warn!(
+            %request_id,
+            sender = %canceller,
+            ?coordinator,
+            what,
+            "a request's end from a computer that does not own it — ignored"
+        );
+        return;
+    }
+    shared_state.request_owners.forget(&request_id);
+    let mut aborted_something = false;
+    if let Some((_, (abort, _))) = shared_state.inbound_generate_aborts.remove(&request_id) {
+        tracing::info!(
+            %request_id,
+            sender = %canceller,
+            what,
+            "a request's end: aborting inbound remote-generate"
+        );
+        abort.abort();
+        aborted_something = true;
+    }
+    // The segment-forward sibling. Until this existed, a
+    // coordinator that had given up on a segment told us so and
+    // we ignored it: the handler found no remote-generate,
+    // logged "no in-flight decode", and we computed the whole
+    // abandoned prefill anyway while every other request queued
+    // behind it.
+    let forwards = shared_state.abort_inbound_forwards(&request_id);
+    if forwards > 0 {
+        tracing::info!(
+            %request_id,
+            sender = %canceller,
+            forwards,
+            what,
+            "a request's end: abandoning inbound segment forward"
+        );
+        aborted_something = true;
+    }
+    if !aborted_something {
+        tracing::debug!(
+            %request_id,
+            what,
+            "a request's end: nothing in flight for request"
+        );
+    }
+    // Also reach the worker directly. Two
+    // cases need this beyond the abort
+    // handle above:
+    //   - a LayerForward already dispatched
+    //     to the worker has no abort handle — the
+    //     coordinator simply stopped
+    //     waiting, and without this the
+    //     worker computes a reply nobody
+    //     will read;
+    //   - the abort fires between the
+    //     worker receiving the request and
+    //     the daemon-side future being
+    //     dropped.
+    // Idempotent on the worker side.
+    match keep {
+        Some(keep) => keep_reply_for_its_owner(shared_state, network_tx, canceller, keep).await,
+        None => {
+            shared_state
+                .model_process_pool
+                .cancel_request(request_id)
+                .await;
+        }
+    }
+    // The reply is over: a chain hop tells its
+    // coordinator how long it held the request's
+    // steps (#427). Asked by its own cancel, never gossip;
+    // the network manager answers only the
+    // coordinator the steps were held for.
+    if transport == crate::types::MessageTransport::Direct {
+        let _ = network_tx.try_send(NetworkCommand::ReportHopTimings {
+            request_id,
+            by: canceller.clone(),
+        });
+    }
+}
+
+/// Keep a finished split reply for the computer that owns it (#433 (3)): sent
+/// to the workers now — bounded, inline as a cancel's fan-out is (#74) — and
+/// each range's answer sent back to the owner from a task of its own, so the
+/// dispatch loop never waits for a copy. A keep naming more keys than a keep
+/// carries, or blocks of no tokens, is a cancel.
+async fn keep_reply_for_its_owner(
+    shared_state: &Arc<SharedState>,
+    network_tx: &mpsc::Sender<NetworkCommand>,
+    owner: &crate::types::NodeId,
+    keep: swarmllm_types::KeepReply,
+) {
+    let request_id = keep.request_id;
+    if keep.block_tokens == 0 || keep.keys.len() > swarmllm_types::KeepReply::MOST_KEYS {
+        tracing::warn!(
+            %request_id,
+            owner = %owner,
+            keys = keep.keys.len(),
+            "a reply's keep this node cannot take — released as a cancel"
+        );
+        shared_state
+            .model_process_pool
+            .cancel_request(request_id)
+            .await;
+        return;
+    }
+    let answers = shared_state
+        .model_process_pool
+        .keep_reply(request_id, keep.block_tokens, keep.keys)
+        .await;
+    let state = shared_state.clone();
+    let network_tx = network_tx.clone();
+    let owner = owner.clone();
+    tokio::spawn(async move {
+        let kept = answers.await;
+        let Some(target_peer_bytes) = state.resolve_peer_id_bytes(&owner) else {
+            return;
+        };
+        for (layer_range, blocks) in kept {
+            let _ = network_tx.try_send(NetworkCommand::SendDirectMessage {
+                target_peer_bytes: target_peer_bytes.clone(),
+                message: SwarmMessage::ReplyKept(swarmllm_types::ReplyKept {
+                    request_id,
+                    layer_range,
+                    blocks,
+                }),
+                delivery_request_id: None,
+            });
+        }
+    });
+}
 
 /// Whether a `CancelInference` comes from the computer that owns the
 /// conversation it names (#512) — the one answer the cancel arm asks before it

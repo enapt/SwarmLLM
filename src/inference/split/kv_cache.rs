@@ -1617,6 +1617,14 @@ pub(crate) struct KvCacheEntry {
     /// Where a far segment skips dead rows of a flowing tree (#510): which of
     /// the tree's rows this cache holds, and where. Goes with the entry.
     pub(crate) live_rows: Option<crate::inference::draft_tree::LiveRows>,
+    /// Where this request's latest forward began here, in the requester's
+    /// positions — after its truncate, at its tree's start where it carried
+    /// one (FUTURE_WORK #433 (3)). Every forward relies on what comes before
+    /// it being the conversation, so this much of the cache is KNOWN to be:
+    /// past it a check's rows may be rejected guesses and a tree's rows sit in
+    /// tree order. What a finished reply is kept up to
+    /// ([`KvCacheStore::known_conversation`]). A truncate below it lowers it.
+    pub(crate) forward_began: Option<usize>,
 }
 
 /// Where a request's caches stand in a segment with NO attention layer — a
@@ -1755,6 +1763,7 @@ impl KvCacheEntry {
             ssm_states: vec![None; num_layers],
             last_accessed: std::time::Instant::now(),
             live_rows: None,
+            forward_began: None,
         }
     }
 
@@ -1910,6 +1919,10 @@ impl KvCacheEntry {
         // otherwise is gated away from such models first
         // (`speculation_can_roll_back`, SWIFT, no prefix snapshot of SSM
         // state); this makes a new one loud.
+        // What a finished reply may be kept up to never passes a cut.
+        if let Some(began) = self.forward_began.as_mut() {
+            *began = (*began).min(target_len);
+        }
         if !self
             .ssm_states
             .iter()
@@ -2907,6 +2920,33 @@ impl KvCacheStore {
             .and_then(|entry| entry.live_rows.clone())
     }
 
+    /// Note where a forward of this request began here (FUTURE_WORK #433
+    /// (3)), once it has written its rows: `KvCacheEntry::forward_began`.
+    /// Nothing where the request holds no cache here.
+    pub(crate) fn note_forward_began(&self, model_key: &str, request_id: &str, pos: usize) {
+        let key = Self::cache_key(model_key, request_id);
+        if let Some(mut entry) = self.caches.get_mut(key.as_str()) {
+            entry.forward_began = Some(pos);
+        }
+    }
+
+    /// How many of this request's positions are KNOWN to be its conversation
+    /// here: up to where its latest forward began, and never past the start
+    /// of a flowing tree whose rows this segment skipped (#510) — past that
+    /// the cache does not hold positions in order. What a finished reply is
+    /// kept up to (FUTURE_WORK #433 (3)); `None` where no forward said.
+    pub(crate) fn known_conversation(&self, model_key: &str, request_id: &str) -> Option<usize> {
+        let key = Self::cache_key(model_key, request_id);
+        let entry = self.caches.get(key.as_str())?;
+        let began = entry.forward_began?;
+        Some(
+            entry
+                .live_rows
+                .as_ref()
+                .map_or(began, |rows| began.min(rows.tree_start())),
+        )
+    }
+
     /// Keep it once the forward that grew it has written its rows. Nothing
     /// where the request holds no cache here.
     pub(crate) fn keep_live_rows(
@@ -3771,6 +3811,36 @@ mod tests {
         entry.layers[0] = Some(kv);
     }
 
+    /// What a finished split reply may be kept up to (FUTURE_WORK #433 (3)):
+    /// where the request's latest forward began — lowered by a cut, never past
+    /// the start of a flowing tree whose rows this segment skips, and nothing
+    /// before a forward has said.
+    #[test]
+    fn a_reply_is_known_only_up_to_where_its_last_forward_began() {
+        let store = KvCacheStore::new(std::time::Duration::from_secs(60));
+        append(&store, 40, 4096);
+        assert_eq!(
+            store.known_conversation("m", "r"),
+            None,
+            "no forward has said"
+        );
+        store.note_forward_began("m", "r", 30);
+        assert_eq!(store.known_conversation("m", "r"), Some(30));
+        store.truncate_request_to("m", "r", 20).unwrap();
+        assert_eq!(
+            store.known_conversation("m", "r"),
+            Some(20),
+            "a cut lowers it"
+        );
+        store.keep_live_rows("m", "r", crate::inference::draft_tree::LiveRows::default());
+        assert_eq!(
+            store.known_conversation("m", "r"),
+            Some(0),
+            "never past the start of a tree this segment skips rows of"
+        );
+        assert_eq!(store.known_conversation("m", "other"), None);
+    }
+
     /// The whole point of the growth quantum: a short conversation must not
     /// reserve a long one's memory.
     ///
@@ -4609,6 +4679,7 @@ mod tests {
             ssm_states: vec![None, Some(SsmState::new(slot(), 8))],
             last_accessed: std::time::Instant::now(),
             live_rows: None,
+            forward_began: None,
         };
         assert!(entry.truncate_to(5).is_err());
         assert_eq!(
@@ -4720,12 +4791,14 @@ mod tests {
             ssm_states: vec![None],
             last_accessed: std::time::Instant::now(),
             live_rows: None,
+            forward_began: None,
         };
         let mut in_place = KvCacheEntry {
             layers: vec![Some(filled(&dev, 8))],
             ssm_states: vec![None],
             last_accessed: std::time::Instant::now(),
             live_rows: None,
+            forward_began: None,
         };
         let original_k = flat(&in_place.layers[0].as_ref().unwrap().k().unwrap().unwrap());
 
@@ -4807,6 +4880,7 @@ mod tests {
             ssm_states: vec![None],
             last_accessed: std::time::Instant::now(),
             live_rows: None,
+            forward_began: None,
         };
         let before = buffer_id(&e);
         e.truncate_to_with(TruncateMode::InPlace, 3).unwrap();
@@ -4821,6 +4895,7 @@ mod tests {
             ssm_states: vec![None],
             last_accessed: std::time::Instant::now(),
             live_rows: None,
+            forward_began: None,
         };
         let before = buffer_id(&control);
         control.truncate_to_with(TruncateMode::Copy, 3).unwrap();
@@ -5493,6 +5568,7 @@ mod tests {
                 ssm_states: vec![None],
                 last_accessed: std::time::Instant::now(),
                 live_rows: None,
+                forward_began: None,
             };
             let err = entry.truncate_to_with(mode, serves - 1).unwrap_err();
             assert!(
