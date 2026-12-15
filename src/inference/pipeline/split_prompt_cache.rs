@@ -86,6 +86,34 @@ fn chain_keys_with(secret: &[u8; 32], ids: &[u32], block_tokens: u32) -> Vec<[u8
         .collect()
 }
 
+/// A chain key as a segment keeps it for the computer that sent it
+/// (FUTURE_WORK #433 (4)): `H(sender ‖ key)` in BLAKE3's key-derivation mode.
+/// A segment of coordinator A's plan sees A's keys on the wire (every
+/// `PromptCacheHint`, every `KeepReply`); bound to the computer the CONNECTION
+/// proves sent them, the same keys presented by another name other entries, so
+/// it can neither resume from A's prompt nor overwrite it with rows of its own.
+/// Sound because every key a coordinator sends goes straight to the segment: a
+/// kept prompt pass is never chained, and a keep is honoured only from the
+/// request's recorded coordinator. Never bind to a claim inside the message
+/// (`requester_node_id`): anyone can write it — the first version of this did,
+/// and its security review named the attack. Applied where a peer's keys reach
+/// this node's worker — a forward's hint (`handle_layer_forward`) and a keep
+/// (`keep_reply_for_its_owner`); a coordinator's own segment keeps its keys as
+/// made. Prior art: WireGuard binds a session to the peer's static key; a QUIC
+/// connection id belongs to one connection — an id another endpoint learns is
+/// never a handle it can use.
+pub(crate) fn bind_keys_to_sender(sender: &NodeId, keys: &mut [[u8; 32]]) {
+    let mut bound = blake3::Hasher::new_derive_key(
+        "swarmllm 2026-12-15 a segment's chain key, bound to the computer that sent it",
+    );
+    bound.update(&sender.0);
+    for key in keys {
+        let mut h = bound.clone();
+        h.update(key);
+        *key = *h.finalize().as_bytes();
+    }
+}
+
 type BeliefKey = (NodeId, ModelId, (u32, u32));
 
 fn beliefs() -> &'static DashMap<BeliefKey, Vec<Vec<[u8; 32]>>> {
@@ -700,6 +728,33 @@ mod tests {
             .iter()
             .zip(&ka)
             .all(|(x, y)| x != y));
+    }
+
+    /// A segment keeps a coordinator's keys bound to it (#433 (4)): its next
+    /// turn names the same entries, and a peer of the chain that learned the
+    /// keys and sends them itself names none of them.
+    #[test]
+    fn a_chain_key_names_a_prompt_only_for_the_computer_that_coordinates_it() {
+        let keys = chain_keys_with(&[7; 32], &(0..256).collect::<Vec<u32>>(), 64);
+        let bound = |owner: u8| {
+            let mut k = keys.clone();
+            bind_keys_to_sender(&NodeId([owner; 32]), &mut k);
+            k
+        };
+        assert_eq!(
+            bound(1),
+            bound(1),
+            "the owner's next turn finds its entries"
+        );
+        assert!(bound(1).iter().zip(&keys).all(|(x, y)| x != y));
+        assert!(
+            bound(1).iter().zip(&bound(2)).all(|(x, y)| x != y),
+            "another computer presenting the same keys names none of the owner's entries"
+        );
+        // A key still names everything before it once bound.
+        let mut longer = chain_keys_with(&[7; 32], &(0..320).collect::<Vec<u32>>(), 64);
+        bind_keys_to_sender(&NodeId([1; 32]), &mut longer);
+        assert_eq!(longer[..4], bound(1)[..]);
     }
 
     /// The resume point is what EVERY segment holds, in whole blocks, and

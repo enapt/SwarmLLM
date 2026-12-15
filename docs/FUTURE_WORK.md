@@ -1350,6 +1350,29 @@ an A/B switch. Measure first on the 27B: here `[0..21)` + AU `[21..63)` all-card
 is ~290 ms a round (link ~178, AU ~50, here ~60) at 2.5 tokens: ~8.6 tok/s, so it beats the hand-off only modestly
 on the 27B; the 70B, where AU's processor holds 61 layers, is where it decides.
 
+**Design debate 2026-12-15** (Fable + Opus drafts, one critique pass, Opus judge; RE-PLACE above against ORIENT —
+the planner leads the chain from the peer's card front, the asker's card takes the back): **build RE-PLACE, staged,
+with ORIENT's holdings policy.** Kept from ORIENT: a node fetches and loads ranges that START where its slices start,
+so in steady state no held range is wider than its card. Rejected from ORIENT: an AU-led chain with the asker as
+tail — a new delegation shape, the far end on the plaintext, the drafter on the head instead of the far end that
+draws (#411). Staged: first let the planner price "reload the slice fresh" (`cold_load_ms`; a fresh load already
+fills the card from the slice's start) against the view of the copy; build the in-place host→card move only if the
+reload's seconds show in first-token time. Neither design reaches 20-30 tok/s on prose (bound by e0, not the link:
+27B flow ~8-9.5 prose / ~19-23 code after the misfit, ESTIMATES); the 70B on TH+AU is bound by card memory (~42 GB
+of model against ~26 GB of cards) and needs ~6 cards in one region. The 27B flow's measured 2.14-2.82
+(`recurrent_flow.md`) is confounded — AU served a slice of its copy (this entry's shape), four of five flows were
+refused for room — so it decides nothing. Risks named: card memory for the drafter and live rows binds first (every
+recorded 27B flow failure was room); `peer_speed` prices per (peer, model), not per placement, so a re-placed slice
+is mispriced until old figures age out (key by card span, or reset on a move); split/hand-off alternation would
+thrash without hysteresis (Petals' `balance_quality`). **Falsify first, nothing built**: (1) AU's all-card τ for
+`[22..63)` loaded fresh — dead above 80 ms (a pinned route reaches the view while AU's copy is loaded: needs AU's
+copy idle-evicted, or a fresh-load switch); (2) room for slice + head + drafter in the admin `pipeline_plan` preview
+(`max_hostable_layers_for_planning`); (3) flow vs loop ABBA × 2 on that route, prose and code — dead if code < 15.
+**Read 2026-12-15 16:00Z**: AU (aa3d1e66, v0.3.346, up 4.9 h) no longer holds the 27B — its storage is at its limit
+(152.45 of 152.53 GB, bound by free disk) and `hosted_models` names the 70B but not `qwen3.8-27b-q4-k-m`; the live
+node's preview plans the 27B here `[0..21)` → TH Proxmox `[21..35)` → IT `[35..63)` → here, processors only. So (1)
+on the 27B waits on a card holder of its back; the 70B (AU holds it) is where #574's shape arises now.
+
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
 
@@ -8247,12 +8270,16 @@ prefix cache". Prior art: llama.cpp's server saves a slot's prompt at slot reuse
    namespaces): turns 3-5 resumed 64 / 128 / 128 positions past the prompt (control: 0), both segments kept 4 replies,
    turns 2-5 6.4 / 6.9 / 7.2 / 7.3 s against 6.5 / 7.8 / 9.1 / 9.2 s, all five replies identical. The 11-12 design's
    "the release waits for the keep's answer" proved unneeded: the keep is SENT first on the same ordered stream.
-4. **A chain entry on a segment is not bound to the coordinator that stored it** (security review 2026-12-15,
-   pre-existing since #10, `P3`). A node that is a segment of coordinator A's plan sees A's keys (every
-   `PromptCacheHint`, and now `KeepReply`); if it later coordinates its own request through a segment S it shares
-   with A, it can present A's keys and `plan_chain_insert`'s replace overwrites A's entry on S with its own rows —
-   A's next turn resumes from wrong KV. Keys are keyed by a per-process secret, so a stranger cannot name a chain.
-   Close it by recording the storing owner's `NodeId` on the entry and refusing a replace from another.
+4. ~~**A chain entry on a segment is not bound to the coordinator that stored it**~~ **FIXED on main 2026-12-15**
+   (security review 2026-12-15, pre-existing since #10). A segment of coordinator A's plan saw A's keys (every
+   `PromptCacheHint`, and `KeepReply`) and could later present them through a segment S shared with A: resume from
+   A's prompt, or overwrite A's entry with its own rows. Now S keeps a peer's keys as `H(sender ‖ key)`
+   (`split_prompt_cache::bind_keys_to_sender`), the sender being the computer the CONNECTION proves — sound because a
+   kept pass is never chained — and a keep is honoured only from the recorded coordinator. Not the entry-owner
+   design first written here: it needed the owner carried over IPC; the binding needs nothing on the wire or in the
+   worker. The first cut bound to the NAMED coordinator and a Mythos review showed it forgeable; the same review
+   closed two #512 doors (a hand-off originator ending another's conversation; a hand-off under its id). Evidence:
+   `docs/invariants/network.md` § "A split keeps its conversation's prompt between turns".
 
 #### #448 — A long prompt read by a split's later machines lost the earlier segments' caches at 10 minutes
 `P2` · perf-split · **PARTIAL** (the cause fixed 2026-11-12; two residuals, one minor) — 2026-11-12 · history: #430 (the hour-long wait), #235 (the worker's TTL sweep)
@@ -10359,7 +10386,15 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
    unload it at once when ANOTHER program's card use grows past the margin (free memory below what our own charges
    leave — `vram::live_headroom_mb` against `vram_committed_mb`). First measure: how often a model's first
    question after an unload waited over 60 s for its load, in this node's and the peers' `layers_from=disk` /
-   `load_ms` lines.
+   `load_ms` lines. **MEASURED 2026-12-15 (this node's `node.log`, 10-31 → 12-15), half answered**: this node's
+   own 1,783 loads (`Model loaded … load_ms`) never took 20 s (46 over 10 s, the longest gpt-oss-20b on the card,
+   16.3 s) — on a home machine with fast parts the case is a FAR peer's. A peer's actual load time never reaches
+   this node: `HopTimings` carries layers, steps and the median hold, `PromptProgress` only what was read, and no
+   line here has a `layers_from` field. What does is the planner's ESTIMATE per candidate (`cold_load_ms`, from
+   the peer's advertised `model_load_ms_per_gib`): 1,984 of 7,215 `pipeline candidate` lines priced a cold load
+   over 60 s, the largest 874 s — the long reload is priced when a route is chosen, not measured after. Counting
+   real waits needs the peer's load time on the wire (an optional `HopTimings` field, `#[serde(default)]`): next
+   step if this hypothesis is taken up, not built.
 
 ### Packaging, release and operations
 

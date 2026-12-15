@@ -1500,6 +1500,25 @@ pub(crate) async fn dispatch_network_messages(
                                             remote_generate::refuse_request(network_tx.clone(), &req, peer_work_refusal());
                                             continue;
                                         };
+                                        // A request id this node already serves for ANOTHER
+                                        // computer's conversation is not opened again by this
+                                        // one (#512, the security review of #433 (4)): its
+                                        // reply would share that conversation's worker state.
+                                        if shared_state.request_owners.cancel_from(
+                                            &req.request_id,
+                                            &peer_sender,
+                                            std::time::Instant::now(),
+                                        ) == crate::daemon::state::request_owners::CancelFrom::NotTheOwner
+                                        {
+                                            drop(peer_slot);
+                                            tracing::warn!(
+                                                request_id = %req.request_id,
+                                                sender = %peer_sender,
+                                                "RemoteGenerateRequest under a request id another computer owns here — refused"
+                                            );
+                                            remote_generate::refuse_request(network_tx.clone(), &req, peer_work_refusal());
+                                            continue;
+                                        }
                                         // A whole-model generation always starts a request — a
                                         // led split's too, which arrives here.
                                         if let Err(why) = admits_a_new_request(
@@ -3945,7 +3964,12 @@ async fn end_request_here(
     //     the daemon-side future being
     //     dropped.
     // Idempotent on the worker side.
-    match keep {
+    // A keep is honoured only from the split's recorded coordinator — the
+    // computer whose forwards' keys this node bound (#433 (4)); a hand-off's
+    // originator ends the request as a cancel. Else a peer that opened a
+    // hand-off under a live split's request id could have that conversation
+    // stored under keys bound to ITSELF (the security review, 2026-12-15).
+    match keep.filter(|_| coordinator == crate::daemon::state::request_owners::CancelFrom::Owner) {
         Some(keep) => keep_reply_for_its_owner(shared_state, network_tx, canceller, keep).await,
         None => {
             shared_state
@@ -3992,9 +4016,12 @@ async fn keep_reply_for_its_owner(
             .await;
         return;
     }
+    // Bound to the owner, the sender its forwards' keys were bound to (#433 (4)).
+    let mut keys = keep.keys;
+    crate::inference::pipeline::bind_keys_to_sender(owner, &mut keys);
     let answers = shared_state
         .model_process_pool
-        .keep_reply(request_id, keep.block_tokens, keep.keys)
+        .keep_reply(request_id, keep.block_tokens, keys)
         .await;
     let state = shared_state.clone();
     let network_tx = network_tx.clone();
@@ -4031,7 +4058,8 @@ fn cancel_is_the_owners(
     coordinator: crate::daemon::state::request_owners::CancelFrom,
 ) -> bool {
     use crate::daemon::state::request_owners::CancelFrom;
-    originator_asked == Some(true) || coordinator == CancelFrom::Owner
+    coordinator == CancelFrom::Owner
+        || (originator_asked == Some(true) && coordinator != CancelFrom::NotTheOwner)
 }
 
 #[cfg(test)]
@@ -4045,6 +4073,10 @@ mod cancel_owner_tests {
         assert!(cancel_is_the_owners(None, CancelFrom::Owner));
         assert!(cancel_is_the_owners(Some(true), CancelFrom::Owner));
         assert!(cancel_is_the_owners(Some(true), CancelFrom::Unknown));
+        // A hand-off opened under a live split's request id by another
+        // computer does not make its originator that conversation's owner
+        // (the security review of #433 (4), 2026-12-15).
+        assert!(!cancel_is_the_owners(Some(true), CancelFrom::NotTheOwner));
         // Another computer of the chain that learned the request id does not.
         assert!(!cancel_is_the_owners(None, CancelFrom::NotTheOwner));
         assert!(!cancel_is_the_owners(Some(false), CancelFrom::NotTheOwner));

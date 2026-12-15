@@ -286,6 +286,22 @@ pub(super) async fn handle_layer_forward(
     let prompt_cache_onward = (!chain.is_empty())
         .then(|| forward.prompt_cache.clone())
         .flatten();
+    // This node's worker keeps the prompt under keys bound to the computer
+    // that sent them (#433 (4)). A kept pass is never chained (`distributed`,
+    // `prompt_chunks`), so its sender IS its coordinator, proven by the
+    // connection: a peer that saw the keys on the wire presents them bound to
+    // ITSELF and names none of that coordinator's entries. Never bound to the
+    // named coordinator (`requester_node_id`) — anyone can write that. A sender
+    // with no identity keeps nothing, and a resume it asks for finds nothing:
+    // a miss, which the coordinator answers by sending the prompt whole.
+    if let Some(hint) = forward.prompt_cache.as_mut() {
+        match crate::network::transport::node_id_of_peer_bytes(&sender_peer_bytes) {
+            Some(sender) => {
+                crate::inference::pipeline::bind_keys_to_sender(&sender, &mut hint.keys)
+            }
+            None => hint.keys.clear(),
+        }
+    }
     // A chained prompt pass over a picture whose rows attend both ways
     // (#115 (2b)): every hop's layers read them so, so the spans go on.
     let image_spans_onward = if chain.is_empty() {

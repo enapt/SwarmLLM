@@ -33,8 +33,8 @@ mod requester_guesses;
 mod speculative;
 mod split_prompt_cache;
 pub(crate) use split_prompt_cache::{
-    believes_any_of, held_openings, keep_reply_here, note_reply_kept, take_reply_keep, HeldOpening,
-    ReplyKeep,
+    believes_any_of, bind_keys_to_sender, held_openings, keep_reply_here, note_reply_kept,
+    take_reply_keep, HeldOpening, ReplyKeep,
 };
 mod tensor_parallel;
 mod vision;

@@ -6993,6 +6993,29 @@ up the replay too.
 - Rig: `split_rig.sh splitcache` (two turns through A → B; `MISS=1` restarts B
   between them; checks `resumed_from` on A and B's `HIT on a split's stored
   prompt`).
+- **A segment keeps a peer's keys bound to the computer that sent them**
+  (2026-12-15, FUTURE_WORK #433 (4)): `split_prompt_cache::bind_keys_to_sender`
+  turns each key into `H(sender ‖ key)` (BLAKE3 `derive_key`) where a PEER's
+  keys reach this node's worker — the forward's hint in `handle_layer_forward`
+  (the sender the CONNECTION proves; none → no keys, so a resume is a miss) and
+  a `KeepReply` in `keep_reply_for_its_owner`, honoured only from the request's
+  recorded coordinator (`CancelFrom::Owner`; a hand-off originator's keep is a
+  cancel). Sound because a kept prompt pass is never chained: its sender IS
+  its coordinator. The keyed secret stops a stranger naming a chain, but every
+  segment of A's plan sees A's keys on the wire, and before this one that later
+  coordinated through a segment it shared with A could present them: resume
+  from A's prompt, or replace A's entry with rows of its own (A's next turn
+  would read wrong KV). **Never bind to a claim in the message**: the first
+  version bound to the named coordinator (`requester_node_id`, cleartext
+  anyone writes) and its security review showed the attack still worked by
+  naming A. The same review closed two doors beside it: a hand-off originator
+  no longer ends a conversation recorded for ANOTHER coordinator
+  (`cancel_is_the_owners`), and a hand-off under such a request id is refused
+  at dispatch. Tests `a_chain_key_names_a_prompt_only_for_the_computer_that_coordinates_it`
+  (red with the sender left out of the hash),
+  `only_the_conversations_owner_may_cancel_it_here` (red with the originator
+  overriding `NotTheOwner`). Prior art: WireGuard binds a session to the
+  peer's static key; a QUIC connection id belongs to one connection.
 
 **Measured (2026-10-09, Llama-3.2-3B split A → B on the processor, one binary)**: turn 2
 of an agent conversation (2,306 prompt tokens) took 7.1 s and 8.2 s with the cache on against
