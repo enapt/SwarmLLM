@@ -5552,7 +5552,12 @@ short of the model, for a model somebody asked for (regional demand, or this nod
 only when the connected swarm's ceilings could carry it at all:
 
 - **One carrier at a time, fetching only the shortfall.** `parts_to_carry` is the ONE plan: the
-  parts a machine lacks, in model order, until they close the shortfall, never past its room (its
+  parts a machine lacks, in model order, each counted only for what it ADDS to the holders' max flow
+  (`layers_carried` with the machine holding it; a part whose layers another holder already carries
+  adds nothing and is passed over — #550, 2026-12-15: counted by its layers, a carrier holding
+  nothing took a model's first parts, "closed" the shortfall, and never reached the layers nobody
+  could run; test `a_carrier_takes_the_layers_nobody_carries_not_the_first_ones`, red without it;
+  A/B `SWARMLLM_CARRY_BY_GAIN=0`), until they close the shortfall, never past its room (its
   ceiling less what it holds). The carrier is the highest rendezvous weight
   (`blake3(model ‖ node)`) among machines whose plan is not empty and fits the disk they advertise,
   judged from the figures every node gossips — its own included (`local_capability`) — so all of

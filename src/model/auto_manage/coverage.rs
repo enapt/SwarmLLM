@@ -306,12 +306,25 @@ impl AutoShardManager {
     }
 
     /// The parts `node` would fetch as `manifest`'s carrier: those it lacks,
-    /// in model order, until they close `shortfall` — never past its room (its
-    /// ceiling less what it holds). **The one plan** the choice of carrier
-    /// reads (a machine that could take nothing is not chosen) and the
-    /// carrier's own download pass fetches, so the two cannot disagree. Only
-    /// the shortfall: a machine with room for the whole model is not asked to
-    /// hold it ("no machine holds the whole model", the user, 2026-09-28).
+    /// in model order, each only for what it ADDS to what the holders carry
+    /// (`scheduler::layers_carried` with this node holding it), until they
+    /// close `shortfall` — never past its room (its ceiling less what it
+    /// holds). **The one plan** the choice of carrier reads (a machine that
+    /// could take nothing is not chosen) and the carrier's own download pass
+    /// fetches, so the two cannot disagree. Only the shortfall: a machine with
+    /// room for the whole model is not asked to hold it ("no machine holds the
+    /// whole model", the user, 2026-09-28).
+    ///
+    /// **A part another holder already carries closes nothing** (#550, the
+    /// design debate of 2026-12-15): counted by its layers, a carrier holding
+    /// nothing took a model's first parts — layers a whole holder carried —
+    /// called the shortfall closed, and never reached the layers nobody could
+    /// run (Qwen3.8-27B's 45-63, held by one computer with no room); the next
+    /// cycle marched on from where it stopped, a part at a time. Prior art:
+    /// HDFS re-replicates only the blocks its under-replicated queue lists,
+    /// never a file in order; BitTorrent's rarest-first takes the pieces
+    /// fewest peers have. A/B `SWARMLLM_CARRY_BY_GAIN=0` (model order, each
+    /// part counted at its layers, as before).
     fn parts_to_carry(
         &self,
         manifest: &ModelManifest,
@@ -323,25 +336,69 @@ impl AutoShardManager {
         let Some(could) = self.ceiling_layers(node, manifest, curve) else {
             return Vec::new();
         };
-        let none = HashSet::new();
-        let held = holdings.get(node).unwrap_or(&none);
+        // The other holders as carrying reads them: one whose ceiling cannot
+        // be told leaves the carry unknown, never short (`carried_layers`).
+        let mut others = Vec::new();
+        for (holder, parts) in holdings {
+            if holder == node {
+                continue;
+            }
+            let Some(ceiling) = self.ceiling_layers(holder, manifest, curve) else {
+                return Vec::new();
+            };
+            others.push((ranges_of(manifest, parts), ceiling));
+        }
+        let by_gain = carry_by_gain();
+        let carried = |held: &HashSet<u32>| {
+            crate::inference::scheduler::layers_carried(
+                others
+                    .iter()
+                    .cloned()
+                    .chain([(ranges_of(manifest, held), could)]),
+            )
+        };
+        let mut held = holdings.get(node).cloned().unwrap_or_default();
         let held_layers =
-            crate::inference::scheduler::layers_carried([(ranges_of(manifest, held), u32::MAX)]);
+            crate::inference::scheduler::layers_carried([(ranges_of(manifest, &held), u32::MAX)]);
         let mut room = could.saturating_sub(held_layers);
-        let mut closed = 0u32;
-        let mut parts = Vec::new();
-        for shard in manifest
+        let mut carried_now = carried(&held);
+        let lacking: Vec<(u32, u32, u64)> = manifest
             .shards
             .iter()
             .filter(|s| s.index != MMPROJ_SHARD_INDEX && !held.contains(&s.index))
-        {
-            let layers = shard.layer_range.1.saturating_sub(shard.layer_range.0);
-            if closed >= shortfall || layers > room {
+            .map(|s| {
+                let layers = s.layer_range.1.saturating_sub(s.layer_range.0);
+                (s.index, layers, s.size_bytes)
+            })
+            .collect();
+        let mut closed = 0u32;
+        let mut parts = Vec::new();
+        for (index, layers, size_bytes) in lacking {
+            if closed >= shortfall {
                 break;
             }
+            if layers > room {
+                if by_gain {
+                    continue;
+                }
+                break;
+            }
+            let adds = if by_gain {
+                held.insert(index);
+                let after = carried(&held);
+                if after <= carried_now {
+                    held.remove(&index);
+                    continue;
+                }
+                let adds = after - carried_now;
+                carried_now = after;
+                adds
+            } else {
+                layers
+            };
             room -= layers;
-            closed = closed.saturating_add(layers);
-            parts.push((shard.index, shard.size_bytes));
+            closed = closed.saturating_add(adds);
+            parts.push((index, size_bytes));
         }
         parts
     }
@@ -933,6 +990,14 @@ fn popular_carrying_on() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_POPULAR_CARRYING").as_deref() != Ok("0"))
 }
 
+/// The A/B switch for #550's carry plan: `SWARMLLM_CARRY_BY_GAIN=0` takes the
+/// parts a carrier lacks in model order, each counted at its layers, as before
+/// ([`AutoShardManager::parts_to_carry`]).
+fn carry_by_gain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_CARRY_BY_GAIN").as_deref() != Ok("0"))
+}
+
 /// `node`'s rendezvous weight for `model`, `blake3(model ‖ node)`: the order
 /// every node ranks machines in for a model, so they choose alike from the
 /// same gossip — the carrier (#231) and the near chain's ties.
@@ -1376,6 +1441,59 @@ mod tests {
         assert!(
             offered(&manager, &state).is_empty(),
             "nobody asked for it: routine replication is satisfied, nothing is offered"
+        );
+    }
+
+    /// A carrier is offered the layers NOBODY carries, not the model's first
+    /// parts another holder already runs (#550, the design debate of
+    /// 2026-12-15): one peer holds parts 0-1 and can run them, another holds
+    /// parts 2-3 with no room to run any. Counted by their layers, parts 0 and
+    /// 1 "closed" the 16-layer shortfall while adding nothing to what the
+    /// holders carry.
+    #[test]
+    fn a_carrier_takes_the_layers_nobody_carries_not_the_first_ones() {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 1;
+        let (state, manager) = make_test_manager_with_config(config);
+        state.models.auto_manage_default_model_cap.store(0, Relaxed);
+        let mid = register_manifest_with_sized_shards(
+            &state,
+            "carry-the-gap",
+            32,
+            &[(0, 8), (8, 16), (16, 24), (24, 32)],
+            PART,
+        );
+        state
+            .model_process_pool
+            .test_cost_curve
+            .insert(mid.clone(), CURVE);
+        let front = peer(&state, 2, Some(ceiling_for(16)));
+        holds(&state, &mid, &front, &[0, 1]);
+        let roomless = peer(&state, 5, Some(ceiling_for(0)));
+        holds(&state, &mid, &roomless, &[2, 3]);
+        // A machine that could run it whole, with no disk: never the carrier,
+        // and the model stays carrying's, not a chain's (`near_chain`, #346).
+        peer_with_disk(&state, 6, Some(ceiling_for(32)), 0);
+        state
+            .local_capability
+            .store(Some(Arc::new(capability(Some(ceiling_for(16)), 100_000))));
+        state
+            .region_demand
+            .insert((mid.clone(), "BE".to_string()), 2.0);
+        let mut trust = crate::types::ModelTrustInfo::new_discovered();
+        trust.trust_level = crate::types::ModelTrustLevel::DemandVerified;
+        state.models.model_trust.insert(mid.clone(), trust);
+
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        assert_eq!(manager.carried_layers(&manifest, None), Some(16));
+        assert_eq!(
+            manager.carrier_for(&manifest).as_ref(),
+            Some(state.identity.node_id())
+        );
+        assert_eq!(
+            offered(&manager, &state),
+            vec![2, 3],
+            "16 layers short, and only parts 2-3 add to what the holders carry"
         );
     }
 

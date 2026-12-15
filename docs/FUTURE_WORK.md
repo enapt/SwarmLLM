@@ -2162,6 +2162,19 @@ same 503, later); and coverage counts its copies as served ones, so nobody with 
 the one that costs the model: a holder's copies should count toward the copies that SERVE only while its stated room
 has held a part lately — as a seed (it can still send the parts to a fetcher) they stay. Not built; the disk the
 fetch would need is the binding constraint tonight (Australia and the Mac are both full).
+**Debated 2026-12-15 (Opus + Sonnet drafts, Opus judge): ROOM LATELY, amended.** Carrying counts a holder at
+min(ceiling, the most room it STATED over 6 h) — keyed on `ram_model_budget_mb`'s `Option` (`Some(0)` is a statement,
+`None` an older peer: its ceiling, as today), one map written by one `note`, a past figure counted only if it stood
+≥ 30 min (6871's one nonzero plan in 45 must not re-count it for 6 h), the current figure always counted (silence
+is never "no room"); A/B `SWARMLLM_CARRY_BY_ROOM=0`. The judge found a bug the rule needs first, wrong today whatever
+the room: **FIXED 2026-12-15** — `parts_to_carry` counted each part at its layers, in model order, so a carrier
+holding nothing took the parts a whole holder already carried, "closed" the shortfall and never reached the layers
+nobody could run; a part now counts only for what it adds to `layers_carried` (test
+`a_carrier_takes_the_layers_nobody_carries_not_the_first_ones`, red without it; A/B `SWARMLLM_CARRY_BY_GAIN=0`).
+**Left**: the room rule above (second commit); the seed clause — a roomless holder keeps a part no other node holds
+VERIFIED (an in-flight fetch counts as a holder in `nobody_else_holds_or_fetches` today, and 6871 is over its own
+80 GB setting, so it could shed the only source mid-fetch); a card node's full card stays counted at its ceiling
+(`ram_model_budget_mb` is `None` there).
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
