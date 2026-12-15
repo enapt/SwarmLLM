@@ -500,7 +500,10 @@
 #   MEM_C/D/E  failover modes: a memory limit for that standby (e.g. 6G) — it runs
 #              in a `systemd-run` scope with that MemoryMax (CPUQuota RIG_SCOPE_CPU,
 #              default 400%) and reads it as its machine, so the room it advertises
-#              follows its own use, not the machine's free RAM (#162 b)
+#              follows its own use, not the machine's free RAM (#162 b). MEM_B the
+#              same for B in remote mode, the delegate.
+#   BALLOON_B  remote mode, with MEM_B: MB another process holds inside B's scope —
+#              B's room now small, its cap not (#610: a head with no room to lead)
 #   EXTRA_TOML appended to EVERY node's config.toml (default: nothing)
 #   RAM_B      peerkv, backtoback, peerload, givesway: B's `resources.max_ram_mb`, the same way
 #   RAM_A      latekv: A's `resources.max_ram_mb` (EXTRA_TOML may not open
@@ -913,10 +916,26 @@ start() { # dir port bin gpu [memory limit]
   # node, so $! is still the node's pid.
   local ns=()
   [ "$(basename "$1")" = C ] && [ -n "${NETNS_C:-}" ] && ns=(nsenter -t "$NETNS_C" -n)
+  # BALLOON_B / …: MB of memory a second process holds INSIDE that node's scope
+  # (MEM_<node> required) — another program using the computer's memory, so the
+  # node's room now is small while its cap, sized from the scope, is not: the
+  # shape of a peer advertising 141 MB free under a larger "could ever hold"
+  # (FUTURE_WORK #610). It exits when the node does (its parent changes). The
+  # node and its workers take oom_score_adj 1000, so a load past the scope is
+  # what the kernel kills — never the balloon, whose death would make room.
+  local balloon_var="BALLOON_$(basename "$1")" balloon=()
+  if [ -n "${!balloon_var:-}" ]; then
+    [ ${#scope[@]} -gt 0 ] || { echo "$balloon_var needs MEM_$(basename "$1")" >&2; exit 2; }
+    balloon=(env "RIG_BALLOON_MB=${!balloon_var}" bash -c 'python3 -I -c "import os, time
+b = bytearray(int(os.environ[\"RIG_BALLOON_MB\"]) << 20)
+for i in range(0, len(b), 4096): b[i] = 1
+p = os.getppid()
+while os.getppid() == p: time.sleep(1)" & echo 1000 > /proc/self/oom_score_adj; exec "$@"' rig-balloon)
+  fi
   if [ -n "$4" ]; then
-    SWARMLLM_INFERENCE_GPU_LAYERS="$4" SWARMLLM_NODE_DATA_DIR="$1" "${ns[@]}" "${own[@]}" "${scope[@]}" "${pin[@]}" "$3" run -p "$2" > "$1/node.log" 2>&1 &
+    SWARMLLM_INFERENCE_GPU_LAYERS="$4" SWARMLLM_NODE_DATA_DIR="$1" "${ns[@]}" "${own[@]}" "${scope[@]}" "${balloon[@]}" "${pin[@]}" "$3" run -p "$2" > "$1/node.log" 2>&1 &
   else
-    SWARMLLM_NODE_DATA_DIR="$1" "${ns[@]}" "${own[@]}" "${scope[@]}" "${pin[@]}" "$3" run -p "$2" > "$1/node.log" 2>&1 &
+    SWARMLLM_NODE_DATA_DIR="$1" "${ns[@]}" "${own[@]}" "${scope[@]}" "${balloon[@]}" "${pin[@]}" "$3" run -p "$2" > "$1/node.log" 2>&1 &
   fi
   echo $!
 }
@@ -1069,7 +1088,8 @@ fi
 { [ "$MODE" = context ] || [ "$MODE" = whole ]; } && printf '\n[inference]\nmax_seq_len_override = %s\n' "${CEIL_B:-512}" >> "$BASE/B/config.toml"
 # DELAY_B: B far from the nodes after it (remote mode: the delegate leading [B, C, D]).
 [ "$MODE" = spliced ] && unset SWARMLLM_CANONICAL_UPLOADS
-PB=$(SWARMLLM_TEST_TENSOR_DELAY_MS="${DELAY_B:-0}" start "$BASE/B" 8920 "$BIN_B" "${GPU_B:-}")
+MEM_B_NOW=""; [ "$MODE" = remote ] && MEM_B_NOW="${MEM_B:-}"
+PB=$(SWARMLLM_TEST_TENSOR_DELAY_MS="${DELAY_B:-0}" start "$BASE/B" 8920 "$BIN_B" "${GPU_B:-}" "$MEM_B_NOW")
 up "$BASE/B" 8920 || exit 1
 PEERS_EXPECTED=1
 if [ "$MODE" = fetch ] && [ -n "${FETCH_OTHER:-}" ]; then
@@ -2726,7 +2746,10 @@ print("  plan on :%s:" % sys.argv[1], " ".join("%s%s" % (s["node_id"][:8], s["la
 sys.exit(0 if len(seg) >= 2 else 1)' "$2"
   }
   # A drives refusechain and killchain itself: only A's plan matters there.
-  b_plans() { [ -n "$REFUSECHAIN$KILLCHAIN" ] || covered "$KB" 8920; }
+  # BALLOON_B: B has no room to lead, plans nothing, and A hands it the split
+  # all the same (#610) — what happens then is the question, so B's own plan is
+  # not awaited.
+  b_plans() { [ -n "$REFUSECHAIN$KILLCHAIN${BALLOON_B:-}" ] || covered "$KB" 8920; }
   for _ in $(seq 1 60); do covered "$KA" 8900 2>/dev/null && b_plans 2>/dev/null && break; sleep 3; done
   covered "$KA" 8900 && b_plans || { echo "remote: A or B never planned the model across the others"; exit 1; }
   if [ -n "$KILLCHAIN" ]; then

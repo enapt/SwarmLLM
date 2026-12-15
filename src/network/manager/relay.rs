@@ -34,6 +34,52 @@ const UNSIGNED: &str =
 /// Why a relayed body from a computer cut off for its release is refused.
 const CUT_OFF: &str = "its origin is cut off for running a release two or more behind the newest";
 
+/// What became of a relayed envelope at this hop — and so what the computer
+/// that handed it here is answered (FUTURE_WORK #610).
+///
+/// A relay used to acknowledge on RECEIPT, then forward or quietly drop: a
+/// hand-off to a target the relay could no longer reach was acknowledged as
+/// delivered, and the computer waiting on it sat out its whole first-token
+/// budget — 849 s on 2026-12-15, a split delegated to a head reached only
+/// through a relay. Circuit relay v2 answers the other way: the relay's
+/// `STATUS:OK` to the initiator follows the destination's own OK
+/// (libp2p `specs/relay/circuit-v2.md`). So here: an acknowledgement means the
+/// TARGET took the message, and anything else leaves the hop unanswered — the
+/// stream closes and the sender's request fails at once, which an older
+/// sender already handles as an `OutboundFailure`. Nothing new crosses the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the hop that handed the envelope here is answered from this"]
+pub(super) enum RelayHop {
+    /// This node is the target and its dispatcher took the message:
+    /// acknowledge now.
+    Taken,
+    /// Sent on to the target as this request: acknowledge when the target
+    /// does (`PendingRrSend::answering_upstream`).
+    SentOn(libp2p::request_response::OutboundRequestId),
+    /// Refused, or not forwarded: leave the hop unanswered.
+    NotTaken,
+}
+
+/// A hand-off someone waits on, sent through a relay: kept with its send so a
+/// relay that will not carry it is passed over for another, once, before the
+/// caller hears anything (#610). A relay that leaves the hop unanswered
+/// forwarded nothing — or the target refused it, and then a second relay is
+/// refused too — so a resend can never be run twice; one that is merely late
+/// may still deliver, and is never resent.
+///
+/// Without it, a learned route through a relay that had lost the target — a
+/// stale route, a relay in metered hold or at its rate limit — failed every
+/// hand-off to that target the same way, each charged to the TARGET
+/// (`record_peer_delivery`; two in a row eject it from the model's plans), and
+/// the route was forgotten only once no relay at all was connected (security
+/// review of #610).
+pub(super) struct RelayedHandOff {
+    pub(super) target_peer_bytes: Vec<u8>,
+    msg: SwarmMessage,
+    /// The relay this copy went through.
+    pub(super) relay: PeerId,
+}
+
 impl NetworkManager {
     /// Whether a `SwarmMessage` is eligible to be routed through a relay. Only
     /// the remote-generate inference fast path — the prompt request, streamed
@@ -218,9 +264,88 @@ impl NetworkManager {
     /// routing it through a relay peer. Takes `&msg` so the caller keeps
     /// ownership and can fall through to a best-effort direct send if no relay
     /// path exists. Returns true if an envelope was dispatched to a relay.
-    pub(super) fn try_relay_send(&mut self, target_peer_bytes: &[u8], msg: &SwarmMessage) -> bool {
-        if !Self::is_relay_eligible(msg) {
+    ///
+    /// `delivery_request_id` is the caller waiting on this send, tracked as a
+    /// direct send's is (`arch-network.md` § "ACK-Timeout Fast-Fail"): a relay
+    /// acknowledges only once the TARGET took the envelope ([`RelayHop`]), so
+    /// no answer within both hops' deadlines — or a closed stream — fails that
+    /// caller now, not after its first-token budget (#610). An older relay
+    /// still acknowledges on receipt, which clears the tracking as before.
+    pub(super) fn try_relay_send(
+        &mut self,
+        target_peer_bytes: &[u8],
+        msg: &SwarmMessage,
+        delivery_request_id: Option<uuid::Uuid>,
+    ) -> bool {
+        let Some((relay, req_id)) =
+            self.relay_send_avoiding(target_peer_bytes, msg, delivery_request_id, None)
+        else {
             return false;
+        };
+        // A hand-off someone waits on keeps its message, so a relay that will
+        // not carry it can be passed over for another (`relay_hand_off_again`).
+        if delivery_request_id.is_some() && matches!(msg, SwarmMessage::RemoteGenerateRequest(_)) {
+            if let Some(pending) = self.pending_rr_observability.get_mut(&req_id) {
+                pending.relayed_hand_off = Some(Box::new(RelayedHandOff {
+                    target_peer_bytes: target_peer_bytes.to_vec(),
+                    msg: msg.clone(),
+                    relay,
+                }));
+            }
+        }
+        true
+    }
+
+    /// A relayed hand-off's relay left it unanswered: forget the route through
+    /// that relay and send it once more through another, still tracked for
+    /// the caller. True when it went (the caller keeps waiting); false when no
+    /// other relay is connected, and the caller hears now (#610).
+    pub(super) fn relay_hand_off_again(
+        &mut self,
+        hand_off: RelayedHandOff,
+        delivery_request_id: uuid::Uuid,
+    ) -> bool {
+        self.forget_route_through(&hand_off.target_peer_bytes, &hand_off.relay);
+        let sent = self.relay_send_avoiding(
+            &hand_off.target_peer_bytes,
+            &hand_off.msg,
+            Some(delivery_request_id),
+            Some(&hand_off.relay),
+        );
+        if let Some((relay, _)) = sent {
+            tracing::info!(
+                request_id = %delivery_request_id,
+                refused_by = %hand_off.relay,
+                sent_through = %relay,
+                "relay: a relay did not carry a hand-off — sent it through another"
+            );
+        }
+        sent.is_some()
+    }
+
+    /// Forget the learned route to `target_peer_bytes` if it runs through
+    /// `relay`: a relayed send through it failed, and the next send should
+    /// look for another (#610).
+    pub(super) fn forget_route_through(&self, target_peer_bytes: &[u8], relay: &PeerId) {
+        let relay_bytes = relay.to_bytes();
+        self.shared_state
+            .relay_routes
+            .remove_if(target_peer_bytes, |_, route| {
+                route.relay_peer_bytes == relay_bytes
+            });
+    }
+
+    /// [`Self::try_relay_send`]'s send: through the learned relay, else a
+    /// connected one, never `avoid`. The relay and request it went as.
+    fn relay_send_avoiding(
+        &mut self,
+        target_peer_bytes: &[u8],
+        msg: &SwarmMessage,
+        delivery_request_id: Option<uuid::Uuid>,
+        avoid: Option<&PeerId>,
+    ) -> Option<(PeerId, libp2p::request_response::OutboundRequestId)> {
+        if !Self::is_relay_eligible(msg) {
+            return None;
         }
 
         // Resolve the target NodeId (needed to seal e2e): from a learned route
@@ -230,11 +355,9 @@ impl NetworkManager {
         let target_node = match &learned {
             Some(route) => route.target_node.clone(),
             None => {
-                let Some(tn) = self.node_id_for_peer_bytes(target_peer_bytes) else {
-                    return false;
-                };
+                let tn = self.node_id_for_peer_bytes(target_peer_bytes)?;
                 if !self.target_speaks(&tn, crate::types::features::RELAY) {
-                    return false;
+                    return None;
                 }
                 tn
             }
@@ -244,7 +367,7 @@ impl NetworkManager {
         // here after it had done the work (security review). Refused here,
         // the send falls through to the direct path at once.
         if !self.target_speaks(&target_node, crate::types::features::RELAY_SIGNED) {
-            return false;
+            return None;
         }
 
         // Candidate relays: the learned route first (known to reach the target),
@@ -265,7 +388,7 @@ impl NetworkManager {
             let Some(relay_peer_id) = Self::resolve_peer_id(&relay_peer_bytes, "relay") else {
                 continue;
             };
-            if !self.swarm.is_connected(&relay_peer_id) {
+            if !self.swarm.is_connected(&relay_peer_id) || avoid == Some(&relay_peer_id) {
                 continue;
             }
             let env = match crate::crypto::relay_seal::seal_relayed_message(
@@ -277,7 +400,7 @@ impl NetworkManager {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(error = %e, "relay seal failed — dropping message");
-                    return false;
+                    return None;
                 }
             };
             let req = SwarmRequest::Message(Box::new(SwarmMessage::RelayedEnvelope(env)));
@@ -286,15 +409,26 @@ impl NetworkManager {
                 .behaviour_mut()
                 .request_response
                 .send_request(&relay_peer_id, req);
-            self.pending_rr_observability
-                .insert(req_id, super::PendingRrSend::new("relayed"));
+            // One ACK deadline per hop: the relay's answer waits for the
+            // target's.
+            let deadline = delivery_request_id.map(|_| {
+                let to_target = crate::network::transport::node_id_to_peer_id(&target_node)
+                    .map_or(super::RR_ACK_TIMEOUT_SECS, |p| self.ack_deadline_secs(&p));
+                self.ack_deadline_secs(&relay_peer_id)
+                    .saturating_add(to_target)
+            });
+            self.pending_rr_observability.insert(
+                req_id,
+                super::PendingRrSend::new("relayed")
+                    .with_delivery(delivery_request_id.zip(deadline)),
+            );
             tracing::debug!(
                 %relay_peer_id,
                 target = %target_node,
                 %request_id,
                 "NETWORKING_PLAN: routed inference message via relay"
             );
-            return true;
+            return Some((relay_peer_id, req_id));
         }
 
         // No candidate relay is connected. A stale learned route is now known
@@ -302,7 +436,7 @@ impl NetworkManager {
         if learned.is_some() {
             self.shared_state.relay_routes.remove(target_peer_bytes);
         }
-        false
+        None
     }
 
     /// Try to deliver an already-encoded tensor frame (`encoded` = the plaintext
@@ -402,8 +536,13 @@ impl NetworkManager {
 
     /// Handle an inbound `RelayedEnvelope`. Either we are the final recipient
     /// (open + inject the inner message) or the relay (forward to the target).
-    /// Called inline from `handle_request`, which sends the ACK.
-    pub(super) fn handle_relayed_envelope(&mut self, immediate_peer: PeerId, env: RelayedEnvelope) {
+    /// Called inline from `handle_request`, which answers the hop as the
+    /// returned [`RelayHop`] says: acknowledged only once the target took it.
+    pub(super) fn handle_relayed_envelope(
+        &mut self,
+        immediate_peer: PeerId,
+        env: RelayedEnvelope,
+    ) -> RelayHop {
         let local = self.shared_state.identity.node_id().clone();
 
         if env.relay_to == local {
@@ -421,12 +560,12 @@ impl NetworkManager {
                     }) => (inner, sent_at_ms, digest),
                     Ok(crate::crypto::relay_seal::Opened::Unsigned) => {
                         self.refuse_relayed(immediate_peer, &env.origin, "envelope", &UNSIGNED);
-                        return;
+                        return RelayHop::NotTaken;
                     }
                     Err(e) => {
                         let why = format!("it did not open: {e}");
                         self.refuse_relayed(immediate_peer, &env.origin, "envelope", &why);
-                        return;
+                        return RelayHop::NotTaken;
                     }
                 };
             // Only what `try_relay_send` relays — never, say, a holder update
@@ -435,15 +574,15 @@ impl NetworkManager {
             if !Self::is_relay_eligible(&inner) {
                 let why = format!("it carries a {}, which no node relays", inner.kind_name());
                 self.refuse_relayed(immediate_peer, &env.origin, "envelope", &why);
-                return;
+                return RelayHop::NotTaken;
             }
             if self.origin_is_cut_off(&env.origin) {
                 self.refuse_relayed(immediate_peer, &env.origin, "envelope", &CUT_OFF);
-                return;
+                return RelayHop::NotTaken;
             }
             if let Err(why) = self.admit_relayed(&env.origin, &immediate_peer, digest, sent_at_ms) {
                 self.refuse_relayed(immediate_peer, &env.origin, "envelope", &why);
-                return;
+                return RelayHop::NotTaken;
             }
             self.take_proven_relayed_origin(
                 &env.origin,
@@ -452,41 +591,42 @@ impl NetworkManager {
             );
             if let Err(e) = self.dispatch_authenticated_as(Some(env.origin.clone()), inner) {
                 tracing::warn!(error = %e, "relayed inner message dropped — dispatch backpressured");
+                return RelayHop::NotTaken;
             }
-            return;
+            return RelayHop::Taken;
         }
 
         // We are the relay. Forward to the target if we can and are willing.
         let relay_enabled = self.shared_state.relay_forwarding_enabled();
         if !relay_enabled {
-            return;
+            return RelayHop::NotTaken;
         }
         // Single-hop invariant: only forward an envelope whose immediate sender
         // is its own origin. Bounds relaying to exactly one hop; blocks loops
         // and traffic amplification.
         let Some(sender_node) = self.peer_to_node.get(&immediate_peer).map(|r| r.clone()) else {
-            return;
+            return RelayHop::NotTaken;
         };
         if sender_node != env.origin {
             tracing::debug!(origin = %env.origin, sender = %sender_node, "refusing to re-relay a relayed envelope (not first hop)");
-            return;
+            return RelayHop::NotTaken;
         }
         if !self
             .shared_state
             .relay_forward_allowed(&immediate_peer.to_bytes())
         {
             tracing::debug!(origin = %env.origin, "relay forward rate limit — dropping");
-            return;
+            return RelayHop::NotTaken;
         }
         // Only forward to a DIRECTLY connected target (star-topology through
         // this relay). No multi-hop.
         let Some(target_peer_id) = crate::network::transport::node_id_to_peer_id(&env.relay_to)
         else {
-            return;
+            return RelayHop::NotTaken;
         };
         if !self.swarm.is_connected(&target_peer_id) {
             tracing::debug!(target = %env.relay_to, "relay: target not connected — cannot forward");
-            return;
+            return RelayHop::NotTaken;
         }
         // NETWORKING_PLAN Phase 3 — meter forwarded bytes so relaying earns
         // credit at the seeding rate (informational/priority; see
@@ -503,6 +643,7 @@ impl NetworkManager {
             .send_request(&target_peer_id, req);
         self.pending_rr_observability
             .insert(req_id, super::PendingRrSend::new("relay_forward"));
+        RelayHop::SentOn(req_id)
     }
 
     /// Handle an inbound `RelayedTensor` (NETWORKING_PLAN tensor relay). Either
@@ -822,9 +963,12 @@ mod tests {
 
     impl Target {
         fn new() -> Self {
+            Self::with_config(crate::config::Config::default())
+        }
+
+        fn with_config(config: crate::config::Config) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db = crate::storage::db::Database::open(dir.path()).unwrap();
-            let config = crate::config::Config::default();
             let (state, _, _) = crate::daemon::SharedState::new(
                 config.clone(),
                 Identity::generate(),
@@ -906,21 +1050,33 @@ mod tests {
         ));
         let proven = seal(&cancel());
 
-        target.manager.handle_relayed_envelope(relay, unsigned);
+        // Every refusal leaves the relay's hop unanswered, so the computer
+        // waiting on the send hears at once (#610); only a body taken is
+        // acknowledged.
+        assert_eq!(
+            target.manager.handle_relayed_envelope(relay, unsigned),
+            RelayHop::NotTaken
+        );
         assert!(
             target.dispatched.try_recv().is_err(),
             "unsigned: its origin is a claim"
         );
-        target.manager.handle_relayed_envelope(relay, not_relayed);
+        assert_eq!(
+            target.manager.handle_relayed_envelope(relay, not_relayed),
+            RelayHop::NotTaken
+        );
         assert!(
             target.dispatched.try_recv().is_err(),
             "no node relays this message"
         );
         assert!(!target.learned_about(origin.node_id()));
 
-        target
-            .manager
-            .handle_relayed_envelope(relay, proven.clone());
+        assert_eq!(
+            target
+                .manager
+                .handle_relayed_envelope(relay, proven.clone()),
+            RelayHop::Taken
+        );
         let taken = target
             .dispatched
             .try_recv()
@@ -933,7 +1089,10 @@ mod tests {
             .shared_state
             .relay_feature_proven(origin.node_id(), features::RELAY | features::RELAY_SIGNED));
 
-        target.manager.handle_relayed_envelope(relay, proven);
+        assert_eq!(
+            target.manager.handle_relayed_envelope(relay, proven),
+            RelayHop::NotTaken
+        );
         assert!(target.dispatched.try_recv().is_err(), "a replay is refused");
     }
 
@@ -1076,9 +1235,12 @@ mod tests {
             origin_peer,
             std::time::Instant::now() + crate::daemon::state::swarm_use::CUT_OFF_FOR,
         );
-        target
-            .manager
-            .handle_relayed_envelope(relay, envelope.clone());
+        assert_eq!(
+            target
+                .manager
+                .handle_relayed_envelope(relay, envelope.clone()),
+            RelayHop::NotTaken
+        );
         target.manager.handle_relayed_tensor(relay, tensor.clone());
         assert!(
             target.dispatched.try_recv().is_err(),
@@ -1087,7 +1249,10 @@ mod tests {
         assert!(!target.learned_about(origin.node_id()));
 
         target.manager.cut_off.clear();
-        target.manager.handle_relayed_envelope(relay, envelope);
+        assert_eq!(
+            target.manager.handle_relayed_envelope(relay, envelope),
+            RelayHop::Taken
+        );
         target.manager.handle_relayed_tensor(relay, tensor);
         for kind in ["envelope", "tensor"] {
             let taken = target
@@ -1114,17 +1279,137 @@ mod tests {
         state.learn_relay_route(peer.node_id(), PeerId::random().to_bytes());
         state.record_relay_proven_features(peer.node_id(), features::RELAY);
 
-        assert!(!sender.manager.try_relay_send(&peer_bytes, &cancel()));
+        assert!(!sender.manager.try_relay_send(&peer_bytes, &cancel(), None));
         assert!(
             state.relay_route_for_peer(&peer_bytes).is_some(),
             "refused before any relay was tried"
         );
 
         state.record_relay_proven_features(peer.node_id(), features::RELAY_SIGNED);
-        assert!(!sender.manager.try_relay_send(&peer_bytes, &cancel()));
+        assert!(!sender.manager.try_relay_send(&peer_bytes, &cancel(), None));
         assert!(
             state.relay_route_for_peer(&peer_bytes).is_none(),
             "past the gate: the unconnected relay's route is forgotten"
+        );
+    }
+
+    /// FUTURE_WORK #610: a relay acknowledges an envelope only once its target
+    /// took it. One it cannot carry on — here, the target is not connected to
+    /// it — leaves the hop unanswered, so the computer waiting on the send
+    /// hears at once instead of sitting out its first-token budget (849 s on
+    /// 2026-12-15, a split handed to a head reached only through a relay).
+    #[tokio::test]
+    async fn a_relay_that_cannot_reach_the_target_leaves_the_hop_unanswered() {
+        let mut config = crate::config::Config::default();
+        config.network.enable_relay = true;
+        config.network.relay_forwarding = true;
+        let mut relay = Target::with_config(config);
+        assert!(
+            relay.manager.shared_state.relay_forwarding_enabled(),
+            "the gate this test is not about is open"
+        );
+        let origin = Identity::generate();
+        let target = Identity::generate();
+        let origin_peer = crate::network::transport::node_id_to_peer_id(origin.node_id()).unwrap();
+        relay
+            .manager
+            .peer_to_node
+            .insert(origin_peer, origin.node_id().clone());
+        let env = seal_relayed_message(
+            &origin,
+            target.node_id().clone(),
+            uuid::Uuid::new_v4(),
+            &cancel(),
+        )
+        .unwrap();
+        assert_eq!(
+            relay.manager.handle_relayed_envelope(origin_peer, env),
+            RelayHop::NotTaken
+        );
+        assert!(
+            relay.manager.pending_rr_observability.is_empty(),
+            "nothing was sent on"
+        );
+    }
+
+    /// The computer that handed a relay an envelope hears the target's
+    /// acknowledgement and nothing else (#610), and a hop the target never
+    /// answers is let go before the sender's own request timeout could count
+    /// it as silence against the RELAY's connection.
+    #[test]
+    fn a_relay_passes_on_only_the_targets_acknowledgement_and_in_time() {
+        use super::super::{
+            PendingRrSend, MOST_HOPS_HELD_PER_PEER, RELAY_ANSWER_WITHIN_SECS,
+            RR_ACK_TIMEOUT_MAX_SECS,
+        };
+        use crate::network::protocol::SwarmResponse;
+        assert!(matches!(
+            PendingRrSend::answer_for_upstream(&SwarmResponse::Ack),
+            Some(SwarmResponse::Ack)
+        ));
+        assert!(PendingRrSend::answer_for_upstream(&SwarmResponse::Dropped).is_none());
+        assert!(
+            PendingRrSend::answer_for_upstream(&SwarmResponse::TensorPayload(vec![])).is_none()
+        );
+        // A sender tracking a relayed send waits one ACK deadline per hop.
+        const { assert!(RELAY_ANSWER_WITHIN_SECS >= 2 * RR_ACK_TIMEOUT_MAX_SECS) };
+        // Let go, with the sweep's own period to spare, before the sender's
+        // request times out (a `Timeout` counts as silence).
+        const {
+            assert!(
+                RELAY_ANSWER_WITHIN_SECS + 2 * super::super::STALE_TENSOR_CLEANUP_SECS
+                    < crate::network::behaviour::RR_REQUEST_TIMEOUT_SECS
+            )
+        };
+        let mut held = PendingRrSend::new("relay_forward");
+        assert!(
+            !held.let_upstream_go_after(RELAY_ANSWER_WITHIN_SECS),
+            "nothing held"
+        );
+        // Held hops are open streams on one connection, which carries at most
+        // request-response's default 100 of everything.
+        const { assert!(MOST_HOPS_HELD_PER_PEER * 4 <= 100) };
+        assert_eq!(
+            PendingRrSend::hops_held_for([&held].into_iter(), &PeerId::random()),
+            0
+        );
+    }
+
+    /// A relayed hand-off its relay would not carry forgets the learned route
+    /// through THAT relay only (#610's security review): a stale route was
+    /// otherwise reused by every later hand-off, each failure charged to the
+    /// target. With no other relay connected the caller hears at once.
+    #[tokio::test]
+    async fn a_hand_off_its_relay_would_not_carry_forgets_only_that_route() {
+        let mut sender = Target::new();
+        let state = sender.manager.shared_state.clone();
+        let target = Identity::generate();
+        let target_bytes = crate::network::transport::node_id_to_peer_id(target.node_id())
+            .unwrap()
+            .to_bytes();
+        let relay = PeerId::random();
+        state.learn_relay_route(target.node_id(), relay.to_bytes());
+
+        sender
+            .manager
+            .forget_route_through(&target_bytes, &PeerId::random());
+        assert!(
+            state.relay_route_for_peer(&target_bytes).is_some(),
+            "another relay's failure says nothing about this route"
+        );
+
+        let again = sender.manager.relay_hand_off_again(
+            RelayedHandOff {
+                target_peer_bytes: target_bytes.clone(),
+                msg: cancel(),
+                relay,
+            },
+            uuid::Uuid::new_v4(),
+        );
+        assert!(!again, "no other relay is connected: the caller hears now");
+        assert!(
+            state.relay_route_for_peer(&target_bytes).is_none(),
+            "the route through the relay that would not carry it is forgotten"
         );
     }
 
@@ -1172,7 +1457,7 @@ mod tests {
             let body =
                 seal_relayed_message(&origin, target_id.clone(), uuid::Uuid::new_v4(), &cancel())
                     .unwrap();
-            target.manager.handle_relayed_envelope(by, body);
+            let _ = target.manager.handle_relayed_envelope(by, body);
             target.dispatched.try_recv().is_ok()
         };
         assert!(deliver(first));
@@ -1318,7 +1603,7 @@ mod tests {
             let body =
                 seal_relayed_message(&origin, target_id.clone(), uuid::Uuid::new_v4(), &cancel())
                     .unwrap();
-            target.manager.handle_relayed_envelope(by, body);
+            let _ = target.manager.handle_relayed_envelope(by, body);
             target.dispatched.try_recv().is_ok()
         };
         for flooder in [via_circuit, named] {
@@ -1473,7 +1758,7 @@ mod tests {
             let body =
                 seal_relayed_message(&origin, target_id.clone(), uuid::Uuid::new_v4(), &cancel())
                     .unwrap();
-            target.manager.handle_relayed_envelope(by, body);
+            let _ = target.manager.handle_relayed_envelope(by, body);
             target.dispatched.try_recv().is_ok()
         };
         assert!(deliver(first) && deliver(first));
@@ -1534,7 +1819,7 @@ mod tests {
             let body =
                 seal_relayed_message(&origin, target_id.clone(), uuid::Uuid::new_v4(), &cancel())
                     .unwrap();
-            target.manager.handle_relayed_envelope(by, body);
+            let _ = target.manager.handle_relayed_envelope(by, body);
             target.dispatched.try_recv().is_ok()
         };
         assert!(deliver(first) && deliver(first));

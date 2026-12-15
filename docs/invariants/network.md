@@ -6838,6 +6838,43 @@ documented). Caller sees Err in ~10–20s instead of `FIRST_TOKEN_TIMEOUT`
 `is_transient_remote_failure` retry in `dispatch_single` so a single
 silent-drop transparently re-routes to a different holder.
 
+**A relayed send too, and an ACK is the TARGET's (2026-12-16, FUTURE_WORK #610).** A send
+to a peer reached only through an application relay (`try_relay_send`) was recorded
+without its delivery id, and the relay acknowledged on RECEIPT, then forwarded — or
+dropped at `debug!`: forwarding off, rate-limited, not the first hop, the target not
+connected — while a target whose dispatcher could not take a hand-off, relayed or direct,
+acknowledged it all the same. Every one read as delivered at the sender, and the caller
+waited out its first-token budget: 849 s on 2026-12-15, a split delegated to a head
+reached through the IT relay, nothing back in 7 minutes. Circuit relay v2 answers the
+other way — the relay's `STATUS:OK` to the initiator follows the destination's
+(`specs/relay/circuit-v2.md`). Now: `handle_relayed_envelope` returns
+**`relay::RelayHop`** — `Taken` (the target's dispatcher took it: ACK), `SentOn(id)` (the
+hop is held on the onward send's `PendingRrSend::answer_upstream` and answered with the
+target's ACK only, `answer_for_upstream`), `NotTaken` (the channel is dropped: the stream
+closes and the sender fails the send at once, an `OutboundFailure` every release already
+reads); a direct `RemoteGenerateRequest` the dispatcher dropped is left unanswered the
+same way. The sender tracks a relayed send with one ACK deadline per hop. Bounds: a hop
+is let go after `RELAY_ANSWER_WITHIN_SECS` (180 s) — held to the sender's own 600 s
+request timeout it would expire as a `Timeout`, silence against the RELAY's connection
+(`failure_counts_as_silence`) — and at most `MOST_HOPS_HELD_PER_PEER` (16) are held per
+peer, each an open stream of the 100 a connection carries; past it a relay acknowledges
+on receipt as before. Nothing new crosses the wire; an older relay still ACKs on receipt.
+**A relay that will not carry it is passed over, once** (the security review, 2026-12-16):
+a closed stream from a relay is charged to the TARGET by the caller
+(`record_peer_delivery`; two in a row eject it from the model's plans) — so a stale learned
+route, or a relay in metered hold or at its rate limit, would have ejected a healthy
+target in seconds, and the route was forgotten only once no relay at all was connected.
+A relayed hand-off keeps its message (`relay::RelayedHandOff`); left unanswered, the
+route through that relay is forgotten (`forget_route_through`) and it goes once more
+through another (`relay_hand_off_again`) before the caller hears; a closed stream means
+nothing was forwarded, so the copy cannot run twice. Past its ACK deadline it is never
+resent (it may still arrive) — only the route is forgotten. The deliberate omission is
+logged once a window per peer at `debug!`, never a `warn!` per request a sender can make.
+Tests `a_relay_that_cannot_reach_the_target_leaves_the_hop_unanswered`,
+`a_relay_passes_on_only_the_targets_acknowledgement_and_in_time`,
+`a_hand_off_its_relay_would_not_carry_forgets_only_that_route`, and the `RelayHop`
+asserts in `a_relayed_envelope_is_dispatched_only_when_its_origin_is_proven`.
+
 ## A connection the swarm DENIED is forgotten by request-response (2026-10-02)
 
 The vendored request-response records a connection when it is handed one
@@ -7979,6 +8016,9 @@ kind a minute (`resend_lost_catch_up`). Prior art: HTTP/2 `SETTINGS_MAX_CONCURRE
 `bulk_window::tests` (seven; `the_drain_sends_each_dequeued_message_once_and_ends`,
 `an_expired_window_drains_on_the_next_ask`); A/B `SWARMLLM_BULK_WINDOW=0` turns off the window AND the re-send
 (`bulk_window_on`; the re-send ignored it until the .339 pre-release review).
+**Field check (2026-12-15, the fleet on v0.3.346):** 0 dropped inbound streams and 0 outbound refusals in the live
+node's 157 starts 12-11 → 12-15 (2 + 18 drops, 14 + 8 refusals on 12-09/10); every peer's parts list 1-8 s after a
+start. The 12-10 A/B's control arm dropped nothing either, so this is the check passing, not a proof of the cause.
 
 ## A computer this node has not heard from is not judged allowed — unless it is connected (2026-11-04, #403)
 

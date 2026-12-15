@@ -326,7 +326,43 @@ pub(super) struct PendingRrSend {
     /// #438). `None` for everything else, and for a token that IS a re-send —
     /// one retry from this side; the requester asks for anything further.
     stream_token: Option<(uuid::Uuid, u32)>,
+    /// A relayed envelope this node carried on to its target: the computer
+    /// that handed it here, answered only with the target's acknowledgement
+    /// ([`PendingRrSend::answer_for_upstream`], FUTURE_WORK #610). Every other
+    /// end of this entry — a failure, the sweep, a refusal — drops the
+    /// channel, which leaves that computer's request unanswered and failing at
+    /// once; and so does [`RELAY_ANSWER_WITHIN_SECS`] without an answer.
+    /// With the peer that hop came from, for [`MOST_HOPS_HELD_PER_PEER`].
+    answer_upstream: Option<(
+        libp2p::PeerId,
+        request_response::ResponseChannel<SwarmResponse>,
+    )>,
+    /// A hand-off someone waits on, sent through a relay: its message, so a
+    /// relay that leaves it unanswered is passed over for another, once
+    /// (`relay_hand_off_again`, #610).
+    relayed_hand_off: Option<Box<relay::RelayedHandOff>>,
 }
+
+/// The most hops a relay holds open for one peer while their targets answer
+/// (FUTURE_WORK #610); past it an envelope is acknowledged on receipt, as a
+/// relay always did. Each held hop is an open stream on that peer's
+/// connection, which carries at most `max_concurrent_streams` (100, the
+/// request-response default) of everything: a target that stops answering
+/// while a reply's tokens stream to it through here must not use them all.
+/// A hand-off — the send someone waits on — is held unless that many already
+/// are; a stalled reply's later tokens are not, and lose nothing they had
+/// before.
+pub(super) const MOST_HOPS_HELD_PER_PEER: usize = 16;
+
+/// How long a relay holds the hop that handed it an envelope while the
+/// target has not answered (FUTURE_WORK #610). Past it the hop is let go
+/// unanswered — the sender fails the send, which it hears as a closed stream,
+/// never as a silent peer: held to the sender's own request timeout
+/// (`RR_REQUEST_TIMEOUT_SECS`, 600 s) it would expire there as a `Timeout`,
+/// which counts as silence against the RELAY's connection
+/// (`connections::failure_counts_as_silence`). Twice the longest ACK deadline:
+/// a sender tracking a relayed send waits at most one deadline per hop.
+pub(super) const RELAY_ANSWER_WITHIN_SECS: u64 = 2 * RR_ACK_TIMEOUT_MAX_SECS;
 
 impl PendingRrSend {
     pub(super) fn new(label: impl Into<String>) -> Self {
@@ -335,7 +371,41 @@ impl PendingRrSend {
             sent_at: std::time::Instant::now(),
             delivery: None,
             stream_token: None,
+            answer_upstream: None,
+            relayed_hand_off: None,
         }
+    }
+
+    /// The answer the target gave a carried envelope, for the computer that
+    /// handed it here: its acknowledgement and nothing else — a `Dropped`
+    /// (its dispatcher could not take it) or anything unexpected leaves that
+    /// computer unanswered, as a refusal at the target does (#610).
+    pub(super) fn answer_for_upstream(target_answered: &SwarmResponse) -> Option<SwarmResponse> {
+        matches!(target_answered, SwarmResponse::Ack).then_some(SwarmResponse::Ack)
+    }
+
+    /// How many hops this relay holds open for `peer` now.
+    pub(super) fn hops_held_for<'a>(
+        pending: impl Iterator<Item = &'a PendingRrSend>,
+        peer: &libp2p::PeerId,
+    ) -> usize {
+        pending
+            .filter(|p| {
+                p.answer_upstream
+                    .as_ref()
+                    .is_some_and(|(from, _)| from == peer)
+            })
+            .count()
+    }
+
+    /// Let the held hop go unanswered once it has waited
+    /// [`RELAY_ANSWER_WITHIN_SECS`]; true when it did.
+    pub(super) fn let_upstream_go_after(&mut self, age_secs: u64) -> bool {
+        if age_secs >= RELAY_ANSWER_WITHIN_SECS && self.answer_upstream.is_some() {
+            self.answer_upstream = None;
+            return true;
+        }
+        false
     }
 
     pub(super) fn with_delivery(mut self, delivery: Option<(uuid::Uuid, u64)>) -> Self {
@@ -2174,12 +2244,28 @@ impl NetworkManager {
                     // only) keep the existing long sweep window.
                     let now = std::time::Instant::now();
                     let mut closed_streaming: Vec<(uuid::Uuid, u64)> = Vec::new();
+                    // A relayed hand-off unanswered past both hops' deadlines:
+                    // the route through that relay is forgotten, so the
+                    // caller's re-plan looks for another (#610). Never resent
+                    // — it may still arrive late.
+                    let mut late_relayed: Vec<Box<relay::RelayedHandOff>> = Vec::new();
                     self.pending_rr_observability.retain(|_id, pending| {
                         let age = now.duration_since(pending.sent_at).as_secs();
+                        // A carried envelope's target never answered: its
+                        // sender hears it now, as a closed stream (#610).
+                        if pending.let_upstream_go_after(age) {
+                            tracing::debug!(
+                                label = %pending.label,
+                                age_secs = age,
+                                "relay: the target never answered a carried envelope — \
+                                 leaving its sender unanswered"
+                            );
+                        }
                         match pending.delivery {
                             Some((uuid, deadline)) => {
                                 if age >= deadline {
                                     closed_streaming.push((uuid, deadline));
+                                    late_relayed.extend(pending.relayed_hand_off.take());
                                     false
                                 } else {
                                     true
@@ -2197,6 +2283,9 @@ impl NetworkManager {
                     }
                     if self.faulted_stream_tokens.len() > 4096 {
                         self.faulted_stream_tokens.clear();
+                    }
+                    for hand_off in late_relayed {
+                        self.forget_route_through(&hand_off.target_peer_bytes, &hand_off.relay);
                     }
                     for (uuid, deadline) in closed_streaming {
                         if self.shared_state.streaming_token_txs.remove(&uuid).is_some() {

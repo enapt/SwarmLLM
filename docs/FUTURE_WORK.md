@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #610**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #611**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -550,6 +550,45 @@ match a build some holder or origin names; a truncated file matches none. Verify
 plants another build's manifest on a peer-only node.
 
 ### Reliability and failover
+
+#### #610 — A split handed to a head that cannot run it waits up to 14 minutes in silence
+`P1` · reliability / the models between · **PARTIAL** (the relay and the dropped hand-off answer at once since 2026-12-16; the head with no room open) — 2026-12-15 · related: #572, #483 (b), #464, #430
+
+**Measured 2026-12-15 18:34-18:41Z** (the live node, v0.3.346 on all 8 peers): Qwen3.6-35B-A3B — routable again
+(#572's holes are gone; the preview chains US → AU → US → IT → TH) — asked once, "Name three primary colours". No
+route fit the peers' advertised memory, so the planner took the ceiling rung ("routing up to what each could ever
+hold; a peer may refuse and the request will re-plan") and chose US `6871fc97` [0..12) → IT Mac [12..38) → TH Proxmox
+[38..40), none of it here — so the split was DELEGATED to its head, the US computer: a 4-core cloud VM advertising
+`ram_available_mb` 141 and `ram_model_budget_mb` 0, nothing of ours resident, reached only through a relay (the IT
+Mac). The wait was budgeted `first_token_budget_s=849` (120 s + 0.5 s a token, then 240 s for each of three cold
+segments, `LoadAllowance::for_segments`; the base's 600 s cap does not bound the sum). Nothing came back in 7 minutes
+— no acknowledgement line, no `PromptProgress`, no refusal; the US computer reported no worker started or ended, and
+our Proxmox node (the chain's last segment) logged nothing of the request — until the HTTP client gave up.
+**What the code does** (read 2026-12-15): (1) a send to a peer reachable only through a relay goes by
+`try_relay_send`, which records it without its delivery id (`relay.rs`, `PendingRrSend::new("relayed")`), so the
+`RR_ACK_TIMEOUT_SECS` sweep — the fast-fail every streaming send must have (`arch-network.md` § "ACK-Timeout
+Fast-Fail") — never covers a relayed hand-off, and even with one the relay answers on receipt, not the target; (2) a
+head accepts a delegated split after admission checks that read no memory (`dispatch` → `handle_delegated_split`:
+`can_lead_a_split` reads which parts are on its DISK), so "a peer may refuse" happens only if its own router or
+loader fails, and it sends nothing while it loads or plans; (3) the asker has no signal that tells a head that is
+loading from one that is lost — `PromptProgress` comes only after a chain piece is answered.
+**Done 2026-12-16 — (1) and the dropped hand-off**: an ACK is the TARGET's. `handle_relayed_envelope` returns
+`relay::RelayHop` — a relay holds the hop until its target acknowledges (`PendingRrSend::answer_upstream`) and leaves it
+unanswered when it cannot carry it on, so the sender's send fails at once; a target whose dispatcher refuses a hand-off,
+relayed or direct, leaves it unanswered too; and a relayed send carries the caller's delivery id with one ACK deadline
+per hop; one a relay would not carry goes once through another, the dead route forgotten (security review). A
+hand-off lost on the way now fails in seconds (`RR_ACK_TIMEOUT_SECS` per hop, or at once), and the asker falls back to
+the plan it holds (`try_delegated_split`). Nothing new on the wire. **The head with no room is not the silence**
+(`split_rig.sh remote`, `MEM_B=3G BALLOON_B=2400 C_MEETS_B=1`, v0.3.346, Llama-3.2-3B): A planned B [0..12) at the
+ceiling rung and handed it the split; B's router refused in 0.28 s ("needs about 1382 MB"), A coordinated the plan
+itself, B refused its forward, and the reply was a 503 "Not enough memory in the swarm" at 20.8 s — the rest A's own
+start-up wait (#575, a rig node minutes old); the next ask, the decline remembered, 1.7 s. Evidence: `docs/invariants/network.md`
+§ "ACK-Timeout Fast-Fail for rr Sends" (**A relayed send too**). Prior art: circuit relay v2's HOP `STATUS:OK` follows
+the destination's STOP OK. **Left**: the field's model was a mixture of experts (35B-A3B), whose load on a 141 MB
+VM was not reproduced — whether a head with almost no room admits a MoE range and pages its experts for minutes; then
+whether the ceiling rung should hand the LEAD (not only a segment) to a peer whose own word is no room; and a relay
+rig (none exists) to run a relayed hand-off end to end. Prior art to read first: Petals' client (a server's `throughput`/`cache` announcements gate routing, and
+`sequence_manager` bans a server that times out), libp2p circuit-relay v2's per-hop STOP acknowledgement.
 
 #### #440 — A node's work can drive the computer it runs on into a thermal lock-up, and nothing watches the card
 `P1` · reliability · **PARTIAL** (stages A, B and D done; C open) — 2026-11-11 · history: gotcha #1081 (the lock-up); archive § "Thermal throttling had no measurable effect" (2026-08-10)
@@ -3108,38 +3147,6 @@ remove one. Measure the newcomer's first-plan delay before and after.
 
 ### Network and transport
 
-#### #569 — Two computers meeting fill their connection's 100 streams, and a far peer's parts list is dropped
-`P1` · network / split routing · **BUILT 2026-12-10, field check left** — found when the AU card vanished from this
-laptop's plans after its restart (user: "i think theres an issue with the australian node") · related: #359, #415, #120
-
-**Measured 2026-12-10.** After this laptop restarted (14:41Z) the AU computer showed `hosted_shards 0`,
-`swarm_use too_few_parts` here for 9+ minutes while the Proxmox node, up since 11:08Z, listed its 373 parts — and no
-`Received shard announce` from it arrived at all, though every other peer's did within a second of connecting.
-330 ms after AU's Identify this node logged `WARN libp2p_request_response::handler: Dropping inbound stream because we
-are at capacity` ×3 (libp2p's own target, no peer named) and one outbound `max sub-streams reached`. A second restart
-(14:52Z) got AU's list but dropped 15 inbound streams in the US peer's burst. 89 `max sub-streams` lines since 12-06.
-**Cause**: request-response's handler takes `max_concurrent_streams` = 100 streams per connection, inbound and outbound
-together (`Config::default()`, `network/behaviour.rs`), each held a full round trip until its ACK; a meeting sends a
-burst of catch-ups, a manifest digest with ONE upload claim per model known (~70, `health/monitor.rs` `upload_claim`)
-and a pull answer of up to two messages per model the other lacks (up to ~128, `manifest_sync::on_pull`) — at
-150-220 ms that is past 100 within one round trip, and whatever lands last is DROPPED. A lost parts list is not sent
-again before the holder's quiet gossip repeat (5-40 min), and until then the planner has no holder record for that
-computer: a split cannot use it. Every release's auto-update restarts every computer at once.
-**Built**: (1) `network/manager/bulk_window.rs` — the bulk kinds (digest, pull, manifests, upload claims, all re-asked
-by their receiver) go at most 32 in flight per peer, the rest queued in order (≤ 256) and sent as each is answered;
-two computers keeping it use ≤ 64 of the 100. (2) A lost `ShardAnnounceCatchUp` / `CapabilityCatchUp` is sent again,
-once, 3 s later, carrying what holds then (`resend_lost_catch_up`). (3) A direct message's failure line names its
-kind, not `DirectMessage`. Prior art: HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 § 5.1.2: never exceed the
-peer's limit, queue past it) and QUIC `MAX_STREAMS` (RFC 9000 § 4.6). The receiver's cap is unchanged (raising it
-widens what one peer may hold open). **Field check**: after a restart, `grep -c "Dropping inbound stream"` against
-the old binary's 3-16 per restart, and every connected peer's `Received shard announce` within seconds; peers on
-v0.3.338 or older still send their unpaced burst, so the drops fall as the fleet updates — the resend covers ours.
-**Live A/B 2026-12-10 16:07-16:15Z** (`~/swarmllm-gate/bulk569/steps.txt`, the CUDA build of `cca827dd3`, four
-restarts `off on off on`): 0 dropped inbound streams and 0 refused sends in EVERY arm, the off arms included;
-AU's list arrived 1-56 s after each start. The overflow seen earlier the same evening (drops after 3 of 15
-restarts, refusals after 1 of 2) did not happen in the control arm, so this neither confirms nor refutes the
-fix — the burst depends on how much each peer has to say at the meeting. The field check stays.
-
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
 `P3` · network · **PARTIAL** — 2026-10-02, narrowed 2026-10-07, recurred 2026-10-30/31, **cause found and fixed 2026-11-02** (field check left) · history: archive row #155, gotcha #774, #1020
 
@@ -3920,7 +3927,11 @@ cache, 8 threads, `n1215/tile_e2e`, 18:14-18:25Z, ABBA): 84.6 / 82.7 s at four r
 100.7 tok/s (+4.1%)**, decode at 8K 73.1 → 72.2 ms. **Six rows are the default since 2026-12-15** (`attn_rows::
 score_tile_rows`, `value_tile_rows`; A/B `SWARMLLM_QK_ROWS=4`, `SWARMLLM_PV_ROWS=4`). **ARM** (CI `ubuntu-24.04-arm`, a
 Neoverse, 4 threads, the same chunk, three ABBA rounds): half 3,436 → 3,303 ms (−3.9%), the 8-bit cache in integers
-(value tile only — integer scores keep four rows) 3,541 → 3,471 (−2.0%).
+(value tile only — integer scores keep four rows) 3,541 → 3,471 (−2.0%). Apple M1 (CI `macos-15`, a noisy VM, min of six): half
+3,416 → 3,228 (−5.5%; median −5.7%), the 8-bit cache 3,195 → 2,761 (median level). **Decode** (one token, Qwen2.5-7B's
+shape — 28 heads over 4, seven rows a key head — 8 threads, `attn_bench` ABBA, live node stopped, 18:54-18:57Z): min of
+two rounds, 4 rows → 6: half 14.6 → 14.2 ms at 8K, 28.5 → 28.0 at 16K; 8-bit 11.5 → 12.0 at 8K, 21.4 → 21.1 at 16K — level
+within the rounds' spread (8-bit at 8K ran 11.5-12.7 at 4 rows), so the six-row default costs a decode nothing.
 **Left**: the value sum's `KEY_SUB` and the score tile's reduction (`lane_trees`' `hadd`s), each behind its own switch;
 past them the kernel's form (a dot per score against llama.cpp's outer-product GEMM tile) is #179's arithmetic and
 stays.
@@ -11381,7 +11392,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-15** (#607, #608)
+**Closed 2026-12-15** (#607, #608, #569)
+- #569 — `P1` — **Two computers meeting filled their connection's 100 streams and a far peer's parts list was dropped —
+  CLOSED: field check passed.** Built 2026-12-10 (`network/manager/bulk_window.rs`: the bulk kinds at most 32 in flight
+  a peer, the rest queued; a lost `ShardAnnounceCatchUp` / `CapabilityCatchUp` sent again once 3 s later; failure lines
+  name their kind). The live node's log, read 2026-12-15 18:40Z: `Dropping inbound stream because we are at capacity`
+  (libp2p's own WARN, still emitted) 2 on 12-09 and 18 on 12-10, then **0 in 157 starts 12-11 → 12-15**; outbound `max
+  sub-streams reached` 14 and 8, then 0; the resend never needed. Every peer's `Received shard announce` came 1-8 s after
+  a start at all five of 12-15's (8 peers, all on v0.3.346). The 12-10 A/B could not attribute it — its control arm
+  dropped nothing either — so what closes it is the field check the entry set, not a proof the pacing was the cause.
 - #608 — `P0` — **Raising the served context to 65,536 (#604) slowed every card placement — CLOSED: fixed before the
   release shipped.** The first cut's release check (2026-12-15, prev → cand → cand → prev in one sitting) read the card's
   7B at 76-77 tok/s against 86-89, the 14B card/processor split at 9.4-10.7 against 14.2-14.6, the 30B-A3B at 23.1-23.5

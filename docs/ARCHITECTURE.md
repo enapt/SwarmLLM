@@ -666,6 +666,14 @@ without ever being able to read them.
   is a message a node relays; it learns the route, registry entry and proven
   features only then. An unsigned body is dropped, and a refusal is logged once
   a window per delivering peer.
+- **An acknowledgement is the target's** (#610). A relay answers the hop that
+  handed it an envelope only once the target acknowledged it
+  (`relay::RelayHop::SentOn`, at most 16 held per peer, let go unanswered after
+  180 s), and leaves it unanswered when it cannot carry it on or the target
+  refuses it — the stream closes and the sender fails the send at once. A
+  relayed send someone waits on carries its delivery id, one ACK deadline per hop;
+  a hand-off a relay would not carry goes once through another, the route through
+  the first forgotten.
 - **Separate-request return path.** A relayed forward and its result are two
   independent relayed requests, never an RR response substream (which the relay
   cannot proxy). The coordinator's `pending_layer_results` oneshot resolves when

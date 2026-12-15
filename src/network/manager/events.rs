@@ -363,8 +363,23 @@ impl NetworkManager {
                     // the peer DID acknowledge and is working. From here the proper
                     // FIRST_TOKEN_TIMEOUT (120s) governs. streaming_token_txs is left
                     // intact so tokens keep flowing.
-                    let pending = self.pending_rr_observability.remove(&request_id);
+                    let mut pending = self.pending_rr_observability.remove(&request_id);
                     self.bulk_send_settled(&request_id);
+                    // A relayed envelope this node carried on: the computer
+                    // that handed it here hears the target's acknowledgement
+                    // now, and nothing else — dropped unanswered, its send
+                    // fails at once (#610).
+                    if let Some((_, upstream)) =
+                        pending.as_mut().and_then(|p| p.answer_upstream.take())
+                    {
+                        if let Some(answer) = super::PendingRrSend::answer_for_upstream(&response) {
+                            let _ = self
+                                .swarm
+                                .behaviour_mut()
+                                .request_response
+                                .send_response(upstream, answer);
+                        }
+                    }
                     // The peer took the message off the wire and could not
                     // keep it. For a fast-path token that is a hole in the
                     // requester's reply; fill it from what was retained.
@@ -512,9 +527,17 @@ impl NetworkManager {
                         );
                     }
                     // Close the streaming caller's channel immediately so it
-                    // sees the failure now, not after FIRST_TOKEN_TIMEOUT.
+                    // sees the failure now, not after FIRST_TOKEN_TIMEOUT —
+                    // unless it was a relayed hand-off another relay can still
+                    // carry (#610): the relay that left it unanswered forwarded
+                    // nothing, so a second copy cannot run twice.
                     if let Some((uuid, _deadline)) = delivery_uuid {
-                        self.shared_state.streaming_token_txs.remove(&uuid);
+                        let sent_again = pending
+                            .relayed_hand_off
+                            .is_some_and(|hand_off| self.relay_hand_off_again(*hand_off, uuid));
+                        if !sent_again {
+                            self.shared_state.streaming_token_txs.remove(&uuid);
+                        }
                     }
                 }
                 // #589: and a header ask.
@@ -557,16 +580,39 @@ impl NetworkManager {
                     ..
                 },
             )) => {
-                // An inbound request is acknowledged the moment it is decoded
-                // (`requests.rs`), so a failed response send here can only be
-                // that ACK — the result itself travels as its own request and
-                // is not affected.
-                tracing::warn!(
-                    %peer,
-                    ?request_id,
-                    %error,
-                    "DIAG: InboundFailure — response send may have failed, stale cleanup will reclaim"
+                // A failed response here is an ACK that did not go — the
+                // result itself travels as its own request. One left
+                // unanswered ON PURPOSE (`ResponseOmission`: a relayed envelope
+                // this node did not take, or a hand-off its dispatcher could
+                // not, #610) is how the sender is told at once, and a sender
+                // can make as many as it likes: never one line each.
+                let deliberate =
+                    matches!(error, request_response::InboundFailure::ResponseOmission);
+                let decision = self.observe_repeated_peer_failure(
+                    peer,
+                    if deliberate {
+                        "\u{0}inbound-left-unanswered"
+                    } else {
+                        "\u{0}inbound-failure"
+                    },
                 );
+                if let crate::network::manager::PeerFailureLog::Emit { suppressed } = decision {
+                    if deliberate {
+                        tracing::debug!(
+                            %peer,
+                            suppressed_since_last = suppressed,
+                            "a request this node did not take was left unanswered, so its sender hears at once"
+                        );
+                    } else {
+                        tracing::warn!(
+                            %peer,
+                            ?request_id,
+                            %error,
+                            suppressed_since_last = suppressed,
+                            "DIAG: InboundFailure — response send may have failed, stale cleanup will reclaim"
+                        );
+                    }
+                }
             }
             SwarmEvent::Behaviour(SwarmBehaviourEvent::RequestResponse(
                 request_response::Event::ResponseSent {

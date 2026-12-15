@@ -65,10 +65,10 @@ stopped, `n1215/q8i_quality`)**: a needle ("7319-KESTREL-42") at 10 / 50 / 90% o
 Qwen2.5-Coder-7B — all twelve replies find it, the same words under both arithmetics. Scored token by token against
 llama.cpp (`score_against_reference.py`, its rank of each reply token): Llama 3B at 10% values 47/48 rank-1, integers
 47/48 (the same token, gap 0.019); at 50% values 34/34, integers 46/47 (one rank-2, gap 0.005); at 90% both 47/48 (the
-same token, gap 0.194); Qwen 7B at 10% both 56/56; at 50% values 55/56 (gap 0.015), integers and the 90% pair not
-scored — the kit's sustained-heat stop ended the scoring at 16:59:03Z (≥ 93 °C for 307 s; memory gotcha #1306). The
-integer lanes then were eight a block; four sum the same exact products in another grouping, so a score moves by at
-most an f32 rounding of the block's sum.
+same token, gap 0.194); Qwen 7B at 10% both 56/56; at 50% both 55/56 (the same token, gap 0.015); at 90% both 33/34
+(the same token, gap 0.303) — the last three scored 18:35-18:49Z after the kit's sustained-heat stop had ended the
+first scoring at 16:59:03Z (memory gotcha #1306). The integer lanes then were eight a block; four sum the same exact
+products in another grouping, so a score moves by at most an f32 rounding of the block's sum.
 
 **Step 1, measured** (Ryzen 7 5800H, `attn_bench` in Llama-3.2-3B's decode shape `24,8,128,28`, ABBA × 4 inside one
 binary, the live node stopped; minimum of each arm): at 32,768 positions the 8-bit cache's attention took **61.2 ms

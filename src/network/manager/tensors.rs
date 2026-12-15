@@ -1096,7 +1096,7 @@ impl NetworkManager {
         // originator is unreachable OR reachable only via a flaky relay circuit
         // (a NAT'd coordinator we can't round-trip request_response to).
         if !connected || !self.has_direct_connection(&peer_id) {
-            if self.try_relay_send(&target_peer_bytes, &msg) {
+            if self.try_relay_send(&target_peer_bytes, &msg, None) {
                 return;
             }
             if !connected {
@@ -1257,7 +1257,7 @@ impl NetworkManager {
         // remote-generate inference fast path is relay-eligible; anything else
         // (TP AllReduce) returns false and falls through.
         if !connected || !self.has_direct_connection(&peer_id) {
-            if self.try_relay_send(&target_peer_bytes, &msg) {
+            if self.try_relay_send(&target_peer_bytes, &msg, delivery_request_id) {
                 return;
             }
             if !connected {
@@ -1429,7 +1429,7 @@ impl NetworkManager {
     /// 6 seconds away almost no margin, and declared one such peer dead on a
     /// request it was answering correctly. Capped so an implausible latency
     /// reading cannot switch the sweep off.
-    fn ack_deadline_secs(&self, peer_id: &libp2p::PeerId) -> u64 {
+    pub(super) fn ack_deadline_secs(&self, peer_id: &libp2p::PeerId) -> u64 {
         let rtt_ms = crate::network::transport::peer_id_to_node_id(peer_id)
             .and_then(|nid| {
                 self.shared_state

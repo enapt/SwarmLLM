@@ -94,7 +94,7 @@ Gate an `emit_activity` event on a state change, one entry per event not per ite
 
 ## ACK-Timeout Fast-Fail for rr Sends
 
-Streaming rr sends MUST set `SendDirectMessage.delivery_request_id = Some(uuid)` for the `RR_ACK_TIMEOUT_SECS` sweep.
+Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_ACK_TIMEOUT_SECS` sweep, relayed too: ACKed once the TARGET is (`relay::RelayHop`, #610).
 
 → `docs/invariants/network.md` § "ACK-Timeout Fast-Fail for rr Sends"
 

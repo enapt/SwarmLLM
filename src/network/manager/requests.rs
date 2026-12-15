@@ -159,8 +159,33 @@ impl NetworkManager {
                         // NETWORKING_PLAN Phase 1 — handled inline like PEX (in
                         // the NetworkManager, not the dispatch loop): either
                         // forward to the target or open + inject the inner
-                        // message. ACK below confirms delivery to this hop.
-                        self.handle_relayed_envelope(peer, env);
+                        // message. An ACK means the TARGET took it (#610):
+                        // carried on, the hop is answered when the target
+                        // answers; not taken, it is left unanswered, and the
+                        // sender's request fails now instead of its caller
+                        // waiting out a first-token budget.
+                        let channel = match self.handle_relayed_envelope(peer, env) {
+                            super::relay::RelayHop::Taken => channel,
+                            super::relay::RelayHop::SentOn(onward) => {
+                                let held = super::PendingRrSend::hops_held_for(
+                                    self.pending_rr_observability.values(),
+                                    &peer,
+                                );
+                                match self.pending_rr_observability.get_mut(&onward) {
+                                    Some(pending) if held < super::MOST_HOPS_HELD_PER_PEER => {
+                                        pending.answer_upstream = Some((peer, channel));
+                                        return;
+                                    }
+                                    // Past the cap: acknowledged on receipt,
+                                    // as a relay always did.
+                                    _ => channel,
+                                }
+                            }
+                            super::relay::RelayHop::NotTaken => {
+                                drop(channel);
+                                return;
+                            }
+                        };
                         let _ = self
                             .swarm
                             .behaviour_mut()
@@ -182,6 +207,8 @@ impl NetworkManager {
                         // Forward all other messages to dispatcher with authenticated sender
                         tracing::debug!(%peer, "Handling protocol message request");
                         let is_stream_token = matches!(&*msg, SwarmMessage::StreamingToken(_));
+                        // A hand-off someone is waiting on (#610): see below.
+                        let someone_waits = matches!(&*msg, SwarmMessage::RemoteGenerateRequest(_));
                         if let Err(e) = self.dispatch_authenticated(Some(&peer), *msg) {
                             if let Some(burst) = self
                                 .shared_state
@@ -218,6 +245,15 @@ impl NetworkManager {
                                 {
                                     tracing::debug!(%peer, "Failed to send Dropped (channel closed)");
                                 }
+                                return;
+                            }
+                            // A hand-off is left unanswered: its sender's send
+                            // fails at once, and the caller waiting on it
+                            // re-plans now instead of sitting out a first-token
+                            // budget for work nothing here took (#610). Every
+                            // sender already reads a closed stream as a failure.
+                            if someone_waits {
+                                drop(channel);
                                 return;
                             }
                         } else {
