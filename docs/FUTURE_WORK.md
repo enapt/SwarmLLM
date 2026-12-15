@@ -10270,7 +10270,7 @@ Prior art: Kubernetes `client-go/tools/record/events_cache.go` (`EventAggregator
 1615206); rsyslog `$RepeatedMsgReduction` and journald `RateLimitBurst` (the traps: silent loss, lost timestamps);
 Syncthing's device panel and events API; Kubo WebUI `PeersTable.js`; Android notification groups (a summary built
 from its children, expanded on tap). Take a key without the message, a count and a time range; never a silent drop.
-Next step: build 1 and 2 in `notifications.js` (no daemon change), then 3.
+1 and 2 are built (`79bc1f15d`, 2026-12-11); next: 3.
 
 #### #517 — A new computer's first two parts come from ONE peer at 1.25 MB/s, so it cannot use the swarm for minutes
 `P2` · first-hour · **PARTIAL** — 2026-11-29 · history: none (the night's model-independent ranking, checked in code)
