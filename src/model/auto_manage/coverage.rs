@@ -259,9 +259,9 @@ impl AutoShardManager {
     }
 
     /// How many of `manifest`'s layers carrying counts `node` able to run
-    /// (#550): its ceiling, held to the most room it has STATED lately
-    /// (`StatedRoom::room_lately_mb`) beside the layers of this model it has
-    /// loaded now. A computer stating no budget — one whose models go to a
+    /// (#550): its ceiling, held to the larger of the room it has had lately
+    /// (`NodeCapability::ram_room_stood_mb`, `StatedRoom::room_stood_mb`) and
+    /// the layers of this model it has loaded now. A computer stating no budget — one whose models go to a
     /// card, or an older build — has no record and is counted at its ceiling,
     /// as every computer was before. `None`: cannot tell.
     ///
@@ -285,25 +285,13 @@ impl AutoShardManager {
         if counting == Counting::Ceiling || !carry_by_room() {
             return Some(ceiling);
         }
-        let Some(lately_mb) = self
-            .shared_state
-            .models
-            .stated_room
-            .room_lately_mb(node, std::time::Instant::now())
-        else {
-            return Some(ceiling);
-        };
-        let fit = |room_mb: u64, fixed_mb: u64| {
-            crate::inference::process_pool::layers_that_fit(room_mb, fixed_mb, curve.1)
-                .unwrap_or(ceiling)
-        };
-        // Two readings, the larger counts, never added (review 2026-12-15):
-        // NOW — the layers of this model it has loaded, beside the room it
-        // states past its own worker (`given_way_for` leaves that worker out;
-        // the stored figure keeps every idle worker's, so adding the loaded
-        // layers to it counted that worker twice) — and LATELY, the room it
-        // stated alone, which is what freeing its own idle worker would give.
-        let (loaded, room_now_mb) = self
+        // The room it has had lately by its OWN reckoning, published
+        // (`NodeCapability::ram_room_stood_mb`): a carrier is elected by every
+        // computer from these counts, so each must read the same figure — one
+        // built here from what this node happened to hear differed between a
+        // computer up for hours and one just started (review, 2026-12-15). What
+        // this node heard answers only for a build that publishes none.
+        let (loaded, published) = self
             .advertised(node, |c| {
                 let loaded = c
                     .resident_layers
@@ -311,16 +299,26 @@ impl AutoShardManager {
                     .filter(|r| r.model_id == manifest.id.0)
                     .map(|r| r.layers)
                     .fold(0u32, u32::saturating_add);
-                let room = c.ram_model_budget_mb.map(|budget| {
-                    budget.saturating_add(c.given_way_for(&manifest.id.0).machine_mb)
-                });
-                (loaded, room)
+                (loaded, c.ram_room_stood_mb)
             })
             .unwrap_or((0, None));
-        // A model already loaded has paid its fixed cost.
-        let fixed = if loaded > 0 { 0 } else { curve.0 };
-        let now = loaded.saturating_add(room_now_mb.map_or(0, |mb| fit(mb, fixed)));
-        Some(ceiling.min(now.max(fit(lately_mb, curve.0))))
+        let Some(stood_mb) = published.or_else(|| {
+            self.shared_state
+                .models
+                .stated_room
+                .room_stood_mb(node, std::time::Instant::now())
+        }) else {
+            return Some(ceiling);
+        };
+        let fits = crate::inference::process_pool::layers_that_fit(stood_mb, curve.0, curve.1)
+            .unwrap_or(ceiling);
+        // The larger, never the sum: the room counts every idle worker's
+        // memory, this model's own among them, so adding the layers it has
+        // loaded counted an idle worker twice (review, 2026-12-15). A busy
+        // holder with room past its worker is counted short of what it could
+        // run — a carrier fetching more than was needed, never a model left
+        // uncarried.
+        Some(ceiling.min(loaded.max(fits)))
     }
 
     /// Each live holder of `manifest` (this node included when it holds a
@@ -1720,6 +1718,40 @@ mod tests {
             Some(state.identity.node_id())
         );
         assert_eq!(offered(&manager, &state), vec![3]);
+    }
+
+    /// A holder is counted by the room it PUBLISHES it has had, over what this
+    /// node heard it state: every computer elects the carrier from the same
+    /// counts only if each reads the same figure (review of #550, 2026-12-15).
+    /// Here this node heard the back holder state no room, but the holder's own
+    /// record says room for its whole part stood — and the other way round.
+    #[test]
+    fn a_holder_is_counted_by_the_room_it_publishes_over_what_was_heard() {
+        let (state, manager, mid, back) = the_roomless_holders_shape();
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        let now = std::time::Instant::now();
+        state.models.stated_room.note(&back, Some(0), now);
+        assert_eq!(
+            manager.carried_layers(&manifest, None),
+            Some(24),
+            "control: heard at no room, nothing published"
+        );
+        let publish = |mb: u64| {
+            let mut entry = state.peer_registry.get_mut(&back).unwrap();
+            entry.capability.as_mut().unwrap().ram_room_stood_mb = Some(mb);
+        };
+        publish(ceiling_for(16));
+        assert_eq!(manager.carried_layers(&manifest, None), Some(32));
+        assert!(!manager.needs_carrier(&manifest));
+        // Heard with room this time: a fresh record at the whole part.
+        state.models.stated_room.note(&back, None, now);
+        state
+            .models
+            .stated_room
+            .note(&back, Some(ceiling_for(16)), now);
+        publish(0);
+        assert_eq!(manager.carried_layers(&manifest, None), Some(24));
+        assert!(manager.needs_carrier(&manifest));
     }
 
     /// A holder running the model counts the layers it has loaded, whatever

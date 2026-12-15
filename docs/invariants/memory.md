@@ -5560,13 +5560,26 @@ only when the connected swarm's ceilings could carry it at all:
   35B, carrying saw both models carried, elected nobody, and both answered 503 on every ask
   (#427's tier run). So a holder stating a budget (`ram_model_budget_mb` + what its idle workers
   give back — a card node states none and keeps its ceiling) counts at its ceiling held to the
-  larger of two readings, never their sum: NOW, the layers of the model it has loaded plus what
-  its room past that model's own worker fits (`given_way_for`), and LATELY, what the most room it
-  stated fits — its current figure, or the least it stated through a 30-min run that ended within
-  6 h (adding the loaded layers to the stored figure counted the model's own idle worker twice —
-  the review of 2026-12-15, test `a_holders_own_idle_worker_is_counted_once`) — one free minute in a busy day does not
-  re-count it, a live budget moving by a few MB a round still stands, and silence (gossip goes on
-  change) is never "no room". Asked by `carried_layers`, `swarm_could_carry` and the carrier's
+  larger of the layers of the model it has loaded and what the room it has HAD lately fits —
+  never their sum: the room counts every idle worker, the model's own among them, so adding the
+  loaded layers counted an idle worker twice (test `a_holders_own_idle_worker_is_counted_once`).
+  **The room it has had is the holder's own figure, published** (`NodeCapability::ram_room_stood_mb`,
+  set each health round from its own `StatedRoom` record): through each 30-min run the LEAST it
+  stated; the most of those over 6 h; with no finished run yet, the least of the run under way.
+  One free minute in a busy day does not re-count it, a live budget moving by a few MB a round
+  still stands, and a figure swinging within each half hour counts at its low (test
+  `room_that_swings_within_each_half_hour_counts_at_its_low`; counting the run under way beside
+  finished ones read it high for a moment at every run's start). **Why the holder's own figure**
+  (the deep review of 2026-12-15, the day the rule landed): a carrier is elected by every computer
+  from the same counts (rendezvous), and a history each observer built from what IT heard
+  differed between a computer up for hours and one just started — different carriers, or none —
+  and credited time unheard (a link that dropped) as time the room stood. Published, every
+  computer reads one figure, the source samples every round, and no gap is unheard. What this
+  node heard a peer state (`note_stated_room` at each capability install) answers only for a
+  build that publishes none. Moves within the memory deadband are not news. A busy holder with
+  room past its worker is counted short — a carrier fetching more than needed, never a model left
+  uncarried. Test `a_holder_is_counted_by_the_room_it_publishes_over_what_was_heard`.
+  Asked by `carried_layers`, `swarm_could_carry` and the carrier's
   plan, so `copy_carries_model` reads it too. **The seed clause**: a copy the ceiling rule would
   have kept, of a part no other in-scope computer HOLDS, is kept (`seeds_a_part`) — a fetch in
   flight is no holder, the fetcher reads from it — asked whether carrying is wanted at CEILINGS
@@ -5576,8 +5589,8 @@ only when the connected swarm's ceilings could carry it at all:
   `a_holder_that_states_no_room_carries_nothing_and_its_layers_are_carried`,
   `a_holder_running_the_model_counts_the_layers_it_has_loaded`,
   `a_roomless_holder_keeps_the_part_only_it_holds_until_another_does` — each red with its clause
-  planted off. A/B `SWARMLLM_CARRY_BY_ROOM=0`. Known limits: a restart starts the record empty
-  (the current figure only), so for up to a run two computers may count one holder differently.
+  planted off. A/B `SWARMLLM_CARRY_BY_ROOM=0`. Known limits: a restart starts the holder's record empty (the
+  least of the run under way); a peer may state any figure, bounded by the ceiling it states.
 - **One carrier at a time, fetching only the shortfall.** `parts_to_carry` is the ONE plan: the
   parts a machine lacks, in model order, each counted only for what it ADDS to the holders' max flow
   (`layers_carried` with the machine holding it; a part whose layers another holder already carries

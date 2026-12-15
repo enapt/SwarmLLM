@@ -530,6 +530,11 @@ fn capability_news(
     if let (Some(n), Some(s)) = (now.ram_model_budget_mb.as_mut(), sent.ram_model_budget_mb) {
         hold(n, s, CAPABILITY_MEMORY_DEADBAND_MB);
     }
+    // The room it has had lately moves as its least does, by MB: the budget's
+    // deadband (#550).
+    if let (Some(n), Some(s)) = (now.ram_room_stood_mb.as_mut(), sent.ram_room_stood_mb) {
+        hold(n, s, CAPABILITY_MEMORY_DEADBAND_MB);
+    }
     // The storage figures move with every part fetched or given back (#400),
     // and its limit with other programs' files where the disk sets it: the
     // free disk's deadband, each. What set the limit is news at once.
@@ -1653,7 +1658,7 @@ impl HealthMonitor {
         let machine_room_beside_card_mb =
             crate::model::auto_manage::vram::node_machine_room_beside_card_mb(&self.shared_state);
 
-        let cap = crate::types::NodeCapability {
+        let mut cap = crate::types::NodeCapability {
             // When this capability was built, so a replay of an older one is not
             // installed over it (#402). Not news by itself (`capability_news`).
             issued_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
@@ -1676,6 +1681,9 @@ impl HealthMonitor {
             ram_model_budget_mb: crate::model::auto_manage::vram::node_ram_model_budget_mb(
                 &self.shared_state,
             ),
+            // Filled in below from this node's own record of the room it stated
+            // (`note_stated_room`), once this round's figure is noted.
+            ram_room_stood_mb: None,
             disk_available_mb,
             bandwidth_mbps: 0.0,
             // Sent empty (#91 (2j)): the parts go in the parts list below,
@@ -1821,6 +1829,13 @@ impl HealthMonitor {
         // node from it, and a newly connected peer is caught up with it
         // directly (`identify.rs`), so it must be today's figures.
         self.shared_state.note_stated_room(&cap.node_id, &cap);
+        // What this node has had lately, by its own record of every round —
+        // published so every computer counts it by the same figure (#550).
+        cap.ram_room_stood_mb = self
+            .shared_state
+            .models
+            .stated_room
+            .room_stood_mb(&cap.node_id, std::time::Instant::now());
         self.shared_state
             .local_capability
             .store(Some(std::sync::Arc::new(cap.clone())));
@@ -3616,6 +3631,7 @@ pub(crate) mod tests {
             ram_total_mb: 16_000,
             ram_available_mb: 12_000,
             ram_model_budget_mb: Some(6_000),
+            ram_room_stood_mb: Some(6_000),
             disk_available_mb: 900_000,
             bandwidth_mbps: 0.0,
             hosted_shards: Default::default(),
@@ -3670,6 +3686,7 @@ pub(crate) mod tests {
         now.issued_at_ms += 90_000; // a new stamp every round (#402)
         now.ram_available_mb -= 200;
         now.ram_model_budget_mb = Some(6_000 + 150);
+        now.ram_room_stood_mb = Some(6_000 - 150);
         now.disk_available_mb -= 700;
         now.gpu.as_mut().unwrap().vram_available_mb -= 40;
         now.observed_latencies[0].ms_per_layer = 1.7;
@@ -3872,6 +3889,10 @@ pub(crate) mod tests {
             (
                 "the RAM budget shrank",
                 Box::new(|c| c.ram_model_budget_mb = Some(5_600)),
+            ),
+            (
+                "the room it has had lately shrank",
+                Box::new(|c| c.ram_room_stood_mb = Some(5_600)),
             ),
             (
                 "the disk filled",

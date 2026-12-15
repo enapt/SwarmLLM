@@ -2169,6 +2169,23 @@ Weighed 2026-12-15, not changed: the planner reads the peer's stated 0 as "told 
 gotcha #330 — builds before v0.3.103 sent a zero for unknown; all are cut off now), plans it at its ceiling and is
 refused in 0.4 s before the same 503. Honouring a stated 0 at the face-value rungs would not stop it: the
 `PeersAtCeiling` rung exists for unreliable figures and would still ask. The carrier removes the need for the ask.
+**Room rule REWORKED after a deep review, 2026-12-15 ~23:40Z** (a second, independent review of `d21951fad`..`818e25d9e`
+before any release carries it). Three findings held up against the code. (1) Each observer built a holder's history
+from what IT heard, and a carrier is elected by every computer from the same counts: a computer up for hours and one
+just started counted a swinging holder differently and could elect two carriers, or none. (2) A gap with no note — a
+link that dropped — was credited as time the room stood. (3) The current figure always counted, so a holder whose
+budget swings within each half hour (the Proxmox processor: 143-4,096 MB) flipped `needs_carrier` with every
+capability it published. **Now**: each computer reckons its OWN room by half-hour runs every health round and
+publishes it (`NodeCapability::ram_room_stood_mb`, `#[serde(default)]`, the budget's deadband); carrying counts a
+holder at the larger of its loaded layers and what that figure fits, never their sum; a figure only this node heard
+answers for a build that publishes none. The room that stood is the most of the finished runs' leasts within 6 h (with
+none yet, the run under way's least) — never the run under way beside a finished one, which starts at whatever was
+stated at its start and read a swinging figure high once a half hour (found tracing the new test by hand). Tests
+`a_holder_is_counted_by_the_room_it_publishes_over_what_was_heard`, `room_that_swings_within_each_half_hour_counts_at_its_low`,
+`room_counts_once_it_has_stood` — each red-checked. Left as the review found it (low): two roomless holders of one part
+are both unguarded by carrying, as two ceiling-counted holders already were; prune's other rules keep a last copy.
+No security review: the figure is self-reported like `ram_model_budget_mb`, and the ceiling it states bounds it.
+
 **Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
 peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING
 loaded — its memory is its owner's, so it counts 0 layers, as intended; the Proxmox processor `96842635` 143-4,096 MB

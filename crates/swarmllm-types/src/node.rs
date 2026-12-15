@@ -865,6 +865,23 @@ pub struct NodeCapability {
     /// behaves exactly as it did before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_model_budget_mb: Option<u64>,
+    /// The room for models this computer has HAD lately, MB, by its own
+    /// reckoning (#550): through each half hour, the least `ram_model_budget_mb`
+    /// plus what its idle workers would give back; the largest of those over
+    /// the last six hours, this half hour's least so far included. A figure
+    /// that swings within each half hour counts at its low.
+    ///
+    /// Carrying counts a holder by it (`coverage::carry_layers`), and a carrier
+    /// is elected by every computer from the same counts, so the count must be
+    /// one every computer reads the same: built by each from what it happened
+    /// to hear, one up for hours and one just started elected different
+    /// carriers, or none (review of #550, 2026-12-15). Moves within the
+    /// memory deadband are not news (`health::monitor::capability_news`).
+    ///
+    /// `None` from a node predating the field, and wherever
+    /// `ram_model_budget_mb` is `None` (a node whose models go to a card).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_room_stood_mb: Option<u64>,
     pub disk_available_mb: u64,
     pub bandwidth_mbps: f32,
     /// Always sent empty, never read ([`PartsNotListed`]): a peer's parts
@@ -2164,6 +2181,7 @@ mod version_compat_tests {
             issued_at_ms: 0,
             inference_held_because: None,
             ram_model_budget_mb: None,
+            ram_room_stood_mb: None,
             ..cap
         };
         for speed in [f32::INFINITY, f32::NAN, 0.0, -1.0] {

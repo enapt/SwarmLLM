@@ -260,10 +260,10 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 - Holes first: `scoring::fills_a_hole`, not a multiplier. Room is made by `manager::RoomFor` tier, never past a rule keeping a copy for what it does.
 - Short of `PARTS_TO_USE_THE_SWARM` parts, a computer fetches them; prune never takes it under (`SharedState::parts_short_of_using_the_swarm`, #518).
 - `SharedState::metered_hold` is asked before every automatic download (guard `every_automatic_download_asks_whether_the_connection_is_metered`).
-- Carrying (#231) counts a holder at its room STATED lately plus what it has loaded (**`AutoShardManager::carry_layers`**); a carrier takes only parts adding to the max flow; a roomless SOLE holder keeps its part (`seeds_a_part`). A/B `SWARMLLM_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`.
+- Carrying (#231) counts a holder by the larger of its loaded layers and PUBLISHED room (`ram_room_stood_mb`) (**`AutoShardManager::carry_layers`**); a carrier takes only parts raising the max flow; a roomless SOLE holder keeps it (`seeds_a_part`). A/B `…_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560); layers loaded outside its segment go back after the conversation gap (`near_chain::loaded_outside_near_segment`), held off longer per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `SWARMLLM_NEAR_VS_FAR=0`, `SWARMLLM_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
 - Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`**, not `asked_for` alone; an unasked one only into FREE room (`coverage::RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**; a processor run (#532) follows the cards (`trimmed_to_what_it_lifts`). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `SWARMLLM_PROCESSOR_RUNS=0`.
-- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) hands on no other model's part but those the owner needs to use the swarm. → `docs/invariants/memory.md` § Card ranges (#506)
+- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) fetches no other model's part but those needed to use the swarm. → `docs/invariants/memory.md` § Card ranges (#506)
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 

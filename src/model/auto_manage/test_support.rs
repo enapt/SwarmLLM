@@ -164,6 +164,7 @@ pub(super) fn capability(ceiling_mb: Option<u64>, disk_mb: u64) -> NodeCapabilit
         ram_total_mb: 0,
         ram_available_mb: 0,
         ram_model_budget_mb: None,
+        ram_room_stood_mb: None,
         disk_available_mb: disk_mb,
         bandwidth_mbps: 0.0,
         hosted_shards: Default::default(),

@@ -5263,7 +5263,7 @@ mod heard_before_known_tests {
             state
                 .models
                 .stated_room
-                .room_lately_mb(&origin, std::time::Instant::now()),
+                .room_stood_mb(&origin, std::time::Instant::now()),
             Some(1234)
         );
     }
