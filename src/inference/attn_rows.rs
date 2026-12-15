@@ -136,11 +136,13 @@ pub(crate) fn chunk_partials<'m>(
 }
 
 /// The keys `0..s_len` of a group as [`chunk_partials_at`] reads them: `k` and
-/// `v` hold rows `first..` of them, at least to the chunk's last key.
+/// `v` hold rows `first..` of them, at least to the chunk's last key. The two
+/// planes are one storage, except where the 8-bit cache's keys are scored in
+/// integers beside its values widened into scratch ([`chunk_partials_q8`]).
 #[derive(Clone, Copy)]
-pub(crate) struct KeysFrom<'a, T> {
-    pub(crate) k: &'a [T],
-    pub(crate) v: &'a [T],
+pub(crate) struct KeysFrom<'a, K, V = K> {
+    pub(crate) k: &'a [K],
+    pub(crate) v: &'a [V],
     pub(crate) first: usize,
     pub(crate) s_len: usize,
     /// The planes are the cache itself, in memory — not a thread's widened
@@ -182,6 +184,11 @@ pub(crate) trait CacheElem: Copy {
     /// `row` must point at a whole row; `x` is a multiple of four, `x + 4 <= d`.
     #[cfg(target_arch = "aarch64")]
     unsafe fn load4(row: *const Self, x: usize, d: usize) -> std::arch::aarch64::float32x4_t;
+    /// The rows as the 8-bit cache's bytes, which only it has: what the
+    /// integer scores read ([`QueryQ8`]).
+    fn as_8bit_rows(_rows: &[Self]) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl CacheElem for f32 {
@@ -354,6 +361,9 @@ impl CacheElem for u8 {
     #[inline(always)]
     fn row_len(d: usize) -> usize {
         q8_row_len(d)
+    }
+    fn as_8bit_rows(rows: &[u8]) -> Option<&[u8]> {
+        Some(rows)
     }
     #[inline(always)]
     unsafe fn value(row: *const u8, x: usize, d: usize) -> f32 {
@@ -573,13 +583,83 @@ pub(crate) fn chunk_partials_of<'m>(
         (Plane::F16(k), Plane::F16(v)) => chunk_partials_half(
             q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
         ),
-        (Plane::Q8(k), Plane::Q8(v)) => {
-            if q8_widened_first(seen.len()) {
-                return chunk_partials_q8_widened(
-                    q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
-                );
-            }
-            let s_len = k.len() / q8_row_len(d);
+        (Plane::Q8(k), Plane::Q8(v)) => chunk_partials_q8(
+            q,
+            seen,
+            k,
+            v,
+            d,
+            key_origin,
+            ac,
+            mask,
+            scale,
+            softcap,
+            scores,
+            part,
+            q8_scores_in_integers(),
+        ),
+        _ => unreachable!("a layer's keys and values are kept in one storage"),
+    }
+}
+
+/// [`chunk_partials_of`] over the 8-bit cache: its keys scored over the values
+/// they hold, or in `integers` ([`QueryQ8`]); its values summed in registers,
+/// or widened into scratch first for a call of many rows
+/// ([`q8_widened_first`]) — the value sum is the same bits either way, so a
+/// row's attention does not depend on the forward it is in (#179) in either
+/// arithmetic.
+#[allow(clippy::too_many_arguments)]
+fn chunk_partials_q8<'m>(
+    q: &[f32],
+    seen: &[Range<usize>],
+    k: &[u8],
+    v: &[u8],
+    d: usize,
+    key_origin: usize,
+    ac: usize,
+    mask: &dyn Fn(usize) -> Option<&'m [f32]>,
+    scale: f32,
+    softcap: Option<f32>,
+    scores: &mut [f32],
+    part: &mut [f32],
+    integers: bool,
+) {
+    let widened = q8_widened_first(seen.len());
+    if !integers {
+        if widened {
+            return chunk_partials_q8_widened(
+                q, seen, k, v, d, key_origin, ac, mask, scale, softcap, scores, part,
+            );
+        }
+        let s_len = k.len() / q8_row_len(d);
+        let keys = KeysFrom {
+            k,
+            v,
+            first: 0,
+            s_len,
+            in_memory: true,
+        };
+        return chunk_partials_at(
+            q, seen, keys, d, key_origin, ac, mask, scale, softcap, scores, part,
+        );
+    }
+    let (nr, nb) = (seen.len(), d / Q8_BLOCK);
+    let rs = q8_row_len(d);
+    let s_len = k.len() / rs;
+    QUERY_Q8.with(|cell| {
+        let (qi, qs) = &mut *cell.borrow_mut();
+        if qi.len() < nr * d {
+            qi.resize(nr * d, 0);
+        }
+        if qs.len() < nr * nb {
+            qs.resize(nr * nb, 0.0);
+        }
+        quantize_query_rows(&q[..nr * d], d, &mut qi[..nr * d], &mut qs[..nr * nb]);
+        let query = QueryQ8 {
+            qi: &qi[..nr * d],
+            qs: &qs[..nr * nb],
+        };
+        if !widened {
             let keys = KeysFrom {
                 k,
                 v,
@@ -587,12 +667,153 @@ pub(crate) fn chunk_partials_of<'m>(
                 s_len,
                 in_memory: true,
             };
-            chunk_partials_at(
-                q, seen, keys, d, key_origin, ac, mask, scale, softcap, scores, part,
-            )
+            return chunk_partials_scored(
+                q,
+                Some(&query),
+                seen,
+                keys,
+                d,
+                key_origin,
+                ac,
+                mask,
+                scale,
+                softcap,
+                scores,
+                part,
+            );
         }
-        _ => unreachable!("a layer's keys and values are kept in one storage"),
+        // A prompt task's many rows: the values widened once, as
+        // `chunk_partials_q8_widened` does; the keys stay bytes, which the
+        // integer scores read directly.
+        let c = chunk_keys(key_origin, s_len, ac);
+        let n = c.len() * d;
+        WIDE.with(|wide| {
+            let (_, v32) = &mut *wide.borrow_mut();
+            if v32.len() < n {
+                v32.resize(n, 0.0);
+            }
+            for (row, o) in v[c.start * rs..c.end * rs]
+                .chunks_exact(rs)
+                .zip(v32[..n].chunks_exact_mut(d))
+            {
+                q8_row_values(row, o);
+            }
+            let keys = KeysFrom {
+                k: &k[c.start * rs..c.end * rs],
+                v: &v32[..n],
+                first: c.start,
+                s_len,
+                in_memory: false,
+            };
+            chunk_partials_scored(
+                q,
+                Some(&query),
+                seen,
+                keys,
+                d,
+                key_origin,
+                ac,
+                mask,
+                scale,
+                softcap,
+                scores,
+                part,
+            );
+        });
+    });
+}
+
+/// Whether the 8-bit cache's scores are taken in integers ([`QueryQ8`],
+/// #606 step 1b) rather than over the values its rows hold. On by default on
+/// 64-bit ARM, where attention is bound by arithmetic, not memory: there the
+/// 8-bit rows read as values (two sign-extensions, a conversion and a scale
+/// per four) took 1.22-1.25× the half cache's time on CI's Apple M1 at 8,192
+/// positions (2026-12-14). Off by default on x86, whose values arithmetic is
+/// bound by memory (0.47-0.54× the half cache) and was scored against
+/// llama.cpp as it is. `SWARMLLM_Q8_SCORES=integers` / `=values` force one —
+/// the A/B. Process-wide, so a decode step and a prompt chunk read a row the
+/// same way (#179). A test reads the values arithmetic unless it asks for
+/// integers itself ([`chunk_partials_q8`]).
+fn q8_scores_in_integers() -> bool {
+    #[cfg(test)]
+    {
+        false
     }
+    #[cfg(not(test))]
+    {
+        static INTEGERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *INTEGERS.get_or_init(|| match std::env::var("SWARMLLM_Q8_SCORES").as_deref() {
+            Ok("integers") => true,
+            Ok("values") => false,
+            _ => cfg!(target_arch = "aarch64"),
+        })
+    }
+}
+
+/// A call's query rows quantised for the 8-bit cache's integer scores (#606
+/// step 1b): row `r`'s values per [`Q8_BLOCK`] as int8 (`qi[r * d..]`) and
+/// its blocks' f32 scales (`qs[r * d / Q8_BLOCK..]`), written by
+/// [`quantize_query_rows`].
+///
+/// A score is then, per block `b`, eight integer lanes — lane `l` the exact
+/// sum of the four products at `32b + 4l..32b + 4l + 4` — each made f32
+/// (exact: at most 4 · 127² in magnitude) and multiply-added by the block's
+/// `s_q · s_k`, the lanes added as [`portable::dot`]'s tree. Integer partial
+/// sums do not depend on their order, so NEON's `sdot` (four products a lane),
+/// its two-step stand-in without the dot-product extension, and AVX2's
+/// `maddubs` + `madd` (pairs, then pairs of pairs) all give these lanes, and
+/// every kernel is exactly [`portable::dot_q8i`].
+///
+/// Prior art: llama.cpp quantises the query to the cache's type for a q8_0 K
+/// (`ggml-cpu/ops.cpp`, `q_to_vec_dot`) and takes the dot with
+/// `ggml_vec_dot_q8_0_q8_0` (`vdotq_s32` on ARM; `mul_sum_i8_pairs_float` —
+/// `sign`, `maddubs`, `madd` — on AVX2); ik_llama.cpp's processor flash
+/// attention does the same over its Q8_KV cache (PR #172: q8_0 at 32K within
+/// 8% of bf16). We keep the query's scales in f32 (llama.cpp rounds them to
+/// f16) and the 8-lane layout every kernel can produce exactly. Not taken:
+/// ggml's value side, which dequantises each V row to scratch for a second
+/// pass; the values here stay exact and are read where they are used.
+pub(crate) struct QueryQ8<'a> {
+    pub(crate) qi: &'a [i8],
+    pub(crate) qs: &'a [f32],
+}
+
+/// `q`, rows of `d` values (`d` whole [`Q8_BLOCK`]s), as [`QueryQ8`]'s
+/// int8 values and scales: per block the scale `amax / 127` in f32 and each
+/// value `clamp(round_ties_even(x · (127 / amax)), ±127)`. A zero block is
+/// zeros with scale 0; a block holding a NaN gets scale NaN, so its scores are
+/// NaN, as the values arithmetic's would be. Never -128, so AVX2's `maddubs`
+/// cannot saturate (2 · 127² < 2¹⁵).
+pub(crate) fn quantize_query_rows(q: &[f32], d: usize, qi: &mut [i8], qs: &mut [f32]) {
+    assert!(d.is_multiple_of(Q8_BLOCK) && q.len().is_multiple_of(d));
+    assert!(qi.len() == q.len() && qs.len() == q.len() / Q8_BLOCK);
+    let (blocks, _) = q.as_chunks::<Q8_BLOCK>();
+    let (outs, _) = qi.as_chunks_mut::<Q8_BLOCK>();
+    for ((block, out), s) in blocks.iter().zip(outs.iter_mut()).zip(qs.iter_mut()) {
+        let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if block.iter().any(|v| v.is_nan()) {
+            out.fill(0);
+            *s = f32::NAN;
+            continue;
+        }
+        if amax == 0.0 {
+            out.fill(0);
+            *s = 0.0;
+            continue;
+        }
+        let id = 127.0 / amax;
+        for (o, &x) in out.iter_mut().zip(block) {
+            *o = (x * id).round_ties_even().clamp(-127.0, 127.0) as i8;
+        }
+        *s = amax / 127.0;
+    }
+}
+
+thread_local! {
+    /// [`chunk_partials_q8`]'s quantised query rows, kept for the thread's
+    /// next chunk.
+    static QUERY_Q8: std::cell::RefCell<(Vec<i8>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// Rows from which a chunk of the half or 8-bit cache is widened into scratch
@@ -683,10 +904,33 @@ thread_local! {
 /// [`chunk_partials`] over keys held from `keys.first` on: f32, half or 8-bit
 /// rows ([`CacheElem::row_len`] elements apart).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
+pub(crate) fn chunk_partials_at<'m, K: CacheElem, V: CacheElem>(
     q: &[f32],
     seen: &[Range<usize>],
-    keys_from: KeysFrom<'_, T>,
+    keys_from: KeysFrom<'_, K, V>,
+    d: usize,
+    key_origin: usize,
+    ac: usize,
+    mask: &dyn Fn(usize) -> Option<&'m [f32]>,
+    scale: f32,
+    softcap: Option<f32>,
+    scores: &mut [f32],
+    part: &mut [f32],
+) {
+    chunk_partials_scored(
+        q, None, seen, keys_from, d, key_origin, ac, mask, scale, softcap, scores, part,
+    );
+}
+
+/// [`chunk_partials_at`], its keys scored in integers against `query` — the
+/// rows of `q` quantised ([`QueryQ8`]) — where it is given, which needs the
+/// keys to be the 8-bit cache's rows.
+#[allow(clippy::too_many_arguments)]
+fn chunk_partials_scored<'m, K: CacheElem, V: CacheElem>(
+    q: &[f32],
+    query: Option<&QueryQ8<'_>>,
+    seen: &[Range<usize>],
+    keys_from: KeysFrom<'_, K, V>,
     d: usize,
     key_origin: usize,
     ac: usize,
@@ -705,14 +949,22 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
     } = keys_from;
     let nr = seen.len();
     let w = partial_len(d);
-    // Elements from one key's row to the next: `d`, or an 8-bit row's.
-    let rs = T::row_len(d);
+    // Elements from one key's (value's) row to the next: `d`, or an 8-bit
+    // row's.
+    let (rs, rv) = (K::row_len(d), V::row_len(d));
     // This chunk's keys, as indices into the group: `c0..c1`; `k` and `v`
     // hold them from `first`.
     let Range { start: c0, end: c1 } = chunk_keys(key_origin, s_len, ac);
     assert!(first <= c0 && q.len() >= nr * d);
-    assert!(k.len() >= (c1 - first) * rs && v.len() >= (c1 - first) * rs);
+    assert!(k.len() >= (c1 - first) * rs && v.len() >= (c1 - first) * rv);
     assert!(scores.len() >= nr * CHUNK && part.len() >= nr * w);
+    // The integer scores read the keys' bytes and the rows' quantised copy.
+    let integer = query.map(|qq| {
+        let nb = d / Q8_BLOCK;
+        assert!(qq.qi.len() >= nr * d && qq.qs.len() >= nr * nb);
+        let bytes = K::as_8bit_rows(k).expect("integer scores read the 8-bit cache's keys");
+        (qq, bytes, nb)
+    });
     // The keys of this chunk row `r` reads, as indices into `k`; empty for a
     // row that sees none of them or (below) whose every one is masked.
     let mut keys: Vec<Range<usize>> = seen
@@ -752,7 +1004,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
             let kn = (tile.end - kt).min(KEY_TILE);
             if fetch_ahead && kt + kn > fetched_to {
                 let from = kt.max(fetched_to);
-                prefetch_l2(&v[(from - first) * rs..(kt + kn - first) * rs]);
+                prefetch_l2(&v[(from - first) * rv..(kt + kn - first) * rv]);
                 fetched_to = kt + kn;
             }
             let mut rr = r;
@@ -761,14 +1013,26 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
                 let want = keys_read(&keys[rr..rr + rb], c0);
                 let (from, to) = (want.start.max(kt), want.end.min(kt + kn));
                 if from < to {
-                    qk_rows::<T>(
-                        &q[rr * d..(rr + rb) * d],
-                        rb,
-                        &k[(from - first) * rs..(to - first) * rs],
-                        to - from,
-                        d,
-                        &mut scores[rr * CHUNK + from - c0..],
-                    );
+                    let out = &mut scores[rr * CHUNK + from - c0..];
+                    match integer {
+                        Some((qq, bytes, nb)) => qk_rows_q8i(
+                            &qq.qi[rr * d..(rr + rb) * d],
+                            &qq.qs[rr * nb..(rr + rb) * nb],
+                            rb,
+                            &bytes[(from - first) * rs..(to - first) * rs],
+                            to - from,
+                            d,
+                            out,
+                        ),
+                        None => qk_rows::<K>(
+                            &q[rr * d..(rr + rb) * d],
+                            rb,
+                            &k[(from - first) * rs..(to - first) * rs],
+                            to - from,
+                            d,
+                            out,
+                        ),
+                    }
                 }
                 rr += rb;
             }
@@ -822,7 +1086,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
         // The old decode loop, kept for the A/B: each value row read once, in
         // order, and added into every row that sees it in memory.
         for j in span {
-            let vj = &v[(j - first) * rs..(j - first + 1) * rs];
+            let vj = &v[(j - first) * rv..(j - first + 1) * rv];
             for (i, rk) in keys.iter().enumerate() {
                 if rk.contains(&j) {
                     axpy(
@@ -848,10 +1112,10 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
             let rb = (nr - r).min(4);
             let block = &keys[r..r + rb];
             if block.iter().all(|k| k.start <= a && b <= k.end) {
-                pv_rows::<T>(
+                pv_rows::<V>(
                     &scores[r * CHUNK + a - c0..],
                     rb,
-                    &v[(a - first) * rs..(b - first) * rs],
+                    &v[(a - first) * rv..(b - first) * rv],
                     b - a,
                     d,
                     &mut part[r * w + 2..],
@@ -863,7 +1127,7 @@ pub(crate) fn chunk_partials_at<'m, T: CacheElem>(
                     for j in a.max(rk.start)..b.min(rk.end) {
                         axpy(
                             scores[i * CHUNK + j - c0],
-                            &v[(j - first) * rs..(j - first + 1) * rs],
+                            &v[(j - first) * rv..(j - first + 1) * rv],
                             o,
                         );
                     }
@@ -1150,6 +1414,77 @@ fn qk<T: CacheElem, const R: usize, const C: usize>(q: &[f32], k: &[T], d: usize
     portable::qk::<T, R, C>(q, k, d, out)
 }
 
+/// `out[r * CHUNK + j]` = row `r`'s integer score against key `j` of the
+/// 8-bit cache ([`QueryQ8`]) for `rb` rows (≤ 4) and keys `0..keys`: `qi`
+/// and `qs` hold the rows' quantised values and scales; the tiles
+/// [`qk_rows`] takes.
+fn qk_rows_q8i(qi: &[i8], qs: &[f32], rb: usize, k: &[u8], keys: usize, d: usize, out: &mut [f32]) {
+    let (rs, nb) = (q8_row_len(d), d / Q8_BLOCK);
+    assert!(qi.len() >= rb * d && qs.len() >= rb * nb && k.len() >= keys * rs);
+    assert!(rb >= 1 && out.len() >= (rb - 1) * CHUNK + keys);
+    macro_rules! rows {
+        ($r:literal; $full:literal; $($c:literal),*) => {{
+            let mut j = 0;
+            while j + $full <= keys {
+                qk_q8i::<$r, $full>(qi, qs, &k[j * rs..], d, &mut out[j..]);
+                j += $full;
+            }
+            match keys - j {
+                $($c => qk_q8i::<$r, $c>(qi, qs, &k[j * rs..], d, &mut out[j..]),)*
+                _ => {}
+            }
+        }};
+    }
+    match rb {
+        4 => rows!(4; 2; 1),
+        3 => rows!(3; 2; 1),
+        2 => rows!(2; 4; 3, 2, 1),
+        1 => rows!(1; 8; 7, 6, 5, 4, 3, 2, 1),
+        _ => unreachable!("qk_rows_q8i takes 1-4 rows"),
+    }
+}
+
+/// `R × C` integer scores (`R · C ≤ 8`): `out[r * CHUNK + c]`.
+#[inline(always)]
+fn qk_q8i<const R: usize, const C: usize>(
+    qi: &[i8],
+    qs: &[f32],
+    k: &[u8],
+    d: usize,
+    out: &mut [f32],
+) {
+    let nb = d / Q8_BLOCK;
+    assert!(d.is_multiple_of(Q8_BLOCK) && R * C <= 8);
+    assert!(qi.len() >= R * d && qs.len() >= R * nb && k.len() >= C * q8_row_len(d));
+    assert!(out.len() >= (R - 1) * CHUNK + C);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    // SAFETY: AVX2 + FMA are compiled in; the asserts above bound every read
+    // and write the kernel makes.
+    unsafe {
+        avx::qk_q8i::<R, C>(qi.as_ptr(), qs.as_ptr(), k.as_ptr(), d, out.as_mut_ptr())
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of every aarch64 target, and the dot-product
+    // extension is used only where it is compiled in or detected; the asserts
+    // above bound every read and write the kernel makes.
+    unsafe {
+        neon::qk_q8i::<R, C>(qi.as_ptr(), qs.as_ptr(), k.as_ptr(), d, out.as_mut_ptr())
+    }
+    #[cfg(not(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ),
+        target_arch = "aarch64"
+    )))]
+    portable::qk_q8i::<R, C>(qi, qs, k, d, out)
+}
+
 /// `o_r += Σ_{j < keys} p_rj · v_j` for `rb` rows (≤ 4), in key order — [`axpy`]
 /// per key, rows sharing each loaded value vector. Row `r`'s probabilities are
 /// `p[r * CHUNK..]`; its output is `o[r * o_stride..][..d]`.
@@ -1285,6 +1620,51 @@ mod portable {
         }
     }
 
+    /// [`super::QueryQ8`]'s score of one quantised row (`qi`, `qs`) against
+    /// one 8-bit key row: per block, lane `l` the exact sum of the four
+    /// products at `32b + 4l..`, made f32 and multiply-added by `s_q · s_k`;
+    /// the lanes added as [`dot`]'s tree.
+    pub(super) fn dot_q8i(qi: &[i8], qs: &[f32], k: &[u8], d: usize) -> f32 {
+        use super::{q8_row_len, Q8_BLOCK};
+        let nb = d / Q8_BLOCK;
+        assert!(d.is_multiple_of(Q8_BLOCK) && qi.len() >= d && qs.len() >= nb);
+        assert!(k.len() >= q8_row_len(d));
+        let mut acc = [0f32; 8];
+        for (b, &sq) in qs[..nb].iter().enumerate() {
+            // SAFETY: `k` holds a whole row (asserted); `b * Q8_BLOCK < d`.
+            let sk = unsafe { super::q8_scale(k.as_ptr(), b * Q8_BLOCK, d) }.to_f32();
+            let s = sq * sk;
+            for (l, a) in acc.iter_mut().enumerate() {
+                let x = b * Q8_BLOCK + 4 * l;
+                let lane: i32 = (x..x + 4)
+                    .map(|i| i32::from(qi[i]) * i32::from(k[i] as i8))
+                    .sum();
+                *a = madd(lane as f32, s, *a);
+            }
+        }
+        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    }
+
+    pub(super) fn qk_q8i<const R: usize, const C: usize>(
+        qi: &[i8],
+        qs: &[f32],
+        k: &[u8],
+        d: usize,
+        out: &mut [f32],
+    ) {
+        let (rs, nb) = (super::q8_row_len(d), d / super::Q8_BLOCK);
+        for r in 0..R {
+            for c in 0..C {
+                out[r * super::CHUNK + c] = dot_q8i(
+                    &qi[r * d..(r + 1) * d],
+                    &qs[r * nb..(r + 1) * nb],
+                    &k[c * rs..(c + 1) * rs],
+                    d,
+                );
+            }
+        }
+    }
+
     /// 64-bit ARM runs `neon::pv` instead; tests compare the two.
     pub(super) fn pv<T: CacheElem, const R: usize>(
         p: &[f32],
@@ -1370,6 +1750,57 @@ mod avx {
                     tail = (*q.add(r * d + x)).mul_add(T::value(k.add(c * rs), x, d), tail);
                 }
                 *out.add(r * CHUNK + c) = sums[r * C + c] + tail;
+            }
+        }
+    }
+
+    /// `R × C` integer scores (`portable::dot_q8i`), `R · C ≤ 8`. A block of
+    /// 32 bytes is one register; `sign` + `maddubs` + `madd` (llama.cpp's
+    /// `mul_sum_i8_pairs_float`) leave lane `l` the sum of the products at
+    /// `4l..4l + 4` — `maddubs` adds pairs of at most 127² each, so it never
+    /// saturates while no byte is -128 ([`super::quantize_query_rows`],
+    /// [`super::quantize_q8_row`]).
+    #[inline(always)]
+    pub(super) unsafe fn qk_q8i<const R: usize, const C: usize>(
+        qi: *const i8,
+        qs: *const f32,
+        k: *const u8,
+        d: usize,
+        out: *mut f32,
+    ) {
+        let (rs, nb) = (super::q8_row_len(d), d / super::Q8_BLOCK);
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = [[_mm256_setzero_ps(); C]; R];
+        for b in 0..nb {
+            let mut kv = [_mm256_setzero_si256(); C];
+            let mut sk = [0f32; C];
+            for ((kc, s), c) in kv.iter_mut().zip(sk.iter_mut()).zip(0..C) {
+                let row = k.add(c * rs);
+                *kc = _mm256_loadu_si256(row.add(b * 32).cast());
+                *s = super::q8_scale(row, b * 32, d).to_f32();
+            }
+            for (r, acc_r) in acc.iter_mut().enumerate() {
+                let qv = _mm256_loadu_si256(qi.add(r * d + b * 32).cast());
+                let ax = _mm256_sign_epi8(qv, qv);
+                let sq = *qs.add(r * nb + b);
+                for ((a, kc), s) in acc_r.iter_mut().zip(&kv).zip(&sk) {
+                    let sy = _mm256_sign_epi8(*kc, qv);
+                    let lanes = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), ones);
+                    *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lanes), _mm256_set1_ps(sq * s), *a);
+                }
+            }
+        }
+        let mut v = [_mm256_setzero_ps(); 8];
+        for r in 0..R {
+            for c in 0..C {
+                v[r * C + c] = acc[r][c];
+            }
+        }
+        let mut sums = [0f32; 8];
+        _mm256_storeu_ps(sums.as_mut_ptr(), lane_trees(v));
+        for r in 0..R {
+            for c in 0..C {
+                *out.add(r * CHUNK + c) = sums[r * C + c];
             }
         }
     }
@@ -1533,6 +1964,117 @@ mod neon {
                     tail = (*q.add(r * d + x)).mul_add(T::value(k.add(c * rs), x, d), tail);
                 }
                 *out.add(r * CHUNK + c) = tree + tail;
+            }
+        }
+    }
+
+    /// The four products a lane of the integer scores sums
+    /// (`portable::dot_q8i`): lane `i` of `dot4(a, b)` is `Σ a[4i + t] ·
+    /// b[4i + t]` for `t < 4`, exact.
+    pub(super) trait Dot4 {
+        unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t;
+    }
+
+    /// The dot-product extension's `SDOT`: every Apple processor, Armv8.4 on
+    /// (and some Armv8.2 cores).
+    pub(super) struct SDot;
+    impl Dot4 for SDot {
+        #[inline(always)]
+        unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+            vdotq_s32(vdupq_n_s32(0), a, b)
+        }
+    }
+
+    /// Without the extension (a Cortex-A72, say): the products widened to
+    /// sixteen bits (`SMULL`, `SMULL2`), pairs added (`SADDLP`), pairs of
+    /// pairs (`ADDP`) — the same lanes. Prior art: llama.cpp's
+    /// `ggml_vdotq_s32` stand-in (`ggml-cpu/simd-mappings.h`) sums pairs
+    /// across the two halves instead, which gives other lanes.
+    pub(super) struct NoDot;
+    impl Dot4 for NoDot {
+        #[inline(always)]
+        unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+            let lo = vmull_s8(vget_low_s8(a), vget_low_s8(b));
+            let hi = vmull_high_s8(a, b);
+            vpaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi))
+        }
+    }
+
+    /// `R × C` integer scores, `R · C ≤ 8`, by `SDOT` where it is compiled
+    /// in (every Apple build) or detected, else by [`NoDot`].
+    #[inline(always)]
+    pub(super) unsafe fn qk_q8i<const R: usize, const C: usize>(
+        qi: *const i8,
+        qs: *const f32,
+        k: *const u8,
+        d: usize,
+        out: *mut f32,
+    ) {
+        #[cfg(target_feature = "dotprod")]
+        {
+            qk_q8i_with::<R, C, SDot>(qi, qs, k, d, out)
+        }
+        #[cfg(not(target_feature = "dotprod"))]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                qk_q8i_sdot::<R, C>(qi, qs, k, d, out)
+            } else {
+                qk_q8i_with::<R, C, NoDot>(qi, qs, k, d, out)
+            }
+        }
+    }
+
+    #[cfg(not(target_feature = "dotprod"))]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn qk_q8i_sdot<const R: usize, const C: usize>(
+        qi: *const i8,
+        qs: *const f32,
+        k: *const u8,
+        d: usize,
+        out: *mut f32,
+    ) {
+        qk_q8i_with::<R, C, SDot>(qi, qs, k, d, out)
+    }
+
+    /// `portable::dot_q8i` for `R × C` pairs: a block's 32 bytes as two
+    /// vectors, lanes 0-3 from the first and 4-7 from the second, each made
+    /// f32 (`SCVTF`) and multiply-added by the pair's `s_q · s_k`; the eight
+    /// lanes added as [`qk`]'s tree.
+    #[inline(always)]
+    pub(super) unsafe fn qk_q8i_with<const R: usize, const C: usize, D: Dot4>(
+        qi: *const i8,
+        qs: *const f32,
+        k: *const u8,
+        d: usize,
+        out: *mut f32,
+    ) {
+        let (rs, nb) = (super::q8_row_len(d), d / super::Q8_BLOCK);
+        let mut acc = [[[vdupq_n_f32(0.0); 2]; C]; R];
+        for b in 0..nb {
+            let mut kv = [[vdupq_n_s8(0); 2]; C];
+            let mut sk = [0f32; C];
+            for ((kc, s), c) in kv.iter_mut().zip(sk.iter_mut()).zip(0..C) {
+                let row = k.add(c * rs);
+                let at = row.add(b * 32).cast::<i8>();
+                *kc = [vld1q_s8(at), vld1q_s8(at.add(16))];
+                *s = super::q8_scale(row, b * 32, d).to_f32();
+            }
+            for (r, acc_r) in acc.iter_mut().enumerate() {
+                let at = qi.add(r * d + b * 32);
+                let qv = [vld1q_s8(at), vld1q_s8(at.add(16))];
+                let sq = *qs.add(r * nb + b);
+                for ((a, kc), s) in acc_r.iter_mut().zip(&kv).zip(&sk) {
+                    let sv = vdupq_n_f32(sq * s);
+                    a[0] = vfmaq_f32(a[0], vcvtq_f32_s32(D::dot4(qv[0], kc[0])), sv);
+                    a[1] = vfmaq_f32(a[1], vcvtq_f32_s32(D::dot4(qv[1], kc[1])), sv);
+                }
+            }
+        }
+        for (r, acc_r) in acc.iter().enumerate() {
+            for (c, a) in acc_r.iter().enumerate() {
+                let pairs = vpaddq_f32(a[0], a[1]);
+                let quads = vpaddq_f32(pairs, pairs);
+                *out.add(r * CHUNK + c) = vgetq_lane_f32::<0>(quads) + vgetq_lane_f32::<1>(quads);
             }
         }
     }
@@ -1986,6 +2528,220 @@ mod tests {
                         bits(&want),
                         "{nr} rows, chunk {ac} softcap={softcap:?} masked={masked}"
                     );
+                }
+            }
+        }
+    }
+
+    fn query_q8(q: &[f32], d: usize) -> (Vec<i8>, Vec<f32>) {
+        let mut qi = vec![0i8; q.len()];
+        let mut qs = vec![0f32; q.len() / Q8_BLOCK];
+        quantize_query_rows(q, d, &mut qi, &mut qs);
+        (qi, qs)
+    }
+
+    /// The integer scores (#606 step 1b): every kernel — AVX2's
+    /// `maddubs`, NEON's `sdot` and its stand-in without the extension — is
+    /// `portable::dot_q8i` bit for bit, at every tile the dispatch uses and at
+    /// one to eight blocks a row; a block of the query that is zero, tiny or
+    /// owned by an outlier included.
+    #[test]
+    fn the_integer_score_kernels_are_the_portable_arithmetic_exactly() {
+        for d in [32usize, 64, 96, 128, 256] {
+            let rs = q8_row_len(d);
+            let nb = d / Q8_BLOCK;
+            let mut q = noise(4 * d, 31 + d as u32);
+            q[..Q8_BLOCK].iter_mut().for_each(|v| *v = 0.0);
+            if d >= 64 {
+                q[d + Q8_BLOCK] = 40.0; // an outlier owns its block's scale
+                q[2 * d..2 * d + Q8_BLOCK]
+                    .iter_mut()
+                    .for_each(|v| *v *= 1e-30);
+            }
+            let (qi, qs) = query_q8(&q, d);
+            let k8 = q8_rows(&noise(8 * d, 37 + d as u32), d);
+            let want = |r: usize, c: usize| {
+                portable::dot_q8i(&qi[r * d..], &qs[r * nb..], &k8[c * rs..(c + 1) * rs], d)
+            };
+            // The portable tile is the pairs' dots, laid out as the kernels lay
+            // theirs.
+            let mut tile = vec![f32::NAN; 4 * CHUNK];
+            portable::qk_q8i::<4, 2>(&qi, &qs, &k8, d, &mut tile);
+            for (r, c) in (0..4).flat_map(|r| (0..2).map(move |c| (r, c))) {
+                assert_eq!(
+                    tile[r * CHUNK + c].to_bits(),
+                    want(r, c).to_bits(),
+                    "tile {r},{c}"
+                );
+            }
+            for rb in 1..=4usize {
+                for keys in 1..=8usize {
+                    let mut out = vec![f32::NAN; 4 * CHUNK];
+                    qk_rows_q8i(&qi, &qs, rb, &k8[..keys * rs], keys, d, &mut out);
+                    for r in 0..rb {
+                        for c in 0..keys {
+                            assert_eq!(
+                                out[r * CHUNK + c].to_bits(),
+                                want(r, c).to_bits(),
+                                "d={d} rows={rb} keys={keys} at {r},{c}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Without the dot-product extension, the same lanes.
+            #[cfg(target_arch = "aarch64")]
+            for r in 0..4 {
+                let mut out = vec![f32::NAN; CHUNK];
+                // SAFETY: one row of `d` quantised values and its scales, one
+                // whole key row, one score written.
+                unsafe {
+                    neon::qk_q8i_with::<1, 1, neon::NoDot>(
+                        qi[r * d..].as_ptr(),
+                        qs[r * nb..].as_ptr(),
+                        k8.as_ptr(),
+                        d,
+                        out.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(
+                    out[0].to_bits(),
+                    want(r, 0).to_bits(),
+                    "NoDot d={d} row {r}"
+                );
+            }
+        }
+    }
+
+    /// An integer score is the score over the values within what quantising
+    /// the query moved: each query value by at most half its block's step.
+    #[test]
+    fn an_integer_score_is_the_score_over_the_values_within_the_query_s_rounding() {
+        let d = 128;
+        let nb = d / Q8_BLOCK;
+        let q = noise(d, 41);
+        let (qi, qs) = query_q8(&q, d);
+        let k8 = q8_rows(&noise(16 * d, 43), d);
+        let k32 = q8_values(&k8, d);
+        for c in 0..16 {
+            let kc = &k32[c * d..(c + 1) * d];
+            let exact: f64 = q
+                .iter()
+                .zip(kc)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let bound: f64 = (0..d)
+                .map(|x| f64::from(qs[x / Q8_BLOCK]) / 2.0 * f64::from(kc[x].abs()))
+                .sum();
+            let got = f64::from(portable::dot_q8i(
+                &qi,
+                &qs,
+                &k8[c * q8_row_len(d)..(c + 1) * q8_row_len(d)],
+                d,
+            ));
+            assert!(
+                (got - exact).abs() <= bound * 1.001 + 1e-5,
+                "key {c}: {got} against {exact}, bound {bound} ({nb} blocks)"
+            );
+        }
+    }
+
+    /// The query's quantisation: a block's largest value lands on ±127, a zero
+    /// block is zeros with scale 0, a NaN makes its block's scale NaN, and no
+    /// value is -128 (AVX2's `maddubs` would saturate on it).
+    #[test]
+    fn a_query_row_quantises_to_int8_within_half_a_step() {
+        let d = 128;
+        let mut q = noise(d, 47);
+        q[32..64].iter_mut().for_each(|v| *v = 0.0);
+        q[64] = -9.0;
+        q[100] = f32::NAN;
+        let (qi, qs) = query_q8(&q, d);
+        assert_eq!(qs[1], 0.0);
+        assert!(qi[32..64].iter().all(|&v| v == 0));
+        assert_eq!(qi[64], -127);
+        assert!(qs[3].is_nan());
+        assert!(qi.iter().all(|&v| v != i8::MIN));
+        for x in (0..32).chain(64..96) {
+            let s = qs[x / Q8_BLOCK];
+            assert!(
+                (q[x] - f32::from(qi[x]) * s).abs() <= s / 2.0 * 1.0001,
+                "value {x}"
+            );
+        }
+    }
+
+    /// #179 in the integer arithmetic: a row's partial over a chunk is the
+    /// same bits whether the row is scored alone (a decode step, values read
+    /// in registers) or among many (a prompt task: values widened first) —
+    /// rows seeing different spans, a mask, a soft-cap, keys from mid-chunk.
+    #[test]
+    fn an_8bit_chunk_scored_in_integers_reads_a_row_the_same_in_every_forward() {
+        let (d, s_len, key_origin) = (128usize, 900usize, 100usize);
+        let nr = WIDEN_FIRST_ROWS + 4;
+        let q = noise(nr * d, 51);
+        let k8 = q8_rows(&noise(s_len * d, 52), d);
+        let v8 = q8_rows(&noise(s_len * d, 53), d);
+        let w = partial_len(d);
+        let seen: Vec<Range<usize>> = (0..nr).map(|r| 0..s_len - (nr - 1 - r) * 29).collect();
+        let masks: Vec<Vec<f32>> = (0..nr)
+            .map(|r| {
+                (0..s_len)
+                    .map(|j| {
+                        if j >= seen[r].end {
+                            f32::NEG_INFINITY
+                        } else {
+                            (j % 3) as f32 * -0.5
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for softcap in [None, Some(30.0f32)] {
+            for masked in [false, true] {
+                for ac in chunks_spanned(key_origin, s_len) {
+                    let mask = |r: usize| masked.then(|| masks[r].as_slice());
+                    let mut scores = vec![0f32; nr * CHUNK];
+                    let mut many = vec![f32::NAN; nr * w];
+                    chunk_partials_q8(
+                        &q,
+                        &seen,
+                        &k8,
+                        &v8,
+                        d,
+                        key_origin,
+                        ac,
+                        &mask,
+                        0.088,
+                        softcap,
+                        &mut scores,
+                        &mut many,
+                        true,
+                    );
+                    for r in 0..nr {
+                        let one = |_: usize| masked.then(|| masks[r].as_slice());
+                        let mut alone = vec![f32::NAN; w];
+                        chunk_partials_q8(
+                            &q[r * d..(r + 1) * d],
+                            &seen[r..r + 1],
+                            &k8,
+                            &v8,
+                            d,
+                            key_origin,
+                            ac,
+                            &one,
+                            0.088,
+                            softcap,
+                            &mut scores,
+                            &mut alone,
+                            true,
+                        );
+                        assert_eq!(
+                            bits(&alone),
+                            bits(&many[r * w..(r + 1) * w]),
+                            "row {r}, chunk {ac} softcap={softcap:?} masked={masked}"
+                        );
+                    }
                 }
             }
         }

@@ -3,7 +3,7 @@
 Status: **step 1 built and measured 2026-12-14 — the falsifier PASSED on x86 and FAILED on ARM** (CI's Apple M1:
 the 8-bit cache 1.22-1.25× SLOWER than the half cache); **step 2 (the cache, behind the switch) built and measured in
 a real model** (decode −17% at 12K positions, prompt read level; below); **step 3 (quality against llama.cpp)
-done 2026-12-15 — on by default in x86 AVX2 builds**; step 1b (ARM) and step 4 (the card) not.
+done 2026-12-15 — on by default in x86 AVX2 builds**; **step 1b (integer scores) built 2026-12-15**: the query quantised per 32-block (f32 scales), K dotted in integers in 8 exact lanes every kernel makes alike (NEON `sdot` or its `smull`/`saddlp`/`addp` stand-in, AVX2 `sign`+`maddubs`+`madd`), V unchanged (`attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`, default integers on ARM only, where the 8-bit cache itself stays off until the M1 says faster); its M1 and x86 measurements next. Step 4 (the card) not.
 
 **ARM, measured** (CI's macos-15 runner, Apple M1 virtual, 3 threads; `attn_bench` built with no native CPU flags as
 the Mac's binary, the 3B shape, ABBA × 4, two sittings, minimums): at 8,192 positions **32.8 ms with the 8-bit cache
