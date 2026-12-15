@@ -5121,7 +5121,8 @@ fn spread_over_layers(bytes: u64, layers: usize) -> Vec<u64> {
     vec![bytes / layers as u64; layers]
 }
 
-/// What a segment's caches take on the card at its full context, as a
+/// What a segment's caches take on the card at the context it plans a
+/// conversation room for (`VramFootprintInputs::planned_context`, #608), as a
 /// card/processor split keeps them — the KV term both placements below charge,
 /// so they promise a conversation the same room.
 ///
@@ -5137,7 +5138,10 @@ fn spread_over_layers(bytes: u64, layers: usize) -> Vec<u64> {
 /// covered ~5,300 of its 8,192 tokens (#104's follow-up).
 fn card_kv_bytes_of_split(inputs: &crate::model::auto_manage::vram::VramFootprintInputs) -> u64 {
     use crate::inference::prefill_pacer::{PromptReader, COPIED_CHUNK_MAX_TOKENS};
-    let context = inputs.effective_context as usize;
+    // The context memory is PLANNED for, never the ceiling (#608): charged
+    // the 65,536 a node accepts, an 8 GB card kept 17 of a 14B's 48 layers
+    // where it kept 26 at the 8,192 planned before.
+    let context = inputs.planned_context.min(inputs.effective_context) as usize;
     inputs
         .kv
         .reading(
@@ -5167,6 +5171,7 @@ fn whole_placement_short_by_bytes(
     use crate::inference::split::kv_budget::{weights_and_caches_room, VRAM_HEADROOM_PCT};
     let at_positions = crate::model::auto_manage::vram::VramFootprintInputs {
         effective_context: inputs.effective_context.min(positions),
+        planned_context: inputs.effective_context.min(positions),
         ..*inputs
     };
     let laid = layer_weights
@@ -7195,7 +7200,20 @@ impl ModelProcessPool {
         crate::model::auto_manage::vram::VramFootprintInputs,
         LayerBytes,
     )> {
-        let (inputs, mut layers) = self.segment_geometry(model_id, segment)?;
+        let (mut inputs, mut layers) = self.segment_geometry(model_id, segment)?;
+        // A split plans the context memory is planned for (#608) — or, while
+        // this model is remembered refusing a longer prompt, room for one as
+        // long (#454's `LongPrompts`, the room a whole placement keeps too:
+        // `whole_placement_kv`). Every split placement is weighed here —
+        // planning, admission, the load's refit, growth — so none of them
+        // undoes another's room. Prior art: Ollama reloads a runner whose
+        // context is shorter than a request asks (`server/sched.go`,
+        // `needsReload`) and fits its card layers to that context.
+        if let Some(room) = self.long_prompt_room_now(model_id) {
+            inputs.planned_context = inputs
+                .planned_context
+                .max(KvCharge::LongPrompt(room).positions(&inputs));
+        }
         if layers.banks.iter().any(Option::is_some) {
             let every_expert_mb = layers
                 .experts
@@ -7552,14 +7570,17 @@ impl ModelProcessPool {
         let override_ctx = self
             .max_seq_len_override
             .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        let effective_ctx =
-            crate::inference::split::effective_context_length_with(declared_ctx as usize, {
-                if override_ctx > 0 {
-                    Some(override_ctx)
-                } else {
-                    None
-                }
-            }) as u64;
+        let override_cap = (override_ctx > 0).then_some(override_ctx);
+        let effective_ctx = crate::inference::split::effective_context_length_with(
+            declared_ctx as usize,
+            override_cap,
+        ) as u64;
+        // What a placement reserves a conversation room for (#608): the old
+        // default unless the user set a ceiling, never the ceiling itself.
+        let planned_ctx = crate::inference::split::planned_context_length_with(
+            declared_ctx as usize,
+            override_cap,
+        ) as u64;
         // The token array's strings, counted when the header was parsed —
         // what `GgufTokenizerMeta` reported here, without allocating one.
         let vocab = md_u32("vocab_size").unwrap_or(cached.vocabulary_strings);
@@ -7730,6 +7751,7 @@ impl ModelProcessPool {
             kv,
             rope_dim: tensor_meta.rope_dim as u64,
             effective_context: effective_ctx,
+            planned_context: planned_ctx,
             is_first,
             splits_across_devices: crate::inference::split::hybrid::arch_supports_hybrid(
                 &crate::inference::model_arch::ModelArch::from_gguf_arch(&arch),
@@ -10504,6 +10526,7 @@ impl ModelProcessPool {
         // Sized to keep the spawn's cache, not the full context (llama.cpp's
         // order: the context comes down before layers leave the card).
         inputs.effective_context = inputs.effective_context.min(positions);
+        inputs.planned_context = inputs.effective_context;
         let sized = split_in_room(
             &inputs,
             layers,
@@ -10575,6 +10598,17 @@ impl ModelProcessPool {
         (card_mb, machine_mb)
     }
 
+    /// The room a refused longer prompt asks this model's loads to keep now
+    /// ([`LongPrompts`], #454); `None` past its memory or with the reload
+    /// switched off (`long_prompt_reload_on`).
+    fn long_prompt_room_now(&self, model_id: &ModelId) -> Option<u64> {
+        if !long_prompt_reload_on() {
+            return None;
+        }
+        self.long_prompts
+            .room_for(model_id, std::time::Instant::now())
+    }
+
     /// The conversation a whole card placement's load keeps room for
     /// ([`Self::fit_whole_placement_to_the_load`]): a typical one, or — for a
     /// tenant of a model refused a longer prompt lately — one as long
@@ -10584,9 +10618,8 @@ impl ModelProcessPool {
     /// cannot take them, so a model never stops loading for it.
     fn whole_placement_kv(&self, model_id: &ModelId, tenancy: Tenancy) -> KvCharge {
         match tenancy {
-            Tenancy::Tenant if long_prompt_reload_on() => self
-                .long_prompts
-                .room_for(model_id, std::time::Instant::now())
+            Tenancy::Tenant => self
+                .long_prompt_room_now(model_id)
                 .map_or(KvCharge::Typical, KvCharge::LongPrompt),
             _ => tenancy.kv_charge(),
         }
@@ -10631,7 +10664,14 @@ impl ModelProcessPool {
             return false;
         };
         let room = long_prompt_room(positions);
-        let had = sized_for.positions(&inputs);
+        // A split's layers were weighed for its planned context where that is
+        // longer than the charge it records (`split_geometry`, #608): a reload
+        // asking no more than that would place it the same way again.
+        let had = if handle.card_split.is_some() {
+            sized_for.positions(&inputs).max(inputs.planned_context)
+        } else {
+            sized_for.positions(&inputs)
+        };
         let wants = KvCharge::LongPrompt(room).positions(&inputs);
         if wants <= had {
             return false;
@@ -14129,6 +14169,12 @@ impl ModelProcessPool {
                 // A whole placement is weighed by the same reading (#322).
                 match (card_free_bytes, split_budget) {
                     (Some(free), Some(budget)) => {
+                        // What the split kept room for, so a longer prompt it
+                        // refuses can reload it fitted to that prompt as a
+                        // whole placement's can (#454, #608): its layers were
+                        // weighed for the planned context or a remembered
+                        // longer prompt (`split_geometry`).
+                        handle.room_sized_for = Some(self.whole_placement_kv(model_id, tenancy));
                         (charged_vram_mb, charged_ram_mb) = self
                             .refit_split_to_the_load(
                                 model_id,
@@ -18851,6 +18897,7 @@ mod tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::Llama),
@@ -20064,6 +20111,55 @@ mod tests {
         }
     }
 
+    /// **A node that accepts a longer conversation keeps a split's layers on
+    /// the card** (#608): Qwen2.5-14B accepts its declared 32,768 tokens since
+    /// the ceiling rose to 65,536 (#604), and the first cut's release check
+    /// kept 17 of its 48 layers on an 8 GB card where the release before kept
+    /// 26 — the split charged the ceiling's cache. It charges the context
+    /// memory is planned for, so the same card keeps the same layers; a
+    /// ceiling the user set is still planned for whole, and leaves fewer.
+    #[test]
+    fn a_higher_ceiling_leaves_a_splits_layers_on_the_card() {
+        use crate::inference::split::hybrid::{RunPlace, SplitCard};
+        use crate::inference::split::{effective_context_length_with, planned_context_length_with};
+        const MIB: u64 = 1024 * 1024;
+        let declared = 32_768;
+        let at = |cap: Option<usize>| crate::model::auto_manage::vram::VramFootprintInputs {
+            effective_context: effective_context_length_with(declared, cap) as u64,
+            planned_context: planned_context_length_with(declared, cap) as u64,
+            splits_across_devices: true,
+            ..qwen2_5_14b()
+        };
+        let before = at(Some(8_192));
+        let now = at(None);
+        let asked = at(Some(16_384));
+        assert_eq!(
+            now.effective_context, 32_768,
+            "the node accepts the model's own context"
+        );
+        let weights = spread_over_layers(before.card_weight_bytes(), 48);
+        let on_card = |inputs| {
+            split_for_card(
+                inputs,
+                &weights,
+                SplitCard::room(6_800 * MIB),
+                RunPlace::Tail,
+            )
+            .map_or(0, |(on_card, _)| on_card)
+        };
+        let kept = on_card(&before);
+        assert!((1..48).contains(&kept), "{kept} of 48 on the card");
+        assert_eq!(
+            on_card(&now),
+            kept,
+            "accepting more moved no layer off the card"
+        );
+        assert!(
+            on_card(&asked) < kept,
+            "a ceiling the user set is planned for whole"
+        );
+    }
+
     /// **A guest on the card leaves the model it guesses for the room its
     /// conversations grow into** (field report v0.3.280, 2026-11-11): a 14B's
     /// [12..48) on a 12 GB card had 1,946 MB for conversations at load; the
@@ -20234,6 +20330,7 @@ mod tests {
             ),
             rope_dim: 128,
             effective_context: 4096,
+            planned_context: 4096,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: false,
@@ -21032,6 +21129,7 @@ mod tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::from_gguf_arch("llama")),
@@ -22275,6 +22373,7 @@ mod tests {
                 ),
                 rope_dim: 128,
                 effective_context: 8192,
+                planned_context: 8192,
                 is_first: true,
                 embedding_gatherable: true,
                 splits_across_devices: arch_supports_hybrid(&ModelArch::Qwen2),
@@ -22334,6 +22433,7 @@ mod tests {
                     ),
                     rope_dim: 128,
                     effective_context: 8192,
+                    planned_context: 8192,
                     is_first: true,
                     embedding_gatherable: true,
                     splits_across_devices: true,
@@ -22420,6 +22520,7 @@ mod tests {
                     ),
                     rope_dim: 128,
                     effective_context: 8192,
+                    planned_context: 8192,
                     is_first: true,
                     embedding_gatherable: true,
                     splits_across_devices: true,
@@ -23829,6 +23930,7 @@ mod tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::Qwen2),
@@ -23968,6 +24070,7 @@ mod tests {
                 ),
                 rope_dim: 128,
                 effective_context: 8192,
+                planned_context: 8192,
                 is_first: true,
                 embedding_gatherable: true,
                 splits_across_devices: arch_supports_hybrid(&ModelArch::Qwen2),
@@ -25673,6 +25776,7 @@ mod tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::Llama),
@@ -26224,6 +26328,7 @@ mod tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: true,
@@ -26744,6 +26849,7 @@ mod admission_tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::Qwen2),
@@ -26842,6 +26948,7 @@ mod admission_tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             // `qwen3moe` loads as the Qwen2 family.
@@ -27188,6 +27295,7 @@ mod admission_tests {
             ),
             rope_dim: 256,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::from_gguf_arch("gemma4")),
@@ -27405,6 +27513,7 @@ mod admission_tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::Qwen2),
@@ -28309,6 +28418,7 @@ mod admission_tests {
             ),
             rope_dim: 128,
             effective_context: 8192,
+            planned_context: 8192,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: arch_supports_hybrid(&ModelArch::Qwen2),
@@ -28827,6 +28937,77 @@ mod admission_tests {
         assert_eq!(prompts.room_for(&m, t1 + LONG_PROMPT_REMEMBERED_FOR), None);
     }
 
+    /// **A split plans room for a longer prompt its model refused lately, and
+    /// reloads for one longer than it planned** (#608, #454): planned for the
+    /// 8,192 positions every split keeps since the ceiling rose, a 14B
+    /// accepting 32,768 refuses a 20,000-position turn on the card; it is
+    /// retired and placed again with room for it, and the next placement keeps
+    /// that room while it is remembered. A prompt within the plan reloads
+    /// nothing — the same placement would come back.
+    #[tokio::test]
+    async fn a_split_reloads_with_room_for_a_prompt_longer_than_it_planned() {
+        use crate::inference::process_pool::CardSplit;
+        let p = pool();
+        let m = ModelId("fourteen-b-split-long".into());
+        p.test_footprint_inputs.insert(
+            m.clone(),
+            crate::model::auto_manage::vram::VramFootprintInputs {
+                effective_context: 32_768,
+                planned_context: 8_192,
+                splits_across_devices: true,
+                ..fourteen_b()
+            },
+        );
+        let segment = (0, 48);
+        let planned = |p: &ModelProcessPool| {
+            p.split_geometry(
+                &m,
+                Some(segment),
+                ExpertsKeptBy::Machine { room_mb: u64::MAX },
+            )
+            .map(|(inputs, _)| inputs.planned_context)
+        };
+        assert_eq!(planned(&p), Some(8_192), "nothing refused yet");
+        let split_worker = || async {
+            let (h, end) = super::tests::fake_worker_handle_split_with_its_end(
+                false,
+                None,
+                false,
+                std::time::Instant::now(),
+                Some(CardSplit::Layers {
+                    on_card: 26,
+                    total: 48,
+                }),
+            )
+            .await;
+            let Ok(mut handle) = Arc::try_unwrap(h) else {
+                panic!("a fresh handle has one owner");
+            };
+            handle.room_sized_for = Some(KvCharge::Typical);
+            (Arc::new(handle), end)
+        };
+        let rid = Uuid::new_v4();
+        // Within the plan: kept.
+        let (h, _end) = split_worker().await;
+        p.workers.insert(m.clone(), h.clone());
+        assert!(
+            !p.make_room_for_a_longer_prompt(&m, h, rid, segment, 8_000)
+                .await
+        );
+        assert!(p.workers.get(&m).is_some(), "kept");
+        p.workers.remove(&m);
+        // Longer than the plan: retired, and its next placement keeps room.
+        let (h, _end) = split_worker().await;
+        p.workers.insert(m.clone(), h.clone());
+        assert!(
+            p.make_room_for_a_longer_prompt(&m, h, rid, segment, 20_000)
+                .await
+        );
+        assert!(p.workers.get(&m).is_none(), "retired");
+        let kept = planned(&p).expect("geometry");
+        assert!(kept >= 20_000, "the next split plans {kept} positions");
+    }
+
     /// **A worker refusing a prompt for want of room is retired only where a
     /// load fitted to it keeps more, and nothing else uses it** (#454) — and
     /// never twice for the same prompt.
@@ -29188,6 +29369,7 @@ mod admission_tests {
                 ),
                 rope_dim: 128,
                 effective_context: 8192,
+                planned_context: 8192,
                 is_first: true,
                 embedding_gatherable: true,
                 splits_across_devices: arch_supports_hybrid(&ModelArch::Qwen2),

@@ -11307,7 +11307,28 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-15** (#607)
+**Closed 2026-12-15** (#607, #608)
+- #608 — `P0` — **Raising the served context to 65,536 (#604) slowed every card placement — CLOSED: fixed before the
+  release shipped.** The first cut's release check (2026-12-15, prev → cand → cand → prev in one sitting) read the card's
+  7B at 76-77 tok/s against 86-89, the 14B card/processor split at 9.4-10.7 against 14.2-14.6, the 30B-A3B at 23.1-23.5
+  against 31.6. Two planners still charged the ceiling as one conversation's room, where admission had stopped doing so
+  in August (`vram::ADMISSION_KV_CONTEXT`): a card split's cache (`process_pool::card_kv_bytes_of_split` — the 14B kept
+  17 of 48 layers on the card where it kept 26; the 30B-A3B 16 where every layer had been, its experts in RAM) and the
+  room a drafter must leave beside its model (`sibling_keeps_at_least`, the block drafter's `fits_beside_one_conversation`
+  — half of 65,536 is 1,792 MB for a 7B, more than an 8 GB card's budget, so the sibling drafter never loaded). Now
+  `split::planned_context_length_with` is the one answer to what memory is PLANNED for: the 8,192 the ceiling was, unless
+  the user set a ceiling (`PLANNED_CONTEXT`; `VramFootprintInputs::planned_context`, `SplitModel::planned_seq_len`); the
+  ceiling bounds only what is accepted. A conversation longer than the plan is still served: a split now reloads for a
+  refused longer prompt as a whole placement did (#454) — `split_geometry` plans a remembered long prompt's positions
+  (`long_prompt_room_now`), a split spawn records what it was sized for (`room_sized_for`), and the reload asks more
+  than the split's planned context before it retires one. Guards: `memory_is_planned_for_the_old_default_not_the_ceiling`,
+  `a_higher_ceiling_leaves_a_splits_layers_on_the_card`, `a_split_reloads_with_room_for_a_prompt_longer_than_it_planned`
+  (each red with its piece removed). Prior art (researched 2026-12-15): llama.cpp's `--fit` shrinks an automatic
+  context to a 4,096 floor before any layer leaves the card and leaves a user-set `-c` alone; Ollama steps an automatic
+  `num_ctx` down on a load's OOM and reloads a runner when a request needs a different one (`server/sched.go`); vLLM and
+  SGLang size the cache by memory, never by `max_model_len`, and recompute or retract on exhaustion. None re-places
+  layers for a long request by itself — #454's reload, now for splits too, is ours. llama.cpp's fit leaves its draft
+  model out of the accounting; ours charges the drafter at the planned context.
 - #607 — `P2` — **Every request renders its chat template twice before the first forward — CLOSED: measured, not a
   cost; the entry (`b441176e3`) read the first request after a start as every request.** A warm node renders once, on
   the fast path, and hands the worker the prompt in 1-2 ms at 5,000, 19,500 and 38,955 tokens (163,806 characters;

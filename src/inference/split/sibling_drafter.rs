@@ -620,14 +620,17 @@ impl SplitModel {
     }
 
     /// What a sibling must leave this model's conversations where it sits at
-    /// the least: one of half the context where it lends
-    /// ([`SIBLING_LEAVES_CONTEXT_OVER`]), one of the whole context where it may
-    /// not — the model serves runs of itself, or `SWARMLLM_SIBLING_LENDS=0`.
+    /// the least: one of half the planned context where it lends
+    /// ([`SIBLING_LEAVES_CONTEXT_OVER`]), one of the whole planned context where
+    /// it may not — the model serves runs of itself, or `SWARMLLM_SIBLING_LENDS=0`.
+    /// Planned, never the ceiling ([`SplitModel::planned_seq_len`], #608): half
+    /// of the 65,536 a node accepts is 1,792 MB for a 7B, more than an 8 GB
+    /// card's whole budget beside it, and the drafter never loaded.
     fn sibling_keeps_at_least(&self, serving_runs: bool) -> u64 {
         let positions = if sibling_lends(serving_runs) {
-            self.max_seq_len / SIBLING_LEAVES_CONTEXT_OVER
+            self.planned_seq_len() / SIBLING_LEAVES_CONTEXT_OVER
         } else {
-            self.max_seq_len
+            self.planned_seq_len()
         };
         self.growth_in(self.sibling_home()).bytes_for(positions)
     }
@@ -675,7 +678,7 @@ impl SplitModel {
             super::block_drafter::fits_beside_one_conversation(
                 self.budget_without_the_sibling(),
                 s.takes,
-                self.growth_in(s.home).bytes_for(self.max_seq_len),
+                self.growth_in(s.home).bytes_for(self.planned_seq_len()),
             )
         })
     }
@@ -805,7 +808,7 @@ impl SplitModel {
             mb = takes >> 20,
             budget_mb = ?beside.budget.map(|b| b >> 20),
             keeps_mb = beside.keeps >> 20,
-            one_conversation_mb = self.growth_in(home).bytes_for(self.max_seq_len) >> 20,
+            one_conversation_mb = self.growth_in(home).bytes_for(self.planned_seq_len()) >> 20,
             home = ?home,
             attached = fits,
             "sibling drafter (#541)"

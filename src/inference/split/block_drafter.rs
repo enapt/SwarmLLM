@@ -1753,8 +1753,9 @@ pub(crate) fn charged_beside_a_first_segment(dir: &Path, head_bytes: u64) -> Opt
 }
 
 /// May a drafter taking `takes` bytes come off a conversation `budget`?
-/// Only while one conversation of the model's whole context
-/// (`one_conversation`) still fits in what is left; an unknown budget refuses
+/// Only while one conversation of the context memory is planned for
+/// (`one_conversation`, at [`SplitModel::planned_seq_len`] — never the ceiling
+/// a node accepts, #608) still fits in what is left; an unknown budget refuses
 /// nothing ([`SplitModel::attach_block_drafter`]).
 pub(super) fn fits_beside_one_conversation(
     budget: Option<u64>,
@@ -1895,7 +1896,7 @@ impl SplitModel {
             } else {
                 self.drafter_head_bytes
             });
-            let one_conversation = self.kv_growth.bytes_for(self.max_seq_len);
+            let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
             home = drafter_home(
                 takes,
                 (self.kv_budget_bytes, one_conversation),
@@ -1961,12 +1962,13 @@ impl SplitModel {
         // system memory beside a card/processor split, the split's
         // processor-side one (`host_kv_budget_bytes`), which must be known.
         let in_system_memory = home == DrafterHome::SystemMemory;
+        let planned = self.planned_seq_len();
         let (budget, growth) = if in_system_memory {
             (&mut self.host_kv_budget_bytes, &self.host_kv_growth)
         } else {
             (&mut self.kv_budget_bytes, &self.kv_growth)
         };
-        let one_conversation = growth.bytes_for(self.max_seq_len);
+        let one_conversation = growth.bytes_for(planned);
         let fits = (!in_system_memory || budget.is_some())
             && fits_beside_one_conversation(*budget, takes, one_conversation);
         if fits {
@@ -2015,7 +2017,7 @@ impl SplitModel {
             .then(|| {
                 (
                     self.host_kv_budget_bytes,
-                    self.host_kv_growth.bytes_for(self.max_seq_len),
+                    self.host_kv_growth.bytes_for(self.planned_seq_len()),
                 )
             })
     }
@@ -2065,7 +2067,7 @@ impl SplitModel {
         };
         let hot_bytes = hot.as_ref().map_or(0, |(_, bytes)| *bytes);
         let takes = self.drafter_head_bytes.saturating_add(hot_bytes);
-        let one_conversation = self.kv_growth.bytes_for(self.max_seq_len);
+        let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
         // Read into the machine's memory beside its block (#485), it is
         // weighed there: against the processor-held layers' budget and one
         // conversation of theirs where the segment has them; a segment wholly
@@ -2076,7 +2078,7 @@ impl SplitModel {
             fits_beside_one_conversation(
                 self.host_kv_budget_bytes,
                 takes,
-                self.host_kv_growth.bytes_for(self.max_seq_len),
+                self.host_kv_growth.bytes_for(self.planned_seq_len()),
             )
         } else {
             fits_beside_one_conversation(self.kv_budget_bytes, takes, one_conversation)

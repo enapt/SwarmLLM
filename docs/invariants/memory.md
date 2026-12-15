@@ -399,6 +399,23 @@ the audience — it went 4096 → 8192 the same day, and 8192 → 65,536 on 2026
 without re-pricing any admission) — while this is a statement about a typical working
 conversation. Tying them would mean raising the default silently re-broke the case above. `raising_the_context_no_longer_costs_a_model_its_place_on_the_gpu`
 and `the_cap_is_inert_at_the_context_it_was_derived_from` pin both halves.
+**The other planners follow the same split (#608, 2026-12-15).** #604 raised the ceiling on this decoupling, but
+two planners still charged the ceiling as one conversation's room: a card split's cache
+(`process_pool::card_kv_bytes_of_split`, every card placement's KV term) and the room a drafter must leave beside
+its model (`sibling_keeps_at_least`, the block drafter's `fits_beside_one_conversation`). The first cut's release
+check measured the cost in one sitting against the release before: the 7B lost its sibling drafter (half of
+65,536 is 1,792 MB beside it, more than the card's 1,700 MB budget; 76-77 tok/s against 86-89), the 14B kept 17 of
+48 layers on an 8 GB card where it kept 26 (9.4-10.7 against 14.2-14.6), and the 30B-A3B left 32 layers to the
+processor where all 48 had stayed on the card with their experts in RAM (23.1-23.5 against 31.6).
+`split::planned_context_length_with` is now the one answer to what memory is PLANNED for: `PLANNED_CONTEXT` (the
+8,192 the ceiling was) unless the user set a ceiling, which is planned for whole, as before. Carried as
+`VramFootprintInputs::planned_context` and `SplitModel::planned_seq_len`; a long prompt's own placement
+(`fit_whole_placement_to_the_load`, `KvCharge::LongPrompt`) still plans for its positions, and a split now does too:
+`split_geometry` plans a remembered long prompt (`long_prompt_room_now`), a split spawn records `room_sized_for`, and
+`make_room_for_a_longer_prompt` reloads a split only for a prompt longer than its planned context (Ollama's reload on a
+changed `num_ctx`; llama.cpp's fit lowers an automatic context, never a user-set one). Guards:
+`memory_is_planned_for_the_old_default_not_the_ceiling`, `a_higher_ceiling_leaves_a_splits_layers_on_the_card`,
+`a_split_reloads_with_room_for_a_prompt_longer_than_it_planned`.
 
 ## `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`
 

@@ -9,8 +9,10 @@ their own limit did not help either, because every computer on the default adver
 tokens by default, or the model's own context where it is shorter: a growing conversation is checked against the
 worker's memory as it grows and is sent elsewhere before it could crowd the computer. A file that states no context of
 its own is still served 8,192, and a longer prompt is still refused out loud, never cut. On 0.3.345 OpenClaw's
-13,669-token third turn was refused at 8,192; with the new default it was answered in 77 s. (`46c5aa6dd`,
-`7cb6d6f68`, #604)
+13,669-token third turn was refused at 8,192; with the new default it was answered in 77 s. A computer still sets
+memory aside for 8,192 tokens, so a graphics card keeps as much of each model as before; a longer conversation takes
+more only when it arrives, and a model split between card and processor is loaded again with room for it, as a model
+whole on the card already was. (`46c5aa6dd`, `7cb6d6f68`, #604, #608)
 
 **An agent's conversation survives a pause and a restart without reading its prompt again.** A node kept a
 conversation's saved prompt only inside the model's worker, which the five-minute idle unload retires, and so does a

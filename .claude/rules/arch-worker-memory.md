@@ -32,13 +32,13 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## A budget is charged by whatever owns the resource
 
-**`SharedState::committed_memory_mb`** answers "how much memory is committed" (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). Each byte a spawn places is charged to its device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`); a whole placement too (`SWARMLLM_WHOLE_READS_CARD=0`).
+**`SharedState::committed_memory_mb`** answers "how much memory is committed" (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`); a whole placement too (`SWARMLLM_WHOLE_READS_CARD=0`).
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 
 ## The contribution level caps the SWARM's work, not the owner's prompt or memory (2026-09-26, #266)
 
-**`process_pool::Requester`** (`Owner` / `Swarm(Option<Asker>)`) is a REQUIRED argument of `ModelProcessPool::generate` and `forward_for_request`, as is `ram_budget_now(requester)` wherever a RAM budget is read and `WorkerHandle::idle_secs_for(asking)` for every card reclaim. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor gives way to the model's only recent user (`used_lately_only_by`, #553). The owner's model budget is `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter is weighed as `process_pool::drafter_requester`.
+**`process_pool::Requester`** (`Owner`/`Swarm(Option<Asker>)`) is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` for a RAM budget and `WorkerHandle::idle_secs_for(asking)` for a card reclaim. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a model's sole recent user (`used_lately_only_by`, #553). The owner's model budget is `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter is weighed as `process_pool::drafter_requester`.
 
 → `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)"
 
@@ -62,7 +62,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 ## A worker that cannot grow gets the spawn's ladder, not a refusal
 
-**`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' card memory, then the range across card and processor, then — only if `WorkerHandle::in_use` is false, never mid-conversation (#93) — retire it for `get_or_spawn` to place afresh. `WorkerHandle::step_aside_for` is the ONE answer to skipping the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
+**`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' card memory, then the range on card and processor, then — never while `WorkerHandle::in_use` (#93) — retire it for `get_or_spawn` to place afresh. `WorkerHandle::step_aside_for` is the ONE answer to skipping the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
 
 → `docs/invariants/memory.md` § "A worker that cannot grow gets the spawn's ladder (2026-09-27)"
 
@@ -276,7 +276,7 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 
 - `DaemonMsg::ReleaseRequestKv` (a finished request releases its cache); `ModelProcessPool::reply_channel_closed`; `inference::worker_ipc::worker_error_is_fatal`; `api::process_memory::resident_bytes`.
 - `daemon::shard_loader::force_cpu_for`; `daemon::gpu_support::MIN_COMPUTE_CAP` + `local_gpu_is_supported`.
-- `model::auto_manage::vram::ADMISSION_KV_CONTEXT`; `ModelProcessPool::footprint_inputs` reads WEIGHTS from the model's header, never this node's shards (#803); `kv_budget::KvLayout` → `KvGrowth` / `KvPrice` is the ONE price of a conversation's caches (→ `docs/invariants/inference.md` § "A windowed layer is charged as its window").
+- `model::auto_manage::vram::ADMISSION_KV_CONTEXT`; `ModelProcessPool::footprint_inputs` reads WEIGHTS from the model's header, never this node's shards (#803); `kv_budget::KvLayout` → `KvGrowth` / `KvPrice` is the ONE price of a conversation's caches; memory is planned for `planned_context_length_with`, not the ceiling (#608) (→ `docs/invariants/inference.md` § "A windowed layer is charged as its window").
 - `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim` (never from a drafter); `should_return_to_gpu` + `worker_should_return_to_gpu` asked in `get_or_spawn`, not on a timer. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.
 - Graphics memory has ONE owner, `ModelProcessPool`; a worker's growth is weighed by `WorkerHandle::holds_gpu_memory`.
 - `model::auto_manage::storage_budget` / `held_disk_bytes` for shard storage.

@@ -128,6 +128,13 @@ pub struct VramFootprintInputs {
     /// The context length the KV cache will actually be sized to — i.e. AFTER
     /// the `DEFAULT_MAX_SEQ_LEN` cap and any override, not the raw GGUF value.
     pub effective_context: u64,
+    /// The positions a card placement reserves a conversation room for
+    /// (`split::planned_context_length_with`, #608): at most
+    /// `split::PLANNED_CONTEXT` unless the user set a ceiling, never more than
+    /// [`Self::effective_context`]. What decides how many layers stay on the
+    /// card (`process_pool::card_kv_bytes_of_split`); the ceiling above only
+    /// bounds what is accepted, and the RoPE tables.
+    pub planned_context: u64,
     /// Does this segment hold the embedding table (layer 0)?
     pub is_first: bool,
     /// Can `token_embd.weight` have its rows read on demand instead of being
@@ -2619,6 +2626,7 @@ mod footprint_tests {
             segment_layers: 32,
             kv: keeping(32),
             effective_context: 8192,
+            planned_context: 8192,
             ..tinyllama()
         };
         let qwen35 = VramFootprintInputs {
@@ -2660,6 +2668,7 @@ mod footprint_tests {
             ),
             rope_dim: 64,
             effective_context: 2048,
+            planned_context: 2048,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: true,
@@ -2686,6 +2695,7 @@ mod footprint_tests {
             ),
             rope_dim: 64,
             effective_context: 4096,
+            planned_context: 4096,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: true,
@@ -2712,6 +2722,7 @@ mod footprint_tests {
             ),
             rope_dim: 96,
             effective_context: 4096,
+            planned_context: 4096,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: true,
@@ -2999,6 +3010,7 @@ mod footprint_tests {
             ),
             rope_dim: 256,
             effective_context,
+            planned_context: effective_context,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: true,
@@ -3060,6 +3072,7 @@ mod footprint_tests {
             ),
             rope_dim: 0,
             effective_context: 0,
+            planned_context: 0,
             embedding_gatherable: false,
             splits_across_devices: true,
             is_first: true,
@@ -3086,6 +3099,7 @@ mod footprint_tests {
             ),
             rope_dim: u64::MAX,
             effective_context: u64::MAX,
+            planned_context: u64::MAX,
             embedding_gatherable: false,
             splits_across_devices: true,
             is_first: true,
@@ -3174,6 +3188,7 @@ mod footprint_tests {
             ),
             rope_dim: 64,
             effective_context: 4096,
+            planned_context: 4096,
             is_first: true,
             embedding_gatherable: false,
             splits_across_devices: true,
@@ -3310,6 +3325,7 @@ mod footprint_tests {
             ),
             rope_dim: 96,
             effective_context: 32768,
+            planned_context: 32768,
             is_first: true,
             embedding_gatherable: true,
             splits_across_devices: true,

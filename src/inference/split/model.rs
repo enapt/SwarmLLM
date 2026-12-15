@@ -427,6 +427,13 @@ fn note_copy_ring_left_out(tokens: usize, ring: u64, took: u64) {
 }
 
 impl SplitModel {
+    /// The positions this model's room checks plan for — a drafter must
+    /// leave one conversation of this beside it — where `max_seq_len` is what
+    /// it accepts ([`super::planned_context_length_with`], #608).
+    pub(crate) fn planned_seq_len(&self) -> usize {
+        super::planned_context_length_with(self.max_seq_len, super::max_seq_len_override())
+    }
+
     /// The output head this range holds — its own (`output`, a range ending
     /// the model) or the one read for the guess head or block drafter beside a
     /// first segment (`drafter_head`) — for the next range this process loads

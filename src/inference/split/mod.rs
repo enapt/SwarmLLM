@@ -169,6 +169,44 @@ pub(crate) const UNDECLARED_CONTEXT_LENGTH: usize = 8192;
 // A file that states no context is never trusted to the default's length.
 const _: () = assert!(UNDECLARED_CONTEXT_LENGTH < DEFAULT_MAX_SEQ_LEN);
 
+/// How many positions of one conversation's cache a node PLANS memory for
+/// where its user set no ceiling of their own: the layers a card placement
+/// keeps on the card (`process_pool::card_kv_bytes_of_split`) and the room a
+/// drafter must leave beside its model ([`SplitModel::planned_seq_len`]). The
+/// served ceiling ([`DEFAULT_MAX_SEQ_LEN`]) bounds what a node ACCEPTS; this
+/// bounds what it reserves before any conversation exists. A longer one grows
+/// past it at runtime and is refused where the memory runs out, which the
+/// router re-plans (the mechanism #604 raised the ceiling on). Admission's own
+/// charge was decoupled the same way in August (`vram::ADMISSION_KV_CONTEXT`);
+/// these two planners were not, and charged the ceiling.
+///
+/// The 8,192 the ceiling was until #604. Raised to 65,536 with nothing apart,
+/// every card placement lost speed (#608, the first cut's release check,
+/// 2026-12-15, the same machine and sitting as the previous release): a 7B on
+/// an 8 GB card lost its sibling drafter, which must leave half a context
+/// beside it (224 MB at 8,192, 1,792 MB at 65,536), 86-89 → 76-77 tok/s; a
+/// 14B kept 17 of its 48 layers on the card instead of 26, 14.2-14.6 → 9.4-10.7;
+/// the 30B-A3B left 32 of its 48 layers to the processor, 31.6 → 23.1-23.5.
+///
+/// Prior art: vLLM keeps the ceiling (`max_model_len`) apart from the cache it
+/// reserves (`gpu_memory_utilization`), and llama.cpp's fitting brings the
+/// context down before any layer leaves the card (`common/fit.cpp`).
+pub(crate) const PLANNED_CONTEXT: usize = 8192;
+const _: () = assert!(PLANNED_CONTEXT <= DEFAULT_MAX_SEQ_LEN);
+
+/// **The single answer to "how long a conversation is memory planned for"**
+/// for a model declaring `declared` tokens. A ceiling the user set is planned
+/// for whole — they asked for that room, as before #604 — and otherwise the
+/// served context capped at [`PLANNED_CONTEXT`]. Never more than the served
+/// context ([`effective_context_length_with`]); the guard is
+/// `memory_is_planned_for_the_old_default_not_the_ceiling`.
+pub fn planned_context_length_with(declared: usize, override_cap: Option<usize>) -> usize {
+    match override_cap {
+        Some(cap) if cap > 0 => declared.min(cap),
+        _ => declared.min(PLANNED_CONTEXT),
+    }
+}
+
 /// How long a conversation this node will actually serve for a model that
 /// declares `declared` tokens of context.
 ///
@@ -567,6 +605,29 @@ mod range_placement_tests {
 #[cfg(test)]
 mod effective_context_tests {
     use super::{effective_context_length_with, DEFAULT_MAX_SEQ_LEN};
+
+    /// #608: memory is planned for the 8,192 the ceiling was before #604, not
+    /// for the 65,536 a node now accepts; a ceiling the user set is planned for
+    /// whole; and the plan never exceeds what is accepted.
+    #[test]
+    fn memory_is_planned_for_the_old_default_not_the_ceiling() {
+        use super::{planned_context_length_with, PLANNED_CONTEXT};
+        assert_eq!(PLANNED_CONTEXT, 8192);
+        assert_eq!(planned_context_length_with(131_072, None), 8192);
+        assert_eq!(planned_context_length_with(131_072, Some(0)), 8192);
+        assert_eq!(planned_context_length_with(4096, None), 4096);
+        assert_eq!(planned_context_length_with(131_072, Some(65_536)), 65_536);
+        assert_eq!(planned_context_length_with(32_768, Some(65_536)), 32_768);
+        for declared in [2048, 8192, 32_768, 131_072] {
+            for cap in [None, Some(0), Some(4096), Some(65_536)] {
+                assert!(
+                    planned_context_length_with(declared, cap)
+                        <= effective_context_length_with(declared, cap),
+                    "{declared} {cap:?}"
+                );
+            }
+        }
+    }
 
     /// The shipped default caps a model that declares more — a 128k-capable
     /// model is served at the default unless asked otherwise. Asserted against
