@@ -80,7 +80,7 @@ MUST_ALLOW = [
 ]
 
 
-def run(cmd, transcript, tool="Bash", tool_input=None, cwd=None):
+def run(cmd, transcript, tool="Bash", tool_input=None, cwd=None, pushing=False):
     payload = {
         "tool_name": tool,
         "tool_input": tool_input or {"command": cmd},
@@ -93,7 +93,8 @@ def run(cmd, transcript, tool="Bash", tool_input=None, cwd=None):
     payload = json.dumps(payload)
     r = subprocess.run(
         ["bash", GATE], input=payload, capture_output=True, text=True,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": ROOT},
+        # A real push running beside the probe must not decide its answers.
+        env={**os.environ, "CLAUDE_PROJECT_DIR": ROOT, "RG_TEST_PUSHING": "1" if pushing else "0"},
     )
     return bool(r.stdout.strip())
 
@@ -218,6 +219,18 @@ PRIOR_ART_CASES = [
 ]
 
 
+DOC_TARGET = "/".join(["docs", "zz_push_probe.md"])
+RESEARCHED = task_records(echo("Prior art: none applies — a probe of the push check"))
+
+PUSH_CASES = [
+    # (description, target, a push runs, must be denied) — check 4, gotcha #1262
+    ("code while a push runs", PRODUCT_TARGET, True, True),
+    ("code with no push (control)", PRODUCT_TARGET, False, False),
+    ("a test file while a push runs", TEST_TARGET, True, True),
+    ("a document while a push runs", DOC_TARGET, True, False),
+]
+
+
 def main():
     tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
     tf.write(json.dumps({"promptId": "PROBE-PROMPT",
@@ -268,6 +281,19 @@ def main():
             print(f"  {('denied' if denied else 'allowed') if ok else ('DENIED' if denied else 'ALLOWED'):<12} {desc}")
             if not ok:
                 failures.append(f"prior art: {desc}")
+
+        print("\na push runs (its pre-push hook builds the working tree, gotcha #1262):")
+        for desc, target, pushing, must_deny in PUSH_CASES:
+            t = transcript_of(RESEARCHED)
+            try:
+                denied = run(None, t, tool="Write", pushing=pushing,
+                             tool_input={"file_path": os.path.join(ROOT, target), "content": "x"})
+            finally:
+                os.unlink(t)
+            ok = denied == must_deny
+            print(f"  {('denied' if denied else 'allowed') if ok else ('DENIED' if denied else 'ALLOWED'):<12} {desc}")
+            if not ok:
+                failures.append(f"push: {desc}")
 
         # A probe that cannot fire proves nothing (gotcha #502/#525). If the
         # gate were inert every line above would read "allowed", which the

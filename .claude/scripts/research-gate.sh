@@ -168,6 +168,37 @@ watched = [t for t in targets if t.startswith(GOVERNED) or t.startswith(DOCS)]
 if not watched:
     allow()
 
+# ------------------------------------------- 4. never edit code while a push runs
+# The pre-push hook builds and tests the WORKING TREE, not the commits being
+# pushed, so code edited while it runs is what it judges: a rename made during
+# the push of good commits failed it (gotcha #1262, 2026-12-07; again 12-15, a
+# StatedRoom rename during #397's push). Written down twice and broken twice, so
+# it is enforced here. A push is a process whose program is `git` with `push`
+# among its first arguments. Test switch: RG_TEST_PUSHING=1 / 0.
+def a_push_runs():
+    forced = os.environ.get("RG_TEST_PUSHING")
+    if forced in ("0", "1"):
+        return forced == "1"
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                argv = [a.decode("utf-8", "replace") for a in fh.read().split(b"\0") if a]
+        except Exception:
+            continue
+        if argv and os.path.basename(argv[0]) == "git" and "push" in argv[1:4]:
+            return True
+    return False
+
+code = [t for t in watched if t.startswith(GOVERNED)]
+if code and a_push_runs():
+    deny(
+        f"A `git push` is running, and its pre-push hook builds the WORKING TREE: editing {code[0]} now "
+        "changes what it judges (gotcha #1262). Wait for the push to finish (its log's `push-exit=` line), "
+        "then make this edit. Docs and memory may be edited meanwhile."
+    )
+
 # ------------------------------------------------- what has this session done?
 # Two strengths of evidence, deliberately NOT merged:
 #   read_tool — opened with the Read tool. Authoritative: the whole file is in

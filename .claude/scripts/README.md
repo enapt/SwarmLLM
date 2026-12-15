@@ -30,6 +30,12 @@ reading something. `research-gate.sh` refuses a change to a file when:
    back from it, or `echo`ed for a mechanical change. Never only in the reply's
    text: before a tool call it often reaches the transcript as an empty thinking
    record (gotcha #1045).
+4. **a `git push` is running and the file is code** (`src/`, `crates/`, `vendor/`,
+   `frontend/`, `tests/`, `examples/`) — the pre-push hook builds and tests the
+   WORKING TREE, so an edit made while it runs is what it judges (gotcha #1262:
+   written down 12-07, broken again 12-15). A push is a process whose program is
+   `git` with `push` among its first arguments (`/proc`); docs and memory are
+   never refused. Probe switch `RG_TEST_PUSHING=1|0`.
 
 ⚠ It reads any path NAMED in a mutating Bash command as a target, heredoc
 bodies included. For a multi-file edit script, write it to the scratchpad and

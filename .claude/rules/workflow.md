@@ -45,7 +45,8 @@ Five `PreToolUse` hooks gate MUTATIONS only — reading is never blocked, and ea
 read or do; follow it, then retry. `research-gate.sh`: a file's `arch-*.md` must have loaded (Read the
 file or its rules first), a file is read before it is changed, the task consulted what the repo knows,
 and PRODUCT code (`src/`, `crates/`, `vendor/`, `frontend/`) needs a look outside the repo or a
-`Prior art: <what>` line in a TOOL CALL (never only in reply text, gotcha #1045). `commit-gate.sh` runs
+`Prior art: <what>` line in a TOOL CALL (never only in reply text, gotcha #1045); no code is edited
+while a `git push` runs (#1262). `commit-gate.sh` runs
 `repo_consistency` before a commit touching restated figures. `release-window-gate.sh` refuses product
 code while a tagged release is unpublished (`SWARMLLM_RECUT=1` re-cuts). `running-script-gate.sh` refuses
 rewriting a running script in place (write a temp file, `mv` it). `self-match-gate.sh` refuses a
