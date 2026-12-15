@@ -15,8 +15,8 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Each heading is the rule, the text under it what to do; read the linked
-`docs/invariants/` topic before changing code a rule names.
+Heading = rule, text = what to do; read the linked `docs/invariants/` topic
+before changing code a rule names.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -38,7 +38,7 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## The contribution level caps the SWARM's work, not the owner's prompt or memory (2026-09-26, #266)
 
-**`process_pool::Requester`** (`Owner`/`Swarm(Option<Asker>)`) is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` for a RAM budget and `WorkerHandle::idle_secs_for(asking)` for a card reclaim. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a model's sole recent user (`used_lately_only_by`, #553). The owner's model budget is `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter is weighed as `process_pool::drafter_requester`.
+**`process_pool::Requester`** (`Owner`/`Swarm(Option<Asker>)`) is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)` (a card reclaim). An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a model's sole recent user (`used_lately_only_by`, #553). The owner's model budget is `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
 
 → `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)"
 
@@ -104,7 +104,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 ## A far end that skips rows holds only those it ran (2026-11-28, #510)
 
-**`KvCacheStore::local_position`** is the ONE translation of a requester's position into a cache that skips dead rows (`draft_tree::LiveRows`); any new position check reads it, and a position already the cache's own is cut with `truncate_request_to_local`, never translated twice. **`ServeRows::local_walk`** is the ONE translation of its walk row for recurrent layers (#535): a row computed AND sound, never one run past a skipped row. `NOT_DRAWN` is never a word at the requester. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
+**`KvCacheStore::local_position`** is the ONE translation of a requester's position into a cache skipping dead rows (`draft_tree::LiveRows`); a position already the cache's own is cut with `truncate_request_to_local`, never translated twice. **`ServeRows::local_walk`** translates its walk row for recurrent layers (#535): computed AND sound, never past a skipped row. `NOT_DRAWN` is never a word at the requester. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
 
 → `docs/invariants/memory.md` § "A far end that skips rows holds only those it ran"
 
@@ -176,7 +176,7 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 ## The card is read through ONE NVML session, bounded (2026-11-21, #490)
 
-**`model::auto_manage::nvml`** is the only reading of the card: one init per process, every call on ONE thread, a caller waits ≤ `READING_TIMEOUT`. No `nvidia-smi` in `src/` (guard `the_card_is_read_through_one_nvml_session`); a wait never holds a Tokio runtime worker (`executor::without_starving_the_runtime`).
+**`model::auto_manage::nvml`** is the only reading of the card, on ONE thread; a caller waits ≤ `READING_TIMEOUT`. No `nvidia-smi` in `src/` (guard `the_card_is_read_through_one_nvml_session`); a wait never holds a runtime worker (`executor::without_starving_the_runtime`).
 
 → `docs/invariants/memory.md` § "The card is read through one NVML session, bounded"
 
@@ -253,16 +253,17 @@ A buffer outliving its forward (weights, caches, saves) is made inside vendored 
 **`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching, through **`fetch_passes_over`** — selection, the pending fetches and the room a part asks prune for alike (#533). File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
 - A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas`, the pass reads the target as it is.
-- A room ask takes a copy only through **`prune::not_spare_for_room`**; a copy PLACED here (chain part, card run) goes to a part only placed too only for a model asked for MORE (#534); a placed ask prune made no room for steps aside 30 min (`note_placed_room_unmet`).
+- A room ask takes a copy only through **`prune::not_spare_for_room`**; a PLACED copy (chain part, card run) goes only to a placed part of a model asked for MORE (#534); a placed ask prune made no room for steps aside 30 min (`note_placed_room_unmet`).
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
 - An unused model is judged by `AutoShardManager::unused_verdict` — the swarm's use, not the owner's (`unused::models_served`); a model nobody holds answers `ModelIncompleteInSwarm` (`no_route_error`). It never leaves a HOLE in a popular model others hold the rest of (`popular_models_last_copy_kept_because`); a hole (`nobody_else_holds_or_fetches`) fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY` (#491).
 - The owner's choice holds a copy only through **`AutoShardManager::owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`) — the use rule and prune's per-part pin alike; the advertised room reads `owner_chose` whole (#389 (a), #531).
 - Holes first: `scoring::fills_a_hole`, not a multiplier. Room is made by `manager::RoomFor` tier, never past a rule keeping a copy for what it does.
-- A computer short of `PARTS_TO_USE_THE_SWARM` parts fetches them and prune never takes it under (`SharedState::parts_short_of_using_the_swarm`; #518).
+- Short of `PARTS_TO_USE_THE_SWARM` parts, a computer fetches them; prune never takes it under (`SharedState::parts_short_of_using_the_swarm`, #518).
 - `SharedState::metered_hold` is asked before every automatic download (guard `every_automatic_download_asks_whether_the_connection_is_metered`).
+- Carrying (#231) counts a holder at its room STATED lately plus what it has loaded (**`AutoShardManager::carry_layers`**); a carrier takes only parts adding to the max flow; a roomless SOLE holder keeps its part (`seeds_a_part`). A/B `SWARMLLM_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560); layers loaded outside its segment go back after the conversation gap (`near_chain::loaded_outside_near_segment`), held off longer per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `SWARMLLM_NEAR_VS_FAR=0`, `SWARMLLM_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
 - Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`**, not `asked_for` alone; an unasked one only into FREE room (`coverage::RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**; a processor run (#532) follows the cards (`trimmed_to_what_it_lifts`). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `SWARMLLM_PROCESSOR_RUNS=0`.
-- **The owner's own download comes first**: while an acquisition with `trigger` "user" runs (`scoring::owners_downloads`, 3 h cap), the cycle hands on no part of another model but one the owner needs to use the swarm — applied at `gather_candidates`' return (`owner_first`), one list for selection and room. → `docs/invariants/memory.md` § Card ranges (#506)
+- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) hands on no other model's part but those the owner needs to use the swarm. → `docs/invariants/memory.md` § Card ranges (#506)
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 

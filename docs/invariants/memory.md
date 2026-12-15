@@ -5547,10 +5547,37 @@ swarm") instead of being sent to be refused — honest, and still no answer.
 **The rule** (`auto_manage::coverage`). Replicas count copies; carrying counts what the copies can
 DO: the layers a model's live holders could ever carry between them, each at the smaller of the
 layers it holds and its ceiling (`NodeCapability::model_memory_ceiling_mb` weighed with the
-model's admission curve — the planner's arithmetic, `scheduler::layers_carried`). When that falls
+model's admission curve — the planner's arithmetic, `scheduler::layers_carried`) — and, where
+the holder states a model budget, at the room it STATED lately (#550, below). When that falls
 short of the model, for a model somebody asked for (regional demand, or this node's requests) and
 only when the connected swarm's ceilings could carry it at all:
 
+- **A holder counts at the room it stated lately** (#550, 2026-12-15; `AutoShardManager::carry_layers`,
+  `daemon::state::stated_room`). Its ceiling says what it could EVER give a model; a computer whose
+  owner's programs hold its memory gives far less. `6871fc97` (US, no card) stated a model budget
+  of 0 in 44 of 45 plans this node logged (12-13 → 15) while holding the only servable copies of
+  Qwen3.8-27B's layers 45-63 and most of Qwen3.6 35B-A3B; its ceiling counted 12 layers of the
+  35B, carrying saw both models carried, elected nobody, and both answered 503 on every ask
+  (#427's tier run). So a holder stating a budget (`ram_model_budget_mb` + what its idle workers
+  give back — a card node states none and keeps its ceiling) counts at its ceiling held to the
+  larger of two readings, never their sum: NOW, the layers of the model it has loaded plus what
+  its room past that model's own worker fits (`given_way_for`), and LATELY, what the most room it
+  stated fits — its current figure, or the least it stated through a 30-min run that ended within
+  6 h (adding the loaded layers to the stored figure counted the model's own idle worker twice —
+  the review of 2026-12-15, test `a_holders_own_idle_worker_is_counted_once`) — one free minute in a busy day does not
+  re-count it, a live budget moving by a few MB a round still stands, and silence (gossip goes on
+  change) is never "no room". Asked by `carried_layers`, `swarm_could_carry` and the carrier's
+  plan, so `copy_carries_model` reads it too. **The seed clause**: a copy the ceiling rule would
+  have kept, of a part no other in-scope computer HOLDS, is kept (`seeds_a_part`) — a fetch in
+  flight is no holder, the fetcher reads from it — asked whether carrying is wanted at CEILINGS
+  too, or a popular model's roomless holder read it past the popular branch's few and its only
+  copy went unguarded (test `a_popular_models_roomless_holder_keeps_its_only_copy`). Prior art: HDFS counts only replicas on
+  DataNodes able to serve a block; Kubernetes places by what a node can allocate now. Tests
+  `a_holder_that_states_no_room_carries_nothing_and_its_layers_are_carried`,
+  `a_holder_running_the_model_counts_the_layers_it_has_loaded`,
+  `a_roomless_holder_keeps_the_part_only_it_holds_until_another_does` — each red with its clause
+  planted off. A/B `SWARMLLM_CARRY_BY_ROOM=0`. Known limits: a restart starts the record empty
+  (the current figure only), so for up to a run two computers may count one holder differently.
 - **One carrier at a time, fetching only the shortfall.** `parts_to_carry` is the ONE plan: the
   parts a machine lacks, in model order, each counted only for what it ADDS to the holders' max flow
   (`layers_carried` with the machine holding it; a part whose layers another holder already carries

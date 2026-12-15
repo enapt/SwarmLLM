@@ -1820,6 +1820,7 @@ impl HealthMonitor {
         // Keep a copy every round, published or not: local surfaces show this
         // node from it, and a newly connected peer is caught up with it
         // directly (`identify.rs`), so it must be today's figures.
+        self.shared_state.note_stated_room(&cap.node_id, &cap);
         self.shared_state
             .local_capability
             .store(Some(std::sync::Arc::new(cap.clone())));

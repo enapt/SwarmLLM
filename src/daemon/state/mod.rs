@@ -52,6 +52,7 @@ pub(crate) mod retained_activations;
 pub(crate) mod retained_replies;
 mod served_lengths;
 pub(crate) mod split_rounds;
+pub(crate) mod stated_room;
 pub(crate) mod swarm_use;
 mod tp_allreduce;
 
@@ -1850,6 +1851,7 @@ impl SharedState {
                 peer_prefix_blocks: DashMap::new(),
                 p2p_download_permits: DashMap::new(),
                 part_rate_from: DashMap::new(),
+                stated_room: Default::default(),
                 shard_download_claims: Arc::new(dashmap::DashSet::new()),
                 parts_promised: Arc::new(dashmap::DashMap::new()),
                 wishlist: arc_swap::ArcSwap::from_pointee(

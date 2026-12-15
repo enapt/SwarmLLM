@@ -356,6 +356,10 @@ pub struct ModelMgmt {
     /// read only through [`ModelMgmt::part_rate_kbps_from`] by the ranking of a
     /// part's holders (`SharedState::select_best_allowed_peer`).
     pub part_rate_from: DashMap<crate::types::NodeId, PartRate>,
+    /// The room each computer has stated for models lately (#550): written
+    /// only by `SharedState::note_stated_room` as a capability is installed or
+    /// built, read only by coverage's carrying (`carry_layers`).
+    pub stated_room: super::stated_room::StatedRoom,
     /// Shards a download task is *actually writing right now*, one entry per
     /// live writer, held by an RAII `ShardDownloadClaim`.
     ///
@@ -1581,6 +1585,7 @@ mod tests {
             peer_prefix_blocks: DashMap::new(),
             p2p_download_permits: DashMap::new(),
             part_rate_from: DashMap::new(),
+            stated_room: Default::default(),
             shard_download_claims: Arc::new(dashmap::DashSet::new()),
             parts_promised: Arc::new(dashmap::DashMap::new()),
             wishlist: arc_swap::ArcSwap::from_pointee(

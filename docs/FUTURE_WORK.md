@@ -2171,9 +2171,12 @@ the room: **FIXED 2026-12-15** — `parts_to_carry` counted each part at its lay
 holding nothing took the parts a whole holder already carried, "closed" the shortfall and never reached the layers
 nobody could run; a part now counts only for what it adds to `layers_carried` (test
 `a_carrier_takes_the_layers_nobody_carries_not_the_first_ones`, red without it; A/B `SWARMLLM_CARRY_BY_GAIN=0`).
-**Left**: the room rule above (second commit); the seed clause — a roomless holder keeps a part no other node holds
-VERIFIED (an in-flight fetch counts as a holder in `nobody_else_holds_or_fetches` today, and 6871 is over its own
-80 GB setting, so it could shed the only source mid-fetch); a card node's full card stays counted at its ceiling
+**The room rule BUILT 2026-12-15** (`AutoShardManager::carry_layers`, `daemon::state::stated_room`): a holder stating
+a budget counts at its ceiling held to the larger of NOW (loaded layers + room past the model's own worker) and
+LATELY (the most room stated — its current figure, or the least through a 30-min run within 6 h); the seed clause
+with it (`seeds_a_part`: a roomless SOLE holder keeps the part, a fetch in flight is no holder, asked at ceilings). Tests red with each clause planted off; A/B `SWARMLLM_CARRY_BY_ROOM=0`. **Left**: verify it
+on the live swarm once a release carries it — the 27B and 35B should elect a carrier (the Swiss `b78f364b` has
+13.9 GB budget and 5 TB of room) and answer; a card node's full card stays counted at its ceiling
 (`ram_model_budget_mb` is `None` there).
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room

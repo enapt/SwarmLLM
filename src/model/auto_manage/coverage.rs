@@ -258,6 +258,71 @@ impl AutoShardManager {
             .map(|layers| layers.min(manifest.num_layers))
     }
 
+    /// How many of `manifest`'s layers carrying counts `node` able to run
+    /// (#550): its ceiling, held to the most room it has STATED lately
+    /// (`StatedRoom::room_lately_mb`) beside the layers of this model it has
+    /// loaded now. A computer stating no budget — one whose models go to a
+    /// card, or an older build — has no record and is counted at its ceiling,
+    /// as every computer was before. `None`: cannot tell.
+    ///
+    /// Counted at its ceiling alone, a computer whose owner's programs held
+    /// its memory carried the layers only it held: `6871fc97` stated a model
+    /// budget of 0 in 44 of 45 plans (2026-12-13 → 15) and counted 12 layers
+    /// of Qwen3.6 35B-A3B, so carrying elected nobody and the model answered
+    /// 503 on every ask (#427's tier run, 2026-12-15). Prior art: HDFS counts
+    /// only replicas on DataNodes able to serve a block (a decommissioning
+    /// node's do not) when it decides a block is under-replicated; Kubernetes
+    /// places by what a node can allocate now, never its capacity alone. A/B
+    /// `SWARMLLM_CARRY_BY_ROOM=0` (the ceiling alone).
+    fn carry_layers(
+        &self,
+        node: &NodeId,
+        manifest: &ModelManifest,
+        curve: (u64, u64),
+        counting: Counting,
+    ) -> Option<u32> {
+        let ceiling = self.ceiling_layers(node, manifest, curve)?;
+        if counting == Counting::Ceiling || !carry_by_room() {
+            return Some(ceiling);
+        }
+        let Some(lately_mb) = self
+            .shared_state
+            .models
+            .stated_room
+            .room_lately_mb(node, std::time::Instant::now())
+        else {
+            return Some(ceiling);
+        };
+        let fit = |room_mb: u64, fixed_mb: u64| {
+            crate::inference::process_pool::layers_that_fit(room_mb, fixed_mb, curve.1)
+                .unwrap_or(ceiling)
+        };
+        // Two readings, the larger counts, never added (review 2026-12-15):
+        // NOW — the layers of this model it has loaded, beside the room it
+        // states past its own worker (`given_way_for` leaves that worker out;
+        // the stored figure keeps every idle worker's, so adding the loaded
+        // layers to it counted that worker twice) — and LATELY, the room it
+        // stated alone, which is what freeing its own idle worker would give.
+        let (loaded, room_now_mb) = self
+            .advertised(node, |c| {
+                let loaded = c
+                    .resident_layers
+                    .iter()
+                    .filter(|r| r.model_id == manifest.id.0)
+                    .map(|r| r.layers)
+                    .fold(0u32, u32::saturating_add);
+                let room = c.ram_model_budget_mb.map(|budget| {
+                    budget.saturating_add(c.given_way_for(&manifest.id.0).machine_mb)
+                });
+                (loaded, room)
+            })
+            .unwrap_or((0, None));
+        // A model already loaded has paid its fixed cost.
+        let fixed = if loaded > 0 { 0 } else { curve.0 };
+        let now = loaded.saturating_add(room_now_mb.map_or(0, |mb| fit(mb, fixed)));
+        Some(ceiling.min(now.max(fit(lately_mb, curve.0))))
+    }
+
     /// Each live holder of `manifest` (this node included when it holds a
     /// part) with the parts it holds — prune's own live-holder reading
     /// (`live_holders_with_us`, without adding this node unconditionally).
@@ -291,6 +356,16 @@ impl AutoShardManager {
         manifest: &ModelManifest,
         without: Option<&NodeId>,
     ) -> Option<u32> {
+        self.carried_layers_counting(manifest, without, Counting::RoomLately)
+    }
+
+    /// [`Self::carried_layers`], each holder counted as `counting` says.
+    fn carried_layers_counting(
+        &self,
+        manifest: &ModelManifest,
+        without: Option<&NodeId>,
+        counting: Counting,
+    ) -> Option<u32> {
         let curve = self.carry_curve(&manifest.id)?;
         let mut holdings = Vec::new();
         for (node, parts) in self.holdings(manifest) {
@@ -299,7 +374,7 @@ impl AutoShardManager {
             }
             holdings.push((
                 ranges_of(manifest, &parts),
-                self.ceiling_layers(&node, manifest, curve)?,
+                self.carry_layers(&node, manifest, curve, counting)?,
             ));
         }
         Some(crate::inference::scheduler::layers_carried(holdings))
@@ -333,7 +408,7 @@ impl AutoShardManager {
         holdings: &HashMap<NodeId, HashSet<u32>>,
         shortfall: u32,
     ) -> Vec<(u32, u64)> {
-        let Some(could) = self.ceiling_layers(node, manifest, curve) else {
+        let Some(could) = self.carry_layers(node, manifest, curve, Counting::RoomLately) else {
             return Vec::new();
         };
         // The other holders as carrying reads them: one whose ceiling cannot
@@ -343,7 +418,8 @@ impl AutoShardManager {
             if holder == node {
                 continue;
             }
-            let Some(ceiling) = self.ceiling_layers(holder, manifest, curve) else {
+            let Some(ceiling) = self.carry_layers(holder, manifest, curve, Counting::RoomLately)
+            else {
                 return Vec::new();
             };
             others.push((ranges_of(manifest, parts), ceiling));
@@ -511,12 +587,7 @@ impl AutoShardManager {
         let state = &self.shared_state;
         let allowed = crate::pool::scope::allowed_node_set(state);
         let in_scope = |n: &NodeId| n != node && allowed.as_ref().is_none_or(|a| a.contains(n));
-        let held = crate::pool::scope::filter_allowed_holders(
-            state.model_registry.shard_holders(part),
-            &allowed,
-        )
-        .iter()
-        .any(|h| h != node);
+        let held = self.held_elsewhere(part, node);
         let fetched = state
             .models
             .peer_shard_downloads
@@ -619,7 +690,7 @@ impl AutoShardManager {
     fn swarm_could_carry(&self, manifest: &ModelManifest, curve: (u64, u64)) -> bool {
         let mut total = 0u32;
         for node in self.machines_in_scope() {
-            match self.ceiling_layers(&node, manifest, curve) {
+            match self.carry_layers(&node, manifest, curve, Counting::RoomLately) {
                 Some(layers) => total = total.saturating_add(layers),
                 None => return false,
             }
@@ -663,14 +734,23 @@ impl AutoShardManager {
     /// node's do not count) when it decides a block is under-replicated.
     /// A/B `SWARMLLM_POPULAR_CARRYING=0`.
     pub(super) fn carrying_wanted(&self, manifest: &ModelManifest) -> bool {
+        self.carrying_wanted_counting(manifest, Counting::RoomLately)
+    }
+
+    /// [`Self::carrying_wanted`], the holders counted as `counting` says: the
+    /// seed clause asks it at ceilings (`seeds_a_part`), so a popular model's
+    /// only copy of a part is kept where it was before the room rule.
+    fn carrying_wanted_counting(&self, manifest: &ModelManifest, counting: Counting) -> bool {
         self.asked_for(&manifest.id)
             || (self.carried_for_its_popularity(&manifest.id)
-                && self.carried_layers(manifest, None).is_some_and(|carried| {
-                    carry_short_by_few(
-                        manifest.num_layers.saturating_sub(carried),
-                        manifest.num_layers,
-                    )
-                }))
+                && self
+                    .carried_layers_counting(manifest, None, counting)
+                    .is_some_and(|carried| {
+                        carry_short_by_few(
+                            manifest.num_layers.saturating_sub(carried),
+                            manifest.num_layers,
+                        )
+                    }))
     }
 
     /// The cheap half of [`Self::carrying_wanted`]'s popular branch: people
@@ -866,13 +946,23 @@ impl AutoShardManager {
         else {
             return false;
         };
-        if !self.carrying_wanted(&manifest) || self.chain_planned_for(&manifest) {
+        if self.chain_planned_for(&manifest) {
             return false;
         }
-        if self.needs_carrier(&manifest) && self.carrier_for(&manifest).as_ref() == Some(node) {
-            return true;
+        if self.carrying_wanted(&manifest) {
+            if self.needs_carrier(&manifest) && self.carrier_for(&manifest).as_ref() == Some(node) {
+                return true;
+            }
+            if self.falls_short_without(&manifest, node) {
+                return true;
+            }
         }
-        self.falls_short_without(&manifest, node)
+        // The seed is asked whether carrying is wanted by CEILINGS: counted at
+        // its room, a popular model's roomless holder reads it many layers
+        // short, past the popular branch's few, and its only copy went
+        // unguarded (review 2026-12-15).
+        self.carrying_wanted_counting(&manifest, Counting::Ceiling)
+            && self.seeds_a_part(shard_id, &manifest, node)
     }
 
     /// [`Self::copy_carries_model`] with nobody's asking read, and no chain
@@ -893,7 +983,42 @@ impl AutoShardManager {
                 .shared_state
                 .model_registry
                 .get_manifest(&shard_id.model_id)
-                .is_some_and(|manifest| self.falls_short_without(&manifest, node))
+                .is_some_and(|manifest| {
+                    self.falls_short_without(&manifest, node)
+                        || self.seeds_a_part(shard_id, &manifest, node)
+                })
+    }
+
+    /// Does `node` keep `shard_id` as the model's SEED (#550): a copy it
+    /// counts toward carrying only at its ceiling — its stated room counts it
+    /// out — that no other computer in scope HOLDS? Room lately says this
+    /// computer cannot run the part; it can still send it to the carrier
+    /// fetching it, and shed, it is gone from the swarm. A fetch in flight is
+    /// no holder: the fetcher reads from this copy (the design debate of
+    /// 2026-12-15). Once another computer holds it, the copy goes as before.
+    fn seeds_a_part(&self, shard_id: &ShardId, manifest: &ModelManifest, node: &NodeId) -> bool {
+        if !carry_by_room() {
+            return false;
+        }
+        let (Some(with), Some(without)) = (
+            self.carried_layers_counting(manifest, None, Counting::Ceiling),
+            self.carried_layers_counting(manifest, Some(node), Counting::Ceiling),
+        ) else {
+            return false;
+        };
+        without < manifest.num_layers && with > without && !self.held_elsewhere(shard_id, node)
+    }
+
+    /// Does a computer in scope other than `node` hold `part` (the registry)?
+    fn held_elsewhere(&self, part: &ShardId, node: &NodeId) -> bool {
+        let state = &self.shared_state;
+        let allowed = crate::pool::scope::allowed_node_set(state);
+        crate::pool::scope::filter_allowed_holders(
+            state.model_registry.shard_holders(part),
+            &allowed,
+        )
+        .iter()
+        .any(|h| h != node)
     }
 
     /// Would `manifest` fall short of a computer that runs it without
@@ -988,6 +1113,22 @@ fn carry_short_by_few(shortfall: u32, num_layers: u32) -> bool {
 fn popular_carrying_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_POPULAR_CARRYING").as_deref() != Ok("0"))
+}
+
+/// How carrying counts a holder (#550): at the room it has stated lately
+/// ([`AutoShardManager::carry_layers`]), or at its ceiling alone — what the
+/// seed clause asks (`seeds_a_part`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counting {
+    RoomLately,
+    Ceiling,
+}
+
+/// The A/B switch for #550's room rule: `SWARMLLM_CARRY_BY_ROOM=0` counts every
+/// holder at its ceiling, as before ([`AutoShardManager::carry_layers`]).
+fn carry_by_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_CARRY_BY_ROOM").as_deref() != Ok("0"))
 }
 
 /// The A/B switch for #550's carry plan: `SWARMLLM_CARRY_BY_GAIN=0` takes the
@@ -1495,6 +1636,215 @@ mod tests {
             vec![2, 3],
             "16 layers short, and only parts 2-3 add to what the holders carry"
         );
+    }
+
+    /// The 32-layer model of the room tests (#550): parts 0-2 on a peer that
+    /// can run them (ceiling 24, no room stated), part 3 on a peer whose
+    /// ceiling would run it, this node with room for 16, and a machine able to
+    /// run it whole with no disk — never the carrier, and the model stays
+    /// carrying's, not a chain's. Returns the part-3 holder.
+    fn the_roomless_holders_shape() -> (Arc<SharedState>, AutoShardManager, ModelId, NodeId) {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 1;
+        let (state, manager) = make_test_manager_with_config(config);
+        state.models.auto_manage_default_model_cap.store(0, Relaxed);
+        let mid = register_manifest_with_sized_shards(
+            &state,
+            "carry-past-the-roomless",
+            32,
+            &[(0, 8), (8, 16), (16, 24), (24, 32)],
+            PART,
+        );
+        state
+            .model_process_pool
+            .test_cost_curve
+            .insert(mid.clone(), CURVE);
+        let front = peer(&state, 2, Some(ceiling_for(24)));
+        holds(&state, &mid, &front, &[0, 1, 2]);
+        let back = peer(&state, 5, Some(ceiling_for(16)));
+        holds(&state, &mid, &back, &[3]);
+        peer_with_disk(&state, 6, Some(ceiling_for(32)), 0);
+        state
+            .local_capability
+            .store(Some(Arc::new(capability(Some(ceiling_for(16)), 100_000))));
+        state
+            .region_demand
+            .insert((mid.clone(), "BE".to_string()), 2.0);
+        let mut trust = crate::types::ModelTrustInfo::new_discovered();
+        trust.trust_level = crate::types::ModelTrustLevel::DemandVerified;
+        state.models.model_trust.insert(mid.clone(), trust);
+        (state, manager, mid, back)
+    }
+
+    fn resident(
+        model: &str,
+        layers: u32,
+        gives_way: Option<swarmllm_types::GivesWay>,
+    ) -> crate::types::ResidentModelLayers {
+        crate::types::ResidentModelLayers {
+            model_id: model.into(),
+            layers,
+            ranges: Vec::new(),
+            decode_us_per_layer: None,
+            card_layers: None,
+            gives_way,
+            card_free_at_load_mb: None,
+            on_processor_because: None,
+            expert_banks: None,
+        }
+    }
+
+    /// A holder that states no room carries none of the model (#550, #427's
+    /// tier run 2026-12-15: `6871fc97` stated a budget of 0 in 44 of 45
+    /// plans, its ceiling counted, and Qwen3.6 35B-A3B answered 503 on every
+    /// ask while carrying elected nobody). Counted at its ceiling the model
+    /// is carried; at the room it states, part 3 is uncarried and this node
+    /// is offered it.
+    #[test]
+    fn a_holder_that_states_no_room_carries_nothing_and_its_layers_are_carried() {
+        let (state, manager, mid, back) = the_roomless_holders_shape();
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        assert_eq!(manager.carried_layers(&manifest, None), Some(32));
+        assert!(
+            !manager.needs_carrier(&manifest),
+            "control: by ceilings, carried"
+        );
+        state
+            .models
+            .stated_room
+            .note(&back, Some(0), std::time::Instant::now());
+        assert_eq!(manager.carried_layers(&manifest, None), Some(24));
+        assert!(manager.needs_carrier(&manifest));
+        assert_eq!(
+            manager.carrier_for(&manifest).as_ref(),
+            Some(state.identity.node_id())
+        );
+        assert_eq!(offered(&manager, &state), vec![3]);
+    }
+
+    /// A holder running the model counts the layers it has loaded, whatever
+    /// room it states beside them: its budget is what is LEFT once they are.
+    #[test]
+    fn a_holder_running_the_model_counts_the_layers_it_has_loaded() {
+        let (state, manager, mid, back) = the_roomless_holders_shape();
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        state
+            .models
+            .stated_room
+            .note(&back, Some(0), std::time::Instant::now());
+        {
+            let mut entry = state.peer_registry.get_mut(&back).unwrap();
+            let cap = entry.capability.as_mut().unwrap();
+            cap.resident_layers.push(resident(&mid.0, 8, None));
+        }
+        assert_eq!(manager.carried_layers(&manifest, None), Some(32));
+        assert!(!manager.needs_carrier(&manifest));
+    }
+
+    /// A holder that cannot run its part still keeps it while no other
+    /// computer holds it — the seed the carrier fetches from (#550, the
+    /// design debate of 2026-12-15) — and gives it back once another does.
+    #[test]
+    fn a_roomless_holder_keeps_the_part_only_it_holds_until_another_does() {
+        let (state, manager, mid, back) = the_roomless_holders_shape();
+        state
+            .models
+            .stated_room
+            .note(&back, Some(0), std::time::Instant::now());
+        let part = ShardId {
+            model_id: mid.clone(),
+            index: 3,
+        };
+        assert!(
+            manager.copy_carries_model(&part, &back),
+            "its only copy is the seed"
+        );
+        let local = state.identity.node_id().clone();
+        holds(&state, &mid, &local, &[3]);
+        assert!(
+            !manager.copy_carries_model(&part, &back),
+            "another computer holds and runs it: this copy carries nothing"
+        );
+    }
+
+    /// A holder's own idle worker is counted once (review 2026-12-15): its
+    /// loaded layers OR the room freeing it would give, never both. 8 layers
+    /// loaded and idle, giving back 1600 MB, with no budget beside them, is
+    /// 8 layers — not 8 plus the 8 that 1600 MB fits.
+    #[test]
+    fn a_holders_own_idle_worker_is_counted_once() {
+        use super::Counting;
+        let (state, manager, mid, back) = the_roomless_holders_shape();
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        let idle = swarmllm_types::GivesWay {
+            card_mb: 0,
+            machine_mb: CURVE.1 * 8,
+        };
+        let cap = {
+            let mut entry = state.peer_registry.get_mut(&back).unwrap();
+            let cap = entry.capability.as_mut().unwrap();
+            cap.ram_model_budget_mb = Some(0);
+            cap.resident_layers.push(resident(&mid.0, 8, Some(idle)));
+            cap.clone()
+        };
+        state.note_stated_room(&back, &cap);
+        assert_eq!(
+            manager.carry_layers(&back, &manifest, CURVE, Counting::RoomLately),
+            Some(8)
+        );
+    }
+
+    /// The seed holds for a POPULAR model nobody asked for (review
+    /// 2026-12-15): counted at its room, its roomless holder reads it many
+    /// layers short — past the popular branch's few, so carrying is not
+    /// wanted — yet that holder's only copy of part 3 is kept, as the ceiling
+    /// rule kept it.
+    #[test]
+    fn a_popular_models_roomless_holder_keeps_its_only_copy() {
+        use crate::model::huggingface::popular::{PopularBase, PopularSnapshot};
+        let (state, manager, mid, back) = the_roomless_holders_shape();
+        state.region_demand.clear();
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        state.models.hf_popular.store(Arc::new(PopularSnapshot {
+            bases: vec![PopularBase {
+                model_id: mid.0.clone(),
+                ..Default::default()
+            }],
+            fetched_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        }));
+        assert!(!manager.asked_for(&mid), "nobody asks");
+        state
+            .models
+            .stated_room
+            .note(&back, Some(0), std::time::Instant::now());
+        assert!(
+            !manager.carrying_wanted(&manifest),
+            "8 short of 32 by its room: past the popular branch's few"
+        );
+        let part = ShardId {
+            model_id: mid.clone(),
+            index: 3,
+        };
+        assert!(manager.copy_carries_model(&part, &back));
+    }
+
+    /// The room a capability states is its model budget plus what its idle
+    /// workers would give back; a capability stating no budget states none.
+    #[test]
+    fn a_capabilitys_stated_room_is_its_budget_and_what_it_would_give_back() {
+        use crate::daemon::state::stated_room::stated_room_mb;
+        let mut cap = capability(None, 0);
+        assert_eq!(stated_room_mb(&cap), None);
+        cap.ram_model_budget_mb = Some(1000);
+        assert_eq!(stated_room_mb(&cap), Some(1000));
+        let idle = swarmllm_types::GivesWay {
+            card_mb: 0,
+            machine_mb: 500,
+        };
+        cap.resident_layers.push(resident("idle", 4, Some(idle)));
+        cap.resident_layers.push(resident("busy", 4, None));
+        assert_eq!(stated_room_mb(&cap), Some(1500));
     }
 
     /// Prune keeps a copy without which the model's holders could not carry it,

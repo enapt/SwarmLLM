@@ -2517,6 +2517,7 @@ pub(crate) async fn dispatch_network_messages(
                                             if let Some(mut peer) =
                                                 shared_state.peer_registry.get_mut(&cap.node_id)
                                             {
+                                                shared_state.note_stated_room(&cap.node_id, &cap);
                                                 peer.capability = Some(
                                                     crate::api::admin::capability_as_kept(cap.clone()),
                                                 );
@@ -3801,6 +3802,7 @@ fn install_capability_heard_before_known(
                 version = %cap.version,
                 "Installed the capability a computer gossiped before this node knew it (#405)"
             );
+            shared_state.note_stated_room(sender, &cap);
             entry.capability = Some(crate::api::admin::capability_as_kept(cap));
             // Installed now, so heard no earlier than now (#484) — later than
             // it arrived, which only ever withholds a credit.
