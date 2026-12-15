@@ -472,8 +472,18 @@ impl DiskTier {
                     let _ = std::fs::remove_file(&path);
                 }
             }
-            // Only an empty folder goes; a folder in use stays.
-            let _ = std::fs::remove_dir(&dir);
+            // Only an empty folder goes, and only one left alone a while: a
+            // save makes its model's folder before its file, so a folder just
+            // made is empty until then, and another worker's pass removing it
+            // dropped that save (the .346 review).
+            let left_alone = std::fs::metadata(&dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .unwrap_or_default();
+            if left_alone > UNFINISHED_AFTER {
+                let _ = std::fs::remove_dir(&dir);
+            }
         }
     }
 }

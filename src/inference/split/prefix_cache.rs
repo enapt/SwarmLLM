@@ -623,8 +623,6 @@ impl KvSnapshot {
     }
 }
 
-/// Bytes of one layer's pair of tensors (K and V, or a recurrent layer's two
-/// states).
 /// Whether `t` reads only part of the buffer it sits on — a view. Contiguity
 /// alone cannot say: a one-key/value-head cache narrowed along its positions
 /// from 0 is contiguous at offset 0 and still sits on the longer buffer, so
@@ -640,6 +638,8 @@ fn reads_part_of_its_buffer(t: &Tensor) -> bool {
         (Storage::Cpu(c), DType::F16) => c.as_slice::<half::f16>().map(<[_]>::len),
         (Storage::Cpu(c), DType::BF16) => c.as_slice::<half::bf16>().map(<[_]>::len),
         (Storage::Cpu(c), DType::F32) => c.as_slice::<f32>().map(<[_]>::len),
+        // The 8-bit cache's rows (#606).
+        (Storage::Cpu(c), DType::U8) => c.as_slice::<u8>().map(<[_]>::len),
         #[cfg(feature = "candle-cuda")]
         (Storage::Cuda(c), DType::F16) => c.as_cuda_slice::<half::f16>().map(|s| s.len()),
         #[cfg(feature = "candle-cuda")]
@@ -651,6 +651,8 @@ fn reads_part_of_its_buffer(t: &Tensor) -> bool {
     held.map_or(true, |n| n != t.elem_count())
 }
 
+/// Bytes of one layer's pair of tensors (K and V, or a recurrent layer's two
+/// states).
 fn pair_bytes(a: &Tensor, b: &Tensor) -> usize {
     a.elem_count() * a.dtype().size_in_bytes() + b.elem_count() * b.dtype().size_in_bytes()
 }
@@ -6631,6 +6633,10 @@ mod tests {
         assert!(reads_part_of_its_buffer(&whole.narrow(2, 4, 4).unwrap()));
         assert!(reads_part_of_its_buffer(&whole.transpose(2, 3).unwrap()));
         assert!(!reads_part_of_its_buffer(&cut.force_contiguous().unwrap()));
+        // The 8-bit cache's rows (#606) are read too, not copied as a view.
+        let bytes = Tensor::zeros((1usize, 1, 8, 136), candle_core::DType::U8, &dev).unwrap();
+        assert!(!reads_part_of_its_buffer(&bytes));
+        assert!(reads_part_of_its_buffer(&bytes.narrow(2, 0, 4).unwrap()));
 
         let snap = KvSnapshot {
             token_count: 4,
