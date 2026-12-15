@@ -113,7 +113,7 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## How a layer keeps its KV cache — `layers::kv_storage` is the one answer
 
-**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND priced (`kv_budget::KvLayout`); writes go via `layers::appending_to`. Processor kernels read halves and 8-bit rows in place (`attn_rows::chunk_partials_of`). 8-bit rows (#606, AVX2 default: `…_KV_Q8_PROCESSOR=0|1`; ARM: integer scores, `…_Q8_SCORES`): VALUES via `kv_write::values_of`. A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen|registers`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
+**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND priced (`kv_budget::KvLayout`); writes go via `layers::appending_to`. Processor kernels read halves and 8-bit rows in place (`attn_rows::chunk_partials_of`). 8-bit rows (#606, AVX2+ARM default: `…_KV_Q8_PROCESSOR=0|1`; ARM scores: `…_Q8_SCORES`): VALUES via `kv_write::values_of`. A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen|registers`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
 
 → `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16", § "The processor's KV cache as 8-bit rows"
 
@@ -137,13 +137,13 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (2026-10-19, #179)
 
-**`inference::attn_rows`** computes a row for both processor kernels; `key_origin` is REQUIRED. A new processor attention path calls it; a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt (A/B `SWARMLLM_DECODE_PV=keys`).
+**`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A new path calls it; a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt, six-row tiles (A/B `SWARMLLM_DECODE_PV=keys`, `…_QK_ROWS=4`, `…_PV_ROWS=4`).
 
 → `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
 
 ## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact
 
-On ARM `gemm` multiplies one row and several with different kernels: make every matmul it reaches order-free (`qwen35::tests::weights_of`).
+On ARM `gemm` multiplies one row and several differently: make every matmul it reaches order-free (`qwen35::tests::weights_of`).
 
 → `docs/invariants/inference.md` § "A test across forward widths is exact only where every matmul is"
 
@@ -195,7 +195,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 → `docs/invariants/inference.md` § "Qwen 3.5's delta rule is ONE op per layer", § "Qwen3-Next: value heads grouped by key head"
 
-## A sliding window is cut where it binds, and its cache keeps the window (2026-10-15/16, #278, #281)
+## A sliding window is cut where it binds, its cache keeps the window (2026-10-15/16, #278, #281)
 
 **`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it once for both attention entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Read per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure is the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer, and a new path that splits or pre-embeds asks it.
 

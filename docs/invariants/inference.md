@@ -5385,6 +5385,16 @@ then 32 tokens written. llama.cpp `4b1a27f`'s `llama-batched-bench -npp 8000 -nt
 Before the change, the same benchmark read 92.0-98.2 ms a token (3B) and 148.1-158.1 (7B) at
 ~8,000 positions (12-03); now 80.7-82.5 and 137.4-139.2.
 
+**Six rows a tile (2026-12-15, #609).** A chunk's scores are made six rows × two keys at a time and its `Σ p·v` six
+rows × sixteen lanes (`SCORE_TILE_MOST_ROWS`, `VALUE_TILE_MOST_ROWS`: twelve accumulators, llama.cpp's
+`GEMM_RM × GEMM_RN` of `ggml-cpu/simd-gemm.h`), four before. A tile changes only how many rows share a loaded key or
+value vector; each output is the same lanes and tree, so the bits are the same (tested at 1-6 rows in
+`the_vector_kernels_are_the_portable_arithmetic_exactly`). Ryzen 7 5800H, the live node stopped, one binary, ABBA: a
+512-row chunk at 8,192 keys over 8 layers −10.3% on one thread, −6.6% on eight; an 8,000-token Llama 3.2 3B prompt
+96.7 → 100.7 tok/s end to end; a Neoverse (CI, 4 threads) −3.9% on the chunk, −2.0% in the 8-bit cache's value tile
+alone. A/B `SWARMLLM_QK_ROWS=4`, `SWARMLLM_PV_ROWS=4`. Integer scores keep four rows (their
+pairs are `MOST_Q8I_PAIRS`).
+
 **What a change must keep.** The fold order: a new parallel shape computes partials anywhere
 but folds a row's chunks in chunk order through `merge_into`. The path choice may read the
 pool; nothing that changes a bit may.
@@ -7079,8 +7089,14 @@ Reading a 16K prompt at 8 threads held this laptop's thermal zone at 95.9 C and 
 
 **Quality, measured (step 3, 2026-12-15; `~/swarmllm-gate/n1214/q8_quality/`)**: a code hidden at 10%, 50% and 90% of a prompt, asked for at the end, on processor-only nodes in a network namespace, half cache against 8-bit, each reply scored token by token against llama.cpp on the same prompt (`score_against_reference.py`). Llama 3.2 3B at 8,837 tokens and Qwen2.5 Coder 7B at 5,023: all 12 replies found the code (and 5 of 5 at 14,625 tokens before a heat stop); the 8-bit replies matched llama.cpp's first choice at **272 of 276 tokens** against the half cache's 303 of 304, the other four its second, within 0.019, 0.194, 0.015 and 0.303 logits — near-ties, inside the scorer's bar for a correct path (97% and 0.35). Two 8-bit replies were word for word the half cache's; one (3B at 50%) was llama.cpp's own reply where the half cache's was not.
 
-**Why not on ARM.** A 64-bit ARM processor keeps halves: there attention is bound by arithmetic, not memory, and the
-8-bit rows read 1.22-1.25× slower than halves on CI's Apple M1 (`docs/plans/q8_kv_cache.md` § ARM, step 1b).
+**On ARM, from integer scores (2026-12-15 evening).** In the values arithmetic above ARM's attention is bound by
+arithmetic, not memory, and the 8-bit rows read 1.22-1.25× slower than halves on CI's Apple M1. Scored in integers
+(below) they are no slower: against halves, decode at 2-16K positions 0.91-0.99× on two Apple M1 runners (`macos-15`,
+`macos-26`) and 0.93-0.94× on a Neoverse (`ubuntu-24.04-arm`), a 512-row prompt chunk at 8K 0.89-0.91× and 1.03×
+(min of 16 and 8, the VMs noisy; `docs/plans/q8_kv_cache.md` § "On Apple M1, four lanes"). Replies in integers matched
+values' (above) at every depth, rank for rank but one token at a 0.005 gap; the integer arithmetic is the same bits on
+every kernel, so x86's scores are ARM's. So every 64-bit ARM build keeps 8-bit rows (`Q8_CACHE_BY_DEFAULT`); a
+processor without FEAT_FP16 (a Raspberry Pi 4's A72) keeps neither halves nor 8-bit rows (`widens_half_in_hardware`).
 
 Prior art: llama.cpp `-ctk q8_0 -ctv q8_0` (`GGML_TYPE_Q8_0`; its CPU attention converts a q8_0 V row per position,
 `ggml-cpu/ops.cpp` `v_to_float`), Ollama `OLLAMA_KV_CACHE_TYPE=q8_0`.

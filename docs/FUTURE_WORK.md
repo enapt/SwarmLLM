@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #600**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #610**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3898,9 +3898,36 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
+#### #609 — A processor's prompt at an agent's depth is a third to two thirds attention, and its kernel leaves half a core idle
+`P2` · perf-local · **OPEN (six-row tiles shipped on main: an 8K prompt +4%; levers left below)** — 2026-12-15 · related: #606, #179, #546
+
+**Measured 2026-12-15** (Ryzen 7 5800H, the live node stopped, `attn_bench` in Llama-3.2-3B's shape `24,8,128`,
+`n1215/attn_depth`, `attn_scale`): a 512-row prompt chunk against 8,192 keys over 8 layers takes ~1.03-1.12 s on 8
+threads (half cache) — ~3.7 s over the 3B's 28 layers, so attention is ~30% of an 8K prompt (~90 s), ~55% at 20K and
+~70% at 40K (ESTIMATED from the chunk cost; the window's long profiles died in a heat stop, gotcha #1305). Thread
+scaling, same kernel: 1 thread 38.5 GMAC/s, 4 threads 129 (0.84 a thread), 8 threads 220 (0.71) — one thread is ~55%
+of a Zen 3 core's 16 MAC a cycle, and the loss past it is the all-core clock and heat, not the kernel. **Prior art**:
+the kernels already tile as llama.cpp's `ggml-cpu/simd-gemm.h` does (`GEMM_RM × GEMM_RN`: 6 × 2 on AVX2 — 12 + 2 + 1
+of 16 registers — 4 × 4 on NEON) and as its tiled flash attention (PR #19012, #19422); ours scores 4 × 2 and sums
+values 4 rows × 16 lanes. **Tried**: six-row tiles for both (the same arithmetic per row, #179 untouched —
+`the_vector_kernels_are_the_portable_arithmetic_exactly` at 5 and 6 rows), A/B window `n1215/tile_ab` (one thread,
+eight threads) and `n1215/tile_e2e` (an 8K prompt through `prefill_bench`). Integer scores stay 4 rows.
+**Measured 2026-12-15 17:02-17:55Z** (the live node stopped, one binary, ABBA across processes, min per arm, 512 rows
+at 8,192 keys over 8 layers): one thread, half cache 5,358 ms at 4 rows → 4,808 with both six-row tiles (**−10.3%**;
+values only −3.4%, scores only −6.7%), the 8-bit cache 5,339 → 4,945 (−7.4%); eight threads, half 959 → 896 (−6.6%),
+8-bit 1,021 → 947 (−7.2%). **An 8,000-token prompt end to end** (`prefill_bench`, Llama-3.2-3B, the default 8-bit
+cache, 8 threads, `n1215/tile_e2e`, 18:14-18:25Z, ABBA): 84.6 / 82.7 s at four rows, 79.5 / 79.9 s at six — **96.7 →
+100.7 tok/s (+4.1%)**, decode at 8K 73.1 → 72.2 ms. **Six rows are the default since 2026-12-15** (`attn_rows::
+score_tile_rows`, `value_tile_rows`; A/B `SWARMLLM_QK_ROWS=4`, `SWARMLLM_PV_ROWS=4`). **ARM** (CI `ubuntu-24.04-arm`, a
+Neoverse, 4 threads, the same chunk, three ABBA rounds): half 3,436 → 3,303 ms (−3.9%), the 8-bit cache in integers
+(value tile only — integer scores keep four rows) 3,541 → 3,471 (−2.0%).
+**Left**: the value sum's `KEY_SUB` and the score tile's reduction (`lane_trees`' `hadd`s), each behind its own switch;
+past them the kernel's form (a dot per score against llama.cpp's outer-product GEMM tile) is #179's arithmetic and
+stays.
+
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
-`P2` · perf-local · **OPEN (steps 1-3 done: on by default in x86 AVX2 builds since 2026-12-15; residual: ARM (step
-1b) and the card (step 4))** — 2026-12-14 · design debate
+`P2` · perf-local · **OPEN (steps 1-3 and 1b done: on by default in x86 AVX2 builds and on 64-bit ARM since
+2026-12-15; residual: the card (step 4))** — 2026-12-14 · design debate
 2026-12-14 · plan: `docs/plans/q8_kv_cache.md`
 
 **Step 1, 2026-12-14**: both processor kernels read an 8-bit cache in registers, bit-exact against the f32 kernels on
@@ -3923,7 +3950,7 @@ logits. Five more families (a ~2,400-token document with the code in it, and a s
 mini, Phi-4 mini, Qwen3 1.7B, Mistral 7B v0.3): **582 of 604 tokens rank 1 against the half cache's 584 of 608**,
 every miss of either a rank-2/3 near-tie or a SentencePiece re-tokenisation artifact the scorer documents (largest
 gaps 1.55 and 1.44, both on SentencePiece models); every 8-bit reply found the code (Qwen3.5 2B too, unscored).
-**ON by default in x86 AVX2 builds** (`layers::Q8_CACHE_BY_DEFAULT`; `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves).
+**ON by default in x86 AVX2 builds, and on 64-bit ARM since step 1b** (`layers::Q8_CACHE_BY_DEFAULT`; `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves).
 **At 10 threads, one binary, ABBA** (`~/swarmllm-gate/pv546/ab10.out`, 8K deep, 2026-12-14 21:45-22:06Z): Llama 3.2
 3B decode **70.2-70.7 ms against 80.9-86.0 (−13 to −18%)**, Qwen2.5 Coder 7B 131.2-131.7 against 134.2-140.8 (its 4
 KV heads make the cache a smaller share of each step); the prompt read 1.6% slower on the 3B (97.6 against 99.2
@@ -3932,8 +3959,7 @@ tok/s), level on the 7B (49.0 against 48.8). `attn_bench` in the 7B's shape (`28
 the 7B's 7 query heads a KV head (two register tiles) it took 12.2-13.7 ms against 10.5-11.1 in registers, at the 3B's 3
 16.1-18.7 against 14.0-14.5 — so only a prompt task (16+ rows) widens first. A saved prompt (#605) is written as the rows:
 Llama 3.2 1B, 5,844 positions, **101.8 MB against 191.5**, restored in 82 ms, the turn after a restart 1.69 s, the
-same reply (`n1214/saved_prompts/rig_q8.out`). **Residual**: ARM keeps halves until step 1b (the query quantised, K's
-dot in integers; prior art in the plan); the card (step 4).
+same reply (`n1214/saved_prompts/rig_q8.out`). **Residual**: the card (step 4).
 
 **Step 1b BUILT 2026-12-15** (`attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`, default integers on ARM
 only). Decode attention, Llama-3.2-3B's shape, min of 32 (CI `ubuntu-24.04-arm`, 4 threads; the M1 found no runner
@@ -3943,8 +3969,10 @@ memory. On x86 integers save nothing in a step and cost ~6% of a prompt (plan §
 **ARM's prompt pass, measured and fixed 2026-12-15 evening**: a 512-row chunk in eight integer lanes took 1.14× the
 half cache (two conversions and two multiply-adds per pair-block ran the integer kernel at float speed); summed in
 integers first (four lanes, llama.cpp's NEON q8_0 dot) it is **1.03×**, and decode **0.93×** (was 0.95×) — plan § Step
-1b. **Left before ARM turns the cache on**: the M1/M-series itself (`macos-15` found no runner three times) and the
-reply-quality rig (the integer lanes are exact and kernel-independent, so x86's scores hold on ARM bit for bit).
+1b. **ARM keeps 8-bit rows by default since 2026-12-15 night**: on two Apple M1 runners (`macos-15`, `macos-26`) decode at
+2-16K took 0.91-0.99× the half cache, a prompt chunk 0.89-0.91×; replies in integers matched values' at every depth
+(Llama 3.2 3B and Qwen2.5 Coder 7B, x86, the same bits as ARM's kernels) — plan § "On Apple M1, four lanes", § "Reply
+quality, integers against values".
 
 **What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
 114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K

@@ -3,7 +3,7 @@
 Status: **step 1 built and measured 2026-12-14 — the falsifier PASSED on x86 and FAILED on ARM** (CI's Apple M1:
 the 8-bit cache 1.22-1.25× SLOWER than the half cache); **step 2 (the cache, behind the switch) built and measured in
 a real model** (decode −17% at 12K positions, prompt read level; below); **step 3 (quality against llama.cpp)
-done 2026-12-15 — on by default in x86 AVX2 builds**; **step 1b (integer scores) built 2026-12-15**: the query quantised per 32-block (f32 scales), K dotted in integers in 8 exact lanes every kernel makes alike (NEON `sdot` or its `smull`/`saddlp`/`addp` stand-in, AVX2 `sign`+`maddubs`+`madd`), V unchanged (`attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`, default integers on ARM only, where the 8-bit cache itself stays off for now): on ARM (CI Neoverse), in four block-summed lanes, decode attention 0.93× halves and a prompt chunk 1.03× (eight lanes: 0.95× and 1.14×); on x86 it saves nothing and costs ~6% of a prompt, so x86 stays on values; the M1 and the reply-quality rig are left (§ Step 1b, measured). Step 4 (the card) not.
+done 2026-12-15 — on by default in x86 AVX2 builds**; **step 1b (integer scores) built 2026-12-15, and with it the 8-bit cache on by default on 64-bit ARM** (no slower than halves on two M1s and a Neoverse): the query quantised per 32-block (f32 scales), K dotted in integers in 4 exact lanes a block (both halves summed, as llama.cpp's NEON q8_0 dot) every kernel makes alike (NEON two `sdot`s chained or their `smull`/`saddlp`/`addp` stand-in, AVX2 `sign`+`maddubs`+`madd` folded high on low), V unchanged (`attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`, default integers on ARM only, where the 8-bit cache itself stays off for now): on ARM (CI Neoverse), in four block-summed lanes, decode attention 0.93× halves and a prompt chunk 1.03× (eight lanes: 0.95× and 1.14×); on x86 it saves nothing and costs ~6% of a prompt, so x86 stays on values; the M1 and the reply-quality rig are left (§ Step 1b, measured). Step 4 (the card) not.
 
 **ARM, measured** (CI's macos-15 runner, Apple M1 virtual, 3 threads; `attn_bench` built with no native CPU flags as
 the Mac's binary, the 3B shape, ABBA × 4, two sittings, minimums): at 8,192 positions **32.8 ms with the 8-bit cache
@@ -51,6 +51,24 @@ and one accumulator a pair (ARM tiles 4 × 3). Then (min per arm, two processes)
 **3,550 (1.03×)**, values 3,441 (1.00×, one process); decode at 2,048 / 8,192 / 16,384 half 11.3 / 44.3 / 87.8,
 integers **10.6 / 41.2 / 81.3 (0.93-0.94×)**. The new arithmetic is a new definition (`portable::dot_q8i`, every
 kernel bit for bit); nothing shipped read the old one — x86 defaults to values and ARM to halves.
+
+**On Apple M1, four lanes (2026-12-15 17:08-17:55Z, CI `macos-15` and `macos-26`, both "Apple M1 (Virtual)", the
+same bench)**: the VMs are noisy — one arm's samples span 2-10× — so only each arm's minimum is read (16 a decode depth,
+8 a prompt arm). Decode at 2,048 / 8,192 / 16,384, half → 8-bit in integers: `macos-15` 7.3 / 29.0 / 59.3 → 7.1 / 27.2
+/ 54.2 ms (0.97 / 0.94 / 0.91×), `macos-26` 6.9 / 26.7 / 60.0 → 6.7 / 26.3 / 56.2 (0.97 / 0.99 / 0.94×). A 512-row
+prompt chunk at 8,192: 3,154 → 2,866 (0.91×) and 2,950 → 2,613 (0.89×); values 3,100 → 3,083 and 3,047 → 2,986. Where
+the eight-lane values arithmetic took 1.22-1.25× halves on the M1, integers in four lanes are at or under them in both
+shapes, at half the memory.
+
+**Reply quality, integers against values (2026-12-15 15:31-16:59Z, x86, one binary, `SWARMLLM_Q8_SCORES`, the live node
+stopped, `n1215/q8i_quality`)**: a needle ("7319-KESTREL-42") at 10 / 50 / 90% of a 5-9K prompt, Llama-3.2-3B and
+Qwen2.5-Coder-7B — all twelve replies find it, the same words under both arithmetics. Scored token by token against
+llama.cpp (`score_against_reference.py`, its rank of each reply token): Llama 3B at 10% values 47/48 rank-1, integers
+47/48 (the same token, gap 0.019); at 50% values 34/34, integers 46/47 (one rank-2, gap 0.005); at 90% both 47/48 (the
+same token, gap 0.194); Qwen 7B at 10% both 56/56; at 50% values 55/56 (gap 0.015), integers and the 90% pair not
+scored — the kit's sustained-heat stop ended the scoring at 16:59:03Z (≥ 93 °C for 307 s; memory gotcha #1306). The
+integer lanes then were eight a block; four sum the same exact products in another grouping, so a score moves by at
+most an f32 rounding of the block's sum.
 
 **Step 1, measured** (Ryzen 7 5800H, `attn_bench` in Llama-3.2-3B's decode shape `24,8,128,28`, ABBA × 4 inside one
 binary, the live node stopped; minimum of each arm): at 32,768 positions the 8-bit cache's attention took **61.2 ms
@@ -107,7 +125,7 @@ weights. The lever left is fewer bytes per position — llama.cpp's `-ctk q8_0 -
 - **#179 holds by construction**: an int8 times an f16 scale is exact in f32 (7 + 11 bits), so the Q8 kernel must
   equal the f32 kernel run on the dequantised cache, bit for bit — a one-line test, and prompt-cache hits stay
   identical to a fresh read.
-- **On by default in x86 AVX2 builds since step 3 (2026-12-15)**, `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves, `=1`
+- **On by default in x86 AVX2 builds since step 3, on 64-bit ARM since step 1b (both 2026-12-15)**, `SWARMLLM_KV_Q8_PROCESSOR=0` keeps halves, `=1`
   keeps 8-bit rows on any processor (was: off behind `=1` until measured); `KvStorage::Q8` with `bytes_of(elems)` =
   elems × 17/16 in `kv_budget::KvLayout` (the one price); quantise in `layers::appending_to` (the one write).
 - **The card stays f16 for now**; its decode kernel is step 2, ahead of any wire change.

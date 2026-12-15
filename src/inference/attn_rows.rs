@@ -1002,8 +1002,8 @@ fn chunk_partials_scored<'m, K: CacheElem, V: CacheElem>(
 
     // 1. Raw scores: a tile of rows against a tile of keys, both held in L1,
     //    so a key row is read from L2 once per row tile — not once per four
-    //    rows (#119's defect: the cache re-read per query head) — rows four at a
-    //    time inside it.
+    //    rows (#119's defect: the cache re-read per query head) — rows four or
+    //    six at a time inside it ([`score_tile_rows`]).
     //    While a tile's scores are computed, its keys' VALUES are fetched
     //    into L2 for step 3 (#547): step 3 walks a sub-block's values sixteen
     //    lanes at a time across its keys, a stride the hardware prefetcher
@@ -1011,6 +1011,11 @@ fn chunk_partials_scored<'m, K: CacheElem, V: CacheElem>(
     //    latency — the half cache read in registers lost 20% on Llama-3.2-3B's
     //    shape to the scratch it replaced, which had streamed the chunk in.
     let fetch_ahead = in_memory && values_fetched_ahead();
+    let score_rows = if integer.is_some() {
+        4
+    } else {
+        score_tile_rows()
+    };
     let mut fetched_to = c0;
     let mut r = 0;
     while r < nr {
@@ -1026,7 +1031,7 @@ fn chunk_partials_scored<'m, K: CacheElem, V: CacheElem>(
             }
             let mut rr = r;
             while rr < r + rt {
-                let rb = (r + rt - rr).min(4);
+                let rb = (r + rt - rr).min(score_rows);
                 let want = keys_read(&keys[rr..rr + rb], c0);
                 let (from, to) = (want.start.max(kt), want.end.min(kt + kn));
                 if from < to {
@@ -1118,15 +1123,16 @@ fn chunk_partials_scored<'m, K: CacheElem, V: CacheElem>(
     }
     // Every task's rows, a decode step's too (#546): keys in sub-blocks small
     // enough to stay in L1 while every row of the task is accumulated over
-    // them, four rows at a time with their outputs held in registers. A
-    // sub-block every row of the four reads in full goes through the blocked
-    // loop; one at a row's edge, row by row.
+    // them, [`value_tile_rows`] rows at a time with their outputs held in
+    // registers. A sub-block every row of the tile reads in full goes through
+    // the blocked loop; one at a row's edge, row by row.
+    let rows_at_once = value_tile_rows();
     let mut a = span.start;
     while a < span.end {
         let b = (a + KEY_SUB).min(span.end);
         let mut r = 0;
         while r < nr {
-            let rb = (nr - r).min(4);
+            let rb = (nr - r).min(rows_at_once);
             let block = &keys[r..r + rb];
             if block.iter().all(|k| k.start <= a && b <= k.end) {
                 pv_rows::<V>(
@@ -1163,13 +1169,51 @@ const KEY_TILE: usize = 16;
 /// Keys per sub-block of a prompt's `Σ p·v` loop: 32 value rows, 16 KB at
 /// `d = 128`.
 const KEY_SUB: usize = 32;
+/// The most rows one [`pv_rows`] call holds in registers: six (twelve
+/// accumulators on AVX2, beside two value vectors and a broadcast — the shape
+/// of llama.cpp's f32 GEMM tile, `GEMM_RM × GEMM_RN = 6 × 2` in
+/// `ggml-cpu/simd-gemm.h`).
+const VALUE_TILE_MOST_ROWS: usize = 6;
+
+/// The most rows one [`qk_rows`] call scores at once: six, two keys at a time
+/// (twelve accumulators, the same tile as [`VALUE_TILE_MOST_ROWS`]).
+const SCORE_TILE_MOST_ROWS: usize = 6;
+
+/// How many rows a score tile covers: six ([`SCORE_TILE_MOST_ROWS`]), or four
+/// under `SWARMLLM_QK_ROWS=4` — the A/B. Every score is `portable::dot`'s
+/// lanes and tree either way, so a row's attention is the same bits (#179);
+/// only how many rows share each loaded key vector changes. Six took 6.7% off
+/// a 512-row chunk's attention at 8,192 keys on one Zen 3 thread (#609).
+/// Integer scores ([`qk_rows_q8i`]) keep four.
+fn score_tile_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| match std::env::var("SWARMLLM_QK_ROWS").as_deref() {
+        Ok("4") => 4,
+        _ => SCORE_TILE_MOST_ROWS,
+    })
+}
+
+/// How many rows a chunk's `Σ p·v` holds in registers at once: six
+/// ([`VALUE_TILE_MOST_ROWS`]), or four under `SWARMLLM_PV_ROWS=4` — the A/B.
+/// Either way each output is the same fused multiply-adds over the keys in
+/// order, so the rows' attention is the same bits (#179); only how many rows
+/// share each loaded value vector changes. With [`score_tile_rows`]' six, an
+/// 8,000-token prompt read 4% faster end to end (#609).
+fn value_tile_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| match std::env::var("SWARMLLM_PV_ROWS").as_deref() {
+        Ok("4") => 4,
+        _ => VALUE_TILE_MOST_ROWS,
+    })
+}
+
 /// Up to this many rows a chunk's `Σ p·v` walks the keys in order instead —
 /// only under `SWARMLLM_DECODE_PV=keys` ([`decode_sums_key_by_key`]).
 const KEYS_OUTER_MAX_ROWS: usize = 8;
 
 /// Whether a decode step's few rows sum their values one key at a time — an
 /// [`axpy`] per key per row into the row's output in memory — instead of the
-/// blocked loop a prompt's rows take ([`pv_rows`]: four rows' outputs held in
+/// blocked loop a prompt's rows take ([`pv_rows`]: four or six rows' outputs held in
 /// registers over 32-key sub-blocks). Off by default (#546).
 ///
 /// The per-key loop loads and stores its accumulator on every multiply-add,
@@ -1391,18 +1435,20 @@ fn qk_rows<T: CacheElem>(q: &[f32], rb: usize, k: &[T], keys: usize, d: usize, o
         }};
     }
     match rb {
+        6 => rows!(6; 2; 1),
+        5 => rows!(5; 2; 1),
         4 => rows!(4; 2; 1),
         3 => rows!(3; 2; 1),
         2 => rows!(2; 4; 3, 2, 1),
         1 => rows!(1; 8; 7, 6, 5, 4, 3, 2, 1),
-        _ => unreachable!("qk_rows takes 1-4 rows"),
+        _ => unreachable!("qk_rows takes 1-{SCORE_TILE_MOST_ROWS} rows"),
     }
 }
 
-/// `R × C` scores (`R · C ≤ 8`): `out[r * CHUNK + c] = dot(q_r, k_c)`.
+/// `R × C` scores (`R · C ≤ 12`): `out[r * CHUNK + c] = dot(q_r, k_c)`.
 #[inline(always)]
 fn qk<T: CacheElem, const R: usize, const C: usize>(q: &[f32], k: &[T], d: usize, out: &mut [f32]) {
-    assert!(R * C <= 8 && q.len() >= R * d && k.len() >= C * T::row_len(d));
+    assert!(R * C <= 12 && q.len() >= R * d && k.len() >= C * T::row_len(d));
     assert!(out.len() >= (R - 1) * CHUNK + C);
     #[cfg(all(
         target_arch = "x86_64",
@@ -1521,8 +1567,8 @@ fn qk_q8i<const R: usize, const C: usize>(
     portable::qk_q8i::<R, C>(qi, qs, k, d, out)
 }
 
-/// `o_r += Σ_{j < keys} p_rj · v_j` for `rb` rows (≤ 4), in key order — [`axpy`]
-/// per key, rows sharing each loaded value vector. Row `r`'s probabilities are
+/// `o_r += Σ_{j < keys} p_rj · v_j` for `rb` rows (≤ [`VALUE_TILE_MOST_ROWS`]),
+/// in key order — [`axpy`] per key, rows sharing each loaded value vector. Row `r`'s probabilities are
 /// `p[r * CHUNK..]`; its output is `o[r * o_stride..][..d]`.
 fn pv_rows<T: CacheElem>(
     p: &[f32],
@@ -1536,7 +1582,7 @@ fn pv_rows<T: CacheElem>(
     if keys == 0 {
         return;
     }
-    assert!((1..=4).contains(&rb) && v.len() >= keys * T::row_len(d));
+    assert!((1..=VALUE_TILE_MOST_ROWS).contains(&rb) && v.len() >= keys * T::row_len(d));
     assert!(p.len() >= (rb - 1) * CHUNK + keys && o.len() >= (rb - 1) * o_stride + d);
     macro_rules! go {
         ($r:literal) => {{
@@ -1568,6 +1614,8 @@ fn pv_rows<T: CacheElem>(
         }};
     }
     match rb {
+        6 => go!(6),
+        5 => go!(5),
         4 => go!(4),
         3 => go!(3),
         2 => go!(2),
@@ -1749,7 +1797,18 @@ mod avx {
         )
     }
 
-    /// `R × C` scores, `R · C ≤ 8`. `q`: `R` rows of `d`; `k`: `C` rows of `d`;
+    /// Four dot products' lane accumulators → their four sums, each
+    /// [`lane_trees`]' tree: two levels of pairs, then the halves added.
+    #[inline(always)]
+    unsafe fn lane_trees4(v: [__m256; 4]) -> __m128 {
+        let t0 = _mm256_hadd_ps(v[0], v[1]);
+        let t1 = _mm256_hadd_ps(v[2], v[3]);
+        let u = _mm256_hadd_ps(t0, t1);
+        _mm_add_ps(_mm256_castps256_ps128(u), _mm256_extractf128_ps(u, 1))
+    }
+
+    /// `R × C` scores, `R · C ≤ 12` (eight sums by [`lane_trees`], four more by
+    /// [`lane_trees4`]). `q`: `R` rows of `d`; `k`: `C` rows of `d`;
     /// `out[r * CHUNK + c]`.
     #[inline(always)]
     pub(super) unsafe fn qk<T: CacheElem, const R: usize, const C: usize>(
@@ -1773,14 +1832,23 @@ mod avx {
                 }
             }
         }
-        let mut v = [_mm256_setzero_ps(); 8];
+        let mut v = [_mm256_setzero_ps(); 12];
         for r in 0..R {
             for c in 0..C {
                 v[r * C + c] = acc[r][c];
             }
         }
-        let mut sums = [0f32; 8];
-        _mm256_storeu_ps(sums.as_mut_ptr(), lane_trees(v));
+        let mut sums = [0f32; 12];
+        _mm256_storeu_ps(
+            sums.as_mut_ptr(),
+            lane_trees([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]),
+        );
+        if R * C > 8 {
+            _mm_storeu_ps(
+                sums.as_mut_ptr().add(8),
+                lane_trees4([v[8], v[9], v[10], v[11]]),
+            );
+        }
         for r in 0..R {
             for c in 0..C {
                 let mut tail = 0f32;
@@ -1978,7 +2046,7 @@ mod neon {
         }
     }
 
-    /// `R × C` scores, `R · C ≤ 8`: `out[r * CHUNK + c] = dot(q_r, k_c)`.
+    /// `R × C` scores, `R · C ≤ 12`: `out[r * CHUNK + c] = dot(q_r, k_c)`.
     /// Lanes 0-3 and 4-7 of `portable::dot` are two vectors; `FADDP` twice
     /// adds them as its tree, `((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 +
     /// l7))`, then the tail.
@@ -2247,16 +2315,16 @@ mod tests {
     fn the_vector_kernels_are_the_portable_arithmetic_exactly() {
         // 70: a head width with a tail past the last whole vector of four.
         for d in [64usize, 70, 80, 100, 128, 256] {
-            let q = noise(4 * d, d as u32);
+            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
             let k = noise(8 * d, 7 + d as u32);
             let want = |r: usize, c: usize| {
                 let mut one = [0f32; 1];
                 portable::qk::<f32, 1, 1>(&q[r * d..], &k[c * d..], d, &mut one);
                 one[0]
             };
-            for rb in 1..=4usize {
+            for rb in 1..=SCORE_TILE_MOST_ROWS {
                 for keys in 1..=8usize {
-                    let mut out = vec![f32::NAN; 4 * CHUNK];
+                    let mut out = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
                     qk_rows(&q[..rb * d], rb, &k[..keys * d], keys, d, &mut out);
                     for r in 0..rb {
                         for c in 0..keys {
@@ -2271,11 +2339,11 @@ mod tests {
             }
 
             let keys = 37;
-            let p = noise(4 * CHUNK, 3 + d as u32);
+            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v = noise(keys * d, 11 + d as u32);
             let w = partial_len(d);
-            let start = noise(4 * w, 5);
-            for rb in 1..=4usize {
+            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
+            for rb in 1..=VALUE_TILE_MOST_ROWS {
                 let mut got = start.clone();
                 pv_rows(&p, rb, &v, keys, d, &mut got, w);
                 let mut want = start.clone();
@@ -2283,7 +2351,9 @@ mod tests {
                     1 => portable::pv::<f32, 1>(&p, &v, keys, d, &mut want, w),
                     2 => portable::pv::<f32, 2>(&p, &v, keys, d, &mut want, w),
                     3 => portable::pv::<f32, 3>(&p, &v, keys, d, &mut want, w),
-                    _ => portable::pv::<f32, 4>(&p, &v, keys, d, &mut want, w),
+                    4 => portable::pv::<f32, 4>(&p, &v, keys, d, &mut want, w),
+                    5 => portable::pv::<f32, 5>(&p, &v, keys, d, &mut want, w),
+                    _ => portable::pv::<f32, 6>(&p, &v, keys, d, &mut want, w),
                 }
                 assert_eq!(bits(&got), bits(&want), "pv d={d} rows={rb}");
             }
@@ -2310,25 +2380,25 @@ mod tests {
     #[test]
     fn the_kernels_read_halves_as_their_widened_copies_exactly() {
         for d in [64usize, 70, 80, 100, 128, 256] {
-            let q = noise(4 * d, d as u32);
+            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
             let k16 = halves(&noise(8 * d, 7 + d as u32));
             let k32 = widened(&k16);
-            for rb in 1..=4usize {
+            for rb in 1..=SCORE_TILE_MOST_ROWS {
                 for keys in 1..=8usize {
-                    let mut got = vec![f32::NAN; 4 * CHUNK];
+                    let mut got = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
                     qk_rows(&q[..rb * d], rb, &k16[..keys * d], keys, d, &mut got);
-                    let mut want = vec![f32::NAN; 4 * CHUNK];
+                    let mut want = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
                     qk_rows(&q[..rb * d], rb, &k32[..keys * d], keys, d, &mut want);
                     assert_eq!(bits(&got), bits(&want), "qk d={d} rows={rb} keys={keys}");
                 }
             }
             let keys = 37;
-            let p = noise(4 * CHUNK, 3 + d as u32);
+            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v16 = halves(&noise(keys * d, 11 + d as u32));
             let v32 = widened(&v16);
             let w = partial_len(d);
-            let start = noise(4 * w, 5);
-            for rb in 1..=4usize {
+            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
+            for rb in 1..=VALUE_TILE_MOST_ROWS {
                 let mut got = start.clone();
                 pv_rows(&p, rb, &v16, keys, d, &mut got, w);
                 let mut want = start.clone();
@@ -2442,25 +2512,25 @@ mod tests {
     fn the_kernels_read_8bit_rows_as_their_values_exactly() {
         for d in [64usize, 96, 128, 256] {
             let rs = q8_row_len(d);
-            let q = noise(4 * d, d as u32);
+            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
             let k8 = q8_rows(&noise(8 * d, 7 + d as u32), d);
             let k32 = q8_values(&k8, d);
-            for rb in 1..=4usize {
+            for rb in 1..=SCORE_TILE_MOST_ROWS {
                 for keys in 1..=8usize {
-                    let mut got = vec![f32::NAN; 4 * CHUNK];
+                    let mut got = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
                     qk_rows(&q[..rb * d], rb, &k8[..keys * rs], keys, d, &mut got);
-                    let mut want = vec![f32::NAN; 4 * CHUNK];
+                    let mut want = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
                     qk_rows(&q[..rb * d], rb, &k32[..keys * d], keys, d, &mut want);
                     assert_eq!(bits(&got), bits(&want), "qk d={d} rows={rb} keys={keys}");
                 }
             }
             let keys = 37;
-            let p = noise(4 * CHUNK, 3 + d as u32);
+            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v8 = q8_rows(&noise(keys * d, 11 + d as u32), d);
             let v32 = q8_values(&v8, d);
             let w = partial_len(d);
-            let start = noise(4 * w, 5);
-            for rb in 1..=4usize {
+            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
+            for rb in 1..=VALUE_TILE_MOST_ROWS {
                 let mut got = start.clone();
                 pv_rows(&p, rb, &v8, keys, d, &mut got, w);
                 let mut want = start.clone();
@@ -2472,7 +2542,9 @@ mod tests {
                     1 => portable::pv::<u8, 1>(&p, &v8, keys, d, &mut plain, w),
                     2 => portable::pv::<u8, 2>(&p, &v8, keys, d, &mut plain, w),
                     3 => portable::pv::<u8, 3>(&p, &v8, keys, d, &mut plain, w),
-                    _ => portable::pv::<u8, 4>(&p, &v8, keys, d, &mut plain, w),
+                    4 => portable::pv::<u8, 4>(&p, &v8, keys, d, &mut plain, w),
+                    5 => portable::pv::<u8, 5>(&p, &v8, keys, d, &mut plain, w),
+                    _ => portable::pv::<u8, 6>(&p, &v8, keys, d, &mut plain, w),
                 }
                 assert_eq!(bits(&got), bits(&plain), "portable pv d={d} rows={rb}");
             }
