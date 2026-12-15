@@ -6838,7 +6838,7 @@ documented). Caller sees Err in ~10–20s instead of `FIRST_TOKEN_TIMEOUT`
 `is_transient_remote_failure` retry in `dispatch_single` so a single
 silent-drop transparently re-routes to a different holder.
 
-**A relayed send too, and an ACK is the TARGET's (2026-12-16, FUTURE_WORK #610).** A send
+**A relayed send too, and an ACK is the TARGET's (2026-12-15, FUTURE_WORK #610).** A send
 to a peer reached only through an application relay (`try_relay_send`) was recorded
 without its delivery id, and the relay acknowledged on RECEIPT, then forwarded — or
 dropped at `debug!`: forwarding off, rate-limited, not the first hop, the target not
@@ -6859,7 +6859,7 @@ request timeout it would expire as a `Timeout`, silence against the RELAY's conn
 (`failure_counts_as_silence`) — and at most `MOST_HOPS_HELD_PER_PEER` (16) are held per
 peer, each an open stream of the 100 a connection carries; past it a relay acknowledges
 on receipt as before. Nothing new crosses the wire; an older relay still ACKs on receipt.
-**A relay that will not carry it is passed over, once** (the security review, 2026-12-16):
+**A relay that will not carry it is passed over, once** (the security review, 2026-12-15):
 a closed stream from a relay is charged to the TARGET by the caller
 (`record_peer_delivery`; two in a row eject it from the model's plans) — so a stale learned
 route, or a relay in metered hold or at its rate limit, would have ejected a healthy

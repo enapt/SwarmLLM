@@ -1415,7 +1415,7 @@ pub(crate) fn axpy<T: CacheElem>(a: f32, x: &[T], y: &mut [f32]) {
     portable::axpy(a, x, y)
 }
 
-/// `out[r * CHUNK + j] = dot(q_r, k_j)` for `rb` rows (≤ 4) and keys `0..keys`.
+/// `out[r * CHUNK + j] = dot(q_r, k_j)` for `rb` rows (≤ 6, the six-row tile) and keys `0..keys`.
 fn qk_rows<T: CacheElem>(q: &[f32], rb: usize, k: &[T], keys: usize, d: usize, out: &mut [f32]) {
     let rs = T::row_len(d);
     assert!(q.len() >= rb * d && k.len() >= keys * rs);

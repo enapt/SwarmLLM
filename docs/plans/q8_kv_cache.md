@@ -156,7 +156,7 @@ weights. The lever left is fewer bytes per position — llama.cpp's `-ctk q8_0 -
    the known risk for block-32 scales).
 4. The card's decode kernel (step 2 above), then a `KvPrice` test for Qwen2.5-32B over the three core cards at 16K.
 
-## Step 4 — what the card has to change (mapped 2026-12-16, no code yet)
+## Step 4 — what the card has to change (mapped 2026-12-15, no code yet)
 
 Nothing on the card stores or reads 8-bit rows today; every piece below is f16-specific unless marked generic.
 

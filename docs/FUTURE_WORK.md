@@ -552,7 +552,7 @@ plants another build's manifest on a peer-only node.
 ### Reliability and failover
 
 #### #610 — A split handed to a head that cannot run it waits up to 14 minutes in silence
-`P3` · reliability / the models between · **FIXED 2026-12-16** (reproduced end to end: 369.6 s → 7.6 s with a reply; left: (3), a head that is really loading says nothing until its first piece) — 2026-12-15 · related: #572, #483 (b), #464, #430
+`P3` · reliability / the models between · **FIXED 2026-12-15** (reproduced end to end: 369.6 s → 7.6 s with a reply; left: (3), a head that is really loading says nothing until its first piece) — 2026-12-15 · related: #572, #483 (b), #464, #430
 
 **Measured 2026-12-15 18:34-18:41Z** (the live node, v0.3.346 on all 8 peers): Qwen3.6-35B-A3B — routable again
 (#572's holes are gone; the preview chains US → AU → US → IT → TH) — asked once, "Name three primary colours". No
@@ -572,7 +572,7 @@ head accepts a delegated split after admission checks that read no memory (`disp
 `can_lead_a_split` reads which parts are on its DISK), so "a peer may refuse" happens only if its own router or
 loader fails, and it sends nothing while it loads or plans; (3) the asker has no signal that tells a head that is
 loading from one that is lost — `PromptProgress` comes only after a chain piece is answered.
-**Done 2026-12-16 — (1) and the dropped hand-off**: an ACK is the TARGET's. `handle_relayed_envelope` returns
+**Done 2026-12-15 — (1) and the dropped hand-off**: an ACK is the TARGET's. `handle_relayed_envelope` returns
 `relay::RelayHop` — a relay holds the hop until its target acknowledges (`PendingRrSend::answer_upstream`) and leaves it
 unanswered when it cannot carry it on, so the sender's send fails at once; a target whose dispatcher refuses a hand-off,
 relayed or direct, leaves it unanswered too; and a relayed send carries the caller's delivery id with one ACK deadline
@@ -585,7 +585,7 @@ ceiling rung and handed it the split; B's router refused in 0.28 s ("needs about
 itself, B refused its forward, and the reply was a 503 "Not enough memory in the swarm" at 20.8 s — the rest A's own
 start-up wait (#575, a rig node minutes old); the next ask, the decline remembered, 1.7 s. Evidence: `docs/invariants/network.md`
 § "ACK-Timeout Fast-Fail for rr Sends" (**A relayed send too**). Prior art: circuit relay v2's HOP `STATUS:OK` follows
-the destination's STOP OK. **Not the mixture of experts either** (read 2026-12-16): a processor head prices an MoE
+the destination's STOP OK. **Not the mixture of experts either** (read 2026-12-15): a processor head prices an MoE
 range at EVERY expert's bytes (`auto_manage/vram.rs`, `a_moe_model_is_charged_for_every_expert`; the active-experts
 discount was removed 2026-09-25) and the loader copies every tensor off the map, so a 35B-A3B range on 141 MB is
 refused up front like the dense one — the relay hop is the one cause left standing. Handing the LEAD to a peer the
@@ -601,7 +601,10 @@ in 8.1 s**, "peer never acknowledged": R2 left the hop unanswered, the caller he
 **with the circuit fallback — 200 in 7.6 s**, R2 unanswered, "sent it over the connection we hold" once, B replied.
 **Left (P3)**: (3) — a head that has taken the hand-off and is really loading a large model sends nothing until its
 first chain piece (`PromptProgress`), so an asker waits its budget, rightly, without knowing why. Prior art to read first: Petals' client (a server's `throughput`/`cache` announcements gate routing, and
-`sequence_manager` bans a server that times out), libp2p circuit-relay v2's per-hop STOP acknowledgement.
+`sequence_manager` bans a server that times out), libp2p circuit-relay v2's per-hop STOP acknowledgement. **Weighed 2026-12-15, not built:** this node's `node.log`
+(10-31 → 12-16) holds ONE first-token timeout (`timed out waiting for token (first=true)`, 11-08, at the old 600 s
+budget #430 replaced), so a loading head outliving its load allowance has not been seen here; it would ride
+`PromptProgress` (it only lengthens a wait) from the worker's layer loop. Taken up only on a field report of it.
 
 #### #440 — A node's work can drive the computer it runs on into a thermal lock-up, and nothing watches the card
 `P1` · reliability · **PARTIAL** (stages A, B and D done; C open) — 2026-11-11 · history: gotcha #1081 (the lock-up); archive § "Thermal throttling had no measurable effect" (2026-08-10)
@@ -2146,6 +2149,19 @@ scattered, no prefix), `near_chain::MOST_MACHINES` (10) caps machines; nothing i
 fetch anchored at part 0 is the owner's `all_shards` download (`admin_hf/shards.rs`: ascending, one part at a time,
 the list held only in its task — a restart into an update ends it, and nothing resumes it); a cut by time gives a
 prefix but not the same ten for fifty models. Still UNDETERMINED: the Mac's own log or disk decides it.
+**A second shape, read 2026-12-15 21:1x-21:3xZ (#427's tier run, every peer on .346):** a computer that can never
+serve holds the only servable copies. `6871fc97` (Linux, no card, seen since 12-10) holds 162 parts of 19 models
+(93 GB against its own 80 GB setting) and stated a model budget of 0 MB in 44 of the 45 plans this node logged
+12-13 → 12-15 (94-487 MB free: its owner's programs hold the rest). It alone holds Qwen3.8-27B's layers 45-63 and most
+of Qwen3.6 35B-A3B (`[0,15) [21,32) [33,39)`); the Mac holds the 35B whole but has room for 19-25 of its 40 layers,
+and Australia — room for all 40, beside its card — holds 7 and has no disk (152,447 of 152,494 MB, `free_disk`).
+Both models answered 503 on every ask ("online but turned it down" / "not in pieces one chain of them can run").
+Two readings carry 6871's parts as capacity it never has: the planner reads a STATED budget of 0 as "told us nothing"
+(`usable_bytes_for_layers`) and so bounds it by its ceiling, 12 layers, then asks and is refused in 0.4 s (cost: the
+same 503, later); and coverage counts its copies as served ones, so nobody with memory fetches them. The second is
+the one that costs the model: a holder's copies should count toward the copies that SERVE only while its stated room
+has held a part lately — as a seed (it can still send the parts to a fetcher) they stay. Not built; the disk the
+fetch would need is the binding constraint tonight (Australia and the Mac are both full).
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
@@ -6530,6 +6546,17 @@ live node, one at a time (route and segments from the `x-swarm-*` headers, first
 here with each tier's blocker, then rank the round by which tier a fix makes usable. Prior art first (`workflow.md`
 item 1): how Petals, exo and llama.cpp's RPC backend make a 30B usable across machines — first pass below; how each
 one PLACES a 30B is still unread.
+
+**Measured 2026-12-15 21:11-21:39Z, v0.3.346, the live node's own route** (`~/swarmllm-gate/n1216/tiers/run.sh`:
+`ask_tier.py`, a 24-token warm-up, then code and prose at 160 tokens, thinking off, one ask at a time, safety kit):
+Qwen3-30B-A3B whole on Australia — code 55.2, prose 70.2 tok/s, first token 1.1-1.8 s; Gemma 4 26B-A4B (`-ud-`) whole
+there — 45.1 / 51.1, 1.0-1.3 s; Qwen3-14B whole there — 54.9 / 34.2, 0.3-0.6 s; Llama 3.3 70B here → Australia →
+the Proxmox processor → here — 2.9 / 1.9, 8.4 s; gpt-oss-20b (Q4_K_M) on three processors (the Mac → Proxmox →
+`6871fc97`) — 2.7 / 2.5, 6-33 s; **Qwen3.8-27B and Qwen3.6 35B-A3B: 503 on every ask** — their middle layers sit
+on `6871fc97`, which states no room, and the computers with room do not hold them (#550 § "A second shape"; on
+12-13 the 27B ran whole on Australia at 17.1 / 7.1 — Australia has since given it back for disk). So the tier is
+usable where ONE computer with room holds a model whole (14B, 26-30B MoE at 34-70 tok/s); a split of a large model
+runs at 2-3 tok/s on the processors that hold it, and two of the popular 27-35B models cannot run at all.
 
 **Measured 2026-11-09 09:58-10:10Z, v0.3.279, the live node's own route** (`ask_tier.py`, a warm-up then code and prose
 twice each at 160 tokens, under the safety kit; the README's rows): **Qwen3.8-27B** went WHOLE to Denmark `fa652c66`
