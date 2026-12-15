@@ -742,10 +742,21 @@ fn q8_scores_in_integers() -> bool {
     #[cfg(not(test))]
     {
         static INTEGERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *INTEGERS.get_or_init(|| match std::env::var("SWARMLLM_Q8_SCORES").as_deref() {
-            Ok("integers") => true,
-            Ok("values") => false,
-            _ => cfg!(target_arch = "aarch64"),
+        *INTEGERS.get_or_init(|| {
+            let integers = match std::env::var("SWARMLLM_Q8_SCORES").as_deref() {
+                Ok("integers") => true,
+                Ok("values") => false,
+                _ => cfg!(target_arch = "aarch64"),
+            };
+            // Once a process, at its first read of an 8-bit cache: what an A/B
+            // checks fired.
+            tracing::info!(
+                target: "swarmllm::inference::attn_rows",
+                integers,
+                "DIAG: the 8-bit cache's attention scores are taken {}",
+                if integers { "in integers (#606 step 1b)" } else { "over its values" }
+            );
+            integers
         })
     }
 }

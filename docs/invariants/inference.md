@@ -7085,6 +7085,21 @@ Reading a 16K prompt at 8 threads held this laptop's thermal zone at 95.9 C and 
 Prior art: llama.cpp `-ctk q8_0 -ctv q8_0` (`GGML_TYPE_Q8_0`; its CPU attention converts a q8_0 V row per position,
 `ggml-cpu/ops.cpp` `v_to_float`), Ollama `OLLAMA_KV_CACHE_TYPE=q8_0`.
 
+**Integer scores (step 1b, 2026-12-15; `attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`).** On an Apple M1
+the values arithmetic above made the 8-bit cache 1.22-1.25× SLOWER than halves (attention there is bound by arithmetic:
+two `sxtl`, an `scvtf`, a scale per four values). So a chunk's query rows are quantised per 32-block (f32 scale `amax /
+127`, values never -128) and each key's score is, per block, eight integer lanes — lane `l` the exact sum of the four
+products at `32b + 4l..` — made f32 and multiply-added by `s_q · s_k`, the lanes added as `portable::dot`'s tree. Integer
+partial sums do not depend on order, so NEON `sdot`, its `smull`/`saddlp`/`addp` stand-in and AVX2 `sign`+`maddubs`+`madd`
+all produce these lanes: every kernel is `portable::dot_q8i` bit for bit (`the_integer_score_kernels_are_the_portable_arithmetic_exactly`,
+x86 and aarch64 under QEMU; red with llama.cpp's stand-in, which sums pairs across the two halves). Values stay exact; a
+call of many rows widens only V into scratch and scores K's bytes (`chunk_partials_q8`), and a row alone equals the same
+row among many (`an_8bit_chunk_scored_in_integers_reads_a_row_the_same_in_every_forward`) — #179 holds in either
+arithmetic, because the choice is process-wide. Default integers on ARM only, where the 8-bit cache itself stays off
+until the M1 measures it faster; x86 keeps values (scored against llama.cpp as it is). A test always reads values unless
+it asks (`q8_scores_in_integers` is `false` under `cfg(test)`), so `the_8bit_cache_reads_as_the_values_it_holds_bit_for_bit`
+holds on CI's Mac. The process logs `DIAG: the 8-bit cache's attention scores are taken …` once.
+
 ## A decode step's graph is recorded in groups, launched as it is recorded (2026-09-30)
 
 The whole-step graph above cut ~4 ms of card-side gaps from a 7B token and then spent the same

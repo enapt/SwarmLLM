@@ -308,8 +308,18 @@ fn time_ms<T>(f: impl Fn() -> T) -> f64 {
 /// 36 layers; `SWARM_ATTN_GEOM=32,8,128,32` for Llama-3.1-8B). The 8-bit
 /// cache's falsifier (#606): `SWARM_ATTN_DECODE=8192,32768
 /// SWARM_ATTN_GEOM=24,8,128,28 SWARM_ATTN_ARMS=half,q8 SWARM_ATTN_ABBA=4`.
+/// `SWARM_ATTN_ROWS=512` times a prompt chunk of that many rows instead,
+/// through the prompt kernel over the same caches, every row seeing every key
+/// — the shape a long prompt's later chunks have (#606 step 1b: the 8-bit
+/// cache's integer scores must not cost a prompt what they save a step).
 fn decode_half_cache(kv_lens: &str) {
     use swarmllm::inference::decode_attn::gqa_decode_attention_cpu;
+    use swarmllm::inference::prefill_attn::gqa_prefill_attention_cpu;
+    let rows: usize = std::env::var("SWARM_ATTN_ROWS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
     let geom: Vec<usize> = std::env::var("SWARM_ATTN_GEOM")
         .unwrap_or_else(|_| "16,2,128,36".into())
         .split(',')
@@ -318,7 +328,7 @@ fn decode_half_cache(kv_lens: &str) {
     let (n_head, n_kv, d, layers) = (geom[0], geom[1], geom[2], geom[3]);
     let dev = Device::Cpu;
     println!(
-        "decode step attention: {n_head} heads, {n_kv} KV heads, d={d}, {layers} layers, threads={}\n",
+        "decode step attention: {n_head} heads, {n_kv} KV heads, d={d}, {layers} layers, {rows} rows, threads={}\n",
         rayon::current_num_threads()
     );
     for kv in kv_lens
@@ -353,16 +363,20 @@ fn decode_half_cache(kv_lens: &str) {
                 caches.push((k, v));
             }
         }
-        let q = Tensor::randn(0f32, 1., (1, n_head, 1, d), &dev).unwrap();
+        let q = Tensor::randn(0f32, 1., (1, n_head, rows, d), &dev).unwrap();
         let step = |cs: &[(Tensor, Tensor)]| -> candle_core::Result<Tensor> {
             let mut last = None;
             for (k, v) in cs {
                 let (k, v) = (k.narrow(2, 0, kv)?, v.narrow(2, 0, kv)?);
-                last = gqa_decode_attention_cpu(&q, &k, &v, None, 0.088, None, 0, None)?;
+                last = if rows == 1 {
+                    gqa_decode_attention_cpu(&q, &k, &v, None, 0.088, None, 0, None)?
+                } else {
+                    gqa_prefill_attention_cpu(&q, &k, &v, None, 0.088, None, 0, None)?
+                };
             }
             Ok(last.expect("the kernel reads the cache"))
         };
-        let macs = (layers * n_head * kv * d * 2) as f64;
+        let macs = (layers * n_head * rows * kv * d * 2) as f64;
         println!("  {kv} positions:");
         // `SWARM_ATTN_ABBA=4`: half, 8-bit, 8-bit, half, four times over —
         // the falsifier's order (`docs/plans/q8_kv_cache.md`), so a drift in
