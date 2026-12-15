@@ -1676,6 +1676,7 @@ between forwards, medium risk: `note_begun` and `can_rewind_to` assume it lives)
 size; and a card run sized to the card leaves no flow room (#228's residual).
 
 #### #507 — A split's first segment kept its token table on the card: hundreds of megabytes read a few rows a forward
+`P3` · memory · **BUILT 2026-11-27 — open: the residuals below** · history: also filed as #347 (2026-10-25, closed into this 2026-12-15)
 
 **Was**: the first segment of a split loaded `token_embd.weight` onto its card — the 27B's 682 MB (Q4_K,
 248,320 × 5,120): two of its layers, or the 0.8B guessing model beside them. 11-27 27l: here [0, 18)
@@ -9790,21 +9791,6 @@ at the two weakest positions fit (~0.23 s more a chunk) and are computed AFTER t
 sent — they reach AU before it finishes that chunk. Expected: ~45% of restarts caught × ~0.7 s ≈
 7 s of a 54 s prose reply, ~+15%; more where the far end is slower against the round trip.
 
-#### #347 — A first segment on a card keeps its token table there, where llama.cpp keeps it on the processor
-`P3` · memory · **OPEN** — 2026-10-25 · history: #343's residual
-
-The loader puts the token table on a first segment's main device — on a card/processor split,
-the card — and `split_for_card` pays it there before any layer (#342). llama.cpp keeps the input
-layer on the processor outright ("there is very little benefit to offloading the input layer",
-`src/llama-model.cpp`): a token's step reads ONE row of it. On Llama 3.3 70B Q4_K_M the table is
-564 MiB, about one more 519 MiB layer on this laptop's 8 GB card (10 of the first segment's 17
-today). What it takes: the row gather on the processor, the row handed to the card before a
-decode step's capture (a pageable copy inside one replays garbage — `executor::Prepared`, as
-Gemma 4 E2B/E4B's per-layer inputs are, #295), `head_bytes` split into the table that stays and
-the head that goes, and the card's prompt pass gathering its rows on the host. Measure the step
-it adds on the card (the copy is 32 KB a token) against the layer it frees, on a split this
-laptop leads.
-
 #### #322 — A range grown whole onto a live card worker can be left no room for a conversation's cache
 `P3` · memory · **OPEN (residual)** — 2026-10-20, raised 2026-11-04, spawn half closed 2026-11-04 (§ Closed) · history: field reports 2026-10-19 (a tester, RTX 3060 12 GB, v0.3.244, request `3acb5624`) and 2026-11-03 (a tester, 12 GB card, v0.3.270, Qwen2.5-14B)
 
@@ -10767,13 +10753,6 @@ refuse a pair this node never agreed to — `tp_size` above 1 only for a group i
 below the size — before `ensure_model_loaded`, as a `Validation` error; a security review
 (CLAUDE.md: wire protocol) before it ships.
 
-#### #362 — A peer identified while the peer map is full stays "connected" after it leaves
-`P4` · network · **OPEN** — 2026-10-25 · history: #339's second security review (low), split out of #341
-
-A peer identified while `peer_to_node` is at `MAX_PEER_TO_NODE` stays in `connected_node_ids` after
-its last close: `connections.rs` finds no node id to clean up. `cleanup_stale_peer_id_map` and the
-10,000 cap keep it far from reach. No incident is known.
-
 #### #301 — The router's per-conversation table (`KvCacheManager`) decides nothing
 `P4` · cleanup · **OPEN** — 2026-10-17 · history: found by #251 (2b)'s split rig, whose control turn never reused a route
 
@@ -10989,16 +10968,6 @@ it survives, their model file and a request log. Close if no reply.
 Raised by the #81 fix (the shell is locked to `dvh`, the chat input at the bottom). There is no
 WebKit engine here to test. Ask the report-#034 tester whether the input stays visible with the
 keyboard up; only if not, try `interactive-widget=resizes-content` in the viewport meta.
-
-#### #200 — The OpenClaw provider plugin is built but not published
-`P4` · packaging · **PARKED: the user's ClawHub/npm credentials** — 2026-09-02 · history: archive § "OpenClaw provider plugin"
-
-`integrations/openclaw/` (tests and its own CI workflow) shipped in v0.3.148; the config-only
-path works today. Publish with `npm exec clawhub -- package publish .` (trusted/OIDC publishing
-would need the plugin in its own repo via `git subtree split`), then ask upstream about
-bundling. Independent leftovers: `/v1/embeddings` answers 501 by design until this node runs an
-embedding model (`LocalEmbedder` holds only the token table and is NOT one — the doc comment on
-`openai::embeddings` says why), and the 8192 default context wants a decision (#189 helps).
 
 #### #434 — Two peers' 27B requests ran on the processor after the card ran out (card_mb=0)
 `P2` · memory · **OPEN — the next refusal names what it was asked for (v0.3.332)** — 2026-11-08 · history: #367 (d), field report 2026-11-08, AU 2026-12-05
@@ -11439,7 +11408,20 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-15** (#607, #608, #569, #319, #495, #317)
+**Closed 2026-12-15** (#607, #608, #569, #319, #495, #317, #362, #347, #200)
+- #362 — `P4` — **A peer identified while the peer map was full stayed "connected" after it left — CLOSED: fixed.**
+  `peer_to_node` at `MAX_PEER_TO_NODE` now makes room with a mapping for a peer the swarm no longer holds a connection to
+  (`identify::map_within_cap`; those are what fill it — a close during an active pipeline keeps its mapping), as the
+  persistent map already did (`remember_peer_id`) and libp2p's peer stores do. A peer left unmapped with every slot
+  connected is warned of and NOT counted connected (`connected_node_ids`, `connected_networks`), since its close is
+  found only through that map. Tests `peer_map_tests::*` (room-making red-checked).
+- #347 — `P3` — **A first segment on a card kept its token table there — CLOSED: built as #507 (2026-11-27), found
+  2026-12-15.** The same defect was filed twice; `split::token_table_in_system_memory` and `Prepared::Embedded` are
+  the build this entry asked for. #507 carries the residuals.
+- #200 — `P4` — **The OpenClaw provider plugin was built but not published — CLOSED: published 2026-12-14** on ClawHub
+  and npm (`openclaw plugins install clawhub:openclaw-plugin-swarmllm`, `docs/book/src/api/openai.md`). Its leftovers:
+  the 8,192 default context was decided by #604 (65,536 since v0.3.346); `/v1/embeddings` answers 501 by design until
+  this node runs an embedding model (the doc comment on `openai::embeddings`) — a documented limit, not open work.
 - #317 — `P3` — **Another program could hold `[::1]` on the node's port — CLOSED: fixed by #556 (2026-12-06,
   `445f59341`, in v0.3.333), found 2026-12-15.** The node holds the port on the IPv6 loopback too
   (`api::server::bind_api_listeners`, loopback only in both bind modes, never `[::]`), and `RequestOrigin::is_this_machine`

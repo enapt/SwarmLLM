@@ -633,11 +633,23 @@ impl NetworkManager {
         }
 
         // NET-C4: Populate reverse PeerId → NodeId lookup (capped)
-        if self.peer_to_node.len() < MAX_PEER_TO_NODE || self.peer_to_node.contains_key(&peer_id) {
-            self.peer_to_node.insert(peer_id, node_id.clone());
-        } else {
-            // Its close is never mapped back to it, so nothing would forget it.
+        let mapped = map_within_cap(
+            &self.peer_to_node,
+            peer_id,
+            &node_id,
+            MAX_PEER_TO_NODE,
+            |p| self.swarm.is_connected(p),
+        );
+        if !mapped {
+            // Its close is never mapped back to it, so nothing would forget it:
+            // not its version, and not its place in the connected set below.
             self.shared_state.forget_peers_own_version(&node_id);
+            tracing::warn!(
+                %peer_id,
+                node = %node_id,
+                mapped = self.peer_to_node.len(),
+                "A computer connected while every slot of the peer map holds a connected peer — not counted as connected"
+            );
         }
         // Ground-truth connection set — consumed by HealthMonitor to skip eviction.
         // Populated here (not at ConnectionEstablished) because we only learn
@@ -651,12 +663,15 @@ impl NetworkManager {
         // rose here in silence.
         // The network it connects from, beside the set (#339): its newest
         // connection's, re-read on every Identify.
-        if let Some(remote) = self.peer_remote_addrs.get(&peer_id) {
+        // Only a MAPPED peer is counted (#362): its close finds its node id
+        // through `peer_to_node`, and an unmapped one would stay "connected"
+        // after it left.
+        if let Some(remote) = self.peer_remote_addrs.get(&peer_id).filter(|_| mapped) {
             self.shared_state
                 .connected_networks
                 .insert(node_id.clone(), remote.group);
         }
-        if self.shared_state.connected_node_ids.insert(node_id.clone()) {
+        if mapped && self.shared_state.connected_node_ids.insert(node_id.clone()) {
             tracing::info!(
                 %peer_id,
                 node = %node_id,
@@ -830,6 +845,91 @@ fn holdings_catch_up_enabled() -> bool {
             Some("0")
         )
     })
+}
+
+/// Map `peer_id` to `node_id` in the network manager's `peer_to_node`, within
+/// `cap` ([`MAX_PEER_TO_NODE`]); whether `peer_id` is mapped afterwards.
+///
+/// At the cap, a mapping for a peer this node no longer holds a connection to
+/// makes room. Those are what fill the map: a close during an active pipeline
+/// keeps its mapping (`connections.rs`), and nothing else removes one but an
+/// eviction. With none, the peer is left unmapped — and the caller must then
+/// not count it as connected, because its close is found only through this
+/// map (#362: such a peer stayed in `connected_node_ids` after it left). The
+/// persistent map makes room the same way (`remember_peer_id`); so do
+/// libp2p's peer stores, which drop a peer with no live connection first.
+fn map_within_cap(
+    map: &dashmap::DashMap<libp2p::PeerId, NodeId>,
+    peer_id: libp2p::PeerId,
+    node_id: &NodeId,
+    cap: usize,
+    still_connected: impl Fn(&libp2p::PeerId) -> bool,
+) -> bool {
+    if map.len() >= cap && !map.contains_key(&peer_id) {
+        // The guard ends with this statement, before the removal below.
+        let gone = map
+            .iter()
+            .find(|e| !still_connected(e.key()))
+            .map(|e| *e.key());
+        match gone {
+            Some(gone) => {
+                map.remove(&gone);
+            }
+            None => return false,
+        }
+    }
+    map.insert(peer_id, node_id.clone());
+    true
+}
+
+#[cfg(test)]
+mod peer_map_tests {
+    use super::map_within_cap;
+    use crate::types::NodeId;
+
+    fn node(i: u8) -> NodeId {
+        NodeId([i; 32])
+    }
+
+    /// #362: a full map makes room with a peer that has gone, so the newcomer
+    /// is mapped and its close will find it.
+    #[test]
+    fn a_full_peer_map_makes_room_with_a_peer_that_has_gone() {
+        let map = dashmap::DashMap::new();
+        let (gone, here) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+        map.insert(gone, node(1));
+        map.insert(here, node(2));
+        let newcomer = libp2p::PeerId::random();
+        assert!(map_within_cap(&map, newcomer, &node(3), 2, |p| *p == here));
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&newcomer) && map.contains_key(&here));
+        assert!(!map.contains_key(&gone));
+    }
+
+    /// With every mapped peer still connected, the newcomer is NOT mapped, and
+    /// the answer says so — the caller then leaves it out of the connected set.
+    #[test]
+    fn a_full_peer_map_of_connected_peers_maps_no_newcomer() {
+        let map = dashmap::DashMap::new();
+        map.insert(libp2p::PeerId::random(), node(1));
+        map.insert(libp2p::PeerId::random(), node(2));
+        let newcomer = libp2p::PeerId::random();
+        assert!(!map_within_cap(&map, newcomer, &node(3), 2, |_| true));
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key(&newcomer));
+    }
+
+    /// A peer already mapped is re-mapped at the cap, never refused: Identify
+    /// re-pushes every few minutes.
+    #[test]
+    fn a_peer_already_mapped_is_mapped_again_at_the_cap() {
+        let map = dashmap::DashMap::new();
+        let known = libp2p::PeerId::random();
+        map.insert(known, node(1));
+        map.insert(libp2p::PeerId::random(), node(2));
+        assert!(map_within_cap(&map, known, &node(1), 2, |_| true));
+        assert_eq!(map.len(), 2);
+    }
 }
 
 #[cfg(test)]
