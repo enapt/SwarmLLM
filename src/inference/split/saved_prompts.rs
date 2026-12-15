@@ -123,9 +123,18 @@ struct TierState {
     pending: Vec<Pending>,
     /// When the last save was noted, or a write gave way to a message.
     paused_since: Option<Instant>,
-    /// Each model's upload (`Header::upload`), read once; `None` when the
-    /// model has no header file here (it is then never written or read).
-    uploads: HashMap<String, Option<String>>,
+    /// Each model's upload (`Header::upload`), as read from the header file
+    /// of the length and modified time it records; read again when either
+    /// changes. A model with no header file here has no entry — it is then
+    /// never written or read, and a header fetched later is seen at once.
+    uploads: HashMap<String, KnownUpload>,
+}
+
+/// One model's upload and the header file it was read from (`upload_of`).
+struct KnownUpload {
+    len: u64,
+    modified: Option<SystemTime>,
+    upload: String,
 }
 
 /// What one write came to.
@@ -397,18 +406,36 @@ impl DiskTier {
         self.root.join(hex_of(&key.as_bytes()[..16]))
     }
 
+    /// The upload this node holds of `model_id`, by its header file. Checked
+    /// against the file on every call: a header replaced while the node runs —
+    /// the model moved to another upload (`model::canonical`, #776) — must not
+    /// let a prompt saved under the old one be restored onto the new weights,
+    /// and a header that arrives after the first question must be seen.
     fn upload_of(&self, model_id: &str) -> Option<String> {
-        let mut s = self.state.lock().ok()?;
-        if let Some(known) = s.uploads.get(model_id) {
-            return known.clone();
-        }
         let header = crate::model::shard::model_dir(&self.data_dir, model_id)
             .join(crate::model::shard::HEADER_FILENAME);
-        let upload = std::fs::read(&header)
-            .ok()
-            .map(|bytes| blake3::hash(&bytes).to_hex().to_string());
-        s.uploads.insert(model_id.to_string(), upload.clone());
-        upload
+        let meta = std::fs::metadata(&header).ok()?;
+        let (len, modified) = (meta.len(), meta.modified().ok());
+        let mut s = self.state.lock().ok()?;
+        if let Some(known) = s
+            .uploads
+            .get(model_id)
+            .filter(|k| k.len == len && k.modified == modified)
+        {
+            return Some(known.upload.clone());
+        }
+        let upload = blake3::hash(&std::fs::read(&header).ok()?)
+            .to_hex()
+            .to_string();
+        s.uploads.insert(
+            model_id.to_string(),
+            KnownUpload {
+                len,
+                modified,
+                upload: upload.clone(),
+            },
+        );
+        Some(upload)
     }
 
     /// After writing `kept` (`tokens`): delete the files it continues, then
@@ -990,14 +1017,33 @@ mod tests {
         assert!(tier
             .restore(MODEL, "0-1-2", &prompt, &[Device::Cpu])
             .is_none());
+        assert!(
+            tier.restore(MODEL, KEY, &prompt, &TWO).is_some(),
+            "the control: the same upload"
+        );
         let model = crate::model::shard::model_dir(dir.path(), MODEL);
         std::fs::write(model.join(crate::model::shard::HEADER_FILENAME), b"second").unwrap();
         let fresh = DiskTier::new(dir.path(), 1 << 30, 4);
         assert!(fresh.restore(MODEL, KEY, &prompt, &TWO).is_none());
+        // The same tier, which read the first header: the model moved to
+        // another upload while the node ran (#776).
         assert!(
-            tier.restore(MODEL, KEY, &prompt, &TWO).is_some(),
-            "the control"
+            tier.restore(MODEL, KEY, &prompt, &TWO).is_none(),
+            "a header replaced under a running node is seen"
         );
+    }
+
+    /// A model whose header arrives after the tier first asked about it is
+    /// saved and restored from then on — no header is never remembered.
+    #[test]
+    fn a_header_that_arrives_later_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let tier = DiskTier::new(dir.path(), 1 << 30, 4);
+        assert_eq!(tier.upload_of(MODEL), None);
+        let model = crate::model::shard::model_dir(dir.path(), MODEL);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join(crate::model::shard::HEADER_FILENAME), b"late").unwrap();
+        assert!(tier.upload_of(MODEL).is_some());
     }
 
     #[test]
