@@ -3181,24 +3181,6 @@ Carry layers-already-assigned-to-this-node in `route_shortest_path`'s state so t
 the running total; measure on a real two-segment plan first (synthetic tests get the marginal
 case wrong).
 
-#### #319 — A node that just joined cannot plan with a peer whose parts its capability already lists
-`P3` · routing · **OPEN** — 2026-10-20 · found by the real-link rig for #318 (`~/swarmllm-318/rl318.sh`)
-
-A newcomer's planner reads holders only from holder records (`ModelRegistry::shard_holders`).
-Those come from `ShardAnnounce` gossip (dispatch's `ShardAnnounce` arm) and DHT providers
-(`merge_dht_providers`). The `hosted_shards` in a peer's capability, which arrives at identify
-time, is only bounds-checked (`dispatch/mod.rs`, `MAX_HOSTED_SHARDS_IN_CAP`) and recorded
-nowhere. So a fresh requester connected to the machine holding a model's first layers answered
-"No reachable node holds layers 0-13" for 10 s to over 4 min, until an announcement or a DHT
-answer arrived. The rig then kept its requesters running between rounds. The `/v1/chat/completions` "not found" of the same window is fixed
-(`SharedState::reject_if_unknown_model` asks the capabilities of peers connected in the last
-three minutes, `ManifestSync::catching_up`); planning is not.
-Direction: let a connected peer's capability seed holder records it does not contradict, with the
-same build check `shard_holders` applies (`expected_build_tag`), withdrawn when the peer
-disconnects — or have the newcomer's catch-up carry the holdings point to point, as manifests
-are. Either way a capability is a peer's claim, so it may add a holder for planning and never
-remove one. Measure the newcomer's first-plan delay before and after.
-
 ### Network and transport
 
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
@@ -11475,7 +11457,14 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-15** (#607, #608, #569)
+**Closed 2026-12-15** (#607, #608, #569, #319)
+- #319 — `P3` — **A node that just joined could not plan with a peer whose parts it had not been told — CLOSED:
+  already fixed by #359 (2026-10-27, v0.3.258), found stale 2026-12-15.** Filed 2026-10-20 from the #318 real-link rig: a
+  newcomer's planner reads holders only from parts lists and the DHT, so a fresh requester answered "No reachable node
+  holds layers 0-13" for 10 s to over 4 min. Seven days later #359 sent every newly connected peer this node's parts
+  list point to point (`network/manager/identify.rs`, `ShardAnnounceCatchUp`, A/B `SWARMLLM_HOLDINGS_CATCH_UP=0`) —
+  the entry's own second direction — and since #91 (2j) the capability carries no parts at all, so its first direction
+  has nothing to seed from. #569 (closed above) made that catch-up survive a crowded connection.
 - #569 — `P1` — **Two computers meeting filled their connection's 100 streams and a far peer's parts list was dropped —
   CLOSED: field check passed.** Built 2026-12-10 (`network/manager/bulk_window.rs`: the bulk kinds at most 32 in flight
   a peer, the rest queued; a lost `ShardAnnounceCatchUp` / `CapabilityCatchUp` sent again once 3 s later; failure lines
