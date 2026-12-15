@@ -249,6 +249,14 @@ pub fn serialize_peer_to_json(
         // with another program's work is read from here (FUTURE_WORK #3 (j8)).
         // Display only.
         "gpu_vram_available_mb": peer.capability.as_ref().and_then(|c| c.gpu.as_ref().map(|g| g.vram_available_mb)),
+        // The model budget it states for its processor's memory, and the room
+        // it says it has HAD lately — the figure carrying counts it by (#550,
+        // `coverage::carry_layers`). `null` on a computer whose models go to a
+        // card, and the second from a build before the field. Display only:
+        // how "is this computer counted toward running a model?" is read from
+        // here, since a peer's figures reach this node only over the wire.
+        "ram_model_budget_mb": peer.capability.as_ref().and_then(|c| c.ram_model_budget_mb),
+        "ram_room_stood_mb": peer.capability.as_ref().and_then(|c| c.ram_room_stood_mb),
         // Where it says it is — the same figure the network map counts by
         // region, per computer. Its own word: shown, never routed on here.
         "region": country_code(peer.capability.as_ref().and_then(|c| c.region.as_deref())),
@@ -3912,6 +3920,56 @@ mod tests {
 
         assert_eq!(row(&state)["ran_for_them"], 3);
         assert_eq!(row(&state)["ran_for_us"], 1);
+    }
+
+    /// **What it is for**: whether a far computer is counted toward running a
+    /// model is read from the peer list — the budget it states for its
+    /// processor's memory and the room it says it has had (#550), both as it
+    /// sent them, and `null` from a computer that sends neither.
+    #[test]
+    fn the_peer_list_shows_the_memory_figures_carrying_counts_a_computer_by() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = crate::daemon::SharedState::new(
+            crate::config::Config::default(),
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        let mut cap = crate::health::monitor::tests::capability_for_test();
+        cap.ram_model_budget_mb = Some(4_096);
+        cap.ram_room_stood_mb = Some(3_000);
+        let mut peer = crate::types::PeerInfo {
+            node_id: cap.node_id.clone(),
+            addresses: vec![],
+            capability: Some(cap),
+            last_seen: chrono::Utc::now(),
+            latency_ms: Some(20),
+            trust_score: 0.5,
+            peer_id_bytes: None,
+            ack_srtt_ms: None,
+            active_request_count: 0,
+            first_seen: 0,
+            verified_transaction_count: 0,
+            is_lan_peer: false,
+            goodput_bytes_per_sec: None,
+            goodput_samples: 0,
+        };
+        let row = serialize_peer_to_json(&peer, &state, false);
+        assert_eq!(row["ram_model_budget_mb"], 4_096);
+        assert_eq!(row["ram_room_stood_mb"], 3_000);
+
+        if let Some(c) = peer.capability.as_mut() {
+            c.ram_model_budget_mb = None;
+            c.ram_room_stood_mb = None;
+        }
+        let row = serialize_peer_to_json(&peer, &state, false);
+        assert!(row["ram_model_budget_mb"].is_null());
+        assert!(row["ram_room_stood_mb"].is_null());
     }
 
     /// A region is the other computer's own text; the peer list carries it

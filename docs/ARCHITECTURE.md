@@ -3039,7 +3039,9 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   text) and `gpu_vram_mb` its card's memory; the dashboard's peer list shows
   both (2026-10-31). `gpu_vram_available_mb` is what it says is free on that
   card at its last broadcast (display only; with `resident`'s `card_layers`
-  it reads a far card filling with another program's work, #3 (j8)); each
+  it reads a far card filling with another program's work, #3 (j8)); `ram_model_budget_mb` and
+  `ram_room_stood_mb` are the processor-memory budget it states and the room it says it has had
+  lately, which carrying counts it by (display only, `null` on a card node, #550); each
   `resident` entry's `card_free_at_load_mb` is the card's free memory its
   load READ when it placed the layers (diagnostic, #3 (j13)). `swarm_use` (`allowed` / `too_few_parts` /
   `too_far_behind` / `not_heard_from` — not connected and nothing on record, a
