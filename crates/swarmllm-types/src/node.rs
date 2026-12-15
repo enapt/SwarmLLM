@@ -2088,6 +2088,28 @@ mod version_compat_tests {
         assert_eq!(cap.hosted_shards, PartsNotListed::default());
     }
 
+    /// The room a computer has had (#550) crosses the wire both ways: an older
+    /// computer's capability, without it, reads as `None` (carrying then uses
+    /// what it heard that computer state), and one stating it keeps it, while a
+    /// `None` is left off what is sent.
+    #[test]
+    fn the_room_a_computer_has_had_crosses_the_wire() {
+        let cap: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert_eq!(cap.ram_room_stood_mb, None);
+        let sent = serde_json::to_value(&cap).unwrap();
+        assert!(sent.get("ram_room_stood_mb").is_none());
+
+        let mut v = base_fields();
+        v.as_object_mut()
+            .unwrap()
+            .insert("ram_room_stood_mb".into(), serde_json::json!(3072u64));
+        let cap: NodeCapability = serde_json::from_value(v).unwrap();
+        assert_eq!(cap.ram_room_stood_mb, Some(3072));
+        let back: NodeCapability =
+            serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();
+        assert_eq!(back.ram_room_stood_mb, Some(3072));
+    }
+
     /// A node that predates `ram_model_budget_mb` states no budget, and a
     /// reader must fall back to the raw free-memory figure — behaving exactly
     /// as it did before the field existed. Unknown never excludes.
