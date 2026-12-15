@@ -1118,25 +1118,6 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 `FORWARD_ACK`. A prerequisite to ever defaulting the stream on (`docs/plans/faster_than_local.md`
 § 4 item 7); with V1Lazy (#136) request-response is as fast, so there is no speed reason to.
 
-#### #495 — A model fetched from peers cannot load where no peer told this computer its origin
-`P3` · reliability · **OPEN** — 2026-11-23 · seen: qwen3.5-2b-q8-0, its 4 parts fetched over P2P
-
-Loading reads the header from `gguf_header.bin`, else extracts it from `shard_000.bin`
-(`gguf_meta::ensure_gguf_header`, called by `shard_loader::try_load_from_shards`). For this
-canonical upload shard 0 begins with tensor data, so a node holding all four parts and no header
-answered "Cannot load from shards: … unknown magic", worded to the user as the model not being
-available yet. The header comes only from HuggingFace (`probe::download_gguf_header`, via
-`canonical::fetch_model_header`), which needs `hf_sources`, and a computer that fetched over P2P
-learns the origin only from a peer's `HfSourceGossip` (`health/monitor.rs` `upload_claim`). A
-peer that never held the origin itself sends none, and no message carries the header bytes. Naming
-the origin by hand (`hf_source.json`) made the next request fetch the header and load (2026-11-23,
-live node). One model of ~58 on this node was in that state. Narrowest fix (Explore map, unverified):
-on `ensure_gguf_header`'s failure, `try_load_from_shards` asks `fetch_model_header` and retries,
-and a claim gossiped in later triggers that fetch for a model whose folder has parts but no
-header. With no origin known, the error should say so. Serving the header between computers needs a
-new message behind a feature bit. Prior art: a BitTorrent client fetches the metadata (BEP 9,
-`ut_metadata`) from the peers that hold the pieces, before it can use them.
-
 ### Routing and placement
 
 #### #572 — A part held only by a computer without room to run it counts as covered, so nobody fetches another copy
@@ -2187,6 +2168,12 @@ Weighed 2026-12-15, not changed: the planner reads the peer's stated 0 as "told 
 gotcha #330 — builds before v0.3.103 sent a zero for unknown; all are cut off now), plans it at its ceiling and is
 refused in 0.4 s before the same 503. Honouring a stated 0 at the face-value rungs would not stop it: the
 `PeersAtCeiling` rung exists for unreliable figures and would still ask. The carrier removes the need for the ask.
+**Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
+peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING
+loaded — its memory is its owner's, so it counts 0 layers, as intended; the Proxmox processor `96842635` 143-4,096 MB
+(median 858) while it held a 27B slice — its idle runs count; the Mac `99aafc41` 4,595-9,100; the Swiss `b78f364b`
+13,090-14,280; BE `7c10ea04` 12,000; AU states none (a card node: its ceiling, as before). So the change lands on the
+one computer behind the 27B/35B 503s, not across the swarm.
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
 `P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
@@ -11457,7 +11444,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-15** (#607, #608, #569, #319)
+**Closed 2026-12-15** (#607, #608, #569, #319, #495)
+- #495 — `P3` — **A model fetched from peers could not load where no peer told this computer its origin — CLOSED:
+  fixed by #589 (2026-12-13, in v0.3.346), found 2026-12-15.** A node holding all four parts of qwen3.5-2b-q8-0 and no
+  header answered "unknown magic": the header came only from HuggingFace, which needs the origin. #589 fetches a
+  missing header from the origin with a head start and from computers holding any of the model's parts beside it,
+  kept only once its hash matches the manifest's (`SharedState::fetch_model_header_anywhere`) — on every path that
+  loads: a request's render (`header_data` → `model_header_here`), a peer's forward (`header_for_a_load`,
+  `dispatch/layer_forward.rs`) and auto-manage's load (`auto_manage/scan.rs`) — the BitTorrent `ut_metadata` shape
+  the entry named.
 - #319 — `P3` — **A node that just joined could not plan with a peer whose parts it had not been told — CLOSED:
   already fixed by #359 (2026-10-27, v0.3.258), found stale 2026-12-15.** Filed 2026-10-20 from the #318 real-link rig: a
   newcomer's planner reads holders only from parts lists and the DHT, so a fresh requester answered "No reachable node
