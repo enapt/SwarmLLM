@@ -1987,12 +1987,24 @@ mod neon {
     }
 
     /// The dot-product extension's `SDOT`: every Apple processor, Armv8.4 on
-    /// (and some Armv8.2 cores).
+    /// (and some Armv8.2 cores). Written as the instruction itself: its
+    /// intrinsic `vdotq_s32` is stable only from Rust 1.98, past this crate's
+    /// minimum (1.90). `.arch_extension` lets the assembler take it in any
+    /// function; it runs only where compiled in or detected ([`qk_q8i`]).
     pub(super) struct SDot;
     impl Dot4 for SDot {
         #[inline(always)]
         unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t {
-            vdotq_s32(vdupq_n_s32(0), a, b)
+            let mut acc = vdupq_n_s32(0);
+            std::arch::asm!(
+                ".arch_extension dotprod",
+                "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            acc
         }
     }
 
@@ -2000,8 +2012,11 @@ mod neon {
     /// sixteen bits (`SMULL`, `SMULL2`), pairs added (`SADDLP`), pairs of
     /// pairs (`ADDP`) — the same lanes. Prior art: llama.cpp's
     /// `ggml_vdotq_s32` stand-in (`ggml-cpu/simd-mappings.h`) sums pairs
-    /// across the two halves instead, which gives other lanes.
+    /// across the two halves instead, which gives other lanes. Built where the
+    /// extension is not compiled in, and for the tests that hold it to SDOT's.
+    #[cfg(any(test, not(target_feature = "dotprod")))]
     pub(super) struct NoDot;
+    #[cfg(any(test, not(target_feature = "dotprod")))]
     impl Dot4 for NoDot {
         #[inline(always)]
         unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t {
@@ -2012,7 +2027,7 @@ mod neon {
     }
 
     /// `R × C` integer scores, `R · C ≤ 8`, by `SDOT` where it is compiled
-    /// in (every Apple build) or detected, else by [`NoDot`].
+    /// in (every Apple build) or detected, else by `NoDot`.
     #[inline(always)]
     pub(super) unsafe fn qk_q8i<const R: usize, const C: usize>(
         qi: *const i8,
