@@ -10774,18 +10774,6 @@ A peer identified while `peer_to_node` is at `MAX_PEER_TO_NODE` stays in `connec
 its last close: `connections.rs` finds no node id to clean up. `cleanup_stale_peer_id_map` and the
 10,000 cap keep it far from reach. No incident is known.
 
-#### #317 — Another program can hold `[::1]` on the node's port while the node runs
-`P3` · api · **OPEN** — 2026-10-20 · history: found with #255's key proof
-
-The HTTP server binds IPv4 only (`api::server::api_bind_addr`: `127.0.0.1` or `0.0.0.0`), so
-`[::1]:8800` stays free for any local program. A browser opening `http://localhost:8800` usually
-tries `::1` first and would load that program's page under the dashboard's own origin — its
-saved chats (`swarmllm_sessions`) and any key typed in by hand (`swarmllm_manual_api_key`) are
-that origin's storage. The client commands no longer use `localhost` (#255, `cli::daemon_base`).
-Next: also listen on `[::1]:port` (loopback only, IPv6-only socket, best effort where a host has
-no IPv6), never `[::]`, which would newly expose the API on every IPv6 address; check
-`RequestOrigin::is_this_machine` and `dashboard_trust::classify` treat `::1` as this machine.
-
 #### #301 — The router's per-conversation table (`KvCacheManager`) decides nothing
 `P4` · cleanup · **OPEN** — 2026-10-17 · history: found by #251 (2b)'s split rig, whose control turn never reused a route
 
@@ -11451,7 +11439,12 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-15** (#607, #608, #569, #319, #495)
+**Closed 2026-12-15** (#607, #608, #569, #319, #495, #317)
+- #317 — `P3` — **Another program could hold `[::1]` on the node's port — CLOSED: fixed by #556 (2026-12-06,
+  `445f59341`, in v0.3.333), found 2026-12-15.** The node holds the port on the IPv6 loopback too
+  (`api::server::bind_api_listeners`, loopback only in both bind modes, never `[::]`), and `RequestOrigin::is_this_machine`
+  treats `::1` with a `[::1]` host as this machine (`api/origin.rs` test). The same defect was filed twice from two
+  security reviews; #556 recorded the fix and this entry stayed open.
 - #495 — `P3` — **A model fetched from peers could not load where no peer told this computer its origin — CLOSED:
   fixed by #589 (2026-12-13, in v0.3.346), found 2026-12-15.** A node holding all four parts of qwen3.5-2b-q8-0 and no
   header answered "unknown magic": the header came only from HuggingFace, which needs the origin. #589 fetches a
