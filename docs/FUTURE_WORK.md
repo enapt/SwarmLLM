@@ -3100,6 +3100,13 @@ correctness.
 #### #197 — Whether to hand a whole model to a peer is decided by two constants, not a comparison
 `P3` · routing · **OPEN** — 2026-09-03 · history: archive § "Delegation distance should be a comparison, not a constant"; also § "The whole-model hand-off is a yes/no gate…" residual (3)
 
+**Narrowed 2026-12-15 (read against the code):** `delegation_target` now asks `costs_more_than_staying_here` — this
+prompt priced by the routing search's own cost model, prefill included — before either accept branch, so a peer
+priced slower for THIS prompt is never handed it (the M4 case of v0.3.156). What is left are the two constants as
+hedges on top of that comparison: `DELEGATE_MAX_LATENCY_MS = 1000` excludes a far peer outright, and
+`DELEGATE_MIN_CPU_SPEEDUP = 2.0` asks a processor-only peer to be twice as fast as ours, though the priced comparison
+already passed. Dropping either hands more requests to processor peers priced only a little faster — measure that
+on two real processors before choosing (a margin for estimate error may be right). Original text:
 `DELEGATE_MAX_LATENCY_MS = 1000` and `DELEGATE_MIN_CPU_SPEEDUP = 2.0` still gate
 `delegation_target` where the priced search cannot run. Compare `predict_segment_ms` for the
 peer plus one RTT against the local processor estimate (`is_cpu_bound_for_lack_of_vram`) and
