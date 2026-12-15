@@ -158,6 +158,9 @@ swarmllm/
 │                 own Hugging Face tokenizer.json, where llama.cpp is no authority (SPM whitespace);
 │                 reply_ab.sh — greedy replies from one binary, for a two-binary diff; it
 │                 found #93, and byte-identical to the last release is NOT correctness (#96);
+│                 relay_rig.sh — A and B on networks of their own: A reaches B by a circuit
+│                 through R1 (no envelopes), and the only envelope relay, R2, cannot reach B
+│                 — the hand-off is left unanswered and goes over the circuit (#610);
 │                 rig_share.sh — sourced by every multi-node rig: a node that asks holds a
 │                 small model of another vocabulary whole, so it SHARES 2+ parts (`swarm_use`,
 │                 v0.3.271) and is not refused before any peer is asked (gotcha #1030);
@@ -673,7 +676,7 @@ without ever being able to read them.
   refuses it — the stream closes and the sender fails the send at once. A
   relayed send someone waits on carries its delivery id, one ACK deadline per hop;
   a hand-off a relay would not carry goes once through another, the route through
-  the first forgotten.
+  the first forgotten — or, with none, over a circuit the sender holds to the target.
 - **Separate-request return path.** A relayed forward and its result are two
   independent relayed requests, never an RR response substream (which the relay
   cannot proxy). The coordinator's `pending_layer_results` oneshot resolves when

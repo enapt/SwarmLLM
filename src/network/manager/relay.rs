@@ -297,9 +297,10 @@ impl NetworkManager {
     }
 
     /// A relayed hand-off's relay left it unanswered: forget the route through
-    /// that relay and send it once more through another, still tracked for
-    /// the caller. True when it went (the caller keeps waiting); false when no
-    /// other relay is connected, and the caller hears now (#610).
+    /// that relay and send it once more through another — or, with none, over
+    /// the connection we hold to the target (a circuit) — still tracked for
+    /// the caller. True when it went (the caller keeps waiting); false when
+    /// neither exists, and the caller hears now (#610).
     pub(super) fn relay_hand_off_again(
         &mut self,
         hand_off: RelayedHandOff,
@@ -319,8 +320,38 @@ impl NetworkManager {
                 sent_through = %relay,
                 "relay: a relay did not carry a hand-off — sent it through another"
             );
+            return true;
         }
-        sent.is_some()
+        // No other relay carries it. A target we hold a connection to all the
+        // same — a circuit through a relay that carries no envelopes — takes
+        // it over that connection, as `send_one_rr_message` falls back when
+        // it finds no relay path at all; failing it here would charge a
+        // target that is right there.
+        let Some(peer) = Self::resolve_peer_id(&hand_off.target_peer_bytes, "relay fallback")
+        else {
+            return false;
+        };
+        if !self.swarm.is_connected(&peer) {
+            return false;
+        }
+        let req_id = self
+            .swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&peer, SwarmRequest::Message(Box::new(hand_off.msg)));
+        let deadline = self.ack_deadline_secs(&peer);
+        self.pending_rr_observability.insert(
+            req_id,
+            super::PendingRrSend::new("relay_fallback")
+                .with_delivery(Some((delivery_request_id, deadline))),
+        );
+        tracing::info!(
+            request_id = %delivery_request_id,
+            refused_by = %hand_off.relay,
+            %peer,
+            "relay: no relay carried a hand-off — sent it over the connection we hold"
+        );
+        true
     }
 
     /// Forget the learned route to `target_peer_bytes` if it runs through

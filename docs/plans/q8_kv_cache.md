@@ -156,6 +156,32 @@ weights. The lever left is fewer bytes per position — llama.cpp's `-ctk q8_0 -
    the known risk for block-32 scales).
 4. The card's decode kernel (step 2 above), then a `KvPrice` test for Qwen2.5-32B over the three core cards at 16K.
 
+## Step 4 — what the card has to change (mapped 2026-12-16, no code yet)
+
+Nothing on the card stores or reads 8-bit rows today; every piece below is f16-specific unless marked generic.
+
+- **Choice**: `layers::kv_storage` has no card `Q8` arm (a card gets `F16` where `flash_layout_built` and
+  `card_kernel_covers`); `kv_storage_as_advertised` repeats that branch for a peer's price and needs the same arm
+  plus a feature bit. `LayerKv::with_storage` already maps `Q8` → `U8`; `KvLayout` prices it as soon as the choice
+  says so (a 144 B row would be a new variant).
+- **Writes** — the one blocker for graphs: a U8 buffer falls to `kv_write::write_into` → `decode_attn::q8_cache_of`,
+  which quantises on the HOST (a card→host copy every token, not capturable). Needed: quantise-on-write in
+  `kv_append.cu`'s `kv_write_pair_f16` and in the fused `heads_first_kv_f16` (`fused_decode.cu`, gated on
+  `storage == F16` at its call), else decode loses the fused write.
+- **Reads**: the decode launcher declines U8 and checks `stride[2] == d` (`decode_attn.rs`); the default f16 decode is
+  the tensor-core `decode_attn_mma_f16kv_d{64,128,256}` (32-bit half-pair fragments; d256 stages with 16-byte
+  `cp.async`) — the main piece of work, dequantising into the fragments; the generic `decode_attn_body` (scalar
+  `da_load`, one warp per position) is the easy first reader. The tree kernels (`gqa_tree_attention_cuda`, the tiled
+  one with `uint4` loads) are f16-only and need 16-byte rows — so **144 B rows on a card**, not 136.
+- **A prompt pass on the card** reads the cache through `candle_flash_attn` as a BSHD view of the f16 buffer; any other
+  dtype goes through `bshd_half`, which handles F32 only — a U8 cache there would be read as F32 silently, so the
+  first commit adds a guard. Plan: widen the cache's used range to a per-layer f16 scratch for the call (one layer
+  at a time).
+- **Generic already**: truncation, window slide, growth, compaction, snapshot export (`values_of`, the trap below is
+  fixed), saved prompts (a `"q8"` arm), hydrate (`conform_to`), CUDA graphs (no cache buffer is captured; pointer and
+  length are kernel arguments). The processor→card moves widen U8 to f16 (`layers/mod.rs` ~5941, ~8176) — right for a
+  processor cache crossing over, wrong for a card's own.
+
 ## Traps the drafts missed (from the judge)
 
 - **Silent corruption on export**: `serialize_snapshot_with_block_size` casts with `to_dtype(F32)`; on U8 storage that

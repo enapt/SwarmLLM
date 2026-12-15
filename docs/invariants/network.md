@@ -6866,14 +6866,20 @@ route, or a relay in metered hold or at its rate limit, would have ejected a hea
 target in seconds, and the route was forgotten only once no relay at all was connected.
 A relayed hand-off keeps its message (`relay::RelayedHandOff`); left unanswered, the
 route through that relay is forgotten (`forget_route_through`) and it goes once more
-through another (`relay_hand_off_again`) before the caller hears; a closed stream means
-nothing was forwarded, so the copy cannot run twice. Past its ACK deadline it is never
+through another (`relay_hand_off_again`) — or, with none, over the connection A holds to
+the target (a circuit through a relay that carries no envelopes, as `send_one_rr_message`
+falls back) — before the caller hears; a closed stream means nothing was forwarded, so the
+copy cannot run twice. Past its ACK deadline it is never
 resent (it may still arrive) — only the route is forgotten. The deliberate omission is
 logged once a window per peer at `debug!`, never a `warn!` per request a sender can make.
 Tests `a_relay_that_cannot_reach_the_target_leaves_the_hop_unanswered`,
 `a_relay_passes_on_only_the_targets_acknowledgement_and_in_time`,
 `a_hand_off_its_relay_would_not_carry_forgets_only_that_route`, and the `RelayHop`
-asserts in `a_relayed_envelope_is_dispatched_only_when_its_origin_is_proven`.
+asserts in `a_relayed_envelope_is_dispatched_only_when_its_origin_is_proven`. **End to end**
+(`examples/relay_rig.sh`, 2026-12-15): A reaches B by a circuit through R1, which carries no
+envelopes; the only envelope relay, R2, cannot reach B. The fix answered in 7.6 s — R2 left
+the hop unanswered, A sent it over the circuit, B replied; see FUTURE_WORK #610 for the
+control arms.
 
 ## A connection the swarm DENIED is forgotten by request-response (2026-10-02)
 

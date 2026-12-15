@@ -552,7 +552,7 @@ plants another build's manifest on a peer-only node.
 ### Reliability and failover
 
 #### #610 — A split handed to a head that cannot run it waits up to 14 minutes in silence
-`P1` · reliability / the models between · **PARTIAL** (the relay and the dropped hand-off answer at once since 2026-12-16; the head with no room open) — 2026-12-15 · related: #572, #483 (b), #464, #430
+`P3` · reliability / the models between · **FIXED 2026-12-16** (reproduced end to end: 369.6 s → 7.6 s with a reply; left: (3), a head that is really loading says nothing until its first piece) — 2026-12-15 · related: #572, #483 (b), #464, #430
 
 **Measured 2026-12-15 18:34-18:41Z** (the live node, v0.3.346 on all 8 peers): Qwen3.6-35B-A3B — routable again
 (#572's holes are gone; the preview chains US → AU → US → IT → TH) — asked once, "Name three primary colours". No
@@ -576,7 +576,8 @@ loading from one that is lost — `PromptProgress` comes only after a chain piec
 `relay::RelayHop` — a relay holds the hop until its target acknowledges (`PendingRrSend::answer_upstream`) and leaves it
 unanswered when it cannot carry it on, so the sender's send fails at once; a target whose dispatcher refuses a hand-off,
 relayed or direct, leaves it unanswered too; and a relayed send carries the caller's delivery id with one ACK deadline
-per hop; one a relay would not carry goes once through another, the dead route forgotten (security review). A
+per hop; one a relay would not carry goes once through another, the dead route forgotten (security review), or —
+with none — over the circuit the sender holds to the target, as a send with no relay path always did. A
 hand-off lost on the way now fails in seconds (`RR_ACK_TIMEOUT_SECS` per hop, or at once), and the asker falls back to
 the plan it holds (`try_delegated_split`). Nothing new on the wire. **The head with no room is not the silence**
 (`split_rig.sh remote`, `MEM_B=3G BALLOON_B=2400 C_MEETS_B=1`, v0.3.346, Llama-3.2-3B): A planned B [0..12) at the
@@ -584,10 +585,22 @@ ceiling rung and handed it the split; B's router refused in 0.28 s ("needs about
 itself, B refused its forward, and the reply was a 503 "Not enough memory in the swarm" at 20.8 s — the rest A's own
 start-up wait (#575, a rig node minutes old); the next ask, the decline remembered, 1.7 s. Evidence: `docs/invariants/network.md`
 § "ACK-Timeout Fast-Fail for rr Sends" (**A relayed send too**). Prior art: circuit relay v2's HOP `STATUS:OK` follows
-the destination's STOP OK. **Left**: the field's model was a mixture of experts (35B-A3B), whose load on a 141 MB
-VM was not reproduced — whether a head with almost no room admits a MoE range and pages its experts for minutes; then
-whether the ceiling rung should hand the LEAD (not only a segment) to a peer whose own word is no room; and a relay
-rig (none exists) to run a relayed hand-off end to end. Prior art to read first: Petals' client (a server's `throughput`/`cache` announcements gate routing, and
+the destination's STOP OK. **Not the mixture of experts either** (read 2026-12-16): a processor head prices an MoE
+range at EVERY expert's bytes (`auto_manage/vram.rs`, `a_moe_model_is_charged_for_every_expert`; the active-experts
+discount was removed 2026-09-25) and the loader copies every tensor off the map, so a 35B-A3B range on 141 MB is
+refused up front like the dense one — the relay hop is the one cause left standing. Handing the LEAD to a peer the
+ceiling rung only hopes has room costs one refusal (0.28 s, measured above) and is remembered per head and model, so
+it stays. **Reproduced and verified end to end 2026-12-15 20:46-20:59Z** (`examples/relay_rig.sh`, TinyLlama on the processor, the
+live node untouched): A and B on networks of their own; A reaches B by a CIRCUIT through R1, which carries no envelopes
+(`relay_forwarding_auto` only); the one envelope relay, R2, reaches A but not B — the shape the field case needs, since
+an asker holding no connection to a holder never plans it at all ("Insufficient network capacity"), and with one relay
+for both the circuit and the envelopes, turning that relay off cuts the circuit and v0.3.346 hears of it from the
+disconnect (5.0 s). One whole-model hand-off each: **v0.3.346 — 503 after 369.6 s**, "timed out waiting for token
+(first=true)": R2 could not carry it on (twice) and had acknowledged it — the field's silence; **main `7236c511b` — 503
+in 8.1 s**, "peer never acknowledged": R2 left the hop unanswered, the caller heard at once, but failed and charged B;
+**with the circuit fallback — 200 in 7.6 s**, R2 unanswered, "sent it over the connection we hold" once, B replied.
+**Left (P3)**: (3) — a head that has taken the hand-off and is really loading a large model sends nothing until its
+first chain piece (`PromptProgress`), so an asker waits its budget, rightly, without knowing why. Prior art to read first: Petals' client (a server's `throughput`/`cache` announcements gate routing, and
 `sequence_manager` bans a server that times out), libp2p circuit-relay v2's per-hop STOP acknowledgement.
 
 #### #440 — A node's work can drive the computer it runs on into a thermal lock-up, and nothing watches the card
@@ -3932,9 +3945,14 @@ Neoverse, 4 threads, the same chunk, three ABBA rounds): half 3,436 → 3,303 ms
 shape — 28 heads over 4, seven rows a key head — 8 threads, `attn_bench` ABBA, live node stopped, 18:54-18:57Z): min of
 two rounds, 4 rows → 6: half 14.6 → 14.2 ms at 8K, 28.5 → 28.0 at 16K; 8-bit 11.5 → 12.0 at 8K, 21.4 → 21.1 at 16K — level
 within the rounds' spread (8-bit at 8K ran 11.5-12.7 at 4 rows), so the six-row default costs a decode nothing.
-**Left**: the value sum's `KEY_SUB` and the score tile's reduction (`lane_trees`' `hadd`s), each behind its own switch;
-past them the kernel's form (a dot per score against llama.cpp's outer-product GEMM tile) is #179's arithmetic and
-stays.
+**Tried 2026-12-15 19:25-20:13Z — the value sum's sub-block, no lever** (`KEY_SUB` 32 against 64, llama.cpp's
+`GGML_FA_TILE_KV` in `ggml-cpu/common.h`, and 128; one binary behind a temporary `SWARMLLM_PV_KEYS`, the live node
+stopped, `n1216/pv_keys`, min per arm): 512 rows at 8,192 keys, eight threads, half 889 / 895 / 888 ms, 8-bit 937 /
+962 / 946; one thread half 4,806 → 4,747 (−1.2%), 8-bit 4,941 → 4,983 (+0.9%); decode at 16K (Qwen-7B shape) 7.7 →
+7.6 and 6.0 → 5.8 ms; an 8K prompt end to end 100.7 / 100.2 → 99.6 / 98.9 tok/s. Level everywhere — 32 value rows
+already sit in L1 beside a tile's scores; the switch was taken out. **Left**: the score tile's reduction
+(`lane_trees`' `hadd`s) behind its own switch; past it the kernel's form (a dot per score against llama.cpp's
+outer-product GEMM tile) is #179's arithmetic and stays.
 
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
 `P2` · perf-local · **OPEN (steps 1-3 and 1b done: on by default in x86 AVX2 builds and on 64-bit ARM since
