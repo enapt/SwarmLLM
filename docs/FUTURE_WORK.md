@@ -33,6 +33,14 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
+**2026-12-15: the order after v0.3.346** (it shipped #604's 65,536-token context with memory still planned for 8,192
+(#608), #605's saved prompts on disk and #606's 8-bit cache on x86 processors). The newest users are agents (OpenClaw,
+Claude Code): turns of 6-40K tokens, deep conversations, served mostly by processor-only computers. So: (1) **#606 step
+1b** — the 8-bit cache on ARM, so the Mac and ARM processors get what x86 got (the x86 kernel measured 1.22-1.25×
+slower on an M1; the plan's integer-dot design is next); (2) **processor attention at depth** — a decode at 8K
+positions spent ~35% of its time in attention (profiled 2026-12-14), and a 20-40K prompt's attention is estimated to
+cost about as much as its weights on a 3B: measure before choosing; (3) the split order below (#540 regional chains, #530, #428) where it is unblocked.
+
 **2026-12-07: the order after v0.3.335** (it shipped #565's linked computers' settings, #564's "Local network only",
 #560's first phase, #493 and #562's narrowing). The swarm online that day is three cards in three regions and six
 processor-only computers, so the processors' track leads: (1) **#559 on a mixture of experts** — DONE 2026-12-10 (prompt ~1.6×, 2-8 row checks 16-25% cheaper, decode level);
