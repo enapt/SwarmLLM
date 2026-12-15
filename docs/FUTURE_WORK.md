@@ -10739,20 +10739,6 @@ one. No incident is known. Next: bind a stream to the sender that opened it (the
 peer, as `requester_guesses` and `pending_prompt_admissions` are), and refuse another's forward
 for it.
 
-#### #397 — A peer's tensor-parallel rank and size reach the worker unchecked
-`P4` · network · **OPEN** — 2026-11-02 · history: the 11-02 sweep (a reviewer's below-the-bar note, read by hand)
-
-A `LayerForward`'s `tp_meta` (`tp_rank`, `tp_size`) is read straight into the worker's model key
-(`model_worker.rs` ~1892, `ensure_model_loaded`'s `(start, end, tp_rank, tp_size)`); nothing on
-the way from `handle_layer_forward` checks it, while `TpAllReduceRequest` is range-checked
-(`dispatch/mod.rs` ~2783). A rank past the size loads the range from disk and then fails in
-`pre_split_for_tp` (a narrow out of range). Each distinct valid pair loads a SEPARATE copy of the
-range, and `subsumed_segment_keys` drops only a strictly wider range, so a peer that may already
-send this node forwards could make it hold several copies of a range. No incident is known. Next:
-refuse a pair this node never agreed to — `tp_size` above 1 only for a group it joined, the rank
-below the size — before `ensure_model_loaded`, as a `Validation` error; a security review
-(CLAUDE.md: wire protocol) before it ships.
-
 #### #301 — The router's per-conversation table (`KvCacheManager`) decides nothing
 `P4` · cleanup · **OPEN** — 2026-10-17 · history: found by #251 (2b)'s split rig, whose control turn never reused a route
 
@@ -11408,7 +11394,14 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-15** (#607, #608, #569, #319, #495, #317, #362, #347, #200)
+**Closed 2026-12-15** (#607, #608, #569, #319, #495, #317, #362, #347, #200, #397)
+- #397 — `P4` — **A peer's tensor-parallel rank and size reached the worker unchecked — CLOSED: fixed.** A forward
+  whose rank is not below its size, whose size is outside 2-32 (the all-reduce's own bound, above the planner's
+  `MAX_TP_GROUP_SIZE` of 4 so a later planner's larger group still passes an older node), or whose one layer lies
+  outside its range (the embedding pass names none) is refused before anything loads, as an invalid layer range is
+  (`layer_forward::tp_meta_is_valid`; tests `tp_meta_tests::*`, the rank test red-checked). "A group it JOINED" is not
+  checked: no message forms a group, and tensor parallelism stays opt-in on a LAN an operator controls. No wire
+  change, so no security review was asked for.
 - #362 — `P4` — **A peer identified while the peer map was full stayed "connected" after it left — CLOSED: fixed.**
   `peer_to_node` at `MAX_PEER_TO_NODE` now makes room with a mapping for a peer the swarm no longer holds a connection to
   (`identify::map_within_cap`; those are what fill it — a close during an active pipeline keeps its mapping), as the

@@ -249,6 +249,26 @@ pub(super) async fn handle_layer_forward(
         return;
     }
 
+    // A tensor-parallel rank and size go into the worker's model key: a pair
+    // no coordinator sends would load the range again under that key and then
+    // fail in the split (#397). Refused here, before anything loads.
+    if let Some(tp) = forward.tp_meta.as_ref() {
+        if !tp_meta_is_valid(tp, layer_start, layer_end) {
+            send_error_result(
+                &network_tx,
+                &reply_to(),
+                request_id,
+                answering,
+                &format!(
+                    "Invalid tensor-parallel rank {} of {} (layer {}) for layers [{layer_start}..{layer_end})",
+                    tp.tp_rank, tp.tp_size, tp.single_layer
+                ),
+            )
+            .await;
+            return;
+        }
+    }
+
     let (is_first, is_last) = crate::model::shard::compute_first_last(
         &local_shard_indices,
         manifest.shard_count,
@@ -1426,6 +1446,31 @@ pub(crate) fn layer_range_is_valid(start: usize, end: usize, total: usize) -> bo
     start < end && end <= total
 }
 
+/// The most computers in a tensor-parallel group a forward may name: the
+/// all-reduce's own bound (`TpAllReduceRequest` in `dispatch/mod.rs`), above
+/// the planner's `MAX_TP_GROUP_SIZE` so a later planner's larger group still
+/// passes an older node.
+const MOST_TP_RANKS: u8 = 32;
+
+/// Whether a forward's tensor-parallel metadata is one a coordinator could
+/// have sent (#397): a group of 2 to [`MOST_TP_RANKS`], this node's rank inside
+/// it, and the one layer it names inside the forward's range — the embedding
+/// pass names none (`single_layer` 0, `TpPhase::EmbedOnly`). The rank and size
+/// key the worker's copy of the range, so every other pair loaded the range
+/// again before failing. Prior art: `torch.distributed` refuses a rank outside
+/// `0..world_size` when a group forms; there is no group-forming message here,
+/// so each forward is checked.
+pub(crate) fn tp_meta_is_valid(
+    tp: &crate::types::TensorParallelMeta,
+    layer_start: usize,
+    layer_end: usize,
+) -> bool {
+    let group = (2..=MOST_TP_RANKS).contains(&tp.tp_size) && tp.tp_rank < tp.tp_size;
+    let layer = matches!(tp.phase, crate::types::TpPhase::EmbedOnly)
+        || (layer_start..layer_end).contains(&(tp.single_layer as usize));
+    group && layer
+}
+
 #[cfg(test)]
 mod forward_cancellation_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1479,6 +1524,57 @@ mod forward_cancellation_tests {
             survivor_done.load(Ordering::Acquire),
             "an unrelated forward must keep running"
         );
+    }
+}
+
+#[cfg(test)]
+mod tp_meta_tests {
+    use super::tp_meta_is_valid;
+    use crate::types::{TensorParallelMeta, TpPhase};
+
+    fn tp(rank: u8, size: u8, layer: u32, phase: TpPhase) -> TensorParallelMeta {
+        TensorParallelMeta {
+            tp_rank: rank,
+            tp_size: size,
+            single_layer: layer,
+            phase,
+        }
+    }
+
+    /// What `pipeline::tensor_parallel` sends: a rank inside a group of 2-4,
+    /// one layer of the forward's range, or the embedding pass with layer 0.
+    #[test]
+    fn what_a_coordinator_sends_is_accepted() {
+        assert!(tp_meta_is_valid(&tp(1, 2, 20, TpPhase::AttnOnly), 16, 32));
+        assert!(tp_meta_is_valid(&tp(3, 4, 31, TpPhase::FfnOnly), 16, 32));
+        assert!(tp_meta_is_valid(&tp(0, 2, 16, TpPhase::Full), 16, 32));
+        assert!(tp_meta_is_valid(&tp(1, 2, 0, TpPhase::EmbedOnly), 16, 32));
+        assert!(tp_meta_is_valid(&tp(31, 32, 16, TpPhase::Full), 16, 32));
+    }
+
+    /// #397: a rank past its group, a group of one or none, or one larger than
+    /// the all-reduce takes — each would have loaded the range again.
+    #[test]
+    fn a_rank_outside_its_group_is_refused() {
+        assert!(!tp_meta_is_valid(&tp(2, 2, 20, TpPhase::Full), 16, 32));
+        assert!(!tp_meta_is_valid(&tp(9, 4, 20, TpPhase::Full), 16, 32));
+        assert!(!tp_meta_is_valid(&tp(0, 1, 20, TpPhase::Full), 16, 32));
+        assert!(!tp_meta_is_valid(&tp(0, 0, 20, TpPhase::Full), 16, 32));
+        assert!(!tp_meta_is_valid(&tp(0, 33, 20, TpPhase::Full), 16, 32));
+        assert!(!tp_meta_is_valid(&tp(254, 255, 20, TpPhase::Full), 16, 32));
+    }
+
+    /// A layer outside the forward's range is refused, except by the
+    /// embedding pass, which names none.
+    #[test]
+    fn a_layer_outside_the_forwards_range_is_refused() {
+        assert!(!tp_meta_is_valid(&tp(0, 2, 32, TpPhase::Full), 16, 32));
+        assert!(!tp_meta_is_valid(&tp(0, 2, 15, TpPhase::AttnOnly), 16, 32));
+        assert!(!tp_meta_is_valid(
+            &tp(0, 2, u32::MAX, TpPhase::FfnOnly),
+            16,
+            32
+        ));
     }
 }
 
