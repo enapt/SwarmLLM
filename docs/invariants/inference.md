@@ -7088,11 +7088,17 @@ Prior art: llama.cpp `-ctk q8_0 -ctv q8_0` (`GGML_TYPE_Q8_0`; its CPU attention 
 **Integer scores (step 1b, 2026-12-15; `attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`).** On an Apple M1
 the values arithmetic above made the 8-bit cache 1.22-1.25× SLOWER than halves (attention there is bound by arithmetic:
 two `sxtl`, an `scvtf`, a scale per four values). So a chunk's query rows are quantised per 32-block (f32 scale `amax /
-127`, values never -128) and each key's score is, per block, eight integer lanes — lane `l` the exact sum of the four
-products at `32b + 4l..` — made f32 and multiply-added by `s_q · s_k`, the lanes added as `portable::dot`'s tree. Integer
-partial sums do not depend on order, so NEON `sdot`, its `smull`/`saddlp`/`addp` stand-in and AVX2 `sign`+`maddubs`+`madd`
-all produce these lanes: every kernel is `portable::dot_q8i` bit for bit (`the_integer_score_kernels_are_the_portable_arithmetic_exactly`,
-x86 and aarch64 under QEMU; red with llama.cpp's stand-in, which sums pairs across the two halves). Values stay exact; a
+127`, values never -128) and each key's score is, per block, four integer lanes — lane `l` the exact sum of the eight
+products at `32b + 4l..+4` and `32b + 16 + 4l..+4`, both halves of the block — made f32 once and multiply-added by `s_q ·
+s_k`, the lanes added `(l0 + l1) + (l2 + l3)`. Integer partial sums do not depend on order, so NEON's two `sdot`s chained,
+their `smull`/`saddlp`/`addp` stand-in and AVX2 `sign`+`maddubs`+`madd` with its high half added to its low all produce
+these lanes: every kernel is `portable::dot_q8i` bit for bit (`the_integer_score_kernels_are_the_portable_arithmetic_exactly`,
+x86 and aarch64 under QEMU with and without `sdot`; red with the high half not added). **Four lanes, not eight**
+(2026-12-15 evening): with eight, each pair-block took two conversions and two multiply-adds beside its two `sdot`s,
+which on ARM's two vector pipes ran the integer kernel at float speed — a 512-row prompt chunk took 1.14× the half
+cache's time on CI's Neoverse. Summed in integers first, as llama.cpp's NEON q8_0 dot does (`quants.c`,
+`ggml_vec_dot_q8_0_q8_0`), it is one of each, and one accumulator a pair lets ARM score 4 × 3 tiles (`MOST_Q8I_PAIRS`);
+the same runner: prompt chunk 1.03× the half cache (3,550 vs 3,449 ms), decode 0.93× (41.2 vs 44.3 ms at 8K). Values stay exact; a
 call of many rows widens only V into scratch and scores K's bytes (`chunk_partials_q8`), and a row alone equals the same
 row among many (`an_8bit_chunk_scored_in_integers_reads_a_row_the_same_in_every_forward`) — #179 holds in either
 arithmetic, because the choice is process-wide. Default integers on ARM only, where the 8-bit cache itself stays off

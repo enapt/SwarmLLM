@@ -3940,9 +3940,11 @@ only). Decode attention, Llama-3.2-3B's shape, min of 32 (CI `ubuntu-24.04-arm`,
 twice): 2,048 / 8,192 / 16,384 positions — half 11.3 / 44.6 / 87.9 ms, 8-bit over values 13.3 / 52.0 / 103.9, 8-bit
 in integers **10.8 / 42.2 / 84.2** — the 8-bit cache goes from 17% slower than halves to ~5% faster, at half their
 memory. On x86 integers save nothing in a step and cost ~6% of a prompt (plan § Step 1b), so x86 stays on values.
-**Left before ARM turns the cache on**: the prompt pass on ARM (`attn_bench` `SWARM_ATTN_ROWS=512`; x86's ~6% is the
-shape to check — a prompt task widens K once for all its rows, integers read K as bytes per row), the M1 itself, and
-the reply-quality rig (the integer lanes are exact and kernel-independent, so x86's scores hold on ARM bit for bit).
+**ARM's prompt pass, measured and fixed 2026-12-15 evening**: a 512-row chunk in eight integer lanes took 1.14× the
+half cache (two conversions and two multiply-adds per pair-block ran the integer kernel at float speed); summed in
+integers first (four lanes, llama.cpp's NEON q8_0 dot) it is **1.03×**, and decode **0.93×** (was 0.95×) — plan § Step
+1b. **Left before ARM turns the cache on**: the M1/M-series itself (`macos-15` found no runner three times) and the
+reply-quality rig (the integer lanes are exact and kernel-independent, so x86's scores hold on ARM bit for bit).
 
 **What it costs:** after #546 the processor's decode attention is on the memory-bandwidth floor — Llama-3.2-3B reads
 114,688 bytes of f16 cache a position and slows 2.7 ms per 1,000 positions on a Ryzen 7 5800H (12-04) — so at 32K

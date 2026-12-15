@@ -3,7 +3,7 @@
 Status: **step 1 built and measured 2026-12-14 — the falsifier PASSED on x86 and FAILED on ARM** (CI's Apple M1:
 the 8-bit cache 1.22-1.25× SLOWER than the half cache); **step 2 (the cache, behind the switch) built and measured in
 a real model** (decode −17% at 12K positions, prompt read level; below); **step 3 (quality against llama.cpp)
-done 2026-12-15 — on by default in x86 AVX2 builds**; **step 1b (integer scores) built 2026-12-15**: the query quantised per 32-block (f32 scales), K dotted in integers in 8 exact lanes every kernel makes alike (NEON `sdot` or its `smull`/`saddlp`/`addp` stand-in, AVX2 `sign`+`maddubs`+`madd`), V unchanged (`attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`, default integers on ARM only, where the 8-bit cache itself stays off for now): on ARM (CI Neoverse) it turns the 8-bit cache from 17% slower than halves to ~5% faster in decode; on x86 it saves nothing and costs ~6% of a prompt, so x86 stays on values; ARM's prompt pass and the M1 are left (§ Step 1b, measured). Step 4 (the card) not.
+done 2026-12-15 — on by default in x86 AVX2 builds**; **step 1b (integer scores) built 2026-12-15**: the query quantised per 32-block (f32 scales), K dotted in integers in 8 exact lanes every kernel makes alike (NEON `sdot` or its `smull`/`saddlp`/`addp` stand-in, AVX2 `sign`+`maddubs`+`madd`), V unchanged (`attn_rows::QueryQ8`, `SWARMLLM_Q8_SCORES=integers|values`, default integers on ARM only, where the 8-bit cache itself stays off for now): on ARM (CI Neoverse), in four block-summed lanes, decode attention 0.93× halves and a prompt chunk 1.03× (eight lanes: 0.95× and 1.14×); on x86 it saves nothing and costs ~6% of a prompt, so x86 stays on values; the M1 and the reply-quality rig are left (§ Step 1b, measured). Step 4 (the card) not.
 
 **ARM, measured** (CI's macos-15 runner, Apple M1 virtual, 3 threads; `attn_bench` built with no native CPU flags as
 the Mac's binary, the 3B shape, ABBA × 4, two sittings, minimums): at 8,192 positions **32.8 ms with the 8-bit cache
@@ -41,6 +41,16 @@ decode attention, `24,8,128,28`, two rounds of I V V I, ABBA × 4 inside each pr
 8,192 / 16,384 positions the half cache 11.3 / 44.6 / 87.9 ms, the 8-bit cache over values 13.3 / 52.0 / 103.9, in
 integers 10.8 / 42.2 / 84.2. Integers make the 8-bit cache faster than halves on ARM (−5%) where the exact kernel lost
 17% — the M1's earlier loss (32.8 vs 26.3 ms) had the same shape.
+
+**The prompt pass on ARM, and four lanes (2026-12-15, the same runner type, ABBA inside each process)**: a 512-row
+chunk at 8,192 positions over 8 layers (`SWARM_ATTN_ROWS=512`) took half 3,437 ms, 8-bit over values 3,410, in eight
+integer lanes **3,916 (1.14×)**. Each pair-block paid two `scvtf` and two `fmla` beside its two `sdot`s — on two vector
+pipes the integer kernel ran at float speed. Summing the block's halves in integers first (llama.cpp's NEON
+`ggml_vec_dot_q8_0_q8_0`: `vaddq_s32` of two `vdotq_s32`, one `vcvtq`, one `vmlaq_n`) leaves four lanes, one of each,
+and one accumulator a pair (ARM tiles 4 × 3). Then (min per arm, two processes): prompt chunk half 3,449 / integers
+**3,550 (1.03×)**, values 3,441 (1.00×, one process); decode at 2,048 / 8,192 / 16,384 half 11.3 / 44.3 / 87.8,
+integers **10.6 / 41.2 / 81.3 (0.93-0.94×)**. The new arithmetic is a new definition (`portable::dot_q8i`, every
+kernel bit for bit); nothing shipped read the old one — x86 defaults to values and ARM to halves.
 
 **Step 1, measured** (Ryzen 7 5800H, `attn_bench` in Llama-3.2-3B's decode shape `24,8,128,28`, ABBA × 4 inside one
 binary, the live node stopped; minimum of each arm): at 32,768 positions the 8-bit cache's attention took **61.2 ms

@@ -766,22 +766,28 @@ fn q8_scores_in_integers() -> bool {
 /// its blocks' f32 scales (`qs[r * d / Q8_BLOCK..]`), written by
 /// [`quantize_query_rows`].
 ///
-/// A score is then, per block `b`, eight integer lanes — lane `l` the exact
-/// sum of the four products at `32b + 4l..32b + 4l + 4` — each made f32
-/// (exact: at most 4 · 127² in magnitude) and multiply-added by the block's
-/// `s_q · s_k`, the lanes added as [`portable::dot`]'s tree. Integer partial
-/// sums do not depend on their order, so NEON's `sdot` (four products a lane),
-/// its two-step stand-in without the dot-product extension, and AVX2's
-/// `maddubs` + `madd` (pairs, then pairs of pairs) all give these lanes, and
-/// every kernel is exactly [`portable::dot_q8i`].
+/// A score is then, per block `b`, four integer lanes — lane `l` the exact
+/// sum of the eight products at `32b + 4l..+4` and `32b + 16 + 4l..+4`, both
+/// halves of the block — each made f32 (exact: at most 8 · 127² in
+/// magnitude) and multiply-added by the block's `s_q · s_k`, the four lanes
+/// added `(l0 + l1) + (l2 + l3)`. Integer partial sums do not depend on their
+/// order, so NEON's two `sdot`s chained (four products a lane each), their
+/// stand-in without the dot-product extension, and AVX2's `maddubs` + `madd`
+/// with its high half added to its low all give these lanes, and every kernel
+/// is exactly [`portable::dot_q8i`]. One conversion and one multiply-add per
+/// block and pair, not two: with eight lanes those were most of an ARM
+/// kernel's work, and a 512-row prompt chunk scored in integers took 1.14× the
+/// half cache's time on CI's Neoverse (2026-12-15).
 ///
 /// Prior art: llama.cpp quantises the query to the cache's type for a q8_0 K
 /// (`ggml-cpu/ops.cpp`, `q_to_vec_dot`) and takes the dot with
 /// `ggml_vec_dot_q8_0_q8_0` (`vdotq_s32` on ARM; `mul_sum_i8_pairs_float` —
 /// `sign`, `maddubs`, `madd` — on AVX2); ik_llama.cpp's processor flash
 /// attention does the same over its Q8_KV cache (PR #172: q8_0 at 32K within
-/// 8% of bf16). We keep the query's scales in f32 (llama.cpp rounds them to
-/// f16) and the 8-lane layout every kernel can produce exactly. Not taken:
+/// 8% of bf16). Its NEON dot adds a block's two `sdot`s in integers before
+/// one conversion and one `vmlaq_n_f32` (`quants.c`) — the four lanes here.
+/// We keep the query's scales in f32 (llama.cpp rounds them to f16) and a
+/// fused multiply-add every kernel can produce exactly. Not taken:
 /// ggml's value side, which dequantises each V row to scratch for a second
 /// pass; the values here stay exact and are read where they are used.
 pub(crate) struct QueryQ8<'a> {
@@ -1427,8 +1433,8 @@ fn qk<T: CacheElem, const R: usize, const C: usize>(q: &[f32], k: &[T], d: usize
 
 /// `out[r * CHUNK + j]` = row `r`'s integer score against key `j` of the
 /// 8-bit cache ([`QueryQ8`]) for `rb` rows (≤ 4) and keys `0..keys`: `qi`
-/// and `qs` hold the rows' quantised values and scales; the tiles
-/// [`qk_rows`] takes.
+/// and `qs` hold the rows' quantised values and scales; [`qk_rows`]'s tiles
+/// on AVX2, wider on ARM ([`MOST_Q8I_PAIRS`]).
 fn qk_rows_q8i(qi: &[i8], qs: &[f32], rb: usize, k: &[u8], keys: usize, d: usize, out: &mut [f32]) {
     let (rs, nb) = (q8_row_len(d), d / Q8_BLOCK);
     assert!(qi.len() >= rb * d && qs.len() >= rb * nb && k.len() >= keys * rs);
@@ -1446,6 +1452,17 @@ fn qk_rows_q8i(qi: &[i8], qs: &[f32], rb: usize, k: &[u8], keys: usize, d: usize
             }
         }};
     }
+    // One accumulator a pair: ARM's 32 registers hold a 4 × 3 tile with its
+    // keys and the row; AVX2's 16 keep 4 × 2.
+    #[cfg(target_arch = "aarch64")]
+    match rb {
+        4 => rows!(4; 3; 2, 1),
+        3 => rows!(3; 4; 3, 2, 1),
+        2 => rows!(2; 6; 5, 4, 3, 2, 1),
+        1 => rows!(1; 8; 7, 6, 5, 4, 3, 2, 1),
+        _ => unreachable!("qk_rows_q8i takes 1-4 rows"),
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     match rb {
         4 => rows!(4; 2; 1),
         3 => rows!(3; 2; 1),
@@ -1455,7 +1472,15 @@ fn qk_rows_q8i(qi: &[i8], qs: &[f32], rb: usize, k: &[u8], keys: usize, d: usize
     }
 }
 
-/// `R × C` integer scores (`R · C ≤ 8`): `out[r * CHUNK + c]`.
+/// The most pairs one integer-score tile takes ([`qk_q8i`]): one accumulator
+/// a pair, so ARM's 32 vector registers hold twelve beside a tile's keys and
+/// row; AVX2's sixteen hold eight.
+#[cfg(target_arch = "aarch64")]
+const MOST_Q8I_PAIRS: usize = 12;
+#[cfg(not(target_arch = "aarch64"))]
+const MOST_Q8I_PAIRS: usize = 8;
+
+/// `R × C` integer scores (`R · C ≤` [`MOST_Q8I_PAIRS`]): `out[r * CHUNK + c]`.
 #[inline(always)]
 fn qk_q8i<const R: usize, const C: usize>(
     qi: &[i8],
@@ -1465,7 +1490,7 @@ fn qk_q8i<const R: usize, const C: usize>(
     out: &mut [f32],
 ) {
     let nb = d / Q8_BLOCK;
-    assert!(d.is_multiple_of(Q8_BLOCK) && R * C <= 8);
+    assert!(d.is_multiple_of(Q8_BLOCK) && R * C <= MOST_Q8I_PAIRS);
     assert!(qi.len() >= R * d && qs.len() >= R * nb && k.len() >= C * q8_row_len(d));
     assert!(out.len() >= (R - 1) * CHUNK + C);
     #[cfg(all(
@@ -1632,15 +1657,16 @@ mod portable {
     }
 
     /// [`super::QueryQ8`]'s score of one quantised row (`qi`, `qs`) against
-    /// one 8-bit key row: per block, lane `l` the exact sum of the four
-    /// products at `32b + 4l..`, made f32 and multiply-added by `s_q · s_k`;
-    /// the lanes added as [`dot`]'s tree.
+    /// one 8-bit key row: per block, lane `l` the exact sum of the eight
+    /// products at `32b + 4l..+4` and `32b + 16 + 4l..+4`, made f32 and
+    /// multiply-added by `s_q · s_k`; the lanes added `(l0 + l1) + (l2 + l3)`.
     pub(super) fn dot_q8i(qi: &[i8], qs: &[f32], k: &[u8], d: usize) -> f32 {
         use super::{q8_row_len, Q8_BLOCK};
         let nb = d / Q8_BLOCK;
         assert!(d.is_multiple_of(Q8_BLOCK) && qi.len() >= d && qs.len() >= nb);
         assert!(k.len() >= q8_row_len(d));
-        let mut acc = [0f32; 8];
+        const { assert!(Q8_BLOCK == 32) };
+        let mut acc = [0f32; 4];
         for (b, &sq) in qs[..nb].iter().enumerate() {
             // SAFETY: `k` holds a whole row (asserted); `b * Q8_BLOCK < d`.
             let sk = unsafe { super::q8_scale(k.as_ptr(), b * Q8_BLOCK, d) }.to_f32();
@@ -1648,12 +1674,13 @@ mod portable {
             for (l, a) in acc.iter_mut().enumerate() {
                 let x = b * Q8_BLOCK + 4 * l;
                 let lane: i32 = (x..x + 4)
+                    .chain(x + 16..x + 20)
                     .map(|i| i32::from(qi[i]) * i32::from(k[i] as i8))
                     .sum();
                 *a = madd(lane as f32, s, *a);
             }
         }
-        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+        (acc[0] + acc[1]) + (acc[2] + acc[3])
     }
 
     pub(super) fn qk_q8i<const R: usize, const C: usize>(
@@ -1770,7 +1797,8 @@ mod avx {
     /// `mul_sum_i8_pairs_float`) leave lane `l` the sum of the products at
     /// `4l..4l + 4` — `maddubs` adds pairs of at most 127² each, so it never
     /// saturates while no byte is -128 ([`super::quantize_query_rows`],
-    /// [`super::quantize_q8_row`]).
+    /// [`super::quantize_q8_row`]) — and the high half added to the low makes
+    /// the four lanes of both halves.
     #[inline(always)]
     pub(super) unsafe fn qk_q8i<const R: usize, const C: usize>(
         qi: *const i8,
@@ -1781,7 +1809,7 @@ mod avx {
     ) {
         let (rs, nb) = (super::q8_row_len(d), d / super::Q8_BLOCK);
         let ones = _mm256_set1_epi16(1);
-        let mut acc = [[_mm256_setzero_ps(); C]; R];
+        let mut acc = [[_mm_setzero_ps(); C]; R];
         for b in 0..nb {
             let mut kv = [_mm256_setzero_si256(); C];
             let mut sk = [0f32; C];
@@ -1796,19 +1824,33 @@ mod avx {
                 let sq = *qs.add(r * nb + b);
                 for ((a, kc), s) in acc_r.iter_mut().zip(&kv).zip(&sk) {
                     let sy = _mm256_sign_epi8(*kc, qv);
-                    let lanes = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), ones);
-                    *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lanes), _mm256_set1_ps(sq * s), *a);
+                    let eight = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), ones);
+                    let lanes = _mm_add_epi32(
+                        _mm256_castsi256_si128(eight),
+                        _mm256_extracti128_si256(eight, 1),
+                    );
+                    *a = _mm_fmadd_ps(_mm_cvtepi32_ps(lanes), _mm_set1_ps(sq * s), *a);
                 }
             }
         }
-        let mut v = [_mm256_setzero_ps(); 8];
+        // `(l0 + l1) + (l2 + l3)` of four accumulators at once: `hadd` of
+        // pairs, then of their sums.
+        let mut sums = [0f32; 8];
+        let mut flat = [_mm_setzero_ps(); 8];
         for r in 0..R {
             for c in 0..C {
-                v[r * C + c] = acc[r][c];
+                flat[r * C + c] = acc[r][c];
             }
         }
-        let mut sums = [0f32; 8];
-        _mm256_storeu_ps(sums.as_mut_ptr(), lane_trees(v));
+        for (four, out4) in flat
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(sums.as_chunks_mut::<4>().0)
+        {
+            let t = _mm_hadd_ps(_mm_hadd_ps(four[0], four[1]), _mm_hadd_ps(four[2], four[3]));
+            _mm_storeu_ps(out4.as_mut_ptr(), t);
+        }
         for r in 0..R {
             for c in 0..C {
                 *out.add(r * CHUNK + c) = sums[r * C + c];
@@ -1979,11 +2021,11 @@ mod neon {
         }
     }
 
-    /// The four products a lane of the integer scores sums
-    /// (`portable::dot_q8i`): lane `i` of `dot4(a, b)` is `Σ a[4i + t] ·
-    /// b[4i + t]` for `t < 4`, exact.
+    /// Four products into each lane of the integer scores
+    /// (`portable::dot_q8i`): lane `i` of `dot4_into(acc, a, b)` is
+    /// `acc[i] + Σ a[4i + t] · b[4i + t]` for `t < 4`, exact.
     pub(super) trait Dot4 {
-        unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t;
+        unsafe fn dot4_into(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t;
     }
 
     /// The dot-product extension's `SDOT`: every Apple processor, Armv8.4 on
@@ -1994,8 +2036,7 @@ mod neon {
     pub(super) struct SDot;
     impl Dot4 for SDot {
         #[inline(always)]
-        unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t {
-            let mut acc = vdupq_n_s32(0);
+        unsafe fn dot4_into(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
             std::arch::asm!(
                 ".arch_extension dotprod",
                 "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
@@ -2019,15 +2060,15 @@ mod neon {
     #[cfg(any(test, not(target_feature = "dotprod")))]
     impl Dot4 for NoDot {
         #[inline(always)]
-        unsafe fn dot4(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe fn dot4_into(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
             let lo = vmull_s8(vget_low_s8(a), vget_low_s8(b));
             let hi = vmull_high_s8(a, b);
-            vpaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi))
+            vaddq_s32(acc, vpaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi)))
         }
     }
 
-    /// `R × C` integer scores, `R · C ≤ 8`, by `SDOT` where it is compiled
-    /// in (every Apple build) or detected, else by `NoDot`.
+    /// `R × C` integer scores, `R · C ≤ MOST_Q8I_PAIRS`, by `SDOT` where it is
+    /// compiled in (every Apple build) or detected, else by `NoDot`.
     #[inline(always)]
     pub(super) unsafe fn qk_q8i<const R: usize, const C: usize>(
         qi: *const i8,
@@ -2063,9 +2104,11 @@ mod neon {
     }
 
     /// `portable::dot_q8i` for `R × C` pairs: a block's 32 bytes as two
-    /// vectors, lanes 0-3 from the first and 4-7 from the second, each made
-    /// f32 (`SCVTF`) and multiply-added by the pair's `s_q · s_k`; the eight
-    /// lanes added as [`qk`]'s tree.
+    /// vectors, their `SDOT`s chained into one accumulator (the four lanes of
+    /// both halves, exact), made f32 (`SCVTF`) once and multiply-added by the
+    /// pair's `s_q · s_k`; the four lanes added `(l0 + l1) + (l2 + l3)` by a
+    /// pairwise add. llama.cpp's NEON q8_0 dot sums the halves the same way
+    /// (`quants.c`, `ggml_vec_dot_q8_0_q8_0`).
     #[inline(always)]
     pub(super) unsafe fn qk_q8i_with<const R: usize, const C: usize, D: Dot4>(
         qi: *const i8,
@@ -2075,32 +2118,33 @@ mod neon {
         out: *mut f32,
     ) {
         let (rs, nb) = (super::q8_row_len(d), d / super::Q8_BLOCK);
-        let mut acc = [[[vdupq_n_f32(0.0); 2]; C]; R];
+        let mut acc = [[vdupq_n_f32(0.0); C]; R];
         for b in 0..nb {
             let mut kv = [[vdupq_n_s8(0); 2]; C];
-            let mut sk = [0f32; C];
+            // Each key's scale in every lane: `s_k · s_q` is then one
+            // multiply by the row's scale (`s_q · s_k`, the same product).
+            let mut sk = [vdupq_n_f32(0.0); C];
             for ((kc, s), c) in kv.iter_mut().zip(sk.iter_mut()).zip(0..C) {
                 let row = k.add(c * rs);
                 let at = row.add(b * 32).cast::<i8>();
                 *kc = [vld1q_s8(at), vld1q_s8(at.add(16))];
-                *s = super::q8_scale(row, b * 32, d).to_f32();
+                *s = vdupq_n_f32(super::q8_scale(row, b * 32, d).to_f32());
             }
             for (r, acc_r) in acc.iter_mut().enumerate() {
                 let at = qi.add(r * d + b * 32);
                 let qv = [vld1q_s8(at), vld1q_s8(at.add(16))];
                 let sq = *qs.add(r * nb + b);
                 for ((a, kc), s) in acc_r.iter_mut().zip(&kv).zip(&sk) {
-                    let sv = vdupq_n_f32(sq * s);
-                    a[0] = vfmaq_f32(a[0], vcvtq_f32_s32(D::dot4(qv[0], kc[0])), sv);
-                    a[1] = vfmaq_f32(a[1], vcvtq_f32_s32(D::dot4(qv[1], kc[1])), sv);
+                    let lanes =
+                        D::dot4_into(D::dot4_into(vdupq_n_s32(0), qv[0], kc[0]), qv[1], kc[1]);
+                    *a = vfmaq_f32(*a, vcvtq_f32_s32(lanes), vmulq_n_f32(*s, sq));
                 }
             }
         }
         for (r, acc_r) in acc.iter().enumerate() {
             for (c, a) in acc_r.iter().enumerate() {
-                let pairs = vpaddq_f32(a[0], a[1]);
-                let quads = vpaddq_f32(pairs, pairs);
-                *out.add(r * CHUNK + c) = vgetq_lane_f32::<0>(quads) + vgetq_lane_f32::<1>(quads);
+                let pairs = vpaddq_f32(*a, *a);
+                *out.add(r * CHUNK + c) = vgetq_lane_f32::<0>(pairs) + vgetq_lane_f32::<1>(pairs);
             }
         }
     }
