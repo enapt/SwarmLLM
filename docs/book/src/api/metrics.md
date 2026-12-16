@@ -41,8 +41,8 @@ translation layer.
 
 These are the two figures that separate a backed-up queue from slow generation;
 end-to-end latency alone cannot. `swarmllm_inference_latency_seconds` is the same
-measurement as the conventions' `gen_ai.server.request.duration` under a local
-name, and both are exported while dashboards migrate.
+measurement as the conventions' `gen_ai.server.request.duration`, under the local
+name only: no `gen_ai_server_request_duration_seconds` series is exported.
 
 Only requests that emitted an incremental token contribute to these histograms.
 A non-streaming path never stamps a first token, so there is no honest way to

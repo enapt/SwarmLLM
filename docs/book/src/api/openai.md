@@ -39,14 +39,16 @@ curl http://localhost:8800/v1/chat/completions \
 | `min_p` | float | no | `0.0` | vLLM's min-p (0–1): a token is drawn only if its probability, at the request's temperature, is at least this share of the likeliest token's |
 | `repetition_penalty` | float | no | `1.0` | vLLM's / Hugging Face's repetition penalty (above 0, at most 10): a token already in the reply has its score divided by it (multiplied where negative). Counted over the reply, as the frequency and presence penalties are; vLLM also counts the prompt |
 | `tools` | array | no | — | Tool/function definitions for function calling |
-| `tool_choice` | string or object | no | — | `"none"`, `"auto"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`. `"none"` is honoured for a local model by not describing its tools at all — the only place it can be enforced. Any other value leaves them available: a local model cannot be compelled to call one |
+| `tool_choice` | string or object | no | — | `"none"`, `"auto"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`. `"none"` is honoured for a local model by not describing its tools at all. Naming a function restricts the model to it: only that tool is described (as llama.cpp does). An unknown name or value is refused (400) by name |
+| `parallel_tool_calls` | boolean | no | — | `false` keeps at most one tool call in a reply. Sent without `tools`, refused (400) |
+| `max_tool_calls` | integer | no | — | The most tool calls a reply keeps |
 | `logprobs` | boolean | no | `false` | Log probabilities per output token. **Cloud models only** — a request for these against a model running locally is refused with a 400 explaining why, rather than answered without them |
 | `top_logprobs` | integer | no | — | Number of top log probabilities per token (0-20, requires `logprobs: true`). Cloud models only, as above |
 | `session_id` | string | no | — | Reuse KV-cache from a previous request |
 | `max_completion_tokens` | integer | no | — | Same as `max_tokens` (the spelling current OpenAI SDKs send) |
 | `n` | integer | no | `1` | Only `1`: one completion per request; a larger value is refused (400) |
 | `logit_bias` | object | no | — | Not supported; a non-empty value is refused (400) rather than ignored |
-| `response_format` | object | no | — | `{"type": "json_object"}` or `{"type": "json_schema", …}`. Where this node runs the whole model, every token is held to it: the reply is JSON (matching the schema), written on one line with `", "` and `": "`. A schema with `strict: true` that cannot be enforced is refused (400); without `strict`, keywords the engine does not support are not enforced, and a schema it cannot read at all holds the reply to JSON of any shape. A model split across computers, or answered by a peer, is only asked for it in the prompt. A reply cut short by `max_tokens` is unfinished JSON (`finish_reason: "length"`), so ask for JSON in the prompt too, as OpenAI requires for `json_object`: a model never told may write its whole answer into one string value |
+| `response_format` | object | no | — | `{"type": "json_object"}` or `{"type": "json_schema", …}`. Where this node runs the whole model, every token is held to it: the reply is JSON (matching the schema), written on one line with `", "` and `": "`. A schema with `strict: true` that cannot be enforced is refused (400); without `strict`, keywords the engine does not support are not enforced, and a schema it cannot read at all holds the reply to JSON of any shape. A model handed whole to another computer on a current release is held to it there the same way. A model split across computers is only asked for it in the prompt, and its reply is checked on the way out: one that breaks a `strict` schema is answered as a failure (500, or a failure frame at the end of a stream), never as a success. A schema that is not valid JSON Schema is refused (400), `strict` or not. A reply cut short by `max_tokens` is unfinished JSON (`finish_reason: "length"`), so ask for JSON in the prompt too, as OpenAI requires for `json_object`: a model never told may write its whole answer into one string value |
 | `stream_options` | object | no | — | `{"include_usage": true}` adds a last chunk with `usage` and empty `choices` |
 | `seed` | integer | no | — | The same seed, prompt and settings write the same reply when the same computers serve it — with or without speculation. Best effort, as OpenAI's own `seed` is: a different route can change a score. Forwarded to cloud providers as sent |
 | `lora_adapter` | string | no | — | The id of an adapter registered on this computer (`POST /api/admin/adapters`). The reply is computed on this computer alone, so it must hold the whole model; a 400 says why when it cannot be used (not registered, model not whole here, or made for a different model) |
@@ -132,6 +134,13 @@ data: {"id":"chatcmpl-abc123","choices":[{"delta":{"content":" is"},"index":0}]}
 
 data: [DONE]
 ```
+
+A request refused before the model writes anything (a prompt longer than the
+model serves, a model nobody runs) gets a real HTTP error, with the same status
+and body as the same request without `stream`: the node waits for the first
+word, at most 15 seconds, before it opens the stream. A reply that has started,
+or is still on its way after 15 seconds, streams, and a failure after that point
+arrives inside the stream.
 
 ## GET /v1/models
 
@@ -403,4 +412,4 @@ curl http://localhost:8800/v1/providers \
   -H "Authorization: Bearer YOUR_API_KEY"
 ```
 
-Returns an array of `{ name, models: [...] }` objects for each configured provider.
+Returns `{"providers": [{"name": "...", "configured": true}, ...]}`, one entry per provider this node knows, saying whether a key is set for it; a custom provider also carries `"custom": true`.

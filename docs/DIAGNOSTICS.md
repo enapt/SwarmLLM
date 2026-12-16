@@ -1078,7 +1078,16 @@ grep "DSD: the drafter failed" node.log
 # A call displaced by a router retry of the same request — the worker was
 # kept, not evicted (#749). Harmless on its own.
 grep "superseded by a retry of the same request" node.log
+# On the COORDINATOR, a peer's answer for such a displaced call is dropped and
+# the wait goes on for the later call (#611); before, it failed the request.
+grep "a peer answered that a later call of this request took over its call" node.log
 ```
+
+A chained run's wait is logged as `DIAG: waiting for remote segment result` with `timeout_secs` and
+`timeout_basis`: on a prompt pass, `measured+coldload` or `default+coldload` with a chain means at least one
+computer of the run had not served the model lately and its load is allowed for (240 s each, #611). A chained
+step that timed out at under a minute with `timeout_basis="measured"` while a later computer loaded is the
+shape #611 fixed: the coordinator runs a build from before that fix.
 
 A split reply that came back one token after a router retry, with speculation
 on, is #749's shape: check for `no longer holds the conversation` beside a
@@ -2618,8 +2627,11 @@ held 384-416 MB with it on (`docs/invariants/memory.md` § "The driver's margin,
 An allocation the driver refuses is asked again once, after the pool gives back what it holds
 idle, and the card's memory reading then logs at INFO `The graphics card refused memory; its pool
 gave back what it held idle and asked again` — `asked_again`, `granted`, `still_refused`, totals
-for the worker's life, logged when they grow. `still_refused` above 0 is a refusal with nothing
-idle to give back: that forward fails, and (fix (3b)) where saved prompts are kept on the card
+for the worker's life, logged when they grow. A forward's buffer refused twice then borrows the
+long-lived pool's idle space (the memory freed among the weights, which a trim cannot release):
+`borrowed` and `borrowed_granted` count those asks, and the out-of-memory message names the long-lived
+pool's idle share beside them (fix (4), A/B `SWARMLLM_CUDA_BORROW_IDLE=0`). `still_refused` above 0
+with `borrowed_granted` short of `borrowed` is a refusal with nothing idle anywhere: that forward fails, and (fix (3b)) where saved prompts are kept on the card
 beside the live caches, they are let go and the forward runs once more — INFO `The graphics card
 ran out of memory in a forward; its saved prompts were let go and the forward run again`
 (`saved_prompts_let_go_mb`, `ran_again`, `first_error`); in a batched decode step (fix (3c)) `The

@@ -4,6 +4,14 @@ SwarmLLM includes a native [Model Context Protocol](https://modelcontextprotocol
 
 **Protocol version:** 2025-11-25 (JSON-RPC 2.0 over HTTP); 2025-06-18, 2025-03-26 and 2024-11-05 are also accepted.
 
+**In the MCP Registry.** SwarmLLM is listed in the official
+[MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.enapt/swarmllm`, updated with each release.
+The listing runs the node's Docker image (`ghcr.io/enapt/swarmllm`) with ports 8800 (TCP), 8810 (TCP) and 8800 (UDP)
+published and a `swarmllm-data` volume, and connects over streamable HTTP to `http://localhost:8800/mcp` with the
+header `Authorization: Bearer {SWARMLLM_API_KEY}`: set `SWARMLLM_API_KEY` to the key you want the node to use, and a
+client that installs from the registry sends it. A node you already run needs none of that; point your client at its
+`/mcp` as below.
+
 ## Endpoint
 
 ```

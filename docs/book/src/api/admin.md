@@ -24,7 +24,17 @@ Connected peers with latency, trust scores, and hosted models. Each peer's
 model, by the day — what decides whether a model nobody runs is given back
 (`null` from an older build). `os` is the operating-system family it runs
 (`linux`, `windows`, `macos`; `null` from an older build) — the family only,
-never a version.
+never a version. Also, for each peer:
+
+- `ram_model_budget_mb` — the memory it states it has free for models now, and
+  `ram_room_stood_mb` — the most it kept free through a whole half hour over the
+  last six hours, the figure every computer plans and places it by (`null` from
+  an older build).
+- `context_ceiling_tokens` — the longest conversation it serves.
+- `links` — its live connections: direct or `relayed_via` a relay, who dialled,
+  for how many `seconds`.
+- `features_lacking` — the protocol features this build has that it does not
+  advertise, by name: what a split that left it out is read against.
 
 ### GET /api/admin/credits
 The internal ledger figures (balance, lifetime earned and spent, escrow) and the tier name. Credits are dormant: the balance is self-minted, gates nothing, and the tier is the same for everyone.
@@ -262,6 +272,13 @@ Probe a remote GGUF file (size, shard layout).
 ### POST /api/admin/hf/download-shards
 Download specific shard indices from HuggingFace. Bearer auth required.
 
+`filename` names the file in `repo_id`. Leave it out and give `quant` instead
+(`Q4_K_M` when neither is given; a label as HuggingFace's pages show it, such as
+Unsloth's `UD-Q4_K_XL`, or a file's own name, up to 128 characters): the node
+picks that repository's file in that quantisation and the answer names the file
+it chose. A repository with no file in it is refused with the quantisations it
+does offer. Parts are fetched one by one, never the whole file.
+
 Name exactly one of these, or the request is refused with a 400:
 
 - `"shards": [0, 1, 2]` — these parts.
@@ -278,7 +295,15 @@ curl -X POST http://localhost:8800/api/admin/hf/download-shards \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF", "filename": "qwen2.5-coder-7b-instruct.Q4_K_M.gguf", "all_shards": true}'
+
+# or by quantisation:
+curl -X POST http://localhost:8800/api/admin/hf/download-shards \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"repo_id": "bartowski/Qwen2.5-7B-Instruct-GGUF", "quant": "Q5_K_M", "all_shards": true}'
 ```
+
+From the command line, `swarmllm get-model owner/repo[:QUANT]` does the same.
 
 ### GET /api/admin/hf/source/{model_id}
 Look up the HuggingFace source (repo + filename) for a locally-known model. First checks the in-memory source cache and the probe cache, then auto-discovers by searching HuggingFace if neither has an entry. If found via auto-discovery the result is cached to the database and `hf_source.json` in the model directory.

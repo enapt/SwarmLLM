@@ -103,6 +103,14 @@ lines). Caps:
 Stop / temperature / top_p / max_tokens are validated as on
 `/v1/chat/completions`: a value out of range is refused (400), never clamped.
 
+`truncation: "auto"` is honoured: a conversation too long for the model loses
+its oldest turns and is asked again, as OpenAI's does. A reasoning model's
+scratchpad comes back as a `reasoning` item. `parallel_tool_calls: false` and
+`max_tool_calls` bound how many calls a reply keeps. Audio output, an unknown
+`service_tier` or reasoning effort, and an unknown `include` or summary value
+are refused (400) by name. A stream that fails partway ends with
+`response.failed`, never `response.completed`.
+
 ## Dashboard
 
 The admin dashboard exposes a Responses tab (`/admin/responses`) backed by

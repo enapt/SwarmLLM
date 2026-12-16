@@ -502,13 +502,15 @@ above.
 
 Also included: tool calling with local models, streaming, an MCP server, and
 optional routing to 12 cloud providers with your own keys. Agents send long
-prompts, so raise the context size first (`max_seq_len_override = 32768`
-under `[inference]` in `config.toml`). That setting covers the parts of a model
-your computer runs; a part running on another computer follows that computer's
-own setting, and the swarm routes around one that is set too short.
+prompts: a node serves 65,536 tokens per conversation by default (or the
+model's own limit, if smaller), enough for an agent's first turn, and
+`max_seq_len_override` under `[inference]` in `config.toml` sets another. That
+setting covers the parts of a model your computer runs; a part running on
+another computer follows that computer's own setting, and the swarm routes
+around one that is set too short.
 
 - **[API reference](https://enapt.github.io/SwarmLLM/api/openai.html)** — OpenAI, Anthropic, Responses and MCP
-- **[Claude Code](https://enapt.github.io/SwarmLLM/api/anthropic.html)**, **[OpenClaw](integrations/openclaw/)** (a plugin that adds SwarmLLM to OpenClaw's setup wizard) and **[Continue, Cursor and other MCP clients](https://enapt.github.io/SwarmLLM/api/mcp.html)** — setup notes
+- **[Claude Code](https://enapt.github.io/SwarmLLM/api/anthropic.html)**, **[OpenClaw](integrations/openclaw/)** (a plugin that adds SwarmLLM to OpenClaw's setup wizard: `openclaw plugins install clawhub:openclaw-plugin-swarmllm`) and **[Continue, Cursor and other MCP clients](https://enapt.github.io/SwarmLLM/api/mcp.html)** — setup notes
 - **[Configuration](https://enapt.github.io/SwarmLLM/configuration/reference.html)** and **[command line](https://enapt.github.io/SwarmLLM/configuration/cli-env.html)**
 - **[Architecture](docs/ARCHITECTURE.md)** ([every document, one page](docs/README.md)), **[performance](https://enapt.github.io/SwarmLLM/operations/performance.html)** and **[how it compares](https://enapt.github.io/SwarmLLM/comparison.html)**
 

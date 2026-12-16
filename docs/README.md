@@ -14,6 +14,7 @@ something works today.
 | [NETWORKING.md](NETWORKING.md) | Making a computer reachable from outside, and running an anchor |
 | [RELEASE_SIGNING.md](RELEASE_SIGNING.md) | How releases are signed, and how to check a download yourself |
 | [../SECURITY.md](../SECURITY.md) | Reporting a security problem, and the advisories knowingly accepted |
+| [../integrations/openclaw/README.md](../integrations/openclaw/README.md) | Using a node from OpenClaw: the plugin (ClawHub or npm), the access key, the context window an agent's turn needs |
 
 ## Working on the code
 

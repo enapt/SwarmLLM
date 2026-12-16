@@ -53,9 +53,11 @@ forwards the suffix.
 
 ### Batched prefill + chunked prefill
 
-Sarathi-style chunked prefill: a long admission advances by
-`prefill_chunk_tokens` (default 128) per decode tick, so new requests
-don't wait behind a full prior prefill. Phase 4 adds
+Sarathi-style chunked prefill: a long admission advances by a piece
+per decode tick, so new requests don't wait behind a full prior prefill.
+While more than one request is active the piece is chosen from measured
+time to fit `prefill_target_ms`; `prefill_chunk_tokens` (default 128)
+only caps it. Phase 4 adds
 `batched_prefill_forward = true` (default), which fuses concurrent
 same-shape prefill chunks into one `forward_batch` call.
 

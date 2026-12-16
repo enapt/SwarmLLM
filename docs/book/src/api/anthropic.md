@@ -39,9 +39,9 @@ Claude Code's experimental **Code Mode** (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`
 | `top_k` | integer | no | Top-k sampling (used locally and forwarded to cloud providers) |
 | `stop_sequences` | array | no | Stop sequences, 1–256 chars each, max 16 |
 | `tools` | array | no | Tool definitions for function calling |
-| `tool_choice` | object | no | Tool selection strategy |
+| `tool_choice` | object | no | Tool selection strategy; naming a tool restricts the model to it, and `disable_parallel_tool_use: true` keeps at most one tool call in a reply |
 | `metadata` | object | no | Forwarded to cloud providers; not used by local and swarm models |
-| `thinking` | object | no | Forwarded to Claude / Anthropic only; a local or swarm model does not use it |
+| `thinking` | object | no | `{"type": "enabled", "budget_tokens": N}`: N a whole number of at least 1 and below `max_tokens`. Where the model runs whole on this computer, or is handed whole to a computer on a current release, the scratchpad is cut at the budget and the answer follows. A split across computers is not held to it yet. A reply that runs out of `max_tokens` while still thinking ends empty with `stop_reason: "max_tokens"`. Forwarded as sent to Claude / Anthropic |
 
 ### Content Block Types
 
@@ -139,6 +139,10 @@ data: {"type":"message_stop"}
 ```
 
 ### Errors during a stream
+
+A request refused before the model writes anything gets a real HTTP error, the
+same status and body as without `stream`: the node waits for the first word, at
+most 15 seconds, before it opens the stream.
 
 If the request fails after the stream has opened — the model is unavailable, the
 node refuses by policy, the prompt is too long — the failure arrives as an
