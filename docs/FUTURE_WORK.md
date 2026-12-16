@@ -914,6 +914,13 @@ scores as an intact delivery; `daemon::state::peer_outliers` counts timeouts, ab
 forwards and silent whole-model replies only. Needs a typed refusal
 (`ForwardRefusal::ConversationLost` beside `Undecryptable`, gated at the sender on a feature
 bit) so the coordinator counts it without matching prose (#295's trap).
+**Seen again 2026-12-16 15:20Z** (this node's log, `5e5a7a92`; a build of f0db16aba before its commit, AU on
+v0.3.348): Qwen3.6 35B over six segments (here `[0,2)`, IT `[2,12)`, TH `[12,13)`, AU `[13,33)`, IT `[33,36)`, TH
+`[36,40)`), 52 tokens into the reply AU answered "this computer no longer holds the conversation … (layers 13..33,
+position 72) — its model process was restarted or its cache expired mid-reply", first to the chained run, then to the
+unchained re-run; no stand-in could continue it, the router's re-plan found no route for those layers ("Not enough
+memory in the swarm"), and the reader got the 52 tokens. The 35B answered the other 5 of 6 asks that day. What made
+AU lose it is on AU's side and not in our log; the counting half above still applies.
 
 #### #146 — A stalling graphics card is guarded; the cause, the high-uptime reading and segment forwards are not
 `P3` · reliability · **PARTIAL** — 2026-09-28 · history: archive row #146 and § "A graphics card that stalls is handed more work (#146, 2026-09-28)"
