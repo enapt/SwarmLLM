@@ -611,6 +611,13 @@ first chain piece (`PromptProgress`), so an asker waits its budget, rightly, wit
 (10-31 → 12-16) holds ONE first-token timeout (`timed out waiting for token (first=true)`, 11-08, at the old 600 s
 budget #430 replaced), so a loading head outliving its load allowance has not been seen here; it would ride
 `PromptProgress` (it only lengthens a wait) from the worker's layer loop. Taken up only on a field report of it.
+**The v0.3.347 review's open item (a) — FIXED on main 2026-12-16:** "a relay that left the hop unanswered forwarded
+nothing" did not hold for one whose onward hop ended after the target took the message (its ACK past the relay's
+180 s hold, or a dropped connection), so the resend could run the reply twice under one id and the requester's
+reassembler could splice the two. The target now leaves a repeat of the same (id, sender, message digest) to the run
+answering it (`dispatch::hand_offs_running`, before every gate; never refused); a continuation under the id still
+runs. Code trace, not reproduced on a rig (the race needs a late ACK). Prior art: the idempotent receiver, Stripe's
+idempotency keys. Evidence: `docs/invariants/network.md` § "ACK-Timeout Fast-Fail for rr Sends".
 
 #### #440 — A node's work can drive the computer it runs on into a thermal lock-up, and nothing watches the card
 `P1` · reliability · **PARTIAL** (stages A, B and D done; C open) — 2026-11-11 · history: gotcha #1081 (the lock-up); archive § "Thermal throttling had no measurable effect" (2026-08-10)

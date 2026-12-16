@@ -1142,6 +1142,9 @@ pub(crate) async fn dispatch_network_messages(
     let peer_forward_counts: Arc<
         dashmap::DashMap<crate::types::NodeId, std::sync::atomic::AtomicUsize>,
     > = Arc::new(dashmap::DashMap::new());
+    // The hand-offs running here, so the same message arriving again — a
+    // relay that let its hop go after the target took it — is not run twice.
+    let hand_offs_running: hand_offs_running::HandOffsRunning = Arc::new(dashmap::DashMap::new());
     // A streamed verify's chunks, counted against their sender as ONE piece of
     // work (`StreamWorkSlot`). Entries leave with their stream's last chunk.
     let stream_work: StreamWork = Arc::new(dashmap::DashMap::new());
@@ -1474,6 +1477,25 @@ pub(crate) async fn dispatch_network_messages(
                                             tracing::warn!(msg_type = "RemoteGenerateRequest", "message without authenticated sender — dropping");
                                             continue;
                                         }
+                                        // The same message from the same computer, already
+                                        // running here, is left to that run — before any gate,
+                                        // since a refusal under its id would fail the reply the
+                                        // first copy is writing (hand_offs_running).
+                                        let hand_off = match hand_offs_running::claim(
+                                            &hand_offs_running,
+                                            req.request_id,
+                                            authenticated_sender.as_ref().expect("guarded by Some check above"),
+                                            hand_offs_running::digest_of(&req),
+                                        ) {
+                                            hand_offs_running::HandOff::Run(run) => run,
+                                            hand_offs_running::HandOff::AlreadyRunning => {
+                                                tracing::info!(
+                                                    request_id = %req.request_id,
+                                                    "RemoteGenerateRequest arrived again while its reply runs here — the running reply answers it"
+                                                );
+                                                continue;
+                                            }
+                                        };
                                         // Stamp the authenticated sender's peer bytes so the
                                         // handler knows where to send StreamingTokens back.
                                         if req.sender_peer_bytes.is_none() {
@@ -1547,6 +1569,7 @@ pub(crate) async fn dispatch_network_messages(
                                         tokio::spawn(async move {
                                             let _permit = permit;
                                             let _peer_slot = peer_slot;
+                                            let _hand_off = hand_off;
                                             // A split led here holds the same one slot and
                                             // permit for the whole reply as a whole model run
                                             // here: to this node it is one piece of the
@@ -3864,6 +3887,7 @@ pub(crate) fn capability_fits(cap: &crate::types::NodeCapability) -> bool {
         })
 }
 
+mod hand_offs_running;
 pub(crate) mod layer_forward;
 mod manifest_sync;
 mod prompt_admission;

@@ -94,7 +94,7 @@ Gate an `emit_activity` event on a state change, one entry per event not per ite
 
 ## ACK-Timeout Fast-Fail for rr Sends
 
-Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_ACK_TIMEOUT_SECS` sweep, relayed too: ACKed once the TARGET is (`relay::RelayHop`, #610).
+Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_ACK_TIMEOUT_SECS` sweep, relayed too: ACKed once the TARGET is (`relay::RelayHop`, #610). A repeated hand-off (same id, sender, digest) is left to its run (`dispatch::hand_offs_running::claim`).
 
 → `docs/invariants/network.md` § "ACK-Timeout Fast-Fail for rr Sends"
 
@@ -354,7 +354,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## A part is asked of the holder with the most upload to spare for it (2026-11-29, #517)
 
-**`SharedState::select_best_allowed_peer`** ranks by upload to spare (`part_upload_mbps`, capped by `part_source_share_kbps`, shared among what each already sends us), then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `SWARMLLM_NEWCOMER_ORIGIN_FIRST=0`, `SWARMLLM_PART_RATE_SWITCH=0`.
+**`SharedState::select_best_allowed_peer`** ranks by upload to spare (`part_upload_mbps` ≤ `part_source_share_kbps`, shared among what each sends us), then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_PART_RATE_SWITCH=0`.
 
 → `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it"
 
@@ -399,17 +399,17 @@ Senders cut with `pieces_if_too_long` / `ShardAnnounce::into_pieces` (**`MAX_SHA
 
 ## A peer's parts are read from its parts lists, never its capability (2026-11-18, #91 (2j))
 
-Read holdings via **`ModelRegistry::holds_part_of`**, never the capability. Guard `a_peers_parts_are_read_from_its_parts_lists_never_its_capability`.
+Read via **`ModelRegistry::holds_part_of`**. Guard `a_peers_parts_are_read_from_its_parts_lists_never_its_capability`.
 
 → `docs/invariants/network.md` § "A peer's parts are read from its parts lists"
 
 ## A peer's clock may run minutes fast; gossip's gate allows 5 (2026-11-06, #416)
 
-**`gossip_out_of_time`** gates timed gossip; never one shared constant raised for all.
+**`gossip_out_of_time`** gates timed gossip; never one constant raised for all.
 
 → `docs/invariants/network.md` § "A peer's clock may run minutes fast"
 
-## A peer that reconnects beside an old connection is told our subscriptions again (2026-11-05)
+## A reconnected peer is told our subscriptions again (2026-11-05)
 
 Keep the vendored `libp2p-gossipsub` patch (**`Behaviour::send_our_subscriptions`**); guard `gossip_runs_on_the_vendored_copy_that_tells_a_reconnected_peer_our_subscriptions`.
 

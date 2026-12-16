@@ -6871,9 +6871,25 @@ A relayed hand-off keeps its message (`relay::RelayedHandOff`); left unanswered,
 route through that relay is forgotten (`forget_route_through`) and it goes once more
 through another (`relay_hand_off_again`) — or, with none, over the connection A holds to
 the target (a circuit through a relay that carries no envelopes, as `send_one_rr_message`
-falls back) — before the caller hears; a closed stream means nothing was forwarded, so the
-copy cannot run twice. Past its ACK deadline it is never
-resent (it may still arrive) — only the route is forgotten. The deliberate omission is
+falls back) — before the caller hears. Past its ACK deadline it is never
+resent (it may still arrive) — only the route is forgotten. **Corrected 2026-12-16 (the
+.347 review's open item (a))**: "a closed stream means nothing was forwarded, so the copy
+cannot run twice" holds for a relay that REFUSED, not for one whose onward hop ended after
+the target took the message — the target acknowledged past the relay's 180 s hold, or a
+connection dropped between its acknowledgement and the sender. The resend is byte for
+byte the first message, and the target's admission keyed nothing by request id (a code
+trace: `RemoteGenerateRequest` in `dispatch/mod.rs` passed the per-peer slot, the owner
+check — the same sender is `Owner` — and the semaphore), so it ran the reply twice, and
+the requester's `StreamReassembler`, which drops a token only by sequence number, could
+splice two sampled generations into one reply. Now the target remembers each hand-off it
+runs by (request id, sender, digest of the message as it arrived)
+(`dispatch::hand_offs_running::claim`, BEFORE every admission gate): the same message
+again is taken and left to the run answering it — never refused, which would fail that
+reply — while a different message under the same id (a continuation, which can go back to
+the same peer under the same id) runs as before; another sender's holds no place (the owner
+check refuses it, #512). Prior art: the idempotent receiver (Enterprise Integration
+Patterns) and Stripe's idempotency keys (same key + same parameters → served once).
+Tests `hand_offs_running::tests::*`. The deliberate omission is
 logged once a window per peer at `debug!`, never a `warn!` per request a sender can make.
 Tests `a_relay_that_cannot_reach_the_target_leaves_the_hop_unanswered`,
 `a_relay_passes_on_only_the_targets_acknowledgement_and_in_time`,
