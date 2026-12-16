@@ -2243,7 +2243,7 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let sub = Counter(count.clone());
 
-        tracing::subscriber::with_default(sub, || {
+        crate::test_log::capture(sub, || {
             // The catch-all arm — the one that used to log — plus a couple of
             // ordinary variants for good measure.
             let _ = classify_error(&SwarmError::InvalidSignature);

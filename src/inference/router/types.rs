@@ -594,7 +594,7 @@ mod deliver_result_tests {
             drop(rx);
             None
         };
-        tracing::subscriber::with_default(sub, || {
+        crate::test_log::capture(sub, || {
             let trace = crate::inference::trace::RequestTrace::new(req.id, "m".to_string(), "chat");
             let output = if answered {
                 Ok(InferenceOutput {

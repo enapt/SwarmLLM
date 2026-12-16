@@ -5530,7 +5530,7 @@ mod tests {
                 .with_max_level(tracing::Level::INFO)
                 .with_writer(move || writer.clone())
                 .finish();
-            tracing::subscriber::with_default(subscriber, || {
+            crate::test_log::capture(subscriber, || {
                 make_fake_kv(&kv_store, "m", "first", 2, first_len);
                 let first: Vec<u32> = (0..first_len as u32).collect();
                 pc.insert_from_kv(

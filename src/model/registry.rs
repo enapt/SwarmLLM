@@ -3186,7 +3186,7 @@ mod tests {
                 .with_max_level(tracing::Level::WARN)
                 .with_writer(move || writer.clone())
                 .finish();
-            tracing::subscriber::with_default(subscriber, || {
+            crate::test_log::capture(subscriber, || {
                 registry.register_manifest(from_disk);
             });
             let stored = registry.get_manifest(&ModelId(model.into())).unwrap();

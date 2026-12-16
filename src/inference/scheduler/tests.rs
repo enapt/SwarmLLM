@@ -157,7 +157,7 @@ fn every_candidate_a_request_prices_names_the_request_in_the_log() {
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    crate::test_log::capture(subscriber, || {
         scheduler
             .assemble_pipeline_for(
                 &model,
@@ -835,7 +835,7 @@ fn a_peer_running_another_model_is_a_candidate_whose_room_may_come_back() {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || writer.clone())
             .finish();
-        let answer = tracing::subscriber::with_default(subscriber, check);
+        let answer = crate::test_log::capture(subscriber, check);
         let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         let line = text
             .lines()
@@ -8353,7 +8353,7 @@ fn a_holder_left_out_before_planning_is_named_with_its_reason() {
             .with_writer(move || writer.clone())
             .finish();
         let scheduler = PipelineScheduler::new(state);
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_log::capture(subscriber, || {
             scheduler
                 .assemble_pipeline_for(
                     &ModelId("test-model".into()),
