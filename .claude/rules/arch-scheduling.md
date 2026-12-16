@@ -55,9 +55,9 @@ Rank on the warm coefficient only (`PeerSpeed::ranking_ms_per_layer`), ours too;
 
 → `docs/invariants/scheduling.md` § "Room for more layers is not room for the layers already held (2026-09-24, #95)"
 
-## A peer's range is weighed as what it loads (2026-10-26, #353)
+## A range is weighed as what it loads (#353, #376)
 
-Never count a peer's layers at the file's average: **`process_pool::RangeWeights::excess_layers`** weighs the output head and token table in every capacity check. A/B `SWARMLLM_PEER_RANGE_WEIGHTS=average`.
+Never count layers at the file's average: **`process_pool::RangeWeights::excess_layers`** weighs the output head and token table in every capacity check. A/B `SWARMLLM_PEER_RANGE_WEIGHTS=average`, `SWARMLLM_LOCAL_…=average`.
 
 → `docs/invariants/scheduling.md` § "A peer's range is weighed as what it loads"
 

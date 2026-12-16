@@ -464,10 +464,11 @@ struct NodeCandidate {
     /// (`parallax::chain_is_led_by_its_head`, FUTURE_WORK #3 (a)). Default
     /// (nothing known) prices every chain as driven from here.
     ring: parallax::RingFacts,
-    /// What a range of this model really weighs on this peer against the
-    /// average its bounds count in — its end tables (field report #039).
-    /// Read only through [`Self::capacity_charge`] and
-    /// [`Self::width_in_bound`]; `None` charges the width, as before.
+    /// What a range of this model really weighs on this node against the
+    /// average its bounds count in — its end tables (field report #039; this
+    /// node's own since #376, in its cost curve's layer). Read only through
+    /// [`Self::capacity_charge`], [`Self::width_in_bound`] and
+    /// [`Self::charge_in_bound`]; `None` charges the width, as before.
     range_weights: Option<crate::inference::process_pool::RangeWeights>,
 }
 
@@ -1013,7 +1014,7 @@ impl NodeCandidate {
     /// layer each, compared unrounded with an unrounded room (see
     /// [`PublishedRoom`]).
     ///
-    /// For a peer, plus what the range's own weights cost beyond the average
+    /// Plus what the range's own weights cost beyond the average
     /// layers its bounds count in ([`process_pool::RangeWeights::excess_layers`](crate::inference::process_pool::RangeWeights::excess_layers)): the
     /// output head on a range that ends the model, the token table on one
     /// that starts it (field report #039).
@@ -1068,7 +1069,14 @@ impl NodeCandidate {
     /// reads the same figure the same way).
     fn charge_in_bound(&self, range: (u32, u32), local_node_id: &NodeId) -> u32 {
         if &self.node_id == local_node_id && !self.prompt_memory_refused {
-            self.layers_charged(range)
+            // Weighed as it loads, the ends' tables beside what it holds
+            // (#376): a range ending the model costs its output head here too.
+            let excess = self
+                .range_weights
+                .as_ref()
+                .map_or(0.0, |w| w.excess_layers(range, &self.held_ranges));
+            let charged = self.layers_charged(range);
+            (f64::from(charged) + excess).ceil().max(0.0) as u32
         } else {
             self.width_in_bound(range)
         }
@@ -6448,6 +6456,32 @@ impl PipelineScheduler {
                         .map(|h| h.range.1.saturating_sub(h.range.0))
                         .sum();
                     ours = Some(ours.map_or(fit, |add| held.saturating_add(add).min(fit)));
+                }
+                // Its room counts layers at the model's AVERAGE, as a peer's
+                // does (the cost curve spreads the tables over every layer):
+                // a range ending the model loads the output head whole. Weighed
+                // as it loads, beside the ranges held here (#376; the re-plan
+                // of 2026-12-16 06:22Z gave this node a 27B's last layer on
+                // room for 2, and its loader refused the 1,405 MB it needed).
+                // A/B `SWARMLLM_LOCAL_RANGE_WEIGHTS=average`.
+                if std::env::var("SWARMLLM_LOCAL_RANGE_WEIGHTS").as_deref() != Ok("average") {
+                    range_weights = model_weights.as_ref().and_then(|weights| {
+                        let (on_card, layer_price_bytes) = self
+                            .shared_state
+                            .model_process_pool
+                            .layer_price_for_planning(&manifest.id, requester)?;
+                        Some(crate::inference::process_pool::RangeWeights {
+                            weights: Arc::clone(weights),
+                            num_layers: manifest.num_layers,
+                            average_bytes: weight_bytes_per_layer(
+                                manifest,
+                                host_resident_bytes,
+                                on_card,
+                            ),
+                            layer_price_bytes,
+                            on_card,
+                        })
+                    });
                 }
                 // Our own held ranges say what is resident here exactly;
                 // our own loads say how fast the rest would arrive.

@@ -1427,6 +1427,19 @@ copy idle-evicted, or a fresh-load switch); (2) room for slice + head + drafter 
 node's preview plans the 27B here `[0..21)` → TH Proxmox `[21..35)` → IT `[35..63)` → here, processors only. So (1)
 on the 27B waits on a card holder of its back; the 70B (AU holds it) is where #574's shape arises now.
 **Read 2026-12-16 04:00Z** (every peer on v0.3.347): AU holds the 27B again — `[5,9) [21,45) [47,64)`, not 45-46 nor the front — and the 27B answers here → AU → TH → AU at 2.7 tok/s decode (45 tokens in 26 s, on its second plan; the first went to a processor peer stating no room, fixed on main by `6d7202ed2`). So (1) applies to the 27B again: re-read AU's ranges in `/api/admin/peers` before planning a slice, since `[21..63)` needs 45-46 it lacks.
+**Falsify (1) PASSED 2026-12-16 05:50-05:59Z** (official v0.3.347, `~/swarmllm-gate/n1216/f574/asks.jsonl`): AU's
+27B copy had been idle-evicted, so it loaded `[21,64)` FRESH, 39 of 43 layers on its card. Every ask ran on its first
+plan, here `[0,21)` → AU `[21,64)`: code 160 tokens 4.43 tok/s (first token 1.46 s), prose 4.44. Per round AU served
+**69 ms median (61-82)** against the 80 ms line, the link 138 ms, here 18 ms: ~225 ms a round, and **159 rounds for 160
+tokens** — the n-gram loop guessed nothing. So the 27B is bound by tokens per round, not by AU's card share.
+**(3) could not run** (`abba.sh`, FLOW = `SWARMLLM_FAILED_FLOW_HOLD=0 SWARMLLM_FLOW_BY_PACE=0`, LOOP =
+`SWARMLLM_RECURRENT_FLOW=0`, A B B A, 06:20-06:51Z): no flow started in either FLOW arm — "no drafter here grows this
+recurrent model's tree on a card" (the plan left the 2B drafter room for 10 card layers of the 23 it needs) and
+"under the tree line: every segment on a card false" (AU's 4 processor layers). And AU's worker died at the first
+prompt pass after each fresh load, four times (#367 (d)'s card shape, below there), so arms re-planned through the
+processor peers: 1.2-3.7 tok/s, no comparison. Before (3) can mean anything: the drafter's card room here, and
+AU's part all on its card.
+
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
@@ -9687,7 +9700,20 @@ the model charges (`SplitModel::kv_homes`) and keep the fewest positions, the ev
 **Prior art:** vLLM's CPU offload sizes its own block pool apart from the GPU's (`--swap-space`).
 
 #### #376 — A near-full card loses a split's drafter to the processor: the planner's room for it is about a layer too generous
-`P2` · memory / scheduling · **PARTIAL** — 2026-10-30 · history: #275, #342's residual
+`P2` · memory / scheduling · **PARTIAL** — 2026-10-30, narrowed 2026-12-16 · history: #275, #342's residual
+
+**Narrowed 2026-12-16 (on main, not in a release yet): this node's ranges are weighed as they load.**
+`NodeCandidate::range_weights` is built for this node too, in its cost curve's layer
+(`ModelProcessPool::layer_price_for_planning`), and `charge_in_bound`'s local arm adds
+`excess_layers` beside the held ranges — the "What it takes" below, for every reader of the
+plan's charge. Field read that forced it: a re-plan (request `88b8516a`, 06:22Z) gave this node
+Qwen3.8-27B's last layer on room for 2; its loader refused 1,405 MB after a peer had loaded its
+part for 57 s. Tests `this_nodes_candidate_weighs_a_range_ending_the_model_with_its_head`,
+`this_nodes_range_ending_the_model_is_weighed_with_its_output_head`; A/B
+`SWARMLLM_LOCAL_RANGE_WEIGHTS=average`; evidence `docs/invariants/scheduling.md` § "A peer's range
+is weighed as what it loads" (the 2026-12-16 correction). Prior art: llama.cpp's `common/fit.cpp`
+prices the output layer whole on the last device. **Left:** arm 6's card check below — a tail
+here beside the drafter is now charged its head, which should leave the guest its room.
 
 **Shipped (the arithmetic):** where this node's first range is weighed beside a guest,
 `ModelProcessPool::local_layers_leaving` now walks the room down until the FIRST range — priced

@@ -5218,6 +5218,56 @@ mod tests {
         assert_eq!(cold.width_in_bound((70, 80)), 12);
     }
 
+    /// **This node's range ending the model is weighed with its output head
+    /// too** (#376, 2026-12-16 06:22Z: a re-plan gave this node a 27B's last
+    /// layer on room for 2 beside the 21 it held, and its loader refused the
+    /// 1,405 MB that layer and the head needed, after a peer had loaded its own
+    /// part for 57 s). The 70B's shape: this node has 0-20 loaded and room for
+    /// 2 more of the average layers; a peer holds 20-78 with room for them all;
+    /// only this node holds 78-80.
+    #[test]
+    fn this_nodes_range_ending_the_model_is_weighed_with_its_output_head() {
+        let local = NodeId([1u8; 32]);
+        let mut me = cand(1, vec![(0, 80)], 0, 0.0, true, true, 50.0);
+        me.node_id = local.clone();
+        me.held_ranges = vec![held((0, 20), 0)];
+        me.max_hostable_layers = Some(2);
+        me.max_hostable_layers_at_face_value = Some(2);
+        let mut mid = cand(2, vec![(20, 78)], 5, 0.0, false, false, 50.0);
+        mid.max_hostable_layers = Some(58);
+        mid.max_hostable_layers_at_face_value = Some(58);
+        mid.max_hostable_layers_at_ceiling = Some(58);
+        let mut weighed = me.clone();
+        weighed.range_weights = Some(seventy_b_range_weights());
+        let plan = |me: &NodeCandidate| {
+            route_shortest_path(
+                80,
+                &[me.clone(), mid.clone()],
+                &local,
+                false,
+                true,
+                CapacityBound::Everyone,
+                None,
+            )
+        };
+        // Null control: at the average the tail is this node's — two layers
+        // and the 822 MB head on room for two.
+        let at_average = plan(&me).expect("at the average a route fits");
+        assert!(
+            at_average
+                .iter()
+                .any(|s| s.node_id == local && s.layer_range == (78, 80)),
+            "{at_average:?}"
+        );
+        // Weighed, the tail costs this node about 3.5 of its 2: no route on
+        // this rung, and its loader is not handed a range it would refuse.
+        assert!(plan(&weighed).is_err());
+        assert_eq!(weighed.charge_in_bound((78, 80), &local), 4);
+        assert_eq!(weighed.charge_in_bound((20, 22), &local), 2);
+        assert_eq!(weighed.charge_in_bound((0, 20), &local), 0, "held: nothing");
+        assert_eq!(me.charge_in_bound((78, 80), &local), 2);
+    }
+
     /// **A peer's primary uses up its total as it loads** (FUTURE_WORK #354
     /// (a)). `find_standbys` checked each standby at what it loads but seeded
     /// its tally with the primaries' bare widths, so a peer whose cold tail

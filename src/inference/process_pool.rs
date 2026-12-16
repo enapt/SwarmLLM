@@ -4927,10 +4927,11 @@ pub(crate) fn layers_added_by(range: (u32, u32), held: &[HeldRange]) -> u32 {
 /// #039). llama.cpp prices its output layer as a unit of its own, kept whole
 /// on the last device (`common/fit.cpp`).
 ///
-/// The scheduler keeps one per PEER (`NodeCandidate::range_weights`: none for
-/// this node, whose loader prices its own ranges, nor for a peer whose weights
-/// count as paid without saying which); auto-manage's chain planner one per
-/// model (`coverage::near_chain`). Both build it from the header only.
+/// The scheduler keeps one per candidate (`NodeCandidate::range_weights`: this
+/// node's in its cost curve's layer since #376 — its loader refused the tail its
+/// average count admitted — none for a peer whose weights count as paid
+/// without saying which); auto-manage's chain planner one per model
+/// (`coverage::near_chain`). Both build it from the header only.
 #[derive(Debug, Clone)]
 pub(crate) struct RangeWeights {
     /// The model's tensors by where the loader loads them.
@@ -8492,6 +8493,22 @@ impl ModelProcessPool {
             self.planning_on_card(model_id, requester),
             requester,
         )
+    }
+
+    /// One layer of [`Self::max_hostable_layers_for_planning`]'s count, in
+    /// bytes, and whether that room is weighed on the card: the slope of the
+    /// segment cost curve it divides by, on the same device. What
+    /// `scheduler::NodeCandidate::range_weights` weighs this node's ranges in,
+    /// so a range ending the model is charged its output head as a peer's is
+    /// (#376, field report #039). `None` where the curve is unknown.
+    pub(crate) fn layer_price_for_planning(
+        &self,
+        model_id: &ModelId,
+        requester: Requester,
+    ) -> Option<(bool, u64)> {
+        let on_card = self.planning_on_card(model_id, requester);
+        let (_, per_layer_mb) = self.segment_cost_curve(model_id, on_card)?;
+        Some((on_card, per_layer_mb.saturating_mul(1024 * 1024)))
     }
 
     /// The ranges a live worker of `model_id` already holds, on the same device

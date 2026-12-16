@@ -9010,6 +9010,102 @@ fn local_candidate_for(
         .unwrap()
 }
 
+/// **This node's range is weighed as it loads, its output head included**
+/// (#376, 2026-12-16 06:22Z). Its room counts layers at the model's average —
+/// the cost curve spreads the tables over every layer — so a range ending the
+/// model, which loads the head whole, was charged its width: a re-plan handed
+/// this node a 27B's last layer on room for 2 beside the 21 it held, and its
+/// loader refused the 1,405 MB the layer and head needed. Here 8 layers of
+/// 100 MiB, a 100 MiB token table and a 300 MiB head; the curve's layer 150.
+#[test]
+fn this_nodes_candidate_weighs_a_range_ending_the_model_with_its_head() {
+    const MIB: u64 = 1 << 20;
+    let state = make_shared_state();
+    let local = state.identity.node_id().clone();
+    let model = ModelId("heavy-head-8".into());
+    let mut manifest = make_manifest(
+        &model.0,
+        8,
+        vec![ShardInfo {
+            index: 0,
+            layer_range: (0, 8),
+            size_bytes: 1_200 * MIB,
+            hash: [0u8; 32],
+            tensors: vec![],
+        }],
+    );
+    // The file's average layer is what its tensors add up to: 1,200 MiB / 8.
+    manifest.total_size_bytes = 1_200 * MIB;
+    state.model_registry.register_manifest(manifest);
+    state.model_registry.record_shard_holder(
+        ShardId {
+            model_id: model.clone(),
+            index: 0,
+        },
+        local.clone(),
+    );
+    let mut tensors = std::collections::HashMap::new();
+    let mut offset = 0u64;
+    let mut add = |name: String, mib: u64| {
+        tensors.insert(
+            name,
+            crate::inference::split::TensorLocation {
+                offset,
+                size: mib * MIB,
+            },
+        );
+        offset += mib * MIB;
+    };
+    for i in 0..8 {
+        add(format!("blk.{i}.ffn_down.weight"), 100);
+    }
+    add("token_embd.weight".into(), 100);
+    add("output.weight".into(), 300);
+    state.gguf_meta.insert(
+        model.clone(),
+        crate::inference::split::GgufTensorMeta {
+            tensors,
+            tensor_data_offset: 0,
+            model_name: None,
+            head_count: 32,
+            head_count_kv: 8,
+            block_count: 8,
+            embedding_length: 4096,
+            head_dim: 128,
+            rope_dim: 128,
+            rope_freq_base: 10_000.0,
+            rms_norm_eps: 1e-5,
+            expert_count: 0,
+            expert_used_count: 0,
+            architecture: "llama".into(),
+            context_length: 8192,
+            pooling_type: 0,
+            kv_layout: None,
+            unbuilt_part: None,
+            shared_kv_layers: 0,
+        },
+    );
+    state
+        .model_process_pool
+        .test_cost_curve
+        .insert(model.clone(), (50, 150));
+
+    let ours = local_candidate_for(&state, &local, &model, uuid::Uuid::new_v4());
+    assert!(
+        ours.range_weights.is_some(),
+        "this node's ranges are weighed as a peer's are"
+    );
+    // Two middle layers: 200 MiB against 2 × 150 — their width.
+    assert_eq!(ours.charge_in_bound((3, 5), &local), 2);
+    // The last two load the 300 MiB head: 500 MiB, 3.3 layers of 150.
+    assert_eq!(ours.charge_in_bound((6, 8), &local), 4);
+    assert!(ours.capacity_charge((6, 8)) > 3.0);
+    // Null control: unweighed, the tail costs its width — the refused shape.
+    let mut unweighed = ours.clone();
+    unweighed.range_weights = None;
+    assert_eq!(unweighed.charge_in_bound((6, 8), &local), 2);
+}
+
 /// A node whose card is in play (3000 MB), holding all of a 32-layer model too
 /// big for it that the loader SPLITS, with RAM for the split's processor share
 /// but not for the whole model (since #250 a fresh split is offered only where

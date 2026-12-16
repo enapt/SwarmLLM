@@ -4838,6 +4838,30 @@ now takes the held ranges as a REQUIRED argument: the candidate passes its own
 `a_range_a_peer_has_loaded_costs_its_width_in_its_total` (red with `&[]`: 9, false,
 true, 79 for 7, true, false, 80).
 
+⚠ **Corrected 2026-12-16 — this node's ranges are weighed too (#376).** The rule
+above said "This node is untouched: its loader prices its own ranges (#342)". The
+loader does price them, but only AFTER the plan is made, and this node's room is a
+count of AVERAGE layers like a peer's (`max_local_hostable_layers` divides by
+`segment_cost_curve`'s slope, which keeps the tables spread evenly, `head_bytes = 0`).
+Field read (this node's `node.log`, request `88b8516a`, 06:22:53Z): Australia's
+worker died mid-prompt, and the re-plan (on the first rung, `parallax routing selected
+chain`) gave this node Qwen3.8-27B's layer 63 beside the 0-21 it held, on room for 2.
+Its loader refused ("1 layers 63..64 … need about 1405 MB more than this node has
+left") 58 s later, after Thailand had loaded its own part for 57 s, and the request
+failed. `NodeCandidate::range_weights` is now built for this node too, in ITS unit:
+the layer price is the cost curve's slope (`ModelProcessPool::layer_price_for_planning`,
+on the device its room is weighed on), the average `weight_bytes_per_layer` on that
+device; `charge_in_bound`'s local arm adds `excess_layers` beside the held ranges and
+rounds up. A first range on a card is not charged its token table (the table a split's
+first segment keeps in system memory is host-resident, #507). Tests
+`this_nodes_candidate_weighs_a_range_ending_the_model_with_its_head` (gather: a tail
+of 2 charged 4, a middle 2 charged 2) and
+`this_nodes_range_ending_the_model_is_weighed_with_its_output_head` (plan: at the
+average the tail 78-80 is this node's on room for 2; weighed, no route on that rung).
+A/B `SWARMLLM_LOCAL_RANGE_WEIGHTS=average`. The relaxed rungs still run after it — the
+peers at their ceilings first, this node's bound released last, its loader then the
+judge as before.
+
 From the rules file (moved 2026-11-29):
 
 - **`process_pool::RangeWeights::excess_layers`** puts the output head with the model's end and the token table with its start, in `NodeCandidate::capacity_charge`, `width_in_bound` (split points, greedy, both standby checks via `charge_in_bound`, `plan_exceeds_offered_memory` — beside the ranges the peer HOLDS, a REQUIRED argument; only a cold ceiling passes `&[]`), the booking, and `near_chain::Planner::reach`.
