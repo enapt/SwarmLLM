@@ -883,6 +883,7 @@ impl PipelineExecutor {
             } else {
                 ActivationUnits::HiddenStates
             },
+            &[],
         );
         let cancel = self.request.cancel.clone();
         let network_tx = &self.network_tx;

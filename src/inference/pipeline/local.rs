@@ -97,6 +97,43 @@ impl LoadAllowance {
         Self { cold }
     }
 
+    /// A forward sent to `head` that runs on through `onward` before anyone
+    /// answers here (a chained run, #318): the head as [`Self::for_peer`],
+    /// plus, on a PROMPT PASS, each onward hop that may first load its layers.
+    ///
+    /// A chained run's wait was sized off the head alone: on 2026-12-16 a
+    /// run here → a warm head → a hop growing its worker got 57 s, timed out,
+    /// and was re-run unchained, where the same hop alone was given 600 s
+    /// (FUTURE_WORK #611). Only a prompt pass is charged for the hops: a hop
+    /// never answers this node, so nothing marks it warm but a chained prompt
+    /// pass that came back (`forward_through_segments`), and a decode step or
+    /// a check follows the prompt pass that loaded it — charging every step
+    /// would add four minutes to the wait on a chain that has stopped. This
+    /// node's own hops are never charged, as in [`Self::for_segments`].
+    /// Prior art: gRPC sizes a deadline for every server a call passes
+    /// through; [`Self::for_segments`] sums a hand-off's segments the same way.
+    pub(crate) fn for_run(
+        state: &SharedState,
+        head: &crate::types::NodeId,
+        onward: &[crate::types::ChainHop],
+        model_id: &crate::types::ModelId,
+        prompt_pass: bool,
+    ) -> Self {
+        let local = state.identity.node_id();
+        let onward_cold: u32 = if prompt_pass {
+            onward
+                .iter()
+                .filter(|h| h.node_id != *local)
+                .map(|h| Self::for_peer(state, &h.node_id, model_id).cold)
+                .sum()
+        } else {
+            0
+        };
+        Self {
+            cold: Self::for_peer(state, head, model_id).cold + onward_cold,
+        }
+    }
+
     /// Nothing to load — for a test, or a wait that is not on a peer.
     #[cfg(test)]
     pub(crate) fn none() -> Self {
@@ -158,6 +195,10 @@ impl SegmentBudget {
     /// cold-load allowance when the peer may not hold the model yet, and falls
     /// back to the peer-agnostic constants when we have never seen it do this
     /// kind of work.
+    ///
+    /// `onward` is REQUIRED: the hops a chained run passes through after
+    /// `node_id` before its tail answers (empty for one peer's segment), so
+    /// their loads are allowed for too ([`LoadAllowance::for_run`], #611).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn for_forward(
         state: &SharedState,
@@ -167,7 +208,9 @@ impl SegmentBudget {
         num_layers: u32,
         activation_bytes: usize,
         units: ActivationUnits,
+        onward: &[crate::types::ChainHop],
     ) -> Self {
+        let prefill = PipelineExecutor::forward_is_prefill(kind, activation_bytes, units);
         let measured = match (kind, units) {
             // The prefill coefficient is ms per layer per HIDDEN-STATE byte; a
             // prediction from it over raw prompt bytes would be meaningless
@@ -203,7 +246,7 @@ impl SegmentBudget {
             ),
         };
 
-        let load = LoadAllowance::for_peer(state, node_id, model_id);
+        let load = LoadAllowance::for_run(state, node_id, onward, model_id, prefill);
         let (total, basis) = if load.cold_loads() == 0 {
             (base, basis)
         } else {
@@ -233,7 +276,7 @@ impl SegmentBudget {
                 .clamp(Duration::from_secs(SEGMENT_TIMEOUT_MIN_SECS), ceiling)
                 .min(transport_ceiling),
             basis,
-            prefill: PipelineExecutor::forward_is_prefill(kind, activation_bytes, units),
+            prefill,
         }
     }
 
@@ -1189,6 +1232,7 @@ mod segment_budget_tests {
                 WorkKind::Prefill => ActivationUnits::PromptBytes,
                 _ => ActivationUnits::HiddenStates,
             },
+            &[],
         )
     }
 
@@ -1538,6 +1582,7 @@ mod segment_budget_tests {
             8,
             213_268,
             ActivationUnits::HiddenStates,
+            &[],
         );
         assert!(
             cold.duration() > Duration::from_secs(130),
@@ -1568,6 +1613,7 @@ mod segment_budget_tests {
             8,
             213_268,
             ActivationUnits::HiddenStates,
+            &[],
         );
         assert!(segment.basis().contains("coldload"));
         // 24 prompt tokens, the request that failed live: 132 s warm, and the
@@ -1649,6 +1695,7 @@ mod segment_budget_tests {
             8,
             213_268,
             ActivationUnits::HiddenStates,
+            &[],
         );
         assert_eq!(warm.basis(), "measured");
         // 10.2s × 3 safety = ~30.6s, and nothing like the 240s cold budget.
@@ -1657,6 +1704,66 @@ mod segment_budget_tests {
             "expected a deadline near 3x the measured 10.2s, got {:?}",
             warm.duration()
         );
+    }
+
+    /// A chained run's prompt pass waits for each onward hop that may first
+    /// load its layers, not for its head alone (#611: a run through a warm
+    /// head got 57 s and timed out while the next hop loaded). A decode step
+    /// through the same run is not charged for the hop, and a hop that has
+    /// answered as part of a run reads warm.
+    #[test]
+    fn a_chained_prompt_pass_allows_for_each_hop_that_may_load() {
+        let state = test_state();
+        let head = NodeId([2u8; 32]);
+        let hop = NodeId([3u8; 32]);
+        let model = ModelId("m".into());
+        state.record_peer_segment_latency(
+            &head,
+            &model,
+            WorkKind::Prefill,
+            10_199,
+            8,
+            213_268,
+            None,
+        );
+        let chain = [crate::types::ChainHop {
+            node_id: hop.clone(),
+            layer_range: (8, 16),
+        }];
+        let budget = |onward: &[crate::types::ChainHop], kind: WorkKind| {
+            SegmentBudget::for_forward(
+                &state,
+                &head,
+                &model,
+                kind,
+                16,
+                213_268,
+                ActivationUnits::HiddenStates,
+                onward,
+            )
+        };
+
+        let alone = budget(&[], WorkKind::Prefill);
+        assert_eq!(alone.basis(), "measured");
+        let chained = budget(&chain, WorkKind::Prefill);
+        assert_eq!(chained.basis(), "measured+coldload");
+        assert!(
+            chained.duration()
+                >= alone.duration() + Duration::from_secs(COLD_MODEL_LOAD_ALLOWANCE_SECS),
+            "the hop's load must be allowed for: alone {:?}, chained {:?}",
+            alone.duration(),
+            chained.duration()
+        );
+
+        let step = budget(&chain, WorkKind::Decode);
+        assert!(
+            !step.basis().ends_with("coldload"),
+            "a decode step follows the prompt pass that loaded the hop: {}",
+            step.basis()
+        );
+
+        state.note_peer_model_resident(&hop, &model);
+        assert_eq!(budget(&chain, WorkKind::Prefill).basis(), "measured");
     }
 
     /// A slower peer must be given proportionally longer, which is the whole
@@ -1696,6 +1803,7 @@ mod segment_budget_tests {
                 8,
                 213_268,
                 ActivationUnits::HiddenStates,
+                &[],
             )
             .duration()
         };
@@ -1723,7 +1831,16 @@ mod segment_budget_tests {
         let (prompt_bytes, layers) = (24_045usize, 16u32);
 
         let mk = |units, kind| {
-            SegmentBudget::for_forward(&state, &node, &model, kind, layers, prompt_bytes, units)
+            SegmentBudget::for_forward(
+                &state,
+                &node,
+                &model,
+                kind,
+                layers,
+                prompt_bytes,
+                units,
+                &[],
+            )
         };
         let prompt = mk(ActivationUnits::PromptBytes, WorkKind::Prefill);
         assert!(
@@ -1771,6 +1888,7 @@ mod segment_budget_tests {
             8,
             256, // a short prompt in raw bytes
             ActivationUnits::PromptBytes,
+            &[],
         );
         assert_eq!(
             b.basis(),
@@ -1804,6 +1922,7 @@ mod segment_budget_tests {
                 layers,
                 token_bytes,
                 ActivationUnits::PromptBytes,
+                &[],
             )
         };
 
@@ -1852,6 +1971,7 @@ mod segment_budget_tests {
             16,
             8,
             ActivationUnits::PromptBytes,
+            &[],
         );
         assert_eq!(
             decode.basis(),
@@ -1870,6 +1990,7 @@ mod segment_budget_tests {
             16,
             146,
             ActivationUnits::PromptBytes,
+            &[],
         );
         assert_eq!(prefill.basis(), "default");
     }
@@ -1900,6 +2021,7 @@ mod segment_budget_tests {
             80,
             4_000_000,
             ActivationUnits::HiddenStates,
+            &[],
         );
         assert!(
             cold.duration() <= transport,
@@ -1927,6 +2049,7 @@ mod segment_budget_tests {
             8,
             213_268,
             ActivationUnits::HiddenStates,
+            &[],
         );
         assert!(
             slow.duration() <= transport,
@@ -1950,6 +2073,7 @@ mod segment_budget_tests {
             8,
             16_384,
             ActivationUnits::HiddenStates,
+            &[],
         );
         assert!(b.duration() >= Duration::from_secs(SEGMENT_TIMEOUT_MIN_SECS));
     }

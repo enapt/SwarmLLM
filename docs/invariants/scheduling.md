@@ -4112,7 +4112,21 @@ see the fix.
 
 From the rules file (moved 2026-11-29):
 
-- **`pipeline::LoadAllowance` is the single answer to "may this peer first have to load the model"**: REQUIRED in `remote_generate::first_token_timeout`, asked by `SegmentBudget::for_forward`; outside tests built only by asking (`for_peer` / `for_segments`).
+- **`pipeline::LoadAllowance` is the single answer to "may this peer first have to load the model"**: REQUIRED in `remote_generate::first_token_timeout`, asked by `SegmentBudget::for_forward`; outside tests built only by asking (`for_peer` / `for_segments` / `for_run`).
+
+**A chained run's wait counts every hop's load (2026-12-16, FUTURE_WORK #611).** `SegmentBudget::for_forward` takes
+the run's onward hops as a REQUIRED argument (`&[]` for one peer's segment) and asks `LoadAllowance::for_run`: the
+head as before, and on a PROMPT PASS each onward hop that has not served the model lately. Request `653a8982` (this
+node's `node.log`, 06:26-06:27Z): a run here → TH (warm, measured) → Italy (`[35,64)`, growing its worker) was given
+57 s, `timeout_basis="measured"` — the head's speed over 43 layers, no allowance for Italy — and timed out; re-run
+unchained, Italy alone was given 600 s (`default+coldload`). Only a prompt pass is charged for the hops: a hop never
+answers here, so the only thing that marks it warm is a chained prompt pass that came back (`forward_through_segments`
+calls `note_peer_model_resident` for each hop beside the head's timing sample); a decode step or check follows the
+prompt pass that loaded it, and charging each step 240 s a hop would hold a stopped chain's wait for minutes. The four
+chained waits (`forward_through_segments`, `forward_verify_through_segments`, the stream's and the flow's far run) pass
+their chain; every other caller passes `&[]`. Test `a_chained_prompt_pass_allows_for_each_hop_that_may_load`
+(red-checked: fails with the hops' charge off). Prior art: gRPC sizes a call's deadline for every server it passes
+through; `for_segments` already summed a hand-off's segments the same way (#129).
 
 ## A candidate that must first load the model is charged for it
 

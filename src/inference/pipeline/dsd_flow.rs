@@ -3095,6 +3095,7 @@ impl FlowRun<'_, '_> {
             } else {
                 ActivationUnits::HiddenStates
             },
+            &self.shape.chain,
         );
         let sent = Sent {
             seq,

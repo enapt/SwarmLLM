@@ -757,6 +757,7 @@ pub(super) async fn forward_verify_through_segments(
                 } else {
                     local::ActivationUnits::HiddenStates
                 },
+                &chain,
             );
             let seg_start = std::time::Instant::now();
             let waited = PipelineExecutor::wait_for_result(

@@ -11503,6 +11503,10 @@ grep `^| N |`).
   `ModelProcessPool::reply_channel_closed` writes; test `a_peers_superseded_answer_leaves_the_wait_for_the_later_call`,
   red-checked). Receiver-side, so it holds against every released peer. Prior art: gRPC and HTTP/2 match a response to
   its stream, never to the logical request, so an abandoned call's reply cannot answer a new one.
+  A second contributor, fixed the same day: the chained run's 57 s was the warm head's speed alone, nothing for
+  Italy's load (Italy alone, unchained, got 600 s). A chained run's prompt pass now allows for each onward hop that
+  has not served the model lately (`LoadAllowance::for_run`, a REQUIRED `onward` on `SegmentBudget::for_forward`),
+  and a chained answer marks its hops warm (`docs/invariants/scheduling.md` § "A wait on a peer's first answer").
 
 **Closed 2026-12-15** (#607, #608, #569, #319, #495, #317, #362, #347, #200, #397)
 - #397 — `P4` — **A peer's tensor-parallel rank and size reached the worker unchecked — CLOSED: fixed.** A forward

@@ -37,13 +37,13 @@ Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candida
 
 → `docs/invariants/scheduling.md` § "A layer is priced as the model it belongs to"
 
-## A whole model on one peer is handed over, never driven token by token (2026-09-27)
+## A whole model on one peer is handed over, never driven token by token
 
 **`remote_generate::eligible` is the single answer to "does the hand-off take this plan"**; the n-gram loop stands aside for every plan it accepts.
 
 → `docs/invariants/scheduling.md` § "A whole model on one peer is handed over, never driven token by token (2026-09-27)"
 
-## A node is ranked on warm work only — including this node (2026-09-27)
+## A node is ranked on warm work only — including this node
 
 Rank on the warm coefficient only (`PeerSpeed::ranking_ms_per_layer`), ours too; price a prompt by **`ModelSpeed::prompt_ms_per_layer_token`**, per token never per byte; a hop's own report (`SharedState::note_hop_report`) never enters the ranking.
 
@@ -67,7 +67,7 @@ Never count layers at the file's average: **`process_pool::RangeWeights::excess_
 
 → `docs/invariants/scheduling.md` § "A plan that names this node for the whole model is a local generation"
 
-## A warm prompt is priced warm (2026-09-26)
+## A warm prompt is priced warm
 
 **`scheduler::cached_prefix::plan_prompt`** prices a prompt warm; both routers read `NodeCandidate::prompt_tokens_held`. Use `NodeCapability::models_run_on_card`, never `gpu.is_some()`.
 
@@ -253,13 +253,13 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 → `docs/invariants/scheduling.md` § "A stand-in may be SEVERAL nodes, and the segment count is then read live"
 
-## A wait on a peer's first answer allows for its load, on every path (2026-10-07)
+## A wait on a peer's first answer allows for its load, on every path
 
-**`pipeline::LoadAllowance` is the single answer to "may this peer first have to load the model"**, required in `remote_generate::first_token_timeout`.
+**`pipeline::LoadAllowance` is the single answer to "may this peer first have to load the model"**, required in `remote_generate::first_token_timeout`; a chained run's prompt pass counts each hop (`for_run`, #611).
 
 → `docs/invariants/scheduling.md` § "A wait on a peer's first answer allows for its load, on every path"
 
-## A candidate that must first load the model is CHARGED for it (2026-10-07)
+## A candidate that must first load the model is CHARGED for it
 
 **`NodeCandidate::cold_load_ms(range)`** is the one formula, 0 on one exploring (`YieldPrior::Explore`).
 

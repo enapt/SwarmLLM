@@ -219,6 +219,7 @@ impl PipelineExecutor {
                 prompt_byte_len,
                 // The prompt itself, not hidden states.
                 super::local::ActivationUnits::PromptBytes,
+                &[],
             );
             let prefill_result = Self::wait_for_result(
                 &self.shared_state,
@@ -759,6 +760,7 @@ pub(super) async fn send_verify_batch(
         num_layers,
         verify_tokens.len() * 4,
         super::local::ActivationUnits::PromptBytes,
+        &[],
     );
     let result: LayerResult = PipelineExecutor::wait_for_result(
         shared_state,

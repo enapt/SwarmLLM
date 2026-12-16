@@ -1819,6 +1819,7 @@ impl PipelineExecutor {
                     } else {
                         super::local::ActivationUnits::HiddenStates
                     },
+                    &chain,
                 );
                 let result = Self::wait_for_result(
                     &self.shared_state,
@@ -2073,6 +2074,17 @@ impl PipelineExecutor {
                                         &result.activations,
                                         !run_is_last,
                                     ),
+                                );
+                            }
+                            // Every hop of a run that answered has its layers
+                            // loaded, though only the head is timed: without
+                            // this a hop read cold for every later prompt pass,
+                            // its load allowed for each time
+                            // (`LoadAllowance::for_run`, #611).
+                            for hop in &chain {
+                                self.shared_state.note_peer_model_resident(
+                                    &hop.node_id,
+                                    &segment.shard_id.model_id,
                                 );
                             }
                             // Per (model, segment, holder), for the peer
@@ -3108,6 +3120,7 @@ impl PipelineExecutor {
                 } else {
                     super::local::ActivationUnits::HiddenStates
                 },
+                &[],
             );
             let result = Self::wait_for_result(
                 &self.shared_state,

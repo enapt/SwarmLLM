@@ -5526,10 +5526,11 @@ makes a faulted ask refuse its second ask too, so the borrow can be driven on a 
 
 **Measured** (2026-12-16, `~/swarmllm-gate/n1216/borrow/borrow.sh`, the live node, one CUDA build, Llama 3.1 8B
 whole on this card; under WSL2 the driver never refuses, so `SWARMLLM_FAULT_CARD_OOM=40` with `…_MIN_BYTES=1048576`
-and `…_AGAIN=1` refuses every 40th forward ask of ≥ 1 MB twice): borrow on, **29 buffers refused twice, 29 borrowed,
-29 granted**, both replies finished on the card (160 tokens at 53.5 tok/s); borrow off
-(`SWARMLLM_CUDA_BORROW_IDLE=0`), the FIRST such refusal ended the worker (`attn_norm: CUDA_ERROR_OUT_OF_MEMORY`,
-`fatal device error`). The first sitting faulted the LOAD's weights too and the model fell back to the processor:
+and `…_AGAIN=1` refuses every 40th forward ask of ≥ 1 MB twice), two sittings each, alternated: borrow on, **29 and 17
+buffers refused twice, all borrowed and granted**, no worker lost, both replies on the card (160 tokens at 53.5 and
+66.0 tok/s); borrow off (`SWARMLLM_CUDA_BORROW_IDLE=0`), the FIRST such refusal ended the worker each time
+(`attn_norm: CUDA_ERROR_OUT_OF_MEMORY`, `fatal device error`; 2 and 1 workers lost), the replies finishing at 5.5 and
+8.2 tok/s behind the reload. The first sitting faulted the LOAD's weights too and the model fell back to the processor:
 the fault switch with `…_AGAIN=1` now faults only asks outside the long-lived scope.
 
 **What a change must keep.** The borrow is the LAST ask before an out-of-memory is final:
