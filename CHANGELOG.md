@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.3.347-alpha] — 2026-12-16
+
+**Larger models whose holders have no memory to spare are now run by a computer that has it.** The swarm's 27B and
+35B models answered "Not enough memory in the swarm" from 2026-12-13: a computer holding parts of them stated it had
+almost no memory free for models, yet the others counted it at the most it could ever hold, so the model looked
+covered and no computer with room was asked to carry it. Each computer now publishes the memory it has really kept
+free for models (the most it kept through a whole half hour, over the last six hours), and every computer counts a
+holder by that one figure, so they all choose the same carrier; a carrier fetches only the parts that add to what the
+swarm can run. Reproduced on four computers, two of them holding a part with no memory to spare: counted at their
+maximum, nothing was fetched in 20 minutes and the request was refused; counted by the memory they publish, another
+computer fetched the part in about 4 minutes and the request was answered. The peer list (`/api/admin/peers`) shows
+each computer's `ram_model_budget_mb` and `ram_room_stood_mb`. `SWARMLLM_CARRY_BY_ROOM=0` counts maximums, as before.
+(`d21951fad`, `1f2b4a906`, `51b7b01ff`, `bc0cdf303`, `249533f2a`, #550)
+
+**A request handed to a computer reached through a relay no longer waits minutes when the relay drops it.** A relay
+acknowledged a hand-off the moment it arrived, then passed it on or dropped it, and the asking computer waited out its
+whole first-token budget (849 s on a 35B split on 2026-12-15). Now only the target's acceptance counts: a hand-off one
+relay will not carry goes once through another, and with none, over the circuit already open to the target. On a
+test network built to reproduce it, 0.3.346 failed after 369.6 s; this release answers in 7.6 s. Nothing new crosses
+the wire. (`7236c511b`, `e65ff8bf5`, #610)
+
+**An agent's later turns no longer read the previous reply again.** A conversation's saved prompt held only the
+prompt, so each turn read the last reply again along with its new question. The reply is now kept with it, on one
+computer and across a split. On one computer (Qwen2.5 0.5B, three turns), turn 3 resumed at 302 tokens against 183
+and took 0.34 s against 0.55 s. Llama 3.2 3B split over two computers, five turns: turns 4-5 took 7.2 s against
+9.1 s, with every reply identical. A split's segment is sent this only if it advertises the new feature.
+`SWARMLLM_KEEP_REPLY=0` keeps the prompt alone. (`23deacf94`, #433)
+
+**A split's saved prompts are bound to the computer that made them.** A split keeps each conversation's prompt on its
+segments between turns, under keys every computer in that plan sees. A computer that later coordinated its own request
+through a shared segment could present another conversation's keys: start from that conversation's prompt, or
+overwrite it so the owner's next turn read the wrong cache. This was possible since splits first kept prompts between
+turns; it was found by a security review, with no report of it being used. A segment now binds the keys to the
+computer the connection proves sent them, and only a request's own coordinator may keep or end its conversation.
+(`15c5012aa`, #433)
+
+**Apple Silicon and other ARM processors now keep the 8-bit conversation cache, at half the memory.** 0.3.346 turned
+it on for x86 processors only, because on ARM it read 1.25x slower. Scores over the cache are now taken in integers
+(NEON's dot-product instruction, as llama.cpp does): on CI's Apple M1 runners a word is written in 0.91-0.99 of the
+16-bit cache's time and a prompt chunk read in 0.89-0.91 of it, so a conversation twice as long fits without being
+slower. Replies were checked against llama.cpp (codes hidden at 10%, 50% and 90% of 5-9K-token prompts, Llama 3.2 3B
+and Qwen2.5 Coder 7B: all found). `SWARMLLM_KV_Q8_PROCESSOR=0` keeps 16-bit numbers. (`c55b2cd3d`, `5f7fa3032`,
+`c8b32a603`, `dde2e924c`, `fe9e90816`, #606)
+
+**Processors read long prompts about 4% faster.** A prompt's attention works on six rows at a time where it did four,
+the tile llama.cpp uses on AVX2; replies are the same bits. On a Ryzen 7 5800H an 8,000-token Llama 3.2 3B prompt read
+at 100.7 tok/s against 96.7. (`fe9e90816`, #609)
+
+**Conversations saved on disk (new in 0.3.346) are kept more reliably.** A save could be lost when another model's
+cleanup removed its new folder at the same moment; a model whose header arrived after the node first looked was never
+saved for until a restart; and a model that moved to another upload while the node ran could restore a conversation
+saved for the old one. (`3b74884b1`, `a58c952cd`)
+
+**Smaller fixes.**
+- A computer that connected while the peer table was full no longer stays listed as connected after it leaves.
+  (`8d30a7a29`, #362)
+- A tensor-parallel forward naming a rank or a layer no coordinator sends is refused before it loads anything.
+  (`8239527c9`, #397)
+- A computer that knows no region judges how near a part's other holders are by their usual round trip, not by one
+  ping, before giving its copy back. (`43a060c01`, #246)
+
 ## [0.3.346-alpha] — 2026-12-15
 
 **An agent's first turn is served without editing a setting.** A node served at most 8,192 tokens of conversation
