@@ -1481,13 +1481,24 @@ token (`led_passes`), so no drafter yield was credited to it. The 18:14Z ROOM pl
 was also a first plan after a restart. **Logged since 2026-12-17**: the ROOM line carries `room_plan_ms`,
 `plain_plan_ms`, `plain_leaves_room` and `room_plan_runs_here`, as the PLAIN line carries its prices — the next field
 read sees both prices instead of inferring them.
-**Next — the design**: keep the figure robust where it is WRITTEN, not in one reader: it has three (`get_peer_metrics`,
-`remote_generate.rs`'s first-token wait, `prompt_admission.rs`). Both writers (PEX in `network/manager/requests.rs`,
-the pong in `daemon/dispatch/mod.rs`) record into a short per-peer window and set `latency_ms` to the least of its last
-four samples — a spike never stands alone, a sustained rise shows within ~2 min. The window lives in `state.metrics`
-beside `network_coord_samples` (`PeerInfo` has 65 struct-literal constructions and no `Default`); the PEX writer holds
-a `peer_registry` guard, so record outside it (gotcha #10). The LAN check keeps reading the raw PEX sample. Then a
-restart rig: the first 27B plan after five restarts, the DIAG candidate latencies against `measured_min_rtt_ms`.
+**Next — the design** (corrected 2026-12-17 20:45Z, before any code): NOT at the writers. The figure has three readers
+wanting different estimators — `get_peer_metrics` PRICES a typical exchange; `prompt_admission.rs`'s `answer_wait`
+builds a DEADLINE from it, which a minimum would tighten exactly when a peer is slow; `remote_generate.rs`'s
+`whole_prompt_floor` subtracts it from a measured wait. So the price is fixed where it is read: `get_peer_metrics`'s
+fallback (no ACK sample yet) prices a robust figure over the last few exchange samples — kept per peer in
+`state.metrics` beside `network_coord_samples` (`PeerInfo` has 65 struct-literal constructions and no `Default`),
+recorded by both writers (PEX in `network/manager/requests.rs` after its `peer_registry` guard drops, gotcha #10; the
+pong in `daemon/dispatch/mod.rs`) — while `latency_ms` stays the raw last sample for the deadline. Which robust figure
+is the open question: arch-scheduling's "latency wants an average" (RFC 6298's smoothing damps a 956 after a 130 to
+~233), the median of the last three (drops a lone spike outright), or `LatencyFilter`'s least (its own doc rejects the
+median only where contamination is the majority, which the 12-17 sample does not show). Measure all three on
+`n1216b/pingsrc/s1.txt` and a restart rig (`n1216b/restart616/run.sh`, five restarts × one 27B ask, reading the
+ROOM/PLAIN prices the 12-17 build logs), A/B in one binary, before choosing. **First read of the three on `s1.txt`**
+(each peer's sample sequence rebuilt from the polls; worst / mean over the 4.5 min against the direct minimum): the
+smoothed figure is the WORST after a restart — IT's first sample was its spike (1,188), and seeded by it the smoothing
+priced IT at 833 on average against a 339 minimum, where the median of three gave 400 and the least of four 340; on the
+other seven peers all three sat within ~15% of the minimum. And no figure fixes a spike that is the ONLY sample yet: the
+first minutes need more samples, a short burst of PEX exchanges when a peer connects.
 Prior art: Ledlie, Gardner, Seltzer, "Network Coordinates in the Wild" (NSDI 2007) — application-level round trips
 carry transient spikes, filtered by a low percentile of the last few samples; Karn's rule (RFC 6298 § 3) drops a sample
 that times more than the path; BBR prices a path by its windowed minimum round trip, as `LatencyFilter` already does
