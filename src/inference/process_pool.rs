@@ -4767,11 +4767,6 @@ fn cost_curve_of(
     Some((at_whole.saturating_sub(per_layer * total), per_layer))
 }
 
-/// How many layers fit in `free_mb` once the fixed terms are paid.
-///
-/// `None` when there is no per-layer cost to divide by — unknowable, never
-/// "no room" (see `max_hostable_layers` for why that distinction is load
-/// bearing).
 /// `SWARMLLM_DRAFTER_ROOM_FIRST=average` counts the room beside a guest on the
 /// average layer alone, as before #376 — an A/B inside one binary. Read at
 /// each plan, so a test run can flip it.
@@ -4779,11 +4774,46 @@ fn first_range_priced_beside_guest() -> bool {
     std::env::var("SWARMLLM_DRAFTER_ROOM_FIRST").map_or(true, |v| v.trim() != "average")
 }
 
+/// How many layers fit in `free_mb` once the fixed terms are paid.
+///
+/// `None` when there is no per-layer cost to divide by — unknowable, never
+/// "no room" (see `max_hostable_layers` for why that distinction is load
+/// bearing).
 pub(crate) fn layers_that_fit(free_mb: u64, fixed_mb: u64, per_layer_mb: u64) -> Option<u32> {
     if per_layer_mb == 0 {
         return None;
     }
     Some((free_mb.saturating_sub(fixed_mb) / per_layer_mb) as u32)
+}
+
+/// The layers of one model a computer has had room to run LATELY: what the
+/// room it published as having stood (`NodeCapability::ram_room_stood_mb`,
+/// #550) holds by the admission curve `(fixed_mb, per_layer_mb)`
+/// (`ModelProcessPool::segment_cost_curve`), or the layers of it already
+/// `loaded` if more. The larger, never the sum: that room counts every idle
+/// worker's memory, this model's own among them, so adding its loaded layers
+/// counted an idle worker twice (review of #550, 2026-12-15). `None` where the
+/// curve has no per-layer cost — unknowable, as [`layers_that_fit`].
+///
+/// The one reading of that figure as layers: carrying counts a holder by it
+/// (`AutoShardManager::carry_layers`), and the planner holds a peer to it past
+/// the room it states now (`scheduler::ceiling_held_to_room_lately`).
+///
+/// Prior art: Kubernetes places no new pod on a node under memory pressure
+/// (the kubelet's `MemoryPressure` condition taints it
+/// `node.kubernetes.io/memory-pressure:NoSchedule`) whatever its nominal
+/// allocatable, and holds the condition `eviction-pressure-transition-period`
+/// (5 min) after the pressure ends so it does not flap. Taken: a pressed
+/// computer's nominal ceiling is not what it is planned at; the hysteresis is
+/// the stood figure's own (half-hour lows over six hours). Not taken: a hard
+/// taint — the planner counts the room a peer states NOW as well, since a
+/// request cannot wait out a transition period.
+pub(crate) fn layers_room_stood_runs(
+    stood_mb: u64,
+    (fixed_mb, per_layer_mb): (u64, u64),
+    loaded: u32,
+) -> Option<u32> {
+    layers_that_fit(stood_mb, fixed_mb, per_layer_mb).map(|fits| loaded.max(fits))
 }
 
 /// Does loading `incoming` make the resident range `held` redundant?

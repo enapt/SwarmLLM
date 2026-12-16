@@ -1772,6 +1772,17 @@ impl NodeCapability {
             })
     }
 
+    /// The layers of `model_id` this node says its workers hold in memory,
+    /// summed over them — 0 where it names none (an older build names none
+    /// either: absence is no information, see [`Self::resident_layers`]).
+    pub fn layers_loaded_of(&self, model_id: &str) -> u32 {
+        self.resident_layers
+            .iter()
+            .filter(|r| r.model_id == model_id)
+            .map(|r| r.layers)
+            .fold(0u32, u32::saturating_add)
+    }
+
     /// Does a worker of a model OTHER than `model_id` hold memory here that it
     /// does not give way yet — in use, holding a conversation, or idle under
     /// the advertised floor (`gives_way` is `None`)? Room this node may have

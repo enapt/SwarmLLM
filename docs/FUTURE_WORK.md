@@ -2175,6 +2175,16 @@ Weighed 2026-12-15, not changed: the planner reads the peer's stated 0 as "told 
 gotcha #330 — builds before v0.3.103 sent a zero for unknown; all are cut off now), plans it at its ceiling and is
 refused in 0.4 s before the same 503. Honouring a stated 0 at the face-value rungs would not stop it: the
 `PeersAtCeiling` rung exists for unreliable figures and would still ask. The carrier removes the need for the ask.
+**Changed 2026-12-16, after .347's field read**: the published `ram_room_stood_mb` is no unreliable figure, and the
+carrier had not come (Australia's disk is full). The 27B answered (200, 45 tokens in 26 s, here → AU → TH → AU) only on
+its SECOND plan: the first put `[45, 63)` on `6871fc97` (`max_hostable_layers=23` from its ceiling, budget 0, room
+stood 72 MB), refused in 0.4 s — on every request, from every computer. The planner's ceiling is now held to the room a
+peer has had lately or states now, whichever holds more (`scheduler::ceiling_held_to_room_lately`, through the one
+reading carrying uses, `process_pool::layers_room_stood_runs`); never below its word now, untouched where no room is
+published (card nodes, older builds). Prior art: Kubernetes' `MemoryPressure` taint (no new pod on a pressed node,
+whatever its allocatable; `eviction-pressure-transition-period` against flapping) — the hysteresis here is the stood
+figure's own. Tests `a_peer_with_no_room_lately_is_not_planned_at_its_ceiling`,
+`a_ceiling_is_held_to_the_room_a_peer_has_had_lately`; A/B `SWARMLLM_PLAN_BY_ROOM=0`.
 **Room rule REWORKED after a deep review, 2026-12-15 ~23:40Z** (a second, independent review of `d21951fad`..`818e25d9e`
 before any release carries it). Three findings held up against the code. (1) Each observer built a holder's history
 from what IT heard, and a carrier is elected by every computer from the same counts: a computer up for hours and one

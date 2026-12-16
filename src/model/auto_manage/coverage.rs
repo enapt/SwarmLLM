@@ -293,13 +293,7 @@ impl AutoShardManager {
         // this node heard answers only for a build that publishes none.
         let (loaded, published) = self
             .advertised(node, |c| {
-                let loaded = c
-                    .resident_layers
-                    .iter()
-                    .filter(|r| r.model_id == manifest.id.0)
-                    .map(|r| r.layers)
-                    .fold(0u32, u32::saturating_add);
-                (loaded, c.ram_room_stood_mb)
+                (c.layers_loaded_of(&manifest.id.0), c.ram_room_stood_mb)
             })
             .unwrap_or((0, None));
         let Some(stood_mb) = published.or_else(|| {
@@ -310,15 +304,14 @@ impl AutoShardManager {
         }) else {
             return Some(ceiling);
         };
-        let fits = crate::inference::process_pool::layers_that_fit(stood_mb, curve.0, curve.1)
-            .unwrap_or(ceiling);
-        // The larger, never the sum: the room counts every idle worker's
-        // memory, this model's own among them, so adding the layers it has
-        // loaded counted an idle worker twice (review, 2026-12-15). A busy
-        // holder with room past its worker is counted short of what it could
-        // run — a carrier fetching more than was needed, never a model left
-        // uncarried.
-        Some(ceiling.min(loaded.max(fits)))
+        // The larger of its loaded layers and its room's, never the sum
+        // (`layers_room_stood_runs`). A busy holder with room past its worker
+        // is counted short of what it could run — a carrier fetching more than
+        // was needed, never a model left uncarried.
+        Some(
+            crate::inference::process_pool::layers_room_stood_runs(stood_mb, curve, loaded)
+                .map_or(ceiling, |lately| ceiling.min(lately)),
+        )
     }
 
     /// Each live holder of `manifest` (this node included when it holds a

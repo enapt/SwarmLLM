@@ -262,6 +262,11 @@ struct NodeCandidate {
     /// past what no amount of freeing can give (a tester's report,
     /// 2026-10-07). `None` for this node, whose loader decides, and for a peer
     /// that advertises no ceiling: unknown, never "no room".
+    ///
+    /// Held to the room the peer has HAD lately where it publishes that, unless
+    /// its word now gives it more (`ceiling_held_to_room_lately`, #550's
+    /// figure): no amount of freeing gives a computer whose owner's programs
+    /// hold its memory hour after hour more than it has had.
     max_hostable_layers_at_ceiling: Option<u32>,
     /// MEASURED prompt rate for this candidate, ms per (layer x token) —
     /// `SharedState::observed_prompt_ms_per_layer_token`, warm forwards large
@@ -2015,6 +2020,44 @@ fn clamp_to_ceiling(figure: Option<u32>, ceiling: Option<u32>) -> Option<u32> {
         (Some(figure), Some(ceiling)) => Some(figure.min(ceiling)),
         (figure, ceiling) => figure.or(ceiling),
     }
+}
+
+/// A peer's [`NodeCandidate::max_hostable_layers_at_ceiling`] held to the room
+/// it has had lately or the room it states now, whichever holds more:
+/// `ceiling`, its whole ceiling as layers; `now`, the most its own figure gives
+/// it on any rung (the peer at its word; `None` read as none, since a peer
+/// publishing `lately` states its budget, and a stated 0 is what reads as
+/// `None` there — `usable_bytes_for_layers`); `lately`, the layers the room it
+/// published as having stood holds (`process_pool::layers_room_stood_runs`,
+/// #550's figure). `lately` of `None` — a card node, a build before v0.3.347,
+/// the A/B — leaves the ceiling as it was.
+///
+/// The ceiling is the bound the last two rungs plan a peer at
+/// ([`parallax::CapacityBound::peer_cap`]), every rung is clamped to it, and it
+/// is the room [`short_of_memory`] reports. 2026-12-16, on the live swarm: a US
+/// processor machine stating a 0 MB model budget in 44 of 45 plans (its
+/// owner's programs hold the rest; 72 MB the most it kept through any half
+/// hour of six) was planned at its ceiling, 18 of Qwen3.8-27B's layers on the
+/// FIRST rung, refused in 0.4 s, and planned around only on the retry —
+/// every request, from every computer. Never below `now`, so a peer with room
+/// now is planned exactly as before; the stood figure takes the ceiling's place
+/// only where the peer's word today is no better. A/B `SWARMLLM_PLAN_BY_ROOM=0`.
+fn ceiling_held_to_room_lately(
+    ceiling: Option<u32>,
+    now: Option<u32>,
+    lately: Option<u32>,
+) -> Option<u32> {
+    match (ceiling, lately) {
+        (Some(ceiling), Some(lately)) => Some(ceiling.min(lately.max(now.unwrap_or(0)))),
+        (ceiling, _) => ceiling,
+    }
+}
+
+/// The A/B switch for [`ceiling_held_to_room_lately`]: `SWARMLLM_PLAN_BY_ROOM=0`
+/// plans a peer at its whole ceiling past its current figure, as before.
+fn plan_by_room_lately() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PLAN_BY_ROOM").as_deref() != Ok("0"))
 }
 
 /// [`clamp_to_ceiling`] for an unrounded room ([`PublishedRoom`]).
@@ -6663,6 +6706,30 @@ impl PipelineScheduler {
                 crate::inference::process_pool::layers_that_fit(ceiling_mb, fixed_mb, per_layer_mb)
                     .map(|layers| layers.min(manifest.num_layers))
             });
+            // ...and no further past its word today than the room it has HAD
+            // lately, where it publishes that (#550's figure; see the rule).
+            let room_lately = if is_local || !plan_by_room_lately() {
+                None
+            } else {
+                known_cap.and_then(|c| {
+                    let stood_mb = c.ram_room_stood_mb?;
+                    let curve = (*ceiling_curve.get_or_init(|| {
+                        self.shared_state
+                            .model_process_pool
+                            .segment_cost_curve(&manifest.id, false)
+                    }))?;
+                    crate::inference::process_pool::layers_room_stood_runs(
+                        stood_mb,
+                        curve,
+                        c.layers_loaded_of(&manifest.id.0),
+                    )
+                })
+            };
+            let max_hostable_layers_at_ceiling = ceiling_held_to_room_lately(
+                max_hostable_layers_at_ceiling,
+                max_hostable_layers.max(max_hostable_layers_at_face_value),
+                room_lately,
+            );
             // A peer that refused this prompt when asked before the pass holds
             // at most the layers it said fit, held or not, on every rung — the
             // relaxed ones read the ceiling, so the verdict goes there (#252

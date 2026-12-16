@@ -9791,31 +9791,7 @@ fn a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper() {
 #[test]
 fn a_cold_peer_is_offered_what_its_own_load_would_take() {
     let (state, local, b, c, model) = two_whole_model_card_peers();
-    state.model_process_pool.test_footprint_inputs.insert(
-        model.clone(),
-        crate::model::auto_manage::vram::VramFootprintInputs {
-            quantized_weight_bytes: 4_000_000_000,
-            host_resident_bytes: 0,
-            head_bytes: 0,
-            unquantized_bytes_per_element: None,
-            vocab_size: 32_000,
-            embedding_length: 4096,
-            segment_layers: 32,
-            kv: crate::inference::split::kv_budget::KvPrice::uniform(
-                32,
-                8,
-                32,
-                128,
-                crate::inference::layers::KvAttention::Standard,
-            ),
-            rope_dim: 128,
-            effective_context: 4096,
-            planned_context: 4096,
-            is_first: true,
-            embedding_gatherable: true,
-            splits_across_devices: true,
-        },
-    );
+    price_the_4gb_model_from_its_geometry(&state, &model);
     // Both: 2,000 MB free on the card, 1,000 MB of system memory beside it.
     // `b` states the room its load is admitted against — the reserve off.
     let (card_room, machine_room) = (1_500u64, 1_000u64);
@@ -9918,6 +9894,148 @@ fn a_cold_peers_rooms_are_the_ones_its_admission_weighs() {
         Some((None, 18_000))
     );
     assert_eq!(super::cold_load_rooms(None, "m", 1.0, 0), None);
+}
+
+/// The geometry [`two_whole_model_card_peers`]' 4 GB, 32-layer model is priced
+/// from — what its admission curve (`segment_cost_curve`) and a fresh load's
+/// room (`fresh_load_room`) read.
+fn price_the_4gb_model_from_its_geometry(state: &SharedState, model: &ModelId) {
+    state.model_process_pool.test_footprint_inputs.insert(
+        model.clone(),
+        crate::model::auto_manage::vram::VramFootprintInputs {
+            quantized_weight_bytes: 4_000_000_000,
+            host_resident_bytes: 0,
+            head_bytes: 0,
+            unquantized_bytes_per_element: None,
+            vocab_size: 32_000,
+            embedding_length: 4096,
+            segment_layers: 32,
+            kv: crate::inference::split::kv_budget::KvPrice::uniform(
+                32,
+                8,
+                32,
+                128,
+                crate::inference::layers::KvAttention::Standard,
+            ),
+            rope_dim: 128,
+            effective_context: 4096,
+            planned_context: 4096,
+            is_first: true,
+            embedding_gatherable: true,
+            splits_across_devices: true,
+        },
+    );
+}
+
+/// A peer's ceiling is held to the room it has had lately or states now,
+/// whichever holds more — never below its word now, and untouched where it
+/// publishes no such room (2026-12-16).
+#[test]
+fn a_ceiling_is_held_to_the_room_a_peer_has_had_lately() {
+    use super::ceiling_held_to_room_lately as held;
+    assert_eq!(
+        held(Some(23), None, Some(0)),
+        Some(0),
+        "no room now or lately"
+    );
+    assert_eq!(held(Some(23), Some(0), Some(12)), Some(12), "room lately");
+    assert_eq!(
+        held(Some(23), Some(16), Some(0)),
+        Some(16),
+        "never below its word now"
+    );
+    assert_eq!(
+        held(Some(23), Some(16), Some(40)),
+        Some(23),
+        "never past its ceiling"
+    );
+    assert_eq!(
+        held(Some(23), None, None),
+        Some(23),
+        "no room published: as before"
+    );
+    assert_eq!(held(None, None, Some(0)), None, "no ceiling: as before");
+}
+
+/// The live swarm's shape, 2026-12-16: a processor peer holding every part,
+/// stating a model budget of 0 MB (`ram_model_budget_mb`), 72 MB the most room
+/// it kept through any half hour of six (`ram_room_stood_mb`), and a ceiling
+/// with room for 20 layers. A stated 0 reads as "told us nothing"
+/// (`usable_bytes_for_layers`), so every rung held it to its ceiling — 20
+/// layers it refused. It is held to none now; a peer with room NOW keeps its
+/// own figure; one publishing no such room keeps its ceiling.
+#[test]
+fn a_peer_with_no_room_lately_is_not_planned_at_its_ceiling() {
+    let (state, local, _b, c, model) = two_whole_model_card_peers();
+    price_the_4gb_model_from_its_geometry(&state, &model);
+    let (fixed_mb, per_layer_mb) = state
+        .model_process_pool
+        .segment_cost_curve(&model, false)
+        .expect("priced from the geometry");
+    let room_for = |layers: u64| fixed_mb + layers * per_layer_mb;
+    let set = |budget_mb: u64, stood_mb: Option<u64>| {
+        let mut peer = state.peer_registry.get_mut(&c).unwrap();
+        let cap = peer.capability.as_mut().unwrap();
+        cap.gpu = None;
+        cap.ram_available_mb = 191;
+        cap.ram_model_budget_mb = Some(budget_mb);
+        cap.ram_room_stood_mb = stood_mb;
+        cap.model_memory_ceiling_mb = Some(room_for(20));
+    };
+    let scheduler =
+        PipelineScheduler::with_local_processor_speed(state.clone(), LOCAL_PROCESSOR_TPS);
+    let manifest = state.model_registry.get_manifest(&model).unwrap();
+    let candidate = || {
+        scheduler
+            .gather_candidates(
+                &manifest,
+                &local,
+                uuid::Uuid::new_v4(),
+                None.into(),
+                super::Purpose::Preview,
+                &|| true,
+                crate::types::KeepAsked::Unasked,
+            )
+            .into_iter()
+            .find(|x| x.node_id == c)
+            .unwrap()
+    };
+
+    set(0, Some(72));
+    let pressed = candidate();
+    assert_eq!(
+        (
+            pressed.max_hostable_layers,
+            pressed.max_hostable_layers_at_face_value,
+            pressed.max_hostable_layers_at_ceiling,
+        ),
+        (Some(0), Some(0), Some(0)),
+        "no room now or for six hours: no layer on any rung"
+    );
+
+    set(0, Some(room_for(12)));
+    assert_eq!(
+        candidate().max_hostable_layers_at_ceiling,
+        Some(12),
+        "room for 12 layers lately: the last rungs may plan 12, not 20"
+    );
+
+    set(room_for(16), Some(72));
+    let roomy_now = candidate();
+    let now = roomy_now.max_hostable_layers_at_face_value.unwrap();
+    assert!(now > 0, "its own figure gives it layers now");
+    assert_eq!(
+        roomy_now.max_hostable_layers_at_ceiling,
+        Some(now),
+        "room now counts whatever its room lately"
+    );
+
+    set(0, None);
+    assert_eq!(
+        candidate().max_hostable_layers_at_ceiling,
+        Some(20),
+        "a peer publishing no room lately: its ceiling, as before"
+    );
 }
 
 /// Two card peers holding every part of a 32-layer model (4 GB, so 125 MB a

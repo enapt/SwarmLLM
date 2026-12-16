@@ -123,7 +123,7 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 ## The relaxation is scoped to the figures that are actually unreliable
 
-**`parallax::CapacityBound`** is walked `Everyone` → `PeersAtFaceValue` → `PeersAtCeiling` → `LocalUnbounded`; no rung goes past `NodeCapability::model_memory_ceiling_mb` (clamped in `gather_candidates`).
+**`parallax::CapacityBound`** is walked `Everyone` → `PeersAtFaceValue` → `PeersAtCeiling` → `LocalUnbounded`; no rung goes past `NodeCapability::model_memory_ceiling_mb` (clamped in `gather_candidates`), held to the room it has had lately (`ceiling_held_to_room_lately`).
 
 → `docs/invariants/scheduling.md` § "The relaxation is scoped to the figures that are actually unreliable"
 
@@ -273,13 +273,13 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 ## The units decide whether a forward is a prefill, not the byte count
 
-**`inference::pipeline::local::PipelineExecutor::forward_is_prefill(activation_bytes, units)`** is the single answer to "is this forward doing a prefill?"; `SegmentBudget::is_prefill()` carries it.
+**`PipelineExecutor::forward_is_prefill`** is the single answer to "is this forward doing a prefill?"; `SegmentBudget::is_prefill()` carries it.
 
 → `docs/invariants/scheduling.md`
 
 ## Inference Router Queue
 
-**Every `active_count.fetch_sub(1)` on completion MUST also `queue_notify.notify_one()`** (four sites in `router/`); a path that skips it stalls the queue (gotcha #85).
+**Every `active_count.fetch_sub(1)` on completion MUST also `queue_notify.notify_one()`**; a path that skips it stalls the queue (gotcha #85).
 
 → `docs/invariants/scheduling.md` § "Inference Router Queue"
 
