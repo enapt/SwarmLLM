@@ -13373,7 +13373,30 @@ impl ModelProcessPool {
     /// answers whether they did until now.
     pub fn set_prefix_cache_on_disk(&self, on_disk: bool) -> bool {
         self.prefix_cache_on_disk
-            .swap(on_disk, std::sync::atomic::Ordering::Relaxed)
+            .swap(on_disk, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A newly spawned worker joins the pool here, the one way a spawn does
+    /// (FUTURE_WORK #612): a worker started while the owner turned saved
+    /// prompts off (privacy mode) was started told to save them, and the
+    /// reload's fan-out reached only the workers already in the map — it is
+    /// told now. Read AFTER the insert, so a turn-off after this read reaches
+    /// it through the fan-out; a worker started told not to save merely
+    /// deletes an empty directory again.
+    async fn put_a_new_worker_in_the_pool(&self, model_id: &ModelId, worker: &Arc<WorkerHandle>) {
+        self.workers.insert(model_id.clone(), worker.clone());
+        if !self
+            .prefix_cache_on_disk
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Self::send_bounded(
+                model_id,
+                worker,
+                &DaemonMsg::SavedPromptsOffDisk,
+                "saved prompts off disk",
+            )
+            .await;
+        }
     }
 
     /// The owner turned privacy mode on, or the saved prompts' setting off,
@@ -14311,7 +14334,7 @@ impl ModelProcessPool {
                 // Reset the failure counter on first success.
                 self.spawn_failures.remove(model_id);
                 let handle = Arc::new(handle);
-                self.workers.insert(model_id.clone(), handle.clone());
+                self.put_a_new_worker_in_the_pool(model_id, &handle).await;
                 // The range the admission above weighed is now this worker's
                 // first charged segment. Without recording it, every later
                 // forward for the same range would look like a new one and be
@@ -23526,6 +23549,54 @@ mod tests {
     /// #440 step 4: a pace reaches each worker once — a worker already at it
     /// is sent nothing, round after round — and a change reaches it again; a
     /// worker spawned meanwhile would start at the pool's pace.
+    /// A worker that joins the pool after privacy mode turned saved prompts
+    /// off (FUTURE_WORK #612) is told, since the reload's fan-out missed it;
+    /// with them on, it is told nothing.
+    #[tokio::test]
+    async fn a_worker_joining_after_privacy_mode_is_told_to_keep_prompts_off_disk() {
+        use crate::inference::worker_ipc::recv_daemon;
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-privacy-join"));
+        let model = ModelId("joining".into());
+        let (on, mut on_end) = fake_worker_handle_split_with_its_end(
+            false,
+            None,
+            false,
+            std::time::Instant::now(),
+            None,
+        )
+        .await;
+        p.put_a_new_worker_in_the_pool(&model, &on).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                recv_daemon(&mut on_end)
+            )
+            .await
+            .is_err(),
+            "saved prompts on: a joining worker is told nothing"
+        );
+        p.set_prefix_cache_on_disk(false);
+        let (off, mut off_end) = fake_worker_handle_split_with_its_end(
+            false,
+            None,
+            false,
+            std::time::Instant::now(),
+            None,
+        )
+        .await;
+        p.put_a_new_worker_in_the_pool(&model, &off).await;
+        let told =
+            tokio::time::timeout(std::time::Duration::from_secs(2), recv_daemon(&mut off_end))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|(msg, _)| msg);
+        assert!(
+            matches!(told, Some(DaemonMsg::SavedPromptsOffDisk)),
+            "turned off while it started, a joining worker is told: {told:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_pace_is_told_to_each_worker_once_and_again_when_it_changes() {
         use crate::inference::worker_ipc::recv_daemon;

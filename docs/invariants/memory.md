@@ -8018,10 +8018,13 @@ reload (`apply_what_subsystems_hold`). Turned OFF while the node runs, it reache
 review of the first fix caught that it reached only the next worker: the reload deletes the files at once and tells
 every live worker (`DaemonMsg::SavedPromptsOffDisk`, the bounded fan-out), which withdraws its tier
 (`PrefixCache::withdraw_disk_tier`, so `disk_tier()` answers `None`) and deletes again in its main loop, where every
-write is made, so a write between the two goes too. Turned back ON, it reaches the next worker only. The router's
+write is made, so a write between the two goes too. A worker still STARTING at the reload — its arguments already
+said "save", and the fan-out reads only the map — is told as it joins the pool (`put_a_new_worker_in_the_pool`, the
+one insert of a spawn, reading the switch after the insert; the second review's catch). Turned back ON, it reaches
+the next worker only. The router's
 shutdown save of KV sessions reads `privacy_mode` live (`cfg()`; it read the boot snapshot). Tests:
 `privacy_mode_turned_on_while_running_keeps_saved_prompts_off_the_disk` (its own data directory — the default is
-this machine's real one), `a_withdrawn_tier_is_no_tier`. Prior art: llama.cpp's server writes a slot's cache to disk only with
+this machine's real one), `a_withdrawn_tier_is_no_tier`, `a_worker_joining_after_privacy_mode_is_told_to_keep_prompts_off_disk`. Prior art: llama.cpp's server writes a slot's cache to disk only with
 `--slot-save-path`; a browser's private mode keeps no history on disk.
 
 ## Moved from arch-worker-memory.md (trim of 2026-11-17)

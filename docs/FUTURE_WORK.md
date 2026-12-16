@@ -11496,7 +11496,8 @@ grep `^| N |`).
   a release yet).** The config reference promises "never write user prompts to disk"; from 0.3.346 the saved-prompt
   files (#605) were written whatever `privacy_mode` said. Found by the docs review of 2026-12-16. The worker pool is now
   given `InferenceConfig::writes_saved_prompts_to_disk` at the start and on every reload; turned on while the node runs,
-  the files go at once and every running worker stops writing (`DaemonMsg::SavedPromptsOffDisk`), and the router's
+  the files go at once and every running worker stops writing (`DaemonMsg::SavedPromptsOffDisk`; a worker still
+  starting is told as it joins the pool), and the router's
   shutdown save reads the setting live (`docs/invariants/memory.md` § "The owner's saved prompts outlive
   their worker, on disk"). Prior art: llama.cpp writes a slot's cache to disk only with `--slot-save-path`.
 - #611 — `P2` — **A segment's wait was ended by a peer's "superseded by a retry of the same request" — CLOSED: fixed
