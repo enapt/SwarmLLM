@@ -2197,7 +2197,9 @@ under a cap covering it, in a memory scope a balloon fills — it states and PUB
 Counted by that room, C named carrying (18 times) and fetched part 1 at the carry score (1500) in 255 s; the second
 request was served. Counted at S's ceiling (`SWARMLLM_CARRY_BY_ROOM=0`): carrying named 0 times — the mechanism verified
 before release. The outcome did not discriminate: there part 1 came at score 30 as a scarce part (one holder, asked
-for), served alike; the field shape (copies enough by count, room not) needs two roomless holders of a part.
+for), served alike. **With the field shape** (`S2=1`: part 1's two holders both roomless, 00:43-01:10Z, main
+`43a060c01`): by room, carrying named 18, part 1 fetched in 252 s, the second request 200; by ceiling, carrying named
+0, "replica target met holders=2 target=2" for 1210 s, the second request 503 — the 27B/35B's failure, and its fix.
 
 **Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
 peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING

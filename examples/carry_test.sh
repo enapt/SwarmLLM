@@ -60,7 +60,7 @@ SRC="$(models_dir_for "$MODEL")/$MODEL"
 . "$(dirname "${BASH_SOURCE[0]}")/rig_share.sh"  # the asking node must share (swarm_use)
 rig_share_init "$MODEL" "$(dirname "$SRC")"
 WAIT_SECS="${WAIT_SECS:-1200}"
-SP=8895; CP=8897; KP=8899
+SP=8895; CP=8897; KP=8899; S2P=8901
 export SWARMLLM_CANONICAL_UPLOADS=0 SWARMLLM_INFERENCE_GPU_LAYERS=0
 [ -f "$SRC/shard_000.bin" ] && [ -f "$SRC/shard_001.bin" ] || { echo "no parts of $MODEL in $SRC"; exit 2; }
 BASE=$(mktemp -d); echo "base=$BASE model=$MODEL"
@@ -68,7 +68,7 @@ PIDS=""
 kill_workers_under() { for p in /proc/[0-9]*; do tr '\0' ' ' 2>/dev/null < "$p/cmdline" | grep -q "model-worker.*$1" && kill -9 "$(basename "$p")" 2>/dev/null; done; }
 cleanup() {
   for p in $PIDS; do kill -9 "$p" 2>/dev/null; done; kill_workers_under "$BASE"
-  if [ -n "$OUT" ]; then mkdir -p "$OUT"; for n in S C K; do cp "$BASE/$n/log" "$OUT/$n.log" 2>/dev/null; done; fi
+  if [ -n "$OUT" ]; then mkdir -p "$OUT"; for n in S S2 C K; do cp "$BASE/$n/log" "$OUT/$n.log" 2>/dev/null; done; fi
 }
 trap cleanup EXIT
 
@@ -110,7 +110,7 @@ up() { # dir port
 S_WRAP=()  # S's memory scope and balloon, once its footprint is known (S_MEM)
 start() { # name bin port -> sets ADDR_<name>
   local D="$BASE/$1" wrap=()
-  [ "$1" = S ] && wrap=("${S_WRAP[@]}")
+  case "$1" in S | S2) wrap=("${S_WRAP[@]}") ;; esac
   SWARMLLM_NODE_DATA_DIR="$D" "${wrap[@]}" "$2" run -p "$3" -v >> "$D/log" 2>&1 &
   PIDS="$PIDS $!"
   up "$D" "$3" || exit 1
@@ -165,6 +165,17 @@ while os.getppid() == p: time.sleep(1)" & echo 1000 > /proc/self/oom_score_adj; 
 fi
 config "$BASE/S" "" AU "$S_RAM" false
 start S "$NEW_BIN" $SP
+# S2=1 (with S_MEM): a second roomless holder, of part 1 only, in a scope of its
+# own — part 1's copies enough by count (two holders: not scarce), the room not:
+# the 27B/35B's field shape (#550). Counted at their ceilings S and S2 carry the
+# model and nobody fetches; counted by the room they publish, C must carry it.
+if [ -n "${S2:-}" ] && [ -n "${S_MEM:-}" ]; then
+  mkdir -p "$BASE/S2/models/$MODEL"
+  for f in manifest.json gguf_header.bin hf_source.json shard_001.bin; do cp "$SRC/$f" "$BASE/S2/models/$MODEL/" 2>/dev/null; done
+  config "$BASE/S2" "\"$ADDR_S\"" AU "$S_RAM" false
+  start S2 "$NEW_BIN" $S2P
+  echo "S2 holds part 1 only, in a scope of its own like S"
+fi
 mkdir -p "$BASE/C/models/$MODEL"
 for f in manifest.json gguf_header.bin hf_source.json shard_000.bin; do cp "$SRC/$f" "$BASE/C/models/$MODEL/" 2>/dev/null; done
 # C shares 2+ parts too: a node holding fewer fetches parts to be allowed to use
@@ -206,4 +217,4 @@ read -r CODE2 WALL2 < <(ask second)
 echo "second request: http=$CODE2 wall=${WALL2}s reply=$(reply_of second)"
 echo "--- C reads its peers"; seen_by_c
 echo
-echo "RESULT C=$C_BIN footprint=${N}MB S_RAM=${S_RAM}MB S_MEM=${S_MEM:-none} CARRY_BY_ROOM=${SWARMLLM_CARRY_BY_ROOM:-on} first: http=$CODE1 ${WALL1}s ; C fetched part 1: $FETCHED (carrying named: $CARRIED) ; second: http=$CODE2 (fix: first 503 at once, fetched yes with carrying named, second 200; v0.3.229 C: fetched no)"
+echo "RESULT C=$C_BIN footprint=${N}MB S_RAM=${S_RAM}MB S_MEM=${S_MEM:-none} S2=${S2:-no} CARRY_BY_ROOM=${SWARMLLM_CARRY_BY_ROOM:-on} first: http=$CODE1 ${WALL1}s ; C fetched part 1: $FETCHED (carrying named: $CARRIED) ; second: http=$CODE2 (fix: first 503 at once, fetched yes with carrying named, second 200; v0.3.229 C: fetched no)"
