@@ -4869,90 +4869,86 @@ impl PipelineScheduler {
                 }
                 route(&candidates)
             };
-            // `within_figures`: stop after the rungs that hold every peer to
-            // its own figure, before the two that may hand one more.
-            let ladder = |partial: bool, visits: parallax::PeerVisits, within_figures: bool| {
-                match route_with(parallax::CapacityBound::Everyone, partial, visits) {
-                    Ok(segs) => Ok(segs),
-                    Err(margin_err) => {
-                        match route_with(parallax::CapacityBound::PeersAtFaceValue, partial, visits)
-                        {
-                            Ok(segs) => {
-                                route_info!(purpose,
-                                    model = %model_id,
-                                    constrained_err = %margin_err,
-                                    "DIAG: no route fits the peers' advertised memory with our \
-                                     margin on top — routing again with the margin spent, taking \
-                                     each peer at its word"
-                                );
-                                Ok(segs)
-                            }
-                            Err(face_value_err) if within_figures => Err(face_value_err),
-                            Err(face_value_err) => {
-                                match route_with(
-                                    parallax::CapacityBound::PeersAtCeiling,
-                                    partial,
-                                    visits,
-                                ) {
-                                    Ok(segs) => {
-                                        // The rung report #025 needs, and the one that
-                                        // can produce a placement a peer's own figure
-                                        // has already refused (report #028) — though
-                                        // never past what that peer could ever hold.
-                                        // Both are true, which is why it is reached
-                                        // only here.
-                                        route_info!(purpose,
-                                            model = %model_id,
-                                            constrained_err = %face_value_err,
-                                            "DIAG: no route fits even what the peers themselves \
-                                             advertised — routing up to what each could ever hold; \
-                                             a peer may refuse and the request will re-plan"
-                                        );
-                                        Ok(segs)
-                                    }
-                                    Err(local_err) if local_memory_already_refused => {
-                                        // This rung exists so the LOADER decides and its
-                                        // refusal names the shortfall — and on this
-                                        // request it already has. Planning past our own
-                                        // bound again re-attempts the very load it just
-                                        // refused (#95's second half): the re-plan a
-                                        // recorded refusal was meant to redirect, not
-                                        // repeat. The router reports the ORIGINAL
-                                        // itemised refusal when this re-plan fails.
-                                        route_info!(purpose,
-                                            model = %model_id,
-                                            constrained_err = %face_value_err,
-                                            local_err = %local_err,
-                                            "DIAG: no route fits this node's own memory, and its \
-                                             loader already refused this request — not planning \
-                                             past that bound a second time"
-                                        );
-                                        Err(local_err)
-                                    }
-                                    Err(local_err) => {
-                                        let unbounded = route_with(
-                                            parallax::CapacityBound::LocalUnbounded,
-                                            partial,
-                                            visits,
-                                        );
-                                        if unbounded.is_ok() {
-                                            route_info!(purpose,
-                                                model = %model_id,
-                                                constrained_err = %face_value_err,
-                                                local_err = %local_err,
-                                                "DIAG: no route fits this node's own memory either \
-                                                 — planning as if nothing were bounded, so the \
-                                                 loader decides and its refusal can name the \
-                                                 shortfall"
-                                            );
-                                        }
-                                        unbounded
-                                    }
-                                }
-                            }
+            // The two rungs past what the peers offered, entered with the error
+            // the rungs within their figures ended on (`face_value_err`).
+            let past_figures = |partial: bool,
+                                visits: parallax::PeerVisits,
+                                face_value_err: SwarmError| {
+                match route_with(parallax::CapacityBound::PeersAtCeiling, partial, visits) {
+                    Ok(segs) => {
+                        // The rung report #025 needs, and the one that can
+                        // produce a placement a peer's own figure has already
+                        // refused (report #028) — though never past what that
+                        // peer could ever hold. Both are true, which is why it
+                        // is reached only here.
+                        route_info!(purpose,
+                            model = %model_id,
+                            constrained_err = %face_value_err,
+                            "DIAG: no route fits even what the peers themselves \
+                             advertised — routing up to what each could ever hold; \
+                             a peer may refuse and the request will re-plan"
+                        );
+                        Ok(segs)
+                    }
+                    Err(local_err) if local_memory_already_refused => {
+                        // This rung exists so the LOADER decides and its refusal
+                        // names the shortfall — and on this request it already
+                        // has. Planning past our own bound again re-attempts the
+                        // very load it just refused (#95's second half): the
+                        // re-plan a recorded refusal was meant to redirect, not
+                        // repeat. The router reports the ORIGINAL itemised
+                        // refusal when this re-plan fails.
+                        route_info!(purpose,
+                            model = %model_id,
+                            constrained_err = %face_value_err,
+                            local_err = %local_err,
+                            "DIAG: no route fits this node's own memory, and its \
+                             loader already refused this request — not planning \
+                             past that bound a second time"
+                        );
+                        Err(local_err)
+                    }
+                    Err(local_err) => {
+                        let unbounded =
+                            route_with(parallax::CapacityBound::LocalUnbounded, partial, visits);
+                        if unbounded.is_ok() {
+                            route_info!(purpose,
+                                model = %model_id,
+                                constrained_err = %face_value_err,
+                                local_err = %local_err,
+                                "DIAG: no route fits this node's own memory either \
+                                 — planning as if nothing were bounded, so the \
+                                 loader decides and its refusal can name the \
+                                 shortfall"
+                            );
                         }
+                        unbounded
                     }
                 }
+            };
+            // The rungs that hold every peer to its own figure; `Err` is the
+            // last one's error, for [`past_figures`] to go on from.
+            let within_figures = |partial: bool, visits: parallax::PeerVisits| match route_with(
+                parallax::CapacityBound::Everyone,
+                partial,
+                visits,
+            ) {
+                Ok(segs) => Ok(segs),
+                Err(margin_err) => {
+                    let segs =
+                        route_with(parallax::CapacityBound::PeersAtFaceValue, partial, visits)?;
+                    route_info!(purpose,
+                        model = %model_id,
+                        constrained_err = %margin_err,
+                        "DIAG: no route fits the peers' advertised memory with our \
+                         margin on top — routing again with the margin spent, taking \
+                         each peer at its word"
+                    );
+                    Ok(segs)
+                }
+            };
+            let ladder = |partial: bool, visits: parallax::PeerVisits| {
+                within_figures(partial, visits).or_else(|e| past_figures(partial, visits, e))
             };
             // Where no rung finds a chain, the search is widened before greedy
             // plans it (#614), each widening only where every narrower one
@@ -4975,30 +4971,44 @@ impl PipelineScheduler {
             let widen = !partial && !whole_only && partial_ranges_before_greedy();
             let wide = partial || widen;
             let again = parallax::revisits_allowed();
-            let routed = match ladder(partial, OnceEach, false) {
-                Err(narrow_err) if widen || again => [
-                    (widen, OnceEach, true),
-                    (again, AgainWhereItFits, true),
-                    (widen, OnceEach, false),
-                    (again, AgainWhereItFits, false),
-                ]
-                .into_iter()
-                .filter(|(tried, _, _)| *tried)
-                .find_map(|(_, visits, within_figures)| {
-                    let segs = ladder(wide, visits, within_figures).ok()?;
-                    route_info!(purpose,
-                        model = %model_id,
-                        narrow_err = %narrow_err,
-                        partial = wide,
-                        visits = ?visits,
-                        within_figures,
-                        segments = segs.len(),
-                        "DIAG: the first search found no chain — routed with a wider one before \
-                         greedy (#614)"
-                    );
-                    Some(segs)
-                })
-                .ok_or(narrow_err),
+            let routed = match ladder(partial, OnceEach) {
+                Err(narrow_err) if widen || again => {
+                    let tries = [(widen, OnceEach), (again, AgainWhereItFits)];
+                    let mut tries = tries.into_iter().filter(|(tried, _)| *tried);
+                    // Within every figure first, each try's last error kept so
+                    // the rungs past them go on from it, never search the
+                    // within-figure rungs again.
+                    let mut ended_on = Vec::new();
+                    let within = tries.find_map(|(_, visits)| match within_figures(wide, visits) {
+                        Ok(segs) => Some((segs, visits, true)),
+                        Err(e) => {
+                            ended_on.push((visits, e));
+                            None
+                        }
+                    });
+                    match within.or_else(|| {
+                        ended_on.into_iter().find_map(|(visits, e)| {
+                            past_figures(wide, visits, e)
+                                .ok()
+                                .map(|s| (s, visits, false))
+                        })
+                    }) {
+                        Some((segs, visits, kept_to_figures)) => {
+                            route_info!(purpose,
+                                model = %model_id,
+                                narrow_err = %narrow_err,
+                                partial = wide,
+                                visits = ?visits,
+                                within_figures = kept_to_figures,
+                                segments = segs.len(),
+                                "DIAG: the first search found no chain — routed with a wider one \
+                                 before greedy (#614)"
+                            );
+                            Ok(segs)
+                        }
+                        None => Err(narrow_err),
+                    }
+                }
                 routed => routed,
             };
             match routed {
