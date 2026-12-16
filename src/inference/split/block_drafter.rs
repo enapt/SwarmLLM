@@ -1730,11 +1730,49 @@ fn charged(ct: &gguf_file::Content, shape: &DrafterShape) -> u64 {
 /// [`charged`] for the drafter file at `path`, read off its header alone.
 /// `None` where the header cannot be read or lacks a width (the load then
 /// says why).
+///
+/// Kept per file while its size and modified time stand: the planner asks
+/// this on every plan of a model with a drafter beside it
+/// (`pipeline::block_drafter_room_mb`), and a drafter's header carries the
+/// target's whole vocabulary — Qwen3.6-27B's is 10.9 MB, 248,320 tokens and
+/// 247,587 merges in 1,661 reads — to learn one number. Measured on the live
+/// node 2026-12-16: every 27B plan read those 11 MB again, ~80 ms a plan
+/// where the 35B with no drafter planned in 30; with the pages dropped
+/// (WSL gives the page cache back under pressure) the first plan after took
+/// 420-490 ms, every few minutes in the field log. A/B
+/// `SWARMLLM_DRAFTER_CHARGE_KEPT=0` reads the header every time. Prior art:
+/// Python's `linecache.checkcache` keeps a file's parsed form until its size
+/// or modified time changes; Cargo's fingerprints and make judge "unchanged"
+/// by mtime the same way.
 pub(super) fn charged_in(path: &Path) -> Option<u64> {
-    let file = std::fs::File::open(path).ok()?;
-    let ct = gguf_file::Content::read(&mut std::io::BufReader::new(file)).ok()?;
-    let shape = DrafterShape::read(&ct).ok()?;
-    Some(charged(&ct, &shape))
+    type Stamp = (u64, Option<std::time::SystemTime>);
+    static KEPT: std::sync::OnceLock<dashmap::DashMap<std::path::PathBuf, (Stamp, Option<u64>)>> =
+        std::sync::OnceLock::new();
+    let read = || -> Option<u64> {
+        let file = std::fs::File::open(path).ok()?;
+        let ct = gguf_file::Content::read(&mut std::io::BufReader::new(file)).ok()?;
+        let shape = DrafterShape::read(&ct).ok()?;
+        Some(charged(&ct, &shape))
+    };
+    if !drafter_charge_kept() {
+        return read();
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp: Stamp = (meta.len(), meta.modified().ok());
+    let kept = KEPT.get_or_init(dashmap::DashMap::new);
+    if let Some(hit) = kept.get(path).filter(|e| e.0 == stamp).map(|e| e.1) {
+        return hit;
+    }
+    let charged = read();
+    kept.insert(path.to_path_buf(), (stamp, charged));
+    charged
+}
+
+/// Is a drafter's charge kept per file ([`charged_in`])?
+/// `SWARMLLM_DRAFTER_CHARGE_KEPT=0` (read once): read its header every time.
+fn drafter_charge_kept() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var("SWARMLLM_DRAFTER_CHARGE_KEPT").is_ok_and(|v| v == "0"))
 }
 
 /// What the block drafter in `dir` takes off the device of a split's first
@@ -2253,6 +2291,31 @@ mod tests {
         // Its weights alone chose the card the check after the load refused.
         assert_eq!(drafter_home(weights, card, machine), DrafterHome::OwnDevice);
         assert!(!fits_beside_one_conversation(card.0, takes, card.1));
+
+        // Read off a file, the figure is kept while the file's size and time
+        // stand — the same bytes of garbage under the same stamp still answer
+        // it, unread — and read again once either changes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BLOCK_DRAFTER_FILE);
+        let header = buf.into_inner();
+        std::fs::write(&path, &header).unwrap();
+        let first = charged_in(&path);
+        assert_eq!(first, Some(4 * 64 * 4 + 384 * MB));
+        if drafter_charge_kept() {
+            let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::write(&path, vec![0u8; header.len()]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            assert_eq!(charged_in(&path), first, "unchanged stamp: kept, not read");
+            std::fs::write(&path, vec![0u8; header.len() + 1]).unwrap();
+            assert_eq!(charged_in(&path), None, "a changed file is read again");
+            std::fs::write(&path, &header).unwrap();
+            assert_eq!(charged_in(&path), first);
+        }
 
         // A header without a width charges nothing it cannot read.
         let bare = [("general.architecture", Value::String("dflash".into()))];

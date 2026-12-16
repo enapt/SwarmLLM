@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #615**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #616**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11481,7 +11481,19 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-16** (#198, #611, #612, #613, #614)
+**Closed 2026-12-16** (#198, #611, #612, #613, #614, #615)
+- #615 — `P2` · perf-request-path, model-independent — **A plan for a model with a block drafter beside it re-read the
+  drafter's whole header every time — CLOSED: fixed on main.** The field log of 12-16 showed every split request
+  planned in 12-80 ms, except the first of each burst at 400-590 ms (`schedule_ms` on `DIAG: pipeline assembled`).
+  Reproduced on the live node with the route preview (`/api/admin/models/<m>/pipeline-plan`): the 27B planned in
+  ~80 ms and read +11.0 MB a plan (`/proc/<pid>/io` `rchar`, 1,661 reads); the 35B, no drafter beside it, in 29 ms and
+  0.1 MB. The 11 MB is `block_drafter.gguf`'s header — the target's vocabulary, 248,320 tokens and 247,587 merges —
+  parsed by `block_drafter::charged_in` to learn one number on EVERY plan (`pipeline::block_drafter_room_mb`). Once
+  WSL dropped those pages, the read went to disk: 420 ms after 150 s idle (not after 240 s: page cache, not a timer).
+  Now the charge is kept per file while its size and modified time stand (A/B `SWARMLLM_DRAFTER_CHARGE_KEPT=0`):
+  the real header, 82-85 ms a call on a dev build, 0.0 ms kept. Test
+  `a_drafter_is_charged_its_cache_before_it_is_placed` (red with the memo off). Prior art: Python's
+  `linecache.checkcache` (size + mtime), Cargo's fingerprints and make (mtime).
 - #198 — `P4` — **A node that appears twice in one chain was capped per segment, not in total — CLOSED: fixed on
   main.** This node's half had been carried in the search since report #025 (`local_fits`: what its runs add, summed
   along the path, plus the exact check after reconstruction). A peer's half could not arise while a capped peer was
