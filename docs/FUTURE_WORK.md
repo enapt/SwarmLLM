@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #612**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #613**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11491,7 +11491,13 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-16** (#611)
+**Closed 2026-12-16** (#611, #612)
+- #612 — `P1` — **`privacy_mode` did not keep the owner's saved prompts off the disk — CLOSED: fixed (on main, not in
+  a release yet).** The config reference promises "never write user prompts to disk"; from 0.3.346 the saved-prompt
+  files (#605) were written whatever `privacy_mode` said. Found by the docs review of 2026-12-16. The worker pool is now
+  given `InferenceConfig::writes_saved_prompts_to_disk` at the start and on every reload, so privacy mode stops the
+  writes and deletes what is there at the next load (`docs/invariants/memory.md` § "The owner's saved prompts outlive
+  their worker, on disk"). Prior art: llama.cpp writes a slot's cache to disk only with `--slot-save-path`.
 - #611 — `P2` — **A segment's wait was ended by a peer's "superseded by a retry of the same request" — CLOSED: fixed
   (on main, not in a release yet).** Request `653a8982` (this node's `node.log`, 06:26-06:27Z): a chained run here → TH
   → Italy `[35,64)` timed out at 57 s while Italy grew its worker; the segment was re-run unchained and Italy sent the

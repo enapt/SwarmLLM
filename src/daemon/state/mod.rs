@@ -2030,7 +2030,7 @@ impl SharedState {
         );
         state
             .model_process_pool
-            .set_prefix_cache_on_disk(state.config.inference.prefix_cache_on_disk);
+            .set_prefix_cache_on_disk(state.config.inference.writes_saved_prompts_to_disk());
         state.model_process_pool.set_swift_config(
             state.config.inference.swift_self_speculative,
             state.config.inference.swift_calibration_tokens,
@@ -2304,6 +2304,11 @@ impl SharedState {
         // reload reached neither until a restart. Running workers keep theirs.
         self.model_process_pool
             .set_max_seq_len_override(live.inference.max_seq_len_override);
+        // The next worker writes the owner's saved prompts to disk, or deletes
+        // them, as the file says now: `privacy_mode` turned on in a reload
+        // must not wait for a restart to keep prompts off the disk.
+        self.model_process_pool
+            .set_prefix_cache_on_disk(live.inference.writes_saved_prompts_to_disk());
         let enabled = live.auto_manage.enabled;
         let was = self
             .models
@@ -8809,7 +8814,16 @@ mod live_config_tests {
         file.auto_manage.enabled = flipped;
         let compress = !file.inference.activation_compression;
         file.inference.activation_compression = compress;
+        assert!(
+            state.model_process_pool.prefix_cache_on_disk(),
+            "the default writes the owner's saved prompts to disk"
+        );
+        file.inference.privacy_mode = true;
         state.make_config_live(file);
+        assert!(
+            !state.model_process_pool.prefix_cache_on_disk(),
+            "privacy mode turned on in a reload keeps the next worker's saved prompts off the disk"
+        );
         assert_eq!(
             state.model_process_pool.activation_compression(),
             compress,

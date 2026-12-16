@@ -8010,6 +8010,15 @@ reply; 5,844 positions written in 329 ms (191.5 MB), read back in 102 ms.
 **Left open**: the read is not yet weighed against the prompt pass it replaces (a fresh worker has no measured prompt
 rate); a split's chain-keyed entries and a recurrent or slid snapshot are not written; the wire format is untouched.
 
+**`privacy_mode` keeps them off the disk too (2026-12-16).** `inference.privacy_mode` is documented as "never write
+user prompts to disk", but from 0.3.346 the files were written whatever it said: the switch reached only the router's
+database copy. Found by the docs review before 0.3.348's cut. Now `InferenceConfig::writes_saved_prompts_to_disk`
+(`prefix_cache_on_disk && !privacy_mode`) is the one answer the worker pool is given, at the start and on every
+reload (`apply_what_subsystems_hold`), so turning privacy mode on stops the next worker writing and deletes what is
+there at its load, as `prefix_cache_on_disk = false` already did. Test: `a_config_made_live_sets_what_subsystems_keep_outside_it`
+(red with the reload's set removed). Prior art: llama.cpp's server writes a slot's cache to disk only with
+`--slot-save-path`; a browser's private mode keeps no history on disk.
+
 ## Moved from arch-worker-memory.md (trim of 2026-11-17)
 
 Detail the rules file no longer carries, kept here so the evidence stays greppable. Each entry names the rules-file heading it belongs to.

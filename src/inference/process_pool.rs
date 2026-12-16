@@ -13369,10 +13369,17 @@ impl ModelProcessPool {
     }
 
     /// Whether future-spawned workers also keep the owner's saved prompts on
-    /// disk (`inference.prefix_cache_on_disk`, FUTURE_WORK #605).
+    /// disk (`InferenceConfig::writes_saved_prompts_to_disk`, FUTURE_WORK #605).
     pub fn set_prefix_cache_on_disk(&self, on_disk: bool) {
         self.prefix_cache_on_disk
             .store(on_disk, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What [`Self::set_prefix_cache_on_disk`] last set.
+    #[cfg(test)]
+    pub(crate) fn prefix_cache_on_disk(&self) -> bool {
+        self.prefix_cache_on_disk
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Apply the prefix-cache section of inference config to future-spawned workers.

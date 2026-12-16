@@ -78,13 +78,13 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A long prompt asks for the room back"
 
-## A part of a recurrent model keeps its flows' room where its processor already waits (2026-12-02, #530)
+## A part of a recurrent model keeps its flows' room where its processor already waits
 
 **`process_pool::card_layers_beside_the_flows_room`** decides inside `split_for_card` from plans with and without `KvPrice::flow_room` (`kv_budget::Holding` REQUIRED by `KvLayout::price`): only where the part already runs processor layers and the room moves at most a quarter as many again, never its last card layer; never at admission. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
 
 → `docs/invariants/memory.md` § "A part of a recurrent model keeps its flows' room where its processor already waits"
 
-## A flow's step the card had no room for is refused for room, and the worker keeps its card (2026-12-02, #530)
+## A flow's step the card had no room for is refused for room, and the worker keeps its card
 
 **`SplitModel::a_flows_step_without_room`** (every error path of `forward_inner_unpaced`, after the rerun): a card's out-of-memory in a forward with `flow_walk` set, its caches put back, answers `NO_ROOM_TO_CONTINUE` with `kv_budget::what_the_card_held` — never fatal, never a pin; any other forward keeps the raw error. A card out-of-memory a worker sends carries the same clause (`model_worker::with_the_card_if_it_ran_out`). A/B `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`.
 
@@ -162,9 +162,9 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 → `docs/invariants/memory.md` § "A card's KV budget is kept whatever the context setting"
 
-## A retired card worker's memory is waited for before the next load reads the card (2026-11-14, #3 (j13))
+## A retired card worker's memory is waited for before the next load reads the card
 
-`unload_model` waits after reaping until the card reads free (`await_card_memory_back`), THEN releases the budget. A new path that sends a worker loading work sets `WorkerHandle::asked_to_load` first. A/B `SWARMLLM_CARD_MEMORY_BACK=0`.
+`unload_model` waits after reaping until the card reads free (`await_card_memory_back`), THEN releases the budget. A path sending a worker loading work sets `WorkerHandle::asked_to_load` first. A/B `SWARMLLM_CARD_MEMORY_BACK=0`.
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**And a retired card worker's memory is waited for**)
 
@@ -220,11 +220,11 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The owner's saved prompts outlive their worker, on disk (#605)
 
-**`split::saved_prompts::DiskTier`** on `PrefixCache`: `save_prompt_opening` (`model_id` REQUIRED) notes the OWNER's saves, written at a 30 s pause, read by `restore_saved_prompt`; never at a worker's end (killed). A/B `SWARMLLM_SAVED_PROMPTS=0`.
+**`split::saved_prompts::DiskTier`** on `PrefixCache`: `save_prompt_opening` (`model_id` REQUIRED) notes the OWNER's saves, written at a 30 s pause, read by `restore_saved_prompt`; never at a worker's end (killed). On only where `InferenceConfig::writes_saved_prompts_to_disk` (`privacy_mode` off). A/B `SWARMLLM_SAVED_PROMPTS=0`.
 
 → `docs/invariants/memory.md` § "The owner's saved prompts outlive their worker, on disk"
 
-## Under WSL2 a card's saved prompts live in host RAM (2026-10-13, #257)
+## Under WSL2 a card's saved prompts live in host RAM
 
 **`prefix_cache::SnapshotHome::for_device`** is the one answer to where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
 

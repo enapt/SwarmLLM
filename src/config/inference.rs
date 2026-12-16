@@ -362,9 +362,11 @@ pub struct InferenceConfig {
     /// least-recently-used models are evicted. Default: None (unlimited).
     #[serde(default)]
     pub max_split_model_memory_mb: Option<u64>,
-    /// When true, KV-cache multi-turn sessions do NOT persist the `cached_prompt`
-    /// field to the database — prompts stay in-memory only and are lost on restart.
-    /// This prevents user prompts from being written to disk. Default: false.
+    /// When true, no user prompt is written to disk: KV-cache multi-turn
+    /// sessions do NOT persist the `cached_prompt` field to the database, and
+    /// the owner's saved prompts are not written either, whatever
+    /// `prefix_cache_on_disk` says ([`Self::writes_saved_prompts_to_disk`]).
+    /// Prompts stay in memory only and are lost on restart. Default: false.
     #[serde(default)]
     pub privacy_mode: bool,
     /// When true, the requesting node performs token→embedding locally before sending
@@ -473,7 +475,8 @@ pub struct InferenceConfig {
     /// when a conversation pauses 30 s; one file per conversation, at most
     /// `prefix_cache_max_mb` and 8 files per model, deleted after a day unused.
     /// Prompts read for other computers never reach the disk. Default `true`;
-    /// `false` deletes what is there at the next model load.
+    /// `false` deletes what is there at the next model load, and so does
+    /// `privacy_mode = true` ([`Self::writes_saved_prompts_to_disk`]).
     #[serde(default = "default_true")]
     pub prefix_cache_on_disk: bool,
     /// Whether this node offers its prompt prefix cache to other nodes.
@@ -1104,6 +1107,16 @@ fn default_streaming_chunk_assembly_ttl_secs() -> u64 {
 }
 
 impl InferenceConfig {
+    /// Do this node's workers write the owner's saved prompts to disk? The one
+    /// answer for the worker pool: `prefix_cache_on_disk`, unless
+    /// `privacy_mode` says no prompt is written to disk. From 0.3.346 the
+    /// files were written whatever `privacy_mode` said, though it is documented
+    /// as keeping prompts off the disk (the docs review of 2026-12-16). Off,
+    /// the next worker deletes what is there (`split::saved_prompts`).
+    pub fn writes_saved_prompts_to_disk(&self) -> bool {
+        self.prefix_cache_on_disk && !self.privacy_mode
+    }
+
     /// Does this node claim the shard at `index`?
     ///
     /// **The single answer, because five places asked it and three got it

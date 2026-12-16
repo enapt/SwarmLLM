@@ -30,8 +30,9 @@
 //! Only the owner's own conversations are written (`KvCacheStore::serves_the_owner`
 //! at the save) and only the owner's requests read them back: a prompt this
 //! node read for someone else never reaches its disk. Off with
-//! `inference.prefix_cache_on_disk = false` (the worker then deletes what is
-//! there) or `SWARMLLM_SAVED_PROMPTS=0` (the A/B, which leaves it).
+//! `inference.prefix_cache_on_disk = false` or `inference.privacy_mode = true`
+//! (`InferenceConfig::writes_saved_prompts_to_disk`; the worker then deletes
+//! what is there) or `SWARMLLM_SAVED_PROMPTS=0` (the A/B, which leaves it).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
