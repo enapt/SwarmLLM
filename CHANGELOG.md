@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.3.348-alpha] — 2026-12-16
+
+**Privacy mode keeps your saved conversations off the disk again.** `inference.privacy_mode = true` promises that no
+prompt is written to disk. Since 0.3.346 a node also keeps your own conversations' openings on disk between turns
+(`saved_prompts/` in the data directory), and that write did not read the setting: with privacy mode on, those files
+were written anyway. Only your own conversations were affected, never prompts read for other computers. Now privacy
+mode turns the write off, and turning it on while the node runs applies at once: what is saved is deleted and the
+models already loaded stop saving. When the node shuts down, its conversation cache is saved by the setting as it is
+then, not as it was at the start. Found in a review of the documentation; no report of it. (`118cb33e9`,
+`60bc6a738`, `80f3724ae`, #612)
+
+**A graphics card that runs short of memory in the middle of a reply now borrows what its model's own pool holds
+idle, instead of ending the reply.** A card keeps a model's weights, caches and saved prompts in one pool and each
+reply's working buffers in another. Memory freed among the weights stays in the first, where a reply's buffers could
+not reach it: on 2026-12-16 a 12 GB card serving the back half of Qwen3.8 27B ended its worker five times with the
+same figures — 1.8 GB held idle by its pools, and the ask it refused for good about 1 MB. Now a buffer the card refuses
+twice is taken from the weights' pool's idle space before the reply gives up. Measured on an 8 GB card with a switch
+that makes it refuse every 40th buffer twice, two sittings each way: with the borrow, 29 and 17 refused buffers were
+all borrowed and both replies finished on the card (53.5 and 66.0 tok/s); without it, the first refusal ended the
+worker each time. A card's out-of-memory message now also says how much of the weights' pool sat idle and how many
+buffers were borrowed. `SWARMLLM_CUDA_BORROW_IDLE=0` turns the borrow off. (`49b9a29dc`, #367)
+
+**A computer whose owner's programs have held its memory for hours is no longer planned at its full memory
+ceiling.** A request for Qwen3.8 27B or Qwen3.6 35B-A3B first put 18 or 12 of its layers on a processor computer that
+had stated no room for models for hours; it refused within a second, so the 27B answered only on its second plan and
+the 35B was even handed to that computer to lead before it ended "not enough memory". The planner, and the placement
+that decides which computer keeps which parts, now hold a computer's ceiling to the room it has had lately (the figure
+each computer publishes since 0.3.347), so the first plan skips it. A computer with room now is planned as before.
+`SWARMLLM_PLAN_BY_ROOM=0` and `SWARMLLM_CARRY_BY_ROOM=0` restore the ceilings. (`6d7202ed2`, `6038f3f18`, #550)
+
+**A plan no longer gives this computer a model's last layer when it has no room for the output head that comes with
+it.** The computer that runs a model's last layer also loads its output head. Peers' ranges were weighed with it
+since 0.3.256, but this computer's own were counted at the file's average layer, so a plan could
+hand it layer 63 that it then refused: seven requests on 2026-12-16 failed "layers 63..64 need about 1405 MB more than
+this node has left" before a second plan routed them elsewhere. This computer's ranges are now weighed as what they
+load, like everyone else's. `SWARMLLM_LOCAL_RANGE_WEIGHTS=average` counts the average again. (`253577a7e`, #376)
+
+**A split whose chained run timed out while a computer loaded the model no longer fails the request.** A split can
+hand its activations along a chain of computers (here → A → B), answered by the last. Two things went wrong when B
+was still loading: the chain's wait was sized for A alone (57 s on 2026-12-16, where B alone was later given 600 s),
+and when the step was then sent to B directly, B's answer for the abandoned chained call ("superseded by a retry of
+the same request") ended the wait for the direct one, so the request failed while B was still serving it. A chained
+prompt pass now allows for each computer in the chain that may first load its layers, and a chain that answers marks
+every computer in it as loaded; an answer naming a superseded call no longer ends any wait, so it holds against every
+computer, older releases included. (`3e90f2fe3`, `c20ad458a`, #611)
+
+**A reply handed over through a relay and sent again is no longer run twice.** When a relay leaves a hand-off
+unanswered, the asking computer sends it once more through another relay (0.3.347). If the first relay had in fact
+delivered it, the target ran the same reply twice under one request, and the asking computer could splice two
+generations into one answer. The target now recognises an identical repeat of a hand-off it is already running and
+leaves it to the run in progress. Found by reading the code in the 0.3.347 review; not seen in the field.
+(`681d707cc`, #610)
+
+**Documentation brought up to date.** The README's advice for agents gives the 65,536-token default context (it
+still said to raise it to 32,768) and the one-line OpenClaw install; the docs index lists the OpenClaw plugin. The API
+reference now describes `tool_choice` naming a tool, `parallel_tool_calls` and `max_tool_calls`, strict JSON schemas
+checked on the way out, Anthropic's thinking budget, refusals before a stream's first word as real HTTP errors, the
+Responses API's `truncation: "auto"`, the `/v1/providers` reply as it is, and choosing a HuggingFace file by
+quantisation; the MCP page says how to install from the MCP Registry; the peer list's newer fields, the "Local network
+only" switch and the prefill quantum are described as they work.
+
 ## [0.3.347-alpha] — 2026-12-16
 
 **Larger models whose holders have no memory to spare are now run by a computer that has it.** The swarm's 27B and
