@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.3.349-alpha] — 2026-12-17
+
+**A Qwen 3.5/3.6/3.8 model split across computers guesses ahead again where its first segment's card is full.**
+These models carry a guess head that lets a split check several tokens a round. Where the first segment's card is full
+the head moves to system memory, but that move was refused whenever a block drafter file sat beside the model. The
+drafter beside Qwen3.8 27B never fits beside 21 layers on an 8 GB card, so the split ran with no guesser at all, about
+1.25 tokens a round. The load now asks whether the drafter will really attach. Measured on the live node, here → Australia,
+160 tokens: code 35.8-37.3 s → 18.1-23.1 s (about 1.8x faster), prose 36.4-36.9 s → 23.2-24.2 s (about 1.55x).
+`SWARMLLM_GUESS_HEAD_BESIDE_UNFIT_DRAFTER=0` restores the old rule. (`bfbd46e4a`, #613)
+
+**A model held in scattered pieces across computers is planned within their memory instead of failing.** Qwen3.6
+35B-A3B, held over five computers on 2026-12-16, failed 6 of 6 requests with "not in pieces one chain of them can run in
+turn", although a chain fitting every computer's memory existed: it had to visit one computer twice. The planner now
+sums what a chain hands a computer against its memory, and tries partial ranges before its last-resort placement — only
+where every narrower search found nothing, so every plan made before stays as it was. The 35B now answers (slowly: its
+pieces sit on two other continents), and Llama 3.3 70B is planned over 9 segments instead of 11, with no refusal.
+`SWARMLLM_CAPPED_PEER_ONCE=1` and `SWARMLLM_PARTIAL_BEFORE_GREEDY=0` restore the old search. (`f0db16aba`, `ddb0ba9ca`,
+`e6e65c5ec`, #614, #198)
+
+**Planning a split of a model with a block drafter no longer reads an 11 MB file every time.** Each plan parsed the
+drafter's whole header to learn its size: about 80 ms and 11 MB a plan for Qwen3.8 27B, and 400-590 ms when Windows had
+dropped the file from memory. The size is now kept while the file is unchanged; the route preview took 37 ms instead
+of 70-80 ms on the 27B and 29 ms instead of 334 ms on the 35B. `SWARMLLM_DRAFTER_CHARGE_KEPT=0` reads it every time.
+(`32710d1f3`, #615)
+
+**A graphics card loads a model a little faster and keeps a little less memory stuck afterwards.** A card joins the
+projections that read one input (Q, K and V; gate and up) into one weight, so a decoded token launches fewer kernels.
+Each part used to be uploaded on its own and copied together on the card; now the parts are read from the file straight
+into the one weight, as vLLM's loader does. Measured on an RTX 3070, arms alternated: Llama 3.1 8B loads in 1,086-1,116 ms
+instead of 1,176-1,271 ms and leaves 79 MB instead of 111 MB over what it uses after the idle trim; the first 21 layers of
+Qwen3.8 27B leave 92 MB instead of 124 MB. Llama 3.1 8B's replies are byte-identical. Gemma 4's mixture-of-experts
+layers now join the gate and up of their dense branch too, which changes the order the card adds them up in: on Gemma 4
+26B one of two test questions opens with different, equally correct words, the other gets the same reply. A Starcoder2
+file whose gate cannot be read is refused instead of answering without it. `SWARMLLM_JOIN_AT_READ=0` restores the old
+load. (`dd94027f1`, #367)
+
+**Dependencies**: serde 1.0.230 (1.0.229 was withdrawn by its authors), tokio 1.54.2, chrono 0.4.46, pin-project-lite
+0.2.19 (0.2.17 withdrawn). `cargo audit`: no vulnerabilities. (`6ef3d7921`)
+
+**Diagnostics**: where the planner keeps room on this computer's card for the model that guesses ahead, its log line
+now gives the prices that choice won by, as the opposite choice's line already did. A first plan after a restart that
+took the room and ran on another computer's processor could not be explained from the log alone (`15f5543ab`, #616).
+
+Tests: log-capturing tests no longer lose a line to another test's thread (`2aff5afb1`); the read-as-one card test
+takes the card to itself before it opens it (`b3e4af7c1`).
+
 ## [0.3.348-alpha] — 2026-12-16
 
 **Privacy mode keeps your saved conversations off the disk again.** `inference.privacy_mode = true` promises that no
