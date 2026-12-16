@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #617**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #618**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -32,6 +32,11 @@ Status is **OPEN** (nothing material done) or **PARTIAL** (part shipped; the ent
 residual).
 
 ## ▶ PRIORITIES — read this first
+
+**2026-12-17: the order after v0.3.349** (it ships #367 (d)'s read-as-one load and #463's drafter room again): (1)
+**#617** — a 27B question got no token in 15 minutes: its plan gave the head to a processor that had to load 30 layers,
+then drove the silent head a second time (the retry half is small and certain; the pricing half needs its unit test);
+(2) **#574 step 1** — the 27B's split speed (its code map is in the entry); (3) **#616** — the price after a restart.
 
 **2026-12-15: the order after v0.3.346** (it shipped #604's 65,536-token context with memory still planned for 8,192
 (#608), #605's saved prompts on disk and #606's 8-bit cache on x86 processors). The newest users are agents (OpenClaw,
@@ -1503,6 +1508,38 @@ Prior art: Ledlie, Gardner, Seltzer, "Network Coordinates in the Wild" (NSDI 200
 carry transient spikes, filtered by a low percentile of the last few samples; Karn's rule (RFC 6298 § 3) drops a sample
 that times more than the path; BBR prices a path by its windowed minimum round trip, as `LatencyFilter` already does
 for distance.
+**Restart rig, first start (2026-12-17 21:14Z, `~/swarmllm-gate/n1216b/restart616/`)**: 4 min after the start every
+peer's priced figure sat within 1.13x of its measured minimum (IT 355 vs 316, CH 249 vs 221) — the spike did not recur
+in this start. The rig was stopped after one start for #617; one start is not a verdict.
+
+#### #617 — A 27B question got no token in 15 minutes: its plan handed the head to a processor that had to load 30 layers, and the silent head was then driven again
+`P1` · split reliability, the models between · **OPEN** — 2026-12-17 · related: #610 (3), #574, #616, #3 (a)
+
+**Seen 2026-12-17 21:18-21:33Z** (this node 4 min after a restart, the head build, Qwen3.8 27B, one 160-token code
+question; `~/swarmllm-gate/n1216b/restart616/out/plan_1.txt`, node.log `364a93f8`): AU `aa3d1e66` held `[21,24)`,
+`[30,64)` — not `[24,30)`, which it held all day (its plans were here `[0,21)` → AU `[21,64)`). The plan, at rung
+`Everyone`, priced 330,928 ms: CH `b78f364b` `[0,30)` → AU `[30,64)`, led by CH (this node holds none of it). CH is a
+processor (`has_gpu=false`, `est_tokens_per_sec` 5.35) holding nothing resident, its load priced from its advertised
+rate at ~8.6 s a layer (`cold_load_ms` 550,656 over the whole model, ~258 s for `[0,30)`); this node, whose card holds
+`[0,21)`, priced `cold_load_ms` 19,558, `card_layers` 14, `load` 1.0. The hand-off waited its budget (`first_token_budget_s`
+637, `cold_loads=2`), timed out ("timed out waiting for token (first=true)"), and the fallback "coordinating the same
+plan from here instead" sent segment 0 to the SAME CH with another 600 s wait; the reader left at 900 s with no token.
+CH reported `[0,30)` resident by 21:38Z, so its load did finish — past 637 s, over 2.5x its advertised rate.
+**Not new in 0.3.349**: a plan found at rung `Everyone` with each computer visited once is what 0.3.348 makes —
+f0db16aba/ddb0ba9ca change only plans that failed before #614 (ddb0ba9ca: "every plan made before #614 stays exactly as
+it was"). A live A B A of the route preview (`n1216b/planab/`) could not show it: CH was warm with `[0,30)` in the
+0.3.348 arm (both chose CH) and absent in the head's (here `[0,21)` → AU `[21,64)`) — the swarm moved between arms.
+**Two defects**: (a) PRICING — a chain whose head must first read 30 layers on a processor at a rate it advertised beat
+every chain starting on this node's card; find which chains were priced and at what (the search's per-chain prices are
+not logged at `info`; a unit test with these seven candidates from the DIAG lines answers it), and whether an
+advertised load rate a peer never met is held to what it delivered (`model_load_ms_per_gib` is the peer's word).
+(b) RETRY — `remote_generate.rs` ~1189: a delegate that went SILENT (`PeerUnresponsive`, first token) is not a decline
+to lead, so the same plan is driven from here with the same peer as segment 0 and its deadline paid twice —
+`arch-errors.md`: a `PeerUnresponsive` producer bars the silent peer before the retry; here the retry is not a re-plan
+at all. Either re-plan without it, or (#610 (3)) let a head that is really loading say so (`PromptProgress` from the
+worker's load) and wait on that, never a second blind budget.
+Prior art: Petals' `sequence_manager` bans a server that times out for a while and re-plans around it; vLLM's router
+and SGLang's load balancer take a worker out of rotation on a health-check timeout rather than resending to it.
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
