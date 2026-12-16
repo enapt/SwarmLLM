@@ -818,10 +818,16 @@ pub(crate) fn report_allocations_asked_again() {
     static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (asked, granted) = candle_core::cuda_backend::allocations_asked_again();
     if asked > TOLD.swap(asked, Ordering::Relaxed) {
+        // A second refusal of a forward's buffer is then asked of the
+        // long-lived pool's idle space (vendored `borrow_idle_long_lived`).
+        let (borrowed, borrowed_granted) =
+            candle_core::cuda_backend::allocations_borrowed_from_idle();
         tracing::info!(
             asked_again = asked,
             granted,
             still_refused = asked - granted,
+            borrowed,
+            borrowed_granted,
             "The graphics card refused memory; its pool gave back what it held idle and asked again"
         );
     }
@@ -841,6 +847,11 @@ pub(crate) struct Refusals {
     /// how many of those the second ask was granted.
     pub(crate) asked_again: u64,
     pub(crate) granted: u64,
+    /// Forward buffers refused again then asked of the long-lived pool's
+    /// idle space (vendored `CudaDevice::borrow_idle_long_lived`), and how
+    /// many of those it granted.
+    pub(crate) borrowed: u64,
+    pub(crate) borrowed_granted: u64,
     /// Products whose llama.cpp MMQ buffers found no room, which went to the
     /// older kernels — at 64 rows and more, a copy of the whole weight as
     /// f16 (vendored `quantized/cuda.rs`, `dequantize_matmul`).
@@ -853,11 +864,15 @@ pub(crate) fn refusals_so_far() -> Option<Refusals> {
     {
         let (last_bytes, for_good) = candle_core::cuda_backend::allocations_refused_for_good();
         let (asked_again, granted) = candle_core::cuda_backend::allocations_asked_again();
+        let (borrowed, borrowed_granted) =
+            candle_core::cuda_backend::allocations_borrowed_from_idle();
         Some(Refusals {
             last_bytes,
             for_good,
             asked_again,
             granted,
+            borrowed,
+            borrowed_granted,
             mmq_short_of_room: candle_core::quantized::cuda::mmq_mma_no_room() as u64,
         })
     }

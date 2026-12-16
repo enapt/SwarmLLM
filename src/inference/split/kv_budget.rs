@@ -816,6 +816,9 @@ pub(crate) fn what_the_card_held(
         driver_free: room.saturating_sub(idle),
         total,
         pool,
+        long_lived_idle: crate::inference::cuda_pool::pools(card)
+            .and_then(|p| p.cache)
+            .map(crate::inference::cuda_pool::PoolUsage::reusable),
         caches: held.allocated_in(super::kv_cache::KvHome::Card),
         saved_prompts: held.external_in(super::kv_cache::KvHome::Card),
         graphs_mb: crate::inference::cuda_graph::graph_memory_reserved_mb(card),
@@ -833,6 +836,10 @@ pub(crate) struct CardThen {
     pub(crate) total: u64,
     /// This worker's memory pool, `None` where it could not be read.
     pub(crate) pool: Option<crate::inference::cuda_pool::PoolUsage>,
+    /// Of the pool's idle bytes, those the long-lived buffers' pool keeps —
+    /// reachable by a forward only through the vendored allocator's borrow
+    /// (#367 (d), 2026-12-16); `None` where the card has no such pool.
+    pub(crate) long_lived_idle: Option<u64>,
     /// The live caches on the card (`KvOccupancy::allocated_in`).
     pub(crate) caches: u64,
     /// The saved prompts kept on the card (`KvOccupancy::external_in`).
@@ -862,9 +869,12 @@ pub(crate) fn card_when_it_ran_out(card: CardThen) -> String {
     let pool = card.pool.map_or_else(
         || "pool unread".to_string(),
         |p| {
+            let among = card.long_lived_idle.map_or_else(String::new, |b| {
+                format!(" ({} MB of it in the long-lived pool)", mb(b))
+            });
             format!(
                 "pool holding {} MB, {} MB of it in use (caches {} MB, saved prompts {} MB) and {} MB \
-                 kept to hand out again",
+                 kept to hand out again{among}",
                 mb(p.reserved),
                 mb(p.used),
                 mb(card.caches),
@@ -902,8 +912,9 @@ pub(crate) fn card_when_it_ran_out(card: CardThen) -> String {
             };
             format!(
                 "{last}; asked again after the pool gave back its idle memory: {}, granted: {}; \
-                 products MMQ found no room for: {}",
-                r.asked_again, r.granted, r.mmq_short_of_room
+                 then of the long-lived pool's idle space: {}, granted: {}; products MMQ found no \
+                 room for: {}",
+                r.asked_again, r.granted, r.borrowed, r.borrowed_granted, r.mmq_short_of_room
             )
         },
     );

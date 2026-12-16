@@ -1584,8 +1584,11 @@ mod card_when_it_ran_out_tests {
                 for_good: 2,
                 asked_again: 3,
                 granted: 1,
+                borrowed: 2,
+                borrowed_granted: 0,
                 mmq_short_of_room: 1,
             }),
+            long_lived_idle: Some(1_200 * mb),
         }
     }
 
@@ -1601,10 +1604,11 @@ mod card_when_it_ran_out_tests {
             card_when_it_ran_out(australia()),
             " [the card then: 69 MB free of 11902 MB; this worker's pool holding 11310 MB, \
              10000 MB of it in use (caches 0 MB, saved prompts 180 MB) and 1310 MB kept to hand out \
-             again; its graphs 0 MB; outside them 523 MB (the driver's context, loaded kernels, \
-             other programs); the last request turned down for good in this worker's life 356.5 MB \
-             (2 so); asked again after the pool gave back its idle memory: 3, granted: 1; products \
-             MMQ found no room for: 1]"
+             again (1200 MB of it in the long-lived pool); its graphs 0 MB; outside them 523 MB \
+             (the driver's context, loaded kernels, other programs); the last request turned down \
+             for good in this worker's life 356.5 MB (2 so); asked again after the pool gave back \
+             its idle memory: 3, granted: 1; then of the long-lived pool's idle space: 2, granted: \
+             0; products MMQ found no room for: 1]"
         );
         let unread = card_when_it_ran_out(CardThen::default());
         assert!(unread.contains("what it turned down unread"), "{unread}");
@@ -1668,8 +1672,11 @@ mod card_when_it_ran_out_tests {
                 for_good: 99_999_999,
                 asked_again: 99_999_999,
                 granted: 99_999_999,
+                borrowed: 99_999_999,
+                borrowed_granted: 99_999_999,
                 mmq_short_of_room: 99_999_999,
             }),
+            long_lived_idle: Some(196_606 * mb),
         };
         // The field's wrapping (12-09, Australia), with the longest step name
         // a worker's forward error starts with.

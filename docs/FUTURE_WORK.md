@@ -5144,6 +5144,23 @@ conversation with 69 MB free and 1,310 MB in the pool (above). Not the field's 2
 Its worker did not stay put early: gone after turn 1's reply, back for turn 2 with 32 card layers, 28 at turn 3, 40
 from turn 4 (37 before turn 1) — whether stopped there or died is invisible from here, hence #551.
 
+**Field read 2026-12-16 and a fourth step (on main, not in a release yet).** Australia on v0.3.347, the 27B's
+`[21,64)` loaded fresh four times in 20 min (#574's rig): each worker died at its FIRST prompt pass with `47 MB free of
+11902; pool holding 11200, 9382 in use (caches 0, saved prompts 0), 1817 kept; … asked again 11, granted 0` — no
+cache, no save, 1.8 GB the process held idle, and eleven ask-agains granted nothing. A trim gives back only whole
+chunks; the idle 1.8 GB sat as pieces inside the weights' pool, which a forward's buffer never asks. Fix:
+`CudaDevice::ask_again_after_a_refusal` asks the long-lived pool for a forward's buffer the forward pool refused
+twice (`borrow_idle_long_lived`, A/B `SWARMLLM_CUDA_BORROW_IDLE=0`), and the clause counts those borrows and names the
+long-lived pool's share of the kept memory. Prior art: glibc's `arena_get_retry`. Evidence:
+`docs/invariants/memory.md` § "A forward's buffer refused twice borrows the long-lived pool's idle space". **Left**:
+WHY a fresh load leaves 1.8 GB idle on that card. Measured here 12-16 (`~/swarmllm-gate/n1216/strand/loadab.sh`, the
+live node, one binary, a fresh load per arm, `card memory the load freed` = reserved_after − in_use): the 27B's `[0,21)` +
+`[63,64)` with the output head, 5,283 MB in use — **317 MB stuck with the join (five loads), 29 with
+`SWARMLLM_MERGE_PROJECTIONS=0`**; `[0,21)` alone (4,202 MB in use, two arms) 22 MB joined or not. So the load-time join
+strands the memory where the range carries the output head too: each joined weight is a NEW allocation and its parts
+are freed as holes among weights a trim cannot give back. Next: vLLM's shape — allocate the joined weight first and
+write each part into its slice (`MergedColumnParallelLinear`'s weight loader), so no part is ever its own allocation.
+
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
 

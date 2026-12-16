@@ -26,6 +26,7 @@ pub use device::{
 };
 // SwarmLLM patch (#367 (d)): refused allocations asked again after a trim.
 pub use device::allocations_asked_again;
+pub use device::allocations_borrowed_from_idle;
 // SwarmLLM patch (#434): the last allocation the card refused for good, and how many.
 pub use device::allocations_refused_for_good;
 pub use error::{CudaError, WrapErr};

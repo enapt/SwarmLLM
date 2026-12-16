@@ -212,6 +212,39 @@ pub fn allocations_asked_again() -> (u64, u64) {
     (refused + granted, granted)
 }
 
+/// SwarmLLM patch (#367 (d), 2026-12-16): forward buffers the card refused
+/// after the ask again, asked of the long-lived pool's idle space —
+/// `[refused there, granted]` ([`CudaDevice::borrow_idle_long_lived`]).
+static BORROWED: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// SwarmLLM patch (#367 (d)): `SWARMLLM_CUDA_BORROW_IDLE=0` leaves a forward
+/// buffer the second ask refused refused, as before — the A/B of
+/// [`CudaDevice::borrow_idle_long_lived`].
+fn borrows_idle_long_lived() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_CUDA_BORROW_IDLE").as_deref() != Ok("0"))
+}
+
+/// SwarmLLM patch: `SWARMLLM_FAULT_CARD_OOM_AGAIN=1` — an ask
+/// `SWARMLLM_FAULT_CARD_OOM` refused is refused again after the pool gives
+/// back its idle memory, as the field's were; a test switch, never set by a
+/// running node.
+fn refuses_a_fault_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FAULT_CARD_OOM_AGAIN").as_deref() == Ok("1"))
+}
+
+/// SwarmLLM patch: how many forward buffers this process asked of the
+/// long-lived pool's idle space after the card refused them twice, and how
+/// many it granted.
+pub fn allocations_borrowed_from_idle() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let refused = BORROWED[0].load(Relaxed);
+    let granted = BORROWED[1].load(Relaxed);
+    (refused + granted, granted)
+}
+
 /// SwarmLLM patch (FUTURE_WORK #434): the allocations of the device's own
 /// buffers the card refused for good — `[the last one's bytes, how many]` —
 /// after the pool gave back its idle memory and the second ask was refused
@@ -449,9 +482,11 @@ impl CudaDevice {
         if let Some(slice) = self.alloc_long_lived::<T>(len)? {
             return Ok(slice);
         }
-        self.ask_again_after_a_refusal(len * std::mem::size_of::<T>(), || unsafe {
-            self.stream.alloc::<T>(len)
-        })
+        self.ask_again_after_a_refusal(
+            len * std::mem::size_of::<T>(),
+            || unsafe { self.stream.alloc::<T>(len) },
+            || self.borrow_idle_long_lived::<T>(len),
+        )
         .w()
     }
 
@@ -555,18 +590,23 @@ impl CudaDevice {
         // A refusal is asked again after both pools give back what they hold
         // idle, as the device's own buffers are ([`Self::ask_again_after_a_refusal`]).
         let ptr = self
-            .ask_again_after_a_refusal(bytes, || {
-                // SAFETY: a live pool of this device's context, bound above;
-                // the buffer is handed to a `CudaSlice` that frees it on the
-                // same stream.
-                unsafe {
-                    cudarc::driver::result::mem_pool::alloc_async(
-                        pool,
-                        bytes,
-                        self.stream.cu_stream(),
-                    )
-                }
-            })
+            .ask_again_after_a_refusal(
+                bytes,
+                || {
+                    // SAFETY: a live pool of this device's context, bound above;
+                    // the buffer is handed to a `CudaSlice` that frees it on the
+                    // same stream.
+                    unsafe {
+                        cudarc::driver::result::mem_pool::alloc_async(
+                            pool,
+                            bytes,
+                            self.stream.cu_stream(),
+                        )
+                    }
+                },
+                // Already the pool a borrow would take from.
+                || None,
+            )
             .w()?;
         Ok(Some(self.stream.upgrade_device_ptr::<T>(ptr, len)))
     }
@@ -580,10 +620,64 @@ impl CudaDevice {
             self.stream.memset_zeros(&mut slice).w()?;
             return Ok(slice);
         }
-        self.ask_again_after_a_refusal(len * std::mem::size_of::<T>(), || {
-            self.stream.alloc_zeros::<T>(len)
-        })
+        self.ask_again_after_a_refusal(
+            len * std::mem::size_of::<T>(),
+            || self.stream.alloc_zeros::<T>(len),
+            || {
+                self.borrow_idle_long_lived::<T>(len).map(|got| {
+                    got.and_then(|mut slice| {
+                        self.stream.memset_zeros(&mut slice)?;
+                        Ok(slice)
+                    })
+                })
+            },
+        )
         .w()
+    }
+
+    /// SwarmLLM patch (#367 (d), 2026-12-16): a FORWARD's buffer the card
+    /// refused even after both pools gave back their idle memory, taken from
+    /// the idle space the long-lived pool keeps among its live buffers — the
+    /// last rung of [`Self::ask_again_after_a_refusal`]. That space is the
+    /// gaps a load leaves among the weights: blocks beside live buffers no
+    /// trim can hand back, and no forward could reach, for a forward
+    /// allocates from the other pool. On a native RTX 3060 serving a 27B's
+    /// layers 21-64 a 1.3 MB prompt-pass buffer was refused for good with
+    /// 47 MB free on the card and 1,817 MB idle in its pools (2026-12-16), and
+    /// the worker ended. A buffer taken here frees back into the pool it came
+    /// from (`cuMemFreeAsync` returns memory to its own pool), so it strands
+    /// nothing in the forwards' pool. `None` where there is nothing to ask:
+    /// inside the long-lived scope (the pool already asked), no second pool, a
+    /// capture under way, or switched off (`SWARMLLM_CUDA_BORROW_IDLE=0`).
+    /// Prior art: glibc's `malloc` retries what one arena cannot give in
+    /// another (`arena_get_retry`).
+    fn borrow_idle_long_lived<T: cudarc::driver::DeviceRepr>(
+        &self,
+        len: usize,
+    ) -> Option<std::result::Result<cudarc::driver::CudaSlice<T>, cudarc::driver::DriverError>>
+    {
+        if len == 0 || !borrows_idle_long_lived() || crate::long_lived::in_long_lived_scope() {
+            return None;
+        }
+        let pool = self.long_lived_pool()?;
+        if !matches!(
+            self.stream.capture_status(),
+            Ok(cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        ) {
+            return None;
+        }
+        let bytes = len.checked_mul(std::mem::size_of::<T>())?;
+        if let Err(e) = self.context.bind_to_thread() {
+            return Some(Err(e));
+        }
+        // SAFETY: a live pool of this device's context, bound above; the
+        // buffer is handed to a `CudaSlice` that frees it on the same stream.
+        let got = unsafe {
+            cudarc::driver::result::mem_pool::alloc_async(pool, bytes, self.stream.cu_stream())
+        };
+        BORROWED[usize::from(got.is_ok())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: `ptr` holds `bytes` = `len` elements of `T`, just allocated.
+        Some(got.map(|ptr| unsafe { self.stream.upgrade_device_ptr::<T>(ptr, len) }))
     }
 
     /// SwarmLLM patch (FUTURE_WORK #367 (d)): an allocation the driver refuses
@@ -611,13 +705,18 @@ impl CudaDevice {
     /// sets no other), and the long-lived buffers' pool where the device has
     /// one (#367 (d)): the driver finds memory for either pool only in what
     /// both give back. A/B `SWARMLLM_CUDA_ASK_AGAIN=0`: a refusal stands.
+    /// Refused again, a forward's buffer is asked of the long-lived pool's
+    /// idle space (`borrow`, [`Self::borrow_idle_long_lived`]) before it is
+    /// counted refused for good.
     fn ask_again_after_a_refusal<R>(
         &self,
         bytes: usize,
         mut ask: impl FnMut() -> std::result::Result<R, cudarc::driver::DriverError>,
+        borrow: impl FnOnce() -> Option<std::result::Result<R, cudarc::driver::DriverError>>,
     ) -> std::result::Result<R, cudarc::driver::DriverError> {
         use cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY;
-        let first = if self.refused_for_a_fault(bytes) {
+        let faulted = self.refused_for_a_fault(bytes);
+        let first = if faulted {
             Err(cudarc::driver::DriverError(CUDA_ERROR_OUT_OF_MEMORY))
         } else {
             ask()
@@ -628,11 +727,27 @@ impl CudaDevice {
                     && asks_again_after_a_refusal()
                     && self.give_back_idle_memory() =>
             {
-                let again = ask();
+                // `SWARMLLM_FAULT_CARD_OOM_AGAIN=1`: a faulted ask is refused
+                // again too, so the borrow below runs where the driver never
+                // refuses.
+                let again = if faulted && refuses_a_fault_again() {
+                    Err(cudarc::driver::DriverError(CUDA_ERROR_OUT_OF_MEMORY))
+                } else {
+                    ask()
+                };
                 ASKED_AGAIN[usize::from(again.is_ok())]
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 again
             }
+            other => other,
+        };
+        // Refused twice: a forward's buffer is asked of the idle space the
+        // long-lived pool keeps ([`Self::borrow_idle_long_lived`]).
+        let out = match out {
+            Err(e) if e.0 == CUDA_ERROR_OUT_OF_MEMORY => match borrow() {
+                Some(Ok(got)) => Ok(got),
+                _ => Err(e),
+            },
             other => other,
         };
         if matches!(&out, Err(e) if e.0 == CUDA_ERROR_OUT_OF_MEMORY) {
@@ -678,6 +793,10 @@ impl CudaDevice {
     /// `SWARMLLM_FAULT_CARD_OOM=<n>`: whether this first ask of `bytes` is
     /// refused as the driver would — every n-th outside a capture of at least
     /// `SWARMLLM_FAULT_CARD_OOM_MIN_BYTES` (0 if unset); never when unset.
+    /// With `SWARMLLM_FAULT_CARD_OOM_AGAIN=1` (the borrow's switch) only a
+    /// forward's ask is refused, never one inside the long-lived scope: a
+    /// load's weights refused end the load on the processor before any
+    /// forward runs (2026-12-16, the first rig of the borrow).
     fn refused_for_a_fault(&self, bytes: usize) -> bool {
         use std::sync::atomic::{AtomicU64, Ordering};
         static EVERY: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
@@ -691,6 +810,7 @@ impl CudaDevice {
         });
         every > 0
             && bytes >= min_bytes
+            && !(refuses_a_fault_again() && crate::long_lived::in_long_lived_scope())
             && matches!(
                 self.stream.capture_status(),
                 Ok(cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)

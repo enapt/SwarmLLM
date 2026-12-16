@@ -5499,6 +5499,52 @@ shape taken here. The lasting fix is llama.cpp's: buffers that grow without movi
 #367 (d) § Next).
 
 
+### A forward's buffer refused twice borrows the long-lived pool's idle space (2026-12-16, FUTURE_WORK #367 (d))
+
+**Why.** The second pool (above) put a forward's scratch and the model's weights in two pools, and
+a trim gives back only WHOLE free chunks. Where the weights' pool holds free pieces inside chunks
+that also hold weights, those pieces stay that pool's, and a forward's buffer, which asks only the
+forward pool, never reaches them. The field read of 2026-12-16 (Australia, RTX 3060 12 GB, the 27B's
+`[21,64)` loaded fresh, four times in 20 min): `47 MB free of 11902; pool holding 11200, 9382 in use
+(caches 0, saved prompts 0), 1817 kept; … asked again 11, granted 0` — the ask-again (above) trimmed
+both pools and asked the forward pool again eleven times, and 1.8 GB the process held idle stayed out
+of reach; the worker ended fatal at its first prompt pass each time — at `Device transfer failed`
+(`executor.rs`, copying the prompt's token ids to the card: a few KB) — and the request re-planned
+through processors at a fifth of the speed. That load is the shape measured on this node the same
+day: a range carrying the output head, its projections joined after the build, strands what the
+parts held (317 MB stuck with the join, 29 without, FUTURE_WORK #367 (d)).
+
+**What it does.** `CudaDevice::ask_again_after_a_refusal` takes a third step: a forward's buffer the
+forward pool refused twice is asked of the long-lived pool (`borrow_idle_long_lived`), never inside a
+long-lived scope (that is the second pool's own ask), never while the stream captures (a capture
+must not reach a pool it did not start in), and only where a second pool exists. A borrowed buffer
+frees back to the long-lived pool when it drops, as any allocation does to its own pool. The card
+clause counts the borrows (`…then of the long-lived pool's idle space: N, granted: M`) and names
+how much of the kept memory sat in the long-lived pool, so a field read says whether the step ran
+and whether the idle space was there. A/B `SWARMLLM_CUDA_BORROW_IDLE=0`; `SWARMLLM_FAULT_CARD_OOM_AGAIN=1`
+makes a faulted ask refuse its second ask too, so the borrow can be driven on a card that has room.
+
+**Measured** (2026-12-16, `~/swarmllm-gate/n1216/borrow/borrow.sh`, the live node, one CUDA build, Llama 3.1 8B
+whole on this card; under WSL2 the driver never refuses, so `SWARMLLM_FAULT_CARD_OOM=40` with `…_MIN_BYTES=1048576`
+and `…_AGAIN=1` refuses every 40th forward ask of ≥ 1 MB twice): borrow on, **29 buffers refused twice, 29 borrowed,
+29 granted**, both replies finished on the card (160 tokens at 53.5 tok/s); borrow off
+(`SWARMLLM_CUDA_BORROW_IDLE=0`), the FIRST such refusal ended the worker (`attn_norm: CUDA_ERROR_OUT_OF_MEMORY`,
+`fatal device error`). The first sitting faulted the LOAD's weights too and the model fell back to the processor:
+the fault switch with `…_AGAIN=1` now faults only asks outside the long-lived scope.
+
+**What a change must keep.** The borrow is the LAST ask before an out-of-memory is final:
+`REFUSED_FOR_GOOD` counts only after it fails. The long-lived pool's own allocations never borrow
+(no step back into the pool that refused). A borrowed buffer inside the weights' pool makes that
+chunk harder to give back at idle; the idle packing (above) moves only caches and saves, so a
+borrow that lives as long as a forward is what keeps this cheap — never borrow for a buffer that
+outlives its forward.
+
+Prior art: glibc's `malloc` answers an arena's refusal by retrying in another arena
+(`arena_get_retry`) before failing; PyTorch's `mallocAsync` trims and asks once more in the SAME
+pool (the ask-again above), and its native caching allocator frees cached blocks of every stream
+(`release_cached_blocks`) before an out-of-memory. Neither pools by lifetime, so neither needs the
+cross-pool step; ours does because the lifetimes were split on purpose.
+
 ## The daemon holds no CUDA context (2026-10-05)
 
 **What it cost.** The daemon never runs a model — its workers do — yet `nvidia-smi` listed it as a

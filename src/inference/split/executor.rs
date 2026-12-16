@@ -4829,8 +4829,11 @@ mod forward_rerun_tests {
                     for_good: 1,
                     asked_again: 1,
                     granted: 0,
+                    borrowed: 1,
+                    borrowed_granted: 0,
                     mmq_short_of_room: 1,
                 }),
+                long_lived_idle: Some(300 << 20),
             },
         );
         for clause in ["", card.as_str()] {

@@ -32,13 +32,13 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## A budget is charged by whatever owns the resource
 
-**`SharedState::committed_memory_mb`** answers "how much memory is committed" (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`); a whole placement too (`SWARMLLM_WHOLE_READS_CARD=0`).
+**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`); a whole placement too (`SWARMLLM_WHOLE_READS_CARD=0`).
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 
 ## The contribution level caps the SWARM's work, not the owner's prompt or memory (2026-09-26, #266)
 
-**`process_pool::Requester`** (`Owner`/`Swarm(Option<Asker>)`) is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)` (a card reclaim). An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a model's sole recent user (`used_lately_only_by`, #553). The owner's model budget is `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
+**`process_pool::Requester`** (`Owner`/`Swarm(Option<Asker>)`) is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)` (a card reclaim). An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a sole recent user (`used_lately_only_by`, #553). The owner's model budget: `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
 
 → `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)"
 
@@ -62,7 +62,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 ## A worker that cannot grow gets the spawn's ladder, not a refusal
 
-**`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' card memory, then the range on card and processor, then — never while `WorkerHandle::in_use` (#93) — retire it for `get_or_spawn` to place afresh. `WorkerHandle::step_aside_for` is the ONE answer to skipping the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
+**`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' card memory, then the range on card and processor, then (never while `WorkerHandle::in_use`, #93) retire it for `get_or_spawn`. `WorkerHandle::step_aside_for` alone skips the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
 
 → `docs/invariants/memory.md` § "A worker that cannot grow gets the spawn's ladder (2026-09-27)"
 
@@ -210,11 +210,11 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 → `docs/invariants/memory.md` § "Machine memory is read in one place, and a container's limit counts"
 
-## A card's memory pool keeps what the worker frees, until the worker is idle
+## A card's pool keeps what the worker frees until it is idle
 
-**`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" reading adds `cuda_pool::reusable_bytes`. Allocate the device's own buffers through vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's allocating calls. A refused step is put back by `executor::put_back_where_the_step_began` and reruns once (A/B `SWARMLLM_FORWARD_RERUN=0`).
+**`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" reading adds `cuda_pool::reusable_bytes`. Allocate via vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's; refused twice, a forward's buffer borrows the long-lived pool's idle space (`borrow_idle_long_lived`; A/B `SWARMLLM_CUDA_BORROW_IDLE=0`). A refused step is put back (`executor::put_back_where_the_step_began`), rerun once (A/B `SWARMLLM_FORWARD_RERUN=0`).
 
-A buffer outliving its forward (weights, caches, saves) is made inside vendored `long_lived::allocating_long_lived` (a second pool). Packing — at idle, and between turns where saves stay on the card (`model_worker::pack_between_turns`) — runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `…_COMPACT=0|always`, `…_PACK_GAP=0`).
+A buffer outliving its forward (weights, caches, saves) comes from vendored `long_lived::allocating_long_lived` (a second pool). Packing (at idle; between turns where saves stay on the card, `model_worker::pack_between_turns`) runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `…_COMPACT=0|always`, `…_PACK_GAP=0`).
 
 → `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees (2026-09-28)", § "A buffer that outlives its forward has a pool of its own"
 
