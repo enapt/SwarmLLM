@@ -5527,9 +5527,9 @@ mod read_as_one_tests {
     #[cfg(feature = "candle-cuda")]
     #[test]
     fn on_a_card_the_pair_is_read_as_the_one_weight_the_join_made() {
-        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
         // The card as a worker opens it (`load_device`, the one place: its pool
-        // keeps what it frees, #146).
+        // keeps what it frees, #146), right after taking it to itself.
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
         let dev = super::load_device(false);
         if !dev.is_cuda() {
             eprintln!("SKIPPED gate|up read as one: no CUDA device");
