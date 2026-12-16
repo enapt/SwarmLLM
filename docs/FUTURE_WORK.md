@@ -1439,6 +1439,19 @@ recurrent model's tree on a card" (the plan left the 2B drafter room for 10 card
 prompt pass after each fresh load, four times (#367 (d)'s card shape, below there), so arms re-planned through the
 processor peers: 1.2-3.7 tok/s, no comparison. Before (3) can mean anything: the drafter's card room here, and
 AU's part all on its card.
+**Step 1 is not a pricing change alone (code map 2026-12-17).** A candidate carries ONE price today: a slice its copy
+covers gets the copy's placement and no load (`NodeCandidate::layers_by_device` returns at the covering copy;
+`layers_added_by` → `cold_load_ms` 0), an uncovered one the fresh fill plus the load. And the peer decides view-or-fresh
+on its own: `WorkerHandle::serving_range` / `served_from_for` (daemon) and `serve_from_a_loaded_copy` in
+`ensure_model_loaded` (worker) serve any run inside a copy as a view; the only off switch is node-wide
+(`SWARMLLM_ELASTIC_SPANS=0`). `LayerForward` has no field asking for a fresh load and no feature bit names one, so a
+plan priced "fresh" would get the view. Step 1 therefore needs, in order: the min of both prices in
+`layers_by_device` / `cold_load_ms` (with hysteresis, the debate's thrash risk); the peer's fresh-load room in
+`held_ranges` (`fresh_load_room`'s published figures); a fresh-load flag on `LayerForward` behind a new feature bit,
+gated at the sender; `serving_range` and `ensure_model_loaded` honouring it; and an idle copy's eviction before the
+load, which does not exist per copy today (`evict_worker_where` evicts a worker). Tests pinning today's view:
+`a_run_inside_a_loaded_range_is_served_from_it_and_goes_with_it`, the #449 test in `process_pool.rs`, and the scheduler
+tests pinning `cold_load_ms == 0` for a SERVES_SLICES peer.
 
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
