@@ -461,6 +461,22 @@ fn advertised_features(shared: &SharedState) -> u64 {
     bits
 }
 
+/// The room this node has had lately, as this node itself counts it: the figure
+/// it last `published` while `now` is within the memory deadband of it, `now`
+/// otherwise. A carrier is elected by every computer from the same counts
+/// (`AutoShardManager::carry_layers`), and a move under the deadband is not
+/// news, so peers keep the published figure for up to the quiet repeat's 40
+/// minutes; this node reading the fresher one counted itself a layer apart
+/// from them (a 27B's layer is ~250 MB) and could elect another carrier, or
+/// none (pre-release review, 2026-12-16). Cassandra's gossiper holds a node's
+/// own state in the same map its peers read, for the same reason.
+fn room_stood_as_published(now: Option<u64>, published: Option<u64>) -> Option<u64> {
+    match (now, published) {
+        (Some(n), Some(p)) if n.abs_diff(p) < CAPABILITY_MEMORY_DEADBAND_MB => Some(p),
+        _ => now,
+    }
+}
+
 /// Does `now` tell the swarm anything `sent` — the capability as last
 /// PUBLISHED — did not?
 ///
@@ -1830,12 +1846,18 @@ impl HealthMonitor {
         // directly (`identify.rs`), so it must be today's figures.
         self.shared_state.note_stated_room(&cap.node_id, &cap);
         // What this node has had lately, by its own record of every round —
-        // published so every computer counts it by the same figure (#550).
-        cap.ram_room_stood_mb = self
-            .shared_state
-            .models
-            .stated_room
-            .room_stood_mb(&cap.node_id, std::time::Instant::now());
+        // published so every computer counts it by the same figure (#550),
+        // this node included: within the deadband it reads the figure it last
+        // published, never a fresher one its peers were not sent.
+        cap.ram_room_stood_mb = room_stood_as_published(
+            self.shared_state
+                .models
+                .stated_room
+                .room_stood_mb(&cap.node_id, std::time::Instant::now()),
+            self.last_published_capability
+                .as_ref()
+                .and_then(|(_, sent, _)| sent.ram_room_stood_mb),
+        );
         self.shared_state
             .local_capability
             .store(Some(std::sync::Arc::new(cap.clone())));
@@ -3671,6 +3693,32 @@ pub(crate) mod tests {
             card_budget_mb: None,
             processor_tokens_per_sec_7b: None,
         }
+    }
+
+    /// A node counts itself toward carrying a model by the room figure its
+    /// peers hold for it (#550): a move under the deadband is not news, so it
+    /// is never sent, and this node keeps reading the figure it published. A
+    /// move past the deadband is news, sent, and read here at once.
+    #[test]
+    fn a_node_counts_its_own_room_by_the_figure_its_peers_were_sent() {
+        let sent = capability_for_test();
+        let published = sent.ram_room_stood_mb;
+        assert_eq!(published, Some(6_000));
+        let mut now = capability_for_test();
+        // 150 MB less room, under the 256 MB deadband: peers keep 6,000.
+        now.ram_room_stood_mb = room_stood_as_published(Some(6_000 - 150), published);
+        assert!(capability_news(&sent, &now).is_empty(), "not sent");
+        assert_eq!(
+            now.ram_room_stood_mb, published,
+            "this node reads what its peers hold, not a fresher figure"
+        );
+        // 400 MB less, past the deadband: news, so peers are sent it.
+        now.ram_room_stood_mb = room_stood_as_published(Some(6_000 - 400), published);
+        assert_eq!(now.ram_room_stood_mb, Some(5_600));
+        assert_eq!(capability_news(&sent, &now), ["ram_room_stood_mb"]);
+        // Nothing published yet, or nothing to state: the figure as it is.
+        assert_eq!(room_stood_as_published(Some(5_900), None), Some(5_900));
+        assert_eq!(room_stood_as_published(None, published), None);
     }
 
     /// The same capability a few rounds later, on a node where nothing

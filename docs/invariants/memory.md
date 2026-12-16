@@ -5564,7 +5564,10 @@ only when the connected swarm's ceilings could carry it at all:
   never their sum: the room counts every idle worker, the model's own among them, so adding the
   loaded layers counted an idle worker twice (test `a_holders_own_idle_worker_is_counted_once`).
   **The room it has had is the holder's own figure, published** (`NodeCapability::ram_room_stood_mb`,
-  set each health round from its own `StatedRoom` record): through each 30-min run the LEAST it
+  set each health round from its own `StatedRoom` record, and read by the holder itself as it was last
+  PUBLISHED while within the 256 MB deadband — `monitor::room_stood_as_published`: peers keep the sent
+  figure up to the quiet repeat's 40 min, and a fresher private one counted the holder a 27B layer apart
+  from them, test `a_node_counts_its_own_room_by_the_figure_its_peers_were_sent`, review 2026-12-16): through each 30-min run the LEAST it
   stated; the most of those over 6 h; with no finished run yet, the least of the run under way.
   One free minute in a busy day does not re-count it, a live budget moving by a few MB a round
   still stands, and a figure swinging within each half hour counts at its low (test

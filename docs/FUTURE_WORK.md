@@ -2200,6 +2200,10 @@ before release. The outcome did not discriminate: there part 1 came at score 30 
 for), served alike. **With the field shape** (`S2=1`: part 1's two holders both roomless, 00:43-01:10Z, main
 `43a060c01`): by room, carrying named 18, part 1 fetched in 252 s, the second request 200; by ceiling, carrying named
 0, "replica target met holders=2 target=2" for 1210 s, the second request 503 — the 27B/35B's failure, and its fix.
+**Pre-release review 2026-12-16**: a holder read its OWN room fresh while its peers kept the figure last published
+(a move under the 256 MB deadband is not sent, for up to the quiet repeat's 40 min) — a 27B layer apart, so two
+computers could elect different carriers. It now reads itself as published within the deadband
+(`monitor::room_stood_as_published`, test `a_node_counts_its_own_room_by_the_figure_its_peers_were_sent`).
 
 **Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
 peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING
