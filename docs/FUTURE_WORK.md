@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #616**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #617**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1453,6 +1453,28 @@ load, which does not exist per copy today (`evict_worker_where` evicts a worker)
 `a_run_inside_a_loaded_range_is_served_from_it_and_goes_with_it`, the #449 test in `process_pool.rs`, and the scheduler
 tests pinning `cold_load_ms == 0` for a SERVES_SLICES peer.
 
+
+#### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
+`P2` · routing, first hour · **OPEN** — 2026-12-17 · related: #3, #574
+
+**Seen 2026-12-16 13:20Z** (field read, this node 6 min after a restart, `~/swarmllm-gate/n1216b/field/ask27_1`): the
+27B's first plan priced AU (`aa3d1e66`) at `latency_ms=956` and went IT `[0,15)` on its processor → TH → AU, 160 tokens
+in 160 s; 3 min later AU read 128 (the smoothed ACK of that ask's forwards) and the plan was this card's `[0,21)` → TH →
+AU, 5.05 tok/s. **Not yet shown to be the cause**: between the two asks AU and IT had also loaded the model
+(`names_this_model_loaded` false → true), which changes their load price (diagnosis rule 6).
+**What the figure is** (code read 12-17): `get_peer_metrics` prices a peer by `PeerInfo::round_trip_ms()` — the forward
+ACKs' smoothed figure, else `latency_ms`, the LAST raw sample of either the PEX exchange (direct request-response, every
+120 s) or the health pong (a ping flood-published over gossip, answered direct, every 30 s). Before any forward to a
+peer — every peer, after a restart — a plan rests on one sample.
+**Measured 12-17 20:10-20:15Z** (`n1216b/pingsrc/s1.txt`: the live node 4-8 min after a restart, `/api/admin/peers`
+every 2 s): the pong is NOT systematically high — AU 129-160 against a direct-exchange minimum of 137, some peers'
+pongs below their PEX minimum — but single samples spike: IT 1,188 four minutes in, then 301-360 against 339, and 588
+later; CH 363 against 237.
+**Next**: replay ask 1's planner inputs (its DIAG candidate lines, node.log 13:20:37Z) with AU at 128. If the plan flips
+to this card's head, price the fallback by the least recent idle exchange — the `LatencyFilter` window, converted back
+through `network::manager::physical_rtt_ms`'s inverse — never by the last sample. If it does not flip, the load price is
+the contributor to chase. Prior art: Karn's rule (RFC 6298 § 3) drops a sample that times more than the path; BBR
+prices a path by its windowed minimum round trip, as `LatencyFilter` already does for distance.
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
@@ -4041,6 +4063,16 @@ stopped, `n1216/pv_keys`, min per arm): 512 rows at 8,192 keys, eight threads, h
 already sit in L1 beside a tile's scores; the switch was taken out. **Left**: the score tile's reduction
 (`lane_trees`' `hadd`s) behind its own switch; past it the kernel's form (a dot per score against llama.cpp's
 outer-product GEMM tile) is #179's arithmetic and stays.
+**Measured end to end 2026-12-17** (`prefill_bench`, Llama-3.2-3B, the default 8-bit cache, 8 threads, 512-row
+chunks, `SWARMLLM_PROFILE=1`, one run each, the live node stopped, `~/swarmllm-gate/n1216b/depth/`): an 8K prompt
+114 tok/s, attention **33.5%** of its passes (FFN gate+up 27.8%, down 16.5%, Q/K/V 9.3%); 20K 73 tok/s (274 s),
+attention **56.3%** — the estimates above held. The 20K prompt's attention is ~3.4e13 multiply-adds in 154 s,
+~223 GMAC/s: the `attn_bench` chunk's rate (~220), so that microbenchmark is a faithful proxy, and a prompt lever
+must raise the kernel's own rate. Decode after the prompt: 64.6 ms at 8K (attention 25%), 90.6 ms at 20K (53%) —
+~2.4 and ~3.1 GB read a token (weights + 60.9 KB of 8-bit cache a position), ~34-37 GB/s, this machine's
+memory-bandwidth floor: decode has no lever left but reading less (#606). 40K was stopped by the safety kit's heat
+line (Windows' zone at 93 C or more for 310 s, ~19.5K positions in): this laptop cannot hold 8 threads that long,
+so ~70% at 40K stays an estimate.
 
 #### #606 — A processor's decode at an agent's depth reads the f16 cache, not the weights: an 8-bit cache halves it
 `P2` · perf-local · **OPEN (steps 1-3 and 1b done: on by default in x86 AVX2 builds and on 64-bit ARM since
