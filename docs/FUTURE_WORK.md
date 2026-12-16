@@ -1470,11 +1470,28 @@ peer — every peer, after a restart — a plan rests on one sample.
 every 2 s): the pong is NOT systematically high — AU 129-160 against a direct-exchange minimum of 137, some peers'
 pongs below their PEX minimum — but single samples spike: IT 1,188 four minutes in, then 301-360 against 339, and 588
 later; CH 363 against 237.
-**Next**: replay ask 1's planner inputs (its DIAG candidate lines, node.log 13:20:37Z) with AU at 128. If the plan flips
-to this card's head, price the fallback by the least recent idle exchange — the `LatencyFilter` window, converted back
-through `network::manager::physical_rtt_ms`'s inverse — never by the last sample. If it does not flip, the load price is
-the contributor to chase. Prior art: Karn's rule (RFC 6298 § 3) drops a sample that times more than the path; BBR
-prices a path by its windowed minimum round trip, as `LatencyFilter` already does for distance.
+**The price comparison it went through** (node.log, same evening): ask 1 took #463's plan leaving room for the drafter
+("Planned with room left beside this node's layers", a chain IT leads, predicted 91.5 s with three cold loads); ask 2
+priced that room plan at 38.8 s against the plain plan's 31.6 s (`plain_leaves_room=false`, so the plain plan is
+priced at a token a round) and ran the plain one. The plain plan is driven from here and pays our hop to AU each
+round: at 956 instead of 128 ms, ~0.83 s more on each of ~75 rounds, ~94 s, past the room plan's 91.5 — enough on its
+own to flip ask 1 (arithmetic, not a replay; the room plan's price fell between the asks too, as AU and IT loaded the
+model and a led chain's yield was recorded, `split_rounds::record_led`). An unmeasured led chain is charged a pass a
+token (`led_passes`), so no drafter yield was credited to it. The 18:14Z ROOM plan (CH leads, this node holds none)
+was also a first plan after a restart. **Logged since 2026-12-17**: the ROOM line carries `room_plan_ms`,
+`plain_plan_ms`, `plain_leaves_room` and `room_plan_runs_here`, as the PLAIN line carries its prices — the next field
+read sees both prices instead of inferring them.
+**Next — the design**: keep the figure robust where it is WRITTEN, not in one reader: it has three (`get_peer_metrics`,
+`remote_generate.rs`'s first-token wait, `prompt_admission.rs`). Both writers (PEX in `network/manager/requests.rs`,
+the pong in `daemon/dispatch/mod.rs`) record into a short per-peer window and set `latency_ms` to the least of its last
+four samples — a spike never stands alone, a sustained rise shows within ~2 min. The window lives in `state.metrics`
+beside `network_coord_samples` (`PeerInfo` has 65 struct-literal constructions and no `Default`); the PEX writer holds
+a `peer_registry` guard, so record outside it (gotcha #10). The LAN check keeps reading the raw PEX sample. Then a
+restart rig: the first 27B plan after five restarts, the DIAG candidate latencies against `measured_min_rtt_ms`.
+Prior art: Ledlie, Gardner, Seltzer, "Network Coordinates in the Wild" (NSDI 2007) — application-level round trips
+carry transient spikes, filtered by a low percentile of the last few samples; Karn's rule (RFC 6298 § 3) drops a sample
+that times more than the path; BBR prices a path by its windowed minimum round trip, as `LatencyFilter` already does
+for distance.
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents

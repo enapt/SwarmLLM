@@ -3422,9 +3422,18 @@ fn flow_balance_on() -> bool {
 /// What [`the_plan_beside_the_drafter`] chose, and the prices it chose by.
 #[derive(Debug)]
 enum BesideTheDrafter {
-    /// The plan leaving this node's drafter room: the cheaper, or there was
-    /// no plan without the cut to weigh it against.
-    Room(Vec<PipelineSegment>),
+    /// The plan leaving this node's drafter room: the cheaper — priced at
+    /// `room_ms` against the plain plan's `plain_ms` — or there was no plan
+    /// without the cut to weigh it against (every price `None`). Logged with
+    /// the choice, as the plain plan's are: without them a field read could
+    /// not tell why a first plan after a restart took the room (FUTURE_WORK
+    /// #616).
+    Room {
+        segments: Vec<PipelineSegment>,
+        room_ms: Option<f32>,
+        plain_ms: Option<f32>,
+        plain_leaves_room: Option<bool>,
+    },
     /// The plan without the cut, priced below the one leaving the room.
     Plain {
         segments: Vec<PipelineSegment>,
@@ -3472,7 +3481,12 @@ fn the_plan_beside_the_drafter(
     prompt_tokens: Option<u32>,
 ) -> BesideTheDrafter {
     let Some(plain) = plain_plan.filter(|_| drafter_room_priced()) else {
-        return BesideTheDrafter::Room(room_plan);
+        return BesideTheDrafter::Room {
+            segments: room_plan,
+            room_ms: None,
+            plain_ms: None,
+            plain_leaves_room: None,
+        };
     };
     let room = cut
         .iter()
@@ -3523,7 +3537,12 @@ fn the_plan_beside_the_drafter(
             leaves_room,
         }
     } else {
-        BesideTheDrafter::Room(room_plan)
+        BesideTheDrafter::Room {
+            segments: room_plan,
+            room_ms: Some(room_ms),
+            plain_ms: Some(plain_ms),
+            plain_leaves_room: Some(leaves_room),
+        }
     }
 }
 
@@ -4838,10 +4857,20 @@ impl PipelineScheduler {
                         num_layers,
                         prompt_tokens,
                     ) {
-                        BesideTheDrafter::Room(segs) => {
+                        BesideTheDrafter::Room {
+                            segments: segs,
+                            room_ms,
+                            plain_ms,
+                            plain_leaves_room,
+                        } => {
                             route_info!(purpose,
                                 model = %model_id,
                                 rung = ?capacity,
+                                room_plan_ms = ?room_ms,
+                                plain_plan_ms = ?plain_ms,
+                                plain_leaves_room = ?plain_leaves_room,
+                                room_plan_runs_here =
+                                    segs.iter().any(|s| &s.node_id == local_node_id),
                                 "Planned with room left beside this node's layers for the model \
                                  that guesses ahead for them"
                             );
@@ -7771,10 +7800,20 @@ impl PipelineScheduler {
                 num_layers,
                 prompt_tokens,
             ) {
-                BesideTheDrafter::Room(segments) => {
+                BesideTheDrafter::Room {
+                    segments,
+                    room_ms,
+                    plain_ms,
+                    plain_leaves_room,
+                } => {
                     route_info!(
                         purpose,
                         num_layers,
+                        room_plan_ms = ?room_ms,
+                        plain_plan_ms = ?plain_ms,
+                        plain_leaves_room = ?plain_leaves_room,
+                        room_plan_runs_here =
+                            segments.iter().any(|s| &s.node_id == local_node_id),
                         "Planned with room left beside this node's layers for the model that \
                          guesses ahead for them (greedy)"
                     );

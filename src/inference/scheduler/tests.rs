@@ -9867,12 +9867,18 @@ fn a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper() {
     // THE CONTROL: the third computer on the same network (1 ms), the
     // crossings cost nothing beside the guesses, and the plain plan — no
     // drafter beside its 26 layers — loses. Priced at the drafter's yield it
-    // would win, so this half fails without the token-a-round price.
-    assert!(
-        matches!(choose(1, 26, &plain_plan), BesideTheDrafter::Room(_)),
-        "{:?}",
-        choose(1, 26, &plain_plan)
-    );
+    // would win, so this half fails without the token-a-round price. The
+    // room's choice carries the prices it won by, as the plain plan's does,
+    // for its log line (FUTURE_WORK #616).
+    match choose(1, 26, &plain_plan) {
+        BesideTheDrafter::Room {
+            room_ms: Some(room_ms),
+            plain_ms: Some(plain_ms),
+            plain_leaves_room: Some(false),
+            ..
+        } => assert!(room_ms <= plain_ms, "{room_ms} against {plain_ms}"),
+        other => panic!("the room lost, or lost its prices: {other:?}"),
+    }
 }
 
 /// **A peer that must LOAD the model is offered what its own spawn would
