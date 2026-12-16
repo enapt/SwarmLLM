@@ -3262,6 +3262,19 @@ struct RoutePrices {
     local_route_is_available: bool,
 }
 
+/// Where no rung of the capacity ladder finds a chain of whole ranges, is the
+/// ladder run again with partial ranges before greedy plans the request
+/// (#614)? `SWARMLLM_PARTIAL_BEFORE_GREEDY=0` (read once): greedy, as before.
+///
+/// Prior art: Petals' `sequence_manager` routes over servers' spans with cut
+/// points wherever a span starts or ends — it never needs a whole span — and
+/// llama.cpp's `--split-mode layer` cuts a model at any layer. A greedy cut
+/// that ignores what a holder can take was only this system's last resort.
+fn partial_ranges_before_greedy() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var("SWARMLLM_PARTIAL_BEFORE_GREEDY").is_ok_and(|v| v == "0"))
+}
+
 /// May the search offer parts of ranges because this node's CARD holds only
 /// part of a model it holds every layer of? `search_decides`: the priced
 /// search competes with this node's own run, which it does only where the run
@@ -4794,7 +4807,7 @@ impl PipelineScheduler {
             // because there is no other plan — tried at `PeersAtCeiling` on the
             // live swarm, a peer handed 34 layers where it offered fewer than
             // 20 refused, and the reply was lost.
-            let route_with = |capacity: parallax::CapacityBound| {
+            let route_with = |capacity: parallax::CapacityBound, partial: bool| {
                 let route = |c: &[NodeCandidate]| {
                     parallax::route_shortest_path(
                         num_layers,
@@ -4853,74 +4866,111 @@ impl PipelineScheduler {
                 }
                 route(&candidates)
             };
-            let routed = match route_with(parallax::CapacityBound::Everyone) {
-                Ok(segs) => Ok(segs),
-                Err(margin_err) => match route_with(parallax::CapacityBound::PeersAtFaceValue) {
-                    Ok(segs) => {
-                        route_info!(purpose,
-                            model = %model_id,
-                            constrained_err = %margin_err,
-                            "DIAG: no route fits the peers' advertised memory with our \
-                             margin on top — routing again with the margin spent, taking \
-                             each peer at its word"
-                        );
-                        Ok(segs)
-                    }
-                    Err(face_value_err) => {
-                        match route_with(parallax::CapacityBound::PeersAtCeiling) {
+            let ladder =
+                |partial: bool| match route_with(parallax::CapacityBound::Everyone, partial) {
+                    Ok(segs) => Ok(segs),
+                    Err(margin_err) => {
+                        match route_with(parallax::CapacityBound::PeersAtFaceValue, partial) {
                             Ok(segs) => {
-                                // The rung report #025 needs, and the one that
-                                // can produce a placement a peer's own figure
-                                // has already refused (report #028) — though
-                                // never past what that peer could ever hold.
-                                // Both are true, which is why it is reached
-                                // only here.
                                 route_info!(purpose,
                                     model = %model_id,
-                                    constrained_err = %face_value_err,
-                                    "DIAG: no route fits even what the peers themselves \
-                                     advertised — routing up to what each could ever hold; \
-                                     a peer may refuse and the request will re-plan"
+                                    constrained_err = %margin_err,
+                                    "DIAG: no route fits the peers' advertised memory with our \
+                                     margin on top — routing again with the margin spent, taking \
+                                     each peer at its word"
                                 );
                                 Ok(segs)
                             }
-                            Err(local_err) if local_memory_already_refused => {
-                                // This rung exists so the LOADER decides and its
-                                // refusal names the shortfall — and on this
-                                // request it already has. Planning past our own
-                                // bound again re-attempts the very load it just
-                                // refused (#95's second half): the re-plan a
-                                // recorded refusal was meant to redirect, not
-                                // repeat. The router reports the ORIGINAL
-                                // itemised refusal when this re-plan fails.
-                                route_info!(purpose,
-                                    model = %model_id,
-                                    constrained_err = %face_value_err,
-                                    local_err = %local_err,
-                                    "DIAG: no route fits this node's own memory, and its \
-                                     loader already refused this request — not planning \
-                                     past that bound a second time"
-                                );
-                                Err(local_err)
-                            }
-                            Err(local_err) => {
-                                let unbounded = route_with(parallax::CapacityBound::LocalUnbounded);
-                                if unbounded.is_ok() {
-                                    route_info!(purpose,
-                                        model = %model_id,
-                                        constrained_err = %face_value_err,
-                                        local_err = %local_err,
-                                        "DIAG: no route fits this node's own memory either \
-                                         — planning as if nothing were bounded, so the \
-                                         loader decides and its refusal can name the \
-                                         shortfall"
-                                    );
+                            Err(face_value_err) => {
+                                match route_with(parallax::CapacityBound::PeersAtCeiling, partial) {
+                                    Ok(segs) => {
+                                        // The rung report #025 needs, and the one that
+                                        // can produce a placement a peer's own figure
+                                        // has already refused (report #028) — though
+                                        // never past what that peer could ever hold.
+                                        // Both are true, which is why it is reached
+                                        // only here.
+                                        route_info!(purpose,
+                                            model = %model_id,
+                                            constrained_err = %face_value_err,
+                                            "DIAG: no route fits even what the peers themselves \
+                                             advertised — routing up to what each could ever hold; \
+                                             a peer may refuse and the request will re-plan"
+                                        );
+                                        Ok(segs)
+                                    }
+                                    Err(local_err) if local_memory_already_refused => {
+                                        // This rung exists so the LOADER decides and its
+                                        // refusal names the shortfall — and on this
+                                        // request it already has. Planning past our own
+                                        // bound again re-attempts the very load it just
+                                        // refused (#95's second half): the re-plan a
+                                        // recorded refusal was meant to redirect, not
+                                        // repeat. The router reports the ORIGINAL
+                                        // itemised refusal when this re-plan fails.
+                                        route_info!(purpose,
+                                            model = %model_id,
+                                            constrained_err = %face_value_err,
+                                            local_err = %local_err,
+                                            "DIAG: no route fits this node's own memory, and its \
+                                             loader already refused this request — not planning \
+                                             past that bound a second time"
+                                        );
+                                        Err(local_err)
+                                    }
+                                    Err(local_err) => {
+                                        let unbounded = route_with(
+                                            parallax::CapacityBound::LocalUnbounded,
+                                            partial,
+                                        );
+                                        if unbounded.is_ok() {
+                                            route_info!(purpose,
+                                                model = %model_id,
+                                                constrained_err = %face_value_err,
+                                                local_err = %local_err,
+                                                "DIAG: no route fits this node's own memory either \
+                                                 — planning as if nothing were bounded, so the \
+                                                 loader decides and its refusal can name the \
+                                                 shortfall"
+                                            );
+                                        }
+                                        unbounded
+                                    }
                                 }
-                                unbounded
                             }
                         }
                     }
-                },
+                };
+            // Where no rung finds a chain of WHOLE ranges, the ladder runs
+            // again with partial ranges before greedy plans it (#614). Holdings
+            // spread over several machines often meet nowhere a whole range
+            // ends: Qwen3.6-35B-A3B held as [0, 2) here, [0, 14) on one peer
+            // and [13, 33) on the next had no chain, so greedy cut it, past a
+            // peer's figure, and every request failed after that peer's
+            // refusal; a 70B's greedy plan crossed 11 segments. The priced
+            // search with partial ranges stays held to every figure, enters a
+            // peer twice only where it must (`parallax::capped_peer_takes`),
+            // and charges each hop. Only where the whole-range search found
+            // nothing, so every plan it makes today stays exactly as it is
+            // (partial ranges stay off by default, #180). A/B
+            // `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`: greedy, as before.
+            let routed = match ladder(partial) {
+                Err(whole_err) if !partial && !whole_only && partial_ranges_before_greedy() => {
+                    match ladder(true) {
+                        Ok(segs) => {
+                            route_info!(purpose,
+                                model = %model_id,
+                                whole_ranges_err = %whole_err,
+                                segments = segs.len(),
+                                "DIAG: no chain of whole ranges — routed with partial ranges \
+                                 before greedy (#614)"
+                            );
+                            Ok(segs)
+                        }
+                        Err(_) => Err(whole_err),
+                    }
+                }
+                routed => routed,
             };
             match routed {
                 // Both arms log at `info`, deliberately. Nodes run at `info`, so

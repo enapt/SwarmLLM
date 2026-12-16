@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #614**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #615**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3232,16 +3232,6 @@ the field, plus a failure class that separates "unreachable / no worker"
 (`remote_error_means_missing_shard`) from "refused on capacity"
 (`message_means_peer_cannot_serve`). Smallest defensible version: a decayed per-(part,
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
-
-#### #198 — A node that appears twice in one chain is capped per segment, not in total
-`P4` · routing · **OPEN** — 2026-09-04 · history: archive § "A node that appears twice in one chain is bounded per segment, not in total"
-
-With prompt privacy the local node can hold two ranges of one chain; `max_hostable_layers` is
-applied per segment, so the search can give it more than it can load. Admission still refuses
-the second range and the coordinator fails over — a 503 and a re-plan, not a wrong answer.
-Carry layers-already-assigned-to-this-node in `route_shortest_path`'s state so the cap checks
-the running total; measure on a real two-segment plan first (synthetic tests get the marginal
-case wrong).
 
 ### Network and transport
 
@@ -11491,7 +11481,42 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-16** (#611, #612, #613)
+**Closed 2026-12-16** (#198, #611, #612, #613, #614)
+- #198 — `P4` — **A node that appears twice in one chain was capped per segment, not in total — CLOSED: fixed on
+  main.** This node's half had been carried in the search since report #025 (`local_fits`: what its runs add, summed
+  along the path, plus the exact check after reconstruction). A peer's half could not arise while a capped peer was
+  kept to one range of a chain; #614 lets one be entered again, and sums what the chain hands it against its figure
+  (`parallax::capped_peer_takes`).
+- #614 — `P1` · routing / the models between — **Qwen3.6-35B-A3B failed every request "not in pieces one chain of
+  them can run in turn" while a chain fit every computer's figure — CLOSED: fixed on main.** Field read 2026-12-16
+  14:19Z (v0.3.348 everywhere): this node held `[0, 2)`, Italy `[0, 14) [15, 22) [32, 36)` (figure 14), Australia
+  `[13, 33)` (40), a LAN processor `[12, 13) [33, 40)` (6), a US peer no room. Layer 39 is the LAN peer's alone and its
+  `[33, 40)` is past its 6, layers 33-35 otherwise only Italy's: the one chain that fits goes BACK to Italy for three
+  layers. Two rules stood in the way. (a) The priced search kept a capped peer to ONE range of a chain (a bitmask);
+  now what a chain hands a peer is summed against its figure (`parallax::capped_peer_takes`, never two of its ranges
+  back to back), and a chain entering a peer again is searched for only where no chain keeps every capped peer to one
+  range — ranked freely, it displaced `a_range_ending_the_model_is_weighed_with_its_output_head`'s plan, and its price
+  does not see the second worker the peer runs (A/B `SWARMLLM_CAPPED_PEER_ONCE=1`). (b) With partial ranges off (the
+  default unless this node holds the whole model, #180), whole ranges met nowhere (Italy's `[0, 14)`, Australia's
+  `[13, 33)`), so no rung found a chain and GREEDY cut the model past the LAN peer's figure; it refused, and the
+  re-plan reported the 503. Now where no rung finds a chain of whole ranges, the ladder runs again with partial
+  ranges before greedy (`scheduler::partial_ranges_before_greedy`, DIAG "no chain of whole ranges — routed with
+  partial ranges before greedy", A/B `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`); every plan the whole-range search finds
+  stays as it was. **Measured on the live node (`~/swarmllm-gate/n1216b/revisit/`):** with (a) only, the two fresh
+  asks of each arm still failed (greedy, (b)'s case); once those attempts had loaded Italy `[2, 14)` and Australia
+  `[14, 33)`, whole ranges met and the search entered Italy twice: 120 tokens in 112 s, then a 6-segment chain
+  entering Italy and the LAN peer twice, 120 in 133 s, coherent text (all thinking, `length`). With (b), in a fresh
+  state (the peers' workers unloaded, 15:15Z): (b)'s DIAG fired, the same 6-segment chain, no refusal at admission,
+  120 tokens in 237.6 s (111 s executing; Italy's first prompt pass 58 s). The Llama 3.3 70B,
+  which greedy had planned over 11 segments (Australia five times; the prompt had not finished at 880 s), was planned
+  by the search over 9 with no refusal at admission; its 7-hop chained prompt pass then timed out at 600 s behind a
+  Swiss processor loading 17 layers cold, and the client gave up at 900 s. Slow — ~1 tok/s over two intercontinental links — because the
+  holdings are scattered; the speed is the placement's, the reply is this fix's. Tests
+  `a_capped_peer_may_be_entered_again_while_its_ranges_fit_its_figure_together` (red under the switch; it also pins
+  that whole ranges have no chain there) and `a_capped_peers_ranges_are_summed_against_its_figure`. Prior art: Petals
+  keeps a server to one span (`sequence_manager.py`) and cuts wherever a span starts or ends; a server met twice makes
+  the search a resource-constrained shortest path (label-setting, Irnich & Desaulniers 2005). Evidence:
+  `docs/invariants/scheduling.md` § "A capped PEER's figure is a total too".
 - #613 — `P1` — **A split's first segment guessed with neither the 27B's own guess head nor its block drafter where
   the drafter's file sat beside the model — CLOSED: fixed on main.** #485 sent the Qwen3.8-27B's guess head to system
   memory where the first segment's card was full (3.1 → 5.0-6.2 tok/s). The switch allowing it was "no

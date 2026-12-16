@@ -1808,6 +1808,36 @@ chain that broke the rule. So a perfectly good boomerang through the peer that
 held every layer was discarded along with it. Checked inside the DP, the bad
 chain is simply never built and the search returns the cheapest one that fits.
 
+**A capped PEER's figure is a total too, and it may be entered again only where
+no chain keeps it whole (2026-12-16, FUTURE_WORK #614).** Until then a capped
+peer could appear at most once in a chain. The live node's Qwen3.6-35B-A3B
+(40 layers, 14:19Z) was held as: this node `[0, 2)`, Italy `[0, 14) [15, 22)
+[32, 36)` (figure 14), Australia `[13, 33)` (40), a LAN processor `[12, 13)
+[33, 40)` (6), a US peer with no room. Layer 39 is the LAN peer's alone and its
+`[33, 40)` is past its 6, and layers 33-35 are otherwise only Italy's, so the
+one chain that fits goes back to Italy for three layers (`[2, 13)` + `[33, 36)`
+= 14). Parallax found no path, greedy routed past the figures, the LAN peer
+refused, and the re-plan reported "not in pieces one chain of them can run in
+turn": every 35B request failed. Now `capped_peer_takes` sums what a chain hands
+a peer against its figure, never two of its ranges back to back. The search
+keeps every capped peer to one range FIRST and enters one again only where that
+finds nothing (`route_over`'s `search`). Ranked freely, a second visit won
+`a_range_ending_the_model_is_weighed_with_its_output_head`'s 70B (the fast tail
+peer took 7 middle layers, the slow peer came back for the last 3). Its price
+sees the second hop but not the second worker the peer runs beside the first.
+So a revisit may rescue a request, never displace a chain that keeps peers
+whole. Test `a_capped_peer_may_be_entered_again_while_its_ranges_fit_its_figure_together`
+(red under the switch); A/B `SWARMLLM_CAPPED_PEER_ONCE=1`.
+
+That rule alone left the 35B failing in a fresh state: with partial ranges off (#180) its whole ranges met
+nowhere (Italy's `[0, 14)`, Australia's `[13, 33)`), no rung found a chain, and greedy cut the model past the LAN
+peer's figure. It answered only once failed attempts had loaded `[2, 14)` and `[14, 33)`, whose ends the search
+offers. So where no rung finds a chain of whole ranges, the ladder runs again with partial ranges BEFORE greedy
+(`scheduler::partial_ranges_before_greedy`, DIAG "no chain of whole ranges — routed with partial ranges before
+greedy (#614)", A/B `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`). It changes no plan the whole-range search makes. Live
+node, fresh state: it fired, and the 35B wrote 120 tokens. Greedy's cut ignores a holder's figure, and it was the
+only plan for every split whose holders overlap.
+
 Four things a change here must keep.
 
 - **`LocalUnbounded` stays, as the LAST resort.** With no route even inside our own

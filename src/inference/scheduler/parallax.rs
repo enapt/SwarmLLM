@@ -1679,6 +1679,47 @@ fn cut_at_what_this_node_holds() -> bool {
     !*OFF.get_or_init(|| std::env::var("SWARMLLM_CUT_AT_HELD_HERE").is_ok_and(|v| v == "0"))
 }
 
+/// Is a peer held to its figure kept to ONE range of a chain, as before
+/// #614? `SWARMLLM_CAPPED_PEER_ONCE=1` (read once); otherwise, where no chain
+/// keeps every such peer to one range, one may enter a peer again while its
+/// ranges fit its figure together ([`capped_peer_takes`]).
+fn capped_peer_once() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("SWARMLLM_CAPPED_PEER_ONCE").is_ok_and(|v| v == "1"))
+}
+
+/// What a chain has charged a peer held to `cap` once it is handed one more
+/// range charged `charge` (`NodeCandidate::capacity_charge`), or `None` where
+/// it may not be: past its figure counted over EVERY range the chain gives it,
+/// straight after a range of its own (that run is one vertex already, and
+/// pieces of it would be merged back into one segment), or at all a second
+/// time where `once` (the A/B switch). `so_far`: `None` where the chain has
+/// not entered it yet. The memory bound is the peer's, not each segment's
+/// (#614): its figure is room for that many layers in total.
+///
+/// Prior art: Petals keeps each server to ONE span of blocks
+/// (`sequence_manager.py`), so its route never meets a server twice — the
+/// rule this replaced. With a server met twice the search is a
+/// resource-constrained shortest path, solved by carrying the resource each
+/// label has used and refusing an edge past the bound (label-setting RCSP,
+/// Irnich & Desaulniers 2005); one label per vertex here, as the old
+/// once-mask and the local total already were.
+fn capped_peer_takes(
+    so_far: Option<f64>,
+    charge: f64,
+    cap: f64,
+    after_itself: bool,
+    once: bool,
+) -> Option<f64> {
+    if so_far.is_some() && (after_itself || once) {
+        return None;
+    }
+    let total = so_far.unwrap_or(0.0) + charge;
+    // Each charge was held to the same figure alone (`fits_here`); a sum of
+    // fractional shares may round a hair past it.
+    (total <= cap + 1e-6).then_some(total)
+}
+
 /// Is a split whose first layers run on another computer priced from another
 /// yield than one starting here (#573)?
 fn heads_priced_apart(candidates: &[NodeCandidate]) -> bool {
@@ -2321,13 +2362,20 @@ fn route_over(
     // `a_peer_is_not_handed_more_layers_than_it_says_it_can_hold` — the first
     // cut of this bound shipped that hole.)
     //
-    // So a capped candidate may appear at most ONCE in a chain. That is also
-    // the shape worth having on its own merits: a node appearing twice means
-    // the activations leave it and come back, paying its network hop twice.
-    // Tracked as a bitmask over capped candidates carried along the best path;
-    // past 64 of them the bound is dropped rather than approximated, and the
-    // caller's relaxed pass is the backstop either way.
-    let mut capped_bit: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    // So what a chain charges a capped peer is SUMMED along it (#614): the
+    // peer may come back for a second range only while both fit its figure
+    // together ([`capped_peer_takes`]). Until 2026-12-16 it could appear at
+    // most ONCE, which also kept the activations from leaving it and coming
+    // back — but that hop is priced by the vertex it enters, at every visit,
+    // so the price can make that call. Where holdings are scattered the old
+    // rule left no chain at all: Qwen3.6-35B-A3B over four peers fit every
+    // figure only by going back to one of them for three layers, and each
+    // request failed "not in pieces one chain of them can run in turn".
+    // Carried along the best path, so — like the local total below — a sound
+    // bound and not a complete search; the caller's relaxed pass is the
+    // backstop either way. A/B `SWARMLLM_CAPPED_PEER_ONCE=1`: at most once.
+    let mut cap_slot: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut slot_cap: Vec<f64> = Vec::new();
     {
         for v in &vertices {
             let c = &candidates[v.cand_idx];
@@ -2347,21 +2395,32 @@ fn route_over(
             if &c.node_id == local_node_id {
                 continue;
             }
-            if capacity.peer_cap(c).is_some() && !capped_bit.contains_key(&v.cand_idx) {
-                let next = capped_bit.len() as u32;
-                if next >= 64 {
-                    capped_bit.clear();
-                    break;
-                }
-                capped_bit.insert(v.cand_idx, next);
+            if let Some(cap) = capacity.peer_cap(c) {
+                cap_slot.entry(v.cand_idx).or_insert_with(|| {
+                    slot_cap.push(cap);
+                    slot_cap.len() - 1
+                });
             }
         }
     }
-    let bit_of = |vi: usize| -> u64 {
-        capped_bit
-            .get(&vertices[vi].cand_idx)
-            .map(|b| 1u64 << b)
-            .unwrap_or(0)
+    // A path's charges to each capped peer (by slot), `None` where it has not
+    // entered that peer: what the path ending at `v` becomes when `w` follows
+    // it (`v` is `None` for a source), or `None` where `w` is a capped peer it
+    // may not enter again — at all, on a pass held to `once`.
+    let charged_after = |so_far: Option<&[Option<f64>]>, v: Option<usize>, w: usize, once: bool| {
+        let mut next = so_far.map_or_else(|| vec![None; slot_cap.len()], <[_]>::to_vec);
+        if let Some(&slot) = cap_slot.get(&vertices[w].cand_idx) {
+            let after_itself = v.is_some_and(|v| vertices[v].cand_idx == vertices[w].cand_idx);
+            let charge = candidates[vertices[w].cand_idx].capacity_charge(vertices[w].range);
+            next[slot] = Some(capped_peer_takes(
+                next[slot],
+                charge,
+                slot_cap[slot],
+                after_itself,
+                once,
+            )?);
+        }
+        Some(next)
     };
 
     // The LOCAL node's memory bound, carried along the best path the same way
@@ -2382,7 +2441,7 @@ fn route_over(
     // returns the cheapest one that fits — which on that machine is the
     // boomerang across the peer that holds every layer.
     //
-    // Carried along the single best path, so — exactly like `used_capped` — it
+    // Carried along the single best path, so — exactly like `charged` — it
     // is a sound bound and not a complete search: a cheaper predecessor that
     // exhausts the budget can hide a costlier one that would have fitted. Both
     // backstops behind it are unchanged: the exact summed check after
@@ -2508,11 +2567,12 @@ fn route_over(
     // cheaper of the two prices, the one the search keeps, is the led one, the
     // price `chain_cost_terms` reports.
     let run_pass = |apply_trust: bool,
-                    led_by: Option<usize>|
+                    led_by: Option<usize>,
+                    once: bool|
      -> Option<(Vec<Option<usize>>, usize, f32)> {
         let mut best_cost = vec![f32::INFINITY; n];
         let mut parent: Vec<Option<usize>> = vec![None; n];
-        let mut used_capped = vec![0u64; n];
+        let mut charged: Vec<Vec<Option<f64>>> = vec![Vec::new(); n];
         // What local runs BEFORE the current one added, and where the current
         // local run began (`None` when the path's last vertex is a peer's).
         let mut local_base = vec![0u32; n];
@@ -2540,8 +2600,11 @@ fn route_over(
                 if !local_fits(0, run, vertices[i].range.1, runs, 0) {
                     continue;
                 }
+                let Some(at_source) = charged_after(None, None, i, once) else {
+                    continue;
+                };
                 best_cost[i] = seed;
-                used_capped[i] = bit_of(i);
+                charged[i] = at_source;
                 local_base[i] = 0;
                 local_run[i] = run;
                 local_runs[i] = runs;
@@ -2597,11 +2660,12 @@ fn route_over(
                 if same_machine && (split_only || whole_run_in_pieces) {
                     continue;
                 }
-                let w_bit = bit_of(w_idx);
-                if w_bit != 0 && used_capped[v_idx] & w_bit != 0 {
-                    // This capped node is already carrying part of the chain.
+                // A capped peer the chain cannot hand this range as well.
+                let Some(w_charged) =
+                    charged_after(Some(&charged[v_idx]), Some(v_idx), w_idx, once)
+                else {
                     continue;
-                }
+                };
                 // Extending a local run keeps its start; stepping onto a
                 // local vertex from a peer's starts a new run, and stepping
                 // onto a peer's closes the run into the base.
@@ -2654,7 +2718,7 @@ fn route_over(
                 if new_cost < best_cost[w_idx] {
                     best_cost[w_idx] = new_cost;
                     parent[w_idx] = Some(v_idx);
-                    used_capped[w_idx] = used_capped[v_idx] | w_bit;
+                    charged[w_idx] = w_charged;
                     local_base[w_idx] = base;
                     local_run[w_idx] = run;
                     local_runs[w_idx] = runs;
@@ -2705,10 +2769,19 @@ fn route_over(
     // Every pass for one trust setting: the driven one, then one per head that
     // may lead a chain, the cheapest winning. A led chain found is a route
     // found — the trust bar below stands down only when neither kind exists.
-    let search = |apply_trust: bool| -> Option<(Vec<Option<usize>>, usize, f32)> {
-        let mut best = run_pass(apply_trust, None);
+    //
+    // A capped peer is first kept to ONE range of the chain, the shape every
+    // plan had before #614 (and Petals' only one); a chain entering one again
+    // is searched for only where that finds none. Its price sees the second
+    // hop but not the second worker the peer then runs beside the first, so
+    // it may rescue a request, never displace a chain that keeps peers whole
+    // (with it unranked, a 70B's fast tail peer took 7 middle layers and the
+    // slow peer came back for the last 3: `a_range_ending_the_model_is_weighed_
+    // with_its_output_head`).
+    let search_kept = |apply_trust: bool, once: bool| -> Option<(Vec<Option<usize>>, usize, f32)> {
+        let mut best = run_pass(apply_trust, None, once);
         for h in (0..n).filter(|&h| vertices[h].range.0 == 0 && vertices[h].led_cost_ms.is_some()) {
-            if let Some(led) = run_pass(apply_trust, Some(h)) {
+            if let Some(led) = run_pass(apply_trust, Some(h), once) {
                 if best.as_ref().is_none_or(|b| led.2 < b.2) {
                     tracing::debug!(
                         head = %candidates[vertices[h].cand_idx].node_id,
@@ -2721,6 +2794,21 @@ fn route_over(
             }
         }
         best
+    };
+    let search = |apply_trust: bool| {
+        search_kept(apply_trust, true).or_else(|| {
+            let found = (!capped_peer_once())
+                .then(|| search_kept(apply_trust, false))
+                .flatten();
+            if found.is_some() {
+                tracing::debug!(
+                    apply_trust,
+                    "parallax: no chain keeps every capped peer to one range — \
+                     one enters a peer again while its ranges fit its figure together (#614)"
+                );
+            }
+            found
+        })
     };
     let (parent, sink_idx, _cost) = match search(true) {
         Some(found) => found,
@@ -4090,6 +4178,111 @@ mod tests {
             32,
             "the whole model must still be covered: {segs:?}"
         );
+    }
+
+    /// #614, the live node 2026-12-16 14:19Z: Qwen3.6-35B-A3B (40 layers)
+    /// over four peers and this node, each candidate's ranges, speed, link
+    /// and figure as that request's plan logged them. Layer 39 is held by one
+    /// peer alone, whose figure (6) is short of its whole range `[33, 40)`;
+    /// layers 33-35 are otherwise held only by a peer already needed for the
+    /// opening. So the one chain that fits every figure goes back to that peer
+    /// for three layers — and with a capped peer kept to one range every
+    /// request failed "not in pieces one chain of them can run in turn".
+    #[test]
+    fn a_capped_peer_may_be_entered_again_while_its_ranges_fit_its_figure_together() {
+        let local = NodeId([1u8; 32]);
+        let mut here = cand(1, vec![(0, 2)], 0, 0.0, true, false, 56.0);
+        here.max_hostable_layers = Some(11);
+        let mut italy = cand(
+            2,
+            vec![(0, 14), (15, 22), (32, 36)],
+            346,
+            0.0,
+            true,
+            false,
+            19.1,
+        );
+        italy.max_hostable_layers = Some(14);
+        let mut australia = cand(3, vec![(13, 33)], 122, 0.0, false, false, 45.0);
+        australia.max_hostable_layers = Some(40);
+        let mut lan = cand(4, vec![(12, 13), (33, 40)], 2, 0.0, false, true, 4.3);
+        lan.max_hostable_layers = Some(6);
+        let mut full = cand(
+            5,
+            vec![(0, 15), (21, 32), (33, 39)],
+            666,
+            0.0,
+            true,
+            false,
+            6.9,
+        );
+        full.max_hostable_layers = Some(0);
+        let figures = [(2u8, 14u32), (3, 40), (4, 6)];
+        let all = [here, italy, australia, lan, full];
+        let route = |partial: bool| {
+            route_shortest_path(
+                40,
+                &all,
+                &local,
+                false,
+                partial,
+                CapacityBound::Everyone,
+                Some(29),
+            )
+        };
+
+        // Whole ranges meet nowhere one ends and the next begins (Italy's
+        // [0, 14) and Australia's [13, 33)): no chain, at any figure — which
+        // is why the router runs its ladder again with partial ranges before
+        // greedy cuts it (`partial_ranges_before_greedy`).
+        assert!(route(false).is_err(), "{:?}", route(false));
+        let segs = route(true).expect("a chain fits every figure — by entering one peer twice");
+
+        for (byte, figure) in figures {
+            let given: u32 = segs
+                .iter()
+                .filter(|s| s.node_id == NodeId([byte; 32]))
+                .map(|s| s.layer_range.1 - s.layer_range.0)
+                .sum();
+            assert!(
+                given <= figure,
+                "peer {byte} handed {given} layers over a figure of {figure}: {segs:?}"
+            );
+        }
+        assert!(
+            segs.iter().all(|s| s.node_id != NodeId([5u8; 32])),
+            "a peer with no room is never handed a range: {segs:?}"
+        );
+        let machines: std::collections::HashSet<&NodeId> =
+            segs.iter().map(|s| &s.node_id).collect();
+        assert!(
+            machines.len() < segs.len(),
+            "the only chain that fits enters a machine twice: {segs:?}"
+        );
+    }
+
+    /// [`capped_peer_takes`]: a peer's ranges are summed against its figure,
+    /// never two back to back, and the A/B switch keeps the rule before #614.
+    #[test]
+    fn a_capped_peers_ranges_are_summed_against_its_figure() {
+        // First entry: its own charge against the figure.
+        assert_eq!(
+            capped_peer_takes(None, 11.0, 14.0, false, false),
+            Some(11.0)
+        );
+        assert_eq!(capped_peer_takes(None, 15.0, 14.0, false, false), None);
+        // Back again: the two together, exactly at the line and one over.
+        assert_eq!(
+            capped_peer_takes(Some(11.0), 3.0, 14.0, false, false),
+            Some(14.0)
+        );
+        assert_eq!(capped_peer_takes(Some(12.0), 3.0, 14.0, false, false), None);
+        // Fractional shares that sum a hair past the figure still fit.
+        assert!(capped_peer_takes(Some(0.1 + 0.2), 13.7, 14.0, false, false).is_some());
+        // Never straight after its own range, and never twice under the switch.
+        assert_eq!(capped_peer_takes(Some(2.0), 3.0, 14.0, true, false), None);
+        assert_eq!(capped_peer_takes(Some(2.0), 3.0, 14.0, false, true), None);
+        assert_eq!(capped_peer_takes(None, 3.0, 14.0, false, true), Some(3.0));
     }
 
     /// A peer that cannot take its whole range must still be split even when
