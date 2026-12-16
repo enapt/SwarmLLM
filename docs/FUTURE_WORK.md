@@ -5231,6 +5231,15 @@ idle (12-16 morning's join arm stopped at 5,632-5,664). So on today's main the j
 **Left**: ~60-124 MB a load still sits over what is in use after the idle trim; read what is in that pool
 (per-allocation logging on a CUDA build) before another fix; the field's 1.8 GB held idle (above) is far past
 what this card's loads now leave, so read that card's own lines, not the 27B here.
+**Gemma 4 checked 2026-12-17** (`~/swarmllm-gate/n1216b/gemma4reply/`, the head's CUDA build as the live node, A B A,
+here `[0,12)` → AU `[12,30)` in every arm, two questions at temperature 0): its mixture-of-experts layers' dense
+branch (`ffn_gate`/`ffn_up`, Q8_0 [2816, 2112] in every layer of the UD Q4_K_M upload) is now joined where before it was
+never joined at all, so its two products became one twice as wide and the card adds the sum up in another order (the
+shape-chosen cuBLAS kernel `Mlp::forward`'s doc describes). One question's reply is the same in all three arms; the
+other's follows the switch (on and on again agree word for word; off opens "Here is the most efficient way" where on
+opens "Here is a clean, efficient implementation"), both correct. **Small, open**: the load's DIAG counter (`layers/mod.rs`
+`merge_projections_sharing_an_input`) visits only `FfnVariant::Dense`, so it reports `feed_forward_read_as_one=0` for a
+model whose dense branch sits beside its experts — count that branch too.
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)
