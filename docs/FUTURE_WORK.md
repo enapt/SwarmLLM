@@ -1419,6 +1419,7 @@ copy idle-evicted, or a fresh-load switch); (2) room for slice + head + drafter 
 (152.45 of 152.53 GB, bound by free disk) and `hosted_models` names the 70B but not `qwen3.8-27b-q4-k-m`; the live
 node's preview plans the 27B here `[0..21)` → TH Proxmox `[21..35)` → IT `[35..63)` → here, processors only. So (1)
 on the 27B waits on a card holder of its back; the 70B (AU holds it) is where #574's shape arises now.
+**Read 2026-12-16 04:00Z** (every peer on v0.3.347): AU holds the 27B again — `[5,9) [21,45) [47,64)`, not 45-46 nor the front — and the 27B answers here → AU → TH → AU at 2.7 tok/s decode (45 tokens in 26 s, on its second plan; the first went to a processor peer stating no room, fixed on main by `6d7202ed2`). So (1) applies to the 27B again: re-read AU's ranges in `/api/admin/peers` before planning a slice, since `[21..63)` needs 45-46 it lacks.
 
 #### #540 — A chain is not planned because one machine COULD run the model whole, and nothing ever has it fetch it
 `P2` · placement · **OPEN** (its first fix KILLED as built, 12-02; the successor design `docs/plans/regional_chains.md`, not built, waits on storage room; its measured-pairs input shipped in v0.3.333) — 2026-12-02 · seen: Qwen3-30B-A3B, 2.0-4.4 tok/s over four computers on three continents
