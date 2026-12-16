@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #613**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #614**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11491,7 +11491,25 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-16** (#611, #612)
+**Closed 2026-12-16** (#611, #612, #613)
+- #613 — `P1` — **A split's first segment guessed with neither the 27B's own guess head nor its block drafter where
+  the drafter's file sat beside the model — CLOSED: fixed on main.** #485 sent the Qwen3.8-27B's guess head to system
+  memory where the first segment's card was full (3.1 → 5.0-6.2 tok/s). The switch allowing it was "no
+  `block_drafter.gguf` in the model folder" (the drafter reads the same output head on the card), in two places
+  (`shards.rs`: the load option and the device the head is read onto). A DFlash drafter placed beside the 27B (3.3 GB
+  with the head it borrows) never fits beside 21 layers on an 8 GB card (a 620 MB budget) and is refused at attach, so
+  the head was held to the card's quarter, failed it, and the split ran with neither guesser: 1.25 tokens a round,
+  5.05 tok/s (field read 2026-12-16 13:24Z, here → TH → AU). Now the load asks the drafter's own attach rule
+  (`mtp::drafter_takes_the_card`: its charge, `block_drafter::charged_in`, and the head beside ONE conversation of the
+  planned context in the card's budget), once, and both sites read the answer (`SplitModel::block_drafter_takes_the_card`);
+  A/B `SWARMLLM_GUESS_HEAD_BESIDE_UNFIT_DRAFTER=0`. **Measured 2026-12-16 13:39-13:56Z** on the live node (one CUDA
+  build, on/off/off/on, here [0,21) → AU [21,64) every ask, 160 tokens, `SWARMLLM_FLOW_COPY_STORE=0`,
+  `~/swarmllm-gate/n1216b/head_ab/`): code 36.7/37.3 and 35.8/36.8 s → 18.1/21.2 and 19.4/23.1 s (~1.7-1.9×), prose
+  36.9/36.4 → 23.2/24.2 s (~1.55×); every on reply logged `home=SystemMemory`, `loaded=true` and 42-59 head rounds
+  (48-61% of guesses kept), every off reply `loaded=false`. AU served 126-132 ms a round whatever the rows (1-5) and the
+  link ~130 ms, so tokens a round are the lever left on this chain. Prior art: llama.cpp takes one speculative type
+  from its params and fails the server where a draft model will not load (`server-context.cpp`); it sizes a load
+  before allocating (`common/fit.cpp`), which is what this asks of the drafter. Gotcha #1315.
 - #612 — `P1` — **`privacy_mode` did not keep the owner's saved prompts off the disk — CLOSED: fixed in 0.3.348.** The config
   reference promises "never write user prompts to disk"; from 0.3.346 the saved-prompt
   files (#605) were written whatever `privacy_mode` said. Found by the docs review of 2026-12-16. The worker pool is now

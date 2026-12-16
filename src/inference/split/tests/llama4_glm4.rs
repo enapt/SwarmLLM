@@ -481,6 +481,7 @@ fn test_llama4_moe_layer_forward() {
         drafter_head: None,
         drafter_head_bytes: 0,
         mtp_card_bytes: 0,
+        block_drafter_takes_the_card: false,
         drafter_hot: None,
         plain_steps: Default::default(),
         stand_in_prior: None,

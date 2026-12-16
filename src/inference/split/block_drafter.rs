@@ -1730,7 +1730,7 @@ fn charged(ct: &gguf_file::Content, shape: &DrafterShape) -> u64 {
 /// [`charged`] for the drafter file at `path`, read off its header alone.
 /// `None` where the header cannot be read or lacks a width (the load then
 /// says why).
-fn charged_in(path: &Path) -> Option<u64> {
+pub(super) fn charged_in(path: &Path) -> Option<u64> {
     let file = std::fs::File::open(path).ok()?;
     let ct = gguf_file::Content::read(&mut std::io::BufReader::new(file)).ok()?;
     let shape = DrafterShape::read(&ct).ok()?;

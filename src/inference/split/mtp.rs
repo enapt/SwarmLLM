@@ -246,6 +246,63 @@ pub(crate) fn split_head_home(
     }
 }
 
+/// Whether a guess head beside a split's first segment yields the card only to
+/// a block drafter that will really be attached there (on by default;
+/// `SWARMLLM_GUESS_HEAD_BESIDE_UNFIT_DRAFTER=0` restores the file test: any
+/// drafter file beside the model keeps the head on the card), for A/B inside
+/// one binary.
+pub(crate) fn guess_head_beside_unfit_drafter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_GUESS_HEAD_BESIDE_UNFIT_DRAFTER").as_deref() != Ok("0")
+    })
+}
+
+/// Will a block drafter beside a split's first segment, charged `charged`
+/// (`block_drafter::charged_in`; `None` = no drafter beside), be attached ON
+/// THE CARD, reading the output head (`head` bytes) there? Then a guess head
+/// beside it stays on the card too (#485): the two share that head. The
+/// drafter's own rule answers it (`block_drafter::try_attach_block_drafter`:
+/// its charge and the head it borrows beside ONE conversation, `card.1`, in
+/// the card's conversation budget `card.0`); beside a split's first segment
+/// it has no other home (`drafter_may_sit_in_system_memory` needs no
+/// borrowed head). Answered by the drafter's FILE instead, the Qwen3.8-27B's
+/// 3.3 GB drafter beside 21 layers on this node's 8 GB card (a 620 MB budget)
+/// held the head to the card's quarter, the drafter was refused at attach,
+/// and the split ran with neither guesser: 1.25 tokens a round (2026-12-16;
+/// #485 had measured the head in system memory at 5.0-6.2 tok/s against
+/// 3.1). Prior art: llama.cpp (4b1a27fa) takes ONE speculative type from its
+/// params (`draft` or `draft-mtp`, `common/speculative.cpp`) and fails the
+/// server where a draft model does not load (`server-context.cpp`) — no
+/// fallback to the file's own head to borrow; what it does give is sizing a
+/// load before it allocates (`common/fit.cpp`), which is what this asks of
+/// the drafter before the head's home is chosen.
+pub(crate) fn drafter_takes_the_card(
+    charged: Option<u64>,
+    head: u64,
+    card: (Option<u64>, u64),
+) -> bool {
+    drafter_fits_on_the_card(charged, head, card, guess_head_beside_unfit_drafter_on())
+}
+
+/// [`drafter_takes_the_card`]'s answer, the switch handed in (`weigh` false:
+/// any drafter beside takes it).
+fn drafter_fits_on_the_card(
+    charged: Option<u64>,
+    head: u64,
+    (budget, one_conversation): (Option<u64>, u64),
+    weigh: bool,
+) -> bool {
+    charged.is_some_and(|drafter| {
+        !weigh
+            || super::block_drafter::fits_beside_one_conversation(
+                budget,
+                drafter.saturating_add(head),
+                one_conversation,
+            )
+    })
+}
+
 /// Does a split's next-token block load, `here` bytes beside its device and
 /// `beside` of its routed experts in the machine's memory? Sent to the
 /// machine's memory ([`split_head_home`]) it was weighed there with its head;
@@ -1003,6 +1060,36 @@ mod tests {
         );
         // A machine whose room is not known is never handed it.
         assert_eq!(home(Some(127 * MB), None), SplitHeadHome::NoRoom);
+    }
+
+    #[test]
+    fn a_guess_head_yields_the_card_only_to_a_drafter_that_will_be_attached_there() {
+        const MB: u64 = 1 << 20;
+        let (head, one) = (994 * MB, 160 * MB);
+        let takes = |charged: Option<u64>, budget: Option<u64>| {
+            drafter_fits_on_the_card(charged, head, (budget, one), true)
+        };
+        // The 27B's first segment, 2026-12-16: a 3.3 GB drafter beside a
+        // 620 MB budget is refused at attach, so it takes nothing from the
+        // head, which may go to the machine's memory (#485).
+        assert!(!takes(Some(3_265 * MB), Some(620 * MB)));
+        // A drafter that fits beside one conversation keeps the head with it.
+        assert!(takes(Some(1_850 * MB), Some(6_000 * MB)));
+        // Exactly at the line: the drafter's own rule, `<=`.
+        assert!(takes(Some(100 * MB), Some(100 * MB + head + one)));
+        assert!(!takes(Some(100 * MB), Some(100 * MB + head + one - 1)));
+        // A budget nobody stated weighs nothing at attach: it attaches.
+        assert!(takes(Some(3_265 * MB), None));
+        // No drafter beside, nothing takes the card.
+        assert!(!takes(None, Some(6_000 * MB)));
+        assert!(!takes(None, None));
+        // The A/B's old arm: the file alone took it.
+        assert!(drafter_fits_on_the_card(
+            Some(3_265 * MB),
+            head,
+            (Some(620 * MB), one),
+            false
+        ));
     }
 
     /// The hot rows weighed off the tensor table before a head is read are

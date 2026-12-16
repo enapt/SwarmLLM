@@ -85,6 +85,11 @@ pub struct SplitModel {
     /// holds it ([`Self::guessers_card_bytes`]). 0 where it went to the
     /// processor or was not loaded.
     pub(super) mtp_card_bytes: u64,
+    /// A block drafter beside this first segment will be attached on its card
+    /// (`mtp::drafter_takes_the_card`, weighed at load): it reads the output
+    /// head there, so the head is read onto the card for it even where a
+    /// guess head's block went to the machine's memory (`shards`, #485).
+    pub(super) block_drafter_takes_the_card: bool,
     /// The first rows of the head a block drafter reads (`output`, else
     /// `drafter_head`), where that head is on the processor and no guess head
     /// keeps them already (`MtpHead::hot`): its guesses read them and the

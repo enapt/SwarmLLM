@@ -62,10 +62,13 @@ pub(super) struct SplitLoadOptions<'a> {
     /// (#425 (a), `mtp::HeadBeside::FirstSegment`). Only the part-file load
     /// reads the output head such a head borrows, so only it sets this.
     pub guess_head_beside_first: bool,
-    /// That head may load in the machine's memory where the card has no room
-    /// for it (`mtp::split_head_home`, #485): no block drafter sits beside the
-    /// model, which would read the same output head on the card.
-    pub guess_head_may_sit_in_system_memory: bool,
+    /// What a block drafter beside this first segment is charged
+    /// (`block_drafter::charged_in`, 0 where its header cannot be read),
+    /// `None` where none sits beside. That head may load in the machine's
+    /// memory where the card has no room for it (`mtp::split_head_home`,
+    /// #485) unless this drafter will be attached on the card
+    /// (`mtp::drafter_takes_the_card`), reading the same output head there.
+    pub block_drafter_charged: Option<u64>,
 }
 
 /// Element type the token-embedding table is dequantized to.
@@ -1514,7 +1517,7 @@ impl SplitModel {
                 cpu_expert_layers: placement.cpu_expert_layers,
                 expert_slots: placement.expert_slots,
                 guess_head_beside_first: false,
-                guess_head_may_sit_in_system_memory: false,
+                block_drafter_charged: None,
             },
         )
     }
@@ -1563,7 +1566,7 @@ impl SplitModel {
             cpu_expert_layers,
             expert_slots,
             guess_head_beside_first,
-            guess_head_may_sit_in_system_memory,
+            block_drafter_charged,
         } = opts;
         // Detect architecture prefix from GGUF metadata
         let arch_str = super::gguf_arch_str(&ct);
@@ -2439,6 +2442,11 @@ impl SplitModel {
         let mut mtp: Option<super::mtp::MtpHead> = None;
         // What that block keeps on the card (`SplitModel::guessers_card_bytes`).
         let mut mtp_card_bytes: u64 = 0;
+        // A block drafter beside a first segment that will be attached on the
+        // card, which then reads the output head there
+        // (`SplitModel::block_drafter_takes_the_card`); set where a guess head
+        // beside the segment is weighed.
+        let mut block_drafter_takes_the_card = false;
 
         if matches!(model_arch, ModelArch::DeepSeek2) {
             // ── DeepSeek-V2/V3: MLA + MoE loading ──
@@ -2943,10 +2951,29 @@ impl SplitModel {
             // (`mtp::split_head_home`, #485). The output head is read after
             // this load (`shards::drafter_head_info`), so it is weighed here
             // off the tensor table.
+            // Only a block drafter beside that will be ATTACHED on the card
+            // keeps the head there with it (`mtp::drafter_takes_the_card`):
+            // weighed by the drafter's own rule — its charge and the head
+            // beside one conversation of the planned context, the figure
+            // `SplitModel::planned_seq_len` gives its attach — before this
+            // load charges the guess head anything. `shards` reads the output
+            // head by this same answer (`SplitModel::block_drafter_takes_the_card`).
+            block_drafter_takes_the_card = super::mtp::drafter_takes_the_card(
+                block_drafter_charged,
+                ct.tensor_infos
+                    .get("output.weight")
+                    .map_or(0, super::tensor_byte_size),
+                (
+                    kv_budget_bytes,
+                    kv_growth.bytes_for(super::planned_context_length_with(
+                        context_length,
+                        super::max_seq_len_override(),
+                    )),
+                ),
+            );
             let split_head_home = match (mtp_index, beside) {
                 (Some(block), super::mtp::HeadBeside::FirstSegment)
-                    if guess_head_may_sit_in_system_memory
-                        && placement.device_for(last).is_cuda() =>
+                    if !block_drafter_takes_the_card && placement.device_for(last).is_cuda() =>
                 {
                     let head = ct.tensor_infos.get("output.weight");
                     let head_bytes = head.map_or(0, super::tensor_byte_size);
@@ -4000,6 +4027,7 @@ impl SplitModel {
             drafter_head: None,
             drafter_head_bytes: 0,
             mtp_card_bytes,
+            block_drafter_takes_the_card,
             drafter_hot: None,
             plain_steps: Default::default(),
             stand_in_prior: None,
