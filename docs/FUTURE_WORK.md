@@ -2196,7 +2196,7 @@ Weighed 2026-12-15, not changed: the planner reads the peer's stated 0 as "told 
 gotcha #330 — builds before v0.3.103 sent a zero for unknown; all are cut off now), plans it at its ceiling and is
 refused in 0.4 s before the same 503. Honouring a stated 0 at the face-value rungs would not stop it: the
 `PeersAtCeiling` rung exists for unreliable figures and would still ask. The carrier removes the need for the ask.
-**Changed 2026-12-16, after .347's field read**: the published `ram_room_stood_mb` is no unreliable figure, and the
+**Changed 2026-12-16, after .347's field read (released in 0.3.348)**: the published `ram_room_stood_mb` is no unreliable figure, and the
 carrier had not come (Australia's disk is full). The 27B answered (200, 45 tokens in 26 s, here → AU → TH → AU) only on
 its SECOND plan: the first put `[45, 63)` on `6871fc97` (`max_hostable_layers=23` from its ceiling, budget 0, room
 stood 72 MB), refused in 0.4 s — on every request, from every computer. The planner's ceiling is now held to the room a
@@ -5144,7 +5144,7 @@ conversation with 69 MB free and 1,310 MB in the pool (above). Not the field's 2
 Its worker did not stay put early: gone after turn 1's reply, back for turn 2 with 32 card layers, 28 at turn 3, 40
 from turn 4 (37 before turn 1) — whether stopped there or died is invisible from here, hence #551.
 
-**Field read 2026-12-16 and a fourth step (on main, not in a release yet).** Australia on v0.3.347, the 27B's
+**Field read 2026-12-16 and a fourth step (released in 0.3.348).** Australia on v0.3.347, the 27B's
 `[21,64)` loaded fresh four times in 20 min (#574's rig): each worker died at its FIRST prompt pass with `47 MB free of
 11902; pool holding 11200, 9382 in use (caches 0, saved prompts 0), 1817 kept; … asked again 11, granted 0` — no
 cache, no save, 1.8 GB the process held idle, and eleven ask-agains granted nothing. A trim gives back only whole
@@ -9719,7 +9719,7 @@ the model charges (`SplitModel::kv_homes`) and keep the fewest positions, the ev
 #### #376 — A near-full card loses a split's drafter to the processor: the planner's room for it is about a layer too generous
 `P2` · memory / scheduling · **PARTIAL** — 2026-10-30, narrowed 2026-12-16 · history: #275, #342's residual
 
-**Narrowed 2026-12-16 (on main, not in a release yet): this node's ranges are weighed as they load.**
+**Narrowed 2026-12-16 (released in 0.3.348): this node's ranges are weighed as they load.**
 `NodeCandidate::range_weights` is built for this node too, in its cost curve's layer
 (`ModelProcessPool::layer_price_for_planning`), and `charge_in_bound`'s local arm adds
 `excess_layers` beside the held ranges — the "What it takes" below, for every reader of the
@@ -11492,8 +11492,8 @@ retired before the 2026-09-09 index existed. The history of each is in the archi
 grep `^| N |`).
 
 **Closed 2026-12-16** (#611, #612)
-- #612 — `P1` — **`privacy_mode` did not keep the owner's saved prompts off the disk — CLOSED: fixed (on main, not in
-  a release yet).** The config reference promises "never write user prompts to disk"; from 0.3.346 the saved-prompt
+- #612 — `P1` — **`privacy_mode` did not keep the owner's saved prompts off the disk — CLOSED: fixed in 0.3.348.** The config
+  reference promises "never write user prompts to disk"; from 0.3.346 the saved-prompt
   files (#605) were written whatever `privacy_mode` said. Found by the docs review of 2026-12-16. The worker pool is now
   given `InferenceConfig::writes_saved_prompts_to_disk` at the start and on every reload; turned on while the node runs,
   the files go at once and every running worker stops writing (`DaemonMsg::SavedPromptsOffDisk`; a worker still
@@ -11501,7 +11501,7 @@ grep `^| N |`).
   shutdown save reads the setting live (`docs/invariants/memory.md` § "The owner's saved prompts outlive
   their worker, on disk"). Prior art: llama.cpp writes a slot's cache to disk only with `--slot-save-path`.
 - #611 — `P2` — **A segment's wait was ended by a peer's "superseded by a retry of the same request" — CLOSED: fixed
-  (on main, not in a release yet).** Request `653a8982` (this node's `node.log`, 06:26-06:27Z): a chained run here → TH
+  in 0.3.348.** Request `653a8982` (this node's `node.log`, 06:26-06:27Z): a chained run here → TH
   → Italy `[35,64)` timed out at 57 s while Italy grew its worker; the segment was re-run unchained and Italy sent the
   SAME step direct (position 0, layers 35-64); at Italy's pool the direct call took the chained call's response slot
   (gotcha #180's design), the chained call answered "superseded", and that answer — from the awaited node, its step
