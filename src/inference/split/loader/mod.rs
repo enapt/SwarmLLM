@@ -730,12 +730,7 @@ fn load_dense_mlp<R: std::io::Read + std::io::Seek>(
         .tensor_infos
         .contains_key(&format!("{prefix}.ffn_gate.weight"));
     let (ffn_gate, ffn_up) = if has_ffn_gate {
-        let gate = read("ffn_gate")?;
-        let up = read("ffn_up")?;
-        (
-            QMatMul::from_qtensor(gate).map_err(SwarmError::internal)?,
-            QMatMul::from_qtensor(up).map_err(SwarmError::internal)?,
-        )
+        gate_and_up_required(ct, reader, prefix, device)?
     } else {
         let fused_qt = read("ffn_up")?;
         let half = fused_qt.shape().dims()[0] / 2;
@@ -751,6 +746,226 @@ fn load_dense_mlp<R: std::io::Read + std::io::Seek>(
         ffn_up,
         activation,
     })
+}
+
+/// A dense feed-forward's gate and up (`{prefix}.ffn_gate.weight`,
+/// `{prefix}.ffn_up.weight`), the gate `None` where the file has none
+/// (Starcoder2's two-layer MLP). The ONE read of the pair for every loader
+/// path that builds a dense feed-forward, so each reads it as one weight on a
+/// card ([`read_as_one`]).
+fn gate_and_up<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    prefix: &str,
+    device: &Device,
+) -> Result<(Option<QMatMul>, QMatMul), SwarmError> {
+    let gate = format!("{prefix}.ffn_gate.weight");
+    let up = format!("{prefix}.ffn_up.weight");
+    let apart = |reader: &mut R, name: &str| {
+        let t = ct
+            .tensor(reader, name, device)
+            .map_err(|e| SwarmError::Internal(format!("Failed to load {name}: {e}")))?;
+        QMatMul::from_qtensor(t).map_err(SwarmError::internal)
+    };
+    if !ct.tensor_infos.contains_key(&gate) {
+        return Ok((None, apart(reader, &up)?));
+    }
+    if let Some(one) = read_as_one(ct, reader, &[&gate, &up], device)? {
+        if let Ok([g, u]) = <[QMatMul; 2]>::try_from(one) {
+            return Ok((Some(g), u));
+        }
+    }
+    Ok((Some(apart(reader, &gate)?), apart(reader, &up)?))
+}
+
+/// [`gate_and_up`] for a feed-forward that must have a gate.
+fn gate_and_up_required<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    prefix: &str,
+    device: &Device,
+) -> Result<(QMatMul, QMatMul), SwarmError> {
+    match gate_and_up(ct, reader, prefix, device)? {
+        (Some(gate), up) => Ok((gate, up)),
+        (None, _) => Err(SwarmError::Internal(format!(
+            "{prefix}.ffn_gate: cannot find tensor info for {prefix}.ffn_gate.weight"
+        ))),
+    }
+}
+
+/// A layer's Q, K and V where the file keeps them apart (`attn_q`, `attn_k`,
+/// `attn_v`): K and V `None` on a layer that reads another's cache
+/// (`reads_another_cache`: `LayerWeights::kv_source` — never read, and a file
+/// may leave them out, #588), V the very K where the file has none
+/// (`value_is_key`, Gemma 4). The ONE read of the three for the loops that
+/// build a standard layer, so each reads them as one weight on a card
+/// ([`read_as_one`]) where the loader would join them.
+fn q_k_v<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    prefix: &str,
+    device: &Device,
+    reads_another_cache: bool,
+    value_is_key: bool,
+) -> Result<(QMatMul, Option<QMatMul>, Option<QMatMul>), SwarmError> {
+    let name = |t: &str| format!("{prefix}.{t}.weight");
+    let apart = |reader: &mut R, t: &str| {
+        let w = ct
+            .tensor(reader, &name(t), device)
+            .map_err(|e| SwarmError::Internal(format!("Failed to load {prefix}.{t}: {e}")))?;
+        QMatMul::from_qtensor(w).map_err(SwarmError::internal)
+    };
+    if reads_another_cache {
+        return Ok((apart(reader, "attn_q")?, None, None));
+    }
+    if value_is_key {
+        let q = apart(reader, "attn_q")?;
+        let k = apart(reader, "attn_k")?;
+        return Ok((q, Some(k.clone()), Some(k)));
+    }
+    let names = [name("attn_q"), name("attn_k"), name("attn_v")];
+    let parts = [names[0].as_str(), names[1].as_str(), names[2].as_str()];
+    if let Some(one) = read_as_one(ct, reader, &parts, device)? {
+        if let Ok([q, k, v]) = <[QMatMul; 3]>::try_from(one) {
+            return Ok((q, Some(k), Some(v)));
+        }
+    }
+    let q = apart(reader, "attn_q")?;
+    let k = apart(reader, "attn_k")?;
+    let v = apart(reader, "attn_v")?;
+    Ok((q, Some(k), Some(v)))
+}
+
+/// Whether projections the loader would join on a card are read from the file
+/// straight into the one weight ([`read_as_one`]); `SWARMLLM_JOIN_AT_READ=0`
+/// reads them apart and joins them on the card, the A/B.
+fn joins_at_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_JOIN_AT_READ").as_deref() != Ok("0")
+            // `SWARMLLM_LOAD_READ=fresh` is #424's A/B of the read itself:
+            // there every weight goes through candle's own read.
+            && std::env::var("SWARMLLM_LOAD_READ").as_deref() != Ok("fresh")
+    })
+}
+
+/// A file's tensors that become ONE weight on a card
+/// (`layers::merge_projections_sharing_an_input`: rows of one type and width
+/// side by side), read from the file straight into that weight, each its row
+/// slice, in the order named — never read apart and joined on the card. A
+/// join on the card leaves about a part's size of the card's pool stuck where
+/// no trim gives it back: the 27B's range here with its five feed-forwards
+/// joined held 317 MB unused after the load's trim, 29 MB with joining off
+/// (2026-12-16, `~/swarmllm-gate/n1216/strand`, #367 (d)). `None` where the
+/// loader would not join them on a card: off a card, either switch off
+/// ([`crate::inference::layers::merges_projections`], [`joins_at_read`]),
+/// types or widths that differ, a type a product dequantizes.
+///
+/// Prior art: vLLM's merged linear layers (`MergedColumnParallelLinear`,
+/// `QKVParallelLinear`) allocate the one merged parameter and their
+/// `weight_loader` copies each checkpoint shard into its slice of it
+/// (`param.narrow(...).copy_(loaded_weight)`), so the parts never exist apart
+/// on the GPU; llama.cpp joins nothing at load and so has no such strand.
+fn read_as_one<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    names: &[&str],
+    device: &Device,
+) -> Result<Option<Vec<QMatMul>>, SwarmError> {
+    use candle_core::quantized::GgmlDType;
+    if names.len() < 2
+        || !device.is_cuda()
+        || !crate::inference::layers::merges_projections()
+        || !joins_at_read()
+    {
+        return Ok(None);
+    }
+    let Some(infos) = names
+        .iter()
+        .map(|n| ct.tensor_infos.get(*n))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let dtype = infos[0].ggml_dtype;
+    // Kept as plain tensors by every product (candle's `QMatMul::from_arc`),
+    // which the join refuses.
+    if matches!(dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16) {
+        return Ok(None);
+    }
+    let Ok((_, cols)) = infos[0].shape.dims2() else {
+        return Ok(None);
+    };
+    let mut rows = Vec::with_capacity(infos.len());
+    let mut spans = Vec::with_capacity(infos.len());
+    for info in &infos {
+        let Ok((r, c)) = info.shape.dims2() else {
+            return Ok(None);
+        };
+        let Some(elems) = r.checked_mul(c) else {
+            return Ok(None);
+        };
+        if info.ggml_dtype != dtype || c != cols || !elems.is_multiple_of(dtype.block_size()) {
+            return Ok(None);
+        }
+        let bytes = elems / dtype.block_size() * dtype.type_size();
+        spans.push((ct.tensor_data_offset + info.offset, bytes as u64));
+        rows.push(r);
+    }
+    let total = rows.iter().sum::<usize>();
+    let mut joined_bytes = TensorsInTurn {
+        reader,
+        spans,
+        next: 0,
+        left: 0,
+    };
+    let weight = candle_core::quantized::ggml_file::qtensor_read(
+        dtype,
+        &mut joined_bytes,
+        vec![total, cols],
+        device,
+    )
+    .map_err(|e| SwarmError::Internal(format!("Failed to load {} as one: {e}", names.join("|"))))?;
+    let fused = QMatMul::make_fused(weight).map_err(SwarmError::internal)?;
+    let mut offset = 0;
+    Ok(Some(
+        rows.into_iter()
+            .map(|r| {
+                let slice = QMatMul::from_fused_slice(fused.clone(), offset, r);
+                offset += r;
+                slice
+            })
+            .collect(),
+    ))
+}
+
+/// Several of a file's tensors read as one run of bytes, each from its own
+/// offset (`(offset, length)`, in turn) — what [`read_as_one`] hands the read
+/// of one weight's rows.
+struct TensorsInTurn<'r, R> {
+    reader: &'r mut R,
+    spans: Vec<(u64, u64)>,
+    next: usize,
+    left: u64,
+}
+
+impl<R: std::io::Read + std::io::Seek> std::io::Read for TensorsInTurn<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.left == 0 {
+            let Some(&(at, len)) = self.spans.get(self.next) else {
+                return Ok(0);
+            };
+            self.reader.seek(std::io::SeekFrom::Start(at))?;
+            self.next += 1;
+            self.left = len;
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let got = self.reader.read(&mut buf[..want])?;
+        self.left -= got as u64;
+        Ok(got)
+    }
 }
 
 /// Gemma 4's MoE layer's dense branch and its four norms ([`super::DenseBeside`],
@@ -2589,22 +2804,16 @@ impl SplitModel {
                         )?)
                     } else {
                         // Dense FFN for early DeepSeek layers
-                        let ffn_gate = ct
-                            .tensor(&mut file, &format!("{prefix}.ffn_gate.weight"), &device)
-                            .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_gate: {e}")))?;
+                        let (ffn_gate, ffn_up) =
+                            gate_and_up_required(&ct, &mut file, &prefix, &device)?;
                         let ffn_down = ct
                             .tensor(&mut file, &format!("{prefix}.ffn_down.weight"), &device)
                             .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_down: {e}")))?;
-                        let ffn_up = ct
-                            .tensor(&mut file, &format!("{prefix}.ffn_up.weight"), &device)
-                            .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_up: {e}")))?;
                         FfnVariant::Dense(Mlp {
-                            ffn_gate: Some(
-                                QMatMul::from_qtensor(ffn_gate).map_err(SwarmError::internal)?,
-                            ),
+                            ffn_gate: Some(ffn_gate),
                             ffn_down: QMatMul::from_qtensor(ffn_down)
                                 .map_err(SwarmError::internal)?,
-                            ffn_up: QMatMul::from_qtensor(ffn_up).map_err(SwarmError::internal)?,
+                            ffn_up,
                             activation: Activation::SiLU,
                         })
                     };
@@ -2649,15 +2858,11 @@ impl SplitModel {
                         .map_err(|e| SwarmError::Internal(format!("attn_v.bias: {e}")))?;
 
                     // Dense FFN for early DeepSeek layers
-                    let ffn_gate = ct
-                        .tensor(&mut file, &format!("{prefix}.ffn_gate.weight"), &device)
-                        .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_gate: {e}")))?;
+                    let (ffn_gate, ffn_up) =
+                        gate_and_up_required(&ct, &mut file, &prefix, &device)?;
                     let ffn_down = ct
                         .tensor(&mut file, &format!("{prefix}.ffn_down.weight"), &device)
                         .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_down: {e}")))?;
-                    let ffn_up = ct
-                        .tensor(&mut file, &format!("{prefix}.ffn_up.weight"), &device)
-                        .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_up: {e}")))?;
 
                     // Dense DeepSeek layers use standard attention — wrap as LayerVariant::Dense
                     layers.push(LayerVariant::Dense(LayerWeights {
@@ -2680,12 +2885,10 @@ impl SplitModel {
                         attn_q_norm: None,
                         attn_k_norm: None,
                         ffn: FfnVariant::Dense(Mlp {
-                            ffn_gate: Some(
-                                QMatMul::from_qtensor(ffn_gate).map_err(SwarmError::internal)?,
-                            ),
+                            ffn_gate: Some(ffn_gate),
                             ffn_down: QMatMul::from_qtensor(ffn_down)
                                 .map_err(SwarmError::internal)?,
-                            ffn_up: QMatMul::from_qtensor(ffn_up).map_err(SwarmError::internal)?,
+                            ffn_up,
                             activation: Activation::SiLU,
                         }),
                         ffn_norm: make_norm(ffn_norm_t, rms_norm_eps)?,
@@ -2793,23 +2996,15 @@ impl SplitModel {
                     )?)
                 } else {
                     // Dense FFN — gate is optional (absent in Starcoder2's 2-layer MLP)
-                    let ffn_gate_t = ct
-                        .tensor(&mut file, &format!("{prefix}.ffn_gate.weight"), &device)
-                        .ok();
+                    let (ffn_gate, ffn_up) = gate_and_up(&ct, &mut file, &prefix, &device)?;
                     let ffn_down_t = ct
                         .tensor(&mut file, &format!("{prefix}.ffn_down.weight"), &device)
                         .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_down: {e}")))?;
-                    let ffn_up_t = ct
-                        .tensor(&mut file, &format!("{prefix}.ffn_up.weight"), &device)
-                        .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_up: {e}")))?;
                     FfnVariant::Dense(Mlp {
-                        ffn_gate: ffn_gate_t
-                            .map(QMatMul::from_qtensor)
-                            .transpose()
-                            .map_err(SwarmError::internal)?,
+                        ffn_gate,
                         ffn_down: QMatMul::from_qtensor(ffn_down_t)
                             .map_err(SwarmError::internal)?,
-                        ffn_up: QMatMul::from_qtensor(ffn_up_t).map_err(SwarmError::internal)?,
+                        ffn_up,
                         activation,
                     })
                 };
@@ -3094,14 +3289,11 @@ impl SplitModel {
                         Activation::SiLU,
                     )?)
                 } else {
+                    let (gate, ffn_up) = gate_and_up_required(&ct, &mut *file, &prefix, &device)?;
                     FfnVariant::Dense(Mlp {
-                        ffn_gate: Some(q35_mm(
-                            &mut *file,
-                            format!("{prefix}.ffn_gate.weight"),
-                            &device,
-                        )?),
+                        ffn_gate: Some(gate),
                         ffn_down: q35_mm(&mut *file, format!("{prefix}.ffn_down.weight"), &device)?,
-                        ffn_up: q35_mm(&mut *file, format!("{prefix}.ffn_up.weight"), &device)?,
+                        ffn_up,
                         activation,
                     })
                 };
@@ -3396,60 +3588,17 @@ impl SplitModel {
                                             )),
                                         )
                                     } else {
-                                        let wq = ct_ref
-                                            .tensor(
-                                                &mut cursor,
-                                                &format!("{prefix}.attn_q.weight"),
-                                                device_ref,
-                                            )
-                                            .map_err(|e| {
-                                                SwarmError::Internal(format!(
-                                                    "Failed to load {prefix}.attn_q: {e}"
-                                                ))
-                                            })?;
-                                        let (wk, wv) = if kv_source.is_some() {
-                                            // Never read (`LayerWeights::kv_source`), and a
-                                            // file may leave them out (#588).
-                                            (None, None)
-                                        } else {
-                                            let wk = ct_ref
-                                                .tensor(
-                                                    &mut cursor,
-                                                    &format!("{prefix}.attn_k.weight"),
-                                                    device_ref,
-                                                )
-                                                .map_err(|e| {
-                                                    SwarmError::Internal(format!(
-                                                        "Failed to load {prefix}.attn_k: {e}"
-                                                    ))
-                                                })?;
-                                            let wk = QMatMul::from_qtensor(wk)
-                                                .map_err(SwarmError::internal)?;
-                                            let wv = if value_is_key(ct_ref, gemma4, &prefix) {
-                                                wk.clone()
-                                            } else {
-                                                let wv = ct_ref
-                                                    .tensor(
-                                                        &mut cursor,
-                                                        &format!("{prefix}.attn_v.weight"),
-                                                        device_ref,
-                                                    )
-                                                    .map_err(|e| {
-                                                        SwarmError::Internal(format!(
-                                                            "Failed to load {prefix}.attn_v: {e}"
-                                                        ))
-                                                    })?;
-                                                QMatMul::from_qtensor(wv)
-                                                    .map_err(SwarmError::internal)?
-                                            };
-                                            (Some(wk), Some(wv))
-                                        };
-                                        (
-                                            QMatMul::from_qtensor(wq)
-                                                .map_err(SwarmError::internal)?,
-                                            wk,
-                                            wv,
-                                        )
+                                        // Never read where the layer reads another's
+                                        // cache (`LayerWeights::kv_source`), and a file
+                                        // may leave them out (#588).
+                                        q_k_v(
+                                            ct_ref,
+                                            &mut cursor,
+                                            &prefix,
+                                            device_ref,
+                                            kv_source.is_some(),
+                                            value_is_key(ct_ref, gemma4, &prefix),
+                                        )?
                                     };
                                     let attention_wo = ct_ref
                                         .tensor(
@@ -3683,39 +3832,18 @@ impl SplitModel {
                             Some(QMatMul::from_fused_slice(fused, q_dim + k_dim, k_dim)),
                         )
                     } else {
-                        let wq = ct
-                            .tensor(file, &format!("{prefix}.attn_q.weight"), &device)
-                            .map_err(|e| SwarmError::Internal(format!("{prefix}.attn_q: {e}")))?;
                         // A layer reading another's cache never reads its K and V
                         // (`LayerWeights::kv_source`); a file may leave them out
                         // (#588: llama.cpp's TENSOR_NOT_REQUIRED on Gemma 4's
                         // shared layers), and one that keeps them is not charged.
-                        let (wk, wv) = if kv_source.is_some() {
-                            (None, None)
-                        } else {
-                            let wk = ct
-                                .tensor(file, &format!("{prefix}.attn_k.weight"), &device)
-                                .map_err(|e| {
-                                    SwarmError::Internal(format!("{prefix}.attn_k: {e}"))
-                                })?;
-                            let wk = QMatMul::from_qtensor(wk).map_err(SwarmError::internal)?;
-                            let wv = if value_is_key(&ct, gemma4, &prefix) {
-                                wk.clone()
-                            } else {
-                                let wv = ct
-                                    .tensor(file, &format!("{prefix}.attn_v.weight"), &device)
-                                    .map_err(|e| {
-                                        SwarmError::Internal(format!("{prefix}.attn_v: {e}"))
-                                    })?;
-                                QMatMul::from_qtensor(wv).map_err(SwarmError::internal)?
-                            };
-                            (Some(wk), Some(wv))
-                        };
-                        (
-                            QMatMul::from_qtensor(wq).map_err(SwarmError::internal)?,
-                            wk,
-                            wv,
-                        )
+                        q_k_v(
+                            &ct,
+                            file,
+                            &prefix,
+                            &device,
+                            kv_source.is_some(),
+                            value_is_key(&ct, gemma4, &prefix),
+                        )?
                     };
                     let wo = ct
                         .tensor(file, &format!("{prefix}.attn_output.weight"), &device)
@@ -3894,6 +4022,8 @@ impl SplitModel {
                 layers = layers.len(),
                 attention = joined.attention,
                 feed_forward = joined.feed_forward,
+                attention_read_as_one = joined.attention_read_as_one,
+                feed_forward_read_as_one = joined.feed_forward_read_as_one,
                 refused = joined.refused,
                 "DIAG: projections reading one activation joined into one weight"
             );
@@ -5267,6 +5397,207 @@ mod expert_stack_tests {
                 one_by_one.to_vec2::<f32>().unwrap(),
                 "{tokens} tokens: the one-region path parts from one expert at a time"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_as_one_tests {
+    use super::{gate_and_up, q_k_v, read_as_one, TensorsInTurn};
+    use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+    use candle_core::{Device, Tensor};
+    use std::io::Read;
+
+    /// `tensors` as a GGUF, written and parsed in memory.
+    fn written(tensors: &[(&str, &QTensor)]) -> (gguf_file::Content, std::io::Cursor<Vec<u8>>) {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut buf, &[], tensors).unwrap();
+        buf.set_position(0);
+        let ct = gguf_file::Content::read(&mut buf).unwrap();
+        (ct, buf)
+    }
+
+    /// A `[rows, 256]` Q4_K weight (a k-quant row is 256 wide).
+    fn q4k(rows: usize, seed: f32) -> QTensor {
+        let v: Vec<f32> = (0..rows * 256)
+            .map(|i| ((i as f32 * seed).sin()) * 0.5)
+            .collect();
+        let t = Tensor::from_vec(v, (rows, 256), &Device::Cpu).unwrap();
+        QTensor::quantize(&t, GgmlDType::Q4K).unwrap()
+    }
+
+    /// Each span is read from its own offset, in turn, whatever the size of
+    /// the reads that take it — an empty span included — and then nothing.
+    #[test]
+    fn tensors_in_turn_reads_each_span_from_its_own_offset() {
+        let file: Vec<u8> = (0..100u8).collect();
+        let spans = vec![(10, 5), (50, 3), (0, 0), (90, 4)];
+        let want: Vec<u8> = [10..15, 50..53, 90..94].into_iter().flatten().collect();
+        for chunk in [1, 2, 3, 64] {
+            let mut cursor = std::io::Cursor::new(file.clone());
+            let mut spans_read = TensorsInTurn {
+                reader: &mut cursor,
+                spans: spans.clone(),
+                next: 0,
+                left: 0,
+            };
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; chunk];
+            loop {
+                let n = spans_read.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got, want, "read {chunk} bytes at a time");
+        }
+    }
+
+    /// Off a card nothing is read as one — the processor's join (and its
+    /// repacked rows, #559) stays where it was — and a file without a gate
+    /// gives its up alone.
+    #[test]
+    fn off_a_card_the_pair_is_read_apart() {
+        let (gate, up) = (q4k(8, 0.013), q4k(12, 0.029));
+        let (ct, mut reader) = written(&[
+            ("blk.0.ffn_gate.weight", &gate),
+            ("blk.0.ffn_up.weight", &up),
+        ]);
+        let dev = Device::Cpu;
+        assert!(read_as_one(
+            &ct,
+            &mut reader,
+            &["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight"],
+            &dev
+        )
+        .unwrap()
+        .is_none());
+        let (g, u) = gate_and_up(&ct, &mut reader, "blk.0", &dev).unwrap();
+        let g = g.expect("the file names a gate");
+        assert!(!g.one_card_weight_with(&u));
+        assert_eq!(
+            (g.out_features().unwrap(), u.out_features().unwrap()),
+            (8, 12)
+        );
+
+        let (ct, mut reader) = written(&[("blk.0.ffn_up.weight", &up)]);
+        let (g, u) = gate_and_up(&ct, &mut reader, "blk.0", &dev).unwrap();
+        assert!(g.is_none());
+        assert_eq!(u.out_features().unwrap(), 12);
+    }
+
+    /// Q, K and V: all three, Q alone where the layer reads another's cache,
+    /// and K standing for V where the file has no V — off a card, each apart.
+    #[test]
+    fn q_k_v_gives_each_layer_shape_its_projections() {
+        let (q, k, v) = (q4k(16, 0.011), q4k(8, 0.023), q4k(8, 0.031));
+        let (ct, mut reader) = written(&[
+            ("blk.0.attn_q.weight", &q),
+            ("blk.0.attn_k.weight", &k),
+            ("blk.0.attn_v.weight", &v),
+        ]);
+        let dev = Device::Cpu;
+        let rows = |w: &Option<crate::inference::layers::QMatMul>| {
+            w.as_ref().map(|w| w.out_features().unwrap())
+        };
+        let (wq, wk, wv) = q_k_v(&ct, &mut reader, "blk.0", &dev, false, false).unwrap();
+        assert_eq!(
+            (wq.out_features().unwrap(), rows(&wk), rows(&wv)),
+            (16, Some(8), Some(8))
+        );
+        assert!(!wq.one_card_weight_with(wk.as_ref().unwrap()));
+        let (wq, wk, wv) = q_k_v(&ct, &mut reader, "blk.0", &dev, true, false).unwrap();
+        assert_eq!(
+            (wq.out_features().unwrap(), rows(&wk), rows(&wv)),
+            (16, None, None)
+        );
+        let (ct, mut reader) = written(&[("blk.0.attn_q.weight", &q), ("blk.0.attn_k.weight", &k)]);
+        let (_, wk, wv) = q_k_v(&ct, &mut reader, "blk.0", &dev, false, true).unwrap();
+        assert_eq!((rows(&wk), rows(&wv)), (Some(8), Some(8)));
+    }
+
+    /// On a card the gate and up, and Q, K and V, are read from the file into
+    /// ONE weight each (#367 (d)) and multiply exactly as the parts the loader
+    /// used to read apart and join on the card: the same bytes, side by side,
+    /// through the same kernel.
+    ///
+    /// ⚠ Needs a card: `cargo test --features candle-cuda --lib read_as_one
+    /// -- --nocapture`, and no SKIPPED line.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn on_a_card_the_pair_is_read_as_the_one_weight_the_join_made() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        // The card as a worker opens it (`load_device`, the one place: its pool
+        // keeps what it frees, #146).
+        let dev = super::load_device(false);
+        if !dev.is_cuda() {
+            eprintln!("SKIPPED gate|up read as one: no CUDA device");
+            return;
+        }
+        let (gate, up) = (q4k(64, 0.013), q4k(96, 0.029));
+        let (ct, mut reader) = written(&[
+            ("blk.0.ffn_gate.weight", &gate),
+            ("blk.0.ffn_up.weight", &up),
+        ]);
+        let (g, u) = gate_and_up(&ct, &mut reader, "blk.0", &dev).unwrap();
+        let g = g.expect("the file names a gate");
+        assert!(g.one_card_weight_with(&u), "read as one weight on the card");
+
+        use crate::inference::layers::QMatMul;
+        let mut apart = |name: &str| {
+            let t = ct.tensor(&mut reader, name, &dev).unwrap();
+            QMatMul::from_qtensor(t).unwrap()
+        };
+        let (ga, ua) = (apart("blk.0.ffn_gate.weight"), apart("blk.0.ffn_up.weight"));
+        let joined = QMatMul::joined(&[&ga, &ua])
+            .unwrap()
+            .expect("the card joins them");
+
+        // Q|K|V the same way, the three through one weight.
+        let (q, k, v) = (q4k(64, 0.011), q4k(32, 0.023), q4k(32, 0.031));
+        let (qct, mut qreader) = written(&[
+            ("blk.0.attn_q.weight", &q),
+            ("blk.0.attn_k.weight", &k),
+            ("blk.0.attn_v.weight", &v),
+        ]);
+        let (wq, wk, wv) = q_k_v(&qct, &mut qreader, "blk.0", &dev, false, false).unwrap();
+        let (wk, wv) = (wk.unwrap(), wv.unwrap());
+        assert!(wq.one_card_weight_with(&wk) && wk.one_card_weight_with(&wv));
+        let mut qapart = |name: &str| {
+            let t = qct.tensor(&mut qreader, name, &dev).unwrap();
+            QMatMul::from_qtensor(t).unwrap()
+        };
+        let qa = [
+            qapart("blk.0.attn_q.weight"),
+            qapart("blk.0.attn_k.weight"),
+            qapart("blk.0.attn_v.weight"),
+        ];
+        let qjoined = QMatMul::joined(&[&qa[0], &qa[1], &qa[2]])
+            .unwrap()
+            .expect("the card joins them");
+
+        for rows in [1, 4, 16] {
+            let x: Vec<f32> = (0..rows * 256).map(|i| ((i as f32) * 0.07).cos()).collect();
+            let x = Tensor::from_vec(x, (rows, 256), &dev).unwrap();
+            let pairs = [
+                (&g, &joined[0]),
+                (&u, &joined[1]),
+                (&wq, &qjoined[0]),
+                (&wk, &qjoined[1]),
+                (&wv, &qjoined[2]),
+            ];
+            for (read, made) in pairs {
+                let diff = (read.forward(&x).unwrap() - made.forward(&x).unwrap())
+                    .unwrap()
+                    .abs()
+                    .unwrap()
+                    .max_all()
+                    .unwrap()
+                    .to_scalar::<f32>()
+                    .unwrap();
+                assert_eq!(diff, 0.0, "{rows} rows");
+            }
         }
     }
 }

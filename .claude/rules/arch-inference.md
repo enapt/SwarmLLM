@@ -56,7 +56,7 @@ Default `cargo check` compiles no `cfg`-gated path: after changing a signature g
 Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark): the clock cannot resolve one; a captured dense step is ~99% weight read (DIAGNOSTICS 3e).
 
 - A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place. A/B `SWARMLLM_NORM_Q8`, `…_SILU_Q8`, `…_ADD_INTO=apart`.
-- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`; A/B `SWARMLLM_MERGE_PROJECTIONS=0`, processor `…_MERGE_FFN_ON_PROCESSOR=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
+- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`; on a card read as one, `loader::read_as_one`; A/B `…_MERGE_PROJECTIONS=0`, `…_JOIN_AT_READ=0`, processor `…_MERGE_FFN_ON_PROCESSOR=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
 - ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`). A card test takes `cuda_graph::card_to_itself()` first.
 
 → `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT", § "Q|K|V and gate|up are ONE weight"
@@ -77,7 +77,7 @@ Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One
 
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (#325)
 
-Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)` says where fewer). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `SWARMLLM_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` proves it fired. Few rows of large k-quant weights go to `mul_mat_via_rows_tc` first (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); never add 12.x.
+Vendored `quantized/cuda.rs::dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)` says where fewer). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `…_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` proves it fired. Few rows of large k-quant weights go to `mul_mat_via_rows_tc` first (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); never add 12.x.
 
 → `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ" and its subsections
 
@@ -95,7 +95,7 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 ## A decode step goes to the card as CUDA graphs
 
-`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps a graph per topology, for every shape (`cuda::GroupGraphs`; A/B `SWARMLLM_GRAPH_TOPOLOGIES=1`, `SWARMLLM_GRAPH_EXECS=per-shape`). A memory refusal sheds (`after_running_out`; A/B `SWARMLLM_CUDA_GRAPH_SHED=0`).
+`inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps a graph per topology, for every shape (`cuda::GroupGraphs`; A/B `…_GRAPH_TOPOLOGIES=1`, `…_GRAPH_EXECS=per-shape`). A memory refusal sheds (`after_running_out`; A/B `…_CUDA_GRAPH_SHED=0`).
 
 → `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", "A graph pays only when it is updated" and the next, "A layer group keeps a graph per topology", "Qwen 3.5's decode steps are captured too", "A mixture-of-experts layer stacked on the card is captured too"
 
@@ -113,7 +113,7 @@ Run `examples/flash_reference_check.rs` at every head width a family uses before
 
 ## How a layer keeps its KV cache — `layers::kv_storage` is the one answer
 
-**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND priced (`kv_budget::KvLayout`); writes go via `layers::appending_to`. Processor kernels read halves and 8-bit rows in place (`attn_rows::chunk_partials_of`). 8-bit rows (#606, AVX2+ARM default: `…_KV_Q8_PROCESSOR=0|1`; ARM scores: `…_Q8_SCORES`): VALUES via `kv_write::values_of`. A/B `SWARMLLM_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen|registers`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
+**`layers::kv_storage`** (`KvAttention` REQUIRED) is how a layer keeps its cache, built AND priced (`kv_budget::KvLayout`); writes go via `layers::appending_to`. Processor kernels read halves and 8-bit rows in place (`attn_rows::chunk_partials_of`). 8-bit rows (#606, AVX2+ARM default: `…_KV_Q8_PROCESSOR=0|1`; ARM scores: `…_Q8_SCORES`): VALUES via `kv_write::values_of`. A/B `…_KV_F16=0`, `…_KV_F16_PROCESSOR=0`, `…_HALF_ATTN=widen|registers`, `…_KV_WRITE_PAIR=apart`, `…_KV_HEADS_FIRST=apart`.
 
 → `docs/invariants/inference.md` § "A card keeps its KV cache as f16", § "The processor keeps its KV cache as f16", § "The processor's KV cache as 8-bit rows"
 
@@ -125,7 +125,7 @@ A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no cau
 
 ## A tree of guesses is read through ONE wrapper, each row at its own depth (#134)
 
-**`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with all outside a kernel made before it. A/B `SWARMLLM_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
+**`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with all outside a kernel made before it. A/B `…_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
 
 → `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card: one tree kernel, captured as a graph" and the two after it, § "A tree level's rows are ranked on the card in two launches"
 
@@ -185,7 +185,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `SWARMLLM_MTP=0`); `split::block_drafter` (`SWARMLLM_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `SWARMLLM_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (`…_ON_HYBRID=0`), and lends room: `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). Its pace: `SiblingPace` (`…_PACE_CARRIED=0`).
+Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `…_MTP=0`); `split::block_drafter` (`…_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `…_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (`…_ON_HYBRID=0`), and lends room: `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). Its pace: `SiblingPace` (`…_PACE_CARRIED=0`).
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 

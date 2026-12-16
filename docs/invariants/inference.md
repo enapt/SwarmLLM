@@ -2722,6 +2722,27 @@ it in FFN up + gate) and the commit kept gate|up apart on the processor; the thr
 llama.cpp keeps gate and up apart on every backend; at 4 threads a processor's decode is memory-bound, so the join's
 gain there is the saved quantization and dispatch, ~2-3%.
 
+**On a card the joined weight is READ as one, never joined after (2026-12-17, #367 (d)).** Joining on the card
+(`QTensor::rows_joined` after each part's upload) made the joined weight a new allocation and freed its parts as holes
+among weights the pool's trim cannot give back (12-16's reading: the 27B's `[0,21)` + `[63,64)` left 317 MB after its
+load, 29 MB with `SWARMLLM_MERGE_PROJECTIONS=0`; FUTURE_WORK #367 (d)). `loader::read_as_one` reads the parts' bytes from the file, each
+from its own offset (`TensorsInTurn`), straight into ONE weight (`ggml_file::qtensor_read`) and hands out its row slices,
+so no part is ever its own allocation. The load sites ask `gate_and_up` / `gate_and_up_required` / `q_k_v`; a pair it
+cannot read as one (different types or widths, a processor, an unquantized weight) is read apart and joined as before.
+A/B `SWARMLLM_JOIN_AT_READ=0`; the DIAG line counts `attention_read_as_one` / `feed_forward_read_as_one`. Prior art: vLLM's
+`MergedColumnParallelLinear` / `QKVParallelLinear` allocate the fused parameter and their `weight_loader` copies each
+shard into its slice (`param.narrow(...).copy_(loaded_weight)`); llama.cpp joins nothing at load. **Measured** on this
+RTX 3070 (one binary, the switch the off arm): Llama 3.1 8B Q4_K_M whole, 16 Q|K|V + 32 gate|up read as one — stranded
+after the idle trim **79 MB vs 111 MB**, every one of 8 node arms (`~/swarmllm-gate/n1216b/joinread/out{2,3}`), replies
+byte-identical; the load by itself (`prefill_bench`, one load a process, live node stopped, page cache warmed, ABBA × 5,
+`n1216b/loadtime/`) **1,086-1,116 ms vs 1,176-1,271 ms**, `read_ms` level (507-537 vs 504-575): the on-card copies are
+gone. The 27B's first segment `[0,21)` (here → AU `[21,64)`, `swarm_route` excluding the peer that led the plan, 5 gate|up
+read as one; `joinread/out5`, ABBA): after the idle trim **92 / 60 MB** (pool / cache reserved over in use) vs **124 /
+92 MB**, both arms alike twice — one 32 MB chunk, as on the 8B. The 317-380 MB stranded on 12-16's morning came back in
+NEITHER arm (reserved 5,600 MB after the load in all four, trimmed to 5,344-5,408 at idle): on today's main the join is not
+what held it. ⚠ Time a load OUTSIDE a running node: node arms read 1.4-2.3 s vs 0.5 s apart at random (3 of 4 "on" arms slow,
+0 of 4 "off") with the files cached a moment before — WSL's `autoMemoryReclaim=dropcache` and the daemon beside the load.
+
 **The shares' SiLU kernel takes its row from the grid, not a division (2026-11-30).** `silu_mul_rows_f32` first found
 each element's row as `i / width` over `size_t`. A card has no integer divider, so that is dozens of instructions an
 element, and the pass ran well under the card's bandwidth.

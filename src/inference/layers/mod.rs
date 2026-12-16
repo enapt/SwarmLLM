@@ -115,6 +115,21 @@ impl QMatMul {
         }
     }
 
+    /// Whether this and `other` are row slices of ONE weight on a card — a
+    /// pair the loader read as one (`split::loader::read_as_one`, #367 (d)).
+    pub(crate) fn one_card_weight_with(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (
+                QMatMulInner::FusedSlice { fused: a, .. },
+                QMatMulInner::FusedSlice { fused: b, .. },
+            ) => {
+                std::sync::Arc::ptr_eq(a, b)
+                    && self.joined_weight_device().is_some_and(|d| d.is_cuda())
+            }
+            _ => false,
+        }
+    }
+
     /// Where a weight not yet joined to another is held, if it is quantized.
     fn quantized_weight_device(&self) -> Option<Device> {
         match &self.inner {
@@ -4797,6 +4812,14 @@ pub(crate) struct ProjectionsJoined {
     pub(crate) feed_forward: usize,
     /// Groups the device refused to join (kept apart).
     pub(crate) refused: usize,
+    /// Q|K|V already one weight on a card, read so from the file
+    /// (`split::loader::read_as_one`; a file's own `attn_qkv` too): not joined
+    /// here, and not counted in [`Self::attention`].
+    pub(crate) attention_read_as_one: usize,
+    /// Gate|up pairs already one weight on a card, read so from the file
+    /// (`split::loader::read_as_one`; Phi-3's own `ffn_up` too): not joined
+    /// here, and not counted in [`Self::feed_forward`].
+    pub(crate) feed_forward_read_as_one: usize,
 }
 
 /// Join the projections that read ONE activation into one weight each
@@ -4845,9 +4868,16 @@ pub(crate) fn merge_projections_sharing_an_input(
     };
     let mut attention = 0;
     let mut feed_forward = 0;
+    let (mut attention_read_as_one, mut feed_forward_read_as_one) = (0, 0);
     for layer in layers.iter_mut() {
         let mut card = None;
         if let LayerVariant::Dense(w) = &mut *layer {
+            if w.attention_wk
+                .as_ref()
+                .is_some_and(|k| w.attention_wq.one_card_weight_with(k))
+            {
+                attention_read_as_one += 1;
+            }
             if let (None, Some(k), Some(v)) = (w.kv_source, &w.attention_wk, &w.attention_wv) {
                 let parts = [&w.attention_wq, k, v];
                 if let Some(Ok([q, k, v])) = join(&parts, "Q|K|V").map(<[QMatMul; 3]>::try_from) {
@@ -4858,6 +4888,12 @@ pub(crate) fn merge_projections_sharing_an_input(
             }
         }
         if let FfnVariant::Dense(m) = layer.ffn_mut() {
+            if m.ffn_gate
+                .as_ref()
+                .is_some_and(|g| g.one_card_weight_with(&m.ffn_up))
+            {
+                feed_forward_read_as_one += 1;
+            }
             let pair = m
                 .ffn_gate
                 .as_ref()
@@ -4878,6 +4914,8 @@ pub(crate) fn merge_projections_sharing_an_input(
     }
     joined.attention = attention;
     joined.feed_forward = feed_forward;
+    joined.attention_read_as_one = attention_read_as_one;
+    joined.feed_forward_read_as_one = feed_forward_read_as_one;
     joined
 }
 
@@ -9015,7 +9053,9 @@ mod batched_attention_tests {
             ProjectionsJoined {
                 attention: 1,
                 feed_forward: 1,
-                refused: 0
+                refused: 0,
+                attention_read_as_one: 0,
+                feed_forward_read_as_one: 0
             }
         );
         let LayerVariant::Dense(together) = layers.remove(0) else {
