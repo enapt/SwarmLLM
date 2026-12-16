@@ -13369,10 +13369,24 @@ impl ModelProcessPool {
     }
 
     /// Whether future-spawned workers also keep the owner's saved prompts on
-    /// disk (`InferenceConfig::writes_saved_prompts_to_disk`, FUTURE_WORK #605).
-    pub fn set_prefix_cache_on_disk(&self, on_disk: bool) {
+    /// disk (`InferenceConfig::writes_saved_prompts_to_disk`, FUTURE_WORK #605);
+    /// answers whether they did until now.
+    pub fn set_prefix_cache_on_disk(&self, on_disk: bool) -> bool {
         self.prefix_cache_on_disk
-            .store(on_disk, std::sync::atomic::Ordering::Relaxed);
+            .swap(on_disk, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The owner turned privacy mode on, or the saved prompts' setting off,
+    /// while the node runs (FUTURE_WORK #612): every live worker stops writing
+    /// them and deletes what is on disk, by the bounded fan-out.
+    pub async fn keep_saved_prompts_off_disk(&self) {
+        self.notify_every_worker(&DaemonMsg::SavedPromptsOffDisk, "saved prompts off disk")
+            .await;
+    }
+
+    /// The data directory this pool's workers are started with.
+    pub(crate) fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
     }
 
     /// What [`Self::set_prefix_cache_on_disk`] last set.

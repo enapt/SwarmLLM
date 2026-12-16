@@ -349,6 +349,7 @@ pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> Hold {
         | DaemonMsg::KeepReply(_)
         | DaemonMsg::Pace { .. }
         | DaemonMsg::CardBusyBeside { .. }
+        | DaemonMsg::SavedPromptsOffDisk
         | DaemonMsg::Shutdown => Hold::No,
     }
 }
@@ -594,6 +595,7 @@ mod tests {
             draft,
             DaemonMsg::ReadCardFree,
             DaemonMsg::Shutdown,
+            DaemonMsg::SavedPromptsOffDisk,
             DaemonMsg::Pace { pause_permille: 0 },
             DaemonMsg::CardBusyBeside { busy: true },
             DaemonMsg::CancelRequest {

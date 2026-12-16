@@ -177,6 +177,13 @@ pub enum DaemonMsg {
     /// and only while the hold is on. Taken by the reader task at once, like
     /// `Pace`. One binary, so no feature gate.
     CardBusyBeside { busy: bool },
+    /// The owner turned privacy mode on, or the saved prompts' setting off,
+    /// while this worker runs (FUTURE_WORK #612): stop writing the owner's
+    /// saved prompts and delete what is on disk. Taken by the main loop,
+    /// where every write is made, so none follows it. Sent by
+    /// `ModelProcessPool::keep_saved_prompts_off_disk`. One binary, so no
+    /// feature gate.
+    SavedPromptsOffDisk,
     /// Graceful shutdown — worker exits cleanly.
     Shutdown,
 }

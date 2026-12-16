@@ -15131,6 +15131,12 @@ async fn handle_daemon_msg(
         DaemonMsg::CardBusyBeside { busy } => {
             crate::inference::clock_hold::set_busy_beside(busy);
         }
+        // Privacy mode turned on while this worker runs (#612): no write
+        // follows, here where every write is made, and what is there goes.
+        DaemonMsg::SavedPromptsOffDisk => {
+            prefix_cache.withdraw_disk_tier();
+            crate::inference::split::saved_prompts::DiskTier::delete_all(data_dir);
+        }
         DaemonMsg::Shutdown => {
             let _ = send_worker(writer, &WorkerMsg::Bye, &[]).await;
             return true;

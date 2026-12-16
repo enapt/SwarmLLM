@@ -930,6 +930,20 @@ mod tests {
 
     const TWO: [Device; 2] = [Device::Cpu, Device::Cpu];
 
+    /// Privacy mode turned on while a worker runs (FUTURE_WORK #612): its tier
+    /// answers no more, so nothing more is noted, written or read.
+    #[test]
+    fn a_withdrawn_tier_is_no_tier() {
+        let (_dir, tier) = tier_with_header(b"header");
+        let cache = crate::inference::split::prefix_cache::PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        cache.attach_disk_tier(tier);
+        assert!(cache.disk_tier().is_some(), "attached, the tier answers");
+        cache.withdraw_disk_tier();
+        assert!(
+            cache.disk_tier().is_none(),
+            "withdrawn, nothing more reaches the disk"
+        );
+    }
     #[test]
     fn a_saved_prompt_comes_back_value_for_value_narrowed_to_what_the_next_prompt_shares() {
         let (dir, tier) = tier_with_header(b"header-a");

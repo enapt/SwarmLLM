@@ -2306,9 +2306,20 @@ impl SharedState {
             .set_max_seq_len_override(live.inference.max_seq_len_override);
         // The next worker writes the owner's saved prompts to disk, or deletes
         // them, as the file says now: `privacy_mode` turned on in a reload
-        // must not wait for a restart to keep prompts off the disk.
-        self.model_process_pool
-            .set_prefix_cache_on_disk(live.inference.writes_saved_prompts_to_disk());
+        // must not wait for a restart to keep prompts off the disk (#612).
+        // Turned off, what is on disk goes now, and the workers already
+        // running stop writing and delete theirs (a write between the two is
+        // deleted by the worker's own).
+        let on_disk = live.inference.writes_saved_prompts_to_disk();
+        if self.model_process_pool.set_prefix_cache_on_disk(on_disk) && !on_disk {
+            crate::inference::split::saved_prompts::DiskTier::delete_all(
+                self.model_process_pool.data_dir(),
+            );
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let pool = self.model_process_pool.clone();
+                runtime.spawn(async move { pool.keep_saved_prompts_off_disk().await });
+            }
+        }
         let enabled = live.auto_manage.enabled;
         let was = self
             .models
@@ -8801,6 +8812,46 @@ mod live_config_tests {
         );
     }
 
+    /// Privacy mode turned on while the node runs (FUTURE_WORK #612): the next
+    /// worker keeps the owner's saved prompts off the disk, and what is there
+    /// goes at once, not at the next model load. Its own data directory: the
+    /// default one is this machine's real one.
+    #[test]
+    fn privacy_mode_turned_on_while_running_keeps_saved_prompts_off_the_disk() {
+        use crate::identity::Identity;
+        use crate::inference::executor::ModelExecutor;
+        use crate::storage::db::Database;
+        let data = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let mut boot = crate::config::Config::default();
+        boot.node.data_dir = data.path().to_path_buf();
+        let (state, _, _) = crate::daemon::SharedState::new(
+            boot,
+            Identity::generate(),
+            Database::open(db_dir.path()).unwrap(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(ModelExecutor::new())),
+            None,
+        );
+        assert!(
+            state.model_process_pool.prefix_cache_on_disk(),
+            "the default writes the owner's saved prompts to disk"
+        );
+        let saved = crate::inference::split::saved_prompts::root_in(data.path());
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::write(saved.join("a-paused-conversation"), b"kv").unwrap();
+        let mut file = (**state.cfg()).clone();
+        file.inference.privacy_mode = true;
+        state.make_config_live(file);
+        assert!(
+            !state.model_process_pool.prefix_cache_on_disk(),
+            "privacy mode turned on in a reload keeps the next worker's saved prompts off the disk"
+        );
+        assert!(
+            !saved.exists(),
+            "and the saved prompts already on disk go now, not at the next model load"
+        );
+    }
+
     #[test]
     fn a_config_made_live_sets_what_subsystems_keep_outside_it() {
         use std::sync::atomic::Ordering;
@@ -8814,16 +8865,7 @@ mod live_config_tests {
         file.auto_manage.enabled = flipped;
         let compress = !file.inference.activation_compression;
         file.inference.activation_compression = compress;
-        assert!(
-            state.model_process_pool.prefix_cache_on_disk(),
-            "the default writes the owner's saved prompts to disk"
-        );
-        file.inference.privacy_mode = true;
         state.make_config_live(file);
-        assert!(
-            !state.model_process_pool.prefix_cache_on_disk(),
-            "privacy mode turned on in a reload keeps the next worker's saved prompts off the disk"
-        );
         assert_eq!(
             state.model_process_pool.activation_compression(),
             compress,

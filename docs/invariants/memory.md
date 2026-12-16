@@ -8012,11 +8012,16 @@ rate); a split's chain-keyed entries and a recurrent or slid snapshot are not wr
 
 **`privacy_mode` keeps them off the disk too (2026-12-16).** `inference.privacy_mode` is documented as "never write
 user prompts to disk", but from 0.3.346 the files were written whatever it said: the switch reached only the router's
-database copy. Found by the docs review before 0.3.348's cut. Now `InferenceConfig::writes_saved_prompts_to_disk`
+database copy. Found by a docs review the same day. Now `InferenceConfig::writes_saved_prompts_to_disk`
 (`prefix_cache_on_disk && !privacy_mode`) is the one answer the worker pool is given, at the start and on every
-reload (`apply_what_subsystems_hold`), so turning privacy mode on stops the next worker writing and deletes what is
-there at its load, as `prefix_cache_on_disk = false` already did. Test: `a_config_made_live_sets_what_subsystems_keep_outside_it`
-(red with the reload's set removed). Prior art: llama.cpp's server writes a slot's cache to disk only with
+reload (`apply_what_subsystems_hold`). Turned OFF while the node runs, it reaches what is already running too — the
+review of the first fix caught that it reached only the next worker: the reload deletes the files at once and tells
+every live worker (`DaemonMsg::SavedPromptsOffDisk`, the bounded fan-out), which withdraws its tier
+(`PrefixCache::withdraw_disk_tier`, so `disk_tier()` answers `None`) and deletes again in its main loop, where every
+write is made, so a write between the two goes too. Turned back ON, it reaches the next worker only. The router's
+shutdown save of KV sessions reads `privacy_mode` live (`cfg()`; it read the boot snapshot). Tests:
+`privacy_mode_turned_on_while_running_keeps_saved_prompts_off_the_disk` (its own data directory — the default is
+this machine's real one), `a_withdrawn_tier_is_no_tier`. Prior art: llama.cpp's server writes a slot's cache to disk only with
 `--slot-save-path`; a browser's private mode keeps no history on disk.
 
 ## Moved from arch-worker-memory.md (trim of 2026-11-17)

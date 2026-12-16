@@ -1010,6 +1010,10 @@ pub struct PrefixCache {
     /// attached once at the worker's start; unset in tests and where the
     /// setting is off.
     disk: std::sync::OnceLock<super::saved_prompts::DiskTier>,
+    /// Set once the owner turns the disk tier off while the worker runs
+    /// (`DaemonMsg::SavedPromptsOffDisk`, FUTURE_WORK #612): [`Self::disk_tier`]
+    /// answers `None` from then on.
+    disk_withdrawn: std::sync::atomic::AtomicBool,
 }
 
 impl PrefixCache {
@@ -1033,6 +1037,7 @@ impl PrefixCache {
             block_tokens,
             enabled,
             disk: std::sync::OnceLock::new(),
+            disk_withdrawn: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1042,9 +1047,24 @@ impl PrefixCache {
         let _ = self.disk.set(tier);
     }
 
-    /// The disk tier, where one is attached and the cache is on.
+    /// The disk tier, where one is attached, the cache is on and the owner
+    /// has not turned it off since.
     pub(crate) fn disk_tier(&self) -> Option<&super::saved_prompts::DiskTier> {
-        self.disk.get().filter(|_| self.enabled)
+        self.disk.get().filter(|_| {
+            self.enabled
+                && !self
+                    .disk_withdrawn
+                    .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    /// Answer no disk tier from now on (FUTURE_WORK #612): privacy mode turned
+    /// on, or the setting off, while this worker runs — nothing more is noted,
+    /// written or read. A tier is never attached again; the setting turned
+    /// back on reaches the next worker.
+    pub(crate) fn withdraw_disk_tier(&self) {
+        self.disk_withdrawn
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// The snapshot kept for `tokens` — from the token-keyed entry that starts
