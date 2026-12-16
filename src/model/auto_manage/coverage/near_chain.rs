@@ -1430,7 +1430,12 @@ impl AutoShardManager {
         };
         let mut machines = Vec::with_capacity(nodes.len());
         for node in nodes {
-            let Some(ceiling) = self.ceiling_layers(&node, manifest, curve) else {
+            // As carrying counts it — a processor machine by the room it has had
+            // lately (#550, `carry_layers`), so a chain is not planned over
+            // layers a machine's owner keeps it from ever running.
+            let Some(ceiling) =
+                self.carry_layers(&node, manifest, curve, super::Counting::RoomLately)
+            else {
                 if node == local
                     || (reach == Reach::Near && state.connected_node_ids.contains(&node))
                 {
@@ -3009,6 +3014,27 @@ mod tests {
             .model_memory_ceiling_mb = None;
         assert!(s.chain().is_none());
         assert!(s.offered().is_empty());
+    }
+
+    /// A machine is weighed by the room it has had lately, as carrying counts
+    /// it (#550), never its ceiling alone (2026-12-16): the near machine, its
+    /// ceiling room for 20 layers, stating a model budget of 0 with 72 MB the
+    /// most room it kept through any half hour of six, is named for no layer.
+    #[test]
+    fn a_machine_with_no_room_lately_is_named_for_no_layer() {
+        let s = fleet(4.0);
+        let names_near = |s: &Swarm| {
+            s.chain()
+                .is_some_and(|c| c.segments.iter().any(|(node, _)| node == &s.near))
+        };
+        assert!(names_near(&s), "control: the near machine carries its part");
+        {
+            let mut peer = s.state.peer_registry.get_mut(&s.near).unwrap();
+            let c = peer.capability.as_mut().unwrap();
+            c.ram_model_budget_mb = Some(0);
+            c.ram_room_stood_mb = Some(72);
+        }
+        assert!(!names_near(&s), "no room for a layer in six hours");
     }
 
     /// A node with no header for an asked-for model learns it when a near

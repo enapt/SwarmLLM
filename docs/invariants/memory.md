@@ -5594,6 +5594,13 @@ only when the connected swarm's ceilings could carry it at all:
   `a_roomless_holder_keeps_the_part_only_it_holds_until_another_does` — each red with its clause
   planted off. A/B `SWARMLLM_CARRY_BY_ROOM=0`. Known limits: a restart starts the holder's record empty (the
   least of the run under way); a peer may state any figure, bounded by the ceiling it states.
+  **Every placement path counts a machine so (2026-12-16)**: card ranges (`card_ranges.rs`, a processor's run)
+  and near chains (`near_chain.rs`, a machine's share) weighed it by `ceiling_layers` alone. The 35B's card-ranges plan
+  at 04:11Z gave `6871fc97` (0 MB stated for hours, 72 MB stood) a 12-layer processor run and the Italian Mac `0-25`
+  with room for 16, so the plan read covered and nobody with room fetched — while carrying, on the same figures,
+  counted both short. Both now ask `carry_layers(.., RoomLately)`, under carrying's switch. The request planner holds
+  its ceiling the same way (`scheduler::ceiling_held_to_room_lately`, `docs/invariants/scheduling.md`). Tests
+  `a_processor_with_no_room_lately_is_planned_no_run`, `a_machine_with_no_room_lately_is_named_for_no_layer`.
 - **One carrier at a time, fetching only the shortfall.** `parts_to_carry` is the ONE plan: the
   parts a machine lacks, in model order, each counted only for what it ADDS to the holders' max flow
   (`layers_carried` with the machine holding it; a part whose layers another holder already carries

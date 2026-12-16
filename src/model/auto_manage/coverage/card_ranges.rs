@@ -818,7 +818,16 @@ impl AutoShardManager {
             if self.passed_over_for_card_range(&manifest.id, &node) {
                 continue;
             }
-            let Some(ceiling) = self.ceiling_layers(&node, manifest, curve) else {
+            // Counted as carrying counts it: a processor machine by the room it
+            // has had lately, never a ceiling its owner's programs keep it under
+            // (#550; 2026-12-16 the 35B planned `6871fc97` — 0 MB stated for
+            // hours — a 12-layer run, and the Italian Mac 25 where it had room
+            // for 16, so the plan read as covered and nobody with room fetched).
+            // Prior art as `carry_layers`: HDFS counts only replicas on nodes
+            // able to serve a block when it decides one is under-replicated.
+            let Some(ceiling) =
+                self.carry_layers(&node, manifest, curve, super::Counting::RoomLately)
+            else {
                 if node == local {
                     return None;
                 }
@@ -2081,6 +2090,36 @@ mod manager_tests {
         assert_eq!(
             f.manager.card_range_copy(&f.part(6)),
             CardRangeCopy::InThisRun
+        );
+    }
+
+    /// A processor machine is weighed by the room it has had lately, as
+    /// carrying counts it (#550), never its ceiling alone (2026-12-16): the
+    /// machine above, with memory for all 32 layers but stating a model budget
+    /// of 0 and 72 MB the most room it kept through any half hour of six, is
+    /// planned no run — the eight layers the cards leave short are not placed on
+    /// a computer that cannot run them. With room lately for them, it is.
+    #[test]
+    fn a_processor_with_no_room_lately_is_planned_no_run() {
+        let f = fleet();
+        let stating = |budget_mb: u64, stood_mb: u64| {
+            let mut own = (*f.state.local_capability.load_full().unwrap()).clone();
+            own.gpu = None;
+            own.ram_model_budget_mb = Some(budget_mb);
+            own.ram_room_stood_mb = Some(stood_mb);
+            f.state.local_capability.store(Some(Arc::new(own)));
+        };
+        stating(0, 72);
+        assert!(
+            f.run().unwrap_or_default().is_empty(),
+            "no room for a layer in six hours: no run"
+        );
+        let (fixed_mb, per_layer_mb) = CURVE;
+        stating(0, fixed_mb + 8 * per_layer_mb);
+        assert_eq!(
+            f.run(),
+            Some(vec![6, 7]),
+            "room lately for its eight layers"
         );
     }
 
