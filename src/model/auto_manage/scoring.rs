@@ -1769,8 +1769,9 @@ mod fetch_what_prune_keeps {
     const MIB: u64 = 1024 * 1024;
     const PART: u64 = 500 * MIB;
 
-    /// A connected peer 10 ms away holding shard `index` of `mid`. Close, so
-    /// the region guard's no-region fallback (two holders under 200 ms) lets
+    /// A connected peer 10 ms away (its least round trip) holding shard `index`
+    /// of `mid`. Close, so the region guard's no-region fallback (two holders
+    /// within 200 ms) lets
     /// prune shed this node's copy, as it did on the tester's node.
     fn close_peer_holding(state: &Arc<SharedState>, byte: u8, mid: &ModelId, index: u32) {
         let peer = NodeId([byte; 32]);
@@ -1793,6 +1794,7 @@ mod fetch_what_prune_keeps {
                 goodput_samples: 0,
             },
         );
+        state.observe_network_coord(&peer, 10.0, None);
         state.connected_node_ids.insert(peer.clone());
         state.model_registry.record_shard_holder(
             ShardId {

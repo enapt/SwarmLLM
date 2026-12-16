@@ -235,6 +235,10 @@ pub(super) fn peer_with_id(
             goodput_samples: 0,
         },
     );
+    // A least round trip of 100 ms: within prune's no-region fallback (two
+    // holders under 200 ms, read from that window, #246) but past a near
+    // chain's 30 ms, so it is nobody's neighbour unless a test makes it one.
+    state.observe_network_coord(&id, 100.0, None);
     state.connected_node_ids.insert(id.clone());
     id
 }

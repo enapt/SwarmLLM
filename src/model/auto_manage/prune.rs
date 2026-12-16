@@ -235,6 +235,9 @@ const RECENT_REQUEST_PENALTY: f64 = 1.5;
 /// they were not given back for it.
 const KEPT_FOR_ITS_COUNT: &str = "not more copies than the target";
 const KEPT_FOR_ITS_REGION: &str = "the last close holder in this region";
+/// On a node that knows no region, a copy is given back only while two other
+/// holders are nearer than this — by their least recent round trip.
+const NEAR_HOLDER_RTT_MS: f32 = 200.0;
 const KEPT_WHOLE_HERE: &str = "this computer holds the whole model, or completes it";
 const KEPT_IN_CARD_RUN: &str = "this copy is in the run of the model this computer's card holds";
 /// Why a copy placed here is no spare for another part only placed (#534).
@@ -1732,39 +1735,44 @@ impl AutoShardManager {
         let our_region = self.our_region().unwrap_or_default();
 
         if our_region.is_empty() {
-            // No region data -- fallback: ensure at least 2 holders with low latency
-            let low_latency_remaining = holders
+            // No region data — fallback: at least two other holders NEAR. Near
+            // is read from the least round trip of the recent window
+            // (`LatencyFilter::min`, already converted by `physical_rtt_ms`),
+            // the figure a distance is read from — never the last ping
+            // (`PeerInfo::latency_ms`), a COST sample that queues behind the
+            // other computer's event loop and swings 3 → 158 ms on this fleet:
+            // one slow pong read the same holder far to the download pass and
+            // near to prune a minute later (FUTURE_WORK #246's candidate). A
+            // holder with no sample yet is not counted near, as before.
+            let least_rtt_ms = |h: &NodeId| -> Option<f32> {
+                if !self.shared_state.peer_registry.contains_key(h) {
+                    return None;
+                }
+                self.shared_state
+                    .metrics
+                    .network_coord_samples
+                    .get(h)
+                    .and_then(|window| window.min())
+            };
+            let near_remaining = holders
                 .iter()
                 .filter(|h| {
-                    *h != local_node_id
-                        && self
-                            .shared_state
-                            .peer_registry
-                            .get(*h)
-                            .map(|p| p.latency_ms.unwrap_or(9999) < 200)
-                            .unwrap_or(false)
+                    *h != local_node_id && least_rtt_ms(h).is_some_and(|ms| ms < NEAR_HOLDER_RTT_MS)
                 })
                 .count();
-            if low_latency_remaining < 2 {
-                // What each other holder's last ping read: the one input of
-                // this rule that moves from minute to minute.
-                let pings: Vec<Option<u32>> = holders
+            if near_remaining < 2 {
+                let least: Vec<Option<f32>> = holders
                     .iter()
                     .filter(|h| *h != local_node_id)
-                    .map(|h| {
-                        self.shared_state
-                            .peer_registry
-                            .get(h)
-                            .and_then(|p| p.latency_ms)
-                    })
+                    .map(least_rtt_ms)
                     .collect();
                 tracing::debug!(
-                    low_latency_remaining,
-                    ?pings,
-                    "DIAG: no region known — fewer than two other holders answered a ping under 200 ms"
+                    near_remaining,
+                    ?least,
+                    "DIAG: no region known — fewer than two other holders are within 200 ms (least round trip)"
                 );
             }
-            return low_latency_remaining < 2;
+            return near_remaining < 2;
         }
 
         // Count remaining holders in our region (excluding us)
@@ -3093,6 +3101,56 @@ mod tests {
         KeptBy, KEPT_AS_THE_FIRST_COOLED_COPY, KEPT_FOR_ITS_COUNT, KEPT_PINNED,
     };
     use crate::types::ModelId;
+
+    /// **What it is for**: on a node that knows no region, a copy is given
+    /// back only while two other holders are near — read from the least round
+    /// trip of the recent window, never the last ping, a cost sample one slow
+    /// pong swings past 200 ms (FUTURE_WORK #246's candidate: the download pass
+    /// and prune read the same holder differently a minute apart).
+    #[test]
+    fn a_regionless_node_reads_a_holders_nearness_from_its_least_round_trip() {
+        use crate::model::auto_manage::test_support::{make_test_manager, peer_with_disk};
+        let (state, manager) = make_test_manager();
+        assert!(manager.our_region().is_none(), "fixture: no region");
+        let local = state.identity.node_id().clone();
+        let part = crate::types::ShardId {
+            model_id: ModelId("m".into()),
+            index: 0,
+        };
+        let holder = |byte: u8, last_ping_ms: u32| {
+            let id = peer_with_disk(&state, byte, None, 0);
+            if let Some(mut p) = state.peer_registry.get_mut(&id) {
+                p.latency_ms = Some(last_ping_ms);
+            }
+            id
+        };
+        let a = holder(0xA1, 250);
+        let b = holder(0xB2, 250);
+        for near in [&a, &b] {
+            for _ in 0..3 {
+                state.observe_network_coord(near, 8.0, None);
+            }
+        }
+        assert!(
+            !manager.would_eliminate_region(&part, &local, &[local.clone(), a.clone(), b.clone()]),
+            "two holders near by their least round trip: the copy may go, whatever the last pong read"
+        );
+
+        // A holder whose last pong came back fast but whose least round trip
+        // is far is far; so is one with no window at all.
+        let c = holder(0xC3, 5);
+        state.metrics.network_coord_samples.remove(&c);
+        state.observe_network_coord(&c, 300.0, None);
+        assert!(
+            manager.would_eliminate_region(&part, &local, &[local.clone(), a.clone(), c.clone()]),
+            "one near holder left: the copy stays, whatever the last pong read"
+        );
+        state.metrics.network_coord_samples.remove(&c);
+        assert!(
+            manager.would_eliminate_region(&part, &local, &[local.clone(), a.clone(), c]),
+            "a holder with no window is not counted near"
+        );
+    }
 
     /// An owner whose budget the DISK set is told to free disk space — no
     /// setting gives a byte back — and every other owner which setting to

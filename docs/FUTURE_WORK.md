@@ -509,6 +509,12 @@ a single health-ping COST sample measured through the dispatcher, not a distance
 the copy for one pass. **The log now names the rule** (`copy_kept_because`, "DIAG: a part prune
 would keep once it landed — fetching it", and the fallback's pings): read it on the next
 occurrence before changing the rule.
+**2026-12-16: the fallback reads the least round trip of the window** (`network_coord_samples` →
+`LatencyFilter::min`, through `physical_rtt_ms`), not the last ping — the rule every distance
+reader follows (`arch-network.md`), whatever caused this flip; a holder with no window is far, as
+an unpinged one was. Test `a_regionless_node_reads_a_holders_nearness_from_its_least_round_trip`.
+Still OPEN: the flip was never shown to come from that input; its log line is now "DIAG: no region
+known — fewer than two other holders are within 200 ms (least round trip)" with each holder's least.
 
 #### #313 — A greedy reply on a CARD is not the same with the prompt cache on as off
 `P3` · correctness · **OPEN** — 2026-10-19 · history: #179 (the processor half, closed)

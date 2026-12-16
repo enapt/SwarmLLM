@@ -2570,8 +2570,9 @@ mod pending_fetches_follow_prune {
 
     const PART: u64 = 335 * 1024 * 1024;
 
-    /// A connected peer 10 ms away — close, so the region guard's no-region
-    /// fallback (two holders under 200 ms) lets prune shed this node's copy.
+    /// A connected peer 10 ms away by its least round trip — close, so the
+    /// region guard's no-region fallback (two holders within 200 ms) lets prune
+    /// shed this node's copy.
     fn close_peer(state: &Arc<SharedState>, byte: u8) -> NodeId {
         let peer = NodeId([byte; 32]);
         state.peer_registry.insert(
@@ -2593,6 +2594,7 @@ mod pending_fetches_follow_prune {
                 goodput_samples: 0,
             },
         );
+        state.observe_network_coord(&peer, 10.0, None);
         state.connected_node_ids.insert(peer.clone());
         peer
     }
@@ -2800,7 +2802,8 @@ mod room_wanted {
     const MIB: u64 = 1024 * 1024;
     const PART: u64 = 500 * MIB;
 
-    /// A connected peer `latency_ms` away.
+    /// A connected peer `latency_ms` away, its last ping and its least round
+    /// trip alike.
     fn peer(state: &Arc<SharedState>, id: NodeId, latency_ms: u32) -> NodeId {
         state.peer_registry.insert(
             id.clone(),
@@ -2821,6 +2824,7 @@ mod room_wanted {
                 goodput_samples: 0,
             },
         );
+        state.observe_network_coord(&id, latency_ms as f32, None);
         state.connected_node_ids.insert(id.clone());
         id
     }

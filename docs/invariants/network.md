@@ -3909,8 +3909,11 @@ by default) and the Vivaldi coordinate. Under V1Lazy the same 4 ms ping is one
 - `network::manager::physical_rtt_ms` is the ONE conversion from an exchange
   sample to a round trip (÷ the round trips the negotiation costs); the LAN check
   (`exchange_says_lan`, `LAN_PHYSICAL_RTT_MS = 2.5`, the distance the old rule
-  meant) and `observe_network_coord` go through it. Test:
-  `a_lan_boundary_means_the_same_distance_whatever_the_negotiation`.
+  meant) and `observe_network_coord` go through it; prune's no-region fallback
+  (`would_eliminate_region`) reads the coordinate window's least (`LatencyFilter::min`),
+  not `latency_ms` (2026-12-16, FUTURE_WORK #246). Tests:
+  `a_lan_boundary_means_the_same_distance_whatever_the_negotiation`,
+  `a_regionless_node_reads_a_holders_nearness_from_its_least_round_trip`.
 - Never compare a raw request-response sample to a distance constant.
 - The negotiation mode is read ONCE (`substream_negotiation`, a `OnceLock`) so the
   swarm and the conversion cannot disagree within a process.
