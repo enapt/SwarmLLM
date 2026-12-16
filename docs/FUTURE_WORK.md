@@ -2098,7 +2098,7 @@ asks answered — 32-token warm 9.0 tok/s, 160 tokens code 5.7 / 7.2, prose 5.3 
 > id, #448), e.g. an attempt number on the forward.
 
 #### #550 — A full computer holds the first ten parts of twenty models, and the swarm can run none of them
-`P2` · placement · **OPEN** — 2026-12-05 · history: none (a live-swarm read the night of 12-05)
+`P2` · placement · **SHIPPED in v0.3.347 (2026-12-16 03:24Z) — field check left**: the 27B and 35B served once a computer with room is elected their carrier (watch "fetching parts of it to carry it") — 2026-12-05 · history: none (a live-swarm read the night of 12-05)
 
 Read from this node at 16:0xZ 12-05 (`/api/admin/models` + `/api/admin/peers`, every peer on .331): the Mac mini
 `99aafc41` (auto-manage on, 750 GB limit, 554 MB spare) holds EXACTLY parts 0-9 of about twenty models of 15-61 parts
@@ -3973,7 +3973,7 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 ### Speed on one computer
 
 #### #609 — A processor's prompt at an agent's depth is a third to two thirds attention, and its kernel leaves half a core idle
-`P2` · perf-local · **OPEN (six-row tiles shipped on main: an 8K prompt +4%; levers left below)** — 2026-12-15 · related: #606, #179, #546
+`P2` · perf-local · **OPEN (six-row tiles shipped in v0.3.347: an 8K prompt +4%; levers left below)** — 2026-12-15 · related: #606, #179, #546
 
 **Measured 2026-12-15** (Ryzen 7 5800H, the live node stopped, `attn_bench` in Llama-3.2-3B's shape `24,8,128`,
 `n1215/attn_depth`, `attn_scale`): a 512-row prompt chunk against 8,192 keys over 8 layers takes ~1.03-1.12 s on 8
