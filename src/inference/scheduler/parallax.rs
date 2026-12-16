@@ -1203,6 +1203,34 @@ pub(super) fn route_shortest_path(
     // model exactly as it stood before prefill was priced.
     prompt_tokens: Option<u32>,
 ) -> Result<Vec<PipelineSegment>, SwarmError> {
+    route_shortest_path_as(
+        num_layers,
+        candidates,
+        local_node_id,
+        encrypted_pipeline,
+        partial_ranges,
+        capacity,
+        prompt_tokens,
+        PeerVisits::OnceEach,
+    )
+}
+
+/// [`route_shortest_path`] with each capped peer's visits stated: every
+/// pass of it — both tails, both trust settings, the held-range retry — in
+/// the one mode, so a chain entering a peer again can never displace a chain
+/// any pass of the old search found (#614's review). Only the router's last
+/// tries before greedy pass [`PeerVisits::AgainWhereItFits`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn route_shortest_path_as(
+    num_layers: u32,
+    candidates: &[NodeCandidate],
+    local_node_id: &NodeId,
+    encrypted_pipeline: bool,
+    partial_ranges: bool,
+    capacity: CapacityBound,
+    prompt_tokens: Option<u32>,
+    visits: PeerVisits,
+) -> Result<Vec<PipelineSegment>, SwarmError> {
     let routed = route_each_tail(
         num_layers,
         candidates,
@@ -1220,6 +1248,7 @@ pub(super) fn route_shortest_path(
                 false,
                 false,
                 ends,
+                visits,
             )
         },
     );
@@ -1257,6 +1286,7 @@ pub(super) fn route_shortest_path(
                     true,
                     false,
                     ends,
+                    visits,
                 )
             },
         ) {
@@ -1306,6 +1336,7 @@ pub(super) fn cheapest_split(
                 false,
                 true,
                 ends,
+                PeerVisits::OnceEach,
             )
         },
     )
@@ -1679,10 +1710,28 @@ fn cut_at_what_this_node_holds() -> bool {
     !*OFF.get_or_init(|| std::env::var("SWARMLLM_CUT_AT_HELD_HERE").is_ok_and(|v| v == "0"))
 }
 
-/// Is a peer held to its figure kept to ONE range of a chain, as before
-/// #614? `SWARMLLM_CAPPED_PEER_ONCE=1` (read once); otherwise, where no chain
-/// keeps every such peer to one range, one may enter a peer again while its
-/// ranges fit its figure together ([`capped_peer_takes`]).
+/// How often a chain may enter a peer held to its memory figure (#614).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerVisits {
+    /// Once: the shape of every plan before #614, and of every pass but the
+    /// router's last tries before greedy.
+    OnceEach,
+    /// Again while every range the chain hands it fits its figure together
+    /// ([`capped_peer_takes`]). Its price sees the second hop but not the
+    /// second worker the peer runs beside the first, so it may rescue a
+    /// request, never displace a chain that keeps peers whole: ranked with
+    /// them, a 70B's fast tail peer took 7 middle layers and the slow peer came
+    /// back for the last 3 (`a_range_ending_the_model_is_weighed_with_its_output_head`).
+    AgainWhereItFits,
+}
+
+/// May a chain ever enter a capped peer again? `SWARMLLM_CAPPED_PEER_ONCE=1`
+/// (read once): never, as before #614 — [`PeerVisits::AgainWhereItFits`]
+/// then searches as [`PeerVisits::OnceEach`] does.
+pub(super) fn revisits_allowed() -> bool {
+    !capped_peer_once()
+}
+
 fn capped_peer_once() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| std::env::var("SWARMLLM_CAPPED_PEER_ONCE").is_ok_and(|v| v == "1"))
@@ -1794,6 +1843,7 @@ fn route_over(
     meet_held: bool,
     split_only: bool,
     ends: SplitEnds,
+    visits: PeerVisits,
 ) -> Result<Vec<PipelineSegment>, SwarmError> {
     let tail = ends.tail;
     if num_layers == 0 {
@@ -2770,14 +2820,11 @@ fn route_over(
     // may lead a chain, the cheapest winning. A led chain found is a route
     // found — the trust bar below stands down only when neither kind exists.
     //
-    // A capped peer is first kept to ONE range of the chain, the shape every
-    // plan had before #614 (and Petals' only one); a chain entering one again
-    // is searched for only where that finds none. Its price sees the second
-    // hop but not the second worker the peer then runs beside the first, so
-    // it may rescue a request, never displace a chain that keeps peers whole
-    // (with it unranked, a 70B's fast tail peer took 7 middle layers and the
-    // slow peer came back for the last 3: `a_range_ending_the_model_is_weighed_
-    // with_its_output_head`).
+    // Every pass in ONE mode of `visits`: a capped peer kept to one range of
+    // the chain (the shape every plan had before #614, and Petals' only one),
+    // or entering one again where its ranges fit together. The router asks
+    // for the second only after every pass of the first failed
+    // ([`route_shortest_path_as`]).
     let search_kept = |apply_trust: bool, once: bool| -> Option<(Vec<Option<usize>>, usize, f32)> {
         let mut best = run_pass(apply_trust, None, once);
         for h in (0..n).filter(|&h| vertices[h].range.0 == 0 && vertices[h].led_cost_ms.is_some()) {
@@ -2795,21 +2842,8 @@ fn route_over(
         }
         best
     };
-    let search = |apply_trust: bool| {
-        search_kept(apply_trust, true).or_else(|| {
-            let found = (!capped_peer_once())
-                .then(|| search_kept(apply_trust, false))
-                .flatten();
-            if found.is_some() {
-                tracing::debug!(
-                    apply_trust,
-                    "parallax: no chain keeps every capped peer to one range — \
-                     one enters a peer again while its ranges fit its figure together (#614)"
-                );
-            }
-            found
-        })
-    };
+    let once = visits == PeerVisits::OnceEach || capped_peer_once();
+    let search = |apply_trust: bool| search_kept(apply_trust, once);
     let (parent, sink_idx, _cost) = match search(true) {
         Some(found) => found,
         None => match search(false) {
@@ -4219,8 +4253,8 @@ mod tests {
         full.max_hostable_layers = Some(0);
         let figures = [(2u8, 14u32), (3, 40), (4, 6)];
         let all = [here, italy, australia, lan, full];
-        let route = |partial: bool| {
-            route_shortest_path(
+        let route = |partial: bool, visits: PeerVisits| {
+            route_shortest_path_as(
                 40,
                 &all,
                 &local,
@@ -4228,15 +4262,30 @@ mod tests {
                 partial,
                 CapacityBound::Everyone,
                 Some(29),
+                visits,
             )
         };
 
         // Whole ranges meet nowhere one ends and the next begins (Italy's
         // [0, 14) and Australia's [13, 33)): no chain, at any figure — which
-        // is why the router runs its ladder again with partial ranges before
-        // greedy cuts it (`partial_ranges_before_greedy`).
-        assert!(route(false).is_err(), "{:?}", route(false));
-        let segs = route(true).expect("a chain fits every figure — by entering one peer twice");
+        // is why the router tries partial ranges before greedy cuts it
+        // (`partial_ranges_before_greedy`). And no chain keeps every peer to one
+        // range, cut or not: the default search — every pass the router made
+        // before #614 — finds none.
+        for partial in [false, true] {
+            for visits in [PeerVisits::OnceEach, PeerVisits::AgainWhereItFits] {
+                if partial && visits == PeerVisits::AgainWhereItFits {
+                    continue;
+                }
+                assert!(
+                    route(partial, visits).is_err(),
+                    "{partial} {visits:?}: {:?}",
+                    route(partial, visits)
+                );
+            }
+        }
+        let segs = route(true, PeerVisits::AgainWhereItFits)
+            .expect("a chain fits every figure — by entering one peer twice");
 
         for (byte, figure) in figures {
             let given: u32 = segs
@@ -6818,6 +6867,7 @@ mod tests {
                 meet_held,
                 false,
                 SplitEnds::default(),
+                PeerVisits::OnceEach,
             )
         };
 
@@ -6878,6 +6928,7 @@ mod tests {
             true,
             false,
             SplitEnds::default(),
+            PeerVisits::OnceEach,
         )
         .expect("routable");
         assert!(recut.len() > 1, "the control must split: {recut:?}");

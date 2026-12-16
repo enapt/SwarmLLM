@@ -11494,15 +11494,17 @@ grep `^| N |`).
   `[33, 40)` is past its 6, layers 33-35 otherwise only Italy's: the one chain that fits goes BACK to Italy for three
   layers. Two rules stood in the way. (a) The priced search kept a capped peer to ONE range of a chain (a bitmask);
   now what a chain hands a peer is summed against its figure (`parallax::capped_peer_takes`, never two of its ranges
-  back to back), and a chain entering a peer again is searched for only where no chain keeps every capped peer to one
-  range — ranked freely, it displaced `a_range_ending_the_model_is_weighed_with_its_output_head`'s plan, and its price
+  back to back), and a chain entering a peer again is searched for only where no pass of the search (both tails, both
+  trust settings, the held-range retry, every rung) finds a chain keeping every capped peer to one range
+  (`parallax::PeerVisits`; first built inside each search call, where the pre-release review found it displaced
+  one-range chains the outer passes would have found) — ranked freely, it displaced `a_range_ending_the_model_is_weighed_with_its_output_head`'s plan, and its price
   does not see the second worker the peer runs (A/B `SWARMLLM_CAPPED_PEER_ONCE=1`). (b) With partial ranges off (the
   default unless this node holds the whole model, #180), whole ranges met nowhere (Italy's `[0, 14)`, Australia's
   `[13, 33)`), so no rung found a chain and GREEDY cut the model past the LAN peer's figure; it refused, and the
-  re-plan reported the 503. Now where no rung finds a chain of whole ranges, the ladder runs again with partial
-  ranges before greedy (`scheduler::partial_ranges_before_greedy`, DIAG "no chain of whole ranges — routed with
-  partial ranges before greedy", A/B `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`); every plan the whole-range search finds
-  stays as it was. **Measured on the live node (`~/swarmllm-gate/n1216b/revisit/`):** with (a) only, the two fresh
+  re-plan reported the 503. Now where no rung finds a chain, the router widens the search before greedy:
+  partial ranges (`scheduler::partial_ranges_before_greedy`, A/B `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`), then (a)'s
+  revisits, both on the rungs within every peer's figure before the two past it (DIAG "the first search found no
+  chain — routed with a wider one before greedy"); every plan the search made before stays as it was. **Measured on the live node (`~/swarmllm-gate/n1216b/revisit/`):** with (a) only, the two fresh
   asks of each arm still failed (greedy, (b)'s case); once those attempts had loaded Italy `[2, 14)` and Australia
   `[14, 33)`, whole ranges met and the search entered Italy twice: 120 tokens in 112 s, then a 6-segment chain
   entering Italy and the LAN peer twice, 120 in 133 s, coherent text (all thinking, `length`). With (b), in a fresh

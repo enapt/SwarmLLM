@@ -63,8 +63,8 @@ pub(super) struct SplitLoadOptions<'a> {
     /// reads the output head such a head borrows, so only it sets this.
     pub guess_head_beside_first: bool,
     /// What a block drafter beside this first segment is charged
-    /// (`block_drafter::charged_in`, 0 where its header cannot be read),
-    /// `None` where none sits beside. That head may load in the machine's
+    /// (`block_drafter::charged_in`), `None` where none sits beside or its
+    /// header cannot be read (it would fail to load). That head may load in the machine's
     /// memory where the card has no room for it (`mtp::split_head_home`,
     /// #485) unless this drafter will be attached on the card
     /// (`mtp::drafter_takes_the_card`), reading the same output head there.

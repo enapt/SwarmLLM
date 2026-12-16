@@ -4807,9 +4807,11 @@ impl PipelineScheduler {
             // because there is no other plan — tried at `PeersAtCeiling` on the
             // live swarm, a peer handed 34 layers where it offered fewer than
             // 20 refused, and the reply was lost.
-            let route_with = |capacity: parallax::CapacityBound, partial: bool| {
+            let route_with = |capacity: parallax::CapacityBound,
+                              partial: bool,
+                              visits: parallax::PeerVisits| {
                 let route = |c: &[NodeCandidate]| {
-                    parallax::route_shortest_path(
+                    parallax::route_shortest_path_as(
                         num_layers,
                         c,
                         local_node_id,
@@ -4817,6 +4819,7 @@ impl PipelineScheduler {
                         partial,
                         capacity,
                         prompt_tokens,
+                        visits,
                     )
                 };
                 if let Some((cut, Ok(room_plan))) = beside_drafter
@@ -4866,11 +4869,14 @@ impl PipelineScheduler {
                 }
                 route(&candidates)
             };
-            let ladder =
-                |partial: bool| match route_with(parallax::CapacityBound::Everyone, partial) {
+            // `within_figures`: stop after the rungs that hold every peer to
+            // its own figure, before the two that may hand one more.
+            let ladder = |partial: bool, visits: parallax::PeerVisits, within_figures: bool| {
+                match route_with(parallax::CapacityBound::Everyone, partial, visits) {
                     Ok(segs) => Ok(segs),
                     Err(margin_err) => {
-                        match route_with(parallax::CapacityBound::PeersAtFaceValue, partial) {
+                        match route_with(parallax::CapacityBound::PeersAtFaceValue, partial, visits)
+                        {
                             Ok(segs) => {
                                 route_info!(purpose,
                                     model = %model_id,
@@ -4881,8 +4887,13 @@ impl PipelineScheduler {
                                 );
                                 Ok(segs)
                             }
+                            Err(face_value_err) if within_figures => Err(face_value_err),
                             Err(face_value_err) => {
-                                match route_with(parallax::CapacityBound::PeersAtCeiling, partial) {
+                                match route_with(
+                                    parallax::CapacityBound::PeersAtCeiling,
+                                    partial,
+                                    visits,
+                                ) {
                                     Ok(segs) => {
                                         // The rung report #025 needs, and the one that
                                         // can produce a placement a peer's own figure
@@ -4922,6 +4933,7 @@ impl PipelineScheduler {
                                         let unbounded = route_with(
                                             parallax::CapacityBound::LocalUnbounded,
                                             partial,
+                                            visits,
                                         );
                                         if unbounded.is_ok() {
                                             route_info!(purpose,
@@ -4940,36 +4952,53 @@ impl PipelineScheduler {
                             }
                         }
                     }
-                };
-            // Where no rung finds a chain of WHOLE ranges, the ladder runs
-            // again with partial ranges before greedy plans it (#614). Holdings
-            // spread over several machines often meet nowhere a whole range
-            // ends: Qwen3.6-35B-A3B held as [0, 2) here, [0, 14) on one peer
-            // and [13, 33) on the next had no chain, so greedy cut it, past a
-            // peer's figure, and every request failed after that peer's
-            // refusal; a 70B's greedy plan crossed 11 segments. The priced
-            // search with partial ranges stays held to every figure, enters a
-            // peer twice only where it must (`parallax::capped_peer_takes`),
-            // and charges each hop. Only where the whole-range search found
-            // nothing, so every plan it makes today stays exactly as it is
-            // (partial ranges stay off by default, #180). A/B
-            // `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`: greedy, as before.
-            let routed = match ladder(partial) {
-                Err(whole_err) if !partial && !whole_only && partial_ranges_before_greedy() => {
-                    match ladder(true) {
-                        Ok(segs) => {
-                            route_info!(purpose,
-                                model = %model_id,
-                                whole_ranges_err = %whole_err,
-                                segments = segs.len(),
-                                "DIAG: no chain of whole ranges — routed with partial ranges \
-                                 before greedy (#614)"
-                            );
-                            Ok(segs)
-                        }
-                        Err(_) => Err(whole_err),
-                    }
                 }
+            };
+            // Where no rung finds a chain, the search is widened before greedy
+            // plans it (#614), each widening only where every narrower one
+            // found nothing — so every plan the search made before stays
+            // exactly as it is. Holdings spread over several machines often
+            // meet nowhere a whole range ends: Qwen3.6-35B-A3B held as [0, 2)
+            // here, [0, 14) on one peer and [13, 33) on the next had no chain,
+            // so greedy cut it, past a peer's figure, and every request failed
+            // after that peer's refusal; a 70B's greedy plan crossed 11
+            // segments. In order, on the rungs that hold every peer to its own
+            // figure first, then on the two past it:
+            // 1. partial ranges, each capped peer in one range (partial ranges
+            //    stay off by default, #180; A/B `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`);
+            // 2. a capped peer entered again while its ranges fit its figure
+            //    together (`parallax::PeerVisits::AgainWhereItFits`; A/B
+            //    `SWARMLLM_CAPPED_PEER_ONCE=1`) — after 1 on the same rungs,
+            //    before any rung that may hand a peer more than it offered.
+            // Greedy, as before, where none finds a chain.
+            use parallax::PeerVisits::{AgainWhereItFits, OnceEach};
+            let widen = !partial && !whole_only && partial_ranges_before_greedy();
+            let wide = partial || widen;
+            let again = parallax::revisits_allowed();
+            let routed = match ladder(partial, OnceEach, false) {
+                Err(narrow_err) if widen || again => [
+                    (widen, OnceEach, true),
+                    (again, AgainWhereItFits, true),
+                    (widen, OnceEach, false),
+                    (again, AgainWhereItFits, false),
+                ]
+                .into_iter()
+                .filter(|(tried, _, _)| *tried)
+                .find_map(|(_, visits, within_figures)| {
+                    let segs = ladder(wide, visits, within_figures).ok()?;
+                    route_info!(purpose,
+                        model = %model_id,
+                        narrow_err = %narrow_err,
+                        partial = wide,
+                        visits = ?visits,
+                        within_figures,
+                        segments = segs.len(),
+                        "DIAG: the first search found no chain — routed with a wider one before \
+                         greedy (#614)"
+                    );
+                    Some(segs)
+                })
+                .ok_or(narrow_err),
                 routed => routed,
             };
             match routed {

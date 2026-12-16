@@ -431,15 +431,17 @@ impl SplitModel {
 
 /// What a block drafter wanted beside this model ([`drafter_beside`]) is
 /// charged (`block_drafter::charged_in`), weighed at load against the card
-/// it would sit on; 0 where its header cannot be read — its attach then
-/// weighs nothing either — and `None` where no drafter is wanted.
+/// it would sit on; `None` where no drafter is wanted, or where its header
+/// cannot be read — such a drafter fails to load at attach and never takes
+/// the card, so the guess head is placed as if it were not there.
 fn drafter_charged_beside(model_dir: &Path) -> Option<u64> {
-    drafter_beside(model_dir).then(|| {
-        super::super::block_drafter::charged_in(
-            &model_dir.join(super::super::block_drafter::BLOCK_DRAFTER_FILE),
-        )
-        .unwrap_or(0)
-    })
+    drafter_beside(model_dir)
+        .then(|| {
+            super::super::block_drafter::charged_in(
+                &model_dir.join(super::super::block_drafter::BLOCK_DRAFTER_FILE),
+            )
+        })
+        .flatten()
 }
 
 /// Is a block drafter wanted beside this model: its switch on and its file

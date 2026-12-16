@@ -1819,9 +1819,15 @@ one chain that fits goes back to Italy for three layers (`[2, 13)` + `[33, 36)`
 = 14). Parallax found no path, greedy routed past the figures, the LAN peer
 refused, and the re-plan reported "not in pieces one chain of them can run in
 turn": every 35B request failed. Now `capped_peer_takes` sums what a chain hands
-a peer against its figure, never two of its ranges back to back. The search
-keeps every capped peer to one range FIRST and enters one again only where that
-finds nothing (`route_over`'s `search`). Ranked freely, a second visit won
+a peer against its figure, never two of its ranges back to back. Every
+pass of the search keeps every capped peer to one range — both tails, both
+trust settings, the held-range retry, every rung — and the router asks for a
+chain entering one again (`parallax::PeerVisits::AgainWhereItFits`) only once
+all of those found nothing. Asked first inside each `route_over` call (the
+first build), it turned the call's `Err` into an `Ok`, and every layer above
+that tries something else on an `Err` — the untrusted-source pass, the other
+tail, the held-range retry, the next rung — took the revisit instead of the
+one-range chain it would have found (the pre-release review). Ranked freely, a second visit won
 `a_range_ending_the_model_is_weighed_with_its_output_head`'s 70B (the fast tail
 peer took 7 middle layers, the slow peer came back for the last 3). Its price
 sees the second hop but not the second worker the peer runs beside the first.
@@ -1832,9 +1838,13 @@ whole. Test `a_capped_peer_may_be_entered_again_while_its_ranges_fit_its_figure_
 That rule alone left the 35B failing in a fresh state: with partial ranges off (#180) its whole ranges met
 nowhere (Italy's `[0, 14)`, Australia's `[13, 33)`), no rung found a chain, and greedy cut the model past the LAN
 peer's figure. It answered only once failed attempts had loaded `[2, 14)` and `[14, 33)`, whose ends the search
-offers. So where no rung finds a chain of whole ranges, the ladder runs again with partial ranges BEFORE greedy
-(`scheduler::partial_ranges_before_greedy`, DIAG "no chain of whole ranges — routed with partial ranges before
-greedy (#614)", A/B `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`). It changes no plan the whole-range search makes. Live
+offers. So where no rung finds a chain, the router widens the search BEFORE greedy, each widening only where every
+narrower one found nothing: partial ranges with each capped peer in one range (`scheduler::partial_ranges_before_greedy`,
+A/B `SWARMLLM_PARTIAL_BEFORE_GREEDY=0`), then a capped peer entered again — both first on the rungs that hold every
+peer to its own figure, then on the two past it, so a chain within every figure is preferred to one a peer may refuse
+(a peer handed past its figure refused and the reply was lost, `PeersAtCeiling`'s note). DIAG "the first search found
+no chain — routed with a wider one before greedy (#614)", naming the widening. It changes no plan the search made
+before. Live
 node, fresh state: it fired, and the 35B wrote 120 tokens. Greedy's cut ignores a holder's figure, and it was the
 only plan for every split whose holders overlap.
 
