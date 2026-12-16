@@ -29,14 +29,31 @@
 # Part 0 is the trust gate's own exception (a node holding part of a model may
 # fill it in); with no internet the HuggingFace watcher cannot vouch for it.
 #
+# S_MEM=<MB> (#550's shape, a holder whose computer's memory is its owner's):
+# S runs in a memory scope of S_MEM MB with S_BALLOON MB of it (default: all but
+# 450) held by another process, under a cap of S_RAM MB (default here: twice the
+# footprint) — its CEILING covers the model, the room it states does not. S
+# publishes that room (`ram_room_stood_mb`) and carrying counts it by it, so C
+# must carry. The control, SWARMLLM_CARRY_BY_ROOM=0, counts S at its ceiling:
+# carrying is never named — but part 1 still comes, as a SCARCE part (S its only
+# holder, the model asked for: score 30, 2026-12-16), so read the carry line,
+# not the outcome. Without S_MEM, S_RAM defaults to half the footprint (above).
+#
 # usage: examples/carry_test.sh <binary-for-S-and-K> <binary-for-C>
 set -u
 NEW_BIN="${1:?binary for S and K (must advertise model_memory_ceiling_mb)}"
 C_BIN="${2:?binary for C}"
 if [ -z "${CARRY_IN_NETNS:-}" ]; then
-  exec env CARRY_IN_NETNS=1 unshare -rn bash "$0" "$@"
+  exec env CARRY_IN_NETNS=1 unshare -rnm bash "$0" "$@"
 fi
 ip link set lo up || { echo "cannot bring up loopback"; exit 2; }
+# The nodes' folders live on a memory disk of the rig's own (its own /tmp, in its
+# own mount namespace): a node keeps a tenth of its disk free and fetches nothing
+# under it, so on a host disk past 90% C could never fetch, whatever carrying
+# decided — a run on 2026-12-16 (this machine at 9.8% free) read exactly that.
+# Logs are copied to OUT (if set) on the way out; the memory disk goes with the rig.
+mount -t tmpfs -o "size=${RIG_TMPFS_MB:-16384}m" carry-rig /tmp || { echo "cannot mount the rig's memory disk"; exit 2; }
+OUT="${OUT:-}"
 
 MODEL="${MODEL:-tinyllama-1.1b-chat-v1.0.q4-k-m}"
 SRC="$(models_dir_for "$MODEL")/$MODEL"
@@ -49,7 +66,10 @@ export SWARMLLM_CANONICAL_UPLOADS=0 SWARMLLM_INFERENCE_GPU_LAYERS=0
 BASE=$(mktemp -d); echo "base=$BASE model=$MODEL"
 PIDS=""
 kill_workers_under() { for p in /proc/[0-9]*; do tr '\0' ' ' 2>/dev/null < "$p/cmdline" | grep -q "model-worker.*$1" && kill -9 "$(basename "$p")" 2>/dev/null; done; }
-cleanup() { for p in $PIDS; do kill -9 "$p" 2>/dev/null; done; kill_workers_under "$BASE"; }
+cleanup() {
+  for p in $PIDS; do kill -9 "$p" 2>/dev/null; done; kill_workers_under "$BASE"
+  if [ -n "$OUT" ]; then mkdir -p "$OUT"; for n in S C K; do cp "$BASE/$n/log" "$OUT/$n.log" 2>/dev/null; done; fi
+}
 trap cleanup EXIT
 
 config() { # dir bootstrap region max_ram_mb auto_manage
@@ -87,9 +107,11 @@ up() { # dir port
   done
   echo "node on $2 never came up"; tail -20 "$1/log"; return 1
 }
+S_WRAP=()  # S's memory scope and balloon, once its footprint is known (S_MEM)
 start() { # name bin port -> sets ADDR_<name>
-  local D="$BASE/$1"
-  SWARMLLM_NODE_DATA_DIR="$D" "$2" run -p "$3" -v >> "$D/log" 2>&1 &
+  local D="$BASE/$1" wrap=()
+  [ "$1" = S ] && wrap=("${S_WRAP[@]}")
+  SWARMLLM_NODE_DATA_DIR="$D" "${wrap[@]}" "$2" run -p "$3" -v >> "$D/log" 2>&1 &
   PIDS="$PIDS $!"
   up "$D" "$3" || exit 1
   local id=""
@@ -127,10 +149,28 @@ N=$(curl -s -m 120 -H "Authorization: Bearer $SK" -H 'Content-Type: application/
 for p in $PIDS; do kill -9 "$p" 2>/dev/null; done; PIDS=""; kill_workers_under "$BASE"; sleep 2
 echo "footprint N = $N MB; S capped at $((N / 2)) MB"
 
-config "$BASE/S" "" AU $((N / 2)) false
+if [ -z "${S_MEM:-}" ]; then S_RAM="${S_RAM:-$((N / 2))}"; else
+  S_RAM="${S_RAM:-$((N * 2))}"
+  S_BALLOON="${S_BALLOON:-$((S_MEM - 450))}"
+  # split_rig.sh's BALLOON_B: the balloon exits when the node does (its parent
+  # changes); the node takes oom_score_adj 1000, so a load past the scope is
+  # what the kernel kills — never the balloon, whose death would make room.
+  S_WRAP=(systemd-run --user --scope --quiet -p "MemoryMax=${S_MEM}M" -p MemorySwapMax=0 --
+    env "RIG_BALLOON_MB=$S_BALLOON" bash -c 'python3 -I -c "import os, time
+b = bytearray(int(os.environ[\"RIG_BALLOON_MB\"]) << 20)
+for i in range(0, len(b), 4096): b[i] = 1
+p = os.getppid()
+while os.getppid() == p: time.sleep(1)" & echo 1000 > /proc/self/oom_score_adj; exec "$@"' rig-balloon)
+  echo "S in a ${S_MEM} MB scope, ${S_BALLOON} MB held by a balloon, cap ${S_RAM} MB"
+fi
+config "$BASE/S" "" AU "$S_RAM" false
 start S "$NEW_BIN" $SP
 mkdir -p "$BASE/C/models/$MODEL"
 for f in manifest.json gguf_header.bin hf_source.json shard_000.bin; do cp "$SRC/$f" "$BASE/C/models/$MODEL/" 2>/dev/null; done
+# C shares 2+ parts too: a node holding fewer fetches parts to be allowed to use
+# the swarm (#518) — part 1 at routine score, the very part carrying must fetch,
+# so the outcome would no longer say which rule fetched it (2026-12-16).
+rig_share "$BASE/C"
 config "$BASE/C" "\"$ADDR_S\"" TH 0 true
 start C "$C_BIN" $CP
 mkdir -p "$BASE/K/models/$MODEL"
@@ -139,6 +179,15 @@ rig_share "$BASE/K"
 config "$BASE/K" "\"$ADDR_S\", \"$ADDR_C\"" BE 64 false
 start K "$NEW_BIN" $KP
 echo "nodes up ($(date -u +%T)); letting capabilities settle"; sleep 45
+# What C reads of each peer: the budget it states and the room it publishes
+# (#550) — `null` from a build before the field.
+seen_by_c() {
+  curl -s -m 5 -H "Authorization: Bearer $(cat "$BASE/C/api_key")" "localhost:$CP/api/admin/peers" | python3 -I -c '
+import json, sys
+for p in json.load(sys.stdin):
+    print("   ", p.get("node_id", "?")[:16], "budget", p.get("ram_model_budget_mb"), "room had", p.get("ram_room_stood_mb"))' 2>/dev/null
+}
+echo "--- C reads its peers"; seen_by_c
 
 read -r CODE1 WALL1 < <(ask first)
 echo "first request: http=$CODE1 wall=${WALL1}s reply=$(reply_of first)"
@@ -155,5 +204,6 @@ echo "--- C (carrying named $CARRIED time(s))"; grep -aE "fetching parts of it t
 sleep 20
 read -r CODE2 WALL2 < <(ask second)
 echo "second request: http=$CODE2 wall=${WALL2}s reply=$(reply_of second)"
+echo "--- C reads its peers"; seen_by_c
 echo
-echo "RESULT C=$C_BIN footprint=${N}MB first: http=$CODE1 ${WALL1}s ; C fetched part 1: $FETCHED (carrying named: $CARRIED) ; second: http=$CODE2 (fix: first 503 at once, fetched yes with carrying named, second 200; v0.3.229 C: fetched no)"
+echo "RESULT C=$C_BIN footprint=${N}MB S_RAM=${S_RAM}MB S_MEM=${S_MEM:-none} CARRY_BY_ROOM=${SWARMLLM_CARRY_BY_ROOM:-on} first: http=$CODE1 ${WALL1}s ; C fetched part 1: $FETCHED (carrying named: $CARRIED) ; second: http=$CODE2 (fix: first 503 at once, fetched yes with carrying named, second 200; v0.3.229 C: fetched no)"

@@ -2192,6 +2192,13 @@ stated at its start and read a swinging figure high once a half hour (found trac
 are both unguarded by carrying, as two ceiling-counted holders already were; prune's other rules keep a last copy.
 No security review: the figure is self-reported like `ram_model_budget_mb`, and the ceiling it states bounds it.
 
+**Rig 2026-12-16 00:25-00:36Z (main `249533f2a`, `examples/carry_test.sh` with `S_MEM=3072`)**: S holds TinyLlama whole
+under a cap covering it, in a memory scope a balloon fills — it states and PUBLISHES 78-81 MB, read on C's peer list.
+Counted by that room, C named carrying (18 times) and fetched part 1 at the carry score (1500) in 255 s; the second
+request was served. Counted at S's ceiling (`SWARMLLM_CARRY_BY_ROOM=0`): carrying named 0 times — the mechanism verified
+before release. The outcome did not discriminate: there part 1 came at score 30 as a scarce part (one holder, asked
+for), served alike; the field shape (copies enough by count, room not) needs two roomless holders of a part.
+
 **Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
 peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING
 loaded — its memory is its owner's, so it counts 0 layers, as intended; the Proxmox processor `96842635` 143-4,096 MB
