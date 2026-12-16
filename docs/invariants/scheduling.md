@@ -1935,6 +1935,21 @@ cannot survive either codec, so **anything that arrived over the network reads
 false by construction**. `pipeline::local::wait_for_result` reads it to choose
 between `SegmentOutcome::Returned` and `SegmentOutcome::AbandonedLocally`.
 
+**A peer's "superseded" answer is not a delivery either (2026-12-16, FUTURE_WORK #611).** A worker answers a
+call that a later call of the same request took over at its pool with the one phrase
+`error::SUPERSEDED_BY_A_RETRY` (`ModelProcessPool::reply_channel_closed`, gotcha #180). Request `653a8982`: a
+chained run here → TH → Italy `[35,64)` timed out at 57 s while Italy grew its worker, the segment was re-run
+unchained, and Italy was sent the SAME step direct; the direct call took the chained call's slot, the chained call
+answered "superseded" — and that answer, from the awaited node with its step equal or absent, ended the direct
+call's wait. The request failed in 0.5 s while Italy was still serving it. `resolve_pending_layer_result` now drops
+such an answer before matching (`error::names_a_superseded_call`), only for a result that arrived over the network;
+the wait keeps its deadline, so a later call that never answers still fails over. The step check
+(`ExpectedStep::admits`, #113) cannot tell the two calls apart: within one attempt a re-run sends the same position
+over the same layers. Test `a_peers_superseded_answer_leaves_the_wait_for_the_later_call` (another error from the
+awaited node still ends the wait). Prior art: gRPC and HTTP/2 match a response to its stream, never to the logical
+request, so an abandoned call's reply cannot answer a new one; the wire carries no call id here, so the answer's
+own words are what this node can read.
+
 → `docs/invariants/scheduling.md`
 
 ## Latency wants an average; capacity wants a maximum

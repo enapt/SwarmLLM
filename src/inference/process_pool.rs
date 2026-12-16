@@ -8850,9 +8850,7 @@ impl ModelProcessPool {
         during: &str,
     ) -> SwarmError {
         if handle.response_superseded(request_id, token) {
-            return SwarmError::ServiceUnavailable(
-                "superseded by a retry of the same request".into(),
-            );
+            return SwarmError::ServiceUnavailable(crate::error::SUPERSEDED_BY_A_RETRY.into());
         }
         self.evict_this_worker(model_id, handle, WorkerGone::ClosedItsConnection);
         SwarmError::ServiceUnavailable(format!("worker closed connection {during}"))

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #611**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #612**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11447,6 +11447,19 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-16** (#611)
+- #611 — `P2` — **A segment's wait was ended by a peer's "superseded by a retry of the same request" — CLOSED: fixed
+  (on main, not in a release yet).** Request `653a8982` (this node's `node.log`, 06:26-06:27Z): a chained run here → TH
+  → Italy `[35,64)` timed out at 57 s while Italy grew its worker; the segment was re-run unchained and Italy sent the
+  SAME step direct (position 0, layers 35-64); at Italy's pool the direct call took the chained call's response slot
+  (gotcha #180's design), the chained call answered "superseded", and that answer — from the awaited node, its step
+  equal or absent — ended the direct call's wait, so the request failed while Italy was still serving it. Now the
+  waiters' choke point drops such an answer and the wait goes on for the later call's
+  (`SharedState::resolve_pending_layer_result`, `error::names_a_superseded_call` reading the one phrase
+  `ModelProcessPool::reply_channel_closed` writes; test `a_peers_superseded_answer_leaves_the_wait_for_the_later_call`,
+  red-checked). Receiver-side, so it holds against every released peer. Prior art: gRPC and HTTP/2 match a response to
+  its stream, never to the logical request, so an abandoned call's reply cannot answer a new one.
 
 **Closed 2026-12-15** (#607, #608, #569, #319, #495, #317, #362, #347, #200, #397)
 - #397 — `P4` — **A peer's tensor-parallel rank and size reached the worker unchecked — CLOSED: fixed.** A forward

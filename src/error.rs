@@ -614,6 +614,21 @@ pub fn refused_room_to_continue(error: &SwarmError) -> bool {
     ) && names_no_room_to_continue(&error.to_string())
 }
 
+/// How a worker answers a call that a LATER call of the same request took over
+/// at its pool — the one phrase `ModelProcessPool::reply_channel_closed`
+/// writes (gotcha #180), read by [`names_a_superseded_call`].
+pub const SUPERSEDED_BY_A_RETRY: &str = "superseded by a retry of the same request";
+
+/// Do these words say the call they answer was taken over by a later call of
+/// the same request (#611)? Such an answer is never the last word on a
+/// forward: the later call is the one its coordinator now waits on, and that
+/// call's answer is still to come. A coordinator that re-ran a chained segment
+/// unchained took the chained call's "superseded" as the direct call's answer
+/// and failed a request the peer was still serving (2026-12-16).
+pub fn names_a_superseded_call(words: &str) -> bool {
+    words.contains(SUPERSEDED_BY_A_RETRY)
+}
+
 /// What a refusal names as missing: its parts numbered from 1 as the activity
 /// feed numbers them (`ShardId::display_index` — "Pruned part 9" is index 8),
 /// and the image encoder by name — `MMPROJ_SHARD_INDEX` is a sentinel, not a

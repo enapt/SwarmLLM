@@ -129,13 +129,13 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 ## A result the peer sent and a result we made up are not the same delivery
 
-`LayerResult::locally_constructed` (`#[serde(skip)]`) is false for anything that arrived over the network; `pipeline::local::wait_for_result` picks `SegmentOutcome::Returned` or `AbandonedLocally` by it.
+`LayerResult::locally_constructed` (`#[serde(skip)]`) is false for anything that arrived over the network; `pipeline::local::wait_for_result` picks `SegmentOutcome::Returned` or `AbandonedLocally` by it. A peer's answer naming a superseded call ends no wait (`resolve_pending_layer_result`, #611).
 
 → `docs/invariants/scheduling.md` § "A result the peer sent and a result we made up are not the same delivery"
 
 ## Latency wants an average; capacity wants a maximum
 
-`AckRttEstimator` (average) and `GoodputEstimator` (max) are opposite by design; **`ACK_OBSERVE_MAX_BYTES` and `GOODPUT_SAMPLE_MIN_BYTES` are the same number**.
+`AckRttEstimator` (average) and `GoodputEstimator` (max) are opposite by design; **`ACK_OBSERVE_MAX_BYTES` = `GOODPUT_SAMPLE_MIN_BYTES`**.
 
 → `docs/invariants/scheduling.md` § "Latency wants an average; capacity wants a maximum"
 
@@ -207,13 +207,13 @@ A peer's parts lists (`ShardAnnounce`) are disk, `resident_layers` memory; **`in
 
 ## A peer advertises the memory it will HONOUR, not the memory it has
 
-**`NodeCapability::memory_for_model_layers_mb` is the single answer to "how much memory can this peer give a model's layers"**, asked for a model, of ONE copy: `capability_as_this_node_knows_it` (#484; A/B `SWARMLLM_OWN_USE_ROOM=0`). Price a range per device (`NodeCandidate::layers_by_device`), never one blended speed.
+**`NodeCapability::memory_for_model_layers_mb`** is how much memory a peer can give a model's layers, asked for a model, of ONE copy: `capability_as_this_node_knows_it` (#484; A/B `SWARMLLM_OWN_USE_ROOM=0`). Price a range per device (`NodeCandidate::layers_by_device`), never one blended speed.
 
 → `docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR" (#484), § "A range that runs partly on a card is priced per device", § "A peer that must load the model is weighed as its spawn weighs it", § "A node holding every layer that would run the model on its processor lets the priced search compete with its fast path" (the back-to-back pieces)
 
 ## A hand-off is priced as the shape it will be given, not as the whole model
 
-**`inference::scheduler::delegated_shape_cost_ms`** is the one answer to "what does this request cost if that peer is given `layers_to_assign` of it".
+**`inference::scheduler::delegated_shape_cost_ms`** is what this request costs if that peer is given `layers_to_assign` of it.
 
 → `docs/invariants/scheduling.md`
 
@@ -261,7 +261,7 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 ## A candidate that must first load the model is CHARGED for it (2026-10-07)
 
-**`NodeCandidate::cold_load_ms(range)`** is the one formula, 0 on a request that explores (`YieldPrior::Explore`).
+**`NodeCandidate::cold_load_ms(range)`** is the one formula, 0 on one exploring (`YieldPrior::Explore`).
 
 → `docs/invariants/scheduling.md` § "A candidate that must first load the model is charged for it"
 
@@ -291,7 +291,7 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 ## A peer's stated reason is the answer; do not substitute one of your own
 
-**`pipeline::peer_error_from_result`** recovers a refusing peer's stated reason from its `LayerResult` (`finish_reason`, not `token_ids.is_empty()`); `every_holder_would_refuse` is asked before failing over.
+**`pipeline::peer_error_from_result`** recovers a refusing peer's reason from its `LayerResult` (`finish_reason`, not `token_ids.is_empty()`); ask `every_holder_would_refuse` before failing over.
 
 → `docs/invariants/scheduling.md` § "A peer's stated reason is the answer; do not substitute one of your own"
 

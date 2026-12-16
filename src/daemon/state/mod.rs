@@ -2415,6 +2415,13 @@ impl SharedState {
     /// node pin still applies: a failure about node X never ends a wait on Y
     /// (gotcha #229).
     ///
+    /// A peer's answer that the call it answers was taken over by a later call
+    /// of this same request (`error::names_a_superseded_call`, #611) resolves
+    /// nothing: the later call is what the waiter waits on, and its answer —
+    /// or its own failure, or the wait's deadline — still comes. Its step
+    /// cannot tell them apart: a chained segment re-run unchained sends the
+    /// same position over the same layers.
+    ///
     /// Returns `true` when the waiter was resolved.
     pub fn resolve_pending_layer_result(
         &self,
@@ -2422,6 +2429,21 @@ impl SharedState {
         result: crate::types::LayerResult,
     ) -> bool {
         let request_id = result.request_id;
+        if !result.locally_constructed
+            && matches!(
+                &result.finish_reason,
+                Some(crate::types::NetworkFinishReason::Error(words))
+                    if crate::error::names_a_superseded_call(words)
+            )
+        {
+            tracing::info!(
+                %request_id,
+                from = ?sender.map(|n| n.to_string()),
+                "DIAG: a peer answered that a later call of this request took over its call — \
+                 the wait goes on for the later call's answer"
+            );
+            return false;
+        }
         let answers = result.answers_step;
         let mut key = WaiterKey::of_result(&result);
         if answers.is_none()
@@ -8192,6 +8214,62 @@ mod pending_layer_result_tests {
         let delivered = rx.await.expect("standby result must reach the pipeline");
         assert_eq!(delivered.activations.len(), 213_268);
         assert!(delivered.finish_reason.is_none());
+    }
+
+    /// **A peer's "superseded" answer leaves the wait standing** (#611,
+    /// 2026-12-16 06:27Z): a chained run here → TH → Italy timed out while
+    /// Italy loaded, the segment was re-run unchained and Italy sent the
+    /// SAME step direct; the direct call took the chained call's slot at
+    /// Italy's pool, the chained call answered "superseded by a retry of the
+    /// same request", and that answer ended the direct call's wait — the
+    /// request failed while Italy was still serving it. Any other error from
+    /// the awaited node still ends the wait.
+    #[tokio::test]
+    async fn a_peers_superseded_answer_leaves_the_wait_for_the_later_call() {
+        let state = test_state();
+        let node = NodeId([0x99; 32]);
+        let request_id = uuid::Uuid::new_v4();
+        let waiter = |state: &crate::daemon::SharedState| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.pending_layer_results.insert(
+                super::WaiterKey::request(request_id),
+                PendingLayerResult {
+                    tx,
+                    awaiting: Some(node.clone()),
+                    chain_members: Vec::new(),
+                    expects_step: None,
+                },
+            );
+            rx
+        };
+        // As it arrives over the network (`locally_constructed` is not sent).
+        let from_the_peer = |words: String| {
+            let mut r = LayerResult::error(request_id, words);
+            r.locally_constructed = false;
+            r
+        };
+        let rx = waiter(&state);
+        let superseded = from_the_peer(format!(
+            "Worker: Service unavailable: {}",
+            crate::error::SUPERSEDED_BY_A_RETRY
+        ));
+        assert!(!state.resolve_pending_layer_result(Some(&node), superseded));
+        assert!(
+            state
+                .pending_layer_results
+                .contains_key(&super::WaiterKey::request(request_id)),
+            "the wait goes on for the later call's answer"
+        );
+        let mut good = from_the_peer(String::new());
+        good.finish_reason = None;
+        good.activations = vec![3u8; 64];
+        assert!(state.resolve_pending_layer_result(Some(&node), good));
+        assert_eq!(rx.await.expect("delivered").activations.len(), 64);
+
+        // Null control: another failure of the awaited node ends the wait.
+        let _rx = waiter(&state);
+        let refused = from_the_peer("Worker: Service unavailable: worker fatal error".into());
+        assert!(state.resolve_pending_layer_result(Some(&node), refused));
     }
 
     /// The ordinary path must not regress: the node we are waiting on can
