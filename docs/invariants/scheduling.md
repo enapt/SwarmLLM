@@ -4345,6 +4345,29 @@ From the rules file (moved 2026-11-29):
 - **`NodeCandidate::cold_load_ms(range)`** (`cold_load_ms_per_layer` × `layers_it_would_add`) is the one formula — 0 on a request that explores (`YieldPrior::Explore`): `parallax::vertex_cost`'s `cold_load_ms` (once per request, never × `expected_attempts`) AND greedy's `estimated_cost_per_layer` (÷ covered ÷ `ASSUMED_FORWARD_PASSES`; #10).
 - Rigs: `cold_load_test.sh … price`, `split_rig.sh splitcache` with `SPARE=1`.
 
+**The rate behind it is sampled as what the loader READ over its own time**
+(2026-12-17, gotcha #1322). `cold_load_ms_per_layer` is this node's
+`LoadRate` (advertised as `model_load_ms_per_gib`) × a layer's bytes. The
+worker used to sample its whole load step against the planner's basis — the
+model's size × its layers' share — and a split's first segment broke both
+halves of that: the step holds the block drafter's load (`attach_block_drafter`,
+2,270 MB for the 27B's 2B drafter), and the share leaves out the token table the
+range reads. The 27B's `[0,1)` read 1,216 MB in 997 ms (`DIAG: split load
+timed`), the step ran 2,907 ms, the basis was 272 MB: a sample of 11 s a GiB
+for a 0.84 s/GiB load, beside the 2B drafter's honest 0.79. Three restarts on
+12-17 took the kept rate 829 → 3,035 → 4,134 → 4,718; this node's cold load for
+the same plan was priced 13.5 s, then 49 s, then 67 s, the plain split it would
+have loaded lost to the plan leaving the drafter room (whose own load is one
+layer), and that plan's load inflated the rate again — a loop. Now
+`split::take_last_shard_load` carries the shard loader's own pair
+(`ShardReader::read_so_far`, the load's elapsed time) to
+`model_worker::load_rate_sample`; a load no loader measured keeps the
+planner's basis over the load alone, ended before a drafter attaches. A/B
+`SWARMLLM_LOAD_RATE_BASIS=layers`; test
+`a_load_is_sampled_as_the_bytes_the_loader_read_over_its_own_time` (fails with
+it). A figure kept from before is averaged away by the next loads (EMA 0.3).
+What a change must keep: a sample's bytes and time describe the SAME work.
+
 ## The units decide whether a forward is a prefill, not the byte count
 
 **`inference::pipeline::local::PipelineExecutor::forward_is_prefill(activation_bytes, units)`**

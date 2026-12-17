@@ -5,6 +5,7 @@
 // ── Split model: loads only a range of layers from a GGUF ──
 
 mod shards;
+pub(crate) use shards::take_last_shard_load;
 
 use std::path::Path;
 

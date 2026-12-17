@@ -1555,6 +1555,51 @@ fn with_the_card_if_it_ran_out(
 }
 
 #[cfg(test)]
+mod load_rate_sample_tests {
+    use super::load_rate_sample;
+    use std::time::Duration;
+
+    /// **A load's sample is what the loader read over the time it took**
+    /// (gotcha #1322). The 27B's first layer on 2026-12-17: the loader read
+    /// 1,216 MB in 997 ms; the worker's span, a 2,270 MB block drafter
+    /// attached inside it, ran 2,907 ms; the planner's basis was 272,537,499
+    /// bytes. Taken from the loader the rate reads ~0.84 s a GiB, as the
+    /// node's 2B drafter loads did beside it; taken the old way, 11 s.
+    /// Fails with `SWARMLLM_LOAD_RATE_BASIS=layers`.
+    #[test]
+    fn a_load_is_sampled_as_the_bytes_the_loader_read_over_its_own_time() {
+        let rate_of = |(bytes, took): (u64, Duration)| {
+            let rate = crate::inference::process_pool::LoadRate::default();
+            rate.observe(bytes, u32::try_from(took.as_millis()).unwrap_or(u32::MAX));
+            rate.ms_per_gib().expect("observed")
+        };
+        let measured = Some((1_216 << 20, Duration::from_millis(997)));
+        let sample = load_rate_sample(
+            measured,
+            272_537_499,
+            Duration::from_millis(1_000),
+            Duration::from_millis(2_907),
+        );
+        let ms_per_gib = rate_of(sample);
+        assert!(
+            (700..=1_000).contains(&ms_per_gib),
+            "{ms_per_gib} ms a GiB from {sample:?}"
+        );
+        // Where no loader measured, the planner's basis over the load alone —
+        // never the span the drafter's load ran inside.
+        assert_eq!(
+            load_rate_sample(
+                None,
+                272_537_499,
+                Duration::from_millis(1_000),
+                Duration::from_millis(2_907),
+            ),
+            (272_537_499, Duration::from_millis(1_000))
+        );
+    }
+}
+
+#[cfg(test)]
 mod card_when_it_ran_out_tests {
     use super::*;
     use crate::inference::split::kv_budget::{card_when_it_ran_out, CardThen};
@@ -2328,6 +2373,8 @@ fn ensure_model_loaded(
 
     // Sampled before the load so the delta is attributable to it.
     let vram_before_mb = current_vram_used_mb();
+    // A measure left by an earlier load is not this one's (`load_rate_sample`).
+    let _ = crate::inference::split::take_last_shard_load();
 
     let mut model = load_model_range(&ShardLoadParams {
         model_dir: &model_dir,
@@ -2341,6 +2388,8 @@ fn ensure_model_loaded(
         force_cpu: worker_force_cpu(),
     })?;
 
+    // The load itself, before anything attaches a second model to it.
+    let loaded_in = load_started.elapsed();
     // Apply TP weight splitting if this is a TP variant (tp_size > 1)
     if tp_size > 1 {
         model.pre_split_for_tp(tp_rank, tp_size)?;
@@ -2380,13 +2429,45 @@ fn ensure_model_loaded(
     models.insert(key, model);
     LOADED_A_RANGE.store(true, std::sync::atomic::Ordering::Relaxed);
     // On the planner's basis — the model's size × the share of its layers —
-    // so a rate measured here prices a load there in the same units.
-    let bytes = manifest
+    // where the loader measured nothing (`load_rate_sample`).
+    let planner_bytes = manifest
         .total_size_bytes
         .saturating_mul(layer_end.saturating_sub(layer_start) as u64)
         / (total_layers.max(1) as u64);
-    record_load_timing(bytes, load_started.elapsed());
+    let (bytes, took) = load_rate_sample(
+        crate::inference::split::take_last_shard_load(),
+        planner_bytes,
+        loaded_in,
+        load_started.elapsed(),
+    );
+    record_load_timing(bytes, took);
     Ok(())
+}
+
+/// The sample one load gives this node's load rate (`process_pool::LoadRate`,
+/// advertised as `NodeCapability::model_load_ms_per_gib` and charged to every
+/// cold candidate here): where the loader measured the load
+/// (`split::take_last_shard_load` — the bytes its reader READ, the time to
+/// read and place them), that; otherwise the planner's basis over the load
+/// alone (`loaded_in`), never a span a block drafter's load attached to
+/// (`whole_span`). Gotcha #1322: a 27B's first layer, its token table and a
+/// 2,270 MB block drafter were timed against 1/64 of the file — 11 s a GiB
+/// for a 0.84 s load. `SWARMLLM_LOAD_RATE_BASIS=layers`: the planner's basis
+/// over the whole span, as before (the A/B).
+fn load_rate_sample(
+    measured: Option<(u64, std::time::Duration)>,
+    planner_bytes: u64,
+    loaded_in: std::time::Duration,
+    whole_span: std::time::Duration,
+) -> (u64, std::time::Duration) {
+    static LAYERS_BASIS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let layers_basis = *LAYERS_BASIS.get_or_init(|| {
+        std::env::var("SWARMLLM_LOAD_RATE_BASIS").is_ok_and(|v| v.trim() == "layers")
+    });
+    if layers_basis {
+        return (planner_bytes, whole_span);
+    }
+    measured.unwrap_or((planner_bytes, loaded_in))
 }
 
 /// Handle a Forward IPC message — run a single-step forward pass.

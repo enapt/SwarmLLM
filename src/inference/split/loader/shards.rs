@@ -17,6 +17,34 @@ use crate::error::SwarmError;
 use super::super::model::SplitModel;
 use super::super::shard_reader::ShardReader;
 
+/// The last load from parts this model process finished: the bytes its reader
+/// READ (`ShardReader::read_so_far`) and the time to read and place them —
+/// the sample this node's load rate is kept from (`model_worker`'s
+/// `ModelLoadTimed`, `process_pool::LoadRate`). Taken, and so cleared, by
+/// [`take_last_shard_load`]; a model process loads one model at a time.
+///
+/// Why the loader's own measure (gotcha #1322, 2026-12-17): the worker timed
+/// its whole load step against a basis of the model's size × the share of its
+/// layers. A 27B's first layer read 1,216 MB in 997 ms here — the token table
+/// with it — then a 2,270 MB block drafter attached inside the same span, and
+/// the sample read 2,907 ms for 272 MB: 11 s a GiB for a load at 0.84. Three
+/// restarts took the kept rate from 829 to 4,718 ms a GiB, priced this node's
+/// cold loads 5.7× their cost (13 s → 67 s for the same plan), and advertised
+/// the figure to every peer.
+static LAST_SHARD_LOAD: std::sync::Mutex<Option<(u64, std::time::Duration)>> =
+    std::sync::Mutex::new(None);
+
+fn note_shard_load(bytes: u64, took: std::time::Duration) {
+    if let Ok(mut last) = LAST_SHARD_LOAD.lock() {
+        *last = Some((bytes, took));
+    }
+}
+
+/// [`LAST_SHARD_LOAD`], taken: `(bytes read, time to read and place them)`.
+pub(crate) fn take_last_shard_load() -> Option<(u64, std::time::Duration)> {
+    LAST_SHARD_LOAD.lock().ok().and_then(|mut last| last.take())
+}
+
 impl SplitModel {
     /// Load from shards, forcing CPU device (used as GPU OOM fallback).
     #[allow(clippy::too_many_arguments)]
@@ -355,6 +383,7 @@ impl SplitModel {
             "DIAG: split load timed"
         );
         let mut model = model?;
+        note_shard_load(read_bytes, started.elapsed());
         // The head a range ending the model already holds here, where this
         // process loaded one first (#458): shared, it adds nothing to charge.
         let lent = drafter_head

@@ -2081,6 +2081,14 @@ fn worker_msg_request_id(msg: &WorkerMsg) -> Option<Uuid> {
 /// their fixed costs (opening the header, laying out the tensors) would read
 /// as a slow disk.
 ///
+/// A sample is what the LOADER read over the time it took
+/// (`model_worker::load_rate_sample`, `split::take_last_shard_load`), never
+/// the worker's whole load step against the layers' share of the file: that
+/// step holds a block drafter's load too, and a range's token table is not in
+/// its share — a 27B's first layer read as 11 s a GiB for a 0.84 s load, and
+/// three restarts took this node's figure from 829 to 4,718 (gotcha #1322). A
+/// figure kept from before that is averaged away by the loads after it.
+///
 /// **Kept across restarts** (`daemon::state::load_rate`): in memory only, every
 /// restart — every node at every release's auto-update — priced its first cold
 /// load at `UNMEASURED_LOAD_MS_PER_GIB` (10 s/GiB) and advertised none, so a
