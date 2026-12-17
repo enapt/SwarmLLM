@@ -2610,6 +2610,14 @@ first and only while the pass's running pressure stays ≥ 0.8; one quiet past 7
   rule's question — a model nobody runs, already held twice elsewhere, is not one to complete here. One answer for both
   (the use rule's per-model verdict) is the fix. The room swaps that followed (part 0 for Llama 3.3 70B, parts 1-2 for
   Gemma 4 26B, both worth more) are the design working.
+  **FIXED 2026-12-17 on main**: the log showed Nemotron "on its trial" until 11:35 (held under the 1-day window, run by
+  nobody) — so at 10:27 the use rule had nothing against it, and the trial ended an hour later. The completer now asks
+  `AutoShardManager::someone_runs` (the use rule's verdict: the owner's choice, asked for now, a reference model, a
+  drafter, run here within the window, or served by another computer; a copy on its trial counts only if the swarm
+  served it) — a model nobody has run is completed once somebody does. Prior art: Akamai's cache-on-second-hit,
+  TinyLFU admission. A/B `SWARMLLM_COMPLETE_ONLY_RUN=0`. Test `the_completer_waits_for_a_model_on_its_trial_to_be_run`.
+  The header/`tied_output_weight.bin` rewrite of 11:41-11:45 left no line in Proxmox's log (no canonical switch: both
+  "this node's parts are the canonical upload's" lines of 08:17 and 09:11 agree) — not pursued.
 
 #### #250 — A model held whole here, which the card holds only part of, can be routed through peers at a fraction of local speed
 `P3` · routing · **NARROWED** — 2026-11-06 (was P1 PARTIAL since 2026-10-12; every contributor named below is fixed or the setting working as designed, the prompt price since 10-25) · history: report #035 (a tester, RTX 3060 12 GB, v0.3.232-.234)

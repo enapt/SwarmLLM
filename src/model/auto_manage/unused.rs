@@ -952,6 +952,40 @@ impl AutoShardManager {
         })
     }
 
+    /// Does anybody RUN `model_id` — its owner's choice, a request now, a
+    /// reference model, a split's drafter, a run here within the quiet window
+    /// `disk_pressure` gives, or another computer serving it within it? The use
+    /// rule's own verdict ([`Self::unused_verdict`]), read for the one place
+    /// that invests in a model past what it holds on that word alone: the
+    /// completer (`coverage::parts_completing_model_here`, #400). A copy
+    /// [`Verdict::OnTrial`] has not been run here, so the swarm's word decides
+    /// it; every verdict that already asked the swarm (`CannotSay`,
+    /// `WorthTrying`, `Cooled`, `Unused`) is no.
+    ///
+    /// Field, 2026-12-17 (Proxmox, v0.3.350's storage code): Nemotron 3.5 Bolt
+    /// was on its trial, ten of twelve parts here; the completer fetched the
+    /// last two at 10:27, the trial ended at 11:42 with nobody running it, and
+    /// the use rule gave seven parts back — two fetches spent on a model the
+    /// next pass thinned, on a full disk.
+    ///
+    /// Prior art: Akamai admits an object to disk only on its SECOND request
+    /// ("cache on second hit", Maggs and Sitaraman, "Algorithmic nuggets in
+    /// content delivery", SIGCOMM CCR 45(3), 2015: most objects are asked for
+    /// once), and TinyLFU admits an item only where its use beats what it would
+    /// evict (Einziger, Friedman and Manes, 2017) — an investment waits for
+    /// evidence of use. Here the evidence is the use rule's, so completing and
+    /// thinning read one answer.
+    pub(super) fn someone_runs(&self, model_id: &ModelId, disk_pressure: f64) -> bool {
+        match self.unused_verdict(model_id, disk_pressure) {
+            Verdict::Exempt(_) | Verdict::RunHere | Verdict::Served => true,
+            Verdict::OnTrial => {
+                let now = chrono::Utc::now().timestamp();
+                self.swarm_use(model_id, now, quiet_window_secs(disk_pressure)) == SwarmUse::Served
+            }
+            Verdict::CannotSay | Verdict::WorthTrying | Verdict::Cooled | Verdict::Unused => false,
+        }
+    }
+
     /// Would this computer give back its copies of `model_id` — every one,
     /// or all but the one each part keeps ([`Verdict::Unused`] or
     /// [`Verdict::Cooled`]) — judged on what other computers can see alone:

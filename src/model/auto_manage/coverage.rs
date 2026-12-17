@@ -1095,9 +1095,17 @@ impl AutoShardManager {
     /// node starts on one. Each part lands in a state
     /// [`Self::completes_model_here_counting`] keeps, as does every part
     /// already held meanwhile, so prune and this pass agree (gotcha #795).
+    /// And only a model somebody RUNS ([`Self::someone_runs`], the use rule's
+    /// verdict): one still on its trial here, that no computer has served, is
+    /// completed once it is run — the hop it saves is worth nothing to a model
+    /// nobody asks, and the use rule may thin it within the hour (Proxmox,
+    /// 2026-12-17). A/B: [`complete_only_what_runs`].
     pub(super) fn parts_completing_model_here(&self, manifest: &ModelManifest) -> HashSet<u32> {
         let missing = self.shared_state.parts_missing_here(&manifest.id);
         if missing.is_empty() || !short_of_whole_by_few(missing.len(), manifest.shards.len()) {
+            return HashSet::new();
+        }
+        if complete_only_what_runs() && !self.someone_runs(&manifest.id, self.disk_pressure()) {
             return HashSet::new();
         }
         missing.into_iter().collect()
@@ -1115,6 +1123,15 @@ const COMPLETE_WHEN_SHORT_BY_ONE_PART_IN: usize = 8;
 /// short of whole by few enough to complete?
 fn short_of_whole_by_few(missing: usize, total: usize) -> bool {
     missing * COMPLETE_WHEN_SHORT_BY_ONE_PART_IN <= total
+}
+
+/// The A/B switch for the completer's use check (2026-12-17):
+/// `SWARMLLM_COMPLETE_ONLY_RUN=0` completes a model held all but a few parts
+/// of whether or not anybody runs it, as before
+/// ([`AutoShardManager::parts_completing_model_here`]).
+fn complete_only_what_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_COMPLETE_ONLY_RUN").as_deref() != Ok("0"))
 }
 
 /// A popular model nobody asked for is carried (#572) when its holders fall

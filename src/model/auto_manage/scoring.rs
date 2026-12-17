@@ -2154,6 +2154,9 @@ mod fetch_what_prune_keeps {
         for byte in [7, 8, 9] {
             close_peer_holding(&state, byte, &mid, 3);
         }
+        // The field's 30B was run here: a copy on its trial is not completed
+        // (`the_completer_waits_for_a_model_on_its_trial_to_be_run`).
+        run_here_lately(&state, &mid);
         let target =
             manager.geo_target_replicas(&mid, 2, crate::pool::scope::effective_pool_size(&state));
         assert!(
@@ -2188,6 +2191,75 @@ mod fetch_what_prune_keeps {
         assert!(
             fetched(&manager, &state, 3_000).is_empty(),
             "two of eight parts short, nothing is fetched past the target"
+        );
+    }
+
+    /// A model this node holds all but one part of, still ON ITS TRIAL here —
+    /// held less than the quiet window, run by nobody — is not completed
+    /// (Proxmox, 2026-12-17: Nemotron 3.5 Bolt's last two parts were fetched at
+    /// 10:27, its trial ended at 11:42 with nobody running it, and the use rule
+    /// gave seven parts back). Once it is run here, the part is fetched.
+    #[test]
+    fn the_completer_waits_for_a_model_on_its_trial_to_be_run() {
+        let (state, manager) = manager_with(Config::default());
+        let ranges: Vec<(u32, u32)> = (0..8).map(|i| (i * 4, i * 4 + 4)).collect();
+        let mid = register_manifest_with_sized_shards(&state, "on-trial", 32, &ranges, PART);
+        let local = state.identity.node_id().clone();
+        for index in [0, 1, 2, 4, 5, 6, 7] {
+            state.model_registry.record_shard_holder(
+                ShardId {
+                    model_id: mid.clone(),
+                    index,
+                },
+                local.clone(),
+            );
+        }
+        write_sparse_shards(&state, &mid, [0, 1, 2, 4, 5, 6, 7], PART);
+        for byte in [7, 8, 9] {
+            close_peer_holding(&state, byte, &mid, 3);
+        }
+        let now = chrono::Utc::now().timestamp();
+        state.models.model_use.insert(
+            mid.clone(),
+            super::super::unused::ModelUse {
+                watched_since: now - 3_600,
+                last_used: 0,
+                served_for_others: 0,
+                gave_back_unused: 0,
+                served_recorded_since: now - 3_600,
+            },
+        );
+        assert_eq!(
+            manager.unused_verdict(&mid, 0.0),
+            super::super::unused::Verdict::OnTrial,
+            "fixture: held an hour, run by nobody"
+        );
+        assert!(
+            fetched(&manager, &state, 3_500).is_empty(),
+            "a model nobody has run yet is not completed past the target"
+        );
+
+        run_here_lately(&state, &mid);
+        assert_eq!(
+            fetched(&manager, &state, 3_500),
+            vec![(mid.clone(), 3)],
+            "control: run here, its missing part is fetched"
+        );
+    }
+
+    /// `mid` was run here a minute ago (`unused::Verdict::RunHere`), held a
+    /// day.
+    fn run_here_lately(state: &Arc<SharedState>, mid: &ModelId) {
+        let now = chrono::Utc::now().timestamp();
+        state.models.model_use.insert(
+            mid.clone(),
+            super::super::unused::ModelUse {
+                watched_since: now - 86_400,
+                last_used: now - 60,
+                served_for_others: 0,
+                gave_back_unused: 0,
+                served_recorded_since: now - 86_400,
+            },
         );
     }
 
