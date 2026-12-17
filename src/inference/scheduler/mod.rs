@@ -1661,9 +1661,9 @@ fn weight_bytes_per_layer(
 const DELEGATE_MAX_LATENCY_MS: u32 = 1000;
 
 /// How recently a peer must have served a model for us to treat it as still
-/// holding it. Matches `pipeline::local::PEER_MODEL_WARM_TTL_SECS`, which asks
-/// the same question to size a forward's budget.
-const PEER_MODEL_WARM_TTL_SECS: u64 = 900;
+/// holding it — the same figure a forward's budget is sized by, so the two
+/// can never disagree about whether a peer is warm.
+use crate::inference::pipeline::PEER_MODEL_WARM_TTL_SECS;
 
 /// Minimum trust before this node will hand a peer a whole prompt.
 ///

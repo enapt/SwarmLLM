@@ -204,9 +204,7 @@
       // Build detail panel using cached model data
       var modelId = rowEl.getAttribute('data-shard-model');
       var idx = parseInt(rowEl.getAttribute('data-shard-index'), 10);
-      var cached = (App.data && App.data.cache && App.data.cache.models) || [];
-      var model = null;
-      for (var i = 0; i < cached.length; i++) { if (cached[i].id === modelId) { model = cached[i]; break; } }
+      var model = U.cachedModel(modelId);
       if (!model) return;
       var shard = (model.shards || []).find(function(s) { return s.index === idx; });
       if (!shard) return;
@@ -243,9 +241,7 @@
       if (!mx) return;
       var card = mx.closest('.model-card');
       var modelId = card ? card.getAttribute('data-model-id') : null;
-      var cached = (App.data && App.data.cache && App.data.cache.models) || [];
-      var model = null;
-      for (var i = 0; i < cached.length; i++) { if (cached[i].id === modelId) { model = cached[i]; break; } }
+      var model = U.cachedModel(modelId);
       if (!model) return;
       var body = mx.parentElement;
       if (body) body.innerHTML = _buildShardMatrix(model, model.shards || [], safeId, true);

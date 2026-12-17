@@ -6356,13 +6356,15 @@ impl DraftWords {
 }
 
 impl MtpGuesses {
-    /// Guesses before a check has been timed — llama.cpp's default draft.
-    const FIRST_GUESSES: usize = 3;
+    /// Guesses before a check has been timed — llama.cpp's default draft,
+    /// the figure the coordinator prices a head's first round by.
+    const FIRST_GUESSES: usize =
+        crate::inference::pipeline::block_draft::HEAD_FIRST_GUESSES as usize;
     /// The most a round makes: the head was trained to look ONE token ahead,
     /// and each further guess reads its own output, so they are kept less
     /// often the deeper they go — which the round's single acceptance figure
-    /// does not see.
-    const MOST_GUESSES: usize = 4;
+    /// does not see. The coordinator prices a head's round by this same figure.
+    const MOST_GUESSES: usize = crate::inference::pipeline::block_draft::HEAD_MOST_GUESSES as usize;
 
     fn for_model(
         model: &crate::inference::split::SplitModel,

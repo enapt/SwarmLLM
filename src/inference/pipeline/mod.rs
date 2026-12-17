@@ -22,7 +22,7 @@ pub(crate) use engine_drafter::{
 #[cfg(test)]
 pub(crate) use engine_drafter::{plant_vocabulary_match, DrafterStep};
 mod local;
-pub(crate) use local::LoadAllowance;
+pub(crate) use local::{LoadAllowance, PEER_MODEL_WARM_TTL_SECS};
 mod local_generate;
 mod ngram_only_spec;
 mod prompt;

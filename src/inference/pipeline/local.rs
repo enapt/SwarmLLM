@@ -39,7 +39,7 @@ const COLD_MODEL_LOAD_ALLOWANCE_SECS: u64 = 240;
 /// How long after a successful forward we still assume the peer has the model
 /// resident. Comfortably longer than the idle-unload sweep, so a model we
 /// believe is warm generally still is.
-const PEER_MODEL_WARM_TTL_SECS: u64 = 900;
+pub(crate) const PEER_MODEL_WARM_TTL_SECS: u64 = 900;
 
 /// What a wait on a peer's FIRST answer must add for the model loads that
 /// answer may queue behind — the one reading for every such wait: a segment

@@ -378,11 +378,12 @@ pub(super) fn note_refusal(by: By, model: &str) {
     }
 }
 
-/// The most a guess head's draft makes — the worker's `MtpGuesses::MOST_GUESSES`.
+/// The most a guess head's draft makes. The worker's `MtpGuesses::MOST_GUESSES`
+/// IS this figure, so the round priced here is the round the head makes.
 pub(crate) const HEAD_MOST_GUESSES: u32 = 4;
-/// A guess head's first draft, before its guesses are timed — the worker's
-/// `MtpGuesses::FIRST_GUESSES`, llama.cpp's default.
-const HEAD_FIRST_GUESSES: u32 = 3;
+/// A guess head's first draft, before its guesses are timed — llama.cpp's
+/// default; the worker's `MtpGuesses::FIRST_GUESSES` is this figure.
+pub(crate) const HEAD_FIRST_GUESSES: u32 = 3;
 /// Rounds a guesser that would have guessed sits out while the other is
 /// chosen before it is given one: its price is its own record, which moves
 /// only when it runs. Not the block's while it is judged by the reply
