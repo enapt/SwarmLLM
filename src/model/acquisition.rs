@@ -204,11 +204,14 @@ pub enum AcquisitionCommand {
     /// Request acquisition of a model by ID.
     /// The manifest must already be known in the model_registry.
     Acquire { model_id: ModelId },
-    /// A shard data chunk was received from the network.
+    /// A chunk of a part reached the disk: where it starts and how long it
+    /// is. The network manager writes the bytes; a job only counts progress,
+    /// so the chunk itself is not sent — it was cloned on the network loop,
+    /// 8 MiB a chunk, to be read for its length (#619).
     ShardDataReceived {
         shard_id: ShardId,
         offset: u64,
-        data: Vec<u8>,
+        chunk_len: u64,
         total_size: u64,
     },
 }
@@ -279,9 +282,9 @@ impl AcquisitionManager {
                             self.handle_acquire(model_id).await;
                         }
                         Some(AcquisitionCommand::ShardDataReceived {
-                            shard_id, offset, data, total_size,
+                            shard_id, offset, chunk_len, total_size,
                         }) => {
-                            self.handle_shard_data(shard_id, offset, &data, total_size).await;
+                            self.handle_shard_data(shard_id, offset, chunk_len, total_size).await;
                         }
                         None => break,
                     }
@@ -787,7 +790,7 @@ impl AcquisitionManager {
         &mut self,
         shard_id: ShardId,
         offset: u64,
-        data: &[u8],
+        chunk_len: u64,
         total_size: u64,
     ) {
         let model_id = shard_id.model_id.clone();
@@ -824,8 +827,8 @@ impl AcquisitionManager {
         // computer that stopped answering — starts past 0, and summed it never
         // reached the part's size, while a restart from 0 counted twice.
         let received = job.shard_bytes.entry(shard_index).or_insert(0);
-        *received = offset.saturating_add(data.len() as u64);
-        job.status.downloaded_bytes += data.len() as u64;
+        *received = offset.saturating_add(chunk_len);
+        job.status.downloaded_bytes += chunk_len;
 
         // Update per-shard progress
         if let Some(sp) = job.status.shard_progress.get_mut(&shard_index) {
@@ -1238,7 +1241,7 @@ mod tests {
                     index: 0,
                 },
                 0,
-                &[0u8; PART as usize],
+                PART,
                 PART,
             )
             .await;

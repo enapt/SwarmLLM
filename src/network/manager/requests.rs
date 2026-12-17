@@ -919,16 +919,17 @@ impl NetworkManager {
                         .or_insert_with(|| super::shard_transfer::PartTransfer::starting_at(offset))
                         .landed(peer, offset, chunk_len);
 
-                    // Forward to AcquisitionManager if it has a job for this model
-                    // (user-initiated downloads via the "Download" button) — a
-                    // chunk that reached the disk, at the offset it reached.
-                    // Auto-manage P2P downloads don't have jobs; this node writes
-                    // every chunk itself either way.
+                    // Tell AcquisitionManager, if it has a job for this model
+                    // (user-initiated downloads via the "Download" button), where a
+                    // chunk that reached the disk starts and how long it is — never
+                    // the chunk: a job counts progress, and the copy cost the loop
+                    // an 8 MiB clone a chunk (#619). Auto-manage P2P downloads
+                    // don't have jobs; this node writes every chunk itself either way.
                     if let Some(ref acq_tx) = self.acquisition_tx {
                         let _ = acq_tx.try_send(AcquisitionCommand::ShardDataReceived {
                             shard_id: shard_id.clone(),
                             offset,
-                            data: data.data.clone(),
+                            chunk_len,
                             total_size: data.total_size,
                         });
                     }

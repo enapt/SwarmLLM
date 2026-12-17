@@ -3521,6 +3521,9 @@ would pay — so first time `write_chunk` itself (a span around it at debug) aga
 failure paths) from its completion, in offset order per part, as `peer_cache::CacheWriter` does for the cache.
 Prior art: tokio's own `tokio::fs` runs every `std::fs` call on the blocking pool (`spawn_blocking`) for exactly this
 reason — a runtime thread must not block on file I/O.
+**One cost removed 2026-12-17** (not shown to be the stall): the arm also cloned every chunk, 8 MiB, into
+`AcquisitionCommand::ShardDataReceived` for the acquisition manager, which reads only its length — it now carries
+`chunk_len`. Both stalls were during one 30B part fetched from Australia (~500 MB in 6 min, ~60 chunks).
 
 
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
