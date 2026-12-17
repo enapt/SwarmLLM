@@ -10546,7 +10546,8 @@ computer takes no work for others, in its own word (`inference_held_because`: gr
 messages from other computers, metered connection, cooling down, updating; one badge each), where it had read only "online". **More of 3 built 2026-12-17**:
 the round-trip column shows the least this node measured (`measured_min_rtt_ms`, the minimum the coordinates are fed;
 the last sample on the tip, with the count) where it had shown the last raw sample, which jumps 5-150 ms against a
-computer ~1 ms away; a "Relayed" tag where every connection is a circuit, naming its relay (`PeerLinks::reached`,
+computer ~1 ms away — once 3 were measured and never above the last (the window also takes forward acknowledgements: a
+relayed computer's first read 3,124 ms against a 578 ms last sample on the Proxmox soak); a "Relayed" tag where every connection is a circuit, naming its relay (`PeerLinks::reached`,
 `reached` + `relayed_via` on every peer list); "N releases behind" beside the version; its own 7B speed estimate on
 the hardware's tip. Residual: traffic by kind, the event's peer and numbers on a row, and a dashboard opened on
 another computer whose clock differs from the node's: it shows the node's times (held to its own now), where an

@@ -13,6 +13,9 @@
   // Requests run for a computer, none returned, before the peer list tags it
   // "Takes only" — enough that it is not one visit's worth.
   var TAKES_ONLY_AFTER = 10;
+  // Round trips measured before the computers table shows their least rather
+  // than the last one (`_rttFromMinimum`, #578).
+  var RTT_MIN_SAMPLES = 3;
 
   var S = App.state;
   var U = App.utils;
@@ -2435,9 +2438,18 @@
       // are fed) where it has one — the last sample (`latency_ms`) carries
       // the far computer's scheduling delay and jumps between 5 and 150 ms
       // against one ~1 ms away (`api/admin.rs`) — else the last sample (#578).
+      // A minimum is a claim only over a few samples, and never above the last
+      // one: the window also takes forward acknowledgements, and a relayed
+      // computer's first was a whole forward, 3,124 ms against a 578 ms last
+      // sample (Proxmox, 2026-12-17).
+      function _rttFromMinimum(p) {
+        return typeof p.measured_min_rtt_ms === 'number' && (p.rtt_samples || 0) >= RTT_MIN_SAMPLES;
+      }
       function _rttShown(p) {
-        if (typeof p.measured_min_rtt_ms === 'number') return Math.max(1, Math.round(p.measured_min_rtt_ms));
-        return p.latency_ms || null;
+        var last = p.latency_ms || null;
+        if (!_rttFromMinimum(p)) return last;
+        var least = Math.max(1, Math.round(p.measured_min_rtt_ms));
+        return last ? Math.min(least, last) : least;
       }
 
       // Sort peers
@@ -2592,7 +2604,7 @@
         var dotClass = p.healthy ? 'online' : 'degraded';
         var rtt = _rttShown(p);
         var latency = rtt ? rtt + 'ms' : '\u2014';
-        if (rtt && typeof p.measured_min_rtt_ms === 'number' && p.rtt_samples) {
+        if (rtt && _rttFromMinimum(p)) {
           latency = '<span title="' + U.escapeHtml(I18n.t('dashboard.peer_rtt_tip', {
             count: p.rtt_samples, min: rtt, last: p.latency_ms || rtt
           })) + '">' + latency + '</span>';
