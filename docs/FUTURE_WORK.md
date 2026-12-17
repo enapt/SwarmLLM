@@ -2603,6 +2603,13 @@ first and only while the pass's running pressure stays ≥ 0.8; one quiet past 7
 - Across the swarm, peers retract parts every day (`Peer retracted shards it no longer hosts`: the Australian
   computer 22-43 parts a day, Proxmox 39-67), and two of six peers advertise `storage_full`. Still open: the other
   computers' own logs (their give-backs are only seen as retractions, which deletions and replacements also cause).
+- **Open (2026-12-17, Proxmox on the v0.3.350 storage code): the #400 completer fetches what the use rule gives back.**
+  10:26-10:29 the completer (`DIAG: this computer holds all but a few parts of this model — fetching them so it runs here
+  whole`) fetched Nemotron 3.5 Bolt E4B parts 4-5 by P2P; at 11:42 the use rule (`Giving back a part of a model nobody
+  runs … holders=3 copies_stay=true`) gave back seven parts, 4 and 5 among them. The completer does not ask the use
+  rule's question — a model nobody runs, already held twice elsewhere, is not one to complete here. One answer for both
+  (the use rule's per-model verdict) is the fix. The room swaps that followed (part 0 for Llama 3.3 70B, parts 1-2 for
+  Gemma 4 26B, both worth more) are the design working.
 
 #### #250 — A model held whole here, which the card holds only part of, can be routed through peers at a fraction of local speed
 `P3` · routing · **NARROWED** — 2026-11-06 (was P1 PARTIAL since 2026-10-12; every contributor named below is fixed or the setting working as designed, the prompt price since 10-25) · history: report #035 (a tester, RTX 3060 12 GB, v0.3.232-.234)
