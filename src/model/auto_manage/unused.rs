@@ -423,6 +423,35 @@ pub(crate) fn the_cards_could_run(card_bytes: u64, swarm_card_mb: u64) -> bool {
     swarm_card_mb == 0 || super::vram::estimate_card_vram_mb(card_bytes) <= swarm_card_mb
 }
 
+/// How long the swarm's card pool keeps its highest reading (review
+/// 2026-12-17): a card computer restarting for a few minutes is not the swarm
+/// losing its card. Read live, a model only the cards together could run
+/// stopped being worth trying while one restarted — its value fell by one
+/// (`coverage::model_value`), a room swap could thin its copies, and they were
+/// fetched again once the card was back. Kubernetes' horizontal autoscaler
+/// scales down only on the highest recommendation of its stabilization
+/// window, for the same reason.
+pub(super) const CARD_POOL_HELD_FOR: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// The card pool the swarm is taken to have, from the highest held (`peak`,
+/// when it was last read at that height) and this pass's reading: a reading
+/// as high or higher at once, a lower one only once the peak is older than
+/// [`CARD_POOL_HELD_FOR`].
+pub(super) fn card_pool_held(
+    peak: Option<(u64, std::time::Instant)>,
+    reading: u64,
+    now: std::time::Instant,
+) -> (u64, std::time::Instant) {
+    match peak {
+        Some((held, at))
+            if held > reading && now.saturating_duration_since(at) < CARD_POOL_HELD_FOR =>
+        {
+            (held, at)
+        }
+        _ => (reading, now),
+    }
+}
+
 /// Why a model is — or is not — one nobody runs (#452), as [`judge`] and
 /// [`AutoShardManager::unused_verdict`] read it: the one answer, so the prune
 /// pass's report names the pool that held each model. Only
@@ -1872,5 +1901,28 @@ mod tests {
         assert!(the_cards_could_run(16 * GIB, four_cards_mb), "a 27B");
         assert!(!the_cards_could_run(42 * GIB, four_cards_mb), "a 70B");
         assert!(!the_cards_could_run(70 * GIB, four_cards_mb), "a 122B");
+    }
+
+    /// A card computer restarting is not the swarm losing its card: the pool
+    /// keeps its highest reading for [`CARD_POOL_HELD_FOR`], takes a higher
+    /// one at once, and a lower one only once the peak has aged out.
+    #[test]
+    fn the_card_pool_keeps_its_peak_through_a_restart() {
+        let start = std::time::Instant::now();
+        let first = card_pool_held(None, 26_000, start);
+        assert_eq!(first.0, 26_000);
+        let later = start + std::time::Duration::from_secs(600);
+        assert_eq!(
+            card_pool_held(Some(first), 14_000, later).0,
+            26_000,
+            "a card restarting"
+        );
+        assert_eq!(card_pool_held(Some(first), 30_000, later), (30_000, later));
+        let aged = start + CARD_POOL_HELD_FOR;
+        assert_eq!(
+            card_pool_held(Some(first), 14_000, aged).0,
+            14_000,
+            "gone for the window"
+        );
     }
 }

@@ -2491,10 +2491,16 @@ one computer behind the 27B/35B 503s, not across the swarm.
 > about copies goes, least used first (`prune::ceiling_order`: the use rule's verdict, a shared part before
 > a sole copy, an origin before none, demand, more holders first), until under; only the owner's choices
 > (`kept_whatever_the_storage`, `owner_choice_holds`) and work in hand stay, and the hourly warning now
-> speaks only of those. (2) `RoomAsk::worth_more_than` — a part of a model asked for a third more
+> speaks only of those. (2) `RoomAsk::worth_more_than` — a part of a model worth a third more
 > (`ASKED_MORE_BY`, Petals' 0.75) takes the room of a copy down to ONE other holder (`copy_floor`); never a
-> hole, and a cooled model's first copy still stays for its week. (3) The fill ranks a model by its demand
-> (`coverage::demand_for`, square-rooted, + 1 where people run it outside), never by its holder count.
+> hole, and a cooled model's first copy still stays for its week. (3) One value per model
+> (`coverage::model_value`: demand square-rooted, + 1 where people run it outside the swarm) — the swap,
+> #400, #534 and the ceiling weigh it, the fill ranks by it, never by the holder count. The first build
+> (`4fc08d6d1`, on Proxmox) still refused Nemotron 3.5 Bolt, popular outside and asked for by nobody in
+> the swarm yet, so outside popularity joined the value the same day. A second review before release:
+> the ceiling now keeps the swarm's last copy of a part (`keeps_the_parts_last_copy`, the holder the
+> swap's floor relies on) for last, never for a model no origin has nor for the disk's reserve alone,
+> and the card pool is held at its peak for six hours (a restart flipped a model's value).
 > Prior art: TinyLFU's admission, GDSF/LFU-DA (one value, scarcity a weight not a veto), Cohen-Shenker's
 > square-root rule, Ceph's `full_ratio` and HDFS-11295 (capacity outranks replication), Kubo's pins past
 > `StorageMax` (the wedge we had). Tests: `room_wanted::over_its_limit_*`, `past_its_limit_*`,

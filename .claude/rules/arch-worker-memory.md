@@ -250,21 +250,21 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The download pass fetches only what prune would keep
 
-**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching, through **`fetch_passes_over`** — selection, the pending fetches and the room a part asks prune for alike (#533). File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
+**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching, through **`fetch_passes_over`** — selection, pending fetches, room asks (#533). File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
 - A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas`.
-- A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`: to one other holder for a model asked a third more); a PLACED copy only for a placed part asked for MORE (#534), else steps aside 30 min (`note_placed_room_unmet`).
-- **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); `memory.md` § The storage limit.
+- A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`: one other holder for a model worth ⅓ more by `model_value`, the fill's rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`).
+- **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve; `memory.md` § The storage limit.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
 - An unused model: `AutoShardManager::unused_verdict` (the swarm's use, `unused::models_served`, not the owner's); one nobody holds answers `ModelIncompleteInSwarm` (`no_route_error`). Never a HOLE in a popular model others hold the rest of (`popular_models_last_copy_kept_because`); a hole (`nobody_else_holds_or_fetches`) fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY` (#491).
 - The owner's choice holds a copy only through **`AutoShardManager::owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`) — the use rule and prune's per-part pin alike; the advertised room reads `owner_chose` whole (#389 (a), #531).
-- Holes first: `scoring::fills_a_hole`, not a multiplier; room by `manager::RoomFor` tier. The fill ranks a model by its demand, never its holders.
+- Holes first: `scoring::fills_a_hole`, not a multiplier; room by `manager::RoomFor` tier.
 - Short of `PARTS_TO_USE_THE_SWARM` parts, a computer fetches them; prune never takes it under (`SharedState::parts_short_of_using_the_swarm`, #518).
 - `SharedState::metered_hold` before each auto download (`every_automatic_download_asks_whether_the_connection_is_metered`).
 - Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`AutoShardManager::carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B `…_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560); layers outside its segment go back after the conversation gap (`near_chain::loaded_outside_near_segment`), later per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `…_NEAR_VS_FAR=0`, `…_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
 - Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`**, not `asked_for` alone; an unasked one only into FREE room (`coverage::RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**; a processor run (#532) follows the cards (`trimmed_to_what_it_lifts`). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`.
-- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) fetches no other model's part but those needed to use the swarm. → `docs/invariants/memory.md` § Card ranges (#506)
+- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) fetches only parts needed to use the swarm. → `docs/invariants/memory.md` § Card ranges (#506)
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 

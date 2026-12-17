@@ -260,6 +260,18 @@ const KEPT_AS_A_COOLED_COPY: &str =
 /// never lets go of the last copies of something it could not fetch again.
 const KEPT_NO_ORIGIN: &str =
     "nobody runs its model, but no origin could give it back, and this is one of its last copies";
+/// Past the storage ceiling, the copy of a part the swarm gives back last
+/// (`AutoShardManager::keeps_the_parts_last_copy`) of a model no origin could
+/// give back: the limit takes every other copy first, never this one — as
+/// [`KEPT_NO_ORIGIN`] keeps such copies whatever the use (review 2026-12-17).
+const KEPT_LAST_COPY_NO_ORIGIN: &str =
+    "no origin could give its model back, and this is the copy of the part the swarm keeps last";
+/// Past only the disk's free-space reserve, not the owner's own limit, the
+/// copy of a part the swarm gives back last stays: the shortfall is the
+/// owner's other files growing, and the swarm's other copies pay it first
+/// (review 2026-12-17).
+const KEPT_LAST_COPY_FOR_THE_RESERVE: &str =
+    "the disk is short of the room it leaves free, and this is the copy of the part the swarm keeps last";
 /// The first of those two copies (`coverage::keeps_the_first_cooled_copy`):
 /// no room another model asks takes it within the week, so a cooled model
 /// keeps a copy of each part until nobody has run it for the week.
@@ -320,6 +332,23 @@ impl KeptBy {
         [KEPT_READ_BY_AN_ANSWER, KEPT_ANSWERING, KEPT_DOWNLOADING]
             .iter()
             .any(|why| self.0.contains_key(*why))
+    }
+
+    /// Whether a part past the ceiling was kept by its owner's choice or
+    /// settings — not only for its work this minute, nor as the copy of its
+    /// part the swarm keeps last. The hourly toast says the parts left are the
+    /// owner's own, so it is shown only then.
+    pub(super) fn kept_by_the_owner(&self) -> bool {
+        self.0.keys().any(|why| {
+            ![
+                KEPT_READ_BY_AN_ANSWER,
+                KEPT_ANSWERING,
+                KEPT_DOWNLOADING,
+                KEPT_LAST_COPY_NO_ORIGIN,
+                KEPT_LAST_COPY_FOR_THE_RESERVE,
+            ]
+            .contains(&why.as_str())
+        })
     }
 
     /// `rule (parts); rule (parts)`, the rule that kept the most first.
@@ -391,9 +420,10 @@ pub(super) struct RoomAsk<'a> {
     pub model: Option<&'a ModelId>,
     /// A copy goes only with MORE live holders than this, this node counted.
     pub floor: usize,
-    /// How much the model asking is asked for (`coverage::demand_for`): a
-    /// copy of a model held here whole goes only for one asked for more.
-    pub demand: f64,
+    /// The model asking's use (`coverage::model_value`): a copy goes for it
+    /// below the room's floor, from a model held here whole, or from a placed
+    /// run only where its own model's is less.
+    pub value: f64,
     /// The room advertised to other computers: judged on what they can see,
     /// never on this owner's own use (#389 (a)) — `unused_verdict`, which reads
     /// it, is not asked; `cools_whoever_asked` is.
@@ -411,16 +441,19 @@ impl RoomAsk<'static> {
         Self {
             model: None,
             floor,
-            demand: f64::INFINITY,
+            value: f64::INFINITY,
             advertised: true,
             placed: false,
         }
     }
 }
 
-/// How much more the model a part asks room for must be asked for
-/// (`coverage::demand_for`) than a copy's model before that copy goes for the
-/// room below the room's floor of holders ([`RoomAsk::worth_more_than`]).
+/// How much more the model a part asks room for must be worth
+/// (`coverage::model_value`: its demand by the square root, plus one where
+/// people run it outside the swarm — so a third more value is 16/9 the demand
+/// between two models of the swarm's own use) than a copy's model before that
+/// copy goes for the room below the room's floor of holders
+/// ([`RoomAsk::worth_more_than`]).
 /// On 2026-12-17 every full computer in the
 /// swarm kept every copy: of this node's 152 parts, 75 were refused to a part
 /// of Gemma 4 26B people asked for because each had two holders or fewer
@@ -446,15 +479,15 @@ pub(super) const ASKED_MORE_BY: f64 = 4.0 / 3.0;
 pub(super) const FLOOR_FOR_A_MODEL_ASKED_LESS: usize = 1;
 
 impl RoomAsk<'_> {
-    /// Is the model asking for this room asked for more than a model asked
-    /// for `demand`, by [`ASKED_MORE_BY`]? Never for the room this computer
-    /// advertises (#389 (a): its demand is no model's), never for a model
-    /// nobody asks for.
-    pub(super) fn worth_more_than(&self, demand: f64) -> bool {
+    /// Is the model asking for this room worth more than a model of use
+    /// `value` (`coverage::model_value`), by [`ASKED_MORE_BY`]? Never for the
+    /// room this computer advertises (#389 (a): its value is no model's),
+    /// never for a model nobody asks for or runs outside the swarm.
+    pub(super) fn worth_more_than(&self, value: f64) -> bool {
         !self.advertised
-            && self.demand.is_finite()
-            && self.demand > 0.0
-            && demand * ASKED_MORE_BY < self.demand
+            && self.value.is_finite()
+            && self.value > 0.0
+            && value * ASKED_MORE_BY < self.value
     }
 }
 
@@ -1169,13 +1202,14 @@ impl AutoShardManager {
         // copies more worth keeping went for the ceiling (review 2026-12-17).
         // A part goes once (`given_back`).
         let mut kept_past_the_ceiling = KeptBy::default();
-        let mut past_the_ceiling_bytes = self.ceiling_excess_bytes();
+        let (mut past_the_ceiling_bytes, last_copies_may_go) = self.ceiling_excess();
         if past_the_ceiling_bytes > 0 {
             let past = self.copies_past_the_ceiling(
                 &active_pipeline_shards,
                 &allowed_set,
                 disk_pressure,
                 &shard_pins_cached,
+                last_copies_may_go,
                 &mut kept_past_the_ceiling,
             );
             prune_candidates.extend(past);
@@ -1339,7 +1373,17 @@ impl AutoShardManager {
                 // never re-read from the disk, whose free space does not move
                 // while a deleted file is still open somewhere (review
                 // 2026-12-17), and each reading walks the models folder.
-                None if candidate.past_the_ceiling.is_some() => past_the_ceiling_bytes > 0,
+                // And a copy that became the one its part's holders keep last
+                // since the scan (another gave its copy back meanwhile) waits
+                // for the next pass, which orders it with the last copies or
+                // keeps it (review 2026-12-17).
+                None if candidate.past_the_ceiling.is_some() => ceiling_copy_still_spare(
+                    candidate
+                        .past_the_ceiling
+                        .is_some_and(|value| value.last_copy),
+                    self.keeps_the_parts_last_copy(&shard_id_check, &current_holder_ids),
+                    past_the_ceiling_bytes,
+                ),
                 None if candidate.to_make_room => {
                     current_holders > copy_floor(floor_for_room, candidate.asked_less)
                 }
@@ -1547,7 +1591,7 @@ impl AutoShardManager {
                     holders = current_holders,
                     freed_mb = candidate.shard_size_bytes / (1024 * 1024),
                     use_rank = value.use_rank,
-                    demand = %format_args!("{:.2}", value.demand),
+                    use_value = %format_args!("{:.2}", value.use_value),
                     "DIAG: gave back a copy past this computer's storage limit, the least used first"
                 );
             } else if candidate.to_make_room {
@@ -1674,6 +1718,17 @@ impl AutoShardManager {
         // word reads exactly like a setting that does not work (gotcha #236).
         const OVER_BUDGET_WARNING_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
         if self.ceiling_excess_bytes() > 0
+            && !kept_past_the_ceiling.kept_at_work()
+            && !kept_past_the_ceiling.kept_by_the_owner()
+            && due_every(&self.last_over_budget_warning, OVER_BUDGET_WARNING_EVERY)
+        {
+            tracing::info!(
+                kept = %kept_past_the_ceiling.summary(),
+                "DIAG: storage is past its ceiling, and every part left here is the copy of its \
+                 part the swarm keeps last — of a model no origin could give back, or while only \
+                 the disk's free-space reserve is short (`kept` names each)"
+            );
+        } else if self.ceiling_excess_bytes() > 0
             && !kept_past_the_ceiling.kept_at_work()
             && due_every(&self.last_over_budget_warning, OVER_BUDGET_WARNING_EVERY)
         {
@@ -2139,7 +2194,7 @@ impl AutoShardManager {
     /// model, of a model being assembled itself (`coverage::model_has_holes`)
     /// or loaded here — nor of one held here whole or all but a few parts of
     /// (`completes_model_here_counting`) unless the part asking belongs to a
-    /// model asked for MORE (`coverage::demand_for`, TinyLFU's admission) and
+    /// model worth MORE (`coverage::model_value`, TinyLFU's admission) and
     /// the owner did not choose it (`SharedState::owner_chose`): the owner's
     /// one-hop answer is traded only for something people want more (#400,
     /// 2026-11-14 — before, never, and a full computer of small whole models
@@ -2186,8 +2241,10 @@ impl AutoShardManager {
     /// model asking. The one reading behind [`copy_floor`]. A cooled model's
     /// first copy never goes for it (`cooled_copy_kept_because`).
     pub(super) fn asked_less_than(&self, shard_id: &ShardId, room: &RoomAsk<'_>) -> bool {
-        room.model != Some(&shard_id.model_id)
-            && room.worth_more_than(self.demand_for(&shard_id.model_id))
+        // The advertised room weighs no model's use (#389 (a)): never read.
+        !room.advertised
+            && room.model != Some(&shard_id.model_id)
+            && room.worth_more_than(self.model_value(&shard_id.model_id))
     }
 
     /// Is this copy one this computer is PLACED to hold: its part of a chain
@@ -2234,7 +2291,7 @@ impl AutoShardManager {
         // other's place. A hole or a scarce part still may.
         if room.placed
             && self.copy_placed_here(shard_id)
-            && self.demand_for(&shard_id.model_id) >= room.demand
+            && self.model_value(&shard_id.model_id) >= room.value
         {
             return Some(PLACED_FOR_A_PLACED_ASK);
         }
@@ -2278,7 +2335,9 @@ impl AutoShardManager {
             if self.shared_state.owner_chose(&shard_id.model_id) {
                 return Some("this computer holds that model whole, and its owner chose it");
             }
-            if self.demand_for(&shard_id.model_id) >= room.demand {
+            // The advertised room (value infinite) is worth more than any:
+            // its use is never read (#389 (a)).
+            if room.value.is_finite() && self.model_value(&shard_id.model_id) >= room.value {
                 return Some(
                     "this computer holds that model whole, and it is asked for as much as the \
                      model asking for room",
@@ -2344,12 +2403,41 @@ impl AutoShardManager {
     /// (`StorageBudget::short_of_the_reserve_bytes`, #1143) — the larger. `0`
     /// where no limit is set: nothing configured is not over.
     pub(super) fn ceiling_excess_bytes(&self) -> u64 {
+        self.ceiling_excess().0
+    }
+
+    /// [`Self::ceiling_excess_bytes`], and whether the swarm's last copies of
+    /// a part may go to pay it ([`last_copies_may_go`]) — from one reading.
+    pub(super) fn ceiling_excess(&self) -> (u64, bool) {
         let (budget, held, _) = super::storage_budget_now(&self.shared_state);
         if budget.bytes == 0 {
-            return 0;
+            return (0, false);
         }
-        held.saturating_sub(budget.bytes)
-            .max(budget.short_of_the_reserve_bytes())
+        (
+            held.saturating_sub(budget.bytes)
+                .max(budget.short_of_the_reserve_bytes()),
+            last_copies_may_go(&budget, held),
+        )
+    }
+
+    /// Is this computer's copy the one of `holders` (live, this node counted,
+    /// `live_holders_with_us`) the swarm gives back LAST: the part's only
+    /// holder, or the holder every computer ranks first
+    /// ([`super::coverage::kept_by_rank`] at one) — the holder a room swap
+    /// elsewhere leaves the part on ([`copy_floor`]'s one). The ceiling gives
+    /// such a copy back only after every other, so the ceiling here and a swap
+    /// there in the same minute never both let a part go (review 2026-12-17:
+    /// the first draft counted only holders, and a holder over its limit gave
+    /// back the copy a swap elsewhere had just left the part on).
+    pub(super) fn keeps_the_parts_last_copy(&self, shard_id: &ShardId, holders: &[NodeId]) -> bool {
+        holders.len() <= 1
+            || super::coverage::kept_by_rank(
+                shard_id,
+                holders,
+                self.shared_state.identity.node_id(),
+                1,
+                self.rank_by(holders),
+            )
     }
 
     /// The copies this computer gives back past its storage ceiling
@@ -2377,6 +2465,7 @@ impl AutoShardManager {
         allowed_set: &Option<std::collections::HashSet<NodeId>>,
         disk_pressure: f64,
         shard_pins: &[crate::types::ShardPin],
+        last_copies_may_go: bool,
         kept: &mut KeptBy,
     ) -> Vec<PruneCandidate> {
         let state = &self.shared_state;
@@ -2384,7 +2473,7 @@ impl AutoShardManager {
         let mut past = Vec::new();
         for manifest in state.model_registry.models() {
             let verdict = self.unused_verdict(&manifest.id, disk_pressure);
-            let demand = self.demand_for(&manifest.id);
+            let use_value = self.model_value(&manifest.id);
             let no_origin = !state.can_fetch_shard_from_origin(&manifest.id);
             let unrun = matches!(
                 verdict,
@@ -2425,7 +2514,17 @@ impl AutoShardManager {
                     kept.note(why);
                     continue;
                 }
-                let holders = self.live_holders_with_us(&shard_id, allowed_set).len();
+                let holder_ids = self.live_holders_with_us(&shard_id, allowed_set);
+                let last_copy = self.keeps_the_parts_last_copy(&shard_id, &holder_ids);
+                if last_copy && no_origin {
+                    kept.note(KEPT_LAST_COPY_NO_ORIGIN);
+                    continue;
+                }
+                if last_copy && !last_copies_may_go {
+                    kept.note(KEPT_LAST_COPY_FOR_THE_RESERVE);
+                    continue;
+                }
+                let holders = holder_ids.len();
                 past.push(PruneCandidate {
                     model_id: manifest.id.clone(),
                     model_name: manifest.name.clone(),
@@ -2441,9 +2540,9 @@ impl AutoShardManager {
                     asked_less: false,
                     past_the_ceiling: Some(super::manager::CopyValue {
                         use_rank: use_rank(verdict),
-                        sole_copy: holders <= 1,
+                        last_copy,
                         no_origin,
-                        demand,
+                        use_value,
                         holders,
                         unrun,
                     }),
@@ -2677,7 +2776,7 @@ impl AutoShardManager {
             // the count would shed (`parts_missing_here` stats each part).
             //
             // A part of a model asked for MORE may still take its room
-            // (`not_spare_for_room` weighs the two models' demand, #400).
+            // (`not_spare_for_room` weighs the two models' use, #400).
             if pressure < PRESSURE_URGENT && self.completes_model_here_counting(shard_id) {
                 if room.is_some_and(|room| self.spare_for_room(shard_id, holders, room)) {
                     return None;
@@ -3302,10 +3401,37 @@ pub(super) fn use_rank(verdict: super::unused::Verdict) -> u8 {
     }
 }
 
+/// May the swarm's last copy of a part (`keeps_the_parts_last_copy`) go to
+/// get under the storage ceiling? Past the owner's own limit, yes — last, and
+/// only of a model an origin could give back. Past only the disk's free-space
+/// reserve — the owner's other files grew, or the disk is the binding limit —
+/// no: a copy other computers keep goes, never the one the swarm keeps last
+/// (review 2026-12-17: a laptop's build caches would otherwise have deleted
+/// the swarm's last copies a gigabyte at a time). Ceph tells an operator's
+/// `full_ratio` from the disk's own state the same way.
+pub(super) fn last_copies_may_go(budget: &super::StorageBudget, held: u64) -> bool {
+    !matches!(
+        budget.limited_by,
+        super::StorageLimit::FreeDisk { .. } | super::StorageLimit::NothingConfigured
+    ) && held > budget.bytes
+}
+
+/// At the moment a copy past the ceiling would go: still past it, and the
+/// copy is not one that became its part's last since the scan — a last copy
+/// is given back only where the scan ordered it as one.
+pub(super) fn ceiling_copy_still_spare(
+    last_at_scan: bool,
+    last_now: bool,
+    bytes_past: u64,
+) -> bool {
+    bytes_past > 0 && (last_at_scan || !last_now)
+}
+
 /// The order the storage ceiling gives copies back in, the first to go first:
-/// by [`use_rank`]; then a part other computers also hold before this node's
-/// sole copy; one an origin could give back before one none could; the model
-/// asked for less first (`CopyValue::demand`); the part with more holders
+/// by [`use_rank`]; then a part other computers also hold before the copy the
+/// swarm keeps last (`AutoShardManager::keeps_the_parts_last_copy`); one an
+/// origin could give back before one none could; the model
+/// worth less first (`CopyValue::use_value`); the part with more holders
 /// first — it costs the swarm least (GDSF's least value first, with scarcity a
 /// weight on the value, never a veto).
 pub(super) fn ceiling_order(
@@ -3314,11 +3440,11 @@ pub(super) fn ceiling_order(
 ) -> std::cmp::Ordering {
     a.use_rank
         .cmp(&b.use_rank)
-        .then(a.sole_copy.cmp(&b.sole_copy))
+        .then(a.last_copy.cmp(&b.last_copy))
         .then(a.no_origin.cmp(&b.no_origin))
         .then(
-            a.demand
-                .partial_cmp(&b.demand)
+            a.use_value
+                .partial_cmp(&b.use_value)
                 .unwrap_or(std::cmp::Ordering::Equal),
         )
         .then(b.holders.cmp(&a.holders))
@@ -4210,11 +4336,11 @@ mod room_all_or_nothing_tests {
     #[test]
     fn the_ceiling_gives_back_the_least_used_copies_first() {
         use crate::model::auto_manage::manager::CopyValue;
-        let value = |use_rank, holders: usize, no_origin, demand| CopyValue {
+        let value = |use_rank, holders: usize, no_origin, use_value| CopyValue {
             use_rank,
-            sole_copy: holders <= 1,
+            last_copy: holders <= 1,
             no_origin,
-            demand,
+            use_value,
             holders,
             unrun: false,
         };
@@ -4267,10 +4393,10 @@ mod room_all_or_nothing_tests {
         assert_eq!(copy_floor(2, true), 1);
         assert_eq!(copy_floor(3, false), 3);
         assert_eq!(copy_floor(0, true), 0, "never raises a floor");
-        let asking = |demand| RoomAsk {
+        let asking = |value| RoomAsk {
             model: None,
             floor: 2,
-            demand,
+            value,
             advertised: false,
             placed: false,
         };
@@ -4632,6 +4758,70 @@ mod kept_by_tests {
         assert!(!kept.kept_at_work());
         kept.note(super::KEPT_ANSWERING);
         assert!(kept.kept_at_work());
+    }
+
+    /// The hourly toast says the parts left past the ceiling are the owner's
+    /// own: it is shown only where the owner's choice kept one, never for the
+    /// swarm's last copies alone (review 2026-12-17).
+    #[test]
+    fn the_owners_toast_is_shown_only_for_the_owners_choice() {
+        let mut kept = KeptBy::default();
+        kept.note(super::KEPT_LAST_COPY_NO_ORIGIN);
+        kept.note(super::KEPT_LAST_COPY_FOR_THE_RESERVE);
+        kept.note(super::KEPT_ANSWERING);
+        assert!(!kept.kept_by_the_owner());
+        kept.note(super::KEPT_PINNED);
+        assert!(kept.kept_by_the_owner());
+    }
+
+    /// Past the owner's own limit the swarm's last copy of a part may go
+    /// (last); past only the disk's free-space reserve it never does
+    /// (review 2026-12-17).
+    #[test]
+    fn only_the_owners_limit_takes_the_swarms_last_copy() {
+        use super::super::{StorageBudget, StorageLimit};
+        let budget = |limited_by| StorageBudget {
+            bytes: 1_000,
+            limited_by,
+            short_of_the_reserve: 0,
+        };
+        let explicit = budget(StorageLimit::Explicit { max_storage_mb: 1 });
+        assert!(
+            super::last_copies_may_go(&explicit, 1_001),
+            "over its own limit"
+        );
+        assert!(
+            !super::last_copies_may_go(&explicit, 1_000),
+            "at it: only the reserve"
+        );
+        let disk = budget(StorageLimit::FreeDisk {
+            free_mb: 1,
+            reserve_mb: 2,
+        });
+        assert!(
+            !super::last_copies_may_go(&disk, 2_000),
+            "the disk's reserve"
+        );
+    }
+
+    /// At the moment it would go, a copy that became its part's last since
+    /// the scan waits for the next pass; one the scan ordered as a last copy
+    /// still goes while the computer is past its ceiling.
+    #[test]
+    fn a_copy_that_became_its_parts_last_since_the_scan_waits() {
+        assert!(super::ceiling_copy_still_spare(false, false, 1));
+        assert!(
+            !super::ceiling_copy_still_spare(false, true, 1),
+            "became the last"
+        );
+        assert!(
+            super::ceiling_copy_still_spare(true, true, 1),
+            "ordered as the last"
+        );
+        assert!(
+            !super::ceiling_copy_still_spare(false, false, 0),
+            "under the ceiling"
+        );
     }
 
     /// The report repeats only once per interval: the room note is renewed

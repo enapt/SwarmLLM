@@ -346,8 +346,11 @@ pub struct AutoShardManager {
     /// download pass last summed it (`vram::global_pool_vram_mb`, once a cycle
     /// — on a node without a card each reading runs `nvidia-smi`); 0 until
     /// then. What a model is tried on is held to it (`unused::the_cards_could_run`,
-    /// #452).
+    /// #452). The highest reading of the last [`super::unused::CARD_POOL_HELD_FOR`]
+    /// (`unused::card_pool_held`), never a card computer's restart.
     pub(super) swarm_card_mb: std::sync::atomic::AtomicU64,
+    /// The highest card pool read, and when (`unused::card_pool_held`).
+    pub(super) card_pool_peak: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
     /// The bytes of holes in models people run outside the swarm this computer
     /// chose to fetch over the last day (`coverage::HoleRepairs`, #491): taken
     /// only by `select_within_budget`, for a part
@@ -403,10 +406,10 @@ pub(super) struct RoomWanted {
     pub floor: usize,
     /// The part's model: its own copies are never given back for it.
     pub model: ModelId,
-    /// How much that model is asked for when the room was noted
-    /// (`coverage::demand_for`): a model this computer holds whole gives its
-    /// room only to a part of a model asked for MORE (`prune::RoomAsk`).
-    pub demand: f64,
+    /// That model's use when the room was noted (`coverage::model_value`):
+    /// a copy goes for it only where its own model's is less
+    /// (`prune::RoomAsk`).
+    pub value: f64,
     pub why: RoomFor,
     pub noted: std::time::Instant,
 }
@@ -417,7 +420,7 @@ impl RoomWanted {
         super::prune::RoomAsk {
             model: Some(&self.model),
             floor: self.floor,
-            demand: self.demand,
+            value: self.value,
             advertised: false,
             placed: self.why == RoomFor::Placed,
         }
@@ -527,19 +530,21 @@ pub(super) struct PruneCandidate {
 
 /// Where a copy kept by a rule the storage limit outranks stands in the order
 /// the limit gives copies back (`prune::ceiling_order`): the model the swarm
-/// uses least first, a part other computers also hold before a sole copy, one
-/// an origin could give back before one none could.
+/// uses least first, a part other computers keep before the copy the swarm
+/// keeps last, one an origin could give back before one none could.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct CopyValue {
     /// What the use rule says of its model, least used first
     /// (`prune::use_rank`).
     pub use_rank: u8,
-    /// This node is its part's only live holder.
-    pub sole_copy: bool,
+    /// This node holds the copy of its part the swarm gives back last — its
+    /// only live holder, or the one every computer ranks first
+    /// (`AutoShardManager::keeps_the_parts_last_copy`).
+    pub last_copy: bool,
     /// No origin could give it back (`SharedState::can_fetch_shard_from_origin`).
     pub no_origin: bool,
-    /// How much its model is asked for (`coverage::demand_for`).
-    pub demand: f64,
+    /// Its model's use (`coverage::model_value`).
+    pub use_value: f64,
     /// Its part's live holders, this node counted.
     pub holders: usize,
     /// Nobody ran its model in the window (`Verdict::Unused` or `Cooled`):
@@ -607,6 +612,7 @@ impl AutoShardManager {
             room_wanted: std::sync::Mutex::new(None),
             placed_room_unmet: Default::default(),
             swarm_card_mb: std::sync::atomic::AtomicU64::new(0),
+            card_pool_peak: std::sync::Mutex::new(None),
             hole_repairs: Default::default(),
         }
     }
@@ -620,7 +626,7 @@ impl AutoShardManager {
                 bytes,
                 floor: self.floor_for_room(why, part.holder_count),
                 model: part.model_id.clone(),
-                demand: self.demand_for(&part.model_id),
+                value: self.model_value(&part.model_id),
                 why,
                 noted: std::time::Instant::now(),
             })
@@ -1538,10 +1544,20 @@ impl AutoShardManager {
 
         // Log global pool capacity for visibility
         let pool_vram = global_pool_vram_mb(&self.shared_state);
+        let held = {
+            let mut peak = self
+                .card_pool_peak
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = super::unused::card_pool_held(*peak, pool_vram, std::time::Instant::now());
+            *peak = Some(next);
+            next.0
+        };
         self.swarm_card_mb
-            .store(pool_vram, std::sync::atomic::Ordering::Relaxed);
+            .store(held, std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(
             pool_vram_mb = pool_vram,
+            held_mb = held,
             peers = self.shared_state.peer_registry.len(),
             "AutoShardManager: global VRAM pool"
         );
@@ -2716,7 +2732,7 @@ mod pending_fetches_follow_prune {
     /// The model's origin, named so that its upload is still to be validated:
     /// `canonical_allows_acquisition` then refuses, so no test here starts a
     /// real download.
-    fn with_origin(state: &Arc<SharedState>, mid: &ModelId) {
+    pub(super) fn with_origin(state: &Arc<SharedState>, mid: &ModelId) {
         state.models.hf_sources.insert(
             mid.clone(),
             crate::daemon::state::HfSource {
@@ -3094,7 +3110,88 @@ mod room_wanted {
         holds(&state, &quiet, &far, &[0, 1, 2, 3]);
         holds(&state, &asked, &far, &[0, 1, 2, 3]);
         ask_for(&state, &asked);
+        super::pending_fetches_follow_prune::with_origin(&state, &quiet);
+        super::pending_fetches_follow_prune::with_origin(&state, &asked);
         (state, manager, quiet, asked)
+    }
+
+    /// A computer ranked above this one on `part` where `above`, else below
+    /// it, both ways (`test_support::ranked_above_both_ways`).
+    fn a_holder_ranked(local: &NodeId, part: &ShardId, above: bool) -> NodeId {
+        use super::super::test_support::ranked_above_both_ways;
+        (0u32..1_000_000)
+            .map(|i| NodeId(*blake3::hash(&i.to_le_bytes()).as_bytes()))
+            .find(|n| {
+                if above {
+                    ranked_above_both_ways(part, n, local)
+                } else {
+                    ranked_above_both_ways(part, local, n)
+                }
+            })
+            .expect("a computer so ranked")
+    }
+
+    /// Past its limit, a computer gives back a copy other computers keep
+    /// before the copy of a part the swarm keeps last — the holder every
+    /// computer ranks first, which a room swap elsewhere leaves the part on
+    /// (review 2026-12-17: counting only holders, this computer gave back
+    /// its part 0, listed first, the copy the other holder's swap relied on,
+    /// and the part was left with nobody). Here it ranks first of the quiet
+    /// model's part 0's two holders and second of part 1's, 300 MB over:
+    /// part 1 goes.
+    #[tokio::test]
+    async fn past_its_limit_the_copy_the_swarm_keeps_last_goes_last() {
+        let (state, manager, quiet, asked) = over_its_limit(1_200);
+        let local = state.identity.node_id().clone();
+        let part = |index| ShardId {
+            model_id: quiet.clone(),
+            index,
+        };
+        for index in 0..4 {
+            state
+                .model_registry
+                .remove_shard_holder(&part(index), &NodeId([30; 32]));
+        }
+        let below = peer(&state, a_holder_ranked(&local, &part(0), false), 300);
+        holds(&state, &quiet, &below, &[0]);
+        let above = peer(&state, a_holder_ranked(&local, &part(1), true), 300);
+        holds(&state, &quiet, &above, &[1]);
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet), parts_here(&state, &asked)),
+            (vec![0], vec![0]),
+            "the copy the swarm keeps last stays while another can go"
+        );
+        assert_eq!(manager.ceiling_excess_bytes(), 0);
+    }
+
+    /// Past its limit, the copy of a part the swarm keeps last stays where no
+    /// origin could give its model back — here the quiet model's two parts,
+    /// held nowhere else — and the model people ask for, which an origin
+    /// could give back, pays instead (review 2026-12-17: the ceiling ranked
+    /// "no origin" only third, after the use rule, and an unused model's last
+    /// copies went first).
+    #[tokio::test]
+    async fn past_its_limit_the_last_copy_of_a_model_no_origin_has_stays() {
+        let (state, manager, quiet, asked) = over_its_limit(1_200);
+        state.models.hf_sources.remove(&quiet);
+        assert!(!state.can_fetch_shard_from_origin(&quiet));
+        for index in 0..4 {
+            state.model_registry.remove_shard_holder(
+                &ShardId {
+                    model_id: quiet.clone(),
+                    index,
+                },
+                &NodeId([30; 32]),
+            );
+        }
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet), parts_here(&state, &asked)),
+            (vec![0, 1], vec![]),
+            "the only copies of what no origin has stay; a copy others hold goes"
+        );
+        assert_eq!(manager.ceiling_excess_bytes(), 0);
     }
 
     /// The storage limit is a ceiling (2026-12-17): over it, the copies the
@@ -3142,6 +3239,71 @@ mod room_wanted {
         assert_eq!(manager.ceiling_excess_bytes(), 0);
     }
 
+    /// The day's reading of what people run outside the swarm names `models`
+    /// (`SharedState::popular_outside_the_swarm`).
+    fn people_run_outside(state: &Arc<SharedState>, models: &[&ModelId]) {
+        use crate::model::huggingface::popular::{PopularBase, PopularSnapshot};
+        state.models.hf_popular.store(Arc::new(PopularSnapshot {
+            bases: models
+                .iter()
+                .map(|model| PopularBase {
+                    model_id: model.0.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            fetched_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        }));
+    }
+
+    /// A model people run outside the swarm, asked for by nobody inside it
+    /// yet, takes the room of a copy of a model nobody asks for or runs
+    /// anywhere, down to one other holder (2026-12-17: the Proxmox box refused
+    /// Nemotron 3.5 Bolt, on trial for what people run elsewhere, 99 MB on 54
+    /// parts of models nobody used). The room carries the model's value
+    /// (`coverage::model_value`), as the download pass notes it. The
+    /// control: the copy's model is run outside too — worth as much, it stays.
+    #[tokio::test]
+    async fn a_model_people_run_outside_takes_the_room_of_a_copy_nobody_uses() {
+        for copies_run_outside_too in [true, false] {
+            let shape = full_node_beside_a_hole(Far::OneAboveHere);
+            let newcomer = ModelId("newcomer".into());
+            if copies_run_outside_too {
+                people_run_outside(&shape.state, &[&newcomer, &shape.copies]);
+            } else {
+                people_run_outside(&shape.state, &[&newcomer]);
+            }
+            let value = shape.manager.model_value(&newcomer);
+            assert_eq!(value, 1.0, "asked for by nobody, run outside the swarm");
+            *shape.manager.room_wanted.lock().unwrap() = Some(super::RoomWanted {
+                bytes: PART,
+                floor: 2,
+                model: newcomer,
+                value,
+                why: RoomFor::Scarce,
+                noted: std::time::Instant::now(),
+            });
+            shape.manager.evaluate_and_prune().await;
+            let kept = parts_here(&shape.state, &shape.copies);
+            if copies_run_outside_too {
+                assert_eq!(kept, vec![0, 1], "control: worth as much, both stay");
+            } else {
+                assert_eq!(kept.len(), 1, "one copy goes for the room ({kept:?})");
+            }
+        }
+    }
+
+    /// A model's use is its demand by the square root, plus one where people
+    /// run it outside the swarm — the one value the fill ranks by and a room
+    /// weighs a copy by.
+    #[test]
+    fn a_models_use_is_its_demand_by_the_square_root_and_one_for_outside() {
+        assert_eq!(AutoShardManager::use_value(0.0, false), 0.0);
+        assert_eq!(AutoShardManager::use_value(4.0, false), 2.0);
+        assert_eq!(AutoShardManager::use_value(4.0, true), 3.0);
+        assert_eq!(AutoShardManager::use_value(f64::NAN, true), 1.0);
+    }
+
     /// A room this pass cannot complete takes no copy, and the copies listed
     /// for it are still the ones the ceiling gives back first (review
     /// 2026-12-17): the first draft left every copy listed for such a room
@@ -3184,7 +3346,7 @@ mod room_wanted {
             bytes: 100 * PART,
             floor: 2,
             model: ModelId("wanted".into()),
-            demand: 1.0,
+            value: 1.0,
             why: RoomFor::Scarce,
             noted: std::time::Instant::now(),
         });
@@ -3536,7 +3698,7 @@ mod room_wanted {
                 .manager
                 .room_wanted_now()
                 .expect("the part no computer holds asks for room");
-            assert!(room.demand > 0.0, "the room carries its model's demand");
+            assert!(room.value > 0.0, "the room carries its model's use");
             shape.manager.evaluate_and_prune().await;
             let kept = parts_here(&shape.state, &shape.copies);
             assert_eq!(

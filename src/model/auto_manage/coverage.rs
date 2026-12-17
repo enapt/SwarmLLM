@@ -633,12 +633,10 @@ impl AutoShardManager {
     /// heard, summed (the decayed rate per tick that [`Self::asked_for`] reads
     /// as a yes), plus the requests routed here since the last decay. Both
     /// sides of a comparison are read the same way, so the units cancel.
-    /// The one figure a copy held here is weighed by against the model a part
-    /// asking for room belongs to (`prune::RoomAsk::demand`): TinyLFU's
-    /// admission — a newcomer takes a victim's place only when it is asked
-    /// for more (Einziger et al., arXiv 1512.00727). 0 for a model nobody
-    /// asked for; never negative, never NaN (a NaN entry counts as nothing,
-    /// as `decay_request_counts` heals it).
+    /// Half of [`Self::model_value`], the one figure a copy held here is
+    /// weighed by against the model a part asking for room belongs to. 0 for a
+    /// model nobody asked for; never negative, never NaN (a NaN entry counts
+    /// as nothing, as `decay_request_counts` heals it).
     pub(super) fn demand_for(&self, model_id: &ModelId) -> f64 {
         let heard: f64 = self
             .shared_state
@@ -655,6 +653,39 @@ impl AutoShardManager {
             .get(model_id)
             .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed));
         heard + fresh as f64
+    }
+
+    /// How much use the network has for `model_id`: [`Self::use_value`] of
+    /// its demand ([`Self::demand_for`]) and whether people run it outside the
+    /// swarm where the swarm's cards could run it (`unused::worth_trying`).
+    /// The ONE value a copy held here is weighed by against the model a part
+    /// asking for room belongs to (`prune::RoomAsk::value`: the room swap,
+    /// a model held whole (#400), a placed copy (#534)) and the storage
+    /// ceiling gives back the least of first (`prune::ceiling_order`); the
+    /// download pass ranks a model by the same [`Self::use_value`]. TinyLFU's
+    /// admission — a newcomer takes a victim's place only when it is worth
+    /// more (Einziger et al., arXiv 1512.00727). Outside popularity counts
+    /// (2026-12-17): on the Proxmox box Nemotron 3.5 Bolt, fetched on trial
+    /// for what people run elsewhere and asked for by nobody in the swarm
+    /// yet, was refused 99 MB of room on 54 parts of models nobody used — a
+    /// newer popular model could never take an older unused one's place.
+    pub(super) fn model_value(&self, model_id: &ModelId) -> f64 {
+        let run_outside = self.worth_trying(model_id, || {
+            self.shared_state
+                .model_registry
+                .get_manifest(model_id)
+                .map(|manifest| super::vram::card_weight_bytes(&manifest))
+        }) == Some(true);
+        Self::use_value(self.demand_for(model_id), run_outside)
+    }
+
+    /// A model's use from its demand and whether people run it outside the
+    /// swarm: the demand by its square root, plus one where they do — a new
+    /// model's trial. Prior art: Cohen and Shenker's square-root replication
+    /// (SIGCOMM 2002); GDSF and LFU-DA rank every object by ONE value, so a
+    /// full cache always has a victim and scarcity is a weight, never a veto.
+    pub(super) fn use_value(demand: f64, run_outside: bool) -> f64 {
+        demand.max(0.0).sqrt() + f64::from(u8::from(run_outside))
     }
 
     /// This node and the connected machines in scope — in private mode, the

@@ -438,10 +438,10 @@ impl AutoShardManager {
             // Prior art: Cohen and Shenker's square-root replication
             // (SIGCOMM 2002) gives an item copies by the square root of how
             // often it is asked; counting holders as demand makes a model
-            // popular for being held (the trap their follow-ups name).
-            let model_popularity = 1.0
-                + self.demand_for(&manifest.id).max(0.0).sqrt()
-                + f64::from(u8::from(run_outside));
+            // popular for being held (the trap their follow-ups name). The
+            // same value a room ask weighs a copy by (`coverage::model_value`).
+            let model_popularity =
+                1.0 + Self::use_value(self.demand_for(&manifest.id), run_outside);
 
             // VRAM fitness: does the global pool have enough VRAM to actually run this model?
             // Don't block downloads, but deprioritize models the pool can't run yet.
@@ -2754,7 +2754,7 @@ mod fetch_what_prune_keeps {
                 bytes: 1,
                 floor: 2,
                 model: ModelId("wanted-q4".into()),
-                demand,
+                value: demand,
                 why: RoomFor::Scarce,
                 noted: std::time::Instant::now(),
             });
@@ -2861,7 +2861,7 @@ mod fetch_what_prune_keeps {
             bytes: 1,
             floor: 2,
             model: ModelId("wanted-q4".into()),
-            demand: 1.0,
+            value: 1.0,
             why: RoomFor::Hole,
             noted: std::time::Instant::now(),
         });
@@ -4183,7 +4183,7 @@ mod holes_first {
             bytes: 200 * MIB,
             floor: 1,
             model: ModelId(model.into()),
-            demand: 1.0,
+            value: 1.0,
             why,
             noted: std::time::Instant::now(),
         };

@@ -1988,7 +1988,7 @@ mod manager_tests {
             let ask = RoomAsk {
                 model: Some(&other),
                 floor: 0,
-                demand,
+                value: demand,
                 advertised: false,
                 placed,
             };
@@ -2016,7 +2016,7 @@ mod manager_tests {
                 &RoomAsk {
                     model: Some(&other),
                     floor: 0,
-                    demand: 0.0,
+                    value: 0.0,
                     advertised: false,
                     placed: true,
                 }

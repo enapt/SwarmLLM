@@ -1896,16 +1896,52 @@ against 30,000 on 12-02.
   The warning is now "every part left is kept by its owner's choice", once a pass ends still over with
   nothing at work (`KeptBy::kept_at_work`); its "nothing can be removed without leaving the network short"
   texts went with the rule that made them true.
-- **Room for a model asked for more** (`RoomAsk::worth_more_than`, `asked_less_than`, `copy_floor`): a
-  copy of a model asked for less than the model asking, by `ASKED_MORE_BY` (a third), goes for its room
+- **Room for a model worth more** (`RoomAsk::worth_more_than`, `asked_less_than`, `copy_floor`): a
+  copy of a model worth less than the model asking, by `ASKED_MORE_BY` (a third), goes for its room
   down to ONE other live holder — the part stays on the swarm, and `kept_by_rank` at that floor keeps the
   holder every computer ranks first, so two judging at once never both let go. A cooled model's first copy
   still stays for the week (the second keeper may give its copy in the same minute; a first draft let it
-  go and the review of 2026-12-17 caught the hole); past the ceiling it goes. Never for the room this computer advertises (its demand is no model's, #389 (a)); never for a
-  model nobody asks for. The floor, the room's sum and the re-check before a copy goes read one
-  `copy_floor` (the candidate carries `asked_less`).
-- **The fill ranks by use**: `gather_candidates`' popularity is `1 + sqrt(demand_for) + run_outside`, not
-  the model's holder count (a model held widely and run by nobody drew copies ahead of one people use).
+  go and the review of 2026-12-17 caught the hole); past the ceiling it goes. Never for the room this
+  computer advertises (its value is no model's, #389 (a)); never for a model nobody asks for or runs
+  outside the swarm. The floor, the room's sum and the re-check before a copy goes read one `copy_floor`
+  (the candidate carries `asked_less`).
+- **One value per model** (`AutoShardManager::model_value` = `use_value(demand_for, run_outside)`: the
+  demand by its square root, plus one where people run it outside the swarm and the swarm's cards could
+  run it, `worth_trying`). The room swap, a model held whole (#400), a placed copy (#534) and the
+  ceiling's order all weigh it; the download pass ranks by `1 + use_value` — never the holder count (a
+  model held widely and run by nobody drew copies ahead of one people use). Outside popularity counts
+  because the first build of this fix still refused Nemotron 3.5 Bolt's 99 MB on the Proxmox box (on
+  trial for what people run elsewhere, asked for by nobody in the swarm yet) on 54 parts of models nobody
+  used: a newer popular model could not take an older unused one's place (2026-12-17 ~08:21Z, on
+  `4fc08d6d1`). Guard `a_model_people_run_outside_takes_the_room_of_a_copy_nobody_uses` (red with the
+  copy's side on raw demand).
+- **The swarm's last copy of a part goes last, and not always** (a second review of the whole change,
+  2026-12-17, before it shipped). `AutoShardManager::keeps_the_parts_last_copy` — this node is the part's
+  only live holder, or the one every computer ranks first (`kept_by_rank` at one, the holder a room swap's
+  floor of one leaves the part on) — is the ceiling's "last copy". Three holes it closes, each reasoned
+  from the first build's code: (1) a computer swapped its copy away because the other holder ranked
+  first, while that holder, over its own limit, counted two holders and gave its copy back in the same
+  minute; (2) a model no origin could give back lost its last copies to the limit, "no origin" being only
+  the third sort key — now such a copy stays (`KEPT_LAST_COPY_NO_ORIGIN`), as `KEPT_NO_ORIGIN` keeps them
+  under the limit; (3) the disk's free-space reserve, short because the owner's other files grew (this
+  laptop's build caches), counted like the owner's limit, so each gigabyte of caches would have deleted a
+  gigabyte of the swarm's last copies — now only the owner's own limit takes a last copy
+  (`prune::last_copies_may_go`, `KEPT_LAST_COPY_FOR_THE_RESERVE`), Ceph's operator `full_ratio` against
+  the disk's own state. A copy that became its part's last between the scan and the delete waits for the
+  next pass (`ceiling_copy_still_spare`). The hourly toast, which says the parts left are the owner's own
+  downloads, shows only when an owner's choice kept one (`KeptBy::kept_by_the_owner`); else a `DIAG:` line.
+  And the card pool a model is weighed against (`the_cards_could_run`, read by `model_value` and the trial
+  verdict) keeps its highest reading for six hours (`unused::card_pool_held`, `CARD_POOL_HELD_FOR`): a card
+  computer restarting flipped a model's value by one, enough for a swap to thin its copies and the fill to
+  fetch them back — Kubernetes' autoscaler acts on the highest recommendation of its stabilization window.
+  Guards: `past_its_limit_the_copy_the_swarm_keeps_last_goes_last`,
+  `past_its_limit_the_last_copy_of_a_model_no_origin_has_stays` (each red with its change off),
+  `only_the_owners_limit_takes_the_swarms_last_copy`, `a_copy_that_became_its_parts_last_since_the_scan_waits`,
+  `the_owners_toast_is_shown_only_for_the_owners_choice`, `the_card_pool_keeps_its_peak_through_a_restart`.
+  Accepted knowingly: a tie in value (two models run outside, asked for by nobody inside) swaps nothing
+  (TinyLFU keeps the incumbent); a model dropping off the day's outside reading loses its one; a stale
+  reading (`None`) adds nothing to any model alike; the swap leaves a less-used model on one holder, below
+  `COOLED_COPIES`' two.
 
 **Prior art**: TinyLFU's admission (Einziger et al., ACM TOS 2017) — a newcomer evicts only a victim it
 beats; GDSF / LFU-DA (Cherkasova, HP Labs 1998) — one value per object, scarcity a weight, so a full
