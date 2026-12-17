@@ -2140,8 +2140,10 @@ pub struct PipelineExecutor {
     /// by the shared emit helpers, read once by `keeping_the_partial`.
     pub(super) partial_reply: PartialReply,
     /// Content tokens a hand-off has delivered to this request so far. A
-    /// delegated split that failed before delivering any is run here instead
-    /// (`try_delegated_split`); one that delivered some failed the request.
+    /// delegated split whose head SAID no before delivering any is run here
+    /// instead (`try_delegated_split`); one whose head went silent first is
+    /// planned again without it (#617 (b)); one that delivered some failed
+    /// the request.
     pub(super) hand_off_emitted: usize,
     /// This attempt's reply was LED by the head it was delegated to
     /// (`try_delegated_split`: delivered intact, or some of it delivered):

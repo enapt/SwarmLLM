@@ -50,8 +50,10 @@ impl PipelineExecutor {
         // because every path below would run its loop HERE: a node holding no
         // layer would sit inside each token's round trip — and each guess
         // check's, one round trip per segment — for nothing. Falls through
-        // (`Ok(None)`) when the plan is not that shape or the delegate failed
-        // before delivering a token, and the same plan then runs here.
+        // (`Ok(None)`) when the plan is not that shape or the delegate said
+        // no before delivering a token, and the same plan then runs here; a
+        // delegate silent before its first token is barred and its error goes
+        // to the router, which plans again without it (#617 (b)).
         let outcome = self.try_delegated_split(token_tx.clone()).await;
         if let Some(out) = self.keeping_the_partial(outcome, token_tx.as_ref()).await? {
             return Ok(out);

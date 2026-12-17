@@ -1090,12 +1090,16 @@ impl PipelineExecutor {
     /// which leads it and streams the reply back (`delegation_eligible`).
     ///
     /// `Ok(None)` — run this same plan here instead — when the plan is not
-    /// that shape, and when the delegate failed BEFORE a single token of the
+    /// that shape, and when the delegate SAID no before a single token of the
     /// reply arrived: it declined (it no longer holds the first layers, its
-    /// router could not plan, its queue was full) or it never answered. Every
-    /// one of those leaves this node able to coordinate the plan it already
-    /// has, and nothing has been shown to the caller twice. A failure after
-    /// tokens arrived is the request's, exactly as for a whole-model hand-off.
+    /// router could not plan, its queue was full) or sent another error. Each
+    /// leaves this node able to coordinate the plan it already has, and
+    /// nothing has been shown to the caller twice. A delegate that went SILENT
+    /// before its first token is different (#617 (b)): it is barred from this
+    /// request where the silence is read, and the plan names it as segment 0,
+    /// so driving that plan would wait on it a second time — the error goes
+    /// back to the router, which re-plans without it. A failure after tokens
+    /// arrived is the request's, exactly as for a whole-model hand-off.
     /// A decline is remembered per (head, model) (`declined_leads`): later
     /// requests neither hand that head the model nor price a chain as led by
     /// it until the wait ends, and a split it leads forgets it.
@@ -1152,6 +1156,30 @@ impl PipelineExecutor {
             self.led_elsewhere = true;
         }
         match outcome {
+            Err(e) if self.hand_off_emitted == 0 && self.plan_names_a_barred_peer() => {
+                // The delegate went silent before its first token and was
+                // barred from this request where that was read (#617 (b)). The
+                // plan this node holds starts on it, so running it here would
+                // send segment 0 to the same silent computer and wait a second
+                // budget: 2026-12-16, a 27B's head was a processor still
+                // loading 30 layers, timed out at 637 s, and the same plan was
+                // then driven from here for another 600 s — no token in 15
+                // minutes. The router re-plans without it instead
+                // (`router::peer_went_silent`, the first re-plan free).
+                // Prior art: Petals' `sequence_manager` bans a server that
+                // timed out and re-plans the route around it; Envoy's
+                // `previous_hosts` retries on a different host — neither
+                // resends to the one that just went quiet.
+                tracing::warn!(
+                    request_id = %self.request.id,
+                    delegate = %head,
+                    error = %e,
+                    "delegated split: the delegate went silent before its first token — barred \
+                     from this request, so the request is planned again without it rather than \
+                     driving the plan that starts on it"
+                );
+                Err(e)
+            }
             Err(e) if self.hand_off_emitted == 0 => {
                 // A decline is a fact about the head: until the wait ends it is
                 // neither asked to lead this model nor priced as leading it
@@ -1195,6 +1223,20 @@ impl PipelineExecutor {
             }
             other => other,
         }
+    }
+
+    /// Does this attempt's plan name a computer barred from this request
+    /// (`SharedState::blacklist_holder_for_request`, set where a peer's
+    /// silence is read)? Such a plan is never driven: it would wait on that
+    /// computer again, and the router's re-plan leaves it out (#617 (b)). The
+    /// bar is the signal, not the error's type — a delegate's SENT error can
+    /// read back as `PeerUnresponsive` too (its own chain member went quiet,
+    /// `reclassify_flattened_error`), and that bars nobody here.
+    fn plan_names_a_barred_peer(&self) -> bool {
+        self.assignment.segments.iter().any(|s| {
+            self.shared_state
+                .holder_blacklisted_for_request(self.request.id, &s.node_id)
+        })
     }
 
     /// Send a `RemoteGenerateRequest` to the head of the plan and turn the
@@ -1725,14 +1767,11 @@ impl PipelineExecutor {
                         // The retry this invites re-plans; without this it
                         // can re-pick the peer that just went quiet and wait
                         // the same silence out again (Envoy's `previous_hosts`
-                        // rule). Scoped to this request only. A delegate quiet
-                        // before any token is instead run as a segment of the
-                        // plan this node already holds (`try_delegated_split`),
-                        // where its silence is the segment deadline's to judge.
-                        if whole_model || self.hand_off_emitted > 0 {
-                            self.shared_state
-                                .blacklist_holder_for_request(request_id, &segment.node_id);
-                        }
+                        // rule). Scoped to this request only. A delegate too:
+                        // the bar is what stops `try_delegated_split` driving
+                        // the plan that starts on it (#617 (b)).
+                        self.shared_state
+                            .blacklist_holder_for_request(request_id, &segment.node_id);
                         return Err(SwarmError::PeerUnresponsive(format!(
                             "remote-generate: peer never acknowledged request_id={request_id} (silent drop or disconnect)"
                         )));
@@ -1779,12 +1818,9 @@ impl PipelineExecutor {
                     );
                     // Same reclassification as the never-acknowledged arm
                     // above: the peer went quiet past its deadline — and the
-                    // same bar from this request's retry. A delegate quiet
-                    // before any token is not barred: the same plan runs here.
-                    if whole_model || self.hand_off_emitted > 0 {
-                        self.shared_state
-                            .blacklist_holder_for_request(request_id, &segment.node_id);
-                    }
+                    // same bar from this request's retry, a delegate's too.
+                    self.shared_state
+                        .blacklist_holder_for_request(request_id, &segment.node_id);
                     // No first token within the wait: the read took at least
                     // the wait — a right-censored duration, and the case #430
                     // hit (a 27B's prompt past its 600 s).
@@ -3555,5 +3591,185 @@ mod refused_length_tests {
             None,
             "a fact about this model only"
         );
+    }
+}
+
+#[cfg(test)]
+mod silent_delegate_tests {
+    //! #617 (b): a delegate SILENT before its first token is barred from the
+    //! request and the plan that starts on it is not driven from here — the
+    //! router plans again without it. A delegate that SAID no keeps the
+    //! same-plan fallback and bars nobody, even where what it said reads back
+    //! as `PeerUnresponsive`.
+    use crate::error::SwarmError;
+    use crate::inference::pipeline::tests::{make_test_state, peer_advertising};
+    use crate::types::*;
+    use std::sync::Arc;
+    use swarmllm_types::node::features::DELEGATED_SPLIT;
+
+    struct Fixture {
+        state: Arc<crate::daemon::SharedState>,
+        exec: super::PipelineExecutor,
+        net_rx: tokio::sync::mpsc::Receiver<NetworkCommand>,
+        request_id: uuid::Uuid,
+        head: NodeId,
+        tail: NodeId,
+    }
+
+    /// A split of `m` none of which is ours: `head` holds [0,16) and leads
+    /// splits, `tail` [16,32); both connected and addressable.
+    fn fixture() -> Fixture {
+        let state = make_test_state();
+        let (head, tail) = (NodeId([0x0b; 32]), NodeId([0x0c; 32]));
+        state
+            .peer_registry
+            .insert(head.clone(), peer_advertising(&head, DELEGATED_SPLIT));
+        state
+            .peer_registry
+            .insert(tail.clone(), peer_advertising(&tail, 0));
+        for node in [&head, &tail] {
+            state.connected_node_ids.insert(node.clone());
+            state.peer_id_map.insert(node.clone(), node.0.to_vec());
+        }
+        let model = ModelId("m".into());
+        let request = InferenceRequest::local(
+            model.clone(),
+            vec![ChatMessage {
+                role: Role::User,
+                content: "hello".into(),
+                images: vec![],
+                tool: Default::default(),
+            }],
+            Default::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            KeepAsked::Unasked,
+            RequestedBy::Owner,
+        );
+        let request_id = request.id;
+        let segment = |node: &NodeId, layer_range| PipelineSegment {
+            node_id: node.clone(),
+            shard_id: ShardId {
+                model_id: model.clone(),
+                index: 0,
+            },
+            layer_range,
+        };
+        let assignment = PipelineAssignment {
+            request_id,
+            segments: vec![segment(&head, (0, 16)), segment(&tail, (16, 32))],
+            standbys: vec![],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        let (tx, net_rx) = tokio::sync::mpsc::channel(8);
+        let exec = super::PipelineExecutor::new(state.clone(), tx, request, assignment);
+        assert!(
+            super::delegation_eligible(&exec),
+            "fixture: the split is handed to its head"
+        );
+        Fixture {
+            state,
+            exec,
+            net_rx,
+            request_id,
+            head,
+            tail,
+        }
+    }
+
+    /// The hand-off's id on the wire, read off the request it sent.
+    async fn handed_off(net_rx: &mut tokio::sync::mpsc::Receiver<NetworkCommand>) -> uuid::Uuid {
+        loop {
+            if let NetworkCommand::SendDirectMessage {
+                message: SwarmMessage::RemoteGenerateRequest(sent),
+                ..
+            } = net_rx.recv().await.expect("the hand-off is sent")
+            {
+                return sent.request_id;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delegate_silent_before_its_first_token_is_barred_and_the_request_planned_again() {
+        let Fixture {
+            state,
+            mut exec,
+            mut net_rx,
+            request_id,
+            head,
+            tail,
+        } = fixture();
+        let (outcome, ()) = tokio::join!(exec.try_delegated_split(None), async {
+            let wire_id = handed_off(&mut net_rx).await;
+            // What the daemon's ACK sweep does to a request the peer never
+            // acknowledged: it closes the reply's channel.
+            state.streaming_token_txs.remove(&wire_id);
+        });
+        assert!(
+            matches!(outcome, Err(SwarmError::PeerUnresponsive(_))),
+            "the silence goes to the router, which re-plans by this type — never the same \
+             plan driven from here: {:?}",
+            outcome.as_ref().map(Option::is_some)
+        );
+        assert!(
+            state.holder_blacklisted_for_request(request_id, &head),
+            "the re-plan must leave the silent head out"
+        );
+        assert!(
+            !state.holder_blacklisted_for_request(request_id, &tail),
+            "the rest of the chain did nothing wrong"
+        );
+        assert!(
+            !state.holder_blacklisted_for_request(uuid::Uuid::new_v4(), &head),
+            "barred from this request only"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegate_that_says_no_before_its_first_token_hands_the_plan_back_and_bars_nobody() {
+        let Fixture {
+            state,
+            mut exec,
+            mut net_rx,
+            request_id,
+            head,
+            tail,
+        } = fixture();
+        let (outcome, ()) = tokio::join!(exec.try_delegated_split(None), async {
+            let wire_id = handed_off(&mut net_rx).await;
+            let sink = state
+                .streaming_token_txs
+                .get(&wire_id)
+                .map(|s| s.tx.clone())
+                .expect("the reply's channel is open");
+            // The head's OWN report that a computer of its chain went quiet:
+            // it reads back as `PeerUnresponsive`, and is still the head
+            // answering, not the head silent.
+            let said = SwarmError::PeerUnresponsive("its own segment timed out".into());
+            sink.send(swarmllm_types::StreamingToken {
+                request_id: wire_id,
+                token_id: 0,
+                finish_reason: Some(NetworkFinishReason::Error(said.to_string())),
+                text: String::new(),
+                usage: None,
+                matched_stop_sequence: None,
+                logprob: None,
+                reply_ids: None,
+            })
+            .await
+            .expect("the hand-off is listening");
+        });
+        assert!(
+            matches!(outcome, Ok(None)),
+            "a delegate that answered keeps the same-plan fallback: {:?}",
+            outcome.as_ref().err()
+        );
+        assert!(!state.holder_blacklisted_for_request(request_id, &head));
+        assert!(!state.holder_blacklisted_for_request(request_id, &tail));
     }
 }

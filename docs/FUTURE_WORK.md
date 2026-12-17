@@ -35,7 +35,7 @@ residual).
 
 **2026-12-17: the order after v0.3.349** (it ships #367 (d)'s read-as-one load and #463's drafter room again): (1)
 **#617** — a 27B question got no token in 15 minutes: its plan gave the head to a processor that had to load 30 layers,
-then drove the silent head a second time (the retry half is small and certain; the pricing half needs its unit test);
+then drove the silent head a second time (the retry half SHIPPED 12-17; the pricing half (a) needs its unit test);
 (2) **#574 step 1** — the 27B's split speed (its code map is in the entry); (3) **#616** — the price after a restart.
 
 **2026-12-15: the order after v0.3.346** (it shipped #604's 65,536-token context with memory still planned for 8,192
@@ -1520,7 +1520,7 @@ peer's priced figure sat within 1.13x of its measured minimum (IT 355 vs 316, CH
 in this start. The rig was stopped after one start for #617; one start is not a verdict.
 
 #### #617 — A 27B question got no token in 15 minutes: its plan handed the head to a processor that had to load 30 layers, and the silent head was then driven again
-`P1` · split reliability, the models between · **OPEN** — 2026-12-17 · related: #610 (3), #574, #616, #3 (a)
+`P1` · split reliability, the models between · **PARTIAL** ((b) the retry shipped 2026-12-17; (a) the pricing is the residual) — 2026-12-17 · related: #610 (3), #574, #616, #3 (a)
 
 **Seen 2026-12-17 21:18-21:33Z** (this node 4 min after a restart, the head build, Qwen3.8 27B, one 160-token code
 question; `~/swarmllm-gate/n1216b/restart616/out/plan_1.txt`, node.log `364a93f8`): AU `aa3d1e66` held `[21,24)`,
@@ -1540,11 +1540,15 @@ it was"). A live A B A of the route preview (`n1216b/planab/`) could not show it
 every chain starting on this node's card; find which chains were priced and at what (the search's per-chain prices are
 not logged at `info`; a unit test with these seven candidates from the DIAG lines answers it), and whether an
 advertised load rate a peer never met is held to what it delivered (`model_load_ms_per_gib` is the peer's word).
-(b) RETRY — `remote_generate.rs` ~1189: a delegate that went SILENT (`PeerUnresponsive`, first token) is not a decline
-to lead, so the same plan is driven from here with the same peer as segment 0 and its deadline paid twice —
-`arch-errors.md`: a `PeerUnresponsive` producer bars the silent peer before the retry; here the retry is not a re-plan
-at all. Either re-plan without it, or (#610 (3)) let a head that is really loading say so (`PromptProgress` from the
-worker's load) and wait on that, never a second blind budget.
+(b) RETRY — **SHIPPED 2026-12-17**: a delegate silent before its first token (never acknowledged, first-token
+deadline, gone) is now barred from the request in both `remote_generate.rs` arms, and `try_delegated_split` never
+drives a plan naming a barred computer (`plan_names_a_barred_peer`) — the error goes to the router, which re-plans
+without it (`router::peer_went_silent`, first re-plan free). A delegate's SENT error keeps the same-plan fallback (the
+bar, not the type, is the signal: a head's own report of a silent chain member reads back as `PeerUnresponsive`).
+Tests `a_delegate_silent_before_its_first_token_is_barred_and_the_request_planned_again` and its control, each seen
+red with its half off (`docs/invariants/scheduling.md` § "A peer that went silent is barred from the retry"). Not
+done: #610 (3)'s alternative, a loading head saying so (`PromptProgress` from the worker's load) — where the silent
+head was the ONLY holder of a part, the re-plan now fails after one budget instead of waiting a second.
 Prior art: Petals' `sequence_manager` bans a server that times out for a while and re-plans around it; vLLM's router
 and SGLang's load balancer take a worker out of rotation on a health-check timeout rather than resending to it.
 

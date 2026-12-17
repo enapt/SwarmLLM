@@ -379,6 +379,16 @@
 #          control: B holds no wait and drops the refusal, A waits out the
 #          chain's deadline. PASS = `B passed it on: 1`, `A took the refusal: 1`,
 #          `A timed out: 0`; the status and time are printed beside it.
+#   silenthead FUTURE_WORK #617 (b): remote's shape with REMOTE_NODES=2 (B the
+#          first part, C the second) plus D holding B's part too, so a plan
+#          without either exists. The head A's plan names is stopped (SIGSTOP:
+#          its connection stays open and nothing answers) the moment before one
+#          ask. A must bar it, hand the silence to its router and plan again
+#          without it — never drive the plan that starts on it. v0.3.349 is the
+#          control: "coordinating the same plan from here", segment 0 sent to
+#          the stopped head. Run with RIG_NETNS=1 beside the live node.
+#          PASS = 200, `went silent: >= 1`, `same plan driven here: 0`,
+#          `re-planned: >= 1`.
 #   peerload  #353/#970's refusal path end to end: peerkv's topology, but B's
 #          WEIGHTS will not load. B also holds BUSY_MODEL whole (default
 #          tinyllama); after A has held B's advertised room for PEERLOAD_WAIT_S
@@ -569,9 +579,13 @@ rig_addr() {
 MODE="${1:?usage: split_rig.sh split|kill|failover|context|repeat|fetch|cache|remote|mixed|softunload <binary> [<binary for B>]}"
 BIN_A="${2:?binary}"
 BIN_B="${3:-$BIN_A}"
-case "$MODE" in split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|handoffcache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|refusechain|killchain|owntiming|holdings|retract|givesway|slices|overlap|typing|spread|newcomer) ;; *) echo "mode must be split, reasoning, kill, failover, failover_mid, context, whole, continue, repeat, fetch, cache, handoffcache, splitcache, remote, mixed, disputed, spliced, disconnect, softunload, layerprice, keep, route, latekv, peerkv, backtoback, peerload, refusepiece, refusechain, killchain, owntiming, holdings, retract, givesway, slices, overlap, typing, spread or newcomer"; exit 2 ;; esac
+case "$MODE" in split|reasoning|kill|failover|failover_mid|context|whole|continue|repeat|fetch|cache|handoffcache|splitcache|remote|mixed|disputed|spliced|disconnect|softunload|layerprice|keep|route|latekv|peerkv|backtoback|peerload|refusepiece|refusechain|killchain|silenthead|owntiming|holdings|retract|givesway|slices|overlap|typing|spread|newcomer) ;; *) echo "mode must be split, reasoning, kill, failover, failover_mid, context, whole, continue, repeat, fetch, cache, handoffcache, splitcache, remote, mixed, disputed, spliced, disconnect, softunload, layerprice, keep, route, latekv, peerkv, backtoback, peerload, refusepiece, refusechain, killchain, silenthead, owntiming, holdings, retract, givesway, slices, overlap, typing, spread or newcomer"; exit 2 ;; esac
 # refusechain is remote's topology with one fault on C (#305).
-REFUSECHAIN=""; KILLCHAIN=""
+REFUSECHAIN=""; KILLCHAIN=""; SILENTHEAD=""
+if [ "$MODE" = silenthead ]; then
+  # B must already know C to lead, so C dials B too (gotcha #165).
+  MODE=remote; SILENTHEAD=1; REMOTE_NODES=2; C_MEETS_B=1
+fi
 if [ "$MODE" = killchain ]; then
   MODE=remote; KILLCHAIN=1; REMOTE_NODES=2
   export SWARMLLM_DELEGATE_SPLIT=0
@@ -750,6 +764,8 @@ elif [ "$MODE" = remote ]; then
   part() { echo "$SHARDS" | awk -v n="$N" -v rn="$RN" -v want="$1" '{ if (int((NR-1)*rn/n) == want) print }' | paste -sd,; }
   SHARDS_B=$(part 0); SHARDS_C=$(part 1)
   [ "$RN" = 3 ] && SHARDS_D=$(part 2)
+  # silenthead: D holds the head's part too, so a plan without B exists.
+  [ -n "$SILENTHEAD" ] && SHARDS_D=$SHARDS_B
   GPU_A="${GPU_A:-0}"; GPU_B="${GPU_B:-0}"
 elif [ "$MODE" = spliced ]; then
   SHARDS_A=0
@@ -1218,7 +1234,7 @@ if [ "$MODE" = remote ]; then
   PC=$(start "$BASE/C" 8940 "$BIN_A" "${GPU_C:-0}")
   up "$BASE/C" 8940 || exit 1
   PEERS_EXPECTED=2
-  if [ "$RN" = 3 ]; then
+  if [ "$RN" = 3 ] || [ -n "$SILENTHEAD" ]; then
     make_node "$BASE/D" "$SHARDS_D" "\"$ADDR\""
     PD=$(start "$BASE/D" 8960 "$BIN_A" "${GPU_D:-0}")
     up "$BASE/D" 8960 || exit 1
@@ -2794,6 +2810,39 @@ sys.exit(0 if len(seg) >= 2 else 1)' "$2"
       echo "refusechain: PASS"; exit 0
     fi
     echo "refusechain: FAIL"; exit 1
+  fi
+  if [ -n "$SILENTHEAD" ]; then
+    # #617 (b): the head A's plan names goes silent the moment before the ask.
+    KD=$(cat "$BASE/D/api_key")
+    id_of() { curl -s -m 5 -H "Authorization: Bearer $1" "localhost:$2/api/admin/network-code" \
+      | python3 -c 'import sys,json; print(json.load(sys.stdin)["node_id"][:16])'; }
+    IDB=$(id_of "$KB" 8920); IDD=$(id_of "$KD" 8960)
+    HEAD=$(curl -s -m 10 -H "Authorization: Bearer $KA" "localhost:8900/api/admin/models/$MODEL/pipeline-plan" \
+      | python3 -c 'import sys,json; s=json.load(sys.stdin).get("segments",[]); print(s[0]["node_id"][:16] if s else "")')
+    case "$HEAD" in
+      "$IDB") VN=B; VP=$PB ;;
+      "$IDD") VN=D; VP=$PD ;;
+      *) echo "silenthead: A's plan starts on neither B ($IDB) nor D ($IDD): '$HEAD'"; exit 1 ;;
+    esac
+    echo "silenthead: A's plan starts on $VN ($HEAD) — stopping it (SIGSTOP) and asking"
+    kill -STOP "$VP"
+    T0=$(date +%s.%N)
+    ask "Explain in three sentences why the sky is blue." 48 q1 | tee "$OUT/replies.jsonl" | cut -c1-300
+    secs=$(python3 -c "print(round($(date +%s.%N) - $T0, 1))")
+    kill -CONT "$VP"
+    first_to=$(grep -a -m1 'delegated split: this node holds none of the plan' "$BASE/A/node.log" \
+      | grep -oE 'delegate=[0-9a-f]+' | cut -d= -f2)
+    silent=$(grep -ac 'went silent before its first token' "$BASE/A/node.log")
+    same_plan=$(grep -ac 'coordinating the same plan from here instead' "$BASE/A/node.log")
+    retried=$(grep -ac 'retrying with fresh pipeline' "$BASE/A/node.log")
+    status=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["status"])' "$OUT/replies.jsonl")
+    grep -aiE 'delegated split|retrying with fresh pipeline|DIAG: pipeline assembled' "$BASE/A/node.log" | cut -c1-260
+    echo "silenthead: took $secs s, $status; first hand-off to: ${first_to:-none} (stopped: $HEAD)," \
+      "went silent: $silent, same plan driven here: $same_plan, re-planned: $retried"
+    if printf '%s' "$status" | grep -q ' 200' && [ "$silent" -ge 1 ] && [ "$same_plan" = 0 ] && [ "$retried" -ge 1 ]; then
+      echo "silenthead: PASS"; exit 0
+    fi
+    echo "silenthead: FAIL"; exit 1
   fi
   printf '%s' "$PROMPT" > "$OUT/prompt.txt"
   : > "$OUT/remote.jsonl"

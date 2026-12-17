@@ -5400,6 +5400,33 @@ same shape (per-attempt exclusion, not a global mark against the host).
   stands). What it gains is that a non-streaming request whose peer goes
   quiet is re-planned once on a different holder instead of ending.
 
+**The delegated split, 2026-12-17 (#617 (b)).** Both fast-path arms barred
+the silent peer only for a whole model or a delegate that had already
+streamed: a delegate silent before its first token fell back to
+`try_delegated_split`'s "run the same plan here", whose segment 0 is that
+delegate. Seen 2026-12-16 on a 27B: the head was a processor still loading
+30 layers, the hand-off timed out at 637 s, the same plan was then driven from
+here with another 600 s on the same computer, and the reader left at 900 s
+with no token. Now both arms bar every silent hand-off target, and
+`try_delegated_split` returns the error instead of `Ok(None)` whenever the
+plan names a barred computer (`PipelineExecutor::plan_names_a_barred_peer`).
+The bar is the signal, not the type: a delegate's SENT error can read back
+as `PeerUnresponsive` (its own chain member went quiet,
+`reclassify_flattened_error`) and keeps the same-plan fallback, barring
+nobody. Prior art as above, plus Petals' `sequence_manager` (a server that
+times out is banned and the route re-planned around it).
+
+- `a_delegate_silent_before_its_first_token_is_barred_and_the_request_planned_again`
+  — red with the new arm off (the old fallback).
+- `a_delegate_that_says_no_before_its_first_token_hands_the_plan_back_and_bars_nobody`
+  — red where the arm is keyed on `PeerUnresponsive` instead of the bar.
+- Rig: `examples/split_rig.sh silenthead` (`RIG_NETNS=1`): the head A's plan
+  names is SIGSTOPped before one ask. 2026-12-17: this build barred it after the
+  unacknowledged hand-off (18 s), re-planned onto the other holder of its part
+  and answered 200 in 21.3 s; v0.3.349 drove the same plan to the stopped head
+  and was saved only by that segment's standby, 72.4 s
+  (`~/swarmllm-gate/n1217/silenthead/`).
+
 ## A prompt longer than one peer serves is that peer's limit
 
 Field report 2026-09-25: an 8560-token agent prompt was planned through a peer
@@ -6141,8 +6168,12 @@ in `execute_distributed`. The head runs it through its own router under
 `RoutePlanOverride::lead_here`: **no peer may lead or stand by for segment 0, and
 nothing is handed on** (cleared `can_be_first`, read by every path that assigns
 layer 0). Its local work is the swarm's: **`pipeline::worker_requester`**, never a
-hardcoded `Requester::Owner`. A delegate's error blames no one; before any token,
-the same plan runs here instead.
+hardcoded `Requester::Owner`. A delegate's SENT error blames no one; before any
+token, the same plan runs here instead. A delegate SILENT before its first token
+(never acknowledged, first-token deadline, gone) is barred from the request where
+the silence is read, and `try_delegated_split` never drives a plan naming a barred
+computer (`plan_names_a_barred_peer`): the error goes to the router, which plans
+again without it (#617 (b), § "A peer that went silent is barred from the retry").
 
 → `docs/invariants/scheduling.md` § "A split none of which is ours is LED by its head"
 
