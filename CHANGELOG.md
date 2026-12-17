@@ -37,7 +37,9 @@ file whose gate cannot be read is refused instead of answering without it. `SWAR
 load. (`dd94027f1`, #367)
 
 **Dependencies**: serde 1.0.230 (1.0.229 was withdrawn by its authors), tokio 1.54.2, chrono 0.4.46, pin-project-lite
-0.2.19 (0.2.17 withdrawn). `cargo audit`: no vulnerabilities. (`6ef3d7921`)
+0.2.19 (0.2.17 withdrawn). `cargo audit`: nothing new — it still lists 19 advisories (17 in the DNS library
+libp2p brings in, one in curve25519-dalek's AVX-512 code, one in the gossip library), each reviewed and recorded in CI
+when it appeared; none came with this release. (`6ef3d7921`)
 
 **Diagnostics**: where the planner keeps room on this computer's card for the model that guesses ahead, its log line
 now gives the prices that choice won by, as the opposite choice's line already did. A first plan after a restart that
