@@ -11606,3 +11606,39 @@ fn a_holder_that_refused_a_length_is_planned_by_its_refusal_not_its_advertisemen
         Some((8192, (0, 32)))
     );
 }
+
+/// A split's yields are a flow's only where the model guesses only in a flow
+/// AND this node leaves a drafter room for its splits: a node with no drafter
+/// for a recurrent model records what the n-gram loop wrote, which no far end
+/// queues, so its plans with a processor share keep that yield (pre-release
+/// review 2026-12-17).
+#[test]
+fn a_split_yield_is_a_flows_only_where_a_drafter_has_room() {
+    use crate::inference::pipeline::DrafterUse;
+    assert!(super::yields_are_a_flows(
+        Some(DrafterUse::OnlyInAFlow),
+        true
+    ));
+    assert!(
+        !super::yields_are_a_flows(Some(DrafterUse::OnlyInAFlow), false),
+        "no drafter here: the loop's yield"
+    );
+    assert!(!super::yields_are_a_flows(Some(DrafterUse::Anywhere), true));
+    assert!(!super::yields_are_a_flows(None, true));
+}
+
+/// Exploring the arm without the drafter waives the cold load as exploring a
+/// split's yield does: the one request that would measure the plain plan is
+/// priced as it runs once loaded (pre-release review 2026-12-17).
+#[test]
+fn exploring_the_arm_without_the_drafter_waives_the_load() {
+    use crate::daemon::state::split_rounds::YieldPriors;
+    let none = YieldPriors::default();
+    assert!(!super::exploring_waives_the_load(none, YieldPrior::None));
+    assert!(super::exploring_waives_the_load(none, YieldPrior::Explore));
+    let explored = YieldPriors {
+        here: YieldPrior::Explore,
+        ..YieldPriors::default()
+    };
+    assert!(super::exploring_waives_the_load(explored, YieldPrior::None));
+}

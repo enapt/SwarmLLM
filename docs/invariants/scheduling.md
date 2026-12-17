@@ -2520,6 +2520,25 @@ model, and a chain its head leads, keep `forward_passes()`.
   (`pipeline::every_segment_runs_on_a_card`), and a mixed run still records
   into the per-model figure — the planner's answer is not yet carried in the
   plan (FUTURE_WORK #574).
+  **Only where the yields ARE a flow's** (pre-release review, 2026-12-17):
+  `scheduler::yields_are_a_flows` sets the flag only where the model guesses
+  only in a flow AND `engine_drafter_room_for` leaves a drafter room — the
+  record's own arm question (`SplitGuesser::AsPlanned` vs `WithoutTheDrafter`,
+  gotcha #1323). The first cut asked the target alone (`DrafterUse::for_target`),
+  so on a node with no drafter for a recurrent model — whose main arm holds what
+  the n-gram loop wrote, which no far end queues — every plan with a processor
+  share was priced at a token a round. And exploring the arm without the
+  drafter waives the cold load as exploring a split's yield does
+  (`scheduler::exploring_waives_the_load`): charged the plain plan's ~21-layer
+  load against the room plan's one, a fresh node's one optimistic request could
+  lose every time and the arm stay unmeasured. Tests
+  `a_split_yield_is_a_flows_only_where_a_drafter_has_room`,
+  `exploring_the_arm_without_the_drafter_waives_the_load` (red with each off).
+  Open from the same review, judged too small to hold the release: the plan-level
+  check (`flow_yield_holds_for`) asks `runs_all_on_card` with `ahead` 0 where the
+  search passes the real `ahead`, so a node holding two segments of one plan has
+  its second judged as if nothing ran before it; and a route preview or warm-up
+  advances the no-drafter arm's exploration counter as a request does.
 - **Recorded once per finished attempt** by `PipelineExecutor::execute`
   (`note_split_rounds`: tokens over rounds + 1, the prompt pass yielding the
   first token, so a plain loop reads exactly 1) — only for two or more segments,

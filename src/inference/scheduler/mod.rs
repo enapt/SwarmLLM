@@ -3469,6 +3469,42 @@ pub(crate) fn engine_drafter_room_for(
     crate::inference::pipeline::drafter_to_leave_room_for(state, model_id)
 }
 
+/// Are the yields a split of this model records a FLOW's
+/// (`NodeCandidate::guesses_only_in_a_flow`)? Only where the model guesses
+/// only in a flow AND the planner leaves a drafter room for its splits
+/// (`drafter_room`, [`engine_drafter_room_for`] — the record's own arm
+/// question, gotcha #1323's lesson): a node with no drafter for it records
+/// what the n-gram loop wrote in the same arm (`SplitGuesser::AsPlanned`), and
+/// no far end queues the loop. Asked of the target alone, every plan with a
+/// processor share was priced at a token a round on such a node (pre-release
+/// review 2026-12-17).
+pub(super) fn yields_are_a_flows(
+    using: Option<crate::inference::pipeline::DrafterUse>,
+    drafter_room: bool,
+) -> bool {
+    drafter_room
+        && matches!(
+            using,
+            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow)
+        )
+}
+
+/// Is a candidate's cold load waived for this request — it explores a yield:
+/// a split's ([`crate::daemon::state::split_rounds::YieldPriors::explores`])
+/// or the arm without the drafter (`without_the_drafter_prior_for_request`),
+/// and the one request that would make the measurement is priced as the
+/// routes run once loaded (`NodeCandidate::cold_load_ms`). Before, the second
+/// arm's exploration still charged a fresh node the plain plan's whole load,
+/// ~21 layers on the 27B against the room plan's one, and it could lose
+/// every time (pre-release review 2026-12-17).
+pub(super) fn exploring_waives_the_load(
+    yields: crate::daemon::state::split_rounds::YieldPriors,
+    without_the_drafter: crate::daemon::state::split_rounds::YieldPrior,
+) -> bool {
+    yields.explores()
+        || without_the_drafter == crate::daemon::state::split_rounds::YieldPrior::Explore
+}
+
 /// `SWARMLLM_DRAFTER_ROOM_PRICED=0` keeps the plan leaving the drafter room
 /// whenever one routes, never priced against the plan without the cut
 /// ([`the_plan_beside_the_drafter`]) — the plan before #463, for an A/B inside
@@ -5995,9 +6031,8 @@ impl PipelineScheduler {
         // measured, or now and then explored while the arm is untried, and
         // only for a model the planner leaves a drafter room for (the arm's
         // own question, `engine_drafter_room_for`).
-        let without_prior = if prompt.may_guess_ahead
-            && engine_drafter_room_for(&self.shared_state, &manifest.id).is_some()
-        {
+        let drafter_room = engine_drafter_room_for(&self.shared_state, &manifest.id).is_some();
+        let without_prior = if prompt.may_guess_ahead && drafter_room {
             self.shared_state
                 .metrics
                 .split_rounds
@@ -6040,11 +6075,10 @@ impl PipelineScheduler {
                 far_head_far_tail: without_the_drafter(SplitHead::Far, SplitTail::Far),
             }
         };
-        // Whether those yields are a flow's (`NodeCandidate::guesses_only_in_a_flow`):
-        // the drafter's one answer for this target, as the room it is left reads.
-        let guesses_only_in_a_flow = matches!(
+        // Whether those yields are a flow's (`NodeCandidate::guesses_only_in_a_flow`).
+        let guesses_only_in_a_flow = yields_are_a_flows(
             crate::inference::pipeline::DrafterUse::for_target(&self.shared_state, &manifest.id),
-            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow)
+            drafter_room,
         );
         // And for a chain its head leads (#492): measured only, timed on this
         // node's clock — no prior, no exploration. For any request a head may
@@ -7292,7 +7326,10 @@ impl PipelineScheduler {
                     // however fast it ran warm (the `flowall` arms, 2026-11-13:
                     // a load here priced ~4 s against the 3060's warm 14B). Bounded
                     // as the exploration is (`SplitRounds::prior_for_request`).
-                    cold_load_ms_per_layer: if prompt.yield_prior.explores() {
+                    cold_load_ms_per_layer: if exploring_waives_the_load(
+                        prompt.yield_prior,
+                        without_prior,
+                    ) {
                         0.0
                     } else {
                         cold_load_per_layer

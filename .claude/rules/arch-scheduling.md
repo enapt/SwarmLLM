@@ -159,7 +159,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 ## A split is priced for the rounds it takes (2026-10-19, #3 (d))
 
-**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms`: once a pass (→ § "An unmeasured peer is charged one round trip a pass"). Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (#573): priced only via `parallax::priced_for_head`, recorded only via `SplitRounds::record_finished`, one switch `SplitHead::kept_apart` (A/B `SWARMLLM_YIELD_BY_HEAD=0`). A flow-only model's yield needs every segment all on its card (`NodeCandidate::runs_all_on_card`; A/B `SWARMLLM_YIELD_BY_PLACEMENT=0`). A peer's range short of the whole model is entered where this node's held range ends (`held_here_ends`; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`).
+**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms`: once a pass (→ § "An unmeasured peer is charged one round trip a pass"). Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (#573): priced only via `parallax::priced_for_head`, recorded only via `SplitRounds::record_finished`, one switch `SplitHead::kept_apart` (A/B `SWARMLLM_YIELD_BY_HEAD=0`). A flow's yield (`yields_are_a_flows`) needs every segment all on its card (`runs_all_on_card`; A/B `SWARMLLM_YIELD_BY_PLACEMENT=0`). A peer's range short of the whole model is entered where this node's held range ends (`held_here_ends`; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`).
 
 → `docs/invariants/scheduling.md` § "A split is priced for the rounds it takes, not the tokens it writes"
 
@@ -261,7 +261,7 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 ## A candidate that must first load the model is CHARGED for it
 
-**`NodeCandidate::cold_load_ms(range)`** is the one formula, 0 on one exploring (`YieldPrior::Explore`).
+**`NodeCandidate::cold_load_ms(range)`** is the one formula, 0 on one exploring (`exploring_waives_the_load`).
 
 → `docs/invariants/scheduling.md` § "A candidate that must first load the model is charged for it"
 
