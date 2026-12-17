@@ -234,6 +234,9 @@ const RECENT_REQUEST_PENALTY: f64 = 1.5;
 /// only for a model asked for more, #400), so [`KeptBy`] asks those copies why
 /// they were not given back for it.
 const KEPT_FOR_ITS_COUNT: &str = "not more copies than the target";
+/// Over the target, but among the holders every computer ranks first to keep
+/// it ([`sheds_over_the_target_by_rank`]).
+const KEPT_FOR_ITS_RANK: &str = "among the holders ranked to keep the target's copies";
 const KEPT_FOR_ITS_REGION: &str = "the last close holder in this region";
 /// On a node that knows no region, a copy is given back only while two other
 /// holders are nearer than this — by their least recent round trip.
@@ -840,6 +843,7 @@ impl AutoShardManager {
                         .as_ref()
                         .filter(|_| {
                             rule == KEPT_FOR_ITS_COUNT
+                                || rule == KEPT_FOR_ITS_RANK
                                 || rule == KEPT_FOR_ITS_REGION
                                 || rule == KEPT_WHOLE_HERE
                         })
@@ -1395,9 +1399,21 @@ impl AutoShardManager {
                         model_id: candidate.model_id.clone(),
                         index: candidate.shard_index,
                     }) == super::coverage::CardRangeCopy::Surplus
-                        || current_holders > effective_target as usize
+                        || (current_holders > effective_target as usize
+                            && !self.kept_over_the_target_by_rank(
+                                &shard_id_check,
+                                &current_holder_ids,
+                                effective_target,
+                            ))
                 }
-                None => current_holders > effective_target as usize,
+                None => {
+                    current_holders > effective_target as usize
+                        && !self.kept_over_the_target_by_rank(
+                            &shard_id_check,
+                            &current_holder_ids,
+                            effective_target,
+                        )
+                }
             };
             if !still_spare && (!candidate.nobody_runs || candidate.past_the_ceiling.is_some()) {
                 tracing::debug!(
@@ -2552,6 +2568,44 @@ impl AutoShardManager {
         past
     }
 
+    /// Is this computer, of a part's `holders` (this one among them), among
+    /// the first `target` every computer ranks alike ([`super::coverage::
+    /// kept_by_rank`], [`Self::rank_by`])? Over the target, only the copies
+    /// past those go. Counted alone, every holder that saw three copies
+    /// against a target of two gave its own back in the same pass: on
+    /// 2026-12-17 Proxmox fetched the 27B's 988 MB part 0 four times and gave
+    /// it back three in 3.5 h, each fetch seeing one holder and each prune
+    /// three or four. The room give-back already ranked this way
+    /// (`spare_for_room`). Prior art: HDFS deletes a block's excess replicas
+    /// through one decider (`chooseReplicaToDelete`), never below its count;
+    /// rendezvous hashing is how holders with no decider agree. A/B
+    /// `SWARMLLM_SHED_BY_RANK=0`.
+    ///
+    /// Only a copy held here: the download pass asking of a part it does not
+    /// hold, already at the target, still passes it over however this computer
+    /// ranks — ranked there, every part would move toward the holders it
+    /// names.
+    fn kept_over_the_target_by_rank(
+        &self,
+        shard_id: &ShardId,
+        holders: &[NodeId],
+        target: u32,
+    ) -> bool {
+        sheds_over_the_target_by_rank()
+            && self
+                .shared_state
+                .model_registry
+                .shard_holders(shard_id)
+                .contains(self.shared_state.identity.node_id())
+            && super::coverage::kept_by_rank(
+                shard_id,
+                holders,
+                self.shared_state.identity.node_id(),
+                target as usize,
+                self.rank_by(holders),
+            )
+    }
+
     /// [`Self::would_shed_copy`] with its reason: `None` sheds the copy,
     /// `Some(rule)` keeps it. The download pass logs the rule when it fetches
     /// a part (`would_shed_once_fetched`): the .232 gate's step 12t saw a part
@@ -2763,6 +2817,18 @@ impl AutoShardManager {
             live.auto_manage.min_replicas,
         ) {
             Some(KEPT_FOR_ITS_COUNT)
+        } else if self.kept_over_the_target_by_rank(
+            shard_id,
+            holders,
+            effective_prune_target(
+                target,
+                pressure,
+                holders.len(),
+                live.node.contribution_auto,
+                live.auto_manage.min_replicas,
+            ),
+        ) {
+            Some(KEPT_FOR_ITS_RANK)
         } else {
             // A part of a model this node holds WHOLE, or all but a few parts of
             // (the download pass completes those) — counting this part, so the
@@ -3347,6 +3413,14 @@ pub(crate) fn effective_prune_target(
     } else {
         pressure_adjusted_target(target, pressure, min_replicas)
     }
+}
+
+/// Is the over-replication prune ranked ([`AutoShardManager::
+/// kept_over_the_target_by_rank`])? Off (`SWARMLLM_SHED_BY_RANK=0`) every
+/// holder over the target may give its copy back, as before 2026-12-17.
+fn sheds_over_the_target_by_rank() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SHED_BY_RANK").map_or(true, |v| v != "0"))
 }
 
 /// Is a part held by `holder_count` live nodes (this one among them) a copy

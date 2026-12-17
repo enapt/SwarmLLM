@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #620**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #621**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3523,6 +3523,27 @@ the field, plus a failure class that separates "unreachable / no worker"
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
 
 ### Network and transport
+
+#### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
+`P2` · auto-manage / storage · **BUILT on main 2026-12-17** — field check: a day of Proxmox's log on the release shows
+no `Pruning over-replicated shard` followed by a fetch of the same part · related: #452, #286, gotcha #795
+
+**Seen 2026-12-17** (Proxmox, main's build of v0.3.350, disk pressure 0.97-1.00): the Qwen 27B's 988 MB part 0 was
+fetched four times in 3.5 h (12:22, 13:35, 15:35Z, each `requesting shard download … holders=1 asks_room=Some(Scarce)`)
+and given back three times (13:12 and 13:40 `holders=3 target=2`, 15:45 `holders=4 target=2`). Since 12:14Z four more
+parts were given back and fetched again: gemma-4-26B part 19 twice and ornith-122b part 29, after room give-backs, and
+the 70B's part 78, fetched from HuggingFace at 15:40 and given back as over-replicated at 15:45. The shape: several
+computers fetch a short part at once and overshoot the target, then every one over the target gives its copy back.
+The room give-back and a cooled model's copies already ranked holders so that the first `keep` stay; the plain count
+did not. **Built**: `AutoShardManager::kept_over_the_target_by_rank`. Over the target, a HELD copy goes only from a
+holder ranked below the target's first in rendezvous order. It is asked in `copy_kept_because` (scan and download pass)
+and in the execution re-check, card-surplus branch included. A part not held here is not ranked, so the download pass
+never fetches toward the rank. Prior art: HDFS's single decider for excess replicas; rendezvous hashing for holders with
+no decider. Test `a_copy_over_the_target_goes_only_from_the_holder_ranked_last` (red with the rank off); A/B
+`SWARMLLM_SHED_BY_RANK=0`. Evidence: `docs/invariants/memory.md` § "A copy over the target goes only from a holder
+ranked below the target's first". **Not built**: the overshoot itself. Several computers fetch the same short part in
+one pass; the fetch side has rendezvous only where `coverage` elects a fetcher. If the field check still shows a part
+fetched by three or four computers at once and then shed, rank the scarce-room fetch the same way.
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
 `P3` · network / latency · **OPEN** (seen 2026-12-17; the write ruled out, the copy removed, cause not found) · related: #314, gotcha #11

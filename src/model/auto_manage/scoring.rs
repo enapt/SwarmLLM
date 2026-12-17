@@ -1859,6 +1859,34 @@ mod fetch_what_prune_keeps {
         (state, manager)
     }
 
+    /// [`manager_with`] drawn again until the peers `[byte; 32]` of `bytes`
+    /// all rank above this node on part `index` of `model`: a copy over the
+    /// target goes only from a holder ranked below the target's first
+    /// (`prune::kept_over_the_target_by_rank`), and this node's id is random.
+    fn manager_ranked_below(
+        model: &str,
+        index: u32,
+        bytes: &[u8],
+    ) -> (Arc<SharedState>, AutoShardManager) {
+        let part = ShardId {
+            model_id: ModelId(model.into()),
+            index,
+        };
+        loop {
+            let (state, manager) = manager_with(Config::default());
+            let local = state.identity.node_id().clone();
+            if bytes.iter().all(|&byte| {
+                crate::model::auto_manage::test_support::ranked_above_both_ways(
+                    &part,
+                    &NodeId([byte; 32]),
+                    &local,
+                )
+            }) {
+                return (state, manager);
+            }
+        }
+    }
+
     /// A 10,000 MB budget holding `held_mb`, on a disk with room to spare.
     fn report_holding(held_mb: u64) -> BudgetReport {
         let reading = StorageReading {
@@ -2022,6 +2050,77 @@ mod fetch_what_prune_keeps {
         );
     }
 
+    /// **A copy over the target goes from the holder ranked last, never from
+    /// every holder at once** (2026-12-17: Proxmox fetched a 27B's 988 MB part
+    /// 0 four times and gave it back three in 3.5 h — each prune counted three
+    /// or four holders against a target of two, each fetch one). Three
+    /// holders, a target of two: a holder ranked below the other two gives its
+    /// copy back, one ranked among the first two keeps it, whichever asks —
+    /// and the download pass, asking of a part not held here, passes it over
+    /// however this node ranks, or every part would move toward the holders
+    /// the rank names.
+    #[test]
+    fn a_copy_over_the_target_goes_only_from_the_holder_ranked_last() {
+        use crate::model::auto_manage::test_support::ranked_above_both_ways;
+        let part = ShardId {
+            model_id: ModelId("ranked-model".into()),
+            index: 1,
+        };
+        let (seven, eight) = (NodeId([7; 32]), NodeId([8; 32]));
+        let drawn = |ranked_first: bool| loop {
+            let (state, manager) = manager_with(Config::default());
+            let local = state.identity.node_id().clone();
+            let fits = if ranked_first {
+                [&seven, &eight]
+                    .into_iter()
+                    .all(|peer| ranked_above_both_ways(&part, &local, peer))
+            } else {
+                [&seven, &eight]
+                    .into_iter()
+                    .all(|peer| ranked_above_both_ways(&part, peer, &local))
+            };
+            if !fits {
+                continue;
+            }
+            let mid = register_manifest_with_sized_shards(
+                &state,
+                "ranked-model",
+                24,
+                &[(0, 8), (8, 16), (16, 24)],
+                PART,
+            );
+            close_peer_holding(&state, 7, &mid, 1);
+            close_peer_holding(&state, 8, &mid, 1);
+            state
+                .model_registry
+                .record_shard_holder(part.clone(), local.clone());
+            write_sparse_shards(&state, &mid, [1], PART);
+            let holders = [local, seven.clone(), eight.clone()];
+            break (state, manager, holders);
+        };
+
+        let (_state, manager, holders) = drawn(false);
+        assert!(
+            manager.would_shed_copy(&part, &holders, 0.85, &[]),
+            "ranked below both other holders: its copy is the one too many"
+        );
+
+        let (state, manager, holders) = drawn(true);
+        assert!(
+            !manager.would_shed_copy(&part, &holders, 0.85, &[]),
+            "ranked first: the holders ranked below it give theirs back"
+        );
+
+        state
+            .model_registry
+            .remove_shard_holder(&part, state.identity.node_id());
+        assert!(
+            manager.would_shed_copy(&part, &holders, 0.85, &[]),
+            "not held here: the download pass passes over a part already at the target, \
+             however this node ranks"
+        );
+    }
+
     /// A surplus part that has just arrived is not pruned below eager disk
     /// pressure, whatever fetched it: the 30-minute protection used to lower its
     /// score only, and a node whose only candidate was a part that landed 28 s
@@ -2029,7 +2128,7 @@ mod fetch_what_prune_keeps {
     /// target of three: surplus by any count. Aged two hours, it goes.
     #[tokio::test]
     async fn prune_waits_for_a_part_that_has_just_arrived() {
-        let (state, manager) = manager_with(Config::default());
+        let (state, manager) = manager_ranked_below("busy-model", 1, &[7, 8, 9, 10]);
         let mid = busy_model(&state, &manager, "busy-model");
         for byte in [9, 10] {
             close_peer_holding(&state, byte, &mid, 1);
@@ -2072,7 +2171,7 @@ mod fetch_what_prune_keeps {
     /// rule.
     #[test]
     fn a_part_of_a_model_held_whole_here_is_not_shed_by_the_count() {
-        let (state, manager) = manager_with(Config::default());
+        let (state, manager) = manager_ranked_below("whole-model", 1, &[7, 8]);
         let mid = register_manifest_with_sized_shards(
             &state,
             "whole-model",

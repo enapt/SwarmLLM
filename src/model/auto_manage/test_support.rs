@@ -263,6 +263,25 @@ pub(super) fn ids_ranked_above(local: &NodeId, parts: &[ShardId], n: usize) -> O
     (found.len() == n).then_some(found)
 }
 
+/// [`make_test_manager_with_config`] with `n` machine ids ranked above this
+/// node on every one of `parts` ([`ids_ranked_above`]), drawn again while
+/// none are found. A test of what the replica count sheds gives a part's other
+/// holders these ids: a copy over the target is given back only by a holder
+/// the others rank below the target's first (`prune::kept_over_the_target_by_rank`),
+/// and this node's id is random.
+pub(super) fn manager_ranked_below(
+    config: Config,
+    parts: &[ShardId],
+    n: usize,
+) -> (Arc<SharedState>, AutoShardManager, Vec<NodeId>) {
+    loop {
+        let (state, manager) = make_test_manager_with_config(config.clone());
+        if let Some(above) = ids_ranked_above(state.identity.node_id(), parts, n) {
+            return (state, manager, above);
+        }
+    }
+}
+
 /// Is `a` ranked above `b` among `part`'s holders by the part AND by the
 /// model — above it whichever way the holders rank
 /// (`coverage::RankBy::of_holders`: a fixture's peers advertise no

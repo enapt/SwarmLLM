@@ -275,9 +275,21 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::super::super::test_support::{
-        fetched, holds, make_test_manager_with_config, offered, peer_with_disk,
+        fetched, holds, make_test_manager_with_config, manager_ranked_below, offered, peer_with_id,
         register_manifest_with_sized_shards,
     };
+
+    /// Part 1 of each of `models`, whose other holders a test ranks above this
+    /// node (`manager_ranked_below`): the count then sheds the copy here.
+    fn middle_parts(models: &[&str]) -> Vec<ShardId> {
+        models
+            .iter()
+            .map(|m| ShardId {
+                model_id: ModelId((*m).into()),
+                index: 1,
+            })
+            .collect()
+    }
     use super::WantedFor;
     use crate::config::Config;
     use crate::inference::pipeline::{
@@ -302,7 +314,8 @@ mod tests {
     fn the_drafter_a_split_lacked_is_fetched_and_kept() {
         let mut config = Config::default();
         config.auto_manage.min_replicas = 1;
-        let (state, manager) = make_test_manager_with_config(config);
+        let (state, manager, above) =
+            manager_ranked_below(config, &middle_parts(&["small-0.5b"]), 2);
         state.models.auto_manage_default_model_cap.store(0, Relaxed);
         let target = register_manifest_with_sized_shards(
             &state,
@@ -318,8 +331,8 @@ mod tests {
             &[(0, 8), (8, 16), (16, 24)],
             500 * MIB,
         );
-        let peer = peer_with_disk(&state, 2, None, 100_000);
-        let other = peer_with_disk(&state, 3, None, 100_000);
+        let peer = peer_with_id(&state, above[0].clone(), None, 100_000);
+        let other = peer_with_id(&state, above[1].clone(), None, 100_000);
         holds(&state, &target, &peer, &[0, 1]);
         holds(&state, &drafter, &peer, &[0, 1, 2]);
         holds(&state, &drafter, &other, &[0, 1, 2]);
@@ -389,7 +402,8 @@ mod tests {
     fn the_sibling_a_whole_model_lacked_is_fetched_and_kept() {
         let mut config = Config::default();
         config.auto_manage.min_replicas = 1;
-        let (state, manager) = make_test_manager_with_config(config);
+        let (state, manager, above) =
+            manager_ranked_below(config, &middle_parts(&["small-0.5b"]), 2);
         state.models.auto_manage_default_model_cap.store(0, Relaxed);
         let target =
             register_manifest_with_sized_shards(&state, "big-14b", 48, &[(0, 48)], 1900 * MIB);
@@ -400,8 +414,8 @@ mod tests {
             &[(0, 8), (8, 16), (16, 24)],
             500 * MIB,
         );
-        let peer = peer_with_disk(&state, 2, None, 100_000);
-        let other = peer_with_disk(&state, 3, None, 100_000);
+        let peer = peer_with_id(&state, above[0].clone(), None, 100_000);
+        let other = peer_with_id(&state, above[1].clone(), None, 100_000);
         holds(&state, &sibling, &peer, &[0, 1, 2]);
         holds(&state, &sibling, &other, &[0, 1, 2]);
         trusted(&state, &sibling);
@@ -618,7 +632,8 @@ mod tests {
     fn a_drafter_being_replaced_is_kept_until_its_replacement_is_held() {
         let mut config = Config::default();
         config.auto_manage.min_replicas = 1;
-        let (state, manager) = make_test_manager_with_config(config);
+        let (state, manager, above) =
+            manager_ranked_below(config, &middle_parts(&["small-0.5b", "small-1.5b"]), 2);
         state.models.auto_manage_default_model_cap.store(0, Relaxed);
         let target = register_manifest_with_sized_shards(
             &state,
@@ -641,8 +656,8 @@ mod tests {
             &[(0, 10), (10, 20), (20, 28)],
             1600 * MIB,
         );
-        let peer = peer_with_disk(&state, 2, None, 100_000);
-        let other = peer_with_disk(&state, 3, None, 100_000);
+        let peer = peer_with_id(&state, above[0].clone(), None, 100_000);
+        let other = peer_with_id(&state, above[1].clone(), None, 100_000);
         let local = state.identity.node_id().clone();
         holds(&state, &target, &peer, &[0, 1]);
         for m in [&held, &better] {

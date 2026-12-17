@@ -1950,7 +1950,26 @@ mod tests {
     /// carrying's is; once one could, it is carrying's question again.
     #[test]
     fn prune_keeps_the_copies_that_carry_a_model_until_another_holder_can() {
-        let (state, manager, mid, small) = the_reported_shape(16);
+        // Its peers (2, and 5 and 3 below) ranked above this node on part 0:
+        // the count's last verdict is then not decided by where this node's
+        // random id ranks (`prune::kept_over_the_target_by_rank`).
+        let (state, manager, mid, small) = loop {
+            let shape = the_reported_shape(16);
+            let local = shape.0.identity.node_id().clone();
+            let part0 = ShardId {
+                model_id: shape.2.clone(),
+                index: 0,
+            };
+            if [2u8, 5, 3].into_iter().all(|byte| {
+                super::super::test_support::ranked_above_both_ways(
+                    &part0,
+                    &NodeId([byte; 32]),
+                    &local,
+                )
+            }) {
+                break shape;
+            }
+        };
         let local = state.identity.node_id().clone();
         holds(&state, &mid, &local, &[0, 1]);
         write_sparse_shards(&state, &mid, [0, 1], PART);

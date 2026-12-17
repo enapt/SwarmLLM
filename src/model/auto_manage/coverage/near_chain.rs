@@ -2469,6 +2469,25 @@ mod tests {
         s
     }
 
+    /// [`fleet`] drawn again until both peers rank above this node on each of
+    /// `parts`: a copy over the target goes only from a holder ranked below the
+    /// target's first (`prune::kept_over_the_target_by_rank`), and this node's
+    /// id is random.
+    fn fleet_ranked_below(near_rtt_ms: f32, parts: &[u32]) -> Swarm {
+        use super::super::super::test_support::ranked_above_both_ways;
+        loop {
+            let s = fleet(near_rtt_ms);
+            let local = s.local();
+            if parts.iter().all(|&index| {
+                [&s.near, &s.far]
+                    .into_iter()
+                    .all(|peer| ranked_above_both_ways(&s.part(index), peer, &local))
+            }) {
+                return s;
+            }
+        }
+    }
+
     /// The near chain gives this node its segment's parts — which routine
     /// replication, satisfied by the far copy, never would — and it starts
     /// them at once. The far peer is no part of it; with the peer far too,
@@ -2600,7 +2619,7 @@ mod tests {
     /// first test passed without its rule that way).
     #[test]
     fn prune_keeps_this_computers_part_of_the_chain_and_sheds_the_rest() {
-        let s = fleet(4.0);
+        let s = fleet_ranked_below(4.0, &[1, 5]);
         let local = s.local();
         holds(&s.state, &s.mid, &local, &[0, 1, 2, 5]);
         write_sparse_shards(&s.state, &s.mid, [0, 1, 2, 5], PART);
@@ -2822,7 +2841,7 @@ mod tests {
     /// shed like any other after that.
     #[test]
     fn a_part_named_for_this_computer_is_kept_a_day() {
-        let s = fleet(4.0);
+        let s = fleet_ranked_below(4.0, &[1]);
         let local = s.local();
         holds(&s.state, &s.mid, &local, &[0, 1, 2]);
         write_sparse_shards(&s.state, &s.mid, [0, 1, 2], PART);

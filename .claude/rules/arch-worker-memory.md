@@ -250,9 +250,9 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The download pass fetches only what prune would keep
 
-**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune asks it of what it holds; EVERY automatic fetch path asks it before fetching, through **`fetch_passes_over`** — selection, pending fetches, room asks (#533). File decisions read DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
+**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, room asks, #533). Files follow DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
-- A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas`.
+- A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas` — a HELD copy over it by rank (`kept_over_the_target_by_rank`).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`: one other holder for a model worth ⅓ more by `model_value`, the fill's rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`).
 - **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.

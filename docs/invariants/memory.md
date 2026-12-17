@@ -1414,6 +1414,37 @@ What a change must keep: the download pass never reads the held target (it
 would stop fetching what demand asks for); every target reading goes through
 `geo_target_replicas`, so both passes' readings are recorded.
 
+### A copy over the target goes only from a holder ranked below the target's first (2026-12-17)
+
+The count alone let every holder give its copy back at once. Proxmox, at disk pressure 0.97-1.00,
+fetched the Qwen 27B's 988 MB part 0 four times between 12:22Z and 15:45Z and gave it back three
+times. Each prune counted three or four holders against a target of two (`Pruning over-replicated
+shard … holders=3 target=2`), and each fetch counted one (`requesting shard download … holders=1
+asks_room=Some(Scarce)`). Several computers had fetched the same short part at once, and then every
+one over the target gave its copy back. Four more parts did the same from 12:14Z (gemma-4-26B
+part 19 twice, ornith-122b part 29, the 70B's part 78). Two other rules already ranked holders this
+way: the room give-back (`spare_for_room`, `coverage::kept_by_rank`) and a cooled model's copies
+(`keeps_a_cooled_copy`). Now the plain count does too:
+`AutoShardManager::kept_over_the_target_by_rank`, asked in `copy_kept_because` (scan and download
+pass) and in the execution re-check. Of a part's live holders, the first `target` in rendezvous
+order (`RankBy::of_holders`) keep theirs, so three holders against a target of two lose exactly
+one copy, whoever decides first.
+
+Prior art: HDFS removes a block's excess replicas through one decider (the NameNode's
+`chooseReplicaToDelete`), never below the block's replication. Rendezvous hashing is how holders
+with no decider agree, as CRUSH places replicas.
+
+Only a copy HELD here is ranked. Asked of a part not held (the download pass), the count decides
+as before. Otherwise a node ranked first would fetch a part already at its target, and copies would
+drift toward the holders the rank names. A rank-kept copy may still go for a room
+(`KEPT_FOR_ITS_RANK` sits beside `KEPT_FOR_ITS_COUNT` in the room override). Test
+`a_copy_over_the_target_goes_only_from_the_holder_ranked_last` fails with the rank off. Eight older
+tests that assumed any holder over the target sheds now draw this node ranked below their peers
+(`test_support::manager_ranked_below`). A/B: `SWARMLLM_SHED_BY_RANK=0`.
+
+What a change must keep: every reading of "over the target, so shed" asks the rank, including the
+execution re-check, or the herd comes back through the path that skipped it.
+
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
 
 > **Hosting part lifted 2026-11-01 (#389 (c))** — the owner's words: "dont filter out uncensored -
