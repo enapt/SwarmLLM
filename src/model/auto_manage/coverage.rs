@@ -1106,9 +1106,31 @@ impl AutoShardManager {
             return HashSet::new();
         }
         if complete_only_what_runs() && !self.someone_runs(&manifest.id, self.disk_pressure()) {
+            note_completion_waits(&manifest.id, missing.len());
             return HashSet::new();
         }
         missing.into_iter().collect()
+    }
+}
+
+/// Says once a run, per model, that the completer left a model held all but a
+/// few parts short because nobody runs it — the one line that shows the gate
+/// firing in a node's log (a churn that stops shows nothing). Reported as a
+/// transition, not every pass (`arch-network.md` § "The activity list reports a
+/// TRANSITION"); the scoring pass asks every few seconds.
+fn note_completion_waits(model: &ModelId, missing: usize) {
+    static NOTED: std::sync::OnceLock<parking_lot::Mutex<HashSet<ModelId>>> =
+        std::sync::OnceLock::new();
+    if NOTED
+        .get_or_init(Default::default)
+        .lock()
+        .insert(model.clone())
+    {
+        tracing::info!(
+            model = %model,
+            missing,
+            "DIAG: a model held all but a few parts here is completed once somebody runs it, not before"
+        );
     }
 }
 
