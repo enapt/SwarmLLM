@@ -294,6 +294,18 @@ pub const DEFAULT_KV_CACHE_TTL_SECS: u64 = 600;
 /// (`KvCacheStore::release_finished_conversations`).
 pub(crate) const CONVERSATION_GAP_SECS: u64 = 120;
 
+/// How seldom a model's worker is replaced for a forward asking for its slice
+/// loaded on its own (`ModelProcessPool::give_way_to_a_fresh_slice`, #574): at
+/// most once in this long per model, whoever asks. Each coordinator holds off
+/// its own asks after a refusal, but two that want different cuts of the same
+/// copy — or one asking in bad faith — would otherwise have this node drop and
+/// read its copy again turn after turn, and each time the worker's other
+/// ranges go with it (#461). Prior art: Petals re-checks a server's blocks
+/// every couple of minutes and moves only past `balance_quality`, never on
+/// each request (`block_selection.py`); Kubernetes' descheduler evicts on an
+/// interval, never per pod event.
+const FRESH_SLICE_GIVE_WAY_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Does `forward` begin a prompt pass at its first position — the forward a
 /// re-plan of the request sends first (#481 (5))? Not a cache truncation, not
 /// a later piece of a pass (`prompt_span`), not a pass resumed past what a
@@ -6022,6 +6034,11 @@ pub struct ModelProcessPool {
     /// `WORKER_CONNECT_TIMEOUT_SECS` on every arriving request. First
     /// successful spawn clears the entry.
     spawn_failures: DashMap<ModelId, (std::time::Instant, u32)>,
+    /// When this node last replaced a model's worker for a forward asking for
+    /// its slice loaded on its own ([`Self::give_way_to_a_fresh_slice`]): it
+    /// does so at most once per [`FRESH_SLICE_GIVE_WAY_EVERY`] per model,
+    /// whoever asks. One entry per model ever given way for.
+    fresh_slices_given: DashMap<ModelId, std::time::Instant>,
     /// Layers this node's loader refused to ADD for a request — the fewest, when
     /// it refused more than once — kept until the router takes them into its
     /// record of the refusal (`take_layers_refused`). See
@@ -6444,6 +6461,7 @@ impl ModelProcessPool {
             workers: DashMap::new(),
             spawn_lock: Mutex::new(()),
             spawn_failures: DashMap::new(),
+            fresh_slices_given: DashMap::new(),
             layers_refused: DashMap::new(),
             layers_fitting: DashMap::new(),
             long_prompts: LongPrompts::default(),
@@ -11018,7 +11036,9 @@ impl ModelProcessPool {
     ///   under the spawn lock as `grow_worker`'s retirement is;
     /// - the slice would load wholly on the card with the worker's memory given
     ///   back (`replacement_fits_the_card_as_it_stands`), and the spawn would
-    ///   be admitted in its place (`a_fresh_spawn_fits_in_place_of_the_worker`).
+    ///   be admitted in its place (`a_fresh_spawn_fits_in_place_of_the_worker`);
+    /// - this model's worker was not replaced for such an ask within
+    ///   [`FRESH_SLICE_GIVE_WAY_EVERY`], whoever asked.
     ///
     /// The worker's other ranges go with it, as for any retirement
     /// (`StepAside`, #461): the coordinator asks only where it priced the fresh
@@ -11049,6 +11069,19 @@ impl ModelProcessPool {
         {
             return false;
         }
+        let gave_way_lately = self
+            .fresh_slices_given
+            .get(model_id)
+            .is_some_and(|at| at.elapsed() < FRESH_SLICE_GIVE_WAY_EVERY);
+        if gave_way_lately {
+            tracing::debug!(
+                model = %model_id,
+                layers = format!("[{}..{})", segment.0, segment.1),
+                "asked for this range loaded on its own, but this model's worker was \
+                 replaced for such an ask lately — serving it from the copy"
+            );
+            return false;
+        }
         let fits = crate::inference::executor::without_starving_the_runtime(|| {
             self.replacement_fits_the_card_as_it_stands(model_id, segment)
                 && self.a_fresh_spawn_fits_in_place_of_the_worker(model_id, segment, requester)
@@ -11077,6 +11110,8 @@ impl ModelProcessPool {
              off the card and nothing else is using it — replacing it so the range loads \
              on the card"
         );
+        self.fresh_slices_given
+            .insert(model_id.clone(), std::time::Instant::now());
         drop(handle);
         self.unload_model(model_id).await;
         drop(guard);
@@ -20465,6 +20500,31 @@ mod tests {
         assert!(
             pool.workers.get(&model).is_none(),
             "the copy is replaced, so the spawn loads the slice on its own"
+        );
+
+        // A copy back in its place — a whole-model request grew it again — is
+        // not replaced again within the hold, whoever asks; after it, it is.
+        // Red with the hold check removed.
+        let h =
+            admit_and_insert_gpu_worker(&pool, &model, 4_000, std::time::Duration::from_secs(3600))
+                .await;
+        h.record_charged_range((0, 48), RangeCost::default(), split);
+        drop(h);
+        assert!(
+            !pool
+                .give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
+                .await,
+            "given way lately: served from the copy"
+        );
+        pool.fresh_slices_given.insert(
+            model.clone(),
+            std::time::Instant::now()
+                .checked_sub(FRESH_SLICE_GIVE_WAY_EVERY + std::time::Duration::from_secs(1))
+                .expect("a clock old enough"),
+        );
+        assert!(
+            pool.give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
+                .await
         );
     }
 

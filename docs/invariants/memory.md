@@ -4870,7 +4870,12 @@ worker so the spawn loads exactly the range — only where:
   as every retirement is (#93, #481 (5));
 - the slice would load WHOLLY on the card with the worker's memory back
   (`replacement_fits_the_card_as_it_stands`), and the spawn would be admitted
-  in its place (`a_fresh_spawn_fits_in_place_of_the_worker`).
+  in its place (`a_fresh_spawn_fits_in_place_of_the_worker`);
+- the model's worker was not replaced for such an ask within
+  `FRESH_SLICE_GIVE_WAY_EVERY` (10 min), whoever asked — a coordinator's own
+  hold covers only its asks, and two wanting different cuts of one copy (or
+  one asking in bad faith) would have the copy dropped and read again turn
+  after turn (design debate 2026-12-18).
 
 Otherwise the view is served and the answer says so (`LayersFrom::Copy`). The
 worker's other ranges go with it, as for the growth's step-aside (#461). Prior
