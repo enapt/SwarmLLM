@@ -1520,10 +1520,12 @@ decide. **Shipped 2026-12-17 (`724489b53`)**: a finished split is kept under the
 (`split_rounds::SplitGuesser` — the planner's guesser, or a model's drafter left out), and a plain plan leaving the
 drafter no room is priced at the arm measured without it, measured only, a token a round until then (gotcha #1323; A/B
 `SWARMLLM_YIELD_BY_GUESSER=0`). Residual: a flow-only model's room plan is still priced at the drafter's figure though
-the pace arbiter may give its run to the loop; a plain plan that never wins at a token a round is never measured (no
-exploration of the arm). **Fleet 2026-12-17**: `724489b53` chose the arm by whether a drafter may GUESS — false for
-the recurrent 27B — so its plain replies still pooled into the drafter's figure (05:24-05:41Z, `swap1323/`: far tail
-1.05 → 1.20, prices equal with the switch on and off); `16061dc3f` asks the room plan's own question
+the pace arbiter may give its run to the loop. The arm is EXPLORED while untried (12-17,
+`split_rounds::without_the_drafter_prior_for_request`: the tails' doubling schedule from the third request, never once
+a tail of it is trusted), so a fresh node's plain plan is run and measured rather than priced at a token a round for
+ever. **Fleet 2026-12-17**: `724489b53` chose the arm by whether a drafter may GUESS — false for the recurrent 27B —
+so its plain replies still pooled into the drafter's figure (05:24-05:41Z, `swap1323/`: far tail 1.05 → 1.20, prices
+equal with the switch on and off); `16061dc3f` asks the room plan's own question
 (`scheduler::engine_drafter_room_for`). Re-checked 05:57-06:15Z (`swap1323b/`): the drafter's far-tail figure held at
 1.227 through four plain replies; the cold start's real ask priced the plain split at 13.4 s against the room's 47.1
 (switch off: 39.3 against 49.4); every arm ran the plain split, cold first replies 4.3-5.9 tok/s, 28-39 s. Caveat: the
@@ -1531,6 +1533,12 @@ rig's asks 2-4 repeated one prompt, so the n-gram loop copied the last reply —
 first figure (3.68 a round) is above the cold reply's 3.0; real prompts replace it within 32. Residual: the completion
 line's `predicted_ms` / `assumed_tokens_per_round` price the chosen plain plan from the candidates as gathered, not as
 the room choice priced it (the `DIAG: the plan leaving room` line carries the deciding prices).
+**Where a plain-split round goes, 2026-12-17** (`segment result received`, `swap1322/`, `swap1323b/`): this card's
+`[0,21)` 20-23 ms, the link to AU (elapsed − served) ~150-185 ms, AU's `[21,64)` `served_ms` median 112-123 where it
+loaded that range (`layers_from="loaded"`, G2/G3) and 129-145 where it served the slice off its wider `[1,64)` copy
+(`"copy"`, D1/O2) — **step 1's shape costs the 27B ~15-25 ms of a ~300 ms round (5-8%)**, so the link, not the copy,
+binds this pair. The rig's slow "cold first reply" (4.3-6.2 tok/s) is the worker's spawn and a 4.6 s `[0,21)` load
+inside the first ask (the admin preview warms nothing), not a decode defect.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link

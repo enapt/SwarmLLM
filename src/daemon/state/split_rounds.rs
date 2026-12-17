@@ -402,6 +402,18 @@ pub struct SplitRounds {
     /// Each model's exploration schedule ([`Self::prior_for_request`]);
     /// memory only — a restart starts it over.
     exploring: dashmap::DashMap<String, Exploring>,
+    /// The same for the arm without the drafter
+    /// ([`Self::without_the_drafter_prior_for_request`]); memory only.
+    exploring_without: dashmap::DashMap<String, ExploringWithout>,
+}
+
+/// When a model's split guessed without its drafter is next priced at
+/// [`YieldPrior::Explore`] — [`Exploring`]'s schedule for one arm.
+#[derive(Clone, Copy, Debug)]
+struct ExploringWithout {
+    since: u32,
+    after: u32,
+    last: Option<(uuid::Uuid, YieldPrior)>,
 }
 
 /// What a split of a model is expected to yield a round before this node has
@@ -581,6 +593,7 @@ impl Default for SplitRounds {
         Self {
             recent: RecentByModel::new("split_rounds", ROUNDS_COUNTED_AS),
             exploring: dashmap::DashMap::new(),
+            exploring_without: dashmap::DashMap::new(),
         }
     }
 }
@@ -823,23 +836,88 @@ impl SplitRounds {
     /// What a plain plan leaving the drafter no room is priced at
     /// (`scheduler::the_plan_beside_the_drafter`), where it was one round a
     /// token.
+    ///
+    /// `prior` is [`Self::without_the_drafter_prior_for_request`]'s answer:
+    /// [`YieldPrior::Explore`] now and then while the arm is untried, else
+    /// none. A split starting on another computer is never explored.
     pub fn without_the_drafter_tokens_per_round(
         &self,
         model: &str,
         head: SplitHead,
         tail: SplitTail,
         kind: ReplyKind,
+        prior: YieldPrior,
     ) -> Option<SplitYield> {
         if !SplitGuesser::kept_apart() {
             return None;
         }
-        let key = without_the_drafter_key(if SplitHead::kept_apart() && head == SplitHead::Far {
+        let far_head = SplitHead::kept_apart() && head == SplitHead::Far;
+        let key = without_the_drafter_key(if far_head {
             tail.far_head_key(model)
         } else {
             tail.key(model)
         });
+        let prior = match prior {
+            YieldPrior::Explore if !far_head => YieldPrior::Explore,
+            _ => YieldPrior::None,
+        };
         let kind_key = kind_key_of(key.clone(), kind);
-        self.yield_of(&key, kind_key, YieldPrior::None)
+        self.yield_of(&key, kind_key, prior)
+    }
+
+    /// The prior a plain plan of `model` leaving its drafter no room is priced
+    /// at for `request`: [`YieldPrior::Explore`] on the
+    /// [`FIRST_EXPLORE_AFTER`]th request so asked while no tail of the arm
+    /// without the drafter is trusted, then twice as many after each, up to
+    /// [`MOST_EXPLORE_AFTER`] — [`Self::prior_for_request`]'s schedule for this
+    /// arm — else [`YieldPrior::None`] (measured only). The same request asked
+    /// again gets the same answer.
+    ///
+    /// Why: measured only, the arm is empty on a fresh node — every newcomer's
+    /// — so its plain plan is priced at a token a round against the room's
+    /// drafter prior, may never run, and so is never measured: the 27B's
+    /// plain split writes at 1.6× the room's (gotcha #1323). An arm not yet
+    /// pulled is priced at what it might be, now and then, as each tail is.
+    pub fn without_the_drafter_prior_for_request(
+        &self,
+        model: &str,
+        request: uuid::Uuid,
+    ) -> YieldPrior {
+        if !SplitGuesser::kept_apart() || self.without_the_drafter_trusted(model) {
+            return YieldPrior::None;
+        }
+        let mut e = self
+            .exploring_without
+            .entry(model.to_string())
+            .or_insert(ExploringWithout {
+                since: 0,
+                after: FIRST_EXPLORE_AFTER,
+                last: None,
+            });
+        if let Some((asked, answer)) = e.last {
+            if asked == request {
+                return answer;
+            }
+        }
+        e.since += 1;
+        let answer = if e.since >= e.after {
+            e.since = 0;
+            e.after = e.after.saturating_mul(2).min(MOST_EXPLORE_AFTER);
+            YieldPrior::Explore
+        } else {
+            YieldPrior::None
+        };
+        e.last = Some((request, answer));
+        answer
+    }
+
+    /// Is either tail of `model`'s arm without the drafter trusted?
+    fn without_the_drafter_trusted(&self, model: &str) -> bool {
+        SplitTail::BOTH.into_iter().any(|tail| {
+            self.recent
+                .with_trusted(&without_the_drafter_key(tail.key(model)), |_| ())
+                .is_some()
+        })
     }
 
     /// [`Self::tokens_per_round`] for a split whose first layers run on
@@ -1140,7 +1218,7 @@ mod tests {
             .expect("trusted");
         assert_eq!(drafters.tokens_per_round, 1.0, "{drafters:?}");
         let without = r
-            .without_the_drafter_tokens_per_round("m", HereHead, Far, Unsure)
+            .without_the_drafter_tokens_per_round("m", HereHead, Far, Unsure, YieldPrior::None)
             .expect("trusted");
         assert!(
             (without.tokens_per_round - 160.0 / 52.0).abs() < 1e-4,
@@ -1150,12 +1228,64 @@ mod tests {
         let fresh = SplitRounds::default();
         fresh.record_finished("m", HereHead, Far, WithoutTheDrafter, Unsure, 160, 52, true);
         assert_eq!(
-            fresh.without_the_drafter_tokens_per_round("m", HereHead, Far, Unsure),
+            fresh.without_the_drafter_tokens_per_round(
+                "m",
+                HereHead,
+                Far,
+                Unsure,
+                YieldPrior::None
+            ),
             None
         );
         // And it moves no exploration: counted, the far tail would hold one
         // split to the near tail's none, and the near tail be explored next.
         assert_eq!(fresh.tail_to_explore("m"), Some(Far));
+    }
+
+    /// **The arm without the drafter is explored while it is untried**
+    /// (gotcha #1323): measured only, a fresh node's plain plan leaving the
+    /// drafter no room is priced at a token a round and may never run. On the
+    /// tails' schedule — the third request, then the sixth after it — and a
+    /// re-plan of one request is answered the same; once a tail of the arm is
+    /// trusted, never again. Fails with the schedule taken out.
+    #[test]
+    fn an_untried_arm_without_the_drafter_is_explored_on_the_tails_schedule() {
+        use super::SplitGuesser::WithoutTheDrafter;
+        use super::SplitHead::{Far as FarHead, Here as HereHead};
+        let r = SplitRounds::default();
+        let ask = |r: &SplitRounds| {
+            let request = uuid::Uuid::new_v4();
+            let answer = r.without_the_drafter_prior_for_request("m", request);
+            assert_eq!(
+                r.without_the_drafter_prior_for_request("m", request),
+                answer,
+                "a re-plan moves nothing"
+            );
+            answer
+        };
+        let answers: Vec<YieldPrior> = (0..9).map(|_| ask(&r)).collect();
+        let explored: Vec<usize> = answers
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| **a == YieldPrior::Explore)
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(explored, vec![3, 9], "{answers:?}");
+        // Explored, the plain plan is priced at what it might be — never a
+        // split starting on another computer.
+        let explored_yield = r
+            .without_the_drafter_tokens_per_round("m", HereHead, Far, Unsure, YieldPrior::Explore)
+            .expect("explored");
+        assert!(explored_yield.tokens_per_round > 2.0, "{explored_yield:?}");
+        assert_eq!(
+            r.without_the_drafter_tokens_per_round("m", FarHead, Far, Unsure, YieldPrior::Explore),
+            None
+        );
+        // Trusted, never explored again.
+        for _ in 0..BEFORE_TRUSTED {
+            r.record_finished("m", HereHead, Far, WithoutTheDrafter, Unsure, 160, 52, true);
+        }
+        assert!((0..70).all(|_| ask(&r) == YieldPrior::None));
     }
 
     /// A plain loop reads exactly one token a round, and a stream whose

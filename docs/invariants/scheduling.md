@@ -579,13 +579,24 @@ plain plan at a token a round).
 Prior art: speculative decoding over several drafters keeps its figures per drafter —
 MetaSD and BanditSpec choose among drafters as a bandit's arms, each with its own
 accepted-token count; HedgeSpec (arXiv 2510.20064) scores every drafter apart. Taken:
-one figure per guesser, never pooled. Not taken: a bandit's exploration of the second
-arm — a plain plan that never wins at a token a round is still never measured (residual).
+one figure per guesser, never pooled. And, 2026-12-17, the bandit's exploration of the
+second arm: measured only, the arm is empty on every fresh node, so its plain plan is priced
+at a token a round against the room's drafter prior and may never run, never be measured.
+`SplitRounds::without_the_drafter_prior_for_request` explores it on the tails' own doubling
+schedule (the third request so priced, then the ninth, … up to every 64th; a re-plan of one
+request is answered the same; never once a tail of the arm is trusted; never a split starting
+on another computer), asked in `gather_candidates` only where `engine_drafter_room_for` leaves
+the drafter room, with a `DIAG: a plain plan leaving this model's drafter no room is priced
+OPTIMISTICALLY` line.
 
 - `a_split_guessed_without_the_drafter_is_kept_apart_from_the_drafters_figure`
   (`split_rounds`) — the 27B's 282 and 52 rounds: the drafter's figure keeps its own (1.0
   floored), the arm without it reads 3.08; one record is not trusted; it moves no
   exploration. Red with `SWARMLLM_YIELD_BY_GUESSER=0`.
+- `an_untried_arm_without_the_drafter_is_explored_on_the_tails_schedule` (`split_rounds`) —
+  requests 3 and 9 of nine explore, a re-plan moves nothing, an explored far head is never
+  priced, a trusted arm is never explored again. Red with the schedule answering "measured
+  only".
 - `a_plain_plan_leaving_the_drafter_no_room_is_priced_at_its_own_guessers_yield` — the
   #463 control (third computer at 1 ms) chooses the plain plan at 3.1 a round, for a
   flow-only model too where the plain plan's 26th layer here runs on the processor; with

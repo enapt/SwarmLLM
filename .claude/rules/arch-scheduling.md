@@ -27,7 +27,7 @@ Plan with **`ModelProcessPool::max_hostable_layers_for_planning`** (+ `held_laye
 
 ## A split leaves room for the model that guesses for it (2026-10-14, #275)
 
-Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`. A plain plan leaving it no room: the yield measured without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`).
+Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`. A plain plan leaving it no room: the yield without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`).
 
 → `docs/invariants/scheduling.md` § "A split leaves room for the model that guesses for it"
 

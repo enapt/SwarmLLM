@@ -5991,7 +5991,28 @@ impl PipelineScheduler {
         let split_tokens_per_round_far_head_far_tail =
             far_head_yield(crate::daemon::state::split_rounds::SplitTail::Far);
         // And the same four guessed without the drafter this model has
-        // (gotcha #1323): what a plain plan leaving it no room is priced at.
+        // (gotcha #1323): what a plain plan leaving it no room is priced at —
+        // measured, or now and then explored while the arm is untried, and
+        // only for a model the planner leaves a drafter room for (the arm's
+        // own question, `engine_drafter_room_for`).
+        let without_prior = if prompt.may_guess_ahead
+            && engine_drafter_room_for(&self.shared_state, &manifest.id).is_some()
+        {
+            self.shared_state
+                .metrics
+                .split_rounds
+                .without_the_drafter_prior_for_request(&manifest.id.0, request_id)
+        } else {
+            crate::daemon::state::split_rounds::YieldPrior::None
+        };
+        if without_prior == crate::daemon::state::split_rounds::YieldPrior::Explore {
+            route_info!(purpose,
+                model = %manifest.id,
+                "DIAG: a plain plan leaving this model's drafter no room is priced OPTIMISTICALLY \
+                 for this request, so a plan its other guessers would win is run and measured \
+                 (split_rounds::without_the_drafter_prior_for_request)"
+            );
+        }
         let without_the_drafter = |head, tail| {
             prompt
                 .may_guess_ahead
@@ -6004,6 +6025,7 @@ impl PipelineScheduler {
                             head,
                             tail,
                             prompt.reply_kind,
+                            without_prior,
                         )
                 })
                 .flatten()
