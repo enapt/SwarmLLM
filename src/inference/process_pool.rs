@@ -3634,6 +3634,17 @@ impl WorkerHandle {
             .saturating_sub(self.last_used.load(Ordering::Relaxed))
     }
 
+    /// Whether this worker may be replaced for a peer's fresh-slice ask
+    /// (`ModelProcessPool::give_way_to_a_fresh_slice`, #574): unused by anyone
+    /// past the floor its capability offers to give way by
+    /// ([`GIVES_WAY_AFTER_IDLE_SECS`], or the card's swap floor where higher —
+    /// `ModelProcessPool::gives_way`'s), and by the owner past
+    /// [`CONVERSATION_GAP_SECS`].
+    fn idle_enough_for_a_fresh_slice(&self) -> bool {
+        self.idle_secs() >= GIVES_WAY_AFTER_IDLE_SECS.max(vram_make_room_min_idle_secs())
+            && self.idle_secs_for(Requester::Owner) >= CONVERSATION_GAP_SECS
+    }
+
     /// How long this worker has gone unused as `asking`'s request sees it —
     /// the idle time another model's request weighs before it may take the
     /// card from this one ([`vram_reclaim_eligible`]).
@@ -11034,6 +11045,12 @@ impl ModelProcessPool {
     ///   on the card already gives the slice the card;
     /// - nothing but this request uses the worker (#481 (5)), checked again
     ///   under the spawn lock as `grow_worker`'s retirement is;
+    /// - the worker is idle as its capability says when it offers to give way
+    ///   ([`WorkerHandle::idle_enough_for_a_fresh_slice`]): past the floor
+    ///   `gives_way` advertises by, and the OWNER silent past a conversation's
+    ///   gap — an ask is one peer's speed-up, never a reload of the owner's
+    ///   model mid-conversation (security review 2026-12-18: without it any
+    ///   peer could unload a copy the owner used a minute ago);
     /// - the slice would load wholly on the card with the worker's memory given
     ///   back (`replacement_fits_the_card_as_it_stands`), and the spawn would
     ///   be admitted in its place (`a_fresh_spawn_fits_in_place_of_the_worker`);
@@ -11066,6 +11083,7 @@ impl ModelProcessPool {
         };
         if handle.view_has_layers_off_the_card(segment) != Some(true)
             || self.busy_beside(&handle, Some(forward.request_id))
+            || !handle.idle_enough_for_a_fresh_slice()
         {
             return false;
         }
@@ -11100,7 +11118,10 @@ impl ModelProcessPool {
             .workers
             .get(model_id)
             .is_some_and(|w| Arc::ptr_eq(&w, &handle));
-        if !still_ours || self.busy_beside(&handle, Some(forward.request_id)) {
+        if !still_ours
+            || self.busy_beside(&handle, Some(forward.request_id))
+            || !handle.idle_enough_for_a_fresh_slice()
+        {
             return false;
         }
         tracing::info!(
@@ -20477,6 +20498,29 @@ mod tests {
                 .give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
                 .await,
             "another request's conversation keeps the copy"
+        );
+        assert!(pool.workers.get(&model).is_some());
+
+        // The owner used the model a minute ago: its conversation keeps the
+        // copy, whoever asks. And a peer's reply that ended a moment ago keeps
+        // it past the floor the capability offers to give way by. Red with
+        // `idle_enough_for_a_fresh_slice` removed from the check.
+        let (pool, model, h) = pool_with_a_copy_placed(split).await;
+        let a_minute_ago = (h.spawned_at.elapsed().as_secs()).saturating_sub(60);
+        h.owner_last_used.store(a_minute_ago, Ordering::Relaxed);
+        assert!(
+            !pool
+                .give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
+                .await,
+            "the owner's conversation keeps its copy"
+        );
+        h.owner_last_used.store(NEVER_USED, Ordering::Relaxed);
+        drop(h.register_response(uuid::Uuid::new_v4(), dummy_tx(), false, swarm));
+        assert!(
+            !pool
+                .give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
+                .await,
+            "used a moment ago: not idle as its capability offers"
         );
         assert!(pool.workers.get(&model).is_some());
 

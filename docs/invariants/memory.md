@@ -4875,7 +4875,13 @@ worker so the spawn loads exactly the range — only where:
   `FRESH_SLICE_GIVE_WAY_EVERY` (10 min), whoever asked — a coordinator's own
   hold covers only its asks, and two wanting different cuts of one copy (or
   one asking in bad faith) would have the copy dropped and read again turn
-  after turn (design debate 2026-12-18).
+  after turn (design debate 2026-12-18);
+- the worker is idle as its capability offers to give way (past
+  `GIVES_WAY_AFTER_IDLE_SECS`, `gives_way`'s floor) and the OWNER has not used
+  it within `CONVERSATION_GAP_SECS` (`WorkerHandle::idle_enough_for_a_fresh_slice`)
+  — a security review of 2026-12-18 found the check was only "nothing in
+  flight", so any peer could unload a copy the owner had used a minute before,
+  once per 10 min per model: the lowest eviction bar in the pool, and remote.
 
 Otherwise the view is served and the answer says so (`LayersFrom::Copy`). The
 worker's other ranges go with it, as for the growth's step-aside (#461). Prior
@@ -4910,8 +4916,12 @@ Opus drafts, Opus judge):
   `PipelineExecutor::execute`, dropped with the attempt);
   `pipeline_stream::as_this_peer_reads_it` sets `fresh_slice` on the forward
   that starts a pass of exactly that segment (`fresh_slice_asked`), to a peer
-  that reads it. A failover stand-in is another machine or range and is never
-  asked; a decode step never.
+  that reads it, and marks the ask sent (`note_fresh_slice_sent`). A failover
+  stand-in is another machine or range and is never asked; a decode step never;
+  nor a later turn's pass resumed past a prompt the segment kept (#10), which
+  does not start at position 0 — the fresh arm prices the prompt read whole
+  (a kept prompt lives in the worker the load retires), and a view answered
+  to an ask never sent declines nothing.
 - **A warm peer asked fresh waits as a cold one** until it answers the model
   since the ask (`fresh_slice_unanswered`, read inside
   `LoadAllowance::for_peer`, from which every allowance is built).

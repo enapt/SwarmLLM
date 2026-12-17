@@ -851,6 +851,9 @@ fn as_this_peer_reads_it(
         fresh_slice: reads(features::FRESH_SLICE),
     };
     if set && peer_reads.fresh_slice {
+        if let Some(node) = node.as_ref() {
+            shared_state.note_fresh_slice_sent(forward.request_id, node);
+        }
         tracing::info!(
             request_id = %forward.request_id,
             %peer_id,
@@ -1387,6 +1390,17 @@ mod tests {
         assert!(!sent(&forward), "no attempt asks yet");
         let asking = state.asking_fresh(forward.request_id, &forward.model_id, &[segment]);
         assert!(sent(&forward), "the pass that starts the segment");
+        // Sent, so a view in answer is the peer declining it.
+        state.note_fresh_slice_answer(
+            forward.request_id,
+            &node,
+            Some(crate::types::HowServed {
+                layers: crate::types::LayersFrom::Copy,
+                load_us: 0,
+                worker_us: 0,
+            }),
+        );
+        assert!(state.fresh_slice_declined_lately(&node, &forward.model_id));
         let mut step = forward.clone();
         step.index_pos = 9;
         assert!(!sent(&step), "a decode step");

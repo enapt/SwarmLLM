@@ -7768,6 +7768,13 @@ mod tests {
         assert_eq!(fresh.cold_load_ms((40, 64)), 2_400.0);
         assert_eq!(fresh.max_hostable_layers, Some(31));
         assert_eq!(fresh.max_hostable_layers_at_ceiling, Some(31));
+        // A prompt the copy kept for this conversation goes with the copy.
+        view.split_openings = vec![((40, 64), 900)];
+        assert_eq!(view.prompt_tokens_held((40, 64), 64), 900);
+        assert_eq!(
+            view.fresh_arm().unwrap().prompt_tokens_held((40, 64), 64),
+            0
+        );
         // Not offered: no arm.
         let (_, not_offered) = a_copy_wider_than_its_card(31, false);
         assert!(not_offered[1].fresh_arm().is_none());

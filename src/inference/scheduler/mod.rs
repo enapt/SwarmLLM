@@ -966,7 +966,10 @@ impl NodeCandidate {
     /// - its decode is priced at the priors: every figure measured on it was
     ///   measured on the copy's placement (`peer_speed` is kept per peer and
     ///   model, not per placement), and a figure blending the copy's processor
-    ///   layers would price the fresh arm as the view it replaces.
+    ///   layers would price the fresh arm as the view it replaces;
+    /// - it keeps none of this conversation's prompt (`split_openings`): a kept
+    ///   prompt lives in the worker the fresh load retires (#10), so the fresh
+    ///   arm reads the prompt whole.
     fn fresh_arm(&self) -> Option<NodeCandidate> {
         if !self.fresh_slice_offered {
             return None;
@@ -986,6 +989,7 @@ impl NodeCandidate {
         fresh.observed_delegated_ms_per_layer = None;
         fresh.observed_prompt_ms_per_layer_token = None;
         fresh.observed_whole_prompt_floor_ms_per_layer_token = None;
+        fresh.split_openings.clear();
         Some(fresh)
     }
 

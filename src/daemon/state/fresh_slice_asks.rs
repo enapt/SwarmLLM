@@ -37,6 +37,12 @@ struct Ask {
     model: ModelId,
     range: (u32, u32),
     at: Instant,
+    /// The sender gate set the ask on a forward to this peer
+    /// ([`SharedState::note_fresh_slice_sent`]). A plan can mark a segment
+    /// whose pass never starts at position 0 — a later turn resuming past a
+    /// prompt the segment kept (#10) — and a view served then declined
+    /// nothing.
+    sent: bool,
 }
 
 /// How long a peer that served a view when asked for a fresh slice is priced
@@ -98,6 +104,7 @@ impl SharedState {
                     model: model.clone(),
                     range: segment.layer_range,
                     at: now,
+                    sent: false,
                 },
             );
             keys.push(key);
@@ -147,6 +154,7 @@ impl SharedState {
         let Some(model) = asks
             .asks
             .get(&(request_id, node.clone()))
+            .filter(|ask| ask.sent)
             .map(|ask| ask.model.clone())
         else {
             return;
@@ -162,6 +170,21 @@ impl SharedState {
                 model = %model.0,
                 "DIAG: a peer asked for its slice loaded on its own served the view of its copy — priced as views for 10 min"
             );
+        }
+    }
+
+    /// The sender gate set the ask of `request_id`'s attempt on a forward to
+    /// `node`, which reads it: a view answered after this is a decline
+    /// ([`Self::note_fresh_slice_answer`]). Asked ONLY by
+    /// `network::pipeline_stream::as_this_peer_reads_it`.
+    pub fn note_fresh_slice_sent(&self, request_id: uuid::Uuid, node: &NodeId) {
+        if let Some(mut ask) = self
+            .metrics
+            .fresh_slice_asks
+            .asks
+            .get_mut(&(request_id, node.clone()))
+        {
+            ask.sent = true;
         }
     }
 
@@ -345,6 +368,14 @@ mod tests {
             &model,
             &[segment(1, (0, 33), false), segment(2, (33, 64), true)],
         );
+        // Asked by the plan, but never sent (a pass resumed past a kept
+        // prompt): its view declined nothing.
+        state.note_fresh_slice_answer(request, &peer, how(LayersFrom::Copy));
+        assert!(
+            !state.fresh_slice_declined_lately(&peer, &model),
+            "never sent"
+        );
+        state.note_fresh_slice_sent(request, &peer);
         state.note_fresh_slice_answer(request, &peer, how(LayersFrom::DiskAgain));
         assert!(
             !state.fresh_slice_declined_lately(&peer, &model),
