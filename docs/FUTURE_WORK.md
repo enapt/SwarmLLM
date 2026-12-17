@@ -1536,9 +1536,13 @@ the room choice priced it (the `DIAG: the plan leaving room` line carries the de
 **Where a plain-split round goes, 2026-12-17** (`segment result received`, `swap1322/`, `swap1323b/`): this card's
 `[0,21)` 20-23 ms, the link to AU (elapsed − served) ~150-185 ms, AU's `[21,64)` `served_ms` median 112-123 where it
 loaded that range (`layers_from="loaded"`, G2/G3) and 129-145 where it served the slice off its wider `[1,64)` copy
-(`"copy"`, D1/O2) — **step 1's shape costs the 27B ~15-25 ms of a ~300 ms round (5-8%)**, so the link, not the copy,
-binds this pair. The rig's slow "cold first reply" (4.3-6.2 tok/s) is the worker's spawn and a 4.6 s `[0,21)` load
-inside the first ask (the admin preview warms nothing), not a decode defect.
+(`"copy"`, D1/O2; AU's card held `[1,43)` of it, `card_layers=42`, so 22 of the slice's 43 layers ran on its card and
+21 on its processor) — **step 1's shape costs the 27B ~15-25 ms of a ~300 ms round (5-8%) under the n-gram loop's 1-5
+row checks**, so the link, not the copy, binds this pair there. 12-10's 196-239 ms was the same shape checking a
+drafter tree's 6-12 rows: the processor share's cost grows with the rows a round checks, so step 1 decides where a
+tree is checked on it (the 27B's room plan and flow) and on the 70B, not under the loop #1323 now gives the 27B. The
+rig's slow "cold first reply" (4.3-6.2 tok/s) is the worker's spawn and a 4.6 s `[0,21)` load inside the first ask
+(the admin preview warms nothing), not a decode defect.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
