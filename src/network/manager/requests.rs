@@ -842,8 +842,6 @@ impl NetworkManager {
                         .shard_download_progress
                         .get(&shard_id)
                         .map_or(0, |t| t.next_offset);
-                    let chunk_len = data.data.len() as u64;
-
                     // Empty response = peer doesn't have the shard — retry with next peer or HF
                     if data.total_size == 0 || data.data.is_empty() {
                         tracing::warn!(
@@ -876,553 +874,16 @@ impl NetworkManager {
                         .note_p2p_transfer_progress(&shard_id);
 
                     // NetworkManager is the sole writer for shard chunks (both
-                    // user-initiated acquisitions and auto-manage P2P downloads).
-                    // AcquisitionManager only tracks progress + verifies the final
-                    // file. See commit: p2p dual-writer race fix.
-                    tracing::debug!(
-                        model = %shard_id.model_id,
-                        shard = shard_id.index,
-                        write_offset = offset,
-                        chunk_len,
-                        total_size = data.total_size,
-                        "DIAG: writing shard chunk to disk"
-                    );
-                    if let Err(e) = self.shard_store.write_chunk(
-                        &shard_id.model_id,
-                        shard_id.index,
+                    // user-initiated acquisitions and auto-manage P2P downloads),
+                    // on the blocking pool: the write waited 100-400 ms on the
+                    // disk here, with every message of this node behind it (#619).
+                    self.write_received_chunk(ReceivedChunk {
+                        shard_id,
+                        peer,
                         offset,
-                        &data.data,
-                    ) {
-                        crate::log_failure!(
-                            &e,
-                            model = %shard_id.model_id,
-                            shard = shard_id.index,
-                            error = %e,
-                            "Failed to write P2P shard chunk to disk"
-                        );
-                        self.shared_state.emit_activity(
-                            crate::daemon::state::ActivityEvent::new(
-                                "download",
-                                "shard_write_failed",
-                                format!(
-                                    "Failed to write part {} of {} to disk: {}",
-                                    crate::types::ShardId::display_index_short(shard_id.index),
-                                    shard_id.model_id,
-                                    e
-                                ),
-                            )
-                            .with_model(shard_id.model_id.0.clone())
-                            .with_detail_num(shard_id.index as i64)
-                            .with_toast("error", 6000),
-                        );
-                        // Asking for the rest would write it past a hole (#191).
-                        self.end_transfer_after_a_write_failure(&shard_id);
-                        return;
-                    }
-                    // Written: the record moves past it, noting who sent it —
-                    // a failed check may blame only a part's one sender (#191).
-                    self.shard_download_progress
-                        .entry(shard_id.clone())
-                        .or_insert_with(|| super::shard_transfer::PartTransfer::starting_at(offset))
-                        .landed(peer, offset, chunk_len);
-
-                    // Tell AcquisitionManager, if it has a job for this model
-                    // (user-initiated downloads via the "Download" button), where a
-                    // chunk that reached the disk starts and how long it is — never
-                    // the chunk: a job counts progress, and the copy cost the loop
-                    // an 8 MiB clone a chunk (#619). Auto-manage P2P downloads
-                    // don't have jobs; this node writes every chunk itself either way.
-                    if let Some(ref acq_tx) = self.acquisition_tx {
-                        let _ = acq_tx.try_send(AcquisitionCommand::ShardDataReceived {
-                            shard_id: shard_id.clone(),
-                            offset,
-                            chunk_len,
-                            total_size: data.total_size,
-                        });
-                    }
-
-                    // How long this chunk actually took: `shard_last_progress_at`
-                    // is stamped when the request is sent and again on every
-                    // continuation, so the stored value is when the PREVIOUS
-                    // chunk was asked for. Read it before the update below.
-                    //
-                    // This used to assign `chunk_len` straight into a field
-                    // named bytes-per-SECOND — a size reported as a rate. At a
-                    // 32 MiB chunk taking ~26 s the dashboard read 33.5 MB/s
-                    // for a 1.26 MB/s transfer, and `eta_secs` in
-                    // `admin_models::helpers` divides the remaining bytes by
-                    // this figure, so the time remaining was short by the same
-                    // factor and never converged.
-                    let chunk_secs = self
-                        .shard_last_progress_at
-                        .get(&shard_id)
-                        .map(|t| t.elapsed().as_secs_f64())
-                        .unwrap_or(0.0);
-                    // What this holder delivered, for the ranking of this
-                    // part's holders and of every next part's (#517 C): the
-                    // chunk's rate times the parts it is sending us, this one
-                    // included — its delivery to this node as a whole.
-                    let holder = self.peer_to_node.get(&peer).map(|r| r.clone());
-                    if let Some(holder) = &holder {
-                        let from_it = self
-                            .shared_state
-                            .models
-                            .p2p_transfers_by_source(&shard_id)
-                            .get(holder)
-                            .copied()
-                            .unwrap_or(0)
-                            + 1;
-                        self.shared_state
-                            .models
-                            .note_part_rate_from(holder, chunk_len, chunk_secs, from_it);
-                    }
-
-                    // Update acquisition_progress so the frontend download bar moves
-                    if let Some(mut entry) = self
-                        .shared_state
-                        .models
-                        .acquisition_progress
-                        .get_mut(&shard_id.model_id)
-                    {
-                        entry.downloaded_bytes = entry.downloaded_bytes.saturating_add(chunk_len);
-                        if let Some(sp) = entry.shard_progress.get_mut(&shard_id.index) {
-                            sp.downloaded_bytes = sp.downloaded_bytes.saturating_add(chunk_len);
-                        }
-                        // A rate needs both terms. An immeasurably short gap is
-                        // no measurement, so the previous figure is kept rather
-                        // than replaced by a division that would blow up.
-                        if chunk_len > 0 && chunk_secs > 0.001 {
-                            entry.speed_bytes_per_sec = (chunk_len as f64 / chunk_secs) as u64;
-                        }
-                    }
-
-                    // Update progress tracking
-                    let new_offset = offset + chunk_len;
-                    if new_offset < data.total_size {
-                        // More chunks needed — re-register and request next chunk
-                        // SEC: enforce cap even for continuation requests to prevent unbounded growth
-                        if self.pending_shard_requests.len() >= MAX_PENDING_SHARD_REQUESTS {
-                            // Don't just drop the local maps: that leaves
-                            // `acquisition_progress` / `p2p_download_permits`
-                            // orphaned (UI shows perpetual download, semaphore
-                            // permit blocks future fetches). Route through the
-                            // standard retry/fallback path so HF takeover and
-                            // permit release happen.
-                            tracing::warn!(
-                                %peer,
-                                model = %shard_id.model_id,
-                                index = shard_id.index,
-                                "Shard download continuation dropped — pending_shard_requests at cap; routing to retry/fallback"
-                            );
-                            self.retry_shard_or_fallback(
-                                shard_id,
-                                peer,
-                                "pending_shard_requests at cap on continuation",
-                            );
-                        } else {
-                            self.shard_last_progress_at
-                                .insert(shard_id.clone(), std::time::Instant::now());
-                            // A holder that served a chunk is not busy, and
-                            // busy answers count only while nothing lands
-                            // (#335): a long part on a busy swarm may take many
-                            // — nothing from that holder, of any part (#340).
-                            self.shard_busy_holders.remove(&shard_id);
-                            self.note_chunk_landed_from(&peer);
-
-                            let next_req = crate::types::ShardRequest {
-                                shard_id: shard_id.clone(),
-                                chunk_offset: new_offset,
-                                chunk_size: crate::network::protocol::SHARD_CHUNK_SIZE,
-                            };
-                            // A holder measured giving this part less than half
-                            // what another has for it hands the rest over at
-                            // this chunk's end; the bytes on disk stay (#517 C).
-                            if let Some(faster) = holder
-                                .as_ref()
-                                .and_then(|h| self.faster_connected_part_source(&shard_id, h))
-                            {
-                                self.handle_send_shard_request(
-                                    faster,
-                                    next_req,
-                                    super::shard_transfer::PartAsk::Continues,
-                                );
-                                return;
-                            }
-                            let req = SwarmRequest::ShardTransfer(next_req);
-                            let new_req_id = self
-                                .swarm
-                                .behaviour_mut()
-                                .request_response
-                                .send_request(&peer, req);
-                            self.pending_shard_requests
-                                .insert(new_req_id, (peer, shard_id));
-                        }
-                    } else {
-                        // Download complete for this shard. Who sent it decides
-                        // whom a failed check may blame (#191).
-                        let sole_sender = self
-                            .shard_download_progress
-                            .remove(&shard_id)
-                            .and_then(|t| t.sole_sender());
-                        self.shard_p2p_retries.remove(&shard_id);
-                        self.shard_busy_holders.remove(&shard_id);
-                        self.note_chunk_landed_from(&peer);
-                        self.shard_last_progress_at.remove(&shard_id);
-                        // Allow future P2P attempts for this shard if it gets re-downloaded later.
-                        self.shared_state.models.shard_p2p_failed.remove(&shard_id);
-                        // Success clears any accumulated download backoff.
-                        self.shared_state
-                            .models
-                            .clear_shard_download_backoff(&shard_id);
-                        // A verified copy has landed, so any repair request for
-                        // this shard is satisfied.
-                        self.shared_state.clear_shard_repair(&shard_id);
-
-                        // Finalize: rename .tmp → .bin atomically
-                        if let Err(e) = self
-                            .shard_store
-                            .finalize_shard(&shard_id.model_id, shard_id.index)
-                        {
-                            crate::log_failure!(
-                                &e,
-                                model = %shard_id.model_id,
-                                shard = shard_id.index,
-                                error = %e,
-                                "Failed to finalize P2P shard (.tmp → .bin rename)"
-                            );
-                            self.shared_state.emit_activity(
-                                crate::daemon::state::ActivityEvent::new(
-                                    "download",
-                                    "shard_finalize_failed",
-                                    format!(
-                                        "Failed to finalize part {} of {}: {}",
-                                        crate::types::ShardId::display_index_short(shard_id.index),
-                                        shard_id.model_id,
-                                        e
-                                    ),
-                                )
-                                .with_model(shard_id.model_id.0.clone())
-                                .with_detail_num(shard_id.index as i64)
-                                .with_toast("error", 6000),
-                            );
-                        }
-
-                        // Verify the content hash BEFORE this shard becomes visible
-                        // to anyone else.
-                        //
-                        // This is the untrusted path — the bytes came from a peer —
-                        // and it was the one path that did not check. The
-                        // HuggingFace download verifies (auto_manage/download.rs),
-                        // and a load-time check exists, but between finalize and
-                        // those the shard was already recorded as held and
-                        // announced to the swarm, so a corrupt or forged shard was
-                        // advertised and re-served to other nodes until a periodic
-                        // scan happened to re-hash it (~5 min). Reported by an
-                        // external security review, 2026-07-28.
-                        //
-                        // Policy on failure is the one documented in CLAUDE.md for
-                        // shard integrity errors: quarantine, penalise the sender's
-                        // trust, and let the normal retry path fetch it again —
-                        // crucially without announcing ourselves as a holder.
-                        let shard_info = self
-                            .shared_state
-                            .model_registry
-                            .get_manifest(&shard_id.model_id)
-                            .and_then(|m| {
-                                crate::model::manifest::expected_part(&m, shard_id.index)
-                            });
-                        // Whether the manifest carries a hash decides HOW the
-                        // bytes are checked, not WHETHER they are trusted.
-                        //
-                        // `verify_shard` treats an all-zero hash as a FAILURE
-                        // ("placeholder required"), which is right for a
-                        // deliberate integrity audit but wrong as a gate here: a
-                        // manifest without hashes means we have nothing to
-                        // compare to, not that the bytes are bad. Enforcing it
-                        // unconditionally — as this did when first written —
-                        // rejected and quarantined every P2P shard of any model
-                        // whose manifest lacks hashes, making that model
-                        // impossible to acquire over the network at all. Caught
-                        // by a soak run against meta-llama-3.1-8b within hours
-                        // of shipping.
-                        //
-                        // But the answer to "nothing to compare to" is not to
-                        // accept anyway — that is what spread a corrupt shard
-                        // between peers. It is to get something to compare to:
-                        // `classify_p2p_shard_acceptance` sends that case to the
-                        // model's ORIGIN instead. See the branch below.
-                        let manifest_has_hash =
-                            shard_info.as_ref().is_some_and(|i| i.hash != [0u8; 32]);
-                        if !manifest_has_hash {
-                            // Nothing to check these bytes against — so do not
-                            // accept them on trust.
-                            //
-                            // "No hash available" is not a verdict, and treating
-                            // it as one made this path a PROPAGATION channel: a
-                            // shard taken on trust is recorded as held and
-                            // re-served, so one bad copy becomes several, each
-                            // making the bad copy look more authoritative.
-                            // Measured 2026-08-24 — two independent peers
-                            // serving byte-identical corrupt bytes for the same
-                            // shard, confirmed corrupt against the origin repo
-                            // (gotcha #382).
-                            //
-                            // But the node is NOT out of options: it knows where
-                            // the model came from. Discarding the peer's copy and
-                            // forcing the HuggingFace path fetches the bytes from
-                            // the ORIGIN, and that path hashes what it writes —
-                            // so the shard arrives verified AND the manifest
-                            // gains the real hash, which then spreads by gossip
-                            // (`manifest::merge_known_shard_hashes`) and lets
-                            // later P2P transfers of other shards verify
-                            // normally. The cost is one origin download for a
-                            // model whose hashes nobody knew yet; it is not a
-                            // permanent fallback to HuggingFace.
-                            //
-                            // The peer is deliberately NOT penalised. It may
-                            // have served perfect bytes — we cannot tell, and
-                            // "cannot tell" must not be recorded as either fine
-                            // or as the peer's fault.
-                            // "Will the origin fetch actually HAPPEN?" — not
-                            // "does an origin exist?". Discarding the peer's
-                            // copy when nothing would replace it is worse than
-                            // keeping it, so every condition that can stop the
-                            // fetch belongs here.
-                            //
-                            // Two so far. Auto-manage being off is NOT one of
-                            // them: `complete_pending_shard_fetches` runs
-                            // outside that gate deliberately. Offline mode IS —
-                            // `trigger_download` skips the HuggingFace branch
-                            // entirely when it is set, by design, since the
-                            // whole point is not to reach the internet.
-                            let origin_fetch_available = self
-                                .shared_state
-                                .can_fetch_shard_from_origin(&shard_id.model_id);
-                            let decision = crate::model::manifest::classify_p2p_shard_acceptance(
-                                manifest_has_hash,
-                                origin_fetch_available,
-                                shard_id.is_mmproj(),
-                            );
-                            if decision == crate::model::manifest::P2pShardAcceptance::Refuse {
-                                // No pin to check a vision encoder against
-                                // (#422). The peer is not penalised: we cannot
-                                // tell its bytes are wrong, only that we have
-                                // nothing to check them with.
-                                tracing::warn!(
-                                    model = %shard_id.model_id,
-                                    peer = %peer,
-                                    "No pinned vision encoder to check this copy against — \
-                                     discarding it"
-                                );
-                                let _ = self
-                                    .shard_store
-                                    .delete_shard(&shard_id.model_id, shard_id.index);
-                                if let Some(mut entry) = self
-                                    .shared_state
-                                    .models
-                                    .acquisition_progress
-                                    .get_mut(&shard_id.model_id)
-                                {
-                                    entry.shard_progress.remove(&shard_id.index);
-                                }
-                                self.shared_state
-                                    .models
-                                    .p2p_download_permits
-                                    .remove(&shard_id);
-                                return;
-                            }
-                            if decision
-                                == crate::model::manifest::P2pShardAcceptance::FetchFromOrigin
-                            {
-                                tracing::warn!(
-                                    model = %shard_id.model_id,
-                                    shard = shard_id.index,
-                                    peer = %peer,
-                                    "No hash to verify this shard against — discarding the \
-                                     peer copy and fetching from the origin instead"
-                                );
-                                let _ = self
-                                    .shard_store
-                                    .delete_shard(&shard_id.model_id, shard_id.index);
-                                // Force the HF path (see shard_transfer.rs's
-                                // exhausted-retries branch, same mechanism), and
-                                // clear the per-shard progress entry so
-                                // `is_shard_in_progress` lets it through.
-                                self.shared_state
-                                    .models
-                                    .shard_p2p_failed
-                                    .insert(shard_id.clone());
-                                if let Some(mut entry) = self
-                                    .shared_state
-                                    .models
-                                    .acquisition_progress
-                                    .get_mut(&shard_id.model_id)
-                                {
-                                    entry.shard_progress.remove(&shard_id.index);
-                                }
-                                self.shared_state.emit_activity(
-                                    crate::daemon::state::ActivityEvent::new(
-                                        "download",
-                                        "shard_download_started",
-                                        format!(
-                                            "Shard {} of {} could not be checked against a known \
-                                             fingerprint — fetching it from the original source \
-                                             instead",
-                                            crate::types::ShardId::display_index_short(
-                                                shard_id.index
-                                            ),
-                                            shard_id.model_id
-                                        ),
-                                    )
-                                    .with_model(shard_id.model_id.0.clone())
-                                    .with_detail_num(shard_id.index as i64)
-                                    .with_detail_str("hf_fallback".to_string()),
-                                );
-                                // The origin fetch needs the claim this
-                                // transfer holds.
-                                self.shared_state
-                                    .models
-                                    .p2p_download_permits
-                                    .remove(&shard_id);
-                                self.shared_state.models.auto_manage_notify.notify_one();
-                                return;
-                            }
-                            // No origin to fall back to (a model published
-                            // locally by a peer, say). Accepting is the only way
-                            // the model can be acquired at all — refusing here
-                            // was shipped once and soak-caught. The shard is
-                            // UNCHECKED, not verified: the background sweep now
-                            // counts and reports it as such, and verifies it as
-                            // soon as a hash reaches us by gossip.
-                            tracing::warn!(
-                                model = %shard_id.model_id,
-                                shard = shard_id.index,
-                                peer = %peer,
-                                "Accepting a shard with no hash and no origin to check it \
-                                 against — it stays unchecked until a hash arrives"
-                            );
-                        }
-                        // #108: the hash is a single-threaded BLAKE3 pass over
-                        // the whole file — 229 ms for a 512 MB shard from page
-                        // cache — and it ran HERE, on the swarm event loop, over
-                        // the loop's own 100 ms stall tripwire, with every ping,
-                        // gossip message and tensor forward of any split this
-                        // node serves waiting behind it. It runs on the blocking
-                        // pool now and the verdict comes back through
-                        // `shard_verdict_tx`; `finish_p2p_shard` does the rest ON
-                        // the loop, because what follows mutates state only the
-                        // loop may touch. The download's claim stays parked until
-                        // then, so nothing else can start writing this shard.
-                        // libtorrent draws the same line: pieces are hashed on
-                        // dedicated threads and the verdict is posted back to the
-                        // network thread.
-                        match shard_info.filter(|_| manifest_has_hash) {
-                            Some(info) => {
-                                let store = self.shard_store.clone();
-                                let verdict_tx = self.shard_verdict_tx.clone();
-                                let model_id = shard_id.model_id.clone();
-                                // A hash only says what some node's bytes were:
-                                // for a part this node did not hold, the one in
-                                // its manifest came from gossip, and gossip can
-                                // carry another upload's. Where the swarm's
-                                // upload is known, the bytes are also compared
-                                // with it (`auto_manage::canonical::part_is_from`).
-                                // Layer parts only: the vision encoder travels
-                                // under `MMPROJ_SHARD_INDEX`, a file of its own
-                                // that is no part of the upload's layout.
-                                let canonical = self
-                                    .shared_state
-                                    .canonical_build(&shard_id.model_id)
-                                    .filter(|b| {
-                                        crate::model::canonical::canonical_uploads_enabled()
-                                            && (shard_id.index as usize)
-                                                < b.shard_first_tensor.len()
-                                    });
-                                let path = self
-                                    .shard_store
-                                    .shard_path(&shard_id.model_id, shard_id.index);
-                                let synced = path.clone();
-                                let checks = self.shared_state.parts_checked();
-                                tokio::spawn(async move {
-                                    let outcome = tokio::task::spawn_blocking(move || {
-                                        // The disk's word first: a write-back
-                                        // that failed is reported by `sync_all`
-                                        // and nothing else — Linux marks the
-                                        // pages clean after the error, so the
-                                        // hash below would read back bytes the
-                                        // disk does not hold ("fsyncgate",
-                                        // https://lwn.net/Articles/752063/;
-                                        // FUTURE_WORK #217). Opened for writing:
-                                        // Windows syncs only a writable handle.
-                                        std::fs::OpenOptions::new()
-                                            .write(true)
-                                            .open(&synced)
-                                            .and_then(|f| f.sync_all())
-                                            .map_err(crate::error::SwarmError::Io)?;
-                                        // The accept gate for untrusted bytes:
-                                        // these have just arrived from a peer and
-                                        // nothing else holds them, so bytes that
-                                        // are not what was asked for are
-                                        // discarded rather than kept.
-                                        store
-                                            .verify_shard(
-                                                &model_id,
-                                                &info,
-                                                crate::model::shard::OnMismatch::Quarantine,
-                                                &checks,
-                                                crate::model::shard::Reread::Always,
-                                            )
-                                            .map(|_| ())
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| {
-                                        Err(crate::error::SwarmError::Internal(format!(
-                                            "shard verification task failed: {e}"
-                                        )))
-                                    });
-                                    let another_upload = match (&outcome, canonical) {
-                                        (Ok(()), Some(build)) => {
-                                            match crate::model::auto_manage::canonical::part_is_from(
-                                                &build,
-                                                path,
-                                                shard_id.index,
-                                            )
-                                            .await
-                                            {
-                                                Ok(same) => !same,
-                                                // No verdict without HuggingFace: the
-                                                // hash passed, and the copy is checked
-                                                // again by `auto_manage::canonical`.
-                                                Err(e) => {
-                                                    tracing::debug!(
-                                                        model = %shard_id.model_id,
-                                                        shard = shard_id.index,
-                                                        error = %e,
-                                                        "Could not compare a peer's part with the \
-                                                         swarm's upload — accepting on its hash"
-                                                    );
-                                                    false
-                                                }
-                                            }
-                                        }
-                                        _ => false,
-                                    };
-                                    let _ = verdict_tx
-                                        .send(ShardVerdict {
-                                            shard_id,
-                                            peer,
-                                            sole_sender,
-                                            outcome,
-                                            another_upload,
-                                        })
-                                        .await;
-                                });
-                            }
-                            // Nothing to check against and no origin to fetch
-                            // from: accepted unchecked, as logged just above.
-                            None => self.finish_p2p_shard(shard_id, peer, sole_sender, Ok(())),
-                        }
-                    }
+                        total_size: data.total_size,
+                        data: data.data,
+                    });
                 } else {
                     tracing::warn!(
                         %peer,
@@ -1482,6 +943,667 @@ impl NetworkManager {
                         "PrefixKvData response for unknown fetch (already timed out?)"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// A chunk of a part a peer sent, to be written to its file
+/// ([`NetworkManager::write_received_chunk`]).
+pub(super) struct ReceivedChunk {
+    pub(super) shard_id: crate::types::ShardId,
+    pub(super) peer: libp2p::PeerId,
+    /// Where in the part it starts — where the transfer's record stood.
+    pub(super) offset: u64,
+    /// The part's size, as its sender stated it (bounded before this).
+    pub(super) total_size: u64,
+    pub(super) data: Vec<u8>,
+}
+
+/// A received chunk's write, done on the blocking pool and posted back to the
+/// event loop (`chunk_written_rx`), which carries the transfer on
+/// ([`NetworkManager::after_chunk_write`]).
+pub(super) struct ChunkWritten {
+    pub(super) shard_id: crate::types::ShardId,
+    pub(super) peer: libp2p::PeerId,
+    pub(super) offset: u64,
+    pub(super) chunk_len: u64,
+    pub(super) total_size: u64,
+    pub(super) outcome: Result<(), crate::error::SwarmError>,
+}
+
+/// Are received chunks written on the blocking pool (#619)? Off
+/// (`SWARMLLM_CHUNK_WRITE=loop`), on the event loop, as before 2026-12-17.
+fn writes_chunks_off_the_loop() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| {
+        std::env::var("SWARMLLM_CHUNK_WRITE").is_ok_and(|v| v.eq_ignore_ascii_case("loop"))
+    })
+}
+
+impl NetworkManager {
+    /// **The one place a chunk a peer sent is written** (guard
+    /// `the_network_loop_never_writes_a_chunk_inline`). On the blocking pool:
+    /// on the event loop the 8 MiB write waited 100-400 ms on the disk while
+    /// the kernel flushed dirty pages (both this project's nodes, off the
+    /// processor; under WSL2 sometimes on it, reclaiming), with every ping,
+    /// gossip message and split token of this node behind it (#619). Its
+    /// completion comes back through `chunk_written_tx` and the transfer goes
+    /// on from there — the next chunk is asked only once this one is written,
+    /// as before, so one write a part is in flight at most, and the record of
+    /// it (`chunk_writes_in_flight`) keeps a second start of the part from
+    /// calling the transfer stranded meanwhile. Prior art: libtorrent's disk
+    /// thread — the network thread never waits on a piece write; the write is
+    /// queued and its completion posted back, as #108 does for the hash.
+    pub(super) fn write_received_chunk(&mut self, chunk: ReceivedChunk) {
+        let ReceivedChunk {
+            shard_id,
+            peer,
+            offset,
+            total_size,
+            data,
+        } = chunk;
+        let chunk_len = data.len() as u64;
+        tracing::debug!(
+            model = %shard_id.model_id,
+            shard = shard_id.index,
+            write_offset = offset,
+            chunk_len,
+            total_size,
+            off_the_loop = writes_chunks_off_the_loop(),
+            "DIAG: writing shard chunk to disk"
+        );
+        if !writes_chunks_off_the_loop() {
+            let outcome =
+                self.shard_store
+                    .write_chunk(&shard_id.model_id, shard_id.index, offset, &data);
+            self.after_chunk_write(ChunkWritten {
+                shard_id,
+                peer,
+                offset,
+                chunk_len,
+                total_size,
+                outcome,
+            });
+            return;
+        }
+        self.chunk_writes_in_flight.insert(shard_id.clone());
+        let store = self.shard_store.clone();
+        let written_tx = self.chunk_written_tx.clone();
+        tokio::spawn(async move {
+            let (model_id, index) = (shard_id.model_id.clone(), shard_id.index);
+            let outcome = tokio::task::spawn_blocking(move || {
+                store.write_chunk(&model_id, index, offset, &data)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(crate::error::SwarmError::Internal(format!(
+                    "chunk write task failed: {e}"
+                )))
+            });
+            let _ = written_tx
+                .send(ChunkWritten {
+                    shard_id,
+                    peer,
+                    offset,
+                    chunk_len,
+                    total_size,
+                    outcome,
+                })
+                .await;
+        });
+    }
+
+    /// A received chunk is written (or its write failed): carry the transfer
+    /// on — the next chunk, or the part's check once the last has landed. On
+    /// the event loop. A transfer that ended while its chunk was written —
+    /// cancelled, its file handed to another download, or forgotten — goes no
+    /// further.
+    pub(super) fn after_chunk_write(&mut self, written: ChunkWritten) {
+        let ChunkWritten {
+            shard_id,
+            peer,
+            offset,
+            chunk_len,
+            total_size,
+            outcome,
+        } = written;
+        self.chunk_writes_in_flight.remove(&shard_id);
+        if !self.shard_download_progress.contains_key(&shard_id)
+            || self.abort_shard_transfer_if_cancelled(&shard_id)
+            || self.abandon_shard_transfer_if_not_ours(&shard_id)
+        {
+            tracing::debug!(
+                model = %shard_id.model_id,
+                shard = shard_id.index,
+                offset,
+                "A part's transfer ended while its chunk was written — going no further"
+            );
+            return;
+        }
+        // AcquisitionManager only tracks progress and verifies the final file;
+        // this node writes every chunk itself (p2p dual-writer race fix).
+        if let Err(e) = outcome {
+            crate::log_failure!(
+                &e,
+                model = %shard_id.model_id,
+                shard = shard_id.index,
+                error = %e,
+                "Failed to write P2P shard chunk to disk"
+            );
+            self.shared_state.emit_activity(
+                crate::daemon::state::ActivityEvent::new(
+                    "download",
+                    "shard_write_failed",
+                    format!(
+                        "Failed to write part {} of {} to disk: {}",
+                        crate::types::ShardId::display_index_short(shard_id.index),
+                        shard_id.model_id,
+                        e
+                    ),
+                )
+                .with_model(shard_id.model_id.0.clone())
+                .with_detail_num(shard_id.index as i64)
+                .with_toast("error", 6000),
+            );
+            // Asking for the rest would write it past a hole (#191).
+            self.end_transfer_after_a_write_failure(&shard_id);
+            return;
+        }
+        // Written: the record moves past it, noting who sent it —
+        // a failed check may blame only a part's one sender (#191).
+        self.shard_download_progress
+            .entry(shard_id.clone())
+            .or_insert_with(|| super::shard_transfer::PartTransfer::starting_at(offset))
+            .landed(peer, offset, chunk_len);
+
+        // Tell AcquisitionManager, if it has a job for this model
+        // (user-initiated downloads via the "Download" button), where a
+        // chunk that reached the disk starts and how long it is — never
+        // the chunk: a job counts progress, and the copy cost the loop
+        // an 8 MiB clone a chunk (#619). Auto-manage P2P downloads
+        // don't have jobs; this node writes every chunk itself either way.
+        if let Some(ref acq_tx) = self.acquisition_tx {
+            let _ = acq_tx.try_send(AcquisitionCommand::ShardDataReceived {
+                shard_id: shard_id.clone(),
+                offset,
+                chunk_len,
+                total_size,
+            });
+        }
+
+        // How long this chunk actually took: `shard_last_progress_at`
+        // is stamped when the request is sent and again on every
+        // continuation, so the stored value is when the PREVIOUS
+        // chunk was asked for. Read it before the update below.
+        //
+        // This used to assign `chunk_len` straight into a field
+        // named bytes-per-SECOND — a size reported as a rate. At a
+        // 32 MiB chunk taking ~26 s the dashboard read 33.5 MB/s
+        // for a 1.26 MB/s transfer, and `eta_secs` in
+        // `admin_models::helpers` divides the remaining bytes by
+        // this figure, so the time remaining was short by the same
+        // factor and never converged.
+        let chunk_secs = self
+            .shard_last_progress_at
+            .get(&shard_id)
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        // What this holder delivered, for the ranking of this
+        // part's holders and of every next part's (#517 C): the
+        // chunk's rate times the parts it is sending us, this one
+        // included — its delivery to this node as a whole.
+        let holder = self.peer_to_node.get(&peer).map(|r| r.clone());
+        if let Some(holder) = &holder {
+            let from_it = self
+                .shared_state
+                .models
+                .p2p_transfers_by_source(&shard_id)
+                .get(holder)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            self.shared_state
+                .models
+                .note_part_rate_from(holder, chunk_len, chunk_secs, from_it);
+        }
+
+        // Update acquisition_progress so the frontend download bar moves
+        if let Some(mut entry) = self
+            .shared_state
+            .models
+            .acquisition_progress
+            .get_mut(&shard_id.model_id)
+        {
+            entry.downloaded_bytes = entry.downloaded_bytes.saturating_add(chunk_len);
+            if let Some(sp) = entry.shard_progress.get_mut(&shard_id.index) {
+                sp.downloaded_bytes = sp.downloaded_bytes.saturating_add(chunk_len);
+            }
+            // A rate needs both terms. An immeasurably short gap is
+            // no measurement, so the previous figure is kept rather
+            // than replaced by a division that would blow up.
+            if chunk_len > 0 && chunk_secs > 0.001 {
+                entry.speed_bytes_per_sec = (chunk_len as f64 / chunk_secs) as u64;
+            }
+        }
+
+        // Update progress tracking
+        let new_offset = offset + chunk_len;
+        if new_offset < total_size {
+            // More chunks needed — re-register and request next chunk
+            // SEC: enforce cap even for continuation requests to prevent unbounded growth
+            if self.pending_shard_requests.len() >= MAX_PENDING_SHARD_REQUESTS {
+                // Don't just drop the local maps: that leaves
+                // `acquisition_progress` / `p2p_download_permits`
+                // orphaned (UI shows perpetual download, semaphore
+                // permit blocks future fetches). Route through the
+                // standard retry/fallback path so HF takeover and
+                // permit release happen.
+                tracing::warn!(
+                    %peer,
+                    model = %shard_id.model_id,
+                    index = shard_id.index,
+                    "Shard download continuation dropped — pending_shard_requests at cap; routing to retry/fallback"
+                );
+                self.retry_shard_or_fallback(
+                    shard_id,
+                    peer,
+                    "pending_shard_requests at cap on continuation",
+                );
+            } else {
+                self.shard_last_progress_at
+                    .insert(shard_id.clone(), std::time::Instant::now());
+                // A holder that served a chunk is not busy, and
+                // busy answers count only while nothing lands
+                // (#335): a long part on a busy swarm may take many
+                // — nothing from that holder, of any part (#340).
+                self.shard_busy_holders.remove(&shard_id);
+                self.note_chunk_landed_from(&peer);
+
+                let next_req = crate::types::ShardRequest {
+                    shard_id: shard_id.clone(),
+                    chunk_offset: new_offset,
+                    chunk_size: crate::network::protocol::SHARD_CHUNK_SIZE,
+                };
+                // A holder measured giving this part less than half
+                // what another has for it hands the rest over at
+                // this chunk's end; the bytes on disk stay (#517 C).
+                if let Some(faster) = holder
+                    .as_ref()
+                    .and_then(|h| self.faster_connected_part_source(&shard_id, h))
+                {
+                    self.handle_send_shard_request(
+                        faster,
+                        next_req,
+                        super::shard_transfer::PartAsk::Continues,
+                    );
+                    return;
+                }
+                let req = SwarmRequest::ShardTransfer(next_req);
+                let new_req_id = self
+                    .swarm
+                    .behaviour_mut()
+                    .request_response
+                    .send_request(&peer, req);
+                self.pending_shard_requests
+                    .insert(new_req_id, (peer, shard_id));
+            }
+        } else {
+            // Download complete for this shard. Who sent it decides
+            // whom a failed check may blame (#191).
+            let sole_sender = self
+                .shard_download_progress
+                .remove(&shard_id)
+                .and_then(|t| t.sole_sender());
+            self.shard_p2p_retries.remove(&shard_id);
+            self.shard_busy_holders.remove(&shard_id);
+            self.note_chunk_landed_from(&peer);
+            self.shard_last_progress_at.remove(&shard_id);
+            // Allow future P2P attempts for this shard if it gets re-downloaded later.
+            self.shared_state.models.shard_p2p_failed.remove(&shard_id);
+            // Success clears any accumulated download backoff.
+            self.shared_state
+                .models
+                .clear_shard_download_backoff(&shard_id);
+            // A verified copy has landed, so any repair request for
+            // this shard is satisfied.
+            self.shared_state.clear_shard_repair(&shard_id);
+
+            // Finalize: rename .tmp → .bin atomically
+            if let Err(e) = self
+                .shard_store
+                .finalize_shard(&shard_id.model_id, shard_id.index)
+            {
+                crate::log_failure!(
+                    &e,
+                    model = %shard_id.model_id,
+                    shard = shard_id.index,
+                    error = %e,
+                    "Failed to finalize P2P shard (.tmp → .bin rename)"
+                );
+                self.shared_state.emit_activity(
+                    crate::daemon::state::ActivityEvent::new(
+                        "download",
+                        "shard_finalize_failed",
+                        format!(
+                            "Failed to finalize part {} of {}: {}",
+                            crate::types::ShardId::display_index_short(shard_id.index),
+                            shard_id.model_id,
+                            e
+                        ),
+                    )
+                    .with_model(shard_id.model_id.0.clone())
+                    .with_detail_num(shard_id.index as i64)
+                    .with_toast("error", 6000),
+                );
+            }
+
+            // Verify the content hash BEFORE this shard becomes visible
+            // to anyone else.
+            //
+            // This is the untrusted path — the bytes came from a peer —
+            // and it was the one path that did not check. The
+            // HuggingFace download verifies (auto_manage/download.rs),
+            // and a load-time check exists, but between finalize and
+            // those the shard was already recorded as held and
+            // announced to the swarm, so a corrupt or forged shard was
+            // advertised and re-served to other nodes until a periodic
+            // scan happened to re-hash it (~5 min). Reported by an
+            // external security review, 2026-07-28.
+            //
+            // Policy on failure is the one documented in CLAUDE.md for
+            // shard integrity errors: quarantine, penalise the sender's
+            // trust, and let the normal retry path fetch it again —
+            // crucially without announcing ourselves as a holder.
+            let shard_info = self
+                .shared_state
+                .model_registry
+                .get_manifest(&shard_id.model_id)
+                .and_then(|m| crate::model::manifest::expected_part(&m, shard_id.index));
+            // Whether the manifest carries a hash decides HOW the
+            // bytes are checked, not WHETHER they are trusted.
+            //
+            // `verify_shard` treats an all-zero hash as a FAILURE
+            // ("placeholder required"), which is right for a
+            // deliberate integrity audit but wrong as a gate here: a
+            // manifest without hashes means we have nothing to
+            // compare to, not that the bytes are bad. Enforcing it
+            // unconditionally — as this did when first written —
+            // rejected and quarantined every P2P shard of any model
+            // whose manifest lacks hashes, making that model
+            // impossible to acquire over the network at all. Caught
+            // by a soak run against meta-llama-3.1-8b within hours
+            // of shipping.
+            //
+            // But the answer to "nothing to compare to" is not to
+            // accept anyway — that is what spread a corrupt shard
+            // between peers. It is to get something to compare to:
+            // `classify_p2p_shard_acceptance` sends that case to the
+            // model's ORIGIN instead. See the branch below.
+            let manifest_has_hash = shard_info.as_ref().is_some_and(|i| i.hash != [0u8; 32]);
+            if !manifest_has_hash {
+                // Nothing to check these bytes against — so do not
+                // accept them on trust.
+                //
+                // "No hash available" is not a verdict, and treating
+                // it as one made this path a PROPAGATION channel: a
+                // shard taken on trust is recorded as held and
+                // re-served, so one bad copy becomes several, each
+                // making the bad copy look more authoritative.
+                // Measured 2026-08-24 — two independent peers
+                // serving byte-identical corrupt bytes for the same
+                // shard, confirmed corrupt against the origin repo
+                // (gotcha #382).
+                //
+                // But the node is NOT out of options: it knows where
+                // the model came from. Discarding the peer's copy and
+                // forcing the HuggingFace path fetches the bytes from
+                // the ORIGIN, and that path hashes what it writes —
+                // so the shard arrives verified AND the manifest
+                // gains the real hash, which then spreads by gossip
+                // (`manifest::merge_known_shard_hashes`) and lets
+                // later P2P transfers of other shards verify
+                // normally. The cost is one origin download for a
+                // model whose hashes nobody knew yet; it is not a
+                // permanent fallback to HuggingFace.
+                //
+                // The peer is deliberately NOT penalised. It may
+                // have served perfect bytes — we cannot tell, and
+                // "cannot tell" must not be recorded as either fine
+                // or as the peer's fault.
+                // "Will the origin fetch actually HAPPEN?" — not
+                // "does an origin exist?". Discarding the peer's
+                // copy when nothing would replace it is worse than
+                // keeping it, so every condition that can stop the
+                // fetch belongs here.
+                //
+                // Two so far. Auto-manage being off is NOT one of
+                // them: `complete_pending_shard_fetches` runs
+                // outside that gate deliberately. Offline mode IS —
+                // `trigger_download` skips the HuggingFace branch
+                // entirely when it is set, by design, since the
+                // whole point is not to reach the internet.
+                let origin_fetch_available = self
+                    .shared_state
+                    .can_fetch_shard_from_origin(&shard_id.model_id);
+                let decision = crate::model::manifest::classify_p2p_shard_acceptance(
+                    manifest_has_hash,
+                    origin_fetch_available,
+                    shard_id.is_mmproj(),
+                );
+                if decision == crate::model::manifest::P2pShardAcceptance::Refuse {
+                    // No pin to check a vision encoder against
+                    // (#422). The peer is not penalised: we cannot
+                    // tell its bytes are wrong, only that we have
+                    // nothing to check them with.
+                    tracing::warn!(
+                        model = %shard_id.model_id,
+                        peer = %peer,
+                        "No pinned vision encoder to check this copy against — \
+                         discarding it"
+                    );
+                    let _ = self
+                        .shard_store
+                        .delete_shard(&shard_id.model_id, shard_id.index);
+                    if let Some(mut entry) = self
+                        .shared_state
+                        .models
+                        .acquisition_progress
+                        .get_mut(&shard_id.model_id)
+                    {
+                        entry.shard_progress.remove(&shard_id.index);
+                    }
+                    self.shared_state
+                        .models
+                        .p2p_download_permits
+                        .remove(&shard_id);
+                    return;
+                }
+                if decision == crate::model::manifest::P2pShardAcceptance::FetchFromOrigin {
+                    tracing::warn!(
+                        model = %shard_id.model_id,
+                        shard = shard_id.index,
+                        peer = %peer,
+                        "No hash to verify this shard against — discarding the \
+                         peer copy and fetching from the origin instead"
+                    );
+                    let _ = self
+                        .shard_store
+                        .delete_shard(&shard_id.model_id, shard_id.index);
+                    // Force the HF path (see shard_transfer.rs's
+                    // exhausted-retries branch, same mechanism), and
+                    // clear the per-shard progress entry so
+                    // `is_shard_in_progress` lets it through.
+                    self.shared_state
+                        .models
+                        .shard_p2p_failed
+                        .insert(shard_id.clone());
+                    if let Some(mut entry) = self
+                        .shared_state
+                        .models
+                        .acquisition_progress
+                        .get_mut(&shard_id.model_id)
+                    {
+                        entry.shard_progress.remove(&shard_id.index);
+                    }
+                    self.shared_state.emit_activity(
+                        crate::daemon::state::ActivityEvent::new(
+                            "download",
+                            "shard_download_started",
+                            format!(
+                                "Shard {} of {} could not be checked against a known \
+                                 fingerprint — fetching it from the original source \
+                                 instead",
+                                crate::types::ShardId::display_index_short(shard_id.index),
+                                shard_id.model_id
+                            ),
+                        )
+                        .with_model(shard_id.model_id.0.clone())
+                        .with_detail_num(shard_id.index as i64)
+                        .with_detail_str("hf_fallback".to_string()),
+                    );
+                    // The origin fetch needs the claim this
+                    // transfer holds.
+                    self.shared_state
+                        .models
+                        .p2p_download_permits
+                        .remove(&shard_id);
+                    self.shared_state.models.auto_manage_notify.notify_one();
+                    return;
+                }
+                // No origin to fall back to (a model published
+                // locally by a peer, say). Accepting is the only way
+                // the model can be acquired at all — refusing here
+                // was shipped once and soak-caught. The shard is
+                // UNCHECKED, not verified: the background sweep now
+                // counts and reports it as such, and verifies it as
+                // soon as a hash reaches us by gossip.
+                tracing::warn!(
+                    model = %shard_id.model_id,
+                    shard = shard_id.index,
+                    peer = %peer,
+                    "Accepting a shard with no hash and no origin to check it \
+                     against — it stays unchecked until a hash arrives"
+                );
+            }
+            // #108: the hash is a single-threaded BLAKE3 pass over
+            // the whole file — 229 ms for a 512 MB shard from page
+            // cache — and it ran HERE, on the swarm event loop, over
+            // the loop's own 100 ms stall tripwire, with every ping,
+            // gossip message and tensor forward of any split this
+            // node serves waiting behind it. It runs on the blocking
+            // pool now and the verdict comes back through
+            // `shard_verdict_tx`; `finish_p2p_shard` does the rest ON
+            // the loop, because what follows mutates state only the
+            // loop may touch. The download's claim stays parked until
+            // then, so nothing else can start writing this shard.
+            // libtorrent draws the same line: pieces are hashed on
+            // dedicated threads and the verdict is posted back to the
+            // network thread.
+            match shard_info.filter(|_| manifest_has_hash) {
+                Some(info) => {
+                    let store = self.shard_store.clone();
+                    let verdict_tx = self.shard_verdict_tx.clone();
+                    let model_id = shard_id.model_id.clone();
+                    // A hash only says what some node's bytes were:
+                    // for a part this node did not hold, the one in
+                    // its manifest came from gossip, and gossip can
+                    // carry another upload's. Where the swarm's
+                    // upload is known, the bytes are also compared
+                    // with it (`auto_manage::canonical::part_is_from`).
+                    // Layer parts only: the vision encoder travels
+                    // under `MMPROJ_SHARD_INDEX`, a file of its own
+                    // that is no part of the upload's layout.
+                    let canonical = self
+                        .shared_state
+                        .canonical_build(&shard_id.model_id)
+                        .filter(|b| {
+                            crate::model::canonical::canonical_uploads_enabled()
+                                && (shard_id.index as usize) < b.shard_first_tensor.len()
+                        });
+                    let path = self
+                        .shard_store
+                        .shard_path(&shard_id.model_id, shard_id.index);
+                    let synced = path.clone();
+                    let checks = self.shared_state.parts_checked();
+                    tokio::spawn(async move {
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            // The disk's word first: a write-back
+                            // that failed is reported by `sync_all`
+                            // and nothing else — Linux marks the
+                            // pages clean after the error, so the
+                            // hash below would read back bytes the
+                            // disk does not hold ("fsyncgate",
+                            // https://lwn.net/Articles/752063/;
+                            // FUTURE_WORK #217). Opened for writing:
+                            // Windows syncs only a writable handle.
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(&synced)
+                                .and_then(|f| f.sync_all())
+                                .map_err(crate::error::SwarmError::Io)?;
+                            // The accept gate for untrusted bytes:
+                            // these have just arrived from a peer and
+                            // nothing else holds them, so bytes that
+                            // are not what was asked for are
+                            // discarded rather than kept.
+                            store
+                                .verify_shard(
+                                    &model_id,
+                                    &info,
+                                    crate::model::shard::OnMismatch::Quarantine,
+                                    &checks,
+                                    crate::model::shard::Reread::Always,
+                                )
+                                .map(|_| ())
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(crate::error::SwarmError::Internal(format!(
+                                "shard verification task failed: {e}"
+                            )))
+                        });
+                        let another_upload = match (&outcome, canonical) {
+                            (Ok(()), Some(build)) => {
+                                match crate::model::auto_manage::canonical::part_is_from(
+                                    &build,
+                                    path,
+                                    shard_id.index,
+                                )
+                                .await
+                                {
+                                    Ok(same) => !same,
+                                    // No verdict without HuggingFace: the
+                                    // hash passed, and the copy is checked
+                                    // again by `auto_manage::canonical`.
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            model = %shard_id.model_id,
+                                            shard = shard_id.index,
+                                            error = %e,
+                                            "Could not compare a peer's part with the \
+                                             swarm's upload — accepting on its hash"
+                                        );
+                                        false
+                                    }
+                                }
+                            }
+                            _ => false,
+                        };
+                        let _ = verdict_tx
+                            .send(ShardVerdict {
+                                shard_id,
+                                peer,
+                                sole_sender,
+                                outcome,
+                                another_upload,
+                            })
+                            .await;
+                    });
+                }
+                // Nothing to check against and no origin to fetch
+                // from: accepted unchecked, as logged just above.
+                None => self.finish_p2p_shard(shard_id, peer, sole_sender, Ok(())),
             }
         }
     }

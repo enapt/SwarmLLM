@@ -930,6 +930,14 @@ pub struct NetworkManager {
     /// `NetworkCommand` lives in the types crate, which cannot name it.
     shard_verdict_tx: mpsc::Sender<requests::ShardVerdict>,
     shard_verdict_rx: mpsc::Receiver<requests::ShardVerdict>,
+    /// A received chunk's write, done on the blocking pool so the loop never
+    /// waits on the disk (#619), comes back here
+    /// (`requests::NetworkManager::write_received_chunk`).
+    chunk_written_tx: mpsc::Sender<requests::ChunkWritten>,
+    chunk_written_rx: mpsc::Receiver<requests::ChunkWritten>,
+    /// The parts with a chunk being written now: their transfer waits on that
+    /// write, not on an answer, and is not stranded (`shard_transfer.rs`).
+    chunk_writes_in_flight: std::collections::HashSet<crate::types::ShardId>,
 }
 
 /// Build the startup error for a failed `listen_on`.
@@ -1186,6 +1194,9 @@ impl NetworkManager {
         // One verdict per in-flight shard download, and those are bounded by the
         // download permits — 64 is headroom, not a limit anyone reaches.
         let (shard_verdict_tx, shard_verdict_rx) = mpsc::channel::<requests::ShardVerdict>(64);
+        // One write a part at most, and parts in flight are bounded by the
+        // pending-request cap: headroom, as above.
+        let (chunk_written_tx, chunk_written_rx) = mpsc::channel::<requests::ChunkWritten>(64);
 
         let reached_before = crate::network::peer_cache::load_reached(&shared_state.db);
         Ok(Self {
@@ -1281,6 +1292,9 @@ impl NetworkManager {
             slow_swarm_poll: None,
             shard_verdict_tx,
             shard_verdict_rx,
+            chunk_written_tx,
+            chunk_written_rx,
+            chunk_writes_in_flight: std::collections::HashSet::new(),
             // Pre-allocate at the rate-limit cap so the Vec never grows past
             // PEX_MAX_PER_WINDOW (R93 — capacity creep otherwise persists
             // across bursts).
@@ -2654,6 +2668,21 @@ impl NetworkManager {
                     }
                     // The success path queues its ShardAnnounce here, as it
                     // did inside a swarm event; flush it the same way.
+                    if !self.deferred_broadcasts.is_empty() {
+                        let msgs = std::mem::take(&mut self.deferred_broadcasts);
+                        for msg in msgs {
+                            self.handle_broadcast(msg).await;
+                        }
+                    }
+                }
+                // A received chunk is on disk (#619): the write ran on the
+                // blocking pool; the transfer goes on here.
+                Some(written) = self.chunk_written_rx.recv() => {
+                    last_arm = "chunk_written".into();
+                    arm_started = loop_stall::ArmStart::now();
+                    self.after_chunk_write(written);
+                    // The last chunk's check may queue a broadcast, as the
+                    // swarm event that carried the chunk did; flush it the same way.
                     if !self.deferred_broadcasts.is_empty() {
                         let msgs = std::mem::take(&mut self.deferred_broadcasts);
                         for msg in msgs {

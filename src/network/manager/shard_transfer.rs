@@ -48,12 +48,14 @@ impl NetworkManager {
         }
     }
 
-    /// Is a transfer of this part waiting on an answer — an ask still out, or
-    /// a busy holder it will ask again? A record with neither moves no
+    /// Is a transfer of this part waiting on an answer — an ask still out, a
+    /// busy holder it will ask again, or a chunk being written, whose
+    /// completion asks for the next (#619)? A record with none moves no
     /// further: nothing will answer it (an ask the pending cap dropped, a busy
     /// entry the map's bound pushed out).
     fn part_transfer_waits_on_an_answer(&self, shard_id: &crate::types::ShardId) -> bool {
-        self.shard_busy_holders.contains_key(shard_id)
+        self.chunk_writes_in_flight.contains(shard_id)
+            || self.shard_busy_holders.contains_key(shard_id)
             || self
                 .pending_shard_requests
                 .values()

@@ -3546,7 +3546,7 @@ one pass; the fetch side has rendezvous only where `coverage` elects a fetcher. 
 fetched by three or four computers at once and then shed, rank the scarce-room fetch the same way.
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
-`P3` · network / latency · **OPEN** (seen 2026-12-17; the write ruled out, the copy removed, cause not found) · related: #314, gotcha #11
+`P3` · network / latency · **BUILT on main 2026-12-17** (the write moved to the blocking pool; the log-write residual OPEN) — field check: no `reply:ShardData` stall line on Proxmox or this node over the release's first week of downloads · related: #314, gotcha #11
 
 **Seen 2026-12-17** (the live node, v0.3.350, uptime ~1.3 h, while it fetched a Qwen3.6 35B part during the tier run):
 two `DIAG: network event loop stalled` lines, both `arm=swarm_event:RequestResponse:reply:ShardData`, 132 and 267 ms,
@@ -3572,6 +3572,21 @@ off, so moving the write alone would not have removed them. Next: a debug span p
 `faster_connected_part_source` → `faster_part_source`'s ranking, `note_part_rate_from`, `acquisition_progress`) or the
 thread sampler (`docs/DIAGNOSTICS.md` § "Which thread is a stalled node sitting in") across a part fetch, before
 changing anything.
+
+**Corrected 2026-12-17 ~17:30Z: the write WAS what held the loop**, in most of the stalls on record. The timing above
+ran with nothing else writing. The stall needs the kernel throttling writers behind dirty pages, which then puts the
+write to sleep. The record shows it. Of Proxmox's 8 `reply:ShardData` stall lines since October, 7 were 150-400 ms
+OFF the processor. This node's lines from 12-01 to 12-17 were 100-185 ms off it, besides the two on it above. Those
+two (likely reclaim under WSL2) are not shown either way. **Built**: `NetworkManager::write_received_chunk` writes on
+the blocking pool, and `after_chunk_write` carries the transfer on from `chunk_written_rx`. Guard
+`the_network_loop_never_writes_a_chunk_inline`; A/B `SWARMLLM_CHUNK_WRITE=loop`. **Measured**
+(`~/swarmllm-gate/n1217/chunkrig/`, ABBA, the live node stopped, 2.2 GB over loopback): inline 4 stalls (721, 893,
+239 and 202 ms, off the processor) against 1 off the loop (224 ms, at `-v` only; none in two runs at info), throughput
+level (12-14 s). Evidence: `docs/invariants/network.md` § "A part's received chunk is written on the blocking pool".
+**Residual, OPEN**: log lines are written synchronously to stdout and the log file (`logging::FileWriter`, a mutex
+around the file). A loop logging heavily (`-v`) can still sleep on the disk. Prior art: `tracing-appender`'s
+`non_blocking` writer, a worker thread fed by a bounded channel, lossy or blocking when full. Weigh losing lines
+against the stall before changing it.
 
 
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s

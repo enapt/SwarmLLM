@@ -3475,6 +3475,38 @@ From the rules file (moved 2026-11-29):
 
 `storage::Database::with_write_table` hands the worker's queue off before a commit; the loop's OWN writes go to the blocking pool (`peer_cache::CacheWriter`). Every arm starts with `loop_stall::ArmStart::now()` (set `loop_stall::ArmDetail` if it runs commands or messages); the swarm is polled through `loop_stall::TimedNext`. **No header parse on the loop** (Identify asks `SharedState::refused_model_if_learned`, never `refused_model` / `gguf_meta_for`; the health tick learns geometry) and **no guard on a map the loop touches (`peer_registry`) across a database write** — change under the lock, write after, many rows in ONE commit (`Database::put_json_many`).
 
+### A part's received chunk is written on the blocking pool (2026-12-17, #619)
+
+**The stall.** A part's 8 MiB chunk was written in the `ShardData` arm, on the loop:
+`ShardStore::write_chunk` (open, seek, `write_all`). When the kernel throttles a writer behind
+dirty pages, that write sleeps. Both of this project's nodes logged it: Proxmox 7 of 8
+`reply:ShardData` stalls off the processor, 150-400 ms; this node 100-185 ms off the processor,
+plus two on it under WSL2 (141 and 280 ms, page reclaim). A timing of the same write pattern
+with nothing else writing (3.5 ms median) missed it: the stall needs the pressure.
+
+**The fix.** `NetworkManager::write_received_chunk` is the one place a received chunk is
+written. It hands the bytes to the blocking pool. The completion comes back on
+`chunk_written_rx`, and `after_chunk_write` carries the transfer on: the next chunk, or the
+part's check. The next chunk is still asked only once this one is written, so at most one write
+per part is in flight. An in-flight write counts as the transfer waiting
+(`part_transfer_waits_on_an_answer`), so a second start of the part does not call it stranded and
+open a second writer. A completion whose transfer ended meanwhile (cancelled, its file handed to
+another download, or forgotten) goes no further. Prior art: libtorrent's disk thread posts a
+piece's write completion back to the network thread, as #108 already does here for the hash.
+Guard: `the_network_loop_never_writes_a_chunk_inline` (planted self-test). A/B:
+`SWARMLLM_CHUNK_WRITE=loop`.
+
+**Measured** (`~/swarmllm-gate/n1217/chunkrig/`, the live node stopped, one dev binary, node C
+fetching 4 parts of Qwen2.5-Coder-7B, 2.2 GB, from node S over loopback). In ABBA order, the
+inline arm logged 4 `reply:ShardData` stalls (721, 893, 239 and 202 ms, all off the processor)
+and the off-loop arm 1 (224 ms), with throughput level (12-14 s each way). The off-loop
+arm's stall appeared only at `-v`. At info logging, two more off-loop runs logged none. Log lines
+are written synchronously to stdout and the log file (`logging::FileWriter`), so a heavily
+logging loop can still sleep on the disk. That residual is recorded under #619. Every part
+arrived and matched its source byte for byte. In a first run that reached the real swarm (the
+loopback probe), the same build fetched the 4 parts from a peer, all 270 writes off the loop,
+all parts verified.
+
 ## A result names the step it answers (2026-09-25, #113)
 
 **The failure.** A serving node computed a 28.8 MB prompt-pass result and its send

@@ -3685,6 +3685,67 @@ fn the_inline_hash_scan_catches_a_planted_call() {
     assert!(verify_shard_calls_outside_the_blocking_pool(off_loop).is_empty());
 }
 
+/// `.write_chunk(` calls in `src`'s production code outside
+/// `fn write_received_chunk` — the one place a part's received chunk is
+/// written, on the blocking pool (#619). Whitespace is flattened first, so a
+/// call rustfmt wrapped is seen (gotcha #413).
+fn chunk_writes_outside_the_one_writer(src: &str) -> Vec<String> {
+    let mut text = production_code(src);
+    if let Some(start) = text.find("fn write_received_chunk(") {
+        let end = text[start..]
+            .find("\n    }\n")
+            .map_or(text.len(), |i| start + i);
+        text.replace_range(start..end, "");
+    }
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.match_indices(".write_chunk(")
+        .map(|(at, _)| flat[at.saturating_sub(80)..(at + 40).min(flat.len())].to_string())
+        .collect()
+}
+
+/// A part's chunk written on the network event loop waited 100-400 ms on the
+/// disk while the kernel flushed dirty pages, with every ping, gossip message
+/// and split token of the node behind it (`DIAG: network event loop stalled
+/// arm=…reply:ShardData`, both of this project's nodes, FUTURE_WORK #619). One
+/// function writes a received chunk, on the blocking pool, and posts the
+/// completion back (`requests.rs::write_received_chunk`).
+#[test]
+fn the_network_loop_never_writes_a_chunk_inline() {
+    let mut hits = Vec::new();
+    for path in walk_rs_files("src/network/manager") {
+        let src = std::fs::read_to_string(&path).unwrap();
+        for hit in chunk_writes_outside_the_one_writer(&src) {
+            hits.push(format!("{path}: …{hit}…"));
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "a part's chunk is written outside `write_received_chunk` — hand it to \
+         that function, which writes it on the blocking pool:\n  {}",
+        hits.join("\n  ")
+    );
+}
+
+#[test]
+fn the_inline_chunk_write_scan_catches_a_planted_call() {
+    let inline = "impl M {\n    fn arm(&mut self) {\n        self.shard_store.write_chunk(&m, i, o, &d);\n    }\n}\n";
+    assert_eq!(chunk_writes_outside_the_one_writer(inline).len(), 1);
+    let wrapped = "impl M {\n    fn arm(&mut self) {\n        if let Err(e) = self\n            .shard_store\n            .write_chunk(\n                &m,\n    }\n}\n";
+    assert_eq!(
+        chunk_writes_outside_the_one_writer(wrapped).len(),
+        1,
+        "the rustfmt-wrapped shape must be seen too (gotcha #413)"
+    );
+    let the_writer = "impl M {\n    fn write_received_chunk(&mut self) {\n        store.write_chunk(&m, i, o, &d)\n    }\n    fn after(&mut self) {}\n}\n";
+    assert!(chunk_writes_outside_the_one_writer(the_writer).is_empty());
+    let after_the_writer = format!("{the_writer}impl N {{\n    fn arm(&mut self) {{\n        s.write_chunk(&m, i, o, &d);\n    }}\n}}\n");
+    assert_eq!(
+        chunk_writes_outside_the_one_writer(&after_the_writer).len(),
+        1,
+        "only the writer's own body is excused"
+    );
+}
+
 /// The scanner above finds nothing today, which is indistinguishable from a
 /// scanner that cannot find anything — so plant the violation it exists to
 /// catch, including the rustfmt-wrapped shape that blinded six earlier guards
