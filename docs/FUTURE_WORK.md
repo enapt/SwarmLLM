@@ -1521,7 +1521,16 @@ decide. **Shipped 2026-12-17 (`724489b53`)**: a finished split is kept under the
 drafter no room is priced at the arm measured without it, measured only, a token a round until then (gotcha #1323; A/B
 `SWARMLLM_YIELD_BY_GUESSER=0`). Residual: a flow-only model's room plan is still priced at the drafter's figure though
 the pace arbiter may give its run to the loop; a plain plan that never wins at a token a round is never measured (no
-exploration of the arm).
+exploration of the arm). **Fleet 2026-12-17**: `724489b53` chose the arm by whether a drafter may GUESS — false for
+the recurrent 27B — so its plain replies still pooled into the drafter's figure (05:24-05:41Z, `swap1323/`: far tail
+1.05 → 1.20, prices equal with the switch on and off); `16061dc3f` asks the room plan's own question
+(`scheduler::engine_drafter_room_for`). Re-checked 05:57-06:15Z (`swap1323b/`): the drafter's far-tail figure held at
+1.227 through four plain replies; the cold start's real ask priced the plain split at 13.4 s against the room's 47.1
+(switch off: 39.3 against 49.4); every arm ran the plain split, cold first replies 4.3-5.9 tok/s, 28-39 s. Caveat: the
+rig's asks 2-4 repeated one prompt, so the n-gram loop copied the last reply — 13.7 tok/s, 36 rounds — and the arm's
+first figure (3.68 a round) is above the cold reply's 3.0; real prompts replace it within 32. Residual: the completion
+line's `predicted_ms` / `assumed_tokens_per_round` price the chosen plain plan from the candidates as gathered, not as
+the room choice priced it (the `DIAG: the plan leaving room` line carries the deciding prices).
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
