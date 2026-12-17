@@ -802,6 +802,9 @@ impl PipelineExecutor {
                     finish = ?result.finish_reason,
                     "DIAG: segment result received"
                 );
+                // A peer this attempt asked for a fresh slice that served the
+                // view instead is priced as views a while (#574).
+                state.note_fresh_slice_answer(request_id, node_id, how);
                 // Something arrived — but not necessarily from the peer.
                 //
                 // A peer REFUSING (out of memory, a missing shard) lands here

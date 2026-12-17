@@ -148,15 +148,18 @@ pub(super) fn fresh_ask_on() -> bool {
 /// is idle (`ResidentModelLayers::gives_way` is offered), and it holds a copy
 /// serving slices that is WIDER than its card — a copy its card holds whole
 /// already gives every slice of it the card, and a fresh load would only
-/// spend a load to change nothing.
+/// spend a load to change nothing. Nor a peer that served the view when
+/// asked lately (`SharedState::fresh_slice_declined_lately`).
 fn offers_a_fresh_slice(
     reads_the_ask: bool,
     idle: bool,
+    declined_lately: bool,
     card_layers: Option<u32>,
     held_ranges: &[crate::inference::process_pool::HeldRange],
 ) -> bool {
     reads_the_ask
         && idle
+        && !declined_lately
         && card_layers.is_some_and(|card| {
             card > 0
                 && held_ranges
@@ -7419,6 +7422,8 @@ impl PipelineScheduler {
                     self.shared_state
                         .peer_advertises_feature(&node_id, swarmllm_types::features::FRESH_SLICE),
                     reported.as_ref().is_some_and(|r| r.gives_way.is_some()),
+                    self.shared_state
+                        .fresh_slice_declined_lately(&node_id, &manifest.id),
                     card_layers,
                     &held_ranges,
                 );

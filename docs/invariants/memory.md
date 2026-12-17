@@ -4924,9 +4924,22 @@ Tests: `a_slice_past_a_copys_card_share_is_asked_fresh`,
 `no_fresh_slice_without_gives_way_or_the_bit`,
 `only_the_pass_starting_forward_to_an_asked_segment_carries_the_ask`,
 `the_gate_asks_a_peer_for_the_slice_its_attempt_asks_for`,
-`a_warm_peer_asked_fresh_gets_the_load_allowance`. Still to come: a `Copy`
-answer holding the peer off fresh pricing for 10 min, and placement-tagged
-speed figures (a view figure never prices a fresh run).
+`a_warm_peer_asked_fresh_gets_the_load_allowance`.
+- **A peer that served the view when asked is priced as views** for that
+  model for 10 minutes (`SharedState::note_fresh_slice_answer`, asked in
+  `pipeline::local::wait_for_result` where every peer answer arrives, on a
+  `LayersFrom::Copy` answer to an attempt that asked it;
+  `fresh_slice_declined_lately` is read in `offers_a_fresh_slice`) — the
+  peer's own give-way hold is the same 10 minutes, and planning a fresh run
+  it will decline again plans slower than the views. Test
+  `a_copy_answer_holds_the_peer_off_fresh_pricing`.
+
+Not built: speed figures kept per placement. The fresh arm prices its peer at
+the priors (a figure measured on the view would price it as the view); once
+the slice is loaded the peer holds exactly that range, offers no fresh arm,
+and its figures price what it serves. A figure kept per placement would let a
+fresh arm use a figure measured fresh — worth it only once field runs show
+the priors misjudge it.
 
 ## A model loaded for another model's request is a guest (2026-09-28)
 

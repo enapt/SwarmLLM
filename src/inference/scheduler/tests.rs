@@ -11800,29 +11800,39 @@ fn no_fresh_slice_without_gives_way_or_the_bit() {
         serves_slices,
     };
     let wide = [copy((16, 64), true)];
-    assert!(super::offers_a_fresh_slice(true, true, Some(31), &wide));
+    assert!(super::offers_a_fresh_slice(
+        true,
+        true,
+        false,
+        Some(31),
+        &wide
+    ));
     assert!(
-        !super::offers_a_fresh_slice(false, true, Some(31), &wide),
+        !super::offers_a_fresh_slice(false, true, false, Some(31), &wide),
         "no bit"
     );
     assert!(
-        !super::offers_a_fresh_slice(true, false, Some(31), &wide),
+        !super::offers_a_fresh_slice(true, false, false, Some(31), &wide),
         "not idle"
     );
     assert!(
-        !super::offers_a_fresh_slice(true, true, None, &wide),
+        !super::offers_a_fresh_slice(true, true, false, None, &wide),
         "no card"
     );
     assert!(
-        !super::offers_a_fresh_slice(true, true, Some(0), &wide),
+        !super::offers_a_fresh_slice(true, true, false, Some(0), &wide),
         "no room on it"
     );
     assert!(
-        !super::offers_a_fresh_slice(true, true, Some(48), &wide),
+        !super::offers_a_fresh_slice(true, true, false, Some(48), &wide),
         "its card holds the copy whole"
     );
     assert!(
-        !super::offers_a_fresh_slice(true, true, Some(31), &[copy((16, 64), false)]),
+        !super::offers_a_fresh_slice(true, true, false, Some(31), &[copy((16, 64), false)]),
         "a copy serving no slices"
+    );
+    assert!(
+        !super::offers_a_fresh_slice(true, true, true, Some(31), &wide),
+        "it served the view when asked lately"
     );
 }

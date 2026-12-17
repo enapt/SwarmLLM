@@ -282,7 +282,9 @@ pub struct MetricsProviders {
     /// own (#574, `fresh_slice_asks`). Written ONLY by
     /// `SharedState::asking_fresh` (`PipelineExecutor::execute`; its guard
     /// takes them back), read ONLY by `fresh_slice_asked` (the sender gate)
-    /// and `fresh_slice_unanswered` (`LoadAllowance::for_peer`).
+    /// and `fresh_slice_unanswered` (`LoadAllowance::for_peer`); a peer that
+    /// served the view when asked by `note_fresh_slice_answer`
+    /// (`wait_for_result`), read via `fresh_slice_declined_lately`.
     pub fresh_slice_asks: super::fresh_slice_asks::FreshSliceAsks,
     /// What stands between this node and a computer connecting to it
     /// directly (`network::manager::UpnpVerdict`): written ONLY by the network

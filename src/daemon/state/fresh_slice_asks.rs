@@ -23,7 +23,7 @@
 //! does here; this record is the same shape, scoped to one attempt.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
@@ -39,11 +39,21 @@ struct Ask {
     at: Instant,
 }
 
-/// The asks of every attempt in flight, keyed by (request, peer). Kept in
+/// How long a peer that served a view when asked for a fresh slice is priced
+/// as views only, for that model. Its own hold on giving way is the same 10
+/// minutes (`process_pool::FRESH_SLICE_GIVE_WAY_EVERY`), and a copy busy for
+/// another asker or one the card would not take whole stays so for a while:
+/// asking again at once would price a plan the peer declines again, and run
+/// it slower than the views would have been planned.
+const DECLINED_HOLD: Duration = Duration::from_secs(600);
+
+/// The asks of every attempt in flight, keyed by (request, peer), and when
+/// each (peer, model) last served a view when asked. Kept in
 /// `state.metrics.fresh_slice_asks`.
 #[derive(Default)]
 pub struct FreshSliceAsks {
     asks: Arc<DashMap<(uuid::Uuid, NodeId), Ask>>,
+    declined_at: DashMap<(NodeId, ModelId), Instant>,
 }
 
 /// Held while an attempt that asks for fresh slices runs: its asks stand
@@ -114,6 +124,56 @@ impl SharedState {
                 .is_some_and(|ask| {
                     ask.model == forward.model_id && ask.range == forward.layer_range
                 })
+    }
+
+    /// `node` answered a forward of `request_id` as `how`: where an attempt
+    /// asks it for a fresh slice and it served the view of its copy
+    /// (`LayersFrom::Copy` — its worker was in use, its card would not take
+    /// the slice whole, or it gave way within its own hold), it is held off
+    /// fresh pricing for that model for [`DECLINED_HOLD`]
+    /// ([`Self::fresh_slice_declined_lately`]). Asked ONLY by
+    /// `pipeline::local::wait_for_result`, where every peer's answer to this
+    /// node's forwards arrives.
+    pub fn note_fresh_slice_answer(
+        &self,
+        request_id: uuid::Uuid,
+        node: &NodeId,
+        how: Option<crate::types::HowServed>,
+    ) {
+        if how.is_none_or(|h| h.layers != crate::types::LayersFrom::Copy) {
+            return;
+        }
+        let asks = &self.metrics.fresh_slice_asks;
+        let Some(model) = asks
+            .asks
+            .get(&(request_id, node.clone()))
+            .map(|ask| ask.model.clone())
+        else {
+            return;
+        };
+        let first = asks
+            .declined_at
+            .insert((node.clone(), model.clone()), Instant::now())
+            .is_none_or(|at| at.elapsed() > DECLINED_HOLD);
+        if first {
+            tracing::info!(
+                %request_id,
+                node = %node,
+                model = %model.0,
+                "DIAG: a peer asked for its slice loaded on its own served the view of its copy — priced as views for 10 min"
+            );
+        }
+    }
+
+    /// Whether `node` served a view of `model` when asked for a fresh slice
+    /// within [`DECLINED_HOLD`]: the planner offers it no fresh arm
+    /// (`scheduler::offers_a_fresh_slice`).
+    pub fn fresh_slice_declined_lately(&self, node: &NodeId, model: &ModelId) -> bool {
+        self.metrics
+            .fresh_slice_asks
+            .declined_at
+            .get(&(node.clone(), model.clone()))
+            .is_some_and(|at| at.elapsed() <= DECLINED_HOLD)
     }
 
     /// Whether an attempt in flight asked `node` for a slice of `model` loaded
@@ -258,6 +318,47 @@ mod tests {
         );
         let stand_in = NodeId([4; 32]);
         assert!(!state.fresh_slice_asked(&forward(request, (33, 64), 0), &stand_in));
+    }
+
+    /// FUTURE_WORK #574: a peer that served the view of its copy when asked
+    /// is priced as views for that model a while; an answer to a forward no
+    /// attempt asked, or one loaded as asked, holds nothing.
+    #[test]
+    fn a_copy_answer_holds_the_peer_off_fresh_pricing() {
+        use crate::types::{HowServed, LayersFrom};
+        let state = test_state();
+        let request = uuid::Uuid::new_v4();
+        let model = ModelId("m".into());
+        let peer = NodeId([2; 32]);
+        let how = |layers| {
+            Some(HowServed {
+                layers,
+                load_us: 0,
+                worker_us: 0,
+            })
+        };
+        // No attempt asks: a view's answer is just a view.
+        state.note_fresh_slice_answer(request, &peer, how(LayersFrom::Copy));
+        assert!(!state.fresh_slice_declined_lately(&peer, &model));
+        let asking = state.asking_fresh(
+            request,
+            &model,
+            &[segment(1, (0, 33), false), segment(2, (33, 64), true)],
+        );
+        state.note_fresh_slice_answer(request, &peer, how(LayersFrom::DiskAgain));
+        assert!(
+            !state.fresh_slice_declined_lately(&peer, &model),
+            "loaded as asked"
+        );
+        state.note_fresh_slice_answer(request, &peer, how(LayersFrom::Copy));
+        assert!(state.fresh_slice_declined_lately(&peer, &model));
+        assert!(!state.fresh_slice_declined_lately(&peer, &ModelId("other".into())));
+        assert!(!state.fresh_slice_declined_lately(&NodeId([3; 32]), &model));
+        drop(asking);
+        assert!(
+            state.fresh_slice_declined_lately(&peer, &model),
+            "outlives the attempt"
+        );
     }
 
     /// FUTURE_WORK #574: a peer answered this model a moment ago is warm, but
