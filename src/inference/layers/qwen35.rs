@@ -390,7 +390,8 @@ impl DeltaNetWeights {
     /// (`SplitModel::tree_steps_may_be_captured`): its convolution and delta
     /// rule are the card's kernels, reading tables staged before the capture
     /// (`FlowRows::stage_level`) — the composed convolution uploads its own.
-    /// Never under `SWARMLLM_FLOW_GRAPH=0` ([`flowing_levels_captured`]).
+    /// Never under `SWARMLLM_FLOW_GRAPH=0` (`flowing_levels_captured`, a card
+    /// build's only — so named, not linked).
     pub(crate) fn flowing_level_may_be_captured(&self) -> bool {
         #[cfg(feature = "candle-cuda")]
         {

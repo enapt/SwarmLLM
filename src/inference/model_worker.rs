@@ -94,8 +94,8 @@ impl Default for PrefixCacheConfig {
 }
 
 /// Runtime knobs passed from the daemon's CLI/config down through the worker.
-/// Bundles the seven scalars that previously rode the entry-point signature
-/// individually and forced `#[allow(clippy::too_many_arguments)]` on every
+/// Bundles the scalars that once rode the entry-point signature one by one
+/// (seven then) and forced `#[allow(clippy::too_many_arguments)]` on every
 /// caller in the chain.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerOptions {
