@@ -33,10 +33,11 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**2026-12-17: the order after v0.3.349** (it ships #367 (d)'s read-as-one load and #463's drafter room again): (1)
-**#617** — a 27B question got no token in 15 minutes: its plan gave the head to a processor that had to load 30 layers,
-then drove the silent head a second time (the retry half SHIPPED 12-17; the pricing half (a) needs its unit test);
-(2) **#574 step 1** — the 27B's split speed (its code map is in the entry); (3) **#616** — the price after a restart.
+**2026-12-17: the order after v0.3.349** (it ships #367 (d)'s read-as-one load and #463's drafter room again):
+**#617** — a 27B question got no token in 15 minutes — had both halves SHIPPED on 12-17 (a silent head is barred and
+the request re-planned; a cold node's range on disk now cuts a peer's, so a chain can start on its card), its residual
+P2. Next: (1) **#574 step 1** — the 27B's split speed (its code map is in the entry); (2) **#616** — the price after a
+restart.
 
 **2026-12-15: the order after v0.3.346** (it shipped #604's 65,536-token context with memory still planned for 8,192
 (#608), #605's saved prompts on disk and #606's 8-bit cache on x86 processors). The newest users are agents (OpenClaw,
@@ -1220,7 +1221,7 @@ of the whole model is entered where one of this node's held ranges ends, on ever
 `held_here_ends`; the remainder only — Petals' router enters a server's span part-way and runs it to the span's
 end, `sequence_manager.py`). Never a whole model's range: a slice of a peer's whole copy keeps its processor
 share and lost to the hand-off (#3 (j15); 4.26 vs 4.39 tok/s on the 27B the same night), so that stays #180's
-A/B. A/B `SWARMLLM_CUT_AT_HELD_HERE=0`; test `a_peers_range_is_entered_where_this_nodes_loaded_range_ends` (the
+A/B. A/B `SWARMLLM_CUT_AT_HELD_HERE=0`; test `a_peers_range_is_entered_where_a_range_this_node_holds_ends` (the
 live shape; red with the switch off). `a_route_that_exists_is_not_recut_at_a_held_range` (a PEER's held range
 cutting this node's) still holds.
 
@@ -1520,7 +1521,7 @@ peer's priced figure sat within 1.13x of its measured minimum (IT 355 vs 316, CH
 in this start. The rig was stopped after one start for #617; one start is not a verdict.
 
 #### #617 — A 27B question got no token in 15 minutes: its plan handed the head to a processor that had to load 30 layers, and the silent head was then driven again
-`P1` · split reliability, the models between · **PARTIAL** ((b) the retry shipped 2026-12-17; (a) the pricing is the residual) — 2026-12-17 · related: #610 (3), #574, #616, #3 (a)
+`P2` · split reliability, the models between · **PARTIAL** ((b) the retry and (a)'s cause shipped 2026-12-17; a peer's load rate held to what it delivered is the residual) — 2026-12-17 · related: #610 (3), #574, #616, #3 (a)
 
 **Seen 2026-12-17 21:18-21:33Z** (this node 4 min after a restart, the head build, Qwen3.8 27B, one 160-token code
 question; `~/swarmllm-gate/n1216b/restart616/out/plan_1.txt`, node.log `364a93f8`): AU `aa3d1e66` held `[21,24)`,
@@ -1536,10 +1537,17 @@ CH reported `[0,30)` resident by 21:38Z, so its load did finish — past 637 s, 
 f0db16aba/ddb0ba9ca change only plans that failed before #614 (ddb0ba9ca: "every plan made before #614 stays exactly as
 it was"). A live A B A of the route preview (`n1216b/planab/`) could not show it: CH was warm with `[0,30)` in the
 0.3.348 arm (both chose CH) and absent in the head's (here `[0,21)` → AU `[21,64)`) — the swarm moved between arms.
-**Two defects**: (a) PRICING — a chain whose head must first read 30 layers on a processor at a rate it advertised beat
-every chain starting on this node's card; find which chains were priced and at what (the search's per-chain prices are
-not logged at `info`; a unit test with these seven candidates from the DIAG lines answers it), and whether an
-advertised load rate a peer never met is held to what it delivered (`model_load_ms_per_gib` is the peer's word).
+**Two defects**: (a) PLANNING — **cause found and SHIPPED 2026-12-17, not a price**: the CH-led chain was the ONLY
+complete chain the search could build. Partial ranges were off (this node holds 22 of 64, so
+`shares_what_its_card_cannot_hold` does not apply), and the one cut that lets a peer's range be entered where this
+node's run ends (`held_here_ends`, #573 (2)) read only LOADED ranges — four minutes after a restart nothing was
+loaded, so no chain could start on this node's card. Now a range held on disk cuts too, its load charged by
+`cold_load_ms`; on the 12-16 candidates (a unit test whose fixture reproduces each DIAG line's whole-model price to
+0.5%, and the CH-led chain at 324,762 ms against the log's 330,928) the search takes here [0,21) → CH [21,30) → AU
+[30,64) at 131,995 ms. A/B `SWARMLLM_CUT_AT_HELD_HERE=resident`. **Residual (P2)**: that plan still has CH load 9
+layers on a processor at the rate it ADVERTISES (`model_load_ms_per_gib`, ~8.6 s a layer), and on 12-16 CH took over
+2.5x that — a peer's advertised load rate is never held to what it delivered. Field read: the 27B's first plan after
+this node restarts (`DIAG: pipeline candidate` + the chosen segments) on a release carrying this.
 (b) RETRY — **SHIPPED 2026-12-17**: a delegate silent before its first token (never acknowledged, first-token
 deadline, gone) is now barred from the request in both `remote_generate.rs` arms, and `try_delegated_split` never
 drives a plan naming a barred computer (`plan_names_a_barred_peer`) — the error goes to the router, which re-plans
