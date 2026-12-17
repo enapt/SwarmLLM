@@ -1392,7 +1392,7 @@ it and loads afresh. It never refuses the request. Measure (a) with `x70_1211`-s
 release.
 
 #### #574 — A peer serving a slice of a copy it holds keeps that copy's card share, so a split pays its processor
-`P1` · split speed / cards across computers · **OPEN** — 2026-12-10 (design; nothing built)
+`P1` · split speed / cards across computers · **STEP 1 BUILT 2026-12-18 (reload the slice fresh, both halves); its field A/B left** — 2026-12-10
 
 A run inside a range a peer has loaded is served as a VIEW of that copy (#449), on the devices the copy was loaded
 to: its card holds the copy's FIRST `card_layers`. A split that gives this node the model's first layers asks the
@@ -1549,6 +1549,20 @@ drafter tree's 6-12 rows: the processor share's cost grows with the rows a round
 tree is checked on it (the 27B's room plan and flow) and on the 70B, not under the loop #1323 now gives the 27B. The
 rig's slow "cold first reply" (4.3-6.2 tok/s) is the worker's spawn and a 4.6 s `[0,21)` load inside the first ask
 (the admin preview warms nothing), not a decode defect.
+**Step 1 BUILT 2026-12-18** (the staged design's first stage; the coordinator half per a design debate of the same
+night, Fable + Opus drafts, Opus judge): a coordinator may ASK a peer for its slice loaded on its own
+(`LayerForward::fresh_slice`, trailer `0x17`, `features::FRESH_SLICE` bit 60); the peer retires an idle copy whose view
+leaves the card and loads exactly the slice (`ModelProcessPool::give_way_to_a_fresh_slice`, at most once in 10 min per
+model, A/B `SWARMLLM_FRESH_SLICE=0`); the planner prices such a peer once more asked fresh — one mode per peer per
+search, its bound its card so the cut moves until the slice fits, a third of its compute as margin
+(`parallax::route_each_slice_mode`, A/B `SWARMLLM_FRESH_ASK=0`); the ask is set only at the sender gate on the pass
+that starts the segment, a warm peer asked fresh gets a cold load allowance, and a peer that served the view when asked
+is priced as views 10 min. Rules and evidence: `docs/invariants/memory.md` § "A slice asked for on its own".
+**Residual (next)**: the field A/B — the 27B here + AU, `SWARMLLM_FRESH_ASK=0` against on, ABBA, with a long prompt
+(AU's worker died at the first prompt pass after each fresh load on 12-16), reading `DIAG: planned a peer's slice
+loaded on its own` and the moved cut in the `pipeline_plan` preview (AU's card holds 41-42 of `[21,64)`'s 43, so the
+fresh arm cuts e.g. `[23,64)`); speed figures kept per placement only if the field shows the priors misjudge a fresh
+run; the in-place host→card move (stage 2) only if the reload's seconds show in first-token time.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
