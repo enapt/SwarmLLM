@@ -1505,7 +1505,18 @@ inside it — against the layers' share of the file, so the 27B's `[0,1)` (1,216
 11 s/GiB, and three restarts took the kept rate 829 → 4,718 ms/GiB; every room plan's one-layer load inflated it
 again. **Re-measure** the planner half once this node's rate reads under ~1.5 s/GiB again (a few loads on a build
 carrying `81fbc70b9`; `DIAG: model load timed`), same script; until then a room plan here wins on a wrong load price,
-credit or none.
+credit or none. **Re-measured 04:18-04:50Z** (`~/swarmllm-gate/n1217/swap1322/`, main `aa87ba71b`'s CUDA build, six
+arms W1 W2 then O1 D1 D2 O2, one cold 160-token code ask each, uptime 15.2 h): the kept load rate fell 4,718 → 860
+ms/GiB as each arm's loads were sampled honestly (the 27B's `[0,1)` 1.28 GB in 0.95 s, `[0,21)` 6.48 GB in 3.7-3.9 s),
+this node's cold load for one plan 76.6 → 15.5 s, and the choice turned once it reached ~1.3 s/GiB: W1, W2, O1 ran the
+room plan (`[0,1)` + AU `[1,64)`, the 2B drafter's flow, 3.5-3.7 tok/s, 46 s), D1, D2 AND O2 the plain split (`[0,21)`
++ AU `[21,64)`, no 2B drafter — the n-gram loop with the block drafter, 51-52 rounds for 160 tokens, 5.7-5.9 tok/s,
+27-30 s) — under both settings of the #1321 switch, so on this fleet it was the load price that decided. **What it
+left**: the two plans were priced 37.9 against 36.4 s where they ran 46 against 28 s. A plain plan leaving the drafter
+no room is priced at one token a round (`the_plan_beside_the_drafter`) though its loop yields 3.1, and the far-tail
+figure the room plan reads pools both guessers (0.57 a round under the drafter's flow, 3.1 under the loop, floored to
+1). Kept apart by guesser, the plain split would win by ~15 s, not 1.5 — whichever plan is warm would no longer
+decide.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
