@@ -1,5 +1,60 @@
 # Changelog
 
+## [0.3.350-alpha] — 2026-12-17
+
+**A full computer now makes room for the models people use, and stays under its own storage limit.** Every computer's
+storage had ended up full with nothing moving. A computer over the limit its owner set kept every part a rule kept and
+only warned: on 2026-12-17 one held 92.7 GB against an 80 GB setting and another 44.7 GB against 44 GB. And a part of a
+model people wanted found room nowhere: in a network of six computers nearly every part has two holders or fewer, and a
+copy was given back for room only while more than two others held it — this computer refused room for Gemma 4 26B on
+75 parts every pass. Now:
+- The storage limit is a ceiling. Over it (or with the disk short of the share it always leaves free) a computer gives
+  parts back until it is under, the models the network uses least first. What the owner chose stays ("Keep on this
+  computer", their own downloads, locked parts, a pool's pins, the configured range), as do parts in use right now and
+  the ends "Start and finish on this computer" needs. A part's last copy in the network goes only after every other
+  copy, never when no download site could give it back, and never because the disk is short of its free-space reserve
+  — only the owner's own limit takes it.
+- Each model has one value: how much people in the network ask for it, plus a share when people run it elsewhere (a new
+  model's trial). A part of a model worth a third more than another may take the room of that model's copy down to one
+  other holder — the part stays on the network, and a model's last copy is never given back for room. A newer model
+  popular elsewhere can now take the place of an older one nobody uses: the first build of this change still refused
+  Nemotron 3.5 Bolt its last 99 MB on a full computer, for want of anyone in the network asking for it yet.
+- New parts are chosen by that same value, no longer by how many computers already hold a model.
+The hourly "nothing can be removed without leaving the network short" notice is gone with the rule that made it true.
+(`4fc08d6d1`, `a200e6d23`, #452, #432)
+
+**A split no longer waits twice on a computer that went silent, and right after a restart it can start on this
+computer's own card.** When the computer leading a split went silent before its first word, the asking computer drove
+the same plan itself — through the same silent computer — and waited a second full budget: on 2026-12-16 a 27B question
+waited 637 s, then 600 s more, and the reader left at 900 s with no token. The silent computer is now left out and the
+question planned again. And four minutes after a restart, a 27B question was handed to a processor in Switzerland that
+had to load 30 layers first, because a chain could start on this computer only from layers it had already loaded; a
+range held on disk now counts, its load priced like anyone's — the same question is planned here → Switzerland →
+Australia at about 132 s against 325 s before. `SWARMLLM_CUT_AT_HELD_HERE=resident` restores the loaded-only rule.
+(`382a00d29`, `0014a0aa2`, #617)
+
+**After a restart, the first plans price each computer by its real link, not one slow sample.** Until a computer's
+forwards had been timed, it was priced by its last exchange's round trip, which can read 3-7x the link: on 2026-12-16
+the 27B's first plan priced Australia at 956 ms against the 128 it read three minutes later and ran through Italy's
+processor at 1 token a second; the next plan, at 128, ran 5. The least of the last four exchanges is now used.
+`/api/admin/peers` shows it as `priced_rtt_ms`. (`22d4bac11`, #616)
+
+**A Qwen3.8 27B split picks its faster plan.** Three pricing errors steered the 27B to its slower split plan, the one
+leaving room for its guessing model: a guessing speed-up measured on an all-card far end was credited to a plan whose
+far end ran half its layers on a processor (3.6 tokens a second where the plain split ran 4.43); one guessing figure
+pooled two different guessers, pricing the plain split at one token a round although its loop wrote 3.1 (the two plans
+ran 46 s and 28 s); and a split's first part made this computer's loading speed read 13 times slower than it was, so
+each restart priced its own cold loads higher (13 s, then 49 s, then 67 s for one plan). Each is now measured apart,
+and a fresh computer tries the plain split now and then — without charging that one try its load — until it has
+measured it. A computer that holds no guessing model for such a model keeps the speed its splits measured on every plan.
+`SWARMLLM_YIELD_BY_PLACEMENT=0`, `SWARMLLM_YIELD_BY_GUESSER=0` and `SWARMLLM_LOAD_RATE_BASIS=layers` restore the old
+pricing. (`4b75ea42e`, `724489b53`, `16061dc3f`, `13f75fb50`, `81fbc70b9`, `7bfe9a328`)
+
+**Gemma 4's mixture-of-experts layers join their dense branch on processors too.** The gate and up projections of the
+dense feed-forward beside the experts are now one weight on a processor, as on a card — one product a token instead of
+two in each such layer; the layer answers bit for bit the same. `SWARMLLM_MERGE_FFN_ON_PROCESSOR=0` keeps them apart.
+(`c020b0657`)
+
 ## [0.3.349-alpha] — 2026-12-17
 
 **A Qwen 3.5/3.6/3.8 model split across computers guesses ahead again where its first segment's card is full.**
