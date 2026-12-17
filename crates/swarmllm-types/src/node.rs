@@ -618,6 +618,15 @@ pub mod features {
     /// reads the reply again there.
     pub const KEEPS_REPLY: u64 = 1 << 59;
 
+    /// Honours a forward asking for its run of layers LOADED ON ITS OWN
+    /// (`LayerForward::fresh_slice`, the `0x17` trailer; FUTURE_WORK #574): a
+    /// run inside a wider copy this node holds is otherwise served as a view of
+    /// that copy (#449), whose card share sits at the copy's FRONT — so a slice
+    /// past it runs on the processor. NOT in [`ALL`]: advertised only where the
+    /// node honours the ask. A coordinator asks only a peer advertising this,
+    /// and the sender gate strips the ask for any other.
+    pub const FRESH_SLICE: u64 = 1 << 60;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -682,7 +691,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 60] = [
+    pub const NAMED: [(u64, &str); 61] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -743,6 +752,7 @@ pub mod features {
         (SERVES_MODEL_HEADER, "SERVES_MODEL_HEADER"),
         (KV_Q8_ON_PROCESSOR, "KV_Q8_ON_PROCESSOR"),
         (KEEPS_REPLY, "KEEPS_REPLY"),
+        (FRESH_SLICE, "FRESH_SLICE"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

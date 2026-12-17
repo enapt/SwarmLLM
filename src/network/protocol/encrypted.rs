@@ -181,6 +181,9 @@ pub fn build_layer_forward_aad(forward: &LayerForward) -> Vec<u8> {
     // The sampling-extras trailer (0x16): `min_p`, `repetition_penalty` and
     // `seed` steer the draw as much as a temperature does.
     super::layer_forward::append_sampling_extras_trailer(&mut aad, forward);
+    // The fresh-slice ask (0x17, #574): which copy of the layers serves the
+    // forward is the sender's to ask, so it is bound like the rest.
+    super::layer_forward::append_fresh_slice_trailer(&mut aad, forward);
 
     aad
 }
@@ -302,6 +305,7 @@ pub fn encode_layer_forward_encrypted(
     super::layer_forward::append_block_rows_wanted_trailer(&mut buf, forward);
     super::layer_forward::append_flow_walk_trailer(&mut buf, forward);
     super::layer_forward::append_sampling_extras_trailer(&mut buf, forward);
+    super::layer_forward::append_fresh_slice_trailer(&mut buf, forward);
 
     Ok(buf)
 }
@@ -545,6 +549,7 @@ pub fn decode_layer_forward_encrypted(
         super::layer_forward::read_flow_walk_trailer(data, &mut cursor, draft_tree_from.is_some())?;
     // RAW too, onto the sampling it extends, until the AAD is rebuilt.
     super::layer_forward::read_sampling_extras_trailer(data, &mut cursor, sampling.as_mut())?;
+    let fresh_slice = super::layer_forward::read_fresh_slice_trailer(data, &mut cursor);
     let _ = cursor;
 
     let mut forward = LayerForward {
@@ -581,6 +586,7 @@ pub fn decode_layer_forward_encrypted(
         stream_branch,
         block_rows_wanted,
         flow_walk,
+        fresh_slice,
     };
 
     // Reconstruct AAD from the parsed forward via the helper. This MUST
@@ -637,6 +643,7 @@ mod tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         }
     }
 
@@ -990,6 +997,58 @@ mod tests {
         );
         other.flow_walk = None;
         assert_ne!(build_layer_forward_aad(&other), aad, "nor drop it");
+    }
+
+    /// The ask for a range loaded on its own (#574) decides which copy of the
+    /// layers serves the forward, so it is sealed: dropped or added on the
+    /// way, the frame no longer opens. It is the LAST trailer, behind the
+    /// sampling extras, in the encrypted frame and the plain one alike, and a
+    /// frame without it reads as no ask.
+    #[test]
+    fn a_fresh_slice_ask_is_sealed_and_survives_both_frames() {
+        let mut orig = base_forward();
+        orig.sampling = Some(crate::types::SamplingParams {
+            temperature: 0.7,
+            min_p: 0.05,
+            seed: Some(3),
+            ..Default::default()
+        });
+        orig.fresh_slice = true;
+        let bytes = encode_layer_forward_encrypted(&orig, vec![0u8; 32]).unwrap();
+        assert_eq!(bytes.last(), Some(&0x17), "last, after the extras");
+        let (decoded, _sealed, aad) = decode_layer_forward_encrypted(&bytes).unwrap();
+        assert!(decoded.fresh_slice);
+        assert_eq!(decoded.sampling.unwrap().seed, Some(3), "0x16 still reads");
+        assert_eq!(aad, build_layer_forward_aad(&orig));
+        let mut other = orig.clone();
+        other.fresh_slice = false;
+        assert_ne!(
+            build_layer_forward_aad(&other),
+            aad,
+            "a relay must not drop the ask"
+        );
+        let unasked = encode_layer_forward_encrypted(&other, vec![0u8; 32]).unwrap();
+        assert_eq!(unasked.len() + 1, bytes.len(), "no ask, no byte");
+        assert!(
+            !decode_layer_forward_encrypted(&unasked)
+                .unwrap()
+                .0
+                .fresh_slice
+        );
+
+        let plain = crate::network::protocol::encode_layer_forward(&orig).unwrap();
+        assert_eq!(plain.last(), Some(&0x17));
+        assert!(
+            crate::network::protocol::decode_layer_forward(&plain)
+                .unwrap()
+                .fresh_slice
+        );
+        let plain_unasked = crate::network::protocol::encode_layer_forward(&other).unwrap();
+        assert!(
+            !crate::network::protocol::decode_layer_forward(&plain_unasked)
+                .unwrap()
+                .fresh_slice
+        );
     }
 
     /// A streamed check's look-ahead (#382) decides which of the stream's

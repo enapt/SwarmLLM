@@ -4719,6 +4719,7 @@ mod inbound_forward_slot_tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         }
     }
 

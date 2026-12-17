@@ -499,6 +499,7 @@ pub(super) fn build_spec_verify_forward(
         block_rows_wanted: None,
         stream_branch: None,
         flow_walk: None,
+        fresh_slice: false,
     }
 }
 
@@ -1173,6 +1174,7 @@ pub(super) fn build_kv_truncate_forward(
         block_rows_wanted: None,
         stream_branch: None,
         flow_walk: None,
+        fresh_slice: false,
     }
 }
 

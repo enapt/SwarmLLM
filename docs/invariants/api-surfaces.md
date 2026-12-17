@@ -2916,7 +2916,7 @@ trailer `0x16`, last, AAD-bound, clamped after the AAD (`clamp_peer_sampling`); 
 `pipeline_stream::encode_forward_for_wire` (unsealed: `encode_plaintext_forward_for` — the relay and the
 plaintext send had encoded on their own until the security review of 2026-12-12; guard
 `a_forward_reaches_the_wire_only_through_the_sender_gate`) — a peer without the bit is sent the forward with
-the extras neutral (`without_extras_it_cannot_read`), never a trailer it would fail the seal on. The door
+the extras neutral (`without_what_it_cannot_read`), never a trailer it would fail the seal on. The door
 checks `repetition_penalty` as the f32 the sampler divides by (`1e-46` rounds to 0). A whole-model hand-off to
 an older peer still drops them, for one release's roll-out.
 

@@ -123,6 +123,7 @@ impl PipelineExecutor {
                     block_rows_wanted: None,
                     stream_branch: None,
                     flow_walk: None,
+                    fresh_slice: false,
                 };
                 self.shared_state
                     .model_process_pool
@@ -176,6 +177,7 @@ impl PipelineExecutor {
                         block_rows_wanted: None,
                         stream_branch: None,
                         flow_walk: None,
+                        fresh_slice: false,
                     };
                     let _ = self
                         .network_tx
@@ -226,6 +228,7 @@ impl PipelineExecutor {
                     block_rows_wanted: None,
                     stream_branch: None,
                     flow_walk: None,
+                    fresh_slice: false,
                 };
                 let attn_partial = self
                     .shared_state
@@ -328,6 +331,7 @@ impl PipelineExecutor {
                         block_rows_wanted: None,
                         stream_branch: None,
                         flow_walk: None,
+                        fresh_slice: false,
                     };
                     let _ = self
                         .network_tx
@@ -378,6 +382,7 @@ impl PipelineExecutor {
                     block_rows_wanted: None,
                     stream_branch: None,
                     flow_walk: None,
+                    fresh_slice: false,
                 };
                 let ffn_partial = self
                     .shared_state
@@ -485,6 +490,7 @@ impl PipelineExecutor {
                 block_rows_wanted: None,
                 stream_branch: None,
                 flow_walk: None,
+                fresh_slice: false,
             };
             let layer_result = self
                 .shared_state

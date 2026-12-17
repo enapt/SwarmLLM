@@ -755,7 +755,7 @@ pub fn encode_forward_for_wire(
     shared_state: &SharedState,
 ) -> Result<Vec<u8>, SwarmError> {
     let neutral;
-    let forward = match without_extras_it_cannot_read(forward, peer_id, shared_state) {
+    let forward = match without_what_it_cannot_read(forward, peer_id, shared_state) {
         Some(stripped) => {
             neutral = stripped;
             &neutral
@@ -784,55 +784,92 @@ pub fn encode_forward_for_wire(
 /// [`encode_forward_for_wire`] for a send that is not session-sealed: the
 /// relay, which seals the bytes for the target its own way, and the plaintext
 /// send with encryption off. The same sender-side gate
-/// ([`without_extras_it_cannot_read`]), no session seal. Guard
+/// ([`without_what_it_cannot_read`]), no session seal. Guard
 /// `a_forward_reaches_the_wire_only_through_the_sender_gate`.
 pub(crate) fn encode_plaintext_forward_for(
     forward: &LayerForward,
     peer_id: &PeerId,
     shared_state: &SharedState,
 ) -> Result<Vec<u8>, SwarmError> {
-    let neutral = without_extras_it_cannot_read(forward, peer_id, shared_state);
+    let neutral = without_what_it_cannot_read(forward, peer_id, shared_state);
     protocol::encode_layer_forward(neutral.as_ref().unwrap_or(forward))
         .map_err(|e| SwarmError::Network(format!("forward encode: {e}")))
 }
 
-/// The forward a peer is sent when it carries sampling extras
-/// (`SamplingParams::carries_extras`: `min_p`, `repetition_penalty`, `seed`)
-/// that peer does not advertise reading — the same forward with the extras
-/// neutral, so the `0x16` trailer is not written — or `None` to send it as it
-/// is. **The one sender-side gate for that trailer**: every forward to a peer
-/// is encoded through [`encode_forward_for_wire`] (or, unsealed,
-/// [`encode_plaintext_forward_for`]), so no path building a
-/// forward has to remember it (an older peer rebuilds the seal's AAD from the
-/// trailers it parsed, and an unknown one fails every encrypted forward). The
-/// copy is made only for such a peer, during a release's roll-out.
-fn without_extras_it_cannot_read(
+/// The forward a peer is sent when it carries something that peer does not
+/// advertise reading — the same forward without it, so its trailer is not
+/// written — or `None` to send it as it is:
+/// - sampling extras (`SamplingParams::carries_extras`: `min_p`,
+///   `repetition_penalty`, `seed`, the `0x16` trailer) to a peer without
+///   `features::SAMPLING_EXTRAS` go neutral;
+/// - the ask for a range loaded on its own (`LayerForward::fresh_slice`, the
+///   `0x17` trailer, #574) to a peer without `features::FRESH_SLICE` is
+///   dropped — it serves the forward as it always has.
+///
+/// **The one sender-side gate for those trailers**: every forward to a peer is
+/// encoded through [`encode_forward_for_wire`] (or, unsealed,
+/// [`encode_plaintext_forward_for`]), so no path building a forward has to
+/// remember it (an older peer rebuilds the seal's AAD from the trailers it
+/// parsed, and an unknown one fails every encrypted forward). The copy is made
+/// only for such a peer, during a release's roll-out.
+fn without_what_it_cannot_read(
     forward: &LayerForward,
     peer_id: &PeerId,
     shared_state: &SharedState,
 ) -> Option<LayerForward> {
-    forward.sampling.as_ref().filter(|s| s.carries_extras())?;
-    let reads_them = crate::network::transport::peer_id_to_node_id(peer_id).is_some_and(|n| {
-        shared_state.peer_advertises_feature(&n, swarmllm_types::node::features::SAMPLING_EXTRAS)
-    });
-    let neutral = neutral_unless_read(forward, reads_them)?;
+    let carries_extras = forward
+        .sampling
+        .as_ref()
+        .is_some_and(|s| s.carries_extras());
+    if !carries_extras && !forward.fresh_slice {
+        return None;
+    }
+    let node = crate::network::transport::peer_id_to_node_id(peer_id);
+    let reads = |bit| {
+        node.as_ref()
+            .is_some_and(|n| shared_state.peer_advertises_feature(n, bit))
+    };
+    use swarmllm_types::node::features;
+    let peer_reads = PeerReads {
+        sampling_extras: reads(features::SAMPLING_EXTRAS),
+        fresh_slice: reads(features::FRESH_SLICE),
+    };
+    let stripped = stripped_unless_read(forward, peer_reads)?;
     tracing::debug!(
         request_id = %forward.request_id,
         %peer_id,
-        "this peer reads no min_p, repetition_penalty or seed — its draws go without them"
+        extras_dropped = carries_extras && !peer_reads.sampling_extras,
+        fresh_slice_dropped = forward.fresh_slice && !peer_reads.fresh_slice,
+        "this peer cannot read part of a forward — it is sent without it"
     );
-    Some(neutral)
+    Some(stripped)
 }
 
-/// [`without_extras_it_cannot_read`]'s answer once the peer's bit is known.
-fn neutral_unless_read(forward: &LayerForward, reads_them: bool) -> Option<LayerForward> {
-    let sampling = forward.sampling.as_ref().filter(|s| s.carries_extras())?;
-    if reads_them {
+/// What a peer advertises reading, of the trailers [`without_what_it_cannot_read`] gates.
+#[derive(Clone, Copy)]
+struct PeerReads {
+    sampling_extras: bool,
+    fresh_slice: bool,
+}
+
+/// [`without_what_it_cannot_read`]'s answer once the peer's bits are known.
+fn stripped_unless_read(forward: &LayerForward, reads: PeerReads) -> Option<LayerForward> {
+    let extras = forward
+        .sampling
+        .as_ref()
+        .filter(|s| s.carries_extras() && !reads.sampling_extras);
+    let fresh_slice = forward.fresh_slice && !reads.fresh_slice;
+    if extras.is_none() && !fresh_slice {
         return None;
     }
-    let mut neutral = forward.clone();
-    neutral.sampling = Some(sampling.without_extras());
-    Some(neutral)
+    let mut stripped = forward.clone();
+    if let Some(sampling) = extras {
+        stripped.sampling = Some(sampling.without_extras());
+    }
+    if fresh_slice {
+        stripped.fresh_slice = false;
+    }
+    Some(stripped)
 }
 
 /// Write a length-prefixed frame: `[len:4 LE][payload]`.
@@ -1165,6 +1202,7 @@ mod tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         }
     }
 
@@ -1204,14 +1242,63 @@ mod tests {
         assert_eq!(got.temperature, 0.8, "the 0x0A trailer still goes");
 
         // A peer that reads them is sent the forward as it is, extras and all.
-        assert!(neutral_unless_read(&forward, true).is_none());
+        let reads_all = PeerReads {
+            sampling_extras: true,
+            fresh_slice: true,
+        };
+        let reads_none = PeerReads {
+            sampling_extras: false,
+            fresh_slice: false,
+        };
+        assert!(stripped_unless_read(&forward, reads_all).is_none());
         // And a forward with nothing extra is never copied at all.
         forward.sampling = Some(crate::types::SamplingParams::default());
-        assert!(neutral_unless_read(&forward, false).is_none());
+        assert!(stripped_unless_read(&forward, reads_none).is_none());
         assert_eq!(
             encode_forward_for_wire(&forward, &peer_id, &state).unwrap(),
             protocol::encode_layer_forward(&forward).unwrap()
         );
+    }
+
+    /// A peer that does not advertise `features::FRESH_SLICE` is never sent the
+    /// ask (#574): it would not read the `0x17` trailer, and an older peer that
+    /// rebuilds the seal's AAD from the trailers it parsed would refuse every
+    /// such forward. One that advertises it is sent the forward as it is; the
+    /// extras and the ask are judged apart.
+    #[test]
+    fn a_peer_that_honours_no_fresh_slice_is_never_asked_for_one() {
+        let mut config = crate::config::Config::default();
+        config.network.enable_encryption = false;
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(tempfile::tempdir().unwrap().path()).unwrap(),
+            Arc::new(Mutex::new(crate::inference::executor::ModelExecutor::new())),
+            None,
+        );
+        let peer = crate::identity::Identity::generate();
+        let peer_id = crate::network::transport::node_id_to_peer_id(peer.node_id()).unwrap();
+        let mut forward = base_layer_forward(vec![5u8; 32]);
+        forward.fresh_slice = true;
+        let sent = encode_forward_for_wire(&forward, &peer_id, &state).unwrap();
+        assert_ne!(sent.last(), Some(&0x17));
+        assert!(!protocol::decode_layer_forward(&sent).unwrap().fresh_slice);
+
+        let reads = |sampling_extras, fresh_slice| PeerReads {
+            sampling_extras,
+            fresh_slice,
+        };
+        assert!(stripped_unless_read(&forward, reads(false, true)).is_none());
+        let stripped = stripped_unless_read(&forward, reads(true, false)).unwrap();
+        assert!(!stripped.fresh_slice);
+        // With extras too, a peer reading only the extras keeps them.
+        forward.sampling = Some(crate::types::SamplingParams {
+            min_p: 0.1,
+            ..Default::default()
+        });
+        let stripped = stripped_unless_read(&forward, reads(true, false)).unwrap();
+        assert!(!stripped.fresh_slice);
+        assert!(stripped.sampling.unwrap().carries_extras());
     }
 
     #[test]

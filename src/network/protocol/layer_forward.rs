@@ -131,6 +131,7 @@ pub fn encode_layer_forward(forward: &LayerForward) -> Result<Vec<u8>, SwarmErro
     append_block_rows_wanted_trailer(&mut buf, forward);
     append_flow_walk_trailer(&mut buf, forward);
     append_sampling_extras_trailer(&mut buf, forward);
+    append_fresh_slice_trailer(&mut buf, forward);
 
     Ok(buf)
 }
@@ -794,6 +795,30 @@ pub(crate) fn read_sampling_extras_trailer(
     Ok(())
 }
 
+/// Write the fresh-slice trailer: `0x17`, one byte and nothing after it — the
+/// coordinator asks this segment to serve its range from a load of exactly
+/// that range, not as a view of a wider copy (`LayerForward::fresh_slice`,
+/// FUTURE_WORK #574). Last, after `0x16`, by the ONE function the plaintext
+/// frame, the encrypted frame and the AAD all call; written only where the ask
+/// is made. Gated at the SENDER on `features::FRESH_SLICE` in ONE place,
+/// `pipeline_stream::encode_forward_for_wire`, which strips the ask for a peer
+/// without the bit, so this writes nothing for it.
+pub(crate) fn append_fresh_slice_trailer(buf: &mut Vec<u8>, forward: &LayerForward) {
+    if forward.fresh_slice {
+        buf.push(0x17);
+    }
+}
+
+/// Read the fresh-slice trailer (`0x17`) at `cursor`: whether the coordinator
+/// asked for the range loaded on its own. Absent reads as no ask.
+pub(crate) fn read_fresh_slice_trailer(data: &[u8], cursor: &mut usize) -> bool {
+    if data.get(*cursor) != Some(&0x17) {
+        return false;
+    }
+    *cursor += 1;
+    true
+}
+
 /// Write the decoded-so-far trailer: `0x08 | n(2 LE) | n × id(4 LE)`.
 ///
 /// **The field this carries never reached the wire at all until 2026-09-21.**
@@ -1256,6 +1281,7 @@ pub fn decode_layer_forward(data: &[u8]) -> Result<LayerForward, SwarmError> {
     let block_rows_wanted = read_block_rows_wanted_trailer(data, &mut cursor)?;
     let flow_walk = read_flow_walk_trailer(data, &mut cursor, draft_tree_from.is_some())?;
     read_sampling_extras_trailer(data, &mut cursor, sampling.as_mut())?;
+    let fresh_slice = read_fresh_slice_trailer(data, &mut cursor);
     if let Some(s) = sampling.as_mut() {
         crate::api::clamp_peer_sampling(s);
     }
@@ -1295,6 +1321,7 @@ pub fn decode_layer_forward(data: &[u8]) -> Result<LayerForward, SwarmError> {
         stream_branch,
         block_rows_wanted,
         flow_walk,
+        fresh_slice,
     })
 }
 
@@ -1346,6 +1373,7 @@ mod tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         }
     }
 

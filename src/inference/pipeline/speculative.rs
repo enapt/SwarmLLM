@@ -187,6 +187,7 @@ impl PipelineExecutor {
                 block_rows_wanted: None,
                 stream_branch: None,
                 flow_walk: None,
+                fresh_slice: false,
             };
             let forward = rebuild_forward();
             if self

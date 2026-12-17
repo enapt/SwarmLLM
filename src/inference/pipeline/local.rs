@@ -534,6 +534,7 @@ impl PipelineExecutor {
             block_rows_wanted,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         };
         // Watched against the request's cancel flag: a client that leaves
         // during a minutes-long prompt pass on this node's processor ends this
@@ -2118,6 +2119,7 @@ mod segment_budget_tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         }
     }
 

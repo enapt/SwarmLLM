@@ -802,6 +802,16 @@ pub struct LayerForward {
     /// `features::RECURRENT_FLOW`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_walk: Option<u16>,
+    /// Asks the segment to serve [`Self::layer_range`] from a load of exactly
+    /// that range (FUTURE_WORK #574), not as a view of a wider copy it holds:
+    /// a copy's card share sits at the copy's front, so a slice past it runs
+    /// on the processor, and the coordinator priced the fresh load cheaper. An
+    /// ask, never a condition: a segment whose copy is in use serves the view
+    /// and says so ([`LayersFrom::Copy`]). `false` on every other forward.
+    /// Travels as the `0x17` trailer, bound into the AAD, only to a peer
+    /// advertising `features::FRESH_SLICE`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_slice: bool,
 }
 
 /// What a forward asks of a segment for a block drafter
@@ -1892,6 +1902,7 @@ mod chunk_assembly_tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         }
     }
 

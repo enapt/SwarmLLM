@@ -721,6 +721,7 @@ pub(super) async fn handle_layer_forward(
                         block_rows_wanted: None,
                         stream_branch: None,
                         flow_walk: flow_walk_onward,
+                        fresh_slice: false,
                     };
                     tracing::info!(
                         request_id = %request_id,
@@ -1847,6 +1848,7 @@ mod chaining_tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         super::handle_layer_forward(state, tx, forward).await;
@@ -1987,6 +1989,7 @@ mod chaining_tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         tokio::time::timeout(
@@ -2361,6 +2364,7 @@ mod tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         };
         let (tx, mut rx) = mpsc::channel(4);
         refuse_forward(
@@ -2519,6 +2523,7 @@ mod tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         };
         let mut answer = crate::types::LayerResult::error(uuid::Uuid::nil(), String::new());
         answer.finish_reason = None;
@@ -2579,6 +2584,7 @@ mod tests {
                 token: 5,
             }),
             flow_walk: None,
+            fresh_slice: false,
         };
         assert_eq!(
             stream_turn_kind(&spare, 3),
@@ -2746,6 +2752,7 @@ mod forward_positions_tests {
             block_rows_wanted: None,
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         };
         let piece = turn_wait(&f);
         assert_eq!(

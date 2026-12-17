@@ -841,6 +841,7 @@ impl PipelineExecutor {
             },
             stream_branch: None,
             flow_walk: None,
+            fresh_slice: false,
         };
         if state.pending_layer_results.len() >= super::MAX_PENDING_LAYER_RESULTS {
             return Err(SwarmError::ServiceUnavailable(
