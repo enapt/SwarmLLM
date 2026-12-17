@@ -72,7 +72,7 @@ pub use models::{
     LocalModelsRegistered, ModelMgmt, P2pDownloadSlot, PartsKeptReport, ShardDownloadClaim,
     FOREIGN_WISHLIST_MAX_AGE_MS, MAX_FOREIGN_WISHLIST_ENTRIES,
 };
-pub use peer_links::{PeerLink, PeerLinks};
+pub use peer_links::{PeerLink, PeerLinks, Reached};
 pub use peer_outliers::PeerOutliers;
 pub use peer_speed::{PeerSpeed, PromptRead, Ranking, TimedOn, WorkKind};
 pub use prompt_admission::PeerPromptFit;

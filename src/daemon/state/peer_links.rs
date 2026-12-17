@@ -10,8 +10,9 @@
 //!
 //! Written ONLY by the network manager's connection handlers
 //! (`handle_connection_established` / `handle_connection_closed`); read by the
-//! peers list (`/api/admin/peers`, `links`) and the diagnostics report. Memory
-//! only, display only: nothing routes, prices or refuses by it.
+//! peers list (`/api/admin/peers`, `links`; `reached` on every peer list, the
+//! dashboard's too) and the diagnostics report. Memory only, display only:
+//! nothing routes, prices or refuses by it.
 //!
 //! Prior art: Kubo's `ipfs swarm peers -v` — each connection's address, where a
 //! circuit names its relay, and its direction.
@@ -51,6 +52,15 @@ impl PeerLink {
             "them"
         }
     }
+}
+
+/// How a peer is reached now ([`PeerLinks::reached`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reached {
+    /// At least one live connection is direct.
+    Direct,
+    /// Only through circuits, via this relay where one names it.
+    Relayed(Option<PeerId>),
 }
 
 /// Most connections kept for one peer. libp2p holds a few at most (a circuit,
@@ -104,6 +114,27 @@ impl PeerLinks {
     /// `peer`'s live connections, oldest first.
     pub fn of(&self, peer: &PeerId) -> Vec<PeerLink> {
         self.0.get(peer).map(|l| l.clone()).unwrap_or_default()
+    }
+
+    /// How `peer` is reached now, in one word for the dashboard's computers
+    /// table (#578 (3)): directly where ANY live connection is direct — a hole
+    /// punch adds a direct connection beside the circuit it upgraded, and
+    /// traffic takes it — else through a relay, named where its circuit names
+    /// one; `None` with no connection recorded. Display only, like the rest of
+    /// this map.
+    ///
+    /// Prior art: Syncthing's device panel shows each device's connection type
+    /// (relay or direct) in its row; Kubo's WebUI peers table its latency and
+    /// connection — the direction #578 (3) took from both.
+    pub fn reached(&self, peer: &PeerId) -> Option<Reached> {
+        let links = self.0.get(peer)?;
+        if links.is_empty() {
+            return None;
+        }
+        if links.iter().any(|l| !l.relayed) {
+            return Some(Reached::Direct);
+        }
+        Some(Reached::Relayed(links.iter().find_map(|l| l.relayed_via)))
     }
 
     /// Every live connection, with its peer.
@@ -183,6 +214,30 @@ mod tests {
             links.peer_at(&"/ip4/192.0.2.8/tcp/1".parse().unwrap()),
             None
         );
+    }
+
+    /// A peer is reached directly once any connection is direct — the one a
+    /// hole punch adds beside its circuit — through its relay while only
+    /// circuits stand, and not at all once the last closes.
+    #[test]
+    fn a_peer_is_reached_directly_once_any_connection_is_direct() {
+        let links = PeerLinks::default();
+        let (peer, relay) = (PeerId::random(), PeerId::random());
+        assert_eq!(links.reached(&peer), None);
+        links.up(peer, link(1, Some(relay), Some("pex")));
+        assert_eq!(links.reached(&peer), Some(Reached::Relayed(Some(relay))));
+        links.up(peer, link(2, None, None));
+        assert_eq!(links.reached(&peer), Some(Reached::Direct));
+        links.down(&peer, ConnectionId::new_unchecked(2));
+        assert_eq!(links.reached(&peer), Some(Reached::Relayed(Some(relay))));
+        links.down(&peer, ConnectionId::new_unchecked(1));
+        assert_eq!(links.reached(&peer), None);
+
+        // A circuit whose relay no address names is still a relayed one.
+        let mut unnamed = link(3, None, None);
+        unnamed.relayed = true;
+        links.up(peer, unnamed);
+        assert_eq!(links.reached(&peer), Some(Reached::Relayed(None)));
     }
 
     /// A peer that opens connection after connection keeps only the newest few.

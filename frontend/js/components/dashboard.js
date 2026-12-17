@@ -2368,6 +2368,10 @@
           (p.swarm_use || '') + '|' + p.auto_manage + '|' + p.updates_itself + '|' +
           (p.inference_held_because || '') + '|' +
           (p.ran_for_them || 0) + '|' + (p.ran_for_us || 0) + '|' +
+          (p.measured_min_rtt_ms || 0) + '|' + (p.rtt_samples || 0) + '|' +
+          (p.reached || '') + '|' + (p.relayed_via || '') + '|' +
+          (p.releases_behind == null ? '' : p.releases_behind) + '|' +
+          (p.est_tokens_per_sec || 0) + '|' +
           // Uptime to the minute: the row shows it no finer, so a peer_list
           // burst inside the same minute still skips the rebuild.
           Math.floor((p.uptime_seconds || 0) / 60);
@@ -2426,6 +2430,16 @@
         return (App.networkMap && App.networkMap.countryName) ? App.networkMap.countryName(code) : code;
       }
 
+      // The round trip a row shows: the least this node has measured to it
+      // (`measured_min_rtt_ms`, the windowed minimum the network coordinates
+      // are fed) where it has one — the last sample (`latency_ms`) carries
+      // the far computer's scheduling delay and jumps between 5 and 150 ms
+      // against one ~1 ms away (`api/admin.rs`) — else the last sample (#578).
+      function _rttShown(p) {
+        if (typeof p.measured_min_rtt_ms === 'number') return Math.max(1, Math.round(p.measured_min_rtt_ms));
+        return p.latency_ms || null;
+      }
+
       // Sort peers
       var sortKey = App.dashboard._peerSort;
       var sortDir = App.dashboard._peerSortDir;
@@ -2442,7 +2456,7 @@
           vb = (b.nickname || b.node_id || '').toLowerCase();
           return sortDir === 'asc' ? (va < vb ? -1 : va > vb ? 1 : 0) : (va > vb ? -1 : va < vb ? 1 : 0);
         }
-        if (sortKey === 'latency') { va = a.latency_ms || 99999; vb = b.latency_ms || 99999; }
+        if (sortKey === 'latency') { va = _rttShown(a) || 99999; vb = _rttShown(b) || 99999; }
         else if (sortKey === 'shards') { va = a.hosted_shards || 0; vb = b.hosted_shards || 0; }
         else if (sortKey === 'trust') { va = a.trust_score || 0; vb = b.trust_score || 0; }
         else if (sortKey === 'for_you') { va = a.ran_for_us || 0; vb = b.ran_for_us || 0; }
@@ -2490,6 +2504,23 @@
           (p.is_lan_peer
             ? ' <span class="badge badge-purple lan-badge">' + U.escapeHtml(I18n.t('dashboard.peer_type_lan')) + '</span>'
             : ' <span class="badge badge-blue">' + U.escapeHtml(I18n.t('dashboard.peer_type_remote')) + '</span>');
+        // Reached only through a relay (`reached`, `PeerLinks::reached`,
+        // #578): every message to it goes through a third computer, named
+        // from this same list where its circuit names one. A fact, not a
+        // fault — the neutral tag; nothing is shown for a direct connection.
+        if (p.reached === 'relayed') {
+          var viaPeer = p.relayed_via
+            ? peers.filter(function(q) { return q.node_id === p.relayed_via; })[0]
+            : null;
+          var viaName = viaPeer
+            ? (viaPeer.nickname || (viaPeer.node_id || '').substring(0, 8))
+            : (p.relayed_via ? p.relayed_via.substring(0, 8) : '');
+          var relayTip = viaName
+            ? I18n.t('dashboard.peer_relayed_tip', { via: viaName })
+            : I18n.t('dashboard.peer_relayed_tip_unnamed');
+          lanBadge += ' <span class="badge badge-os" title="' + U.escapeHtml(relayTip) + '">' +
+            U.escapeHtml(I18n.t('dashboard.peer_relayed')) + '</span>';
+        }
         // Its operating system, as the leaderboard names it (`U.osName`): the
         // family only, which is all a node sends. A computer on a build from
         // before the field sends none and gets no badge rather than a guess.
@@ -2559,7 +2590,13 @@
             U.escapeHtml(I18n.t('dashboard.peer_takes_only')) + '</span>';
         }
         var dotClass = p.healthy ? 'online' : 'degraded';
-        var latency = p.latency_ms ? p.latency_ms + 'ms' : '\u2014';
+        var rtt = _rttShown(p);
+        var latency = rtt ? rtt + 'ms' : '\u2014';
+        if (rtt && typeof p.measured_min_rtt_ms === 'number' && p.rtt_samples) {
+          latency = '<span title="' + U.escapeHtml(I18n.t('dashboard.peer_rtt_tip', {
+            count: p.rtt_samples, min: rtt, last: p.latency_ms || rtt
+          })) + '">' + latency + '</span>';
+        }
         var shards = p.hosted_shards || 0;
         // A peer that has never done work for us sits at the starting score,
         // so every peer on a quiet node reads "50%" — which says we measured
@@ -2578,6 +2615,18 @@
         // every node and makes it obvious at a glance when a peer is on an older
         // build (a real help when a bug behaves differently across machines).
         var verText = p.version ? 'v' + U.escapeHtml(p.version) : '';
+        // How many releases behind the newest this node knows of
+        // (`releases_behind`, #578): one behind still takes part; two or more
+        // set it aside, and its "Out of date" tag says why.
+        var behindText = (typeof p.releases_behind === 'number' && p.releases_behind >= 1)
+          ? U.escapeHtml(I18n.t('dashboard.peer_releases_behind', { count: p.releases_behind }))
+          : '';
+        // Its own estimate of a 7B model's speed (`est_tokens_per_sec`,
+        // measured on a processor, read off the card's memory speed on a
+        // card), on the hardware's tip: 0 from a computer that sent none.
+        var speedTip = p.est_tokens_per_sec > 0
+          ? '\n' + I18n.t('dashboard.peer_speed_tip', { rate: Math.round(p.est_tokens_per_sec) })
+          : '';
         var hwText = '';
         if (p.gpu) {
           // Vendor marker from the reported adapter name. Purely cosmetic, and
@@ -2594,7 +2643,7 @@
           // Its memory beside its name: that is what decides which models
           // the card can run, and two cards of one name can differ in it.
           var vram = p.gpu_vram_mb ? ' (' + U.formatMB(p.gpu_vram_mb) + ')' : '';
-          hwText = '<span title="' + U.escapeHtml(I18n.t('dashboard.gpu_label')) + ': ' + U.escapeHtml(p.gpu + vram) + '">' +
+          hwText = '<span title="' + U.escapeHtml(I18n.t('dashboard.gpu_label') + ': ' + p.gpu + vram + speedTip) + '">' +
             vendor + ' ' + U.escapeHtml(p.gpu + vram) + '</span>';
         } else if (p.version) {
           // Only claim "CPU" once the peer has actually reported a capability
@@ -2613,7 +2662,7 @@
             if (p.cpu.cores) cpuText += ' ' + U.escapeHtml(I18n.t('hw.cores', { cores: p.cpu.cores }));
             cpuTip += ' \u2014 ' + p.cpu.name;
           }
-          hwText = '<span title="' + U.escapeHtml(cpuTip) + '">\u2699 ' + cpuText + '</span>';
+          hwText = '<span title="' + U.escapeHtml(cpuTip + speedTip) + '">\u2699 ' + cpuText + '</span>';
         }
         // How long it has been up (a computer that keeps restarting shows here
         // first) and how many models it holds parts of, named on hover.
@@ -2625,7 +2674,7 @@
           ? '<span title="' + U.escapeHtml(models.map(function(m) { return U.formatModelDisplayName(m); }).join(', ')) + '">' +
             U.escapeHtml(I18n.t('dashboard.peer_models', { count: models.length })) + '</span>'
           : '';
-        var metaParts = [verText, hwText, upText, modelsText].filter(Boolean);
+        var metaParts = [verText, behindText, hwText, upText, modelsText].filter(Boolean);
         var gpu = metaParts.length
           ? '<div class="text-muted peer-meta">' + metaParts.join(' · ') + '</div>'
           : '';

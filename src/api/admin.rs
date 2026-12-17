@@ -346,6 +346,27 @@ pub fn serialize_peer_to_json(
     });
     if let Some(o) = obj.as_object_mut() {
         o.insert("priced_rtt_ms".into(), serde_json::json!(priced_rtt_ms));
+        // How this node reaches it now (`PeerLinks::reached`, #578 (3)):
+        // `direct`, `relayed` (with the relay's node id where its circuit names
+        // one, so the dashboard can name it from this same list) or `null` with
+        // no connection recorded. No address in it, so every peer list carries
+        // it, the dashboard's included; `links` below has the detail.
+        let reached = peer
+            .peer_id_bytes
+            .as_deref()
+            .and_then(|b| libp2p::PeerId::from_bytes(b).ok())
+            .and_then(|pid| state.metrics.peer_links.reached(&pid));
+        let (reached, relayed_via) = match reached {
+            Some(crate::daemon::state::Reached::Direct) => (Some("direct"), None),
+            Some(crate::daemon::state::Reached::Relayed(via)) => (
+                Some("relayed"),
+                via.and_then(|r| state.peer_to_node_id_from_registry(&r))
+                    .map(|n| n.to_string()),
+            ),
+            None => (None, None),
+        };
+        o.insert("reached".into(), serde_json::json!(reached));
+        o.insert("relayed_via".into(), serde_json::json!(relayed_via));
     }
     if let Some(o) = obj.as_object_mut() {
         // WHY it takes no work, in its own word, beside `can_serve_inference`

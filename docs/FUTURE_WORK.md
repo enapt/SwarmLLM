@@ -10543,8 +10543,12 @@ the 100-event ring the daemon replays on every reconnect is skipped by it, where
 it arrived (old events read "just now") and filtered only by matching text. Category chips (all, requests, models,
 downloads, auto-manage, system) sit on the Activity panel, the choice kept. Of 3, the computers table now says why a
 computer takes no work for others, in its own word (`inference_held_because`: graphics stopped, stopped receiving
-messages from other computers, metered connection, cooling down, updating; one badge each), where it had read only "online". Residual: the rest of 3 (round
-trip, speed, how it is reached, traffic by kind), the event's peer and numbers on a row, and a dashboard opened on
+messages from other computers, metered connection, cooling down, updating; one badge each), where it had read only "online". **More of 3 built 2026-12-17**:
+the round-trip column shows the least this node measured (`measured_min_rtt_ms`, the minimum the coordinates are fed;
+the last sample on the tip, with the count) where it had shown the last raw sample, which jumps 5-150 ms against a
+computer ~1 ms away; a "Relayed" tag where every connection is a circuit, naming its relay (`PeerLinks::reached`,
+`reached` + `relayed_via` on every peer list); "N releases behind" beside the version; its own 7B speed estimate on
+the hardware's tip. Residual: traffic by kind, the event's peer and numbers on a row, and a dashboard opened on
 another computer whose clock differs from the node's: it shows the node's times (held to its own now), where an
 offset read off the HTTP `Date` header would align them (Cristian's algorithm).
 
