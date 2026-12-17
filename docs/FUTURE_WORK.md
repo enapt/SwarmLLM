@@ -1516,7 +1516,12 @@ left**: the two plans were priced 37.9 against 36.4 s where they ran 46 against 
 no room is priced at one token a round (`the_plan_beside_the_drafter`) though its loop yields 3.1, and the far-tail
 figure the room plan reads pools both guessers (0.57 a round under the drafter's flow, 3.1 under the loop, floored to
 1). Kept apart by guesser, the plain split would win by ~15 s, not 1.5 — whichever plan is warm would no longer
-decide.
+decide. **Shipped 2026-12-17 (`724489b53`)**: a finished split is kept under the guesser that ran it
+(`split_rounds::SplitGuesser` — the planner's guesser, or a model's drafter left out), and a plain plan leaving the
+drafter no room is priced at the arm measured without it, measured only, a token a round until then (gotcha #1323; A/B
+`SWARMLLM_YIELD_BY_GUESSER=0`). Residual: a flow-only model's room plan is still priced at the drafter's figure though
+the pace arbiter may give its run to the loop; a plain plan that never wins at a token a round is never measured (no
+exploration of the arm).
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
