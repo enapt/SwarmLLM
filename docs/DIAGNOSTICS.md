@@ -3366,7 +3366,7 @@ an idle box (AMD Ryzen 7 5800H / RTX 3070 Laptop, WSL2) with the live node
 running but idle.
 
 ```bash
-SWARM_BENCH_MODEL=~/.local/share/swarmllm/models/llama-3.2-3b-instruct-q4-k-m \
+SWARM_BENCH_MODEL=~/.local/share/swarmllm-test-models/llama-3.2-3b-instruct-q4-k-m \
 RAYON_NUM_THREADS=4 SWARM_BENCH_REPS=3 \
 ./target/release/examples/prefill_bench     # --no-default-features --features dev
 ```

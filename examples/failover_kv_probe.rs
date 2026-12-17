@@ -16,7 +16,7 @@
 //! this drives, after decoding far enough that there is real history to lose.
 //!
 //! ```bash
-//! SWARM_KV_PROBE_MODEL=~/.local/share/swarmllm/models/llama-3.2-3b-instruct-q4-k-m \
+//! SWARM_KV_PROBE_MODEL=~/.local/share/swarmllm-test-models/llama-3.2-3b-instruct-q4-k-m \
 //!   cargo run --release --no-default-features --features dev \
 //!   --example failover_kv_probe
 //! ```

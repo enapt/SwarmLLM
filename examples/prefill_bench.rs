@@ -8,7 +8,7 @@
 //! `SplitModel::forward` production uses, driven directly.
 //!
 //! ```bash
-//! SWARM_BENCH_MODEL=~/.local/share/swarmllm/models/llama-3.2-3b-instruct-q4-k-m \
+//! SWARM_BENCH_MODEL=~/.local/share/swarmllm-test-models/llama-3.2-3b-instruct-q4-k-m \
 //!   RAYON_NUM_THREADS=4 \
 //!   cargo run --release --no-default-features --features dev --example prefill_bench
 //! ```

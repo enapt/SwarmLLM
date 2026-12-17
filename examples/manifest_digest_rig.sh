@@ -32,7 +32,7 @@
 # it; BIN_A=v0.3.240: full catch-ups both ways, C learned it.
 #
 # Usage: examples/manifest_digest_rig.sh <binary> [out_dir]
-#   MODEL_DIR=~/.local/share/swarmllm/models/tinyllama-1.1b-chat-v1.0.q4-k-m
+#   MODEL_DIR=~/.local/share/swarmllm-test-models/tinyllama-1.1b-chat-v1.0.q4-k-m
 #   BIN_A=, BIN_C=<binary for that node> (default: <binary>)
 set -u
 # Test nodes: no heat hold refuses their work (#440) — the safety kit guards this machine.
