@@ -1056,6 +1056,7 @@ impl HealthMonitor {
                     self.cleanup_stale_peer_shard_downloads();
                     self.cleanup_stale_channels();
                     self.cleanup_stale_peer_id_map();
+                    self.shared_state.forget_round_trips_of_departed_peers();
                     // Holder records of keys that never became peers, gone
                     // unrefreshed past every node's re-announce period (#339).
                     if nonce.is_multiple_of(FULL_REANNOUNCE_EVERY_TICKS) {

@@ -1499,9 +1499,13 @@ rig's slow "cold first reply" (4.3-6.2 tok/s) is the worker's spawn and a 4.6 s 
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
-> **Residual (pre-release review 2026-12-17)**: `exchange_samples` gains an entry per peer ever heard (PEX
-> answers included, outside the registry check) and nothing removes one — ~100 bytes a peer, the same shape
-> as `network_coord_samples`; drop both where `peer_registry` evicts a peer.
+> **Residual (pre-release review 2026-12-17) — FIXED 2026-12-17 on main**: `exchange_samples` gained an entry per
+> peer ever heard and `network_coord_samples` one per peer ever pinged, and nothing removed either. Now ONE sweep
+> each health tick (`SharedState::forget_round_trips_of_departed_peers`), not one call at each of the five places a
+> peer leaves `peer_registry`: an exchange record goes once none of its samples could price (behaviour-identical —
+> `least` answers `None` as no record does); a coordinate window once its peer is unregistered AND past
+> `LATENCY_SAMPLE_MAX_AGE_MS` (`LatencyFilter::is_stale`), so a peer back within 30 min keeps its minimum.
+> Prior art: none needed — a bounded-map sweep, the shape of `cleanup_stale_peer_id_map` beside it.
 `P2` · routing, first hour · **SHIPPED 2026-12-17** (the least of four; the first ~90 s after a peer connects is the residual) — 2026-12-17 · related: #3, #574
 
 **Seen 2026-12-16 13:20Z** (field read, this node 6 min after a restart, `~/swarmllm-gate/n1216b/field/ask27_1`): the

@@ -47,7 +47,9 @@ pub struct MetricsProviders {
     /// whose least PRICES a peer no forward has been timed to yet (#616).
     /// Written ONLY by `SharedState::note_exchange_round_trip` (the two writers
     /// of `PeerInfo::latency_ms`); read ONLY by
-    /// `SharedState::priced_round_trip_ms`. Memory only.
+    /// `SharedState::priced_round_trip_ms`; a record that prices nothing is
+    /// dropped by `SharedState::forget_round_trips_of_departed_peers` (each
+    /// health tick, as is a gone peer's coordinate window above). Memory only.
     pub(crate) exchange_samples:
         DashMap<crate::types::NodeId, super::exchange_price::ExchangeSamples>,
     /// How long each model's recent replies ran — the length the planner

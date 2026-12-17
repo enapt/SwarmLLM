@@ -169,6 +169,15 @@ impl LatencyFilter {
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
+
+    /// Would the next sample flush every one held — is the newest older than
+    /// [`LATENCY_SAMPLE_MAX_AGE_MS`] at `now_ms` (or is there none)? Such a
+    /// window no longer describes the path; its holder may drop it.
+    pub fn is_stale(&self, now_ms: u64) -> bool {
+        self.samples
+            .back()
+            .is_none_or(|(at, _)| *at < now_ms.saturating_sub(LATENCY_SAMPLE_MAX_AGE_MS))
+    }
 }
 
 /// Vivaldi's `c_c`: how far a node moves toward where a sample says it belongs.

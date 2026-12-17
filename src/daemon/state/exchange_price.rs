@@ -110,6 +110,46 @@ impl super::SharedState {
             .note(Instant::now(), ms);
     }
 
+    /// Drop the round-trip records of peers that have gone (#616's residual,
+    /// pre-release review 2026-12-17): `exchange_samples` gained an entry per
+    /// peer ever heard — PEX answers included, outside the registry check —
+    /// and `network_coord_samples` one per peer ever pinged, and nothing
+    /// removed either. Run every health tick, at ONE place rather than at each
+    /// of the five that take a peer out of `peer_registry`, so a sixth cannot
+    /// forget it. An exchange record goes once no sample in it is young enough
+    /// to price ([`ExchangeSamples::least`] answers `None`, as no record
+    /// does); a coordinate window once its peer is out of the registry AND its
+    /// newest sample is past the age the next sample would flush
+    /// (`LatencyFilter::is_stale`) — a peer that reconnects within it keeps
+    /// its minimum. Returns how many records went.
+    pub fn forget_round_trips_of_departed_peers(&self) -> usize {
+        self.forget_round_trips_of_departed_peers_at(
+            Instant::now(),
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+        )
+    }
+
+    pub(crate) fn forget_round_trips_of_departed_peers_at(
+        &self,
+        now: Instant,
+        now_ms: u64,
+    ) -> usize {
+        let before = self.metrics.exchange_samples.len() + self.metrics.network_coord_samples.len();
+        self.metrics
+            .exchange_samples
+            .retain(|_, samples| samples.least(now).is_some());
+        // The registry's keys first: no registry guard is held while the
+        // coordinate map's shards are locked.
+        let registered: std::collections::HashSet<crate::types::NodeId> =
+            self.peer_registry.iter().map(|e| e.key().clone()).collect();
+        self.metrics
+            .network_coord_samples
+            .retain(|peer, window| registered.contains(peer) || !window.is_stale(now_ms));
+        before.saturating_sub(
+            self.metrics.exchange_samples.len() + self.metrics.network_coord_samples.len(),
+        )
+    }
+
     /// What one exchange with this peer is PRICED at (ms): forwarding to it
     /// where a forward has been acknowledged (`ack_srtt_ms`), else the least of
     /// its recent exchanges ([`ExchangeSamples::least`]), else its last sample.
@@ -172,5 +212,107 @@ mod tests {
         s.note(back, 480);
         assert_eq!(s.least(back), Some(480));
         assert_eq!(s.least(back + EXCHANGE_SAMPLE_MAX_AGE * 2), None);
+    }
+
+    /// #616's residual: a peer heard once — a PEX answer, a pong — left an
+    /// entry in both round-trip maps for the life of the process. The sweep
+    /// drops an exchange record once none of its samples could price, and a
+    /// coordinate window once its peer has left the registry and the window
+    /// is past the age the next sample flushes. A registered peer's window,
+    /// and a young record, stay.
+    #[test]
+    fn the_round_trips_of_a_peer_that_has_gone_are_forgotten() {
+        let state = test_state();
+        let gone = crate::types::NodeId([0xA1; 32]);
+        let here = crate::types::NodeId([0xB2; 32]);
+        let fresh = crate::types::NodeId([0xC3; 32]);
+        state.peer_registry.insert(
+            here.clone(),
+            crate::types::PeerInfo {
+                node_id: here.clone(),
+                addresses: vec![],
+                capability: None,
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(40),
+                trust_score: 0.5,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+        let t0 = Instant::now();
+        let t0_ms: u64 = 10_000_000_000;
+        for node in [&gone, &here] {
+            state
+                .metrics
+                .exchange_samples
+                .entry(node.clone())
+                .or_default()
+                .note(t0, 120);
+            state
+                .metrics
+                .network_coord_samples
+                .entry(node.clone())
+                .or_default()
+                .observe(t0_ms, 120.0);
+        }
+        let later = t0 + EXCHANGE_SAMPLE_MAX_AGE + Duration::from_secs(1);
+        let later_ms = t0_ms + swarmllm_types::netcoord::LATENCY_SAMPLE_MAX_AGE_MS + 1;
+        state
+            .metrics
+            .exchange_samples
+            .entry(fresh.clone())
+            .or_default()
+            .note(later, 90);
+        state
+            .metrics
+            .network_coord_samples
+            .entry(fresh.clone())
+            .or_default()
+            .observe(later_ms, 90.0);
+
+        assert_eq!(
+            state.forget_round_trips_of_departed_peers_at(t0, t0_ms),
+            0,
+            "control: every record is young, nothing goes"
+        );
+        assert_eq!(
+            state.forget_round_trips_of_departed_peers_at(later, later_ms),
+            3,
+            "both aged exchange records and the gone peer's aged window go"
+        );
+        let exchange = &state.metrics.exchange_samples;
+        let coords = &state.metrics.network_coord_samples;
+        assert!(!exchange.contains_key(&gone) && !coords.contains_key(&gone));
+        assert!(
+            !exchange.contains_key(&here),
+            "an exchange record that prices nothing goes, registered or not"
+        );
+        assert!(
+            coords.contains_key(&here),
+            "a registered peer keeps its coordinate window"
+        );
+        assert!(exchange.contains_key(&fresh) && coords.contains_key(&fresh));
+    }
+
+    fn test_state() -> std::sync::Arc<crate::daemon::SharedState> {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = crate::daemon::SharedState::new(
+            crate::config::Config::default(),
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        state
     }
 }
