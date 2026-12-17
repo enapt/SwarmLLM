@@ -1184,6 +1184,14 @@ fetches the shortfall. Not built: the per-PART #491 keep. Guard
 `a_popular_model_a_few_layers_short_is_carried_though_nobody_asked`; A/B `SWARMLLM_POPULAR_CARRYING=0`.
 **Field check left**: after the release reaches the fleet, the 35B-A3B answers, and a carrier's "DIAG: the
 computers holding this model cannot run it — fetching parts of it to carry it (#231)" names it.
+**Field check read 2026-12-17 07:20Z — blocked by disk, not decided** (live node, every holder on v0.3.349,
+`~/swarmllm-gate/n1217/f572/`): `qwen-qwen3.6-35b-a3b-q4-k-m` is still refused — "room for about 31 of its 40 layers …
+6871fc97 has room for 0 of the 32 layers it holds". That holder (US, processors only) advertises
+`ram_model_budget_mb=0` and a full store (92,745 MB held against its 80,000 MB setting) — #572's shape exactly. The
+computers that could carry a second copy cannot fetch: this node has room for every layer but 89 GB free under its 103
+GB reserve (it fetches nothing, #1143), and AU's store is full. So no carrier line exists to read; the check waits on
+a carrier with disk. (`qwen3.6-35b-a3b-q4-k-m`: layers 0-17 held by nobody reachable; the `-ud-` build: too few
+holders.)
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · related: #574, #484, #461, #252
