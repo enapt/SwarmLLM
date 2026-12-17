@@ -701,6 +701,7 @@
   "hw.network_measuring": "wordt gemeten…",
   "hw.network_relaying_badge": "Doorgeven voor anderen",
   "hw.network_relaying_tip": "Een deel hiervan is niet je eigen verkeer. Deze computer is bereikbaar vanaf internet en geeft daarom verkeer door tussen computers die elkaar niet rechtstreeks kunnen bereiken — tot nu toe {bytes}. Je kunt dit uitzetten in Instellingen.",
+  "hw.network_sent_breakdown": "Verstuurd sinds de start: {parts} aan modeldelen voor andere computers, {inference} aan vragen en antwoorden, {gossip} aan nieuws over modellen en computers en {rest} aan al het andere (computers vinden, doorsturen, versleuteling).",
   "hw.network_tip": "Alles wat deze computer verstuurt en ontvangt: andere computers vinden, modeldelen delen en inferentie. De uploadlimiet in Instellingen geldt alleen voor het delen van modeldelen.",
   "hw.network_total": "Sinds de start",
   "hw.no_gpu_backend": "Niet gebruikt door deze versie",

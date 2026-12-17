@@ -701,6 +701,7 @@
   "hw.network_measuring": "measuring…",
   "hw.network_relaying_badge": "Relaying for others",
   "hw.network_relaying_tip": "Some of this is not your own traffic. This computer can be reached from the internet, so it passes traffic between computers that cannot reach each other directly — {bytes} passed on so far. You can turn this off in Settings.",
+  "hw.network_sent_breakdown": "Sent since start: {parts} in model parts for other computers, {inference} in questions and answers, {gossip} in news about models and computers, and {rest} in everything else (finding computers, relaying, encryption).",
   "hw.network_tip": "Everything this computer sends and receives: finding other computers, sharing model parts, and inference. The upload limit in Settings applies only to sharing model parts.",
   "hw.network_total": "Since start",
   "hw.no_gpu_backend": "Not used by this build",

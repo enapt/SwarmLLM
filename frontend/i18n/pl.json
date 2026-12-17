@@ -701,6 +701,7 @@
   "hw.network_measuring": "trwa pomiar…",
   "hw.network_relaying_badge": "Przekazuje dla innych",
   "hw.network_relaying_tip": "Część tego to nie twój ruch. Ten komputer jest osiągalny z internetu, więc przekazuje ruch między komputerami, które nie mogą połączyć się bezpośrednio — do tej pory {bytes}. Możesz to wyłączyć w Ustawieniach.",
+  "hw.network_sent_breakdown": "Wysłano od uruchomienia: {parts} w częściach modeli dla innych komputerów, {inference} w pytaniach i odpowiedziach, {gossip} w wiadomościach o modelach i komputerach oraz {rest} na wszystko inne (wyszukiwanie komputerów, przekazywanie, szyfrowanie).",
   "hw.network_tip": "Wszystko, co ten komputer wysyła i odbiera: wyszukiwanie innych komputerów, udostępnianie części modeli i wnioskowanie. Limit wysyłania w Ustawieniach dotyczy wyłącznie udostępniania części modeli.",
   "hw.network_total": "Od uruchomienia",
   "hw.no_gpu_backend": "Nieużywana w tej wersji",

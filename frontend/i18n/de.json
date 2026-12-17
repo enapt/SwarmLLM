@@ -701,6 +701,7 @@
   "hw.network_measuring": "wird gemessen…",
   "hw.network_relaying_badge": "Leitet für andere weiter",
   "hw.network_relaying_tip": "Ein Teil davon ist nicht Ihr eigener Verkehr. Dieser Computer ist aus dem Internet erreichbar und leitet deshalb Verkehr zwischen Computern weiter, die sich nicht direkt erreichen können — bisher {bytes}. Sie können das in den Einstellungen abschalten.",
+  "hw.network_sent_breakdown": "Seit dem Start gesendet: {parts} an Modellteilen für andere Computer, {inference} an Fragen und Antworten, {gossip} an Neuigkeiten über Modelle und Computer und {rest} für alles andere (Computer finden, Weiterleiten, Verschlüsselung).",
   "hw.network_tip": "Alles, was dieser Computer sendet und empfängt: andere Rechner finden, Modellteile teilen und Inferenz. Das Upload-Limit in den Einstellungen gilt nur für das Teilen von Modellteilen.",
   "hw.network_total": "Seit dem Start",
   "hw.no_gpu_backend": "Von dieser Version nicht genutzt",

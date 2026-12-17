@@ -701,6 +701,7 @@
   "hw.network_measuring": "测量中…",
   "hw.network_relaying_badge": "正在为他人中转",
   "hw.network_relaying_tip": "其中一部分并不是你自己的流量。这台电脑可以从互联网访问，因此会在无法直接互连的电脑之间转发流量——目前已转发 {bytes}。你可以在「设置」中关闭。",
+  "hw.network_sent_breakdown": "自启动以来发送：为其他电脑提供的模型部分 {parts}，问题和回答 {inference}，关于模型和电脑的消息 {gossip}，其他一切 {rest}（寻找电脑、中继、加密）。",
   "hw.network_tip": "此电脑收发的全部流量：寻找其他电脑、共享模型部分和推理。设置中的上传限制仅适用于共享模型部分。",
   "hw.network_total": "自启动以来",
   "hw.no_gpu_backend": "此版本未使用",

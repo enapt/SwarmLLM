@@ -701,6 +701,7 @@
   "hw.network_measuring": "midiendo…",
   "hw.network_relaying_badge": "Retransmitiendo para otros",
   "hw.network_relaying_tip": "Parte de esto no es tu propio tráfico. Este ordenador es accesible desde internet, así que pasa tráfico entre ordenadores que no pueden comunicarse directamente: {bytes} retransmitidos hasta ahora. Puedes desactivarlo en Ajustes.",
+  "hw.network_sent_breakdown": "Enviado desde el inicio: {parts} en partes de modelos para otros equipos, {inference} en preguntas y respuestas, {gossip} en novedades sobre modelos y equipos, y {rest} en todo lo demás (buscar equipos, retransmitir, cifrado).",
   "hw.network_tip": "Todo lo que este ordenador envía y recibe: buscar otros equipos, compartir partes de modelos e inferencia. El límite de subida en Ajustes solo se aplica a compartir partes de modelos.",
   "hw.network_total": "Desde el inicio",
   "hw.no_gpu_backend": "Sin usar en esta versión",

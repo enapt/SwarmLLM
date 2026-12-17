@@ -701,6 +701,7 @@
   "hw.network_measuring": "sedang diukur…",
   "hw.network_relaying_badge": "Meneruskan untuk orang lain",
   "hw.network_relaying_tip": "Sebagian dari ini bukan lalu lintas Anda sendiri. Komputer ini bisa dijangkau dari internet, jadi ia meneruskan lalu lintas antar komputer yang tidak bisa saling terhubung langsung — {bytes} sejauh ini. Anda bisa mematikannya di Pengaturan.",
+  "hw.network_sent_breakdown": "Terkirim sejak dimulai: {parts} berupa bagian model untuk komputer lain, {inference} berupa pertanyaan dan jawaban, {gossip} berupa kabar tentang model dan komputer, dan {rest} untuk hal lainnya (mencari komputer, meneruskan, enkripsi).",
   "hw.network_tip": "Semua yang dikirim dan diterima komputer ini: mencari komputer lain, berbagi bagian model, dan inferensi. Batas unggah di Pengaturan hanya berlaku untuk berbagi bagian model.",
   "hw.network_total": "Sejak dimulai",
   "hw.no_gpu_backend": "Tidak digunakan oleh versi ini",

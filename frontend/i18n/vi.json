@@ -701,6 +701,7 @@
   "hw.network_measuring": "đang đo…",
   "hw.network_relaying_badge": "Đang chuyển tiếp cho người khác",
   "hw.network_relaying_tip": "Một phần trong đó không phải lưu lượng của bạn. Máy tính này có thể truy cập từ internet nên nó chuyển tiếp lưu lượng giữa các máy không kết nối trực tiếp được với nhau — đã chuyển {bytes}. Bạn có thể tắt trong Cài đặt.",
+  "hw.network_sent_breakdown": "Đã gửi từ khi khởi động: {parts} phần của mô hình cho các máy tính khác, {inference} câu hỏi và câu trả lời, {gossip} tin tức về mô hình và máy tính, và {rest} cho mọi thứ khác (tìm máy tính, chuyển tiếp, mã hóa).",
   "hw.network_tip": "Mọi thứ máy tính này gửi và nhận: tìm các máy tính khác, chia sẻ phần của mô hình và suy luận. Giới hạn tải lên trong Cài đặt chỉ áp dụng cho việc chia sẻ phần của mô hình.",
   "hw.network_total": "Từ khi khởi động",
   "hw.no_gpu_backend": "Không được bản dựng này sử dụng",

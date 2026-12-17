@@ -701,6 +701,7 @@
   "hw.network_measuring": "misurazione…",
   "hw.network_relaying_badge": "Inoltro per altri",
   "hw.network_relaying_tip": "Parte di questo non è traffico tuo. Questo computer è raggiungibile da internet, quindi fa transitare traffico tra computer che non riescono a raggiungersi direttamente — {bytes} inoltrati finora. Puoi disattivarlo nelle Impostazioni.",
+  "hw.network_sent_breakdown": "Inviato dall'avvio: {parts} di parti di modelli per altri computer, {inference} di domande e risposte, {gossip} di notizie su modelli e computer e {rest} per tutto il resto (ricerca di computer, inoltro, cifratura).",
   "hw.network_tip": "Tutto ciò che questo computer invia e riceve: ricerca di altri computer, condivisione di parti di modelli e inferenza. Il limite di invio nelle Impostazioni vale solo per la condivisione di parti di modelli.",
   "hw.network_total": "Dall'avvio",
   "hw.no_gpu_backend": "Non utilizzata da questa versione",

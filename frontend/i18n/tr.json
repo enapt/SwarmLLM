@@ -701,6 +701,7 @@
   "hw.network_measuring": "ölçülüyor…",
   "hw.network_relaying_badge": "Başkaları için aktarıyor",
   "hw.network_relaying_tip": "Bunun bir kısmı sizin trafiğiniz değil. Bu bilgisayara internetten erişilebiliyor, bu yüzden birbirine doğrudan erişemeyen bilgisayarlar arasında trafik aktarıyor — şimdiye kadar {bytes}. Bunu Ayarlar'dan kapatabilirsiniz.",
+  "hw.network_sent_breakdown": "Başlangıçtan beri gönderilen: diğer bilgisayarlar için model parçaları {parts}, sorular ve yanıtlar {inference}, modeller ve bilgisayarlar hakkındaki haberler {gossip} ve geri kalan her şey {rest} (bilgisayar bulma, aktarma, şifreleme).",
   "hw.network_tip": "Bu bilgisayarın gönderdiği ve aldığı her şey: diğer bilgisayarları bulma, model parçalarını paylaşma ve çıkarım. Ayarlar'daki gönderme sınırı yalnızca model parçalarını paylaşmaya uygulanır.",
   "hw.network_total": "Başlangıçtan beri",
   "hw.no_gpu_backend": "Bu sürümde kullanılmıyor",

@@ -701,6 +701,7 @@
   "hw.network_measuring": "mesure en cours…",
   "hw.network_relaying_badge": "Relais pour d'autres",
   "hw.network_relaying_tip": "Une partie de ce trafic n'est pas le vôtre. Cet ordinateur est joignable depuis internet, il fait donc transiter du trafic entre des ordinateurs qui ne peuvent pas se joindre directement — {bytes} transmis jusqu'ici. Vous pouvez désactiver cela dans les Paramètres.",
+  "hw.network_sent_breakdown": "Envoyé depuis le démarrage : {parts} de parties de modèles pour d'autres ordinateurs, {inference} de questions et de réponses, {gossip} de nouvelles sur les modèles et les ordinateurs, et {rest} pour tout le reste (recherche d'ordinateurs, relais, chiffrement).",
   "hw.network_tip": "Tout ce que cet ordinateur envoie et reçoit : recherche d'autres ordinateurs, partage de parties de modèles et inférence. La limite d'envoi dans les Paramètres ne s'applique qu'au partage de parties de modèles.",
   "hw.network_total": "Depuis le démarrage",
   "hw.no_gpu_backend": "Non utilisé par cette version",

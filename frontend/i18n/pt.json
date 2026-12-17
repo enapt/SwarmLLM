@@ -701,6 +701,7 @@
   "hw.network_measuring": "medindo…",
   "hw.network_relaying_badge": "A retransmitir para outros",
   "hw.network_relaying_tip": "Parte disto não é tráfego seu. Este computador é acessível a partir da internet, por isso faz passar tráfego entre computadores que não se alcançam diretamente — {bytes} encaminhados até agora. Pode desligar isto nas Configurações.",
+  "hw.network_sent_breakdown": "Enviado desde o início: {parts} em partes de modelos para outros computadores, {inference} em perguntas e respostas, {gossip} em notícias sobre modelos e computadores e {rest} em todo o resto (encontrar computadores, retransmissão, criptografia).",
   "hw.network_tip": "Tudo o que este computador envia e recebe: encontrar outros computadores, compartilhar partes de modelos e inferência. O limite de envio nas Configurações se aplica apenas ao compartilhamento de partes de modelos.",
   "hw.network_total": "Desde o início",
   "hw.no_gpu_backend": "Não utilizada por esta versão",

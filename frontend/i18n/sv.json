@@ -701,6 +701,7 @@
   "hw.network_measuring": "mäter…",
   "hw.network_relaying_badge": "Vidarebefordrar åt andra",
   "hw.network_relaying_tip": "En del av det här är inte din egen trafik. Datorn går att nå från internet och skickar därför vidare trafik mellan datorer som inte når varandra direkt — hittills {bytes}. Du kan stänga av det i Inställningar.",
+  "hw.network_sent_breakdown": "Skickat sedan start: {parts} i modelldelar till andra datorer, {inference} i frågor och svar, {gossip} i nyheter om modeller och datorer och {rest} i allt annat (hitta datorer, vidarebefordran, kryptering).",
   "hw.network_tip": "Allt den här datorn skickar och tar emot: att hitta andra datorer, dela modelldelar och inferens. Uppladdningsgränsen i Inställningar gäller bara delning av modelldelar.",
   "hw.network_total": "Sedan start",
   "hw.no_gpu_backend": "Används inte av den här versionen",

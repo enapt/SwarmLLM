@@ -701,6 +701,7 @@
   "hw.network_measuring": "probíhá měření…",
   "hw.network_relaying_badge": "Přeposílá pro ostatní",
   "hw.network_relaying_tip": "Část z toho není váš vlastní provoz. Tento počítač je dostupný z internetu, takže přeposílá provoz mezi počítači, které se navzájem přímo nedosáhnou — zatím {bytes}. Můžete to vypnout v Nastavení.",
+  "hw.network_sent_breakdown": "Odesláno od spuštění: {parts} v částech modelů pro jiné počítače, {inference} v otázkách a odpovědích, {gossip} ve zprávách o modelech a počítačích a {rest} ve všem ostatním (hledání počítačů, přeposílání, šifrování).",
   "hw.network_tip": "Vše, co tento počítač odesílá a přijímá: hledání dalších počítačů, sdílení částí modelů a inference. Limit odesílání v Nastavení platí jen pro sdílení částí modelů.",
   "hw.network_total": "Od spuštění",
   "hw.no_gpu_backend": "V tomto sestavení se nepoužívá",

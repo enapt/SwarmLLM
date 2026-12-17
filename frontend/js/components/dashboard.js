@@ -501,6 +501,35 @@
       App.networkCode.load();
     },
 
+    // What this computer's upload since its start carried (#578 (3)): parts
+    // of models for other computers, questions and answers, and the news
+    // computers gossip, out of the same total the tile shows. "The rest" is
+    // the remainder, named as one: finding computers, relaying for others and
+    // the framing and encryption around every message (gossip's own figure is
+    // its messages' lengths, a floor). Null when the daemon sent no categories
+    // or nothing has been sent, so the hover never shows a breakdown of zero.
+    _uploadBreakdown: function(traffic) {
+      var total = traffic.out_bytes || 0;
+      var parts = traffic.shard_served_bytes;
+      var inference = traffic.inference_out_bytes;
+      if (!total || typeof parts !== 'number' || typeof inference !== 'number') return null;
+      var gossip = typeof traffic.gossip_sent_bytes === 'number' ? traffic.gossip_sent_bytes : 0;
+      var counted = App.dashboard._countedBytes;
+      return I18n.t('hw.network_sent_breakdown', {
+        parts: counted(parts),
+        inference: counted(inference),
+        gossip: counted(gossip),
+        rest: counted(Math.max(0, total - parts - inference - gossip))
+      });
+    },
+
+    // An amount this node COUNTED: zero is "0 KB". `formatBytes` shows a dash
+    // for zero, its sign for a size nobody knows, which in a sentence read
+    // "— in model parts" and "— passed on so far".
+    _countedBytes: function(bytes) {
+      return bytes > 0 ? U.formatBytes(bytes) : '0 KB';
+    },
+
     // The hardware panel, rendered from whichever payload carried it.
     //
     // Extracted so the 2-second live tick can render it too. It used to
@@ -712,13 +741,15 @@
             // the internet, and until now nothing said so anywhere a person
             // looks \u2014 an operator found out months later from their own logs.
             var tip = I18n.t('hw.network_tip');
+            var sentTo = App.dashboard._uploadBreakdown(traffic);
+            if (sentTo) tip += '\n\n' + sentTo;
             var relayEl = document.getElementById('net-relaying');
             if (relayEl) {
               relayEl.hidden = !traffic.relaying_for_others;
               if (traffic.relaying_for_others) {
                 relayEl.textContent = I18n.t('hw.network_relaying_badge');
                 tip += '\n\n' + I18n.t('hw.network_relaying_tip')
-                  .replace('{bytes}', U.formatBytes(traffic.relay_bytes_forwarded || 0));
+                  .replace('{bytes}', App.dashboard._countedBytes(traffic.relay_bytes_forwarded || 0));
               }
             }
             netCell.setAttribute('data-tooltip', tip);

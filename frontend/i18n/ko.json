@@ -701,6 +701,7 @@
   "hw.network_measuring": "측정 중…",
   "hw.network_relaying_badge": "다른 컴퓨터를 중계 중",
   "hw.network_relaying_tip": "이 중 일부는 내 트래픽이 아닙니다. 이 컴퓨터는 인터넷에서 접근할 수 있어 서로 직접 연결하지 못하는 컴퓨터들 사이의 트래픽을 전달합니다 — 지금까지 {bytes}. 설정에서 끌 수 있습니다.",
+  "hw.network_sent_breakdown": "시작 이후 보낸 양: 다른 컴퓨터를 위한 모델 부분 {parts}, 질문과 답변 {inference}, 모델과 컴퓨터에 관한 소식 {gossip}, 그 밖의 모든 것 {rest}(컴퓨터 찾기, 중계, 암호화).",
   "hw.network_tip": "이 컴퓨터가 주고받는 모든 트래픽입니다. 다른 컴퓨터 찾기, 모델 부분 공유, 추론이 포함됩니다. 설정의 업로드 제한은 모델 부분 공유에만 적용됩니다.",
   "hw.network_total": "시작 이후",
   "hw.no_gpu_backend": "이 빌드에서는 사용되지 않음",
