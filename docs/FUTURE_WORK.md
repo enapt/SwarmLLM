@@ -3505,7 +3505,7 @@ holder-set) counter of the first class only, with hysteresis — never a continu
 ### Network and transport
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
-`P3` · network / latency · **OPEN** (seen 2026-12-17; cause not yet separated) · related: #314, gotcha #11
+`P3` · network / latency · **OPEN** (seen 2026-12-17; the write ruled out, the copy removed, cause not found) · related: #314, gotcha #11
 
 **Seen 2026-12-17** (the live node, v0.3.350, uptime ~1.3 h, while it fetched a Qwen3.6 35B part during the tier run):
 two `DIAG: network event loop stalled` lines, both `arm=swarm_event:RequestResponse:reply:ShardData`, 132 and 267 ms,
@@ -3524,6 +3524,13 @@ reason — a runtime thread must not block on file I/O.
 **One cost removed 2026-12-17** (not shown to be the stall): the arm also cloned every chunk, 8 MiB, into
 `AcquisitionCommand::ShardDataReceived` for the acquisition manager, which reads only its length — it now carries
 `chunk_len`. Both stalls were during one 30B part fetched from Australia (~500 MB in 6 min, ~60 chunks).
+**The write is NOT the processor cost (timed 2026-12-17 16:10Z)**: `write_chunk`'s pattern (open, seek, write 8 MiB,
+close; 3 files × 64 chunks on the models' filesystem, 7.5 GB free) took a median 3.5 ms wall / 3.8 ms processor, at most
+6 ms processor; one in 192 waited 167 ms OFF the processor (writeback). The stalls were 141 and 280 ms ON it with none
+off, so moving the write alone would not have removed them. Next: a debug span per step of the arm (the bookkeeping:
+`faster_connected_part_source` → `faster_part_source`'s ranking, `note_part_rate_from`, `acquisition_progress`) or the
+thread sampler (`docs/DIAGNOSTICS.md` § "Which thread is a stalled node sitting in") across a part fetch, before
+changing anything.
 
 
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
