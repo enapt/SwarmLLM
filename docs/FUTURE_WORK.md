@@ -1246,8 +1246,8 @@ of all 80 layers to aa3d1e66: 1.15 tok/s, first token 65.2 s. **Why round 2 chos
 2026-12-13**: aa3d1e66 had served the 70B 41 s before, so `peer_model_is_warm` read it loaded and the hand-off was
 priced with NO load (`cold_load_ms` 0, 56.5 s against the split's 80.8 s, 36.7 s of it a load) — though its own
 capability, heard after that serve, named only the 27B, which had taken the room. A capability built after the serve
-(heard > 5 s after it) now outranks it (`docs/invariants/scheduling.md` § "Absence of a model from a REPORTING
-peer's list", A/B `SWARMLLM_WARM_BY_ITS_WORD=0`). Verified live 07:19Z: the second 70B priced the 3060's load at 52.5 s
+(heard > 5 s after it) now outranks it (`docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR, not the memory
+it has", its paragraph "Absence of a model from a REPORTING peer's list", A/B `SWARMLLM_WARM_BY_ITS_WORD=0`). Verified live 07:19Z: the second 70B priced the 3060's load at 52.5 s
 (was 0) and kept the split: 2.20 tok/s, first token 35.8 s, against the hand-off's 1.15 and 65.2 s.
 **Field reading 2026-12-15 21:31-21:39Z (v0.3.346 on every peer; #427's tier run, `~/swarmllm-gate/n1216/tiers/`):
 three 70B asks from this laptop, right after the 14B's on aa3d1e66, all served, `refused=0` on every admission ask,
@@ -11761,8 +11761,8 @@ grep `^| N |`).
   (`~/swarmllm-gate/n1217/swap1322/D1`, v0.3.349 peers): the candidate line carries
   `split_tokens_per_round_far_head=Some(1.1444921)` beside `split_tokens_per_round=Some(3.09)` and
   `far_tail=Some(1.0)` — the 27B's own far-head figure, measured (prior `None`, so nothing else can fill it). The
-  12-10 live reads, where AU's loaded whole copy decided every plan, are in `docs/invariants/scheduling.md` § "And per
-  HEAD".
+  12-10 live reads, where AU's loaded whole copy decided every plan, are in `docs/invariants/scheduling.md` § "A split is priced for the rounds it
+  takes, not the tokens it writes", its item "And per HEAD".
 
 **Closed 2026-12-16** (#198, #611, #612, #613, #614, #615)
 - #615 — `P2` · perf-request-path, model-independent — **A plan for a model with a block drafter beside it re-read the

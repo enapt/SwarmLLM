@@ -1921,7 +1921,7 @@ Four things a change here must keep.
 - **The DP bound is a sound bound, not a complete search.** It is carried along
   the single best path, so a cheaper predecessor that exhausts the budget can
   hide a costlier one that would have fitted — the same approximation
-  `used_capped` already makes. Both backstops behind it are unchanged: the
+  `used_capped` made then (gone since #614, which sums a capped peer's ranges along the chain). Both backstops behind it are unchanged: the
   exact summed check, and the next relaxation.
 - **Every pass says which one it is.** The `PeersAtCeiling` line promises a
   re-plan and can now keep it: the only refusal it invites is a peer's, and
@@ -5901,7 +5901,7 @@ Tests: `a_peer_handed_a_prompt_is_credited_its_opening_while_it_holds_the_model`
 no credit once it holds part of the model), `a_peer_is_credited_the_opening_it_was_handed`,
 `a_belief_ages_out_and_a_failure_forgets_it`, `a_growing_conversation_is_one_belief`.
 
-**Moved from `arch-scheduling.md` § "A warm prompt is priced warm (2026-09-26)" (rules-file trim):**  **`scheduler::cached_prefix::plan_prompt`** prices the prompt warm for a LOCAL whole-model vertex (`NodeCandidate::cached_prefix_tokens`), for a PEER's whole-model vertex from what this node handed it in the last 300 s (`PromptPlan::handed_off` ← `pipeline::handoff_prompt_cache`, only under `remote_generate::request_may_be_handed_off` and while the peer holds the whole model resident; never from its opt-in announcement; #3 (c)), and for a split SEGMENT this node believes holds its opening for exactly that range (`PromptPlan::split_openings` ← `pipeline::held_openings`, the beliefs a prompt pass resumes from; #10), tokenized via `pipeline::render_prompt_from_header`.
+**Moved from `arch-scheduling.md` § "A warm prompt is priced warm" (rules-file trim):**  **`scheduler::cached_prefix::plan_prompt`** prices the prompt warm for a LOCAL whole-model vertex (`NodeCandidate::cached_prefix_tokens`), for a PEER's whole-model vertex from what this node handed it in the last 300 s (`PromptPlan::handed_off` ← `pipeline::handoff_prompt_cache`, only under `remote_generate::request_may_be_handed_off` and while the peer holds the whole model resident; never from its opt-in announcement; #3 (c)), and for a split SEGMENT this node believes holds its opening for exactly that range (`PromptPlan::split_openings` ← `pipeline::held_openings`, the beliefs a prompt pass resumes from; #10), tokenized via `pipeline::render_prompt_from_header`.
 
 ## Where a peer's models RUN is not whether it owns a card (2026-09-26)
 

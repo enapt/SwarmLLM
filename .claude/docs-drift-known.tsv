@@ -6,9 +6,42 @@ diag	docs/DIAGNOSTICS.md	DIAG: decode graph: the card refused a capture memory �
 diag	docs/DIAGNOSTICS.md	DIAG: fetching a model to guess ahead for splits here (#134)	fields the call does not log: ['none'] (it logs ['model', 'parts', 'replacing'])	@src/model/auto_manage/scoring.rs
 diag	docs/DIAGNOSTICS.md	DIAG: nearby machines' processors were weighed against the cards and the far	fields the call does not log: ['chain'] (it logs ['model', 'winner', 'reason', 'near_ms', 'near_processor_layers', 'short_layers', 'replica_target', 'far_outcome', 'far_ms', 'near_plan', 'far_plan', 'NearChain'])	@src/model/auto_manage/coverage/near_chain.rs
 diag	docs/DIAGNOSTICS.md	DIAG: storage is full and a part the swarm is short of wants a place here	fields the call does not log: ['RoomFor'] (it logs ['model', 'shard', 'holders', 'lacks_mb', 'why'])	@src/model/auto_manage/manager.rs
+names	.claude/rules/arch-inference.md	_ADD_INTO	`…_ADD_INTO=apart`
+names	.claude/rules/arch-inference.md	_BLOCK_DRAFTER	`…_BLOCK_DRAFTER=0`
+names	.claude/rules/arch-inference.md	_COPIED_FFN_BLOCK	`…_COPIED_FFN_BLOCK=budget`
+names	.claude/rules/arch-inference.md	_CUDA_GRAPH_SHED	`…_CUDA_GRAPH_SHED=0`
+names	.claude/rules/arch-inference.md	_GRAPH_EXECS	`…_GRAPH_EXECS=per-shape`
+names	.claude/rules/arch-inference.md	_GRAPH_TOPOLOGIES	`…_GRAPH_TOPOLOGIES=1`
+names	.claude/rules/arch-inference.md	_HALF_ATTN	`…_HALF_ATTN=widen|registers`
+names	.claude/rules/arch-inference.md	_JOIN_AT_READ	`…_JOIN_AT_READ=0`
+names	.claude/rules/arch-inference.md	_KV_F16	`…_KV_F16=0`
+names	.claude/rules/arch-inference.md	_KV_F16_PROCESSOR	`…_KV_F16_PROCESSOR=0`
+names	.claude/rules/arch-inference.md	_KV_HEADS_FIRST	`…_KV_HEADS_FIRST=apart`
+names	.claude/rules/arch-inference.md	_KV_Q8_PROCESSOR	`…_KV_Q8_PROCESSOR=0|1`
+names	.claude/rules/arch-inference.md	_KV_WRITE_PAIR	`…_KV_WRITE_PAIR=apart`
+names	.claude/rules/arch-inference.md	_MERGE_FFN_ON_PROCESSOR	`…_MERGE_FFN_ON_PROCESSOR=0`
+names	.claude/rules/arch-inference.md	_MERGE_PROJECTIONS	`…_MERGE_PROJECTIONS=0`
 names	.claude/rules/arch-inference.md	_ON_CARD	`…_ON_CARD=0`
+names	.claude/rules/arch-inference.md	_ON_HYBRID	`…_ON_HYBRID=0`
+names	.claude/rules/arch-inference.md	_PACE_CARRIED	`…_PACE_CARRIED=0`
+names	.claude/rules/arch-inference.md	_PV_ROWS	`…_PV_ROWS=4`
+names	.claude/rules/arch-inference.md	_Q8_SCORES	`…_Q8_SCORES`
+names	.claude/rules/arch-inference.md	_QK_ROWS	`…_QK_ROWS=4`
+names	.claude/rules/arch-inference.md	_QMATMUL_MMQ	`…_QMATMUL_MMQ=dp4a`
+names	.claude/rules/arch-inference.md	_SIBLING_DRAFTER	`…_SIBLING_DRAFTER=0`
+names	.claude/rules/arch-inference.md	_SILU_Q8	`…_SILU_Q8`
+names	.claude/rules/arch-inference.md	_TREE_ATTN	`…_TREE_ATTN=standard`
+names	.claude/rules/arch-network.md	_NEWCOMER_ORIGIN_FIRST	`…_NEWCOMER_ORIGIN_FIRST=0`
+names	.claude/rules/arch-network.md	_PART_RATE_SWITCH	`…_PART_RATE_SWITCH=0`
+names	.claude/rules/arch-network.md	_SPLIT_PROMPT_CACHE	`…_SPLIT_PROMPT_CACHE=0`
+names	.claude/rules/arch-worker-memory.md	_BY_GAIN	`…_BY_GAIN=0`
+names	.claude/rules/arch-worker-memory.md	_CARRY_BY_ROOM	`…_CARRY_BY_ROOM=0`
+names	.claude/rules/arch-worker-memory.md	_NEAR_VS_FAR	`…_NEAR_VS_FAR=0`
+names	.claude/rules/arch-worker-memory.md	_OFF_SEGMENT_HOLD	`…_OFF_SEGMENT_HOLD=fixed`
 names	.claude/rules/arch-worker-memory.md	_PACK_GAP	`…_PACK_GAP=0`
+names	.claude/rules/arch-worker-memory.md	_PROCESSOR_RUNS	`…_PROCESSOR_RUNS=0`
 names	.claude/rules/workflow.md	user_bug_report_	`user_bug_report_*.txt`
+names	CLAUDE.md	ANTHROPIC_BASE_URL	`ANTHROPIC_BASE_URL`
 names	CLAUDE.md	CLAUDE_CODE_EXPERIMENTAL_CODE_MODE	`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`
 names	docs/ARCHITECTURE.md	Q2_K_R4	`Q2_K_R4`
 names	docs/ARCHITECTURE.md	Q3_K_R4	`Q3_K_R4`
@@ -26,6 +59,7 @@ names	docs/DIAGNOSTICS.md	CuptiUseRawGpuTimestamps	`CuptiUseRawGpuTimestamps=fal
 names	docs/DIAGNOSTICS.md	CurrentControlSet	`HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm`
 names	docs/DIAGNOSTICS.md	EnableDebugInterface	`EnableDebugInterface`
 names	docs/DIAGNOSTICS.md	EnableInterface	`EnableInterface`
+names	docs/DIAGNOSTICS.md	NODE_ARGS	`NODE_ARGS=-v`
 names	docs/DIAGNOSTICS.md	PREV_BIN	`PREV_BIN=<wrapper>`
 names	docs/DIAGNOSTICS.md	SPIN_US	`SPIN_US=2000`
 names	docs/DIAGNOSTICS.md	_cost_ms	`_cost_ms`
@@ -68,6 +102,7 @@ names	docs/FUTURE_WORK.md	EnableDebugInterface	`EnableDebugInterface`
 names	docs/FUTURE_WORK.md	EnableInterface	`EnableInterface`
 names	docs/FUTURE_WORK.md	FLOW_LIVE	`FLOW_LIVE`
 names	docs/FUTURE_WORK.md	GGML_CPU_ALL_VARIANTS	`GGML_CPU_ALL_VARIANTS`
+names	docs/FUTURE_WORK.md	GGML_FA_TILE_KV	`GGML_FA_TILE_KV`
 names	docs/FUTURE_WORK.md	GLIBC_2	`libm.so.6(GLIBC_2.35)`
 names	docs/FUTURE_WORK.md	GeneralPredicates	`GeneralPredicates`
 names	docs/FUTURE_WORK.md	HOLD_FIRST	`HOLD_FIRST=1`
@@ -77,6 +112,7 @@ names	docs/FUTURE_WORK.md	KAD_	`network::behaviour::KAD_*`
 names	docs/FUTURE_WORK.md	KeepReply	`KeepReply`
 names	docs/FUTURE_WORK.md	LevelChoice	`LevelChoice`
 names	docs/FUTURE_WORK.md	LoneRun	`LoneRun::NeverFetchesWhole`
+names	docs/FUTURE_WORK.md	MADV_COLLAPSE	`MADV_COLLAPSE`
 names	docs/FUTURE_WORK.md	MAX_CHAIN_POSITIONS	`cuda_graph::MAX_CHAIN_POSITIONS`
 names	docs/FUTURE_WORK.md	MIMALLOC_ALLOW_LARGE_OS_PAGES	`MIMALLOC_ALLOW_LARGE_OS_PAGES=1`
 names	docs/FUTURE_WORK.md	MIMALLOC_ALLOW_THP	`MIMALLOC_ALLOW_THP=0`
@@ -86,6 +122,7 @@ names	docs/FUTURE_WORK.md	MayFetchWhole	`MayFetchWhole`
 names	docs/FUTURE_WORK.md	NOT_IN_USE	`NOT_IN_USE→IN_USE`
 names	docs/FUTURE_WORK.md	N_THREADS	`N_THREADS`
 names	docs/FUTURE_WORK.md	NeverFetchesWhole	`LoneRun::NeverFetchesWhole`
+names	docs/FUTURE_WORK.md	OLLAMA_KV_CACHE_TYPE	`OLLAMA_KV_CACHE_TYPE=q8_0`
 names	docs/FUTURE_WORK.md	OutOfMemoryError	`c10::OutOfMemoryError`
 names	docs/FUTURE_WORK.md	POSIX_MADV_WILLNEED	`POSIX_MADV_WILLNEED`
 names	docs/FUTURE_WORK.md	Q2_K_R4	`Q2_K_R4`
@@ -95,10 +132,13 @@ names	docs/FUTURE_WORK.md	Q6_K_R4	`Q6_K_R4`
 names	docs/FUTURE_WORK.md	Q8_0_R8	`Q8_0_R8`
 names	docs/FUTURE_WORK.md	Q_in_reg	`Q_in_reg`
 names	docs/FUTURE_WORK.md	RESOURCE_UNAVAILABLE	`RESOURCE_UNAVAILABLE`
+names	docs/FUTURE_WORK.md	RateLimitBurst	`RateLimitBurst`
 names	docs/FUTURE_WORK.md	RecentlyConnectedAddrTTL	`RecentlyConnectedAddrTTL`
+names	docs/FUTURE_WORK.md	RelayedMessage	`RelayedMessage`
 names	docs/FUTURE_WORK.md	SPIN_US	`SPIN_US=2000`
 names	docs/FUTURE_WORK.md	SequenceManager	`SequenceManager`
 names	docs/FUTURE_WORK.md	ServerInfo	`ServerInfo.cache_tokens_left`
+names	docs/FUTURE_WORK.md	StreamingResponse	`StreamingResponse`
 names	docs/FUTURE_WORK.md	StructTag	`StructTag`
 names	docs/FUTURE_WORK.md	SwitchQueue	`SwitchQueue`
 names	docs/FUTURE_WORK.md	TOPOLOGY_CHANGED	`TOPOLOGY_CHANGED`
@@ -107,6 +147,10 @@ names	docs/FUTURE_WORK.md	VLLM_ENGINE_ITERATION_TIMEOUT_S	`VLLM_ENGINE_ITERATION
 names	docs/FUTURE_WORK.md	WSA_FLAG_NO_HANDLE_INHERIT	`WSA_FLAG_NO_HANDLE_INHERIT`
 names	docs/FUTURE_WORK.md	WinEvent	`Get-WinEvent`
 names	docs/FUTURE_WORK.md	WorkerChild	`WorkerChild`
+names	docs/FUTURE_WORK.md	_ADD_INTO	`…_ADD_INTO=apart`
+names	docs/FUTURE_WORK.md	_KEEPS_CARD	`…_KEEPS_CARD=0`
+names	docs/FUTURE_WORK.md	_KV_HEADS_FIRST	`…_KV_HEADS_FIRST=apart`
+names	docs/FUTURE_WORK.md	_SILU_Q8	`…_SILU_Q8`
 names	docs/FUTURE_WORK.md	_build_inference_graph	`_build_inference_graph`
 names	docs/FUTURE_WORK.md	_has_cache_for	`_has_cache_for`
 names	docs/FUTURE_WORK.md	_hf_cancel_flag	`_hf_cancel_flag`
@@ -118,12 +162,16 @@ names	docs/FUTURE_WORK.md	_raw_input_embeddings	`_raw_input_embeddings`
 names	docs/FUTURE_WORK.md	_two_holders_richer_	`…_two_holders_richer_…`
 names	docs/FUTURE_WORK.md	a_drafter_of_the_targets_line_is_fetched_beside_one_the_same_size_of_another	`a_drafter_of_the_targets_line_is_fetched_beside_one_the_same_size_of_another`
 names	docs/FUTURE_WORK.md	a_full_node_gives_back_a_copy_three_holders_richer_for_a_part_one_computer_holds	`a_full_node_gives_back_a_copy_three_holders_richer_for_a_part_one_computer_holds`
+names	docs/FUTURE_WORK.md	a_further_copy_of_a_model_people_use_	`a_further_copy_of_a_model_people_use_*`
+names	docs/FUTURE_WORK.md	a_model_asked_for_more_takes_the_room_	`a_model_asked_for_more_takes_the_room_*`
+names	docs/FUTURE_WORK.md	a_peer_holding_a_copy_is_planned_only_what_it_keeps	`a_peer_holding_a_copy_is_planned_only_what_it_keeps`
 names	docs/FUTURE_WORK.md	a_peer_shares_what_its_card_cannot_hold	`scheduler::a_peer_shares_what_its_card_cannot_hold`
 names	docs/FUTURE_WORK.md	a_split_whose_rounds_carry_three_tokens_	`a_split_whose_rounds_carry_three_tokens_…`
 names	docs/FUTURE_WORK.md	a_whole_run_nobody_would_fetch_does_not_stand_a_chain_down	`a_whole_run_nobody_would_fetch_does_not_stand_a_chain_down`
 names	docs/FUTURE_WORK.md	alloc_delay	`alloc_delay`
 names	docs/FUTURE_WORK.md	allocating_long_lived	`allocating_long_lived`
 names	docs/FUTURE_WORK.md	attached_in_system_memory	`attached_in_system_memory`
+names	docs/FUTURE_WORK.md	attn_scale	`attn_scale`
 names	docs/FUTURE_WORK.md	aux_hidden_states_	`aux_hidden_states_{i}`
 names	docs/FUTURE_WORK.md	backfillfull_ratio	`backfillfull_ratio`
 names	docs/FUTURE_WORK.md	bal313_au_poll	`bal313_au_poll.txt`
@@ -139,6 +187,7 @@ names	docs/FUTURE_WORK.md	clean_spaces	`clean_spaces`
 names	docs/FUTURE_WORK.md	clocks_arm	`clocks_arm*.csv`
 names	docs/FUTURE_WORK.md	common_init_from_params	`common_init_from_params`
 names	docs/FUTURE_WORK.md	contribution_level	`PoolMembership::contribution_level`
+names	docs/FUTURE_WORK.md	copy_is_kept_against	`NodeCandidate::copy_is_kept_against(range)`
 names	docs/FUTURE_WORK.md	credentials_file	`credentials_file`
 names	docs/FUTURE_WORK.md	creep_repro	`creep_repro`
 names	docs/FUTURE_WORK.md	cudarc_free_hook	`cudarc_free_hook.patch`
@@ -146,12 +195,14 @@ names	docs/FUTURE_WORK.md	decode_attn_mma_f16kv_d	`decode_attn_mma_f16kv_d{64,12
 names	docs/FUTURE_WORK.md	delta_rule_flow	`delta_rule_flow`
 names	docs/FUTURE_WORK.md	dxgprocess_close_adapter	`dxgprocess_close_adapter`
 names	docs/FUTURE_WORK.md	expandable_segments	`expandable_segments`
+names	docs/FUTURE_WORK.md	experts_stacked	`MoeFfn::experts_stacked`
 names	docs/FUTURE_WORK.md	find_stop_sequence	`sampling::find_stop_sequence`
 names	docs/FUTURE_WORK.md	flash_attn_ext_f16	`flash_attn_ext_f16<128,128,1,8>`
 names	docs/FUTURE_WORK.md	flash_attn_stream_k_fixup_uniform	`flash_attn_stream_k_fixup_uniform`
 names	docs/FUTURE_WORK.md	flowing_levels_pace	`flowing_levels_pace`
 names	docs/FUTURE_WORK.md	flowsweep_hold	`flowsweep_hold`
 names	docs/FUTURE_WORK.md	forward_room_mb	`forward_room_mb=409`
+names	docs/FUTURE_WORK.md	free_disk	`free_disk`
 names	docs/FUTURE_WORK.md	fused_gdn_ar	`fused_gdn_ar`
 names	docs/FUTURE_WORK.md	fused_gdn_ch	`fused_gdn_ch`
 names	docs/FUTURE_WORK.md	fused_recurrent_gated_delta_rule	`fused_recurrent_gated_delta_rule`
@@ -174,7 +225,9 @@ names	docs/FUTURE_WORK.md	image_gc_manager	`image_gc_manager.go`
 names	docs/FUTURE_WORK.md	iqk_convert_q4_k_r4_q8_k_r16	`iqk_convert_q4_k_r4_q8_k_r16`
 names	docs/FUTURE_WORK.md	iqk_repack_tensor	`iqk_repack_tensor`
 names	docs/FUTURE_WORK.md	iterate_rpc_inference	`iterate_rpc_inference`
+names	docs/FUTURE_WORK.md	kept_most_by	`KeptBy::kept_most_by`
 names	docs/FUTURE_WORK.md	key_length_mla	`key_length_mla`
+names	docs/FUTURE_WORK.md	kv_cache_dtype	`kv_cache_dtype=fp8`
 names	docs/FUTURE_WORK.md	layers_offered	`layers_offered`
 names	docs/FUTURE_WORK.md	layers_offered_at	`layers_offered_at`
 names	docs/FUTURE_WORK.md	llama_memory_breakdown	`llama_memory_breakdown`
@@ -188,6 +241,7 @@ names	docs/FUTURE_WORK.md	mul_mat_vec_q4_K	`mul_mat_vec_q4_K`
 names	docs/FUTURE_WORK.md	mul_mat_vec_q8_0_q8_1	`mul_mat_vec_q8_0_q8_1`
 names	docs/FUTURE_WORK.md	mullo_epi32	`mullo_epi32`
 names	docs/FUTURE_WORK.md	n314r_au_poll	`n314r_au_poll.txt`
+names	docs/FUTURE_WORK.md	n_ON_1	`n_ON_1`
 names	docs/FUTURE_WORK.md	never_cut_from_the_count	`…never_cut_from_the_count`
 names	docs/FUTURE_WORK.md	note_piece_timed	`note_piece_timed`
 names	docs/FUTURE_WORK.md	num_ctx	`num_ctx`
@@ -196,9 +250,11 @@ names	docs/FUTURE_WORK.md	nvidia_smi	`vram::nvidia_smi`
 names	docs/FUTURE_WORK.md	observed_prefill_ms_per_layer_byte	`observed_prefill_ms_per_layer_byte`
 names	docs/FUTURE_WORK.md	of_two_drafters_the_same_size_the_one_of_the_targets_line_drafts	`of_two_drafters_the_same_size_the_one_of_the_targets_line_drafts`
 names	docs/FUTURE_WORK.md	offload_prompt_only	`offload_prompt_only`
+names	docs/FUTURE_WORK.md	over_its_limit_	`room_wanted::over_its_limit_*`
 names	docs/FUTURE_WORK.md	parse_card_heat	`parse_card_heat`
 names	docs/FUTURE_WORK.md	parse_card_target	`parse_card_target`
 names	docs/FUTURE_WORK.md	parts_for_the_capability	`parts_for_the_capability`
+names	docs/FUTURE_WORK.md	past_its_limit_	`past_its_limit_*`
 names	docs/FUTURE_WORK.md	peers_loaded	`peers_loaded`
 names	docs/FUTURE_WORK.md	prefix_length	`prefix_length`
 names	docs/FUTURE_WORK.md	probe_540_the_30b_fleet	`probe_540_the_30b_fleet`
@@ -226,8 +282,11 @@ names	docs/FUTURE_WORK.md	ssm_conv_silu_tree	`ssm_conv_silu_tree`
 names	docs/FUTURE_WORK.md	step_timeout	`step_timeout`
 names	docs/FUTURE_WORK.md	still_joins_a_chain_of_cards	`…still_joins_a_chain_of_cards`
 names	docs/FUTURE_WORK.md	stop_buffer_length	`stop_buffer_length`
+names	docs/FUTURE_WORK.md	storage_disk_full	`storage_disk_full`
+names	docs/FUTURE_WORK.md	storage_over_budget	`activity.storage_over_budget`
 names	docs/FUTURE_WORK.md	string_find_partial_stop	`string_find_partial_stop`
 names	docs/FUTURE_WORK.md	swap_in	`CacheEngine.swap_in`
+names	docs/FUTURE_WORK.md	the_ceiling_gives_back_	`prune::…::the_ceiling_gives_back_*`
 names	docs/FUTURE_WORK.md	the_pipelined_kernels_are_the_serial_ones_bit_for_bit	`the_pipelined_kernels_are_the_serial_ones_bit_for_bit`
 names	docs/FUTURE_WORK.md	threads_fresh303	`threads_fresh303.txt`
 names	docs/FUTURE_WORK.md	tier27_1130	`tier27_1130`
@@ -251,6 +310,7 @@ names	docs/FUTURE_WORK.md	vec_dot_q4_K_q8_K	`vec_dot_q4_K_q8_K`
 names	docs/FUTURE_WORK.md	vl_merger	`qwen2.5vl_merger`
 names	docs/FUTURE_WORK.md	weight_loader	`weight_loader`
 names	docs/FUTURE_WORK.md	with_pool_fragments	`with_pool_fragments`
+names	docs/FUTURE_WORK.md	x70_1211	`x70_1211`
 names	docs/NETWORKING_PLAN.md	RelayedInference	`SwarmMessage::RelayedInference { target: NodeId, inner: sealed bytes }`
 names	docs/RELEASE_SIGNING.md	audit_2026	`audit_2026-04-29`
 names	docs/bench_results/README.md	event_timing_post_v1_2026	`event_timing_post_v1_2026-04-25.txt`
@@ -276,35 +336,48 @@ names	docs/invariants/api-surfaces.md	BaseModel	`BaseModel`
 names	docs/invariants/api-surfaces.md	CallToolResult	`CallToolResult`
 names	docs/invariants/api-surfaces.md	ChoiceDelta	`ChoiceDelta`
 names	docs/invariants/api-surfaces.md	NANOBOT_STREAM_IDLE_TIMEOUT_S	`NANOBOT_STREAM_IDLE_TIMEOUT_S`
+names	docs/invariants/api-surfaces.md	ParserLimits	`ParserLimits`
 names	docs/invariants/api-surfaces.md	RESOURCE_UNAVAILABLE	`RESOURCE_UNAVAILABLE`
 names	docs/invariants/api-surfaces.md	ServerState	`ServerState`
+names	docs/invariants/api-surfaces.md	StreamingResponse	`StreamingResponse`
 names	docs/invariants/api-surfaces.md	accept_tokens	`accept_tokens`
 names	docs/invariants/api-surfaces.md	grammar_bitmask	`StructuredOutputManager.grammar_bitmask`
 names	docs/invariants/api-surfaces.md	openai_harmony	`openai_harmony`
 names	docs/invariants/api-surfaces.md	prompt_filter_results	`prompt_filter_results`
 names	docs/invariants/api-surfaces.md	prompt_fits_window	`prompt_fits_window`
 names	docs/invariants/api-surfaces.md	session_key	`claude_sub::session_key`
+names	docs/invariants/api-surfaces.md	set_chunked_content_provider	`set_chunked_content_provider`
 names	docs/invariants/api-surfaces.md	stream_iter	`stream_iter.__anext__()`
 names	docs/invariants/api-surfaces.md	template_expects_system	`template_expects_system`
 names	docs/invariants/api-surfaces.md	tier_1120a	`tier_1120a`
 names	docs/invariants/api-surfaces.md	to_chat_messages	`ChatCompletionRequest::to_chat_messages`
+names	docs/invariants/api-surfaces.md	tokenizer_config	`tokenizer_config`
+names	docs/invariants/api-surfaces.md	tool_choice_forbids_tools	`tool_choice_forbids_tools`
 names	docs/invariants/api-surfaces.md	trim_trailing_partial_stop	`trim_trailing_partial_stop`
 names	docs/invariants/api-surfaces.md	trusted_proxies	`trusted_proxies`
 names	docs/invariants/api-surfaces.md	update_draft_token_ids	`update_draft_token_ids`
+names	docs/invariants/inference.md	AnonHugePages	`AnonHugePages`
 names	docs/invariants/inference.md	CUDA_CACHE_PATH	`CUDA_CACHE_PATH`
 names	docs/invariants/inference.md	DUMP_KV_F32	`DUMP_KV_F32=1`
 names	docs/invariants/inference.md	DUMP_NO_REPACK	`DUMP_NO_REPACK=1`
 names	docs/invariants/inference.md	GGML_GELU_FP16	`GGML_GELU_FP16`
 names	docs/invariants/inference.md	GLIBC_TUNABLES	`GLIBC_TUNABLES`
+names	docs/invariants/inference.md	GRAIN_SIZE	`at::internal::GRAIN_SIZE`
 names	docs/invariants/inference.md	ID_CAST	`ID_CAST=inside`
 names	docs/invariants/inference.md	IN_OPEN	`IN_OPEN`
 names	docs/invariants/inference.md	LayerEndHook	`LayerEndHook`
+names	docs/invariants/inference.md	MADV_HUGEPAGE	`MADV_HUGEPAGE`
 names	docs/invariants/inference.md	MIMALLOC_ALLOW_THP	`MIMALLOC_ALLOW_THP=0`
 names	docs/invariants/inference.md	MIMALLOC_PURGE_DELAY	`MIMALLOC_PURGE_DELAY=30000`
+names	docs/invariants/inference.md	MIMALLOC_PURGE_DELAY	`MIMALLOC_PURGE_DELAY`
 names	docs/invariants/inference.md	MUL_MAT_ID	`MUL_MAT_ID`
+names	docs/invariants/inference.md	OLLAMA_KV_CACHE_TYPE	`OLLAMA_KV_CACHE_TYPE=q8_0`
 names	docs/invariants/inference.md	PREV_BIN	`PREV_BIN`
+names	docs/invariants/inference.md	Q8_0_R4	`Q8_0_R4`
+names	docs/invariants/inference.md	Q8_WIDEN_ROWS	`Q8_WIDEN_ROWS`
 names	docs/invariants/inference.md	REUSE_FOLLOW_EVENT_DEPENDENCIES	`REUSE_FOLLOW_EVENT_DEPENDENCIES`
 names	docs/invariants/inference.md	SAFETY_KILL_MATCH	`SAFETY_KILL_MATCH`
+names	docs/invariants/inference.md	SWARM_BENCH_PREFETCH	`SWARM_BENCH_PREFETCH`
 names	docs/invariants/inference.md	TOPOLOGY_CHANGED	`TOPOLOGY_CHANGED`
 names	docs/invariants/inference.md	WARM_IDLE	`WARM_IDLE=20`
 names	docs/invariants/inference.md	_FEW_ROWS_BYTES	`…_FEW_ROWS_BYTES=0`
@@ -312,9 +385,11 @@ names	docs/invariants/inference.md	_MMQ_CAPTURED	`…_MMQ_CAPTURED=0`
 names	docs/invariants/inference.md	__ARM_FEATURE_MATMUL_INT8	`__ARM_FEATURE_MATMUL_INT8`
 names	docs/invariants/inference.md	_q4_1_q8_1	`_q4_1_q8_1`
 names	docs/invariants/inference.md	_q5_1_q8_1	`_q5_1_q8_1`
+names	docs/invariants/inference.md	_q8_1	`mul_mat_vec_*_q8_1`
 names	docs/invariants/inference.md	_q8k_rows	`dot_*_q8k_rows::<2|3>`
 names	docs/invariants/inference.md	_raw_input_embeddings	`_raw_input_embeddings`
 names	docs/invariants/inference.md	_xs_ref	`_xs_ref`
+names	docs/invariants/inference.md	add_into	`add_into`
 names	docs/invariants/inference.md	arg_sort	`arg_sort`
 names	docs/invariants/inference.md	attn_temperature_tuning	`attn_temperature_tuning`
 names	docs/invariants/inference.md	build_attn_mha	`build_attn_mha`
@@ -325,18 +400,23 @@ names	docs/invariants/inference.md	calc_rows_per_block	`calc_rows_per_block`
 names	docs/invariants/inference.md	compact_fail	`compact_fail`
 names	docs/invariants/inference.md	compact_stall	`compact_stall`
 names	docs/invariants/inference.md	conv_base	`conv_base`
+names	docs/invariants/inference.md	cvtepi32_ps	`cvtepi32_ps`
+names	docs/invariants/inference.md	cvtepi8_epi32	`cvtepi8_epi32`
 names	docs/invariants/inference.md	decode_attn_mma_f16kv_d	`decode_attn_mma_f16kv_d{64,128,256}`
 names	docs/invariants/inference.md	dot_kernel	`dot_kernel`
+names	docs/invariants/inference.md	experts_stacked	`MoeFfn::experts_stacked`
 names	docs/invariants/inference.md	f_norm_rms_eps	`f_norm_rms_eps`
 names	docs/invariants/inference.md	flash_attn_ext_f16	`flash_attn_ext_f16<128,128,1,8>`
 names	docs/invariants/inference.md	fused_gdn_ar	`fused_gdn_ar`
 names	docs/invariants/inference.md	fused_gdn_ch	`fused_gdn_ch`
 names	docs/invariants/inference.md	g4_soft2	`g4_soft2`
+names	docs/invariants/inference.md	gelu_ab	`gelu_ab.out`
 names	docs/invariants/inference.md	get_op_batch_size	`get_op_batch_size`
 names	docs/invariants/inference.md	ggml_compute_forward_gated_delta_net_one_chunk	`ggml_compute_forward_gated_delta_net_one_chunk`
 names	docs/invariants/inference.md	ggml_cuda_mul_mat_id	`ggml_cuda_mul_mat_id`
 names	docs/invariants/inference.md	ggml_mrope_cache_init	`ggml_mrope_cache_init`
 names	docs/invariants/inference.md	ggml_quantize_mat_q8_K_4x8_generic	`repack.cpp::ggml_quantize_mat_q8_K_4x8_generic`
+names	docs/invariants/inference.md	ggml_vec_geglu_f32	`ggml_vec_geglu_f32`
 names	docs/invariants/inference.md	gumbeldump_c15	`gumbeldump_c15-T{07,10}.npz`
 names	docs/invariants/inference.md	inp_embd	`inp_embd`
 names	docs/invariants/inference.md	kv_shared_layer_index	`kv_shared_layer_index`
@@ -349,11 +429,13 @@ names	docs/invariants/inference.md	merge_vision_text_embeddings	`merge_vision_te
 names	docs/invariants/inference.md	model_wants_kv_mirror	`model_wants_kv_mirror`
 names	docs/invariants/inference.md	mtmd_helper_decode_image_chunk	`mtmd_helper_decode_image_chunk`
 names	docs/invariants/inference.md	mul_add_epi8	`mul_add_epi8`
+names	docs/invariants/inference.md	mul_mat_vec_	`mul_mat_vec_*_q8_1`
 names	docs/invariants/inference.md	mul_mat_vec_q8_0_q8_1	`mul_mat_vec_q8_0_q8_1`
 names	docs/invariants/inference.md	norm_shift	`norm_shift`
 names	docs/invariants/inference.md	num_splits_heuristic	`num_splits_heuristic`
 names	docs/invariants/inference.md	offload_op	`offload_op`
 names	docs/invariants/inference.md	op_offload_min_batch_size	`op_offload_min_batch_size`
+names	docs/invariants/inference.md	pair_prof	`pair_prof`
 names	docs/invariants/inference.md	print_info	`print_info`
 names	docs/invariants/inference.md	q6_full	`RUN=q6_full`
 names	docs/invariants/inference.md	rated_beside_a_step_per_	`dsd_controller::rated_beside_a_step_per_{round,guess}`
@@ -362,7 +444,13 @@ names	docs/invariants/inference.md	real_link_rf9b9	`real_link_rf9b9`
 names	docs/invariants/inference.md	recurrent_type_	`recurrent_type_*`
 names	docs/invariants/inference.md	reduce_1Block	`reduce_1Block`
 names	docs/invariants/inference.md	ref_generate	`ref_generate`
+names	docs/invariants/inference.md	reply_par2_	`reply_par2_*`
+names	docs/invariants/inference.md	reply_sc_	`reply_sc_*`
 names	docs/invariants/inference.md	reserved_special_token_247	`<\|reserved_special_token_247\|>…`
+names	docs/invariants/inference.md	rig_pf	`rig_pf.out`
+names	docs/invariants/inference.md	rolled_ab4	`rolled_ab4.out`
+names	docs/invariants/inference.md	rolled_pf	`rolled_pf.out`
+names	docs/invariants/inference.md	rolled_pf3	`rolled_pf3.out`
 names	docs/invariants/inference.md	rope_freq_base_train_swa	`rope_freq_base_train_swa`
 names	docs/invariants/inference.md	run_256_ids	`run_256_ids.out`
 names	docs/invariants/inference.md	run_host	`run_host.console`
@@ -375,20 +463,24 @@ names	docs/invariants/inference.md	set_input_kq_mask	`llama_kv_cache::set_input_
 names	docs/invariants/inference.md	set_mirror_wanted	`set_mirror_wanted`
 names	docs/invariants/inference.md	shuffle_epi32	`shuffle_epi32`
 names	docs/invariants/inference.md	src1_q8_1	`src1_q8_1`
+names	docs/invariants/inference.md	stable_sort	`std::stable_sort`
 names	docs/invariants/inference.md	state_read_data	`state_read_data`
 names	docs/invariants/inference.md	test_deepseek_arch_supported	`test_deepseek_arch_supported`
 names	docs/invariants/inference.md	thp_fault_fallback	`thp_fault_fallback`
 names	docs/invariants/inference.md	tied_output	`tied_output`
 names	docs/invariants/inference.md	tok_cases	`tok_cases`
+names	docs/invariants/inference.md	torch_peak_increase	`torch_peak_increase`
 names	docs/invariants/inference.md	trim_trailing_partial_stop	`inference::trim_trailing_partial_stop`
 names	docs/invariants/inference.md	unary_gated_op_kernel	`unary_gated_op_kernel`
 names	docs/invariants/inference.md	usage_usec	`usage_usec`
+names	docs/invariants/inference.md	v_to_float	`v_to_float`
 names	docs/invariants/inference.md	vec_dot_rows_	`vec_dot_rows_*`
 names	docs/invariants/inference.md	vl_merger	`qwen2.5vl_merger`
 names	docs/invariants/inference.md	zsplit_256	`zsplit_256.patch`
 names	docs/invariants/memory.md	AllocStatus	`AllocStatus.NEVER`
 names	docs/invariants/memory.md	IDLE_HARD_UNLOAD_MULTIPLIER	`IDLE_HARD_UNLOAD_MULTIPLIER`
 names	docs/invariants/memory.md	LoadOperationAlloc	`LoadOperationAlloc`
+names	docs/invariants/memory.md	_MIN_BYTES	`…_MIN_BYTES=1048576`
 names	docs/invariants/memory.md	_evict_until_allocatable	`_evict_until_allocatable`
 names	docs/invariants/memory.md	_footprint_mb	`estimate_*_footprint_mb`
 names	docs/invariants/memory.md	_its_slowest	`…_its_slowest`
@@ -406,6 +498,7 @@ names	docs/invariants/memory.md	gpu_mem_mb	`gpu_mem_mb`
 names	docs/invariants/memory.md	hybrid_layers	`hybrid_layers`
 names	docs/invariants/memory.md	llama_memory_breakdown	`llama_memory_breakdown`
 names	docs/invariants/memory.md	not_ours_to_host	`PruneCandidate::not_ours_to_host`
+names	docs/invariants/memory.md	num_ctx	`num_ctx`
 names	docs/invariants/memory.md	nvidia_smi	`vram::nvidia_smi`
 names	docs/invariants/memory.md	peers_seen	`peers_seen.jsonl`
 names	docs/invariants/memory.md	pool_used	`pool_used`
@@ -416,6 +509,7 @@ names	docs/invariants/memory.md	prune_gives_back_an_uncensored_copy_nobody_chose
 names	docs/invariants/memory.md	prune_waits_for_an_uncensored_copy_nobody_chose_while_it_is_in_use	`prune_waits_for_an_uncensored_copy_nobody_chose_while_it_is_in_use`
 names	docs/invariants/memory.md	real_link_n312r	`real_link_n312r`
 names	docs/invariants/memory.md	real_link_share458b	`real_link_share458b`
+names	docs/invariants/memory.md	release_cached_blocks	`release_cached_blocks`
 names	docs/invariants/memory.md	room_a_hole_lacks	`room_a_hole_lacks`
 names	docs/invariants/memory.md	room_for_holes	`room_for_holes`
 names	docs/invariants/memory.md	spare_for_a_hole	`spare_for_a_hole`
@@ -482,6 +576,7 @@ names	docs/invariants/scheduling.md	WARM_TOKENS	`WARM_TOKENS=160`
 names	docs/invariants/scheduling.md	WaitUntilRunning	`WaitUntilRunning`
 names	docs/invariants/scheduling.md	_SIDE_ROWS	`_SIDE_ROWS`
 names	docs/invariants/scheduling.md	_build_inference_graph	`_build_inference_graph`
+names	docs/invariants/scheduling.md	_far_tail	`NodeCandidate::split_tokens_per_round_far_head{,_far_tail}`
 names	docs/invariants/scheduling.md	copy_edit_prompt	`copy_edit_prompt.txt`
 names	docs/invariants/scheduling.md	find_stop_sequence	`sampling::find_stop_sequence`
 names	docs/invariants/scheduling.md	flowline_copy	`flowline_copy.out`
@@ -503,6 +598,7 @@ names	docs/invariants/scheduling.md	tier_1119p	`tier_1119p`
 names	docs/invariants/scheduling.md	tier_1119q	`tier_1119q`
 names	docs/invariants/scheduling.md	tier_1119r	`tier_1119r`
 names	docs/invariants/scheduling.md	tier_1120a	`tier_1120a`
+names	docs/invariants/scheduling.md	used_capped	`used_capped`
 names	docs/invariants/state-and-config.md	inference_counts	`inference_counts`
 names	docs/invariants/state-and-config.md	record_origin_downloaded_shard	`record_origin_downloaded_shard`
 names	docs/plans/direct_peer_chaining.md	ChainProgress	`ChainProgress`
@@ -524,6 +620,7 @@ names	docs/plans/faster_than_local.md	router_temperature	`router_temperature`
 names	docs/plans/faster_than_local.md	tcp_slow_start_after_idle	`tcp_slow_start_after_idle`
 names	docs/plans/faster_than_local.md	typical_acceptance_sampler	`acceptance_method="typical_acceptance_sampler"`
 names	docs/plans/faster_than_local.md	use_relaxed_acceptance_for_thinking	`use_relaxed_acceptance_for_thinking`
+names	docs/plans/lan_by_speed.md	owners_own	`LayerForward::owners_own: bool`
 names	docs/plans/level_replay.md	LevelKey	`LevelKey`
 names	docs/plans/level_replay.md	a_replayed_flowing_level_reads_as_the_recorded_one	`a_replayed_flowing_level_reads_as_the_recorded_one`
 names	docs/plans/level_replay.md	cache_seqlens	`cache_seqlens`
@@ -542,6 +639,14 @@ names	docs/plans/mid_reply_continuation.md	InferenceSession	`InferenceSession._u
 names	docs/plans/mid_reply_continuation.md	_update_sequence	`InferenceSession._update_sequence`
 names	docs/plans/mid_reply_continuation.md	penalty_last_n	`penalty_last_n`
 names	docs/plans/pipelined_prompt_pass.md	LLAMA_SCHED_MAX_COPIES	`LLAMA_SCHED_MAX_COPIES`
+names	docs/plans/q8_kv_cache.md	HelperQ80	`HelperQ80`
+names	docs/plans/q8_kv_cache.md	OLLAMA_KV_CACHE_TYPE	`OLLAMA_KV_CACHE_TYPE=q8_0`
+names	docs/plans/q8_kv_cache.md	cvtepi32_ps	`cvtepi32_ps`
+names	docs/plans/q8_kv_cache.md	cvtepi8_epi32	`cvtepi8_epi32`
+names	docs/plans/q8_kv_cache.md	decode_attn_mma_f16kv_d	`decode_attn_mma_f16kv_d{64,128,256}`
+names	docs/plans/q8_kv_cache.md	kv_cache_dtype	`kv_cache_dtype=fp8`
+names	docs/plans/q8_kv_cache.md	q8_chunks_read	`q8_chunks_read()`
+names	docs/plans/q8_kv_cache.md	vmlaq_n	`vmlaq_n`
 names	docs/plans/qwen35_support.md	GATED_DELTA_NET	`GATED_DELTA_NET`
 names	docs/plans/qwen35_support.md	GGML_SCHED	`GGML_SCHED`
 names	docs/plans/qwen35_support.md	build_delta_net_chunking	`build_delta_net_chunking`
@@ -661,13 +766,16 @@ paths	docs/DIAGNOSTICS.md	Instant::now	defined under ['model::auto_manage', 'mod
 paths	docs/DIAGNOSTICS.md	Tensor::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	docs/FUTURE_WORK.md	DialError::Transport	defined under ['inference::trace']
 paths	docs/FUTURE_WORK.md	Entry::Absent	defined under ['api::tool_parse', 'model::shard']
+paths	docs/FUTURE_WORK.md	Kind::of	defined under ['', 'api::claude_sub', 'api::openai::responses::truncation']
 paths	docs/FUTURE_WORK.md	Kind::of	defined under ['', 'api::claude_sub', 'api::tool_parse']
 paths	docs/FUTURE_WORK.md	LlamaModel::vocab	defined under ['inference::pipeline::prompt', 'inference::reply_grammar', 'inference::split::entry']
 paths	docs/FUTURE_WORK.md	MmqFailure::NoRoom	defined under ['daemon::state::canonical', 'inference::split::block_drafter', 'inference::split::mtp']
 paths	docs/FUTURE_WORK.md	PeerCondition::Always	defined under ['model::shard']
+paths	docs/FUTURE_WORK.md	PromptAdmissionVerdict::Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::scheduler::cached_prefix']
 paths	docs/FUTURE_WORK.md	PromptAdmissionVerdict::Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::split::prefix_cache']
 paths	docs/FUTURE_WORK.md	QStorage::data	defined under ['api::mcp::types', 'api::openai::responses::background', 'api::openai::types']
 paths	docs/FUTURE_WORK.md	RangeCost::default	defined under ['api::openai::responses::types', 'api::openai::types', 'config']
+paths	docs/FUTURE_WORK.md	Read::take	defined under ['daemon::state::hop_reports', 'daemon::state::swarm_use', 'inference::cuda_pool']
 paths	docs/FUTURE_WORK.md	Scheduler::holders_paused_for_a_moment	defined under ['inference::scheduler']
 paths	docs/FUTURE_WORK.md	Swarm::poll	defined under ['network::manager::loop_stall', 'network::protocol_traffic', 'network::transport']
 paths	docs/FUTURE_WORK.md	Tensor::copy	defined under ['daemon::state::metrics', 'inference::layers', 'inference::pipeline::dsd_flow']
@@ -681,10 +789,13 @@ paths	docs/FUTURE_WORK.md	auto_manage::unused::nobody_runs	defined under ['model
 paths	docs/FUTURE_WORK.md	types::PartsNotListed	defined under ['swarmllm_types::node']
 paths	docs/NETWORKING_PLAN.md	PeerCondition::Always	defined under ['model::shard']
 paths	docs/invariants/api-surfaces.md	Scheduler::holders_paused_for_a_moment	defined under ['inference::scheduler']
+paths	docs/invariants/api-surfaces.md	StreamEvent::Error::status	defined under ['api::admin', 'api::openai', 'api::openai::responses::anthropic_bridge']
 paths	docs/invariants/api-surfaces.md	String::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	docs/invariants/inference.md	BackendDevice::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	docs/invariants/inference.md	Cache::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
+paths	docs/invariants/inference.md	Content::read	defined under ['api::openai::schema_check', 'daemon::metered', 'inference::cuda_pool']
 paths	docs/invariants/inference.md	Content::read	defined under ['daemon::metered', 'inference::cuda_pool', 'inference::layers::qwen35']
+paths	docs/invariants/inference.md	CopyRing::place	defined under ['inference::layers::moe_bank']
 paths	docs/invariants/inference.md	File::open	defined under ['crypto::gossip_seal', 'crypto::session', 'daemon::state::requester_guesses']
 paths	docs/invariants/inference.md	Kind::sums	defined under ['daemon::state::split_rounds']
 paths	docs/invariants/inference.md	KvCache::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
@@ -695,6 +806,7 @@ paths	docs/invariants/inference.md	QTensor::data	defined under ['api::mcp::types
 paths	docs/invariants/inference.md	QuantizedRows::gather	defined under ['inference::layers::qwen35']
 paths	docs/invariants/inference.md	QuantizedType::bytes	defined under ['api::openai::types', 'daemon::state::peer_models', 'daemon::state::peer_speed']
 paths	docs/invariants/inference.md	RepackedQ4K::joined	defined under ['inference::layers', 'inference::model_worker', 'inference::pipeline::remote_generate']
+paths	docs/invariants/inference.md	SharedQ8::layout	defined under ['inference::heads_first']
 paths	docs/invariants/inference.md	Tensor::argmax	defined under ['inference::sampling', 'inference::split::tests::kv_refresh']
 paths	docs/invariants/inference.md	Tensor::id	defined under ['api::admin_models::adapters', 'api::anthropic::types', 'api::claude_session::manager']
 paths	docs/invariants/inference.md	VramFootprintInputs::attention	defined under ['inference::layers', 'inference::split::kv_budget']
@@ -704,10 +816,12 @@ paths	docs/invariants/memory.md	Command::new	defined under ['api::claude_session
 paths	docs/invariants/memory.md	Command::output	defined under ['api::openai::responses::anthropic_bridge', 'api::openai::responses::types', 'inference::layers']
 paths	docs/invariants/memory.md	Disks::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	docs/invariants/memory.md	Disks::refresh	defined under ['inference::split::stand_in', 'network::bandwidth']
+paths	docs/invariants/memory.md	Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::scheduler::cached_prefix']
 paths	docs/invariants/memory.md	Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::split::prefix_cache']
 paths	docs/invariants/memory.md	WorkerMsg::CardFree::reusable_bytes	defined under ['inference::cuda_pool', 'inference::process_pool']
 paths	docs/invariants/memory.md	dispatch::capability_fits_tests::a_capability_listing_more_served_models_than_a_node_could_is_refused	defined under ['daemon::dispatch']
 paths	docs/invariants/memory.md	health::monitor::tests::storage_is_news_only_past_its_deadband	defined under ['health::monitor']
+paths	docs/invariants/network.md	Content::read	defined under ['api::openai::schema_check', 'daemon::metered', 'inference::cuda_pool']
 paths	docs/invariants/network.md	Content::read	defined under ['daemon::metered', 'inference::cuda_pool', 'inference::layers::qwen35']
 paths	docs/invariants/network.md	DashSet::remove	defined under ['model::lora', 'storage::db']
 paths	docs/invariants/network.md	DialError::Transport	defined under ['inference::trace']
@@ -717,10 +831,12 @@ paths	docs/invariants/network.md	Table::Unknown	defined under ['daemon::metered'
 paths	docs/invariants/network.md	TransportError::Other	defined under ['model::huggingface::watcher', 'storage::db', 'swarmllm_types::inference']
 paths	docs/invariants/network.md	TransportError::Other	defined under ['model::huggingface::watcher', 'swarmllm_types::inference']
 paths	docs/invariants/network.md	Url::join	defined under ['inference::model_worker']
+paths	docs/invariants/network.md	WorkerMsg::Progress::from	defined under ['api::openai::responses::types', 'daemon::state::flow_balance', 'daemon::state::peer_header']
 paths	docs/invariants/network.md	WorkerMsg::Progress::from	defined under ['api::openai::responses::types', 'daemon::state::flow_balance', 'daemon::state::prompt_admission']
 paths	docs/invariants/network.md	cli::status::tests::a_node_that_may_not_use_the_swarm_says_why_and_how_to_lift_it	defined under ['cli::status']
 paths	docs/invariants/network.md	types::PartsNotListed	defined under ['swarmllm_types::node']
 paths	docs/invariants/network.md	types::inference::stream_seq	defined under ['daemon::state', 'inference::worker_ipc', 'network::manager::relay']
+paths	docs/invariants/scheduling.md	PromptAdmissionVerdict::Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::scheduler::cached_prefix']
 paths	docs/invariants/scheduling.md	PromptAdmissionVerdict::Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::split::prefix_cache']
 paths	docs/invariants/scheduling.md	Vec::with_capacity	defined under ['inference::split::kv_cache']
 paths	docs/invariants/scheduling.md	pipeline::tests::a_checks_guesses_and_its_reply_are_counted_for_every_peer_they_reach	defined under ['inference::pipeline']
@@ -729,7 +845,9 @@ paths	docs/plans/local_decode_submissions.md	CudaBlas::new	defined under ['api::
 paths	docs/plans/local_decode_submissions.md	CudaGraph::launch	defined under ['inference::heads_first']
 paths	docs/plans/local_decode_submissions.md	CudaRng::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	docs/plans/recurrent_flow.md	FlowTree::walk	defined under ['inference::cuda_graph', 'inference::layers::qwen35', 'inference::model_worker']
+paths	memory/code-map-backend.md	Content::read	defined under ['api::openai::schema_check', 'daemon::metered', 'inference::cuda_pool']
 paths	memory/code-map-backend.md	Content::read	defined under ['daemon::metered', 'inference::cuda_pool', 'inference::layers::qwen35']
+paths	memory/code-map-backend.md	DialOpts::from	defined under ['api::openai::responses::types', 'daemon::state::flow_balance', 'daemon::state::peer_header']
 paths	memory/code-map-backend.md	DialOpts::from	defined under ['api::openai::responses::types', 'daemon::state::flow_balance', 'daemon::state::prompt_admission']
 paths	memory/code-map-backend.md	Guard::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	memory/code-map-backend.md	types::inference::stream_seq	defined under ['daemon::state', 'inference::worker_ipc', 'network::manager::relay']

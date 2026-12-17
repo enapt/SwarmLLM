@@ -1943,3 +1943,11 @@
 {"file": "frontend/css/style.css", "line": 4269, "kind": "dead-css", "summary": ".prune-toast-container/.prune-toast/.show, .text-primary, .truncate, .p-1, .p-2, .card-lg: no class use in JS/HTML", "status": "fixed", "date": "2026-12-09"}
 {"file": "frontend/css/claude-code.css", "line": 91, "kind": "dead-css", "summary": ".cc-bash .cc-bash-output never assigned (only cc-bash-output-dark)", "status": "fixed", "date": "2026-12-09"}
 {"file": "frontend/i18n/th.json", "line": 412, "kind": "untranslated", "summary": "single-word English values (contribution tiers, Mode, header, manifest, Latency, Trust, Degraded, Peers) + vision as 'strategic vision'; translated. hi Latency/Vision/Peers, vi Peers/header/manifest too. The prose guard skips one-word values", "status": "fixed", "date": "2026-12-09"}
+{"file": "docs/ARCHITECTURE.md", "line": 2902, "kind": "stale-ref", "summary": "tool_choice_forbids_tools gone: ToolChoice::described cuts the tool list", "status": "fixed", "date": "2026-12-17"}
+{"file": "docs/ARCHITECTURE.md", "line": 3278, "kind": "stale-ref", "summary": "MoeFfn::experts_stacked is now the field MoeFfn::stacked", "status": "fixed", "date": "2026-12-17"}
+{"file": "docs/invariants/scheduling.md", "line": 1924, "kind": "stale-ref", "summary": "used_capped removed by #614: sentence put in the past tense", "status": "fixed", "date": "2026-12-17"}
+{"file": ".claude/rules/arch-dependencies.md", "line": 35, "kind": "broken-section", "summary": "pointer renamed to arch-network.md \u00a7 A reconnected peer is told our subscriptions again", "status": "fixed", "date": "2026-12-17"}
+{"file": "docs/FUTURE_WORK.md", "line": 1249, "kind": "broken-section", "summary": "pointer named a paragraph, not a heading: now names its section", "status": "fixed", "date": "2026-12-17"}
+{"file": "docs/FUTURE_WORK.md", "line": 11764, "kind": "broken-section", "summary": "pointer named a list item, not a heading: now names its section", "status": "fixed", "date": "2026-12-17"}
+{"file": "docs/invariants/scheduling.md", "line": 5904, "kind": "broken-section", "summary": "heading lost its date: pointer updated", "status": "fixed", "date": "2026-12-17"}
+{"file": "memory/code-map-backend.md", "line": 157, "kind": "stale-ref", "summary": "rejoin_grammar is now IpcGenerate::rejoin_held", "status": "fixed", "date": "2026-12-17"}

@@ -32,7 +32,7 @@ Drop either and every tool schema reaches the model alphabetised. Guard
 - **`libp2p-gossipsub`** — a DIRECT dependency for its `metrics` feature (drift from libp2p's pin builds two
   copies and the traffic split reads as absent) and VENDORED for two patches: a peer reconnecting beside an
   old connection is re-told our subscriptions, and upstream's PRUNE fix (RUSTSEC-2026-0534; `cargo audit`
-  still names 0.49.5). → `.claude/rules/arch-network.md` § "A peer that reconnects beside an old connection is told our subscriptions again"
+  still names 0.49.5). → `.claude/rules/arch-network.md` § "A reconnected peer is told our subscriptions again"
 - **`rayon-core`** — idle workers spin 200 µs before they sleep (8-thread processor decode 172 → 123-127 ms,
   #137). Guard `rayon_core_is_the_vendored_copy_that_spins_before_sleeping`.
 - **`quinn-proto`** (upstream PR #2976) — a stream behind lost packets is merged, not closed at 1,024 gaps; a

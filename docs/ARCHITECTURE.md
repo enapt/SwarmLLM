@@ -2899,9 +2899,9 @@ support is three pieces, shared by the OpenAI and Anthropic layers:
 
 1. **`tool_parse::format_tool_prompt`** describes the tools in a system message.
    This is the ONLY way a local model learns they exist — which makes it the
-   only place `tool_choice` can be enforced. `tool_choice_forbids_tools` (the
-   OpenAI string `"none"` and the Anthropic `{"type":"none"}`) suppresses the
-   injection entirely; every other value, `"required"` included, still describes
+   only place `tool_choice` can be enforced. `ToolChoice::described` cuts the list to
+   what the choice allows: the OpenAI string `"none"` and the Anthropic
+   `{"type":"none"}` suppress the injection entirely, a named tool keeps only it; every other value, `"required"` included, still describes
    them, because a local model cannot be compelled and refusing would be worse.
 2. **`tool_parse::parse_tool_calls`** recovers calls from the model's text,
    trying Gemma 4's own syntax first (its marker is unambiguous), then the
@@ -3275,7 +3275,7 @@ processor alone (2026-10-11, FUTURE_WORK #138, `docs/invariants/inference.md`).
 
 On a card a layer keeps its experts as the file stacks them (`StackedExperts`),
 routes on the card and runs each projection for every chosen pair in one
-`candle_nn::moe::moe_gemm_gguf` launch (`MoeFfn::experts_stacked`); the prompt
+`candle_nn::moe::moe_gemm_gguf` launch (`MoeFfn::stacked`); the prompt
 kernel needs the vendored candle-kernels barrier. A decode step on the same
 model, 26 layers on an 8 GB laptop card: 74-89 → 40-55 ms.
 
