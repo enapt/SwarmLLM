@@ -27,7 +27,7 @@ Plan with **`ModelProcessPool::max_hostable_layers_for_planning`** (+ `held_laye
 
 ## A split leaves room for the model that guesses for it (2026-10-14, #275)
 
-Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`.
+Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`. A plain plan leaving it no room: the yield measured without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`).
 
 → `docs/invariants/scheduling.md` § "A split leaves room for the model that guesses for it"
 
@@ -347,7 +347,7 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 ## A tree flows where trees are checked from the start (2026-10-22, #134 (b))
 
-**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). Read a far computer's own time only through `dsd_flow::believed_served_ms`. A recurrent target guesses only in a flow (`dsd_flow::flows_with_the_walk`); a flow of one that FAILED holds its run (`dsd_flow::run_key`) off the flow for 10 min (`note_recurrent_flow_failed`, read only by `why_a_recurrent_flow_may_not_start`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`); a stale answer refused for room still fails the flow. A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::note_recurrent_pace` from both paths, `the_loop_takes_this_reply` asked LAST), never fixed by family; a losing flow is re-tried after `flow_retried_after` (doubling per loss); A/B `SWARMLLM_FLOW_BY_PACE=0`.
+**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). A far computer's own time: only `dsd_flow::believed_served_ms`. A recurrent target guesses only in a flow (`dsd_flow::flows_with_the_walk`); a flow of one that FAILED holds its run (`dsd_flow::run_key`) off the flow for 10 min (`note_recurrent_flow_failed`, read by `why_a_recurrent_flow_may_not_start`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`). A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::note_recurrent_pace` from both paths, `the_loop_takes_this_reply` asked LAST); a losing flow is re-tried after `flow_retried_after`; A/B `SWARMLLM_FLOW_BY_PACE=0`.
 
 → `docs/invariants/scheduling.md` § "A tree that flows" (On the REAL link: the knob sweep and the drafter table)
 

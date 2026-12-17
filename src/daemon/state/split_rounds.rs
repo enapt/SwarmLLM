@@ -248,6 +248,49 @@ impl SplitHead {
     }
 }
 
+/// Which guesser a finished split's reply was guessed by — the arm its yield
+/// is kept under (gotcha #1323, 2026-12-17). [`Self::AsPlanned`] is the
+/// guesser the planner prices this model's splits for (a drafter MODEL where
+/// one may guess, `pipeline::engine_drafter_may_guess`, else the file's own
+/// guessers and the n-gram loop): the keys every figure was kept under before,
+/// read for every candidate, explored as before. [`Self::WithoutTheDrafter`]
+/// is a split of a model that HAS a drafter, guessed without it — a plain plan
+/// that left it no room (`scheduler::the_plan_beside_the_drafter`), or the
+/// pace arbiter choosing the n-gram loop (`dsd_flow::the_loop_takes_this_reply`)
+/// — kept apart and read only for a plain plan that leaves the drafter no room.
+///
+/// Why: on 2026-12-17 the 27B's two plans pooled into one far-tail figure —
+/// the drafter's flow beside one layer here (0.57 tokens a round trip waited,
+/// AU running 21 of its layers on its processor) and the plain split's loop
+/// with the block drafter (3.1) — read as 1.0 for the one, and the other
+/// priced at a token a round for having no drafter beside it: 37.9 against
+/// 36.4 s, where they ran 46 against 28. Multi-drafter speculation keeps its
+/// figures per drafter for the same reason (MetaSD, BanditSpec's arms;
+/// HedgeSpec scores every drafter apart, arXiv 2510.20064).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitGuesser {
+    #[default]
+    AsPlanned,
+    WithoutTheDrafter,
+}
+
+impl SplitGuesser {
+    /// Whether [`Self::WithoutTheDrafter`] is kept apart. `SWARMLLM_YIELD_BY_GUESSER=0`
+    /// (read once): every split under the planned guesser's figure, and a
+    /// plain plan leaving the drafter no room priced at a token a round, as
+    /// before.
+    pub fn kept_apart() -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*OFF.get_or_init(|| std::env::var("SWARMLLM_YIELD_BY_GUESSER").is_ok_and(|v| v == "0"))
+    }
+}
+
+/// The key a split of `base`'s shape guessed without the drafter is kept
+/// under ([`SplitGuesser::WithoutTheDrafter`]).
+fn without_the_drafter_key(base: String) -> String {
+    format!("{base}\u{1f}nodrafter")
+}
+
 impl SplitTail {
     /// The key a split driven from here with its first layers on another
     /// computer and its last at this tail is kept under (#573): apart from
@@ -717,17 +760,37 @@ impl SplitRounds {
     /// off arm pools every head as the build before #573 did (a pre-release
     /// review, 2026-12-10: switched off, a split starting elsewhere was still
     /// kept out of the pooled figure the planner then read).
+    ///
+    /// A split of a model with a drafter guessed without it
+    /// ([`SplitGuesser::WithoutTheDrafter`]) is kept apart from both, per head
+    /// and tail as they are, and explores nothing (the module doc's arms are
+    /// the planned guesser's).
     #[allow(clippy::too_many_arguments)]
     pub fn record_finished(
         &self,
         model: &str,
         head: SplitHead,
         tail: SplitTail,
+        guesser: SplitGuesser,
         kind: ReplyKind,
         tokens: u32,
         rounds: u32,
         kept_apart: bool,
     ) {
+        if guesser == SplitGuesser::WithoutTheDrafter && SplitGuesser::kept_apart() {
+            if usable(&(tokens, rounds)) {
+                let key = without_the_drafter_key(if kept_apart && head == SplitHead::Far {
+                    tail.far_head_key(model)
+                } else {
+                    tail.key(model)
+                });
+                if let Some(kind_key) = kind_key_of(key.clone(), kind) {
+                    self.recent.push(&kind_key, (tokens, rounds));
+                }
+                self.recent.push(&key, (tokens, rounds));
+            }
+            return;
+        }
         if kept_apart && head == SplitHead::Far {
             self.record_far_head(model, tail, kind, tokens, rounds);
         } else {
@@ -750,6 +813,33 @@ impl SplitRounds {
             self.recent
                 .push(&tail.far_head_key(model), (tokens, rounds));
         }
+    }
+
+    /// The tokens a round `model`'s splits of this `head` and `tail` yielded
+    /// guessed WITHOUT the drafter it has ([`SplitGuesser::WithoutTheDrafter`]),
+    /// for a request predicted to get a `kind` of reply — measured only, no
+    /// prior: `None` until [`BEFORE_TRUSTED`](super::recent_by_model::BEFORE_TRUSTED)
+    /// have finished, and always where [`SplitGuesser::kept_apart`] is off.
+    /// What a plain plan leaving the drafter no room is priced at
+    /// (`scheduler::the_plan_beside_the_drafter`), where it was one round a
+    /// token.
+    pub fn without_the_drafter_tokens_per_round(
+        &self,
+        model: &str,
+        head: SplitHead,
+        tail: SplitTail,
+        kind: ReplyKind,
+    ) -> Option<SplitYield> {
+        if !SplitGuesser::kept_apart() {
+            return None;
+        }
+        let key = without_the_drafter_key(if SplitHead::kept_apart() && head == SplitHead::Far {
+            tail.far_head_key(model)
+        } else {
+            tail.key(model)
+        });
+        let kind_key = kind_key_of(key.clone(), kind);
+        self.yield_of(&key, kind_key, YieldPrior::None)
     }
 
     /// [`Self::tokens_per_round`] for a split whose first layers run on
@@ -999,13 +1089,14 @@ mod tests {
     /// neither build.
     #[test]
     fn switched_off_a_split_starting_elsewhere_is_pooled_as_before() {
+        use super::SplitGuesser::AsPlanned;
         use super::SplitHead::{Far as FarHead, Here as HereHead};
         let apart = SplitRounds::default();
         let pooled = SplitRounds::default();
         for _ in 0..BEFORE_TRUSTED {
             for (r, kept_apart) in [(&apart, true), (&pooled, false)] {
-                r.record_finished("m", HereHead, Here, Unsure, 160, 60, kept_apart);
-                r.record_finished("m", FarHead, Here, Unsure, 160, 160, kept_apart);
+                r.record_finished("m", HereHead, Here, AsPlanned, Unsure, 160, 60, kept_apart);
+                r.record_finished("m", FarHead, Here, AsPlanned, Unsure, 160, 160, kept_apart);
             }
         }
         let here = |r: &SplitRounds| measured(r, "m").expect("trusted");
@@ -1026,6 +1117,45 @@ mod tests {
             pooled.far_head_tokens_per_round("m", Here, Unsure, YieldPrior::None),
             None
         );
+    }
+
+    /// **A split guessed without the drafter its model has is kept apart from
+    /// the drafter's figure** (gotcha #1323). The 27B on 2026-12-17: the
+    /// drafter's flow beside one layer here wrote 160 tokens in 282 round trips
+    /// waited, the plain split's loop 160 in 52. Pooled, the far tail read one
+    /// token a round for both plans; apart, the drafter's figure keeps its own
+    /// (floored to one) and the plain plan is priced at the loop's 3.1. Fails
+    /// with `SWARMLLM_YIELD_BY_GUESSER=0`.
+    #[test]
+    fn a_split_guessed_without_the_drafter_is_kept_apart_from_the_drafters_figure() {
+        use super::SplitGuesser::{AsPlanned, WithoutTheDrafter};
+        use super::SplitHead::Here as HereHead;
+        let r = SplitRounds::default();
+        for _ in 0..BEFORE_TRUSTED {
+            r.record_finished("m", HereHead, Far, AsPlanned, Unsure, 160, 282, true);
+            r.record_finished("m", HereHead, Far, WithoutTheDrafter, Unsure, 160, 52, true);
+        }
+        let drafters = r
+            .tokens_per_round("m", Far, Unsure, YieldPrior::Drafter)
+            .expect("trusted");
+        assert_eq!(drafters.tokens_per_round, 1.0, "{drafters:?}");
+        let without = r
+            .without_the_drafter_tokens_per_round("m", HereHead, Far, Unsure)
+            .expect("trusted");
+        assert!(
+            (without.tokens_per_round - 160.0 / 52.0).abs() < 1e-4,
+            "{without:?}"
+        );
+        // Measured only: no prior stands in for a split never run without it.
+        let fresh = SplitRounds::default();
+        fresh.record_finished("m", HereHead, Far, WithoutTheDrafter, Unsure, 160, 52, true);
+        assert_eq!(
+            fresh.without_the_drafter_tokens_per_round("m", HereHead, Far, Unsure),
+            None
+        );
+        // And it moves no exploration: counted, the far tail would hold one
+        // split to the near tail's none, and the near tail be explored next.
+        assert_eq!(fresh.tail_to_explore("m"), Some(Far));
     }
 
     /// A plain loop reads exactly one token a round, and a stream whose

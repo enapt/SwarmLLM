@@ -1608,6 +1608,7 @@ fn simple_candidate(byte: u8, ranges: Vec<(u32, u32)>) -> NodeCandidate {
         layer_work: 1.0,
         experts_share: 0.0,
         guesses_only_in_a_flow: false,
+        yields_without_the_drafter: Default::default(),
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -2094,6 +2095,7 @@ fn greedy_assign_multi_range_candidate() {
             layer_work: 1.0,
             experts_share: 0.0,
             guesses_only_in_a_flow: false,
+            yields_without_the_drafter: Default::default(),
             activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
             observed_latency_ms_per_layer: None,
             observed_latency_timed_on: None,
@@ -2152,6 +2154,7 @@ fn greedy_assign_multi_range_candidate() {
             layer_work: 1.0,
             experts_share: 0.0,
             guesses_only_in_a_flow: false,
+            yields_without_the_drafter: Default::default(),
             activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
             observed_latency_ms_per_layer: None,
             observed_latency_timed_on: None,
@@ -3227,6 +3230,7 @@ fn cost_cand(
         layer_work: 1.0,
         experts_share: 0.0,
         guesses_only_in_a_flow: false,
+        yields_without_the_drafter: Default::default(),
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: ms_per_layer,
         observed_latency_timed_on: None,
@@ -4652,6 +4656,7 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
         layer_work: 1.0,
         experts_share: 0.0,
         guesses_only_in_a_flow: false,
+        yields_without_the_drafter: Default::default(),
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -4773,6 +4778,7 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
         layer_work: 1.0,
         experts_share: 0.0,
         guesses_only_in_a_flow: false,
+        yields_without_the_drafter: Default::default(),
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -4894,6 +4900,7 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         layer_work: 1.0,
         experts_share: 0.0,
         guesses_only_in_a_flow: false,
+        yields_without_the_drafter: Default::default(),
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -9830,6 +9837,91 @@ fn a_fresh_card_split_gives_way_to_the_drafters_room() {
 /// now priced against the plan without the cut, and a plain plan that fills
 /// the room is priced at a token a round: it leaves the drafter no room, and
 /// the candidates' yield is the drafter's.
+/// **A plain plan leaving the drafter no room is priced at what the model's
+/// splits yielded WITHOUT it** (gotcha #1323). The control of
+/// `a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper` — the
+/// third computer 1 ms away, the room's detour costing nothing — chose the
+/// room because the plain plan was priced at a token a round. The 27B's plain
+/// split wrote 3.1 tokens a round with the n-gram loop and the block drafter
+/// (2026-12-17): priced at that, it wins. Its yield is no flow's, so a model
+/// guessing ONLY in a flow keeps it on a far end that runs layers on its
+/// processor (gotcha #1321's line holds the drafter's yield alone). Fails with
+/// `SWARMLLM_YIELD_BY_GUESSER=0`.
+#[test]
+fn a_plain_plan_leaving_the_drafter_no_room_is_priced_at_its_own_guessers_yield() {
+    use super::{BesideTheDrafter, YieldsWithoutTheDrafter};
+    let local = NodeId([1; 32]);
+    let guessing = |mut c: NodeCandidate, flow_only: bool, without: Option<f32>| {
+        c.has_gpu = true;
+        c.est_tokens_per_sec = 40.0;
+        c.processor_tokens_per_sec = 20.0;
+        c.split_tokens_per_round = Some(2.19);
+        c.split_tokens_per_round_far_tail = Some(2.19);
+        c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+        c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
+        c.guesses_only_in_a_flow = flow_only;
+        c.yields_without_the_drafter = YieldsWithoutTheDrafter {
+            here_tail: without,
+            far_tail: without,
+            far_head: without,
+            far_head_far_tail: without,
+        };
+        c
+    };
+    let room_plan = vec![
+        segment(1, (0, 24)),
+        segment(3, (24, 25)),
+        segment(1, (25, 26)),
+        segment(4, (26, 48)),
+    ];
+    let plain_plan = vec![segment(1, (0, 26)), segment(4, (26, 48))];
+    let choose = |flow_only: bool, without: Option<f32>| {
+        let mut here = guessing(simple_candidate(1, vec![(0, 26)]), flow_only, without);
+        here.latency_ms = 0;
+        here.max_hostable_layers = Some(32);
+        // Its card holds 25 layers — the room's plan, all on it; the plain
+        // plan's 26th runs on its processor, so a flow's yield would not hold
+        // there (gotcha #1321) where the loop's does.
+        here.card_layers = Some(25);
+        let mut third = guessing(simple_candidate(3, vec![(0, 32)]), flow_only, without);
+        third.latency_ms = 1;
+        let mut far = guessing(simple_candidate(4, vec![(26, 48)]), flow_only, without);
+        far.latency_ms = 130;
+        let uncut = vec![here, third, far];
+        let cut = super::leaving_room_here(&uncut, 0, 25).expect("a cut");
+        super::the_plan_beside_the_drafter(
+            room_plan.clone(),
+            Some(plain_plan.clone()),
+            &cut,
+            &uncut,
+            &local,
+            48,
+            Some(64),
+        )
+    };
+    for flow_only in [false, true] {
+        match choose(flow_only, Some(3.1)) {
+            BesideTheDrafter::Plain {
+                room_ms,
+                plain_ms,
+                leaves_room,
+                ..
+            } => {
+                assert!(!leaves_room, "26 layers here fill a room of 25");
+                assert!(plain_ms < room_ms, "{plain_ms} against {room_ms}");
+            }
+            other => panic!("flow only {flow_only}: the plain plan lost at 3.1 a round: {other:?}"),
+        }
+    }
+    // Nothing measured without the drafter: a token a round, as before — the
+    // room's plan wins, as in the control it was taken from.
+    assert!(
+        matches!(choose(false, None), BesideTheDrafter::Room { .. }),
+        "{:?}",
+        choose(false, None)
+    );
+}
+
 #[test]
 fn a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper() {
     use super::BesideTheDrafter;

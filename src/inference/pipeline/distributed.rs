@@ -82,6 +82,7 @@ impl PipelineExecutor {
         if speculation_allowed || super::dsd_flow::recurrent_flow_on() {
             let outcome = self.try_dsd_distributed(token_tx.clone()).await;
             if let Some(out) = self.keeping_the_partial(outcome, token_tx.as_ref()).await? {
+                self.drafter_guessed = true;
                 return Ok(out);
             }
         }
@@ -91,6 +92,7 @@ impl PipelineExecutor {
         if speculation_allowed {
             let outcome = self.try_speculative_distributed(token_tx.clone()).await;
             if let Some(out) = self.keeping_the_partial(outcome, token_tx.as_ref()).await? {
+                self.drafter_guessed = true;
                 return Ok(out);
             }
         }

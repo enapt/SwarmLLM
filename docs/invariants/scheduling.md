@@ -544,6 +544,52 @@ reservation against the plan without it.
   round trip a peer visited, so `[0..25)` + the third computer's `[25..26)` + the far end
   costs exactly what the detour does, and the tie keeps the room.
 
+**A plain plan leaving the drafter no room is priced at what the model's splits yielded
+WITHOUT it** (2026-12-17, gotcha #1323) — no longer at a token a round. The 27B on the
+real fleet (`~/swarmllm-gate/n1217/swap1322/`, six fresh starts on main's build): the
+room's plan (`[0..1)` here, AU `[1..64)` with 21 of its layers on its processor) ran the
+2B drafter's flow, 160 tokens in 282 round trips waited, 3.5-3.7 tok/s, 46 s; the plain
+split (`[0..21)` here, AU the rest) had no room for the drafter and ran the n-gram loop
+with the block drafter, 160 in 51-52 rounds, 5.7-5.9 tok/s, 27-30 s. Priced, they were
+37.9 against 36.4 s: the plain plan at a token a round, the room's at the far tail's ONE
+figure, which pooled both guessers (0.57 and 3.1 a round, floored to 1). So the planner
+chose between them by load price and warmth, not by what they write.
+
+Now a finished split is kept under the guesser that RAN it (`split_rounds::SplitGuesser`):
+`AsPlanned` — the planner's guesser for the model (a drafter model where
+`pipeline::engine_drafter_may_guess`, else the file's guessers and the loop), under the
+keys every figure was kept under, read for every candidate and explored as before — or
+`WithoutTheDrafter`, a model that HAS a drafter guessed without it (`PipelineExecutor::
+drafter_guessed` unset: neither `try_dsd_distributed` nor `try_speculative_distributed`
+returned the reply — a plain plan with no room, or the pace arbiter giving the run to the
+loop), kept apart per head and tail, measured only (no prior, no exploration). The
+candidates carry that arm (`NodeCandidate::yields_without_the_drafter`); the no-room
+branch of `the_plan_beside_the_drafter` prices on it and clears `guesses_only_in_a_flow`
+— a loop's yield is no flow's, so #1321's all-on-card line does not hold it. Nothing
+measured without the drafter: `None`, a token a round, exactly as before. A/B
+`SWARMLLM_YIELD_BY_GUESSER=0` restores the build before on both halves (one figure, the
+plain plan at a token a round).
+
+Prior art: speculative decoding over several drafters keeps its figures per drafter —
+MetaSD and BanditSpec choose among drafters as a bandit's arms, each with its own
+accepted-token count; HedgeSpec (arXiv 2510.20064) scores every drafter apart. Taken:
+one figure per guesser, never pooled. Not taken: a bandit's exploration of the second
+arm — a plain plan that never wins at a token a round is still never measured (residual).
+
+- `a_split_guessed_without_the_drafter_is_kept_apart_from_the_drafters_figure`
+  (`split_rounds`) — the 27B's 282 and 52 rounds: the drafter's figure keeps its own (1.0
+  floored), the arm without it reads 3.08; one record is not trusted; it moves no
+  exploration. Red with `SWARMLLM_YIELD_BY_GUESSER=0`.
+- `a_plain_plan_leaving_the_drafter_no_room_is_priced_at_its_own_guessers_yield` — the
+  #463 control (third computer at 1 ms) chooses the plain plan at 3.1 a round, for a
+  flow-only model too where the plain plan's 26th layer here runs on the processor; with
+  nothing measured the room still wins. Red with the switch off, and (the flow-only half)
+  without the `guesses_only_in_a_flow` clear.
+
+Residual: the room's plan of a FLOW-ONLY model is priced at the drafter's figure though
+the pace arbiter may give its run to the loop; the price could read the better of the two
+arms there.
+
 **Moved from `arch-scheduling.md` § "A split leaves room for the model that guesses for it (2026-10-14, #275)" (rules-file trim):** **A route that way is PRICED against the plan without the cut on the same rung** (**`scheduler::the_plan_beside_the_drafter`**, #463): the cheaper runs, a plain plan charging this node past the room priced at a token a round — the candidates' split yield is the drafter's whatever the room (`split_yield_prior` asks only that one is held); taken because it routed, the cut sent ONE layer through a computer 263 ms away and back.
 
 ### A model with no engine drafter leaves room for its BLOCK drafter (2026-11-19, #481 (3))

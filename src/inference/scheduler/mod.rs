@@ -379,6 +379,13 @@ struct NodeCandidate {
     /// (`dsd_tree::trees_wanted`). Read only through [`Self::rounds_entered`]
     /// and `parallax::priced_for_split` (gotcha #1321).
     guesses_only_in_a_flow: bool,
+    /// The four split yields above as this model's splits measured them
+    /// guessed WITHOUT the drafter it has (`SplitRounds::
+    /// without_the_drafter_tokens_per_round`: the n-gram loop, the block
+    /// drafter, the file's guess head) — measured only; the same on every
+    /// candidate of a plan. Read only by [`the_plan_beside_the_drafter`], for a
+    /// plain plan that leaves the drafter no room (gotcha #1323).
+    yields_without_the_drafter: YieldsWithoutTheDrafter,
     /// For THIS node only: how wide one run of layers a fresh worker would take,
     /// card and processor together, for a model the loader would split across
     /// them (`ModelProcessPool::fresh_run_layers_for_planning`). `None` for every
@@ -3492,6 +3499,16 @@ enum BesideTheDrafter {
     },
 }
 
+/// [`NodeCandidate::yields_without_the_drafter`]: a split's yield per head
+/// and tail, as `NodeCandidate`'s four `split_tokens_per_round*` fields are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct YieldsWithoutTheDrafter {
+    pub(crate) here_tail: Option<f32>,
+    pub(crate) far_tail: Option<f32>,
+    pub(crate) far_head: Option<f32>,
+    pub(crate) far_head_far_tail: Option<f32>,
+}
+
 /// Which plan runs where the planner found one leaving this node's drafter
 /// room ([`leaving_room_here`]'s cut, `room_plan`) and one without that cut
 /// (`plain_plan`), on the same rung: the cheaper by [`parallax::chain_cost_ms`],
@@ -3501,9 +3518,18 @@ enum BesideTheDrafter {
 /// (`pipeline::split_yield_prior` asks only that a drafter is HELD, never that
 /// it fits), and the drafter loads only beside the layers a plan loads here
 /// (`guest_fit_beside`). So a plain plan charging this node more than the
-/// cut's room leaves its drafter none, and is priced at a token a round — its
-/// candidates' split yields dropped — never at a yield it cannot get. One
-/// inside the room is priced as it is.
+/// cut's room leaves its drafter none, and is priced at what this model's
+/// splits yielded guessed WITHOUT it — the n-gram loop, the block drafter
+/// ([`NodeCandidate::yields_without_the_drafter`], measured only) — or a token
+/// a round where none has been measured, never at the drafter's yield it
+/// cannot get. Such a yield is no flow's, so the flow's all-on-card line
+/// (`guesses_only_in_a_flow`, gotcha #1321) does not hold it. One inside the
+/// room is priced as it is.
+///
+/// Priced at a token a round, the 27B's plain split (`[0..21)` here, AU the
+/// rest) was 36.4 s against the room's 37.9 where it ran 28 s against 46: its
+/// loop wrote 3.1 tokens a round (gotcha #1323, 2026-12-17). A/B
+/// `SWARMLLM_YIELD_BY_GUESSER=0`: a token a round, as before.
 ///
 /// Before this the cut's plan ran whenever it routed: a first request after a
 /// start, the cut at 25 layers of the 26 held here, was planned `[0..24)` here,
@@ -3558,10 +3584,16 @@ fn the_plan_beside_the_drafter(
             .iter()
             .cloned()
             .map(|mut c| {
-                c.split_tokens_per_round = None;
-                c.split_tokens_per_round_far_tail = None;
-                c.split_tokens_per_round_far_head = None;
-                c.split_tokens_per_round_far_head_far_tail = None;
+                let without = if crate::daemon::state::split_rounds::SplitGuesser::kept_apart() {
+                    c.yields_without_the_drafter
+                } else {
+                    YieldsWithoutTheDrafter::default()
+                };
+                c.split_tokens_per_round = without.here_tail;
+                c.split_tokens_per_round_far_tail = without.far_tail;
+                c.split_tokens_per_round_far_head = without.far_head;
+                c.split_tokens_per_round_far_head_far_tail = without.far_head_far_tail;
+                c.guesses_only_in_a_flow = false;
                 c
             })
             .collect();
@@ -5932,6 +5964,34 @@ impl PipelineScheduler {
             far_head_yield(crate::daemon::state::split_rounds::SplitTail::Here);
         let split_tokens_per_round_far_head_far_tail =
             far_head_yield(crate::daemon::state::split_rounds::SplitTail::Far);
+        // And the same four guessed without the drafter this model has
+        // (gotcha #1323): what a plain plan leaving it no room is priced at.
+        let without_the_drafter = |head, tail| {
+            prompt
+                .may_guess_ahead
+                .then(|| {
+                    self.shared_state
+                        .metrics
+                        .split_rounds
+                        .without_the_drafter_tokens_per_round(
+                            &manifest.id.0,
+                            head,
+                            tail,
+                            prompt.reply_kind,
+                        )
+                })
+                .flatten()
+                .map(|y| y.tokens_per_round)
+        };
+        let yields_without_the_drafter = {
+            use crate::daemon::state::split_rounds::{SplitHead, SplitTail};
+            YieldsWithoutTheDrafter {
+                here_tail: without_the_drafter(SplitHead::Here, SplitTail::Here),
+                far_tail: without_the_drafter(SplitHead::Here, SplitTail::Far),
+                far_head: without_the_drafter(SplitHead::Far, SplitTail::Here),
+                far_head_far_tail: without_the_drafter(SplitHead::Far, SplitTail::Far),
+            }
+        };
         // Whether those yields are a flow's (`NodeCandidate::guesses_only_in_a_flow`):
         // the drafter's one answer for this target, as the room it is left reads.
         let guesses_only_in_a_flow = matches!(
@@ -7149,6 +7209,7 @@ impl PipelineScheduler {
                     layer_work,
                     experts_share,
                     guesses_only_in_a_flow,
+                    yields_without_the_drafter,
                     activation_bytes_per_token,
                     stated_ms_per_layer: stated_decode_ms_per_layer(
                         reported.as_ref().and_then(|r| r.decode_us_per_layer),

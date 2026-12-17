@@ -1897,6 +1897,15 @@ fn drafter_may_guess_for(state: &SharedState, model_id: &ModelId) -> bool {
         )
 }
 
+/// Does a drafter MODEL guess for a split of `model_id` driven from here, as
+/// the planner prices it — may one guess ([`drafter_may_guess_for`]) and is
+/// one held to leave room for ([`drafter_to_leave_room_for`])? The one answer
+/// for [`split_yield_prior`] and for the arm a finished split is kept under
+/// (`split_rounds::SplitGuesser`, `PipelineExecutor::note_split_rounds`).
+pub(crate) fn engine_drafter_may_guess(state: &SharedState, model_id: &ModelId) -> bool {
+    drafter_may_guess_for(state, model_id) && drafter_to_leave_room_for(state, model_id).is_some()
+}
+
 /// What a split of `model_id` driven from here is priced to yield a round
 /// before this node has measured enough of them (`split_rounds::YieldPrior`,
 /// FUTURE_WORK #3 (j)): the drafter's prior where a drafter may guess for it
@@ -1935,8 +1944,7 @@ pub(crate) fn split_yield_prior(
     {
         return YieldPriors::both(YieldPrior::None);
     }
-    let engine_drafter = drafter_may_guess_for(state, model_id)
-        && drafter_to_leave_room_for(state, model_id).is_some();
+    let engine_drafter = engine_drafter_may_guess(state, model_id);
     if !(engine_drafter
         || (split_guess_head_here(state, model_id)
             && block_draft::a_guesser_may_answer(state, model_id)))
@@ -2153,6 +2161,12 @@ pub struct PipelineExecutor {
     /// (#238): told under an id they never saw, each logged a warning and
     /// freed nothing (one per peer per reply, 2026-11-29).
     pub(super) led_elsewhere: bool,
+    /// Whether a drafter MODEL guessed this attempt's reply — set where the
+    /// drafter's paths return it (`execute_distributed`: `try_dsd_distributed`,
+    /// `try_speculative_distributed`, the only paths that run one), cleared as
+    /// each attempt starts. The arm [`Self::note_split_rounds`] records under
+    /// (`split_rounds::SplitGuesser`, gotcha #1323).
+    pub(super) drafter_guessed: bool,
     /// While a split's prompt pass keeps the prompt between turns
     /// (`split_prompt_cache`, FUTURE_WORK #10): what every segment's forward of
     /// that pass carries. Set and cleared around the pass by
@@ -2201,6 +2215,7 @@ impl PipelineExecutor {
             partial_reply: PartialReply::default(),
             hand_off_emitted: 0,
             led_elsewhere: false,
+            drafter_guessed: false,
             prompt_cache_hint: None,
             kept_prompt_ids: None,
             reply_ids: None,
@@ -2412,6 +2427,7 @@ impl PipelineExecutor {
             tx.note_prompt_opened(self.prompt_opened().await);
         }
         let started = std::time::Instant::now();
+        self.drafter_guessed = false;
         // This node's use of every peer's worker the attempt runs on, in
         // flight until it ends (#484): the planner reads a peer's room past
         // its capability by it (`SharedState::own_use_of_peer_worker`).
@@ -2473,12 +2489,22 @@ impl PipelineExecutor {
         };
         // And apart where its first layers ran on another computer (#573):
         // no guesser here sat beside them.
-        use crate::daemon::state::split_rounds::{SplitHead, SplitTail};
+        use crate::daemon::state::split_rounds::{SplitGuesser, SplitHead, SplitTail};
         let here = self.shared_state.identity.node_id();
+        // And apart where a model with a drafter ran without it (gotcha #1323):
+        // what a plain plan leaving it no room is priced at.
+        let guesser = if !self.drafter_guessed
+            && engine_drafter_may_guess(&self.shared_state, &self.request.model_id)
+        {
+            SplitGuesser::WithoutTheDrafter
+        } else {
+            SplitGuesser::AsPlanned
+        };
         self.shared_state.metrics.split_rounds.record_finished(
             &self.request.model_id.0,
             SplitHead::of(&first.node_id, here),
             SplitTail::of(&last.node_id, here),
+            guesser,
             // The kind the plan was priced for (#469): the same scoring of
             // the same request.
             reply_kind(&self.request),
