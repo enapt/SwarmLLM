@@ -2428,7 +2428,15 @@ impl PipelineExecutor {
         let mut using = self
             .shared_state
             .using_peer_workers(&self.request.model_id, planned.iter().cloned());
+        // The slices the plan asks peers to load on their own (#574), asked by
+        // the sender gate on the pass that starts each, until the attempt ends.
+        let asking_fresh = self.shared_state.asking_fresh(
+            self.request.id,
+            &self.request.model_id,
+            &self.assignment.segments,
+        );
         let outcome = self.execute_attempt(token_tx).await;
+        drop(asking_fresh);
         if let (Ok(out), Some(before)) = (&outcome, rounds_before) {
             self.note_split_rounds(out, before);
             self.expect_hop_reports(before, started.elapsed());

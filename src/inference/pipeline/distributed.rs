@@ -1460,6 +1460,12 @@ impl PipelineExecutor {
                 // chain's answer comes from its tail alone. One round trip per
                 // hop on a pass that runs once per request.
                 let keeping_the_prompt = sequence_num == 0 && self.prompt_cache_hint.is_some();
+                // Nor a prompt pass with a segment asked for its slice loaded
+                // on its own (#574): the ask is set by this node's sender gate,
+                // and an onward hop's forward is built by the hop before it.
+                // Once a request: every later pass chains as before.
+                let asking_fresh =
+                    sequence_num == 0 && self.assignment.segments.iter().any(|s| s.fresh_slice);
                 // Nor while a block drafter asks for rows (#428 stage 3): an
                 // onward hop drops the ask.
                 let chain: Vec<crate::types::ChainHop> =
@@ -1467,6 +1473,7 @@ impl PipelineExecutor {
                         && !needs_generated_ids
                         && !self.chaining_disabled
                         && !keeping_the_prompt
+                        && !asking_fresh
                         && self.block_rows.is_none()
                     {
                         let st = &self.shared_state;

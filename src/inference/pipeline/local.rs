@@ -64,7 +64,11 @@ pub(crate) struct LoadAllowance {
 
 impl LoadAllowance {
     /// One peer, one model: cold unless it has answered a forward of this model
-    /// within [`PEER_MODEL_WARM_TTL_SECS`].
+    /// within [`PEER_MODEL_WARM_TTL_SECS`] — and cold while an attempt asks it
+    /// for a slice loaded on its own it has not answered since
+    /// (`SharedState::fresh_slice_unanswered`, #574): it lets its copy go and
+    /// loads the slice before it answers, however warm it was. Every
+    /// allowance is built from this one, so every path allows for it.
     pub(crate) fn for_peer(
         state: &SharedState,
         node_id: &crate::types::NodeId,
@@ -74,7 +78,7 @@ impl LoadAllowance {
             node_id,
             model_id,
             Duration::from_secs(PEER_MODEL_WARM_TTL_SECS),
-        );
+        ) && !state.fresh_slice_unanswered(node_id, model_id);
         Self {
             cold: u32::from(!warm),
         }
@@ -1639,6 +1643,56 @@ mod segment_budget_tests {
             ),
             first_token_timeout(24, LoadAllowance::none(), MeasuredRead::Unknown)
         );
+    }
+
+    /// FUTURE_WORK #574: a warm peer asked for its slice loaded on its own
+    /// lets its copy go and loads the slice before it answers — its segment's
+    /// wait gets a cold peer's allowance until it has answered since the ask,
+    /// then the warm one again.
+    #[test]
+    fn a_warm_peer_asked_fresh_gets_the_load_allowance() {
+        let state = test_state();
+        let node = NodeId([7u8; 32]);
+        let model = ModelId("qwen3.6-27b-q4-k-m".into());
+        state.record_peer_segment_latency(&node, &model, WorkKind::Delegated, 2_700, 32, 0, None);
+        assert_eq!(
+            LoadAllowance::for_peer(&state, &node, &model).cold_loads(),
+            0
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        let asked = crate::types::PipelineSegment {
+            node_id: node.clone(),
+            shard_id: crate::types::ShardId {
+                model_id: model.clone(),
+                index: 0,
+            },
+            layer_range: (33, 64),
+            fresh_slice: true,
+        };
+        let asking = state.asking_fresh(uuid::Uuid::new_v4(), &model, &[asked]);
+        assert_eq!(
+            LoadAllowance::for_peer(&state, &node, &model).cold_loads(),
+            1
+        );
+        let segment = SegmentBudget::for_forward(
+            &state,
+            &node,
+            &model,
+            WorkKind::Prefill,
+            31,
+            213_268,
+            ActivationUnits::HiddenStates,
+            &[],
+        );
+        assert!(segment.basis().contains("coldload"), "{}", segment.basis());
+        std::thread::sleep(Duration::from_millis(2));
+        state.record_peer_segment_latency(&node, &model, WorkKind::Prefill, 9_000, 31, 0, None);
+        assert_eq!(
+            LoadAllowance::for_peer(&state, &node, &model).cold_loads(),
+            0,
+            "answered since the ask"
+        );
+        drop(asking);
     }
 
     /// A delegate leading a split waits behind every segment's load, in turn;

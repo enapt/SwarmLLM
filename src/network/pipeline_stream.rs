@@ -755,7 +755,7 @@ pub fn encode_forward_for_wire(
     shared_state: &SharedState,
 ) -> Result<Vec<u8>, SwarmError> {
     let neutral;
-    let forward = match without_what_it_cannot_read(forward, peer_id, shared_state) {
+    let forward = match as_this_peer_reads_it(forward, peer_id, shared_state) {
         Some(stripped) => {
             neutral = stripped;
             &neutral
@@ -784,26 +784,29 @@ pub fn encode_forward_for_wire(
 /// [`encode_forward_for_wire`] for a send that is not session-sealed: the
 /// relay, which seals the bytes for the target its own way, and the plaintext
 /// send with encryption off. The same sender-side gate
-/// ([`without_what_it_cannot_read`]), no session seal. Guard
+/// ([`as_this_peer_reads_it`]), no session seal. Guard
 /// `a_forward_reaches_the_wire_only_through_the_sender_gate`.
 pub(crate) fn encode_plaintext_forward_for(
     forward: &LayerForward,
     peer_id: &PeerId,
     shared_state: &SharedState,
 ) -> Result<Vec<u8>, SwarmError> {
-    let neutral = without_what_it_cannot_read(forward, peer_id, shared_state);
+    let neutral = as_this_peer_reads_it(forward, peer_id, shared_state);
     protocol::encode_layer_forward(neutral.as_ref().unwrap_or(forward))
         .map_err(|e| SwarmError::Network(format!("forward encode: {e}")))
 }
 
-/// The forward a peer is sent when it carries something that peer does not
-/// advertise reading — the same forward without it, so its trailer is not
-/// written — or `None` to send it as it is:
+/// The forward a peer is sent where it differs from the one built — or `None`
+/// to send it as it is:
+/// - the ask for a range loaded on its own (`LayerForward::fresh_slice`, the
+///   `0x17` trailer, #574) is SET here, and only here, on the forward that
+///   starts a pass of a segment this node's attempt asks that peer for
+///   (`SharedState::fresh_slice_asked`) — no path that builds a forward
+///   writes it;
 /// - sampling extras (`SamplingParams::carries_extras`: `min_p`,
 ///   `repetition_penalty`, `seed`, the `0x16` trailer) to a peer without
 ///   `features::SAMPLING_EXTRAS` go neutral;
-/// - the ask for a range loaded on its own (`LayerForward::fresh_slice`, the
-///   `0x17` trailer, #574) to a peer without `features::FRESH_SLICE` is
+/// - the fresh-slice ask to a peer without `features::FRESH_SLICE` is
 ///   dropped — it serves the forward as it always has.
 ///
 /// **The one sender-side gate for those trailers**: every forward to a peer is
@@ -812,11 +815,25 @@ pub(crate) fn encode_plaintext_forward_for(
 /// remember it (an older peer rebuilds the seal's AAD from the trailers it
 /// parsed, and an unknown one fails every encrypted forward). The copy is made
 /// only for such a peer, during a release's roll-out.
-fn without_what_it_cannot_read(
+fn as_this_peer_reads_it(
     forward: &LayerForward,
     peer_id: &PeerId,
     shared_state: &SharedState,
 ) -> Option<LayerForward> {
+    let node = crate::network::transport::peer_id_to_node_id(peer_id);
+    let asked = !forward.fresh_slice
+        && node
+            .as_ref()
+            .is_some_and(|n| shared_state.fresh_slice_asked(forward, n));
+    let with_the_ask;
+    let (forward, set) = if asked {
+        let mut copy = forward.clone();
+        copy.fresh_slice = true;
+        with_the_ask = copy;
+        (&with_the_ask, true)
+    } else {
+        (forward, false)
+    };
     let carries_extras = forward
         .sampling
         .as_ref()
@@ -824,7 +841,6 @@ fn without_what_it_cannot_read(
     if !carries_extras && !forward.fresh_slice {
         return None;
     }
-    let node = crate::network::transport::peer_id_to_node_id(peer_id);
     let reads = |bit| {
         node.as_ref()
             .is_some_and(|n| shared_state.peer_advertises_feature(n, bit))
@@ -834,7 +850,17 @@ fn without_what_it_cannot_read(
         sampling_extras: reads(features::SAMPLING_EXTRAS),
         fresh_slice: reads(features::FRESH_SLICE),
     };
-    let stripped = stripped_unless_read(forward, peer_reads)?;
+    if set && peer_reads.fresh_slice {
+        tracing::info!(
+            request_id = %forward.request_id,
+            %peer_id,
+            layers = format!("[{}..{})", forward.layer_range.0, forward.layer_range.1),
+            "DIAG: asked a peer for its slice loaded on its own"
+        );
+    }
+    let Some(stripped) = stripped_unless_read(forward, peer_reads) else {
+        return set.then(|| forward.clone());
+    };
     tracing::debug!(
         request_id = %forward.request_id,
         %peer_id,
@@ -845,14 +871,14 @@ fn without_what_it_cannot_read(
     Some(stripped)
 }
 
-/// What a peer advertises reading, of the trailers [`without_what_it_cannot_read`] gates.
+/// What a peer advertises reading, of the trailers [`as_this_peer_reads_it`] gates.
 #[derive(Clone, Copy)]
 struct PeerReads {
     sampling_extras: bool,
     fresh_slice: bool,
 }
 
-/// [`without_what_it_cannot_read`]'s answer once the peer's bits are known.
+/// [`as_this_peer_reads_it`]'s answer once the peer's bits are known.
 fn stripped_unless_read(forward: &LayerForward, reads: PeerReads) -> Option<LayerForward> {
     let extras = forward
         .sampling
@@ -1299,6 +1325,82 @@ mod tests {
         let stripped = stripped_unless_read(&forward, reads(true, false)).unwrap();
         assert!(!stripped.fresh_slice);
         assert!(stripped.sampling.unwrap().carries_extras());
+    }
+
+    /// FUTURE_WORK #574: the gate is the one place the ask is SET — on the
+    /// forward starting a pass of a segment this node's attempt asks that peer
+    /// for, to a peer that reads it; the decode steps after it carry nothing.
+    #[test]
+    fn the_gate_asks_a_peer_for_the_slice_its_attempt_asks_for() {
+        let mut config = crate::config::Config::default();
+        config.network.enable_encryption = false;
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(tempfile::tempdir().unwrap().path()).unwrap(),
+            Arc::new(Mutex::new(crate::inference::executor::ModelExecutor::new())),
+            None,
+        );
+        let peer = crate::identity::Identity::generate();
+        let node = peer.node_id().clone();
+        let peer_id = crate::network::transport::node_id_to_peer_id(&node).unwrap();
+        let mut cap = crate::health::monitor::tests::capability_for_test();
+        cap.node_id = node.clone();
+        cap.features = swarmllm_types::node::features::FRESH_SLICE;
+        state.peer_registry.insert(
+            node.clone(),
+            crate::types::PeerInfo {
+                node_id: node.clone(),
+                addresses: vec![],
+                capability: Some(cap),
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(10),
+                trust_score: 0.5,
+                peer_id_bytes: Some(peer_id.to_bytes()),
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+        let mut forward = base_layer_forward(vec![5u8; 32]);
+        forward.index_pos = 0;
+        forward.truncate_kv_to = None;
+        forward.prompt_span = None;
+        let segment = crate::types::PipelineSegment {
+            node_id: node.clone(),
+            shard_id: crate::types::ShardId {
+                model_id: forward.model_id.clone(),
+                index: 0,
+            },
+            layer_range: forward.layer_range,
+            fresh_slice: true,
+        };
+        let sent = |f: &LayerForward| {
+            protocol::decode_layer_forward(&encode_forward_for_wire(f, &peer_id, &state).unwrap())
+                .unwrap()
+                .fresh_slice
+        };
+        assert!(!sent(&forward), "no attempt asks yet");
+        let asking = state.asking_fresh(forward.request_id, &forward.model_id, &[segment]);
+        assert!(sent(&forward), "the pass that starts the segment");
+        let mut step = forward.clone();
+        step.index_pos = 9;
+        assert!(!sent(&step), "a decode step");
+        // Without the bit the ask is dropped at the same gate.
+        state
+            .peer_registry
+            .get_mut(&node)
+            .unwrap()
+            .capability
+            .as_mut()
+            .unwrap()
+            .features = 0;
+        assert!(!sent(&forward), "a peer that cannot read it");
+        drop(asking);
     }
 
     #[test]

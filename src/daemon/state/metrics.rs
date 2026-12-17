@@ -278,6 +278,12 @@ pub struct MetricsProviders {
     /// ONLY by `SharedState::own_use_of_peer_worker` (the scheduler's
     /// `capability_as_this_node_knows_it`).
     pub peer_worker_uses: super::peer_worker_use::PeerWorkerUses,
+    /// The slices this node's attempts in flight ask peers to load on their
+    /// own (#574, `fresh_slice_asks`). Written ONLY by
+    /// `SharedState::asking_fresh` (`PipelineExecutor::execute`; its guard
+    /// takes them back), read ONLY by `fresh_slice_asked` (the sender gate)
+    /// and `fresh_slice_unanswered` (`LoadAllowance::for_peer`).
+    pub fresh_slice_asks: super::fresh_slice_asks::FreshSliceAsks,
     /// What stands between this node and a computer connecting to it
     /// directly (`network::manager::UpnpVerdict`): written ONLY by the network
     /// manager's `publish_upnp_verdict`, read ONLY by

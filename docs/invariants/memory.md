@@ -4885,6 +4885,49 @@ Ollama unloads a runner that `needsReload` (`server/sched.go`). Test
 `a_fresh_slice_ask_replaces_an_idle_copy_only_where_the_view_leaves_the_card`;
 A/B `SWARMLLM_FRESH_SLICE=0`.
 
+**The coordinator half** (2026-12-18, design debate of the same day, Fable and
+Opus drafts, Opus judge):
+
+- **The planner prices it, one mode per peer per search.** A peer offering a
+  fresh slice (`NodeCandidate::fresh_slice_offered`: the bit, an idle worker by
+  its own `gives_way`, a copy serving slices wider than its card —
+  `scheduler::offers_a_fresh_slice`) is priced once more as
+  `NodeCandidate::fresh_arm`: its copies serve no slices, its bound is its card
+  at every rung, its decode is at the priors (a measured figure was measured on
+  the copy's placement). `parallax::route_each_slice_mode` runs the search once
+  with views and once per such peer (`MOST_FRESH_ARMS`, 2), keeping a fresh plan
+  only where it gives the peer exactly one run strictly inside its copy, is not
+  led by its head, and saves more than a third of the peer's own compute
+  (`FRESH_ARM_QUALITY` 0.75, Petals' `balance_quality`). Never per piece: the
+  search prices a run piece by piece and a piece does not know where its run
+  ends, so a per-piece cheaper-of-two priced runs half view, half fresh — runs
+  the peer can never be given. The card bound moves the cut until the slice
+  fits. The chosen segment is marked (`PipelineSegment::fresh_slice`,
+  `#[serde(skip)]`). A/B `SWARMLLM_FRESH_ASK=0`.
+- **The ask is set at the sender gate, never by a builder.** The attempt
+  records its asks (`SharedState::asking_fresh`, taken only by
+  `PipelineExecutor::execute`, dropped with the attempt);
+  `pipeline_stream::as_this_peer_reads_it` sets `fresh_slice` on the forward
+  that starts a pass of exactly that segment (`fresh_slice_asked`), to a peer
+  that reads it. A failover stand-in is another machine or range and is never
+  asked; a decode step never.
+- **A warm peer asked fresh waits as a cold one** until it answers the model
+  since the ask (`fresh_slice_unanswered`, read inside
+  `LoadAllowance::for_peer`, from which every allowance is built).
+- **A prompt pass with a segment asked fresh goes unchained**, once (an onward
+  hop's forward is built by the hop before it, which cannot ask);
+  `distributed.rs` beside `keeping_the_prompt`.
+
+Tests: `a_slice_past_a_copys_card_share_is_asked_fresh`,
+`a_copy_one_layer_off_the_card_stays_a_view` (the margin),
+`a_peer_asked_fresh_is_priced_fresh_on_every_count`,
+`no_fresh_slice_without_gives_way_or_the_bit`,
+`only_the_pass_starting_forward_to_an_asked_segment_carries_the_ask`,
+`the_gate_asks_a_peer_for_the_slice_its_attempt_asks_for`,
+`a_warm_peer_asked_fresh_gets_the_load_allowance`. Still to come: a `Copy`
+answer holding the peer off fresh pricing for 10 min, and placement-tagged
+speed figures (a view figure never prices a fresh run).
+
 ## A model loaded for another model's request is a guest (2026-09-28)
 
 ### What it replaced

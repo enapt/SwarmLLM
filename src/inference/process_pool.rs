@@ -310,7 +310,7 @@ const FRESH_SLICE_GIVE_WAY_EVERY: std::time::Duration = std::time::Duration::fro
 /// re-plan of the request sends first (#481 (5))? Not a cache truncation, not
 /// a later piece of a pass (`prompt_span`), not a pass resumed past what a
 /// segment kept (#10: its `index_pos` is past 0).
-fn starts_a_pass(forward: &crate::types::LayerForward) -> bool {
+pub(crate) fn starts_a_pass(forward: &crate::types::LayerForward) -> bool {
     forward.index_pos == 0
         && forward.truncate_kv_to.is_none()
         && forward.prompt_span.is_none_or(|span| span.start == 0)

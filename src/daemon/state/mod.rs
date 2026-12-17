@@ -25,6 +25,7 @@ mod events;
 pub(crate) mod exchange_price;
 pub(crate) mod flow_balance;
 pub(crate) mod forward_streams;
+pub(crate) mod fresh_slice_asks;
 mod hf;
 pub(crate) mod hop_reports;
 pub(crate) mod lifetime;
@@ -1701,6 +1702,7 @@ impl SharedState {
                 declined_guesses: Default::default(),
                 hop_reports_awaited: Default::default(),
                 peer_worker_uses: Default::default(),
+                fresh_slice_asks: Default::default(),
                 upnp_verdict: Default::default(),
                 host_heat: Default::default(),
                 peer_model_warm_at: DashMap::new(),
