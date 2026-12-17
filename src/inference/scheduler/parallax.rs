@@ -1231,25 +1231,27 @@ pub(super) fn route_shortest_path_as(
     prompt_tokens: Option<u32>,
     visits: PeerVisits,
 ) -> Result<Vec<PipelineSegment>, SwarmError> {
-    let routed = route_each_tail(
+    let routed = route_each_slice_mode(
         num_layers,
         candidates,
         local_node_id,
         prompt_tokens,
-        |c, ends| {
-            route_over(
-                num_layers,
-                c,
-                local_node_id,
-                encrypted_pipeline,
-                partial_ranges,
-                capacity,
-                prompt_tokens,
-                false,
-                false,
-                ends,
-                visits,
-            )
+        |arm: &[NodeCandidate]| {
+            route_each_tail(num_layers, arm, local_node_id, prompt_tokens, |c, ends| {
+                route_over(
+                    num_layers,
+                    c,
+                    local_node_id,
+                    encrypted_pipeline,
+                    partial_ranges,
+                    capacity,
+                    prompt_tokens,
+                    false,
+                    false,
+                    ends,
+                    visits,
+                )
+            })
         },
     );
     // **A range a machine already holds must be reachable by its neighbours,
@@ -1299,6 +1301,139 @@ pub(super) fn route_shortest_path_as(
         }
     }
     routed
+}
+
+/// The most peers [`route_each_slice_mode`] prices asked for a slice loaded on
+/// its own, one search each — a bound on the planning time, not a policy: a
+/// swarm has seldom more than one or two peers holding an idle copy wider than
+/// their card.
+const MOST_FRESH_ARMS: usize = 2;
+
+/// How much better a fresh arm must be before it is taken over the views
+/// ([`route_each_slice_mode`]): it must save more than
+/// `1 / FRESH_ARM_QUALITY - 1` of the asked peer's own compute. Petals moves a
+/// server's blocks only
+/// where the swarm's throughput would rise past `balance_quality` 0.75
+/// (`block_selection.py::should_choose_other_blocks`); the margin is put on the
+/// asked peer's compute — the term the fresh load changes — not on the whole
+/// plan, whose link time would dilute it (design debate 2026-12-18).
+const FRESH_ARM_QUALITY: f32 = 0.75;
+
+/// The search with every peer serving a slice of a copy it holds as a VIEW of
+/// it, and once more for each peer that may be asked for its slice loaded ON
+/// ITS OWN ([`NodeCandidate::fresh_arm`], FUTURE_WORK #574), at most
+/// [`MOST_FRESH_ARMS`] — the cheaper plan kept, the asked segment marked
+/// (`PipelineSegment::fresh_slice`).
+///
+/// **One mode per peer per search, never per piece.** The search prices a
+/// machine's run piece by piece (`ahead`), and a piece does not know where its
+/// run ends; but the ask is one forward, the whole run's. A piece priced at
+/// the cheaper of view and fresh would price a run half one, half the other —
+/// a run the peer can never be given. In its own search the peer is ONE mode
+/// throughout, so every run is priced as it will be served, and the bound of
+/// its arm (its card) moves the cut until the slice fits its card.
+///
+/// An arm counts only where it gives the peer exactly one run strictly inside
+/// a copy it holds (else it asks nothing, and was priced only as a peer bound
+/// to its card), in a chain not led by its head (whose forwards this node does
+/// not build, so it could not ask), and only past the margin
+/// ([`FRESH_ARM_QUALITY`]). Priced over each arm's own candidates. Prior art:
+/// none found that prices "reuse a loaded copy's placement" against "reload a
+/// slice" per request; Petals reloads a span when the swarm's throughput
+/// rises past a margin (`block_selection.py`).
+fn route_each_slice_mode(
+    num_layers: u32,
+    candidates: &[NodeCandidate],
+    local_node_id: &NodeId,
+    prompt_tokens: Option<u32>,
+    route: impl Fn(&[NodeCandidate]) -> Result<Vec<PipelineSegment>, SwarmError>,
+) -> Result<Vec<PipelineSegment>, SwarmError> {
+    let view = route(candidates)?;
+    let view_ms = chain_cost_ms(&view, candidates, local_node_id, num_layers, prompt_tokens);
+    let mut best: Option<(f32, Vec<PipelineSegment>)> = None;
+    let offered = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.fresh_slice_offered)
+        .take(MOST_FRESH_ARMS);
+    for (at, peer) in offered {
+        let Some(fresh) = peer.fresh_arm() else {
+            continue;
+        };
+        let mut arm = candidates.to_vec();
+        arm[at] = fresh;
+        let Ok(mut plan) = route(&arm) else {
+            continue;
+        };
+        let Some(asked) = the_one_slice_asked(&plan, peer) else {
+            continue;
+        };
+        if chain_is_led_by_its_head(&plan, &arm, local_node_id) {
+            continue;
+        }
+        let range = plan[asked].layer_range;
+        let fresh_ms = chain_cost_ms(&plan, &arm, local_node_id, num_layers, prompt_tokens);
+        let compute_ms = arm[at].forward_passes()
+            * DecodePrice::Prior { range, ahead: 0 }.ms_per_layer(&arm[at])
+            * range.1.saturating_sub(range.0) as f32;
+        let margin_ms = (1.0 / FRESH_ARM_QUALITY - 1.0) * compute_ms;
+        let taken =
+            view_ms - fresh_ms > margin_ms && best.as_ref().is_none_or(|(ms, _)| fresh_ms < *ms);
+        tracing::debug!(
+            node = %peer.node_id,
+            layers = format!("[{}..{})", range.0, range.1),
+            view_ms,
+            fresh_ms,
+            margin_ms,
+            taken,
+            "DIAG: a peer's slice priced loaded on its own against the views"
+        );
+        if taken {
+            plan[asked].fresh_slice = true;
+            best = Some((fresh_ms, plan));
+        }
+    }
+    Ok(match best {
+        Some((fresh_ms, plan)) => {
+            tracing::info!(
+                segments = ?plan
+                    .iter()
+                    .map(|s| (s.layer_range, s.fresh_slice))
+                    .collect::<Vec<_>>(),
+                view_ms,
+                fresh_ms,
+                "DIAG: planned a peer's slice loaded on its own over the view of its copy"
+            );
+            plan
+        }
+        None => view,
+    })
+}
+
+/// The index of the one segment `plan` gives `peer` where that segment is a
+/// run strictly inside a copy the peer holds and serves slices of — the
+/// segment a fresh arm would ask for. `None` where the plan gives the peer no
+/// such run, or more than one run.
+fn the_one_slice_asked(plan: &[PipelineSegment], peer: &NodeCandidate) -> Option<usize> {
+    let mut runs = plan
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.node_id == peer.node_id);
+    let (at, segment) = runs.next()?;
+    if runs.next().is_some() {
+        return None;
+    }
+    let run = segment.layer_range;
+    peer.held_ranges
+        .iter()
+        .any(|h| {
+            h.serves_slices
+                && crate::inference::split::view::serves_inside(
+                    (h.range.0 as usize, h.range.1 as usize),
+                    (run.0 as usize, run.1 as usize),
+                )
+        })
+        .then_some(at)
 }
 
 /// The cheapest route of two or more segments on two or more machines — the
@@ -2969,6 +3104,7 @@ fn route_over(
                 node_id: c.node_id.clone(),
                 shard_id: c.shard_id.clone(),
                 layer_range: v.range,
+                fresh_slice: false,
             }
         })
         .collect();
@@ -3094,6 +3230,7 @@ mod tests {
             flow_cap: None,
             card_layers: None,
             processor_run_first: false,
+            fresh_slice_offered: false,
             room_held_by_other_models: false,
             processor_tokens_per_sec: 0.0,
             range_weights: None,
@@ -3140,6 +3277,7 @@ mod tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         };
         let on_a_card = |byte: u8, card: u32| {
             let mut c = cand(byte, vec![(0, 64)], 50, 0.0, true, true, 40.0);
@@ -3187,6 +3325,7 @@ mod tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         };
         vec![seg(a, (0, 16)), seg(b, (16, 32))]
     }
@@ -3307,6 +3446,7 @@ mod tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         };
         let ch_led = vec![seg(3, (0, 30)), seg(2, (30, 64))];
         let chosen = route_shortest_path(
@@ -3633,6 +3773,7 @@ mod tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         };
         let price = |plan: &[PipelineSegment]| chain_cost_ms(plan, &cands, &local, 32, None);
         let whole = [seg(1, (0, 32))];
@@ -5708,6 +5849,7 @@ mod tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         };
         let readers = |c: &NodeCandidate| {
             (
@@ -5808,6 +5950,7 @@ mod tests {
                 index: 0,
             },
             layer_range: (73, 80),
+            fresh_slice: false,
         };
         let committed = crate::inference::scheduler::primary_layer_commitments(
             &[primary],
@@ -6805,11 +6948,13 @@ mod tests {
                 node_id: a.node_id.clone(),
                 shard_id: a.shard_id.clone(),
                 layer_range: (0, 16),
+                fresh_slice: false,
             },
             PipelineSegment {
                 node_id: b.node_id.clone(),
                 shard_id: b.shard_id.clone(),
                 layer_range: (16, 32),
+                fresh_slice: false,
             },
         ];
         let expected = vertex_cost(&a, (0, 16), &local, 32, Some(1000)).total()
@@ -7530,6 +7675,7 @@ mod tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         };
         let price = |segments: &[PipelineSegment]| chain_cost_ms(segments, &cands, &here, 48, None);
         let whole = vertex_cost(&local, (0, 48), &here, 48, None).total();
@@ -7565,6 +7711,128 @@ mod tests {
                 .iter()
                 .map(|s| (s.node_id.clone(), s.layer_range))
                 .collect::<Vec<_>>()
+        );
+    }
+    /// FUTURE_WORK #574: this node, its card holding 33 of a 64-layer model,
+    /// and a peer holding an idle copy of `[16,64)` whose card holds 31 of its
+    /// 48 layers — a view of that copy runs its last 17 layers on the peer's
+    /// processor, whatever run it is given. `offered` says whether the peer
+    /// may be asked for its slice loaded on its own.
+    fn a_copy_wider_than_its_card(peer_card: u32, offered: bool) -> (NodeId, Vec<NodeCandidate>) {
+        let mut here = cand(1, vec![(0, 40)], 0, 0.0, true, false, 45.0);
+        here.has_gpu = true;
+        here.card_layers = Some(33);
+        here.max_hostable_layers = Some(40);
+        let mut peer = cand(2, vec![(16, 64)], 50, 0.0, false, true, 45.0);
+        peer.has_gpu = true;
+        peer.card_layers = Some(peer_card);
+        peer.processor_tokens_per_sec = 5.0;
+        peer.held_ranges = vec![crate::inference::process_pool::HeldRange {
+            range: (16, 64),
+            releasable_layers: 48,
+            serves_slices: true,
+        }];
+        peer.fresh_slice_offered = offered;
+        (NodeId([1; 32]), vec![here, peer])
+    }
+
+    fn route_27(cands: &[NodeCandidate], local: &NodeId) -> Vec<PipelineSegment> {
+        route_shortest_path(
+            64,
+            cands,
+            local,
+            false,
+            false,
+            CapacityBound::Everyone,
+            Some(27),
+        )
+        .expect("routable")
+    }
+
+    /// FUTURE_WORK #574: the peer asked fresh is the same peer priced as a
+    /// fresh load on every count at once — where a run's layers run, what it
+    /// adds, what loading it costs, the room it is held to — so no piece of a
+    /// run is priced as a view while another is priced fresh.
+    #[test]
+    fn a_peer_asked_fresh_is_priced_fresh_on_every_count() {
+        let (_, cands) = a_copy_wider_than_its_card(31, true);
+        let mut view = cands[1].clone();
+        view.cold_load_ms_per_layer = 100.0;
+        let fresh = view.fresh_arm().expect("offered");
+        // A view of the copy keeps the copy's placement: [16,47) on the card.
+        assert_eq!(view.layers_by_device((40, 64), 0), (7, 17));
+        assert_eq!(fresh.layers_by_device((40, 64), 0), (24, 0));
+        assert_eq!(view.layers_it_would_add((40, 64)), 0);
+        assert_eq!(fresh.layers_it_would_add((40, 64)), 24);
+        assert_eq!(view.cold_load_ms((40, 64)), 0.0);
+        assert_eq!(fresh.cold_load_ms((40, 64)), 2_400.0);
+        assert_eq!(fresh.max_hostable_layers, Some(31));
+        assert_eq!(fresh.max_hostable_layers_at_ceiling, Some(31));
+        // Not offered: no arm.
+        let (_, not_offered) = a_copy_wider_than_its_card(31, false);
+        assert!(not_offered[1].fresh_arm().is_none());
+    }
+
+    /// FUTURE_WORK #574: a view of the copy leaves 17 layers on the peer's
+    /// processor in every plan; asked fresh, the peer loads a slice its card
+    /// holds whole, and the cut moves until it does — `[33,64)`, 31 layers.
+    /// The asked segment carries the ask; nothing else does.
+    #[test]
+    fn a_slice_past_a_copys_card_share_is_asked_fresh() {
+        let (local, cands) = a_copy_wider_than_its_card(31, true);
+        let plan = route_27(&cands, &local);
+        let asked: Vec<_> = plan.iter().filter(|s| s.fresh_slice).collect();
+        assert_eq!(asked.len(), 1, "{plan:?}");
+        assert_eq!(asked[0].node_id, NodeId([2; 32]), "{plan:?}");
+        let (start, end) = asked[0].layer_range;
+        assert!(
+            end - start <= 31,
+            "the slice fits the peer's card: {plan:?}"
+        );
+        assert!(
+            start > 16,
+            "a slice inside the copy, not the copy: {plan:?}"
+        );
+
+        let (_, without) = a_copy_wider_than_its_card(31, false);
+        let viewed = route_27(&without, &local);
+        assert!(viewed.iter().all(|s| !s.fresh_slice), "{viewed:?}");
+        let mut arm = cands.clone();
+        arm[1] = cands[1].fresh_arm().unwrap();
+        let price = |plan: &[PipelineSegment], c: &[NodeCandidate]| {
+            chain_cost_ms(plan, c, &local, 64, Some(27))
+        };
+        assert!(
+            price(&plan, &arm) < price(&viewed, &without),
+            "fresh {:.0} ms, view {:.0} ms",
+            price(&plan, &arm),
+            price(&viewed, &without)
+        );
+    }
+
+    /// FUTURE_WORK #574: a copy one layer wider than its card, beside a
+    /// processor not much slower than the card. Asked fresh the peer would
+    /// save one processor layer a token, and the load is free here — less than
+    /// a third of the peer's own compute ([`FRESH_ARM_QUALITY`]), so the view
+    /// stands and nothing is asked.
+    #[test]
+    fn a_copy_one_layer_off_the_card_stays_a_view() {
+        let (local, mut cands) = a_copy_wider_than_its_card(47, true);
+        cands[1].processor_tokens_per_sec = 20.0;
+        let plan = route_27(&cands, &local);
+        assert!(plan.iter().all(|s| !s.fresh_slice), "{plan:?}");
+        // The margin is what decided: the fresh arm alone is cheaper.
+        let mut arm = cands.clone();
+        arm[1] = cands[1].fresh_arm().unwrap();
+        let fresh_alone = route_27(&arm, &local);
+        let price = |plan: &[PipelineSegment], c: &[NodeCandidate]| {
+            chain_cost_ms(plan, c, &local, 64, Some(27))
+        };
+        assert!(
+            price(&fresh_alone, &arm) < price(&plan, &cands),
+            "fresh {:.0} ms, view {:.0} ms",
+            price(&fresh_alone, &arm),
+            price(&plan, &cands)
         );
     }
 }
@@ -7631,6 +7899,7 @@ mod transfer_cost_tests {
             flow_cap: None,
             card_layers: None,
             processor_run_first: false,
+            fresh_slice_offered: false,
             room_held_by_other_models: false,
             processor_tokens_per_sec: 0.0,
             range_weights: None,

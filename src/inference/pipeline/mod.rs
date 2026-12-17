@@ -3019,6 +3019,7 @@ mod tests {
                     index: 0,
                 },
                 layer_range: (0, 1),
+                fresh_slice: false,
             }],
             standbys: vec![],
             tp_groups: vec![],
@@ -3077,6 +3078,7 @@ mod tests {
                             index: i as u32,
                         },
                         layer_range: (i as u32, i as u32 + 1),
+                        fresh_slice: false,
                     })
                     .collect(),
                 standbys: vec![],
@@ -3158,6 +3160,7 @@ mod tests {
                     index: 0,
                 },
                 layer_range: (0, 32),
+                fresh_slice: false,
             }],
             standbys: vec![],
             tp_groups: vec![],
@@ -3240,6 +3243,7 @@ mod tests {
                 index: range.0,
             },
             layer_range: range,
+            fresh_slice: false,
         }
     }
 
@@ -4600,6 +4604,7 @@ mod tests {
                 index: 3,
             },
             layer_range: (4, 8),
+            fresh_slice: false,
         };
         let activations = vec![1u8, 2, 3, 4];
         let fwd = build_spec_verify_forward(
@@ -4649,6 +4654,7 @@ mod tests {
                 index: 1,
             },
             layer_range: (0, 4),
+            fresh_slice: false,
         };
         let requester = [5u8; 32];
         let fwd = build_kv_truncate_forward(request_id, &segment, 50, requester);
@@ -4690,6 +4696,7 @@ mod tests {
                 index: 0,
             },
             layer_range: (0, 8),
+            fresh_slice: false,
         }];
         // The peer must be RESOLVABLE, or the function now fails earlier on
         // routing and this stops testing the closed-channel arm it exists for.
@@ -5047,6 +5054,7 @@ mod tests {
                 index: 0,
             },
             layer_range: (0, 8),
+            fresh_slice: false,
         }];
 
         assert!(
@@ -5087,6 +5095,7 @@ mod tests {
                 index: 0,
             },
             layer_range: (0, 8),
+            fresh_slice: false,
         }];
 
         // Same two rounds as the sibling, so "cold sample dropped" cannot be
@@ -5558,6 +5567,7 @@ mod failover_retarget_tests {
                 index: 0,
             },
             layer_range: (0, 22),
+            fresh_slice: false,
         }
     }
 
@@ -5770,6 +5780,7 @@ mod failover_retarget_tests {
                         index: 0,
                     },
                     layer_range: (0, 14),
+                    fresh_slice: false,
                 },
                 PipelineSegment {
                     node_id: c.clone(),
@@ -5778,6 +5789,7 @@ mod failover_retarget_tests {
                         index: 2,
                     },
                     layer_range: (14, 28),
+                    fresh_slice: false,
                 },
             ]
         };
@@ -5860,6 +5872,7 @@ mod failover_retarget_tests {
                     index: 0,
                 },
                 layer_range: (0, 14),
+                fresh_slice: false,
             },
             PipelineSegment {
                 node_id: c.clone(),
@@ -5868,6 +5881,7 @@ mod failover_retarget_tests {
                     index: 2,
                 },
                 layer_range: (14, 28),
+                fresh_slice: false,
             },
         ];
         let request_id = uuid::Uuid::new_v4();
@@ -6146,6 +6160,7 @@ mod chain_planning_tests {
                 index: 0,
             },
             layer_range: (start, end),
+            fresh_slice: false,
         }
     }
 

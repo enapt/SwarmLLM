@@ -498,6 +498,7 @@ mod tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         }
     }
 

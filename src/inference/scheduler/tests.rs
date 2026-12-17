@@ -1523,11 +1523,13 @@ fn merge_contiguous_segments_same_node() {
             node_id: node.clone(),
             shard_id: shard.clone(),
             layer_range: (0, 2),
+            fresh_slice: false,
         },
         PipelineSegment {
             node_id: node.clone(),
             shard_id: shard.clone(),
             layer_range: (2, 4),
+            fresh_slice: false,
         },
     ];
     let merged = PipelineScheduler::merge_contiguous(segments);
@@ -1641,6 +1643,7 @@ fn simple_candidate(byte: u8, ranges: Vec<(u32, u32)>) -> NodeCandidate {
         flow_cap: None,
         card_layers: None,
         processor_run_first: false,
+        fresh_slice_offered: false,
         room_held_by_other_models: false,
         processor_tokens_per_sec: 0.0,
         range_weights: None,
@@ -1837,6 +1840,7 @@ fn segment(byte: u8, range: (u32, u32)) -> PipelineSegment {
             index: 0,
         },
         layer_range: range,
+        fresh_slice: false,
     }
 }
 
@@ -2128,6 +2132,7 @@ fn greedy_assign_multi_range_candidate() {
             flow_cap: None,
             card_layers: None,
             processor_run_first: false,
+            fresh_slice_offered: false,
             room_held_by_other_models: false,
             processor_tokens_per_sec: 0.0,
             range_weights: None,
@@ -2187,6 +2192,7 @@ fn greedy_assign_multi_range_candidate() {
             flow_cap: None,
             card_layers: None,
             processor_run_first: false,
+            fresh_slice_offered: false,
             room_held_by_other_models: false,
             processor_tokens_per_sec: 0.0,
             range_weights: None,
@@ -3263,6 +3269,7 @@ fn cost_cand(
         flow_cap: None,
         card_layers: None,
         processor_run_first: false,
+        fresh_slice_offered: false,
         room_held_by_other_models: false,
         processor_tokens_per_sec: 0.0,
         range_weights: None,
@@ -4581,6 +4588,7 @@ fn a_peer_whose_segment_has_no_backup_is_not_abandoned_early() {
             index: 0,
         },
         layer_range: r,
+        fresh_slice: false,
     };
     let segments = vec![seg(10, (0, 16)), seg(11, (16, 32))];
     // One standby, and it covers only the FIRST segment.
@@ -4610,6 +4618,7 @@ fn a_peer_the_plan_cannot_place_keeps_the_old_behaviour() {
             index: 0,
         },
         layer_range: r,
+        fresh_slice: false,
     };
     let segments = vec![seg(10, (0, 16))];
     assert!(
@@ -4689,6 +4698,7 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
         flow_cap: None,
         card_layers: None,
         processor_run_first: false,
+        fresh_slice_offered: false,
         room_held_by_other_models: false,
         processor_tokens_per_sec: 0.0,
         range_weights: None,
@@ -4707,6 +4717,7 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
             index: 0,
         },
         layer_range: r,
+        fresh_slice: false,
     };
     let segments = vec![
         seg(10, (0, 12)),
@@ -4811,6 +4822,7 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
         flow_cap: None,
         card_layers: None,
         processor_run_first: false,
+        fresh_slice_offered: false,
         room_held_by_other_models: false,
         processor_tokens_per_sec: 0.0,
         range_weights: None,
@@ -4826,6 +4838,7 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
             index: 0,
         },
         layer_range: r,
+        fresh_slice: false,
     };
     let segments = vec![
         seg(10, (0, 12)),
@@ -4933,6 +4946,7 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         flow_cap: None,
         card_layers: None,
         processor_run_first: false,
+        fresh_slice_offered: false,
         room_held_by_other_models: false,
         processor_tokens_per_sec: 0.0,
         range_weights: None,
@@ -4954,6 +4968,7 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         node_id: primary.node_id.clone(),
         shard_id: primary.shard_id.clone(),
         layer_range: (0, 32),
+        fresh_slice: false,
     }];
 
     let scheduler = PipelineScheduler::new(make_shared_state());
@@ -4978,6 +4993,7 @@ fn a_plan_reports_which_segments_have_no_standby_not_just_how_many_it_found() {
             index: 0,
         },
         layer_range: range,
+        fresh_slice: false,
     };
     // The shape the field report carried: local ends, one peer holding the
     // middle nobody else has, and a standby that covers only the tail.
@@ -6654,6 +6670,7 @@ fn a_pipeline_priced_dearer_than_the_processor_does_not_take_the_request() {
         node_id: peer.node_id.clone(),
         shard_id: peer.shard_id.clone(),
         layer_range: (0, LAYERS),
+        fresh_slice: false,
     }];
     let dearer = super::RoutePrices {
         local_ms: 6313.48,
@@ -6699,6 +6716,7 @@ fn a_node_that_cannot_hold_every_layer_gives_the_chain_the_request_at_any_price(
         node_id: peer.node_id.clone(),
         shard_id: peer.shard_id.clone(),
         layer_range: (0, LAYERS),
+        fresh_slice: false,
     }];
     let dearer_but_the_only_route = super::RoutePrices {
         local_ms: 6313.48,
@@ -6806,6 +6824,7 @@ fn the_processor_route_is_kept_for_an_all_local_chain_or_an_unpriced_baseline() 
         node_id: peer.node_id.clone(),
         shard_id: peer.shard_id.clone(),
         layer_range: (0, LAYERS),
+        fresh_slice: false,
     }];
 
     // Our own speed unknown: nothing to compare, so stay.
@@ -6839,6 +6858,7 @@ fn the_processor_route_is_kept_for_an_all_local_chain_or_an_unpriced_baseline() 
         node_id: local.node_id.clone(),
         shard_id: local.shard_id.clone(),
         layer_range: (0, LAYERS),
+        fresh_slice: false,
     }];
     assert!(
         !super::pipeline_may_replace_processor_route(
@@ -7018,6 +7038,7 @@ fn chain_seg(node_id: NodeId, layer_range: (u32, u32)) -> PipelineSegment {
             index: 0,
         },
         layer_range,
+        fresh_slice: false,
     }
 }
 
@@ -7334,6 +7355,7 @@ fn a_search_that_priced_nothing_leaves_the_hand_off_standing() {
         node_id: peer.node_id.clone(),
         shard_id: peer.shard_id.clone(),
         layer_range: (0, LAYERS),
+        fresh_slice: false,
     }];
 
     // No measured local speed: nothing was compared.
@@ -7509,6 +7531,7 @@ fn a_standby_for_layer_zero_clears_the_prompt_trust_bar() {
             index: 0,
         },
         layer_range: (0, 28),
+        fresh_slice: false,
     }];
     let candidates = vec![
         simple_candidate(0xE1, vec![(0, 28)]),
@@ -7540,6 +7563,7 @@ fn this_node_stands_in_for_a_range_it_holds_loaded() {
             index: 0,
         },
         layer_range: range,
+        fresh_slice: false,
     };
     let peer = NodeId([0xF1; 32]);
     let tail = NodeId([0xF2; 32]);
@@ -7598,6 +7622,7 @@ fn under_prompt_privacy_no_remote_node_stands_by_for_an_end() {
             index: 0,
         },
         layer_range: r,
+        fresh_slice: false,
     };
     let segments = vec![
         seg(local.clone(), (0, 1)),
@@ -7751,6 +7776,7 @@ fn a_cheaper_priced_chain_is_not_discarded_for_an_unpriced_nodes_hand_off() {
             index: 0,
         },
         layer_range: (0, 32),
+        fresh_slice: false,
     }];
     let hand_off_ms =
         super::parallax::chain_cost_ms(&hand_off, &cands, &local_id(), 32, Some(2_000));
@@ -7793,6 +7819,7 @@ fn a_genuinely_cheaper_hand_off_still_wins_when_this_node_is_unpriced() {
                 index: 0,
             },
             layer_range: (0, 16),
+            fresh_slice: false,
         },
         PipelineSegment {
             node_id: NodeId([0x72; 32]),
@@ -7801,6 +7828,7 @@ fn a_genuinely_cheaper_hand_off_still_wins_when_this_node_is_unpriced() {
                 index: 0,
             },
             layer_range: (16, 32),
+            fresh_slice: false,
         },
     ];
     let hand_off = vec![PipelineSegment {
@@ -7810,6 +7838,7 @@ fn a_genuinely_cheaper_hand_off_still_wins_when_this_node_is_unpriced() {
             index: 0,
         },
         layer_range: (0, 32),
+        fresh_slice: false,
     }];
 
     let chain_ms = super::parallax::chain_cost_ms(&chain, &cands, &local_id(), 32, Some(2_000));
@@ -8488,6 +8517,7 @@ fn a_standby_can_be_assembled_from_several_nodes_covering_a_range_between_them()
             index: 0,
         },
         layer_range: range,
+        fresh_slice: false,
     };
     let ranges = |c: &Vec<&PipelineSegment>| c.iter().map(|s| s.layer_range).collect::<Vec<_>>();
 
@@ -11251,6 +11281,7 @@ fn a_peer_that_refused_the_whole_model_is_held_short_of_it_not_barred() {
             index: 0,
         },
         layer_range: (0, 32),
+        fresh_slice: false,
     };
     crate::inference::pipeline::remote_generate::after_the_whole_model_was_refused(
         &state, rid, &handed,
@@ -11756,4 +11787,42 @@ fn exploring_the_arm_without_the_drafter_waives_the_load() {
         ..YieldPriors::default()
     };
     assert!(super::exploring_waives_the_load(explored, YieldPrior::None));
+}
+
+/// FUTURE_WORK #574: a peer is offered a fresh slice only by its own word on
+/// every count — it reads the ask, its worker is idle, and it holds a copy
+/// serving slices wider than its card.
+#[test]
+fn no_fresh_slice_without_gives_way_or_the_bit() {
+    let copy = |range: (u32, u32), serves_slices: bool| crate::inference::process_pool::HeldRange {
+        range,
+        releasable_layers: range.1 - range.0,
+        serves_slices,
+    };
+    let wide = [copy((16, 64), true)];
+    assert!(super::offers_a_fresh_slice(true, true, Some(31), &wide));
+    assert!(
+        !super::offers_a_fresh_slice(false, true, Some(31), &wide),
+        "no bit"
+    );
+    assert!(
+        !super::offers_a_fresh_slice(true, false, Some(31), &wide),
+        "not idle"
+    );
+    assert!(
+        !super::offers_a_fresh_slice(true, true, None, &wide),
+        "no card"
+    );
+    assert!(
+        !super::offers_a_fresh_slice(true, true, Some(0), &wide),
+        "no room on it"
+    );
+    assert!(
+        !super::offers_a_fresh_slice(true, true, Some(48), &wide),
+        "its card holds the copy whole"
+    );
+    assert!(
+        !super::offers_a_fresh_slice(true, true, Some(31), &[copy((16, 64), false)]),
+        "a copy serving no slices"
+    );
 }

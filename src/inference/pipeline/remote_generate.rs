@@ -2764,6 +2764,7 @@ mod first_token_budget_tests {
                 index: 0,
             },
             layer_range: (0, 32),
+            fresh_slice: false,
         }
     }
 
@@ -3569,6 +3570,7 @@ mod refused_length_tests {
                 index: 0,
             },
             layer_range: (0, 32),
+            fresh_slice: false,
         };
         let assignment = PipelineAssignment {
             request_id,
@@ -3657,6 +3659,7 @@ mod silent_delegate_tests {
                 index: 0,
             },
             layer_range,
+            fresh_slice: false,
         };
         let assignment = PipelineAssignment {
             request_id,

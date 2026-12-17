@@ -743,6 +743,7 @@ fn lora_local_assignment(
                 index: 0,
             },
             layer_range: (0, num_layers),
+            fresh_slice: false,
         }],
         standbys: Vec::new(),
         tp_groups: Vec::new(),

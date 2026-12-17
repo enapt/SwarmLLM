@@ -556,6 +556,7 @@ fn the_metadata_cache_keeps_entries_for_models_with_active_pipelines() {
                     index: 0,
                 },
                 layer_range: (0, 10),
+                fresh_slice: false,
             }],
             standbys: vec![],
             tp_groups: vec![],

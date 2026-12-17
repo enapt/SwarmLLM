@@ -2629,6 +2629,7 @@ mod tests {
                     index: i as u32,
                 },
                 layer_range: (i as u32 * 4, i as u32 * 4 + 4),
+                fresh_slice: false,
             })
             .collect()
     }

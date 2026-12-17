@@ -20,6 +20,7 @@ fn make_pipeline(request_id: uuid::Uuid) -> PipelineAssignment {
                     index: 0,
                 },
                 layer_range: (0, 16),
+                fresh_slice: false,
             },
             PipelineSegment {
                 node_id: NodeId([2u8; 32]),
@@ -28,6 +29,7 @@ fn make_pipeline(request_id: uuid::Uuid) -> PipelineAssignment {
                     index: 1,
                 },
                 layer_range: (16, 32),
+                fresh_slice: false,
             },
         ],
         standbys: vec![],

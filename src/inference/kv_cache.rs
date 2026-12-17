@@ -626,6 +626,7 @@ mod tests {
                         index: 0,
                     },
                     layer_range: (0, 16),
+                    fresh_slice: false,
                 },
                 PipelineSegment {
                     node_id: NodeId([2u8; 32]),
@@ -634,6 +635,7 @@ mod tests {
                         index: 1,
                     },
                     layer_range: (16, 32),
+                    fresh_slice: false,
                 },
             ],
             standbys: vec![],

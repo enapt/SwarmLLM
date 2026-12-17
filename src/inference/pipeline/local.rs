@@ -1658,6 +1658,7 @@ mod segment_budget_tests {
                 index: 0,
             },
             layer_range: range,
+            fresh_slice: false,
         };
         let plan = vec![seg(&a, (0, 13)), seg(&b, (13, 25)), seg(&a, (25, 32))];
         assert_eq!(LoadAllowance::for_segments(&state, &plan).cold_loads(), 3);

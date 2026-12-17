@@ -483,6 +483,14 @@ pub struct PipelineSegment {
     pub node_id: NodeId,
     pub shard_id: ShardId,
     pub layer_range: (u32, u32),
+    /// The planner priced this segment as its peer's slice loaded ON ITS OWN,
+    /// not as a view of a wider copy that peer holds (FUTURE_WORK #574), so the
+    /// pass that starts it asks for that (`LayerForward::fresh_slice`). Never
+    /// serialized: a plan carried to another computer (a delegated split, a
+    /// carried route) never inherits the ask, and a stand-in built for a
+    /// failed segment is never asked.
+    #[serde(skip)]
+    pub fresh_slice: bool,
 }
 
 /// A group of LAN-local nodes that execute the same layers via tensor parallelism.

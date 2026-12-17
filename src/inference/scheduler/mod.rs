@@ -133,6 +133,38 @@ pub struct PipelineScheduler {
 }
 
 /// A candidate node for layer ranges, with scoring metadata.
+/// Whether the planner may ask a peer for a slice of a copy it holds loaded on
+/// its own (FUTURE_WORK #574, [`NodeCandidate::fresh_arm`]). On by default;
+/// `SWARMLLM_FRESH_ASK=0` prices every such slice as a view of the copy, as
+/// before, for an A/B. Read once a process.
+pub(super) fn fresh_ask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FRESH_ASK").as_deref() != Ok("0"))
+}
+
+/// Whether a peer may be asked for a slice of its copy loaded on its own
+/// ([`NodeCandidate::fresh_slice_offered`], #574), by its own word on every
+/// count: it reads the ask (`features::FRESH_SLICE`), its worker for the model
+/// is idle (`ResidentModelLayers::gives_way` is offered), and it holds a copy
+/// serving slices that is WIDER than its card — a copy its card holds whole
+/// already gives every slice of it the card, and a fresh load would only
+/// spend a load to change nothing.
+fn offers_a_fresh_slice(
+    reads_the_ask: bool,
+    idle: bool,
+    card_layers: Option<u32>,
+    held_ranges: &[crate::inference::process_pool::HeldRange],
+) -> bool {
+    reads_the_ask
+        && idle
+        && card_layers.is_some_and(|card| {
+            card > 0
+                && held_ranges
+                    .iter()
+                    .any(|h| h.serves_slices && h.range.1.saturating_sub(h.range.0) > card)
+        })
+}
+
 /// A single node may advertise multiple non-contiguous layer ranges (e.g.,
 /// layers [0,2) and [10,14)) when the GGUF's alphabetical tensor ordering
 /// scatters layers across byte-range shards.
@@ -430,6 +462,16 @@ struct NodeCandidate {
     /// run's first layer, as every build before it. Read only through
     /// [`Self::layers_by_device`].
     processor_run_first: bool,
+    /// This peer may be asked to load a slice of a copy it holds ON ITS OWN,
+    /// not serve it as a view of that copy (FUTURE_WORK #574): a view runs on
+    /// the devices the copy was loaded to, so a slice past the copy's card
+    /// share runs on the processor. True only for a peer that advertises
+    /// `features::FRESH_SLICE`, whose worker for the model is idle by its own
+    /// word (`ResidentModelLayers::gives_way`), holding a copy wider than its
+    /// card holds — and with `SWARMLLM_FRESH_ASK` not `0`. The search prices
+    /// such a peer once more as [`Self::fresh_arm`]
+    /// (`parallax::route_each_slice_mode`).
+    fresh_slice_offered: bool,
     /// The share of a layer's decode a token spends reading routed experts
     /// ([`experts_share_for`]) — what a layer of a mixture-of-experts model
     /// beside the card reads on the processor while the card runs the rest:
@@ -900,6 +942,44 @@ impl NodeCandidate {
     /// ask it, so a cold peer costs the same to both routers.
     fn cold_load_ms(&self, range: (u32, u32)) -> f32 {
         self.cold_load_ms_per_layer * self.layers_it_would_add(range) as f32
+    }
+
+    /// This peer as the search prices it ASKED to load its slice on its own
+    /// (FUTURE_WORK #574) — `None` unless [`Self::fresh_slice_offered`]. The
+    /// same peer, with the three things a fresh load changes, so every price
+    /// that reads them agrees ([`Self::layers_by_device`],
+    /// [`Self::layers_it_would_add`], [`Self::cold_load_ms`], the bound):
+    /// - its copies serve no slices (`HeldRange::serves_slices` false): a run
+    ///   inside one is a load, placed from its own first layer, charged its
+    ///   width — a range it holds exactly still loads nothing;
+    /// - its bound is its card ([`Self::card_layers`]), at every rung of the
+    ///   relaxation: the peer gives way only where the slice loads WHOLLY on
+    ///   its card (`process_pool::give_way_to_a_fresh_slice`), so the search
+    ///   cuts the slice until it fits rather than price one the peer refuses;
+    /// - its decode is priced at the priors: every figure measured on it was
+    ///   measured on the copy's placement (`peer_speed` is kept per peer and
+    ///   model, not per placement), and a figure blending the copy's processor
+    ///   layers would price the fresh arm as the view it replaces.
+    fn fresh_arm(&self) -> Option<NodeCandidate> {
+        if !self.fresh_slice_offered {
+            return None;
+        }
+        let card = self.card_layers.filter(|card| *card > 0)?;
+        let mut fresh = self.clone();
+        for held in &mut fresh.held_ranges {
+            held.serves_slices = false;
+        }
+        fresh.published_room = None;
+        fresh.max_hostable_layers = Some(card);
+        fresh.max_hostable_layers_at_face_value = Some(card);
+        fresh.max_hostable_layers_at_ceiling = Some(card);
+        fresh.observed_latency_ms_per_layer = None;
+        fresh.observed_latency_timed_on = None;
+        fresh.observed_fixed_ms_per_visit = None;
+        fresh.observed_delegated_ms_per_layer = None;
+        fresh.observed_prompt_ms_per_layer_token = None;
+        fresh.observed_whole_prompt_floor_ms_per_layer_token = None;
+        Some(fresh)
     }
 
     /// How many forward passes this request's per-token costs are charged
@@ -3839,16 +3919,19 @@ fn boomerang_assignment(
             node_id: local.node_id.clone(),
             shard_id: local.shard_id.clone(),
             layer_range: (0, 1),
+            fresh_slice: false,
         },
         PipelineSegment {
             node_id: peer.node_id.clone(),
             shard_id: peer.shard_id.clone(),
             layer_range: (1, num_layers - 1),
+            fresh_slice: false,
         },
         PipelineSegment {
             node_id: local.node_id.clone(),
             shard_id: local.shard_id.clone(),
             layer_range: (num_layers - 1, num_layers),
+            fresh_slice: false,
         },
     ])
 }
@@ -4784,6 +4867,7 @@ impl PipelineScheduler {
                             node_id: peer.node_id.clone(),
                             shard_id: peer.shard_id.clone(),
                             layer_range: (0, num_layers),
+                            fresh_slice: false,
                         }],
                         // No standby. If this peer fails, the retry in
                         // `dispatch_single` re-routes — and this node still holds
@@ -7325,6 +7409,19 @@ impl PipelineScheduler {
                     "DIAG: another model's worker holds room on this candidate and gives no way yet"
                 );
             }
+            // May this peer be asked for a slice of its copy loaded on its own
+            // (#574)? Its own word on every count: the bit, an idle worker, a
+            // copy wider than its card — a copy its card holds whole already
+            // gives any slice of it the card.
+            let fresh_slice_offered = !is_local
+                && fresh_ask_on()
+                && offers_a_fresh_slice(
+                    self.shared_state
+                        .peer_advertises_feature(&node_id, swarmllm_types::features::FRESH_SLICE),
+                    reported.as_ref().is_some_and(|r| r.gives_way.is_some()),
+                    card_layers,
+                    &held_ranges,
+                );
             candidates.push(
                 NodeCandidate {
                     // Measured on real forwards to this peer, like `ack_srtt_ms`
@@ -7404,6 +7501,7 @@ impl PipelineScheduler {
                     split_tokens_per_round_led,
                     fresh_run_layers,
                     flow_cap: if is_local { flow_cap.clone() } else { None },
+                    fresh_slice_offered,
                     card_layers,
                     processor_run_first,
                     room_held_by_other_models,
@@ -8480,6 +8578,7 @@ impl PipelineScheduler {
                         node_id: candidate.node_id.clone(),
                         shard_id: candidate.shard_id.clone(),
                         layer_range: (current_layer, layer_end),
+                        fresh_slice: false,
                     });
                     *assigned.entry(candidate.node_id.clone()).or_insert(0) +=
                         layer_end.saturating_sub(current_layer);
@@ -8544,6 +8643,7 @@ impl PipelineScheduler {
                 node_id: local_node_id.clone(),
                 shard_id: local_cand.shard_id.clone(),
                 layer_range: (0, num_layers),
+                fresh_slice: false,
             }],
             standbys: vec![],
             tp_groups: vec![],
@@ -8892,6 +8992,7 @@ impl PipelineScheduler {
                     node_id: backup.node_id.clone(),
                     shard_id: backup.shard_id.clone(),
                     layer_range: segment.layer_range,
+                    fresh_slice: false,
                 });
                 continue;
             }
@@ -8958,6 +9059,7 @@ impl PipelineScheduler {
                     node_id: c.node_id.clone(),
                     shard_id: c.shard_id.clone(),
                     layer_range: (frontier, reach),
+                    fresh_slice: false,
                 });
                 charge.push((c.node_id.clone(), part_charge));
                 frontier = reach;

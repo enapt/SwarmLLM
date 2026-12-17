@@ -255,6 +255,7 @@ mod tests {
                 index: 0,
             },
             layer_range,
+            fresh_slice: false,
         }
     }
 

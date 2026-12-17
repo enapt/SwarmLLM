@@ -1350,6 +1350,7 @@ mod finalisation_tests {
                     index: 0,
                 },
                 layer_range: (0, 1),
+                fresh_slice: false,
             }],
             standbys: vec![],
             tp_groups: vec![],

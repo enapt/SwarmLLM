@@ -1733,6 +1733,7 @@ async fn a_request_its_reader_left_is_cancelled_with_what_it_was_shown() {
                     index: 0,
                 },
                 layer_range: (0, 28),
+                fresh_slice: false,
             })
             .collect(),
         standbys: vec![],
