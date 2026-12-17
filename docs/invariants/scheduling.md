@@ -2534,11 +2534,17 @@ model, and a chain its head leads, keep `forward_passes()`.
   lose every time and the arm stay unmeasured. Tests
   `a_split_yield_is_a_flows_only_where_a_drafter_has_room`,
   `exploring_the_arm_without_the_drafter_waives_the_load` (red with each off).
-  Open from the same review, judged too small to hold the release: the plan-level
-  check (`flow_yield_holds_for`) asks `runs_all_on_card` with `ahead` 0 where the
-  search passes the real `ahead`, so a node holding two segments of one plan has
-  its second judged as if nothing ran before it; and a route preview or warm-up
-  advances the no-drafter arm's exploration counter as a request does.
+  Open from the same review, judged too small to hold the release, and both
+  FIXED on main the same day: the plan-level check (`flow_yield_holds_for`)
+  asked `runs_all_on_card` with `ahead` 0 where the search passes the real
+  `ahead`, so a node holding two back-to-back segments of one plan had its
+  second judged as if nothing ran before it — it now walks the plan with
+  `layers_ahead_in_run`, as `chain_cost_terms` prices it (test
+  `a_second_segment_of_one_machines_run_is_asked_with_the_first_on_its_card`);
+  and a route preview or warm-up advanced the no-drafter arm's exploration
+  counter as a request does — `scheduler::without_the_drafter_prior` now asks
+  the schedule only for `Purpose::Route` (test
+  `a_route_preview_moves_no_exploration_of_the_arm_without_the_drafter`).
 - **Recorded once per finished attempt** by `PipelineExecutor::execute`
   (`note_split_rounds`: tokens over rounds + 1, the prompt pass yielding the
   first token, so a plain loop reads exactly 1) — only for two or more segments,

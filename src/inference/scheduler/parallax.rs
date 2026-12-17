@@ -1839,17 +1839,26 @@ fn priced_for_head(
 /// vertex (`NodeCandidate::rounds_entered`); this holds the plan as a whole to
 /// it, so a card segment of a plan with a processor share is not credited a
 /// yield no flow over that plan can have (gotcha #1321). A segment with no
-/// candidate is not known to run on a card. Always true for another model, or
+/// candidate is not known to run on a card. Each segment is asked with what
+/// its machine's run held before it ([`layers_ahead_in_run`], as
+/// [`chain_cost_terms`] prices it): a second back-to-back segment on one
+/// machine loads after the first and takes only the card left beside it —
+/// asked from nothing (pre-release review 2026-12-17), each of two 20-layer
+/// segments read as all on a 30-layer card. Always true for another model, or
 /// with `SWARMLLM_YIELD_BY_PLACEMENT=0`.
 fn flow_yield_holds_for(candidates: &[NodeCandidate], segments: &[PipelineSegment]) -> bool {
     if !super::yield_by_placement() || !candidates.iter().any(|c| c.guesses_only_in_a_flow) {
         return true;
     }
-    segments.iter().all(|s| {
+    let mut run_before = 0u32;
+    segments.iter().enumerate().all(|(i, s)| {
+        let same = i > 0 && segments[i - 1].node_id == s.node_id;
+        let ahead = layers_ahead_in_run(same, run_before);
+        run_before = ahead + s.layer_range.1.saturating_sub(s.layer_range.0);
         candidates
             .iter()
             .find(|c| c.node_id == s.node_id)
-            .is_some_and(|c| c.runs_all_on_card(s.layer_range, 0))
+            .is_some_and(|c| c.runs_all_on_card(s.layer_range, ahead))
     })
 }
 
@@ -3112,6 +3121,52 @@ mod tests {
             leads_splits: true,
             chains_forwards: true,
         };
+    }
+
+    /// A flow-only model's plan is held to every segment running all on its
+    /// card counting what the same machine's run loaded BEFORE it, back to
+    /// back (`layers_ahead_in_run`): two 20-layer segments of one machine
+    /// whose card takes 30 load as one 40-layer run, 10 of it on the
+    /// processor (pre-release review 2026-12-17: each was asked from nothing
+    /// and both read as all on the card). The control: the same two segments
+    /// with another machine between them each begin afresh, as the loader
+    /// loads them.
+    #[test]
+    fn a_second_segment_of_one_machines_run_is_asked_with_the_first_on_its_card() {
+        let seg = |byte: u8, range: (u32, u32)| PipelineSegment {
+            node_id: NodeId([byte; 32]),
+            shard_id: ShardId {
+                model_id: ModelId("m".into()),
+                index: 0,
+            },
+            layer_range: range,
+        };
+        let on_a_card = |byte: u8, card: u32| {
+            let mut c = cand(byte, vec![(0, 64)], 50, 0.0, true, true, 40.0);
+            c.has_gpu = true;
+            c.card_layers = Some(card);
+            c.guesses_only_in_a_flow = true;
+            c
+        };
+        let candidates = vec![on_a_card(2, 30), on_a_card(3, 64)];
+        assert!(
+            flow_yield_holds_for(&candidates, &[seg(2, (0, 20)), seg(3, (20, 64))]),
+            "fixture: one 20-layer segment fits a 30-layer card"
+        );
+        assert!(
+            !flow_yield_holds_for(
+                &candidates,
+                &[seg(2, (0, 20)), seg(2, (20, 40)), seg(3, (40, 64))]
+            ),
+            "back to back, the second segment has 10 card layers left for 20"
+        );
+        assert!(
+            flow_yield_holds_for(
+                &candidates,
+                &[seg(2, (0, 20)), seg(3, (20, 40)), seg(2, (40, 60))]
+            ),
+            "control: a run after another machine's segment begins afresh"
+        );
     }
 
     /// Two unmeasured peers, each 400 ms from here and 40 ms from each other,

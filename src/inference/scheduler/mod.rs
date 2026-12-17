@@ -3489,6 +3489,28 @@ pub(super) fn yields_are_a_flows(
         )
 }
 
+/// The prior a plain plan leaving the drafter no room is priced at for this
+/// plan: `ask` (`SplitRounds::without_the_drafter_prior_for_request`, the
+/// exploration schedule) only for a request somebody made ([`Purpose::Route`])
+/// whose model guesses and leaves its drafter room (`asked`); measured only
+/// otherwise. A route preview or the warm-up while the owner types
+/// (`prompt_admission::warm_the_route_ahead`, a `Preview` too) plans without
+/// moving the schedule: each counted as a request, the dashboard's previews
+/// spent the explorations a real request would have run and measured
+/// (pre-release review 2026-12-17). The split's own tails are explored only
+/// from the router (`pipeline::split_yield_prior`), never from a preview.
+pub(super) fn without_the_drafter_prior(
+    purpose: Purpose,
+    asked: bool,
+    ask: impl FnOnce() -> crate::daemon::state::split_rounds::YieldPrior,
+) -> crate::daemon::state::split_rounds::YieldPrior {
+    if asked && purpose == Purpose::Route {
+        ask()
+    } else {
+        crate::daemon::state::split_rounds::YieldPrior::None
+    }
+}
+
 /// Is a candidate's cold load waived for this request — it explores a yield:
 /// a split's ([`crate::daemon::state::split_rounds::YieldPriors::explores`])
 /// or the arm without the drafter (`without_the_drafter_prior_for_request`),
@@ -6032,14 +6054,13 @@ impl PipelineScheduler {
         // only for a model the planner leaves a drafter room for (the arm's
         // own question, `engine_drafter_room_for`).
         let drafter_room = engine_drafter_room_for(&self.shared_state, &manifest.id).is_some();
-        let without_prior = if prompt.may_guess_ahead && drafter_room {
-            self.shared_state
-                .metrics
-                .split_rounds
-                .without_the_drafter_prior_for_request(&manifest.id.0, request_id)
-        } else {
-            crate::daemon::state::split_rounds::YieldPrior::None
-        };
+        let without_prior =
+            without_the_drafter_prior(purpose, prompt.may_guess_ahead && drafter_room, || {
+                self.shared_state
+                    .metrics
+                    .split_rounds
+                    .without_the_drafter_prior_for_request(&manifest.id.0, request_id)
+            });
         if without_prior == crate::daemon::state::split_rounds::YieldPrior::Explore {
             route_info!(purpose,
                 model = %manifest.id,

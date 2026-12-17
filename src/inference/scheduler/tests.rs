@@ -11627,6 +11627,41 @@ fn a_split_yield_is_a_flows_only_where_a_drafter_has_room() {
     assert!(!super::yields_are_a_flows(None, true));
 }
 
+/// A route preview — the dashboard's, or the warm-up while the owner types —
+/// plans without moving the arm-without-the-drafter's exploration schedule:
+/// three previews then a real request, and the third REAL request is the one
+/// explored (pre-release review 2026-12-17: counted, the previews spent it).
+/// Fails with the purpose check taken out of `without_the_drafter_prior`.
+#[test]
+fn a_route_preview_moves_no_exploration_of_the_arm_without_the_drafter() {
+    use super::Purpose::{Preview, Route};
+    let rounds = crate::daemon::state::split_rounds::SplitRounds::default();
+    let plan = |purpose| {
+        super::without_the_drafter_prior(purpose, true, || {
+            rounds.without_the_drafter_prior_for_request("m", uuid::Uuid::new_v4())
+        })
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            plan(Preview),
+            YieldPrior::None,
+            "a preview is priced measured only"
+        );
+    }
+    assert_eq!(plan(Route), YieldPrior::None, "the first real request");
+    assert_eq!(plan(Route), YieldPrior::None, "the second");
+    assert_eq!(
+        plan(Route),
+        YieldPrior::Explore,
+        "the third real request explores, however many previews came first"
+    );
+    assert_eq!(
+        super::without_the_drafter_prior(Route, false, || panic!("not asked")),
+        YieldPrior::None,
+        "a model that leaves no drafter room is not asked"
+    );
+}
+
 /// Exploring the arm without the drafter waives the cold load as exploring a
 /// split's yield does: the one request that would measure the plain plan is
 /// priced as it runs once loaded (pre-release review 2026-12-17).
