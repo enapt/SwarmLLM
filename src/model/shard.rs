@@ -76,6 +76,19 @@ pub fn shard_filename(index: u32) -> String {
     format!("shard_{index:03}.bin")
 }
 
+/// Does `model_dir` hold a part file ([`shard_filename`]'s `shard_` prefix)?
+/// An unreadable folder answers yes, so it is still reported.
+fn holds_part_files(model_dir: &Path) -> bool {
+    match std::fs::read_dir(model_dir) {
+        Ok(entries) => entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("shard_"))
+        }),
+        Err(_) => true,
+    }
+}
+
 /// Determine whether a layer range covers the first/last segments of a model,
 /// given the set of locally available shard indices.
 ///
@@ -574,11 +587,23 @@ impl ShardStore {
             // This prevents arbitrary shard files from being absorbed into the network.
             let manifest_path = model_dir.join("manifest.json");
             if !manifest_path.exists() {
-                tracing::warn!(
-                    model = %model_id,
-                    "Skipping model directory without manifest (unverified shards rejected)"
-                );
-                rejected += 1;
+                // Only a folder that holds parts has anything rejected. One a
+                // model left behind once its parts and manifest went holds
+                // none: eight such folders on a tester's restart each warned
+                // "unverified shards rejected" with nothing in them
+                // (Proxmox, 2026-12-17).
+                if holds_part_files(&model_dir) {
+                    tracing::warn!(
+                        model = %model_id,
+                        "Skipping model directory without manifest (unverified shards rejected)"
+                    );
+                    rejected += 1;
+                } else {
+                    tracing::debug!(
+                        model = %model_id,
+                        "A model folder with no manifest and no parts — nothing to load"
+                    );
+                }
                 continue;
             }
 
@@ -1134,6 +1159,27 @@ mod tests {
     // monitor because the monitor needs a whole daemon to construct. The
     // predicate is the part that can be wrong (path building, sanitisation);
     // the monitor's use of it is a two-line retain.
+
+    /// A model folder with no manifest is reported as rejecting parts only
+    /// where it holds a part file: an emptied folder — or one holding only a
+    /// derived header — has nothing to reject (Proxmox, 2026-12-17: eight
+    /// empty folders warned at every start).
+    #[test]
+    fn a_folder_without_parts_rejects_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!super::holds_part_files(dir.path()), "an empty folder");
+        std::fs::write(dir.path().join("gguf_header.bin"), b"h").unwrap();
+        assert!(
+            !super::holds_part_files(dir.path()),
+            "a derived header is not a part"
+        );
+        std::fs::write(dir.path().join(super::shard_filename(3)), b"p").unwrap();
+        assert!(super::holds_part_files(dir.path()), "a part file");
+        assert!(
+            super::holds_part_files(&dir.path().join("gone")),
+            "an unreadable folder is still reported"
+        );
+    }
 
     #[test]
     fn a_deleted_shard_file_is_reported_absent() {
