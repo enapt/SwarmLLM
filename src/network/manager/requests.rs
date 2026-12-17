@@ -815,12 +815,19 @@ impl NetworkManager {
                         return;
                     }
                     // Cap total_size to prevent unbounded download loops from malicious
-                    // peers: twice the size every upload is cut at, room for a
-                    // layer-aligned part longer than the target.
-                    let max_shard_bytes = crate::model::canonical::CANONICAL_SHARD_SIZE_BYTES * 2;
-                    if data.total_size > max_shard_bytes {
+                    // peers: twice the size every upload is cut at, or the manifest's own
+                    // larger size for a part holding a tensor cut whole (a 70B's output
+                    // head, 1.41 GB, was refused on every holder), read only past the cut.
+                    let registry = &self.shared_state.model_registry;
+                    if let Some(max_shard_bytes) = crate::model::manifest::part_claim_past_its_bound(
+                        data.total_size,
+                        shard_id.index,
+                        || registry.get_manifest(&shard_id.model_id),
+                    ) {
                         tracing::warn!(
                             %peer,
+                            model = %shard_id.model_id,
+                            shard = shard_id.index,
                             total_size = data.total_size,
                             max = max_shard_bytes,
                             "Rejecting shard download — total_size exceeds limit"

@@ -546,6 +546,40 @@ pub fn expected_part(manifest: &ModelManifest, index: u32) -> Option<crate::type
     manifest.shards.iter().find(|s| s.index == index).cloned()
 }
 
+/// How large a peer may say a part of a model is before its transfer is
+/// refused (the size a sender states sizes the file this node writes, so it
+/// is checked first): twice the size every upload is cut at — room for a
+/// layer-aligned part longer than the target — or, where this model's
+/// manifest gives the part a larger size, that size, never past
+/// [`MOST_PART_BYTES`]. `Some(bound)` when `claimed` is past it.
+///
+/// A part holding a tensor cut whole runs past twice the cut: Llama 3.3 70B's
+/// last part, its output head, is 1,405,992,960 bytes, and one computer
+/// refused it 57 times on 2026-12-17 under the cut-only bound, so no computer
+/// could fetch it from another; a vision encoder may be pinned at up to
+/// [`MAX_VISION_ENCODER_BYTES`]. Never stricter than the cut-only bound, and
+/// the manifest is read only for a claim past it (`manifest`: called at most
+/// once, on the network loop's rare path).
+pub fn part_claim_past_its_bound(
+    claimed: u64,
+    index: u32,
+    manifest: impl FnOnce() -> Option<ModelManifest>,
+) -> Option<u64> {
+    let cut = crate::model::canonical::CANONICAL_SHARD_SIZE_BYTES * 2;
+    if claimed <= cut {
+        return None;
+    }
+    let bound = manifest()
+        .and_then(|m| expected_part(&m, index))
+        .map_or(cut, |part| part.size_bytes.min(MOST_PART_BYTES).max(cut));
+    (claimed > bound).then_some(bound)
+}
+
+/// The largest part this node takes from a peer, whatever a manifest says:
+/// the largest vision encoder a manifest may pin, which is also past every
+/// tensor a layer part holds whole (a 405B's output head at Q6_K is ~1.7 GB).
+pub const MOST_PART_BYTES: u64 = MAX_VISION_ENCODER_BYTES;
+
 /// The largest vision encoder a manifest may pin (#422). The largest real file
 /// of a type this build reads is Gemma 3 27B's at f32, 1,692,266,400 bytes (its
 /// f16: 857,739,168; HuggingFace listings, 2026-11-07); twice that, rounded up,
@@ -1056,6 +1090,47 @@ mod tests {
         let expected = super::expected_part(&manifest, sentinel).expect("pinned");
         assert_eq!((expected.size_bytes, expected.hash), (700, [7u8; 32]));
         assert_eq!(super::expected_part(&manifest, 0).map(|s| s.index), Some(0));
+    }
+
+    /// A part whose manifest gives it more than twice the cut size is taken
+    /// at that size (2026-12-17: the 70B's output-head part, 1.41 GB, was
+    /// refused at 1 GiB from every holder); a claim past the manifest's
+    /// size, or past the ceiling, is refused; without a manifest the cut-only
+    /// bound stands; a claim under it never reads the manifest.
+    #[test]
+    fn a_part_is_bounded_by_its_manifests_size_not_only_the_cut() {
+        const HEAD: u64 = 1_405_992_960;
+        let cut = crate::model::canonical::CANONICAL_SHARD_SIZE_BYTES * 2;
+        let mut manifest = test_manifest();
+        manifest.shards[0].size_bytes = HEAD;
+        let with = || Some(manifest.clone());
+        assert_eq!(super::part_claim_past_its_bound(HEAD, 0, with), None);
+        assert_eq!(
+            super::part_claim_past_its_bound(HEAD + 1, 0, with),
+            Some(HEAD)
+        );
+        // Another part of the same model: the manifest gives it nothing.
+        assert_eq!(super::part_claim_past_its_bound(HEAD, 9, with), Some(cut));
+        assert_eq!(
+            super::part_claim_past_its_bound(HEAD, 0, || None),
+            Some(cut)
+        );
+        // Never stricter than the cut-only bound, never past the ceiling.
+        manifest.shards[0].size_bytes = 1024;
+        let small = || Some(manifest.clone());
+        assert_eq!(super::part_claim_past_its_bound(cut, 0, small), None);
+        manifest.shards[0].size_bytes = super::MOST_PART_BYTES * 4;
+        let huge = || Some(manifest.clone());
+        assert_eq!(
+            super::part_claim_past_its_bound(super::MOST_PART_BYTES + 1, 0, huge),
+            Some(super::MOST_PART_BYTES)
+        );
+        assert_eq!(
+            super::part_claim_past_its_bound(cut, 0, || -> Option<ModelManifest> {
+                panic!("a claim under the cut-only bound reads no manifest")
+            }),
+            None
+        );
     }
 
     fn pin(byte: u8) -> crate::types::MmprojInfo {

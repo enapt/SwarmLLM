@@ -8995,6 +8995,15 @@ off: `a_peers_compressed_bytes_are_held_to_the_size_expected` (a 64 MiB bomb),
 `a_late_token_from_the_attempt_before_a_continuation_is_not_an_overrun`. The registry's bound on
 the model ids peers name is the next section (#333).
 
+**A bound too tight is a defect too (2026-12-17).** A part a peer sends states its whole size,
+which sizes the file written here; it was held to twice the cut size (1 GiB). A part holding a
+tensor cut whole runs past that — Llama 3.3 70B's last part, its output head, is 1,405,992,960
+bytes — so no computer could fetch it from another: one computer refused it 57 times, each after
+its holder had begun sending, and fell back to the origin. **`manifest::part_claim_past_its_bound`**
+is the one bound: the cut-only figure, or the manifest's own larger size for the part, never past
+`MOST_PART_BYTES` (4 GiB, the vision-encoder pin's ceiling); the manifest is read only for a claim
+past the cut. Never stricter than before. Test `a_part_is_bounded_by_its_manifests_size_not_only_the_cut`.
+
 ## The models peers name are bounded, and one in good standing is never displaced (2026-10-24, #333)
 
 **The defect.** A manifest under a model id new to this node was adopted whatever it named
