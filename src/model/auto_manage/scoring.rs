@@ -414,11 +414,6 @@ impl AutoShardManager {
                 }
             }
 
-            // Popularity = number of unique nodes holding any shard of this model.
-            // A value of 0 means no one has shards yet (manifest just arrived via gossip).
-            // We still want to acquire shards for it if we have an HF source -- this is
-            // the "complete the set" flow where one node downloads and others follow.
-            let model_popularity = (all_holders.len() as f64).max(1.0);
             // Asked for, and part of it already here or on a peer: a model
             // being assembled, whose missing parts come first (`fills_a_hole`).
             let asked_for = self.asked_for(&manifest.id);
@@ -433,6 +428,20 @@ impl AutoShardManager {
             let run_outside = self.worth_trying(&manifest.id, || {
                 Some(super::vram::card_weight_bytes(&manifest))
             }) == Some(true);
+            // How much the network USES the model, never how many computers
+            // hold it (2026-12-17): counted by holders, a model held widely
+            // and run by nobody drew further copies ahead of one people asked
+            // for, and a new model nobody held yet scored 1 beside it. Its
+            // demand (`coverage::demand_for`: the requests other computers
+            // report serving, and those asked here) by its square root, plus
+            // one where people run it outside the swarm — a new model's trial.
+            // Prior art: Cohen and Shenker's square-root replication
+            // (SIGCOMM 2002) gives an item copies by the square root of how
+            // often it is asked; counting holders as demand makes a model
+            // popular for being held (the trap their follow-ups name).
+            let model_popularity = 1.0
+                + self.demand_for(&manifest.id).max(0.0).sqrt()
+                + f64::from(u8::from(run_outside));
 
             // VRAM fitness: does the global pool have enough VRAM to actually run this model?
             // Don't block downloads, but deprioritize models the pool can't run yet.
@@ -2688,9 +2697,13 @@ mod fetch_what_prune_keeps {
     }
 
     /// The first of a cooled part's two copies stays for the week whatever
-    /// room another model asks; the second goes for it where an origin could
-    /// give it back (pre-release review 2026-11-15: with both keepers full and
-    /// a room asked on each, the model's last copies went in the same pass).
+    /// room a model nobody asks for asks — one tried on popularity; the second
+    /// goes for it where an origin could give it back (pre-release review
+    /// 2026-11-15: with both keepers full and a room asked on each, the
+    /// model's last copies went in the same pass). A model people ask for
+    /// takes the first too (`prune::ASKED_MORE_BY`, 2026-12-17: 23 first copies
+    /// of models nobody ran held this node's room from Gemma 4 26B, which
+    /// people were asking for).
     #[test]
     fn a_room_ask_takes_the_second_cooled_copy_never_the_first() {
         use crate::model::auto_manage::manager::{RoomFor, RoomWanted};
@@ -2736,16 +2749,29 @@ mod fetch_what_prune_keeps {
             !shed(&first) && !shed(&second),
             "control: with no room asked, both copies a part keeps stay"
         );
-        *manager.room_wanted.lock().unwrap() = Some(RoomWanted {
-            bytes: 1,
-            floor: 2,
-            model: ModelId("wanted-q4".into()),
-            demand: 1.0,
-            why: RoomFor::Hole,
-            noted: std::time::Instant::now(),
-        });
+        let room_asked_at = |demand: f64| {
+            *manager.room_wanted.lock().unwrap() = Some(RoomWanted {
+                bytes: 1,
+                floor: 2,
+                model: ModelId("wanted-q4".into()),
+                demand,
+                why: RoomFor::Scarce,
+                noted: std::time::Instant::now(),
+            });
+        };
+        room_asked_at(0.0);
         assert!(shed(&second), "the second copy goes for the room");
-        assert!(!shed(&first), "the first stays for the week");
+        assert!(
+            !shed(&first),
+            "the first stays for the week against a model nobody asks for"
+        );
+        room_asked_at(1.0);
+        assert!(shed(&second));
+        assert!(
+            !shed(&first),
+            "a model asked for more takes the second, never the first: the second keeper may \
+             give its copy in the same minute"
+        );
     }
 
     /// #491: the use rule never leaves a HOLE in a model people run outside the
@@ -3741,11 +3767,57 @@ mod holes_first {
         );
     }
 
+    /// A further copy of a model people use outscores one of a model only
+    /// held widely (2026-12-17): the fill counted a model's holders as its
+    /// popularity, so a model five computers held and nobody ran drew copies
+    /// ahead of one other computers report serving. Now its demand decides
+    /// (`coverage::demand_for`, square-rooted).
+    #[test]
+    fn a_further_copy_of_a_model_people_use_outscores_one_only_held_widely() {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 2;
+        config.node.contribution = ContributionMode::Minimal;
+        let (state, manager) = make_test_manager_with_config(config);
+        state.models.auto_manage_default_model_cap.store(0, Relaxed);
+        let local = state.identity.node_id().clone();
+        let ranges = [(0, 4), (4, 8)];
+        let held_widely =
+            register_manifest_with_sized_shards(&state, "widely", 8, &ranges, 100 * MIB);
+        let used = register_manifest_with_sized_shards(&state, "used", 8, &ranges, 100 * MIB);
+        let peers: Vec<_> = (2..=5)
+            .map(|byte| peer_with_disk(&state, byte, None, 100_000))
+            .collect();
+        for mid in [&held_widely, &used] {
+            holds(&state, mid, &local, &[0]);
+            write_sparse_shards(&state, mid, [0], 100 * MIB);
+            holds(&state, mid, &peers[0], &[1]);
+        }
+        for peer in &peers[1..] {
+            holds(&state, &held_widely, peer, &[0]);
+        }
+        let score_of = |mid: &ModelId| {
+            manager
+                .gather_candidates(&local, 100_000)
+                .iter()
+                .find(|c| &c.model_id == mid && c.shard_index == 1)
+                .map(|c| c.score)
+                .expect("a further copy of part 1")
+        };
+        state
+            .region_demand
+            .insert((used.clone(), "TH".to_string()), 4.0);
+        let (widely, people_use) = (score_of(&held_widely), score_of(&used));
+        assert!(
+            people_use > widely,
+            "the model other computers report serving first ({people_use} vs {widely})"
+        );
+    }
+
     /// The live shape (2026-10-25): a 70B somebody asked for, part of it on
     /// one machine and the rest on none, beside a small model wanting a
-    /// further copy. The small one outscores it (more machines hold it, it
-    /// fits the swarm's graphics memory), and a cycle with one slot gave it
-    /// the slot every time. A part nobody holds of the model being assembled
+    /// further copy. The small one outscores it (people use it more — other
+    /// computers report serving it — and it fits the swarm's graphics
+    /// memory), and a cycle with one slot gave it the slot every time. A part nobody holds of the model being assembled
     /// now goes first; with nobody asking for the large model, the score
     /// decides again (the control).
     #[test]
@@ -3782,6 +3854,9 @@ mod holes_first {
         state
             .region_demand
             .insert((large.clone(), "TH".to_string()), 1.0);
+        state
+            .region_demand
+            .insert((small.clone(), "TH".to_string()), 9.0);
 
         let pool_vram_mb = 1_000;
         let candidates = manager.gather_candidates(&local, pool_vram_mb);

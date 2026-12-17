@@ -1862,6 +1862,71 @@ transfer, and charged per choice a metered day or one failed fetch spent it. Tes
 `a_hole_in_a_popular_model_is_fetched_within_the_days_allowance`,
 `coverage::tests::the_days_hole_repairs_stop_at_the_allowance`.
 
+#### The storage limit is a ceiling, and a model asked for more takes room (2026-12-17, #452)
+
+**What it replaced**: two rules that each looked safe and together froze a full swarm. (1) Past its
+limit a node kept every copy a rule kept — "a local disk preference is not worth under-replicating the
+network" — and said so hourly: Kubo's shape, pins past `StorageMax`, which the node can then never get
+under. (2) A part asking a full node for room could take only a copy with MORE live holders than the
+room's floor of two (`floor_for_room`), and a cooled model's first copy stayed for the week whatever
+was asked. In a swarm of six, nearly every part has two holders or fewer.
+
+**Measured on 2026-12-17 (~06:50Z)**: US `6871fc97` held 92,745 MB against its 80,000 MB setting; the
+Proxmox box 44,660 against 44,000 — kept: 50 parts "not more copies than the target, not given back for
+room: too few other holders", 22 cooled models' first copies, 6 carrying, 2 region. This node refused
+a room of 508 MB for Gemma 4 26B (asked for) on 75 parts of two holders or fewer, 26 the owner's, 23
+first cooled copies, 13 carrying — every pass, at disk pressure 1.00. Gotcha #1229 had BE at 52,494 MB
+against 30,000 on 12-02.
+
+**The rule**:
+- **The ceiling** (`AutoShardManager::ceiling_excess_bytes`, `copies_past_the_ceiling`): over the limit
+  on disk, or with the disk short of the share it always leaves free, every part held here is listed
+  after what goes anyway, in `prune::ceiling_order` — the use rule's verdict (`use_rank`: nobody runs it,
+  cooled, on trial, cannot say, served, run here, asked for), then a part other computers also hold before
+  a sole copy, one an origin could give back before one none could, the model asked for less, the part
+  with more holders — and goes while the node is still over. Only `kept_whatever_the_storage` (prune off
+  for the model, a locked part, a pool pin, the `--shards` range), the owner's choice
+  (`owner_choice_holds`), work in hand (an answer reading it, its model answering, a download writing
+  it) and prompt privacy's ends of a model still in use stay. Every part held is listed — those listed for
+  a room too: a room the pass cannot complete skips its copies, and the first draft had left them off the
+  ceiling's list, so copies more worth keeping went instead (review 2026-12-17). A part goes once a pass
+  (`given_back`); the excess is counted down by the bytes each deletion frees, never re-read from the disk
+  (whose free space does not move while a deleted file is still open). Copies past the ceiling never count
+  as room under the limit (`room_this_pass_could_make`).
+  The warning is now "every part left is kept by its owner's choice", once a pass ends still over with
+  nothing at work (`KeptBy::kept_at_work`); its "nothing can be removed without leaving the network short"
+  texts went with the rule that made them true.
+- **Room for a model asked for more** (`RoomAsk::worth_more_than`, `asked_less_than`, `copy_floor`): a
+  copy of a model asked for less than the model asking, by `ASKED_MORE_BY` (a third), goes for its room
+  down to ONE other live holder — the part stays on the swarm, and `kept_by_rank` at that floor keeps the
+  holder every computer ranks first, so two judging at once never both let go. A cooled model's first copy
+  still stays for the week (the second keeper may give its copy in the same minute; a first draft let it
+  go and the review of 2026-12-17 caught the hole); past the ceiling it goes. Never for the room this computer advertises (its demand is no model's, #389 (a)); never for a
+  model nobody asks for. The floor, the room's sum and the re-check before a copy goes read one
+  `copy_floor` (the candidate carries `asked_less`).
+- **The fill ranks by use**: `gather_candidates`' popularity is `1 + sqrt(demand_for) + run_outside`, not
+  the model's holder count (a model held widely and run by nobody drew copies ahead of one people use).
+
+**Prior art**: TinyLFU's admission (Einziger et al., ACM TOS 2017) — a newcomer evicts only a victim it
+beats; GDSF / LFU-DA (Cherkasova, HP Labs 1998) — one value per object, scarcity a weight, so a full
+cache always has a victim; Petals' `block_selection.py` (`balance_quality = 0.75`: move only for a third
+more throughput, never uncover a block); Cohen & Shenker (SIGCOMM 2002) — copies by the square root of
+demand, and counting holders as demand makes content popular for being held; Ceph's `full_ratio` and
+HDFS-11295 (an over-replicated block loses the copy on the fullest node) — capacity outranks
+replication; Kubo's GC — pins past `StorageMax` keep a node over it for good, which is what we had.
+
+**What a change must keep**: the owner's choices stay past the ceiling; a swap never takes a part's last
+live copy (`FLOOR_FOR_A_MODEL_ASKED_LESS` = 1 other holder); the margin (`ASKED_MORE_BY`) keeps two
+models asked for alike from trading one room back and forth; the download pass still asks
+`would_shed_copy` (gotcha #795), so a part the swap would give back is not fetched. Guards (each red with
+its change switched off, 2026-12-17): `room_wanted::over_its_limit_a_computer_gives_back_the_least_used_copies_until_it_is_under`,
+`past_its_limit_the_owners_own_choice_stays`, `a_model_asked_for_more_takes_the_room_of_a_copy_with_one_other_holder`,
+`prune::room_all_or_nothing_tests::{the_ceiling_gives_back_the_least_used_copies_first, a_model_asked_for_more_relaxes_the_floor_to_one_other_holder, a_room_the_pass_cannot_complete_takes_no_copy}`,
+`past_its_limit_a_room_it_cannot_make_leaves_the_least_used_copies_first`,
+`past_its_limit_the_ends_prompt_privacy_needs_stay`,
+`fetch_what_prune_keeps::a_room_ask_takes_the_second_cooled_copy_never_the_first`,
+`holes_first::a_further_copy_of_a_model_people_use_outscores_one_only_held_widely`.
+
 ### What people run is read from outside the swarm, every day (2026-11-01, #389 (b))
 
 The HuggingFace watcher adopted from `library=gguf&sort=downloads&limit=100`, whose top on

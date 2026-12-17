@@ -2405,7 +2405,7 @@ loaded — its memory is its owner's, so it counts 0 layers, as intended; the Pr
 one computer behind the 27B/35B 503s, not across the swarm.
 
 #### #452 — Full computers keep parts of models the swarm never runs, so the models people use find no room
-`P1` · placement · **BUILT, field check (a) as designed on the two computers we can read (2026-11-19); other computers open** — 2026-11-14 · history: #389 (d), #400, #401, #246
+`P1` · placement · **BUILT; 2026-12-17 the limit is a ceiling and a model asked for more takes room — field check on the fleet open** — 2026-11-14 · history: #389 (d), #400, #401, #246
 
 > **Done on main (2026-11-14), all three defects and both follow-ups.** (1) The swarm-use pool:
 > `AutoShardManager::unused_verdict` reads the swarm's advertised use (`NodeCapability::models_served`), never
@@ -2480,6 +2480,30 @@ one computer behind the 27B/35B 503s, not across the swarm.
 > dashboard's Download forgets removals too (only the HuggingFace path did). Prior art: Storage
 > Sense's "Free up space" beside Delete, iOS's "Offload App". Evidence: `docs/invariants/memory.md`
 > § "Stop keeping it for me".
+> **2026-12-17 — the limit is a ceiling, and a model asked for more takes room** (user: "all storages end
+> up full and nothing moves. resolve it before the next release"). Read on the fleet at ~06:50Z: US
+> `6871fc97` held 92,745 MB against an 80,000 MB setting, Proxmox 44,660 against 44,000 (its kept: 50 parts
+> "not more copies than the target, too few other holders", 22 cooled models' first copies), this node
+> refused Gemma 4 26B's room on 75 parts of two holders or fewer and 23 first copies. In a swarm of six
+> nearly every part has two holders or fewer, so the floor of two refused every room asked; past its limit
+> a node kept every copy a rule kept. Three changes: (1) `prune::copies_past_the_ceiling` — over the limit
+> (or under the disk's reserve, `AutoShardManager::ceiling_excess_bytes`), every copy kept only by a rule
+> about copies goes, least used first (`prune::ceiling_order`: the use rule's verdict, a shared part before
+> a sole copy, an origin before none, demand, more holders first), until under; only the owner's choices
+> (`kept_whatever_the_storage`, `owner_choice_holds`) and work in hand stay, and the hourly warning now
+> speaks only of those. (2) `RoomAsk::worth_more_than` — a part of a model asked for a third more
+> (`ASKED_MORE_BY`, Petals' 0.75) takes the room of a copy down to ONE other holder (`copy_floor`); never a
+> hole, and a cooled model's first copy still stays for its week. (3) The fill ranks a model by its demand
+> (`coverage::demand_for`, square-rooted, + 1 where people run it outside), never by its holder count.
+> Prior art: TinyLFU's admission, GDSF/LFU-DA (one value, scarcity a weight not a veto), Cohen-Shenker's
+> square-root rule, Ceph's `full_ratio` and HDFS-11295 (capacity outranks replication), Kubo's pins past
+> `StorageMax` (the wedge we had). Tests: `room_wanted::over_its_limit_*`, `past_its_limit_*`,
+> `a_model_asked_for_more_takes_the_room_*`, `prune::…::the_ceiling_gives_back_*`,
+> `a_further_copy_of_a_model_people_use_*` — each red with its change switched off. Evidence:
+> `docs/invariants/memory.md` § "The storage limit is a ceiling". **Field check**: Proxmox and US under
+> their limits within a pass of the release (`DIAG: gave back a copy past this computer's storage
+> limit`), and rooms given for the models people run (`DIAG: gave back a spare copy to make room` with
+> fewer than three holders).
 > (d) SCALE: only CONNECTED holders are asked (pre-release
 > review 2026-11-14). A holder serving the model that is not connected here is heard only through its
 > demand gossip, which keeps the model for a few hours after each request (`asked_for`, the EMA's
@@ -10300,28 +10324,6 @@ tensor-parallel forwards are answered on a channel the AllReduce collector never
 stall per layer; TP off by default), and `VisionEncodeResponse` has no error field, so an
 image-encode refusal stays silent.
 
-#### #432 — A full node whose every part is kept cannot say which rule keeps them
-`P2` · auto-manage · **PARTIAL** ((1) and (2) done; (3) open) — 2026-11-08 · history: #371, #401 (room for a wanted part), #389 (d), field report 2026-11-08
-
-A tester's node held 450.3 of 450 GB (≈45 models, most of them whole: a 70B, Gemma 4 31B, Qwen3.6-35B-A3B,
-Qwen3.8-27B, …), and a wanted qwen3.5-2b-q8-0 part asked for 764 MB every ~10 min and got none (`candidates=0`,
-`disk_pressure=1.00`). The toast said "nothing can be removed without leaving the network short of a model". The
-rule that kept each part is logged (`kept=` on prune's "a part asks for room and prune gave none back" line and its
-over-budget WARN) but is NOT in the diagnostics report, so the report alone cannot tell the candidates apart (code
-reading, sonnet agent): the owner's pins (`download-shards` pins a model — kept at every pressure, never offered for
-room, never given back as unused, and the toast would then be WRONG: nothing the network needs is at stake); the
-replica target at urgent pressure (floored at `min_replicas` 2, so a part needs 3 live holders to be shed); or the room
-path's own exclusions (`not_spare_for_room` refuses any copy of a model held whole here, at any pressure). Done: the diagnostics report prints the last prune pass's `kept` summary under the storage line
-(`state.models.parts_kept_by`). **(2) Done 2026-11-18**: where the owner's pins kept more than half the parts
-(`prune::KeptBy::kept_most_by(KEPT_PINNED)`), the over-budget toast says most of the parts belong to models the owner
-downloaded, which SwarmLLM never removes on its own — `activity.storage_over_budget_own_models` /
-`storage_disk_full_own_models`, all 21 languages, a native review of the 40 strings (8 corrected, gotcha #793's rule).
-Seen on this node 11-18: 153 of 250 parts kept by pins while the hourly toast blamed the network. Prior art: macOS
-Storage settings and Windows Storage Sense break a full disk down by what fills it before advising; Ollama never
-deletes a pulled model itself. Test `a_storage_full_of_the_owners_downloads_is_told_as_that` (red with the branches
-off). The 6-hourly "a part wants a place here" toast already says the owner's downloads are kept. **To do**: (3)
-decide whether a node holding many whole models should give one up for a wanted part.
-
 ### API surface
 
 #### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
@@ -11672,7 +11674,18 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-17** (#573)
+**Closed 2026-12-17** (#432, #573)
+- #432 — `P2` · auto-manage — **A full node whose every part is kept cannot say which rule keeps them — CLOSED
+  2026-12-17.** (1) the diagnostics report prints the last prune pass's `kept` summary (`state.models.parts_kept_by`);
+  (2) 2026-11-18 the over-budget toast named the owner's downloads when they kept most parts; (3) "should a node holding
+  many whole models give one up for a wanted part" was answered by #400 (2026-11-14: a model held whole goes for a part
+  of a model asked for MORE, never one the owner chose), and 2026-12-17 (#452) made the limit a ceiling: past it every
+  copy not kept by the owner's choice or work in hand is given back, least used first (`prune::copies_past_the_ceiling`).
+  The hourly warning now speaks only of the owner's choices (`activity.storage_over_budget_own_models` /
+  `storage_disk_full_own_models`); the "would leave the network short" texts (`activity.storage_over_budget`,
+  `storage_disk_full`) and `KeptBy::kept_most_by` went with the rule that made them true. Evidence:
+  `docs/invariants/memory.md` § "The storage limit is a ceiling". The full entry as it stood is in git history
+  (`git log -S'#### #432 ' -- docs/FUTURE_WORK.md`).
 - #573 — `P1` · split speed / the models between — **A split's guessing yield was pooled across splits that can and
   cannot guess — CLOSED: built 2026-12-10, field check passed 2026-12-17.** A split whose first layers run on another
   computer is recorded and priced apart per tail (`split_rounds::SplitHead::Far`, `far_head_tokens_per_round`,

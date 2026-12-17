@@ -514,6 +514,37 @@ pub(super) struct PruneCandidate {
     /// hold inside theirs (#506, `CardRangeCopy::Surplus`): re-checked as
     /// that, never by the count above the target, which never sent it.
     pub card_surplus: bool,
+    /// Its model is asked for less than the model a part asks room for, by
+    /// `prune::ASKED_MORE_BY` (`AutoShardManager::asked_less_than`): it goes
+    /// for that room down to `prune::FLOOR_FOR_A_MODEL_ASKED_LESS` holders
+    /// (`prune::copy_floor`); a cooled model's first copy stays.
+    pub asked_less: bool,
+    /// Kept by a rule the storage limit outranks, on a computer holding more
+    /// than its limit (`AutoShardManager::copies_past_the_ceiling`): given
+    /// back, least used first, only while this computer is still over it.
+    pub past_the_ceiling: Option<CopyValue>,
+}
+
+/// Where a copy kept by a rule the storage limit outranks stands in the order
+/// the limit gives copies back (`prune::ceiling_order`): the model the swarm
+/// uses least first, a part other computers also hold before a sole copy, one
+/// an origin could give back before one none could.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CopyValue {
+    /// What the use rule says of its model, least used first
+    /// (`prune::use_rank`).
+    pub use_rank: u8,
+    /// This node is its part's only live holder.
+    pub sole_copy: bool,
+    /// No origin could give it back (`SharedState::can_fetch_shard_from_origin`).
+    pub no_origin: bool,
+    /// How much its model is asked for (`coverage::demand_for`).
+    pub demand: f64,
+    /// Its part's live holders, this node counted.
+    pub holders: usize,
+    /// Nobody ran its model in the window (`Verdict::Unused` or `Cooled`):
+    /// its last part here going is remembered as given back unused.
+    pub unrun: bool,
 }
 
 /// A copy of a model nobody ran in the quiet window (`unused::Verdict::Cooled`,
@@ -2540,6 +2571,8 @@ mod tests {
             to_make_room: false,
             cooled: None,
             card_surplus: false,
+            asked_less: false,
+            past_the_ceiling: None,
         };
         let warm_less_redundant = PruneCandidate {
             model_id: crate::types::ModelId("m2".into()),
@@ -2553,6 +2586,8 @@ mod tests {
             to_make_room: false,
             cooled: None,
             card_surplus: false,
+            asked_less: false,
+            past_the_ceiling: None,
         };
         assert!(cold_redundant.score > warm_less_redundant.score);
     }
@@ -2852,6 +2887,9 @@ mod room_wanted {
         BelowHereOnEveryPart,
         /// One: two holders, the floor.
         One,
+        /// One, ranked above this node for parts 0 and 1: two holders, and
+        /// this node's copy not the one a floor of one keeps.
+        OneAboveHere,
     }
 
     /// Far computers chosen by [`Far`] — machine ids drawn from a fixed
@@ -2878,9 +2916,10 @@ mod room_wanted {
                 .take(2)
                 .collect(),
             Far::One => candidates.take(1).collect(),
+            Far::OneAboveHere => candidates.filter(above_here).take(1).collect(),
         };
         let wanted = match want {
-            Far::One => 1,
+            Far::One | Far::OneAboveHere => 1,
             Far::AboveHereOnPartsZeroAndOne | Far::BelowHereOnEveryPart => 2,
         };
         (picked.len() == wanted).then_some(picked)
@@ -2932,6 +2971,16 @@ mod room_wanted {
             .models
             .model_request_counts
             .insert(mid.clone(), AtomicU64::new(3));
+    }
+
+    /// Other computers report `mid` asked for at `rate` (`region_demand`): at
+    /// 2.5 against [`ask_for`]'s 3, asked for less than the model asking, but
+    /// not by `prune::ASKED_MORE_BY` — and its parts score below that
+    /// model's in the download pass, so the room asked stays that model's.
+    fn heard_asked_for(state: &Arc<SharedState>, mid: &ModelId, rate: f64) {
+        state
+            .region_demand
+            .insert((mid.clone(), "elsewhere".into()), rate);
     }
 
     fn parts_here(state: &Arc<SharedState>, mid: &ModelId) -> Vec<u32> {
@@ -3012,12 +3061,175 @@ mod room_wanted {
         );
     }
 
-    /// Two copies are the floor: a part this node and one other hold is
-    /// never given back for a hole, whatever the room it lacks.
+    /// A computer over its storage limit: `quiet` (nobody asks for it) parts
+    /// 0 and 1 and `asked` (asked for) part 0 here, 1,500 MB under a limit of
+    /// `limit_mb`, every part also on one computer 300 ms away — so the count
+    /// and the region rule keep each copy here.
+    fn over_its_limit(limit_mb: u64) -> (Arc<SharedState>, AutoShardManager, ModelId, ModelId) {
+        over_its_limit_with(limit_mb, false)
+    }
+
+    /// [`over_its_limit`], with "Start and finish on this computer" on for
+    /// every model where `privacy`.
+    fn over_its_limit_with(
+        limit_mb: u64,
+        privacy: bool,
+    ) -> (Arc<SharedState>, AutoShardManager, ModelId, ModelId) {
+        let mut config = Config::default();
+        config.inference.encrypted_pipeline = privacy;
+        config.auto_manage.min_replicas = 2;
+        config.auto_manage.max_storage_mb = limit_mb;
+        config.node.contribution = ContributionMode::Minimal;
+        let (state, manager) = make_test_manager_with_config(config);
+        state.models.auto_manage_default_model_cap.store(0, Relaxed);
+        let local = state.identity.node_id().clone();
+        let ranges = [(0, 8), (8, 16), (16, 24), (24, 32)];
+        let quiet = register_manifest_with_sized_shards(&state, "quiet", 32, &ranges, PART);
+        let asked = register_manifest_with_sized_shards(&state, "asked", 32, &ranges, PART);
+        holds(&state, &quiet, &local, &[0, 1]);
+        write_sparse_shards(&state, &quiet, [0, 1], PART);
+        holds(&state, &asked, &local, &[0]);
+        write_sparse_shards(&state, &asked, [0], PART);
+        let far = peer(&state, NodeId([30; 32]), 300);
+        holds(&state, &quiet, &far, &[0, 1, 2, 3]);
+        holds(&state, &asked, &far, &[0, 1, 2, 3]);
+        ask_for(&state, &asked);
+        (state, manager, quiet, asked)
+    }
+
+    /// The storage limit is a ceiling (2026-12-17): over it, the copies the
+    /// count and the region rule keep go, the model the network uses least
+    /// first, until the computer is under it — one part here, 300 MB over.
+    /// Before, every copy stayed and an hourly warning said so (the US
+    /// computer at 92.7 GB of 80 for days). Under its limit (the control),
+    /// nothing goes.
     #[tokio::test]
-    async fn a_copy_with_one_other_holder_is_never_given_back() {
+    async fn over_its_limit_a_computer_gives_back_the_least_used_copies_until_it_is_under() {
+        let (state, manager, quiet, asked) = over_its_limit(1_500);
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet), parts_here(&state, &asked)),
+            (vec![0, 1], vec![0]),
+            "control: at its limit, every copy a rule keeps stays"
+        );
+
+        let (state, manager, quiet, asked) = over_its_limit(1_200);
+        assert!(manager.ceiling_excess_bytes() > 0);
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            parts_here(&state, &asked),
+            vec![0],
+            "the model people ask for keeps its copy"
+        );
+        assert_eq!(
+            parts_here(&state, &quiet).len(),
+            1,
+            "one copy of the model nobody asks for goes, and no more"
+        );
+        assert_eq!(manager.ceiling_excess_bytes(), 0, "under its limit again");
+    }
+
+    /// Past the ceiling the owner's own choices stay — "Keep on this computer"
+    /// here — and the copies of a model the network asks for go instead: the
+    /// limit and the choice are both the owner's.
+    #[tokio::test]
+    async fn past_its_limit_the_owners_own_choice_stays() {
+        let (state, manager, quiet, asked) = over_its_limit(1_200);
+        state.keep_on_this_computer(&quiet, true).unwrap();
+        manager.evaluate_and_prune().await;
+        assert_eq!(parts_here(&state, &quiet), vec![0, 1]);
+        assert_eq!(parts_here(&state, &asked), Vec::<u32>::new());
+        assert_eq!(manager.ceiling_excess_bytes(), 0);
+    }
+
+    /// A room this pass cannot complete takes no copy, and the copies listed
+    /// for it are still the ones the ceiling gives back first (review
+    /// 2026-12-17): the first draft left every copy listed for such a room
+    /// off the ceiling's list, so the model people ask for lost its copy
+    /// while the quiet model's two stayed.
+    #[tokio::test]
+    async fn past_its_limit_a_room_it_cannot_make_leaves_the_least_used_copies_first() {
+        let (state, manager, quiet, asked) = over_its_limit(1_200);
+        // The quiet model's other holder ranks above this one on both parts,
+        // so its copies here are spare for the room (one other holder, and
+        // not the one every computer ranks first) and are listed for it.
+        let local = state.identity.node_id().clone();
+        let above = (0u32..1_000_000)
+            .map(|i| NodeId(*blake3::hash(&i.to_le_bytes()).as_bytes()))
+            .find(|n| {
+                (0..2).all(|index| {
+                    super::super::test_support::ranked_above_both_ways(
+                        &ShardId {
+                            model_id: quiet.clone(),
+                            index,
+                        },
+                        n,
+                        &local,
+                    )
+                })
+            })
+            .expect("a computer ranked above this one");
+        for index in 0..4 {
+            state.model_registry.remove_shard_holder(
+                &ShardId {
+                    model_id: quiet.clone(),
+                    index,
+                },
+                &NodeId([30; 32]),
+            );
+        }
+        let above = peer(&state, above, 300);
+        holds(&state, &quiet, &above, &[0, 1, 2, 3]);
+        *manager.room_wanted.lock().unwrap() = Some(super::RoomWanted {
+            bytes: 100 * PART,
+            floor: 2,
+            model: ModelId("wanted".into()),
+            demand: 1.0,
+            why: RoomFor::Scarce,
+            noted: std::time::Instant::now(),
+        });
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            parts_here(&state, &asked),
+            vec![0],
+            "the model people ask for keeps its copy"
+        );
+        assert_eq!(parts_here(&state, &quiet).len(), 1);
+        assert_eq!(manager.ceiling_excess_bytes(), 0);
+    }
+
+    /// Past the ceiling, the ends "Start and finish on this computer" needs
+    /// stay for a model still in use, as they do under it — prune would
+    /// otherwise strand the setting and every request for the model would
+    /// fail (review 2026-12-17). The control, with it off, gives back both of
+    /// the quiet model's parts to reach a limit two parts below.
+    #[tokio::test]
+    async fn past_its_limit_the_ends_prompt_privacy_needs_stay() {
+        let (state, manager, quiet, asked) = over_its_limit_with(700, false);
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet), parts_here(&state, &asked)),
+            (vec![], vec![0]),
+            "control: without privacy, the quiet model's parts both go"
+        );
+
+        let (state, manager, quiet, asked) = over_its_limit_with(700, true);
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet), parts_here(&state, &asked)),
+            (vec![0], vec![0]),
+            "part 0 starts each model: it stays, the middle part goes"
+        );
+    }
+
+    /// Two copies are the floor for a model asked for about as much as the
+    /// one asking: a part this node and one other hold is not given back for
+    /// a hole, whatever the room it lacks.
+    #[tokio::test]
+    async fn a_copy_with_one_other_holder_is_not_given_back_for_a_model_asked_for_as_much() {
         let shape = full_node_beside_a_hole(Far::One);
         ask_for(&shape.state, &shape.large);
+        heard_asked_for(&shape.state, &shape.copies, 2.5);
         shape.manager.evaluate_and_download().await;
         assert_eq!(
             shape.manager.room_wanted_now().map(|room| room.bytes),
@@ -3025,6 +3237,61 @@ mod room_wanted {
         );
         shape.manager.evaluate_and_prune().await;
         assert_eq!(parts_here(&shape.state, &shape.copies), vec![0, 1]);
+    }
+
+    /// A model asked for more than another by `prune::ASKED_MORE_BY` takes
+    /// the room of its copies down to ONE other holder (2026-12-17): every
+    /// full computer of a swarm of six kept its copies of two holders, so a
+    /// part people asked for found room nowhere. The part stays on the swarm
+    /// (the other holder keeps its copy), and the next cycle fetches the part
+    /// asking. Asked for as much (the control, [`heard_asked_for`]), the two
+    /// copies stay.
+    #[tokio::test]
+    async fn a_model_asked_for_more_takes_the_room_of_a_copy_with_one_other_holder() {
+        let control = full_node_beside_a_hole(Far::OneAboveHere);
+        ask_for(&control.state, &control.large);
+        heard_asked_for(&control.state, &control.copies, 2.5);
+        control.manager.evaluate_and_download().await;
+        assert_eq!(
+            control.manager.room_wanted_now().map(|room| room.bytes),
+            Some(PART)
+        );
+        control.manager.evaluate_and_prune().await;
+        assert_eq!(
+            parts_here(&control.state, &control.copies),
+            vec![0, 1],
+            "control: asked for nearly as much — the floor of two holds"
+        );
+
+        let shape = full_node_beside_a_hole(Far::OneAboveHere);
+        ask_for(&shape.state, &shape.large);
+        shape.manager.evaluate_and_download().await;
+        assert_eq!(
+            shape.manager.room_wanted_now().map(|room| room.bytes),
+            Some(PART)
+        );
+        shape.manager.evaluate_and_prune().await;
+        let kept = parts_here(&shape.state, &shape.copies);
+        assert_eq!(
+            kept.len(),
+            1,
+            "one copy goes for the room the part lacks, and no more ({kept:?})"
+        );
+        let given_back = (0..2).find(|i| !kept.contains(i)).unwrap();
+        let holders = shape.state.model_registry.shard_holders(&ShardId {
+            model_id: shape.copies.clone(),
+            index: given_back,
+        });
+        assert!(
+            holders.contains(&shape.far[0]),
+            "the other holder keeps the part on the swarm"
+        );
+        let next = chosen(&shape);
+        assert_eq!(
+            next.first().map(|c| &c.0),
+            Some(&shape.large),
+            "the room goes to the model asked for ({next:?})"
+        );
     }
 
     /// A model still missing parts of its own keeps its copies: one model's
@@ -3096,6 +3363,7 @@ mod room_wanted {
     async fn a_full_node_gives_back_a_copy_two_holders_richer_for_a_part_one_computer_holds() {
         let control = full_node_beside_parts_held_once(Far::One);
         ask_for(&control.state, &control.large);
+        heard_asked_for(&control.state, &control.copies, 2.5);
         control.manager.evaluate_and_download().await;
         let room = control
             .manager
@@ -3139,7 +3407,7 @@ mod room_wanted {
     /// node's part 0 of the large model has five holders, this node ranked
     /// below three of them, and is the only copy that could be spared for
     /// the large model's parts held once — it stays, and so do the copies,
-    /// which have only two holders each.
+    /// which have only two holders each and are asked for nearly as much.
     #[tokio::test]
     async fn a_copy_of_the_wanted_parts_own_model_is_never_given_back() {
         use super::super::test_support::ranked_above_both_ways;
@@ -3160,6 +3428,7 @@ mod room_wanted {
             holds(state, &shape.large, &id, &[0]);
         }
         ask_for(state, &shape.large);
+        heard_asked_for(state, &shape.copies, 2.5);
         shape.manager.evaluate_and_download().await;
         let room = shape
             .manager

@@ -279,6 +279,15 @@ const KEPT_AS_A_POPULAR_MODELS_LAST_COPY: &str =
 const KEPT_TO_USE_THE_SWARM: &str =
     "this computer shares no more parts than it needs for other computers to run its requests";
 
+/// A part an answer is reading now (`active_pipelines`).
+const KEPT_READ_BY_AN_ANSWER: &str = "an answer is reading it";
+/// A part of a model answering now (`SharedState::model_is_in_use`).
+const KEPT_ANSWERING: &str = "its model is answering";
+/// A part a download is still writing.
+const KEPT_DOWNLOADING: &str = "it is still downloading";
+/// An end of a model prompt privacy runs here (`privacy_holds_shard`).
+const KEPT_FOR_PRIVACY: &str = "prompt privacy needs this end";
+
 /// How often prune says why it gave nothing back while a part asks for room,
 /// and the download pass repeats which part asks (`due_when_changed_or_every`).
 /// The download pass renews its note every cycle, so this is a rate limit.
@@ -304,10 +313,13 @@ impl KeptBy {
         }
     }
 
-    /// Whether `why` kept more than half of the parts counted.
-    pub(super) fn kept_most_by(&self, why: &str) -> bool {
-        let all: usize = self.0.values().sum();
-        self.0.get(why).is_some_and(|parts| parts * 2 > all)
+    /// Whether a part was kept only for the work it is doing this minute — an
+    /// answer reading it, its model answering, a download writing it — which
+    /// the next pass gives back.
+    pub(super) fn kept_at_work(&self) -> bool {
+        [KEPT_READ_BY_AN_ANSWER, KEPT_ANSWERING, KEPT_DOWNLOADING]
+            .iter()
+            .any(|why| self.0.contains_key(*why))
     }
 
     /// `rule (parts); rule (parts)`, the rule that kept the most first.
@@ -406,46 +418,90 @@ impl RoomAsk<'static> {
     }
 }
 
+/// How much more the model a part asks room for must be asked for
+/// (`coverage::demand_for`) than a copy's model before that copy goes for the
+/// room below the room's floor of holders ([`RoomAsk::worth_more_than`]).
+/// On 2026-12-17 every full computer in the
+/// swarm kept every copy: of this node's 152 parts, 75 were refused to a part
+/// of Gemma 4 26B people asked for because each had two holders or fewer
+/// against a floor of two — in a swarm of six, nearly every part — and 23 were
+/// cooled models' first copies, kept for the week whatever was asked. A room
+/// asked only where it could be had took nothing, so nothing moved.
+///
+/// Prior art: TinyLFU's admission (Einziger et al., ACM TOS 2017) lets a
+/// newcomer evict the victim only where its estimated frequency is higher; GDSF
+/// and LFU-DA rank every cached object by one value rather than vetoing the
+/// scarce ones, so a full cache always has a victim; Petals moves a server's
+/// blocks only when the swarm's throughput would pass the old by a third
+/// (`block_selection.py`, `balance_quality = 0.75`) and never leaves a block
+/// uncovered. The margin keeps two models asked for alike from trading one
+/// room back and forth; the floor of one other holder keeps the part on the
+/// swarm ([`FLOOR_FOR_A_MODEL_ASKED_LESS`]).
+pub(super) const ASKED_MORE_BY: f64 = 4.0 / 3.0;
+
+/// The live holders, this node counted, a copy of a model asked for less
+/// keeps for the room a model asked for more asks ([`ASKED_MORE_BY`]): it goes
+/// while one other computer still holds the part, so the swap thins a model,
+/// never holes it.
+pub(super) const FLOOR_FOR_A_MODEL_ASKED_LESS: usize = 1;
+
+impl RoomAsk<'_> {
+    /// Is the model asking for this room asked for more than a model asked
+    /// for `demand`, by [`ASKED_MORE_BY`]? Never for the room this computer
+    /// advertises (#389 (a): its demand is no model's), never for a model
+    /// nobody asks for.
+    pub(super) fn worth_more_than(&self, demand: f64) -> bool {
+        !self.advertised
+            && self.demand.is_finite()
+            && self.demand > 0.0
+            && demand * ASKED_MORE_BY < self.demand
+    }
+}
+
+/// The live holders a copy keeps for a room whose floor is `room_floor`:
+/// [`FLOOR_FOR_A_MODEL_ASKED_LESS`] where its model is asked for less than the
+/// model asking (`asked_less`, `AutoShardManager::asked_less_than`). The one
+/// floor `not_spare_for_room`, the room's sum (`room_this_pass_could_make`)
+/// and the re-check before a copy goes all read.
+pub(super) fn copy_floor(room_floor: usize, asked_less: bool) -> usize {
+    if asked_less {
+        room_floor.min(FLOOR_FOR_A_MODEL_ASKED_LESS)
+    } else {
+        room_floor
+    }
+}
+
 /// Severe-saturation factor. Holder counts at or above this multiple of
 /// the target get a flat +1 score bonus so they always outrank just-
 /// barely-saturated shards in selection.
 const SATURATION_FACTOR_SEVERE: f64 = 2.0;
 
-/// What the owner is told when storage is over budget and nothing may go:
-/// the activity kind (its translation key is `activity.<kind>`), the toast's
-/// English, and the log's remedy — all chosen by the rule that SET the budget
+/// What the owner is told when storage is over its limit once prune has given
+/// back every copy the limit outranks (`copies_past_the_ceiling`): the activity
+/// kind (its translation key is `activity.<kind>`), the toast's English, and the
+/// log's remedy — chosen by the rule that SET the limit
 /// ([`super::StorageLimit`]). The one fixed text said "raise the limit" to an
 /// owner whose budget the disk itself had set, where no setting frees a byte,
 /// and the log said "raise max_disk_mb" to one who had set `max_storage_mb`.
 ///
-/// **And by what keeps the parts** (FUTURE_WORK #432 (2)): where the owner's
-/// own downloads kept most of them (`owners_own`, [`KeptBy::kept_most_by`]
-/// [`KEPT_PINNED`]), the toast says so — "nothing can be removed without
-/// leaving the network short of a model" was then untrue: nothing the network
-/// needs was at stake, only what the owner chose (this node, 2026-11-18: 153 of
-/// 250 parts kept by the owner's pins, the hourly toast blaming the network).
+/// What is left past the ceiling is the owner's own choice — a model they keep
+/// or downloaded this week, a part they locked, a pool's pin, the configured
+/// range — so the toast says so (FUTURE_WORK #432 (2)). Until 2026-12-17 it
+/// could also say "nothing can be removed without leaving the network short of
+/// a model": prune kept the swarm's copies past the owner's limit, and that was
+/// the one notice a full node gave.
 fn over_budget_notice(
     limited_by: &super::StorageLimit,
-    owners_own: bool,
 ) -> (&'static str, &'static str, &'static str) {
     use super::StorageLimit::*;
     if let FreeDisk { .. } = limited_by {
-        let remedy = "free space on the disk (settings cannot), or delete a model yourself to \
-                      choose which one goes";
-        if owners_own {
-            return (
-                "storage_disk_full_own_models",
-                "This computer's disk is nearly full, and most of the parts SwarmLLM holds on it \
-                 belong to models you downloaded yourself, which it never removes on its own. \
-                 Free up space on the disk, or remove a model you no longer need.",
-                remedy,
-            );
-        }
         return (
-            "storage_disk_full",
-            "This computer's disk is nearly full, and nothing can be removed without leaving \
-             the network short of a model. Free up space on the disk, or remove a model yourself.",
-            remedy,
+            "storage_disk_full_own_models",
+            "This computer's disk is nearly full, and most of the parts SwarmLLM holds on it \
+             belong to models you downloaded yourself, which it never removes on its own. \
+             Free up space on the disk, or remove a model you no longer need.",
+            "free space on the disk (settings cannot), or delete a model yourself to choose \
+             which one goes",
         );
     }
     let remedy = match limited_by {
@@ -461,19 +517,11 @@ fn over_budget_notice(
             "set a storage limit, or delete a model yourself to choose which one goes"
         }
     };
-    if owners_own {
-        return (
-            "storage_over_budget_own_models",
-            "Storage is over your configured limit, and most of the parts it holds belong to \
-             models you downloaded yourself, which SwarmLLM never removes on its own. Raise the \
-             limit, or remove a model you no longer need.",
-            remedy,
-        );
-    }
     (
-        "storage_over_budget",
-        "Storage is over your configured limit, but nothing can be removed without leaving \
-         the network short of a model. Raise the limit or remove a model yourself.",
+        "storage_over_budget_own_models",
+        "Storage is over your configured limit, and most of the parts it holds belong to \
+         models you downloaded yourself, which SwarmLLM never removes on its own. Raise the \
+         limit, or remove a model you no longer need.",
         remedy,
     )
 }
@@ -722,7 +770,7 @@ impl AutoShardManager {
                     .models
                     .is_shard_in_progress(&manifest.id, shard.index);
                 if is_downloading {
-                    kept.note("it is still downloading");
+                    kept.note(KEPT_DOWNLOADING);
                     continue;
                 }
 
@@ -735,7 +783,7 @@ impl AutoShardManager {
                 // router's pipeline TTL sweeper evicts orphans within
                 // its own window.
                 if active_pipeline_shards.contains(&shard_id) {
-                    kept.note("an answer is reading it");
+                    kept.note(KEPT_READ_BY_AN_ANSWER);
                     continue;
                 }
 
@@ -781,7 +829,7 @@ impl AutoShardManager {
                 // written (`SharedState::model_is_in_use`, the answer to "may I
                 // delete this model's files?").
                 if (nobody_runs || cooled) && self.shared_state.model_is_in_use(&manifest.id) {
-                    kept.note("its model is answering");
+                    kept.note(KEPT_ANSWERING);
                     continue;
                 }
                 // A copy of a model that has cooled: past the two its part
@@ -1033,6 +1081,10 @@ impl AutoShardManager {
                     cooled: cooled_copy,
                     card_surplus: self.card_range_copy(&shard_id)
                         == super::coverage::CardRangeCopy::Surplus,
+                    asked_less: room_ask
+                        .as_ref()
+                        .is_some_and(|room| self.asked_less_than(&shard_id, room)),
+                    past_the_ceiling: None,
                 });
             }
 
@@ -1092,6 +1144,8 @@ impl AutoShardManager {
                                 to_make_room: false,
                                 cooled: None,
                                 card_surplus: false,
+                                asked_less: false,
+                                past_the_ceiling: None,
                             });
                         }
                     }
@@ -1099,46 +1153,32 @@ impl AutoShardManager {
             }
         }
 
-        // Say something when the node is over its disk budget and cannot do
-        // anything about it.
+        // ── The storage limit is a ceiling (2026-12-17) ──
+        // Over it — held past the limit, or the disk short of the room it
+        // always leaves free — every copy kept only by a rule about copies is
+        // listed after what goes anyway, least used first
+        // (`copies_past_the_ceiling`), and goes while this computer is still
+        // over. Until now a node over its limit kept every copy a rule kept and
+        // said so hourly: the US computer held 92.7 GB against 80 GB, the
+        // Proxmox box 44.7 against 44, for days (gotcha #1229: BE 52 against
+        // 30). The limit is the owner's; the swarm's copies live inside it.
         //
-        // Refusing to prune here is correct — every copy was kept by a rule
-        // (`kept` names which), and a local disk preference is not worth
-        // under-replicating the network. But nothing said so, so a user who lowered
-        // `max_disk_mb` after downloading saw their setting exceeded
-        // indefinitely with no explanation, which reads exactly like a setting
-        // that does not work (see gotcha #236 for how that feels from outside).
-        //
-        // Rate-limited to the urgent case so a node sitting slightly over
-        // budget does not repeat this every tick.
-        // How long between repeats of the over-budget warning. The condition
-        // does not clear on its own, so this is a rate limit, not a debounce.
-        const OVER_BUDGET_WARNING_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
-        let should_warn_over_budget = pressure_urgent
-            && prune_candidates.is_empty()
-            && due_every(&self.last_over_budget_warning, OVER_BUDGET_WARNING_EVERY);
-        if should_warn_over_budget {
-            // The figures, so a pasted log says how far over and against which
-            // limit. Failed-download files are not the cause by the time this
-            // fires: over budget they are reclaimed with no grace period
-            // (`daemon::background::spawn_failed_download_reclaim`).
-            let (budget, held_bytes, _) = super::storage_budget_now(&self.shared_state);
-            let (kind, toast, remedy) =
-                over_budget_notice(&budget.limited_by, kept.kept_most_by(KEPT_PINNED));
-            tracing::warn!(
-                disk_pressure = format!("{disk_pressure:.2}"),
-                held_mb = held_bytes / (1024 * 1024),
-                budget_mb = budget.bytes / (1024 * 1024),
-                limited_by = %budget.limited_by,
-                kept = %kept.summary(),
-                "Storage is over the budget, and every part here is kept by a rule (`kept` \
-                 names each, with how many parts it kept). This node will not free the space \
-                 by itself: {remedy}."
+        // Every part held here is listed, those listed above too: a copy
+        // listed for a room this pass cannot complete, or past its model's
+        // limit for the pass, is skipped there and would otherwise stay while
+        // copies more worth keeping went for the ceiling (review 2026-12-17).
+        // A part goes once (`given_back`).
+        let mut kept_past_the_ceiling = KeptBy::default();
+        let mut past_the_ceiling_bytes = self.ceiling_excess_bytes();
+        if past_the_ceiling_bytes > 0 {
+            let past = self.copies_past_the_ceiling(
+                &active_pipeline_shards,
+                &allowed_set,
+                disk_pressure,
+                &shard_pins_cached,
+                &mut kept_past_the_ceiling,
             );
-            self.shared_state.emit_activity(
-                crate::daemon::state::ActivityEvent::new("model", kind, toast.to_string())
-                    .with_toast("warning", 10000),
-            );
+            prune_candidates.extend(past);
         }
 
         // Sort by score descending (most prunable first)
@@ -1194,14 +1234,25 @@ impl AutoShardManager {
         }
 
         let mut shared_toward_the_swarm = self.shared_state.parts_toward_using_the_swarm();
+        // The parts given back this pass, so a part listed twice (above and
+        // past the ceiling) goes once.
+        let mut given_back: std::collections::HashSet<(ModelId, u32)> =
+            std::collections::HashSet::new();
         for candidate in &prune_candidates {
+            if given_back.contains(&(candidate.model_id.clone(), candidate.shard_index)) {
+                continue;
+            }
             let count = pruned_per_model
                 .get(&candidate.model_id)
                 .copied()
                 .unwrap_or(0);
             // Every part of a copy that is not ours to host goes in one pass,
             // and every copy a cooled model gives back (`CooledCopy`).
-            if count >= max_per_model && !candidate.nobody_runs && candidate.cooled.is_none() {
+            if count >= max_per_model
+                && !candidate.nobody_runs
+                && candidate.cooled.is_none()
+                && candidate.past_the_ceiling.is_none()
+            {
                 continue;
             }
             if candidate.to_make_room
@@ -1283,7 +1334,15 @@ impl AutoShardManager {
                             &local_node_id,
                         )
                 }
-                None if candidate.to_make_room => current_holders > floor_for_room,
+                // Past the ceiling: only while this computer is still over it,
+                // counted down by what each part given back this pass frees —
+                // never re-read from the disk, whose free space does not move
+                // while a deleted file is still open somewhere (review
+                // 2026-12-17), and each reading walks the models folder.
+                None if candidate.past_the_ceiling.is_some() => past_the_ceiling_bytes > 0,
+                None if candidate.to_make_room => {
+                    current_holders > copy_floor(floor_for_room, candidate.asked_less)
+                }
                 // A copy outside this card's run that other cards hold in
                 // theirs (#506) is asked again as it stands: the count above
                 // the target was never why it went.
@@ -1296,7 +1355,7 @@ impl AutoShardManager {
                 }
                 None => current_holders > effective_target as usize,
             };
-            if !still_spare && !candidate.nobody_runs {
+            if !still_spare && (!candidate.nobody_runs || candidate.past_the_ceiling.is_some()) {
                 tracing::debug!(
                     model = %candidate.model_id,
                     shard = candidate.shard_index,
@@ -1349,9 +1408,15 @@ impl AutoShardManager {
             let shard_path = shard_store.shard_path(&candidate.model_id, candidate.shard_index);
             if shard_path.exists() {
                 let sp = shard_path.clone();
-                let result = tokio::task::spawn_blocking(move || std::fs::remove_file(&sp)).await;
+                let result = tokio::task::spawn_blocking(move || {
+                    let bytes = std::fs::metadata(&sp).map_or(0, |meta| meta.len());
+                    std::fs::remove_file(&sp).map(|()| bytes)
+                })
+                .await;
                 match result {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(bytes)) => {
+                        past_the_ceiling_bytes = past_the_ceiling_bytes.saturating_sub(bytes);
+                    }
                     Ok(Err(e)) => {
                         tracing::warn!(
                             model = %candidate.model_id,
@@ -1374,6 +1439,7 @@ impl AutoShardManager {
                 index: candidate.shard_index,
             };
             registry.remove_shard_holder(&shard_id, &local_node_id);
+            given_back.insert((candidate.model_id.clone(), candidate.shard_index));
             shared_toward_the_swarm = shared_toward_the_swarm.saturating_sub(1);
             // S5: Stop providing this shard via DHT
             let _ = self
@@ -1417,7 +1483,15 @@ impl AutoShardManager {
                 model_id: candidate.model_id.clone(),
                 model_name: candidate.model_name.clone(),
                 shard_index: candidate.shard_index,
-                reason: if let Some(CooledCopy::Kept { .. }) = candidate.cooled {
+                reason: if candidate.past_the_ceiling.is_some() {
+                    format!(
+                        "Over this computer's storage limit — the parts the network uses least \
+                         go first ({} holders, {} kept){}",
+                        current_holders,
+                        current_holders.saturating_sub(1),
+                        fetched_by_the_owner
+                    )
+                } else if let Some(CooledCopy::Kept { .. }) = candidate.cooled {
                     format!(
                         "Room for a part the network is short of — nobody on the network ran \
                          this model in {}, and this was one of the two copies of the part it kept{}",
@@ -1466,7 +1540,17 @@ impl AutoShardManager {
             };
 
             room_made = room_made.saturating_add(candidate.shard_size_bytes);
-            if candidate.to_make_room {
+            if let Some(value) = candidate.past_the_ceiling {
+                tracing::info!(
+                    model = %candidate.model_id,
+                    shard = candidate.shard_index,
+                    holders = current_holders,
+                    freed_mb = candidate.shard_size_bytes / (1024 * 1024),
+                    use_rank = value.use_rank,
+                    demand = %format_args!("{:.2}", value.demand),
+                    "DIAG: gave back a copy past this computer's storage limit, the least used first"
+                );
+            } else if candidate.to_make_room {
                 tracing::info!(
                     model = %candidate.model_id,
                     shard = candidate.shard_index,
@@ -1506,7 +1590,10 @@ impl AutoShardManager {
             // included): the swarm tried it and nobody ran it — remembered, so
             // neither this node nor another fetches it back on popularity
             // alone (`unused::GAVE_BACK_FOR_SECS`).
-            if remaining_local == 0 && (candidate.nobody_runs || candidate.cooled.is_some()) {
+            let unrun = candidate.nobody_runs
+                || candidate.cooled.is_some()
+                || candidate.past_the_ceiling.is_some_and(|value| value.unrun);
+            if remaining_local == 0 && unrun {
                 self.note_gave_back_unused(&candidate.model_id);
             }
 
@@ -1577,6 +1664,35 @@ impl AutoShardManager {
             *pruned_per_model
                 .entry(candidate.model_id.clone())
                 .or_insert(0) += 1;
+        }
+
+        // Still over the limit once the pass is done: what is left is kept by
+        // its owner's choices — a model they keep or downloaded this week, a
+        // part they locked, a pool's pin, the configured `--shards` range —
+        // or is at work this minute, which the next pass gives back. Said for
+        // the owner's choices only, at most hourly: a setting exceeded with no
+        // word reads exactly like a setting that does not work (gotcha #236).
+        const OVER_BUDGET_WARNING_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+        if self.ceiling_excess_bytes() > 0
+            && !kept_past_the_ceiling.kept_at_work()
+            && due_every(&self.last_over_budget_warning, OVER_BUDGET_WARNING_EVERY)
+        {
+            let (budget, held_bytes, _) = super::storage_budget_now(&self.shared_state);
+            let (kind, toast, remedy) = over_budget_notice(&budget.limited_by);
+            tracing::warn!(
+                disk_pressure = format!("{disk_pressure:.2}"),
+                held_mb = held_bytes / (1024 * 1024),
+                budget_mb = budget.bytes / (1024 * 1024),
+                short_of_the_reserve_mb = budget.short_of_the_reserve_bytes() / (1024 * 1024),
+                limited_by = %budget.limited_by,
+                kept = %kept_past_the_ceiling.summary(),
+                "Storage is over its limit, and every part left here is kept by its owner's \
+                 choice (`kept` names each, with how many parts it kept): {remedy}."
+            );
+            self.shared_state.emit_activity(
+                crate::daemon::state::ActivityEvent::new("model", kind, toast.to_string())
+                    .with_toast("warning", 10000),
+            );
         }
 
         // A part asked for room and nothing here was given back: say which rule
@@ -2065,6 +2181,15 @@ impl AutoShardManager {
         self.not_spare_for_room(shard_id, holders, room).is_none()
     }
 
+    /// Is this copy's model asked for less than the model `room` is asked for,
+    /// by [`ASKED_MORE_BY`] (`RoomAsk::worth_more_than`)? Never a copy of the
+    /// model asking. The one reading behind [`copy_floor`]. A cooled model's
+    /// first copy never goes for it (`cooled_copy_kept_because`).
+    pub(super) fn asked_less_than(&self, shard_id: &ShardId, room: &RoomAsk<'_>) -> bool {
+        room.model != Some(&shard_id.model_id)
+            && room.worth_more_than(self.demand_for(&shard_id.model_id))
+    }
+
     /// Is this copy one this computer is PLACED to hold: its part of a chain
     /// of machines (`coverage::near_chain`) or its card run of the model
     /// (`coverage::card_ranges`)? (#534)
@@ -2088,11 +2213,14 @@ impl AutoShardManager {
         holders: &[NodeId],
         room: &RoomAsk<'_>,
     ) -> Option<&'static str> {
-        if holders.len() <= room.floor {
-            return Some("too few other holders to give one back");
-        }
         if room.model == Some(&shard_id.model_id) {
             return Some("a copy of the model asking for room");
+        }
+        // A copy of a model asked for less than the one asking goes down to
+        // one other holder (`ASKED_MORE_BY`); any other keeps the room's floor.
+        let floor = copy_floor(room.floor, self.asked_less_than(shard_id, room));
+        if holders.len() <= floor {
+            return Some("too few other holders to give one back");
         }
         // #534: a copy this computer is PLACED to hold — its part of a chain of
         // machines, its card run — goes to a part only placed too only where
@@ -2116,7 +2244,7 @@ impl AutoShardManager {
             shard_id,
             holders,
             self.shared_state.identity.node_id(),
-            room.floor,
+            floor,
             self.rank_by(holders),
         ) {
             return Some("this computer is among the holders that keep theirs");
@@ -2160,21 +2288,15 @@ impl AutoShardManager {
         None
     }
 
-    /// [`Self::would_shed_copy`] with its reason: `None` sheds the copy,
-    /// `Some(rule)` keeps it. The download pass logs the rule when it fetches
-    /// a part (`would_shed_once_fetched`): the .232 gate's step 12t saw a part
-    /// fetched back twice between prunes of it, and nothing said which rule
-    /// had kept it for that one pass.
-    fn copy_kept_because(
+    /// The rules that keep a copy whatever this computer's storage — even past
+    /// its limit ([`Self::copies_past_the_ceiling`]): prune turned off for the
+    /// model or here, a part its owner locked, a pool's pin, the configured
+    /// `--shards` range. The first rules [`Self::copy_kept_because`] asks, so
+    /// the two never disagree on them.
+    fn kept_whatever_the_storage(
         &self,
         shard_id: &ShardId,
-        holders: &[NodeId],
-        pressure: f64,
         shard_pins: &[crate::types::ShardPin],
-        // The room a part the swarm is short of asks for — it may take a copy
-        // the replica count, the region or a whole model here keeps
-        // (`spare_for_room`); `None` asks those rules alone.
-        room: Option<&RoomAsk<'_>>,
     ) -> Option<&'static str> {
         let live = self.shared_state.cfg();
         if !live.auto_manage.prune_enabled {
@@ -2207,12 +2329,151 @@ impl AutoShardManager {
             return Some("a pool pin");
         }
         // The configured `--shards` range: the operator's explicit choice, so
-        // before the use rule below, as `owner_chose` is for a whole model.
+        // before the use rule, as `owner_chose` is for a whole model.
         if let Some((start, end)) = self.shared_state.config.inference.shard_range {
             if shard_id.index >= start && shard_id.index <= end {
                 return Some("the configured --shards range");
             }
         }
+        None
+    }
+
+    /// How many bytes this computer holds past its storage ceiling: what it
+    /// holds on disk over its limit (`storage_budget_now`, the one budget),
+    /// or what the disk stands short of the room it always leaves free
+    /// (`StorageBudget::short_of_the_reserve_bytes`, #1143) — the larger. `0`
+    /// where no limit is set: nothing configured is not over.
+    pub(super) fn ceiling_excess_bytes(&self) -> u64 {
+        let (budget, held, _) = super::storage_budget_now(&self.shared_state);
+        if budget.bytes == 0 {
+            return 0;
+        }
+        held.saturating_sub(budget.bytes)
+            .max(budget.short_of_the_reserve_bytes())
+    }
+
+    /// The copies this computer gives back past its storage ceiling
+    /// ([`Self::ceiling_excess_bytes`], 2026-12-17): every part held here that
+    /// no rule of [`Self::kept_whatever_the_storage`] keeps, nor its owner's
+    /// choice (`owner_choice_holds` — "Keep on this computer", or a download
+    /// run or made within the week), nor the work it is doing now (an answer
+    /// reading it, its model answering, a download writing it), nor prompt
+    /// privacy's ends of a model still in use. Each is valued for [`ceiling_order`]:
+    /// the copies of the model the swarm uses least go first, a part other
+    /// computers hold too before a sole copy. The count, the region, a whole
+    /// model here, a card's run, a carrier's lease, a cooled model's week, a
+    /// model no origin could give back, the parts that let this computer use
+    /// the swarm — every rule about the swarm's copies yields to the limit.
+    /// Why each copy left stayed is counted in `kept`.
+    ///
+    /// Prior art: Ceph stops writes to an OSD past `full_ratio` rather than
+    /// let replication overfill it, and HDFS removes an over-replicated
+    /// block's copy from the fullest node (HDFS-11295) — capacity outranks
+    /// replication; Kubo keeps pinned blocks past `StorageMax`, which the
+    /// node then cannot get under: here only the owner's own choices are pins.
+    fn copies_past_the_ceiling(
+        &self,
+        active_pipeline_shards: &std::collections::HashSet<ShardId>,
+        allowed_set: &Option<std::collections::HashSet<NodeId>>,
+        disk_pressure: f64,
+        shard_pins: &[crate::types::ShardPin],
+        kept: &mut KeptBy,
+    ) -> Vec<PruneCandidate> {
+        let state = &self.shared_state;
+        let local = state.identity.node_id().clone();
+        let mut past = Vec::new();
+        for manifest in state.model_registry.models() {
+            let verdict = self.unused_verdict(&manifest.id, disk_pressure);
+            let demand = self.demand_for(&manifest.id);
+            let no_origin = !state.can_fetch_shard_from_origin(&manifest.id);
+            let unrun = matches!(
+                verdict,
+                super::unused::Verdict::Unused | super::unused::Verdict::Cooled
+            );
+            let privacy_ends = state.privacy_required_shards(&manifest.id);
+            let privacy_explicit = state.privacy_explicitly_enabled_for(&manifest.id);
+            for shard in &manifest.shards {
+                let shard_id = ShardId {
+                    model_id: manifest.id.clone(),
+                    index: shard.index,
+                };
+                if !state
+                    .model_registry
+                    .shard_holders(&shard_id)
+                    .contains(&local)
+                {
+                    continue;
+                }
+                let why = if state.models.is_shard_in_progress(&manifest.id, shard.index) {
+                    Some(KEPT_DOWNLOADING)
+                } else if active_pipeline_shards.contains(&shard_id) {
+                    Some(KEPT_READ_BY_AN_ANSWER)
+                } else if let Some(rule) = self.kept_whatever_the_storage(&shard_id, shard_pins) {
+                    Some(rule)
+                } else if self.owner_choice_holds(&manifest.id, disk_pressure) {
+                    Some(KEPT_PINNED)
+                } else if state.model_is_in_use(&manifest.id) {
+                    Some(KEPT_ANSWERING)
+                } else if !unrun
+                    && privacy_holds_shard(privacy_ends.as_deref(), privacy_explicit, shard.index)
+                {
+                    Some(KEPT_FOR_PRIVACY)
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    kept.note(why);
+                    continue;
+                }
+                let holders = self.live_holders_with_us(&shard_id, allowed_set).len();
+                past.push(PruneCandidate {
+                    model_id: manifest.id.clone(),
+                    model_name: manifest.name.clone(),
+                    shard_index: shard.index,
+                    shard_size_bytes: shard.size_bytes,
+                    holder_count: holders,
+                    target_replicas: 0,
+                    score: 0.0,
+                    nobody_runs: false,
+                    to_make_room: false,
+                    cooled: None,
+                    card_surplus: false,
+                    asked_less: false,
+                    past_the_ceiling: Some(super::manager::CopyValue {
+                        use_rank: use_rank(verdict),
+                        sole_copy: holders <= 1,
+                        no_origin,
+                        demand,
+                        holders,
+                        unrun,
+                    }),
+                });
+            }
+        }
+        past
+    }
+
+    /// [`Self::would_shed_copy`] with its reason: `None` sheds the copy,
+    /// `Some(rule)` keeps it. The download pass logs the rule when it fetches
+    /// a part (`would_shed_once_fetched`): the .232 gate's step 12t saw a part
+    /// fetched back twice between prunes of it, and nothing said which rule
+    /// had kept it for that one pass.
+    fn copy_kept_because(
+        &self,
+        shard_id: &ShardId,
+        holders: &[NodeId],
+        pressure: f64,
+        shard_pins: &[crate::types::ShardPin],
+        // The room a part the swarm is short of asks for — it may take a copy
+        // the replica count, the region or a whole model here keeps
+        // (`spare_for_room`); `None` asks those rules alone.
+        room: Option<&RoomAsk<'_>>,
+    ) -> Option<&'static str> {
+        if let Some(rule) = self.kept_whatever_the_storage(shard_id, shard_pins) {
+            return Some(rule);
+        }
+        let live = self.shared_state.cfg();
+        let local_node_id = self.shared_state.identity.node_id();
         // The parts that let this computer use the swarm (#518), before the use
         // rule below, which gives back a model nobody runs however few hold it:
         // those are what a new install's tickets mostly are. A part not held
@@ -2288,7 +2549,7 @@ impl AutoShardManager {
                 .privacy_explicitly_enabled_for(&shard_id.model_id),
             shard_id.index,
         ) {
-            return Some("prompt privacy needs this end");
+            return Some(KEPT_FOR_PRIVACY);
         }
         // A model its owner chose, while that choice holds
         // (`owner_choice_holds`: "Keep on this computer" always; a fetch until
@@ -2457,8 +2718,12 @@ impl AutoShardManager {
             return None;
         }
         if room.is_some_and(|r| r.model != Some(&shard_id.model_id)) {
-            // The first of the two stays for the week whatever the room: both
-            // keepers full at once gave the model's last copies back together.
+            // The first of the two stays for the week whatever the room —
+            // a model asked for more too (`ASKED_MORE_BY` thins a model,
+            // never holes it): both keepers full at once gave the model's
+            // last copies back together, and the second keeper may give its
+            // copy in the same minute as this one. Past the storage ceiling
+            // it goes (`copies_past_the_ceiling`).
             if super::coverage::keeps_the_first_cooled_copy(
                 &shard_id.model_id,
                 holders,
@@ -3019,6 +3284,46 @@ pub(crate) fn mmproj_sheds_at(pressure: f64, holder_count: usize, floor: u32) ->
     pressure > PRESSURE_URGENT && holder_count > floor as usize
 }
 
+/// Where the use rule's verdict on a model puts its copies in the order the
+/// storage ceiling gives them back (`CopyValue::use_rank`): nobody runs it,
+/// then nobody ran it lately, then a copy on its trial, one nobody can say of,
+/// one served for another computer, one run here — and one asked for now, a
+/// reference model or a split's drafter last.
+pub(super) fn use_rank(verdict: super::unused::Verdict) -> u8 {
+    use super::unused::Verdict;
+    match verdict {
+        Verdict::Unused => 0,
+        Verdict::Cooled => 1,
+        Verdict::OnTrial | Verdict::WorthTrying => 2,
+        Verdict::CannotSay => 3,
+        Verdict::Served => 4,
+        Verdict::RunHere => 5,
+        Verdict::Exempt(_) => 6,
+    }
+}
+
+/// The order the storage ceiling gives copies back in, the first to go first:
+/// by [`use_rank`]; then a part other computers also hold before this node's
+/// sole copy; one an origin could give back before one none could; the model
+/// asked for less first (`CopyValue::demand`); the part with more holders
+/// first — it costs the swarm least (GDSF's least value first, with scarcity a
+/// weight on the value, never a veto).
+pub(super) fn ceiling_order(
+    a: &super::manager::CopyValue,
+    b: &super::manager::CopyValue,
+) -> std::cmp::Ordering {
+    a.use_rank
+        .cmp(&b.use_rank)
+        .then(a.sole_copy.cmp(&b.sole_copy))
+        .then(a.no_origin.cmp(&b.no_origin))
+        .then(
+            a.demand
+                .partial_cmp(&b.demand)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+        .then(b.holders.cmp(&a.holders))
+}
+
 /// How much room this pass could make (#452): everything it gives back anyway —
 /// copies over their target, every part of a model nobody runs — plus each copy
 /// it may give back ONLY for the room, above the room's floor of holders, in
@@ -3045,6 +3350,11 @@ pub(super) fn room_this_pass_could_make(
         if given_back >= may_give_back {
             break;
         }
+        // Past the ceiling, a copy goes only while this computer is over its
+        // limit: none of it is room under the limit.
+        if candidate.past_the_ceiling.is_some() {
+            continue;
+        }
         let count = per_model.entry(&candidate.model_id).or_insert(0);
         if *count >= max_per_model && !candidate.nobody_runs && candidate.cooled.is_none() {
             continue;
@@ -3055,7 +3365,9 @@ pub(super) fn room_this_pass_could_make(
             Some(CooledCopy::Extra) => true,
             Some(CooledCopy::Kept { .. }) => candidate.to_make_room,
             None if candidate.nobody_runs => true,
-            None if candidate.to_make_room => candidate.holder_count > floor_for_room,
+            None if candidate.to_make_room => {
+                candidate.holder_count > copy_floor(floor_for_room, candidate.asked_less)
+            }
             None => candidate.shard_index != crate::types::MMPROJ_SHARD_INDEX,
         };
         if goes {
@@ -3073,16 +3385,22 @@ pub(super) fn room_this_pass_could_make(
 /// (`CooledCopy::Kept`), the model quiet the longest first and one model's
 /// parts together, so a room leaves at most one model partly held (the
 /// kubelet frees images least recently used first); then the copies the
-/// replica count keeps, which go for room only past the room's floor.
+/// replica count keeps, which go for room only past the room's floor; and
+/// last the copies past the storage ceiling, in [`ceiling_order`].
 pub(super) fn room_order(a: &PruneCandidate, b: &PruneCandidate) -> std::cmp::Ordering {
-    let group = |c: &PruneCandidate| match (c.to_make_room, c.cooled) {
-        (false, _) => (0u8, 0i64),
-        (true, Some(CooledCopy::Kept { quiet_since })) => (1, quiet_since),
-        (true, _) => (2, 0),
+    let group = |c: &PruneCandidate| match (c.past_the_ceiling, c.to_make_room, c.cooled) {
+        (Some(_), _, _) => (3u8, 0i64),
+        (None, false, _) => (0, 0),
+        (None, true, Some(CooledCopy::Kept { quiet_since })) => (1, quiet_since),
+        (None, true, _) => (2, 0),
     };
     let (ga, gb) = (group(a), group(b));
     ga.cmp(&gb).then_with(|| {
-        if ga.0 == 1 {
+        if let (Some(va), Some(vb)) = (a.past_the_ceiling, b.past_the_ceiling) {
+            ceiling_order(&va, &vb)
+                .then_with(|| a.model_id.0.cmp(&b.model_id.0))
+                .then(a.shard_index.cmp(&b.shard_index))
+        } else if ga.0 == 1 {
             a.model_id
                 .0
                 .cmp(&b.model_id.0)
@@ -3098,7 +3416,6 @@ mod tests {
 
     use super::{
         card_room_to_give_back, effective_idle_secs, over_budget_notice, privacy_holds_shard,
-        KeptBy, KEPT_AS_THE_FIRST_COOLED_COPY, KEPT_FOR_ITS_COUNT, KEPT_PINNED,
     };
     use crate::types::ModelId;
 
@@ -3152,9 +3469,12 @@ mod tests {
         );
     }
 
-    /// An owner whose budget the DISK set is told to free disk space — no
-    /// setting gives a byte back — and every other owner which setting to
-    /// raise. Each kind must be translated, or the toast shows English.
+    /// Over its limit once every copy the limit outranks has gone, what is left
+    /// is the owner's own choice: the notice says so and never that the
+    /// network would be left short — and tells an owner whose budget the disk
+    /// set to free space on it, where no setting gives a byte back, and every
+    /// other owner which setting to raise. Each kind must be translated, or
+    /// the toast shows English.
     #[test]
     fn the_over_budget_advice_names_what_set_the_budget() {
         use crate::model::auto_manage::StorageLimit;
@@ -3166,63 +3486,6 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let disk = StorageLimit::FreeDisk {
-            free_mb: 900,
-            reserve_mb: 2_000,
-        };
-        let (kind, toast, remedy) = over_budget_notice(&disk, false);
-        assert_eq!(kind, "storage_disk_full");
-        assert!(toast.contains("Free up space") && !toast.contains("Raise the limit"));
-        assert!(remedy.starts_with("free space on the disk"));
-        assert_eq!(en[format!("activity.{kind}")].as_str(), Some(toast));
-
-        let explicit = StorageLimit::Explicit {
-            max_storage_mb: 50_000,
-        };
-        let (kind, toast, remedy) = over_budget_notice(&explicit, false);
-        assert_eq!(kind, "storage_over_budget");
-        assert!(remedy.contains("max_storage_mb") && !remedy.contains("max_disk_mb"));
-        assert_eq!(en[format!("activity.{kind}")].as_str(), Some(toast));
-
-        let (_, _, remedy) = over_budget_notice(
-            &StorageLimit::MaxDisk {
-                max_disk_mb: 20_000,
-            },
-            false,
-        );
-        assert!(remedy.contains("max_disk_mb"));
-    }
-
-    /// Where the owner's own downloads kept most of the parts, the notice
-    /// says so, never that the network would be left short (#432 (2): this
-    /// node's hourly toast blamed the network while its owner's pins kept 153
-    /// of 250 parts) — with the same advice on what set the budget, and its
-    /// own key translated.
-    #[test]
-    fn a_storage_full_of_the_owners_downloads_is_told_as_that() {
-        use crate::model::auto_manage::StorageLimit;
-        let en: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/frontend/i18n/en.json"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let mut kept = KeptBy::default();
-        kept.note_parts(KEPT_PINNED, 153);
-        kept.note_parts(KEPT_AS_THE_FIRST_COOLED_COPY, 55);
-        kept.note_parts("this copy carries the model", 37);
-        kept.note_parts("prompt privacy needs this end", 5);
-        assert!(kept.kept_most_by(KEPT_PINNED));
-        assert!(!kept.kept_most_by(KEPT_AS_THE_FIRST_COOLED_COPY));
-        // Half is not most.
-        let mut even = KeptBy::default();
-        even.note_parts(KEPT_PINNED, 10);
-        even.note_parts(KEPT_FOR_ITS_COUNT, 10);
-        assert!(!even.kept_most_by(KEPT_PINNED));
-        assert!(!KeptBy::default().kept_most_by(KEPT_PINNED));
-
         for (limit, expected, remedy_names) in [
             (
                 StorageLimit::Explicit {
@@ -3239,14 +3502,27 @@ mod tests {
                 "storage_disk_full_own_models",
                 "free space on the disk",
             ),
+            (
+                StorageLimit::MaxDisk {
+                    max_disk_mb: 20_000,
+                },
+                "storage_over_budget_own_models",
+                "max_disk_mb",
+            ),
         ] {
-            let (kind, toast, remedy) = over_budget_notice(&limit, kept.kept_most_by(KEPT_PINNED));
+            let (kind, toast, remedy) = over_budget_notice(&limit);
             assert_eq!(kind, expected);
             assert!(toast.contains("models you downloaded yourself"), "{toast}");
             assert!(!toast.contains("short of a model"), "{toast}");
             assert!(remedy.contains(remedy_names), "{remedy}");
             assert_eq!(en[format!("activity.{kind}")].as_str(), Some(toast));
         }
+        let (_, toast, remedy) = over_budget_notice(&StorageLimit::FreeDisk {
+            free_mb: 900,
+            reserve_mb: 2_000,
+        });
+        assert!(toast.contains("Free up space") && !toast.contains("Raise the limit"));
+        assert!(!remedy.contains("max_storage_mb"));
     }
 
     /// The field report (2026-10-12, RTX 3060 12 GB): a 14B's first load put
@@ -3861,6 +4137,8 @@ mod room_all_or_nothing_tests {
             to_make_room: true,
             cooled: None,
             card_surplus: false,
+            asked_less: false,
+            past_the_ceiling: None,
         }
     }
 
@@ -3895,6 +4173,114 @@ mod room_all_or_nothing_tests {
             0,
             "at the room's floor of holders: it may not go"
         );
+        assert_eq!(
+            room_this_pass_could_make(
+                &[PruneCandidate {
+                    asked_less: true,
+                    ..copy("llama-70b", 72, 518, 2)
+                }],
+                1,
+                2,
+                usize::MAX
+            ),
+            518 * MB,
+            "asked for less than the model asking: one other holder is its floor"
+        );
+        assert_eq!(
+            room_this_pass_could_make(
+                &[PruneCandidate {
+                    asked_less: true,
+                    ..copy("llama-70b", 72, 518, 1)
+                }],
+                1,
+                2,
+                usize::MAX
+            ),
+            0,
+            "never the part's last copy"
+        );
+    }
+
+    /// The order the storage ceiling gives copies back in (2026-12-17): the
+    /// model the network uses least first, then a part other computers also
+    /// hold before a sole copy, one an origin could give back first, the
+    /// model asked for less first, the part with more holders first — and
+    /// those copies only after everything that goes anyway, never toward a
+    /// room asked under the limit.
+    #[test]
+    fn the_ceiling_gives_back_the_least_used_copies_first() {
+        use crate::model::auto_manage::manager::CopyValue;
+        let value = |use_rank, holders: usize, no_origin, demand| CopyValue {
+            use_rank,
+            sole_copy: holders <= 1,
+            no_origin,
+            demand,
+            holders,
+            unrun: false,
+        };
+        let past = |model: &str, v: CopyValue| PruneCandidate {
+            to_make_room: false,
+            past_the_ceiling: Some(v),
+            ..copy(model, 0, 100, v.holders)
+        };
+        let mut candidates = vec![
+            past("served-sole", value(4, 1, false, 0.0)),
+            past("served-shared", value(4, 3, false, 2.0)),
+            past("asked-shared", value(6, 2, false, 5.0)),
+            past("cooled-no-origin", value(1, 2, true, 0.0)),
+            past("cooled", value(1, 2, false, 0.0)),
+            past("served-less", value(4, 2, false, 1.0)),
+            past("served-more-holders", value(4, 4, false, 1.0)),
+            PruneCandidate {
+                to_make_room: false,
+                ..copy("over-target", 0, 100, 5)
+            },
+        ];
+        assert_eq!(
+            room_this_pass_could_make(&candidates, 1, 2, usize::MAX),
+            100 * MB,
+            "only what goes anyway is room under the limit"
+        );
+        candidates.sort_by(super::room_order);
+        let order: Vec<&str> = candidates.iter().map(|c| c.model_id.0.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "over-target",
+                "cooled",
+                "cooled-no-origin",
+                "served-more-holders",
+                "served-less",
+                "served-shared",
+                "served-sole",
+                "asked-shared",
+            ]
+        );
+    }
+
+    /// A copy of a model asked for less than the one asking goes down to one
+    /// other holder; the room's floor holds otherwise, and the room this
+    /// computer advertises never relaxes it (#389 (a)).
+    #[test]
+    fn a_model_asked_for_more_relaxes_the_floor_to_one_other_holder() {
+        use super::{copy_floor, RoomAsk};
+        assert_eq!(copy_floor(2, true), 1);
+        assert_eq!(copy_floor(3, false), 3);
+        assert_eq!(copy_floor(0, true), 0, "never raises a floor");
+        let asking = |demand| RoomAsk {
+            model: None,
+            floor: 2,
+            demand,
+            advertised: false,
+            placed: false,
+        };
+        assert!(asking(3.0).worth_more_than(2.0));
+        assert!(
+            !asking(3.0).worth_more_than(2.5),
+            "a third more, or the two trade one room back and forth"
+        );
+        assert!(!asking(0.0).worth_more_than(0.0), "nobody asks for either");
+        assert!(!RoomAsk::advertised(2).worth_more_than(0.0));
     }
 
     /// What the pass gives back anyway counts toward the room: every part of a
@@ -4234,6 +4620,18 @@ mod kept_by_tests {
     #[test]
     fn a_node_holding_nothing_says_so() {
         assert_eq!(KeptBy::default().summary(), "no part held here");
+    }
+
+    /// Past the ceiling, a part kept only for the work it is doing this minute
+    /// goes at the next pass, so the over-limit warning waits for it; one kept
+    /// by its owner's choice alone is told at once.
+    #[test]
+    fn a_part_at_work_holds_the_over_limit_warning_back() {
+        let mut kept = KeptBy::default();
+        kept.note(super::KEPT_PINNED);
+        assert!(!kept.kept_at_work());
+        kept.note(super::KEPT_ANSWERING);
+        assert!(kept.kept_at_work());
     }
 
     /// The report repeats only once per interval: the room note is renewed
