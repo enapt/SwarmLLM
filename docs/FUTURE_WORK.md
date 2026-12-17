@@ -1495,7 +1495,17 @@ every segment runs all on its card (`runs_all_on_card`); A/B `SWARMLLM_YIELD_BY_
 carry that answer in the plan so the flow's gate reads it for a peer instead of `models_run_on_card`, computed after
 `cut_for_the_flow`; record a flow-only model's yield only from a plan all on cards (or key it by placement, once
 `HowServed` can say card or processor behind a features bit). Fleet A/B of the planner half: the 27B's first ask
-should take the plain split.
+should take the plain split. **Fleet A/B 2026-12-17 03:43-03:54Z** (`~/swarmllm-gate/n1217/swap1321/`, `4b75ea42e`'s
+CUDA build as the live node, arm O `SWARMLLM_YIELD_BY_PLACEMENT=0` then arm D default, one 160-token code ask each,
+cold): the mechanism fired — O's completion line priced `assumed_tokens_per_round=1.22`, D's none — but BOTH took the
+room plan (O 3.5 tok/s, D 3.6), D on honest terms: room 36,194 against plain 48,971 ms. The plain split had grown dear
+because this node's own LOAD RATE had: its cold load for the same plan was priced 13.5 s at 02:40, 49 s in O, 67 s in
+D. Cause (gotcha #1322, fixed `81fbc70b9`): the worker sampled its whole load step — a 2,270 MB block drafter attached
+inside it — against the layers' share of the file, so the 27B's `[0,1)` (1,216 MB read in 997 ms, 0.84 s/GiB) read as
+11 s/GiB, and three restarts took the kept rate 829 → 4,718 ms/GiB; every room plan's one-layer load inflated it
+again. **Re-measure** the planner half once this node's rate reads under ~1.5 s/GiB again (a few loads on a build
+carrying `81fbc70b9`; `DIAG: model load timed`), same script; until then a room plan here wins on a wrong load price,
+credit or none.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
