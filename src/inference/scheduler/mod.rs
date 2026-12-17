@@ -3443,6 +3443,32 @@ fn drafter_room_planned() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_DRAFTER_ROOM").map_or(true, |v| v.trim() != "0"))
 }
 
+/// The engine drafter this node's split plans of `model_id` leave room for
+/// beside its layers here (#275): the room planned (`SWARMLLM_DRAFTER_ROOM`),
+/// guessing across computers on, and one held
+/// (`pipeline::drafter_to_leave_room_for`) — `None` otherwise. The one answer
+/// for [`PipelineScheduler::candidates_leaving_room_for_the_drafter`] and for
+/// the arm a finished split is kept under (`PipelineExecutor::note_split_rounds`:
+/// a reply of such a model its drafter did not guess is
+/// `split_rounds::SplitGuesser::WithoutTheDrafter`, gotcha #1323) — an arm is
+/// the guesser the PLAN made room for, as a bandit's arm is the action taken.
+///
+/// The arm's first cut asked instead whether a drafter may GUESS
+/// (`split_yield_prior`'s question, which needs a model that takes a refused
+/// guess back) — no for a recurrent target, whose drafter guesses only in a
+/// flow — so the 27B's plain splits were kept with its drafter's, the figure
+/// the room's plan is priced at (2026-12-17 05:24-05:41Z: its far tail 1.05 →
+/// 1.20 over five plain replies, the arm without the drafter empty).
+pub(crate) fn engine_drafter_room_for(
+    state: &SharedState,
+    model_id: &ModelId,
+) -> Option<crate::inference::pipeline::DrafterSpec> {
+    if !drafter_room_planned() || !state.cfg().inference.decentralized_spec_decoding {
+        return None;
+    }
+    crate::inference::pipeline::drafter_to_leave_room_for(state, model_id)
+}
+
 /// `SWARMLLM_DRAFTER_ROOM_PRICED=0` keeps the plan leaving the drafter room
 /// whenever one routes, never priced against the plan without the cut
 /// ([`the_plan_beside_the_drafter`]) — the plan before #463, for an A/B inside
@@ -7732,9 +7758,7 @@ impl PipelineScheduler {
         let requester = crate::inference::pipeline::requester_for_override(
             self.shared_state.route_plan_override(request_id).as_ref(),
         );
-        let Some(drafter) =
-            crate::inference::pipeline::drafter_to_leave_room_for(&self.shared_state, model_id)
-        else {
+        let Some(drafter) = engine_drafter_room_for(&self.shared_state, model_id) else {
             // No engine drafter for it — Qwen 3.5's families take none — so the
             // split's guesser is the BLOCK drafter beside its first segment,
             // loaded into that segment's worker (#481 (3)): the same cut, its

@@ -556,13 +556,19 @@ figure, which pooled both guessers (0.57 and 3.1 a round, floored to 1). So the 
 chose between them by load price and warmth, not by what they write.
 
 Now a finished split is kept under the guesser that RAN it (`split_rounds::SplitGuesser`):
-`AsPlanned` — the planner's guesser for the model (a drafter model where
-`pipeline::engine_drafter_may_guess`, else the file's guessers and the loop), under the
-keys every figure was kept under, read for every candidate and explored as before — or
-`WithoutTheDrafter`, a model that HAS a drafter guessed without it (`PipelineExecutor::
-drafter_guessed` unset: neither `try_dsd_distributed` nor `try_speculative_distributed`
-returned the reply — a plain plan with no room, or the pace arbiter giving the run to the
-loop), kept apart per head and tail, measured only (no prior, no exploration). The
+`WithoutTheDrafter` — a model the planner leaves a drafter model room for
+(`scheduler::engine_drafter_room_for`, the room plan's own question) guessed without it
+(`PipelineExecutor::drafter_guessed` unset: neither `try_dsd_distributed` nor
+`try_speculative_distributed` returned the reply — a plain plan with no room, or the pace
+arbiter giving the run to the loop), kept apart per head and tail, measured only (no
+prior, no exploration) — or `AsPlanned`, every other split, under the keys every figure
+was kept under, read for every candidate and explored as before. **The arm is decided by
+the room the plan made, never by whether a drafter may guess**: the first cut asked
+`split_yield_prior`'s question (`drafter_may_guess_for`, which needs
+`speculation_can_roll_back`), false for a recurrent target whose drafter guesses only in a
+flow, and the 27B's five plain replies on the fleet (05:24-05:41Z, `swap1323/`) went to
+the drafter's figure — its far tail 1.05 → 1.20, the arm without it empty, the room
+priced 44.4 against the plain 36.1 s with the switch on and 44.2 against 35.7 off. The
 candidates carry that arm (`NodeCandidate::yields_without_the_drafter`); the no-room
 branch of `the_plan_beside_the_drafter` prices on it and clears `guesses_only_in_a_flow`
 — a loop's yield is no flow's, so #1321's all-on-card line does not hold it. Nothing

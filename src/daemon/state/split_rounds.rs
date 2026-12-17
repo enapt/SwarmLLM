@@ -249,15 +249,15 @@ impl SplitHead {
 }
 
 /// Which guesser a finished split's reply was guessed by — the arm its yield
-/// is kept under (gotcha #1323, 2026-12-17). [`Self::AsPlanned`] is the
-/// guesser the planner prices this model's splits for (a drafter MODEL where
-/// one may guess, `pipeline::engine_drafter_may_guess`, else the file's own
-/// guessers and the n-gram loop): the keys every figure was kept under before,
-/// read for every candidate, explored as before. [`Self::WithoutTheDrafter`]
-/// is a split of a model that HAS a drafter, guessed without it — a plain plan
-/// that left it no room (`scheduler::the_plan_beside_the_drafter`), or the
-/// pace arbiter choosing the n-gram loop (`dsd_flow::the_loop_takes_this_reply`)
-/// — kept apart and read only for a plain plan that leaves the drafter no room.
+/// is kept under (gotcha #1323, 2026-12-17). [`Self::WithoutTheDrafter`] is
+/// a split of a model the planner leaves a drafter MODEL room for
+/// (`scheduler::engine_drafter_room_for`, the room plan's own question)
+/// guessed without it — a plain plan that left it no room
+/// (`scheduler::the_plan_beside_the_drafter`), or the pace arbiter choosing
+/// the n-gram loop (`dsd_flow::the_loop_takes_this_reply`) — kept apart and
+/// read only for a plain plan that leaves the drafter no room.
+/// [`Self::AsPlanned`] is every other split: the keys every figure was kept
+/// under before, read for every candidate, explored as before.
 ///
 /// Why: on 2026-12-17 the 27B's two plans pooled into one far-tail figure —
 /// the drafter's flow beside one layer here (0.57 tokens a round trip waited,

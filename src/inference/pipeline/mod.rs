@@ -17,7 +17,7 @@ pub(crate) mod handoff_prompt_cache;
 pub(crate) use engine_drafter::note_split_wanting_a_drafter;
 pub(crate) use engine_drafter::{
     beside_a_whole_model, draft_confidence_floor, drafter_to_acquire, drafter_to_leave_room_for,
-    sibling_to_acquire, DrafterToAcquire, DrafterUse, DRAFTER_WANTED_FOR,
+    sibling_to_acquire, DrafterSpec, DrafterToAcquire, DrafterUse, DRAFTER_WANTED_FOR,
 };
 #[cfg(test)]
 pub(crate) use engine_drafter::{plant_vocabulary_match, DrafterStep};
@@ -1897,15 +1897,6 @@ fn drafter_may_guess_for(state: &SharedState, model_id: &ModelId) -> bool {
         )
 }
 
-/// Does a drafter MODEL guess for a split of `model_id` driven from here, as
-/// the planner prices it — may one guess ([`drafter_may_guess_for`]) and is
-/// one held to leave room for ([`drafter_to_leave_room_for`])? The one answer
-/// for [`split_yield_prior`] and for the arm a finished split is kept under
-/// (`split_rounds::SplitGuesser`, `PipelineExecutor::note_split_rounds`).
-pub(crate) fn engine_drafter_may_guess(state: &SharedState, model_id: &ModelId) -> bool {
-    drafter_may_guess_for(state, model_id) && drafter_to_leave_room_for(state, model_id).is_some()
-}
-
 /// What a split of `model_id` driven from here is priced to yield a round
 /// before this node has measured enough of them (`split_rounds::YieldPrior`,
 /// FUTURE_WORK #3 (j)): the drafter's prior where a drafter may guess for it
@@ -1944,7 +1935,8 @@ pub(crate) fn split_yield_prior(
     {
         return YieldPriors::both(YieldPrior::None);
     }
-    let engine_drafter = engine_drafter_may_guess(state, model_id);
+    let engine_drafter = drafter_may_guess_for(state, model_id)
+        && drafter_to_leave_room_for(state, model_id).is_some();
     if !(engine_drafter
         || (split_guess_head_here(state, model_id)
             && block_draft::a_guesser_may_answer(state, model_id)))
@@ -2491,10 +2483,16 @@ impl PipelineExecutor {
         // no guesser here sat beside them.
         use crate::daemon::state::split_rounds::{SplitGuesser, SplitHead, SplitTail};
         let here = self.shared_state.identity.node_id();
-        // And apart where a model with a drafter ran without it (gotcha #1323):
-        // what a plain plan leaving it no room is priced at.
+        // And apart where a model the planner leaves a drafter room for ran
+        // without it (gotcha #1323): what a plain plan leaving it no room is
+        // priced at — the room plan's own question, never whether a drafter
+        // may GUESS, which a recurrent target's flow-only drafter answers no.
         let guesser = if !self.drafter_guessed
-            && engine_drafter_may_guess(&self.shared_state, &self.request.model_id)
+            && crate::inference::scheduler::engine_drafter_room_for(
+                &self.shared_state,
+                &self.request.model_id,
+            )
+            .is_some()
         {
             SplitGuesser::WithoutTheDrafter
         } else {
