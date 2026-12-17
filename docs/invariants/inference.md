@@ -2729,7 +2729,9 @@ load, 29 MB with `SWARMLLM_MERGE_PROJECTIONS=0`; FUTURE_WORK #367 (d)). `loader:
 from its own offset (`TensorsInTurn`), straight into ONE weight (`ggml_file::qtensor_read`) and hands out its row slices,
 so no part is ever its own allocation. The load sites ask `gate_and_up` / `gate_and_up_required` / `q_k_v`; a pair it
 cannot read as one (different types or widths, a processor, an unquantized weight) is read apart and joined as before.
-A/B `SWARMLLM_JOIN_AT_READ=0`; the DIAG line counts `attention_read_as_one` / `feed_forward_read_as_one`. Prior art: vLLM's
+A/B `SWARMLLM_JOIN_AT_READ=0`; the DIAG line counts `attention_read_as_one` / `feed_forward_read_as_one` — the dense branch
+beside Gemma 4's experts too since 2026-12-17, which a processor now also joins (it was read apart and never
+joined). Prior art: vLLM's
 `MergedColumnParallelLinear` / `QKVParallelLinear` allocate the fused parameter and their `weight_loader` copies each
 shard into its slice (`param.narrow(...).copy_(loaded_weight)`); llama.cpp joins nothing at load. **Measured** on this
 RTX 3070 (one binary, the switch the off arm): Llama 3.1 8B Q4_K_M whole, 16 Q|K|V + 32 gate|up read as one — stranded

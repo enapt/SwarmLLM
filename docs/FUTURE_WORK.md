@@ -5302,9 +5302,11 @@ never joined at all, so its two products became one twice as wide and the card a
 shape-chosen cuBLAS kernel `Mlp::forward`'s doc describes). One question's reply is the same in all three arms; the
 other's follows the switch (on and on again agree word for word; off opens "Here is the most efficient way" where on
 opens "Here is a clean, efficient implementation"), both correct.
-**Small, open**: the load's DIAG counter (`layers/mod.rs`
-`merge_projections_sharing_an_input`) visits only `FfnVariant::Dense`, so it reports `feed_forward_read_as_one=0` for a
-model whose dense branch sits beside its experts — count that branch too.
+**Closed 2026-12-17**: `merge_projections_sharing_an_input` visits the dense branch beside the experts too
+(`MoeFfn::beside`), so the DIAG line counts it where a card read it as one, and a PROCESSOR — which reads the pair
+apart, and where only this merge joins — now joins it as it joins a dense layer's (test
+`the_dense_branch_beside_the_experts_joins_gate_and_up_and_answers_the_same`, bit for bit on the processor; red
+without the change, which counted 0).
 
 #### #411 — Where the flow's line ends under 110 ms
 `P3` · perf-split · **OPEN** (narrowed 2026-11-06 and 2026-11-15; (b) closed) · evidence: `docs/invariants/scheduling.md` § "A tree that flows" (the flow's distance line); history: #388 (closed 2026-11-06)

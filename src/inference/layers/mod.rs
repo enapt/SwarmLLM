@@ -4808,7 +4808,8 @@ pub(crate) fn ffn_joins_on_the_processor() -> bool {
 pub(crate) struct ProjectionsJoined {
     /// Layers whose Q, K and V became one weight.
     pub(crate) attention: usize,
-    /// Dense gated feed-forwards whose gate and up became one weight.
+    /// Dense gated feed-forwards whose gate and up became one weight — a
+    /// mixture-of-experts layer's dense branch too (Gemma 4).
     pub(crate) feed_forward: usize,
     /// Groups the device refused to join (kept apart).
     pub(crate) refused: usize,
@@ -4825,7 +4826,7 @@ pub(crate) struct ProjectionsJoined {
 /// Join the projections that read ONE activation into one weight each
 /// ([`QMatMul::joined`]): Q|K|V of a dense layer that keeps its own cache, and
 /// the gate|up of every dense gated feed-forward, whatever kind of layer holds
-/// it. A decoded token's step is bound by how many kernels it launches (#147,
+/// it — the dense branch beside Gemma 4's experts included. A decoded token's step is bound by how many kernels it launches (#147,
 /// `docs/invariants/inference.md` § "A decode token is bound by GPU submission
 /// COUNT"): [`QMatMul::forward_shared`] already quantized the activation once
 /// for the group, and one product now replaces three (attention) and two
@@ -4887,7 +4888,16 @@ pub(crate) fn merge_projections_sharing_an_input(
                 }
             }
         }
-        if let FfnVariant::Dense(m) = layer.ffn_mut() {
+        // Gemma 4's MoE layer runs a dense gated feed-forward beside its experts
+        // (`MoeFfn::beside`), read by the dense loader (`load_dense_mlp`), so it
+        // is read as one on a card and joined here like any other. Prior art:
+        // vLLM's `MergedColumnParallelLinear` holds every gated MLP's gate|up as
+        // one, the dense MLP of its Gemma 4 MoE block included.
+        let dense = match layer.ffn_mut() {
+            FfnVariant::Dense(m) => Some(m),
+            FfnVariant::MoE(moe) => moe.beside.as_deref_mut().map(|b| &mut b.mlp),
+        };
+        if let Some(m) = dense {
             if m.ffn_gate
                 .as_ref()
                 .is_some_and(|g| g.one_card_weight_with(&m.ffn_up))

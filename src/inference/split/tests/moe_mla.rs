@@ -1999,6 +1999,74 @@ fn an_experts_output_scale_multiplies_its_answer() {
 /// before the two are added. `FfnVariant::forward` is that sum, built here by
 /// hand from the parts; and `MoeFfn::forward`, handed only one input, refuses
 /// the layer rather than answer without its dense branch.
+/// The dense branch beside Gemma 4's experts is a dense gated feed-forward like
+/// any other: its gate and up are joined into one weight at load (and counted,
+/// so the read-as-one DIAG line counts it too), and the layer answers bit for
+/// bit as it did with them apart.
+#[test]
+fn the_dense_branch_beside_the_experts_joins_gate_and_up_and_answers_the_same() {
+    use crate::inference::layers::{merge_projections_sharing_an_input, DenseBeside, Mlp};
+    use crate::inference::model_arch::Activation;
+    use candle_core::quantized::GgmlDType;
+    let (hidden, inter, n, dense_inter, tokens) = (32, 48, 8, 64, 5);
+    let q8 =
+        |t: Tensor| QMatMul::from_qtensor(QTensor::quantize(&t, GgmlDType::Q8_0).unwrap()).unwrap();
+    let norm = |seed: f32| RmsNorm::new((sines(&[hidden], seed, 0.5) + 1.0).unwrap(), 1e-6);
+    let beside = DenseBeside {
+        mlp: Mlp {
+            ffn_gate: Some(q8(sines(&[dense_inter, hidden], 0.7, 0.1))),
+            ffn_up: q8(sines(&[dense_inter, hidden], 0.9, 0.1)),
+            ffn_down: QMatMul::from_dense(sines(&[hidden, dense_inter], 1.1, 0.1)),
+            activation: Activation::Gelu,
+        },
+        mlp_post_norm: norm(0.11),
+        experts_norm: norm(0.23),
+        experts_post_norm: norm(0.31),
+        router_norm: RmsNorm::new(sines(&[hidden], 0.53, 2.0), 1e-6),
+    };
+    let moe = MoeFfn {
+        beside: Some(Box::new(beside)),
+        ..gelu_moe(
+            &sines(&[n, hidden], 0.37, 1.0),
+            &sines(&[n, inter, hidden], 0.013, 0.2),
+            &sines(&[n, inter, hidden], 0.029, 0.2),
+            &sines(&[n, hidden, inter], 0.041, 0.2),
+            None,
+        )
+    };
+    let mut model = make_test_split_model(1, hidden);
+    let LayerVariant::Dense(w) = &mut model.layers[0] else {
+        unreachable!("the test model's layers are dense")
+    };
+    w.ffn = FfnVariant::MoE(moe);
+    let h = sines(&[1, tokens, hidden], 0.19, 1.0);
+    let answer = |layers: &mut Vec<LayerVariant>| {
+        layers[0]
+            .ffn_mut()
+            .forward(&h, &h, None)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    };
+    let apart = answer(&mut model.layers);
+
+    let joined = merge_projections_sharing_an_input(&mut model.layers, true);
+    assert_eq!(
+        joined.feed_forward, 1,
+        "the dense branch's gate|up was not joined"
+    );
+    let together = answer(&mut model.layers);
+    assert!(
+        apart
+            .iter()
+            .zip(&together)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "joining changed the layer's answer"
+    );
+}
+
 #[test]
 fn a_dense_branch_beside_the_experts_runs_and_each_branch_is_normed() {
     use crate::inference::layers::{DenseBeside, FfnVariant, Mlp};
