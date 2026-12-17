@@ -4388,9 +4388,17 @@ within the rounds' spread (8-bit at 8K ran 11.5-12.7 at 4 rows), so the six-row 
 stopped, `n1216/pv_keys`, min per arm): 512 rows at 8,192 keys, eight threads, half 889 / 895 / 888 ms, 8-bit 937 /
 962 / 946; one thread half 4,806 → 4,747 (−1.2%), 8-bit 4,941 → 4,983 (+0.9%); decode at 16K (Qwen-7B shape) 7.7 →
 7.6 and 6.0 → 5.8 ms; an 8K prompt end to end 100.7 / 100.2 → 99.6 / 98.9 tok/s. Level everywhere — 32 value rows
-already sit in L1 beside a tile's scores; the switch was taken out. **Left**: the score tile's reduction
-(`lane_trees`' `hadd`s) behind its own switch; past it the kernel's form (a dot per score against llama.cpp's
-outer-product GEMM tile) is #179's arithmetic and stays.
+already sit in L1 beside a tile's scores; the switch was taken out. **Tried 2026-12-18 ~20:00Z — the score tile's
+reduction, not reachable**: `lane_trees`' nine `hadd`s a six-row tile written as two shuffles and an add (the same bits:
+a test over every ordered pair of specials held them to `hadd`'s, and caught that this Zen 3's `hadd` keeps the even
+lane's NaN where Intel's pseudo-code reads the odd), behind a temporary `SWARMLLM_QK_SUMS`. Before timing, the release
+`attn_bench` was disassembled: **LLVM folds the shuffles and add back into `vhaddps` for `target-cpu=znver3`** — no
+new `vshufps`, six fewer `vhaddps` (the two branches merged), so both arms were the same code and nothing was timed.
+Only inline assembly could test it, and an eight-vector tree is where `hadd` does useful work in every lane (llama.cpp's
+`hsum_float_8` avoids it for ONE vector). Taken out (gotcha #1327). **Left**: nothing in this kernel's form — a dot per
+score against llama.cpp's outer-product GEMM tile is #179's arithmetic and stays; an x86 prompt lever now has to read
+fewer bytes or change that arithmetic deliberately (integer scores cost 8 operations a pair-block against the widened
+path's 4 multiply-adds, so a `maddubs` tile needs a cheaper reduction per block than #606's, not just a tile).
 **Measured end to end 2026-12-17** (`prefill_bench`, Llama-3.2-3B, the default 8-bit cache, 8 threads, 512-row
 chunks, `SWARMLLM_PROFILE=1`, one run each, the live node stopped, `~/swarmllm-gate/n1216b/depth/`): an 8K prompt
 114 tok/s, attention **33.5%** of its passes (FFN gate+up 27.8%, down 16.5%, Q/K/V 9.3%); 20K 73 tok/s (274 s),
