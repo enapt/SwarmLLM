@@ -91,7 +91,7 @@
       return { cls: 'active-download', label: String(n),
                titleKey: 'nav.auto_manage_active_download',
                titleParams: { count: n },
-               fallback: 'Auto-manage: downloading ' + n + ' ' + (n === 1 ? 'shard' : 'shards') };
+               fallback: 'Auto-manage: downloading ' + n + ' ' + (n === 1 ? 'part' : 'parts') };
     }
     if (state.lastPruneTs && (now - state.lastPruneTs) < PRUNE_LINGER_MS) {
       return { cls: 'active-prune', label: '', titleKey: 'nav.auto_manage_active_prune',
