@@ -1465,6 +1465,25 @@ gated at the sender; `serving_range` and `ensure_model_loaded` honouring it; and
 load, which does not exist per copy today (`evict_worker_where` evicts a worker). Tests pinning today's view:
 `a_run_inside_a_loaded_range_is_served_from_it_and_goes_with_it`, the #449 test in `process_pool.rs`, and the scheduler
 tests pinning `cold_load_ms == 0` for a SERVES_SLICES peer.
+**Read 2026-12-17 02:31-02:41Z** (main `0014a0aa2`'s CUDA build as the live node, two cold starts,
+`~/swarmllm-gate/n1217/swap617/`; AU on v0.3.349 holds every 27B part but shard 0, nothing loaded): the PLAIN plan is
+now here `[0,21)` → AU `[21,64)` (#617 (a)'s cut; with `SWARMLLM_CUT_AT_HELD_HERE=resident` it is here `[0,1)` → AU
+`[1,64)`, as on .349), priced 40,157 ms — but the one 160-token code question took the ROOM plan (#463): here `[0,1)`
+plus the 2B drafter on this card → AU `[1,64)`, priced 35,975 ms. It ran **45,005 ms, 3.6 tok/s, 242 flow rounds for
+160 tokens** (0.66 a round against the 1.31 priced; "a tree that flows grows less ahead — its forwards queue on the
+way", link least 293-763 ms against a 131 ms round trip), where the plain shape measured 4.43 tok/s on 12-16 (falsify
+(1)). So a room plan IS chosen slower than the plain one (the .349 field read's question, answered once). **Why it
+won, by its own terms**: AU's candidate for `[1,64)` read `card_layers=Some(31)` — 32 layers on its processor, the
+very share this entry is about — and was priced with `split_tokens_per_round_far_tail=1.305638`, the yield measured on
+EARLIER placements of AU as far tail (12-16's #617 candidates carried the same figure). Without that credit the room
+plan's per-token terms (net 8,896 + compute 19,523 ms, at 1.31) cost 37,229 and the plan 44,783, above the plain
+40,157 (arithmetic, not a replay). The flow over that tail kept 140 of 1,147 guesses (α 0.865 a row, 12% overall),
+each check fixed at 864 ms (`check_fixed_ms`), 807 of 1,138 answered rows dead at service. A flow's yield counts the
+round trips it waited, so it depends on how the far end runs its layers, and `split_rounds` keys it by (model, head,
+tail) only; one such reply moves the price only after four (`recent_by_model`). **Next (design, before code)**: key
+the yield by the far segments' placement (all on a card or not), or credit a room plan only where its far segments run
+all on a card, as the flow's own tree line asks (12-16: "every segment on a card false"); and find why the tree line
+did not hold this flow (shape "peer-last").
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
@@ -1556,6 +1575,9 @@ loaded, so no chain could start on this node's card. Now a range held on disk cu
 layers on a processor at the rate it ADVERTISES (`model_load_ms_per_gib`, ~8.6 s a layer), and on 12-16 CH took over
 2.5x that — a peer's advertised load rate is never held to what it delivered. Field read: the 27B's first plan after
 this node restarts (`DIAG: pipeline candidate` + the chosen segments) on a release carrying this.
+**Seen on the real fleet 2026-12-17** (main's CUDA build as the live node, cold): the 27B's plan preview is here
+`[0,21)` → AU `[21,64)` where `SWARMLLM_CUT_AT_HELD_HERE=resident` gives here `[0,1)` → AU `[1,64)`; the one question
+asked took the room plan instead (#574's 12-17 read).
 (b) RETRY — **SHIPPED 2026-12-17**: a delegate silent before its first token (never acknowledged, first-token
 deadline, gone) is now barred from the request in both `remote_generate.rs` arms, and `try_delegated_split` never
 drives a plan naming a barred computer (`plan_names_a_barred_peer`) — the error goes to the router, which re-plans
