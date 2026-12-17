@@ -15,8 +15,7 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule, text = what to do; read the linked `docs/invariants/` topic
-before changing what it names.
+Heading = rule, text = what to do; read the linked invariants topic before changing what it names.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -38,7 +37,7 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## The contribution level caps the SWARM's work, not the owner's prompt or memory (2026-09-26, #266)
 
-**`process_pool::Requester`** (`Owner`/`Swarm(Option<Asker>)`) is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)` (a card reclaim). An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a sole recent user (`used_lately_only_by`, #553). The owner's model budget: `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
+**`process_pool::Requester`** is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)`. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a sole recent user (`used_lately_only_by`, #553). The owner's model budget: `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
 
 → `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)"
 
@@ -98,7 +97,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 ## A worker serves any run inside a range it loaded (2026-11-13, #449)
 
-**`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site; `RunShape` is REQUIRED. Views come from `split::view::view_of` (never a view of a view); what the daemon did not charge is never loaded (`IpcForward::served_from`). A/B `SWARMLLM_ELASTIC_SPANS=0`.
+**`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site (`RunShape` REQUIRED); views via `split::view::view_of`, never of a view; nothing uncharged is loaded (`IpcForward::served_from`); a `fresh_slice` ask (#574): **`ModelProcessPool::give_way_to_a_fresh_slice`** only. A/B `SWARMLLM_ELASTIC_SPANS=0`, `…_FRESH_SLICE=0`.
 
 → `docs/invariants/memory.md` § "A worker serves any run inside a range it loaded"
 
@@ -276,7 +275,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## Single-source-of-truth helpers — Worker memory: graphics, RAM and the KV cache
 
-- `DaemonMsg::ReleaseRequestKv` (a finished request releases its cache); `ModelProcessPool::reply_channel_closed`; `inference::worker_ipc::worker_error_is_fatal`; `api::process_memory::resident_bytes`.
+- `DaemonMsg::ReleaseRequestKv` (a finished request's cache); `ModelProcessPool::reply_channel_closed`; `inference::worker_ipc::worker_error_is_fatal`; `api::process_memory::resident_bytes`.
 - `daemon::shard_loader::force_cpu_for`; `daemon::gpu_support::MIN_COMPUTE_CAP` + `local_gpu_is_supported`.
 - `model::auto_manage::vram::ADMISSION_KV_CONTEXT`; `ModelProcessPool::footprint_inputs` reads WEIGHTS from the model's header, never this node's shards (#803); `kv_budget::KvLayout` → `KvGrowth` / `KvPrice` is the ONE price of a conversation's caches; memory is planned for `planned_context_length_with`, not the ceiling (#608) (→ `docs/invariants/inference.md` § "A windowed layer is charged as its window").
 - `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim` (never from a drafter); `should_return_to_gpu` + `worker_should_return_to_gpu` asked in `get_or_spawn`, not on a timer. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.

@@ -9990,6 +9990,7 @@ const WORKER_MAP_READERS_THAT_SEND_NO_WORK: &[&str] = &[
     "vram_reclaim_candidates",
     "make_room_for_a_longer_prompt",
     "retirement_decision",
+    "give_way_to_a_fresh_slice",
     "holds_range",
     "live_worker_spawned_at",
     "note_decode_step",

@@ -4849,6 +4849,37 @@ split stored under `[0..25)` is not found by a later whole-model request on the
 same copy, as it was not before. Tensor-parallel ranges still load as
 themselves.
 
+### A slice asked for on its own (2026-12-18, FUTURE_WORK #574)
+
+A view runs on the devices its copy was loaded to, and a copy's card share sits
+at its front (or its end, `processor_run_first`). A split that gives this node
+a model's first layers asks the copy's holder for a slice past them, exactly the
+layers its card does NOT hold: AU's 27B copy `[0..63)` kept 41 layers on its
+card, the slice `[21..63)` ran 20 there and 22 on its processor, 196-239 ms a
+round; loaded fresh, 39 of its 43 layers on the card, the same slice ran 61-82
+ms (2026-12-10, 2026-12-16). So a coordinator may ASK for the slice loaded on
+its own (`LayerForward::fresh_slice`, trailer `0x17`, `features::FRESH_SLICE`),
+and `ModelProcessPool::give_way_to_a_fresh_slice` honours it by retiring the
+worker so the spawn loads exactly the range — only where:
+
+- the forward begins a pass (`starts_a_pass`), so no request's cache goes with
+  the copy, and is no tensor-parallel share;
+- the copy has layers off the card (`WorkerHandle::view_has_layers_off_the_card`)
+  — a copy wholly on the card already gives the slice the card;
+- nothing but this request uses the worker, checked again under the spawn lock,
+  as every retirement is (#93, #481 (5));
+- the slice would load WHOLLY on the card with the worker's memory back
+  (`replacement_fits_the_card_as_it_stands`), and the spawn would be admitted
+  in its place (`a_fresh_spawn_fits_in_place_of_the_worker`).
+
+Otherwise the view is served and the answer says so (`LayersFrom::Copy`). The
+worker's other ranges go with it, as for the growth's step-aside (#461). Prior
+art: Petals tears a span down and loads the new one from scratch when the
+swarm's throughput would rise (`block_selection.py::should_choose_other_blocks`);
+Ollama unloads a runner that `needsReload` (`server/sched.go`). Test
+`a_fresh_slice_ask_replaces_an_idle_copy_only_where_the_view_leaves_the_card`;
+A/B `SWARMLLM_FRESH_SLICE=0`.
+
 ## A model loaded for another model's request is a guest (2026-09-28)
 
 ### What it replaced
