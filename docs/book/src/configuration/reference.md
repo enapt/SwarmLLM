@@ -113,7 +113,7 @@ value it booted with.
 | `max_seq_len_override` | integer | none | Context length this node serves per conversation. Unset = the model's declared length, capped at 65536 (8192 before 0.3.346: an agent's first turn is 6,000-40,000 tokens), and 8192 for a model file that declares none; a number replaces that cap — raise it for longer conversations, or lower it so a long-context model fits a small card. Raising it no longer costs a model its place on a node: admission on both CPU and GPU charges KV cache for a typical 4096-token conversation, and a worker refuses a conversation that would outgrow its memory budget at run time (a 503 that re-routes to a peer) rather than swapping. A model without grouped-query attention such as phi-3.5-mini still costs 0.75 MB per token of KV cache, so how long a conversation a CPU node can hold is set by its free RAM (`resources.max_ram_mb`), and the node's log says how many tokens fit when the model loads. |
 | `draft_gpu_layers` | integer | none | Device placement for the draft model. Unset = inherit `gpu_layers` |
 | `force_standard_attn` | boolean | `false` | Route every attention call through `standard_attention` instead of the fused kernel. Diagnostic; auto-enabled while SWIFT is on |
-| `shard_range` | tuple | none | Advanced/dev: claim only this shard index range for split inference. Normal nodes auto-detect their local shards |
+| `shard_range` | tuple | none | Advanced/dev: claim only this shard index range for split inference of the model run by hand (`model_path` / `--model`). Ignored, with a warning at start, on a computer that runs no model by hand — there it would pin the same part numbers of every model. Normal nodes auto-detect their local shards |
 
 ### `[inference]` — batching
 

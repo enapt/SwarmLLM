@@ -1147,7 +1147,24 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 ### Routing and placement
 
 #### #618 — A large holder lists only ~10 parts of each model for 1.5-2 hours after every restart
-`P2` · placement / registry · **OPEN (seen, cause not found)** — 2026-12-17 · related: #477, #91, gotchas #627, #795
+`P2` · placement / registry · **BUILT on main 2026-12-17 (likely cause reproduced; the Mac's own setting unread) — field check: the Mac's first list after its restart into the next release names all its parts** — 2026-12-17 · related: #550, #477, #91, gotchas #275, #306, #1325
+
+**Likely cause (2026-12-17 16:2xZ): a part range set with no model run by hand.** Proxmox's log of the 11:56:17
+retraction kept EXACTLY 10 parts of every model of more than ten (`retained=10` for 22 models of 11-61 parts), 11 for
+the two vision models — the mmproj sentinel is credited by its own start-up loop, which never asks the range. That
+is `inference.shard_range = (0, 9)`: both start-up loops credit only `claims_shard` parts, while fetching favours
+in-range parts ×100 but still takes others (holes, carrying, asked models), and the acquisition credits what it
+lands — so after a restart the rest comes back at the fetch cadence (~3 a minute), the file already on disk. The
+same setting explains #550's first shape: prune keeps every in-range part as "the configured --shards range", so a
+full computer kept parts 0-9 of fifty models and gave back the rest. A `--shards A-B` flag is saved in the database
+and restored at every start (`cli::run::resolve_shard_range`), so one run with the flag sets it for good.
+**Reproduced** (an isolated node, Gemma 2 2B's four parts, `--shards 0-1`, no `--model`): v0.3.350 announces
+`shards=2` on every start from the saved range; the fix announces `shards=4` with the flag and from the saved range.
+**Fix**: a range binds only a computer that runs a model by hand (`inference.model_path`); otherwise it is ignored
+with a start-up warning, the saved value kept (`--shards all` still clears it). Test
+`a_range_with_no_model_run_by_hand_binds_nothing`, red with the rule off. **Not established**: that the Mac has
+the setting — nothing on the wire carries it. If its first list after the next release's restart still drops to
+~10 a model, this was not it.
 
 **Seen 2026-12-17** (receivers' logs only: this node's `node.log`, Proxmox's `swarmllm.log`). Peer `99aafc41`
 (an Apple M4, 776 parts of 65 models, 750 GB limit, 735 GB held) announced its parts in two pieces (~505 + 281)
@@ -2323,6 +2340,9 @@ asks answered — 32-token warm 9.0 tok/s, 160 tokens code 5.7 / 7.2, prose 5.3 
 
 #### #550 — A full computer holds the first ten parts of twenty models, and the swarm can run none of them
 `P2` · placement · **SHIPPED in v0.3.347 (2026-12-16 03:24Z) — field check left**: the 27B and 35B served once a computer with room is elected their carrier (watch "fetching parts of it to carry it") — 2026-12-05 · history: none (a live-swarm read the night of 12-05)
+
+**The first shape's likely cause, found 2026-12-17 (#618)**: a part range of 0-9 with no model run by hand, which
+prune kept as the operator's choice in every model. Ignored from the next release; #618 has the evidence.
 
 Read from this node at 16:0xZ 12-05 (`/api/admin/models` + `/api/admin/peers`, every peer on .331): the Mac mini
 `99aafc41` (auto-manage on, 750 GB limit, 554 MB spare) holds EXACTLY parts 0-9 of about twenty models of 15-61 parts

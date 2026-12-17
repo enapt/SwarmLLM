@@ -66,7 +66,12 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
                 }
                 cli_shard_range = Some((s, e));
                 config.inference.shard_range = Some((s, e));
-                tracing::info!(shard_start = s, shard_end = e, "Node claiming shard range");
+                // Whether it binds is `resolve_shard_range`'s answer, said below.
+                tracing::debug!(
+                    shard_start = s,
+                    shard_end = e,
+                    "A part range was given (--shards)"
+                );
             } else {
                 anyhow::bail!("Invalid --shards format: expected 'START-END' (e.g. '0-4')");
             }
@@ -115,10 +120,13 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
         Err(swarmllm::storage::db::OpenFailure::Other(failed)) => return Err(failed.into()),
     };
 
-    let decision =
-        resolve_shard_range(cli_shard_range, file_shard_range, clear_shard_range, || {
-            db.load_shard_range().unwrap_or(None)
-        });
+    let decision = resolve_shard_range(
+        cli_shard_range,
+        file_shard_range,
+        clear_shard_range,
+        config.inference.model_path.is_some(),
+        || db.load_shard_range().unwrap_or(None),
+    );
     config.inference.shard_range = decision.effective;
     match decision.persist {
         ShardRangePersist::Clear => {
@@ -132,6 +140,16 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
             }
         }
         ShardRangePersist::Leave => {}
+    }
+    if let Some((s, e)) = decision.ignored {
+        tracing::warn!(
+            shard_start = s,
+            shard_end = e,
+            source = decision.source,
+            "A part range is set, but this computer runs no model by hand (--model) to split: it \
+             would hold and list only parts {s}-{e} of every model it keeps, so it is ignored \
+             (`--shards all` clears a saved range)"
+        );
     }
     if let Some((s, e)) = decision.effective {
         tracing::info!(
@@ -222,6 +240,9 @@ pub(crate) struct ShardRangeDecision {
     pub effective: Option<(u32, u32)>,
     pub persist: ShardRangePersist,
     pub source: &'static str,
+    /// A range the sources named that binds nothing, because this computer
+    /// runs no model by hand (`--model`) for it to split — said at start.
+    pub ignored: Option<(u32, u32)>,
 }
 
 /// Resolve which shard range this node claims, and whether to remember it.
@@ -237,7 +258,37 @@ pub(crate) struct ShardRangeDecision {
 /// pointed you at. Measured on a live node: `shard_range = [0, 7]` removed,
 /// config clean, two restarts, file touched, explicit rescan — the shard stayed
 /// unclaimed and 709 MB sat on disk advertised to nobody (gotcha #306).
+///
+/// **A range binds only a computer that runs a model by hand** (`--model`,
+/// `inference.model_path`): it is how ONE model is split across machines, and
+/// part numbers mean different layers in every model. Without one, the range
+/// applied to every model the auto-manager keeps — start-up listed parts
+/// `start..=end` of each and nothing else, prune kept exactly those as "the
+/// configured --shards range", fetching favoured them ×100 — so a computer
+/// filled its disk with the first ten parts of fifty models and, after every
+/// restart, listed only those for the 1.5-2 h its fetches took to claim the
+/// rest again (FUTURE_WORK #618, #550). Ignored then, and said so at start;
+/// what is saved stays saved, and `--shards all` still clears it.
+///
+/// Prior art: Petals' server is given its block range for one model
+/// (`run_server MODEL --block_indices a:b`), never one range for every model.
 pub(crate) fn resolve_shard_range(
+    cli: Option<(u32, u32)>,
+    file: Option<(u32, u32)>,
+    clear: bool,
+    runs_a_model_by_hand: bool,
+    saved: impl FnOnce() -> Option<(u32, u32)>,
+) -> ShardRangeDecision {
+    let mut decision = range_from_its_sources(cli, file, clear, saved);
+    if !runs_a_model_by_hand {
+        decision.ignored = decision.effective.take();
+    }
+    decision
+}
+
+/// [`resolve_shard_range`]'s precedence alone, before asking whether the
+/// range has a model to split.
+fn range_from_its_sources(
     cli: Option<(u32, u32)>,
     file: Option<(u32, u32)>,
     clear: bool,
@@ -248,6 +299,7 @@ pub(crate) fn resolve_shard_range(
             effective: None,
             persist: ShardRangePersist::Clear,
             source: "cleared",
+            ignored: None,
         };
     }
     if let Some((s, e)) = cli {
@@ -255,6 +307,7 @@ pub(crate) fn resolve_shard_range(
             effective: Some((s, e)),
             persist: ShardRangePersist::Save(s, e),
             source: "flag",
+            ignored: None,
         };
     }
     if let Some((s, e)) = file {
@@ -264,6 +317,7 @@ pub(crate) fn resolve_shard_range(
             effective: Some((s, e)),
             persist: ShardRangePersist::Leave,
             source: "config file",
+            ignored: None,
         };
     }
     match saved() {
@@ -271,11 +325,13 @@ pub(crate) fn resolve_shard_range(
             effective: Some((s, e)),
             persist: ShardRangePersist::Leave,
             source: "saved by a previous --shards flag",
+            ignored: None,
         },
         None => ShardRangeDecision {
             effective: None,
             persist: ShardRangePersist::Leave,
             source: "unset",
+            ignored: None,
         },
     }
 }
@@ -288,7 +344,7 @@ mod shard_range_precedence_tests {
     /// node still restricted with no way back short of a hidden flag.
     #[test]
     fn a_config_file_range_is_never_written_to_the_database() {
-        let d = resolve_shard_range(None, Some((0, 2)), false, || None);
+        let d = resolve_shard_range(None, Some((0, 2)), false, true, || None);
         assert_eq!(d.effective, Some((0, 2)));
         assert_eq!(d.persist, ShardRangePersist::Leave, "must not persist");
     }
@@ -297,18 +353,18 @@ mod shard_range_precedence_tests {
     #[test]
     fn removing_the_config_line_undoes_it() {
         // Config file no longer sets it, nothing saved -> unrestricted.
-        let d = resolve_shard_range(None, None, false, || None);
+        let d = resolve_shard_range(None, None, false, true, || None);
         assert_eq!(d.effective, None);
         // A range saved by an earlier FLAG still applies — that one is sticky
         // by design, and `--shards all` is its documented undo.
-        let d = resolve_shard_range(None, None, false, || Some((0, 1)));
+        let d = resolve_shard_range(None, None, false, true, || Some((0, 1)));
         assert_eq!(d.effective, Some((0, 1)));
     }
 
     /// The config file beats a stale saved range, rather than the reverse.
     #[test]
     fn the_config_file_wins_over_a_previously_saved_range() {
-        let d = resolve_shard_range(None, Some((5, 9)), false, || Some((0, 1)));
+        let d = resolve_shard_range(None, Some((5, 9)), false, true, || Some((0, 1)));
         assert_eq!(d.effective, Some((5, 9)));
         assert_eq!(d.persist, ShardRangePersist::Leave);
     }
@@ -316,15 +372,42 @@ mod shard_range_precedence_tests {
     /// The flag still wins over everything, and is still remembered.
     #[test]
     fn the_flag_wins_and_stays_sticky() {
-        let d = resolve_shard_range(Some((2, 3)), Some((0, 1)), false, || Some((7, 8)));
+        let d = resolve_shard_range(Some((2, 3)), Some((0, 1)), false, true, || Some((7, 8)));
         assert_eq!(d.effective, Some((2, 3)));
         assert_eq!(d.persist, ShardRangePersist::Save(2, 3));
+    }
+
+    /// The field case (#618): a range with no model run by hand binds nothing.
+    /// It stays saved — clearing the owner's setting is `--shards all`'s job —
+    /// and is reported as ignored, never as claimed.
+    #[test]
+    fn a_range_with_no_model_run_by_hand_binds_nothing() {
+        let d = resolve_shard_range(None, None, false, false, || Some((0, 9)));
+        assert_eq!(d.effective, None, "it would pin parts 0-9 of every model");
+        assert_eq!(d.ignored, Some((0, 9)));
+        assert_eq!(
+            d.persist,
+            ShardRangePersist::Leave,
+            "the saved range is kept"
+        );
+        let d = resolve_shard_range(None, Some((0, 9)), false, false, || None);
+        assert_eq!((d.effective, d.ignored), (None, Some((0, 9))));
+        let d = resolve_shard_range(Some((2, 3)), None, false, false, || None);
+        assert_eq!((d.effective, d.ignored), (None, Some((2, 3))));
+        assert_eq!(
+            d.persist,
+            ShardRangePersist::Save(2, 3),
+            "a flag is still remembered"
+        );
+        // With a model run by hand the same range binds, as before.
+        let d = resolve_shard_range(None, None, false, true, || Some((0, 9)));
+        assert_eq!((d.effective, d.ignored), (Some((0, 9)), None));
     }
 
     /// `--shards all` clears the saved range and restores full claiming.
     #[test]
     fn clearing_wins_over_every_source() {
-        let d = resolve_shard_range(None, Some((0, 1)), true, || Some((0, 1)));
+        let d = resolve_shard_range(None, Some((0, 1)), true, true, || Some((0, 1)));
         assert_eq!(d.effective, None);
         assert_eq!(d.persist, ShardRangePersist::Clear);
     }

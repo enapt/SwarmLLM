@@ -1137,7 +1137,9 @@ impl InferenceConfig {
     /// for is exactly what did not happen, with no error and no warning.
     ///
     /// Inclusive at both ends, matching the documented `"0-4"` form. `None`
-    /// means unrestricted, which is the default and the common case.
+    /// means unrestricted, which is the default and the common case — and the
+    /// answer wherever no model runs by hand (`cli::run::resolve_shard_range`,
+    /// #618): a range set for every model pinned the same part numbers of all.
     pub fn claims_shard(&self, index: u32) -> bool {
         match self.shard_range {
             Some((start, end)) => index >= start && index <= end,
