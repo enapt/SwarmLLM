@@ -3939,6 +3939,24 @@ async fn end_request_here(
         shared_state
             .request_owners
             .cancel_from(&request_id, canceller, std::time::Instant::now());
+    // Nothing of this request is served here: no hand-off, no forward on
+    // record. A coordinator releases every computer it PLANNED, so one that
+    // only answered its up-front admission question — which keys nothing by
+    // the request id — hears the end too (the Proxmox node logged ten such
+    // warnings on 2026-12-17, each after one admission answer). There is
+    // nothing to end and nothing at stake; only a cancel naming a conversation
+    // that IS served here, from the wrong computer, is worth a warning.
+    if originator_asked.is_none()
+        && coordinator == crate::daemon::state::request_owners::CancelFrom::Unknown
+    {
+        tracing::debug!(
+            %request_id,
+            sender = %canceller,
+            what,
+            "a request's end for a conversation not served here — nothing to end"
+        );
+        return;
+    }
     if !cancel_is_the_owners(originator_asked, coordinator) {
         tracing::warn!(
             %request_id,
