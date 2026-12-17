@@ -1185,61 +1185,6 @@ fetches the shortfall. Not built: the per-PART #491 keep. Guard
 **Field check left**: after the release reaches the fleet, the 35B-A3B answers, and a carrier's "DIAG: the
 computers holding this model cannot run it — fetching parts of it to carry it (#231)" names it.
 
-#### #573 — A split's guessing yield was pooled across splits that can and cannot guess, so the planner priced a plain split as if it guessed
-`P1` · split speed / the models between · **BUILT 2026-12-10, field check left** · related: #3 (d), (j5), #492, #469
-
-**Measured 2026-12-10 16:37-16:44Z** (`~/swarmllm-gate/ab27_1210`, one binary, interleaved, 160-token prose
-replies): Qwen3.8-27B with Australia holding layers 0-63 and this laptop 0-21 + 63-64. The planner's route —
-Australia 0-63 → here 63-64 — decoded 2.80 tok/s (2.69-2.85); forced through this laptop's card first (here
-0-21 → Australia 21-63 → here 63-64) it decoded 5.21 (median of 3). Per round the forced route was NOT cheaper
-(~480 ms against ~357 a pass): it guessed — 57-63 decode rounds for 160 tokens (2.5-2.8 a round), the block
-drafter beside its first layers here — where the planner's route ran 159 (one a pass: no guesser here reaches
-a split whose first layers are elsewhere, and the n-gram loop's payoff gate held it plain). Both had been
-priced at the 1.34-1.45 their figures read POOLED: `split_rounds` kept one figure per tail, every split of that
-tail together. Not the whole story of that choice: with partial ranges off the forced route was never in the
-graph (Australia offered only its whole [0..63), cut at another machine's held range only on a pass with no
-route — `route_shortest_path`'s `meet_held`); a root-cause pass (sonnet) read that as the deciding factor.
-With Australia holding all 64 (16:52-16:57Z) the whole hand-off ran 4.17-4.63 against the forced route's
-3.73-4.42 — the planner's choice then was right.
-
-**Built**: figures kept per HEAD as well as tail — `split_rounds::SplitHead`, `record_far_head` (from
-`note_split_rounds`), `far_head_tokens_per_round` with its own prior (`YieldPriors::far_head`: the drafter's
-only where an ENGINE drafter guesses, none where only the file's guess head would), never explored;
-`parallax::cheaper_head` searches a split starting elsewhere apart, priced by `priced_for_head`, and a plan is
-priced and reported at its own head and tail (`priced_for_split`). `ROUNDS_COUNTED_AS` 3. A/B
-`SWARMLLM_YIELD_BY_HEAD=0` (`SplitHead::kept_apart`, read by the planner AND `SplitRounds::record_finished` — the
-.339 pre-release review found the first build recording apart with it off). Tests: `a_split_is_priced_by_the_guessers_its_first_layers_reach` (red with the
-switch off), `a_split_starting_elsewhere_is_counted_apart_per_tail`. Prior art: pipeline-parallel speculation
-fixes its drafter's place (PPSD/SPD first stage, arXiv 2605.30852; SpecPipe a card of its own, 2504.04104;
-PipeDec in the pipeline) and reports a yield for that one shape; none plans across shapes — a shape is an arm
-priced by what it paid (UCB).
-
-**Left**: (1) the field check — the 27B's `DIAG: pipeline candidate` lines carry
-`split_tokens_per_round_far_head`, and a plan starting on a peer reads its own figure after four such splits;
-(2) ~~the route that wins by guessing must be EXPRESSIBLE~~ — **BUILT the same night**: a peer's range SHORT
-of the whole model is entered where one of this node's held ranges ends, on every pass (`route_over`,
-`held_here_ends`; the remainder only — Petals' router enters a server's span part-way and runs it to the span's
-end, `sequence_manager.py`). Never a whole model's range: a slice of a peer's whole copy keeps its processor
-share and lost to the hand-off (#3 (j15); 4.26 vs 4.39 tok/s on the 27B the same night), so that stays #180's
-A/B. A/B `SWARMLLM_CUT_AT_HELD_HERE=0`; test `a_peers_range_is_entered_where_a_range_this_node_holds_ends` (the
-live shape; red with the switch off). `a_route_that_exists_is_not_recut_at_a_held_range` (a PEER's held range
-cutting this node's) still holds.
-
-**Live, 2026-12-10 17:47-17:54Z** (`~/swarmllm-gate/ab573_1210/`, `c76ead8ce` CUDA, arms on/off/on by restart, each
-shaping AU `[0..63)` + here `[63..64)`, then here `[0..21)` → AU `[21..63)` → here, then 3 natural asks): the
-candidate lines carry the new figures — here-head 4.11 tokens a round (measured), far-head `None` (the 27B takes no
-engine drafter, so a split AU starts is priced at a round a token). **All 9 natural asks handed the model to AU
-whole, 7.40-9.04 tok/s**, in both arms of the cut — AU had loaded its whole copy by then, which the cut never
-enters; the forced all-card shape ran 6.96, 4.02, 3.98. So the cut changed no choice in that state, and the hand-off
-it kept is the fastest route measured. At 16:40Z, on `cca827dd3` (before #573), the natural plan in the same state
-was the split AU starts, at 2.80. **Not #573's pricing**: `~/swarmllm-gate/ab573y_1210/` (17:54-18:08Z, arms by
-restart with a wait for AU's parts list, `SWARMLLM_YIELD_BY_HEAD` on / off) handed the model to AU in BOTH arms (on
-7.83-8.82, off 8.08-8.85 tok/s, 12 asks) — what moved the plan is AU's loaded copy, `[0..63)` at 16:40Z and the whole model
-since the first hand-off, which the hand-off serves with nothing to load. The per-head pricing has not yet met a state
-where it decides. Two arms' first ask
-failed "no reachable node holds layers 21-62" 1 s after a restart (before AU's parts list arrived): the rig's
-window, not the build (`diagnosis.md` § 3).
-
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · related: #574, #484, #461, #252
 
@@ -11718,6 +11663,19 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-17** (#573)
+- #573 — `P1` · split speed / the models between — **A split's guessing yield was pooled across splits that can and
+  cannot guess — CLOSED: built 2026-12-10, field check passed 2026-12-17.** A split whose first layers run on another
+  computer is recorded and priced apart per tail (`split_rounds::SplitHead::Far`, `far_head_tokens_per_round`,
+  `parallax::priced_for_head`; A/B `SWARMLLM_YIELD_BY_HEAD=0`), and a peer's range short of the whole model is entered
+  where this node's held range ends (`held_here_ends`; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`). On 12-10 the 27B's far-head
+  figure read `None` (no engine drafter guesses for it, so its prior is none). **Field check 2026-12-17**
+  (`~/swarmllm-gate/n1217/swap1322/D1`, v0.3.349 peers): the candidate line carries
+  `split_tokens_per_round_far_head=Some(1.1444921)` beside `split_tokens_per_round=Some(3.09)` and
+  `far_tail=Some(1.0)` — the 27B's own far-head figure, measured (prior `None`, so nothing else can fill it). The
+  12-10 live reads, where AU's loaded whole copy decided every plan, are in `docs/invariants/scheduling.md` § "And per
+  HEAD".
 
 **Closed 2026-12-16** (#198, #611, #612, #613, #614, #615)
 - #615 — `P2` · perf-request-path, model-independent — **A plan for a model with a block drafter beside it re-read the
