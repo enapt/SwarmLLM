@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #618**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #619**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1145,6 +1145,39 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 § 4 item 7); with V1Lazy (#136) request-response is as fast, so there is no speed reason to.
 
 ### Routing and placement
+
+#### #618 — A large holder lists only ~10 parts of each model for 1.5-2 hours after every restart
+`P2` · placement / registry · **OPEN (seen, cause not found)** — 2026-12-17 · related: #477, #91, gotchas #627, #795
+
+**Seen 2026-12-17** (receivers' logs only: this node's `node.log`, Proxmox's `swarmllm.log`). Peer `99aafc41`
+(an Apple M4, 776 parts of 65 models, 750 GB limit, 735 GB held) announced its parts in two pieces (~505 + 281)
+until it restarted into v0.3.350 at 11:55:36Z. Its first list after the restart (11:55:48) carried **443** parts, and
+named every model complete, so every receiver retracted the rest: "Peer retracted shards it no longer hosts …
+model=ornith-1.5-397b-q4-k-m dropped=48 retained=10", "qwen3-14b-q4-k-m dropped=6 retained=10", "gemma-4-26b-a4b-it-ud
+dropped=3 retained=11" — the first ~10 part indices of each model kept. Each list after that (every 30-60 s) added
+~2-4 parts back, ACROSS models in roughly ascending index (index 10 and 11 of many models first), 443 → 776 by
+~13:39 — ~3 parts a minute, ~25-33 MB/s of ~500 MB parts. On Proxmox that is ~400 "DIAG: a holder claim this peer had
+withdrawn was reinstated" lines a day, all at the announce handler (`daemon/dispatch/mod.rs` ~1883). **The same
+shape at its two earlier restarts** (12-16 ~20:15Z, 12-17 ~09:10Z, on .349). For those hours the swarm reads ~330 of
+its parts as held by nobody: planners route around them, and every fetch pass sees holes.
+
+**Ruled out (code read 2026-12-17, and an Explore pass over the same paths)**: start-up credits every held part
+(`daemon/startup.rs`: both loops call `record_shard_holder`, size-checked) before the first list; the announce
+builder (`health/monitor.rs::shard_announce_round`) drops only missing/quarantined files, backup ids and withheld
+models (a whole model, never a prefix); the start-up check pass (`daemon/background.rs::check_held_parts`, paced at
+32 MiB/s) removes a holder only on a failed check, logged; `into_pieces` keeps each model whole; `MOST_PARTS_A_HOLDER`
+(4096) exempts the local node. A Linux node with 118 parts (this one) and Proxmox (77) listed everything at once after
+their restarts, and neither has ever moved a part aside for size ("Shard size does not match the manifest" 0 in both
+logs). So 443 parts were credited on the sender at its first round — the rest were not on disk, were set aside at
+load, or were removed between start-up and the round — and they came back at a download's or a paced read's rate.
+
+**Next**: the sender's own lines from one restart, in order: `DIAG: load_all_local complete` (`total_shards`,
+`rejected_count`), `Broadcasting initial shard announcement` (`shards=`), `Shard size does not match the manifest`,
+`No longer claiming a shard to the swarm`, `Background shard verification failed`, and what lands parts at ~3 a
+minute (`P2P shard download complete`, `Starting shard download`). Peers' facts reach us only over the wire, so
+until a report arrives the way to see it is a node of ours holding many models across many parts — or a capability
+field saying how many parts start-up credited against how many it found.
+
 
 #### #572 — A part held only by a computer without room to run it counts as covered, so nobody fetches another copy
 `P1` · placement / the models between · **BUILT 2026-12-10, field check left** (needs the fleet on the release) · related: #491 (holes), #231, #540
