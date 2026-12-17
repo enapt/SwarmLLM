@@ -2439,20 +2439,26 @@ for), served alike. **With the field shape** (`S2=1`: part 1's two holders both 
 computers could elect different carriers. It now reads itself as published within the deadband
 (`monitor::room_stood_as_published`, test `a_node_counts_its_own_room_by_the_figure_its_peers_were_sent`).
 
-**A third shape, read 2026-12-17 15:2xZ (#427's tier run, every peer on .350): carrying and the planner disagree on
-whether a model can run.** The Llama 3.3 70B (79 parts, all held) answered 503 on every ask: "room for all 80 of its
-layers between them, but not in pieces one chain of them can run in turn — the Mac has room for 17 of the 59 layers it
-holds; Proxmox 7 of 34; `6871fc97` 0 of 7; the Italian Windows computer 7 of 11; and 2 more". Australia, which held 78
-of its parts on 12-15 and ran it at 2.9 / 1.9 tok/s, holds 48 after giving them back one or two at a time (12-15
-22:12Z → 12-17 13:58Z; its disk is full). Carrying asks `scheduler::layers_carried` — a maximum flow giving each layer
-to ONE holder with room, never asking that a holder's layers run in a row or what a revisit costs — and that reaches
-80, so `needs_carrier` is false and nobody fetches. The planner (`parallax`, "a sound bound and not a complete search")
-finds no chain; by hand, the only one fitting these figures is six hops across three continents with Australia and the
-Mac each visited twice (Proxmox alone can take 64-70, `6871fc97` holding the only other copy with no room). So the
-model stays refused with nothing under way to change it. The two answers to "can the swarm run this model" should be
-one: carrying should count what a CHAIN carries (each holder a few runs of what it holds, within its room), so a model
-whose room is scattered elects a carrier. Not built: a design change to the 12-15 debate's arithmetic, and the
-carrier would need disk that Australia and the Mac do not have tonight — record and design first.
+**A third shape, read 2026-12-17 15:2xZ (#427's tier run, every peer on .350): a carrier is elected by the room it
+ADVERTISES it would give back, and its own prune then gives none.** The Llama 3.3 70B (79 parts, all held) answered 503
+on every ask: "room for all 80 of its layers between them, but not in pieces one chain of them can run in turn — the
+Mac has room for 17 of the 59 layers it holds; Proxmox 7 of 34; `6871fc97` 0 of 7; the Italian Windows computer 7 of
+11; and 2 more". Australia, which held 78 of its parts on 12-15 and ran it at 2.9 / 1.9 tok/s, holds 48 after giving
+them back one or two at a time (12-15 22:12Z → 12-17 13:58Z; its disk is full). By hand, the only chain fitting those
+figures is six hops across three continents with Australia and the Mac each visited twice. Carrying DID count the model
+short: this node's log has Australia passed over as its carrier at 14:21:39Z ("made no progress", 20 min after this
+node's restart made the election) for 2 h, and no other carrier since. This node shows the mechanism on the 35B:
+elected its carrier (from 14:53Z, "fetching parts of it to carry it"), it fetched part 2, then at 15:27Z "a part asks for
+room and prune gave none back … kept=this computer's part of a chain of machines or of a model it carries" and was
+passed over at 15:28:02Z. `carrier_for` ranks machines by `room_to_fetch_bytes(node, FreeAndGivenBack)` — the room each
+ADVERTISES (`storage.room_mb()`, built by `RoomAsk::advertised`, which by #389 (a) reads nothing that follows its
+owner's requests: a near chain's part counts as room there) — and the room ask the carrier then makes keeps those same
+copies. So an elected carrier with a full disk fetches nothing, each model loses 20 min a carrier and 2 h a pass-over,
+and a model whose only carriers are full stays refused. Not changed tonight: which side should move (the advertised
+figure or what a carrier's own ask may take) is a design question with #389 (a)'s privacy reason behind it — and on
+this fleet no computer has free disk for the 70B (Australia and the Mac are full) whichever way it goes.
+(Corrected 12-17 ~16:00Z: the first version of this paragraph said carrying counted the 70B as carried and elected
+nobody — wrong; it elected Australia, read off the pass-over line above.)
 
 **Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
 peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING
