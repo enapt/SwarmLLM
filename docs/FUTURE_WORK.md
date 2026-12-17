@@ -3541,9 +3541,12 @@ and in the execution re-check, card-surplus branch included. A part not held her
 never fetches toward the rank. Prior art: HDFS's single decider for excess replicas; rendezvous hashing for holders with
 no decider. Test `a_copy_over_the_target_goes_only_from_the_holder_ranked_last` (red with the rank off); A/B
 `SWARMLLM_SHED_BY_RANK=0`. Evidence: `docs/invariants/memory.md` § "A copy over the target goes only from a holder
-ranked below the target's first". **Not built**: the overshoot itself. Several computers fetch the same short part in
-one pass; the fetch side has rendezvous only where `coverage` elects a fetcher. If the field check still shows a part
-fetched by three or four computers at once and then shed, rank the scarce-room fetch the same way.
+ranked below the target's first". **The overshoot, built the same evening**: a part fetched from another computer was
+never announced (only HuggingFace fetches were, from 5 %), so every computer read `holders=1` and fetched. Now
+`NetworkManager::announce_part_progress` says so from the first ask and every 5 % (A/B `SWARMLLM_ANNOUNCE_PEER_FETCH=0`;
+same evidence section). Prior art: HDFS's pending reconstructions. Left: two computers deciding in the same second
+still both fetch. If the field check still shows three or four computers fetching one part at once, rank the
+scarce-room fetch the same way.
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
 `P3` · network / latency · **BUILT on main 2026-12-17** (the write moved to the blocking pool; the log-write residual OPEN) — field check: no `reply:ShardData` stall line on Proxmox or this node over the release's first week of downloads · related: #314, gotcha #11

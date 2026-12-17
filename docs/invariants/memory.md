@@ -1445,6 +1445,25 @@ tests that assumed any holder over the target sheds now draw this node ranked be
 What a change must keep: every reading of "over the target, so shed" asks the rank, including the
 execution re-check, or the herd comes back through the path that skipped it.
 
+**The fetch half (2026-12-17 ~18:00Z): a part fetched from a peer says it is coming.** Each fetch
+that started the herd read `holders=1`. Other computers count a fetch under way as a holder on its
+way (`peer_shard_downloads`: the download pass's candidate count, the hole repair, card ranges and
+near chains). Only a HuggingFace fetch announced itself, though, and only from 5 %. A part fetched from
+another computer, owner's or automatic, was invisible until it landed. Now
+`NetworkManager::announce_part_progress` sends `ShardDownloadProgress` at the transfer's first ask
+(0 %, before the first byte). It sends again every 5 % as chunks land
+(`PartTransfer::progress_to_announce`), and after 45 s quiet on any movement, because receivers sweep
+a figure that has not moved in 90 s (`DOWNLOAD_STALL_THRESHOLD`). That sweep is also what forgets a
+fetch that failed. The message is built in one place, `acquisition::in_flight_progress`, which keeps
+the 99 % in-flight cap. It is an existing message on an existing topic, so older peers count it too.
+Prune does not read the map, so a fetch under way never makes a holder shed. Prior art: HDFS counts
+a replication in flight toward a block's replicas, its pending reconstructions, re-queued after a
+timeout. Two-node rig (`~/swarmllm-gate/n1217/chunkrig/`): the holder logged 73 announcements for 4
+parts, each with a 0 % at the first ask. Tests: `a_part_fetched_from_a_peer_is_announced_from_its_first_ask`
+(red without the start call), `a_fetch_says_it_is_under_way_then_every_step_or_after_a_quiet_spell`.
+A/B: `SWARMLLM_ANNOUNCE_PEER_FETCH=0`. Two computers deciding in the same second still both fetch.
+Rank the fetch too only if the field check shows that.
+
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
 
 > **Hosting part lifted 2026-11-01 (#389 (c))** — the owner's words: "dont filter out uncensored -

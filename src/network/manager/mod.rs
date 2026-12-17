@@ -2626,6 +2626,8 @@ impl NetworkManager {
                     match cmd {
                         Some(cmd) => {
                             self.handle_outbound_command(cmd).await;
+                            // A part transfer's start announces itself (#620).
+                            self.flush_deferred_broadcasts().await;
                         },
                         None => {
                             let _ = self.save_peer_cache().await;
@@ -2668,12 +2670,7 @@ impl NetworkManager {
                     }
                     // The success path queues its ShardAnnounce here, as it
                     // did inside a swarm event; flush it the same way.
-                    if !self.deferred_broadcasts.is_empty() {
-                        let msgs = std::mem::take(&mut self.deferred_broadcasts);
-                        for msg in msgs {
-                            self.handle_broadcast(msg).await;
-                        }
-                    }
+                    self.flush_deferred_broadcasts().await;
                 }
                 // A received chunk is on disk (#619): the write ran on the
                 // blocking pool; the transfer goes on here.
@@ -2683,12 +2680,7 @@ impl NetworkManager {
                     self.after_chunk_write(written);
                     // The last chunk's check may queue a broadcast, as the
                     // swarm event that carried the chunk did; flush it the same way.
-                    if !self.deferred_broadcasts.is_empty() {
-                        let msgs = std::mem::take(&mut self.deferred_broadcasts);
-                        for msg in msgs {
-                            self.handle_broadcast(msg).await;
-                        }
-                    }
+                    self.flush_deferred_broadcasts().await;
                 }
                 // Swarm events from the network
                 event = loop_stall::TimedNext::new(
@@ -2701,12 +2693,7 @@ impl NetworkManager {
                     arm_started = loop_stall::ArmStart::now();
                     self.handle_swarm_event(event).await;
                     // Process any broadcasts queued during event handling
-                    if !self.deferred_broadcasts.is_empty() {
-                        let msgs = std::mem::take(&mut self.deferred_broadcasts);
-                        for msg in msgs {
-                            self.handle_broadcast(msg).await;
-                        }
-                    }
+                    self.flush_deferred_broadcasts().await;
                 }
             }
             // Every latency this node measures — the PEX ping that becomes

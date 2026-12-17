@@ -129,6 +129,24 @@ pub fn shard_pct(downloaded_bytes: u64, total_bytes: u64) -> u32 {
 /// side is fixed properly in `daemon::dispatch::progress_claims_the_peer_holds_it`.
 const IN_FLIGHT_MAX_PCT: u32 = 99;
 
+/// The message telling the swarm this node is fetching `shard_id`, `pct` of
+/// the way — every path that announces a download in flight builds it here,
+/// so none can advertise the 100 that older receivers read as "holds it"
+/// ([`IN_FLIGHT_MAX_PCT`]). Other computers count the fetch as a holder on
+/// its way (`peer_shard_downloads`), so they do not fetch the same part too.
+pub fn in_flight_progress(
+    node_id: &NodeId,
+    shard_id: &ShardId,
+    pct: u32,
+) -> crate::types::SwarmMessage {
+    crate::types::SwarmMessage::ShardDownloadProgress(crate::types::ShardDownloadProgress {
+        node_id: node_id.clone(),
+        shard_id: shard_id.clone(),
+        progress_pct: pct.min(IN_FLIGHT_MAX_PCT),
+        state: crate::types::DownloadState::Downloading,
+    })
+}
+
 /// Build and send a shard download progress broadcast to the network.
 /// Returns the new `last_broadcast_pct` if a broadcast was sent.
 pub fn maybe_broadcast_shard_progress(
@@ -142,13 +160,7 @@ pub fn maybe_broadcast_shard_progress(
     if pct < last_broadcast_pct + threshold && pct != 100 {
         return last_broadcast_pct;
     }
-    let msg =
-        crate::types::SwarmMessage::ShardDownloadProgress(crate::types::ShardDownloadProgress {
-            node_id: node_id.clone(),
-            shard_id: shard_id.clone(),
-            progress_pct: pct.min(IN_FLIGHT_MAX_PCT),
-            state: crate::types::DownloadState::Downloading,
-        });
+    let msg = in_flight_progress(node_id, shard_id, pct);
     let _ = net_tx.try_send(crate::types::NetworkCommand::Broadcast(msg));
     // The CADENCE still tracks true progress — only the advertised figure is
     // capped — so the threshold below behaves exactly as it did before.

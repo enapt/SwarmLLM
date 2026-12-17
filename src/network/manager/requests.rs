@@ -1116,6 +1116,7 @@ impl NetworkManager {
             .entry(shard_id.clone())
             .or_insert_with(|| super::shard_transfer::PartTransfer::starting_at(offset))
             .landed(peer, offset, chunk_len);
+        self.announce_part_progress(&shard_id, offset.saturating_add(chunk_len), total_size);
 
         // Tell AcquisitionManager, if it has a job for this model
         // (user-initiated downloads via the "Download" button), where a

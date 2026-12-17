@@ -670,6 +670,37 @@ impl NetworkManager {
     /// Send a shard transfer request to a specific peer. `ask` says whether
     /// it starts a transfer (a new record) or carries one on — a retry, or an
     /// ask after a busy answer — keeping who sent the bytes before it.
+    /// Tell the swarm this node is fetching `shard_id` from another computer,
+    /// `received` of `total` bytes in (#620). Other computers count a fetch
+    /// under way as a holder on its way (`peer_shard_downloads`), so they do
+    /// not fetch the same short part at once. Only HuggingFace fetches were
+    /// announced: four computers each saw one holder, all fetched, and all
+    /// four then held a part two were enough for. Prior art: HDFS counts a
+    /// replication in flight toward a block's replicas (its pending
+    /// reconstructions, dropped after a timeout — our 90 s stall sweep).
+    pub(super) fn announce_part_progress(
+        &mut self,
+        shard_id: &crate::types::ShardId,
+        received: u64,
+        total: u64,
+    ) {
+        if !announces_peer_fetches() {
+            return;
+        }
+        let Some(transfer) = self.shard_download_progress.get_mut(shard_id) else {
+            return;
+        };
+        if let Some(pct) = transfer.progress_to_announce(received, total, std::time::Instant::now())
+        {
+            let msg = crate::model::acquisition::in_flight_progress(
+                self.shared_state.identity.node_id(),
+                shard_id,
+                pct,
+            );
+            self.deferred_broadcasts.push(msg);
+        }
+    }
+
     pub(super) fn handle_send_shard_request(
         &mut self,
         target_peer_bytes: Vec<u8>,
@@ -741,6 +772,7 @@ impl NetworkManager {
                 }
                 self.shard_download_progress
                     .insert(shard_id.clone(), PartTransfer::starting_at(chunk_offset));
+                self.announce_part_progress(&shard_id, 0, 0);
             }
             PartAsk::Continues => {
                 self.shard_download_progress
@@ -842,6 +874,28 @@ pub(super) struct PartTransfer {
     /// The offset the next chunk is asked for; the bytes before it are on disk.
     pub(super) next_offset: u64,
     senders: PartSenders,
+    /// The figure last told the swarm, and when (#620) — `None` until the
+    /// transfer has said it is under way.
+    announced: Option<(u32, std::time::Instant)>,
+}
+
+/// How far a part moves before this node says so again (#620) — the HF
+/// path's step (`auto_manage::download`).
+const ANNOUNCE_STEP_PCT: u32 = 5;
+
+/// The longest a moving part goes unannounced: receivers forget a fetch whose
+/// figure has not moved in 90 s (`health::monitor::DOWNLOAD_STALL_THRESHOLD`),
+/// and a slow link can take longer than that to move 5 %.
+const ANNOUNCE_AT_LEAST_EVERY: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Whether a part fetched from another computer is announced while it comes
+/// (#620). A/B: `SWARMLLM_ANNOUNCE_PEER_FETCH=0` leaves only HuggingFace
+/// fetches announced, as before.
+fn announces_peer_fetches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_ANNOUNCE_PEER_FETCH").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -865,7 +919,33 @@ impl PartTransfer {
             } else {
                 PartSenders::Several
             },
+            announced: None,
         }
+    }
+
+    /// The figure to tell the swarm now that `received` of `total` bytes are
+    /// on disk, if one is due: the first call always (with `total` unknown
+    /// before the first reply, that is the 0 % "under way"), then every
+    /// [`ANNOUNCE_STEP_PCT`], or any movement after [`ANNOUNCE_AT_LEAST_EVERY`].
+    pub(super) fn progress_to_announce(
+        &mut self,
+        received: u64,
+        total: u64,
+        now: std::time::Instant,
+    ) -> Option<u32> {
+        let pct = crate::model::acquisition::shard_pct(received, total).min(100);
+        let due = match self.announced {
+            None => true,
+            Some((last, at)) => {
+                pct >= last + ANNOUNCE_STEP_PCT
+                    || (pct > last && now.saturating_duration_since(at) >= ANNOUNCE_AT_LEAST_EVERY)
+            }
+        };
+        if !due {
+            return None;
+        }
+        self.announced = Some((pct, now));
+        Some(pct)
     }
 
     /// `len` bytes from `peer` were written at `offset`. A write at 0
@@ -1045,6 +1125,141 @@ pub(super) fn next_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #620: a fetch says it is under way at its first ask, then every 5 %,
+    /// and on a slow link any movement after 45 s quiet — receivers forget a
+    /// figure that has not moved in 90 s.
+    #[test]
+    fn a_fetch_says_it_is_under_way_then_every_step_or_after_a_quiet_spell() {
+        let start = std::time::Instant::now();
+        let at = |secs| start + std::time::Duration::from_secs(secs);
+        let mut t = PartTransfer::starting_at(0);
+        assert_eq!(
+            t.progress_to_announce(0, 0, at(0)),
+            Some(0),
+            "under way at the first ask"
+        );
+        assert_eq!(t.progress_to_announce(0, 0, at(1)), None, "said once");
+        assert_eq!(
+            t.progress_to_announce(4, 100, at(10)),
+            None,
+            "4 % is not a step"
+        );
+        assert_eq!(t.progress_to_announce(5, 100, at(11)), Some(5));
+        assert_eq!(
+            t.progress_to_announce(7, 100, at(50)),
+            None,
+            "quiet only 39 s"
+        );
+        assert_eq!(
+            t.progress_to_announce(7, 100, at(56)),
+            Some(7),
+            "45 s quiet and moving: said, or receivers forget the fetch"
+        );
+        assert_eq!(
+            t.progress_to_announce(7, 100, at(200)),
+            None,
+            "not moving: nothing to say"
+        );
+        assert_eq!(t.progress_to_announce(100, 100, at(201)), Some(100));
+    }
+
+    fn manager() -> NetworkManager {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let db = crate::storage::db::Database::open(&dir).unwrap();
+        let config = crate::config::Config::default();
+        let (state, _, _) = crate::daemon::SharedState::new(
+            config.clone(),
+            crate::identity::Identity::generate(),
+            db,
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::inference::executor::ModelExecutor::new(),
+            )),
+            None,
+        );
+        let (command_tx, command_rx) = tokio::sync::mpsc::channel(8);
+        let (out_tx, _dispatched) = tokio::sync::mpsc::channel(8);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (_dht_tx, dht_rx) = tokio::sync::mpsc::channel(8);
+        NetworkManager::new(
+            state.clone(),
+            &state.identity,
+            &config,
+            command_rx,
+            command_tx,
+            out_tx,
+            shutdown_rx,
+            None,
+            dht_rx,
+        )
+        .unwrap()
+    }
+
+    /// The percentages this node has queued to tell the swarm about `part`.
+    fn announced(manager: &NetworkManager, part: &crate::types::ShardId) -> Vec<u32> {
+        let me = manager.shared_state.identity.node_id();
+        manager
+            .deferred_broadcasts
+            .iter()
+            .filter_map(|m| match m {
+                crate::types::SwarmMessage::ShardDownloadProgress(p)
+                    if &p.shard_id == part
+                        && &p.node_id == me
+                        && p.state == crate::types::DownloadState::Downloading =>
+                {
+                    Some(p.progress_pct)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #620: a part fetched from another computer is announced from its first
+    /// ask, as a HuggingFace fetch is — four computers each saw one holder of
+    /// a short part, all four fetched it, and all four then held a part two
+    /// were enough for. And it is announced as its chunks land.
+    #[tokio::test]
+    async fn a_part_fetched_from_a_peer_is_announced_from_its_first_ask() {
+        let mut manager = manager();
+        let part = crate::types::ShardId {
+            model_id: crate::types::ModelId("announced-part".into()),
+            index: 3,
+        };
+        let request = crate::types::ShardRequest {
+            shard_id: part.clone(),
+            chunk_offset: 0,
+            chunk_size: crate::network::protocol::SHARD_CHUNK_SIZE,
+        };
+        manager.handle_send_shard_request(
+            libp2p::PeerId::random().to_bytes(),
+            request,
+            PartAsk::Starts,
+        );
+        assert_eq!(
+            announced(&manager, &part),
+            vec![0],
+            "under way from the first ask"
+        );
+
+        manager.deferred_broadcasts.clear();
+        manager
+            .shard_download_progress
+            .insert(part.clone(), PartTransfer::starting_at(0));
+        manager.announce_part_progress(&part, 0, 0);
+        manager.announce_part_progress(&part, 3, 100);
+        manager.announce_part_progress(&part, 40, 100);
+        assert_eq!(
+            announced(&manager, &part),
+            vec![0, 40],
+            "a 3 % chunk is not a step"
+        );
+        manager.announce_part_progress(&part, 100, 100);
+        assert_eq!(
+            announced(&manager, &part),
+            vec![0, 40, 99],
+            "never 100 while in flight: older receivers read it as holding the part"
+        );
+    }
 
     /// #191: a part names its sender only while every byte came from one
     /// computer; a second sender, or bytes from before the transfer began,

@@ -16,7 +16,7 @@ paths:
 # Worker memory: graphics, RAM and the KV cache
 
 Heading = rule, text = what to do; read the linked `docs/invariants/` topic
-before changing code a rule names.
+before changing what it names.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -252,13 +252,13 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 **`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, room asks, #533). Files follow DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
-- A rule about which copies matter goes in `coverage.rs`, asked by both passes; prune sheds against `shed_target_replicas` — a HELD copy over it by rank (`kept_over_the_target_by_rank`).
+- Which copies matter: `coverage.rs`, asked by both passes; prune sheds a HELD copy over `shed_target_replicas` by rank (`kept_over_the_target_by_rank`); fetches announce (`announce_part_progress`).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`: one other holder for a model worth ⅓ more by `model_value`, the fill's rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`).
 - **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
 - An unused model: `AutoShardManager::unused_verdict` (`unused::models_served`); one nobody holds answers `ModelIncompleteInSwarm`. Never leave a HOLE in a popular model (`popular_models_last_copy_kept_because`); a hole (`nobody_else_holds_or_fetches`) fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY` (#491). The completer completes only what **`someone_runs`** (A/B `SWARMLLM_COMPLETE_ONLY_RUN=0`).
 - The owner's choice holds a copy only through **`AutoShardManager::owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`) — the use rule and prune's per-part pin alike; the advertised room reads `owner_chose` whole (#389 (a), #531).
-- Holes first: `scoring::fills_a_hole`, not a multiplier; room by `manager::RoomFor` tier.
+- Holes first: `scoring::fills_a_hole`, never a multiplier; room by `manager::RoomFor`.
 - Short of `PARTS_TO_USE_THE_SWARM` parts, a computer fetches them; prune never takes it under (`SharedState::parts_short_of_using_the_swarm`, #518).
 - `SharedState::metered_hold` before each auto download (`every_automatic_download_asks_whether_the_connection_is_metered`).
 - Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`AutoShardManager::carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B `…_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`.
