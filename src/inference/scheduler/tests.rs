@@ -1607,6 +1607,7 @@ fn simple_candidate(byte: u8, ranges: Vec<(u32, u32)>) -> NodeCandidate {
         est_tokens_per_sec: 0.0,
         layer_work: 1.0,
         experts_share: 0.0,
+        guesses_only_in_a_flow: false,
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -2092,6 +2093,7 @@ fn greedy_assign_multi_range_candidate() {
             est_tokens_per_sec: 0.0,
             layer_work: 1.0,
             experts_share: 0.0,
+            guesses_only_in_a_flow: false,
             activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
             observed_latency_ms_per_layer: None,
             observed_latency_timed_on: None,
@@ -2149,6 +2151,7 @@ fn greedy_assign_multi_range_candidate() {
             est_tokens_per_sec: 0.0,
             layer_work: 1.0,
             experts_share: 0.0,
+            guesses_only_in_a_flow: false,
             activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
             observed_latency_ms_per_layer: None,
             observed_latency_timed_on: None,
@@ -3223,6 +3226,7 @@ fn cost_cand(
         est_tokens_per_sec: 0.0,
         layer_work: 1.0,
         experts_share: 0.0,
+        guesses_only_in_a_flow: false,
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: ms_per_layer,
         observed_latency_timed_on: None,
@@ -4647,6 +4651,7 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
         est_tokens_per_sec: 5.0,
         layer_work: 1.0,
         experts_share: 0.0,
+        guesses_only_in_a_flow: false,
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -4767,6 +4772,7 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
         est_tokens_per_sec: 5.0,
         layer_work: 1.0,
         experts_share: 0.0,
+        guesses_only_in_a_flow: false,
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -4887,6 +4893,7 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         est_tokens_per_sec: tps,
         layer_work: 1.0,
         experts_share: 0.0,
+        guesses_only_in_a_flow: false,
         activation_bytes_per_token: parallax::ACTIVATION_BYTES_PER_TOKEN as f32,
         observed_latency_ms_per_layer: None,
         observed_latency_timed_on: None,
@@ -9920,6 +9927,103 @@ fn a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper() {
         } => assert!(room_ms <= plain_ms, "{room_ms} against {plain_ms}"),
         other => panic!("the room lost, or lost its prices: {other:?}"),
     }
+}
+
+/// **A model that guesses only in a flow is credited the flow's yield only by
+/// a plan whose every segment runs all on its card** (gotcha #1321,
+/// 2026-12-17). The 27B on the real fleet: the plan leaving the drafter room —
+/// here `[0,1)`, Australia `[1,64)` with 31 layers on its card and 32 on its
+/// processor — was priced at the 1.31 tokens a round flows had yielded over an
+/// all-card far end, won against the plain `[0,21)` + `[21,64)`, and ran 0.66
+/// a round: 3.6 tok/s where the plain split runs 4.43. Fails with
+/// `SWARMLLM_YIELD_BY_PLACEMENT=0` (the room wins).
+#[test]
+fn a_flow_yield_is_credited_only_to_a_plan_whose_every_segment_runs_on_its_card() {
+    use super::BesideTheDrafter;
+    let local = NodeId([1; 32]);
+    let flowing = |mut c: NodeCandidate, only_in_a_flow: bool| {
+        c.has_gpu = true;
+        c.est_tokens_per_sec = 40.0;
+        c.processor_tokens_per_sec = 20.0;
+        c.guesses_only_in_a_flow = only_in_a_flow;
+        c.split_tokens_per_round = Some(1.31);
+        c.split_tokens_per_round_far_tail = Some(1.31);
+        c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+        c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
+        c
+    };
+    let room_plan = vec![segment(1, (0, 1)), segment(2, (1, 64))];
+    let plain_plan = vec![segment(1, (0, 21)), segment(2, (21, 64))];
+    // `far_card`: how many layers Australia's card takes (`None`: all).
+    let fleet = |far_card: Option<u32>, only_in_a_flow: bool| {
+        let mut here = flowing(simple_candidate(1, vec![(0, 21)]), only_in_a_flow);
+        here.latency_ms = 0;
+        here.max_hostable_layers = Some(21);
+        let mut far = flowing(simple_candidate(2, vec![(1, 64)]), only_in_a_flow);
+        far.latency_ms = 131;
+        far.card_layers = far_card;
+        vec![here, far]
+    };
+    let choose = |far_card: Option<u32>, only_in_a_flow: bool| {
+        let uncut = fleet(far_card, only_in_a_flow);
+        // Room for the drafter beside 10 layers here, as on 12-16.
+        let cut = super::leaving_room_here(&uncut, 0, 10).expect("a cut");
+        super::the_plan_beside_the_drafter(
+            room_plan.clone(),
+            Some(plain_plan.clone()),
+            &cut,
+            &uncut,
+            &local,
+            64,
+            Some(64),
+        )
+    };
+
+    // The fleet's shape: the far end runs 32 layers of the room's range on
+    // its processor, so no flow over that plan earns the yield it was
+    // credited, and the plain split runs.
+    match choose(Some(31), true) {
+        BesideTheDrafter::Plain {
+            room_ms,
+            plain_ms,
+            leaves_room,
+            ..
+        } => {
+            assert!(!leaves_room, "21 layers here fill a room of 10");
+            assert!(plain_ms < room_ms, "{plain_ms} against {room_ms}");
+        }
+        other => panic!("the room plan won on a yield it cannot have: {other:?}"),
+    }
+    // The controls, both keeping the credit: a far end that runs every layer
+    // on its card, which is the shape the yield was measured on …
+    let all_card = choose(None, true);
+    assert!(
+        matches!(all_card, BesideTheDrafter::Room { .. }),
+        "an all-card room plan keeps the flow's yield: {all_card:?}"
+    );
+    // … and a model whose drafter guesses on every path, whose yield is not
+    // a flow's.
+    let drafter = choose(Some(31), false);
+    assert!(
+        matches!(drafter, BesideTheDrafter::Room { .. }),
+        "a drafter's yield is not held to the flow's line: {drafter:?}"
+    );
+
+    // The two halves, apart (each alone would turn the choice above). A
+    // vertex — the search's unit — not all on its card is charged a round a
+    // token; the far end's last 24 layers fit its card and keep the credit.
+    let [here, far] = <[NodeCandidate; 2]>::try_from(fleet(Some(31), true)).expect("two");
+    let passes = far.forward_passes();
+    assert_eq!(far.rounds_entered((1, 64), 0, 64), passes);
+    assert!(far.rounds_entered((40, 64), 0, 64) < passes);
+    // And the plan as a whole: its segment here runs on this card, yet a flow
+    // over the plan runs no faster than its far end lets it, so the plan is
+    // priced — and reported — at a token a round.
+    assert!(here.rounds_entered((0, 1), 0, 64) < here.forward_passes());
+    assert_eq!(
+        parallax::chain_tokens_per_round(&room_plan, &[here, far], &local, 64),
+        None
+    );
 }
 
 /// **A peer that must LOAD the model is offered what its own spawn would

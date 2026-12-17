@@ -159,7 +159,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 ## A split is priced for the rounds it takes (2026-10-19, #3 (d))
 
-**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms` is a round trip charged once per pass → `docs/invariants/scheduling.md` § "An unmeasured peer is charged one round trip a pass". Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (#573): priced only via `parallax::priced_for_head`, recorded only via `SplitRounds::record_finished`, one switch `SplitHead::kept_apart` (A/B `SWARMLLM_YIELD_BY_HEAD=0`). A peer's range short of the whole model is entered where this node's held range ends (`held_here_ends`; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`).
+**`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms`: once a pass (→ § "An unmeasured peer is charged one round trip a pass"). Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (#573): priced only via `parallax::priced_for_head`, recorded only via `SplitRounds::record_finished`, one switch `SplitHead::kept_apart` (A/B `SWARMLLM_YIELD_BY_HEAD=0`). A flow-only model's yield needs every segment all on its card (`NodeCandidate::runs_all_on_card`; A/B `SWARMLLM_YIELD_BY_PLACEMENT=0`). A peer's range short of the whole model is entered where this node's held range ends (`held_here_ends`; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`).
 
 → `docs/invariants/scheduling.md` § "A split is priced for the rounds it takes, not the tokens it writes"
 
@@ -315,7 +315,7 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 ## Single-source-of-truth helpers — Scheduling, routing and failover
 
-One place per decision (`.claude/rules/architecture.md` § "One invariant, N paths"): `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu` (→ § "A computer short of its card shares the rest"), `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, `RequestTrace::finish_from` and `router::failure_worth_listing` (a reader who left is `Cancelled`; → § "A request its reader stopped is cancelled, not failed"). A node holding every layer lets the priced search compete with its fast path; a peer that went silent is barred from THIS request's retry, and the retry happens.
+One place per decision (`.claude/rules/architecture.md` § "One invariant, N paths"): `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu` (→ § "A computer short of its card shares the rest"), `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, `RequestTrace::finish_from` and `router::failure_worth_listing` (a reader who left is `Cancelled`; → § "A request its reader stopped is cancelled, not failed"). A peer that went silent is barred from THIS request's retry, and the retry happens.
 
 → `docs/invariants/scheduling.md` § "Single-source-of-truth helpers — Scheduling, routing and failover"
 

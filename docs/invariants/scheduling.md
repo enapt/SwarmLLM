@@ -2428,6 +2428,35 @@ model, and a chain its head leads, keep `forward_passes()`.
   round a forward, so no reply is priced slower than the old count priced it.
   The figure stays per model: a lopsided split's low yield prices an even split
   of the same model too (`split_rounds` module doc).
+- **A flow's yield is credited only where every segment runs all on its card**
+  (2026-12-17, gotcha #1321), for a model that guesses ONLY in a flow
+  (`DrafterUse::OnlyInAFlow`, `NodeCandidate::guesses_only_in_a_flow`). The
+  27B on the real fleet: the plan leaving the drafter room — here `[0,1)`,
+  Australia `[1,64)` with `card_layers=31`, so 32 layers on its processor — was
+  priced 35,975 ms at the 1.31 tokens a round flows had yielded over an
+  all-card far end, against the plain `[0,21)` + `[21,64)` at 40,157 ms; it ran
+  45,005 ms, 0.66 a round, 3.6 tok/s (140 of 1,147 guesses kept, checks 864 ms
+  fixed, answers queued 293-763 ms on a 131 ms link), where the plain split
+  measured 4.43 tok/s the day before. Uncredited, the room plan prices 44,783.
+  The queue is the mechanism: a far end running layers on its processor answers
+  the flow's overlapped forwards slower than it sends them, and the count above
+  charges a queue as rounds. Both halves: `NodeCandidate::rounds_entered`
+  charges a vertex not all on its card (`runs_all_on_card` = `has_gpu` and
+  nothing of the range beside the card, `layers_by_device`) a round a token, so
+  the SEARCH sees it; `parallax::flow_yield_holds_for` strips the plan's yields
+  in `priced_for_split` where any segment is not, so a card segment of a mixed
+  plan is not credited either (a flow runs no faster than its far end) and the
+  completion line reports no yield. A drafter that guesses on every path keeps
+  its credit: a round's acceptance does not wait on the far end, and a 70B on
+  this fleet has no all-card cover. Prior art: Sequoia (Chen et al., 2024)
+  sizes its tree per HARDWARE because a tree's yield depends on the machine
+  that verifies it; `led_passes`' "a credit this node cannot check" here.
+  Test `a_flow_yield_is_credited_only_to_a_plan_whose_every_segment_runs_on_its_card`
+  (fails with `SWARMLLM_YIELD_BY_PLACEMENT=0`, its plan half alone too).
+  Residual: the flow's own gate still asks a peer only `models_run_on_card`
+  (`pipeline::every_segment_runs_on_a_card`), and a mixed run still records
+  into the per-model figure — the planner's answer is not yet carried in the
+  plan (FUTURE_WORK #574).
 - **Recorded once per finished attempt** by `PipelineExecutor::execute`
   (`note_split_rounds`: tokens over rounds + 1, the prompt pass yielding the
   first token, so a plain loop reads exactly 1) — only for two or more segments,

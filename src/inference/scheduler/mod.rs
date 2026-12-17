@@ -280,10 +280,11 @@ struct NodeCandidate {
     /// (`parallax::prefill_ms_per_layer`); `None` for this node, which is never
     /// handed off to.
     observed_whole_prompt_floor_ms_per_layer_token: Option<f32>,
-    /// Whether this peer has told us it has a graphics card. Used ONLY to pick
-    /// which prefill-to-decode prior applies before a real measurement exists;
-    /// never to rank peers against each other, which is what the peer's own
-    /// speed figures are for.
+    /// Whether this candidate's first device is a graphics card
+    /// (`NodeCapability::models_run_on_card` for a peer). Used ONLY to pick
+    /// which prefill-to-decode prior applies before a real measurement exists,
+    /// and by [`Self::runs_all_on_card`]; never to rank peers against each
+    /// other, which is what the peer's own speed figures are for.
     has_gpu: bool,
     /// The layer ranges this candidate's live worker for the model ALREADY
     /// holds: for the local node, on the device the request would use; for a
@@ -370,6 +371,14 @@ struct NodeCandidate {
     /// one pass a token, as a led chain was always priced: measured only,
     /// never a prior. Read only through [`Self::led_passes`].
     split_tokens_per_round_led: Option<f32>,
+    /// This model's replies guess ahead ONLY in a tree that flows
+    /// (`pipeline::DrafterUse::OnlyInAFlow`: a recurrent target with the flow
+    /// on); the same on every candidate of a plan. Such a split's yield is a
+    /// flow's, which counts the round trips it waited, so it holds only for a
+    /// plan whose every segment runs all on its card — the flow's own line
+    /// (`dsd_tree::trees_wanted`). Read only through [`Self::rounds_entered`]
+    /// and `parallax::priced_for_split` (gotcha #1321).
+    guesses_only_in_a_flow: bool,
     /// For THIS node only: how wide one run of layers a fresh worker would take,
     /// card and processor together, for a model the loader would split across
     /// them (`ModelProcessPool::fresh_run_layers_for_planning`). `None` for every
@@ -951,13 +960,40 @@ impl NodeCandidate {
     /// its head leads: the head guesses with what IT holds, which this node
     /// has not measured — `led_hop_ms` and the led roles keep the passes.
     /// At least one round: the prompt pass crosses every hop.
-    fn rounds_entered(&self, range: (u32, u32), num_layers: u32) -> f32 {
+    ///
+    /// Nor for a range this candidate does not run all on its card
+    /// ([`Self::runs_all_on_card`], `ahead` as [`Self::layers_by_device`])
+    /// where the model guesses only in a flow
+    /// ([`Self::guesses_only_in_a_flow`]): a flow's yield is counted in the
+    /// round trips it waited, and a far end that runs layers on its processor
+    /// queues the flow's forwards — 0.66 tokens a round on 12-17's 27B where
+    /// the yield credited was 1.31, measured over an all-card far end (gotcha
+    /// #1321). The plan as a whole is held to the same line by
+    /// `parallax::priced_for_split`. A/B `SWARMLLM_YIELD_BY_PLACEMENT=0`.
+    fn rounds_entered(&self, range: (u32, u32), ahead: u32, num_layers: u32) -> f32 {
         let passes = self.forward_passes();
         let whole_model = range.0 == 0 && range.1 == num_layers;
+        if self.guesses_only_in_a_flow
+            && yield_by_placement()
+            && !self.runs_all_on_card(range, ahead)
+        {
+            return passes;
+        }
         match self.split_tokens_per_round {
             Some(per_round) if !whole_model && per_round > 1.0 => (passes / per_round).max(1.0),
             _ => passes,
         }
+    }
+
+    /// Does this candidate run every layer of `range` on its card — `ahead` as
+    /// [`Self::layers_by_device`]? The ONE planner answer to the flow's own
+    /// question (`pipeline::every_segment_runs_on_a_card`): its first device
+    /// is a card ([`Self::has_gpu`], `NodeCapability::models_run_on_card` for
+    /// a peer) and nothing of the range goes beside it. Built from the same
+    /// two answers that price the range per device, so the credit and the
+    /// price cannot disagree about where the layers run.
+    pub(super) fn runs_all_on_card(&self, range: (u32, u32), ahead: u32) -> bool {
+        self.has_gpu && self.layers_by_device(range, ahead).1 == 0
     }
 
     /// Leading tokens of this request's prompt that running `range` here would
@@ -3408,6 +3444,17 @@ fn drafter_room_priced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("SWARMLLM_DRAFTER_ROOM_PRICED").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// `SWARMLLM_YIELD_BY_PLACEMENT=0` credits a flow-only model's split yield to
+/// every plan, wherever its layers run — the rule before gotcha #1321, for an
+/// A/B inside one binary (`NodeCandidate::rounds_entered`,
+/// `parallax::priced_for_split`). Read once.
+pub(super) fn yield_by_placement() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_YIELD_BY_PLACEMENT").map_or(true, |v| v.trim() != "0")
     })
 }
 
@@ -5885,6 +5932,12 @@ impl PipelineScheduler {
             far_head_yield(crate::daemon::state::split_rounds::SplitTail::Here);
         let split_tokens_per_round_far_head_far_tail =
             far_head_yield(crate::daemon::state::split_rounds::SplitTail::Far);
+        // Whether those yields are a flow's (`NodeCandidate::guesses_only_in_a_flow`):
+        // the drafter's one answer for this target, as the room it is left reads.
+        let guesses_only_in_a_flow = matches!(
+            crate::inference::pipeline::DrafterUse::for_target(&self.shared_state, &manifest.id),
+            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow)
+        );
         // And for a chain its head leads (#492): measured only, timed on this
         // node's clock — no prior, no exploration. For any request a head may
         // lead (`PromptPlan::head_may_lead`), not only one THIS node could
@@ -7095,6 +7148,7 @@ impl PipelineScheduler {
                     est_tokens_per_sec,
                     layer_work,
                     experts_share,
+                    guesses_only_in_a_flow,
                     activation_bytes_per_token,
                     stated_ms_per_layer: stated_decode_ms_per_layer(
                         reported.as_ref().and_then(|r| r.decode_us_per_layer),
@@ -7541,7 +7595,7 @@ impl PipelineScheduler {
         // Spread over the ROUNDS the per-token terms beside it are paid for —
         // fewer than the passes where this model's splits guess ahead
         // (`NodeCandidate::rounds_entered`, FUTURE_WORK #3 (d)).
-        let rounds = candidate.rounds_entered((current_layer, range.1), num_layers);
+        let rounds = candidate.rounds_entered((current_layer, range.1), 0, num_layers);
         let cold_load_per_layer =
             candidate.cold_load_ms((current_layer, range.1)) / covered / rounds;
         // Reading the prompt, at the search's rate (`parallax::prefill_ms_per_layer`)

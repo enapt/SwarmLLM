@@ -445,7 +445,7 @@ pub(super) fn chain_tokens_per_round(
     let priced = priced_for_split(candidates, segments, local);
     let c = priced.iter().find(|c| c.node_id == first.node_id)?;
     let passes = c.forward_passes();
-    let rounds = c.rounds_entered(first.layer_range, num_layers);
+    let rounds = c.rounds_entered(first.layer_range, 0, num_layers);
     (rounds < passes).then(|| passes / rounds)
 }
 
@@ -749,7 +749,7 @@ fn vertex_cost_as(
     // chain's head guesses with what it holds, credited only where such
     // chains were timed here (`NodeCandidate::led_passes`, #492).
     let passes = match role {
-        ChainRole::DrivenFromHere => c.rounds_entered(range, num_layers),
+        ChainRole::DrivenFromHere => c.rounds_entered(range, ahead, num_layers),
         ChainRole::LeadsTheChain | ChainRole::InLedChain => c.led_passes(),
     };
     let compute_ms = per_layer_ms * layers * passes;
@@ -1832,9 +1832,32 @@ fn priced_for_head(
     )
 }
 
+/// May a split of a model that guesses only in a flow be credited the flow's
+/// yield — does EVERY segment of it run all on its card
+/// (`NodeCandidate::runs_all_on_card`), the line the flow itself starts by
+/// (`pipeline::every_segment_runs_on_a_card`)? The search credits vertex by
+/// vertex (`NodeCandidate::rounds_entered`); this holds the plan as a whole to
+/// it, so a card segment of a plan with a processor share is not credited a
+/// yield no flow over that plan can have (gotcha #1321). A segment with no
+/// candidate is not known to run on a card. Always true for another model, or
+/// with `SWARMLLM_YIELD_BY_PLACEMENT=0`.
+fn flow_yield_holds_for(candidates: &[NodeCandidate], segments: &[PipelineSegment]) -> bool {
+    if !super::yield_by_placement() || !candidates.iter().any(|c| c.guesses_only_in_a_flow) {
+        return true;
+    }
+    segments.iter().all(|s| {
+        candidates
+            .iter()
+            .find(|c| c.node_id == s.node_id)
+            .is_some_and(|c| c.runs_all_on_card(s.layer_range, 0))
+    })
+}
+
 /// `candidates` as the split `segments` is priced: by its head (#573) and its
 /// tail (#3 (j5)) — the shape the search priced it as ([`route_each_tail`]).
-/// Unchanged for one segment, whose price no yield moves.
+/// Unchanged for one segment, whose price no yield moves. A flow-only model's
+/// split with a segment not all on its card at one token a round
+/// ([`flow_yield_holds_for`]).
 fn priced_for_split<'a>(
     candidates: &'a [NodeCandidate],
     segments: &[PipelineSegment],
@@ -1844,6 +1867,20 @@ fn priced_for_split<'a>(
     else {
         return std::borrow::Cow::Borrowed(candidates);
     };
+    if !flow_yield_holds_for(candidates, segments) {
+        return std::borrow::Cow::Owned(
+            candidates
+                .iter()
+                .map(|c| NodeCandidate {
+                    split_tokens_per_round: None,
+                    split_tokens_per_round_far_tail: None,
+                    split_tokens_per_round_far_head: None,
+                    split_tokens_per_round_far_head_far_tail: None,
+                    ..c.clone()
+                })
+                .collect(),
+        );
+    }
     match priced_for_head(candidates, SplitHead::of(&first.node_id, local_node_id)) {
         std::borrow::Cow::Borrowed(c) => priced_for_tail(c, tail),
         std::borrow::Cow::Owned(at_head) => {
@@ -3014,6 +3051,7 @@ mod tests {
             est_tokens_per_sec,
             layer_work: 1.0,
             experts_share: 0.0,
+            guesses_only_in_a_flow: false,
             activation_bytes_per_token: ACTIVATION_BYTES_PER_TOKEN as f32,
             observed_latency_ms_per_layer: None,
             observed_latency_timed_on: None,
@@ -7502,6 +7540,7 @@ mod transfer_cost_tests {
             est_tokens_per_sec: 20.0,
             layer_work: 1.0,
             experts_share: 0.0,
+            guesses_only_in_a_flow: false,
             activation_bytes_per_token: ACTIVATION_BYTES_PER_TOKEN as f32,
             observed_latency_ms_per_layer: None,
             observed_latency_timed_on: None,

@@ -1488,7 +1488,14 @@ the yield by the far segments' placement (all on a card or not), or credit a roo
 all on a card. The flow's own tree line did not hold this flow back because it asks a PEER only whether it has a card
 (`pipeline::every_segment_runs_on_a_card` → `models_run_on_card`), never how the range runs — so the planner
 (`NodeCandidate::layers_by_device`) and the gate answer "does this segment run all on its card" two ways; one answer
-for both is the design question (gotcha #1321, design debate 2026-12-17).
+for both is the design question (gotcha #1321, design debate 2026-12-17). **Planner half SHIPPED 2026-12-17** (design
+debate: Fable + Opus drafts, Opus judge — one predicate, held at the vertex AND the plan): for a model that guesses
+only in a flow, `NodeCandidate::rounds_entered` and `parallax::flow_yield_holds_for` credit a split's yield only where
+every segment runs all on its card (`runs_all_on_card`); A/B `SWARMLLM_YIELD_BY_PLACEMENT=0`. **Residual (next)**:
+carry that answer in the plan so the flow's gate reads it for a peer instead of `models_run_on_card`, computed after
+`cut_for_the_flow`; record a flow-only model's yield only from a plan all on cards (or key it by placement, once
+`HowServed` can say card or processor behind a features bit). Fleet A/B of the planner half: the 27B's first ask
+should take the plain split.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
