@@ -742,6 +742,10 @@ impl NetworkManager {
                                 rtt_ms as f32,
                                 pex_resp.coord,
                             );
+                            // The same sample prices the peer until a forward
+                            // to it is timed (#616) — the raw last one stays
+                            // `latency_ms` for the waits built from it.
+                            self.shared_state.note_exchange_round_trip(&node_id, rtt_ms);
                         }
                     }
                     // SEC: Only process PEX from registered peers

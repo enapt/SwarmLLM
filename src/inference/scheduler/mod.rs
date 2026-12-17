@@ -7438,11 +7438,14 @@ impl PipelineScheduler {
 
         let entry = self.shared_state.peer_registry.get(node_id);
         // What forwarding to this peer has actually cost, when we have sent
-        // it any; the health ping is the fallback for a peer we have not.
-        // The ping is a request_response round trip too, but taken when the
-        // peer is idle — it cannot see the queueing a loaded event loop adds
+        // it any; its recent exchanges are the fallback for a peer we have
+        // not — the least of the last four, never the last one alone, which
+        // after a restart read 3-7x the link (#616). Those are taken when the
+        // peer is idle — they cannot see the queueing a loaded event loop adds
         // to every forward (gotcha #386), which is the figure routing prices.
-        let measured = entry.as_ref().and_then(|p| p.round_trip_ms());
+        let measured = entry
+            .as_ref()
+            .and_then(|p| self.shared_state.priced_round_trip_ms(p));
         let trust = entry.as_ref().map(|p| p.trust_score).unwrap_or(0.3);
         let direct = self.shared_state.connected_node_ids.contains(node_id);
 
@@ -8498,7 +8501,8 @@ impl PipelineScheduler {
                 .as_ref()
                 .map(|c| c.est_tokens_per_sec_7b)
                 .unwrap_or(0.0);
-            let latency_ms = peer.latency_ms.unwrap_or(200);
+            // Priced as routing prices it (#616), never the last raw sample.
+            let latency_ms = self.shared_state.priced_round_trip_ms(peer).unwrap_or(200);
             peers.push(parallax_allocator::PeerCapacity {
                 node_id,
                 layer_capacity,

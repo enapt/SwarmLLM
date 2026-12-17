@@ -207,6 +207,11 @@ pub fn serialize_peer_to_json(
         .map(|f| (f.min(), f.len()))
         .unwrap_or((None, 0));
     let tab = state.metrics.peer_exchange.tab_of(&peer.node_id);
+    // What the planner PRICES this peer's round trip at (#616): a forward's
+    // smoothed figure once one was timed, else the least of its last four
+    // exchanges — beside `latency_ms`, the last raw sample, so a field read
+    // sees whether a spike was priced.
+    let priced_rtt_ms = state.priced_round_trip_ms(peer);
     let mut obj = serde_json::json!({
         "node_id": format!("{}", peer.node_id),
         "nickname": nickname,
@@ -339,6 +344,9 @@ pub fn serialize_peer_to_json(
         // is its clock's Unix seconds, `ran_secs` how long the worker ran.
         "worker_ends": peer.capability.as_ref().map(|c| &c.worker_ends),
     });
+    if let Some(o) = obj.as_object_mut() {
+        o.insert("priced_rtt_ms".into(), serde_json::json!(priced_rtt_ms));
+    }
     if let Some(o) = obj.as_object_mut() {
         // WHY it takes no work, in its own word, beside `can_serve_inference`
         // (`NodeCapability::inference_held_because`): `graphics_gone`,

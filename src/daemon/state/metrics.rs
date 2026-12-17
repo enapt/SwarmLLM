@@ -43,6 +43,13 @@ pub struct MetricsProviders {
     /// Serf's equivalent is a median.
     pub network_coord_samples:
         DashMap<crate::types::NodeId, swarmllm_types::netcoord::LatencyFilter>,
+    /// Each peer's last few exchange round trips (PEX answer and health pong),
+    /// whose least PRICES a peer no forward has been timed to yet (#616).
+    /// Written ONLY by `SharedState::note_exchange_round_trip` (the two writers
+    /// of `PeerInfo::latency_ms`); read ONLY by
+    /// `SharedState::priced_round_trip_ms`. Memory only.
+    pub(crate) exchange_samples:
+        DashMap<crate::types::NodeId, super::exchange_price::ExchangeSamples>,
     /// How long each model's recent replies ran — the length the planner
     /// prices a reply's per-token costs for when the request states no
     /// shorter bound (FUTURE_WORK #3 (b)). Written ONLY by

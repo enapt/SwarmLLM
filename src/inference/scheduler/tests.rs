@@ -5905,6 +5905,47 @@ fn an_unreadable_memory_figure_never_caps_a_peer() {
 /// cards 900 ms away (2026-09-03).
 const LOCAL_PROCESSOR_TPS: f32 = 8.0;
 
+/// #616: right after a restart no forward to any peer has been timed, so a
+/// plan rests on the peers' exchanges alone — and one sample can read 3-7x the
+/// link (Australia priced at 956 ms against the 128 it read three minutes
+/// later). The planner prices the least of the last four; the raw sample stays
+/// `latency_ms`, for the waits built from it.
+#[test]
+fn a_peer_no_forward_has_timed_is_priced_by_its_least_recent_exchange_not_a_lone_spike() {
+    use crate::daemon::state::exchange_price::ExchangePrice;
+    let state = make_shared_state();
+    let local = state.identity.node_id().clone();
+    let peer = NodeId([0x61; 32]);
+    let mut info = gpu_holder_info(&peer, 956, 20.0);
+    state.peer_registry.insert(peer.clone(), info.clone());
+    state.connected_node_ids.insert(peer.clone());
+    for ms in [131, 140, 956] {
+        state.note_exchange_round_trip(&peer, ms);
+    }
+
+    let (reach, latency, _) = PipelineScheduler::new(state.clone()).get_peer_metrics(&peer, &local);
+    assert!(matches!(reach, ReachTier::DirectMeasured));
+    assert_eq!(latency, 131, "priced at the spike, not the link");
+    assert_eq!(
+        state.peer_registry.get(&peer).unwrap().latency_ms,
+        Some(956),
+        "the raw sample is kept for the waits built from it"
+    );
+
+    let now = std::time::Instant::now();
+    assert_eq!(
+        state.priced_round_trip_ms_as(&info, ExchangePrice::Last, now),
+        Some(956),
+        "the A/B arm prices the last sample, as before"
+    );
+    info.ack_srtt_ms = Some(180);
+    assert_eq!(
+        state.priced_round_trip_ms_as(&info, ExchangePrice::LeastOfRecent, now),
+        Some(180),
+        "a timed forward is what forwarding costs, whatever the exchanges read"
+    );
+}
+
 /// A holder with a card advertising room, at `latency_ms`, stating a speed.
 fn gpu_holder_info(node: &NodeId, latency_ms: u32, tokens_per_sec: f32) -> PeerInfo {
     let mut cap = capability_with_gpu(Some(24_000));

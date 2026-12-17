@@ -2086,6 +2086,54 @@ other and cannot measure both.
 
 → `docs/invariants/scheduling.md`
 
+## A peer no forward has timed is priced by the least of its last four exchanges (2026-12-17, #616)
+
+Until a forward to a peer is acknowledged (`ack_srtt_ms`), the planner priced it by
+`PeerInfo::latency_ms` — the LAST raw sample of the PEX exchange (every 120 s) or the
+health pong (a ping flood-published over gossip, answered direct, every 30 s). After a
+restart that is every peer, and one sample can read 3-7x its link: the 27B's first plan
+on 2026-12-16 priced Australia at 956 ms against the 128 it read three minutes later,
+and went Italy's processor → TH → AU, 160 tokens in 160 s (the next plan, with AU at
+128, ran 5.05 tok/s); on 12-17 Italy's first sample was 1,188 against a direct-exchange
+minimum of 339 (`n1216b/pingsrc/s1.txt`, the live node polled every 2 s, 4-8 min after
+a restart).
+
+**Now `SharedState::priced_round_trip_ms` is the planner's figure**: the forward's
+smoothed figure where one was timed, else the least of the last four exchange samples
+(`daemon/state/exchange_price.rs`, both writers, a sample older than 10 min ignored),
+else the last sample. Read by `PipelineScheduler::get_peer_metrics` and
+`allocate_offline`; shown as `priced_rtt_ms` beside `latency_ms` in `/api/admin/peers`.
+**`latency_ms` itself stays the raw last sample** — `prompt_admission`'s answer wait and
+`remote_generate`'s hole wait build DEADLINES from it, and `whole_prompt_floor`
+subtracts it from a measured wait; a low figure would cut a slow peer's wait short
+exactly when it is slow.
+
+**Why the least of four**, against this section's neighbour "Latency wants an
+average": the average is for the ACK estimator, whose samples are many and whose miss
+must double the deadline (RFC 6298). An exchange sample after a restart is one of a
+handful, and its error is one-sided — queueing behind a busy event loop or a gossip
+hop only ADDS. Measured on `s1.txt` (each peer's sequence rebuilt from the polls;
+worst / mean over 4.5 min against the direct minimum): RFC 6298's smoothing, seeded by
+Italy's spike, priced it at 833 on average against 339; the median of three at 400; the
+least of four at 340. On the other seven peers all three sat within ~15%. A genuinely
+slower link is priced slower once four newer samples exist (two minutes at the pong's
+rate) — `only_the_last_four_count_so_a_link_that_got_slower_is_priced_slower`.
+
+**Prior art**: Ledlie, Pietzuch, Seltzer, "Stable and Accurate Network Coordinates"
+(ICDCS 2006) § 4.1 — the Moving Percentile filter, "a variant on the Moving Median
+filter": of the windows and percentiles tried on a PlanetLab trace with "rare but
+persistent" high outliers, "the 25th percentile of the previous four observations
+(i.e., the minimum)" best predicted the next observation, and "short histories, e.g.,
+only four observations, achieve the best performance". Their NSDI 2007 Azureus study
+used "a simple, short, moving median". We take the predictor for the PRICE only; the
+coordinate keeps `LatencyFilter`'s 30-minute minimum, a DISTANCE.
+
+A/B `SWARMLLM_EXCHANGE_PRICE=last` (the last sample, as before). Test
+`a_peer_no_forward_has_timed_is_priced_by_its_least_recent_exchange_not_a_lone_spike`
+(red under the switch). **Not covered**: a peer's first ~90 s, when its window holds one
+or two samples — the first can still be the spike. The field read: `priced_rtt_ms`
+against `latency_ms` in `/api/admin/peers` in the first minutes after a restart.
+
 ## What a peer costs per VISIT is not what it costs per layer
 
 **Rule**: `.claude/rules/arch-scheduling.md` § "What a peer costs per VISIT".

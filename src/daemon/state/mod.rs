@@ -22,6 +22,7 @@ mod credits;
 pub(crate) mod declined_leads;
 pub(crate) mod demand_heard;
 mod events;
+pub(crate) mod exchange_price;
 pub(crate) mod flow_balance;
 pub(crate) mod forward_streams;
 mod hf;
@@ -1637,6 +1638,7 @@ impl SharedState {
                 network_coord: std::sync::RwLock::new(swarmllm_types::netcoord::NetworkCoord::new()),
                 network_coord_published: std::sync::Mutex::default(),
                 network_coord_samples: dashmap::DashMap::new(),
+                exchange_samples: dashmap::DashMap::new(),
                 reply_lengths: reply_lengths::ReplyLengths::default(),
                 peer_links: peer_links::PeerLinks::default(),
                 split_rounds: split_rounds::SplitRounds::default(),

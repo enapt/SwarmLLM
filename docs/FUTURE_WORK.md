@@ -36,8 +36,8 @@ residual).
 **2026-12-17: the order after v0.3.349** (it ships #367 (d)'s read-as-one load and #463's drafter room again):
 **#617** — a 27B question got no token in 15 minutes — had both halves SHIPPED on 12-17 (a silent head is barred and
 the request re-planned; a cold node's range on disk now cuts a peer's, so a chain can start on its card), its residual
-P2. Next: (1) **#574 step 1** — the 27B's split speed (its code map is in the entry); (2) **#616** — the price after a
-restart.
+P2; **#616** — the price after a restart — SHIPPED 12-17 (the least of a peer's last four round trips). Next: **#574
+step 1** — the 27B's split speed (its code map is in the entry).
 
 **2026-12-15: the order after v0.3.346** (it shipped #604's 65,536-token context with memory still planned for 8,192
 (#608), #605's saved prompts on disk and #606's 8-bit cache on x86 processors). The newest users are agents (OpenClaw,
@@ -1468,7 +1468,7 @@ tests pinning `cold_load_ms == 0` for a SERVES_SLICES peer.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
-`P2` · routing, first hour · **OPEN** — 2026-12-17 · related: #3, #574
+`P2` · routing, first hour · **SHIPPED 2026-12-17** (the least of four; the first ~90 s after a peer connects is the residual) — 2026-12-17 · related: #3, #574
 
 **Seen 2026-12-16 13:20Z** (field read, this node 6 min after a restart, `~/swarmllm-gate/n1216b/field/ask27_1`): the
 27B's first plan priced AU (`aa3d1e66`) at `latency_ms=956` and went IT `[0,15)` on its processor → TH → AU, 160 tokens
@@ -1519,6 +1519,14 @@ for distance.
 **Restart rig, first start (2026-12-17 21:14Z, `~/swarmllm-gate/n1216b/restart616/`)**: 4 min after the start every
 peer's priced figure sat within 1.13x of its measured minimum (IT 355 vs 316, CH 249 vs 221) — the spike did not recur
 in this start. The rig was stopped after one start for #617; one start is not a verdict.
+**SHIPPED 2026-12-17**: `SharedState::priced_round_trip_ms` — the forward's smoothed figure where one was timed, else
+the LEAST of the last four exchange samples (PEX and pong, `daemon/state/exchange_price.rs`), else the last; read by
+`get_peer_metrics` and `allocate_offline`, shown as `priced_rtt_ms` in `/api/admin/peers`; `latency_ms` stays raw for
+the deadlines. Ledlie, Pietzuch, Seltzer (ICDCS 2006) § 4.1 chose the same predictor ("the 25th percentile of the
+previous four observations (i.e., the minimum)"). A/B `SWARMLLM_EXCHANGE_PRICE=last`; evidence
+`docs/invariants/scheduling.md` § "A peer no forward has timed is priced by the least of its last four exchanges".
+**Residual**: a peer's first ~90 s (one or two samples), and the field read — `priced_rtt_ms` against `latency_ms`
+after the next restart on a release carrying this.
 
 #### #617 — A 27B question got no token in 15 minutes: its plan handed the head to a processor that had to load 30 layers, and the silent head was then driven again
 `P2` · split reliability, the models between · **PARTIAL** ((b) the retry and (a)'s cause shipped 2026-12-17; a peer's load rate held to what it delivered is the residual) — 2026-12-17 · related: #610 (3), #574, #616, #3 (a)
@@ -5293,7 +5301,8 @@ branch (`ffn_gate`/`ffn_up`, Q8_0 [2816, 2112] in every layer of the UD Q4_K_M u
 never joined at all, so its two products became one twice as wide and the card adds the sum up in another order (the
 shape-chosen cuBLAS kernel `Mlp::forward`'s doc describes). One question's reply is the same in all three arms; the
 other's follows the switch (on and on again agree word for word; off opens "Here is the most efficient way" where on
-opens "Here is a clean, efficient implementation"), both correct. **Small, open**: the load's DIAG counter (`layers/mod.rs`
+opens "Here is a clean, efficient implementation"), both correct.
+**Small, open**: the load's DIAG counter (`layers/mod.rs`
 `merge_projections_sharing_an_input`) visits only `FfnVariant::Dense`, so it reports `feed_forward_read_as_one=0` for a
 model whose dense branch sits beside its experts — count that branch too.
 

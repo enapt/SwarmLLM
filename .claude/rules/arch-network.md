@@ -452,7 +452,7 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `inference::pipeline::remote_generate::StreamReassembler`: reorders a remote reply's tokens.
 - `RetainedReplies`, `SwarmMessage::ResendTokens`: fill a hole in a served reply.
 - `NodeCapability.cpu`: a processor described like a card.
-- `PeerInfo::ack_srtt_ms`, `PeerInfo::round_trip_ms`: routing COST; distance is `LatencyFilter::min`.
+- `round_trip_ms`: raw COST (deadlines); price `priced_round_trip_ms`; distance `LatencyFilter::min`.
 - `mem_bandwidth::remeasure_keeping_the_best`: may rise, never fall.
 - `update::PeerVersionWatch`: a peer's version only brings the check forward.
 - `update::SelfUpdateBlocker`: why this node cannot update itself.

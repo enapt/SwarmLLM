@@ -2023,7 +2023,9 @@ impl PeerInfo {
     /// (`ack_srtt_ms`, taken on real work, so it sees a loaded peer's
     /// queueing), else the health ping (`latency_ms`, taken idle). `None`
     /// before either was measured. A COST — what routing or a wait prices —
-    /// read as the sample is. Never a DISTANCE: the smoothed figure carries
+    /// read as the sample is; the planner prices the daemon's
+    /// `SharedState::priced_round_trip_ms` instead, which reads past a lone
+    /// spike in the last sample (#616). Never a DISTANCE: the smoothed figure carries
     /// transfer and a starting peer's queueing (2.5-5 s on a 20 ms link through
     /// a first request); distance is the least round trip measured, the
     /// daemon's `LatencyFilter` window.

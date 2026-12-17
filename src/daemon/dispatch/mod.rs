@@ -3019,12 +3019,21 @@ pub(crate) async fn dispatch_network_messages(
                                                 _ => None,
                                             }
                                         };
-                                        if let Some(mut peer) = shared_state.peer_registry.get_mut(&sender_id) {
+                                        let known = if let Some(mut peer) = shared_state.peer_registry.get_mut(&sender_id) {
                                             peer.active_request_count = active_request_count;
                                             peer.last_seen = chrono::Utc::now();
                                             if let Some(rtt) = rtt_ms {
                                                 peer.latency_ms = Some(rtt);
                                             }
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        // After the guard drops (gotcha #10): the
+                                        // sample also prices the peer until a
+                                        // forward to it is timed (#616).
+                                        if let (true, Some(rtt)) = (known, rtt_ms) {
+                                            shared_state.note_exchange_round_trip(&sender_id, rtt);
                                         }
                                     }
                                     // Ephemeral key exchange for forward secrecy
