@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #619**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #620**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3482,6 +3482,25 @@ the field, plus a failure class that separates "unreachable / no worker"
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
 
 ### Network and transport
+
+#### #619 — A downloaded part's chunk is written to disk on the network loop
+`P3` · network / latency · **OPEN** (seen 2026-12-17; cause not yet separated) · related: #314, gotcha #11
+
+**Seen 2026-12-17** (the live node, v0.3.350, uptime ~1.3 h, while it fetched a Qwen3.6 35B part during the tier run):
+two `DIAG: network event loop stalled` lines, both `arm=swarm_event:RequestResponse:reply:ShardData`, 132 and 267 ms,
+`on_cpu_ms=141` / `280`, `off_cpu_ms=0`, `disk_faults=0`, `likely="work on the processor"`. That arm
+(`network/manager/requests.rs`, `SwarmResponse::ShardData`) calls `ShardStore::write_chunk` — an `OpenOptions::open`,
+a seek and a `write_all` of up to `SHARD_CHUNK_SIZE` (8 MiB) through `std::fs` — on the loop, and clones the chunk
+for the acquisition manager when an owner's download is running. #314 moved database commits off the loop; a chunk
+write was never measured. Every latency this node measures while a part downloads includes the stall. **Not yet
+separated**: an 8 MiB write into the page cache is normally a few ms; 141-280 ms ON the processor with no wait reads
+like the kernel reclaiming pages under WSL2's page-cache pressure (`env_wsl_memory.md`), which any thread writing
+would pay — so first time `write_chunk` itself (a span around it at debug) against the stall lines before moving it.
+**If it is the write**: hand the write to the blocking pool and continue the transfer (the next request, `landed`, the
+failure paths) from its completion, in offset order per part, as `peer_cache::CacheWriter` does for the cache.
+Prior art: tokio's own `tokio::fs` runs every `std::fs` call on the blocking pool (`spawn_blocking`) for exactly this
+reason — a runtime thread must not block on file I/O.
+
 
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
 `P3` · network · **PARTIAL** — 2026-10-02, narrowed 2026-10-07, recurred 2026-10-30/31, **cause found and fixed 2026-11-02** (field check left) · history: archive row #155, gotcha #774, #1020
