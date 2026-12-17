@@ -1447,11 +1447,14 @@ plan, here `[0,21)` → AU `[21,64)`: code 160 tokens 4.43 tok/s (first token 1.
 tokens** — the n-gram loop guessed nothing. So the 27B is bound by tokens per round, not by AU's card share.
 **(3) could not run** (`abba.sh`, FLOW = `SWARMLLM_FAILED_FLOW_HOLD=0 SWARMLLM_FLOW_BY_PACE=0`, LOOP =
 `SWARMLLM_RECURRENT_FLOW=0`, A B B A, 06:20-06:51Z): no flow started in either FLOW arm — "no drafter here grows this
-recurrent model's tree on a card" (the plan left the 2B drafter room for 10 card layers of the 23 it needs) and
-"under the tree line: every segment on a card false" (AU's 4 processor layers). And AU's worker died at the first
-prompt pass after each fresh load, four times (#367 (d)'s card shape, below there), so arms re-planned through the
-processor peers: 1.2-3.7 tok/s, no comparison. Before (3) can mean anything: the drafter's card room here, and
-AU's part all on its card.
+recurrent model's tree on a card" (the plan left the 2B drafter room for 10 card layers of the 23 it needs) and "under
+the tree line: every segment on a card false" — not AU's 4 processor layers, as first written here: the check's peer
+half reads only `NodeCapability::models_run_on_card()` (a card and no model memory budget, for the whole computer,
+never the range), which AU passed on 12-17 with 32 processor layers; so it was this node's part
+(`runs_whole_on_the_card_for_a_plan`) or AU's capability that moment (corrected 2026-12-17). And AU's worker died at
+the first prompt pass after each fresh load, four times (#367 (d)'s card shape, below there), so arms re-planned
+through the processor peers: 1.2-3.7 tok/s, no comparison. Before (3) can mean anything: the drafter's card room here,
+and AU's part all on its card.
 **Step 1 is not a pricing change alone (code map 2026-12-17).** A candidate carries ONE price today: a slice its copy
 covers gets the copy's placement and no load (`NodeCandidate::layers_by_device` returns at the covering copy;
 `layers_added_by` → `cold_load_ms` 0), an uncovered one the fresh fill plus the load. And the peer decides view-or-fresh
@@ -1482,8 +1485,10 @@ each check fixed at 864 ms (`check_fixed_ms`), 807 of 1,138 answered rows dead a
 round trips it waited, so it depends on how the far end runs its layers, and `split_rounds` keys it by (model, head,
 tail) only; one such reply moves the price only after four (`recent_by_model`). **Next (design, before code)**: key
 the yield by the far segments' placement (all on a card or not), or credit a room plan only where its far segments run
-all on a card, as the flow's own tree line asks (12-16: "every segment on a card false"); and find why the tree line
-did not hold this flow (shape "peer-last").
+all on a card. The flow's own tree line did not hold this flow back because it asks a PEER only whether it has a card
+(`pipeline::every_segment_runs_on_a_card` → `models_run_on_card`), never how the range runs — so the planner
+(`NodeCandidate::layers_by_device`) and the gate answer "does this segment run all on its card" two ways; one answer
+for both is the design question (gotcha #1321, design debate 2026-12-17).
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
