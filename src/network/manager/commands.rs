@@ -494,8 +494,6 @@ impl NetworkManager {
         }
     }
 
-    /// Broadcast a message via GossipSub — a parts list too long for one
-    /// message as the pieces every receiver takes ([`pieces_if_too_long`]).
     /// Publish what an arm queued while it ran (`deferred_broadcasts`):
     /// a sync handler cannot await the publish itself.
     pub(super) async fn flush_deferred_broadcasts(&mut self) {
@@ -504,6 +502,8 @@ impl NetworkManager {
         }
     }
 
+    /// Broadcast a message via GossipSub — a parts list too long for one
+    /// message as the pieces every receiver takes ([`pieces_if_too_long`]).
     pub(super) async fn handle_broadcast(&mut self, msg: SwarmMessage) {
         if let Some(pieces) = pieces_if_too_long(&msg) {
             for piece in pieces {

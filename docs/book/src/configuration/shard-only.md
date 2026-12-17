@@ -26,13 +26,18 @@ SwarmLLM automatically extracts `gguf_header.bin` from `shard_000.bin` when firs
 
 ## Manual Shard Assignment (--shards)
 
-For multi-node split inference, assign each node a subset of shards:
+For a model you run by hand (`--model`, a path to its GGUF file), assign each node a subset of its shards:
 
 ```bash
-./swarmllm run --shards "0-3"    # This node handles shards 0, 1, 2, 3
+./swarmllm run --model ./model.gguf --shards "0-3"    # This node handles shards 0, 1, 2, 3 of that model
 ```
 
-The range is saved and restored every time the node starts — even if you later start it without `--shards`. To go back to holding every shard, start once with `--shards all`.
+**A range applies only beside `--model`.** Part numbers mean different layers in every model, so a range splits the one
+model you name. Without `--model` the node ignores the range and says so at start; the auto-manager then decides which
+parts of each model this computer holds. (Earlier releases applied a range to every model the auto-manager kept, and a
+computer could fill its disk with the first parts of fifty models.)
+
+The range is saved and restored every time the node starts — even if you later start it without `--shards`. To clear it, start once with `--shards all`.
 
 **Behavior when `--shards` is set:**
 - The node only advertises the specified shard indices
@@ -45,14 +50,14 @@ Run a 7B model across two machines:
 
 ```bash
 # Machine A (shards 0-3, layers 0-13):
-./swarmllm run --shards "0-3" --bootstrap "/ip4/MACHINE_B_IP/udp/8800/quic-v1/p2p/PEER_ID"
+./swarmllm run --model ./model.gguf --shards "0-3" --bootstrap "/ip4/MACHINE_B_IP/udp/8800/quic-v1/p2p/PEER_ID"
 
 # Machine B (shards 4-7, layers 14-27):
-./swarmllm run --shards "4-7" --bootstrap "/ip4/MACHINE_A_IP/udp/8800/quic-v1/p2p/PEER_ID"
+./swarmllm run --model ./model.gguf --shards "4-7" --bootstrap "/ip4/MACHINE_A_IP/udp/8800/quic-v1/p2p/PEER_ID"
 ```
 
 Both nodes discover each other, assemble a distributed pipeline, and forward hidden-state activations between them. The pipeline is assembled automatically by the InferenceRouter.
 
 ## Without --shards
 
-If you have never used `--shards` (or cleared it with `--shards all`), the node auto-detects and advertises **all** local shards. This is the normal mode for most users — `--shards` is only needed when you want explicit control over which layers a node handles.
+Without `--model`, or if you have never used `--shards` (or cleared it with `--shards all`), the node auto-detects and advertises **all** local shards. This is the normal mode for most users — `--shards` is only needed when you want explicit control over which layers a node handles.

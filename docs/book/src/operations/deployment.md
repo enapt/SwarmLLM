@@ -200,14 +200,15 @@ Use bootstrap peers or invite codes:
 
 ### Split Inference Cluster
 
-For a dedicated split-inference setup across multiple machines:
+For a dedicated split-inference setup across multiple machines, each running the same model by hand (a range
+applies only beside `--model`; see [Shard-only mode](../configuration/shard-only.md)):
 
 ```bash
 # Machine A: shards 0-3
-./swarmllm run --shards "0-3" --bootstrap "/ip4/MACHINE_B/udp/8800/quic-v1/p2p/..."
+./swarmllm run --model ./model.gguf --shards "0-3" --bootstrap "/ip4/MACHINE_B/udp/8800/quic-v1/p2p/..."
 
 # Machine B: shards 4-7
-./swarmllm run --shards "4-7" --bootstrap "/ip4/MACHINE_A/udp/8800/quic-v1/p2p/..."
+./swarmllm run --model ./model.gguf --shards "4-7" --bootstrap "/ip4/MACHINE_A/udp/8800/quic-v1/p2p/..."
 ```
 
 ## Firewall
