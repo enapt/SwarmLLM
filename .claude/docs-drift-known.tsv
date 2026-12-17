@@ -243,6 +243,7 @@ names	docs/FUTURE_WORK.md	mullo_epi32	`mullo_epi32`
 names	docs/FUTURE_WORK.md	n314r_au_poll	`n314r_au_poll.txt`
 names	docs/FUTURE_WORK.md	n_ON_1	`n_ON_1`
 names	docs/FUTURE_WORK.md	never_cut_from_the_count	`…never_cut_from_the_count`
+names	docs/FUTURE_WORK.md	non_blocking	`non_blocking`
 names	docs/FUTURE_WORK.md	note_piece_timed	`note_piece_timed`
 names	docs/FUTURE_WORK.md	num_ctx	`num_ctx`
 names	docs/FUTURE_WORK.md	num_splits_heuristic	`num_splits_heuristic`
@@ -735,6 +736,7 @@ names	memory/open_cautions.md	thermal_check_once	`thermal_check_once.ps1`
 names	memory/open_cautions.md	tier_1120a	`tier_1120a`
 names	memory/open_cautions.md	user_idle	`user_idle.ps1`
 names	memory/release_gate.md	CAND_BIN	`CAND_BIN`
+names	memory/release_gate.md	LIBRARY_PATH	`LIBRARY_PATH`
 names	memory/release_gate.md	NODE_ARGS	`NODE_ARGS=-v`
 names	memory/release_gate.md	PREV_BIN	`PREV_BIN`
 names	memory/release_gate.md	llama_server	`llama_server`
@@ -770,6 +772,7 @@ paths	docs/FUTURE_WORK.md	Kind::of	defined under ['', 'api::claude_sub', 'api::o
 paths	docs/FUTURE_WORK.md	Kind::of	defined under ['', 'api::claude_sub', 'api::tool_parse']
 paths	docs/FUTURE_WORK.md	LlamaModel::vocab	defined under ['inference::pipeline::prompt', 'inference::reply_grammar', 'inference::split::entry']
 paths	docs/FUTURE_WORK.md	MmqFailure::NoRoom	defined under ['daemon::state::canonical', 'inference::split::block_drafter', 'inference::split::mtp']
+paths	docs/FUTURE_WORK.md	OpenOptions::open	defined under ['crypto::gossip_seal', 'crypto::session', 'daemon::state::requester_guesses']
 paths	docs/FUTURE_WORK.md	PeerCondition::Always	defined under ['model::shard']
 paths	docs/FUTURE_WORK.md	PromptAdmissionVerdict::Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::scheduler::cached_prefix']
 paths	docs/FUTURE_WORK.md	PromptAdmissionVerdict::Refused::counted	defined under ['daemon::state::prompt_admission', 'inference::pipeline::prompt_admission', 'inference::split::prefix_cache']
@@ -852,6 +855,7 @@ paths	memory/code-map-backend.md	DialOpts::from	defined under ['api::openai::res
 paths	memory/code-map-backend.md	Guard::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	memory/code-map-backend.md	types::inference::stream_seq	defined under ['daemon::state', 'inference::worker_ipc', 'network::manager::relay']
 paths	memory/code-map.md	Command::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
+paths	memory/next_up.md	EnvFilter::new	defined under ['api::claude_session::manager', 'api::claude_sub', 'api::middleware']
 paths	memory/open_cautions.md	inference::cuda_graph::cuda::a_captured_copy_is_read_as_a_launch_naming_its_source_and_destination	defined under ['inference::cuda_graph']
 paths	memory/open_cautions.md	types::PartsNotListed	defined under ['swarmllm_types::node']
 sections	.claude/skills/sweep/SKILL.md	no such file	file.md

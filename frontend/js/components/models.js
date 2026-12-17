@@ -801,13 +801,17 @@
     ];
     var t = data.tokenizer || {};
     if (t.model != null) basicFields.push([I18n.t('models.meta_tokenizer_model'), t.model]);
-    html += '<table class="meta-table"><thead><tr><th colspan="2">' + U.escapeHtml(I18n.t('models.meta_model_params')) + '</th></tr></thead><tbody>';
-    basicFields.forEach(function(f) {
-      if (f[1] != null) {
+    // One row builder for both tables, so a label is escaped (and a number
+    // written in the reader's language) the same way in each.
+    function metaRows(fields) {
+      return fields.map(function(f) {
+        if (f[1] == null) return '';
         var val = typeof f[1] === 'number' ? f[1].toLocaleString(U.uiLocale()) : U.escapeHtml(String(f[1]));
-        html += '<tr><td class="meta-key">' + f[0] + '</td><td class="meta-val">' + val + '</td></tr>';
-      }
-    });
+        return '<tr><td class="meta-key">' + U.escapeHtml(f[0]) + '</td><td class="meta-val">' + val + '</td></tr>';
+      }).join('');
+    }
+    html += '<table class="meta-table"><thead><tr><th colspan="2">' + U.escapeHtml(I18n.t('models.meta_model_params')) + '</th></tr></thead><tbody>';
+    html += metaRows(basicFields);
     html += '</tbody></table>';
 
     // Advanced params: GQA/RoPE/RMS internals + raw tokenizer ids + tensor
@@ -828,12 +832,7 @@
     if (hasAdvanced) {
       html += '<details class="meta-advanced-details"><summary>' + U.escapeHtml(I18n.t('models.meta_advanced')) + '</summary>';
       html += '<table class="meta-table"><tbody>';
-      advancedFields.forEach(function(f) {
-        if (f[1] != null) {
-          var val = typeof f[1] === 'number' ? f[1].toLocaleString(U.uiLocale()) : U.escapeHtml(String(f[1]));
-          html += '<tr><td class="meta-key">' + U.escapeHtml(f[0]) + '</td><td class="meta-val">' + val + '</td></tr>';
-        }
-      });
+      html += metaRows(advancedFields);
       html += '</tbody></table>';
       if (tens.count) html += '<div class="meta-tensor-info">' + I18n.t('models.meta_tensor_info', { count: tens.count, offset: U.formatBytes(tens.data_offset || 0) }) + '</div>';
       html += '</details>';
