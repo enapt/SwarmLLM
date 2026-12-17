@@ -2,8 +2,8 @@
 
 // ============================================================================
 // SwarmLLM — Welcome Tour Component
-// One-time first-run modal that explains the 4 most important header
-// elements. Triggered by Setup.complete / Setup.finish; re-openable from
+// One-time first-run modal that explains four things to know to get started:
+// the model picker, the Models page, automatic storage and Settings. Triggered by Setup.complete / Setup.finish; re-openable from
 // Settings via #btn-show-welcome.
 // ============================================================================
 

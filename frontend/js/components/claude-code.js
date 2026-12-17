@@ -1438,7 +1438,6 @@
       return 'default';
     },
 
-    // Lightweight markdown renderer for response text — tables, lists, bold, code
     _addExpandBtn: function(parentEl, toolName, fullText, isDiff) {
       var btn = document.createElement('button');
       btn.className = 'cc-expand-btn';

@@ -1951,3 +1951,12 @@
 {"file": "docs/FUTURE_WORK.md", "line": 11764, "kind": "broken-section", "summary": "pointer named a list item, not a heading: now names its section", "status": "fixed", "date": "2026-12-17"}
 {"file": "docs/invariants/scheduling.md", "line": 5904, "kind": "broken-section", "summary": "heading lost its date: pointer updated", "status": "fixed", "date": "2026-12-17"}
 {"file": "memory/code-map-backend.md", "line": 157, "kind": "stale-ref", "summary": "rejoin_grammar is now IpcGenerate::rejoin_held", "status": "fixed", "date": "2026-12-17"}
+{"file": "src/inference/pipeline/local.rs", "line": 42, "kind": "duplication", "summary": "PEER_MODEL_WARM_TTL_SECS declared twice (scheduler/mod.rs): scheduler now uses pipeline's", "status": "fixed", "date": "2026-12-17"}
+{"file": "src/inference/pipeline/block_draft.rs", "line": 382, "kind": "duplication", "summary": "HEAD_MOST/FIRST_GUESSES restated MtpGuesses' by comment: the worker's consts now ARE these", "status": "fixed", "date": "2026-12-17"}
+{"file": "frontend/js/components/dashboard.js", "line": 207, "kind": "duplication", "summary": "two hand-written cached-model lookups -> U.cachedModel", "status": "fixed", "date": "2026-12-17"}
+{"file": "src/inference/mod.rs", "line": 602, "kind": "stale-doc", "summary": "strip_control_token_artifacts' doc sat on take_leading_reasoning_block: moved", "status": "fixed", "date": "2026-12-17"}
+{"file": "frontend/js/core/state.js", "line": 89, "kind": "stale-comment", "summary": "ACTIVITY_FILTER_KEY (localStorage) listed under the sessionStorage heading: moved", "status": "fixed", "date": "2026-12-17"}
+{"file": "frontend/js/components/claude-code.js", "line": 1441, "kind": "stale-comment", "summary": "comment named a markdown renderer above _addExpandBtn: deleted", "status": "fixed", "date": "2026-12-17"}
+{"file": "docs/ARCHITECTURE.md", "line": 3189, "kind": "docs-drift", "summary": "said only the active locale is served; English always loads as the fallback (also repo_consistency comments)", "status": "fixed", "date": "2026-12-17"}
+{"file": "docs/ARCHITECTURE.md", "line": 3225, "kind": "docs-drift", "summary": "welcome tour is not four HEADER elements: reworded (also welcome.js header)", "status": "fixed", "date": "2026-12-17"}
+{"file": "src/inference/model_worker.rs", "line": 97, "kind": "stale-doc", "summary": "WorkerOptions doc says 'the seven scalars' (now 14 fields): historical note of the refactor", "status": "wontfix", "date": "2026-12-17"}

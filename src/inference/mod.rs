@@ -599,23 +599,6 @@ pub(crate) fn emptied_reply_evidence(
 /// template or a stray marker, short enough not to dump a whole generation.
 const EMPTIED_REPLY_LOG_CHARS: usize = 240;
 
-/// Remove control-token artifacts from generated text, in whatever spelling
-/// they arrive in.
-///
-/// Stop-string matching handles the well-formed case, and
-/// [`ReplyEnded::partial_left_behind`] a marker a stop split across tokens. Neither
-/// helps when a model file's template disagrees with the weights it was
-/// quantised from: such a model emits another family's markers, and decoding
-/// them produces genuinely malformed spellings. Observed live 2026-07-25 on a
-/// Llama-3.2 Q8_0 whose declared EOS is `128009` (`<|eot_id|>`) but which
-/// emitted `<|im_end|>`, `<|im_end|` and `<|im_end>|` — the last with `>` and
-/// `|` transposed, so it is not a prefix of anything and can appear mid-string.
-///
-/// Only spans naming a KNOWN control token are removed, so a user's own
-/// `<|something_custom|>` survives. That is the line between sanitising our own
-/// leakage and editing someone's content — a reply that genuinely discusses
-/// `<|im_end|>` will lose it, which is the accepted cost of not showing control
-/// tokens to every user of a mismatched model file.
 /// Remove a reasoning model's `<think>…</think>` preamble from the reply (or
 /// any block in [`REASONING_BLOCKS`]).
 ///
@@ -785,6 +768,23 @@ impl PromptOpenedSlot {
     }
 }
 
+/// Remove control-token artifacts from generated text, in whatever spelling
+/// they arrive in.
+///
+/// Stop-string matching handles the well-formed case, and
+/// [`ReplyEnded::partial_left_behind`] a marker a stop split across tokens. Neither
+/// helps when a model file's template disagrees with the weights it was
+/// quantised from: such a model emits another family's markers, and decoding
+/// them produces genuinely malformed spellings. Observed live 2026-07-25 on a
+/// Llama-3.2 Q8_0 whose declared EOS is `128009` (`<|eot_id|>`) but which
+/// emitted `<|im_end|>`, `<|im_end|` and `<|im_end>|` — the last with `>` and
+/// `|` transposed, so it is not a prefix of anything and can appear mid-string.
+///
+/// Only spans naming a KNOWN control token are removed, so a user's own
+/// `<|something_custom|>` survives. That is the line between sanitising our own
+/// leakage and editing someone's content — a reply that genuinely discusses
+/// `<|im_end|>` will lose it, which is the accepted cost of not showing control
+/// tokens to every user of a mismatched model file.
 pub(crate) fn strip_control_token_artifacts(text: &mut String) {
     if !text.contains("<|") {
         return;

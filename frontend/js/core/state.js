@@ -82,11 +82,11 @@ window.App = {
   COMPARE_HISTORY_KEY: 'swarmllm_compare_history',
   CHAT_HISTORY_KEY: 'swarmllm_chat_history',
   SHARD_VIEW_KEY: 'swarmllm_shard_view',
+  ACTIVITY_FILTER_KEY: 'swarmllm_activity_filter',
   // sessionStorage keys
   MODEL_STATUS_KEY: 'swarmllm_model_status',
   ACTIVITY_KEY: 'swarmllm_activity',
   NETWORK_LOG_KEY: 'swarmllm_network_log',
-  ACTIVITY_FILTER_KEY: 'swarmllm_activity_filter',
 
   // --- Constants ---
   MMPROJ_SHARD_INDEX: 4294967295, // u32::MAX — sentinel for vision encoder shards

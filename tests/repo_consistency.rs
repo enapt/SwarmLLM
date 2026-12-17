@@ -3161,8 +3161,8 @@ fn frontend_components_bind_the_utils_alias_they_use() {
 /// ordinary growth. Raise it deliberately, with the new figure in `CLAUDE.md`.
 #[test]
 fn frontend_payload_stays_within_budget() {
-    // What a browser fetches on first paint. Locales are excluded: exactly one
-    // is loaded at a time, so the other 20 are not payload.
+    // What a browser fetches on first paint. Locales are excluded: English is
+    // loaded as the fallback and the reader's own beside it, never the other 19.
     const PAYLOAD_BUDGET_KB: u64 = 1400;
     const LOCALE_BUDGET_KB: u64 = 120;
 
@@ -3209,7 +3209,7 @@ fn frontend_payload_stays_within_budget() {
     assert!(
         locale_kb <= LOCALE_BUDGET_KB,
         "en.json is {locale_kb} KB, over the {LOCALE_BUDGET_KB} KB budget — \
-         one locale is fetched per page load, so this is payload too."
+         English is fetched on every page load as the fallback, so this is payload too."
     );
 }
 
