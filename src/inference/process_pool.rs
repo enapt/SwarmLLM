@@ -3231,6 +3231,22 @@ impl WorkerHandle {
         self.serving_range(segment, shape).filter(|r| *r != segment)
     }
 
+    /// Would `segment`, served as a view of a wider range this worker holds
+    /// ([`Self::served_from_for`]), have some of its copy off the card — the
+    /// worker in system memory, or the copy split with part of it on the
+    /// processor ([`RangeCharge::layers_on_card`])? A slice of such a copy may
+    /// run on the processor where a load of the slice alone would put it on the
+    /// card (FUTURE_WORK #574). `None` where `segment` is not served as a view.
+    fn view_has_layers_off_the_card(&self, segment: (u32, u32)) -> Option<bool> {
+        let cover = self.served_from_for(segment, RunShape::Plain)?;
+        if !self.holds_gpu_memory() {
+            return Some(true);
+        }
+        let charged = self.charged_segments.lock().ok()?;
+        let charge = charged.iter().find(|c| c.range == cover)?;
+        Some(charge.layers_on_card() < cover.1.saturating_sub(cover.0))
+    }
+
     /// Drop the charges for every range this one strictly contains, returning
     /// what they were charged.
     ///
@@ -10984,6 +11000,89 @@ impl ModelProcessPool {
         Ok(SplitRung::Took)
     }
 
+    /// Replace this model's worker for a forward asking for its range loaded
+    /// on its own (`LayerForward::fresh_slice`, FUTURE_WORK #574), so the spawn
+    /// that follows (`get_or_spawn`) loads exactly that range. A worker serves
+    /// a run inside a range it holds as a view of it (#449), on the devices the
+    /// copy was loaded to: a slice past the copy's card share runs on the
+    /// processor, where the slice loaded alone would run on the card. Done
+    /// only where ALL of these hold, and otherwise the view is served as
+    /// before — the ask is an ask, never a condition:
+    /// - the switch is on (`split::view::fresh_slice_on`), the forward begins a
+    ///   pass ([`starts_a_pass`]: a request's cache is never thrown away under
+    ///   it) and is no tensor-parallel share;
+    /// - the worker would serve it as a view whose copy has layers off the
+    ///   card ([`WorkerHandle::view_has_layers_off_the_card`]) — a copy wholly
+    ///   on the card already gives the slice the card;
+    /// - nothing but this request uses the worker (#481 (5)), checked again
+    ///   under the spawn lock as `grow_worker`'s retirement is;
+    /// - the slice would load wholly on the card with the worker's memory given
+    ///   back (`replacement_fits_the_card_as_it_stands`), and the spawn would
+    ///   be admitted in its place (`a_fresh_spawn_fits_in_place_of_the_worker`).
+    ///
+    /// The worker's other ranges go with it, as for any retirement
+    /// (`StepAside`, #461): the coordinator asks only where it priced the fresh
+    /// load cheaper, with a margin. Prior art: Petals tears a span down and
+    /// loads the new one from scratch when the swarm's throughput would rise
+    /// (`block_selection.py::should_choose_other_blocks`); Ollama's scheduler
+    /// unloads a runner that `needsReload` and loads it afresh
+    /// (`server/sched.go`). Returns whether the worker was replaced.
+    async fn give_way_to_a_fresh_slice(
+        &self,
+        model_id: &ModelId,
+        forward: &crate::types::LayerForward,
+        requester: Requester,
+    ) -> bool {
+        if !forward.fresh_slice
+            || forward.tp_meta.is_some()
+            || !starts_a_pass(forward)
+            || !crate::inference::split::view::fresh_slice_on()
+        {
+            return false;
+        }
+        let segment = forward.layer_range;
+        let Some(handle) = self.live_worker(model_id) else {
+            return false;
+        };
+        if handle.view_has_layers_off_the_card(segment) != Some(true)
+            || self.busy_beside(&handle, Some(forward.request_id))
+        {
+            return false;
+        }
+        let fits = crate::inference::executor::without_starving_the_runtime(|| {
+            self.replacement_fits_the_card_as_it_stands(model_id, segment)
+                && self.a_fresh_spawn_fits_in_place_of_the_worker(model_id, segment, requester)
+        });
+        if !fits {
+            tracing::debug!(
+                model = %model_id,
+                layers = format!("[{}..{})", segment.0, segment.1),
+                "asked for this range loaded on its own, but it would not load wholly on the \
+                 card in the worker's place — serving it from the copy"
+            );
+            return false;
+        }
+        let guard = self.spawn_lock.lock().await;
+        let still_ours = self
+            .workers
+            .get(model_id)
+            .is_some_and(|w| Arc::ptr_eq(&w, &handle));
+        if !still_ours || self.busy_beside(&handle, Some(forward.request_id)) {
+            return false;
+        }
+        tracing::info!(
+            model = %model_id,
+            layers = format!("[{}..{})", segment.0, segment.1),
+            "Asked for this range loaded on its own: the copy serving it runs part of it \
+             off the card and nothing else is using it — replacing it so the range loads \
+             on the card"
+        );
+        drop(handle);
+        self.unload_model(model_id).await;
+        drop(guard);
+        true
+    }
+
     /// Give a live worker a range it has not held before — and when the card
     /// will not take it, do what a fresh spawn does before refusing.
     ///
@@ -15240,6 +15339,8 @@ impl ModelProcessPool {
                 h.release_an_earlier_pass(forward.request_id, forward.layer_range);
             }
         }
+        self.give_way_to_a_fresh_slice(&model_id, &forward, requester)
+            .await;
         let handle = self
             .get_or_spawn(
                 &model_id,
@@ -20253,6 +20354,118 @@ mod tests {
             "the idle model keeps the card"
         );
         assert!(pool.workers.get(&wanted).is_none(), "the worker retired");
+    }
+
+    /// A 48-layer model's worker holding `[0..48)` on the card as `split` places
+    /// it (`None`: wholly on the card), idle for an hour, with a card that
+    /// takes the slice `[30..48)` loaded on its own in the worker's place —
+    /// for [`a_fresh_slice_ask_replaces_an_idle_copy_only_where_the_view_leaves_the_card`].
+    async fn pool_with_a_copy_placed(
+        split: Option<CardSplit>,
+    ) -> (ModelProcessPool, ModelId, Arc<WorkerHandle>) {
+        let pool = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-fresh-slice"));
+        pool.set_gpu_layers(-1);
+        let model = ModelId("copy-48".into());
+        let mut inputs = seventy_b_inputs();
+        inputs.segment_layers = 48;
+        inputs.quantized_weight_bytes = 48 * 170 * 1024 * 1024;
+        inputs.kv = crate::inference::split::kv_budget::KvPrice::uniform(
+            48,
+            8,
+            64,
+            128,
+            crate::inference::layers::KvAttention::Standard,
+        );
+        pool.test_footprint_inputs.insert(model.clone(), inputs);
+        let copy_mb = 4_000;
+        let slice_mb = pool.estimate_gpu_footprint_mb(&model, Some((30, 48)), KvCharge::Typical);
+        assert!(slice_mb > 0, "fixture: the slice is priced");
+        pool.set_vram_budget_mb(copy_mb.max(slice_mb) + 100);
+        let h = admit_and_insert_gpu_worker(
+            &pool,
+            &model,
+            copy_mb,
+            std::time::Duration::from_secs(3600),
+        )
+        .await;
+        h.record_charged_range((0, 48), RangeCost::default(), split);
+        (pool, model, h)
+    }
+
+    /// **A forward asking for its range loaded on its own replaces an idle
+    /// copy whose view would run part of it off the card** (FUTURE_WORK #574),
+    /// so the spawn after it loads the slice alone, on the card. Never for a
+    /// copy wholly on the card (the view already has it), a copy another
+    /// request uses (#93), a forward that does not begin a pass (its request's
+    /// cache would go), or a forward that does not ask. Red with
+    /// `give_way_to_a_fresh_slice` returning at its top.
+    #[tokio::test]
+    async fn a_fresh_slice_ask_replaces_an_idle_copy_only_where_the_view_leaves_the_card() {
+        let ask = |model: &ModelId, fresh_slice: bool, index_pos: u32| crate::types::LayerForward {
+            sequence_num: 0,
+            index_pos,
+            model_id: model.clone(),
+            layer_range: (30, 48),
+            fresh_slice,
+            ..schedulable_decode_forward()
+        };
+        let split = Some(CardSplit::Layers {
+            on_card: 30,
+            total: 48,
+        });
+        let swarm = Requester::Swarm(None);
+
+        let (pool, model, h) = pool_with_a_copy_placed(split).await;
+        assert_eq!(
+            h.served_from_for((30, 48), RunShape::Plain),
+            Some((0, 48)),
+            "fixture: the slice is a view of the copy"
+        );
+        assert!(
+            pool.replacement_fits_the_card_as_it_stands(&model, (30, 48)),
+            "fixture: the slice alone fits the card in the worker's place"
+        );
+        assert!(
+            !pool
+                .give_way_to_a_fresh_slice(&model, &ask(&model, false, 0), swarm)
+                .await
+        );
+        assert!(
+            !pool
+                .give_way_to_a_fresh_slice(&model, &ask(&model, true, 12), swarm)
+                .await,
+            "a step within a pass keeps its request's cache"
+        );
+        h.note_conversation(uuid::Uuid::new_v4(), HoldStamp::OpensAPass);
+        assert!(
+            !pool
+                .give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
+                .await,
+            "another request's conversation keeps the copy"
+        );
+        assert!(pool.workers.get(&model).is_some());
+
+        let (pool, model, h) = pool_with_a_copy_placed(None).await;
+        assert_eq!(h.view_has_layers_off_the_card((30, 48)), Some(false));
+        assert!(
+            !pool
+                .give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
+                .await,
+            "a copy wholly on the card already gives the slice the card"
+        );
+        assert!(pool.workers.get(&model).is_some());
+
+        let (pool, model, h) = pool_with_a_copy_placed(split).await;
+        assert_eq!(h.view_has_layers_off_the_card((30, 48)), Some(true));
+        drop(h);
+        assert!(
+            pool.give_way_to_a_fresh_slice(&model, &ask(&model, true, 0), swarm)
+                .await
+        );
+        assert!(
+            pool.workers.get(&model).is_none(),
+            "the copy is replaced, so the spawn loads the slice on its own"
+        );
     }
 
     /// **The guessing model never takes the card from another model** — not

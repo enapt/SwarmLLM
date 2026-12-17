@@ -36,6 +36,19 @@ pub(crate) fn elastic_spans_on() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_ELASTIC_SPANS").as_deref() != Ok("0"))
 }
 
+/// Whether this node honours a forward's ask for its range loaded on its own
+/// (`LayerForward::fresh_slice`, FUTURE_WORK #574) — and so advertises
+/// `features::FRESH_SLICE`. On wherever runs are served as views at all
+/// ([`elastic_spans_on`]); `SWARMLLM_FRESH_SLICE=0` serves every run inside a
+/// copy as its view whatever the coordinator asks, for an A/B. Read once a
+/// process: the daemon honours it and the health monitor advertises it.
+pub(crate) fn fresh_slice_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        elastic_spans_on() && std::env::var("SWARMLLM_FRESH_SLICE").as_deref() != Ok("0")
+    })
+}
+
 /// Does a loaded `held` range serve `range` from its own weights — inside it
 /// and not equal to it (an equal range is the instance itself)?
 pub(crate) fn serves_inside(held: (usize, usize), range: (usize, usize)) -> bool {
