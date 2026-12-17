@@ -1555,10 +1555,10 @@ night, Fable + Opus drafts, Opus judge): a coordinator may ASK a peer for its sl
 leaves the card and loads exactly the slice (`ModelProcessPool::give_way_to_a_fresh_slice`, at most once in 10 min per
 model, A/B `SWARMLLM_FRESH_SLICE=0`); the planner prices such a peer once more asked fresh — one mode per peer per
 search, its bound its card so the cut moves until the slice fits, a third of its compute as margin
-(`parallax::route_each_slice_mode`, A/B `SWARMLLM_FRESH_ASK=0`); the ask is set only at the sender gate on the pass
+(`parallax::route_each_slice_mode`, OFF until the field A/B: `SWARMLLM_FRESH_ASK=1`); the ask is set only at the sender gate on the pass
 that starts the segment, a warm peer asked fresh gets a cold load allowance, and a peer that served the view when asked
 is priced as views 10 min. Rules and evidence: `docs/invariants/memory.md` § "A slice asked for on its own".
-**Residual (next)**: the field A/B — the 27B here + AU, `SWARMLLM_FRESH_ASK=0` against on, ABBA, with a long prompt
+**Residual (next)**: the field A/B — the 27B here + AU, `SWARMLLM_FRESH_ASK=1` against unset, ABBA once AU runs a release carrying the receiving half, with a long prompt
 (AU's worker died at the first prompt pass after each fresh load on 12-16), reading `DIAG: planned a peer's slice
 loaded on its own` and the moved cut in the `pipeline_plan` preview (AU's card holds 41-42 of `[21,64)`'s 43, so the
 fresh arm cuts e.g. `[23,64)`); speed figures kept per placement only if the field shows the priors misjudge a fresh

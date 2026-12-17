@@ -134,12 +134,16 @@ pub struct PipelineScheduler {
 
 /// A candidate node for layer ranges, with scoring metadata.
 /// Whether the planner may ask a peer for a slice of a copy it holds loaded on
-/// its own (FUTURE_WORK #574, [`NodeCandidate::fresh_arm`]). On by default;
-/// `SWARMLLM_FRESH_ASK=0` prices every such slice as a view of the copy, as
-/// before, for an A/B. Read once a process.
+/// its own (FUTURE_WORK #574, [`NodeCandidate::fresh_arm`]). OFF until its field
+/// A/B (a peer retiring its copy for the ask reloads from disk, and the 27B's
+/// fresh loads on 12-16 were followed by a worker dying at the first prompt
+/// pass): `SWARMLLM_FRESH_ASK=1` asks; without it every such slice is priced
+/// as a view of the copy, as before. A peer honours an ask whatever this says
+/// (`split::view::fresh_slice_on`), so the A/B needs only the asker's switch.
+/// Read once a process.
 pub(super) fn fresh_ask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_FRESH_ASK").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FRESH_ASK").as_deref() == Ok("1"))
 }
 
 /// Whether a peer may be asked for a slice of its copy loaded on its own
@@ -471,7 +475,7 @@ struct NodeCandidate {
     /// share runs on the processor. True only for a peer that advertises
     /// `features::FRESH_SLICE`, whose worker for the model is idle by its own
     /// word (`ResidentModelLayers::gives_way`), holding a copy wider than its
-    /// card holds — and with `SWARMLLM_FRESH_ASK` not `0`. The search prices
+    /// card holds — and only with `SWARMLLM_FRESH_ASK=1` ([`fresh_ask_on`]). The search prices
     /// such a peer once more as [`Self::fresh_arm`]
     /// (`parallax::route_each_slice_mode`).
     fresh_slice_offered: bool,

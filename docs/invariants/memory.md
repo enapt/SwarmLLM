@@ -4903,7 +4903,8 @@ Opus drafts, Opus judge):
   ends, so a per-piece cheaper-of-two priced runs half view, half fresh — runs
   the peer can never be given. The card bound moves the cut until the slice
   fits. The chosen segment is marked (`PipelineSegment::fresh_slice`,
-  `#[serde(skip)]`). A/B `SWARMLLM_FRESH_ASK=0`.
+  `#[serde(skip)]`). OFF until its field A/B: `SWARMLLM_FRESH_ASK=1` asks (a peer honours
+  an ask whatever the switch, so the A/B needs only the asker's).
 - **The ask is set at the sender gate, never by a builder.** The attempt
   records its asks (`SharedState::asking_fresh`, taken only by
   `PipelineExecutor::execute`, dropped with the attempt);
