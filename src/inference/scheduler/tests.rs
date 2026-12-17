@@ -10021,6 +10021,86 @@ fn a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper() {
     }
 }
 
+/// **The completion line's prediction is the price that decided** (gotcha
+/// #1323's residual, 2026-12-17). A plain plan leaving the drafter no room was
+/// chosen at the yield WITHOUT the drafter, but the line priced it again from
+/// the candidates as gathered — at the drafter's yield it could not get — so
+/// a field read compared the reply against a figure nothing decided by. Each
+/// choice now names the candidates it was priced on; priced on them, each
+/// plan costs exactly what the choice weighed. Fails with `priced_on`
+/// answering `candidates` for every choice.
+#[test]
+fn a_room_choice_hands_on_the_candidates_that_priced_its_plan() {
+    use super::BesideTheDrafter;
+    let local = NodeId([1; 32]);
+    let guessing = |mut c: NodeCandidate| {
+        c.est_tokens_per_sec = 40.0;
+        c.split_tokens_per_round = Some(2.19);
+        c.split_tokens_per_round_far_tail = Some(2.19);
+        c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+        c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
+        c
+    };
+    let mut here = guessing(simple_candidate(1, vec![(0, 26)]));
+    here.latency_ms = 0;
+    here.max_hostable_layers = Some(32);
+    let fleet = |third_ms: u32| {
+        let mut third = guessing(simple_candidate(3, vec![(0, 32)]));
+        third.latency_ms = third_ms;
+        let mut far = guessing(simple_candidate(4, vec![(26, 48)]));
+        far.latency_ms = 130;
+        vec![here.clone(), third, far]
+    };
+    let room_plan = vec![
+        segment(1, (0, 24)),
+        segment(3, (24, 25)),
+        segment(1, (25, 26)),
+        segment(4, (26, 48)),
+    ];
+    let plain_plan = vec![segment(1, (0, 26)), segment(4, (26, 48))];
+    let cost = |plan: &[PipelineSegment], on: &[NodeCandidate]| {
+        super::parallax::chain_cost_ms(plan, on, &local, 48, Some(64))
+    };
+    for third_ms in [263, 1] {
+        let uncut = fleet(third_ms);
+        let cut = super::leaving_room_here(&uncut, 0, 25).expect("a cut");
+        let chosen = super::the_plan_beside_the_drafter(
+            room_plan.clone(),
+            Some(plain_plan.clone()),
+            &cut,
+            &uncut,
+            &local,
+            48,
+            Some(64),
+        );
+        let on = chosen.priced_on(&cut, &uncut);
+        match chosen {
+            BesideTheDrafter::Plain {
+                segments,
+                plain_ms,
+                leaves_room: false,
+                ..
+            } => {
+                let noted = cost(&segments, &on);
+                assert_eq!(
+                    noted, plain_ms,
+                    "noted {noted} against the deciding {plain_ms}"
+                );
+                assert!(
+                    cost(&segments, &uncut) < plain_ms,
+                    "the gathered candidates price it at the drafter's yield, below the choice"
+                );
+            }
+            BesideTheDrafter::Room {
+                segments,
+                room_ms: Some(room_ms),
+                ..
+            } => assert_eq!(cost(&segments, &on), room_ms),
+            other => panic!("unexpected choice at {third_ms} ms: {other:?}"),
+        }
+    }
+}
+
 /// **A model that guesses only in a flow is credited the flow's yield only by
 /// a plan whose every segment runs all on its card** (gotcha #1321,
 /// 2026-12-17). The 27B on the real fleet: the plan leaving the drafter room —

@@ -1516,9 +1516,11 @@ equal with the switch on and off); `16061dc3f` asks the room plan's own question
 1.227 through four plain replies; the cold start's real ask priced the plain split at 13.4 s against the room's 47.1
 (switch off: 39.3 against 49.4); every arm ran the plain split, cold first replies 4.3-5.9 tok/s, 28-39 s. Caveat: the
 rig's asks 2-4 repeated one prompt, so the n-gram loop copied the last reply — 13.7 tok/s, 36 rounds — and the arm's
-first figure (3.68 a round) is above the cold reply's 3.0; real prompts replace it within 32. Residual: the completion
-line's `predicted_ms` / `assumed_tokens_per_round` price the chosen plain plan from the candidates as gathered, not as
-the room choice priced it (the `DIAG: the plan leaving room` line carries the deciding prices).
+first figure (3.68 a round) is above the cold reply's 3.0; real prompts replace it within 32. The completion line's
+`predicted_ms` / `assumed_tokens_per_round` priced the chosen plain plan from the candidates as gathered, not as the
+room choice priced it — **FIXED on main 2026-12-17**: the choice names the candidates it priced on
+(`BesideTheDrafter::priced_on`: the cut's, or the yields without the drafter) and the line is made from them; test
+`a_room_choice_hands_on_the_candidates_that_priced_its_plan` (red with it off: 5,428 noted against 11,253 deciding).
 **Where a plain-split round goes, 2026-12-17** (`segment result received`, `swap1322/`, `swap1323b/`): this card's
 `[0,21)` 20-23 ms, the link to AU (elapsed − served) ~150-185 ms, AU's `[21,64)` `served_ms` median 112-123 where it
 loaded that range (`layers_from="loaded"`, G2/G3) and 129-145 where it served the slice off its wider `[1,64)` copy

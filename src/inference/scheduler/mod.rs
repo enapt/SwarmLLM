@@ -3583,6 +3583,50 @@ enum BesideTheDrafter {
     },
 }
 
+impl BesideTheDrafter {
+    /// The candidates the chosen plan was priced on when it was chosen: the
+    /// cut's for the room plan, and for a plain plan leaving the drafter no
+    /// room the yields without it. The completion line's prediction is made
+    /// from these, so it states the price that decided, not the plan priced
+    /// again at the drafter's yield it cannot get (gotcha #1323's residual).
+    fn priced_on(&self, cut: &[NodeCandidate], candidates: &[NodeCandidate]) -> Vec<NodeCandidate> {
+        match self {
+            Self::Room { .. } => cut.to_vec(),
+            Self::Plain {
+                leaves_room: true, ..
+            } => candidates.to_vec(),
+            Self::Plain {
+                leaves_room: false, ..
+            } => priced_without_the_drafter(candidates),
+        }
+    }
+}
+
+/// `candidates` with each split yield replaced by what this model's splits
+/// yielded guessed WITHOUT the drafter ([`NodeCandidate::yields_without_the_drafter`],
+/// measured only), or none (a token a round) under
+/// `SWARMLLM_YIELD_BY_GUESSER=0` — the price of a plan that leaves the
+/// drafter no room ([`the_plan_beside_the_drafter`]).
+fn priced_without_the_drafter(candidates: &[NodeCandidate]) -> Vec<NodeCandidate> {
+    candidates
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            let without = if crate::daemon::state::split_rounds::SplitGuesser::kept_apart() {
+                c.yields_without_the_drafter
+            } else {
+                YieldsWithoutTheDrafter::default()
+            };
+            c.split_tokens_per_round = without.here_tail;
+            c.split_tokens_per_round_far_tail = without.far_tail;
+            c.split_tokens_per_round_far_head = without.far_head;
+            c.split_tokens_per_round_far_head_far_tail = without.far_head_far_tail;
+            c.guesses_only_in_a_flow = false;
+            c
+        })
+        .collect()
+}
+
 /// [`NodeCandidate::yields_without_the_drafter`]: a split's yield per head
 /// and tail, as `NodeCandidate`'s four `split_tokens_per_round*` fields are.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -3664,23 +3708,7 @@ fn the_plan_beside_the_drafter(
     let plain_priced_on = if leaves_room {
         candidates
     } else {
-        unguessed = candidates
-            .iter()
-            .cloned()
-            .map(|mut c| {
-                let without = if crate::daemon::state::split_rounds::SplitGuesser::kept_apart() {
-                    c.yields_without_the_drafter
-                } else {
-                    YieldsWithoutTheDrafter::default()
-                };
-                c.split_tokens_per_round = without.here_tail;
-                c.split_tokens_per_round_far_tail = without.far_tail;
-                c.split_tokens_per_round_far_head = without.far_head;
-                c.split_tokens_per_round_far_head_far_tail = without.far_head_far_tail;
-                c.guesses_only_in_a_flow = false;
-                c
-            })
-            .collect();
+        unguessed = priced_without_the_drafter(candidates);
         &unguessed
     };
     let room_ms =
@@ -4932,6 +4960,11 @@ impl PipelineScheduler {
                     prompt_tokens,
                 )
             };
+        // The candidates the plan `route_with` returned was priced on where
+        // the drafter's room decided it (`BesideTheDrafter::priced_on`), for
+        // the completion line's prediction; `None` = as gathered.
+        let chosen_priced_on: std::cell::RefCell<Option<Vec<NodeCandidate>>> =
+            std::cell::RefCell::new(None);
         let raw_segments = if self.shared_state.cfg().inference.parallax_routing {
             // Encryption forces the first and last segments onto this node,
             // so an encrypted distributed pipeline is multi-segment by
@@ -4992,6 +5025,9 @@ impl PipelineScheduler {
             let route_with = |capacity: parallax::CapacityBound,
                               partial: bool,
                               visits: parallax::PeerVisits| {
+                // Cleared at every try: only the try whose plan is returned
+                // leaves what priced it.
+                *chosen_priced_on.borrow_mut() = None;
                 let route = |c: &[NodeCandidate]| {
                     parallax::route_shortest_path_as(
                         num_layers,
@@ -5011,7 +5047,7 @@ impl PipelineScheduler {
                 {
                     // Priced against the plan without the cut on the same
                     // rung, never taken because it routed (#463).
-                    match the_plan_beside_the_drafter(
+                    let chosen = the_plan_beside_the_drafter(
                         room_plan,
                         route(&candidates).ok(),
                         cut,
@@ -5019,7 +5055,9 @@ impl PipelineScheduler {
                         local_node_id,
                         num_layers,
                         prompt_tokens,
-                    ) {
+                    );
+                    *chosen_priced_on.borrow_mut() = Some(chosen.priced_on(cut, &candidates));
+                    match chosen {
                         BesideTheDrafter::Room {
                             segments: segs,
                             room_ms,
@@ -5586,11 +5624,13 @@ impl PipelineScheduler {
         // question is whether the model describes what happens, not whether the
         // model chose it. A no-op when the request has no live trace, which is
         // how the dashboard's route preview is excluded — it assembles a route
-        // for a request that will never run.
+        // for a request that will never run. A plan the drafter's room
+        // decided is priced as it was decided (`chosen_priced_on`).
+        let priced_on = chosen_priced_on.into_inner();
         self.note_route_prediction(
             request_id,
             &segments,
-            &candidates,
+            priced_on.as_deref().unwrap_or(&candidates),
             local_node_id,
             num_layers,
             prompt_tokens,
