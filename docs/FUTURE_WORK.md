@@ -45,7 +45,8 @@ Claude Code): turns of 6-40K tokens, deep conversations, served mostly by proces
 1b** — the 8-bit cache on ARM, so the Mac and ARM processors get what x86 got (the x86 kernel measured 1.22-1.25×
 slower on an M1; the plan's integer-dot design is next); (2) **processor attention at depth** — a decode at 8K
 positions spent ~35% of its time in attention (profiled 2026-12-14), and a 20-40K prompt's attention is estimated to
-cost about as much as its weights on a 3B: measure before choosing; (3) the split order below (#540 regional chains, #530, #428) where it is unblocked.
+cost about as much as its weights on a 3B: measure before choosing (MEASURED 2026-12-18, #606's last paragraph:
+writing is near the bandwidth floor; a 20K prompt is ~60% attention, so prompts not re-read come first); (3) the split order below (#540 regional chains, #530, #428) where it is unblocked.
 
 **2026-12-07: the order after v0.3.335** (it shipped #565's linked computers' settings, #564's "Local network only",
 #560's first phase, #493 and #562's narrowing). The swarm online that day is three cards in three regions and six
@@ -3546,7 +3547,9 @@ never announced (only HuggingFace fetches were, from 5 %), so every computer rea
 `NetworkManager::announce_part_progress` says so from the first ask and every 5 % (A/B `SWARMLLM_ANNOUNCE_PEER_FETCH=0`;
 same evidence section). Prior art: HDFS's pending reconstructions. Left: two computers deciding in the same second
 still both fetch. If the field check still shows three or four computers fetching one part at once, rank the
-scarce-room fetch the same way.
+scarce-room fetch the same way. Reviewed with #619 (no defect at ≥ 80 %). Below the bar: gossip's message id is its content and source, so a
+transfer restarted inside gossipsub's duplicate window sends a "0 %" receivers drop as a repeat. That part falls
+back to the old, unannounced behaviour.
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
 `P3` · network / latency · **BUILT on main 2026-12-17** (the write moved to the blocking pool; the log-write residual OPEN) — field check: no `reply:ShardData` stall line on Proxmox or this node over the release's first week of downloads · related: #314, gotcha #11
@@ -3589,7 +3592,10 @@ level (12-14 s). Evidence: `docs/invariants/network.md` § "A part's received ch
 **Residual, OPEN**: log lines are written synchronously to stdout and the log file (`logging::FileWriter`, a mutex
 around the file). A loop logging heavily (`-v`) can still sleep on the disk. Prior art: `tracing-appender`'s
 `non_blocking` writer, a worker thread fed by a bounded channel, lossy or blocking when full. Weigh losing lines
-against the stall before changing it.
+against the stall before changing it. **Reviewed** 2026-12-17 ~18:25Z (Fable, an independent read of `8f513c3c6`): no defect at ≥ 80 %.
+Below that bar: a stale completion could advance a RESTARTED transfer of the same part. That needs one 8 MiB write to
+outlast the 180 s permit sweep (`auto_manage/manager.rs`), whose clock is refreshed just before the spawn. A generation
+number on `PartTransfer` would close it if a write that slow is ever seen.
 
 
 #### #155 — AutoNAT redials a peer this node is already connected to, and the per-peer cap denies it, every ~5 s
@@ -4455,6 +4461,23 @@ the core group's three cards the card step is what keeps a 16K turn of a 27-35B 
 falsifier**: the kernels and an `attn_bench` arm, killed if Q8 attention is above 0.8× of f16's at 32K on x86 or not
 faster at 8K on ARM. Prior art: llama.cpp `-ctk q8_0 -ctv q8_0`, Ollama `OLLAMA_KV_CACHE_TYPE=q8_0`, vLLM
 `kv_cache_dtype=fp8`.
+
+**Where an agent's depth goes now, measured 2026-12-18 ~18:20-18:36Z** (main `0f513b383` = the processor code of
+v0.3.350; Llama-3.2-3B, `prefill_bench` release, 10 threads, no card, 8-bit cache, live node stopped, the safety kit;
+`~/swarmllm-gate/n1218/depth/`). Prompt 8,000 tokens: 74.0 s (108.1 tok/s), then writing at 63.3 ms a token. Prompt
+20,000: 288.1 s (69.4 tok/s), writing 85.0 ms. The kit's heat stop (thermal zone ≥ 93 C for 300 s) ended the run
+during llama.cpp's 20K arm, before the 32K arms. Same sitting, llama.cpp `4b1a27f` (September; master has no
+`llama-batched-bench`), `-npp 8000 -ntg 32`: prompt 64.9 tok/s, writing 123.6 ms. A two-point fit (time = weights +
+attention, attention ∝ N² for a prompt, ∝ N for a step), to plan by, not to quote:
+- **Writing**: 48.8 ms + 1.81 ms per 1,000 positions, so attention is 43% of a token at 20K (~54% at 32K). The 12,000
+  positions from 8K to 20K read ~730 MB more of the 8-bit cache per token in 21.7 ms: ~34 GB/s, against this
+  DDR4-3200 machine's ~42 GB/s in practice. About 20% headroom is left, short of reading fewer bytes.
+- **The prompt**: weights ~172 tok/s, attention ~200 GMAC/s (f32, ~60% of what the attention kernel's peak allows on
+  this Zen 3). Attention is ~60% of a 20K prompt's 288 s, and ~70% of a 32K prompt's ~10 min (extrapolated). An
+  agent's long turn pays most at the prompt, so a turn that is NOT re-read pays most of all: saved prompts (#605) and
+  the prefix cache. Faster arithmetic has a ceiling of ~1.6× on that 60%. Integer scores computed per row were measured
+  on AVX2 on 12-15 at −6% of a prompt (above). The open design is a tile of query rows multiplying each K byte block
+  once (`maddubs`, no VNNI on Zen 3).
 
 #### #548 — A processor's tensor-parallel step dispatches its parallel work from outside the thread pool
 `P3` · perf-local · **OPEN (measured, not built)** — 2026-12-04 · found measuring #547 · evidence: `docs/DIAGNOSTICS.md`
