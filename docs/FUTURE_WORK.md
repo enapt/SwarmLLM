@@ -2439,6 +2439,21 @@ for), served alike. **With the field shape** (`S2=1`: part 1's two holders both 
 computers could elect different carriers. It now reads itself as published within the deadband
 (`monitor::room_stood_as_published`, test `a_node_counts_its_own_room_by_the_figure_its_peers_were_sent`).
 
+**A third shape, read 2026-12-17 15:2xZ (#427's tier run, every peer on .350): carrying and the planner disagree on
+whether a model can run.** The Llama 3.3 70B (79 parts, all held) answered 503 on every ask: "room for all 80 of its
+layers between them, but not in pieces one chain of them can run in turn — the Mac has room for 17 of the 59 layers it
+holds; Proxmox 7 of 34; `6871fc97` 0 of 7; the Italian Windows computer 7 of 11; and 2 more". Australia, which held 78
+of its parts on 12-15 and ran it at 2.9 / 1.9 tok/s, holds 48 after giving them back one or two at a time (12-15
+22:12Z → 12-17 13:58Z; its disk is full). Carrying asks `scheduler::layers_carried` — a maximum flow giving each layer
+to ONE holder with room, never asking that a holder's layers run in a row or what a revisit costs — and that reaches
+80, so `needs_carrier` is false and nobody fetches. The planner (`parallax`, "a sound bound and not a complete search")
+finds no chain; by hand, the only one fitting these figures is six hops across three continents with Australia and the
+Mac each visited twice (Proxmox alone can take 64-70, `6871fc97` holding the only other copy with no room). So the
+model stays refused with nothing under way to change it. The two answers to "can the swarm run this model" should be
+one: carrying should count what a CHAIN carries (each holder a few runs of what it holds, within its room), so a model
+whose room is scattered elects a carrier. Not built: a design change to the 12-15 debate's arithmetic, and the
+carrier would need disk that Australia and the Mac do not have tonight — record and design first.
+
 **Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
 peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING
 loaded — its memory is its owner's, so it counts 0 layers, as intended; the Proxmox processor `96842635` 143-4,096 MB
@@ -6919,6 +6934,20 @@ live node, one at a time (route and segments from the `x-swarm-*` headers, first
 here with each tier's blocker, then rank the round by which tier a fix makes usable. Prior art first (`workflow.md`
 item 1): how Petals, exo and llama.cpp's RPC backend make a 30B usable across machines — first pass below; how each
 one PLACES a 30B is still unread.
+
+**Measured 2026-12-17 14:3x-15:27Z, v0.3.350 (every peer on it), the same run** (`~/swarmllm-gate/n1217/tiers/run.sh`):
+Qwen3-30B-A3B whole on Australia — code 49.8, prose 57.0 tok/s, first token 1.0-1.4 s; Qwen3-14B whole there — 62.7 /
+39.1, 0.3 s. **Qwen3.6 35B-A3B now ANSWERS** (503 on 12-15): here `[0,1)` → the Mac `[1,13)` → Australia `[13,33)` →
+the Proxmox processor `[33,39)` → the Italian Windows computer `[39,40)` — 1.13-1.19 tok/s, warm first token 68 s, priced
+104,020 ms and ran 143.7 s; the one-layer last hop is Proxmox's ceiling for it (6-7 layers). **Qwen3.8-27B now answers**
+(503 on 12-15): here → Australia, 10.4 / 4.8. **Gemma 4 26B-A4B fell from 45.1 / 51.1 (whole on Australia) to 5.8 /
+2.2** (here `[0,11)` → Australia `[11,30)`): Australia holds 25 of its 30 parts (0-5, 11-29), giving them back one at a
+time 12-15 22:10Z → 12-16 01:58Z, and the completer completes a model only when it is short by at most 3 of 30
+(`COMPLETE_WHEN_SHORT_BY_ONE_PART_IN`). gpt-oss-20b: four segments (here, the Mac, Australia, Italy) at 1.3 (2.7 on
+12-15 over three processors); Australia holds 16 of its 21. **Llama 3.3 70B: 503 on every ask** (2.9 / 1.9 on 12-15),
+refused at planning in 100-186 ms — Australia gave back 30 of its 78 parts 12-15 22:12Z → 12-17 13:58Z, and the room
+left is in pieces no chain joins (#550 § "A third shape"). So the 27-35B tier came back where a split of it is joined
+by a card, and the 26B and the 70B left it where the card computer gave parts back for disk.
 
 **Measured 2026-12-15 21:11-21:39Z, v0.3.346, the live node's own route** (`~/swarmllm-gate/n1216/tiers/run.sh`:
 `ask_tier.py`, a 24-token warm-up, then code and prose at 160 tokens, thinking off, one ask at a time, safety kit):
