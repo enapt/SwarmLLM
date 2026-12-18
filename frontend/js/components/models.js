@@ -58,19 +58,22 @@
     // Named from the id, like the chat header and the reply tag: the file's
     // own `name` is whatever its uploader wrote (four Qwen2.5 0.5B
     // quantisations shared one, a Q8_0 file called itself "AWQ") and never
-    // says which quantisation it is (report #007). `local` holds every part.
+    // says which quantisation it is (report #007). `local` is a model a request
+    // would be ANSWERED here (`runs_here`, the router's own predicate), not one
+    // this computer merely holds: a node short of memory holds models whole that
+    // a peer computes, and the picker listed them "on this computer" (field
+    // report 2026-12-18; the privacy banner's gotcha #484 is the same mix-up).
     chatChoices: function(adminModels) {
       return (adminModels || []).filter(function(m) {
         var isReady = m.status === 'loaded' || m.status === 'ready' ||
           (m.global_available === m.shard_count && m.shard_count > 0);
         return isReady && !m.cannot_chat;
       }).map(function(m) {
-        var isDistributed = m.shard_count > 0 && (m.hosted_shards || 0) < m.shard_count;
         return {
           model: m,
           id: m.id,
           name: U.formatModelDisplayName(m.id),
-          group: isDistributed ? 'swarm' : 'local'
+          group: m.runs_here ? 'local' : 'swarm'
         };
       });
     },

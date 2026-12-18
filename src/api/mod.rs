@@ -976,24 +976,73 @@ fn parameters_problem(schema: &serde_json::Value) -> Option<String> {
 /// Deriving the answer from shard holdings instead means there is one rule.
 /// `hybrid` is reported honestly rather than rounded to `local` — holding some
 /// shards is not the same as being able to answer alone.
+///
+/// **And holding every shard is not answering either.** `local` is a model a
+/// request would be ANSWERED here — the router's own predicate,
+/// [`crate::daemon::SharedState::local_fast_path_for`], which the model list's
+/// `runs_here` asks too. A processor-only node short of memory holds small
+/// models whole and stands its fast path aside for a peer, and they were
+/// listed `local` while every reply came from that peer (field report
+/// 2026-12-18). A whole model answered elsewhere is `network`: the network
+/// answers it.
 pub(crate) fn model_source_for(
     shared: &crate::daemon::SharedState,
     model_id: &str,
 ) -> &'static str {
-    let Some(m) = shared
-        .model_registry
-        .get_manifest(&crate::types::ModelId(model_id.to_string()))
-    else {
+    let id = crate::types::ModelId(model_id.to_string());
+    let Some(m) = shared.model_registry.get_manifest(&id) else {
         // No manifest: it is servable (we listed it) but we cannot count shards.
         return "network";
     };
     let (local, _reachable) = count_shard_availability(&m, shared);
-    if m.shard_count > 0 && local == m.shard_count as usize {
-        "local"
-    } else if local > 0 {
+    // `None` / `Unasked` / `NO_REQUEST`: a listing answers for the node, not
+    // for a request (as the model list's `runs_here` does).
+    source_of(m.shard_count, local, || {
+        shared.local_fast_path_for(
+            &id,
+            None,
+            crate::types::KeepAsked::Unasked,
+            crate::inference::pipeline::FastPathNeeds::NO_REQUEST,
+        )
+    })
+}
+
+/// [`model_source_for`]'s rule over what it read: `held` of `shard_count`
+/// parts here, and whether a request would be answered here — asked only for
+/// a model held whole, the only one that could be (it prices the model).
+fn source_of(shard_count: u32, held: usize, answered_here: impl FnOnce() -> bool) -> &'static str {
+    if shard_count > 0 && held == shard_count as usize {
+        if answered_here() {
+            "local"
+        } else {
+            "network"
+        }
+    } else if held > 0 {
         "hybrid"
     } else {
         "network"
+    }
+}
+
+#[cfg(test)]
+mod model_source_tests {
+    use super::source_of;
+
+    /// A model held whole is `local` only where a request would be answered
+    /// here: a node short of memory that hands it to a peer lists it
+    /// `network` (field report 2026-12-18: three small models listed `local`,
+    /// every reply computed by a peer). Holding part of one is `hybrid`
+    /// without pricing anything.
+    #[test]
+    fn a_model_held_whole_is_local_only_where_it_is_answered() {
+        assert_eq!(source_of(4, 4, || true), "local");
+        assert_eq!(source_of(4, 4, || false), "network");
+        assert_eq!(source_of(4, 2, || unreachable!("priced a part")), "hybrid");
+        assert_eq!(
+            source_of(4, 0, || unreachable!("priced nothing")),
+            "network"
+        );
+        assert_eq!(source_of(0, 0, || unreachable!("no parts")), "network");
     }
 }
 

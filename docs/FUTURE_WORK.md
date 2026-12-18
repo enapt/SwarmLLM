@@ -11966,7 +11966,15 @@ grep `^| N |`).
   named three running models and the map four, so their "+N" differed: one line, `U.swarmRunsLine`. (N2) At 390px
   the header's tab row scrolled sideways with no sign of it and More — the only way to Compare and My Devices — sat
   off the screen: the row folds Network, Dashboard, then Models into More until it fits (Priority+,
-  `App.ui.fitNav`), checked at 320, 390 (English, Italian) and 1400px. Not present:
+  `App.ui.fitNav`), checked at 320, 390 (English, Italian) and 1400px. (N1) A processor-only node short of memory
+  listed three small models it held whole as "on this computer" (`owned_by: "local"`) while a peer computed every
+  reply: `/v1/models`, MCP and the picker now call a model local where a request would be ANSWERED here — the
+  router's own `local_fast_path_for`, which the list's `runs_here` already asked (`api::source_of`,
+  `App.models.chatChoices`); the 0 MB budget itself is right (315 MB free is under the 400 MB the worker always
+  leaves on an 8 GB machine), but its note said "uses at most 70% of that (0 MB)" and now names the margin
+  (`RamBudget::limiting_figure`); and the chat and Compare speeds divided a reply's tokens by the whole wait — "0.0
+  tok/s" after 20 s on a peer — and now measure from its first piece, as llama.cpp's `predicted_per_second` does
+  (`U.writingSpeed`). Not present:
   (N3) the Settings access-token field shows the first and last four characters (`sk-s****abcd`) — so it has since
   before v0.3.350 — and only Copy hands over the whole token.
 - #621 — `P2` · API surfaces — **A field report's door findings (2026-12-18, three reports on v0.3.341-v0.3.350):

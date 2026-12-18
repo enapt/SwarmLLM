@@ -191,6 +191,13 @@
         if (system.trim()) body.system = system.trim();
 
         var start = performance.now();
+        // The reply's first piece, and how many: its writing speed is
+        // measured from there (`U.writingSpeed`), not from the click.
+        var firstPieceAt = null;
+        var pieces = 0;
+        var writingMs = function() {
+          return firstPieceAt === null ? null : Math.round(performance.now() - firstPieceAt);
+        };
         var controller = new AbortController();
         // Generation gets no deadline of the CLIENT's invention.
         //
@@ -245,6 +252,8 @@
             // tools, but ignoring anything that is not text keeps a model that
             // emits one from writing raw JSON into the card.
             if (d.type !== 'text_delta' || !d.text) return;
+            if (firstPieceAt === null) firstPieceAt = performance.now();
+            pieces += 1;
             text += d.text;
             if (!streamBody) streamBody = App.compare._beginStreaming(modelId);
             if (streamBody) U.renderReplyInto(streamBody, text);
@@ -287,6 +296,8 @@
               model: modelId,
               ok: true,
               latency_ms: elapsed,
+              writing_ms: writingMs(),
+              pieces: pieces,
               data: { content: [{ type: 'text', text: text }], usage: usage },
             };
           });
@@ -301,6 +312,8 @@
               model: modelId,
               ok: true,
               latency_ms: elapsed,
+              writing_ms: writingMs(),
+              pieces: pieces,
               data: { content: [{ type: 'text', text: text }], usage: usage },
             };
           }
@@ -348,6 +361,8 @@
               return {
                 model: r.model, ok: r.ok, error: r.error || null,
                 latency_ms: r.latency_ms, content: content,
+                writing_ms: typeof r.writing_ms === 'number' ? r.writing_ms : null,
+                pieces: r.pieces || 0,
                 input_tokens: typeof ru.input_tokens === 'number' ? ru.input_tokens : null,
                 output_tokens: ru.output_tokens || 0,
               };
@@ -401,6 +416,7 @@
         App.compare.renderCard({
           model: r.model, ok: r.ok, error: r.error,
           latency_ms: r.latency_ms,
+          writing_ms: r.writing_ms, pieces: r.pieces,
           data: {
             content: [{ type: 'text', text: r.content || '' }],
             usage: { input_tokens: r.input_tokens, output_tokens: r.output_tokens },
@@ -523,10 +539,13 @@
         }
         footerEl.querySelector('.ccf-out').textContent = I18n.t('compare.label_out') + outputTokens;
         footerEl.querySelector('.ccf-latency').textContent = result.latency_ms + 'ms';
-        if (outputTokens > 0) {
+        // The writing speed, from the reply's first piece (`U.writingSpeed`);
+        // the wait before it is the latency beside it. A card restored from
+        // before this was kept has no first-piece time and shows none.
+        var t = U.writingSpeed(outputTokens, result.writing_ms, result.pieces);
+        if (t !== null) {
           var tpsEl = footerEl.querySelector('.ccf-tps');
           tpsEl.removeAttribute('hidden');
-          var t = outputTokens / (result.latency_ms / 1000);
           tpsEl.textContent = (t >= 1 ? Math.round(t) : U.formatDecimal(t, 1)) + ' ' + I18n.t('compare.tok_per_sec');
         }
       }

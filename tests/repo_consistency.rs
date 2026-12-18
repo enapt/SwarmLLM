@@ -9351,6 +9351,9 @@ const KEEP_UNASKED_IS_THE_ANSWER: &[(&str, &str)] = &[
     ("src/api/openai/mod.rs", "context_reachable_holders_serve"),
     ("src/api/admin_models/listing.rs", "list_models"),
     ("src/api/admin_models/listing.rs", "pipeline_plan"),
+    // `/v1/models`' and MCP's `owned_by`: is a model answered here, for every
+    // caller alike — the list's `runs_here` asked the same way (2026-12-18).
+    ("src/api/mod.rs", "model_source_for"),
     (
         "src/api/admin_models/lifecycle.rs",
         "load_ahead_for_the_owner",

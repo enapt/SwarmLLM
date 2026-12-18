@@ -762,12 +762,15 @@ pub fn live_headroom_mb(available_mb: u64, total_mb: u64, with_floor: bool) -> u
     if with_floor {
         return live.max(total_mb / 4);
     }
-    // Rounded UP to whole MB: truncating it offered 1 MB more than the worker
-    // honours (409.6 MB on an 8 GB machine).
-    let worker_margin_mb =
-        crate::inference::split::kv_budget::device_free_margin_bytes(total_mb << 20)
-            .div_ceil(1 << 20);
-    live.min(available_mb.saturating_sub(worker_margin_mb))
+    live.min(available_mb.saturating_sub(worker_margin_mb(total_mb)))
+}
+
+/// The memory a worker always leaves free on a machine of `total_mb`
+/// (`kv_budget::device_free_margin_bytes`: 5 % of it, at least 256 MB), in
+/// whole MB rounded UP — truncating it offered 1 MB more than the worker
+/// honours (409.6 MB on an 8 GB machine).
+fn worker_margin_mb(total_mb: u64) -> u64 {
+    crate::inference::split::kv_budget::device_free_margin_bytes(total_mb << 20).div_ceil(1 << 20)
 }
 
 /// Is the removed `total/4` headroom floor switched back on?
@@ -989,16 +992,33 @@ impl RamBudget {
         if committed_mb.saturating_add(estimate_mb) > self.cap_mb {
             return (self.cap_mb, self.cap_source());
         }
-        (
-            self.live_headroom_mb,
+        // Say which of the live headroom's two limits bound: 70 % of what is
+        // free, or what is free less the margin the worker keeps. On a small
+        // machine nearly full the margin binds, and the 70 % sentence read
+        // "315 MB of memory is free and SwarmLLM uses at most 70% of that
+        // (0 MB)" (field report 2026-12-18) — arithmetic the reader could not
+        // reproduce.
+        let margin_mb = worker_margin_mb(self.total_mb);
+        let margin_binds = self.available_mb > 0
+            && self.live_headroom_mb < self.available_mb / 100 * FREE_RAM_HEADROOM_PCT
+            && self.live_headroom_mb == self.available_mb.saturating_sub(margin_mb);
+        let live_note = if margin_binds {
             format!(
-                "{}; right now {} MB of memory is free and SwarmLLM uses at most \
+                "right now {} MB of memory is free and SwarmLLM always leaves {margin_mb} MB \
+                 of this computer's memory for everything else, so {} MB is left for models",
+                self.available_mb, self.live_headroom_mb
+            )
+        } else {
+            format!(
+                "right now {} MB of memory is free and SwarmLLM uses at most \
                  {FREE_RAM_HEADROOM_PCT}% of that ({} MB) so loading a model cannot push \
                  the machine into swap",
-                self.cap_source(),
-                self.available_mb,
-                self.live_headroom_mb
-            ),
+                self.available_mb, self.live_headroom_mb
+            )
+        };
+        (
+            self.live_headroom_mb,
+            format!("{}; {live_note}", self.cap_source()),
         )
     }
 }
@@ -3437,6 +3457,31 @@ mod footprint_tests {
             RamBudget::from_machine(12800, 0, 16000, 15000).cap_source(),
             "auto-sized to 12800 MB from 16000 MB of RAM"
         );
+    }
+
+    /// On a small machine nearly full, the worker's margin is what leaves
+    /// nothing — and the note says that, not "70% of 315 MB (0 MB)" (field
+    /// report 2026-12-18: an 8 GB node with 315 MB free).
+    #[test]
+    fn the_budget_note_names_the_margin_when_the_margin_binds() {
+        if headroom_floor_enabled() {
+            return;
+        }
+        let b = RamBudget::from_machine(5600, 0, 7997, 315);
+        assert_eq!(
+            b.live_headroom_mb, 0,
+            "315 MB free is under the 400 MB margin"
+        );
+        let (figure, note) = b.limiting_figure(0, 400);
+        assert_eq!(figure, 0);
+        assert!(
+            note.ends_with(
+                "right now 315 MB of memory is free and SwarmLLM always leaves 400 MB of this \
+                 computer's memory for everything else, so 0 MB is left for models"
+            ),
+            "{note}"
+        );
+        assert!(!note.contains("70%"), "{note}");
     }
 
     /// #266: a budget judges the owner's request against the owner's cap and

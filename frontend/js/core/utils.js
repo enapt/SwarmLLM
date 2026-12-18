@@ -233,6 +233,18 @@
   // wrong: Gemma's "it" (instruction-tuned), xLAM's "fc" (function calling).
   var NAME_WORDS = { it: 'IT', fc: 'FC', xlam: 'xLAM' };
 
+  // Tokens a second while a reply was being WRITTEN: from its first piece to
+  // its last, the first token not counted — it ends the wait, not the writing.
+  // llama.cpp's server reports the same (`predicted_per_second`, the prompt's
+  // reading left out). Both screens divided by the whole wait, so a two-word
+  // reply after 20 s on a peer read "0.0 tok/s" (field report 2026-12-18).
+  // Null where nothing can be measured: under two tokens, or a reply that
+  // arrived in one piece (a peer that hands it over whole).
+  function writingSpeed(tokens, writingMs, pieces) {
+    if (!(tokens > 1) || !(writingMs > 0) || !(pieces > 1)) return null;
+    return (tokens - 1) / (writingMs / 1000);
+  }
+
   // "Runs A, B, C +N" — the models the swarm can serve, as escaped HTML. ONE
   // count of names for every screen that says it: the dashboard named 3 and
   // the network map 4, so their "+N" never matched (field report
@@ -1571,6 +1583,7 @@
     cachedModel: cachedModel,
     formatModelDisplayName: formatModelDisplayName,
     swarmRunsLine: swarmRunsLine,
+    writingSpeed: writingSpeed,
     applyMessageGrouping: applyMessageGrouping,
     appendMessageToDOM: appendMessageToDOM,
     createEmptyState: createEmptyState,

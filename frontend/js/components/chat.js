@@ -711,6 +711,10 @@
       var fullContent = '';
       var reasoningContent = '';
       var streamUsage = null;
+      // When the reply's first piece arrived, and how many came: its writing
+      // speed is measured from there (`U.writingSpeed`).
+      var firstPieceAt = null;
+      var pieces = 0;
       var routeInfo = null;
       var stoppedByUser = false;
       // A terminal `{"error": …}` frame the daemon sent mid-stream. Held rather
@@ -781,6 +785,10 @@
           }
           if (chunk.choices && chunk.choices[0] && chunk.choices[0].delta) {
             var delta = chunk.choices[0].delta;
+            if (delta.reasoning_content || delta.content) {
+              if (firstPieceAt === null) firstPieceAt = performance.now();
+              pieces += 1;
+            }
             if (delta.reasoning_content) {
               App.chat._clearPlaceholder(live);
               var thinkingEl = live.contentEl.querySelector('.reasoning-block');
@@ -919,9 +927,10 @@
       var outTokens = streamUsage
         ? (streamUsage.completion_tokens || streamUsage.output_tokens || 0)
         : 0;
-      if (outTokens > 0 && parseFloat(elapsed) > 0) {
-        var tps = U.formatDecimal(outTokens / parseFloat(elapsed), 1);
-        timerEl.textContent += ' · ' + tps + ' ' + I18n.t('compare.tok_per_sec');
+      var speed = firstPieceAt === null ? null
+        : U.writingSpeed(outTokens, performance.now() - firstPieceAt, pieces);
+      if (speed !== null) {
+        timerEl.textContent += ' · ' + U.formatDecimal(speed, 1) + ' ' + I18n.t('compare.tok_per_sec');
       }
       // Who answered. "Why was that slow" is the first thing anyone asks, and
       // until now the dashboard could not say whether a reply came from this
