@@ -59,7 +59,7 @@ pub(crate) use self::block_drafter::{
     plan_in as block_drafter_plan_in, BlockCache, BlockDrafter, BLOCK_CATCH_UP_CHUNK,
     BLOCK_DRAFTER_FILE, BLOCK_MOST_POSITIONS, BLOCK_PROMPT_ROWS,
 };
-pub(crate) use self::draft::guesses_through_far_run;
+pub(crate) use self::draft::{guesses_through_far_run, CoupledGuessing};
 pub use self::draft::{FlowGrowth, FlowStep, TreeGrowth};
 pub use self::entry::BatchItem;
 pub use self::entry::{trim_split_model_cache, SplitModelEntry, SplitModelKey};

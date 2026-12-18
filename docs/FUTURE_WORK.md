@@ -12113,6 +12113,10 @@ grep `^| N |`).
     code review 88.6 against 73.6. Guesses kept: 61.6% against 54.0%.
   - At 0.7: story 85.6 against 76.7, explanation 89.1 against 84.1. Kept: 57.5% against 52.1%.
   - A copy reply was level (its guesses are fixed tokens).
+  The hybrid's card stand-in and a file's guess head draw on it too (`split::CoupledGuessing`), each among its
+  top k: the 14B's stand-in kept 63.3% against 52.4% (13.6 against 12.6 tok/s), Qwen3.5-4B's head 60.6% against
+  53.8% (about +4%), and on a processor-only node a 3B's sibling 62.1% against 52.1% (19.8 against 18.9 tok/s).
+  A block drafter keeps its own picks: drawn on the noise, its kept rate did not move (29.8% against 29.5%).
   A/B `SWARMLLM_LOCAL_COUPLING=0`. Prior art: Daliri et al., arXiv 2408.07978; this repo's split walk.
 - #627 — `P1` · Speed on one computer — **A local check read its rows back one at a time — CLOSED 2026-12-19.**
   `ngram_spec_round` drew each checked row with a view, a conversion and a whole-vocabulary copy back from the

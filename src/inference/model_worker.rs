@@ -6778,12 +6778,16 @@ impl MtpGuesses {
     /// Up to `gamma` guesses after `next_token`, the token at `index_pos`.
     /// One paced step while the computer is hot (`pace::Step`, #440): the
     /// head's forwards run outside the executor's own entry points.
+    /// With `coupled`, a sampled reply's guess `j` is drawn with its shared
+    /// noise at `place + j` (`SplitModel::mtp_coupled_guess`), else the head's
+    /// likeliest word.
     fn guesses(
         &mut self,
         model: &crate::inference::split::SplitModel,
         next_token: u32,
         index_pos: usize,
         gamma: usize,
+        coupled: Option<crate::inference::split::CoupledGuessing<'_>>,
     ) -> Result<Vec<u32>, SwarmError> {
         // Judged as a card step (#146 (4)) by what it reads — the rows waiting
         // to be read in and the guesses — where the head is on the card too.
@@ -6791,7 +6795,7 @@ impl MtpGuesses {
             self.tokens.len() + 1 + gamma,
             model.runs_entirely_on_card() && !model.guess_head_in_system_memory(),
         ));
-        let out = self.guesses_unpaced(model, next_token, index_pos, gamma);
+        let out = self.guesses_unpaced(model, next_token, index_pos, gamma, coupled);
         step.end(
             || {
                 let _ = model.device().synchronize();
@@ -6807,6 +6811,7 @@ impl MtpGuesses {
         next_token: u32,
         index_pos: usize,
         gamma: usize,
+        coupled: Option<crate::inference::split::CoupledGuessing<'_>>,
     ) -> Result<Vec<u32>, SwarmError> {
         if self.next_pos != index_pos {
             return Err(SwarmError::Internal(format!(
@@ -6861,7 +6866,16 @@ impl MtpGuesses {
         self.real_len = held;
         let mut guessed = Vec::with_capacity(gamma);
         loop {
-            let guess = model.mtp_guess(&last_row, over)?;
+            let guess = match coupled {
+                Some(c) => model.mtp_coupled_guess(
+                    &last_row,
+                    over,
+                    c.noise,
+                    c.sampling,
+                    c.place + guessed.len() as u64,
+                )?,
+                None => model.mtp_guess(&last_row, over)?,
+            };
             if guessed.is_empty() {
                 self.first_ms
                     .record(started.elapsed().as_secs_f64() * 1000.0);
@@ -7283,7 +7297,10 @@ impl BlockGuesses {
 
     /// Up to `gamma` guesses after `next_token`, the token at `index_pos`:
     /// the waiting rows taken in ([`Self::catch_up`]), then one forward of
-    /// the block.
+    /// the block. A sampled reply's block guesses stay the drafter's own picks:
+    /// drawn on the reply's shared noise instead, a Qwen3.5-4B's drafter kept
+    /// 29.8% of its guesses against 29.5% (`docs/invariants/inference.md` §
+    /// "A sampled reply's checks and its guessers draw on one shared noise").
     fn guesses(
         &mut self,
         model: &crate::inference::split::SplitModel,
@@ -7983,7 +8000,8 @@ async fn handle_block_draft(
                 return Ok(served);
             }
             h.g.words = g.words.take();
-            let guesses = h.g.guesses(model, d.token, d.index_pos as usize, gamma);
+            let guesses =
+                h.g.guesses(model, d.token, d.index_pos as usize, gamma, None);
             g.words = h.g.words.take();
             let guesses = match guesses {
                 Ok(guesses) => guesses,
@@ -9705,11 +9723,22 @@ impl LocalSpec {
                     (gamma, mtp_probe) = (MtpGuesses::FIRST_GUESSES.min(room), true);
                 }
             }
+            // A sampled reply's head draws on the reply's shared noise, its
+            // first guess at the place the check's first row draws.
+            let coupled_head =
+                self.coupling
+                    .as_ref()
+                    .map(|noise| crate::inference::split::CoupledGuessing {
+                        noise,
+                        sampling,
+                        place: self.ctx.len() as u64,
+                        history: generated,
+                    });
             if let Some(mtp) = self.mtp.as_mut().filter(|_| gamma > 0) {
                 let started = std::time::Instant::now();
                 let guessed = tokio::task::block_in_place(|| {
                     let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-                    mtp.guesses(model, next_token, *index_pos, gamma)
+                    mtp.guesses(model, next_token, *index_pos, gamma, coupled_head)
                 });
                 match guessed {
                     Ok(guesses) if !guesses.is_empty() => {
@@ -9813,6 +9842,17 @@ impl LocalSpec {
         if card_due {
             let mut gamma = self.card_guess_count(room);
             let priced = self.step_ms.median().is_some() && self.check.fit().is_some();
+            // A sampled reply's stand-in draws on the reply's shared noise,
+            // its first guess at the place the check's first row draws.
+            let coupled_card =
+                self.coupling
+                    .as_ref()
+                    .map(|noise| crate::inference::split::CoupledGuessing {
+                        noise,
+                        sampling,
+                        place: self.ctx.len() as u64,
+                        history: generated,
+                    });
             if let Some(card) = self.card.as_mut() {
                 if gamma > 0 {
                     card.probing.guessed();
@@ -9843,6 +9883,7 @@ impl LocalSpec {
                             gamma,
                             &card.skips,
                             bridge,
+                            coupled_card,
                         )
                     })?;
                     found.truncate(gamma);

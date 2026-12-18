@@ -33,6 +33,11 @@ use super::{FfnVariant, QMatMul, Qwen35AttnWeights};
 use crate::error::SwarmError;
 use crate::inference::residual_norm::{Residual, RmsNorm};
 
+/// How many of its likeliest words a guess head draws a sampled reply's guess
+/// among, where the request names no top k ([`SplitModel::mtp_coupled_guess`]):
+/// the server's own default top k.
+const COUPLED_GUESS_WORDS: usize = crate::api::DEFAULT_TOP_K as usize;
+
 /// The most positions one request's head keeps in its cache. Past it the
 /// head stops guessing for that reply (the n-gram goes on): its cache is not
 /// charged by admission, and this keeps it to ~64 MB on a card at the widest
@@ -722,6 +727,66 @@ impl SplitModel {
             .first()
             .copied()
             .ok_or_else(|| SwarmError::Internal("next-token head: no row to read".into()))
+    }
+
+    /// [`Self::mtp_guess`] for a sampled reply (`model_worker::LocalSpec::coupling`):
+    /// the head's word DRAWN with the reply's shared noise at `position`, among
+    /// its likeliest over what `over` names — the request's own top k where its
+    /// draw reads only those, else [`COUPLED_GUESS_WORDS`]. Where the head and
+    /// the model agree, the check then draws the same word (Gumbel-max on one
+    /// noise, Daliri et al., arXiv 2408.07978). A drafter's draw need not be
+    /// exact — the check decides every word — so a penalty or `min_p` is left
+    /// to the check. Its likeliest where no score is finite.
+    ///
+    /// The draw reads raw scores: no log-probability is made, which over a
+    /// 248K-word row cost 1.1 ms a guess (4.0 against 2.9 ms on Qwen3.5-4B, an
+    /// RTX 3070, 2026-12-19) and lost more than the extra kept words won.
+    pub(crate) fn mtp_coupled_guess(
+        &self,
+        row: &Tensor,
+        over: GuessOver<'_>,
+        noise: &crate::inference::coupled_noise::CoupledNoise,
+        sampling: &crate::types::SamplingParams,
+        position: u64,
+    ) -> Result<u32, SwarmError> {
+        use crate::inference::sampling::{self, RankedToken, SamplingContext};
+        let k = sampling::coupled_draw_reads_only_top_k(sampling, usize::MAX)
+            .unwrap_or(COUPLED_GUESS_WORDS);
+        let (scores, past) = self.mtp_score_table(row, over)?;
+        let Some(scores) = scores.first() else {
+            return Err(SwarmError::Internal(
+                "next-token head: no row to read".into(),
+            ));
+        };
+        // Ranked past `k` where the reply's own words could repeat a hot one,
+        // each word offered once, at its better place (as `mtp_ranked`).
+        let wider = past.map_or(k, |(_, ids)| k + ids.len().min(k));
+        let mut seen = std::collections::HashSet::with_capacity(wider);
+        let mut likeliest: Vec<RankedToken> = Vec::with_capacity(k);
+        for i in super::draft::likeliest_indices(scores, wider) {
+            let token = word_at(i, past)?;
+            if seen.insert(token) {
+                // The draw divides the raw score by the temperature itself;
+                // `logp` is not read.
+                likeliest.push(RankedToken {
+                    token,
+                    logp: 0.0,
+                    logit: scores[i],
+                });
+            }
+            if likeliest.len() == k {
+                break;
+            }
+        }
+        if likeliest.is_empty() {
+            return Err(SwarmError::Internal(
+                "next-token head: a guess's scores are not finite".into(),
+            ));
+        }
+        let mut ctx = SamplingContext::new(0);
+        Ok(sampling::sample_coupled_from_top_k(
+            &likeliest, sampling, &mut ctx, noise, position, k,
+        ))
     }
 
     /// The best word for each of `rows` (normed, `[.., hidden]`, one guess

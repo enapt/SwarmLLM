@@ -334,7 +334,7 @@ fn likeliest_scored(
 
 /// The `k` highest finite scores' indices, highest first, a tie to the
 /// smaller index — one pass, each index offered to a list of `k`.
-fn likeliest_indices(logits: &[f32], k: usize) -> Vec<usize> {
+pub(super) fn likeliest_indices(logits: &[f32], k: usize) -> Vec<usize> {
     let mut best: Vec<usize> = Vec::with_capacity(k + 1);
     if k == 0 {
         return best;
@@ -1646,6 +1646,12 @@ impl SplitModel {
     /// back to `index_pos` before it returns, so the check starts from the
     /// cache a step would. With `bridge`, the skipped run is stood in for
     /// (`stand_in::RunStandIn`) rather than taken to add nothing.
+    ///
+    /// With `coupled` — a sampled reply's shared noise, its sampling, the
+    /// place of the first guess and the reply's words so far, which a penalty
+    /// reads (`model_worker::LocalSpec::coupling`) — each guess is drawn with
+    /// that noise at its place instead ([`Self::coupled_card_guesses`]), where
+    /// the check draws its row.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn card_guesses(
         &mut self,
@@ -1656,6 +1662,7 @@ impl SplitModel {
         gamma: usize,
         skips: &[bool],
         bridge: Option<&super::SkipBridge>,
+        coupled: Option<CoupledGuessing<'_>>,
     ) -> Result<Vec<u32>, SwarmError> {
         if gamma == 0 {
             return Ok(Vec::new());
@@ -1667,8 +1674,17 @@ impl SplitModel {
             }
             None => self.forward_with_skip_mask(&input, index_pos, kv, request_id, skips),
         };
-        let guessed = first.and_then(|logits| {
-            self.argmax_guesses_on_card(
+        let guessed = first.and_then(|logits| match coupled {
+            Some(coupled) => self.coupled_card_guesses(
+                kv,
+                request_id,
+                index_pos + 1,
+                logits,
+                gamma,
+                (skips, bridge),
+                coupled,
+            ),
+            None => self.argmax_guesses_on_card(
                 kv,
                 request_id,
                 index_pos + 1,
@@ -1677,13 +1693,91 @@ impl SplitModel {
                 0.0,
                 None,
                 Some((skips, bridge)),
-            )
+            ),
         });
         // Cut back whether or not the guesses came: a check never starts on a
         // guess's cache.
         let key = self.kv_model_key().to_string();
         kv.truncate_request_to(&key, request_id, index_pos)?;
         guessed
+    }
+}
+
+/// What a sampled reply's guesser draws with (`model_worker::LocalSpec::coupling`):
+/// the reply's shared noise, its sampling, the place its first guess is drawn at
+/// (where the check draws its first row) and the reply's words so far, which a
+/// penalty reads.
+#[derive(Clone, Copy)]
+pub(crate) struct CoupledGuessing<'a> {
+    pub noise: &'a crate::inference::coupled_noise::CoupledNoise,
+    pub sampling: &'a crate::types::SamplingParams,
+    pub place: u64,
+    pub history: &'a [u32],
+}
+
+impl SplitModel {
+    /// [`Self::card_guesses`]'s loop for a sampled reply: guess `j` is drawn
+    /// with the reply's shared noise at `place + j` — off the card's ranking of
+    /// the row's top k where the draw reads only those
+    /// ([`coupled_guess_on_the_card`]), else the whole row read back — and read
+    /// in as the next step's input. A stand-in close to the whole model then
+    /// draws what the check draws (`docs/invariants/network.md` § "Shared
+    /// noise for a speculative walk"). Each guess waits for its draw on the
+    /// host: on a 14B whose card guesses take ~19 ms, a few hundred
+    /// microseconds.
+    #[allow(clippy::too_many_arguments)]
+    fn coupled_card_guesses(
+        &mut self,
+        kv: &KvCacheStore,
+        request_id: &str,
+        first: usize,
+        mut logits: candle_core::Tensor,
+        gamma: usize,
+        (skips, bridge): (&[bool], Option<&super::SkipBridge>),
+        coupled: CoupledGuessing<'_>,
+    ) -> Result<Vec<u32>, SwarmError> {
+        let CoupledGuessing {
+            noise,
+            sampling,
+            place,
+            history,
+        } = coupled;
+        let mut ctx = crate::inference::sampling::SamplingContext::new(0);
+        let mut guesses = Vec::with_capacity(gamma);
+        let mut history = history.to_vec();
+        for j in 0..gamma {
+            let at = place + j as u64;
+            let t = match coupled_guess_on_the_card(&logits, sampling, &mut ctx, noise, at)? {
+                Some((t, _)) => t,
+                None => {
+                    let mut row: Vec<f32> = logits
+                        .flatten_all()
+                        .and_then(|t| t.to_dtype(candle_core::DType::F32))
+                        .and_then(|t| t.to_vec1())
+                        .map_err(SwarmError::internal)?;
+                    crate::inference::sampling::sample_token_coupled(
+                        &mut row, sampling, &history, &mut ctx, noise, at,
+                    )
+                }
+            };
+            guesses.push(t);
+            history.push(t);
+            if j + 1 < gamma {
+                let next = self.token_tensor(t)?;
+                logits = match bridge {
+                    Some(bridge) => self.forward_with_skip_bridge(
+                        &next,
+                        first + j,
+                        kv,
+                        request_id,
+                        skips,
+                        bridge,
+                    )?,
+                    None => self.forward_with_skip_mask(&next, first + j, kv, request_id, skips)?,
+                };
+            }
+        }
+        Ok(guesses)
     }
 }
 

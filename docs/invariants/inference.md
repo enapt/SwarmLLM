@@ -271,7 +271,7 @@ room (26 rounds instead of 72, 22 of them long), copyA 2.90/2.91/3.43 against
 across all six arms. A/B `SWARMLLM_LOCAL_COPY_LEAD=0`. A reply's summary line
 counts `long copies` and the checks whose rows were `read whole`.
 
-**A sampled reply's checks and its sibling draw on one shared noise
+**A sampled reply's checks and its guessers draw on one shared noise
 (2026-12-19).** A greedy guess is kept by a sampled draw only with its
 probability: the 7B's sibling had 51-56% of its guesses kept at temperature 0.7,
 against 58-60% greedy. `LocalSpec::coupling` gives a sampled reply with no `seed`
@@ -289,6 +289,33 @@ Measured (no seed, arms alternating, `out/cp10_*`, `out/cp07_*`): at temperature
 1.0, open-ended replies ran 11-19% faster (story 82.2 against 72.8 tok/s), with
 61.6% of the sibling's guesses kept against 54.0%. At 0.7 they ran 6-12% faster,
 57.5% kept against 52.1%. A copy reply was level.
+
+Every other guesser draws on it too, each among the request's top k, else
+`mtp::COUPLED_GUESS_WORDS` (the server's default 40); `split::CoupledGuessing`
+carries the noise, the sampling, the place of the first guess and the reply's
+words (a penalty reads them):
+- the card stand-in (`SplitModel::card_guesses` → `coupled_card_guesses`: the
+  card's top k, else the row whole);
+- the file's guess head (`SplitModel::mtp_coupled_guess`, the raw scores' top k by
+  `draft::likeliest_indices`). Ranked through `mtp_ranked` first, its log-sum over a
+  248K-word row cost 1.1 ms a guess (4.0 against 2.9 ms) and the replies ran 6-9%
+  slower.
+
+A block drafter keeps its own picks (and a DFlash 2 selector's). Drawn on the
+noise over rows ranked on the host (`draft_ranked`), a Qwen3.5-4B's draft took
+17-18 ms against 6.5-7 and replies ran 20-25% slower; its kept rate, 35.8% against
+29.7%, came with half as many guesses (shorter drafts keep more of theirs). Ranked
+on the card (`tree_rank::top_k_on_the_card`, the selector set aside) the draft cost
+was level and the kept rate did not move, 29.8% against 29.5% (`out/cpm7_*`).
+Unchecked guess at why: a block's rows are made in one pass from the anchor, none
+from the word drawn before it. That the draw fired was not proven either (no
+counter). A split segment's head and drafter answering a coordinator draw as before
+too.
+Measured at temperature 1.0, no seed, arms alternating (`out/cp14_*`, `cpm5_*`,
+`cpu3_*`): the 14B's stand-in kept 63.3% of its guesses against 52.4% (replies
+13.6 against 12.6 tok/s, processor-bound and noisy); Qwen3.5-4B's head alone
+60.6% against 53.8% (about +4%); on the processor (`gpu_layers = 0`, a 3B with
+its 0.5B sibling) the sibling 62.1% against 52.1%, 19.8 against 18.9 tok/s.
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 
