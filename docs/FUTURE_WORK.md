@@ -11997,7 +11997,9 @@ grep `^| N |`).
   itself on the computer that has it. The same section's (P1) — show the wait in a stream — is the structured status
   comment every stream already carries before its first word (`sse::keep_alive_lines`: queued, planning, contacting,
   loading); (P3) — publish each holder's speed in `/v1/models` — is not planned: the route is chosen by measured
-  speed, and every reply names the computers that served it (`swarmllm.route`); (P2) is #624. Not present:
+  speed, and every reply names the computers that served it (`swarmllm.route`); (P2) is #624. (5) "The privacy
+  banner shows for a local model": the banner was right — it reads `runs_here`, and on that computer a peer computed
+  every reply — and the picker calling the model local was wrong; (N1) above made the two agree. Not present:
   (N3) the Settings access-token field shows the first and last four characters (`sk-s****abcd`) — so it has since
   before v0.3.350 — and only Copy hands over the whole token.
 - #621 — `P2` · API surfaces — **A field report's door findings (2026-12-18, three reports on v0.3.341-v0.3.350):
@@ -12028,7 +12030,11 @@ grep `^| N |`).
   whose first key is a call's (`tool_parse::cut_call_starts_at`; `CutShort` REQUIRED by both stream flushes, the
   non-streamed replies through `content_without_a_cut_call`) — and no call is invented from it; a brace in prose,
   JSON the caller asked for and `{"name": …}` naming no offered tool stay content. Prior art: OpenAI returns the call
-  with its arguments cut; vLLM's Hermes parser and llama.cpp hand the text back. (21) A streamed Responses reply that is only a call announced a message item
+  with its arguments cut; vLLM's Hermes parser and llama.cpp hand the text back. (19) A tool round trip replayed as
+  `/v1/responses` input was refused as `<unknown>` beside a message and accepted alone: the `<unknown>` item was the
+  user message with no `type` — (11)'s cause, fixed with it; pinned by
+  `a_tool_round_trip_beside_a_message_translates_item_by_item`. (10) `budget_tokens` and (13) `functions` were
+  closed before these reports were read again (#587, #593). (21) A streamed Responses reply that is only a call announced a message item
   at `output_index` 0, never closed, and the call at the same index: the message item now opens on the first TEXT
   (`responses/stream.rs`). (22) Cancelling a completed, incomplete or failed response rewrote it to `cancelled`: it
   is now refused naming its status, and a cancelled one is answered as it is (`responses::cancel_applies`). The

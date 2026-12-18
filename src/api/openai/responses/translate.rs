@@ -1286,6 +1286,40 @@ mod tests {
         assert_eq!(tcs[0].function.arguments, "{\"x\":1}");
     }
 
+    /// A tool round trip replayed as input — the call, its output, and a
+    /// user message with no `type` (OpenAI's EasyInputMessage) — translates
+    /// item by item; none is refused as `<unknown>` (field report 2026-12-12,
+    /// item 19: the output item alone was accepted, the same item beside a
+    /// message refused).
+    #[test]
+    fn a_tool_round_trip_beside_a_message_translates_item_by_item() {
+        for input in [
+            json!([
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "42"},
+                {"role": "user", "content": "What was it?"},
+            ]),
+            json!([
+                {"role": "user", "content": "Call f."},
+                {"type": "function_call_output", "call_id": "c1", "output": "42"},
+            ]),
+        ] {
+            let mut req = req_text("");
+            req.input = serde_json::from_value(input.clone()).unwrap();
+            let chat = request_to_chat(&req, None).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert!(
+                chat.messages.iter().any(
+                    |m| matches!(m.role, Role::Tool) && m.tool_call_id.as_deref() == Some("c1")
+                ),
+                "{input}"
+            );
+            assert!(
+                chat.messages.iter().any(|m| matches!(m.role, Role::User)),
+                "{input}"
+            );
+        }
+    }
+
     #[test]
     fn function_call_output_input_translates_to_tool_message() {
         let mut req = req_text("");
