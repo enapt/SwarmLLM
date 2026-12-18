@@ -288,7 +288,12 @@ guesses. A/B `SWARMLLM_LOCAL_COUPLING=0`; the summary line says `coupled`.
 Measured (no seed, arms alternating, `out/cp10_*`, `out/cp07_*`): at temperature
 1.0, open-ended replies ran 11-19% faster (story 82.2 against 72.8 tok/s), with
 61.6% of the sibling's guesses kept against 54.0%. At 0.7 they ran 6-12% faster,
-57.5% kept against 52.1%. A copy reply was level.
+57.5% kept against 52.1%. A copy reply was level. Through `/v1/messages` with no
+sampling field (Claude Code's defaults: temperature 1.0, top p 0.9, top k 40;
+`out/cpmsg_*`, main `a96aad44c`): an explanation 90.6 against 76.0 tok/s, a story
+82.8 against 74.1, a code review level; 61.5% kept against 54.8%. Qwen3-30B-A3B
+at 1.0 made one word a round in both arms: no local guesser runs beside it there
+(`out/cp30_*`).
 
 Every other guesser draws on it too, each among the request's top k, else
 `mtp::COUPLED_GUESS_WORDS` (the server's default 40); `split::CoupledGuessing`
