@@ -1034,6 +1034,25 @@ rides in `RequestTools::most_calls`, applied by `parse_tool_calls` before ids ar
 keeps the first call, as llama.cpp's `parallel_tool_calls = false` parser does. `OfferedTools` carries the
 described definitions and the bound together so no path reads one without the other.
 
+**A call outside the choice is never a call (2026-12-18, #595 R1).** Describing only the forced tool
+narrowed the menu and forced nothing: the same field report re-run on v0.3.342 still got `get_weather` for a
+forced `calculator` on Llama 3.1 8B, and an invented `weather_api` / `weather` on Mistral 7B, on chat and on
+`/v1/responses`, each a 200 to a client that dispatches by name. OpenAI and llama.cpp (the tool-name rule of
+the call grammar is built from the offered tools only) never emit such a call; vLLM holds a named or
+`required` choice with guided decoding. A worker here could hold a call the same way, but a split's tail
+only ASKS (#336), so the finished reply is checked where every surface reads its calls:
+`parse_tool_calls` (and `StreamingToolText::parsed_calls`) returns `RequestTools::allowed`'s verdict.
+Every call names a described tool: the calls. One names another under a choice that must call
+(`ToolChoice::must_call`: `required`, `any`, a named tool, `allowed_tools` with `mode: "required"`): a
+`SwarmError::Inference` naming the call and what the choice allows — the non-streamed body's failure, the
+stream's failure frame in place of the calls, no natural finish after it (`tool_parse::Flushed::Refused`,
+both stream flushes). Under `auto`: the text the model wrote, because a bare object carrying a `"name"` is
+as likely an answer as a call, and only a call to an offered tool is the request's. A reply with NO call
+under a forced choice is still answered as written (no `tool_calls`, so the client can see it): holding the
+call itself needs the call grammar, open with #336. Tests `a_call_outside_the_tool_choice_is_never_handed_back`,
+`a_streamed_call_outside_the_tool_choice_is_a_failure_frame`,
+`a_call_outside_the_tool_choice_is_refused_not_a_tool_use_block`.
+
 ## A tool-carrying reply streams the part that cannot be a tool call
 
 **`tool_parse::content_prefix_len`** is the single answer to "how much of this

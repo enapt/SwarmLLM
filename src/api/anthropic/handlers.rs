@@ -30,11 +30,11 @@ fn build_messages_response(
     model: String,
     output: InferenceOutput,
     tools: &crate::api::tool_parse::RequestTools,
-) -> MessagesResponse {
+) -> Result<MessagesResponse, crate::error::SwarmError> {
     let swarmllm = crate::api::SwarmllmReply::for_trace(output.trace.as_ref());
-    let mut response = messages_response_body(request_id, model, output, tools);
+    let mut response = messages_response_body(request_id, model, output, tools)?;
     response.swarmllm = swarmllm;
-    response
+    Ok(response)
 }
 
 fn messages_response_body(
@@ -42,7 +42,7 @@ fn messages_response_body(
     model: String,
     mut output: InferenceOutput,
     tools: &crate::api::tool_parse::RequestTools,
-) -> MessagesResponse {
+) -> Result<MessagesResponse, crate::error::SwarmError> {
     // A scratchpad the reply ended inside is not the answer: this surface has
     // no field for it, so it is withheld as a closed one is — the streamed
     // half's `ReasoningOut::Withheld` (#587: a reply cut by `max_tokens` was
@@ -58,7 +58,8 @@ fn messages_response_body(
     // to reply in JSON keeps its answer as text. Truncated output stays text
     // (see `api::tool_parse`).
     if tools.requested() {
-        if let Some(parsed) = crate::api::tool_parse::parse_tool_calls(&output.content, tools) {
+        // A call the request's `tool_choice` refuses fails the reply (#595).
+        if let Some(parsed) = crate::api::tool_parse::parse_tool_calls(&output.content, tools)? {
             // Text the model produced BEFORE the call is a text block, not
             // something to throw away — the shape Anthropic's own API uses and
             // the shape the OpenAI sibling now returns. It is also what lets
@@ -87,7 +88,7 @@ fn messages_response_body(
                 .iter()
                 .any(|b| matches!(b, super::types::ResponseContentBlock::ToolUse { .. }))
             {
-                return MessagesResponse::with_content(
+                return Ok(MessagesResponse::with_content(
                     request_id,
                     model,
                     blocks,
@@ -96,12 +97,12 @@ fn messages_response_body(
                     "tool_use",
                     output.prompt_tokens,
                     output.completion_tokens,
-                );
+                ));
             }
         }
     }
 
-    MessagesResponse::text_with_stop(
+    Ok(MessagesResponse::text_with_stop(
         request_id,
         model,
         output.content,
@@ -109,7 +110,7 @@ fn messages_response_body(
         output.matched_stop_sequence,
         output.prompt_tokens,
         output.completion_tokens,
-    )
+    ))
 }
 
 /// Tool `type` strings on the Anthropic side that designate hosted server
@@ -164,11 +165,16 @@ fn is_anthropic_server_tool(kind: &str) -> bool {
 /// `ended` — how the generator ended the reply, off the stream's finish event
 /// — is REQUIRED: it decides whether the start of a stop the buffer held back
 /// is dropped or released (#542, `StreamingToolText::reply_ended`).
+///
+/// [`Flushed::Refused`](crate::api::tool_parse::Flushed): the reply called a
+/// tool its `tool_choice` does not allow (#595); block 0 is closed and the
+/// failure frame has gone out — `error` is terminal, so no epilogue follows.
 async fn emit_anthropic_tool_blocks(
     sse_tx: &tokio::sync::mpsc::Sender<AnthropicSseEvent>,
     buffered: &mut crate::api::tool_parse::StreamingToolText,
     ended: crate::inference::ReplyEnded<'_>,
-) -> bool {
+) -> crate::api::tool_parse::Flushed {
+    use crate::api::tool_parse::Flushed;
     buffered.reply_ended(ended);
     // A reply that never asked for tools is not searched for one: the buffer
     // still holds text back (a reasoning preamble it is part-way through), so
@@ -182,14 +188,15 @@ async fn emit_anthropic_tool_blocks(
             )
             .await;
         }
-        return false;
+        return Flushed::Text;
     }
     let parsed = buffered.parsed_calls();
-    // Into block 0, which is still open: the prose before a call, or the whole
-    // reply when there is none.
-    let leftover = match parsed {
-        Some(_) => buffered.pending_content(),
-        None => buffered.pending_all(),
+    // Into block 0, which is still open: the prose before a call (a refused
+    // one too), or the whole reply when there is none.
+    let leftover = if matches!(parsed, Ok(None)) {
+        buffered.pending_all()
+    } else {
+        buffered.pending_content()
     };
     if let Some(text) = leftover {
         let _ = crate::api::sse_send_live(
@@ -198,8 +205,17 @@ async fn emit_anthropic_tool_blocks(
         )
         .await;
     }
-    let Some(parsed) = parsed else {
-        return false;
+    let parsed = match parsed {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Flushed::Text,
+        Err(refused) => {
+            let _ =
+                crate::api::sse_send_live(sse_tx, AnthropicSseEvent::ContentBlockStop { index: 0 })
+                    .await;
+            let _ =
+                crate::api::sse_send_live(sse_tx, AnthropicSseEvent::from_error(&refused)).await;
+            return Flushed::Refused;
+        }
     };
     // Sequential, not nested: close the opening text block before the first
     // tool block opens.
@@ -229,7 +245,11 @@ async fn emit_anthropic_tool_blocks(
             crate::api::sse_send_live(sse_tx, AnthropicSseEvent::ContentBlockStop { index }).await;
         emitted = true;
     }
-    emitted
+    if emitted {
+        Flushed::Calls
+    } else {
+        Flushed::Text
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,7 +287,7 @@ pub(super) async fn anthropic_non_stream(
     // request whose caller stopped waiting.
     let output = crate::api::submit_to_router(&router_tx, inference_req).await?;
     let trace = output.trace.clone();
-    let response = build_messages_response(request_id, model, output, &reply_tools);
+    let response = build_messages_response(request_id, model, output, &reply_tools)?;
     Ok(crate::api::attach_route_headers(
         Json(response).into_response(),
         trace.as_ref(),
@@ -450,11 +470,19 @@ pub(super) async fn anthropic_stream(
             let mut text_block = TextBlock::Open;
             // Unconditional — see the sibling flush above.
             let ended = crate::inference::ReplyEnded::of(ended_at.as_deref());
-            if !buffered.is_empty()
-                && emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await
-            {
-                finish_stop_reason = "tool_use".to_string();
-                text_block = TextBlock::AlreadyClosed;
+            let flushed = if buffered.is_empty() {
+                crate::api::tool_parse::Flushed::Text
+            } else {
+                emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await
+            };
+            match flushed {
+                crate::api::tool_parse::Flushed::Calls => {
+                    finish_stop_reason = "tool_use".to_string();
+                    text_block = TextBlock::AlreadyClosed;
+                }
+                crate::api::tool_parse::Flushed::Text => {}
+                // Its `error` frame ended the stream: no epilogue (#595).
+                crate::api::tool_parse::Flushed::Refused => return,
             }
             send_sse_epilogue_with_stop(
                 &sse_tx,
@@ -579,7 +607,7 @@ pub(super) async fn anthropic_split_non_stream(
     .await?;
 
     let trace = output.trace.clone();
-    let response = build_messages_response(request_id, model, output, &reply_tools);
+    let response = build_messages_response(request_id, model, output, &reply_tools)?;
     Ok(crate::api::attach_route_headers(
         Json(response).into_response(),
         trace.as_ref(),
@@ -746,9 +774,33 @@ pub(super) async fn anthropic_split_stream(
         // fragments handles a single complete fragment correctly.
         // Unconditional — see the sibling flush above.
         let ended = crate::inference::ReplyEnded::of(matched_stop_sequence.as_deref());
-        if !buffered.is_empty() && emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await {
-            stop_reason = "tool_use".to_string();
-            text_block = TextBlock::AlreadyClosed;
+        let flushed = if buffered.is_empty() {
+            crate::api::tool_parse::Flushed::Text
+        } else {
+            emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await
+        };
+        match flushed {
+            crate::api::tool_parse::Flushed::Calls => {
+                stop_reason = "tool_use".to_string();
+                text_block = TextBlock::AlreadyClosed;
+            }
+            crate::api::tool_parse::Flushed::Text => {}
+            // Its `error` frame ended the stream (#595), as the failure below
+            // ends one: recorded as an error, no epilogue.
+            crate::api::tool_parse::Flushed::Refused => {
+                let (p_tok, c_tok) = usage
+                    .lock()
+                    .ok()
+                    .and_then(|u| *u)
+                    .unwrap_or((0, total_output_tokens));
+                stream_trace.mark_finished(
+                    crate::inference::trace::Outcome::Error("ToolChoiceRefused".into()),
+                    p_tok,
+                    c_tok,
+                );
+                state.shared_state.publish_request_trace(&stream_trace);
+                return;
+            }
         }
 
         // Nothing generated + a recorded failure: say why instead of emitting a
@@ -1495,6 +1547,22 @@ mod tests {
         );
     }
 
+    /// **A call outside the request's `tool_choice` is refused, never a
+    /// `tool_use` block** (#595 R1): the forced tool was `calculator`.
+    #[test]
+    fn a_call_outside_the_tool_choice_is_refused_not_a_tool_use_block() {
+        let tools = crate::api::tool_parse::RequestTools::from_definitions(
+            Some(&[serde_json::json!({"type": "function", "function": {"name": "calculator"}})]),
+            None,
+            true,
+        );
+        let mut output = output_with(10, 20);
+        output.content = r#"{"name": "get_weather", "parameters": {"city": "Trento"}}"#.into();
+        let err = build_messages_response("msg".into(), "m".into(), output, &tools)
+            .expect_err("a call to get_weather is refused");
+        assert!(err.to_string().contains("`get_weather`"), "{err}");
+    }
+
     fn output_with(
         prompt_tokens: u32,
         completion_tokens: u32,
@@ -1526,15 +1594,13 @@ mod tests {
                 }}
             }})]),
             None,
+            false,
         );
         let mut output = output_with(10, 20);
         output.content = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>".into();
-        let body = serde_json::to_value(build_messages_response(
-            "msg".into(),
-            "m".into(),
-            output,
-            &tools,
-        ))
+        let body = serde_json::to_value(
+            build_messages_response("msg".into(), "m".into(), output, &tools).unwrap(),
+        )
         .unwrap();
         let block = body["content"]
             .as_array()
@@ -2038,23 +2104,29 @@ mod route_in_body_tests {
             matched_stop_sequence: None,
             trace,
         };
-        let served = serde_json::to_value(build_messages_response(
-            "msg".into(),
-            "m".into(),
-            output(Some(snapshot.clone())),
-            &crate::api::tool_parse::RequestTools::default(),
-        ))
+        let served = serde_json::to_value(
+            build_messages_response(
+                "msg".into(),
+                "m".into(),
+                output(Some(snapshot.clone())),
+                &crate::api::tool_parse::RequestTools::default(),
+            )
+            .unwrap(),
+        )
         .unwrap();
         assert_eq!(
             served["swarmllm"]["route"],
             serde_json::to_value(snapshot.route_summary()).unwrap()
         );
-        let unrouted = serde_json::to_value(build_messages_response(
-            "msg".into(),
-            "m".into(),
-            output(None),
-            &crate::api::tool_parse::RequestTools::default(),
-        ))
+        let unrouted = serde_json::to_value(
+            build_messages_response(
+                "msg".into(),
+                "m".into(),
+                output(None),
+                &crate::api::tool_parse::RequestTools::default(),
+            )
+            .unwrap(),
+        )
         .unwrap();
         assert!(unrouted.get("swarmllm").is_none());
     }

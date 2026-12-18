@@ -445,6 +445,10 @@ impl ChatCompletionRequest {
         crate::api::tool_parse::OfferedTools {
             definitions: self.tool_definitions(),
             most_calls: self.most_tool_calls(),
+            // A choice that does not settle was refused at the door.
+            must_call: self
+                .tool_choice_settled()
+                .is_ok_and(|choice| choice.must_call()),
         }
     }
 

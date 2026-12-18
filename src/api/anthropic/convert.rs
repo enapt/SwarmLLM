@@ -500,10 +500,10 @@ pub(super) fn tool_definitions_for_template(
             Some(serde_json::json!({"type": "function", "function": function}))
         })
         .collect();
+    let choice = tool_choice_settled(req).unwrap_or_default();
     crate::api::tool_parse::OfferedTools {
-        definitions: tool_choice_settled(req)
-            .unwrap_or_default()
-            .described(converted),
+        must_call: choice.must_call(),
+        definitions: choice.described(converted),
         most_calls,
     }
 }

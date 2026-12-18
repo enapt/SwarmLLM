@@ -48,7 +48,7 @@ fn build_chat_completion_response(
     // Which computers served it — REQUIRED, so a new caller cannot build a
     // reply that leaves its route out of the body (#251 (3)).
     trace: Option<&crate::inference::trace::TraceSnapshot>,
-) -> ChatCompletionResponse {
+) -> Result<ChatCompletionResponse, crate::error::SwarmError> {
     let logprobs = if token_logprobs.is_empty() {
         None
     } else {
@@ -77,7 +77,8 @@ fn build_chat_completion_response(
     // "reply in JSON" could have a legitimate answer reinterpreted as a call.
     // Truncated output deliberately stays text (see `api::tool_parse`).
     let (content, reasoning_content, tool_calls, finish_reason) = if tools.requested() {
-        match crate::api::tool_parse::parse_tool_calls(&content, tools) {
+        // A call the request's `tool_choice` refuses fails the reply (#595).
+        match crate::api::tool_parse::parse_tool_calls(&content, tools)? {
             Some(parsed) => {
                 let calls: Vec<crate::api::openai::types::ToolCall> = parsed
                     .into_iter()
@@ -127,7 +128,7 @@ fn build_chat_completion_response(
         )
     };
 
-    ChatCompletionResponse {
+    Ok(ChatCompletionResponse {
         id: request_id,
         object: "chat.completion",
         created,
@@ -146,7 +147,7 @@ fn build_chat_completion_response(
         usage: Usage::from_counts(prompt_tokens, completion_tokens),
         session_id,
         swarmllm: crate::api::SwarmllmReply::for_trace(trace),
-    }
+    })
 }
 
 /// Spawn a split-model generation task and return the token receiver.
@@ -971,12 +972,11 @@ pub(super) async fn router_inference(
         output.completion_tokens,
         output.session_id,
         &output.token_logprobs,
-        &crate::api::tool_parse::RequestTools::from_definitions(
-            tool_definitions.as_deref(),
-            req.most_tool_calls(),
-        ),
+        // The request's one reader (`reply_tools`): the definitions the
+        // prompt was built from, the call bound and the settled choice.
+        &req.reply_tools(),
         trace.as_ref(),
-    );
+    )?;
 
     Ok(crate::api::attach_route_headers(
         Json(response).into_response(),
@@ -1036,21 +1036,28 @@ async fn push_and_send(
 /// `ended` — how the generator ended the reply, off the stream's finish event
 /// — is REQUIRED: it decides whether the start of a stop the buffer held back
 /// is dropped or released (#542, `StreamingToolText::reply_ended`).
+///
+/// [`Flushed::Refused`](crate::api::tool_parse::Flushed): the reply called a
+/// tool its `tool_choice` does not allow (#595); the failure frame has gone
+/// out, and the caller sends no natural finish after it.
 async fn emit_openai_tool_calls(
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
     buffered: &mut crate::api::tool_parse::StreamingToolText,
     ended: crate::inference::ReplyEnded<'_>,
-) -> bool {
+) -> crate::api::tool_parse::Flushed {
+    use crate::api::tool_parse::Flushed;
     buffered.reply_ended(ended);
     // A reply that never asked for tools is not searched for one: the buffer
     // still holds text back (a reasoning preamble it is part-way through), so
     // this must run — but parsing prose for a call could only ever produce a
     // false `finish_reason: "tool_calls"` on an ordinary answer.
     let parsed = buffered.parsed_calls();
+    // A refused call is still where the reply's call began.
+    let made_a_call = !matches!(parsed, Ok(None));
     // The scratchpad goes out before anything else the flush releases: the
     // tail `take_reasoning` held back, or the whole of a block the reply never
     // closed. Whether a call ends it decides where an unclosed block stops.
-    if let Some(text) = buffered.finish_reasoning(parsed.is_some()) {
+    if let Some(text) = buffered.finish_reasoning(made_a_call) {
         let _ = crate::api::sse_send_live(tx, StreamEvent::Reasoning { text }).await;
     }
     if !buffered.detects_tools() {
@@ -1064,13 +1071,14 @@ async fn emit_openai_tool_calls(
             )
             .await;
         }
-        return false;
+        return Flushed::Text;
     }
     // Whatever is left over: the prose before a call, or the whole reply when
     // there is none.
-    let leftover = match parsed {
-        Some(_) => buffered.pending_content(),
-        None => buffered.pending_all(),
+    let leftover = if made_a_call {
+        buffered.pending_content()
+    } else {
+        buffered.pending_all()
     };
     if let Some(text) = leftover {
         let _ = crate::api::sse_send_live(
@@ -1082,8 +1090,13 @@ async fn emit_openai_tool_calls(
         )
         .await;
     }
-    let Some(parsed) = parsed else {
-        return false;
+    let parsed = match parsed {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Flushed::Text,
+        Err(refused) => {
+            let _ = crate::api::sse_send_live(tx, StreamEvent::from_error(&refused)).await;
+            return Flushed::Refused;
+        }
     };
     let calls: Vec<crate::api::openai::StreamToolCall> = parsed
         .into_iter()
@@ -1099,10 +1112,10 @@ async fn emit_openai_tool_calls(
         })
         .collect();
     if calls.is_empty() {
-        return false;
+        return Flushed::Text;
     }
     let _ = crate::api::sse_send_live(tx, StreamEvent::ToolCalls { calls }).await;
-    true
+    Flushed::Calls
 }
 
 async fn router_inference_stream(
@@ -1238,10 +1251,15 @@ async fn router_inference_stream(
                 // for a call when they were not.
                 let ended =
                     crate::inference::ReplyEnded::of(event.matched_stop_sequence.as_deref());
-                if !buffered.is_empty()
-                    && emit_openai_tool_calls(&sse_tx, &mut buffered, ended).await
-                {
-                    reason = "tool_calls".to_string();
+                if !buffered.is_empty() {
+                    match emit_openai_tool_calls(&sse_tx, &mut buffered, ended).await {
+                        crate::api::tool_parse::Flushed::Calls => {
+                            reason = "tool_calls".to_string();
+                        }
+                        crate::api::tool_parse::Flushed::Text => {}
+                        // Its failure frame ends the reply: no finish (#595).
+                        crate::api::tool_parse::Flushed::Refused => break,
+                    }
                 }
                 // The route of the trace the router attached to the token
                 // sender, read now that the reply is over (#251 (3)).
@@ -1456,7 +1474,7 @@ pub(super) async fn split_non_stream_response(
         &[],
         &reply_tools,
         trace.as_ref(),
-    );
+    )?;
 
     Ok(crate::api::attach_route_headers(
         Json(response).into_response(),
@@ -1638,8 +1656,14 @@ pub(super) async fn split_stream_response(
         // model given tools is free to just reply).
         // Unconditional — see the sibling flush in the router path.
         let ended = crate::inference::ReplyEnded::of(ended_at.as_deref());
-        if !buffered.is_empty() && emit_openai_tool_calls(&tx, &mut buffered, ended).await {
-            finish = "tool_calls".to_string();
+        if !buffered.is_empty() {
+            match emit_openai_tool_calls(&tx, &mut buffered, ended).await {
+                crate::api::tool_parse::Flushed::Calls => finish = "tool_calls".to_string(),
+                crate::api::tool_parse::Flushed::Text => {}
+                // Its failure frame went out: the reply ended in error (#595),
+                // as a stream that failed here always has.
+                crate::api::tool_parse::Flushed::Refused => finish = "error".to_string(),
+            }
         }
 
         // Zero tokens plus a recorded failure means generation never started —
@@ -2616,6 +2640,42 @@ mod route_in_body_tests {
 
     /// **A request is counted once, whoever finishes it** — the router and
     /// the stream a re-planned fast path began both publish its one trace.
+    /// **A streamed call outside the request's `tool_choice` ends the stream
+    /// in a failure frame, never a call** (#595 R1): the prose before it goes
+    /// out, then the failure, and no `ToolCalls`.
+    #[tokio::test]
+    async fn a_streamed_call_outside_the_tool_choice_is_a_failure_frame() {
+        let tools = crate::api::tool_parse::RequestTools::from_definitions(
+            Some(&[serde_json::json!({"type": "function", "function": {"name": "calculator"}})]),
+            None,
+            true,
+        );
+        let mut buffered = crate::api::tool_parse::StreamingToolText::new(
+            tools,
+            crate::api::tool_parse::ReasoningOut::Separate,
+            crate::inference::PromptOpenedSlot::default(),
+            &[],
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let _ = buffered.push(
+            "Let me check. <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Trento\"}}\n</tool_call>",
+        );
+        let flushed =
+            emit_openai_tool_calls(&tx, &mut buffered, crate::inference::ReplyEnded::Otherwise)
+                .await;
+        assert_eq!(flushed, crate::api::tool_parse::Flushed::Refused);
+        drop(tx);
+        let mut failed = false;
+        while let Some(event) = rx.recv().await {
+            assert!(
+                !matches!(event, StreamEvent::ToolCalls { .. }),
+                "a call went out"
+            );
+            failed |= matches!(event, StreamEvent::Error { .. });
+        }
+        assert!(failed, "no failure frame");
+    }
+
     #[tokio::test]
     async fn a_request_is_published_once() {
         let app = test_app();
@@ -2689,20 +2749,23 @@ mod route_in_body_tests {
     #[test]
     fn an_unstreamed_reply_carries_the_scratchpad_its_stream_would_send() {
         let build = |content: &str, reasoning: Option<&str>, tools: bool| {
-            serde_json::to_value(build_chat_completion_response(
-                "id".into(),
-                0,
-                "m".into(),
-                content.into(),
-                reasoning.map(str::to_string),
-                "stop".into(),
-                1,
-                1,
-                None,
-                &[],
-                &crate::api::tool_parse::RequestTools::untyped(tools),
-                None,
-            ))
+            serde_json::to_value(
+                build_chat_completion_response(
+                    "id".into(),
+                    0,
+                    "m".into(),
+                    content.into(),
+                    reasoning.map(str::to_string),
+                    "stop".into(),
+                    1,
+                    1,
+                    None,
+                    &[],
+                    &crate::api::tool_parse::RequestTools::untyped(tools),
+                    None,
+                )
+                .unwrap(),
+            )
             .unwrap()
         };
         let reply = build("Yes.", Some("weighing it"), false);
@@ -2745,6 +2808,7 @@ mod route_in_body_tests {
                 }}
             }})]),
             None,
+            false,
         );
         let reply = serde_json::to_value(build_chat_completion_response(
             "id".into(),
@@ -2759,7 +2823,7 @@ mod route_in_body_tests {
             &[],
             &tools,
             None,
-        ))
+        ).unwrap())
         .unwrap();
         let choice = &reply["choices"][0];
         assert_eq!(choice["finish_reason"], "tool_calls");
@@ -2777,20 +2841,23 @@ mod route_in_body_tests {
     fn an_unstreamed_chat_reply_carries_the_route_in_its_body_too() {
         let snapshot = two_computer_trace(uuid::Uuid::nil()).snapshot();
         let build = |trace| {
-            serde_json::to_value(build_chat_completion_response(
-                "id".into(),
-                0,
-                "m".into(),
-                "hi".into(),
-                None,
-                "stop".into(),
-                1,
-                1,
-                None,
-                &[],
-                &crate::api::tool_parse::RequestTools::default(),
-                trace,
-            ))
+            serde_json::to_value(
+                build_chat_completion_response(
+                    "id".into(),
+                    0,
+                    "m".into(),
+                    "hi".into(),
+                    None,
+                    "stop".into(),
+                    1,
+                    1,
+                    None,
+                    &[],
+                    &crate::api::tool_parse::RequestTools::default(),
+                    trace,
+                )
+                .unwrap(),
+            )
             .unwrap()
         };
         let served = build(Some(&snapshot));

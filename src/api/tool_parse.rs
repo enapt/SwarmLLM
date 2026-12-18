@@ -281,6 +281,14 @@ impl ToolChoice {
         Ok(choice)
     }
 
+    /// Must the reply make a call — `"required"`, Anthropic's `any`, a named
+    /// tool, or an allowed list with `mode: "required"`? Such a reply's call to
+    /// any tool the prompt does not describe is refused, never handed back
+    /// ([`RequestTools`]'s `must_call`).
+    pub fn must_call(&self) -> bool {
+        matches!(self, Self::Required | Self::Only { required: true, .. })
+    }
+
     /// Whether the prompt describes the tool `name` — the one way a local
     /// model is held to the choice.
     pub fn offers(&self, name: &str) -> bool {
@@ -362,12 +370,14 @@ pub fn calls_allowed(
 pub struct OfferedTools {
     pub definitions: Option<Vec<Value>>,
     pub most_calls: Option<usize>,
+    /// The settled choice asks for a call ([`ToolChoice::must_call`]).
+    pub must_call: bool,
 }
 
 impl OfferedTools {
-    /// How the reply is read: [`RequestTools::from_definitions`] over both.
+    /// How the reply is read: [`RequestTools::from_definitions`] over all three.
     pub fn reader(&self) -> RequestTools {
-        RequestTools::from_definitions(self.definitions.as_deref(), self.most_calls)
+        RequestTools::from_definitions(self.definitions.as_deref(), self.most_calls, self.must_call)
     }
 }
 
@@ -388,6 +398,10 @@ pub struct RequestTools {
     schemas: std::collections::HashMap<String, Value>,
     /// The most calls one reply may make ([`calls_allowed`]); `None` = any.
     most_calls: Option<usize>,
+    /// The settled `tool_choice` asks for a call ([`ToolChoice::must_call`]):
+    /// a call to a tool the prompt does not describe is then a failure, where
+    /// otherwise it is read as the text the model wrote ([`Self::allowed`]).
+    must_call: bool,
 }
 
 impl RequestTools {
@@ -397,8 +411,14 @@ impl RequestTools {
     /// `{"name", "parameters"}` is read too. `None` or an empty list: a reply
     /// no one asked to call anything, read as text. `most_calls` is
     /// [`calls_allowed`]'s answer for the request — REQUIRED, so no surface can
-    /// read a reply past a caller's `parallel_tool_calls: false` (#595).
-    pub fn from_definitions(tools: Option<&[Value]>, most_calls: Option<usize>) -> Self {
+    /// read a reply past a caller's `parallel_tool_calls: false` (#595), and
+    /// `must_call` [`ToolChoice::must_call`]'s, so none can hand back a call
+    /// the caller's choice did not allow.
+    pub fn from_definitions(
+        tools: Option<&[Value]>,
+        most_calls: Option<usize>,
+        must_call: bool,
+    ) -> Self {
         let tools = tools.unwrap_or_default();
         let schemas = tools
             .iter()
@@ -413,6 +433,64 @@ impl RequestTools {
             requested: !tools.is_empty(),
             schemas,
             most_calls,
+            must_call,
+        }
+    }
+
+    /// The calls a reply made, held to the tools the prompt described (#595
+    /// R1, field report 2026-12-13). A local model is ASKED for its call in
+    /// the prompt, never held to it on a split (FUTURE_WORK #336), and a
+    /// forced `calculator` came back as `get_weather` — or as `weather_api`,
+    /// which no one offered — answered 200 to a client that dispatches by
+    /// name. Prior art: OpenAI, and llama.cpp's grammar (`common/chat.cpp`,
+    /// the tool-name rule built from the offered tools only), never emit a call
+    /// to a tool outside the request; vLLM holds a named or required choice
+    /// with guided decoding. Unheld, ours checks what came back:
+    ///
+    /// - every call names a described tool: the calls, as they are;
+    /// - one names another, and the choice asks for a call: a failure naming
+    ///   both, never a call the caller's code did not ask for;
+    /// - one names another under `auto`: the reply is the text the model
+    ///   wrote — a bare JSON object carrying a `"name"` is as likely an answer
+    ///   as a call, and only a call to an offered tool is the request's.
+    fn allowed(
+        &self,
+        calls: Option<Vec<ParsedToolCall>>,
+    ) -> Result<Option<Vec<ParsedToolCall>>, crate::error::SwarmError> {
+        let Some(calls) = calls else {
+            return Ok(None);
+        };
+        // No names to hold a call to (a test's untyped reader).
+        if self.schemas.is_empty() {
+            return Ok(Some(calls));
+        }
+        let outside: Vec<&str> = calls
+            .iter()
+            .map(|c| c.name.as_str())
+            .filter(|name| !self.defines(name))
+            .collect();
+        match (outside.is_empty(), self.must_call) {
+            (true, _) => Ok(Some(calls)),
+            (false, false) => Ok(None),
+            (false, true) => {
+                let mut allowed: Vec<&str> = self.schemas.keys().map(String::as_str).collect();
+                allowed.sort_unstable();
+                let quoted = |names: &[&str]| {
+                    names
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                Err(crate::error::SwarmError::Inference(format!(
+                    "the model called {}, but this request's tool_choice allows a call to {} \
+                     only. A model on this server is asked for the call in its prompt, not \
+                     held to it, and a call outside the choice is refused rather than handed \
+                     back as one; retry, or say in the prompt which tool to use",
+                    quoted(&outside),
+                    quoted(&allowed)
+                )))
+            }
         }
     }
 
@@ -439,8 +517,22 @@ impl RequestTools {
             requested,
             schemas: Default::default(),
             most_calls: None,
+            must_call: false,
         }
     }
+}
+
+/// How a stream's held-back reply went out, for the surface's finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flushed {
+    /// Text only: the finish the generator gave stands.
+    Text,
+    /// Calls went out: the finish says so.
+    Calls,
+    /// The reply called a tool the request's `tool_choice` does not allow
+    /// ([`parse_tool_calls`]): a failure frame went out in its place, and no
+    /// natural finish may follow it.
+    Refused,
 }
 
 /// One tool call recovered from model output, in the shape both API layers need.
@@ -495,7 +587,19 @@ pub fn leading_content(text: &str) -> Option<&str> {
     (!prefix.is_empty()).then_some(prefix)
 }
 
-pub fn parse_tool_calls(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
+/// The calls a reply makes, held to the request's tools
+/// ([`RequestTools::allowed`]): `Ok(None)` for prose, `Err` for a call the
+/// settled `tool_choice` refuses. The one reading every surface's reply takes.
+pub fn parse_tool_calls(
+    text: &str,
+    tools: &RequestTools,
+) -> Result<Option<Vec<ParsedToolCall>>, crate::error::SwarmError> {
+    tools.allowed(calls_in(text, tools))
+}
+
+/// Every call `text` makes, in any format read here, with no question of
+/// whether the request allows it — [`parse_tool_calls`] asks that.
+fn calls_in(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
     let trimmed = strip_code_fences(text.trim());
 
     // Cheap pre-filter: every supported format contains one of these. Avoids
@@ -1063,11 +1167,14 @@ impl StreamingToolText {
     }
 
     /// The calls the finished reply makes, read against the request's tools —
-    /// `None` for a reply that never asked for one, or that makes none.
-    pub fn parsed_calls(&mut self) -> Option<Vec<ParsedToolCall>> {
+    /// `Ok(None)` for a reply that never asked for one, or that makes none;
+    /// `Err` for a call the settled `tool_choice` refuses ([`parse_tool_calls`]).
+    pub fn parsed_calls(
+        &mut self,
+    ) -> Result<Option<Vec<ParsedToolCall>>, crate::error::SwarmError> {
         self.end_of_reply();
         if !self.tools.requested() {
-            return None;
+            return Ok(None);
         }
         parse_tool_calls(self.reply_text(), &self.tools)
     }
@@ -2390,7 +2497,7 @@ fn schema_types(schema: &Value) -> Vec<&str> {
 /// tests of every format but Qwen's XML read a reply.
 #[cfg(test)]
 fn parse_untyped(text: &str) -> Option<Vec<ParsedToolCall>> {
-    parse_tool_calls(text, &RequestTools::untyped(true))
+    calls_in(text, &RequestTools::untyped(true))
 }
 
 #[cfg(test)]
@@ -3533,13 +3640,67 @@ mod array_wrapped_calls {
 
 #[cfg(test)]
 mod tool_choice_tests {
-    use super::{calls_allowed, parse_tool_calls, RequestTools, ToolChoice};
+    use super::{calls_allowed, calls_in, parse_tool_calls, RequestTools, ToolChoice};
     use serde_json::json;
 
     const OFFERED: &[&str] = &["get_weather", "calculator"];
 
     fn settle(v: serde_json::Value) -> Result<ToolChoice, String> {
         ToolChoice::settle(Some(&v), OFFERED)
+    }
+
+    /// **A call the settled choice does not allow is never handed back as a
+    /// call** (#595 R1, field report 2026-12-13): a forced `calculator` came
+    /// back as `get_weather` on Llama 3.1 and as an invented `weather_api` on
+    /// Mistral 7B, each answered 200.
+    #[test]
+    fn a_call_outside_the_tool_choice_is_never_handed_back() {
+        let tools: Vec<serde_json::Value> = OFFERED
+            .iter()
+            .map(|n| json!({"type": "function", "function": {"name": n}}))
+            .collect();
+        let reader = |choice: &ToolChoice| {
+            RequestTools::from_definitions(
+                choice.described(tools.clone()).as_deref(),
+                None,
+                choice.must_call(),
+            )
+        };
+        let weather = r#"{"name": "get_weather", "parameters": {"city": "Trento"}}"#;
+        let invented = r#"[TOOL_CALLS] [{"name": "weather_api", "arguments": {"city": "Trento"}}]"#;
+        let sum = r#"{"name": "calculator", "parameters": {"expression": "2+2"}}"#;
+
+        let forced = settle(json!({"type": "function", "function": {"name": "calculator"}}))
+            .expect("settles");
+        assert!(forced.must_call());
+        for (reply, called) in [(weather, "`get_weather`"), (invented, "`weather_api`")] {
+            let err = parse_tool_calls(reply, &reader(&forced)).expect_err(reply);
+            assert!(matches!(err, crate::error::SwarmError::Inference(_)));
+            let said = err.to_string();
+            assert!(
+                said.contains(called) && said.contains("`calculator`"),
+                "{said}"
+            );
+        }
+        let calls = parse_tool_calls(sum, &reader(&forced))
+            .unwrap()
+            .expect("a call");
+        assert_eq!(calls[0].name, "calculator");
+
+        // `required` allows any tool offered, never one no one offered.
+        let required = settle(json!("required")).expect("settles");
+        assert!(parse_tool_calls(weather, &reader(&required))
+            .unwrap()
+            .is_some());
+        assert!(parse_tool_calls(invented, &reader(&required)).is_err());
+
+        // Under `auto` a call no one offered is the text the model wrote.
+        let auto = ToolChoice::Auto;
+        assert!(!auto.must_call());
+        assert!(parse_tool_calls(invented, &reader(&auto))
+            .unwrap()
+            .is_none());
+        assert!(parse_tool_calls(weather, &reader(&auto)).unwrap().is_some());
     }
 
     /// A local model only learns about its tools from the prompt, so "none"
@@ -3650,12 +3811,15 @@ mod tool_choice_tests {
 {"name": "get_weather", "arguments": {"city": "Rome"}}
 </tool_call>"#;
         let tools = [json!({"type": "function", "function": {"name": "get_weather"}})];
-        let any = RequestTools::from_definitions(Some(&tools), None);
-        assert_eq!(parse_tool_calls(reply, &any).unwrap().len(), 2);
+        let any = RequestTools::from_definitions(Some(&tools), None, false);
+        assert_eq!(calls_in(reply, &any).unwrap().len(), 2);
         let one = calls_allowed(Some(&json!(false)), None, None).unwrap();
         assert_eq!(one, Some(1));
-        let calls =
-            parse_tool_calls(reply, &RequestTools::from_definitions(Some(&tools), one)).unwrap();
+        let calls = calls_in(
+            reply,
+            &RequestTools::from_definitions(Some(&tools), one, false),
+        )
+        .unwrap();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].arguments.contains("Trento"));
         assert_eq!(
@@ -4076,7 +4240,10 @@ mod streaming_reasoning_tests {
             }
         }
         b.reply_ended(ended);
-        assert!(b.parsed_calls().is_none(), "no call in {chunks:?}");
+        assert!(
+            b.parsed_calls().expect("read").is_none(),
+            "no call in {chunks:?}"
+        );
         out + &b.pending_all().unwrap_or_default()
     }
 
@@ -4721,7 +4888,7 @@ mod leading_content_tests {
 
 #[cfg(test)]
 mod qwen_xml_tests {
-    use super::{parse_tool_calls, ParsedToolCall, ReasoningOut, RequestTools, StreamingToolText};
+    use super::{calls_in, ParsedToolCall, ReasoningOut, RequestTools, StreamingToolText};
     use serde_json::{json, Value};
 
     /// A weather tool with a string, an integer, a boolean and an object.
@@ -4746,6 +4913,7 @@ mod qwen_xml_tests {
                 }
             })]),
             None,
+            false,
         )
     }
 
@@ -4759,7 +4927,7 @@ mod qwen_xml_tests {
     #[test]
     fn the_call_qwen35_wrote_is_a_call() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
-        let calls = parse_tool_calls(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, &weather_tools()).expect("a call");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(arguments(&calls[0]), json!({"city": "Paris"}));
@@ -4771,7 +4939,7 @@ mod qwen_xml_tests {
     #[test]
     fn prose_naming_the_marker_does_not_hide_the_call_after_it() {
         let reply = "Tools are called with <function=NAME> blocks.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
-        let calls = parse_tool_calls(reply, &weather_tools()).expect("the call after the prose");
+        let calls = calls_in(reply, &weather_tools()).expect("the call after the prose");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(arguments(&calls[0]), json!({"city": "Paris"}));
@@ -4791,7 +4959,7 @@ mod qwen_xml_tests {
             <parameter=note>\nnull\n</parameter>\n\
             <parameter=code>\ndef f():\n    return 1\n\n</parameter>\n\
             </function>\n</tool_call>";
-        let calls = parse_tool_calls(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, &weather_tools()).expect("a call");
         assert_eq!(
             arguments(&calls[0]),
             json!({
@@ -4811,7 +4979,7 @@ mod qwen_xml_tests {
     #[test]
     fn an_argument_with_no_schema_is_text() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=hours>\n6\n</parameter>\n</function>\n</tool_call>";
-        let calls = parse_tool_calls(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, &weather_tools()).expect("a call");
         assert_eq!(arguments(&calls[0]), json!({"hours": "6"}));
     }
 
@@ -4819,7 +4987,7 @@ mod qwen_xml_tests {
     fn two_calls_are_two_calls_with_their_own_ids() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n\
             <tool_call>\n<function=get_weather>\n<parameter=city>\nLyon\n</parameter>\n</function>\n</tool_call>";
-        let calls = parse_tool_calls(reply, &weather_tools()).expect("calls");
+        let calls = calls_in(reply, &weather_tools()).expect("calls");
         assert_eq!(calls.len(), 2);
         assert_eq!(arguments(&calls[1]), json!({"city": "Lyon"}));
         assert_ne!(calls[0].id, calls[1].id);
@@ -4830,9 +4998,9 @@ mod qwen_xml_tests {
     #[test]
     fn a_bare_function_is_a_call_only_for_a_defined_tool() {
         let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
-        assert!(parse_tool_calls(bare, &weather_tools()).is_some());
+        assert!(calls_in(bare, &weather_tools()).is_some());
         let other = "<function=delete_all>\n<parameter=x>\n1\n</parameter>\n</function>";
-        assert!(parse_tool_calls(other, &weather_tools()).is_none());
+        assert!(calls_in(other, &weather_tools()).is_none());
     }
 
     /// A call cut off before `</function>`, or a body holding prose, is not a
@@ -4841,12 +5009,12 @@ mod qwen_xml_tests {
     fn a_cut_off_or_malformed_call_is_text() {
         let tools = weather_tools();
         let cut = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar";
-        assert!(parse_tool_calls(cut, &tools).is_none());
+        assert!(calls_in(cut, &tools).is_none());
         let unclosed = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</function>";
-        assert!(parse_tool_calls(unclosed, &tools).is_none());
+        assert!(calls_in(unclosed, &tools).is_none());
         let prose =
             "<tool_call>\n<function=get_weather>\nI think Paris.\n</function>\n</tool_call>";
-        assert!(parse_tool_calls(prose, &tools).is_none());
+        assert!(calls_in(prose, &tools).is_none());
     }
 
     /// An argument that is itself JSON with a `"name"` is the argument, not a
@@ -4854,7 +5022,7 @@ mod qwen_xml_tests {
     #[test]
     fn a_json_argument_naming_something_stays_an_argument() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=where>\n{\"name\": \"x\", \"arguments\": {}}\n</parameter>\n</function>\n</tool_call>";
-        let calls = parse_tool_calls(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, &weather_tools()).expect("a call");
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(
             arguments(&calls[0]),
@@ -4887,7 +5055,7 @@ mod qwen_xml_tests {
             out.push_str(&buf.push(piece).unwrap_or_default());
             thought.push_str(&buf.take_reasoning().unwrap_or_default());
         }
-        assert!(buf.parsed_calls().is_none());
+        assert!(buf.parsed_calls().expect("read").is_none());
         thought.push_str(&buf.finish_reasoning(false).unwrap_or_default());
         out.push_str(&buf.pending_all().unwrap_or_default());
         assert_eq!((out.as_str(), thought.as_str()), ("Hi there.", "Greeting."));
@@ -4909,7 +5077,7 @@ mod qwen_xml_tests {
             }
             thought.push_str(&buf.take_reasoning().unwrap_or_default());
         }
-        let calls = buf.parsed_calls().expect("a call");
+        let calls = buf.parsed_calls().expect("read").expect("a call");
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(arguments(&calls[0]), json!({"days": 2}));
         thought.push_str(&buf.finish_reasoning(true).unwrap_or_default());
@@ -4938,7 +5106,7 @@ mod qwen_xml_tests {
         }
         assert!(out.starts_with("Checking."), "{out:?}");
         assert!(!out.contains("<function"), "{out:?}");
-        let calls = buf.parsed_calls().expect("a call");
+        let calls = buf.parsed_calls().expect("read").expect("a call");
         assert_eq!(arguments(&calls[0]), json!({"days": 2}));
     }
 
@@ -4951,23 +5119,24 @@ mod qwen_xml_tests {
                 "name": "f", "parameters": {"properties": {"n": {"type": "integer"}}}
             })]),
             None,
+            false,
         );
         assert!(bare.requested());
         assert_eq!(
             bare.argument_schema("f", "n"),
             Some(&json!({"type": "integer"}))
         );
-        assert!(!RequestTools::from_definitions(None, None).requested());
-        assert!(!RequestTools::from_definitions(Some(&[]), None).requested());
+        assert!(!RequestTools::from_definitions(None, None, false).requested());
+        assert!(!RequestTools::from_definitions(Some(&[]), None, false).requested());
         let reply =
             "<tool_call>\n<function=f>\n<parameter=n>\n1\n</parameter>\n</function>\n</tool_call>";
         let mut buf = StreamingToolText::new(
-            RequestTools::from_definitions(None, None),
+            RequestTools::from_definitions(None, None, false),
             ReasoningOut::Separate,
             crate::inference::PromptOpenedSlot::default(),
             &[],
         );
         let _ = buf.push(reply);
-        assert!(buf.parsed_calls().is_none());
+        assert!(buf.parsed_calls().expect("read").is_none());
     }
 }

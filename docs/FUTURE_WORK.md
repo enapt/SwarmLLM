@@ -12303,6 +12303,12 @@ grep `^| N |`).
   `parse_tool_calls` keeps that many (`OfferedTools`, the definitions and the bound together, on every path that
   reads a reply's calls). Tests `tool_choice_tests`, `a_named_function_is_the_only_tool_the_prompt_describes`,
   `a_named_tool_is_the_only_one_described`.
+  **Residual fixed 2026-12-18 (field report on v0.3.342)**: describing only the forced tool did not stop a model
+  calling another — `get_weather`, or an invented `weather_api`, still came back as a call. The emitted call is now
+  checked where every surface reads it (`RequestTools::allowed`): outside a choice that must call, it is a failure
+  naming it (the stream's failure frame in place of the calls); under `auto`, the reply is read as text. Left open:
+  a reply with no call at all under a forced choice is answered as written — holding the call needs the call
+  grammar (#336). → `docs/invariants/api-surfaces.md` § "A reply is read against the tools the prompt carried".
 - #592 — `P2` — **`/v1/responses` `truncation: "auto"` changed nothing, and any value was accepted — CLOSED: fixed.**
   Field report 2026-12-12: a 40K-token prompt against a 32K window got the same 400 with `auto` as with `disabled`,
   and `truncation: "banana"` was answered 200. `responses::truncation::chat_in_the_window` now answers a too-long
