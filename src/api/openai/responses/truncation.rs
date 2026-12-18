@@ -94,7 +94,7 @@ pub async fn chat_in_the_window(
         };
         let over = refusal.tokens.saturating_sub(refusal.limit).max(1);
         if !drop_oldest_turns(&mut chat_req.messages, over) {
-            return answer;
+            return answer.map_err(|ApiError(e)| ApiError(nothing_left_to_drop(e, retries > 0)));
         }
         retries += 1;
         tracing::info!(
@@ -105,6 +105,26 @@ pub async fn chat_in_the_window(
             "truncation auto: dropped the oldest turns of a conversation too long for the window"
         );
     }
+}
+
+/// A refusal for length that `auto` could not cure, saying so — in the
+/// refusal's own class (`reclassify_flattened_error` over its text, so no class
+/// is chosen here), or unchanged where that class is not one it reads.
+///
+/// A field report (2026-12-13) sent one 40,000-token turn with `auto` and with
+/// `disabled` and got the same 400 word for word, so `auto` read as ignored.
+/// It was not: OpenAI's `auto` drops items from the conversation to fit, and a
+/// lone turn leaves nothing to drop — a refusal is the answer either way, and
+/// what was missing is the sentence saying why `auto` did not help.
+fn nothing_left_to_drop(refusal: SwarmError, dropped_some: bool) -> SwarmError {
+    let said = if dropped_some {
+        "truncation \"auto\" dropped every older turn it could; the system turns and the \
+         last turn alone are still past the limit."
+    } else {
+        "truncation \"auto\" drops older turns to fit, and this input has none it can drop: \
+         the last turn alone is past the limit."
+    };
+    crate::error::reclassify_flattened_error(&format!("{refusal} {said}")).unwrap_or(refusal)
 }
 
 /// A streamed chat reply read up to its first generated text: a refusal for
@@ -255,6 +275,41 @@ fn rough_tokens(m: &ApiChatMessage) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One turn past the window under `auto` is still refused, in the same
+    /// class (a 400) and with the same numbers — and now says `auto` had
+    /// nothing to drop, rather than reading exactly as `disabled` does.
+    #[test]
+    fn a_lone_turn_past_the_window_says_auto_had_nothing_to_drop() {
+        let refused = nothing_left_to_drop(crate::error::longer_than_served(40_011, 8_192), false);
+        let SwarmError::Validation(said) = &refused else {
+            panic!("the class changed: {refused:?}");
+        };
+        assert!(
+            said.starts_with("This conversation is 40011 tokens"),
+            "{said}"
+        );
+        assert!(
+            said.ends_with(
+                "this input has none it can drop: the last turn alone is past the limit."
+            ),
+            "{said}"
+        );
+        let refusal =
+            crate::error::served_context_refusal(said).expect("still read for its numbers");
+        assert_eq!((refusal.tokens, refusal.limit), (40_011, 8_192));
+        let after_drops =
+            nothing_left_to_drop(crate::error::longer_than_served(9_000, 8_192), true);
+        assert!(after_drops
+            .to_string()
+            .contains("dropped every older turn it could"));
+        // A class the reclassifier does not read is handed on untouched.
+        let other = SwarmError::Internal("boom".into());
+        assert_eq!(
+            nothing_left_to_drop(other, false).to_string(),
+            "Internal error: boom"
+        );
+    }
 
     fn turn(role: Role, text: &str) -> ApiChatMessage {
         ApiChatMessage {

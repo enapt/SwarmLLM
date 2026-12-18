@@ -12415,7 +12415,9 @@ grep `^| N |`).
   kept, the conversation opening on a user turn), reading the refusal's own numbers
   (`error::served_context_refusal`) and asking again, at most 8 times; a stream is peeked at its start for the
   same refusal. Any value but `auto` / `disabled` is a 400 naming the field. A single turn longer than the window is
-  still refused — there is nothing older to drop.
+  still refused — there is nothing older to drop, as with OpenAI's `auto` — and since 2026-12-18 that refusal says so
+  (`truncation::nothing_left_to_drop`, in the refusal's own class): a re-test on v0.3.342 sent one 40,000-token turn
+  under `auto` and `disabled` and got the same words, which read as `auto` ignored.
 - #593 — `P2` — **Documented fields accepted and silently not honoured: audio, reasoning summaries, unknown enum
   values — CLOSED: fixed.** Field report 2026-12-12. On this computer `modalities` with `audio` (or an `audio`
   object), a `service_tier` or `reasoning_effort` outside OpenAI's values are refused by name
