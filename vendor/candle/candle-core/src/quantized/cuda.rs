@@ -1419,6 +1419,344 @@ fn mul_mat_via_mmq_mma(
     Ok(CudaStorage::wrap_cuda_slice(dst, dev.clone()))
 }
 
+/// Expert products [`ExpertPairs::matmul`] has enqueued in this process.
+static EXPERT_MMQ_PRODUCTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Set once the experts' MMQ refused or failed: the caller's older kernel
+/// takes every later prompt (a shape or status it does not take will not
+/// change). Running out of room never sets it.
+static EXPERT_MMQ_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// SwarmLLM patch: how many mixture-of-experts projections llama.cpp's MMQ
+/// has run in this process ([`ExpertPairs`]) — the check that it fired, for a
+/// test or a bench, never a decision.
+pub fn expert_mmq_products() -> usize {
+    EXPERT_MMQ_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a [`ExpertPairs`] call that ran nothing means for its caller.
+fn expert_mmq_none(failure: MmqFailure) -> Result<Option<CudaStorage>> {
+    match failure {
+        MmqFailure::NoRoom(_) => {
+            MMQ_MMA_NO_ROOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(None)
+        }
+        MmqFailure::Refused(e) => {
+            EXPERT_MMQ_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("experts' MMQ refused, the older kernel takes prompts from now: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// Which input row a pair of an [`ExpertPairs`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairInput {
+    /// Its token's row (`pair / topk`): a layer's input, read by gate and up.
+    Token,
+    /// Its own row: the activation gate and up made, read by down.
+    Pair,
+}
+
+/// SwarmLLM patch: a mixture-of-experts prompt's (token, pick) pairs, grouped
+/// by expert, set up for llama.cpp's int8 tensor-core MMQ — its MUL_MAT_ID
+/// (`ggml_cuda_mul_mat_q` with `ids`, read at 4b1a27fa0eb8): each pair's input
+/// row is quantized in expert order ([`Self::quantize`]), then every expert
+/// multiplies its own pairs in ONE launch ([`Self::matmul`]), each result
+/// written to the pair's row. The products are llama.cpp's own: candle's
+/// f16 tensor-core kernel (`moe_gemm_gguf_prefill`) multiplied a 30B-A3B
+/// prompt's experts at ~1.2 TFLOPS, 81-83 ms a layer for 1,276 tokens on an
+/// RTX 3070 Laptop (2026-12-18, `SWARMLLM_PROFILE`), a twentieth of the card.
+pub struct ExpertPairs {
+    /// `ids_src1` (n_pairs), `ids_dst` (n_pairs + 128), `expert_bounds`
+    /// (n_experts + 1): `swarm_mmq_expert_ids`.
+    ids: CudaSlice<i32>,
+    n_pairs: usize,
+    n_experts: usize,
+    tokens: usize,
+    dev: CudaDevice,
+}
+
+/// An [`ExpertPairs`]' input rows quantized for weights of one scale layout.
+pub struct QuantizedPairs {
+    buf: CudaSlice<u8>,
+    layout: i32,
+    cols: usize,
+}
+
+impl QuantizedPairs {
+    /// Whether a weight of `dtype` reads these rows as they are.
+    pub fn serves(&self, dtype: GgmlDType) -> bool {
+        // SAFETY: a table lookup.
+        let layout = unsafe { candle_kernels::ffi::swarm_mmq_q8_1_layout(dtype.to_u32() as i32) };
+        layout == self.layout
+    }
+}
+
+impl ExpertPairs {
+    /// Whether the experts' MMQ runs on `dev` and reads weights of `dtype`
+    /// (`SWARMLLM_MOE_CARD_PROMPT` chooses it; the caller asks this first).
+    pub fn takes(dev: &CudaDevice, dtype: GgmlDType) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            // The runtime API asks the CURRENT context's device: bind this one.
+            let bound = dev.cuda_stream().context().bind_to_thread().is_ok();
+            // SAFETY: a query of the current device; no pointers.
+            bound && unsafe { candle_kernels::ffi::swarm_mmq_available() } == 1
+        });
+        if !on || EXPERT_MMQ_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        // SAFETY: a table lookup.
+        unsafe { candle_kernels::ffi::swarm_mmq_q8_1_layout(dtype.to_u32() as i32) >= 0 }
+    }
+
+    /// The pairs of `tokens` tokens' `topk` picks over `n_experts` experts,
+    /// as the router made them: `ids[r]` is pair r's expert, pair r token r /
+    /// topk's pick r % topk. Grouped by expert on the card
+    /// (`swarm_mmq_expert_ids`), each expert's pairs in pair order. `None`:
+    /// no room for the ids.
+    pub fn new(
+        dev: &CudaDevice,
+        ids: &CudaSlice<u32>,
+        tokens: usize,
+        topk: usize,
+        n_experts: usize,
+    ) -> Result<Option<Self>> {
+        use cudarc::driver::DevicePtr;
+        let n_pairs = tokens * topk;
+        if ids.len() != n_pairs || n_pairs == 0 {
+            crate::bail!(
+                "ExpertPairs: {} picks for {tokens} tokens of {topk}",
+                ids.len()
+            )
+        }
+        // SAFETY: a size computation.
+        let len = unsafe {
+            candle_kernels::ffi::swarm_mmq_expert_ids_len(n_pairs as i64, n_experts as i64)
+        };
+        let grouped = match mmq_alloc::<i32>(dev, len) {
+            Ok(grouped) => grouped,
+            Err(_) => {
+                MMQ_MMA_NO_ROOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(None);
+            }
+        };
+        let stream = dev.cuda_stream();
+        stream.context().bind_to_thread().w()?;
+        let code = {
+            let (i_ptr, _i) = ids.device_ptr(&stream);
+            let (o_ptr, _o) = grouped.device_ptr(&stream);
+            // SAFETY: `ids` holds `n_pairs` entries and `grouped` the length
+            // `swarm_mmq_expert_ids_len` gave, both on `stream`.
+            unsafe {
+                candle_kernels::ffi::swarm_mmq_expert_ids(
+                    i_ptr as *const u32,
+                    n_pairs as i64,
+                    topk as i64,
+                    n_experts as i64,
+                    o_ptr as *mut i32,
+                    stream.cu_stream() as i64,
+                )
+            }
+        };
+        if code != 0 {
+            crate::bail!("experts' MMQ: grouping the pairs failed with status {code}")
+        }
+        Ok(Some(Self {
+            ids: grouped,
+            n_pairs,
+            n_experts,
+            tokens,
+            dev: dev.clone(),
+        }))
+    }
+
+    /// Each pair's input row of `input` (rows of `cols` floats: one a token,
+    /// or one a pair, as `rows` says) quantized in expert order for a weight
+    /// of `dtype`. `None`: no room, or refused (the older kernel takes it).
+    pub fn quantize(
+        &self,
+        input: &CudaSlice<f32>,
+        cols: usize,
+        rows: PairInput,
+        dtype: GgmlDType,
+    ) -> Result<Option<QuantizedPairs>> {
+        use cudarc::driver::DevicePtr;
+        let input_rows = match rows {
+            PairInput::Token => self.tokens,
+            PairInput::Pair => self.n_pairs,
+        };
+        if input.len() < input_rows * cols {
+            crate::bail!(
+                "ExpertPairs::quantize: {} floats for {input_rows} rows of {cols}",
+                input.len()
+            )
+        }
+        let ggml_type = dtype.to_u32() as i32;
+        // SAFETY: a table lookup.
+        let layout = unsafe { candle_kernels::ffi::swarm_mmq_q8_1_layout(ggml_type) };
+        if layout < 0 {
+            return Ok(None);
+        }
+        // SAFETY: a size computation.
+        let bytes = unsafe {
+            candle_kernels::ffi::swarm_mmq_q8_1_bytes(cols as i64, self.n_pairs as i64)
+        };
+        let buf = match mmq_alloc::<u8>(&self.dev, bytes) {
+            Ok(buf) => buf,
+            Err(failure) => {
+                expert_mmq_none(failure)?;
+                return Ok(None);
+            }
+        };
+        let stream = self.dev.cuda_stream();
+        stream.context().bind_to_thread().w()?;
+        let code = {
+            let (y_ptr, _y) = input.device_ptr(&stream);
+            let (ids_ptr, _i) = self.ids.device_ptr(&stream);
+            let (buf_ptr, _b) = buf.device_ptr(&stream);
+            let ids_ptr = ids_ptr as *const i32;
+            let row_ids = match rows {
+                PairInput::Token => ids_ptr,
+                // SAFETY: `ids_dst` starts `n_pairs` entries in.
+                PairInput::Pair => unsafe { ids_ptr.add(self.n_pairs) },
+            };
+            // SAFETY: every row id is under `input_rows` (a pair, or a pair
+            // over `topk`), `input` holds that many rows of `cols`, and `buf`
+            // the bytes `swarm_mmq_q8_1_bytes` asked for, all on `stream`.
+            unsafe {
+                candle_kernels::ffi::swarm_mmq_quantize_rows(
+                    y_ptr as *const f32,
+                    row_ids,
+                    buf_ptr as *mut core::ffi::c_void,
+                    ggml_type,
+                    cols as i64,
+                    self.n_pairs as i64,
+                    cols as i64,
+                    stream.cu_stream() as i64,
+                )
+            }
+        };
+        if code != 0 {
+            expert_mmq_none(MmqFailure::Refused(crate::Error::Msg(format!(
+                "quantizing the pairs failed with status {code}"
+            ))))?;
+            return Ok(None);
+        }
+        Ok(Some(QuantizedPairs { buf, layout, cols }))
+    }
+
+    /// Every pair of `input` through its expert of `weights` (`[n_experts,
+    /// n, k]`, quantized, on this card): `[n_pairs, n]` f32, row r pair r's.
+    /// `None`: no room, or refused — the caller's older kernel takes it.
+    pub fn matmul(
+        &self,
+        input: &QuantizedPairs,
+        weights: &super::QTensor,
+    ) -> Result<Option<CudaStorage>> {
+        use cudarc::driver::DevicePtr;
+        let (n_experts, n, k) = weights.shape().dims3()?;
+        let dtype = weights.dtype();
+        if n_experts != self.n_experts || k != input.cols || !input.serves(dtype) {
+            crate::bail!(
+                "ExpertPairs::matmul: weights {n_experts}x{n}x{k} {dtype:?} against {} experts, {} columns",
+                self.n_experts,
+                input.cols
+            )
+        }
+        let super::QStorage::Cuda(storage) = &weights.storage else {
+            crate::bail!("ExpertPairs::matmul: the weights are not on a card")
+        };
+        if k % dtype.block_size() != 0
+            || storage.data.len < n_experts * n * k / dtype.block_size() * dtype.type_size()
+        {
+            crate::bail!(
+                "ExpertPairs::matmul: {} bytes for {n_experts}x{n}x{k} {dtype:?}",
+                storage.data.len
+            )
+        }
+        let ggml_type = dtype.to_u32() as i32;
+        let stream = self.dev.cuda_stream();
+        stream.context().bind_to_thread().w()?;
+        let raw_stream = stream.cu_stream() as i64;
+        let (x_ptr, _x) = storage.data.inner.device_ptr(&stream);
+        let (y_ptr, _y) = input.buf.device_ptr(&stream);
+        let (ids_ptr, _i) = self.ids.device_ptr(&stream);
+        let ids_ptr = ids_ptr as *const i32;
+        // SAFETY: offsets inside `ids` (`swarm_mmq_expert_ids_len`).
+        let (ids_dst, bounds) =
+            unsafe { (ids_ptr.add(self.n_pairs), ids_ptr.add(2 * self.n_pairs + 128)) };
+        let launch = |dst: *mut f32, fixup: *mut f32, fixup_floats: usize, need: &mut usize, go: i32| {
+            // SAFETY: with `go == 0` nothing is read; with `go == 1` every
+            // pointer is a live allocation on `stream` of the size the
+            // planning call and the shapes above give, the weights padded past
+            // their last row as every quantized buffer here is (a tile reads
+            // up to 255 values past a row's end, into zeros on the y side).
+            unsafe {
+                candle_kernels::ffi::swarm_mmq_experts_matmul(
+                    ggml_type,
+                    x_ptr as *const core::ffi::c_void,
+                    y_ptr as *const core::ffi::c_void,
+                    ids_dst,
+                    bounds,
+                    dst,
+                    fixup,
+                    fixup_floats,
+                    need,
+                    k as i64,
+                    n as i64,
+                    n_experts as i64,
+                    self.n_pairs as i64,
+                    self.tokens as i64,
+                    go,
+                    raw_stream,
+                )
+            }
+        };
+        let mut need = 0usize;
+        let code = launch(std::ptr::null_mut(), std::ptr::null_mut(), 0, &mut need, 0);
+        if code == 5 {
+            // Inside a graph capture (`SWARM_MMQ_CAPTURING`): this product
+            // only; a prompt outside one takes MMQ again.
+            return Ok(None);
+        }
+        if code != 0 {
+            return expert_mmq_none(MmqFailure::Refused(crate::Error::Msg(format!(
+                "planning the experts' product failed with status {code}"
+            ))));
+        }
+        let dst = match mmq_alloc::<f32>(&self.dev, self.n_pairs * n) {
+            Ok(dst) => dst,
+            Err(failure) => return expert_mmq_none(failure),
+        };
+        let fixup = if need > 0 {
+            match mmq_alloc::<f32>(&self.dev, need) {
+                Ok(f) => Some(f),
+                Err(failure) => return expert_mmq_none(failure),
+            }
+        } else {
+            None
+        };
+        let code = {
+            let (dst_ptr, _d) = dst.device_ptr(&stream);
+            let fixup_ptr = fixup
+                .as_ref()
+                .map(|f| f.device_ptr(&stream).0 as *mut f32)
+                .unwrap_or(std::ptr::null_mut());
+            launch(dst_ptr as *mut f32, fixup_ptr, need, &mut need, 1)
+        };
+        if code != 0 {
+            return expert_mmq_none(MmqFailure::Refused(crate::Error::Msg(format!(
+                "the experts' product failed with status {code}"
+            ))));
+        }
+        drop(fixup);
+        EXPERT_MMQ_PRODUCTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(CudaStorage::wrap_cuda_slice(dst, self.dev.clone())))
+    }
+}
+
 /// [`SharedQ8::layout`] of the k-block-major activation
 /// [`mul_mat_via_rows_tc`] reads for a Q8_0 weight (`quantize_q8_1_rows_tc`).
 const ROWS_TC_LAYOUT: i32 = -2;
@@ -2863,6 +3201,80 @@ pub fn load_quantized_entries(
         dtype,
         accumulate_f32: false,
     }))
+}
+
+/// SwarmLLM patch: a stack's entries still crossing to the card on the copy
+/// stream (`CudaDevice::htod_parts_beside`). [`Self::wait`] makes the device's
+/// stream wait for them — before anything reads the stack — and dropping it
+/// does the same, so the stack is never freed (on the device's stream) ahead
+/// of the copy into it.
+pub struct Arrival {
+    copied: Option<cudarc::driver::CudaEvent>,
+    stream: std::sync::Arc<cudarc::driver::CudaStream>,
+}
+
+impl Arrival {
+    /// The device's stream waits for the copy from here on. Idempotent.
+    pub fn wait(&mut self) -> Result<()> {
+        if let Some(copied) = self.copied.take() {
+            self.stream.wait(&copied).w()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        // An error here leaves only a stream that cannot run anything more.
+        let _ = self.wait();
+    }
+}
+
+/// SwarmLLM patch: a point on a card's stream — where stacks a copy fills
+/// were made ([`QCudaStorage::mark`]).
+pub struct Mark(cudarc::driver::CudaEvent);
+
+impl QCudaStorage {
+    /// SwarmLLM patch: the current end of this weight's card stream: taken
+    /// right after stacks are made, it is what their fills wait for.
+    pub fn mark(&self) -> Result<Mark> {
+        Ok(Mark(self.device.mark()?))
+    }
+
+    /// SwarmLLM patch: `parts`' bytes, each `entry_bytes` long, written into
+    /// this stack's entries at their slots on the copy stream once the card's
+    /// stream has reached `made` (`CudaDevice::htod_parts_beside`) — the
+    /// bytes `load_quantized_entries` would have copied, without holding the
+    /// card's work since `made` behind them. `None`: they were copied on the
+    /// device's stream, which needs no wait.
+    pub fn fill_entries_beside(
+        &self,
+        entry_bytes: usize,
+        parts: &[(usize, &[u8])],
+        made: &Mark,
+    ) -> Result<Option<Arrival>> {
+        let mut at = Vec::with_capacity(parts.len());
+        for &(slot, bytes) in parts {
+            let start = slot.checked_mul(entry_bytes);
+            match start {
+                Some(start) if bytes.len() == entry_bytes && start + entry_bytes <= self.data.len => {
+                    at.push((start, bytes))
+                }
+                _ => crate::bail!(
+                    "fill_entries_beside: slot {slot} with {} bytes, entries of {entry_bytes} in {}",
+                    bytes.len(),
+                    self.data.len
+                ),
+            }
+        }
+        Ok(self
+            .device
+            .htod_parts_beside(&self.data.inner, &at, &made.0)?
+            .map(|copied| Arrival {
+                copied: Some(copied),
+                stream: self.device.cuda_stream(),
+            }))
+    }
 }
 
 #[cfg(test)]

@@ -23,6 +23,10 @@
 //                   slots) — so the sum is bit for bit candle's — one thread
 //                   an output instead of one block, which a step of 8 rows
 //                   paid 34 us for against 4.6 (RTX 3070 Laptop, 2026-12-11).
+//                   Given `weights`, each pick is first multiplied by its
+//                   routing weight, rounded as candle's `broadcast_mul` rounds
+//                   it (`__fmul_rn`: never fused into the add) — a prompt's
+//                   `[pairs, hidden]` weighted copy never made.
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -105,8 +109,8 @@ __global__ void moe_topk_rows(const float* __restrict__ scores, uint32_t* __rest
     if (lane < k) weights[(size_t)row * k + lane] = val * inv_tmp;
 }
 
-__global__ void moe_sum_picks(const float* __restrict__ x, float* __restrict__ out, int tokens,
-                              int k, int hidden) {
+__global__ void moe_sum_picks(const float* __restrict__ x, const float* __restrict__ weights,
+                              float* __restrict__ out, int tokens, int k, int hidden) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= tokens * hidden) return;
     const int t = idx / hidden;
@@ -116,8 +120,16 @@ __global__ void moe_sum_picks(const float* __restrict__ x, float* __restrict__ o
     while (p < k) p <<= 1;
     float v[MOST_PICKS];
     // `shr[tid] = 0; shr[tid] += src` in candle's kernel: 0 + x, as there.
+    const float* w = weights == nullptr ? nullptr : weights + (size_t)t * k;
 #pragma unroll
-    for (int j = 0; j < MOST_PICKS; j++) v[j] = (j < k) ? 0.0f + base[(size_t)j * hidden] : 0.0f;
+    for (int j = 0; j < MOST_PICKS; j++) {
+        if (j < k) {
+            const float pick = base[(size_t)j * hidden];
+            v[j] = 0.0f + (w == nullptr ? pick : __fmul_rn(pick, w[j]));
+        } else {
+            v[j] = 0.0f;
+        }
+    }
     for (int s = p / 2; s > 0; s >>= 1) {
 #pragma unroll
         for (int j = 0; j < MOST_PICKS / 2; j++)
@@ -140,10 +152,12 @@ extern "C" void moe_topk_rows(const float* scores, uint32_t* ids, float* weights
 }
 
 // `out` [tokens, hidden] = the sum over j of `x` [tokens, k, hidden]'s rows,
-// added as candle's `fast_sum` adds them. k <= 16 (the caller checks).
-extern "C" void moe_sum_picks(const float* x, float* out, int tokens, int k, int hidden,
-                              cudaStream_t stream) {
+// each times `weights` [tokens, k] where given (null: as they are), added as
+// candle's `fast_sum` adds them. k <= 16 (the caller checks).
+extern "C" void moe_sum_picks(const float* x, const float* weights, float* out, int tokens, int k,
+                              int hidden, cudaStream_t stream) {
     const int total = tokens * hidden;
     if (total <= 0) return;
-    swarm_route::moe_sum_picks<<<(total + 255) / 256, 256, 0, stream>>>(x, out, tokens, k, hidden);
+    swarm_route::moe_sum_picks<<<(total + 255) / 256, 256, 0, stream>>>(x, weights, out, tokens, k,
+                                                                        hidden);
 }

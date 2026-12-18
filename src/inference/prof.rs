@@ -303,4 +303,12 @@ pub(crate) fn dump_and_reset(tag: &str, total_ms: f64, card: Option<&candle_core
             }
         }
     }
+    // That a prompt's experts went to llama.cpp's MMQ (`moe_card::MmqPairs`).
+    #[cfg(feature = "candle-cuda")]
+    {
+        let products = candle_core::quantized::cuda::expert_mmq_products();
+        if products > 0 {
+            eprintln!("  experts' MMQ products in this process: {products}");
+        }
+    }
 }

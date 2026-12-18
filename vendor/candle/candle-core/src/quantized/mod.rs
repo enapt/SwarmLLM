@@ -28,6 +28,9 @@ pub mod cuda;
 mod cuda {
     pub use super::dummy_cuda::*;
 }
+/// SwarmLLM patch: where stacks were made on a card's stream
+/// ([`QTensor::mark_made`]), nameable with or without CUDA.
+pub use cuda::Mark as CardMark;
 
 #[cfg(target_feature = "neon")]
 pub mod neon;
@@ -1112,6 +1115,75 @@ impl QTensor {
             Device::Metal(_) => crate::bail!("stack_some: not implemented on Metal"),
         };
         Self::new(storage, (slots, rows, cols))
+    }
+
+    /// SwarmLLM patch: [`Self::stack_some`]'s `[slots, rows, cols]` stack of
+    /// `dtype` on a card with every slot zero, its parts written later by
+    /// [`Self::fill_entries_beside`] — so a prompt's three expert stacks can
+    /// be made (and their types read) before any of their bytes cross.
+    pub fn zeroed_stack(
+        device: &Device,
+        dtype: GgmlDType,
+        slots: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self> {
+        let Device::Cuda(d) = device else {
+            crate::bail!("zeroed_stack: only on a card")
+        };
+        if cols % dtype.block_size() != 0 {
+            crate::bail!("zeroed_stack: {cols} columns of {dtype:?}")
+        }
+        let entry_bytes = rows * (cols / dtype.block_size()) * dtype.type_size();
+        let storage = cuda::load_quantized_entries(d, dtype, slots, entry_bytes, &[])?;
+        Self::new(storage, (slots, rows, cols))
+    }
+
+    /// SwarmLLM patch: the current end of this card weight's stream — taken
+    /// right after [`Self::zeroed_stack`]s are made, it is the point their
+    /// [`Self::fill_entries_beside`] copies wait for, and no later one.
+    pub fn mark_made(&self) -> Result<CardMark> {
+        let QStorage::Cuda(storage) = &self.storage else {
+            crate::bail!("mark_made: only a weight on a card")
+        };
+        storage.mark()
+    }
+
+    /// SwarmLLM patch: each of `parts` — `[rows, cols]` tensors of this
+    /// stack's type and entry shape — copied into its slot of this
+    /// [`Self::zeroed_stack`] on the card's copy stream, once the card's
+    /// stream reached `made` ([`Self::mark_made`]). The returned `Arrival`
+    /// (`None`: copied on the device's stream) must be waited for before
+    /// anything reads the stack; dropping it waits too.
+    pub fn fill_entries_beside(
+        &self,
+        parts: &[(usize, &QTensor)],
+        made: &CardMark,
+    ) -> Result<Option<cuda::Arrival>> {
+        let QStorage::Cuda(storage) = &self.storage else {
+            crate::bail!("fill_entries_beside: only a stack on a card")
+        };
+        let dims = self.shape().dims();
+        let [_, rows, cols] = dims[..] else {
+            crate::bail!("fill_entries_beside: a stack is 3-D, got {dims:?}")
+        };
+        let dtype = self.dtype();
+        let bytes = parts
+            .iter()
+            .map(|(slot, t)| {
+                if t.dtype() != dtype || t.shape().dims() != [rows, cols] {
+                    crate::bail!(
+                        "fill_entries_beside: part {slot} is {:?} {:?}, not {dtype:?} [{rows}, {cols}]",
+                        t.dtype(),
+                        t.shape()
+                    )
+                }
+                Ok((*slot, t.data()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let entry_bytes = rows * (cols / dtype.block_size()) * dtype.type_size();
+        let parts: Vec<(usize, &[u8])> = bytes.iter().map(|(s, b)| (*s, b.as_ref())).collect();
+        storage.fill_entries_beside(entry_bytes, &parts, made)
     }
 
     /// SwarmLLM patch: `[rows_i, cols]` weights of one type on one device,

@@ -3521,6 +3521,88 @@ round, level (code 43.2-45.7 apart, 43.3-45.1 fused). The first run, fused arm f
 prose 3-4 tok/s lower; reversed, it read 3-4 higher — the SECOND arm of a pair runs faster on this rig
 (gotcha #1276), so judge such a pair both ways round. A/B `SWARMLLM_MOE_DOWN_SUM=apart`.
 
+### A prompt's experts go to llama.cpp's MMQ, grouped on the card (2026-12-18, #138 (1h))
+
+**What it replaced.** A prompt's experts on a card (a card layer's, and a processor layer's copied
+over, § below) went to candle's f16 tensor-core kernel, `moe_gemm_gguf_prefill`, its pairs
+sorted by expert with candle's arg-sort — which holds a row in 48 KB of shared memory, so a
+prompt went in pieces of 4,096 pairs (512 tokens at top-8). Profiled on Qwen3-30B-A3B Q2_K
+(21 layers' experts on an RTX 3070 Laptop, 27 copied over from RAM for the prompt,
+`SWARMLLM_PROFILE=1 SWARMLLM_PROFILE_SYNC=1`, the gate's prompt): a 1,789-token forward took
+6,595 ms, 6,380 of it in the experts — ~81-83 ms a layer for ~1,800 tokens, ~135 GFLOP, about
+1.5 TFLOPS on a card whose int8 tensor cores do over ten times that. The README's figure: 280
+tokens a second read, against llama.cpp's 537-571 on the same laptop (#138's 2026-10-11 rig).
+
+**What llama.cpp does** (`ggml_cuda_mul_mat_q` with `ids`, read at 4b1a27fa0eb8): MUL_MAT_ID
+on a card with int8 tensor cores is MMQ. `mm_ids_helper` groups the picks by expert — one
+warp an expert, no sort — into `ids_src1` (the input row each pair reads), `ids_dst` (the row
+it writes) and `expert_bounds`; `quantize_mmq_q8_1_cuda` gathers each pair's row into Q8_1 in
+that order; `mul_mat_q` runs every expert as a channel of one launch, its tiles reading the
+pairs `expert_bounds` gives it and writing through `ids_dst`.
+
+**What replaced it.** The vendored MMQ library's host side takes llama.cpp's full `mmq_args`
+(`swarm_mmq_case`: a dense product and an experts' one reach the same kernels, not a line of
+device code added) plus three entries: `swarm_mmq_expert_ids` (`mm_ids_helper`'s generic form:
+one warp an expert counts the lower experts' pairs, then takes its own in pair order — no
+atomics, so a pair's tile, and the order of its sums, never moves between runs),
+`swarm_mmq_quantize_rows` and `swarm_mmq_experts_matmul` (refused with its own status inside
+a graph capture, where planning's shared-memory call must not run). Vendored candle's
+`quantized::cuda::ExpertPairs` wraps them; `layers::moe_card::MmqPairs` reads a chunk's picks
+as the router made them, quantizes the layer's input once for gate and up where their types
+share a scale layout, and runs down over the pairs' own rows, the routing weight applied after,
+as llama.cpp's graph does (`ggml_mul`). `MoeFfn::stacked_products` sends a prompt (≥ 32 tokens)
+there in pieces of up to `MMQ_PAIRS_PER_CALL` (16,384 pairs, 2,048 tokens at top-8) — no sort,
+so the 4,096 limit is gone, and the more pairs an expert has in one launch the fuller its
+128-wide tiles; a piece MMQ does not take (no room, a refusal) runs the older way, cut at
+4,096. A bank is never handed to it (`mmq_may_take`, asked before routing). Proof it fired:
+`expert_mmq_products()`, printed under the profile table. A/B `SWARMLLM_MOE_CARD_PROMPT=wmma`
+(`rows`: the one-row kernel).
+
+**Measured** (one binary, the f16 arm by its switch, `~/swarmllm-gate/n1218b/arm.sh`, the gate's
+~1,790-token prompt read in one forward, profiled and synced, 2 reps after a warm-up). A first
+build, the pairs still sorted and cut at 512 tokens (~32 pairs an expert in 128-wide tiles):
+the warm forward 6,595 → 2,188 ms, prompt read 266 → 740-779 tokens a second. Grouped, the whole
+prompt in one launch a projection (`mmq2prof.out`): **6,681 → 1,729 ms** — the card's 21 MoE
+layers 2,442 → 262 ms (12.5 ms a layer), the 27 copied-over layers 4,020 → 1,236 ms, of which
+the copy over the link 835 → 836 (now half the forward); prompt read **264 / 260 → 952 / 924
+tokens a second** (time to first token 6.79 → 1.88 s); decode level (24.3 / 23.7 against 24.4 /
+23.8, profiled). The footer read 576 products: 4 forwards × 48 layers × 3, every layer's every
+piece. llama.cpp's pp512 on this laptop at the same placement: 537-571.
+
+**Judged against llama.cpp** (`score_against_reference.py`, the rebuilt GGUF, teacher-forced, 160
+greedy tokens, first build): the gate's prompt — f16 kernel 155/160 llama.cpp's first choice
+(largest gap 0.66 logits), MMQ 156 and 159 (0.48, 0.10); a 79-token prompt — f16 154 (0.67), MMQ
+151 and 153 (worst rank 4 at 1.04, and 0.80) — those replies decoded WITH local speculation, so
+the decode steps' widths varied too. Grouped, speculation off (`out/mmq2det_1218_1629/score_*.out`,
+the same replies as #138 (1i)'s build): **159/160 (one rank-2 at 0.066) and 160/160**. Each MMQ
+prompt pass is llama.cpp's own arithmetic on such a card (Q8_1 activations). **Two runs are the same reply only with local
+speculation off** (`[inference] ngram_num_pred_tokens = 0`): then both prompts gave one reply
+twice. With it on, two runs parted at a near-tie 135 tokens in — the controller chooses check
+widths from measured times, and a card's check is not bit-identical to a step (§ "A row's
+attention on the processor…" names the paths that are).
+
+### A processor-held layer's experts cross beside the card's work (2026-12-18, #138 (1i))
+
+With the products on MMQ the copy of a processor-held layer's picked experts was half a prompt forward
+(836 of 1,729 ms on the 30B split) — and it held the HOST: a copy from pageable memory returns only once the
+driver has staged it, so all three projections' stacks crossed before the first product was queued.
+`ArrivingExperts` makes the three stacks zeroed on the card's stream (`QTensor::zeroed_stack`), takes a mark
+right there (`mark_made`), and sends each projection's picks on the copy stream only when its product is
+next (`ExpertSource::ready`, called by `experts_through_mmq` before each product and by `stacked_chunk` for
+all three): the host stages up's experts while the card multiplies gate's. The card's stream waits for each
+copy before the product reading it (`Arrival::wait`, also on drop — a stack is freed on the card's stream,
+and a free ahead of its copy would hand the memory on while it is written). No ring: the stacks are the card
+stream's own allocations, only WRITTEN by the copy stream, freed where they were made (#836 was a copy stream
+allocating). Prior art: PyTorch's side-stream copies, freed on the allocating stream (`record_stream`).
+
+**The trap the first build fell into**: the copy waited for a mark taken at `ready` — the current end of the
+card's queue, which by then held the previous product — so every copy waited for the product before it and
+the overlap never happened: level, 963-1,046 against 971-1,023 tok/s. The mark is the ALLOCATION point.
+Measured with it (`~/swarmllm-gate/n1218b/mmq4ab.out`, one binary, `SWARMLLM_EXPERT_COPY_BESIDE=0` the other
+arm, ABAB, unprofiled, 3 reps an arm, the gate's ~1,790-token prompt): 905-1,022 (median 976) → 1,014-1,161
+(median 1,056) tokens a second. Replies with local speculation off identical to the build before it on both
+prompts — the copy changes when bytes arrive, never which.
+
 ### A split's processor-held experts read a prompt on the card (2026-10-13, #138 (1))
 
 **What it replaced.** A card/processor split ran its processor layers' experts on

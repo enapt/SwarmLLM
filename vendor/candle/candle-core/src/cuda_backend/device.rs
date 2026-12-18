@@ -1056,6 +1056,84 @@ impl CudaDevice {
         Ok(buf)
     }
 
+    /// SwarmLLM patch: an event at the current end of the device's stream —
+    /// what [`Self::htod_parts_beside`] waits for: the point its buffer was
+    /// made (and zeroed), never a later one, or the copy waits for the work
+    /// queued since (#138 (1i)'s first build serialized exactly that way).
+    pub fn mark(&self) -> Result<cudarc::driver::CudaEvent> {
+        self.stream.record_event(None).w()
+    }
+
+    /// SwarmLLM patch: each `(offset, bytes)` of `parts` copied into `dst`
+    /// at its offset on the copy stream, once the device's stream has reached
+    /// `made` ([`Self::mark`], taken where `dst` was made and zeroed) — so the
+    /// host stages them while the card runs the work queued since (a
+    /// processor-held layer's experts for a prompt, SwarmLLM FUTURE_WORK #138
+    /// (1i)). Returns
+    /// the event the device's stream must wait for before it reads `dst`, and
+    /// before `dst` is freed (stream-ordered: a free ahead of the copy would
+    /// hand the memory on while it is still written) — `quantized::cuda::Arrival`
+    /// does both. `None`: copied on the device's stream, as `memcpy_htod`
+    /// does — no copy stream, or the device's stream is capturing.
+    ///
+    /// Unlike [`Self::clone_htod_beside`] no ring: `dst` is the device
+    /// stream's own allocation, freed there after the device's stream waited
+    /// for the copy, so its pool reuses it in order (gotcha #836 is a copy
+    /// stream ALLOCATING).
+    #[track_caller]
+    pub fn htod_parts_beside(
+        &self,
+        dst: &cudarc::driver::CudaSlice<u8>,
+        parts: &[(usize, &[u8])],
+        made: &cudarc::driver::CudaEvent,
+    ) -> Result<Option<cudarc::driver::CudaEvent>> {
+        use cudarc::driver::{result, sys, DevicePtr};
+        for &(at, bytes) in parts {
+            if at.checked_add(bytes.len()).map_or(true, |end| end > dst.len()) {
+                crate::bail!(
+                    "htod_parts_beside: {} bytes at {at} past a buffer of {}",
+                    bytes.len(),
+                    dst.len()
+                )
+            }
+        }
+        let capturing = !matches!(
+            self.stream.capture_status(),
+            Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        );
+        let base = {
+            let (base, _record) = dst.device_ptr(&self.stream);
+            base
+        };
+        let side = match self.copy_side() {
+            Some(side) if !capturing => side,
+            _ => {
+                self.stream.context().bind_to_thread().w()?;
+                for &(at, bytes) in parts {
+                    count_htod_copy(std::panic::Location::caller());
+                    // SAFETY: `[at, at + len)` lies inside `dst` (checked
+                    // above); the device's stream orders the copy.
+                    unsafe {
+                        result::memcpy_htod_async(base + at as u64, bytes, self.stream.cu_stream())
+                    }
+                    .w()?;
+                }
+                return Ok(None);
+            }
+        };
+        let on = &side.stream;
+        on.wait(made).w()?;
+        on.context().bind_to_thread().w()?;
+        for &(at, bytes) in parts {
+            count_htod_copy(std::panic::Location::caller());
+            // SAFETY: `[at, at + len)` lies inside `dst` (checked above), made
+            // before `made`, which the copy stream waited for; nothing reads
+            // it until the device's stream waits for the event returned.
+            unsafe { result::memcpy_htod_async(base + at as u64, bytes, on.cu_stream()) }.w()?;
+        }
+        Ok(Some(on.record_event(None).w()?))
+    }
+
     /// SwarmLLM patch: the device's copy stream, made on first use — `None` on
     /// the legacy stream (which a non-blocking stream does not order with) or
     /// when it could not be made. Its ring is made at the first copy. See

@@ -154,6 +154,26 @@ extern "C" int swarm_mmq_quantize(
     return cudaGetLastError() == cudaSuccess ? SWARM_MMQ_OK : SWARM_MMQ_CUDA_ERROR;
 }
 
+// The one type switch both entries below launch through.
+static swarm_mmq_status swarm_mmq_dispatch(
+        const int type, const swarm_mmq_device & dev, const mmq_args & args, float * fixup,
+        const size_t fixup_floats, size_t & needed, const bool go, const cudaStream_t s) {
+    switch (type) {
+        case GGML_TYPE_Q4_0: return swarm_mmq_case<GGML_TYPE_Q4_0>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q4_1: return swarm_mmq_case<GGML_TYPE_Q4_1>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q5_0: return swarm_mmq_case<GGML_TYPE_Q5_0>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q5_1: return swarm_mmq_case<GGML_TYPE_Q5_1>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q8_0: return swarm_mmq_case<GGML_TYPE_Q8_0>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_MXFP4: return swarm_mmq_case<GGML_TYPE_MXFP4>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q2_K: return swarm_mmq_case<GGML_TYPE_Q2_K>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q3_K: return swarm_mmq_case<GGML_TYPE_Q3_K>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q4_K: return swarm_mmq_case<GGML_TYPE_Q4_K>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q5_K: return swarm_mmq_case<GGML_TYPE_Q5_K>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_Q6_K: return swarm_mmq_case<GGML_TYPE_Q6_K>(dev, args, fixup, fixup_floats, needed, go, s);
+        default: return SWARM_MMQ_UNSUPPORTED;
+    }
+}
+
 // dst[ncols_y][nrows_x] = vy · xᵀ. With `launch == 0` nothing is enqueued:
 // `*need` is set to the floats of fixup buffer the launch will ask for (0 =
 // none), so the caller can allocate it on its own pool and stream, and the
@@ -174,26 +194,146 @@ extern "C" int swarm_mmq_matmul(
     }
     const swarm_mmq_dense p = { (const char *) x, (const int *) vy, dst, ncols_x, nrows_x, ncols_y, ncols_x / qk };
     size_t needed = 0;
-    swarm_mmq_status status = SWARM_MMQ_UNSUPPORTED;
-    const cudaStream_t s = (cudaStream_t) stream;
     const bool go = launch != 0;
     if (go) {
         swarm_mmq_clear_stale_error();
     }
-    switch (type) {
-        case GGML_TYPE_Q4_0: status = swarm_mmq_case<GGML_TYPE_Q4_0>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q4_1: status = swarm_mmq_case<GGML_TYPE_Q4_1>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q5_0: status = swarm_mmq_case<GGML_TYPE_Q5_0>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q5_1: status = swarm_mmq_case<GGML_TYPE_Q5_1>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q8_0: status = swarm_mmq_case<GGML_TYPE_Q8_0>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_MXFP4: status = swarm_mmq_case<GGML_TYPE_MXFP4>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q2_K: status = swarm_mmq_case<GGML_TYPE_Q2_K>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q3_K: status = swarm_mmq_case<GGML_TYPE_Q3_K>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q4_K: status = swarm_mmq_case<GGML_TYPE_Q4_K>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q5_K: status = swarm_mmq_case<GGML_TYPE_Q5_K>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        case GGML_TYPE_Q6_K: status = swarm_mmq_case<GGML_TYPE_Q6_K>(dev, p, fixup, fixup_floats, needed, go, s); break;
-        default: break;
+    const swarm_mmq_status status =
+        swarm_mmq_dispatch(type, dev, swarm_mmq_args(p, ggml_type(type)), fixup, fixup_floats, needed, go,
+                           (cudaStream_t) stream);
+    *need = needed;
+    return status;
+}
+
+// What `mm_ids_helper` (ggml-cuda/mmid.cu) gives llama.cpp's MUL_MAT_ID, from
+// the picks as the router made them (`ids[r]` is pair r's expert; pair r is
+// token r / topk's pick r % topk), grouped by expert: `ids_src1[i]`, the row
+// of the input pair i reads (its token, or the pair itself where `topk` is 1);
+// `ids_dst[i]`, the row it is written to (the pair), followed by 128 zeros a
+// tile may read past the last; `expert_bounds[e]`, expert e's first pair, and
+// `expert_bounds[n_experts]` the pairs. As `mm_ids_helper`'s generic form: one
+// warp an expert, counting the pairs of every lower expert, then taking its
+// own in pair order — no atomics, so each expert's pairs sit in the same
+// order every run (a pair's tile, and so the order of its sums, never moves).
+static __global__ void swarm_mmq_group_by_expert(
+        const uint32_t * __restrict__ ids, const int n_pairs, const int topk, const int n_experts,
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds) {
+    const int      e    = blockIdx.x;
+    const int      lane = threadIdx.x;
+    const uint32_t mine = uint32_t(e);
+    int lower = 0;
+    for (int r = lane; r < n_pairs; r += 32) {
+        lower += ids[r] < mine;
     }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        lower += __shfl_xor_sync(0xFFFFFFFF, lower, offset, 32);
+    }
+    int taken = 0;
+    for (int r0 = 0; r0 < n_pairs; r0 += 32) {
+        const int      r    = r0 + lane;
+        const bool     here = r < n_pairs && ids[r] == mine;
+        const unsigned mask = __ballot_sync(0xFFFFFFFF, here);
+        if (here) {
+            const int at = lower + taken + __popc(mask & ((1u << lane) - 1u));
+            ids_src1[at] = r / topk;
+            ids_dst[at]  = r;
+        }
+        taken += __popc(mask);
+    }
+    if (lane == 0) {
+        expert_bounds[e] = lower;
+    }
+    if (e == 0) {
+        for (int i = lane; i < 128; i += 32) {
+            ids_dst[n_pairs + i] = 0;
+        }
+        if (lane == 0) {
+            expert_bounds[n_experts] = n_pairs;
+        }
+    }
+}
+
+// The 32-bit entries `swarm_mmq_expert_ids` writes: `ids_src1` (n_pairs),
+// `ids_dst` (n_pairs + 128), `expert_bounds` (n_experts + 1), in that order.
+extern "C" size_t swarm_mmq_expert_ids_len(const int64_t n_pairs, const int64_t n_experts) {
+    return size_t(2 * n_pairs + 128 + n_experts + 1);
+}
+
+// `ids` holds `n_pairs` picks, each under `n_experts` (the router's top-k
+// over that many experts): a larger one is never counted, and its pair's
+// row of the result is never written.
+extern "C" int swarm_mmq_expert_ids(
+        const uint32_t * ids, const int64_t n_pairs, const int64_t topk, const int64_t n_experts, int32_t * out,
+        const int64_t stream) {
+    if (n_pairs <= 0 || topk <= 0 || n_experts <= 0 || n_experts > 65535 || n_pairs + 128 >= INT_MAX) {
+        return SWARM_MMQ_UNSUPPORTED;
+    }
+    int32_t * ids_src1      = out;
+    int32_t * ids_dst       = out + n_pairs;
+    int32_t * expert_bounds = out + 2 * n_pairs + 128;
+    swarm_mmq_clear_stale_error();
+    swarm_mmq_group_by_expert<<<int(n_experts), 32, 0, (cudaStream_t) stream>>>(
+        ids, int(n_pairs), int(topk), int(n_experts), ids_src1, ids_dst, expert_bounds);
+    return cudaGetLastError() == cudaSuccess ? SWARM_MMQ_OK : SWARM_MMQ_CUDA_ERROR;
+}
+
+// Row `ids[i]` of `y` (rows of `ncols_x` floats, `stride_y` apart) as row i of
+// `vy`, for `nrows` rows, in the layout a weight of `type` reads: the gather
+// `quantize_mmq_q8_1_cuda` does for MUL_MAT_ID.
+extern "C" int swarm_mmq_quantize_rows(
+        const float * y, const int32_t * ids, void * vy, const int type, const int64_t ncols_x,
+        const int64_t nrows, const int64_t stride_y, const int64_t stream) {
+    if (swarm_mmq_block_size(type) == 0 || ncols_x % 4 != 0 || nrows <= 0 || ids == nullptr) {
+        return SWARM_MMQ_UNSUPPORTED;
+    }
+    const int64_t padded = GGML_PAD(ncols_x, MATRIX_ROW_PADDING);
+    swarm_mmq_clear_stale_error();
+    quantize_mmq_q8_1_cuda(y, ids, vy, ggml_type(type), ncols_x, stride_y, 0, 0, padded, nrows, 1, 1,
+                           (cudaStream_t) stream);
+    return cudaGetLastError() == cudaSuccess ? SWARM_MMQ_OK : SWARM_MMQ_CUDA_ERROR;
+}
+
+// A mixture-of-experts projection: each of the `n_pairs` rows of `vy`
+// (quantized by `swarm_mmq_quantize_rows` in expert order) through its
+// expert's `nrows_x` x `ncols_x` weight (expert e at e × nrows_x rows of `x`),
+// written to row `ids_dst[i]` of `dst` (rows of `nrows_x` floats). `launch` and
+// `need` as `swarm_mmq_matmul`. Never inside a stream capture: planning may
+// raise a kernel's shared-memory limit, a driver call a capture must not see.
+extern "C" int swarm_mmq_experts_matmul(
+        const int type, const void * x, const void * vy, const int32_t * ids_dst, const int32_t * expert_bounds,
+        float * dst, float * fixup, const size_t fixup_floats, size_t * need, const int64_t ncols_x,
+        const int64_t nrows_x, const int64_t n_experts, const int64_t n_pairs, const int64_t ncols_max,
+        const int launch, const int64_t stream) {
+    const int qk = swarm_mmq_block_size(type);
+    if (qk == 0 || ncols_x % qk != 0 || nrows_x <= 0 || n_experts <= 0 || n_pairs <= 0 || ncols_max <= 0 ||
+        need == nullptr || n_experts > 65535) {
+        return SWARM_MMQ_UNSUPPORTED;
+    }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t) stream, &capture) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return SWARM_MMQ_CUDA_ERROR;
+    }
+    if (capture != cudaStreamCaptureStatusNone) {
+        return SWARM_MMQ_CAPTURING;
+    }
+    swarm_mmq_device dev;
+    const swarm_mmq_status got = swarm_mmq_current_device(dev);
+    if (got != SWARM_MMQ_OK) {
+        return got;
+    }
+    const swarm_mmq_experts p = {
+        (const char *) x, (const int *) vy, ids_dst, expert_bounds, dst,
+        ncols_x, nrows_x, n_experts, n_pairs, ncols_max, ncols_x / qk };
+    size_t needed = 0;
+    const bool go = launch != 0;
+    if (go) {
+        swarm_mmq_clear_stale_error();
+    }
+    const swarm_mmq_status status =
+        swarm_mmq_dispatch(type, dev, swarm_mmq_experts_args(p, ggml_type(type)), fixup, fixup_floats, needed, go,
+                           (cudaStream_t) stream);
     *need = needed;
     return status;
 }

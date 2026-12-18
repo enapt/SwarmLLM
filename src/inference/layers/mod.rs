@@ -1550,19 +1550,26 @@ impl StackedExperts {
 }
 
 /// Where a card computes a layer's routed experts from: the file's stacks on
-/// the card, or an expert bank — every expert at the address its `where`
-/// table names (#366 (5)).
+/// the card, a processor-held layer's picks still crossing to it
+/// ([`ArrivingExperts`]), or an expert bank — every expert at the address its
+/// `where` table names (#366 (5)).
 #[derive(Debug, Clone, Copy)]
 enum ExpertSource<'a> {
     Stack(&'a StackedExperts),
+    Arriving(&'a ArrivingExperts<'a>),
     Bank(&'a moe_bank::ExpertBank),
 }
 
 impl ExpertSource<'_> {
     /// Projection `p` (0 gate, 1 up, 2 down) as `moe_gemm_gguf` reads it.
+    /// Its bytes may still be crossing: [`Self::ready`] before a product.
     fn weights(&self, p: usize) -> moe_card::ExpertWeights<'_> {
         match *self {
             Self::Stack(s) => moe_card::ExpertWeights::Stack([&s.gate, &s.up, &s.down][p]),
+            Self::Arriving(a) => {
+                let s = &a.stacked;
+                moe_card::ExpertWeights::Stack([&s.gate, &s.up, &s.down][p])
+            }
             Self::Bank(b) => {
                 let (dtype, dims) = b.projection(p);
                 moe_card::ExpertWeights::At {
@@ -1572,6 +1579,99 @@ impl ExpertSource<'_> {
                 }
             }
         }
+    }
+
+    /// Projection `p`'s weights in place for the next product queued on the
+    /// card's stream — a crossing stack's bytes sent now, beside the products
+    /// already queued; a no-op for every other source.
+    fn ready(&self, p: usize) -> CandleResult<()> {
+        match *self {
+            Self::Arriving(a) => a.ready(p),
+            Self::Stack(_) | Self::Bank(_) => Ok(()),
+        }
+    }
+}
+
+/// A processor-held layer's picked experts for one prompt call, stacked on the
+/// card (`QTensor::zeroed_stack`) with each projection's bytes sent on the
+/// card's copy stream only when its product is next (`ready`): the host
+/// stages up's experts while the card multiplies gate's, and down's while it
+/// multiplies up's — where [`QTensor::stack_some`] held the host on all three
+/// before the first product (#138 (1i)). A/B `SWARMLLM_EXPERT_COPY_BESIDE=0`.
+struct ArrivingExperts<'a> {
+    stacked: StackedExperts,
+    /// Each projection's picked experts, by slot.
+    parts: [Vec<(usize, &'a QTensor)>; 3],
+    /// The card's stream right after the stacks were made: every copy waits
+    /// for this point and no later one — a mark taken at `ready` would hold
+    /// each copy behind the product queued just before it.
+    made: candle_core::quantized::CardMark,
+    sent: [std::cell::Cell<bool>; 3],
+}
+
+impl std::fmt::Debug for ArrivingExperts<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArrivingExperts")
+            .field("stacked", &self.stacked)
+            .field("sent", &self.sent)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ArrivingExperts<'a> {
+    /// Does a processor-held layer's prompt send its experts beside the
+    /// card's work? `SWARMLLM_EXPERT_COPY_BESIDE=0`: all three before the
+    /// first product, on the card's stream, as before.
+    fn chosen() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("SWARMLLM_EXPERT_COPY_BESIDE").as_deref() != Ok("0"))
+    }
+
+    /// Zeroed `[n_experts, ..]` stacks on `card` for `parts` (gate, up,
+    /// down), nothing sent yet.
+    fn new(
+        card: &Device,
+        n_experts: usize,
+        parts: [Vec<(usize, &'a QTensor)>; 3],
+    ) -> CandleResult<Self> {
+        let stack = |p: usize| -> CandleResult<std::sync::Arc<QTensor>> {
+            let Some((_, first)) = parts[p].first() else {
+                candle_core::bail!("no expert picked")
+            };
+            let (rows, cols) = first.shape().dims2()?;
+            Ok(std::sync::Arc::new(QTensor::zeroed_stack(
+                card,
+                first.dtype(),
+                n_experts,
+                rows,
+                cols,
+            )?))
+        };
+        let stacked = StackedExperts {
+            gate: stack(0)?,
+            up: stack(1)?,
+            down: stack(2)?,
+        };
+        let made = stacked.down.mark_made()?;
+        Ok(Self {
+            stacked,
+            parts,
+            made,
+            sent: Default::default(),
+        })
+    }
+
+    /// Projection `p`'s experts sent (once) on the copy stream, and the card's
+    /// stream told to wait for them before what is queued next.
+    fn ready(&self, p: usize) -> CandleResult<()> {
+        if self.sent[p].replace(true) {
+            return Ok(());
+        }
+        let stack = [&self.stacked.gate, &self.stacked.up, &self.stacked.down][p];
+        if let Some(mut arrival) = stack.fill_entries_beside(&self.parts[p], &self.made)? {
+            arrival.wait()?;
+        }
+        Ok(())
     }
 }
 
@@ -2883,16 +2983,20 @@ impl MoeFfn {
             candle_core::bail!("a token routed to fewer than {k} experts");
         }
         let used: Vec<usize> = (0..n_experts).filter(|&e| !batches[e].is_empty()).collect();
-        let stack = |w: fn(&ExpertFfn) -> &QMatMul| -> CandleResult<std::sync::Arc<QTensor>> {
-            let parts = used
-                .iter()
+        // Each projection's picked experts, by slot.
+        let parts = |w: fn(&ExpertFfn) -> &QMatMul| -> CandleResult<Vec<(usize, &QTensor)>> {
+            used.iter()
                 .map(|&e| match w(&self.experts[e]).quantized_weight() {
                     Some(q) => Ok((e, q.as_ref())),
                     None => candle_core::bail!("expert {e} is not quantized"),
                 })
-                .collect::<CandleResult<Vec<_>>>()?;
+                .collect()
+        };
+        let stack = |w: fn(&ExpertFfn) -> &QMatMul| -> CandleResult<std::sync::Arc<QTensor>> {
             Ok(std::sync::Arc::new(QTensor::stack_some(
-                card, n_experts, &parts,
+                card,
+                n_experts,
+                &parts(w)?,
             )?))
         };
         // A banked layer's picks come from where its bank holds them — the
@@ -2903,10 +3007,19 @@ impl MoeFfn {
             .bank
             .as_deref()
             .filter(|b| b.on(card) && moe_bank::prompts_stack_from_the_bank());
+        let arriving = match bank {
+            None if card.is_cuda() && ArrivingExperts::chosen() => Some(ArrivingExperts::new(
+                card,
+                n_experts,
+                [parts(|e| &e.gate)?, parts(|e| &e.up)?, parts(|e| &e.down)?],
+            )?),
+            _ => None,
+        };
         let stacked = crate::inference::prof::timed!(
             P::ExpertsToCard,
-            match bank {
-                Some(bank) => {
+            match (bank, &arriving) {
+                (_, Some(arriving)) => arriving.stacked.clone(),
+                (Some(bank), None) => {
                     let mut entry = vec![0u32; n_experts];
                     for (j, &e) in used.iter().enumerate() {
                         entry[e] = j as u32;
@@ -2917,7 +3030,7 @@ impl MoeFfn {
                     let [gate, up, down] = bank.stack_for_prompt(&used)?;
                     StackedExperts { gate, up, down }
                 }
-                None => StackedExperts {
+                (None, None) => StackedExperts {
                     gate: stack(|e| &e.gate)?,
                     up: stack(|e| &e.up)?,
                     down: stack(|e| &e.down)?,
@@ -2927,10 +3040,13 @@ impl MoeFfn {
         let x = x_flat.to_device(card)?;
         let ids = Tensor::from_vec(ids, (num_tokens, k), card)?;
         let weights = Tensor::from_vec(weights, (num_tokens, k), card)?;
-        let routed =
-            self.stacked_products(&x, ExpertSource::Stack(&stacked), k, |_, start, len| {
-                Ok((ids.narrow(0, start, len)?, weights.narrow(0, start, len)?))
-            })?;
+        let source = match &arriving {
+            Some(arriving) => ExpertSource::Arriving(arriving),
+            None => ExpertSource::Stack(&stacked),
+        };
+        let routed = self.stacked_products(&x, source, k, |_, start, len| {
+            Ok((ids.narrow(0, start, len)?, weights.narrow(0, start, len)?))
+        })?;
         routed.to_device(x_flat.device())
     }
 
@@ -3391,109 +3507,38 @@ impl MoeFfn {
         k: usize,
         pick: impl Fn(&Tensor, usize, usize) -> CandleResult<(Tensor, Tensor)>,
     ) -> CandleResult<Tensor> {
+        // candle's arg-sort holds a row in 48 KB of shared memory.
         const STACKED_IDS_PER_CALL: usize = 4096;
-        let biases = self.expert_biases.as_deref();
-        let (num_tokens, hidden) = x_flat.dims2()?;
+        let num_tokens = x_flat.dim(0)?;
         let chunk = (STACKED_IDS_PER_CALL / k).max(1);
+        // A prompt's experts go to llama.cpp's MMQ (`moe_card::MmqPairs`, ~3x
+        // the forward of candle's f16 kernel on a 30B-A3B prompt), which needs
+        // no sort and so takes up to `MMQ_PAIRS_PER_CALL` pairs at once — the
+        // more pairs each expert has, the fuller its tiles. A piece it does
+        // not take goes the older way. `SWARMLLM_MOE_CARD_PROMPT=wmma` is the A/B.
+        let through_mmq = num_tokens >= PROMPT_ON_CARD_MIN_TOKENS
+            && prompt_on_tensor_cores()
+            && moe_card::mmq_may_take(
+                [source.weights(0), source.weights(1), source.weights(2)],
+                x_flat.device(),
+            );
+        let mmq_chunk = (moe_card::MMQ_PAIRS_PER_CALL / k).max(1);
         let mut parts = Vec::with_capacity(num_tokens.div_ceil(chunk));
         let mut start = 0;
         while start < num_tokens {
-            let len = chunk.min(num_tokens - start);
-            let x = own_storage(
-                x_flat
-                    .narrow(0, start, len)?
-                    .to_dtype(candle_core::DType::F32)?,
-            )?;
-            let (ids, weights) = pick(&x, start, len)?;
-            // Pair r = token r / k's pick r % k, in this order: each kernel
-            // writes pair r's row at r, sorted by expert only for the reading.
-            let ids = own_storage(ids)?.flatten_all()?;
-            // A bank first gives every pick a slot (or leaves it where it
-            // lies), on the card's stream ahead of the products that read it.
-            if let ExpertSource::Bank(bank) = source {
-                bank.place(&ids)?;
+            let rest = num_tokens - start;
+            if through_mmq && rest >= PROMPT_ON_CARD_MIN_TOKENS {
+                let len = mmq_chunk.min(rest);
+                if let Some(part) =
+                    self.experts_through_mmq(x_flat, source, k, &pick, start, len)?
+                {
+                    parts.push(part);
+                    start += len;
+                    continue;
+                }
             }
-            let prompt = len > MOE_CARD_ONE_ROW_MAX_TOKENS && prompt_on_tensor_cores();
-            // The prompt kernel reads the pairs grouped by expert; the one-row
-            // kernel reads each pair on its own, so it takes the picks as they
-            // are — the same bits without a sort (3.7 µs a layer of a 30B-A3B
-            // step on an RTX 3070 Laptop). `SWARMLLM_MOE_ROUTE_KERNELS=0` sorts.
-            let (expert_ids, token_ids) = if prompt || !moe_card::route_kernels() {
-                let (expert_ids, token_ids) = ids.sort_last_dim(true)?;
-                (own_storage(expert_ids)?, Some(own_storage(token_ids)?))
-            } else {
-                (ids.clone(), None)
-            };
-            // `topk` 1 reads input row r for pair r (`token_id / topk`): an
-            // unweighted down product over the pairs' own activations.
-            let gemm = |input: &Tensor, p: usize, scale: Option<Tensor>, topk: usize| {
-                let w = source.weights(p);
-                moe_card::moe_gemm_gguf(
-                    input,
-                    w,
-                    &scale,
-                    token_ids.as_ref(),
-                    &expert_ids,
-                    topk,
-                    prompt,
-                )
-            };
-            // gpt-oss: each pair's expert's bias row, where llama.cpp's
-            // `build_moe_ffn` adds it (`ggml_add_id`) — gate and up before the
-            // activation, down before the routing weight.
-            let with_bias = |out: Tensor, rows: Option<&ExpertRows>| match rows {
-                Some(rows) => out + expert_bias_rows(rows, &ids)?,
-                None => Ok(out),
-            };
-            // A decode step's SiLU gate and up are ONE launch where the
-            // pairs are in their own order and carry no bias
-            // (`moe_card::gate_up_silu`, the three launches' bits).
-            let fused = match (biases, self.activation, &token_ids) {
-                (None, Activation::SiLU, None) if !prompt => moe_card::gate_up_silu(
-                    &x,
-                    source.weights(0),
-                    source.weights(1),
-                    &expert_ids,
-                    k,
-                )?,
-                _ => None,
-            };
-            let act = match fused {
-                Some(act) => act,
-                None => {
-                    let gate = with_bias(gemm(&x, 0, None, k)?, biases.map(|b| &b.gate))?; // [len * k, intermediate]
-                    let up = with_bias(gemm(&x, 1, None, k)?, biases.map(|b| &b.up))?;
-                    own_storage(gated(self.activation, &gate, &up)?)?
-                }
-            };
-            let weights = own_storage(weights.flatten_all()?)?;
-            // A decode step's down product and its sum over the picks are ONE
-            // launch where the pairs carry no bias and are in their own
-            // order (`moe_card::down_and_sum`, the two launches' bits).
-            let summed = match (biases, &token_ids) {
-                (None, None) if !prompt => {
-                    moe_card::down_and_sum(&act, source.weights(2), &weights, &expert_ids, len, k)?
-                }
-                _ => None,
-            };
-            parts.push(match summed {
-                Some(sum) => sum,
-                None => {
-                    let down = match biases {
-                        // [len * k, hidden], weighted inside the kernel.
-                        None => gemm(&act, 2, Some(weights), k)?,
-                        Some(b) => with_bias(gemm(&act, 2, None, 1)?, Some(&b.down))?
-                            .broadcast_mul(&weights.reshape((len * k, 1))?)?,
-                    };
-                    // Each token's picks added into its row: one thread an
-                    // output on the card, the same bits as candle's sum
-                    // (`moe_card::sum_over_picks`).
-                    match moe_card::sum_over_picks(&down, len, k)? {
-                        Some(sum) => sum,
-                        None => down.reshape((len, k, hidden))?.sum(1)?,
-                    }
-                }
-            });
+            let len = chunk.min(rest);
+            parts.push(self.stacked_chunk(x_flat, source, k, &pick, start, len)?);
             start += len;
         }
         let routed = if parts.len() == 1 {
@@ -3502,6 +3547,189 @@ impl MoeFfn {
             Tensor::cat(&parts, 0)?
         };
         routed.to_dtype(x_flat.dtype())
+    }
+
+    /// Tokens `start..start + len` of a prompt through llama.cpp's MMQ, the
+    /// picks grouped by expert on the card (`moe_card::MmqPairs`): `None`
+    /// where it takes no part of them (no room, a refusal) — the caller runs
+    /// them the older way. A stack only; never a bank.
+    fn experts_through_mmq(
+        &self,
+        x_flat: &Tensor,
+        source: ExpertSource<'_>,
+        k: usize,
+        pick: &impl Fn(&Tensor, usize, usize) -> CandleResult<(Tensor, Tensor)>,
+        start: usize,
+        len: usize,
+    ) -> CandleResult<Option<Tensor>> {
+        use moe_card::PairRows;
+        let biases = self.expert_biases.as_deref();
+        let hidden = x_flat.dim(1)?;
+        let x = own_storage(
+            x_flat
+                .narrow(0, start, len)?
+                .to_dtype(candle_core::DType::F32)?,
+        )?;
+        let (ids, weights) = pick(&x, start, len)?;
+        // Pair r = token r / k's pick r % k: each product writes pair r's row at r.
+        let ids = own_storage(ids)?.flatten_all()?;
+        let Some(mmq) = moe_card::MmqPairs::new(
+            [source.weights(0), source.weights(1), source.weights(2)],
+            &ids,
+            len,
+            k,
+        )?
+        else {
+            return Ok(None);
+        };
+        // gpt-oss: each pair's expert's bias row, where llama.cpp's
+        // `build_moe_ffn` adds it (`ggml_add_id`) — gate and up before the
+        // activation, down before the routing weight.
+        let with_bias = |out: Tensor, rows: Option<&ExpertRows>| match rows {
+            Some(rows) => out + expert_bias_rows(rows, &ids)?,
+            None => Ok(out),
+        };
+        // A crossing stack sends each projection as its product is next.
+        source.ready(0)?;
+        let Some(gate) = mmq.product(&x, PairRows::Token, source.weights(0))? else {
+            return Ok(None);
+        };
+        source.ready(1)?;
+        let Some(up) = mmq.product(&x, PairRows::Token, source.weights(1))? else {
+            return Ok(None);
+        };
+        let gate = with_bias(gate, biases.map(|b| &b.gate))?; // [len * k, intermediate]
+        let up = with_bias(up, biases.map(|b| &b.up))?;
+        let act = own_storage(gated(self.activation, &gate, &up)?)?;
+        drop((gate, up));
+        source.ready(2)?;
+        let Some(down) = mmq.product(&act, PairRows::Pair, source.weights(2))? else {
+            return Ok(None);
+        };
+        drop(act);
+        let weights = own_storage(weights.flatten_all()?)?;
+        let down = with_bias(down, biases.map(|b| &b.down))?;
+        // Each token's picks weighed and added into its row in one launch
+        // (`moe_card::sum_over_picks`: the bits of the multiply, then the sum).
+        Ok(Some(
+            match moe_card::sum_over_picks(&down, Some(&weights), len, k)? {
+                Some(sum) => sum,
+                None => down
+                    .broadcast_mul(&weights.reshape((len * k, 1))?)?
+                    .reshape((len, k, hidden))?
+                    .sum(1)?,
+            },
+        ))
+    }
+
+    /// Tokens `start..start + len` through candle-kernels' grouped kernels:
+    /// the one-row kernel for a decode step's few rows, the f16 tensor-core
+    /// one for a prompt's (its pairs sorted by expert, at most 4,096 a call).
+    fn stacked_chunk(
+        &self,
+        x_flat: &Tensor,
+        source: ExpertSource<'_>,
+        k: usize,
+        pick: &impl Fn(&Tensor, usize, usize) -> CandleResult<(Tensor, Tensor)>,
+        start: usize,
+        len: usize,
+    ) -> CandleResult<Tensor> {
+        let biases = self.expert_biases.as_deref();
+        let hidden = x_flat.dim(1)?;
+        let x = own_storage(
+            x_flat
+                .narrow(0, start, len)?
+                .to_dtype(candle_core::DType::F32)?,
+        )?;
+        let (ids, weights) = pick(&x, start, len)?;
+        // Pair r = token r / k's pick r % k, in this order: each kernel
+        // writes pair r's row at r, sorted by expert only for the reading.
+        let ids = own_storage(ids)?.flatten_all()?;
+        // A bank first gives every pick a slot (or leaves it where it
+        // lies), on the card's stream ahead of the products that read it; a
+        // crossing stack is sent whole before them.
+        if let ExpertSource::Bank(bank) = source {
+            bank.place(&ids)?;
+        }
+        for p in 0..3 {
+            source.ready(p)?;
+        }
+        let prompt = len > MOE_CARD_ONE_ROW_MAX_TOKENS && prompt_on_tensor_cores();
+        // The prompt kernel reads the pairs grouped by expert; the one-row
+        // kernel reads each pair on its own, so it takes the picks as they
+        // are — the same bits without a sort (3.7 µs a layer of a 30B-A3B
+        // step on an RTX 3070 Laptop). `SWARMLLM_MOE_ROUTE_KERNELS=0` sorts.
+        let (expert_ids, token_ids) = if prompt || !moe_card::route_kernels() {
+            let (expert_ids, token_ids) = ids.sort_last_dim(true)?;
+            (own_storage(expert_ids)?, Some(own_storage(token_ids)?))
+        } else {
+            (ids.clone(), None)
+        };
+        // `topk` 1 reads input row r for pair r (`token_id / topk`): an
+        // unweighted down product over the pairs' own activations.
+        let gemm = |input: &Tensor, p: usize, scale: Option<Tensor>, topk: usize| {
+            moe_card::moe_gemm_gguf(
+                input,
+                source.weights(p),
+                &scale,
+                token_ids.as_ref(),
+                &expert_ids,
+                topk,
+                prompt,
+            )
+        };
+        // gpt-oss: each pair's expert's bias row, where llama.cpp's
+        // `build_moe_ffn` adds it (`ggml_add_id`) — gate and up before the
+        // activation, down before the routing weight.
+        let with_bias = |out: Tensor, rows: Option<&ExpertRows>| match rows {
+            Some(rows) => out + expert_bias_rows(rows, &ids)?,
+            None => Ok(out),
+        };
+        // A decode step's SiLU gate and up are ONE launch where the
+        // pairs are in their own order and carry no bias
+        // (`moe_card::gate_up_silu`, the three launches' bits).
+        let fused = match (biases, self.activation, &token_ids) {
+            (None, Activation::SiLU, None) if !prompt => {
+                moe_card::gate_up_silu(&x, source.weights(0), source.weights(1), &expert_ids, k)?
+            }
+            _ => None,
+        };
+        let act = match fused {
+            Some(act) => act,
+            None => {
+                let gate = with_bias(gemm(&x, 0, None, k)?, biases.map(|b| &b.gate))?; // [len * k, intermediate]
+                let up = with_bias(gemm(&x, 1, None, k)?, biases.map(|b| &b.up))?;
+                own_storage(gated(self.activation, &gate, &up)?)?
+            }
+        };
+        let weights = own_storage(weights.flatten_all()?)?;
+        // A decode step's down product and its sum over the picks are ONE
+        // launch where the pairs carry no bias and are in their own
+        // order (`moe_card::down_and_sum`, the two launches' bits).
+        let summed = match (biases, &token_ids) {
+            (None, None) if !prompt => {
+                moe_card::down_and_sum(&act, source.weights(2), &weights, &expert_ids, len, k)?
+            }
+            _ => None,
+        };
+        Ok(match summed {
+            Some(sum) => sum,
+            None => {
+                let down = match biases {
+                    // [len * k, hidden], weighted inside the kernel.
+                    None => gemm(&act, 2, Some(weights), k)?,
+                    Some(b) => with_bias(gemm(&act, 2, None, 1)?, Some(&b.down))?
+                        .broadcast_mul(&weights.reshape((len * k, 1))?)?,
+                };
+                // Each token's picks added into its row: one thread an
+                // output on the card, the same bits as candle's sum
+                // (`moe_card::sum_over_picks`).
+                match moe_card::sum_over_picks(&down, None, len, k)? {
+                    Some(sum) => sum,
+                    None => down.reshape((len, k, hidden))?.sum(1)?,
+                }
+            }
+        })
     }
 
     /// The routed experts one at a time, each over all of its tokens at once.

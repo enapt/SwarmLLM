@@ -136,6 +136,35 @@ pub fn load_quantized_beside(
     Err(Error::NotCompiledWithCudaSupport)
 }
 
+/// SwarmLLM patch: the CUDA build's `Arrival` — never made without CUDA.
+pub struct Arrival;
+
+impl Arrival {
+    pub fn wait(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// SwarmLLM patch: the CUDA build's `Mark` — never made without CUDA.
+pub struct Mark;
+
+impl QCudaStorage {
+    /// SwarmLLM patch: the CUDA build's `mark`.
+    pub fn mark(&self) -> Result<Mark> {
+        Err(Error::NotCompiledWithCudaSupport)
+    }
+
+    /// SwarmLLM patch: the CUDA build's `fill_entries_beside`.
+    pub fn fill_entries_beside(
+        &self,
+        _entry_bytes: usize,
+        _parts: &[(usize, &[u8])],
+        _made: &Mark,
+    ) -> Result<Option<Arrival>> {
+        Err(Error::NotCompiledWithCudaSupport)
+    }
+}
+
 /// SwarmLLM patch: the CUDA build's `load_quantized_entries`.
 pub fn load_quantized_entries(
     _device: &CudaDevice,

@@ -125,7 +125,15 @@ extern "C" {
         k: i32,
         stream: i64,
     );
-    pub fn moe_sum_picks(x: *const f32, out: *mut f32, tokens: i32, k: i32, hidden: i32, stream: i64);
+    pub fn moe_sum_picks(
+        x: *const f32,
+        weights: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        k: i32,
+        hidden: i32,
+        stream: i64,
+    );
 
     // SwarmLLM patch (FUTURE_WORK #366 (5)): one layer's step through its
     // expert bank — the decide and the fill of `src/moe/moe_bank.cu`, which
@@ -170,7 +178,8 @@ extern "C" {
 // SwarmLLM patch: llama.cpp's int8 tensor-core quantized matmul, built from
 // `src/ggml_mmq` (see `swarm_mmq.cuh` there). `ggml_type` is the GGUF type id;
 // `stream` the caller's `CUstream`. Every status is `swarm_mmq_status`: 0 ok,
-// 1 unsupported, 2 fixup buffer too small, 3 CUDA error, 4 no tile fits.
+// 1 unsupported, 2 fixup buffer too small, 3 CUDA error, 4 no tile fits,
+// 5 the stream is capturing a graph (`swarm_mmq_experts_matmul` only).
 #[allow(dead_code)]
 extern "C" {
     /// 1 where the kernel runs on the current device (int8 tensor cores and
@@ -216,4 +225,58 @@ extern "C" {
     /// product of at most 8 rows against a weight of `ggml_type` picks, so
     /// such a product may then be captured into a CUDA graph. 0 = done.
     pub fn swarm_mmq_prepare_few_rows(ggml_type: i32) -> i32;
+
+    /// The 32-bit entries [`swarm_mmq_expert_ids`] writes for `n_pairs` pairs
+    /// over `n_experts` experts.
+    pub fn swarm_mmq_expert_ids_len(n_pairs: i64, n_experts: i64) -> usize;
+
+    /// From the picks as the router made them (`ids[r]` is pair r's expert,
+    /// pair r token r / `topk`'s pick r % `topk`), grouped by expert into
+    /// `out`: the input row each reads (pair / `topk`), the output row each
+    /// writes (the pair, then 128 zeros) and each expert's first pair
+    /// (`n_experts + 1` bounds) — llama.cpp's `mm_ids_helper` outputs, each
+    /// expert's pairs in pair order.
+    pub fn swarm_mmq_expert_ids(
+        ids: *const u32,
+        n_pairs: i64,
+        topk: i64,
+        n_experts: i64,
+        out: *mut i32,
+        stream: i64,
+    ) -> i32;
+
+    /// Row `ids[i]` of `y` as row i of `vy` for `nrows` rows, quantized in the
+    /// layout a weight of `ggml_type` reads.
+    pub fn swarm_mmq_quantize_rows(
+        y: *const f32,
+        ids: *const i32,
+        vy: *mut c_void,
+        ggml_type: i32,
+        ncols_x: i64,
+        nrows: i64,
+        stride_y: i64,
+        stream: i64,
+    ) -> i32;
+
+    /// Each of `n_pairs` quantized rows through its expert's weight (expert e
+    /// at `e × nrows_x` rows of `x`), into row `ids_dst[i]` of `dst`.
+    /// `launch`/`need` as [`swarm_mmq_matmul`]; refused (5) inside a capture.
+    pub fn swarm_mmq_experts_matmul(
+        ggml_type: i32,
+        x: *const c_void,
+        vy: *const c_void,
+        ids_dst: *const i32,
+        expert_bounds: *const i32,
+        dst: *mut f32,
+        fixup: *mut f32,
+        fixup_floats: usize,
+        need: *mut usize,
+        ncols_x: i64,
+        nrows_x: i64,
+        n_experts: i64,
+        n_pairs: i64,
+        ncols_max: i64,
+        launch: i32,
+        stream: i64,
+    ) -> i32;
 }

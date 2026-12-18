@@ -1369,7 +1369,7 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
                         false,
                     )
                     .unwrap();
-                    let want = moe_card::sum_over_picks(&products, tokens, topk)
+                    let want = moe_card::sum_over_picks(&products, None, tokens, topk)
                         .unwrap()
                         .expect("16 picks or fewer are summed by the kernel");
                     let got = moe_card::down_and_sum(&act, weights, &w, &ids, tokens, topk)
@@ -1413,7 +1413,7 @@ fn a_cards_sum_over_the_picks_is_candles_sum_bit_for_bit() {
     for tokens in [1usize, 8] {
         for k in [1usize, 2, 3, 4, 6, 8, 10, 16] {
             let x = Tensor::randn(0f32, 3.0, (tokens * k, hidden), &card).unwrap();
-            let ours = moe_card::sum_over_picks(&x, tokens, k)
+            let ours = moe_card::sum_over_picks(&x, None, tokens, k)
                 .unwrap()
                 .expect("a card's picks are summed by the kernel");
             let candles = x.reshape((tokens, k, hidden)).unwrap().sum(1).unwrap();
@@ -1429,8 +1429,42 @@ fn a_cards_sum_over_the_picks_is_candles_sum_bit_for_bit() {
             assert_eq!(bits(&ours), bits(&candles), "{tokens} tokens, k={k}");
         }
     }
+    // Weighed by each pick's routing weight inside the sum (a prompt's MMQ
+    // pairs): the bits of `broadcast_mul`, then candle's sum.
+    for tokens in [1usize, 8, 333] {
+        for k in [1usize, 2, 4, 8, 16] {
+            let x = Tensor::randn(0f32, 3.0, (tokens * k, hidden), &card).unwrap();
+            let w = Tensor::rand(0f32, 1.0, (tokens, k), &card).unwrap();
+            let ours = moe_card::sum_over_picks(&x, Some(&w), tokens, k)
+                .unwrap()
+                .expect("a card's weighted picks are summed by the kernel");
+            let candles = x
+                .broadcast_mul(&w.reshape((tokens * k, 1)).unwrap())
+                .unwrap()
+                .reshape((tokens, k, hidden))
+                .unwrap()
+                .sum(1)
+                .unwrap();
+            let bits = |t: &Tensor| -> Vec<u32> {
+                t.flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect()
+            };
+            assert_eq!(
+                bits(&ours),
+                bits(&candles),
+                "{tokens} tokens, k={k}, weighed"
+            );
+        }
+    }
     let many = Tensor::zeros((17, 8), DType::F32, &card).unwrap();
-    assert!(moe_card::sum_over_picks(&many, 1, 17).unwrap().is_none());
+    assert!(moe_card::sum_over_picks(&many, None, 1, 17)
+        .unwrap()
+        .is_none());
 }
 
 /// A selection bias (DeepSeek-V3's and GLM-4.5's `exp_probs_b`) decides which

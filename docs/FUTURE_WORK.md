@@ -6516,6 +6516,29 @@ whole layers — card 6262 MiB against 6678-6966, RAM 5213 MB against 5530, medi
 Its first rig found #266: at the default contribution level a 16 GB node's RAM budget refused the
 model under either placement — closed the same day (#266).
 
+**Done 2026-12-18, (1h) — a prompt's experts go to llama.cpp's MMQ, grouped on the card, a whole
+prompt a launch:** the f16 tensor-core kernel (`moe_gemm_gguf_prefill`) ran the experts at ~1.5 TFLOPS,
+81-83 ms a layer for ~1,800 tokens, cut into 512-token pieces by candle's arg-sort. Prior art: llama.cpp's
+MUL_MAT_ID through MMQ (`ggml_cuda_mul_mat_q` with `ids`, `mm_ids_helper`, 4b1a27fa0eb8) — the vendored
+MMQ's host side now takes its full arguments; `swarm_mmq_expert_ids` groups the picks by expert
+(deterministic, no sort), `layers::moe_card::MmqPairs` runs a prompt in pieces of up to 16,384 pairs. One
+binary (`SWARMLLM_MOE_CARD_PROMPT=wmma` = before), Qwen3-30B-A3B Q2_K split 21 card / 27 RAM, the gate's
+~1,790-token prompt, profiled: the warm forward 6,681 → 1,729 ms (the card's own MoE layers 9.3x), prompt read
+264 / 260 → 952 / 924 tok/s (~1,000 unprofiled); replies as close to llama.cpp as before, the same reply twice
+with local speculation off (`docs/invariants/inference.md` § "A prompt's experts go to llama.cpp's MMQ").
+
+**Done 2026-12-18, (1i) — a processor-held layer's experts cross to the card beside the card's work:** with
+(1h) the copy was half the forward (836 of 1,729 ms) and held the host before each layer's first product.
+`MoeFfn::processor_experts_on_the_card` now makes the three stacks zeroed (`QTensor::zeroed_stack`, vendored),
+marks the card's stream there (`mark_made`), and sends each projection's picks on the copy stream only when its
+product is next (`ArrivingExperts::ready` → `fill_entries_beside` → `CudaDevice::htod_parts_beside`): the host
+stages up's experts while the card multiplies gate's. Prior art: PyTorch's side-stream copies freed on the
+allocating stream (`record_stream`), as (1d)'s ring. A first build waited for a mark taken at each `ready` —
+after the previous product — and measured level; marked at the allocation, one binary
+(`SWARMLLM_EXPERT_COPY_BESIDE=0` = before), ABAB, unprofiled, 3 reps an arm (`~/swarmllm-gate/n1218b/mmq4ab.out`):
+prompt read 905-1,022 (median 976) → **1,014-1,161 (median 1,056) tok/s**; replies bit-identical to (1h)'s with
+speculation off. The rest of the copy waits on the routing: (1j) below.
+
 **Left, in order of what they cost us:** (1f) the warm forward is not yet bound by its copies: profiled, copies
 833 ms + unattributed 528 (before: 1,215 + 248). This card has ONE async copy engine, so the
 ring's card-to-card move queues behind the next upload — measured not to matter alone
@@ -6528,7 +6551,10 @@ out at 6.7 GB/s even from pinned memory, and one copy per expert from pageable m
 moves 6.5 (0.58 MB pieces; 4.7 at 0.15 MB); gathering into a pinned staging buffer first is
 SLOWER, 3.4. So llama.cpp's pinned RAM weights (`llama-model.cpp:1090-1104`) buy nothing
 here — what could: the experts' copies through the ring too (≥ 32 tokens at top-8 of 128
-touch 87-100% of the experts anyway) and the tensor-core kernel's own speed. (1g) one
+touch 87-100% of the experts anyway); the kernel's own speed is (1h), done. (1j) the next processor
+layer's experts — all of them, at ≥ 256 tokens nearly every one is picked — staged by a helper thread while
+this layer computes: the copy (31 ms a layer for the 30B's 226 MB) is the forward's floor once (1i) hides
+the products under it; ~10 ms a layer more is the routing, attention and the host round trip. (1g) one
 layer's copies (~200 MB here) and the 256 MB ring are a transient admission does not charge —
 a full card falls back to the processor (WARN once); under WSL2 a pool grown after an idle trim
 may be slow at high uptime (#257), measured at 3.1 h only. (2) ~~**MoE layers in decode-step

@@ -235,6 +235,208 @@ pub(crate) fn moe_gemm_gguf(
     candle_core::bail!("moe_gemm_gguf runs on a card only")
 }
 
+/// `SWARMLLM_MOE_CARD_PROMPT=wmma` sends a prompt's experts back to candle's
+/// f16 tensor-core kernel (`moe_gemm_gguf` with `prompt`) instead of
+/// llama.cpp's MMQ ([`MmqPairs`]) — the A/B inside one binary; `rows` sends
+/// them to the one-row kernel (`layers::prompt_on_tensor_cores`). Read once.
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // read by the card build only
+fn prompt_through_mmq() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_MOE_CARD_PROMPT").as_deref(),
+            Ok("wmma") | Ok("rows")
+        )
+    })
+}
+
+/// Which input row a pair reads in [`MmqPairs::product`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairRows {
+    /// Its token's row of the layer's input: gate and up.
+    Token,
+    /// Its own row of the activation gate and up made: down.
+    Pair,
+}
+
+/// A prompt chunk's (token, pick) pairs, grouped by expert, set up for
+/// llama.cpp's int8 tensor-core MMQ — its MUL_MAT_ID, every expert's pairs in
+/// one launch (vendored candle `quantized::cuda::ExpertPairs`). candle's f16
+/// kernel multiplied a Qwen3-30B-A3B prompt's experts at ~1.2 TFLOPS on an
+/// RTX 3070 Laptop: 81-83 ms a layer for 1,276 tokens, 4.7 s of the chunk's
+/// 4.9 s (2026-12-18, `SWARMLLM_PROFILE=1 SWARMLLM_PROFILE_SYNC=1`). Each
+/// pair's row is quantized to Q8_1, as llama.cpp's own prompt pass does on
+/// such a card (`ggml_cuda_should_use_mmq`); the products are bit-for-bit
+/// repeatable (each expert's pairs in pair order, no atomics: a stream-k tile
+/// is finished by a fixup kernel). It needs no sort, so a chunk is not held to
+/// the 4,096 pairs candle's arg-sort takes ([`MMQ_PAIRS_PER_CALL`]).
+/// Prior art: llama.cpp `ggml_cuda_mul_mat_q` with `ids` (4b1a27fa0eb8).
+#[cfg(feature = "candle-cuda")]
+pub(crate) struct MmqPairs {
+    pairs: candle_core::quantized::cuda::ExpertPairs,
+    pair_count: usize,
+    /// The layer's input as gate read it, kept for up where its weight reads
+    /// the same scale layout. A chunk's `Token` rows are always its input.
+    tokens: std::cell::RefCell<Option<candle_core::quantized::cuda::QuantizedPairs>>,
+}
+
+/// The most (token, pick) pairs one [`MmqPairs`] takes: 2,048 tokens of eight
+/// picks. Its buffers are a few hundred MB at most (down's output, a row of
+/// the model's width a pair, in f32), and a split's prompt chunk is sized from
+/// what its last forward measured (`SplitModel::prompt_reader`).
+pub(crate) const MMQ_PAIRS_PER_CALL: usize = 16_384;
+
+/// Whether [`MmqPairs`] would take a prompt chunk of these experts on
+/// `device` — asked before the chunk is routed, so a bank never is.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn mmq_may_take(weights: [ExpertWeights<'_>; 3], device: &candle_core::Device) -> bool {
+    use candle_core::quantized::cuda::ExpertPairs;
+    let Ok(dev) = device.as_cuda_device() else {
+        return false;
+    };
+    prompt_through_mmq()
+        && weights.iter().all(|w| match w {
+            ExpertWeights::Stack(q) => ExpertPairs::takes(dev, q.dtype()),
+            ExpertWeights::At { .. } => false,
+        })
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) fn mmq_may_take(
+    _weights: [ExpertWeights<'_>; 3],
+    _device: &candle_core::Device,
+) -> bool {
+    false
+}
+
+#[cfg(feature = "candle-cuda")]
+impl MmqPairs {
+    /// `None` where MMQ does not take this chunk: switched off, a weight it
+    /// does not read or one in an expert bank, no card memory for the ids.
+    /// `ids` are the chunk's picks as the router made them: `[tokens * topk]`
+    /// u32, pair r token r / topk's pick r % topk, starting its own storage.
+    pub(crate) fn new(
+        weights: [ExpertWeights<'_>; 3],
+        ids: &Tensor,
+        tokens: usize,
+        topk: usize,
+    ) -> Result<Option<Self>> {
+        use candle_core::quantized::cuda::ExpertPairs;
+        use candle_core::Storage;
+        if !mmq_may_take(weights, ids.device()) {
+            return Ok(None);
+        }
+        let dev = ids.device().as_cuda_device()?;
+        let mut n_experts = None;
+        for w in weights {
+            let ExpertWeights::Stack(q) = w else {
+                return Ok(None);
+            };
+            let (e, _, _) = q.shape().dims3()?;
+            if n_experts.is_some_and(|n| n != e) {
+                return Ok(None);
+            }
+            n_experts = Some(e);
+        }
+        let Some(n_experts) = n_experts else {
+            return Ok(None);
+        };
+        let (storage, layout) = ids.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            candle_core::bail!("MmqPairs: the picks must be on the card")
+        };
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            candle_core::bail!("MmqPairs: the picks must start their own storage")
+        }
+        let made = ExpertPairs::new(dev, c.as_cuda_slice::<u32>()?, tokens, topk, n_experts)?;
+        Ok(made.map(|pairs| Self {
+            pairs,
+            pair_count: tokens * topk,
+            tokens: std::cell::RefCell::new(None),
+        }))
+    }
+
+    /// Every pair's row of `input` (one a token, or one a pair, as `rows`
+    /// says; f32, starting its own storage) through its expert of `weights`:
+    /// `[pairs, n]` f32, row r pair r's. `None`: refused or no room — the
+    /// caller's older kernel takes this projection.
+    pub(crate) fn product(
+        &self,
+        input: &Tensor,
+        rows: PairRows,
+        weights: ExpertWeights<'_>,
+    ) -> Result<Option<Tensor>> {
+        use candle_core::op::BackpropOp;
+        use candle_core::quantized::cuda::PairInput;
+        use candle_core::Storage;
+        let ExpertWeights::Stack(w) = weights else {
+            return Ok(None);
+        };
+        let (_, n, k) = w.shape().dims3()?;
+        let (storage, layout) = input.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            candle_core::bail!("MmqPairs::product: the input must be on the card")
+        };
+        if !layout.is_contiguous() || layout.start_offset() != 0 || input.dims2()?.1 != k {
+            candle_core::bail!(
+                "MmqPairs::product: input {:?} against weights {:?}",
+                input.shape(),
+                w.shape()
+            )
+        }
+        let slice = c.as_cuda_slice::<f32>()?;
+        let out = match rows {
+            PairRows::Token => {
+                let mut kept = self.tokens.borrow_mut();
+                if !kept.as_ref().is_some_and(|q| q.serves(w.dtype())) {
+                    *kept = self.pairs.quantize(slice, k, PairInput::Token, w.dtype())?;
+                }
+                match kept.as_ref() {
+                    Some(q) => self.pairs.matmul(q, w)?,
+                    None => None,
+                }
+            }
+            PairRows::Pair => match self.pairs.quantize(slice, k, PairInput::Pair, w.dtype())? {
+                Some(q) => self.pairs.matmul(&q, w)?,
+                None => None,
+            },
+        };
+        Ok(out.map(|s| {
+            Tensor::from_storage(
+                Storage::Cuda(s),
+                (self.pair_count, n),
+                BackpropOp::none(),
+                false,
+            )
+        }))
+    }
+}
+
+/// The processor build's [`MmqPairs`]: it never takes a chunk.
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) enum MmqPairs {}
+
+#[cfg(not(feature = "candle-cuda"))]
+impl MmqPairs {
+    pub(crate) fn new(
+        _weights: [ExpertWeights<'_>; 3],
+        _ids: &Tensor,
+        _tokens: usize,
+        _topk: usize,
+    ) -> Result<Option<Self>> {
+        Ok(None)
+    }
+
+    pub(crate) fn product(
+        &self,
+        _input: &Tensor,
+        _rows: PairRows,
+        _weights: ExpertWeights<'_>,
+    ) -> Result<Option<Tensor>> {
+        match *self {}
+    }
+}
+
 /// `SWARMLLM_MOE_GATE_UP=apart` gives a decode step's gate and up products
 /// back their own launches and the SiLU its own (`moe_gemm_gguf` twice, then
 /// `fast_math::silu_mul`) — the A/B for [`gate_up_silu`] inside one binary.
@@ -664,10 +866,19 @@ pub(crate) fn top_k_ids(_scores: &Tensor, _k: usize) -> Result<Option<Tensor>> {
 /// `x.reshape((tokens, k, hidden)).sum(1)`: the vendored `moe_route.cu` adds
 /// them in candle's `fast_sum` order, one thread an output where candle took a
 /// block (8 rows of 8 picks: 34 → 4.6 µs on an RTX 3070 Laptop, 2026-12-11).
+/// Given `weights` (f32 `[tokens, k]`), each pick is multiplied by its weight
+/// first — the bits of `x.broadcast_mul(weights.reshape((tokens * k, 1)))`
+/// summed, without that `[tokens * k, hidden]` copy (a prompt's MMQ piece:
+/// 134 MB at 16,384 pairs of a 2,048-wide model).
 /// `None` where it does not take it (off a card, more than
 /// [`SUM_MOST_PICKS`] picks, [`route_kernels`] off) — the caller sums.
 #[cfg(feature = "candle-cuda")]
-pub(crate) fn sum_over_picks(x: &Tensor, tokens: usize, k: usize) -> Result<Option<Tensor>> {
+pub(crate) fn sum_over_picks(
+    x: &Tensor,
+    weights: Option<&Tensor>,
+    tokens: usize,
+    k: usize,
+) -> Result<Option<Tensor>> {
     use candle_core::cuda_backend::cudarc::driver::DevicePtr;
     use candle_core::cuda_backend::kernels::ffi;
     use candle_core::op::BackpropOp;
@@ -679,6 +890,15 @@ pub(crate) fn sum_over_picks(x: &Tensor, tokens: usize, k: usize) -> Result<Opti
     if k == 0 || k > SUM_MOST_PICKS || rows != tokens * k || !x.is_contiguous() {
         return Ok(None);
     }
+    if let Some(w) = weights {
+        if w.dtype() != DType::F32
+            || w.elem_count() != tokens * k
+            || !w.is_contiguous()
+            || !w.device().same_device(x.device())
+        {
+            return Ok(None);
+        }
+    }
     let dev = x.device().as_cuda_device()?;
     // Every output is written — no zero-fill.
     let out = unsafe { dev.alloc::<f32>(tokens * hidden) }?;
@@ -689,13 +909,26 @@ pub(crate) fn sum_over_picks(x: &Tensor, tokens: usize, k: usize) -> Result<Opti
         };
         let s = c.as_cuda_slice::<f32>()?;
         let at = s.device_ptr(s.stream()).0 + (layout.start_offset() * 4) as u64;
+        let weights = weights.map(|w| w.storage_and_layout());
+        let weights_at = match &weights {
+            Some((storage, layout)) => {
+                let Storage::Cuda(c) = &**storage else {
+                    return Ok(None);
+                };
+                let s = c.as_cuda_slice::<f32>()?;
+                s.device_ptr(s.stream()).0 + (layout.start_offset() * 4) as u64
+            }
+            None => 0,
+        };
         let out_at = out.device_ptr(out.stream()).0;
         let stream = dev.cuda_stream().cu_stream() as i64;
-        // SAFETY: `x` is `tokens * k * hidden` contiguous f32 from `at`, alive
+        // SAFETY: `x` is `tokens * k * hidden` contiguous f32 from `at`, and
+        // `weights` (null when 0) `tokens * k` from `weights_at`, both alive
         // for the call; `out` holds `tokens * hidden`; one stream.
         unsafe {
             ffi::moe_sum_picks(
                 at as *const f32,
+                weights_at as *const f32,
                 out_at as *mut f32,
                 tokens as i32,
                 k as i32,
@@ -714,6 +947,11 @@ pub(crate) fn sum_over_picks(x: &Tensor, tokens: usize, k: usize) -> Result<Opti
 }
 
 #[cfg(not(feature = "candle-cuda"))]
-pub(crate) fn sum_over_picks(_x: &Tensor, _tokens: usize, _k: usize) -> Result<Option<Tensor>> {
+pub(crate) fn sum_over_picks(
+    _x: &Tensor,
+    _weights: Option<&Tensor>,
+    _tokens: usize,
+    _k: usize,
+) -> Result<Option<Tensor>> {
     Ok(None)
 }

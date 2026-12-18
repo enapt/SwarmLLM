@@ -88,6 +88,7 @@ enum swarm_mmq_status : int {
     SWARM_MMQ_FIXUP_TOO_SMALL = 2, // the caller's fixup buffer is under `need`
     SWARM_MMQ_CUDA_ERROR      = 3, // a runtime call failed
     SWARM_MMQ_NO_TILE         = 4, // no tile width fits this card's shared memory
+    SWARM_MMQ_CAPTURING       = 5, // the stream is capturing a graph: ask again outside one
 };
 
 // `cudaGetDevice` + attributes, cached per device the way `ggml_cuda_info` is.
@@ -253,14 +254,52 @@ static swarm_mmq_status swarm_mmq_switch_J(
 #undef SWARM_MMQ_J
 }
 
+// llama.cpp's `mmq_args` for a mixture-of-experts projection, as
+// `ggml_cuda_mul_mat_q` builds them for MUL_MAT_ID (at 4b1a27fa0eb8): every
+// expert is a channel of x, y holds the (token, pick) pairs quantized in
+// expert order, `expert_bounds[e]..expert_bounds[e + 1]` are expert e's pairs
+// there, and `ids_dst` names the row of dst each of them is written to. With
+// ids the kernel reads y and dst from offset 0 (`offset_y = 0`), so their
+// channel strides are never read; they are set as llama.cpp sets them. An
+// expert sees each token at most once, so none has more pairs than
+// `ncols_max` (the tokens): llama.cpp's `ne12`, which an NVIDIA card also
+// chooses the tile width for.
+struct swarm_mmq_experts {
+    const char    * x;              // [n_experts][nrows_x][ncols_x], quantized
+    const int     * y;              // n_pairs rows of block_q8_1_mmq
+    const int32_t * ids_dst;        // n_pairs entries, read up to 128 past
+    const int32_t * expert_bounds;  // n_experts + 1 entries
+    float         * dst;            // rows of nrows_x floats, one a pair
+    int64_t         ncols_x;
+    int64_t         nrows_x;
+    int64_t         n_experts;
+    int64_t         n_pairs;
+    int64_t         ncols_max;
+    int64_t         stride_row_x;
+};
+
+static mmq_args swarm_mmq_experts_args(const swarm_mmq_experts & p, ggml_type type) {
+    const int64_t ncols_x_padded = GGML_PAD(p.ncols_x, MATRIX_ROW_PADDING);
+    const int64_t s02 = p.nrows_x * p.stride_row_x;
+    const int64_t s12 = ncols_x_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+    const mmq_args args = {
+        p.x, type, p.y, p.ids_dst, p.expert_bounds, p.dst,
+        nullptr,
+        p.ncols_x, p.nrows_x, p.n_pairs, p.stride_row_x, p.n_pairs, p.nrows_x,
+        p.n_experts, p.n_experts, s02, s12, p.nrows_x,
+        1, 1, p.n_experts * s02, s12, p.n_pairs * p.nrows_x,
+        p.ncols_max, p.ncols_max};
+    return args;
+}
+
 // `mul_mat_q_case` for one type: the bounds-checked kernel only where the
-// rows of x do not fill whole 128-row tiles.
+// rows of x do not fill whole 128-row tiles. A dense product and an experts'
+// one reach the same kernels; only their arguments differ.
 template <ggml_type type>
 swarm_mmq_status swarm_mmq_case(
-        const swarm_mmq_device & dev, const swarm_mmq_dense & p, float * fixup, size_t fixup_floats,
+        const swarm_mmq_device & dev, const mmq_args & args, float * fixup, size_t fixup_floats,
         size_t & need, bool launch, cudaStream_t stream) {
-    const mmq_args args = swarm_mmq_args(p, type);
-    if (p.nrows_x % 128 == 0) {
+    if (args.nrows_x % 128 == 0) {
         return swarm_mmq_switch_J<type, false>(dev, args, fixup, fixup_floats, need, launch, stream);
     }
     return swarm_mmq_switch_J<type, true>(dev, args, fixup, fixup_floats, need, launch, stream);
@@ -268,7 +307,7 @@ swarm_mmq_status swarm_mmq_case(
 
 #define SWARM_MMQ_DECL(type)                                                                       \
     template swarm_mmq_status swarm_mmq_case<type>(                                                \
-        const swarm_mmq_device &, const swarm_mmq_dense &, float *, size_t, size_t &, bool, cudaStream_t)
+        const swarm_mmq_device &, const mmq_args &, float *, size_t, size_t &, bool, cudaStream_t)
 
 extern SWARM_MMQ_DECL(GGML_TYPE_Q4_0);
 extern SWARM_MMQ_DECL(GGML_TYPE_Q4_1);
