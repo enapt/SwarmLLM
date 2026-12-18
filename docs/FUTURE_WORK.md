@@ -1563,6 +1563,18 @@ is priced as views 10 min. Rules and evidence: `docs/invariants/memory.md` § "A
 loaded on its own` and the moved cut in the `pipeline_plan` preview (AU's card holds 41-42 of `[21,64)`'s 43, so the
 fresh arm cuts e.g. `[23,64)`); speed figures kept per placement only if the field shows the priors misjudge a fresh
 run; the in-place host→card move (stage 2) only if the reload's seconds show in first-token time.
+**Field A/B 2026-12-18 — stopped, the ask NEVER fired** (official v0.3.351 here and on AU, `~/swarmllm-gate/n1218/fresh574/`;
+the 03:04Z run's prime answered 503, AU then holding only `[15,62)`; re-run 04:01Z primed here `[0,15)` → AU `[15,62)`
+→ IT 99aafc41 `[62,63)`, AU's copy 47 layers over a 45-layer card, every plan after it here `[0,21)` → AU `[21,62)`):
+FRESH1 ran with `SWARMLLM_FRESH_ASK=1` and not one slice was priced fresh. **Cause**: the offer's "idle worker" input
+read AU's capability as it ARRIVED, not as this node knows it (#484's one copy). Each ask followed another of ours on
+AU within its capability round, so its word said the worker was in use — by us — while every plan's own-use verdict
+read past it (`read_past=[("qwen3.8-27b-q4-k-m", GivesWay)]` on each, a line written only where the arriving copy
+offered nothing and the verdict filled it in). Any ask inside ~30 s plus the peer's capability round after our
+last use of it read the worker as busy. **FIXED on main 2026-12-18**: `gather_candidates` reads the peer's resident entry from
+`capability_as_this_node_knows_it`; test `a_peer_idle_since_our_own_use_is_offered_a_fresh_slice` (red with the
+arriving copy read). The run also showed: two 503s (FRESH1's prose, VIEW1's prime) and FRESH1's long ask going to the
+processor peers at 165 s to first token, unread yet; the A/B re-runs on a build carrying the fix.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link

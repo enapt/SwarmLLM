@@ -130,6 +130,11 @@ pub struct PipelineScheduler {
     /// gate run at all — see [`Self::with_delegation_footprint`].
     #[cfg(test)]
     delegation_footprint_mb: Option<u64>,
+    /// Asks peers for fresh slices as `SWARMLLM_FRESH_ASK=1` would — see
+    /// [`Self::asking_for_fresh_slices`]. The switch is read once a process,
+    /// so a test cannot set it without setting it for every other test.
+    #[cfg(test)]
+    fresh_ask: bool,
 }
 
 /// A candidate node for layer ranges, with scoring metadata.
@@ -4210,6 +4215,29 @@ impl PipelineScheduler {
             local_processor_tokens_per_sec: None,
             #[cfg(test)]
             delegation_footprint_mb: None,
+            #[cfg(test)]
+            fresh_ask: false,
+        }
+    }
+
+    /// This scheduler asking peers for fresh slices (#574), as the node does
+    /// under `SWARMLLM_FRESH_ASK=1` ([`fresh_ask_on`]).
+    #[cfg(test)]
+    pub(super) fn asking_for_fresh_slices(mut self) -> Self {
+        self.fresh_ask = true;
+        self
+    }
+
+    /// Whether this scheduler asks peers for fresh slices: [`fresh_ask_on`],
+    /// or a test's [`Self::asking_for_fresh_slices`].
+    fn asks_for_fresh_slices(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.fresh_ask || fresh_ask_on()
+        }
+        #[cfg(not(test))]
+        {
+            fresh_ask_on()
         }
     }
 
@@ -4224,6 +4252,7 @@ impl PipelineScheduler {
             shared_state,
             local_processor_tokens_per_sec: Some(tokens_per_sec),
             delegation_footprint_mb: None,
+            fresh_ask: false,
         }
     }
 
@@ -4247,6 +4276,7 @@ impl PipelineScheduler {
             shared_state,
             local_processor_tokens_per_sec: Some(tokens_per_sec),
             delegation_footprint_mb: Some(model_vram_mb),
+            fresh_ask: false,
         }
     }
 
@@ -6802,19 +6832,18 @@ impl PipelineScheduler {
             // the request would use. Asked of the local node only; a peer's
             // residency is what it gossips (`PeerResidency`).
             // A peer's, if it published them (FUTURE_WORK #99); see
-            // `NodeCandidate::held_ranges`.
-            let reported = if is_local {
-                None
-            } else {
-                self.shared_state.peer_registry.get(&node_id).and_then(|p| {
-                    p.capability.as_ref().and_then(|c| {
-                        c.resident_layers
-                            .iter()
-                            .find(|r| r.model_id == manifest.id.0)
-                            .cloned()
-                    })
-                })
-            };
+            // `NodeCandidate::held_ranges`. Read from the copy this node
+            // KNOWS (`known_cap`, #484), whose `gives_way` this node's own use
+            // read past: the copy as it arrived says "in use" of a worker only
+            // our previous request used, and no peer was ever offered a fresh
+            // slice in the 12-18 field A/B (#574) — every ask there followed
+            // another of ours within the peer's capability round.
+            let reported = known_cap.and_then(|c| {
+                c.resident_layers
+                    .iter()
+                    .find(|r| r.model_id == manifest.id.0)
+                    .cloned()
+            });
             // Room is weighed on the device the LOADER would use, which is not
             // the device `has_gpu` prices the speed of: a model too big for the
             // card is priced near the processor (#444) yet placed partly on the
@@ -7425,7 +7454,7 @@ impl PipelineScheduler {
             // copy wider than its card — a copy its card holds whole already
             // gives any slice of it the card.
             let fresh_slice_offered = !is_local
-                && fresh_ask_on()
+                && self.asks_for_fresh_slices()
                 && offers_a_fresh_slice(
                     self.shared_state
                         .peer_advertises_feature(&node_id, swarmllm_types::features::FRESH_SLICE),

@@ -1122,6 +1122,132 @@ fn a_run_inside_a_peers_loaded_range_costs_no_load_where_it_serves_slices() {
     }
 }
 
+/// **A peer idle since THIS node's own use is offered a fresh slice** (FUTURE_WORK
+/// #574, #484). Every plan of the 12-18 field A/B followed another of ours on
+/// the same peer within its capability round, so its copy as it arrived said
+/// the worker was in use — by us — and the 3060 in Australia, a 47-layer copy
+/// over a 45-layer card, was never offered one (`read_past=[GivesWay]` on every
+/// plan, no slice priced). The offer reads the copy this node's own use read
+/// past, as every room reading does (`capability_as_this_node_knows_it`).
+#[test]
+fn a_peer_idle_since_our_own_use_is_offered_a_fresh_slice() {
+    const MIB: u64 = 1024 * 1024;
+    use std::time::{Duration, Instant};
+    use swarmllm_types::features::{ALL, FRESH_SLICE, SERVES_SLICES};
+    let peer = NodeId([2u8; 32]);
+    let model = ModelId("seventy".into());
+    let state = make_shared_state();
+    let local_id = state.identity.node_id().clone();
+    let mut manifest = make_manifest(
+        "seventy",
+        80,
+        vec![ShardInfo {
+            index: 0,
+            layer_range: (0, 80),
+            size_bytes: 40_000 * MIB,
+            hash: [0u8; 32],
+            tensors: vec![],
+        }],
+    );
+    manifest.total_size_bytes = 40_000 * MIB;
+    state.model_registry.register_manifest(manifest);
+    state.model_registry.record_shard_holder(
+        ShardId {
+            model_id: model.clone(),
+            index: 0,
+        },
+        peer.clone(),
+    );
+    let mut cap = capability_with_gpu(Some(1_300));
+    cap.gpu.as_mut().unwrap().vram_total_mb = 12_288;
+    cap.node_id = peer.clone();
+    cap.est_tokens_per_sec_7b = 45.0;
+    cap.machine_room_beside_card_mb = Some(4_000);
+    cap.processor_tokens_per_sec_7b = Some(6.0);
+    cap.features = ALL | SERVES_SLICES | FRESH_SLICE;
+    // Its word, built while our last request ran: no `gives_way`.
+    cap.resident_layers = vec![swarmllm_types::ResidentModelLayers {
+        model_id: model.0.clone(),
+        layers: 57,
+        ranges: vec![swarmllm_types::ResidentLayerRange {
+            start: 23,
+            end: 80,
+            releasable_layers: 0,
+        }],
+        decode_us_per_layer: None,
+        card_layers: Some(20),
+        gives_way: None,
+        card_free_at_load_mb: None,
+        on_processor_because: None,
+        expert_banks: None,
+    }];
+    state.peer_registry.insert(
+        peer.clone(),
+        PeerInfo {
+            node_id: peer.clone(),
+            addresses: vec![],
+            capability: Some(cap),
+            last_seen: chrono::Utc::now(),
+            latency_ms: Some(10),
+            trust_score: 0.8,
+            peer_id_bytes: None,
+            ack_srtt_ms: None,
+            active_request_count: 0,
+            first_seen: 0,
+            verified_transaction_count: 0,
+            is_lan_peer: false,
+            goodput_bytes_per_sec: None,
+            goodput_samples: 0,
+        },
+    );
+    state.connected_node_ids.insert(peer.clone());
+    let manifest = state.model_registry.get_manifest(&model).unwrap();
+    let candidate = || {
+        PipelineScheduler::new(state.clone())
+            .asking_for_fresh_slices()
+            .gather_candidates(
+                &manifest,
+                &local_id,
+                uuid::Uuid::new_v4(),
+                None.into(),
+                super::Purpose::Route,
+                &|| false,
+                crate::types::KeepAsked::Unasked,
+            )
+            .into_iter()
+            .find(|c| c.node_id == peer)
+            .expect("fixture: the holder is a candidate")
+    };
+    let ago = |secs: u64| {
+        Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("the test machine has been up a minute")
+    };
+
+    // The peer's word alone: its worker gives no way, so nothing is asked.
+    let by_its_word = candidate();
+    assert!(
+        by_its_word.card_layers.is_some_and(|k| k > 0 && k < 57),
+        "fixture: a copy wider than its card: {:?}",
+        by_its_word.card_layers
+    );
+    assert!(!by_its_word.fresh_slice_offered, "in use, by its word");
+
+    // Our own use ended 10 s ago and its word predates that: idle past the
+    // peer's floor, so its worker gives way and the slice is offered.
+    let uses = &state.metrics.peer_worker_uses;
+    uses.note_ended_at(&peer, &model, ago(10));
+    uses.note_heard_at(&peer, ago(11));
+    assert!(
+        candidate().fresh_slice_offered,
+        "idle since our own use: offered a fresh slice"
+    );
+
+    // Inside the peer's floor the worker is still ours: nothing asked.
+    uses.note_ended_at(&peer, &model, ago(2));
+    assert!(!candidate().fresh_slice_offered, "inside the floor");
+}
+
 /// **A warm peer's layers are the card's only as far as its card runs them**
 /// (FUTURE_WORK #361). The RTX 3060 in Australia (12 GB) held 57 of a 70B's 80
 /// layers, about 20 on its card, and read `card_layers=Some(59)`: every held
