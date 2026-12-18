@@ -10,6 +10,68 @@
   var U = App.utils;
 
   App.ui = {
+    // The More trigger is lit while the showing tab is one of the menu's — a
+    // folded tab's copy counts only while it is in the menu. Read from the
+    // buttons' own `active` class, which `switchTab` sets before it asks.
+    _lightMoreTrigger: function() {
+      var moreTrigger = document.getElementById('nav-more-trigger');
+      var morePanel = document.getElementById('nav-more-panel');
+      if (!moreTrigger || !morePanel) return;
+      var inMenu = Array.prototype.some.call(
+        morePanel.querySelectorAll('.tab-btn[data-tab]'),
+        function(b) { return b.classList.contains('active') && !b.classList.contains('hidden'); }
+      );
+      moreTrigger.classList.toggle('active', inMenu);
+    },
+
+    // Priority+ navigation (Brad Frost's name for it; the pattern Material's
+    // tab overflow and GitHub's repository nav use): the header row shows the
+    // tabs that fit, and folds the rest into More from the right, so More —
+    // the only way to Compare and My Devices — is always on the screen. The
+    // row scrolled sideways instead, its scrollbar hidden, and at 390px More
+    // sat at x 390-432: off a phone's screen with nothing to say it was there
+    // (field report 2026-12-18; the scroll was #036's fix for the page
+    // dragging sideways, and stays as the last resort). Run on every change
+    // that moves the header's widths: the window, the chips at its right, the
+    // language, the fonts arriving.
+    fitNav: function() {
+      var header = document.querySelector('.app-header');
+      var strip = document.querySelector('.header-center');
+      if (!header || !strip) return;
+      var folds = strip.querySelectorAll('.tab-btn[data-fold]');
+      var twins = document.querySelectorAll('#nav-more-panel .tab-btn[data-fold-twin]');
+      var apply = function(k) {
+        folds.forEach(function(b) { b.classList.toggle('hidden', Number(b.dataset.fold) <= k); });
+        twins.forEach(function(b) { b.classList.toggle('hidden', Number(b.dataset.foldTwin) > k); });
+      };
+      var fits = function() {
+        return strip.scrollWidth <= strip.clientWidth + 1 && header.scrollWidth <= header.clientWidth + 1;
+      };
+      var k = 0;
+      header.classList.remove('nav-tight');
+      apply(0);
+      while (k < folds.length && !fits()) { k += 1; apply(k); }
+      if (!fits()) header.classList.add('nav-tight');
+      App.ui._lightMoreTrigger();
+    },
+
+    watchNavFit: function() {
+      var fit = function() { App.ui.fitNav(); };
+      fit();
+      window.addEventListener('resize', fit);
+      if (document.fonts && document.fonts.ready) document.fonts.ready.then(fit);
+      if (typeof ResizeObserver === 'function') {
+        // The chips at the right come and go, and a language changes every
+        // label: each moves a width the window's own size does not.
+        var watched = ['.header-left', '.header-right', '.tab-btn-chat', '#nav-more-trigger'];
+        var observer = new ResizeObserver(fit);
+        watched.forEach(function(sel) {
+          var el = document.querySelector(sel);
+          if (el) observer.observe(el);
+        });
+      }
+    },
+
     switchTab: function(tab, skipHistory) {
       S.activeTab = tab;
       if (!skipHistory) {
@@ -36,11 +98,7 @@
       var moreTrigger = document.getElementById('nav-more-trigger');
       var morePanel = document.getElementById('nav-more-panel');
       if (moreTrigger && morePanel) {
-        var inMenu = Array.prototype.some.call(
-          morePanel.querySelectorAll('.tab-btn[data-tab]'),
-          function(b) { return b.dataset.tab === tab; }
-        );
-        moreTrigger.classList.toggle('active', inMenu);
+        App.ui._lightMoreTrigger();
         morePanel.style.display = 'none';
         moreTrigger.setAttribute('aria-expanded', 'false');
       }

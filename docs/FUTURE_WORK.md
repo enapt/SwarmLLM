@@ -11950,7 +11950,10 @@ grep `^| N |`).
   whose contribution was chosen by hand (`contribution_auto` off). (7) The contribution bar named current use in the
   level's words ("6% RAM · minimal" on a node set to maximum) over Min/Mod/Max ticks matching no limit any level
   sets: it reads "6% RAM in use · set to Maximum", ticks removed (two keys added, ten removed). (8) The dashboard
-  named three running models and the map four, so their "+N" differed: one line, `U.swarmRunsLine`. Not present:
+  named three running models and the map four, so their "+N" differed: one line, `U.swarmRunsLine`. (N2) At 390px
+  the header's tab row scrolled sideways with no sign of it and More — the only way to Compare and My Devices — sat
+  off the screen: the row folds Network, Dashboard, then Models into More until it fits (Priority+,
+  `App.ui.fitNav`), checked at 320, 390 (English, Italian) and 1400px. Not present:
   (N3) the Settings access-token field shows the first and last four characters (`sk-s****abcd`) — so it has since
   before v0.3.350 — and only Copy hands over the whole token.
 - #621 — `P2` · API surfaces — **A field report's door findings (2026-12-18, three reports on v0.3.341-v0.3.350):

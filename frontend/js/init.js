@@ -35,6 +35,9 @@
       btn.addEventListener('click', function() { App.ui.switchTab(btn.dataset.tab); });
     });
 
+    // A narrow header folds tabs into More rather than pushing More off it.
+    App.ui.watchNavFit();
+
     // Overflow menu. `switchTab` closes it and owns the trigger's active
     // state, so there is nothing to undo here when a destination is picked.
     (function bindNavMore() {

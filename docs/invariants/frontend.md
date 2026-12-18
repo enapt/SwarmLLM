@@ -182,6 +182,39 @@ build, so the dev node silently went back to serving a baked-in snapshot of the
 frontend (gotcha #573). Confirm with
 `curl -s :PORT/static/js/<file> | grep <your edit>` before doubting the browser.
 
+## A narrow header folds its tabs into More; More never leaves the screen (2026-12-18)
+
+**What this replaced.** #036 stopped the header making the whole page drag
+sideways on iOS by letting the tab row scroll inside itself, its scrollbar
+hidden. That fixed the page and hid the tabs: at 390px (English) the header
+wanted ~500px — the menu button 44, the logo with its word 92, five tabs 271,
+the labelled Settings 83 — and More, the ONLY way to Compare and My Devices,
+sat at x 390-432 with nothing on screen to say the row went on (field report
+2026-12-18, on Chat; measured the same on Dashboard).
+
+**Prior art.** Priority+ navigation (Brad Frost, Michael Scharnagl's
+`priority-nav`): show what fits, put the rest in an overflow menu that is always
+visible — the pattern behind GitHub's repository nav and Material's tab
+overflow. Not a bottom bar: five destinations and a menu fit a phone's header
+once three of them can fold.
+
+**What it is.** `App.ui.fitNav` folds Network, then Dashboard, then Models
+(`data-fold` 1-3; Chat never) into More, where a copy of each waits hidden
+(`data-fold-twin`), until the row and the header both fit; when even Chat and
+More do not (320px), the header goes `nav-tight` and the logo drops its word.
+`watchNavFit` re-runs it on a resize, on a change of the chips beside it, of
+the language, and when the fonts arrive. Measured in the page: 390px English
+keeps Chat, Models, More; 390px Italian Chat, Altro; 320px Chat, More with the
+logo's mark only; 1400px folds nothing.
+
+**What a change must keep.** A header tab is one line (`white-space: nowrap`):
+a wrapping label lets the row look as if it fits and nothing folds — "More"
+over its arrow did exactly that. The More trigger is lit from the buttons' own
+`active` class and counts a folded tab's copy only while it is shown
+(`_lightMoreTrigger`): `switchTab` asks it before `S.activeTab` is written.
+#036's in-row scroll stays as the last resort; removing it brings the sideways
+page drag back.
+
 ## Advice on an empty state must be advice the reader can take
 
 `utils.js`'s chat empty state chooses its privacy line from

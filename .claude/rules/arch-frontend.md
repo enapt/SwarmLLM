@@ -87,6 +87,12 @@ closes it immediately.
 
 → `docs/invariants/frontend.md`
 
+## A narrow header folds tabs into More, and More stays on the screen
+
+**`App.ui.fitNav`** (Priority+) folds Network, Dashboard, then Models into More until the header fits, then drops the logo's word; header tabs never wrap. A new header item is checked at 320 and 390px, in a long language.
+
+→ `docs/invariants/frontend.md` § "A narrow header folds its tabs into More"
+
 ## A panel that could not READ its settings must not be able to WRITE them
 
 `App.settings._loadedConfig` is the baseline `save` diffs against; `null` means

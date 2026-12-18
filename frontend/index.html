@@ -968,7 +968,7 @@
   <header class="app-header">
     <div class="header-left">
       <button class="hamburger-btn" id="hamburger-btn" data-i18n-aria-label="nav.toggle_sidebar" aria-label="Toggle sidebar" aria-expanded="false">&#9776;</button>
-      <div class="logo" id="logo" style="cursor:pointer"><img src="/static/icons/swarm.svg" width="20" height="20" alt="" aria-hidden="true" class="logo-icon">SwarmLLM</div>
+      <div class="logo" id="logo" style="cursor:pointer"><img src="/static/icons/swarm.svg" width="20" height="20" alt="" aria-hidden="true" class="logo-icon"><span class="logo-word">SwarmLLM</span></div>
       <!-- Project identity clusters on the LEFT: what you are running, and
            where the people running it are. The node's own controls stay on the
            right. The version links to its release notes — a tester asked what
@@ -1000,18 +1000,25 @@
            is hidden from anyone — it is one click away and stays in the URL
            bar, the history, and the header once you are on it. -->
       <button class="tab-btn tab-btn-chat" data-tab="chat" data-i18n="nav.chat">Chat</button>
-      <button class="tab-btn" data-tab="swarm" data-i18n="nav.swarm">Models</button>
-      <button class="tab-btn active" data-tab="dashboard" data-i18n="nav.dashboard">Dashboard</button>
+      <!-- `data-fold`: the order a narrow header folds these into More, from
+           the right (`App.ui.fitNav`). Chat never folds. -->
+      <button class="tab-btn" data-tab="swarm" data-fold="3" data-i18n="nav.swarm">Models</button>
+      <button class="tab-btn active" data-tab="dashboard" data-fold="2" data-i18n="nav.dashboard">Dashboard</button>
       <!-- "Who is on this network" is the one question a peer-to-peer product
            exists to answer, and the nav pass put it behind a menu. A tester
            called the map and the leaderboard the two links they used most;
            they are one destination now, and it is primary. -->
-      <button class="tab-btn" data-tab="network-map" data-i18n="nav.network">Network</button>
+      <button class="tab-btn" data-tab="network-map" data-fold="1" data-i18n="nav.network">Network</button>
       <div class="nav-more" id="nav-more">
         <button class="tab-btn nav-more-trigger" id="nav-more-trigger" type="button"
                 aria-haspopup="true" aria-expanded="false" aria-controls="nav-more-panel"
                 data-i18n="nav.more">More</button>
         <div class="nav-more-panel" id="nav-more-panel" role="menu" style="display:none">
+          <!-- A folded tab's place in the menu: shown only while its tab is
+               folded out of the row above (`data-fold-twin` = its `data-fold`). -->
+          <button class="tab-btn hidden" role="menuitem" data-tab="swarm" data-fold-twin="3" data-i18n="nav.swarm">Models</button>
+          <button class="tab-btn hidden" role="menuitem" data-tab="dashboard" data-fold-twin="2" data-i18n="nav.dashboard">Dashboard</button>
+          <button class="tab-btn hidden" role="menuitem" data-tab="network-map" data-fold-twin="1" data-i18n="nav.network">Network</button>
           <button class="tab-btn" role="menuitem" data-tab="compare" data-i18n="nav.compare">Compare</button>
           <button class="tab-btn" role="menuitem" data-tab="devices" data-i18n="pool.title">My Devices</button>
         </div>

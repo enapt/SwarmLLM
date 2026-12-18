@@ -461,6 +461,12 @@ a:hover { color: var(--accent-hover); }
   font-family: var(--font-sans);
 }
 .tab-btn:hover { color: var(--text-primary); background: var(--bg-tertiary); }
+/* A header tab is one line: a label that wraps ("More" over its arrow) lets
+   the row look as if it fits, so `App.ui.fitNav` would fold nothing. */
+.header-center .tab-btn { white-space: nowrap; }
+/* The last fold, when even Chat and More do not fit beside the node's
+   controls (320px): the logo keeps its mark and drops its word. */
+.app-header.nav-tight .logo-word { display: none; }
 .tab-btn.active { color: var(--accent); background: var(--accent-glow); box-shadow: 0 0 10px rgba(59,130,246,0.15); }
 
 /* Overflow menu for the destinations that are not day-one. Its trigger wears
