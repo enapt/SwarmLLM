@@ -328,9 +328,24 @@
       // search counts as fitting) — with the one thing to do about it. This
       // tab is the one a new user lands on, and it said nothing of what runs
       // here (field report 2026-10-15).
-      if (!m.hosted_by_us) card.appendChild(_runningFit(m));
+      card.appendChild(m.hosted_by_us ? _hostedChat(m) : _runningFit(m));
       grid.appendChild(card);
     });
+  }
+
+  // A model this computer hosts is the easiest one to chat with, and its card
+  // was the only kind with no Chat (field report 2026-12-18). The list it is
+  // drawn from already leaves out a model that cannot chat.
+  function _hostedChat(m) {
+    var foot = document.createElement('div');
+    foot.className = 'capacity-card-fit';
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'browse-result-action browse-result-action-primary';
+    btn.textContent = I18n.t('browse.action_chat');
+    btn.addEventListener('click', function () { App.models.chatWith(m.model_id); });
+    foot.appendChild(btn);
+    return foot;
   }
 
   function _runningFit(m) {

@@ -181,6 +181,10 @@ var NeuralBg = (function() {
 
   function seed() {
     boids = [];
+    // A feeler names two boids by index; re-seeding on a resize can leave
+    // fewer, and every frame then read `.scattered` off one that is gone
+    // (field report 2026-12-18: twelve page errors on a first load).
+    feelers = [];
     var area = W * H;
     var count = Math.min(BOID_COUNT, Math.max(30, Math.round(area / 12000)));
 

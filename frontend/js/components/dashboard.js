@@ -257,13 +257,24 @@
       if (p > 90) el.classList.add('gauge-crit');
       else if (p > 70) el.classList.add('gauge-warn');
     },
+    // What SwarmLLM holds of the memory its work uses, then the level the
+    // owner set, in Settings' own word. The bar is what is IN USE; the level
+    // is a ceiling. It used to name the use in the level's words ("6% RAM ·
+    // minimal" on a node set to maximum) over Min/Mod/Max ticks at 25/50/75%,
+    // which matched no limit any level sets (field report 2026-12-18).
     _updateContribution: function(pct, memKind) {
       var el = document.getElementById('contribution-pct');
       if (!el) return;
-      var tier = pct < 5 ? 'idle' : pct < 25 ? 'minimal' : pct < 60 ? 'moderate' : 'maximum';
-      var tierLabel = I18n.t('dashboard.contribution_tier_' + tier);
       var memLabel = memKind === 'vram' ? I18n.t('hw.vram') : I18n.t('hw.ram');
-      el.textContent = pct.toFixed(0) + '% ' + memLabel + ' · ' + tierLabel;
+      var text = I18n.t('dashboard.contribution_in_use', { pct: pct.toFixed(0), memory: memLabel });
+      var cfg = App.data && App.data.cache && App.data.cache.config;
+      var level = cfg && cfg.contribution;
+      if (level === 'minimal' || level === 'moderate' || level === 'maximum') {
+        text += ' · ' + I18n.t('dashboard.contribution_set_to', { level: I18n.t('setup.contrib_' + level) });
+      } else if (App.data && App.data.loadConfig) {
+        App.data.loadConfig().catch(function() {});
+      }
+      el.textContent = text;
     },
 
     _applyPipelinePlan: function(card) {

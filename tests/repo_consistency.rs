@@ -10597,6 +10597,47 @@ fn an_element_hidden_by_class_is_never_revealed_by_an_inline_display() {
     );
 }
 
+/// **The dashboard carries no inline event handler** — its CSP
+/// (`script-src 'self'`, `api/middleware.rs`) blocks every one, so a button
+/// wired `onclick="…"` does nothing and logs a violation on each load (field
+/// report 2026-12-18: the linked-device banner's Manage button). Bind in the
+/// JS (`init.js`'s `on(id, 'click', …)`), in the page or in HTML a script
+/// builds.
+#[test]
+fn the_dashboard_has_no_inline_event_handler_its_csp_would_block() {
+    fn inline_handlers(source: &str) -> Vec<String> {
+        let bytes = source.as_bytes();
+        let mut found = Vec::new();
+        for (at, _) in source.match_indices(" on") {
+            let name_start = at + 3;
+            let name_len = bytes[name_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_lowercase())
+                .count();
+            let rest = &source[name_start + name_len..];
+            if name_len >= 3 && (rest.starts_with("=\"") || rest.starts_with("='")) {
+                found.push(source[at + 1..name_start + name_len].to_string());
+            }
+        }
+        found
+    }
+    let mut offenders = Vec::new();
+    let page = std::fs::read_to_string(repo_root().join("frontend/index.html")).unwrap();
+    for handler in inline_handlers(&without_html_comments(&page)) {
+        offenders.push(format!("frontend/index.html: {handler}"));
+    }
+    for (path, source) in read_frontend_js() {
+        for handler in inline_handlers(&source) {
+            offenders.push(format!("{path}: {handler}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "inline event handlers the dashboard's CSP blocks — bind them in the JS:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
 /// Every `frontend/js/**/*.js` as `(path, source)`.
 fn read_frontend_js() -> Vec<(String, String)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {

@@ -1130,6 +1130,10 @@
           await App.identity.saveNickname();
           await App.settings.saveProviders();
           App.settings.markClean();
+          // Every choice the setup wizard asks for is on this form, so a
+          // saved form is a finished setup: "Finish setup" stayed on a node
+          // its owner had configured here (field report 2026-12-18).
+          if (App.setup && App.setup.markDone) App.setup.markDone();
 
           App.ui.showBanner('success', I18n.t('settings.saved'));
           App.ui.closeSettings();

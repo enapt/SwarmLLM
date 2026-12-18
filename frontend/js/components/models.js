@@ -45,6 +45,36 @@
   // Model loading + selection + dropdown
   // ========================================================================
   App.models = {
+    // The models a chat can be had with, each with its name and where it runs
+    // — the ONE reading the model picker and Compare share. Compare listed the
+    // raw catalogue (an embedding model and a nameless entry among it) and
+    // called "local" any model this computer held a part of, which the picker
+    // put under the swarm (field report 2026-12-18).
+    //
+    // Ready: loaded, or every part reachable. A model whose header says it
+    // cannot write replies (an embedding model, or a family this build has no
+    // loader for) is not offered: it was, and answered with one word repeated
+    // for 30 s (field report 2026-10-15); the daemon refuses it either way.
+    // Named from the id, like the chat header and the reply tag: the file's
+    // own `name` is whatever its uploader wrote (four Qwen2.5 0.5B
+    // quantisations shared one, a Q8_0 file called itself "AWQ") and never
+    // says which quantisation it is (report #007). `local` holds every part.
+    chatChoices: function(adminModels) {
+      return (adminModels || []).filter(function(m) {
+        var isReady = m.status === 'loaded' || m.status === 'ready' ||
+          (m.global_available === m.shard_count && m.shard_count > 0);
+        return isReady && !m.cannot_chat;
+      }).map(function(m) {
+        var isDistributed = m.shard_count > 0 && (m.hosted_shards || 0) < m.shard_count;
+        return {
+          model: m,
+          id: m.id,
+          name: U.formatModelDisplayName(m.id),
+          group: isDistributed ? 'swarm' : 'local'
+        };
+      });
+    },
+
     load: async function() {
       try {
         await App.settings.ensureApiKey();
@@ -76,18 +106,7 @@
 
         App.dashboard.renderModels(adminModels, providerModels);
 
-        var readySet = {};
-        adminModels.forEach(function(m) {
-          var isReady = m.status === 'loaded' || m.status === 'ready' ||
-            (m.global_available === m.shard_count && m.shard_count > 0);
-          // A model whose header says it cannot write replies (an embedding
-          // model, or a family this build has no loader for) is not offered
-          // for chat: it was, and answered with one word repeated for 30 s
-          // (field report 2026-10-15). The daemon refuses it either way.
-          if (isReady && !m.cannot_chat) readySet[m.id] = true;
-        });
-
-        var readyModels = adminModels.filter(function(m) { return readySet[m.id]; });
+        var readyModels = App.models.chatChoices(adminModels);
         var hasAny = readyModels.length > 0 || providerModels.length > 0;
 
         var groups = [];
@@ -96,17 +115,10 @@
         if (readyModels.length > 0) {
           var localItems = [];
           var swarmItems = [];
-          readyModels.forEach(function(m) {
-            // Named from the id, like the chat header and the reply tag: the
-            // file's own `name` is whatever its uploader wrote (four Qwen2.5
-            // 0.5B quantisations shared one, a Q8_0 file called itself "AWQ")
-            // and never says which quantisation it is (report #007). The list
-            // clips a long name itself (text-overflow), so the quantisation at
-            // its end is not cut off here.
-            var displayName = U.formatModelDisplayName(m.id);
-            var isDistributed = m.shard_count > 0 && (m.hosted_shards || 0) < m.shard_count;
-            var item = { id: m.id, name: displayName, group: isDistributed ? 'swarm' : 'local', encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default };
-            if (isDistributed) { swarmItems.push(item); } else { localItems.push(item); }
+          readyModels.forEach(function(choice) {
+            var m = choice.model;
+            var item = { id: m.id, name: choice.name, group: choice.group, encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default };
+            if (choice.group === 'swarm') { swarmItems.push(item); } else { localItems.push(item); }
           });
           if (localItems.length > 0) {
             groups.push({ key: 'local', label: I18n.t('models.group_local'), items: localItems });

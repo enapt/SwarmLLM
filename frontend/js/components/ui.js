@@ -467,11 +467,7 @@
             // quantisations share the file's own name, and the banner read
             // "Runs Qwen3-30B-A3B-Instruct-2507, Qwen3-30B-A3B-Instruct-2507"
             // (field report 2026-10-15).
-            var names = serveable.slice(0, 3).map(function(m) {
-              return U.escapeHtml(U.formatModelDisplayName(m.model_id || m.display_name || ''));
-            }).join(', ');
-            var more = serveable.length > 3 ? ' +' + (serveable.length - 3) : '';
-            modelsParts.push(U.escapeHtml(I18n.t('netstatus.runs')) + ' ' + names + more);
+            modelsParts.push(U.swarmRunsLine(serveable));
           } else if (hasLocalModel) {
             modelsParts.push('<strong>' + hostedShards + '</strong> ' + U.escapeHtml(I18n.t(hostedShards === 1 ? 'netstatus.shard_one' : 'netstatus.shard_other')));
           }

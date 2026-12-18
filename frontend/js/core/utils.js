@@ -233,6 +233,20 @@
   // wrong: Gemma's "it" (instruction-tuned), xLAM's "fc" (function calling).
   var NAME_WORDS = { it: 'IT', fc: 'FC', xlam: 'xLAM' };
 
+  // "Runs A, B, C +N" — the models the swarm can serve, as escaped HTML. ONE
+  // count of names for every screen that says it: the dashboard named 3 and
+  // the network map 4, so their "+N" never matched (field report
+  // 2026-12-18). Named from the id: two quantisations share a file's name.
+  var RUNS_NAMED = 3;
+  function swarmRunsLine(serveable) {
+    var models = serveable || [];
+    var names = models.slice(0, RUNS_NAMED).map(function(m) {
+      return escapeHtml(formatModelDisplayName(m.model_id || m.display_name || ''));
+    }).join(', ');
+    var more = models.length > RUNS_NAMED ? ' +' + (models.length - RUNS_NAMED) : '';
+    return escapeHtml(I18n.t('netstatus.runs')) + ' ' + names + more;
+  }
+
   // Format a raw model ID into a friendly display name
   function formatModelDisplayName(id, opts) {
     if (!id) return I18n.t('utils.unknown_model');
@@ -1556,6 +1570,7 @@
     dropdownModel: dropdownModel,
     cachedModel: cachedModel,
     formatModelDisplayName: formatModelDisplayName,
+    swarmRunsLine: swarmRunsLine,
     applyMessageGrouping: applyMessageGrouping,
     appendMessageToDOM: appendMessageToDOM,
     createEmptyState: createEmptyState,

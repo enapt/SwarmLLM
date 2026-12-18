@@ -2212,18 +2212,6 @@ label {
   letter-spacing: 0;
 }
 .progress-bar.vram-progress { position: relative; }
-.vram-tick {
-  position: absolute; top: 0; bottom: 0; width: 1px;
-  background: rgba(255,255,255,0.25); pointer-events: none;
-}
-.vram-tick-labels {
-  position: relative; height: 14px; margin-top: 1px;
-}
-.vram-tick-labels span {
-  position: absolute; transform: translateX(-50%);
-  font-size: var(--fs-2xs); color: var(--text-muted); opacity: 0.7;
-  line-height: 14px;
-}
 
 @keyframes header-credits-flash {
   0%   { opacity: 1; transform: translateY(0); }

@@ -51,20 +51,22 @@
         var cloudModels = result.cloudModels || [];
 
         App.compare.models = [];
-        localModels.forEach(function(m) {
-          // The backend already says whether this node holds any of the model
-          // (`local`) or is merely aware of it from the swarm. Labelling every
-          // non-cloud entry "local" told the user a model served entirely by
-          // peers was on their own machine (gotcha #484, second half) —
-          // including entries the backend itself marks `source: "network"`
-          // with zero hosted shards.
-          App.compare.models.push({ id: m.id, type: m.local ? 'local' : 'network' });
+        // The models the picker offers, named and placed as it names and
+        // places them (`App.models.chatChoices`): only a model that can chat,
+        // never the raw catalogue, and "local" only for one this computer
+        // holds whole (field report 2026-12-18).
+        App.models.chatChoices(localModels).forEach(function(choice) {
+          App.compare.models.push({
+            id: choice.id,
+            name: choice.name,
+            type: choice.group === 'local' ? 'local' : 'network'
+          });
         });
         cloudModels.forEach(function(m) {
           var mid = m.id;
           if (!App.compare.models.some(function(x) { return x.id === mid; })) {
             var ctx = U.contextLength(m);
-            App.compare.models.push({ id: mid, type: 'cloud', context: ctx });
+            App.compare.models.push({ id: mid, name: mid, type: 'cloud', context: ctx });
           }
         });
 
@@ -83,7 +85,7 @@
           var chip = chipTmpl.content.cloneNode(true).firstElementChild;
           chip.className = 'compare-model-chip type-' + m.type;
           chip.style.animationDelay = (idx * 30) + 'ms';
-          var displayName = m.id.length > 35 ? m.id.substring(0, 35) + '...' : m.id;
+          var displayName = m.name.length > 35 ? m.name.substring(0, 35) + '...' : m.name;
           var ctxLabel = m.context && m.context > 0 ? ' \u00B7 ' + I18n.t('models.context_k_abbr', { n: Math.round(m.context / 1000) }) : '';
           chip.querySelector('input').value = m.id;
           chip.querySelector('.chip-name').textContent = displayName;

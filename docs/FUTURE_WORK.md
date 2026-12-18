@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #622**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #623**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11936,7 +11936,23 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-18** (#621)
+**Closed 2026-12-18** (#621, #622)
+- #622 — `P2` · Dashboard — **The same field reports' dashboard findings — CLOSED 2026-12-18.** (1) The linked-device
+  banner's Manage button was wired `onclick="…"`, which the page's CSP (`script-src 'self'`) blocks: it did nothing
+  and logged a violation on every load. Bound in `init.js`; guard
+  `the_dashboard_has_no_inline_event_handler_its_csp_would_block` (page and scripts). (2) The background animation
+  read `.scattered` off a boid a re-seed had removed, through a feeler naming it by index: a re-seed clears the
+  feelers (`neural-bg.js::seed`). (3) Compare listed the raw catalogue — an embedding model, a nameless entry — and
+  called "local" any model this computer held a part of: it now lists what the picker offers, named and placed as
+  the picker does (`App.models.chatChoices`, the one reading both share). (4) A Hosting card on the Models tab had no
+  Chat button while a swarm-only card did: it has one (`swarm-tab.js::_hostedChat`). (6) "Finish setup" stayed on a
+  configured node: a saved Settings form finishes setup (`App.setup.markDone`), and the chip stays hidden on a node
+  whose contribution was chosen by hand (`contribution_auto` off). (7) The contribution bar named current use in the
+  level's words ("6% RAM · minimal" on a node set to maximum) over Min/Mod/Max ticks matching no limit any level
+  sets: it reads "6% RAM in use · set to Maximum", ticks removed (two keys added, ten removed). (8) The dashboard
+  named three running models and the map four, so their "+N" differed: one line, `U.swarmRunsLine`. Not present:
+  (N3) the Settings access-token field shows the first and last four characters (`sk-s****abcd`) — so it has since
+  before v0.3.350 — and only Copy hands over the whole token.
 - #621 — `P2` · API surfaces — **A field report's door findings (2026-12-18, three reports on v0.3.341-v0.3.350):
   each accepted and dropped, or refused under the wrong name — CLOSED 2026-12-18.** Every one below was a 200 that
   did nothing, now applied or refused naming the field. (9) A tool with no name, two tools of one name, parameters

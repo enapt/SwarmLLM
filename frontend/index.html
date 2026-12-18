@@ -1173,7 +1173,7 @@
         <div class="slave-top-banner" id="slave-top-banner">
           <span class="slave-badge" data-i18n="pool.slave_badge">LINKED DEVICE</span>
           <span class="text-muted" id="slave-banner-text" data-i18n="pool.slave_banner_text">Linked to your main device</span>
-          <button class="btn btn-sm btn-ghost" onclick="App.ui.switchTab('devices')" style="padding:2px 8px;font-size:0.78rem" data-i18n="pool.slave_manage">Manage</button>
+          <button class="btn btn-sm btn-ghost" id="btn-slave-manage" style="padding:2px 8px;font-size:0.78rem" data-i18n="pool.slave_manage">Manage</button>
         </div>
         <div class="container">
           <!-- Status banner -->
@@ -1374,14 +1374,6 @@
                 </div>
                 <div class="progress-bar vram-progress" style="height:6px">
                   <div class="fill cyan" id="vram-bar" style="width:0%"></div>
-                  <div class="vram-tick" style="left:25%" data-i18n-title="dashboard.tick_minimal" title="Minimal contribution"></div>
-                  <div class="vram-tick" style="left:50%" data-i18n-title="dashboard.tick_moderate" title="Moderate contribution"></div>
-                  <div class="vram-tick" style="left:75%" data-i18n-title="dashboard.tick_maximum" title="Maximum contribution"></div>
-                </div>
-                <div class="vram-tick-labels">
-                  <span style="left:25%" data-i18n="dashboard.tick_min">Min</span>
-                  <span style="left:50%" data-i18n="dashboard.tick_mod">Mod</span>
-                  <span style="left:75%" data-i18n="dashboard.tick_max">Max</span>
                 </div>
               </div>
             </div>

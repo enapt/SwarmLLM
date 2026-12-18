@@ -247,6 +247,9 @@
     // Header
     on('hamburger-btn', 'click', function() { App.ui.toggleSidebar(); });
     on('logo', 'click', function() { App.ui.switchTab('dashboard'); });
+    // Bound here, never inline: the page's CSP (`script-src 'self'`) blocks an
+    // inline handler, and the button did nothing (field report 2026-12-18).
+    on('btn-slave-manage', 'click', function() { App.ui.switchTab('devices'); });
     on('btn-shutdown', 'click', function() { App.models.shutdown(); });
     on('link-api-log', 'click', function(e) { e.preventDefault(); App.ui.switchTab('responses'); });
 

@@ -474,10 +474,7 @@
       if (refOptIn && refOptIn.checked && App.referenceModels) {
         App.referenceModels.acquire('standard', true);
       }
-      localStorage.setItem(App.SETUP_DONE_KEY, 'true');
-      // Clear the skipped flag so the chip disappears for sure.
-      localStorage.removeItem(App.SETUP_SKIPPED_KEY);
-      localStorage.removeItem(App.SETUP_CHIP_DISMISSED_KEY);
+      App.setup.markDone();
       document.getElementById('setup-modal').classList.add('hidden');
       App.setup._leaveSetupAddress();
       App.setup._renderFinishChip();
@@ -504,7 +501,22 @@
       }
     },
 
-    // Show / hide the dashboard "Finish setup" chip based on storage state.
+    // Setup is finished: by the wizard, or by a saved Settings form, which
+    // carries every choice the wizard asks for. The chip goes with it.
+    markDone: function() {
+      localStorage.setItem(App.SETUP_DONE_KEY, 'true');
+      localStorage.removeItem(App.SETUP_SKIPPED_KEY);
+      localStorage.removeItem(App.SETUP_CHIP_DISMISSED_KEY);
+      App.setup._renderFinishChip();
+    },
+
+    // Show / hide the dashboard "Finish setup" chip. It offers the wizard's
+    // choices to someone who skipped them — in THIS browser, which is all
+    // the flags below know. A node whose owner chose its contribution by hand
+    // (`contribution_auto` off: the wizard's main question, answered in
+    // Settings, another browser or config.toml) has made them, and the chip
+    // stayed on such a node as if a step were missing (field report
+    // 2026-12-18).
     _renderFinishChip: function() {
       var chip = document.getElementById('setup-finish-chip');
       if (!chip) return;
@@ -513,6 +525,11 @@
       var dismissed = localStorage.getItem(App.SETUP_CHIP_DISMISSED_KEY) === 'true';
       var show = !done && skipped && !dismissed;
       chip.classList.toggle('hidden', !show);
+      if (show && App.data && App.data.loadConfig) {
+        App.data.loadConfig().then(function(cfg) {
+          if (cfg && cfg.contribution_auto === false) chip.classList.add('hidden');
+        }).catch(function() {});
+      }
     },
 
     // Re-open the wizard from the chip.
