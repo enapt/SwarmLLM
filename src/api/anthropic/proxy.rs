@@ -158,13 +158,17 @@ impl Serialize for ContentBlock {
             ContentBlock::Document {
                 source,
                 title,
+                context,
                 citations,
             } => {
-                let mut map = serializer.serialize_map(Some(4))?;
+                let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry("type", "document")?;
                 map.serialize_entry("source", source)?;
                 if let Some(t) = title {
                     map.serialize_entry("title", t)?;
+                }
+                if let Some(c) = context {
+                    map.serialize_entry("context", c)?;
                 }
                 if let Some(c) = citations {
                     map.serialize_entry("citations", c)?;
@@ -174,15 +178,19 @@ impl Serialize for ContentBlock {
             ContentBlock::SearchResult {
                 source,
                 title,
+                content,
                 citations,
             } => {
-                let mut map = serializer.serialize_map(Some(4))?;
+                let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry("type", "search_result")?;
                 if let Some(s) = source {
                     map.serialize_entry("source", s)?;
                 }
                 if let Some(t) = title {
                     map.serialize_entry("title", t)?;
+                }
+                if let Some(c) = content {
+                    map.serialize_entry("content", c)?;
                 }
                 if let Some(c) = citations {
                     map.serialize_entry("citations", c)?;

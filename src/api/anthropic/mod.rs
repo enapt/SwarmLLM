@@ -293,15 +293,23 @@ pub async fn messages(
                         content.to_string().len()
                     }
                     ContentBlock::Document {
-                        source, citations, ..
+                        source,
+                        context,
+                        citations,
+                        ..
                     } => {
                         source.to_string().len()
+                            + context.as_ref().map_or(0, String::len)
                             + citations.as_ref().map(|c| c.to_string().len()).unwrap_or(0)
                     }
                     ContentBlock::SearchResult {
-                        source, citations, ..
+                        source,
+                        content,
+                        citations,
+                        ..
                     } => {
                         source.as_ref().map(|s| s.to_string().len()).unwrap_or(0)
+                            + content.as_ref().map_or(0, |c| c.to_string().len())
                             + citations.as_ref().map(|c| c.to_string().len()).unwrap_or(0)
                     }
                 })
@@ -331,7 +339,11 @@ pub async fn messages(
         return Ok(Json(response).into_response());
     }
 
-    let internal_messages = to_internal_messages(&req)?;
+    // Held, not refused here: what a model on this computer cannot read (a
+    // document as a PDF, an image it cannot decode) is refused where a path
+    // that would run it HERE begins — the cloud branches below read the raw
+    // request, and a cloud model reads it.
+    let converted = to_internal_messages(&req);
     let sampling_params = to_sampling_params(&req);
     // The caller's `thinking`, as the template's `enable_thinking` (#391):
     // settled once, here, and handed to every path below.
@@ -355,7 +367,10 @@ pub async fn messages(
         &requested_mid,
         None,
         keep,
-        crate::inference::pipeline::FastPathNeeds::of(&internal_messages, None),
+        crate::inference::pipeline::FastPathNeeds::of(
+            converted.as_deref().unwrap_or_default(),
+            None,
+        ),
     );
 
     tracing::debug!(
@@ -366,6 +381,7 @@ pub async fn messages(
     );
 
     if has_local_split_model {
+        let internal_messages = converted?;
         if req.stream {
             return handlers::anthropic_split_stream(
                 &state,
@@ -404,6 +420,7 @@ pub async fn messages(
     };
 
     if model_locally_available || network_available {
+        let internal_messages = converted?;
         // Distributed inference available
         if let Some(router_tx) = &state.router_tx {
             if req.stream {
@@ -808,6 +825,78 @@ mod tests {
         assert_eq!(msgs[0].content, "You are helpful.");
         assert!(matches!(msgs[1].role, Role::User));
         assert_eq!(msgs[1].content, "Hi");
+    }
+
+    /// **A document or search result is READ, never skipped** (field report
+    /// 2026-12-18): a text document reached the model as nothing, its
+    /// `input_tokens` the same with fifty copies of it. Text sources and
+    /// search results — in a message or a tool's result — become text under
+    /// their title; a PDF is refused by name, not dropped.
+    #[test]
+    fn documents_and_search_results_reach_the_model_and_a_pdf_is_refused() {
+        let request = |content: serde_json::Value| -> MessagesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "local-model",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": content}],
+            }))
+            .expect("a valid request")
+        };
+        let text_of = |content: serde_json::Value| {
+            to_internal_messages(&request(content))
+                .expect("readable")
+                .into_iter()
+                .map(|m| m.content)
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let doc = text_of(serde_json::json!([
+            {"type": "document", "title": "Memo", "context": "From the vault",
+             "source": {"type": "text", "media_type": "text/plain", "data": "The code is 42."}},
+            {"type": "text", "text": "What is the code?"},
+        ]));
+        assert!(doc.contains("[Document: Memo]"), "{doc}");
+        assert!(doc.contains("From the vault"), "{doc}");
+        assert!(doc.contains("The code is 42."), "{doc}");
+        assert!(doc.contains("What is the code?"), "{doc}");
+
+        let custom = text_of(serde_json::json!([
+            {"type": "document",
+             "source": {"type": "content", "content": [{"type": "text", "text": "Part one."},
+                                                        {"type": "text", "text": "Part two."}]}},
+        ]));
+        assert!(custom.contains("Part one.\n\nPart two."), "{custom}");
+
+        let search = text_of(serde_json::json!([
+            {"type": "search_result", "source": "https://example.com/a", "title": "A",
+             "content": [{"type": "text", "text": "Paris is the capital."}]},
+        ]));
+        assert!(
+            search.contains("[Search result: A (https://example.com/a)]"),
+            "{search}"
+        );
+        assert!(search.contains("Paris is the capital."), "{search}");
+
+        // A tool's search results are read the same way.
+        let msgs = to_internal_messages(&request(serde_json::json!([
+            {"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "search_result", "source": "https://example.com/b", "title": "B",
+                 "content": [{"type": "text", "text": "Rome is older."}]}]},
+        ])))
+        .expect("readable");
+        let tool = msgs
+            .iter()
+            .find(|m| matches!(m.role, Role::Tool))
+            .expect("a tool turn");
+        assert!(tool.content.contains("Rome is older."), "{}", tool.content);
+
+        let pdf = to_internal_messages(&request(serde_json::json!([
+            {"type": "document",
+             "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+        ])))
+        .expect_err("a PDF is refused, not dropped");
+        assert!(matches!(pdf, crate::error::SwarmError::Validation(_)));
+        assert!(pdf.to_string().contains("`base64` source"), "{pdf}");
     }
 
     #[test]

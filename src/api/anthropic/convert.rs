@@ -48,6 +48,113 @@ fn decode_image_source(source: &serde_json::Value) -> Result<ImageData, SwarmErr
     }
 }
 
+/// The text a model reads for a `document` block: a `text` source's `data`,
+/// or a `content` source's text blocks, under its title and context. A source
+/// the models here cannot read — a PDF as `base64`, a `url`, a `file` id — is
+/// refused by name. Both were skipped until 2026-12-18 (field report): the
+/// model answered as if no document had been sent, `input_tokens` the same
+/// with the document or fifty copies of it. Prior art: Anthropic's own
+/// shapes (`docs.claude.com`, "Citations"); a plain-text document is text the
+/// model reads, which is all a local model can do with one.
+fn document_text(
+    source: &serde_json::Value,
+    title: Option<&str>,
+    context: Option<&str>,
+) -> Result<String, SwarmError> {
+    let body = match source.get("type").and_then(|v| v.as_str()) {
+        Some("text") => source
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SwarmError::Validation("a document's `text` source has no `data`".into())
+            })?
+            .to_string(),
+        Some("content") => text_blocks(source.get("content"), "document")?,
+        other => {
+            return Err(SwarmError::Validation(format!(
+                "a document with a `{}` source cannot be read by the models on this server; \
+                 send its text as a `text` source ({{\"type\": \"text\", \"media_type\": \
+                 \"text/plain\", \"data\": \"...\"}})",
+                other.unwrap_or("<none>")
+            )))
+        }
+    };
+    Ok(headed("Document", title, None, context, &body))
+}
+
+/// The text a model reads for a `search_result` block: its text blocks under
+/// its title and source. Its `content` was not even read until 2026-12-18, so
+/// a search result reached the model as nothing at all.
+fn search_result_text(
+    source: Option<&serde_json::Value>,
+    title: Option<&str>,
+    content: Option<&serde_json::Value>,
+) -> Result<String, SwarmError> {
+    let body = text_blocks(content, "search result")?;
+    let source = source.and_then(|s| s.as_str());
+    Ok(headed("Search result", title, source, None, &body))
+}
+
+/// `[Kind: title (source)]`, the context, then the body, blank-line apart.
+fn headed(
+    kind: &str,
+    title: Option<&str>,
+    source: Option<&str>,
+    context: Option<&str>,
+    body: &str,
+) -> String {
+    let mut head = kind.to_string();
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        head.push_str(": ");
+        head.push_str(t);
+    }
+    if let Some(s) = source.map(str::trim).filter(|s| !s.is_empty()) {
+        head.push_str(&format!(" ({s})"));
+    }
+    let mut parts = vec![format!("[{head}]")];
+    parts.extend(
+        context
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(String::from),
+    );
+    parts.push(body.trim().to_string());
+    parts.join("\n\n")
+}
+
+/// A string, or an array of `text` blocks joined — the content of a
+/// document's `content` source or a search result. Any other block is refused
+/// by name: it would otherwise vanish as the whole block once did.
+fn text_blocks(content: Option<&serde_json::Value>, what: &str) -> Result<String, SwarmError> {
+    let Some(content) = content else {
+        return Err(SwarmError::Validation(format!("a {what} has no `content`")));
+    };
+    if let Some(s) = content.as_str() {
+        return Ok(s.to_string());
+    }
+    let Some(blocks) = content.as_array() else {
+        return Err(SwarmError::Validation(format!(
+            "a {what}'s `content` must be a string or a list of text blocks"
+        )));
+    };
+    let mut texts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match (
+            block.get("type").and_then(|v| v.as_str()),
+            block.get("text").and_then(|v| v.as_str()),
+        ) {
+            (Some("text"), Some(text)) => texts.push(text),
+            (kind, _) => {
+                return Err(SwarmError::Validation(format!(
+                    "a {what} carries a `{}` block; only text blocks can be read here",
+                    kind.unwrap_or("<none>")
+                )))
+            }
+        }
+    }
+    Ok(texts.join("\n\n"))
+}
+
 /// A `tool_result` block's content as the tool turn's text and pictures: a
 /// string as it is, an array's text blocks joined and its image blocks at their
 /// place (`vision::join_content`) — what llama.cpp's server makes of one (a
@@ -65,7 +172,10 @@ fn tool_result_content(
         return Ok((s.to_string(), vec![]));
     }
     let mut images = Vec::new();
-    let mut pieces: Vec<Option<&str>> = Vec::new();
+    let mut pieces: Vec<Option<String>> = Vec::new();
+    let text_of = |item: &serde_json::Value, name: &str| {
+        item.get(name).and_then(|v| v.as_str()).map(String::from)
+    };
     for item in content.as_array().into_iter().flatten() {
         match item.get("type").and_then(|v| v.as_str()) {
             Some("image") => {
@@ -73,14 +183,26 @@ fn tool_result_content(
                 images.push(decode_image_source(source)?);
                 pieces.push(None);
             }
+            // A tool's search results and documents are read as the blocks
+            // themselves are ([`search_result_text`], [`document_text`]).
+            Some("search_result") => pieces.push(Some(search_result_text(
+                item.get("source"),
+                text_of(item, "title").as_deref(),
+                item.get("content"),
+            )?)),
+            Some("document") => pieces.push(Some(document_text(
+                item.get("source").unwrap_or(&serde_json::Value::Null),
+                text_of(item, "title").as_deref(),
+                text_of(item, "context").as_deref(),
+            )?)),
             _ => {
-                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                if let Some(t) = text_of(item, "text") {
                     pieces.push(Some(t));
                 }
             }
         }
     }
-    let text = join_content(pieces.into_iter().map(|p| match p {
+    let text = join_content(pieces.iter().map(|p| match p {
         Some(t) => ContentPiece::Text(t),
         None => ContentPiece::Image,
     }));
@@ -186,10 +308,26 @@ pub(super) fn to_internal_messages(req: &MessagesRequest) -> Result<Vec<ChatMess
                         | ContentBlock::TextEditorToolResult { content, .. } => {
                             texts.push(Some(format!("[Tool result: {content}]")));
                         }
-                        ContentBlock::Document { .. } | ContentBlock::SearchResult { .. } => {
-                            // Citations sources — local models can't index into them
-                            // meaningfully, skip.
-                        }
+                        ContentBlock::Document {
+                            source,
+                            title,
+                            context,
+                            ..
+                        } => texts.push(Some(document_text(
+                            source,
+                            title.as_deref(),
+                            context.as_deref(),
+                        )?)),
+                        ContentBlock::SearchResult {
+                            source,
+                            title,
+                            content,
+                            ..
+                        } => texts.push(Some(search_result_text(
+                            source.as_ref(),
+                            title.as_deref(),
+                            content.as_ref(),
+                        )?)),
                     }
                 }
                 crate::inference::vision::join_content(texts.iter().map(|t| match t {

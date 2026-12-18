@@ -180,6 +180,9 @@ pub enum ContentBlock {
         source: serde_json::Value,
         #[serde(default)]
         title: Option<String>,
+        /// What the document is, for the model (not quoted from it).
+        #[serde(default)]
+        context: Option<String>,
         #[serde(default)]
         citations: Option<serde_json::Value>,
     },
@@ -190,6 +193,9 @@ pub enum ContentBlock {
         source: Option<serde_json::Value>,
         #[serde(default)]
         title: Option<String>,
+        /// The result's text blocks — what the model is meant to read.
+        #[serde(default)]
+        content: Option<serde_json::Value>,
         #[serde(default)]
         citations: Option<serde_json::Value>,
     },
