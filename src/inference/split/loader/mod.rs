@@ -4677,10 +4677,16 @@ mod expert_stack_tests {
     /// one-row kernel is the arithmetic of candle's own card product (llama.cpp's
     /// MMVQ: the same `vec_dot`, the activation in q8_1), so the layer answers as
     /// it does holding one matrix per expert on the card, within float
-    /// rounding (~1e-7 of its largest output). A prompt's tensor-core kernel
-    /// multiplies in f16, and lands nearer the exact answer (the same experts
-    /// in f32) than the processor's product, which rounds the activation to 8
-    /// bits: 2.8-7.7e-4 of the largest output against 6.4-9.4e-3. A misread
+    /// rounding (~1e-7 of its largest output). A prompt's experts go to
+    /// llama.cpp's MMQ (#138 (1h)), which rounds the activation to 8 bits as
+    /// the processor's product does, but keeps each block's scale and sum in
+    /// f16. A weight with a per-block min (Q4_1, Q5_1, the K-quants) then lands
+    /// 1.6-2.04x the processor's distance from the exact answer (the same
+    /// experts in f32); Q4_0 lands on it (6.4e-3). That is llama.cpp's own
+    /// arithmetic: replies were judged 159/160 and 160/160 against it. The
+    /// counter says which kernel ran. The older f16 tensor-core kernel
+    /// (`SWARMLLM_MOE_CARD_PROMPT=wmma`) lands nearer than the processor:
+    /// 2.8-7.7e-4 of the largest output against 6.4-9.4e-3. A misread
     /// block (a nibble, a fifth bit, a scale) is off by the answer's own size —
     /// a Q5_0 fifth bit read from the wrong lane was 0.55 off, Q4_0 read as
     /// Q4_1 NaN. The weights are hashed, not smooth: smooth ones cancel in the
@@ -4689,6 +4695,10 @@ mod expert_stack_tests {
     #[cfg(feature = "candle-cuda")]
     #[test]
     fn a_card_layer_keeps_32_block_experts_stacked_and_reads_them_right() {
+        // How much further from the exact answer than the processor's product
+        // llama.cpp's MMQ may land: 2.5x, against 1.6-2.04x measured, where a
+        // misread block lands ~100x off or NaN.
+        const MMQ_OVER_THE_PROCESSOR: f32 = 2.5;
         use super::MoeFfn;
         use crate::inference::layers::{ExpertFfn, QMatMul, MOE_CARD_ONE_ROW_MAX_TOKENS};
         use GgmlDType as G;
@@ -4843,11 +4853,21 @@ mod expert_stack_tests {
                         "{dtypes:?}, {tokens} tokens: the card picked other experts"
                     );
                     let on = x.to_device(&card).unwrap();
+                    let products = candle_core::quantized::cuda::expert_mmq_products();
                     let got = on_card.forward(&on).unwrap();
+                    let on_mmq = candle_core::quantized::cuda::expert_mmq_products() > products;
                     if tokens > MOE_CARD_ONE_ROW_MAX_TOKENS {
                         let truth = exact.forward(&x).unwrap();
                         let processor_gap = relative_gap(&processor.forward(&x).unwrap(), &truth);
-                        (tokens, relative_gap(&got, &truth), processor_gap)
+                        // MMQ's Q8_1 activations keep each block's scale and
+                        // sum in f16: a weight with a per-block min reads it
+                        // 1.6-2.04x the processor's gap (2026-12-19).
+                        let ceiling = if on_mmq {
+                            processor_gap * MMQ_OVER_THE_PROCESSOR
+                        } else {
+                            processor_gap
+                        };
+                        (tokens, relative_gap(&got, &truth), ceiling)
                     } else {
                         let want = unstacked.forward(&on).unwrap();
                         (tokens, relative_gap(&got, &want), 1e-4)
