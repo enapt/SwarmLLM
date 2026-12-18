@@ -366,6 +366,49 @@ impl MeasuredPrompt {
     }
 }
 
+/// `SWARMLLM_PROMPT_CHUNK_CACHE=kept`: a chunk is priced by what each of its
+/// tokens' cache keeps, as before 2026-12-19 — the A/B of
+/// [`SplitModel::prompt_reader_for`].
+fn chunk_priced_by_what_it_keeps() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::env::var("SWARMLLM_PROMPT_CHUNK_CACHE").is_ok_and(|v| v.trim() == "kept")
+    })
+}
+
+/// The most tokens in `tokens` (the floor its start, the end excluded) a
+/// prompt forward from `index_pos` may read within `budget` bytes of the card,
+/// predicted from `last` ([`MeasuredPrompt::predicted_bytes`]) plus the cache
+/// `cache_for` says a forward of that many newly allocates — or 0 where not
+/// even the floor fits. The ONE search of [`SplitModel::prompt_room_tokens`].
+pub(crate) fn tokens_that_fit(
+    last: MeasuredPrompt,
+    per: PromptTokenBytes,
+    index_pos: usize,
+    budget: u64,
+    tokens: std::ops::Range<usize>,
+    cache_for: Option<&dyn Fn(usize) -> u64>,
+) -> usize {
+    let fits = |t: usize| {
+        last.predicted_bytes(per, t, index_pos)
+            .saturating_add(cache_for.map_or(0, |cache| cache(t)))
+            <= budget
+    };
+    let (mut fit, mut over) = (tokens.start, tokens.end);
+    if fit >= over || !fits(fit) {
+        return 0;
+    }
+    while over - fit > 1 {
+        let mid = fit + (over - fit) / 2;
+        if fits(mid) {
+            fit = mid;
+        } else {
+            over = mid;
+        }
+    }
+    fit
+}
+
 /// `SWARMLLM_PROMPT_CHUNK_ROOM=0` reads a split's prompt 512 tokens a forward,
 /// as before #138 (1e) — the A/B of [`SplitModel::prompt_reader`]. Read once.
 fn prompt_chunks_sized_by_room() -> bool {
@@ -667,10 +710,55 @@ impl SplitModel {
             PromptReader::Card
         } else if self.reads_prompts_on_card() {
             PromptReader::CardCopyingWeights {
-                room_tokens: self.prompt_room_tokens(index_pos),
+                room_tokens: self.prompt_room_tokens(index_pos, None),
             }
         } else {
             PromptReader::Processor
+        }
+    }
+
+    /// [`Self::prompt_reader`] for the request `request_id`: its chunk is sized with the
+    /// cache a forward of `t` tokens from `index_pos` newly allocates on the
+    /// card — a reserved request's whole reservation at its first chunk,
+    /// nothing at the next — where `prompt_reader` prices what each token
+    /// keeps. Priced per token, the first chunk of an 8K-token prompt read
+    /// after a measured one was sized 2,304 tokens beside 216 MB of cache it
+    /// allocated 768 MB of: the card ran past its memory into the system's
+    /// and the forward took 12.4 s against ~0.9 (2026-12-19, #138 (1e)).
+    /// Both prompt paths ask it: the forward's own chunk loop and the slot
+    /// table's tick for a lone prompt (`model_worker::step_decode_pool`).
+    pub(crate) fn prompt_reader_for(
+        &self,
+        index_pos: usize,
+        store: &KvCacheStore,
+        request_id: &str,
+    ) -> crate::inference::prefill_pacer::PromptReader {
+        use crate::inference::prefill_pacer::PromptReader;
+        match self.prompt_reader(index_pos) {
+            PromptReader::CardCopyingWeights { .. } if !chunk_priced_by_what_it_keeps() => {
+                let cache_key = KvCacheStore::cache_key(&self.kv_model_key, request_id);
+                let kv_reserve = store.reserved_positions(request_id).min(self.max_seq_len);
+                let cache_for = |t: usize| {
+                    let claiming = self.kv_positions_a_forward_adds(
+                        store,
+                        &cache_key,
+                        kv_reserve,
+                        index_pos + t,
+                    );
+                    self.kv_bytes_a_forward_adds(
+                        store,
+                        &cache_key,
+                        index_pos,
+                        t,
+                        claiming,
+                        KvHome::Card,
+                    )
+                };
+                PromptReader::CardCopyingWeights {
+                    room_tokens: self.prompt_room_tokens(index_pos, Some(&cache_for)),
+                }
+            }
+            reader => reader,
         }
     }
 
@@ -688,8 +776,14 @@ impl SplitModel {
     /// from the last one measured ([`MeasuredPrompt::predicted_bytes`]). Every
     /// forward of a chunk measures again, so a prediction that was wrong is
     /// corrected at the next chunk. `SWARMLLM_PROMPT_CHUNK_ROOM=0` = 512 a
-    /// forward, the A/B.
-    fn prompt_room_tokens(&self, index_pos: usize) -> usize {
+    /// forward, the A/B. `cache_for`, where given, is the cache a forward of
+    /// `t` tokens newly allocates on the card ([`Self::prompt_reader_for`]),
+    /// in place of what each token keeps.
+    fn prompt_room_tokens(
+        &self,
+        index_pos: usize,
+        cache_for: Option<&dyn Fn(usize) -> u64>,
+    ) -> usize {
         use crate::inference::prefill_pacer::{CARD_CHUNK_TOKENS, COPIED_CHUNK_MAX_TOKENS};
         let Some(last) = self.prompt_room.last else {
             return 0;
@@ -707,28 +801,27 @@ impl SplitModel {
             return 0;
         };
         let budget = room.saturating_sub(super::kv_budget::device_free_margin_bytes(total));
-        let per_token = self.prompt_bytes_per_token_on_card();
+        let per_token = match cache_for {
+            None => self.prompt_bytes_per_token_on_card(),
+            Some(_) => PromptTokenBytes {
+                kept: 0,
+                ..self.prompt_bytes_per_token_on_card()
+            },
+        };
         let ring = self
             .prompt_room
             .copy_ring_to_make(crate::inference::cuda_pool::copy_ring_bytes(card));
-        let fits = |t: usize| {
-            last.predicted_bytes(per_token, t, index_pos)
-                .saturating_add(ring)
-                <= budget
-        };
-        let (mut fit, mut over) = (CARD_CHUNK_TOKENS, COPIED_CHUNK_MAX_TOKENS + 1);
-        if !fits(fit) {
-            return 0;
+        let fit = tokens_that_fit(
+            last,
+            per_token,
+            index_pos,
+            budget.saturating_sub(ring),
+            CARD_CHUNK_TOKENS..COPIED_CHUNK_MAX_TOKENS + 1,
+            cache_for,
+        );
+        if fit > 0 {
+            note_prompt_chunk_sized(fit, room, budget, last.took_bytes, per_token, ring);
         }
-        while over - fit > 1 {
-            let mid = fit + (over - fit) / 2;
-            if fits(mid) {
-                fit = mid;
-            } else {
-                over = mid;
-            }
-        }
-        note_prompt_chunk_sized(fit, room, budget, last.took_bytes, per_token, ring);
         fit
     }
 

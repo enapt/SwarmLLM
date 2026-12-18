@@ -4125,6 +4125,29 @@ has nothing measured and reads 512; a fallback of any prompt layer to the
 processor, or forced standard attention (scores grow with the square), pins 512
 for the worker's life. A/B `SWARMLLM_PROMPT_CHUNK_ROOM=0`.
 
+**A chunk is sized beside the cache it ALLOCATES (2026-12-19).** The slope priced what each token's
+cache keeps, the chunk's own tokens' — but a reserved request's first chunk allocates its whole
+reservation (#292), the prompt and the reply's room, whatever its width. Qwen3-30B-A3B Q2_K split on
+the 8 GB laptop card, a 7,863-token prompt read after a measured 79-token one
+(`~/swarmllm-gate/n1218b/out/lm1ab_*`, arm lm512): the first chunk was sized 2,304 tokens beside 216 MB
+of cache from a 1,169 MB budget, the forward allocated 768 MB of it, the card ran past its memory into
+the system's and the forward took **12.4 s** (the same chunk's neighbours ~0.9 s; the next six forwards
+1.0-3.2 s while it drained). It hides wherever the room is wide: in the arms beside it the card had
+~200 MB more free and the first chunk (1,850) fit. **`SplitModel::prompt_reader_for`** — the chunk loop's
+answer since — prices `kv_bytes_a_forward_adds` for each width it tries (the claim's own figure: the
+reservation at the first chunk, nothing inside it after), the per-token figure only where no request
+is known (`prompt_reader`, the batched table's tick — a residual, FUTURE_WORK #138). The search is
+`model::tokens_that_fit`; test
+`a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation` (the same figures: 2,205 tokens
+per token, ~680 beside the reservation). Both prompt paths ask it — the forward's chunk loop and the
+slot table's tick for a lone prompt, which is the path every request of that run took. A/B
+`SWARMLLM_PROMPT_CHUNK_CACHE=kept`. Measured (2026-12-19 18:27Z, binary `sz1`, ABAB, speculation off, the same
+three prompts in the spill's order — 79, 7,863, 1,757 tokens; `~/swarmllm-gate/n1218b/out/sz1ab_*`):
+the 8K reply in **14.54 / 13.99 s** against 15.94 / 15.27 s priced per token, its first chunk 512 (no
+width fit beside 768 MB, so the floor) where `kept` cut 1,849 then 1,017 at 1.1-1.3 s a forward; the
+1,757-token prompt after it one forward of 1,070 ms both times, against 2,432 and 1,106 ms. Replies
+identical across all four arms.
+
 **Measured** (one binary, ABBA, Windows up 12.3 h, binary `1a261725`, live node stopped, safety
 kit, `~/swarmllm-138c/ab1h.sh`; `test-split` reads through
 `forward_prompt_in_chunks` at the node's configured 128):

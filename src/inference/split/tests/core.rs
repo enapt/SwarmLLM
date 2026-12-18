@@ -2239,6 +2239,53 @@ fn a_prompt_forward_is_predicted_from_the_last_one_measured() {
     assert_eq!(small.predicted_bytes(per, 32, 0), 0);
 }
 
+/// A reserved request's first chunk allocates its whole reservation (#292), so a
+/// chunk sized by what each token keeps ran past the card: an 8K-token prompt
+/// read after a measured 79-token one was cut 2,304 tokens beside 216 MB of the
+/// 768 MB of cache it allocated, and spilled into the system's memory — 12.4 s
+/// for a forward of ~0.9 (2026-12-19). Sized beside the cache a forward really
+/// allocates (`SplitModel::prompt_reader_for`), the chunk is cut where both fit.
+#[test]
+fn a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation() {
+    use crate::inference::layers::PromptActivationBytes;
+    use crate::inference::split::model::{tokens_that_fit, MeasuredPrompt, PromptTokenBytes};
+    let last = MeasuredPrompt {
+        tokens: 79,
+        index_pos: 0,
+        took_bytes: 219 << 20,
+    };
+    let per = PromptTokenBytes {
+        activations: PromptActivationBytes {
+            per_token: 340 << 10,
+            ..Default::default()
+        },
+        kept: 96 << 10,
+        history: 0,
+    };
+    let budget = 1_169u64 << 20;
+    // What each token keeps, the way a chunk was sized before.
+    let per_token = tokens_that_fit(last, per, 0, budget, 512..4_097, None);
+    // The reservation the first chunk allocates whatever its width.
+    let reservation = 7_959u64 * (96 << 10);
+    let first_chunk = |_t: usize| reservation;
+    let unkept = PromptTokenBytes { kept: 0, ..per };
+    let sized = tokens_that_fit(last, unkept, 0, budget, 512..4_097, Some(&first_chunk));
+    assert!(per_token > 2_000, "{per_token}");
+    assert!((512..700).contains(&sized), "{sized}");
+    let takes = |t: usize| last.predicted_bytes(unkept, t, 0) + reservation;
+    assert!(takes(sized) <= budget, "the chunk and its cache fit");
+    assert!(takes(per_token) > budget, "the per-token width did not");
+    // A later chunk allocates nothing: its room is the activations' alone.
+    let later = |_t: usize| 0u64;
+    assert!(tokens_that_fit(last, unkept, 2_000, budget, 512..4_097, Some(&later)) > sized);
+    // Not even the floor fits: 0, and the chunk is read at the floor's width.
+    let huge = |_t: usize| budget;
+    assert_eq!(
+        tokens_that_fit(last, unkept, 0, budget, 512..4_097, Some(&huge)),
+        0
+    );
+}
+
 /// #209 step 2: a copied feed-forward's blocks share one copy of its weights,
 /// so they are cut small and hold its wide rows for at most a block's tokens.
 /// A chunk is priced the same way: past the block a token costs only its

@@ -14238,13 +14238,18 @@ async fn step_decode_pool(
         // configured chunk so its throughput is untouched.
         let sharing = crate::inference::prefill_pacer::PrefillPacer::is_sharing(active.len());
         let chunk_size = prefill_pacer.chunk_size_for(sharing, || {
-            let at = active
+            // Sized beside the cache the prompt's chunk allocates
+            // (`SplitModel::prompt_reader_for`): its first one, its whole
+            // reservation.
+            let reading = active
                 .iter()
                 .filter(|s| !s.is_finished())
-                .filter_map(|s| s.next_prefill_pos())
-                .max()
-                .unwrap_or(0);
-            model.prompt_reader(at)
+                .filter_map(|s| s.next_prefill_pos().map(|at| (at, s.req_id_str.as_str())))
+                .max_by_key(|(at, _)| *at);
+            match reading {
+                Some((at, request_id)) => model.prompt_reader_for(at, kv_store, request_id),
+                None => model.prompt_reader(0),
+            }
         });
         let phase_a_started = std::time::Instant::now();
 

@@ -817,9 +817,13 @@ impl SplitModel {
         chunk_tokens: usize,
         capture: Option<Capture<'_>>,
     ) -> Result<ForwardOut, SwarmError> {
+        // Each chunk sized beside the cache it allocates for THIS request.
         let ceiling = |model: &Self, at: usize| match chunk_tokens {
             0 => 0,
-            n => crate::inference::prefill_pacer::prompt_chunk_ceiling(n, model.prompt_reader(at)),
+            n => crate::inference::prefill_pacer::prompt_chunk_ceiling(
+                n,
+                model.prompt_reader_for(at, kv_cache_store, request_id),
+            ),
         };
         let first_chunk = ceiling(self, index_pos);
         let seq_len = input.dim(1).map_err(SwarmError::internal)?;

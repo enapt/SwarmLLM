@@ -6539,6 +6539,18 @@ after the previous product — and measured level; marked at the allocation, one
 prompt read 905-1,022 (median 976) → **1,014-1,161 (median 1,056) tok/s**; replies bit-identical to (1h)'s with
 speculation off. The rest of the copy waits on the routing: (1j) below.
 
+**Done 2026-12-19, (1e) again — a chunk is sized beside the cache it ALLOCATES:** the slope priced what
+each of the chunk's own tokens keeps, but a reserved request's first chunk allocates its whole reservation.
+On the 30B split an 8K-token prompt read after a measured short one was cut 2,304 tokens for 216 MB of the
+768 MB of cache it allocated; the card spilled into system memory and that forward took 12.4 s against ~0.9
+(`~/swarmllm-gate/n1218b/out/lm1ab_*`). The chunk loop now asks `SplitModel::prompt_reader_for`, which prices
+`kv_bytes_a_forward_adds` for each width it tries (`model::tokens_that_fit`; test
+`a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation`). Both prompt paths ask it: the
+forward's chunk loop and the slot table's tick for a lone prompt (every request of that run went through the
+tick); while requests share the table their chunks are the pacer's, never sized from the room. A/B
+`SWARMLLM_PROMPT_CHUNK_CACHE=kept`. Measured: the 8K reply 14.0-14.5 s against 15.3-15.9, replies identical (invariants § "A split's prompt
+chunk is as large as the card has room for").
+
 **Left, in order of what they cost us:** (1f) the warm forward is not yet bound by its copies: profiled, copies
 833 ms + unattributed 528 (before: 1,215 + 248). This card has ONE async copy engine, so the
 ring's card-to-card move queues behind the next upload — measured not to matter alone
@@ -6551,10 +6563,17 @@ out at 6.7 GB/s even from pinned memory, and one copy per expert from pageable m
 moves 6.5 (0.58 MB pieces; 4.7 at 0.15 MB); gathering into a pinned staging buffer first is
 SLOWER, 3.4. So llama.cpp's pinned RAM weights (`llama-model.cpp:1090-1104`) buy nothing
 here — what could: the experts' copies through the ring too (≥ 32 tokens at top-8 of 128
-touch 87-100% of the experts anyway); the kernel's own speed is (1h), done. (1j) the next processor
-layer's experts — all of them, at ≥ 256 tokens nearly every one is picked — staged by a helper thread while
-this layer computes: the copy (31 ms a layer for the 30B's 226 MB) is the forward's floor once (1i) hides
-the products under it; ~10 ms a layer more is the routing, attention and the host round trip. (1g) one
+touch 87-100% of the experts anyway); the kernel's own speed is (1h), done. (1j) the copy is now the
+forward's floor (31 ms a layer for the 30B's 226 MB, ~836 ms a forward), paid again for every chunk. Past
+it: read a long prompt LAYER BY LAYER — every chunk through one layer before any goes on, each weight across
+once a pass. Prior art: llama.cpp re-copies per ubatch and asks for a larger `-ub`; FlexGen's zig-zag
+schedule, MoE-Lightning (a 2x-layer double buffer) and layered prefill (arXiv 2510.08055) load a layer once
+for many rows. Built 2026-12-19 (local branch `layer-major-prompt`: parts in order within a layer, a layer's
+copies kept across its parts and let go at the next, the rows between layers priced) and it never FIRED on
+the 8 GB card: its plan declined every pass of the 30B split at 4K and 8K tokens — the reservation, the
+rows between layers and the copy ring leave no part room, or `mask_is_read` refused it (not told apart).
+Parked until a card with room to measure it; ~10 ms a layer more is the routing, attention and the host
+round trip. (1g) one
 layer's copies (~200 MB here) and the 256 MB ring are a transient admission does not charge —
 a full card falls back to the processor (WARN once); under WSL2 a pool grown after an idle trim
 may be slow at high uptime (#257), measured at 3.1 h only. (2) ~~**MoE layers in decode-step
