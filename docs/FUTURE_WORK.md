@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #621**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #622**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -11935,6 +11935,28 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-18** (#621)
+- #621 — `P2` · API surfaces — **A field report's door findings (2026-12-18, three reports on v0.3.341-v0.3.350):
+  each accepted and dropped, or refused under the wrong name — CLOSED 2026-12-18.** Every one below was a 200 that
+  did nothing, now applied or refused naming the field. (9) A tool with no name, two tools of one name, parameters
+  that are not an object schema (`"hello"`, `{"type": "nonsense"}`, `required: "city"`), and a chat tool whose
+  `type` is not `function`: refused on all three surfaces (`api::validate_tools` + `parameters_problem`); a dotted or
+  spaced name is still taken, since a model here calls it as written. (11) A Responses input item with a `role` and no
+  `type` is a message (OpenAI's `EasyInputMessage`), read where an item is deserialized (`InputItem`'s `Deserialize`).
+  (12) `developer` is the system role on chat completions (`Role`'s serde alias). (14) `n` other than 1 is refused —
+  0, negative, fractional, string and boolean read as "not set" before. (15) An Anthropic `document` (a `text` or
+  `content` source) and a `search_result`, in a message or a tool's result, reach the model as text under their title;
+  a PDF is refused by name, only where this computer or the swarm would run the request (`convert::document_text`).
+  (16) Chat `web_search_options` refused where a model here answers (`reject_unsupported_local_options`); `prediction`
+  checked for OpenAI's shape and taken as the speed hint it is (the reply is the same text without it); Responses
+  `conversation` and a stored `prompt` refused; Anthropic `mcp_servers`, `container`, `context_management` and a
+  server tool (`web_search_*`, `web_fetch_*`, `code_execution_*`, `tool_search_*`) refused on the local path
+  (`convert::for_local_inference`) — Claude Code's own requests carry none (captured 2026-12-18; its `WebSearch` is a
+  tool with an `input_schema`). (17) `/v1/messages` holds Anthropic's temperature range, 0 to 1
+  (`validate_common_params`' `most_temperature`). (23) Mistral and Vicuna fallbacks keep every system message
+  (`chat_template::joined_system_text`). The forced `tool_choice` finding is #595's residual. Tests: one per finding,
+  named after it, in the surface's own module.
 
 **Closed 2026-12-17** (#432, #573)
 - #432 — `P2` · auto-manage — **A full node whose every part is kept cannot say which rule keeps them — CLOSED

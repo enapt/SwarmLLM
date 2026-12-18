@@ -714,6 +714,8 @@ pub(crate) fn validate_common_params(
     model_len: usize,
     message_count: usize,
     temperature: f64,
+    // The surface's own top: OpenAI's 2, Anthropic's 1.
+    most_temperature: f64,
 ) -> Result<(), crate::error::ApiError> {
     if model_len > 256 {
         return Err(crate::error::ApiError(
@@ -730,10 +732,10 @@ pub(crate) fn validate_common_params(
             crate::error::SwarmError::Validation("Too many messages (max 4096)".into()),
         ));
     }
-    if !(0.0..=2.0).contains(&temperature) {
+    if !(0.0..=most_temperature).contains(&temperature) {
         return Err(crate::error::ApiError(
             crate::error::SwarmError::Validation(format!(
-                "temperature must be between 0 and 2, got {temperature}"
+                "temperature must be between 0 and {most_temperature}, got {temperature}"
             )),
         ));
     }
@@ -834,21 +836,44 @@ pub(crate) fn validate_content_size(
     Ok(())
 }
 
-/// Validate tools array — count and per-tool field sizes.
-/// `name_fn` and `desc_fn` and `schema_fn` extract fields from each tool.
+/// Validate a tools array, on every surface: its size, and what each
+/// definition means — a name to call the tool by, no two tools alike, and
+/// parameters that are an object schema ([`parameters_problem`]). Each was a
+/// 200 until 2026-12-18 (field report): an empty name, two tools of one name,
+/// `parameters: "hello"`, `{"type": "nonsense"}` and `required: "city"` — a
+/// tool that can never be called, or called ambiguously, described to the
+/// model anyway. OpenAI and Anthropic refuse each by name. A name with a dot or
+/// a space is still taken: a model here calls it as written, so refusing it
+/// would refuse a tool that works.
+/// `name_fn`, `desc_fn` and `schema_fn` extract fields from each tool.
 pub(crate) fn validate_tools<T>(
     tools: &[T],
     name_fn: impl Fn(&T) -> Option<&str>,
     desc_fn: impl Fn(&T) -> Option<&str>,
-    schema_size_fn: impl Fn(&T) -> Option<usize>,
+    schema_fn: impl Fn(&T) -> Option<&serde_json::Value>,
 ) -> Result<(), crate::error::ApiError> {
+    let refuse = |message: String| {
+        Err(crate::error::ApiError(
+            crate::error::SwarmError::Validation(message),
+        ))
+    };
     if tools.len() > MAX_TOOLS {
-        return Err(crate::error::ApiError(
-            crate::error::SwarmError::Validation(format!("Too many tools (max {MAX_TOOLS})")),
-        ));
+        return refuse(format!("Too many tools (max {MAX_TOOLS})"));
     }
-    for tool in tools {
+    let mut named = std::collections::HashSet::new();
+    for (i, tool) in tools.iter().enumerate() {
         if let Some(name) = name_fn(tool) {
+            if name.trim().is_empty() {
+                return refuse(format!(
+                    "tools[{i}] has no name — a tool is called by its name"
+                ));
+            }
+            if !named.insert(name) {
+                return refuse(format!(
+                    "tools[{i}] is named {name:?}, as an earlier tool is — a call names one \
+                     tool, so each needs a name of its own"
+                ));
+            }
             if name.len() > MAX_TOOL_NAME_LEN {
                 return Err(crate::error::ApiError(
                     crate::error::SwarmError::Validation(format!(
@@ -868,17 +893,57 @@ pub(crate) fn validate_tools<T>(
                 ));
             }
         }
-        if let Some(size) = schema_size_fn(tool) {
-            if size > MAX_TOOL_SCHEMA_BYTES {
-                return Err(crate::error::ApiError(
-                    crate::error::SwarmError::Validation(
-                        "Tool parameters/schema too large (max 64KB)".into(),
-                    ),
-                ));
+        if let Some(schema) = schema_fn(tool) {
+            if schema.to_string().len() > MAX_TOOL_SCHEMA_BYTES {
+                return refuse("Tool parameters/schema too large (max 64KB)".into());
+            }
+            if let Some(why) = parameters_problem(schema) {
+                return refuse(format!("tools[{i}] parameters {why}"));
             }
         }
     }
     Ok(())
+}
+
+/// What makes a tool's parameters unusable, if anything. A call's arguments
+/// are one JSON object, so the schema must describe an object: a JSON object
+/// itself, its top-level `type` (where given) `"object"`, its `properties` an
+/// object and its `required` a list of property names. `null` is no
+/// parameters. Anything past that shape (`anyOf`, `$defs`, formats) is the
+/// model's and the caller's business, as it is OpenAI's.
+fn parameters_problem(schema: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    if schema.is_null() {
+        return None;
+    }
+    let Some(object) = schema.as_object() else {
+        return Some(format!("must be a JSON Schema object, got {schema}"));
+    };
+    match object.get("type") {
+        None => {}
+        Some(Value::String(kind)) if kind == "object" => {}
+        Some(other) => {
+            return Some(format!(
+                "must describe an object (a call's arguments are one), so its type must be \
+                 \"object\", got {other}"
+            ))
+        }
+    }
+    if object.get("properties").is_some_and(|p| !p.is_object()) {
+        return Some("properties must be an object of property schemas".into());
+    }
+    match object.get("required") {
+        Some(required)
+            if !required
+                .as_array()
+                .is_some_and(|r| r.iter().all(Value::is_string)) =>
+        {
+            Some(format!(
+                "required must be a list of property names, got {required}"
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// How many of a model's shards this node holds, and how many are reachable
@@ -981,7 +1046,7 @@ mod tests {
     struct Tool {
         name: &'static str,
         desc: String,
-        schema_bytes: usize,
+        schema: serde_json::Value,
     }
 
     fn check(tools: &[Tool]) -> Result<(), crate::error::ApiError> {
@@ -989,8 +1054,64 @@ mod tests {
             tools,
             |t| Some(t.name),
             |t| Some(t.desc.as_str()),
-            |t| Some(t.schema_bytes),
+            |t| Some(&t.schema),
         )
+    }
+
+    fn object_schema() -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}},
+                           "required": ["city"]})
+    }
+
+    /// **A tool that can never be called, or called ambiguously, is refused by
+    /// name** (field report 2026-12-18): each of these was a 200 on all three
+    /// surfaces, the tool described to the model anyway.
+    #[test]
+    fn a_tool_definition_is_checked_for_meaning_not_only_size() {
+        let tool = |name: &'static str, schema: serde_json::Value| Tool {
+            name,
+            desc: String::new(),
+            schema,
+        };
+        let refused = |tools: &[Tool], says: &str| {
+            let err = check(tools).expect_err(says);
+            assert!(err.0.to_string().contains(says), "{}", err.0);
+        };
+        refused(&[tool("", object_schema())], "has no name");
+        refused(
+            &[tool("a", object_schema()), tool("a", object_schema())],
+            "as an earlier tool is",
+        );
+        refused(
+            &[tool("a", serde_json::json!("hello"))],
+            "JSON Schema object",
+        );
+        refused(
+            &[tool("a", serde_json::json!({"type": "nonsense"}))],
+            "\"object\"",
+        );
+        refused(
+            &[tool(
+                "a",
+                serde_json::json!({"type": "object", "required": "city"}),
+            )],
+            "required must be a list",
+        );
+        refused(
+            &[tool(
+                "a",
+                serde_json::json!({"type": "object", "properties": []}),
+            )],
+            "properties must be an object",
+        );
+        // What works is taken: no parameters, an empty schema, a dotted name.
+        assert!(check(&[
+            tool("get_weather", object_schema()),
+            tool("none", serde_json::Value::Null),
+            tool("empty", serde_json::json!({})),
+            tool("mcp.server.tool", object_schema()),
+        ])
+        .is_ok());
     }
 
     #[test]
@@ -1001,7 +1122,7 @@ mod tests {
         let tool = Tool {
             name: "Bash",
             desc: "x".repeat(6_174),
-            schema_bytes: 512,
+            schema: object_schema(),
         };
         assert!(check(&[tool]).is_ok());
     }
@@ -1012,7 +1133,7 @@ mod tests {
         let tool = Tool {
             name: "Bash",
             desc: "x".repeat(MAX_TOOL_DESCRIPTION_LEN + 1),
-            schema_bytes: 512,
+            schema: object_schema(),
         };
         assert!(check(&[tool]).is_err());
     }

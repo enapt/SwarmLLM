@@ -277,6 +277,10 @@ pub struct ImageData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// `developer` is OpenAI's newer name for it (field report 2026-12-18: a
+    /// 400 on chat completions while `/v1/responses` took it); read only,
+    /// always written `system`.
+    #[serde(alias = "developer")]
     System,
     User,
     Assistant,

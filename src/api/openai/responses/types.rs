@@ -116,11 +116,31 @@ impl Default for ResponsesInput {
 /// A single item in array-form `input`. Known item types deserialize into
 /// `Typed`; everything else (including future variants) round-trips as
 /// `Raw(Value)` so the cloud-proxy path stays forward-compatible.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// An item with a `role` and no `type` is a message: OpenAI's
+/// `EasyInputMessage`, whose `type` defaults to `message`. It was refused as
+/// an item of type `<unknown>` until 2026-12-18 (field report). Read here, the
+/// one place an item is read, so every reader of `Typed(Message)` sees it.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum InputItem {
     Typed(TypedInputItem),
     Raw(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for InputItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(item) = value.as_object_mut() {
+            if !item.contains_key("type") && item.contains_key("role") {
+                item.insert("type".into(), "message".into());
+            }
+        }
+        Ok(match TypedInputItem::deserialize(&value) {
+            Ok(typed) => Self::Typed(typed),
+            Err(_) => Self::Raw(value),
+        })
+    }
 }
 
 impl InputItem {
@@ -1018,6 +1038,25 @@ mod tests {
         assert!(
             matches!(req.stop, Some(StopField::Many(ref v)) if v == &vec!["A".to_string(), "B".into()])
         );
+    }
+
+    /// **An item with a role and no `type` is a message** — OpenAI's
+    /// `EasyInputMessage` (field report 2026-12-18: refused as `<unknown>`).
+    /// An item of a type this server does not model stays raw.
+    #[test]
+    fn an_input_item_with_a_role_and_no_type_is_a_message() {
+        let items: Vec<InputItem> = serde_json::from_value(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "developer", "content": [{"type": "input_text", "text": "Be brief."}]},
+            {"type": "item_reference", "id": "x"},
+        ]))
+        .unwrap();
+        assert!(
+            matches!(&items[0], InputItem::Typed(TypedInputItem::Message(m)) if m.role == "user")
+        );
+        assert!(matches!(&items[1],
+            InputItem::Typed(TypedInputItem::Message(m)) if m.role == "developer"));
+        assert!(matches!(&items[2], InputItem::Raw(_)));
     }
 
     #[test]

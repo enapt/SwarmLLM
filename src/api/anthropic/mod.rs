@@ -18,7 +18,9 @@ mod types;
 pub use types::{AnthropicUsage, MessagesResponse, ResponseContentBlock};
 
 use crate::inference::chat_template;
-use convert::{is_connectivity_probe, resolve_model, to_internal_messages, to_sampling_params};
+#[cfg(test)]
+use convert::to_internal_messages;
+use convert::{is_connectivity_probe, resolve_model, to_sampling_params};
 #[cfg(test)]
 use sse::{serialize_anthropic_event, AnthropicSseEvent};
 use types::{AnthropicContent, ContentBlock, MessagesRequest};
@@ -220,6 +222,9 @@ pub async fn messages(
         req.model.len(),
         req.messages.len(),
         req.temperature.unwrap_or(1.0).into(),
+        // Anthropic's range: OpenAI's 0 to 2 let 1.5 sample hotter here than
+        // Anthropic's API would (field report 2026-12-18).
+        1.0,
     )?;
     // The caller's instruction to keep this request on this computer (#251
     // (2b)) — the header (Claude Code sends it through
@@ -255,9 +260,11 @@ pub async fn messages(
     if let Some(ref tools) = req.tools {
         super::validate_tools(
             tools,
-            |t| t.get("name").and_then(|v| v.as_str()),
+            // Every Anthropic tool has a name, server tools too: a missing
+            // one is refused as an empty one.
+            |t| Some(t.get("name").and_then(|v| v.as_str()).unwrap_or_default()),
             |t| t.get("description").and_then(|v| v.as_str()),
-            |t| t.get("input_schema").map(|s| s.to_string().len()),
+            |t| t.get("input_schema"),
         )?;
     }
 
@@ -340,10 +347,10 @@ pub async fn messages(
     }
 
     // Held, not refused here: what a model on this computer cannot read (a
-    // document as a PDF, an image it cannot decode) is refused where a path
-    // that would run it HERE begins — the cloud branches below read the raw
-    // request, and a cloud model reads it.
-    let converted = to_internal_messages(&req);
+    // document as a PDF, an image it cannot decode) or do (a server tool, an
+    // MCP server) is refused where a path that would run it HERE begins — the
+    // cloud branches below read the raw request, and a cloud model reads it.
+    let converted = convert::for_local_inference(&req);
     let sampling_params = to_sampling_params(&req);
     // The caller's `thinking`, as the template's `enable_thinking` (#391):
     // settled once, here, and handed to every path below.
@@ -685,6 +692,61 @@ fn route_model(model: &str) -> (&str, bool) {
 mod tests {
     use super::types::{AnthropicMessage, SystemBlock, SystemContent};
     use super::*;
+
+    /// **What only Anthropic's own API carries out is refused on the local
+    /// path, by name** (field report 2026-12-18): each was a 200 that did
+    /// nothing, and a server tool was handed to the model as the caller's.
+    /// Claude Code's own tools pass, and so do the Anthropic-defined tools the
+    /// CALLER runs.
+    #[test]
+    fn what_only_anthropics_api_does_is_refused_on_the_local_path() {
+        let request = |extra: serde_json::Value| -> MessagesRequest {
+            let mut body = serde_json::json!({
+                "model": "m", "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            serde_json::from_value(body).unwrap()
+        };
+        for (extra, says) in [
+            (
+                serde_json::json!({"mcp_servers": [{"type": "url", "url": "https://x", "name": "x"}]}),
+                "mcp_servers",
+            ),
+            (serde_json::json!({"container": "c"}), "container"),
+            (
+                serde_json::json!({"context_management": {"edits": []}}),
+                "context_management",
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+                "web_search_20250305",
+            ),
+        ] {
+            let err = convert::for_local_inference(&request(extra.clone()))
+                .expect_err(&extra.to_string());
+            assert!(err.to_string().contains(says), "{extra}: {err}");
+        }
+        assert!(
+            convert::for_local_inference(&request(serde_json::json!({"tools": [
+                {"name": "WebSearch", "input_schema": {"type": "object"}},
+                {"type": "bash_20250124", "name": "bash"}
+            ]})))
+            .is_ok()
+        );
+    }
+
+    /// **`/v1/messages` holds Anthropic's temperature range, 0 to 1** (field
+    /// report 2026-12-18): 1.5 was taken, under OpenAI's 0 to 2.
+    #[test]
+    fn the_messages_door_holds_anthropics_temperature_range() {
+        assert!(crate::api::validate_common_params(1, 1, 1.0, 1.0).is_ok());
+        let err = crate::api::validate_common_params(1, 1, 1.5, 1.0).expect_err("1.5");
+        assert!(err.0.to_string().contains("between 0 and 1"), "{}", err.0);
+        assert!(crate::api::validate_common_params(1, 1, 1.5, 2.0).is_ok());
+    }
 
     /// Each documented option is applied or refused naming its field (field
     /// report 2026-12-12, #593/#595): every value below came back 200.

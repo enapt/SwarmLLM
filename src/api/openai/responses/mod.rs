@@ -132,10 +132,8 @@ fn validate_responses_ingress(req: &ResponsesRequest) -> Result<(), ApiError> {
                 ToolDef::Raw(v) => v.get("description").and_then(|x| x.as_str()),
             },
             |t| match t {
-                ToolDef::Typed(TypedToolDef::Function { parameters, .. }) => {
-                    parameters.as_ref().map(|p| p.to_string().len())
-                }
-                ToolDef::Raw(v) => v.get("parameters").map(|p| p.to_string().len()),
+                ToolDef::Typed(TypedToolDef::Function { parameters, .. }) => parameters.as_ref(),
+                ToolDef::Raw(v) => v.get("parameters"),
             },
         )?;
     }

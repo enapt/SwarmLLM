@@ -52,7 +52,10 @@ static COLD_START_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
 ///   the one this server reads — a function named in them was never called;
 /// - `top_logprobs` only with `logprobs: true` (#596, OpenAI's rule);
 /// - `stream_options.include_usage` a boolean;
-/// - `modalities` each `"text"` or `"audio"`.
+/// - `modalities` each `"text"` or `"audio"`;
+/// - `prediction` OpenAI's shape, `{"type": "content", "content"}`. It is a
+///   hint for speed — OpenAI's reply is the same text with it or without — so
+///   a route that does not use it answers the same reply, and it is taken.
 fn validate_known_fields(req: &ChatCompletionRequest) -> Result<(), crate::error::SwarmError> {
     use crate::error::SwarmError::Validation;
     let set = |name: &str| req.extras.get(name).filter(|v| !v.is_null());
@@ -90,6 +93,24 @@ fn validate_known_fields(req: &ChatCompletionRequest) -> Result<(), crate::error
             return Err(Validation(
                 "stream_options.include_usage must be true or false".into(),
             ));
+        }
+    }
+    if let Some(prediction) = set("prediction") {
+        let content = prediction.get("content");
+        let readable = prediction.get("type").and_then(|t| t.as_str()) == Some("content")
+            && content.is_some_and(|c| {
+                c.is_string()
+                    || c.as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .all(|p| p.get("text").is_some_and(|t| t.is_string()))
+                    })
+            });
+        if !readable {
+            return Err(Validation(format!(
+                "prediction must be {{\"type\": \"content\", \"content\": <text or text \
+                 parts>}}, got {prediction}"
+            )));
         }
     }
     if let Some(modalities) = set("modalities") {
@@ -149,7 +170,12 @@ fn validate_chat_request(
         *sid = format!("{}:{}", key_hash, sid);
     }
 
-    super::validate_common_params(req.model.len(), req.messages.len(), req.temperature.into())?;
+    super::validate_common_params(
+        req.model.len(),
+        req.messages.len(),
+        req.temperature.into(),
+        2.0,
+    )?;
     super::validate_optional_sampling(
         Some(req.top_p as f64),
         req.top_logprobs,
@@ -187,10 +213,14 @@ fn validate_chat_request(
     // one clear error instead of a wrong result they have to debug.
     //
     // `n: 1` is accepted because it is the default and SDKs send it verbatim;
-    // only a request for MORE than one completion is refused. Likewise an empty
+    // any other value is refused — more than one completion, and also 0, a
+    // negative, a fraction or a string, which read as "not set" and were
+    // answered with one completion (field report 2026-12-18). Likewise an empty
     // `logit_bias` object is a no-op and passes.
-    if let Some(n) = req.extras.get("n").and_then(|v| v.as_u64()) {
-        if n > 1 {
+    match req.extras.get("n") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(n) if n.as_u64() == Some(1) => {}
+        Some(n) => {
             return Err(ApiError(crate::error::SwarmError::Validation(format!(
                 "n must be 1 — this server returns a single completion per request \
                  (asked for {n})"
@@ -235,11 +265,23 @@ fn validate_chat_request(
     }))?;
 
     if let Some(ref tools) = req.tools {
+        // Any other type was read as a function anyway (field report
+        // 2026-12-18: `type: "banana"` was a 200).
+        if let Some((i, other)) = tools
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.tool_type != "function")
+        {
+            return Err(ApiError(crate::error::SwarmError::Validation(format!(
+                "tools[{i}].type must be \"function\", got {:?}",
+                other.tool_type
+            ))));
+        }
         super::validate_tools(
             tools,
             |t| Some(t.function.name.as_str()),
             |t| t.function.description.as_deref(),
-            |t| t.function.parameters.as_ref().map(|p| p.to_string().len()),
+            |t| t.function.parameters.as_ref(),
         )?;
     }
 
@@ -405,6 +447,15 @@ pub(super) fn reject_unsupported_local_options(
         return Some(Validation(
             "audio output is not available from a model running on this machine — \
              ask for `modalities: [\"text\"]`, or choose a cloud model that speaks."
+                .to_string(),
+        ));
+    }
+    // Searching the web is a cloud model's tool; a model here answered from
+    // what it knew, as if it had searched (field report 2026-12-18).
+    if set("web_search_options").is_some() {
+        return Some(Validation(
+            "web_search_options: a model running on this machine cannot search the \
+             web — remove the field, or choose a cloud model that searches."
                 .to_string(),
         ));
     }
@@ -1852,6 +1903,51 @@ mod tests {
         assert_eq!(params.top_logprobs, 5);
     }
 
+    /// **`n` is 1 or refused, and a tool is a function or refused** (field
+    /// report 2026-12-18): `n: 0`, `-1`, `1.5`, `"3"` and `true` read as "not
+    /// set" and were answered once; `tools[0].type: "banana"` was read as a
+    /// function.
+    #[test]
+    fn the_door_takes_only_n_of_one_and_only_function_tools() {
+        let door = |extra: serde_json::Value| {
+            validate_chat_request(&mut chat_json(extra), &axum::http::HeaderMap::new())
+        };
+        for n in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("3"),
+            serde_json::json!(true),
+            serde_json::json!(3),
+        ] {
+            let err = door(serde_json::json!({ "n": n.clone() })).expect_err(&n.to_string());
+            assert!(err.0.to_string().contains("n must be 1"), "{n}: {}", err.0);
+        }
+        assert!(door(serde_json::json!({"n": 1})).is_ok());
+        let err = door(serde_json::json!({"tools": [
+            {"type": "banana", "function": {"name": "f"}}
+        ]}))
+        .expect_err("a banana tool");
+        assert!(err.0.to_string().contains("tools[0].type"), "{}", err.0);
+    }
+
+    /// **`developer` is the system role** (field report 2026-12-18), read on
+    /// chat completions as `/v1/responses` reads it, and written `system`.
+    #[test]
+    fn a_developer_message_is_a_system_message() {
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "developer", "content": "Be brief."},
+                         {"role": "user", "content": "hi"}]
+        }))
+        .expect("developer is a role");
+        assert!(matches!(req.messages[0].role, crate::types::Role::System));
+        assert_eq!(
+            serde_json::to_value(&req.messages[0].role).unwrap(),
+            "system"
+        );
+    }
+
     fn chat_json(extra: serde_json::Value) -> ChatCompletionRequest {
         let mut body = serde_json::json!({
             "model": "m", "messages": [{"role": "user", "content": "hi"}]
@@ -1910,6 +2006,11 @@ mod tests {
                 "include_usage",
             ),
             (serde_json::json!({"modalities": ["banana"]}), "modalities"),
+            (serde_json::json!({"prediction": "draft"}), "prediction"),
+            (
+                serde_json::json!({"prediction": {"type": "content"}}),
+                "prediction",
+            ),
         ] {
             let err =
                 validate_known_fields(&chat_json(extra.clone())).expect_err(&extra.to_string());
@@ -1923,6 +2024,9 @@ mod tests {
             serde_json::json!({"stream": true, "stream_options": {"include_usage": true}}),
             serde_json::json!({"modalities": ["text", "audio"]}),
             serde_json::json!({"tool_choice": "none"}),
+            serde_json::json!({"prediction": {"type": "content", "content": "draft"}}),
+            serde_json::json!({"prediction": {"type": "content",
+                                              "content": [{"type": "text", "text": "draft"}]}}),
         ] {
             assert!(
                 validate_known_fields(&chat_json(extra.clone())).is_ok(),
@@ -1949,6 +2053,10 @@ mod tests {
             (
                 serde_json::json!({"reasoning_effort": "banana"}),
                 "reasoning_effort",
+            ),
+            (
+                serde_json::json!({"web_search_options": {}}),
+                "web_search_options",
             ),
         ] {
             let err = reject_unsupported_local_options(&chat_json(extra.clone()))

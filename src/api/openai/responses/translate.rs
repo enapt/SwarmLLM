@@ -56,6 +56,22 @@ const DEFAULT_TOP_P: f32 = super::DEFAULT_TOP_P;
 fn responses_fields_held_here(req: &ResponsesRequest) -> Result<(), SwarmError> {
     use SwarmError::Validation;
     super::truncation::Truncation::settle(req.truncation.as_deref())?;
+    // A stored conversation or prompt this server does not keep: answered as
+    // a fresh request with neither until 2026-12-18 (field report).
+    if req.conversation.is_some() {
+        return Err(Validation(
+            "conversation: this server keeps no conversation objects — send \
+             previous_response_id, or the earlier turns in input"
+                .into(),
+        ));
+    }
+    if req.extras.get("prompt").is_some_and(|p| !p.is_null()) {
+        return Err(Validation(
+            "prompt: this server keeps no stored prompts — send the prompt's text as \
+             instructions or in input"
+                .into(),
+        ));
+    }
     let one_of = |field: &str, value: Option<&String>, allowed: &[&str]| match value {
         Some(v) if !allowed.contains(&v.as_str()) => Err(Validation(format!(
             "{field} must be one of {}, got {v:?}",
@@ -1003,6 +1019,21 @@ mod tests {
             swarmllm: None,
             extras: HashMap::new(),
         }
+    }
+
+    /// **A stored conversation or prompt is refused by name** (field report
+    /// 2026-12-18): each was answered as a fresh request without it.
+    #[test]
+    fn a_stored_conversation_or_prompt_is_refused_by_name() {
+        let mut req = req_text("hi");
+        req.conversation = Some(super::super::types::ConversationRef::Id("conv_123".into()));
+        let err = request_to_chat(&req, None).expect_err("a conversation");
+        assert!(err.to_string().contains("conversation"), "{err}");
+        let mut req = req_text("hi");
+        req.extras
+            .insert("prompt".into(), json!({"id": "pmpt_123"}));
+        let err = request_to_chat(&req, None).expect_err("a stored prompt");
+        assert!(err.to_string().contains("prompt"), "{err}");
     }
 
     #[test]

@@ -209,6 +209,51 @@ fn tool_result_content(
     Ok((text, images))
 }
 
+/// Is a tool of this `type` one Anthropic's own servers run — a search, a
+/// fetch, a sandbox — rather than one the caller's code runs? (`bash_*`,
+/// `text_editor_*` and `computer_*` are Anthropic-defined but the CALLER runs
+/// them, so a model here may call them like any tool.)
+fn runs_on_anthropics_servers(kind: &str) -> bool {
+    ["web_search", "web_fetch", "code_execution", "tool_search"]
+        .iter()
+        .any(|server| kind == *server || kind.starts_with(&format!("{server}_")))
+}
+
+/// The request as a model on this computer or the swarm reads it: what only
+/// Anthropic's own API carries out — an MCP server, a container, context
+/// editing, a server tool — refused by name, then the messages
+/// ([`to_internal_messages`]). Each was a 200 until 2026-12-18 (field report):
+/// the request answered as if the field had not been sent, and a server tool
+/// described to the model as one the caller would run, its call handed back
+/// for nobody to run. The cloud branches read the raw request instead, and
+/// Anthropic's API does all of it. Claude Code's own requests carry none of
+/// these (its `WebSearch` is a tool with an `input_schema`, captured
+/// 2026-12-18).
+pub(super) fn for_local_inference(req: &MessagesRequest) -> Result<Vec<ChatMessage>, SwarmError> {
+    for field in ["mcp_servers", "container", "context_management"] {
+        if req.extras.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(SwarmError::Validation(format!(
+                "{field} is carried out by Anthropic's own API, which a model on this \
+                 computer or the swarm does not run — remove it, or choose a Claude model"
+            )));
+        }
+    }
+    for (i, tool) in req.tools.iter().flatten().enumerate() {
+        let kind = tool
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if runs_on_anthropics_servers(kind) {
+            return Err(SwarmError::Validation(format!(
+                "tools[{i}] is `{kind}`, a tool Anthropic's servers run — a model on this \
+                 computer or the swarm cannot run it. Remove it, or offer it as a tool your \
+                 code runs (with an input_schema)"
+            )));
+        }
+    }
+    to_internal_messages(req)
+}
+
 /// Convert Anthropic messages to internal ChatMessage format.
 ///
 /// A user's image blocks become images at their place in the text
