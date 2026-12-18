@@ -1,5 +1,98 @@
 # Changelog
 
+## [0.3.351-alpha] — 2026-12-18
+
+**A computer no longer fetches the last parts of a model nobody runs, only to give them back within the hour.** A
+computer holding all but a few parts of a model fetches the rest so it can answer with no hop. It did that for models
+nobody had run: on 2026-12-17 a full computer fetched the last two parts of a model on its trial at 10:27, the trial
+ended at 11:42 with nobody running it, and the rule that gives back unused models gave seven parts back — two
+downloads spent on a model the next pass thinned. It now completes a model only once somebody runs it: its owner
+chose it, a request is running, it is a reference or guessing model, it ran here lately, or another computer serves
+it. A model still on its trial counts only once the network has served it. The node's log says once per model when a
+completion waits. `SWARMLLM_COMPLETE_ONLY_RUN=0` restores the old behaviour. (`d738e4445`, `3db70ff8f`, #452)
+
+**A part with one copy too many loses one copy, not every holder's at once.** When a part was held by more
+computers than its target, every holder could give its copy back in the same pass, and the part was downloaded again
+minutes later. On 2026-12-17 one computer fetched the same 988 MB part four times in 3.5 hours: each pass that gave it
+back counted three or four holders against a target of two, and each fetch counted one. The holders of a part now
+agree without a coordinator which of them keep it: only those ranked below the first two give theirs back. This is the
+order the room give-back already used. A part a computer does not hold is never fetched because of where it ranks.
+`SWARMLLM_SHED_BY_RANK=0` restores the old behaviour. (`0600c75e3`, #620)
+
+**A part being copied from another computer is announced while it comes, so others do not copy it too.** Other
+computers count a download under way as a copy on its way, and do not fetch the same part themselves. Only downloads
+from HuggingFace were announced, though. A part copied from another computer stayed invisible until it landed, so several
+computers would each see one copy, all fetch it, then all hold a part two were enough for. The copy now says so from its
+first request and every 5 % after. `SWARMLLM_ANNOUNCE_PEER_FETCH=0` turns it off. (`0f513b383`, #620)
+
+**A computer downloading a model part no longer holds up everything else it is doing.** Each 8 MiB piece of a
+part arriving from another computer was written to disk on the loop that handles all of the computer's network
+messages. When the disk was slow to take it, that loop waited 100-400 ms, and so did pings, gossip and the tokens
+of any split the computer serves. Pieces are now written alongside, and the download carries on when each write is
+done. Over a 2.2 GB test transfer, writing inline held the loop 4 times (202-893 ms); writing alongside never did
+at normal logging, at the same speed. `SWARMLLM_CHUNK_WRITE=loop` restores the old behaviour. (`8f513c3c6`, #619)
+
+**The Network page says more about each computer.** The round-trip column shows the least this computer has
+measured to each one, once three were measured and never more than the last one, where it showed the last single
+sample, which jumps between ~5 and ~150 ms against a computer a millisecond away; hover for the count and the last
+one. A "Relayed" tag marks a computer reached only through a relay, naming the relay. "N releases behind" sits beside
+a computer's version, and its own speed estimate on a 7B model is on the hover text of its hardware.
+`/api/admin/peers` and the dashboard's live list carry `reached` (`direct` / `relayed`) and `relayed_via`.
+(`da2390e56`, `fc373c7b8`, #578)
+
+**A model part larger than 1 GiB can be fetched from another computer.** A part holding one large piece of a model
+that cannot be cut — the Llama 3.3 70B's last part, its output head, is 1.41 GB — was refused by every computer
+asking another for it, because a part's size was held to twice the size models are cut at. One computer refused it 57
+times, each after its holder had begun sending. The limit is now the size the model's own description gives the
+part, up to 4 GiB. (`12b50cab9`)
+
+**A computer given a part range keeps listing every part it holds.** The advanced `--shards A-B` setting, which
+is remembered across restarts, is for splitting the one model a computer runs by hand. On a computer running no
+model by hand it applied to every model it keeps: after each restart it listed only those part numbers of each model
+for the 1.5-2 hours it took to list the rest again, and on a full disk it kept the first ten parts of dozens of
+models while giving the rest back. Without a model run by hand the range is now ignored, with a warning at start;
+`--shards all` still clears it. (`a45f6adee`, #618, #550)
+
+**Split planning fixes from the last release's review.** A machine running two back-to-back pieces of one split was
+judged as if each ran alone on its card, so two 20-layer pieces on a 30-layer card each read as fitting and the plan
+was credited a speed only an all-card plan reaches; it is now judged with the first piece loaded. And the dashboard's
+route preview and the warm-up while you type no longer use up the planner's occasional try of the plan without a
+guessing model — those tries are for real requests, which measure them. (`5cb78278e`)
+
+**A computer can be asked to run a slice of a model on its graphics card instead of beside it — off until it is
+measured.** A computer that has loaded a wide range of a model's layers serves any slice of that range from what it
+loaded, on the devices it was loaded to: its card holds the range's first layers, so a slice from further in runs
+mostly on its processor. On 2026-12-16 the same 43-layer slice of a 27B model ran in 69 ms a round loaded on its own
+(39 layers on the card) against 129-239 ms served from a wider copy. A computer now honours a request to load the
+slice on its own: only where its copy is idle and its owner's conversation is over, the slice fits wholly on its
+card, and at most once in 10 minutes per model (`SWARMLLM_FRESH_SLICE=0` turns this off). The planner can price that
+reload against the copy and ask for it, but it asks only with `SWARMLLM_FRESH_ASK=1` until a measurement across two
+computers shows it pays; computers that cannot read the request are never sent it. (#574)
+
+**Smaller things.**
+- The dashboard's Network tile says, on hover, what this computer's upload since its start carried: parts of models
+  for other computers, questions and answers, news about models and computers, and the rest (finding computers,
+  relaying, encryption) — so a busy connection can be told apart from a computer serving others; a counted zero
+  reads 0 KB there and in the relaying note, where both showed a dash. (`9950cf529`, #578)
+- Each 8 MiB chunk of a part fetched from another computer is no longer copied on the network loop only for its
+  length to be read. (`75d86fccd`, #619)
+- Round-trip records of computers that have left the network are forgotten half an hour after they leave (one that
+  comes back sooner keeps its figure); before, every computer ever heard from kept its entry. (`ed9e29495`, #616)
+- A start no longer warns "Skipping model directory without manifest" for an empty folder a removed model left
+  behind — a tester's node warned eight times at every start. (`9e608354c`)
+- Counted messages say "1 computer" and "1 part" in every language, where eight said "1 computers" or "1 parts" — a
+  new computer's first connection read "Connected to 1 computers". The rewrite also fixes the old German, Chinese,
+  Japanese, Korean, Thai, Indonesian, Vietnamese and Russian wording of those messages. (`e5eb18e92`)
+- A split's log line now predicts the cost that chose the plan, where a plain plan beating the plan that leaves room
+  for the guessing model was priced again at a yield it could not get. (`4f85a90f7`)
+- Two figures the planner and the computer running a split each kept their own copy of (how long a computer counts as
+  having a model loaded, and how far a model's own guess head guesses) are now one each. (`ea9478f2c`)
+- A computer that only answered another's question about room no longer logs a warning when that reply ends ("a
+  request's end from a computer that does not own it") — nothing of the reply was there. (`db8a3d309`)
+- A model's details panel builds its basic and advanced rows through one builder that escapes every label; only the
+  advanced copy did. Both labels come from the translations, so nothing reached the page unescaped. (`6a150f253`)
+- CI: two pinned workflow actions updated (cosign-installer 4.1.4, setup-node 7.2.0). (`738c954d9`)
+
 ## [0.3.350-alpha] — 2026-12-17
 
 **A full computer now makes room for the models people use, and stays under its own storage limit.** Every computer's
