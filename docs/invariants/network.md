@@ -945,6 +945,22 @@ Don't:
   evict a model must do the same or stale figures will inflate future
   ShardId-reuse scores.
 
+**A holder that disconnected is AWAY, not gone, for the download pass (2026-12-18, #625).** A disconnect removes the
+peer from every part's holders at once (`remove_peer_from_all_shards`, `connections.rs`), which routing needs — a
+dead holder offered as a candidate cost a 120 s first-token wait — but the download pass read the same count, so a
+restart of a few minutes looked like a part short of copies. Proxmox on .351 fetched the 27B's parts 6 and 7 at
+`holders=1 asks_room=Some(Scarce)` 25 s after this node went down, and pruned them at `holders=3`/`4` within a minute of
+its return: three cycles in one morning, none while it stayed up, and every release's auto-update restarts the whole
+fleet within minutes. The registry now remembers WHO left each part (`holders_left`), and
+**`ModelRegistry::holders_away_within`** names those that left within a window and hold the part by no record since —
+a reconnected peer holds nothing until its next parts list (gotcha #731). Only `scoring::gather_candidates` adds them,
+for `HOLDER_MAY_RETURN_WITHIN` (10 min), and only beside a live holder or fetch: an away computer is a copy, never a
+source, and a candidate's `holder_count` of 0 is what sends its fetch to the origin (`download.rs`, `has_peer_holders`).
+Routing and prune never do — prune counting an away holder would shed the
+last live copy. Prior art: HDFS re-replicates a datanode's blocks only once it is declared dead (~10.5 min without
+heartbeats); Ceph rebalances a down OSD's data only once it is marked out (`mon_osd_down_out_interval`, 600 s). A/B
+`SWARMLLM_HOLDERS_AWAY=0`.
+
 ## A report built to be handed to a stranger is a publishing surface (2026-09-01)
 
 **`network::redact::redact_addresses`** hides every host in the diagnostics

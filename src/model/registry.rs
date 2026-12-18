@@ -258,11 +258,12 @@ pub struct ModelRegistry {
     stale_after: Duration,
     /// Local node ID — never evicted from holder sets.
     local_node_id: Option<NodeId>,
-    /// When a holder of each part last left (a disconnect or the stale-peer
-    /// sweep: [`Self::remove_peer_from_all_shards`]); read only by
-    /// [`Self::a_holder_left_within`]. Entries older than
-    /// [`HOLDER_MAY_RETURN_WITHIN`] are swept at the next departure.
-    holder_left_at: DashMap<ShardId, Instant>,
+    /// Which holders of each part left, and when (a disconnect or the
+    /// stale-peer sweep: [`Self::remove_peer_from_all_shards`]); read by
+    /// [`Self::a_holder_left_within`] and [`Self::holders_away_within`].
+    /// Entries older than [`HOLDER_MAY_RETURN_WITHIN`] are swept at the next
+    /// departure.
+    holders_left: DashMap<ShardId, Vec<(NodeId, Instant)>>,
     /// When this registry began hearing holders: this node's start.
     listening_since: Instant,
 }
@@ -285,7 +286,7 @@ impl ModelRegistry {
             standing_hook: std::sync::OnceLock::new(),
             stale_after: STALE_HOLDER_AFTER,
             local_node_id: None,
-            holder_left_at: DashMap::new(),
+            holders_left: DashMap::new(),
             listening_since: Instant::now(),
         }
     }
@@ -310,7 +311,7 @@ impl ModelRegistry {
             standing_hook: std::sync::OnceLock::new(),
             stale_after: STALE_HOLDER_AFTER,
             local_node_id: Some(local_node_id),
-            holder_left_at: DashMap::new(),
+            holders_left: DashMap::new(),
             listening_since: Instant::now(),
         }
     }
@@ -2214,27 +2215,55 @@ impl ModelRegistry {
 
     /// Remove a peer from all shard holder entries (e.g., peer went offline).
     /// Uses reverse index for O(shards_held) instead of O(all_shards).
-    /// Each part it held is noted as having lost a holder just now
-    /// ([`Self::a_holder_left_within`]): one that reconnects brings it back.
+    /// Each part it held is noted as having lost THIS holder just now
+    /// ([`Self::a_holder_left_within`], [`Self::holders_away_within`]): one
+    /// that reconnects brings it back.
     pub fn remove_peer_from_all_shards(&self, node_id: &NodeId) {
         if let Some((_, shards)) = self.node_shards.remove(node_id) {
             let now = Instant::now();
-            self.holder_left_at
-                .retain(|_, at| now.duration_since(*at) < HOLDER_MAY_RETURN_WITHIN);
+            self.holders_left.retain(|_, left| {
+                left.retain(|(_, at)| now.duration_since(*at) < HOLDER_MAY_RETURN_WITHIN);
+                !left.is_empty()
+            });
             for shard_id in shards {
                 if let Some(mut holders) = self.shard_holders.get_mut(&shard_id) {
                     holders.remove(node_id);
                 }
-                self.holder_left_at.insert(shard_id, now);
+                let mut left = self.holders_left.entry(shard_id).or_default();
+                left.retain(|(n, _)| n != node_id);
+                left.push((node_id.clone(), now));
             }
         }
     }
 
     /// Did a holder of `shard_id` leave less than `window` ago?
     pub fn a_holder_left_within(&self, shard_id: &ShardId, window: Duration) -> bool {
-        self.holder_left_at
+        self.holders_left
             .get(shard_id)
-            .is_some_and(|at| at.elapsed() < window)
+            .is_some_and(|left| left.iter().any(|(_, at)| at.elapsed() < window))
+    }
+
+    /// The computers that held `shard_id`, left less than `window` ago, and
+    /// hold it again by no record since — away, and likely to return with it:
+    /// a restart is minutes, and a reconnected peer holds nothing here until
+    /// its next parts list (gotcha #731). The download pass counts them as
+    /// copies for [`HOLDER_MAY_RETURN_WITHIN`] (#625), as HDFS counts a
+    /// datanode's replicas until it is declared dead (~10.5 min) and Ceph a
+    /// down OSD's until it is marked out (`mon_osd_down_out_interval`, 600 s)
+    /// — never as a holder a request may be sent to.
+    pub fn holders_away_within(&self, shard_id: &ShardId, window: Duration) -> Vec<NodeId> {
+        // A copy, so no guard of `holders_left` is held beside one of
+        // `shard_holders` (a departure takes them one after the other).
+        let Some(left) = self.holders_left.get(shard_id).map(|l| l.clone()) else {
+            return Vec::new();
+        };
+        let holding = self.shard_holders.get(shard_id);
+        left.iter()
+            .filter(|(node, at)| {
+                at.elapsed() < window && holding.as_ref().is_none_or(|h| !h.contains_key(node))
+            })
+            .map(|(node, _)| node.clone())
+            .collect()
     }
 
     /// How long this registry has been hearing holders: this node's uptime.
@@ -2567,6 +2596,51 @@ impl Default for ModelRegistry {
 mod tests {
     use super::*;
     use crate::types::*;
+
+    /// #625: a holder that disconnects is AWAY for a part it held — until a
+    /// record shows it holding the part again, or the window passes — and
+    /// never for a part it did not hold.
+    #[test]
+    fn a_holder_that_left_is_away_until_it_holds_the_part_again() {
+        let registry = ModelRegistry::new();
+        let part = ShardId {
+            model_id: ModelId("m".into()),
+            index: 1,
+        };
+        let other = ShardId {
+            model_id: ModelId("m".into()),
+            index: 2,
+        };
+        let (stays, leaves) = (NodeId([2; 32]), NodeId([3; 32]));
+        registry.record_shard_holder(part.clone(), stays.clone());
+        registry.record_shard_holder(part.clone(), leaves.clone());
+        let window = HOLDER_MAY_RETURN_WITHIN;
+        assert!(
+            registry.holders_away_within(&part, window).is_empty(),
+            "control: nobody left"
+        );
+        registry.remove_peer_from_all_shards(&leaves);
+        assert_eq!(
+            registry.holders_away_within(&part, window),
+            vec![leaves.clone()]
+        );
+        assert!(registry.a_holder_left_within(&part, window));
+        assert!(
+            registry.holders_away_within(&other, window).is_empty(),
+            "a part it never held"
+        );
+        assert!(
+            registry
+                .holders_away_within(&part, Duration::ZERO)
+                .is_empty(),
+            "past the window it is counted out"
+        );
+        registry.record_shard_holder(part.clone(), leaves.clone());
+        assert!(
+            registry.holders_away_within(&part, window).is_empty(),
+            "back, and holding it: a holder again, never counted twice"
+        );
+    }
 
     /// The two branches an API surface must keep apart, because they need
     /// opposite things from the user.

@@ -503,7 +503,29 @@ impl AutoShardManager {
                         None => v.len(),
                     })
                     .unwrap_or(0);
-                let holder_count = holders.len() + peer_dl_count;
+                // A holder that left minutes ago is away, not gone: counted as
+                // a copy for `HOLDER_MAY_RETURN_WITHIN` (#625). Counted out at
+                // once, every restart of a holder read as a part short of
+                // copies: peers fetched it and gave it back on its return
+                // (2026-12-18, three cycles on one node in a morning). Only
+                // beside a LIVE holder or fetch: an away computer is a copy,
+                // never a source, so a part with none live stays a hole
+                // (`holder_count` 0 is what sends a fetch to the origin,
+                // `download.rs` `has_peer_holders`).
+                let live = holders.len() + peer_dl_count;
+                let away = if live > 0 && counts_holders_away() {
+                    registry
+                        .holders_away_within(
+                            &shard_id,
+                            crate::model::registry::HOLDER_MAY_RETURN_WITHIN,
+                        )
+                        .iter()
+                        .filter(|n| allowed_set.as_ref().is_none_or(|a| a.contains(*n)))
+                        .count()
+                } else {
+                    0
+                };
+                let holder_count = live + away;
                 let fills_a_hole = fills_a_hole(assembling_an_asked_model, holder_count);
 
                 // Check if this shard is in our configured --shards range but missing
@@ -1260,6 +1282,14 @@ impl AutoShardManager {
 /// pulled onto every machine.
 pub(super) fn fills_a_hole(assembling_an_asked_model: bool, holder_count: usize) -> bool {
     assembling_an_asked_model && holder_count == 0
+}
+
+/// The A/B switch for #625: `SWARMLLM_HOLDERS_AWAY=0` counts a holder out of
+/// a part's copies the moment it disconnects, as before — every restart of a
+/// holder then reads as a part short of copies.
+fn counts_holders_away() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_HOLDERS_AWAY").as_deref() != Ok("0"))
 }
 
 /// Is a part SCARCE — a reason it may ask a full node for room
@@ -3936,6 +3966,58 @@ mod holes_first {
             !matches!(room_for_part_1(), Some(Some(_))),
             "two computers hold it: popularity alone asks no further room"
         );
+    }
+
+    /// #625: a holder that disconnects is away, not gone. Counted out at once,
+    /// a restart of one of two holders read as a part one computer holds and
+    /// the others fetched it, then gave it back when the holder returned
+    /// (2026-12-18, Proxmox: the 27B's parts 6 and 7, three times in a
+    /// morning, each 25 s after a holder went down). For
+    /// `HOLDER_MAY_RETURN_WITHIN` it still counts.
+    #[test]
+    fn a_holder_that_just_disconnected_still_counts_as_a_copy() {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 2;
+        let (state, manager) = make_test_manager_with_config(config);
+        let local = state.identity.node_id().clone();
+        let fresh =
+            register_manifest_with_sized_shards(&state, "fresh", 8, &[(0, 4), (4, 8)], 100 * MIB);
+        let peers: Vec<_> = (2..=3)
+            .map(|byte| peer_with_disk(&state, byte, None, 100_000))
+            .collect();
+        holds(&state, &fresh, &local, &[0]);
+        write_sparse_shards(&state, &fresh, [0], 100 * MIB);
+        holds(&state, &fresh, &peers[0], &[0, 1]);
+        holds(&state, &fresh, &peers[1], &[1]);
+        reading_names(&state, &[&fresh]);
+        let room_for_part_1 = || {
+            manager
+                .gather_candidates(&local, 0)
+                .into_iter()
+                .find(|c| c.model_id == fresh && c.shard_index == 1)
+                .map(|c| c.asks_room)
+        };
+        assert!(
+            !matches!(room_for_part_1(), Some(Some(_))),
+            "control: two computers hold it, and it asks no room"
+        );
+        // A disconnect, as `connections` handles one.
+        state.peer_registry.remove(&peers[1]);
+        state.model_registry.remove_peer_from_all_shards(&peers[1]);
+        assert!(
+            !matches!(room_for_part_1(), Some(Some(_))),
+            "one of the two restarting: still two copies, and nothing to fetch"
+        );
+        // Both away: no computer can send it, so it counts no holder — the
+        // origin is asked, as before (an away computer is never a source).
+        state.peer_registry.remove(&peers[0]);
+        state.model_registry.remove_peer_from_all_shards(&peers[0]);
+        let part_1 = manager
+            .gather_candidates(&local, 0)
+            .into_iter()
+            .find(|c| c.model_id == fresh && c.shard_index == 1)
+            .map(|c| c.holder_count);
+        assert_eq!(part_1, Some(0), "no live holder: a hole, as before");
     }
 
     /// A further copy of a model people use outscores one of a model only

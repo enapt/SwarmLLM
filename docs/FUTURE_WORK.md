@@ -10596,6 +10596,37 @@ known name) until it is known not to be a marker, in `StreamingToolText`, the bu
 names and spellings as the unstreamed scrubber, one list. Prior art: none scrubs (llama.cpp, vLLM, Ollama print what
 the model wrote); the scrubber is ours, for model files whose template disagrees with their weights.
 
+#### #625 — A holder's restart makes its peers fetch its parts, and give them back when it returns
+`P2` · placement · **BUILT 2026-12-18** (download pass; field check after the next release's auto-update) · from the .351 field check (Proxmox, #620's residual)
+
+A computer's parts leave every peer's holder count the moment it disconnects (`remove_peer_from_all_shards`,
+`network/manager/connections.rs`), so a restart of a few minutes reads as a part short of copies: Proxmox, on .351 with
+both #620 fixes on, fetched the 27B's parts 6 and 7 at `holders=1 … asks_room=Some(Scarce)` 25 s after this node
+(225e6fe7) disconnected, and gave them back at `holders=3`/`4` within a minute of its return — three cycles on
+2026-12-18 (01:14-01:59, 03:34-03:38, 03:48-03:53 out; fetches 01:18, 03:34-03:36, 03:48-03:49; prunes 02:00, 03:39,
+03:54), ~350 MB a part each time, and none while it stayed connected (02:25-03:34, 03:54-07:57: blips of ≤ 8 s
+cycled nothing). The outages were this node's own gate, deploy and rig restarts — and every release's auto-update
+restarts every node within minutes, so the shape is fleet-wide once a release lands. Not #620's rank rule failing: one
+of three holders sheds, as designed. Prior art: HDFS declares a datanode dead (and re-replicates its blocks) only after
+~10.5 min without heartbeats (`2 × dfs.namenode.heartbeat.recheck-interval + 10 × dfs.heartbeat.interval`); Ceph marks
+a down OSD "out" — and rebalances — only after `mon_osd_down_out_interval` (600 s). Both keep a restart from moving data.
+Scope: a departed holder still counts toward a part's copies for a grace (~10 min) in the download pass's
+replication questions only (scarce, below the target, the ring) — never in routing, which must not send work to it;
+a HOLE (no holder left) waits too, as Ceph's degraded state does, unless nobody else holds the part anywhere it was
+ever seen. Measure: the same field check after the next release's auto-update — fetches at `holders=1` of parts the
+restarting node holds, before and after. Found by a root-cause pass that named the flapping peer by address; it was us.
+**Built 2026-12-18**: the registry remembers WHICH holder left each part (`holders_left`, was only when) and answers
+`ModelRegistry::holders_away_within(part, window)` — left within the window and holding it again by no record since (a
+reconnected peer holds nothing until its next parts list, gotcha #731). The download pass (`scoring::gather_candidates`)
+adds them to `holder_count` for `HOLDER_MAY_RETURN_WITHIN` (10 min, the window the registry already used to word a gap,
+Ceph's figure) — only beside a LIVE holder or fetch, so scarce / below-target read a restarting holder as a copy while
+a part with no live source stays a hole fetched from the origin (`holder_count` 0 is what sends a fetch there; a review
+caught the first cut sending it to ask peers nobody could answer). Routing and prune still count live holders only
+(prune counting it would shed the last LIVE copy). Tests `a_holder_that_left_is_away_until_it_holds_the_part_again`
+(registry), `a_holder_that_just_disconnected_still_counts_as_a_copy` (download pass). A/B `SWARMLLM_HOLDERS_AWAY=0`.
+Not covered: carrying, near chains and card runs re-plan from the machines in scope, and a departed machine leaves
+scope at once — a 10-min grace there is the residual, if the field check shows those fetching on a restart.
+
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P3` · scheduling · open — 2026-12-18 · from a field report's measurements (2026-12-12, v0.3.341)
 
