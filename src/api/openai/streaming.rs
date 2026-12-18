@@ -75,7 +75,8 @@ fn build_chat_completion_response(
     // A local model can only express a tool call as text, so recover it here.
     // Gated on the request actually carrying tools: otherwise a model asked to
     // "reply in JSON" could have a legitimate answer reinterpreted as a call.
-    // Truncated output deliberately stays text (see `api::tool_parse`).
+    // A call the budget cut short is neither a call nor content
+    // (`tool_parse::cut_call_starts_at`).
     let (content, reasoning_content, tool_calls, finish_reason) = if tools.requested() {
         // A call the request's `tool_choice` refuses fails the reply (#595).
         match crate::api::tool_parse::parse_tool_calls(&content, tools)? {
@@ -107,6 +108,12 @@ fn build_chat_completion_response(
             None => {
                 let (content, unfinished) =
                     crate::api::tool_parse::split_unfinished_reasoning(content);
+                let content = crate::api::tool_parse::content_without_a_cut_call(
+                    &content,
+                    crate::api::tool_parse::CutShort::of(&finish_reason),
+                    tools,
+                )
+                .to_string();
                 (
                     Some(content),
                     crate::api::tool_parse::scratchpads_in_order(reasoning, unfinished),
@@ -1044,6 +1051,7 @@ async fn emit_openai_tool_calls(
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
     buffered: &mut crate::api::tool_parse::StreamingToolText,
     ended: crate::inference::ReplyEnded<'_>,
+    cut: crate::api::tool_parse::CutShort,
 ) -> crate::api::tool_parse::Flushed {
     use crate::api::tool_parse::Flushed;
     buffered.reply_ended(ended);
@@ -1078,7 +1086,7 @@ async fn emit_openai_tool_calls(
     let leftover = if made_a_call {
         buffered.pending_content()
     } else {
-        buffered.pending_all()
+        buffered.pending_all_but_a_cut_call(cut)
     };
     if let Some(text) = leftover {
         let _ = crate::api::sse_send_live(
@@ -1252,7 +1260,8 @@ async fn router_inference_stream(
                 let ended =
                     crate::inference::ReplyEnded::of(event.matched_stop_sequence.as_deref());
                 if !buffered.is_empty() {
-                    match emit_openai_tool_calls(&sse_tx, &mut buffered, ended).await {
+                    let cut = crate::api::tool_parse::CutShort::of(&reason);
+                    match emit_openai_tool_calls(&sse_tx, &mut buffered, ended, cut).await {
                         crate::api::tool_parse::Flushed::Calls => {
                             reason = "tool_calls".to_string();
                         }
@@ -1657,7 +1666,8 @@ pub(super) async fn split_stream_response(
         // Unconditional — see the sibling flush in the router path.
         let ended = crate::inference::ReplyEnded::of(ended_at.as_deref());
         if !buffered.is_empty() {
-            match emit_openai_tool_calls(&tx, &mut buffered, ended).await {
+            let cut = crate::api::tool_parse::CutShort::of(&finish);
+            match emit_openai_tool_calls(&tx, &mut buffered, ended, cut).await {
                 crate::api::tool_parse::Flushed::Calls => finish = "tool_calls".to_string(),
                 crate::api::tool_parse::Flushed::Text => {}
                 // Its failure frame went out: the reply ended in error (#595),
@@ -2660,9 +2670,13 @@ mod route_in_body_tests {
         let _ = buffered.push(
             "Let me check. <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Trento\"}}\n</tool_call>",
         );
-        let flushed =
-            emit_openai_tool_calls(&tx, &mut buffered, crate::inference::ReplyEnded::Otherwise)
-                .await;
+        let flushed = emit_openai_tool_calls(
+            &tx,
+            &mut buffered,
+            crate::inference::ReplyEnded::Otherwise,
+            crate::api::tool_parse::CutShort::No,
+        )
+        .await;
         assert_eq!(flushed, crate::api::tool_parse::Flushed::Refused);
         drop(tx);
         let mut failed = false;
@@ -2798,6 +2812,37 @@ mod route_in_body_tests {
     /// Qwen's XML call becomes `tool_calls` with its arguments typed by the
     /// tool's schema (#395): the surface hands the parser the definitions,
     /// not a flag, so an integer argument arrives as a number.
+    #[test]
+    fn a_call_the_budget_cut_short_is_no_call_and_no_content() {
+        let tools = crate::api::tool_parse::RequestTools::from_definitions(
+            Some(&[serde_json::json!({"type": "function", "function": {"name": "f"}})]),
+            None,
+            true,
+        );
+        let reply = serde_json::to_value(
+            build_chat_completion_response(
+                "id".into(),
+                0,
+                "m".into(),
+                "<tool_call>\n{\"name\": \"f\",".into(),
+                None,
+                "length".into(),
+                1,
+                8,
+                None,
+                &[],
+                &tools,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let choice = &reply["choices"][0];
+        assert_eq!(choice["finish_reason"], "length");
+        assert_eq!(choice["message"]["content"], "");
+        assert!(choice["message"]["tool_calls"].is_null(), "{choice}");
+    }
+
     #[test]
     fn a_qwen_xml_call_is_a_tool_call_typed_by_its_schema() {
         let tools = crate::api::tool_parse::RequestTools::from_definitions(

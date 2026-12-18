@@ -51,10 +51,12 @@
 //! ## What this does not do
 //!
 //! No attempt is made to repair truncated JSON. A generation that hits
-//! `max_tokens` mid-object is reported as text, not as a silently-wrong tool
-//! call — inventing arguments a user never approved would be worse than
-//! surfacing the raw output. (The report that prompted this work included
-//! exactly such a truncated response, `finish_reason: "length"`.)
+//! `max_tokens` mid-call is never reported as a silently-wrong tool call —
+//! inventing arguments a user never approved would be worse than either other
+//! answer. (The report that prompted this work included exactly such a
+//! truncated response, `finish_reason: "length"`.) Nor is the cut call handed
+//! back as the reply's text: where one recognisably began, the content ends
+//! there ([`cut_call_starts_at`]) and `finish_reason: "length"` says why.
 
 use serde_json::Value;
 
@@ -585,6 +587,98 @@ pub fn leading_content(text: &str) -> Option<&str> {
         return None;
     }
     (!prefix.is_empty()).then_some(prefix)
+}
+
+/// Did the token budget cut the reply short? Read with [`cut_call_starts_at`]:
+/// a reply cut short can stop inside a call. REQUIRED by both stream flush
+/// helpers, so a surface cannot release a cut call as text by leaving it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutShort {
+    ByTheBudget,
+    No,
+}
+
+impl CutShort {
+    /// From a finish reason in either surface's words: OpenAI's `"length"`,
+    /// Anthropic's `"max_tokens"`.
+    pub(crate) fn of(finish_reason: &str) -> Self {
+        if matches!(finish_reason, "length" | "max_tokens") {
+            Self::ByTheBudget
+        } else {
+            Self::No
+        }
+    }
+}
+
+/// Where a call cut short by the token budget begins, in a reply no call
+/// could be read from — its content ends there; `None` when nothing that
+/// recognisably starts a call is there to cut.
+///
+/// A field report (2026-12-12, #621 (20)) asked for a 200-character argument
+/// with `max_tokens: 8`: Qwen2.5-0.5B's reply came back as the content
+/// `<tool_call>\n{"name": "f",` and Mistral-7B's as `{"tool_calls": [{"name"`,
+/// both `finish_reason: "length"` — half a call shown to the user as the
+/// assistant's words. Prior art splits two ways: OpenAI returns the call with
+/// its arguments cut (`finish_reason: "length"`); vLLM's Hermes parser and
+/// llama.cpp hand the text back as content when the call does not parse. We
+/// do neither — no call is invented from a cut one (module docs), and none is
+/// shown as text.
+///
+/// "Recognisably" is narrower than [`content_prefix_len`]'s "could be": a cut
+/// reply's held tail is the model's own text, so it is dropped only where it
+/// opens with a framed marker (`<tool_call>`, `[TOOL_CALLS]`, …; Phi-4's
+/// `functools` only before its `[`), or with a JSON object — bare, in a list
+/// or a code fence — whose first key is a call's: `tool_calls` (the format
+/// [`format_tool_prompt`] asks for), `function`, `type: "function"`, or
+/// `name` naming a tool the request offered. A brace in ordinary prose, or
+/// JSON the caller asked for, stays content.
+pub(crate) fn cut_call_starts_at(text: &str, tools: &RequestTools) -> Option<usize> {
+    let framed = before_any_marker(text, &FRAMED_CALL_MARKERS);
+    let at = content_prefix_len(text).min(framed);
+    if at >= text.len() {
+        return None;
+    }
+    let mut tail = text[at..].trim_start();
+    if let Some(fenced) = tail.strip_prefix("```") {
+        tail = fenced
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric())
+            .trim_start();
+    }
+    if let Some(marker) = FRAMED_CALL_MARKERS.iter().find(|m| tail.starts_with(**m)) {
+        let after = &tail[marker.len()..];
+        let word_marker = marker.chars().all(|c| c.is_ascii_alphanumeric());
+        return (!word_marker || after.is_empty() || after.trim_start().starts_with('['))
+            .then_some(at);
+    }
+    let object = tail.strip_prefix('[').map_or(tail, str::trim_start);
+    let body = object.strip_prefix('{')?.trim_start();
+    let (key, rest) = body.strip_prefix('"')?.split_once('"')?;
+    let value = || -> Option<&str> {
+        let quoted = rest.trim_start().strip_prefix(':')?.trim_start();
+        quoted.strip_prefix('"')?.split_once('"').map(|(v, _)| v)
+    };
+    match key {
+        "tool_calls" | "tool_call" | "function" => Some(at),
+        "type" => (value()? == "function").then_some(at),
+        "name" => tools.defines(value()?).then_some(at),
+        _ => None,
+    }
+}
+
+/// A reply no call was read from, as content: whole, unless the budget cut it
+/// short inside a call ([`cut_call_starts_at`]) — then only what came before
+/// the call. The non-streamed half of [`StreamingToolText::pending_all_but_a_cut_call`].
+pub(crate) fn content_without_a_cut_call<'a>(
+    text: &'a str,
+    cut: CutShort,
+    tools: &RequestTools,
+) -> &'a str {
+    match cut {
+        CutShort::ByTheBudget if tools.requested() => {
+            cut_call_starts_at(text, tools).map_or(text, |at| text[..at].trim_end())
+        }
+        _ => text,
+    }
 }
 
 /// The calls a reply makes, held to the request's tools
@@ -1435,6 +1529,22 @@ impl StreamingToolText {
             self.reasoning_released = end;
             self.text[start..end].to_string()
         })
+    }
+
+    /// [`Self::pending_all`] for a reply no call was read from, less a call
+    /// the budget cut short ([`cut_call_starts_at`], read over the reply
+    /// proper): what such a reply holds from the call on is neither content
+    /// nor a call. Never takes back what has gone out.
+    pub(crate) fn pending_all_but_a_cut_call(&mut self, cut: CutShort) -> Option<String> {
+        self.end_of_reply();
+        if cut == CutShort::ByTheBudget && self.tools.requested() {
+            let from = self.content_from.min(self.text.len());
+            if let Some(at) = cut_call_starts_at(&self.text[from..], &self.tools) {
+                let end = from + self.text[from..from + at].trim_end().len();
+                self.text.truncate(end.max(self.emitted));
+            }
+        }
+        self.pending_all()
     }
 
     /// Everything not yet emitted — the fallback for a reply that turned out
@@ -2502,6 +2612,97 @@ fn parse_untyped(text: &str) -> Option<Vec<ParsedToolCall>> {
 
 #[cfg(test)]
 mod tests {
+    fn offering_f() -> super::RequestTools {
+        super::RequestTools::from_definitions(
+            Some(&[serde_json::json!({"type": "function", "function": {"name": "f"}})]),
+            None,
+            true,
+        )
+    }
+
+    /// A reply the budget cut short inside a call ends where the call began
+    /// (field report 2026-12-12: Qwen2.5-0.5B's and Mistral-7B's cut calls came
+    /// back as the reply's text) — and only a call that recognisably began:
+    /// a brace in prose, JSON the caller asked for, and Python naming
+    /// `functools` stay content.
+    #[test]
+    fn a_call_the_budget_cut_short_is_not_the_replys_text() {
+        let tools = offering_f();
+        let at = |text: &str| super::cut_call_starts_at(text, &tools);
+        // The report's two replies.
+        assert_eq!(at("<tool_call>\n{\"name\": \"f\","), Some(0));
+        assert_eq!(at("{\"tool_calls\": [{\"name\""), Some(0));
+        // Prose before the call is kept.
+        assert_eq!(at("Let me check. <tool_call>\n{\"na"), Some(14));
+        // Other openings of a call.
+        assert_eq!(at("[TOOL_CALLS] [{\"name\": \"f\", \"argu"), Some(0));
+        assert_eq!(at("```json\n{\"tool_calls\": [{"), Some(0));
+        assert_eq!(at("[{\"name\": \"f\", \"arguments\": {\"x"), Some(0));
+        assert_eq!(at("{\"name\": \"f\", \"parameters\": {"), Some(0));
+        assert_eq!(at("{\"type\": \"function\", \"function\": {"), Some(0));
+        assert_eq!(at("functools[{\"name\": \"f\""), Some(0));
+        // Content, however it was cut.
+        assert_eq!(at("The answer is 42 and"), None);
+        assert_eq!(at("Use {x} to format"), None);
+        assert_eq!(
+            at("{\"name\": \"Alice\", \"age\": 3"),
+            None,
+            "not a tool's name"
+        );
+        assert_eq!(at("{\"city\": \"Trento\", \"temp"), None);
+        assert_eq!(at("Use functools.partial to"), None);
+        // The non-streamed reply: cut only when the budget ended it.
+        let cut = "Checking. <tool_call>\n{\"name\": \"f\",";
+        let content = |ended| super::content_without_a_cut_call(cut, ended, &tools);
+        assert_eq!(content(super::CutShort::ByTheBudget), "Checking.");
+        assert_eq!(
+            content(super::CutShort::No),
+            cut,
+            "a finished reply is untouched"
+        );
+        let untooled = super::RequestTools::untyped(false);
+        assert_eq!(
+            super::content_without_a_cut_call(cut, super::CutShort::ByTheBudget, &untooled),
+            cut,
+            "a request with no tools has no call to cut"
+        );
+        assert_eq!(super::CutShort::of("length"), super::CutShort::ByTheBudget);
+        assert_eq!(
+            super::CutShort::of("max_tokens"),
+            super::CutShort::ByTheBudget
+        );
+        assert_eq!(super::CutShort::of("stop"), super::CutShort::No);
+    }
+
+    /// The stream's half: what the buffer held from the cut call on is not
+    /// released at the end — streamed, the reply says what it says unstreamed.
+    #[test]
+    fn a_streamed_call_the_budget_cut_short_is_not_released_as_text() {
+        let released = |cut| {
+            let mut buf = super::StreamingToolText::new(
+                offering_f(),
+                super::ReasoningOut::Separate,
+                crate::inference::PromptOpenedSlot::default(),
+                &[],
+            );
+            let mut out = String::new();
+            for piece in ["Checking", ". <tool", "_call>\n{\"na", "me\": \"f\","] {
+                out.push_str(&buf.push(piece).unwrap_or_default());
+            }
+            assert!(matches!(buf.parsed_calls(), Ok(None)));
+            out.push_str(&buf.pending_all_but_a_cut_call(cut).unwrap_or_default());
+            out
+        };
+        // The space before the marker went out as it streamed, as it does
+        // before a call that finishes (`content_prefix_len`).
+        assert_eq!(released(super::CutShort::ByTheBudget), "Checking. ");
+        assert_eq!(
+            released(super::CutShort::No),
+            "Checking. <tool_call>\n{\"name\": \"f\",",
+            "a reply that ended otherwise is released whole, as before"
+        );
+    }
+
     /// Tokenise a reply the way a model produces it and count what a client
     /// would actually receive. This is the measurement the fix exists for:
     /// llama-3.2-3b, identical prompt, 120 content deltas without `tools` and

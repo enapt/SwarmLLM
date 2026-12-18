@@ -12022,7 +12022,13 @@ grep `^| N |`).
   v0.3.341: a marker that lost its `<`, which the scrubber passed (it acted only on `<|`). It now removes a known
   name's whole `|name|>` (`strip_control_token_artifacts`). Where the `<` went is UNDETERMINED: the same request on
   v0.3.351, served by the only holder in reach, answers `OK` with and without the system prompt, and the model's own
-  template renders the turn cleanly. A streamed reply is not scrubbed at all — #623. (21) A streamed Responses reply that is only a call announced a message item
+  template renders the turn cleanly. A streamed reply is not scrubbed at all — #623. (20) A call cut short by
+  `max_tokens` came back as the reply's text (`<tool_call>\n{"name": "f",`, `{"tool_calls": [{"name"`) with
+  `finish_reason: "length"`: the content now ends where a recognisable call began — a framed marker, or a JSON object
+  whose first key is a call's (`tool_parse::cut_call_starts_at`; `CutShort` REQUIRED by both stream flushes, the
+  non-streamed replies through `content_without_a_cut_call`) — and no call is invented from it; a brace in prose,
+  JSON the caller asked for and `{"name": …}` naming no offered tool stay content. Prior art: OpenAI returns the call
+  with its arguments cut; vLLM's Hermes parser and llama.cpp hand the text back. (21) A streamed Responses reply that is only a call announced a message item
   at `output_index` 0, never closed, and the call at the same index: the message item now opens on the first TEXT
   (`responses/stream.rs`). (22) Cancelling a completed, incomplete or failed response rewrote it to `cancelled`: it
   is now refused naming its status, and a cancelled one is answered as it is (`responses::cancel_applies`). The

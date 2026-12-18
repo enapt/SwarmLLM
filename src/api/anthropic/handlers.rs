@@ -55,8 +55,8 @@ fn messages_response_body(
 
     // A local model expresses a tool call as text, so recover it into proper
     // `tool_use` blocks. Gated on the request carrying tools so a model asked
-    // to reply in JSON keeps its answer as text. Truncated output stays text
-    // (see `api::tool_parse`).
+    // to reply in JSON keeps its answer as text. A call the budget cut short
+    // is neither a call nor text (`tool_parse::cut_call_starts_at`).
     if tools.requested() {
         // A call the request's `tool_choice` refuses fails the reply (#595).
         if let Some(parsed) = crate::api::tool_parse::parse_tool_calls(&output.content, tools)? {
@@ -102,10 +102,16 @@ fn messages_response_body(
         }
     }
 
+    let content = crate::api::tool_parse::content_without_a_cut_call(
+        &output.content,
+        crate::api::tool_parse::CutShort::of(&output.finish_reason),
+        tools,
+    )
+    .to_string();
     Ok(MessagesResponse::text_with_stop(
         request_id,
         model,
-        output.content,
+        content,
         stop_reason,
         output.matched_stop_sequence,
         output.prompt_tokens,
@@ -173,6 +179,7 @@ async fn emit_anthropic_tool_blocks(
     sse_tx: &tokio::sync::mpsc::Sender<AnthropicSseEvent>,
     buffered: &mut crate::api::tool_parse::StreamingToolText,
     ended: crate::inference::ReplyEnded<'_>,
+    cut: crate::api::tool_parse::CutShort,
 ) -> crate::api::tool_parse::Flushed {
     use crate::api::tool_parse::Flushed;
     buffered.reply_ended(ended);
@@ -194,7 +201,7 @@ async fn emit_anthropic_tool_blocks(
     // Into block 0, which is still open: the prose before a call (a refused
     // one too), or the whole reply when there is none.
     let leftover = if matches!(parsed, Ok(None)) {
-        buffered.pending_all()
+        buffered.pending_all_but_a_cut_call(cut)
     } else {
         buffered.pending_content()
     };
@@ -470,10 +477,11 @@ pub(super) async fn anthropic_stream(
             let mut text_block = TextBlock::Open;
             // Unconditional — see the sibling flush above.
             let ended = crate::inference::ReplyEnded::of(ended_at.as_deref());
+            let cut = crate::api::tool_parse::CutShort::of(&finish_stop_reason);
             let flushed = if buffered.is_empty() {
                 crate::api::tool_parse::Flushed::Text
             } else {
-                emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await
+                emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended, cut).await
             };
             match flushed {
                 crate::api::tool_parse::Flushed::Calls => {
@@ -774,10 +782,11 @@ pub(super) async fn anthropic_split_stream(
         // fragments handles a single complete fragment correctly.
         // Unconditional — see the sibling flush above.
         let ended = crate::inference::ReplyEnded::of(matched_stop_sequence.as_deref());
+        let cut = crate::api::tool_parse::CutShort::of(&stop_reason);
         let flushed = if buffered.is_empty() {
             crate::api::tool_parse::Flushed::Text
         } else {
-            emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended).await
+            emit_anthropic_tool_blocks(&sse_tx, &mut buffered, ended, cut).await
         };
         match flushed {
             crate::api::tool_parse::Flushed::Calls => {
@@ -1561,6 +1570,28 @@ mod tests {
         let err = build_messages_response("msg".into(), "m".into(), output, &tools)
             .expect_err("a call to get_weather is refused");
         assert!(err.to_string().contains("`get_weather`"), "{err}");
+    }
+
+    /// Cut short by `max_tokens` inside a call, the reply is no `tool_use`
+    /// block and no text of half a call (field report 2026-12-12).
+    #[test]
+    fn a_call_the_budget_cut_short_is_no_tool_use_and_no_text() {
+        let tools = crate::api::tool_parse::RequestTools::from_definitions(
+            Some(&[serde_json::json!({"type": "function", "function": {"name": "f"}})]),
+            None,
+            true,
+        );
+        let mut output = output_with(10, 8);
+        output.content = "Checking. {\"tool_calls\": [{\"name\"".into();
+        output.finish_reason = "length".into();
+        let body = serde_json::to_value(
+            build_messages_response("msg".into(), "m".into(), output, &tools).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["stop_reason"], "max_tokens");
+        assert_eq!(body["content"][0]["type"], "text");
+        assert_eq!(body["content"][0]["text"], "Checking.", "{body}");
+        assert_eq!(body["content"].as_array().unwrap().len(), 1, "{body}");
     }
 
     fn output_with(
