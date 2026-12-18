@@ -785,8 +785,20 @@ impl PromptOpenedSlot {
 /// leakage and editing someone's content — a reply that genuinely discusses
 /// `<|im_end|>` will lose it, which is the accepted cost of not showing control
 /// tokens to every user of a mismatched model file.
+///
+/// **A marker that lost its `<`** is removed too, but only in its complete
+/// `|name|>` form: Phi-4-mini answered `"OK\n|im_end|>\n"` under a system
+/// prompt (field report 2026-12-18, v0.3.341; the same request on v0.3.351
+/// answers clean, and where its `<` went is undetermined). Requiring the
+/// closing `|>` is what keeps a pipe in ordinary text — `x || y`, a table's
+/// `| end |` — out of it.
+///
+/// Prior art: none that scrubs; llama.cpp, vLLM and Ollama print what the
+/// model wrote. The scrubber exists because a model file whose template
+/// disagrees with its weights writes markers no stop can catch (above), so its
+/// spellings are the ones seen in the field.
 pub(crate) fn strip_control_token_artifacts(text: &mut String) {
-    if !text.contains("<|") {
+    if !text.contains("<|") && !text.contains("|>") {
         return;
     }
     let mut out = String::with_capacity(text.len());
@@ -811,6 +823,26 @@ pub(crate) fn strip_control_token_artifacts(text: &mut String) {
                 // so it stops the run naturally.
                 let mut k = j;
                 while k < bytes.len() && (bytes[k] == b'|' || bytes[k] == b'>') {
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+        // The same marker without its `<`, only as a whole `|name|>`.
+        if bytes[i] == b'|' && (i == 0 || bytes[i - 1] != b'<') {
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = &text[name_start..j];
+            if j > name_start && CONTROL_TOKEN_NAMES.contains(&name) && text[j..].starts_with("|>")
+            {
+                // `|>` and any further `>` — never a further `|`, which may
+                // open the next marker (`|end|>|user|>`).
+                let mut k = j + 2;
+                while k < bytes.len() && bytes[k] == b'>' {
                     k += 1;
                 }
                 i = k;
@@ -1314,6 +1346,35 @@ mod control_token_strip_tests {
             let mut got = input.to_string();
             strip_control_token_artifacts(&mut got);
             assert_eq!(got, want, "input {input:?}");
+        }
+    }
+
+    /// A marker that lost its `<` (field report 2026-12-18: Phi-4-mini under a
+    /// system prompt answered `"OK\n|im_end|>\n"`, 3/3 at temperature 0 on
+    /// v0.3.341). `|name|>` with a known name is removed; a pipe-and-angle
+    /// construct naming nothing known, or spaced, is content.
+    #[test]
+    fn a_marker_that_lost_its_opening_angle_is_removed() {
+        for (input, want) in [
+            ("OK\n|im_end|>\n", "OK\n\n"),
+            ("Hello|eot_id|>", "Hello"),
+            ("answer|end|>|user|>next", "answernext"),
+            ("|im_end|>>", ""),
+        ] {
+            let mut got = input.to_string();
+            strip_control_token_artifacts(&mut got);
+            assert_eq!(got, want, "input {input:?}");
+        }
+        for keep in [
+            "a|b|>c",
+            "| end |>",
+            "x || y > z",
+            "|im_end| is a marker",
+            "cat |grep x|> out",
+        ] {
+            let mut got = keep.to_string();
+            strip_control_token_artifacts(&mut got);
+            assert_eq!(got, keep, "over-stripped {keep:?}");
         }
     }
 

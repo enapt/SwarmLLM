@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #623**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #624**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -10583,6 +10583,19 @@ image-encode refusal stays silent.
 
 ### API surface
 
+#### #623 — A streamed reply is not scrubbed of a control marker its template's stops do not name
+`P3` · inference/api · open — 2026-12-18 · found fixing a field report's Phi-4-mini `|im_end|>` (#621, item 18)
+
+`inference::strip_control_token_artifacts` cleans an UNSTREAMED reply of a known marker in any spelling (now also one
+that lost its `<`). A streamed reply never ran it: a stream ends at the template's stops and the worker's end-of-turn
+ids, and holds back only a stop's leading pieces (`partial_stop_len`), so a marker the template does not name —
+`<|im_end|>` from a model whose template is not ChatML, the case the scrubber was written for — streams as text. Not
+built now because the report's leak does not reproduce on v0.3.351 (the only holder in reach answers clean), so a
+streamed fix could not be shown to fire. Scope when it is: hold back a span from `<|` (or a lone `|` followed by a
+known name) until it is known not to be a marker, in `StreamingToolText`, the buffer all four paths share; the same
+names and spellings as the unstreamed scrubber, one list. Prior art: none scrubs (llama.cpp, vLLM, Ollama print what
+the model wrote); the scrubber is ours, for model files whose template disagrees with their weights.
+
 #### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
 `P3` · inference/api · **PARTIAL** — 2026-12-04 (half (a) closed the same day) · found fixing #544
 
@@ -11974,7 +11987,11 @@ grep `^| N |`).
   (`convert::for_local_inference`) — Claude Code's own requests carry none (captured 2026-12-18; its `WebSearch` is a
   tool with an `input_schema`). (17) `/v1/messages` holds Anthropic's temperature range, 0 to 1
   (`validate_common_params`' `most_temperature`). (23) Mistral and Vicuna fallbacks keep every system message
-  (`chat_template::joined_system_text`). (21) A streamed Responses reply that is only a call announced a message item
+  (`chat_template::joined_system_text`). (18) Phi-4-mini answered `"OK\n|im_end|>\n"` under a system prompt on
+  v0.3.341: a marker that lost its `<`, which the scrubber passed (it acted only on `<|`). It now removes a known
+  name's whole `|name|>` (`strip_control_token_artifacts`). Where the `<` went is UNDETERMINED: the same request on
+  v0.3.351, served by the only holder in reach, answers `OK` with and without the system prompt, and the model's own
+  template renders the turn cleanly. A streamed reply is not scrubbed at all — #623. (21) A streamed Responses reply that is only a call announced a message item
   at `output_index` 0, never closed, and the call at the same index: the message item now opens on the first TEXT
   (`responses/stream.rs`). (22) Cancelling a completed, incomplete or failed response rewrote it to `cancelled`: it
   is now refused naming its status, and a cancelled one is answered as it is (`responses::cancel_applies`). The
