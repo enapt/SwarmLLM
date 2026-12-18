@@ -1579,8 +1579,10 @@ processor peers) were planned `[0,21)` held + `[63,64)` here, and this node's lo
 (`docs/invariants/scheduling.md` § "A peer's range is weighed as what it loads", ⚠ Recurred). VIEW1's prime (503,
 "room for 63 of 64 layers") is the rig's pin hiding this node's own `[63,64)`, so pin that layer here too. **Residual,
 open**: after this node's refusal the re-plan sent Australia a second attempt, which it refused ("no room for this
-conversation in the 41 layers"), apparently because the first attempt's caches were still held there. The A/B re-runs
-on a build carrying both fixes.
+conversation in the 41 layers", `layers_that_fit=0 counted=Caches`) 3.5 s after accepting the first attempt's identical
+ask. The cause is UNDETERMINED: #448 already weighs a re-plan's question without that request's earlier caches
+(`weighs_for`), so they should not count, and Australia's side of the exchange is not visible from here. The A/B re-runs on
+a build carrying both fixes.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
