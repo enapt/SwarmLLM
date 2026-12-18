@@ -929,10 +929,17 @@ fn parameters_problem(schema: &serde_json::Value) -> Option<String> {
             ))
         }
     }
-    if object.get("properties").is_some_and(|p| !p.is_object()) {
+    // A null field is an absent one, as llama.cpp reads it (`json-schema.cpp`
+    // takes `required` only when it is a list): schema generators that write
+    // every field (Go structs without `omitempty`) send `"required": null`,
+    // and .351 took them.
+    if object
+        .get("properties")
+        .is_some_and(|p| !p.is_object() && !p.is_null())
+    {
         return Some("properties must be an object of property schemas".into());
     }
-    match object.get("required") {
+    match object.get("required").filter(|r| !r.is_null()) {
         Some(required)
             if !required
                 .as_array()
@@ -1153,11 +1160,16 @@ mod tests {
             )],
             "properties must be an object",
         );
-        // What works is taken: no parameters, an empty schema, a dotted name.
+        // What works is taken: no parameters, an empty schema, a dotted name,
+        // and a schema whose generator wrote its unset fields as null.
         assert!(check(&[
             tool("get_weather", object_schema()),
             tool("none", serde_json::Value::Null),
             tool("empty", serde_json::json!({})),
+            tool(
+                "nulls",
+                serde_json::json!({"type": "object", "properties": null, "required": null}),
+            ),
             tool("mcp.server.tool", object_schema()),
         ])
         .is_ok());

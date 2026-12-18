@@ -10633,6 +10633,18 @@ known name) until it is known not to be a marker, in `StreamingToolText`, the bu
 names and spellings as the unstreamed scrubber, one list. Prior art: none scrubs (llama.cpp, vLLM, Ollama print what
 the model wrote); the scrubber is ours, for model files whose template disagrees with their weights.
 
+#### #626 — The split stream sends a finish chunk after its error frame
+`P4` · api · open — 2026-12-18 · from the v0.3.352 pre-release review (pre-existing shape, newly reached by #595)
+
+`split_stream_response` (`api/openai/streaming.rs`) sets `finish = "error"` when its flush refuses a call outside the
+`tool_choice` (`Flushed::Refused`, #595) or a failure is recorded before any token, then still sends
+`StreamEvent::Finish { reason: "error" }` and `Done` after the error frame; the router path ends on the frame (#595,
+`break`), as § "A stream that fails must say so" asks. Before the first word `hold_the_head` answers the failure as
+HTTP, so only a refusal AFTER streamed prose reaches a client as frame + `finish_reason: "error"`. Fix: a
+`said_it_failed` flag set where the frame goes out, skipping the finish (a worker's own `"error"` finish sends no frame,
+so it must keep its chunk — never key it on `finish == "error"`). Built and reverted 12-18 for want of a test that
+streams prose then a refused call on this path (needs a worker fixture that streams); write that test first.
+
 #### #625 — A holder's restart makes its peers fetch its parts, and give them back when it returns
 `P2` · placement · **BUILT 2026-12-18** (download pass; field check after the next release's auto-update) · from the .351 field check (Proxmox, #620's residual)
 
