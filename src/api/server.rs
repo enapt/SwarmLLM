@@ -569,6 +569,9 @@ pub fn build_router(state: AppState) -> Router {
             axum::http::StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
         ))
+        // Over the same routes as the timeout, outside it so a timed-out
+        // answer is named too, and never over generation, slow by nature.
+        .layer(axum::middleware::from_fn(middleware::log_slow_answers))
         // Merged here, after the timeout and before auth, so generation keeps
         // every other protection while escaping the clock.
         .merge(generation_routes)

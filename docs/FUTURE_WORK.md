@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #624**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #625**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -10596,6 +10596,19 @@ known name) until it is known not to be a marker, in `StreamingToolText`, the bu
 names and spellings as the unstreamed scrubber, one list. Prior art: none scrubs (llama.cpp, vLLM, Ollama print what
 the model wrote); the scrubber is ours, for model files whose template disagrees with their weights.
 
+#### #624 — Concurrent requests to one remote holder wait end to end
+`P3` · scheduling · open — 2026-12-18 · from a field report's measurements (2026-12-12, v0.3.341)
+
+Eight clients asking a 0.5B through one peer that held it got 1.4× one client's tokens a second between them
+(21.5 → 30.9) while each one's first token came 8× later (2.05 → 16.5 s): the prompt reads queued at the holder.
+Locally `process_pool::collection_target` batches decode steps once another request decodes the same model (1.27×,
+measured 2026-08-09); nothing yet says whether a handed-over request's prompt read waits behind another's whole
+reply. Next: two of our own computers, one holding a small model whole, 1/2/4 concurrent requests through the other,
+under the safety kit (concurrent requests ARE a stress test), reading where each request's first token waited
+(`RequestTrace`), before any change. Prior art: vLLM and SGLang admit a new prompt every step beside running decodes
+(continuous batching with chunked prefill), so a waiting prompt costs a step, not a reply; a swarm can also send the
+second request to another holder (the priced search can, given two).
+
 #### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
 `P3` · inference/api · **PARTIAL** — 2026-12-04 (half (a) closed the same day) · found fixing #544
 
@@ -11974,7 +11987,17 @@ grep `^| N |`).
   leaves on an 8 GB machine), but its note said "uses at most 70% of that (0 MB)" and now names the margin
   (`RamBudget::limiting_figure`); and the chat and Compare speeds divided a reply's tokens by the whole wait — "0.0
   tok/s" after 20 s on a peer — and now measure from its first piece, as llama.cpp's `predicted_per_second` does
-  (`U.writingSpeed`). Not present:
+  (`U.writingSpeed`). (P4) `/api/admin/models` took 2.8 s once in five against a 0.03 s median on a computer with
+  little memory free (2026-12-12; 25 of 25 here at 21 ms): each listed model was asked of its folder on the async
+  runtime — two `exists`, a header `metadata`, a whole header parsed where new — about 210 calls for 70 models, any
+  of which waits on the disk of a paging computer and stalls every other answer on that thread. One pass on a
+  blocking thread now reads the models folder (`listing::read_disk_facts`), and any answer that runs no model and
+  takes a second or more is named in the log, at most one line in ten seconds with a count
+  (`middleware::log_slow_answers`; PostgreSQL's `log_min_duration_statement`), so a tail not reproducible here names
+  itself on the computer that has it. The same section's (P1) — show the wait in a stream — is the structured status
+  comment every stream already carries before its first word (`sse::keep_alive_lines`: queued, planning, contacting,
+  loading); (P3) — publish each holder's speed in `/v1/models` — is not planned: the route is chosen by measured
+  speed, and every reply names the computers that served it (`swarmllm.route`); (P2) is #624. Not present:
   (N3) the Settings access-token field shows the first and last four characters (`sk-s****abcd`) — so it has since
   before v0.3.350 — and only Copy hands over the whole token.
 - #621 — `P2` · API surfaces — **A field report's door findings (2026-12-18, three reports on v0.3.341-v0.3.350):

@@ -67,6 +67,91 @@ pub fn cors_layer(port: u16) -> CorsLayer {
         ])
 }
 
+/// An answer that runs no model and takes this long is named in the log.
+const SLOW_ANSWER_MS: u64 = 1_000;
+/// At most one slow-answer line this often; the others are counted into it.
+const SLOW_ANSWER_LOG_GAP_MS: u64 = 10_000;
+
+/// Which slow answers are written to the log, so a machine that has started
+/// swapping — when EVERY answer is slow — writes one line every ten seconds
+/// with a count, not one per poll of every dashboard panel.
+pub(crate) struct SlowAnswerLog {
+    last_written_ms: std::sync::atomic::AtomicU64,
+    unwritten: std::sync::atomic::AtomicU64,
+}
+
+impl SlowAnswerLog {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_written_ms: std::sync::atomic::AtomicU64::new(0),
+            unwritten: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The line for an answer that took `took_ms`, or `None` when it was quick
+    /// or a line was written less than `SLOW_ANSWER_LOG_GAP_MS` ago (then it
+    /// is counted into the next line). `now_ms` is any monotonic clock.
+    pub(crate) fn line(
+        &self,
+        method: &Method,
+        path: &str,
+        status: StatusCode,
+        took_ms: u64,
+        now_ms: u64,
+    ) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        if took_ms < SLOW_ANSWER_MS {
+            return None;
+        }
+        let last = self.last_written_ms.load(Ordering::Relaxed);
+        let due = last == 0 || now_ms.saturating_sub(last) >= SLOW_ANSWER_LOG_GAP_MS;
+        if !due
+            || self
+                .last_written_ms
+                .compare_exchange(last, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            self.unwritten.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let also = match self.unwritten.swap(0, Ordering::Relaxed) {
+            0 => String::new(),
+            n => format!(" ({n} more slow answers since the last line)"),
+        };
+        Some(format!(
+            "slow answer: {method} {path} took {took_ms} ms, status {}{also}",
+            status.as_u16()
+        ))
+    }
+}
+
+/// Names, in the log, an answer that runs no model and still took a second or
+/// more — layered only over the routes that do not generate (`server.rs`),
+/// where a reply is slow by nature.
+///
+/// A tester's dashboard saw one call in five to `/api/admin/models` take 2.8 s
+/// against a 0.03 s median (field report, 2026-12-12), on a computer with
+/// little memory free; 25 of 25 calls here took 21 ms, and nothing in the
+/// node's log could say which answer had stalled, or when. Prior art:
+/// PostgreSQL's `log_min_duration_statement` and MySQL's slow query log — a
+/// tail that cannot be reproduced on demand is found by having each instance
+/// of it write itself down, with the path only (a query string can carry a
+/// ticket).
+pub async fn log_slow_answers(req: Request, next: Next) -> Response {
+    static LOG: SlowAnswerLog = SlowAnswerLog::new();
+    static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let started = Instant::now();
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let response = next.run(req).await;
+    let took_ms = started.elapsed().as_millis() as u64;
+    let now_ms = CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if let Some(line) = LOG.line(&method, uri.path(), response.status(), took_ms, now_ms) {
+        tracing::info!("{line}");
+    }
+    response
+}
+
 /// Security headers middleware — adds defensive headers to all responses.
 pub async fn security_headers(req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
@@ -633,6 +718,51 @@ pub async fn auth_middleware(
 
 #[cfg(test)]
 mod tests {
+    /// A quick answer writes nothing; the first slow one is named with its
+    /// path, time and status; slow answers inside the gap are counted into
+    /// the next line rather than each written (a swapping machine makes
+    /// every answer slow).
+    #[test]
+    fn a_slow_answer_is_named_and_a_run_of_them_is_counted() {
+        use axum::http::{Method, StatusCode};
+        let log = super::SlowAnswerLog::new();
+        let get = Method::GET;
+        assert_eq!(
+            log.line(&get, "/api/admin/models", StatusCode::OK, 30, 5),
+            None
+        );
+        assert_eq!(
+            log.line(&get, "/api/admin/models", StatusCode::OK, 2_803, 10)
+                .as_deref(),
+            Some("slow answer: GET /api/admin/models took 2803 ms, status 200")
+        );
+        assert_eq!(
+            log.line(&get, "/api/status", StatusCode::OK, 1_500, 4_000),
+            None
+        );
+        assert_eq!(
+            log.line(&get, "/api/peers", StatusCode::OK, 1_200, 9_000),
+            None
+        );
+        assert_eq!(
+            log.line(
+                &get,
+                "/api/status",
+                StatusCode::REQUEST_TIMEOUT,
+                300_000,
+                10_010
+            )
+            .as_deref(),
+            Some(
+                "slow answer: GET /api/status took 300000 ms, status 408 \
+                 (2 more slow answers since the last line)"
+            )
+        );
+        // A clock that starts at 0 still writes its first line.
+        let fresh = super::SlowAnswerLog::new();
+        assert!(fresh.line(&get, "/", StatusCode::OK, 1_000, 0).is_some());
+    }
+
     /// A client that keeps hitting the limit must not produce one warning per
     /// request. Regression for the 1046-warnings-in-23-minutes flood measured
     /// 2026-08-07.

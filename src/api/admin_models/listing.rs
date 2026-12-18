@@ -133,6 +133,52 @@ fn complete_holders(
 /// where this node has that header; `None` where it has none (a model held by
 /// none of its parts here — fetched at its first request, `model_header_here`).
 /// Not a render: a pipeline renders through `PipelineExecutor::header_data`.
+/// What the listing needs from one model's folder on disk.
+#[derive(Clone, Copy, Default)]
+struct DiskFacts {
+    has_manifest: bool,
+    has_header: bool,
+    thinking: Option<crate::inference::chat_template::vars::ThinkingControl>,
+}
+
+/// Every model folder's [`DiskFacts`], keyed by folder name
+/// (`shard::sanitize_path_component` of the model id) — read in ONE pass, on a
+/// blocking thread, once per listing. A model with no folder has none.
+///
+/// The listing used to ask each model's folder itself, on the async runtime:
+/// two `exists` and a header `metadata` per model (about 210 calls for the 70
+/// models listed here), and a whole header parsed where it was new or changed.
+/// A tester's dashboard saw one listing in five take 2.8 s against a 0.03 s
+/// median on a computer with little memory free (field report 2026-12-12),
+/// where any of those can wait on the disk — and a runtime thread waiting on
+/// the disk stalls every other answer it carries. Tokio's guidance for file
+/// system calls is the same: `spawn_blocking`, never on the runtime.
+fn read_disk_facts(models_root: &std::path::Path) -> std::collections::HashMap<String, DiskFacts> {
+    let Ok(entries) = std::fs::read_dir(models_root) else {
+        return std::collections::HashMap::new();
+    };
+    let mut facts = std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let header = dir.join(crate::model::shard::HEADER_FILENAME);
+        let has_header = header.exists();
+        facts.insert(
+            entry.file_name().to_string_lossy().into_owned(),
+            DiskFacts {
+                has_manifest: dir.join(crate::model::shard::MANIFEST_FILENAME).exists(),
+                has_header,
+                thinking: has_header
+                    .then(|| thinking_control_in_header(&header))
+                    .flatten(),
+            },
+        );
+    }
+    facts
+}
+
 /// Parsing a header reads its whole vocabulary, so each file's answer is kept,
 /// keyed by its size and change time: the model listing asks on every refresh.
 fn thinking_control_in_header(
@@ -165,6 +211,19 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
     let mut models: Vec<serde_json::Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let local_node_id = state.shared_state.identity.node_id().clone();
+    // Every folder read once, off the runtime (`read_disk_facts`); a join
+    // failure lists every model as holding nothing on disk, which the next
+    // refresh corrects.
+    let models_root = crate::model::shard::models_root(&state.config.node.data_dir);
+    let disk_facts = tokio::task::spawn_blocking(move || read_disk_facts(&models_root))
+        .await
+        .unwrap_or_default();
+    let disk_facts_of = |model_id: &str| -> DiskFacts {
+        disk_facts
+            .get(&crate::model::shard::sanitize_path_component(model_id))
+            .copied()
+            .unwrap_or_default()
+    };
 
     // Collect peer info for each model from model_registry shard_holders.
     //
@@ -426,13 +485,9 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
             // How this model's template takes a thinking setting, where this
             // node has its header: the chat offers Off / On for `switch`,
             // Low / Medium / High for `effort` (field report 2026-12-11).
-            "thinking": thinking_control_in_header(
-                &state
-                    .shared_state
-                    .model_dir(id)
-                    .join(crate::model::shard::HEADER_FILENAME),
-            )
-            .filter(|c| c.switch || c.effort)
+            "thinking": disk_facts_of(id)
+                .thinking
+                .filter(|c| c.switch || c.effort)
             .map(|c| serde_json::json!({ "switch": c.switch, "effort": c.effort })),
             // Other computers that have this model in a DIFFERENT build — a
             // different upload of the same quantisation, which shares not one
@@ -520,13 +575,11 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
 
     // Helper: compute disk-level metadata (manifest, header, probed, mmproj) for a model.
     let disk_metadata = |model_id: &str, model_display_name: &str| -> serde_json::Value {
-        let model_dir = state.model_dir(model_id);
-        let has_manifest = model_dir
-            .join(crate::model::shard::MANIFEST_FILENAME)
-            .exists();
-        let has_header = model_dir
-            .join(crate::model::shard::HEADER_FILENAME)
-            .exists();
+        let DiskFacts {
+            has_manifest,
+            has_header,
+            ..
+        } = disk_facts_of(model_id);
         let mid_check = crate::types::ModelId(model_id.to_string());
         let probed = has_header
             || state
@@ -1839,5 +1892,46 @@ mod other_build_tests {
             unknown.other_build.is_empty(),
             "a model nobody holds in another build names nobody"
         );
+    }
+}
+
+#[cfg(test)]
+mod disk_facts_tests {
+    use super::read_disk_facts;
+    use crate::model::shard::{model_dir, models_root, HEADER_FILENAME, MANIFEST_FILENAME};
+
+    /// One pass over the models folder answers each model by the folder its
+    /// id names (`model_dir`, sanitised: a `/` in an id is a `_` on disk), a
+    /// model with no folder has nothing, and a file beside the folders is not
+    /// a model.
+    #[test]
+    fn the_listing_reads_each_models_folder_in_one_pass() {
+        let data = tempfile::tempdir().unwrap();
+        let held = model_dir(data.path(), "org/held-model");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join(MANIFEST_FILENAME), b"{}").unwrap();
+        std::fs::write(held.join(HEADER_FILENAME), b"not a header").unwrap();
+        let bare = model_dir(data.path(), "bare-model");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(models_root(data.path()).join("stray.txt"), b"x").unwrap();
+
+        let facts = read_disk_facts(&models_root(data.path()));
+        let of = |id: &str| {
+            facts
+                .get(&crate::model::shard::sanitize_path_component(id))
+                .copied()
+        };
+        let held = of("org/held-model").expect("the folder an id names is found by that id");
+        assert!(held.has_manifest && held.has_header);
+        assert!(
+            held.thinking.is_none(),
+            "an unreadable header has no switch"
+        );
+        let bare = of("bare-model").unwrap();
+        assert!(!bare.has_manifest && !bare.has_header);
+        assert!(of("never-fetched").is_none());
+        assert_eq!(facts.len(), 2, "a file is not a model: {:?}", facts.keys());
+        // No models folder yet (a fresh node): nothing, not a failure.
+        assert!(read_disk_facts(&data.path().join("absent")).is_empty());
     }
 }
