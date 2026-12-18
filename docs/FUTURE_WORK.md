@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #628**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #629**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -12101,7 +12101,19 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#627)
+**Closed 2026-12-19** (#627, #628)
+- #628 — `P2` · Speed on one computer — **A sampled reply's local guesses were drawn apart from its checks — CLOSED
+  2026-12-19.** The sibling drafter guessed its argmax, and a check sampled each row on its own noise, so a guess
+  was kept only with its probability. The 7B's sibling had 52-54% of its guesses kept when sampling, against 58-60%
+  greedy. Now a sampled reply with no `seed` and no grammar draws its checks and its sibling's guesses on one shared
+  noise, keyed by each token's place (`LocalSpec::coupling`, `CheckRows::draw_coupled`, `draft_after`'s `noise`).
+  This is the split walk's coupling since 2026-09-27, and each side still draws an exact sample. Measured on the
+  RTX 3070 with Qwen2.5-Coder-7B and its 0.5B sibling, no seed, the arms alternating (`out/cp10_*`, `out/cp07_*`):
+  - At temperature 1.0 (what Claude Code sends): story 82.2 tok/s against 72.8, explanation 89.2 against 80.4,
+    code review 88.6 against 73.6. Guesses kept: 61.6% against 54.0%.
+  - At 0.7: story 85.6 against 76.7, explanation 89.1 against 84.1. Kept: 57.5% against 52.1%.
+  - A copy reply was level (its guesses are fixed tokens).
+  A/B `SWARMLLM_LOCAL_COUPLING=0`. Prior art: Daliri et al., arXiv 2408.07978; this repo's split walk.
 - #627 — `P1` · Speed on one computer — **A local check read its rows back one at a time — CLOSED 2026-12-19.**
   `ngram_spec_round` drew each checked row with a view, a conversion and a whole-vocabulary copy back from the
   card, waiting on the card before every draw. That cost 1.6 ms a position on top of a 15-20 ms forward, so a

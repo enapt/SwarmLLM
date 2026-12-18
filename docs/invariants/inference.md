@@ -271,6 +271,25 @@ room (26 rounds instead of 72, 22 of them long), copyA 2.90/2.91/3.43 against
 across all six arms. A/B `SWARMLLM_LOCAL_COPY_LEAD=0`. A reply's summary line
 counts `long copies` and the checks whose rows were `read whole`.
 
+**A sampled reply's checks and its sibling draw on one shared noise
+(2026-12-19).** A greedy guess is kept by a sampled draw only with its
+probability: the 7B's sibling had 51-56% of its guesses kept at temperature 0.7,
+against 58-60% greedy. `LocalSpec::coupling` gives a sampled reply with no `seed`
+and no grammar the request's noise (`sampling::coupling_seed_for`,
+`inference::coupled_noise`). A check's row `i` draws the token at `ctx.len() + i`
+with it (`CheckRows::draw_coupled`: `sample_coupled_from_top_k` off the card's
+top k, `sample_token_coupled` over a whole row). The sibling draws its guess for
+the same place with it (`draft_after`'s `noise`, `first + j`). This is a split's
+walk since 2026-09-27 (`docs/invariants/network.md` § "Shared noise for a
+speculative walk"): each side draws an exact sample of its own distribution, and
+a close drafter draws the same token. A seeded reply keeps drawing on its own
+seed, keyed by its place in the reply, so it reads the same with or without
+guesses. A/B `SWARMLLM_LOCAL_COUPLING=0`; the summary line says `coupled`.
+Measured (no seed, arms alternating, `out/cp10_*`, `out/cp07_*`): at temperature
+1.0, open-ended replies ran 11-19% faster (story 82.2 against 72.8 tok/s), with
+61.6% of the sibling's guesses kept against 54.0%. At 0.7 they ran 6-12% faster,
+57.5% kept against 52.1%. A copy reply was level.
+
 ## A prompt's length in tokens is a POSITION, not a statistic
 
 **`inference::pipeline::prompt::prompt_positions`** is the single answer to "how

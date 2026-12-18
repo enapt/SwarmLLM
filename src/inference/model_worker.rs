@@ -5322,7 +5322,9 @@ impl CheckRows {
         matches!(self, Self::Read { .. } | Self::EachRow)
     }
 
-    /// Row `i`'s token, drawn with the history and grammar the reply has there.
+    /// Row `i`'s token, drawn with the history and grammar the reply has there
+    /// — with the reply's shared noise at its position where `coupled` gives
+    /// them (`LocalSpec::coupling`; never beside a grammar).
     fn draw(
         &self,
         all: &candle_core::Tensor,
@@ -5330,7 +5332,16 @@ impl CheckRows {
         sampling: &crate::types::SamplingParams,
         hist: &[u32],
         held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+        coupled: Option<(&crate::inference::coupled_noise::CoupledNoise, u64)>,
     ) -> Result<u32, SwarmError> {
+        if let Some((noise, position)) = coupled {
+            if held.is_some() {
+                return Err(SwarmError::Internal(
+                    "a held reply's draw was given the shared noise".into(),
+                ));
+            }
+            return self.draw_coupled(all, i, sampling, hist, noise, position);
+        }
         match self {
             #[cfg(feature = "candle-cuda")]
             Self::Picked(picks) => picks.get(i).copied().ok_or_else(|| {
@@ -5375,6 +5386,66 @@ impl CheckRows {
             }
         }
     }
+
+    /// [`Self::draw`] with the reply's shared noise: the token
+    /// `sampling::sample_token_coupled` draws from the whole row at `position`
+    /// — from the card's top `k` where the draw reads only those, as a split's
+    /// coupled walk draws it.
+    fn draw_coupled(
+        &self,
+        all: &candle_core::Tensor,
+        i: usize,
+        sampling: &crate::types::SamplingParams,
+        hist: &[u32],
+        noise: &crate::inference::coupled_noise::CoupledNoise,
+        position: u64,
+    ) -> Result<u32, SwarmError> {
+        let whole = |mut row: Vec<f32>| {
+            let mut ctx = crate::inference::sampling::SamplingContext::new(row.len());
+            crate::inference::sampling::sample_token_coupled(
+                &mut row, sampling, hist, &mut ctx, noise, position,
+            )
+        };
+        match self {
+            #[cfg(feature = "candle-cuda")]
+            Self::Picked(picks) => picks.get(i).copied().ok_or_else(|| {
+                SwarmError::Internal(format!("check row {i} of {} picked", picks.len()))
+            }),
+            #[cfg(feature = "candle-cuda")]
+            Self::TopK { rows, vocab } => {
+                let row = rows.get(i).ok_or_else(|| {
+                    SwarmError::Internal(format!("check row {i} of {} ranked", rows.len()))
+                })?;
+                let mut ctx = crate::inference::sampling::SamplingContext::new(*vocab);
+                Ok(crate::inference::sampling::sample_coupled_from_top_k(
+                    row, sampling, &mut ctx, noise, position, *vocab,
+                ))
+            }
+            Self::Read { logits, vocab } => {
+                let row = logits.get(i * vocab..(i + 1) * vocab).ok_or_else(|| {
+                    SwarmError::Internal(format!("check row {i} of {}", logits.len() / vocab))
+                })?;
+                Ok(whole(row.to_vec()))
+            }
+            Self::EachRow => {
+                use candle_core::IndexOp;
+                let row = all
+                    .i((0, i))
+                    .and_then(|t| t.to_dtype(candle_core::DType::F32))
+                    .and_then(|t| t.to_vec1::<f32>())
+                    .map_err(SwarmError::internal)?;
+                Ok(whole(row))
+            }
+        }
+    }
+}
+
+/// `SWARMLLM_LOCAL_COUPLING=0`: a sampled reply's local checks draw on their
+/// own noise and its sibling guesses its argmax, as before 2026-12-19
+/// ([`LocalSpec::coupling`]) — for A/B inside one binary. Read once.
+fn local_coupling_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_LOCAL_COUPLING").as_deref() != Ok("0"))
 }
 
 /// `SWARMLLM_LOCAL_CHECK_ROWS=each`: a local check draws its rows one at a
@@ -5399,6 +5470,7 @@ fn ngram_spec_round(
     force_attn: bool,
     capture: Option<&std::collections::HashSet<usize>>,
     mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+    coupling: Option<(&crate::inference::coupled_noise::CoupledNoise, u64)>,
 ) -> Result<SpecRound, SwarmError> {
     let started = std::time::Instant::now();
     let capture = capture.map(|layers| crate::inference::split::Capture {
@@ -5457,7 +5529,9 @@ fn ngram_spec_round(
     let mut produced: Vec<u32> = Vec::with_capacity(draft.len() + 1);
     let mut accepted = 0usize;
     for i in 0..=draft.len() {
-        let tok = rows.draw(&all, i, sampling, &hist, held.as_deref_mut())?;
+        // Row `i` draws the token at `first + i` (`LocalSpec::coupling`).
+        let coupled = coupling.map(|(noise, first)| (noise, first + i as u64));
+        let tok = rows.draw(&all, i, sampling, &hist, held.as_deref_mut(), coupled)?;
         produced.push(tok);
         // The last position has no draft to check — its token is the round's
         // bonus and always ends it.
@@ -5633,6 +5707,20 @@ struct LocalSpec {
     long_copies: u64,
     /// Checks whose rows came back whole ([`CheckRows::read_whole`]).
     read_whole: u64,
+    /// The reply's shared noise (`inference::coupled_noise`), keyed by a
+    /// token's absolute place in the sequence: a check's row `i` draws the
+    /// token at `ctx.len() + i` with it, and the sibling draws its guess for
+    /// that place with it too (`SplitModel::draft_after`'s `noise`). Each
+    /// side still draws an exact sample of its own distribution, and where
+    /// the two are close they draw the same token — kept far more often than
+    /// a fixed argmax guess, which a sampled draw keeps only with its
+    /// probability (Daliri et al., arXiv 2408.07978; a split's walk since
+    /// 2026-09-27, `docs/invariants/network.md` § "Shared noise for a
+    /// speculative walk"). Only for a sampled reply with no `seed` (a seeded
+    /// one draws on its own seed, keyed by its place in the reply, so it
+    /// reads the same with or without guesses) and no grammar holding its
+    /// draws. Off: `SWARMLLM_LOCAL_COUPLING=0`.
+    coupling: Option<crate::inference::coupled_noise::CoupledNoise>,
     /// Every round, as the test prints it.
     #[cfg(test)]
     trace: Vec<Traced>,
@@ -6202,6 +6290,7 @@ impl SiblingGuesses {
         gamma: usize,
         sampling: &crate::types::SamplingParams,
         history: &[u32],
+        coupling: Option<&crate::inference::coupled_noise::CoupledNoise>,
     ) -> Result<Vec<u32>, SwarmError> {
         let drafter = model.sibling_drafter_mut().ok_or_else(|| {
             SwarmError::Internal(
@@ -6242,7 +6331,9 @@ impl SiblingGuesses {
             gamma,
             sampling,
             history,
-            None,
+            // Each guess drawn with the reply's noise at its place
+            // (`first + j`), the place the check's row draws it.
+            coupling,
             self.prefill_chunk_tokens,
             crate::inference::pipeline::draft_confidence_floor(),
         )?;
@@ -8778,6 +8869,7 @@ impl LocalSpec {
                 && !model.carries_recurrent_state(),
             long_copies: 0,
             read_whole: 0,
+            coupling: None,
             #[cfg(test)]
             trace: Vec::new(),
             #[cfg(test)]
@@ -8908,6 +9000,22 @@ impl LocalSpec {
                 prompt_ms_per_position,
             );
         }
+        self
+    }
+
+    /// Draw this reply's checks and its sibling's guesses on one shared noise
+    /// ([`Self::coupling`]) where the reply samples with no `seed` and no
+    /// grammar holds its draws.
+    fn with_coupling(mut self, sampling: &crate::types::SamplingParams) -> Self {
+        self.coupling = (local_coupling_wanted()
+            && sampling.temperature > 0.0
+            && sampling.seed.is_none()
+            && !sampling.holds_the_draw())
+        .then(|| {
+            crate::inference::coupled_noise::CoupledNoise::new(
+                crate::inference::sampling::coupling_seed_for(sampling),
+            )
+        });
         self
     }
 
@@ -9333,7 +9441,7 @@ impl LocalSpec {
             )
         });
         format!(
-            "rounds {} accepted {} rejected {} declined {} probes {} one-off {} earlier {} long copies {} read whole {} step {step} ms rest {plain_rest} ms check {fit} ms widths {widths} started over {started_over} alpha {:.2} next {}{card}{mtp}{block}{sibling}",
+            "rounds {} accepted {} rejected {} declined {} probes {} one-off {} earlier {} long copies {} read whole {} coupled {} step {step} ms rest {plain_rest} ms check {fit} ms widths {widths} started over {started_over} alpha {:.2} next {}{card}{mtp}{block}{sibling}",
             self.rounds,
             self.accepted,
             self.rejected,
@@ -9343,6 +9451,7 @@ impl LocalSpec {
             self.from_earlier,
             self.long_copies,
             self.read_whole,
+            self.coupling.is_some(),
             self.acceptance.alpha(),
             self.guesses(self.room()),
         )
@@ -9656,12 +9765,13 @@ impl LocalSpec {
                 }
             }
             let ctx = &self.ctx;
+            let coupling = self.coupling.as_ref();
             if let Some(sibling) = self.sibling.as_mut().filter(|_| gamma > 0) {
                 let first_read = !sibling.read_once;
                 let started = std::time::Instant::now();
                 let guessed = tokio::task::block_in_place(|| {
                     let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-                    sibling.guesses(model, ctx, gamma, sampling, generated)
+                    sibling.guesses(model, ctx, gamma, sampling, generated, coupling)
                 });
                 match guessed {
                     Ok(guesses) if !guesses.is_empty() => {
@@ -9791,6 +9901,9 @@ impl LocalSpec {
             force_attn,
             capture.as_ref(),
             held,
+            self.coupling
+                .as_ref()
+                .map(|noise| (noise, self.ctx.len() as u64)),
         )?;
         let committed: Vec<u32> = std::iter::once(next_token)
             .chain(round.produced.iter().copied())
@@ -11933,13 +12046,22 @@ mod reply_reserve_tests {
 
     /// A check's rows read back in ONE copy draw the tokens each row read
     /// alone drew ([`CheckRows`]): a sampled draw, seeded so it repeats, at
-    /// every history; and where a card is present a greedy check's rows ranked
-    /// there pick what each row drawn alone picks, ties included.
+    /// every history, and with the reply's shared noise the token the coupled
+    /// sampler draws from the whole row at that row's place; and where a card
+    /// is present a greedy check's rows ranked there pick what each row drawn
+    /// alone picks, ties included.
     #[test]
     fn a_checks_rows_draw_the_same_tokens_read_at_once_as_one_at_a_time() {
         use candle_core::{Device, Tensor};
         let vocab = 257;
         let rows = 5;
+        let values_at = |all: &Tensor, i: usize| -> Vec<f32> {
+            use candle_core::IndexOp;
+            all.i((0, i))
+                .and_then(|t| t.to_dtype(candle_core::DType::F32))
+                .and_then(|t| t.to_vec1::<f32>())
+                .unwrap()
+        };
         let values: Vec<f32> = (0..rows * vocab)
             .map(|i| (((i * 7919) % 1009) as f32 / 97.0).sin() * 4.0)
             .collect();
@@ -11953,16 +12075,35 @@ mod reply_reserve_tests {
             temperature: 0.0,
             ..Default::default()
         };
+        // Each row drawn alone, and with the reply's shared noise at its own
+        // place: the coupled draw over the whole row (`sample_token_coupled`).
+        let noise = crate::inference::coupled_noise::CoupledNoise::new(77);
         let check = |all: &Tensor, params: &crate::types::SamplingParams| {
             let read = CheckRows::read(all, params, false).unwrap();
-            let mut hist = vec![3u32, 9];
-            for i in 0..rows {
-                let at_once = read.draw(all, i, params, &hist, None).unwrap();
-                let alone = CheckRows::EachRow
-                    .draw(all, i, params, &hist, None)
-                    .unwrap();
-                assert_eq!(at_once, alone, "row {i}");
-                hist.push(at_once);
+            for coupled in [false, true] {
+                let mut hist = vec![3u32, 9];
+                for i in 0..rows {
+                    let at = coupled.then_some((&noise, 40 + i as u64));
+                    let at_once = read.draw(all, i, params, &hist, None, at).unwrap();
+                    let alone = CheckRows::EachRow
+                        .draw(all, i, params, &hist, None, at)
+                        .unwrap();
+                    assert_eq!(at_once, alone, "row {i} coupled {coupled}");
+                    if coupled && params.temperature > 0.0 {
+                        let mut row: Vec<f32> = values_at(all, i);
+                        let mut ctx = crate::inference::sampling::SamplingContext::new(vocab);
+                        let whole = crate::inference::sampling::sample_token_coupled(
+                            &mut row,
+                            params,
+                            &hist,
+                            &mut ctx,
+                            &noise,
+                            40 + i as u64,
+                        );
+                        assert_eq!(at_once, whole, "row {i} against the whole row");
+                    }
+                    hist.push(at_once);
+                }
             }
             read
         };
@@ -12916,6 +13057,7 @@ async fn handle_generate(
                         prompt_ms_per_position,
                     )
                     .with_earlier(earlier.clone())
+                    .with_coupling(&gen.sampling)
             });
 
             for _ in 0..gen.sampling.max_tokens {
