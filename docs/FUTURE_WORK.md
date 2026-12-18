@@ -1573,8 +1573,14 @@ read past it (`read_past=[("qwen3.8-27b-q4-k-m", GivesWay)]` on each, a line wri
 offered nothing and the verdict filled it in). Any ask inside ~30 s plus the peer's capability round after our
 last use of it read the worker as busy. **FIXED on main 2026-12-18**: `gather_candidates` reads the peer's resident entry from
 `capability_as_this_node_knows_it`; test `a_peer_idle_since_our_own_use_is_offered_a_fresh_slice` (red with the
-arriving copy read). The run also showed: two 503s (FRESH1's prose, VIEW1's prime) and FRESH1's long ask going to the
-processor peers at 165 s to first token, unread yet; the A/B re-runs on a build carrying the fix.
+arriving copy read). The run also showed two failures. FRESH1's prose (503) and long (165 s to first token, re-planned onto
+processor peers) were planned `[0,21)` held + `[63,64)` here, and this node's loader refused the tail. That is #376's
+12-16 refusal by a second path: the two-run chain total counted the tail in bare layers. **FIXED on main 2026-12-18**
+(`docs/invariants/scheduling.md` § "A peer's range is weighed as what it loads", ⚠ Recurred). VIEW1's prime (503,
+"room for 63 of 64 layers") is the rig's pin hiding this node's own `[63,64)`, so pin that layer here too. **Residual,
+open**: after this node's refusal the re-plan sent Australia a second attempt, which it refused ("no room for this
+conversation in the 41 layers"), apparently because the first attempt's caches were still held there. The A/B re-runs
+on a build carrying both fixes.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link

@@ -2723,15 +2723,22 @@ fn route_over(
     // What a local range costs against `local_cap`: the layers it would ADD
     // to what this node's worker already holds (#95), which for a node
     // holding nothing is its width, exactly as before — and its width again
-    // once this node's conversation memory has refused the prompt (#263).
-    // The one definition, `NodeCandidate::layers_charged`, which the vertex
-    // filter above asks through `capacity_charge` (whole layers for this node,
-    // which publishes no room).
+    // once this node's conversation memory has refused the prompt (#263) —
+    // weighed as it LOADS (#376): a range ending the model adds its output
+    // head, one starting it its token table. The one definition,
+    // `NodeCandidate::charge_in_bound`, the weighing the vertex filter above
+    // asks through `capacity_charge`. Counted in bare layers, a second run
+    // the fresh-run allowance let past that filter was never weighed with its
+    // head: Qwen3.8-27B's `[63,64)` beside a held `[0,21)` counted 1 of the
+    // card's 3 where it loads 5.1, and the loader refused it mid-request
+    // (2026-12-18, the #574 field A/B).
     let local_added = |range: (u32, u32)| -> u32 {
         candidates
             .iter()
             .find(|c| &c.node_id == local_node_id)
-            .map_or(range.1 - range.0, |c| c.layers_charged(range))
+            .map_or(range.1 - range.0, |c| {
+                c.charge_in_bound(range, local_node_id)
+            })
     };
     // A path's local total is carried as (what earlier local runs added, where
     // the CURRENT local run began). Two adjacent local vertices are merged into
@@ -5929,6 +5936,60 @@ mod tests {
         assert_eq!(weighed.charge_in_bound((20, 22), &local), 2);
         assert_eq!(weighed.charge_in_bound((0, 20), &local), 0, "held: nothing");
         assert_eq!(me.charge_in_bound((78, 80), &local), 2);
+    }
+
+    /// **A SECOND local run is weighed as it loads too** (2026-12-18, the #574
+    /// field A/B). The fresh-run allowance lets a vertex past the filter that
+    /// weighs the output head, and a chain giving this node two runs is then
+    /// held to its card's room in layers ADDED — which counted the tail in
+    /// bare layers. Qwen3.8-27B was planned `[0,21)` (held) plus `[63,64)` on
+    /// an 8 GB card with room for 3 more layers; the tail loads 1 layer and a
+    /// 994 MB head, the loader refused it mid-request ("1405 MB more than
+    /// this node has left"), and the re-plan collided with the first
+    /// attempt's caches on the far computer: 503 after 11 s.
+    #[test]
+    fn a_second_local_run_ending_the_model_is_weighed_with_its_output_head() {
+        let local = NodeId([1u8; 32]);
+        let mut me = cand(1, vec![(0, 80)], 0, 0.0, true, true, 50.0);
+        me.node_id = local.clone();
+        me.held_ranges = vec![held((0, 20), 0)];
+        me.max_hostable_layers = Some(2);
+        me.max_hostable_layers_at_face_value = Some(2);
+        // A fresh worker could take one wide run: the allowance that let the
+        // tail's vertex past the filter.
+        me.fresh_run_layers = Some(60);
+        let mut mid = cand(2, vec![(20, 78)], 5, 0.0, false, false, 50.0);
+        mid.max_hostable_layers = Some(58);
+        mid.max_hostable_layers_at_face_value = Some(58);
+        mid.max_hostable_layers_at_ceiling = Some(58);
+        let mut weighed = me.clone();
+        weighed.range_weights = Some(seventy_b_range_weights());
+        let plan = |me: &NodeCandidate| {
+            route_shortest_path(
+                80,
+                &[me.clone(), mid.clone()],
+                &local,
+                false,
+                true,
+                CapacityBound::Everyone,
+                None,
+            )
+        };
+        // Null control: at the average the tail is this node's second run.
+        let at_average = plan(&me).expect("at the average a route fits");
+        assert!(
+            at_average
+                .iter()
+                .any(|s| s.node_id == local && s.layer_range == (78, 80)),
+            "{at_average:?}"
+        );
+        // Weighed, the second run costs about 3.5 of the card's 2: no route on
+        // this rung, as with one run, and the loader is not handed it.
+        let weighed_plan = plan(&weighed);
+        assert!(
+            weighed_plan.is_err(),
+            "a second run ending the model is weighed with its head: {weighed_plan:?}"
+        );
     }
 
     /// **A peer's primary uses up its total as it loads** (FUTURE_WORK #354

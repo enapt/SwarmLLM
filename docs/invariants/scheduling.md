@@ -5121,6 +5121,21 @@ A/B `SWARMLLM_LOCAL_RANGE_WEIGHTS=average`. The relaxed rungs still run after it
 peers at their ceilings first, this node's bound released last, its loader then the
 judge as before.
 
+⚠ **Recurred 2026-12-18 by a second path — the chain's local TOTAL.** The same plan
+(`[0,21)` held + `[63,64)`, this node's room 3, `end_excess_layers=4.13`) was made on the
+first rung twice in the #574 field A/B, and the loader refused it as before ("1405 MB
+more than this node has left"); the re-plan then met the first attempt's caches on
+Australia, and one ask answered 503 after 11 s. #376 weighed the tail in the VERTEX filter
+(`capacity_charge`), but this node's `fresh_run_layers` (54: one run a fresh worker would
+split) lets a vertex past that filter, and a chain giving this node two runs is held to
+its room in layers ADDED by `route_over`'s `local_added` — bare `layers_charged`, 1 for
+the tail. Both of `local_added`'s checks (the search's running total and the summed check
+after reconstruction) and the drafter-room choice's `charged_here` now take
+`charge_in_bound`, the one weighing. Test
+`a_second_local_run_ending_the_model_is_weighed_with_its_output_head` (the fixture above
+with a fresh run of 60: red with `layers_charged`, a route handing this node `(0,20)` and
+the tail).
+
 From the rules file (moved 2026-11-29):
 
 - **`process_pool::RangeWeights::excess_layers`** puts the output head with the model's end and the token table with its start, in `NodeCandidate::capacity_charge`, `width_in_bound` (split points, greedy, both standby checks via `charge_in_bound`, `plan_exceeds_offered_memory` — beside the ranges the peer HOLDS, a REQUIRED argument; only a cold ceiling passes `&[]`), the booking, and `near_chain::Planner::reach`.

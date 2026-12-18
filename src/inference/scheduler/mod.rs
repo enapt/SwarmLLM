@@ -3794,8 +3794,9 @@ fn the_plan_beside_the_drafter(
         .iter()
         .filter(|s| &s.node_id == local_node_id)
         .map(|s| {
+            // Weighed as it loads (#376), as the search held it.
             here.map_or(s.layer_range.1.saturating_sub(s.layer_range.0), |c| {
-                c.layers_charged(s.layer_range)
+                c.charge_in_bound(s.layer_range, local_node_id)
             })
         })
         .sum();
