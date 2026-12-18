@@ -237,23 +237,23 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.351-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.352-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.350 release check's speed step, timed again on the published release with the machine idle, the check's own figures set aside -->
+<!-- from the v0.3.351 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 98–99 | 2,370–2,440 |
-| Qwen2.5 14B | card and processor (too big for the card) | 15.1–17.2 | 830 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 37 | 270–280 |
-| Llama 3.2 3B | the processor only | 21.7–22.2 | 140–160 |
+| Qwen2.5 Coder 7B | the graphics card | 95–104 | 2,430–2,450 |
+| Qwen2.5 14B | card and processor (too big for the card) | 16.6–18.4 | 770–810 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 32–33 | 280 |
+| Llama 3.2 3B | the processor only | 20.4–21.4 | 150–160 |
 <!-- release-check:end -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
@@ -532,7 +532,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5455 lib tests + 80 integration tests) before it ships, and regular
+(5488 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

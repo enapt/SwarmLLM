@@ -1,5 +1,73 @@
 # Changelog
 
+## [0.3.352-alpha] — 2026-12-18
+
+**A computer chosen to fetch the missing parts of a model can now make the room it was chosen for.** When the
+computers holding a model cannot run it between them, one computer is chosen to fetch the parts that are short, by
+the disk room it says it could give back. That figure counts as room the copies its owner's own use keeps, such as a
+part of a split it serves or of its card's share of another model, because leaving them out would tell every
+other computer what the owner runs. Its own room request then kept exactly those copies. A full computer chosen this way
+fetched nothing and was passed over 20 minutes later. On 2026-12-17 this computer, chosen for a 35B, held one part and
+freed nothing for the next: 15 copies were held back as placed for another model, and any one of them was the room.
+The computer chosen now gives back what it said it could, never a part of the model it is fetching. Nothing new
+is sent to other computers.
+`SWARMLLM_CARRY_TAKES_PROMISED=0` restores the old behaviour. (`251b8fcb4`, #550)
+
+**A computer that restarts no longer sends its peers fetching its parts.** The moment a computer disconnected,
+every part it held lost a holder, so a restart of a few minutes made each part it held read as short of copies.
+Its peers fetched those parts, then gave them back when it returned. On 2026-12-18 one computer fetched two parts of
+a 27B three times in one morning, each 25 seconds after the same peer restarted, and gave them back within a minute
+of its return. A computer that left is now still counted as a copy for 10 minutes, as HDFS and Ceph wait before
+copying a lost machine's data. It is never offered as a computer to send a request to. Every release's automatic
+update restarts the whole swarm within minutes, so this matters at each update.
+`SWARMLLM_HOLDERS_AWAY=0` restores the old behaviour. (`078df2f4a`, #625)
+
+**A node's log lines no longer hold up its network.** Every log line was written on the thread that logged it, so the
+network loop waited whenever the log's reader fell behind (journald under the packaged service, a container's log
+pipe, a slow console window) or the disk held writes back. On a test pair with the log read at 16 KB/s, the serving
+node's network loop stalled 82-83 times in one transfer (106-249 ms each), and fetching four parts of a 7B model took
+24-26 s. Each line now goes to a writer thread of its own, one for the window and one for the file: 0 stalls and 12 s.
+(`f3eaa5eb0`, #619)
+
+**Tool calls are checked against what the request allowed.** When a request forced one tool, the model's call was never
+checked: Llama 3.1 8B still called another offered tool, and Mistral 7B called a function nobody had offered, each
+answered 200. Every call is now checked against `tool_choice` on chat completions, the Responses API and `/v1/messages`,
+streamed or not. A call cut off by `max_tokens` is no longer returned as the reply's text: the content ends where the
+call began, and `finish_reason: "length"` says why. (`08327003e`, `c0dbc7773`)
+
+**Requests the API cannot honour get a 400 that names the field.** Tool definitions are checked on all three
+surfaces (a name, no two alike, parameters describing an object). Unsupported fields and malformed values are refused
+by name instead of being ignored with a 200. On `/v1/messages`, a plain-text document and a search result now reach
+the model under their title instead of being dropped; a document only a cloud model can read, such as a PDF, is
+refused with a 400 naming its type. Mistral and LLaVA models keep every system message, not only the first.
+(`1bc9257d8`, `15c50d29f`, `de3a564fb`)
+
+**Responses API fixes.** A streamed reply that is only a tool call no longer announces a message item it never closes;
+a finished response can no longer be cancelled; truncation `"auto"` now says when it had nothing to drop.
+(`b8b43fc54`, `f6f0b66f0`, `4eceaddb8`)
+
+**"On this computer" now means a request is answered here.** A computer short of memory listed models it held in full
+as on this computer while a peer wrote every reply. The model picker, Compare, `/v1/models` and the MCP model list now
+call a model local only where the router would answer it here. When the memory budget is set by the room SwarmLLM
+leaves for everything else, the dashboard's note now says so with both figures. A reply's speed counts from its first
+word, not from the request. (`8feb0d5f0`)
+
+**Dashboard fixes from field reports.** The linked-device banner's "Manage" button works again (the page's security
+policy blocked its inline handler; a test now fails the build on another). Compare lists the models the picker lists.
+The contribution bar reads "6% RAM in use · set to Maximum" instead of describing current use with the setting's words
+("6% RAM · minimal" on a node set to Maximum). Models you host have a Chat button on the Models tab; "Finish setup"
+goes once Settings is saved; the dashboard and the network map name the same running models; the background animation
+no longer throws errors after a resize. On a phone the header folds tabs into More instead of pushing More off the screen. The model list no longer waits on
+the disk on the server's async threads: on a computer short of memory, one call in five took 2.8 s; and any answer
+slower than a second is now logged with its time. (`dd82a07bd`, `cae899973`, `458c083ea`)
+
+**A turn marker that lost its opening `<` is removed from a reply.** A known marker written as `|im_end|>` is now
+removed like `<|im_end|>`; pipes in ordinary text are left alone. (`cb9684631`)
+
+**A split no longer puts this computer's last layer on a card without room for the model's output head.** A split that
+gave this computer two separate runs of layers could be planned onto a card that then refused the last one mid-request;
+one 27B request answered 503 after 11 s. Its second run is now weighed with the output head. (`13d47ecb5`)
+
 ## [0.3.351-alpha] — 2026-12-18
 
 **A computer no longer fetches the last parts of a model nobody runs, only to give them back within the hour.** A
