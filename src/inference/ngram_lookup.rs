@@ -270,6 +270,24 @@ pub fn cascade_find_candidate(
 /// How far back a match is measured ([`CopiedRun::matched`]).
 pub const MATCHED_MOST: usize = 64;
 
+/// The most guesses one copied run leads by ([`copied_lead`]). A split's flow
+/// keeps at most this many copied rows ahead of its walk: 32 a 385 ms trip is
+/// ~83 a second, past what this node's own layers keep up with. A local check
+/// of 33 rows on an RTX 3070 (Qwen2.5-Coder-7B) took 36 ms, against 17-23 for
+/// one of 11 (2026-12-19).
+pub const COPY_LEAD_MOST: usize = 32;
+
+/// How many guesses a copied run is worth: as long as its match goes back
+/// ([`CopiedRun::matched`]), at least the lookup's own width
+/// (`num_pred_tokens`) and at most [`COPY_LEAD_MOST`]. This is SuffixDecoding's
+/// α·p at α = 1 (arXiv 2411.04975): a context that repeats a long stretch of
+/// its source is likelier to go on repeating it. It is the one answer for a
+/// split's flow (`dsd_flow`'s `copy_ahead`) and for one computer's own loop
+/// (`model_worker::LocalSpec`).
+pub fn copied_lead(matched: usize, num_pred_tokens: usize) -> usize {
+    matched.max(num_pred_tokens).min(COPY_LEAD_MOST)
+}
+
 /// A run of tokens that followed an earlier occurrence of the context's tail
 /// ([`copied_run`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,6 +379,38 @@ pub enum NgramHitSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copied run leads by its match, at least the lookup's width and at
+    /// most [`COPY_LEAD_MOST`] — the one rule a split's flow and one
+    /// computer's loop both size a copy by.
+    #[test]
+    fn a_copied_run_leads_by_its_match_within_the_lookup_and_the_cap() {
+        assert_eq!(copied_lead(3, 10), 10);
+        assert_eq!(copied_lead(10, 10), 10);
+        assert_eq!(copied_lead(21, 10), 21);
+        assert_eq!(copied_lead(MATCHED_MOST, 10), COPY_LEAD_MOST);
+        assert_eq!(copied_lead(0, 40), COPY_LEAD_MOST);
+    }
+
+    /// Asking a copied run for more tokens changes none of the first ones:
+    /// the local loop asks for [`COPY_LEAD_MOST`] and keeps the room's worth
+    /// unless the match says the run goes on.
+    #[test]
+    fn a_longer_ask_keeps_the_shorter_runs_tokens_first() {
+        let source: Vec<u32> = (100..180).collect();
+        let mut context = source.clone();
+        context.extend_from_slice(&[7, 8, 9]);
+        context.extend_from_slice(&source[..30]);
+        let cfg = NgramLookupConfig::default();
+        let short = copied_run(&context, source.len() + 3, 500, cfg, 10).unwrap();
+        let long = copied_run(&context, source.len() + 3, 500, cfg, COPY_LEAD_MOST).unwrap();
+        assert_eq!(short.tokens.len(), 10);
+        assert_eq!(long.tokens.len(), COPY_LEAD_MOST);
+        assert_eq!(long.tokens[..10], short.tokens[..]);
+        assert_eq!(long.matched, short.matched);
+        assert_eq!(long.tokens[0], 130);
+        assert!(copied_lead(long.matched, cfg.num_pred_tokens) > cfg.num_pred_tokens);
+    }
 
     #[test]
     fn no_match_returns_empty() {

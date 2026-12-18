@@ -149,7 +149,7 @@ On ARM `gemm` multiplies one row and several differently: make every matmul it r
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
-The single answer to "may this request be speculated?" (slot admission AND the decode loop); a solo request guesses via `diverts_to_guess`.
+The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`.
 
 → `docs/invariants/inference.md`
 

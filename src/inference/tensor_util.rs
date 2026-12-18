@@ -343,8 +343,10 @@ pub fn sample_token_with_logprob_history(
     logits: &Tensor,
     params: &crate::types::SamplingParams,
     generated_ids: &[u32],
-    mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+    held: Option<&mut crate::inference::reply_grammar::HeldReply>,
 ) -> Result<(u32, Option<f32>), SwarmError> {
+    // Refused before the row is read: [`sample_row_with_logprob_history`]
+    // asks again for its own callers.
     if params.holds_the_draw() && held.is_none() {
         return Err(SwarmError::Internal(
             "a reply whose draws are held was drawn without what holds them".into(),
@@ -354,7 +356,24 @@ pub fn sample_token_with_logprob_history(
     let logits_f32 = logits_squeezed
         .to_dtype(DType::F32)
         .map_err(SwarmError::internal)?;
-    let mut logits_vec = logits_f32.to_vec1::<f32>().map_err(SwarmError::internal)?;
+    let logits_vec = logits_f32.to_vec1::<f32>().map_err(SwarmError::internal)?;
+    sample_row_with_logprob_history(logits_vec, params, generated_ids, held)
+}
+
+/// [`sample_token_with_logprob_history`] for a row already read to the
+/// processor as f32 — the same draw, for a caller that read several rows in
+/// one copy (`model_worker::CheckRows`).
+pub fn sample_row_with_logprob_history(
+    mut logits_vec: Vec<f32>,
+    params: &crate::types::SamplingParams,
+    generated_ids: &[u32],
+    mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+) -> Result<(u32, Option<f32>), SwarmError> {
+    if params.holds_the_draw() && held.is_none() {
+        return Err(SwarmError::Internal(
+            "a reply whose draws are held was drawn without what holds them".into(),
+        ));
+    }
     if logits_vec.is_empty() {
         return Err(SwarmError::Internal("Empty logits".into()));
     }

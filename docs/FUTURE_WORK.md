@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #625**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #628**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -12100,6 +12100,25 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-19** (#627)
+- #627 — `P1` · Speed on one computer — **A local check read its rows back one at a time — CLOSED 2026-12-19.**
+  `ngram_spec_round` drew each checked row with a view, a conversion and a whole-vocabulary copy back from the
+  card, waiting on the card before every draw. That cost 1.6 ms a position on top of a 15-20 ms forward, so a
+  33-row check took 130 ms. Every check's rows are now answered once (`model_worker::CheckRows`). A greedy reply's
+  rows are ranked on the card (`tree_rank::greedy_picks`, behind `sampling::draw_is_the_argmax`, the predicate the
+  split peer's walk now shares). A default sampled reply's rows have their top 40 ranked there
+  (`tree_rank::top_k_on_the_card` → `sampling::sample_from_top_k`). Anything else is read back in one copy and
+  drawn by the same sampler (`tensor_util::sample_row_with_logprob_history`). Copying a file back on the 7B
+  (3070) now takes 2.75 s, against 3.43-3.50 before (1.26×). With 32-guess runs it takes 2.19 s against 4.40, at
+  26 tokens a round (320 tok/s). The copy replies are identical in every arm. A/B
+  `SWARMLLM_LOCAL_CHECK_ROWS=each`; evidence in `docs/invariants/inference.md` § "A check's rows are read back
+  once". Prior art: llama.cpp's one logits transfer per decode, vLLM's on-GPU rejection sampler, and this repo's
+  split-peer walk. **And a copied run is checked as far as its match goes** (`ngram_lookup::copied_lead`, the
+  split flow's SuffixDecoding rule, now shared): past the 16 rows a graph carries, on a model wholly on the card.
+  The copy reply then takes 2.07-2.17 s against 2.76-2.79 at the room, which makes it 338 tok/s, up from 204 at the
+  start of the night. Sampled replies gain as much (copyA 2.66/2.70 s against 3.42/3.45). A/B
+  `SWARMLLM_LOCAL_COPY_LEAD=0`.
 
 **Closed 2026-12-18** (#621, #622)
 - #622 — `P2` · Dashboard — **The same field reports' dashboard findings — CLOSED 2026-12-18.** (1) The linked-device

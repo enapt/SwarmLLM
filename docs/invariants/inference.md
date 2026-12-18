@@ -198,6 +198,79 @@ Three things a change here must keep:
 
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** Two copies of `ngram_spec_eligible` would eventually disagree, silently: the gate diverts a request off the batched path and the loop then declines to speculate it, so it loses batching and gains nothing. `IpcGenerate::others_in_flight` is the daemon's count (the worker cannot see its queue); `spec_payoff_justifies_diverting` exists because the diverted loop holds the worker for the whole reply (gotcha #373).
 
+### A check's rows are read back once, or ranked on the card (2026-12-19)
+
+**What it replaced.** `ngram_spec_round` drew each row of a check with
+`sample_token_with_logprob_history`, which took a view of that row, converted it
+to f32 and copied the whole vocabulary back (152K floats on Qwen2.5), the
+processor waiting on the card before every draw, one row after another. On the
+RTX 3070 with Qwen2.5-Coder-7B Q4_K_M copying a file back (`prompt_copyB.txt`, 700
+tokens, `~/swarmllm-gate/n1218b/out/copy7_*`) the check cost 14.5 ms + 1.6 ms a
+position. A 33-row check took 130-135 ms, though its forward issued in ~6 ms. So
+a run of 32 guesses, all accepted, cost 3.8 ms a token against 2.9 for runs of
+10: longer runs LOST, and the check, not the guessing, was the ceiling.
+
+**What it does.** `model_worker::CheckRows::read` answers once per check:
+
+- **`Picked`**: the draw is the argmax (`sampling::draw_is_the_argmax`,
+  temperature 0 and no penalty, pinned against the sampler by
+  `a_draw_the_predicate_calls_the_argmax_is_the_argmax`), no grammar holds it,
+  and the rows are on a card. `tree_rank::greedy_picks` ranks every row there,
+  with the sampler's tie rule, and only the ids come back. A split peer's walk
+  of its check already asked the same thing, and now asks the same predicate.
+- **`TopK`**: the draw reads only the row's top k
+  (`sampling::coupled_draw_reads_only_top_k`; the default request: top-k 40,
+  no min-p). `tree_rank::top_k_on_the_card` ranks each row and
+  `sampling::sample_from_top_k` draws from those k, as
+  `sample_coupled_from_top_k` does for a split's shared noise. A request's
+  `seed` is keyed by its place in the reply, as the host keys it. Pinned by
+  `a_draw_from_the_top_k_is_the_draw_over_the_whole_row`.
+- **`Read`**: otherwise every row comes back in ONE copy, and each is drawn from
+  its slice by the same sampler (`tensor_util::sample_row_with_logprob_history`,
+  the body `sample_token_with_logprob_history` now hands its row to). These are
+  the same floats, so it is the same draw. A row the card will not rank (not
+  finite) falls back to this path.
+
+`a_checks_rows_draw_the_same_tokens_read_at_once_as_one_at_a_time` pins all
+three against the old per-row draw (the card arms only where a card exists).
+A/B `SWARMLLM_LOCAL_CHECK_ROWS=each`.
+
+**Measured** (same rig, greedy, one binary, two runs an arm, `out/cr1g_*`): the
+check fell to ~16-23 ms flat with no per-position cost. copyB 2.77/2.75 s against
+3.50/3.43, copyA 3.20/3.25 against 4.07/4.03 (1.26×). With 32-guess runs
+(`ngram_num_pred_tokens = 32`, γ fixed): copyB 2.19 s against 4.40 and copyA 3.00
+against 5.66, at 26.2 tokens a round (320 tok/s). The replies to both copy
+prompts are identical in every arm. An open-ended prompt's reply differs between
+two runs of the SAME arm, through the timed guess count (gotcha #370), not
+this change.
+
+Prior art: llama.cpp copies every output row's logits back in one transfer
+after a decode (`llama_context::decode`) and samples from that buffer; vLLM's
+rejection sampler judges all positions on the GPU at once. Inside this repo, the
+split peer's "spec walk on the card" already ranked greedy rows there.
+
+**Sampled, as clients send it** (temperature 0.7, seed 5, top-k 40, the same
+binary, `out/cr2s_*`): copyA took 2.66/2.70 s against 3.42/3.45, and copyB
+2.72/3.22 against 3.41/3.50. The check's cost per position fell from 1.56-1.59
+ms to 0.31-0.34. The seeded copy replies are identical in every arm.
+
+**A copied run is checked as far as its match goes (2026-12-19).** With rows
+this cheap, a check past a graph's 16 rows pays where the guess is a copy.
+`LocalSpec` asks the lookup for `ngram_lookup::COPY_LEAD_MOST` (32). A run whose
+match goes back further than the room (`ngram_lookup::copied_lead`, the rule a
+split's flow already sized its copies by: SuffixDecoding's α·p, α = 1) is
+checked whole, unpriced. The match is the evidence the geometric acceptance
+cannot see: a copy goes on or stops. Such a round is kept out of the check's
+fitted price and out of the acceptance the ordinary rounds are priced at. This
+happens only where every layer is on the card (`runs_entirely_on_card`: a
+processor layer prices a wide check by the row) and nothing recurrent is
+rewound. `DRAFT_MARGIN_POSITIONS` is the lead plus one. Measured (greedy, three
+runs an arm, `out/cr3l_*`): copyB 2.08/2.07/2.17 s against 2.76/2.78/2.79 at the
+room (26 rounds instead of 72, 22 of them long), copyA 2.90/2.91/3.43 against
+3.26-3.28. The open-ended prompt took no long run. The replies are identical
+across all six arms. A/B `SWARMLLM_LOCAL_COPY_LEAD=0`. A reply's summary line
+counts `long copies` and the checks whose rows were `read whole`.
+
 ## A prompt's length in tokens is a POSITION, not a statistic
 
 **`inference::pipeline::prompt::prompt_positions`** is the single answer to "how

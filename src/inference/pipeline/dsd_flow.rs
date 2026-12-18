@@ -320,11 +320,10 @@ fn flow_exposure(shape: &StreamShape) -> crate::inference::owner_replies::Exposu
     )
 }
 
-/// The most rows of a copied run kept ahead of the walk. A run the walk keeps
-/// following is extended as it goes, so a round trip carries at most this many
-/// copied tokens: 32 a 385 ms trip is ~83 a second, past what this node's own
-/// layers keep up with.
-const COPY_LEAD_MOST: usize = 32;
+// The most rows of a copied run kept ahead of the walk. A run the walk keeps
+// following is extended as it goes, so a round trip carries at most this many
+// copied tokens.
+use crate::inference::ngram_lookup::COPY_LEAD_MOST;
 
 /// Where a copied run leaves the tree: it follows the rows after `at` that
 /// already carry its tokens — the drafter's own included — and the rest, at
@@ -2770,7 +2769,7 @@ impl FlowRun<'_, '_> {
                 None => return false,
             },
         };
-        let lead = run.matched.max(cfg.num_pred_tokens).min(COPY_LEAD_MOST);
+        let lead = crate::inference::ngram_lookup::copied_lead(run.matched, cfg.num_pred_tokens);
         // A row the drafter has no embedding for would end its tree.
         let reads = self.drafter.reads();
         let usable = run

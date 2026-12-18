@@ -3927,8 +3927,7 @@ async fn handle_forward(
             // stays: one summed scalar, which any NaN or ±inf poisons.
             if fwd.spec_walk_at_tail
                 && output_t.device().is_cuda()
-                && fwd.sampling.temperature <= 0.0
-                && !crate::inference::sampling::penalties_active(&fwd.sampling)
+                && crate::inference::sampling::draw_is_the_argmax(&fwd.sampling)
                 && fwd.coupling_seed.is_none()
             {
                 let total: f32 = output_t
@@ -5198,11 +5197,13 @@ const NGRAM_RECENT_GEN_WINDOW: usize = 500;
 /// split's peers could not do.
 ///
 /// **Acceptance goes through the real sampler, not a private argmax.** Every
-/// position is sampled by the same `sample_token_with_logprob_history` the plain
-/// loop uses, with the history it would have had at that point, and a draft
-/// token is kept only when it equals what that call returned. Re-deriving
-/// "argmax" here would have been a second sampler to keep in step with the
-/// first — this codebase's most repeated defect.
+/// position is sampled by the same sampler the plain loop uses
+/// (`sample_row_with_logprob_history`, its rows read in one copy:
+/// [`CheckRows`]), with the history it would have had at that point, and a
+/// draft token is kept only when it equals what that call returned. Where the
+/// sampler's draw IS the argmax (`sampling::draw_is_the_argmax`, the one
+/// answer, pinned against the sampler) the card ranks the rows
+/// (`tree_rank::greedy_picks`, the sampler's tie rule) — no second sampler.
 ///
 /// **What that does and does not guarantee.** In exact arithmetic the result is
 /// the sequence greedy decoding would have produced. In floating point it is
@@ -5227,6 +5228,163 @@ const NGRAM_RECENT_GEN_WINDOW: usize = 500;
 /// keeps and nothing has to be taken back (llama.cpp's
 /// `common_sampler_sample_and_accept_n`). A guess the mask rules out is never
 /// drawn, so it ends the round as any miss does.
+/// A local check's rows as the round draws them ([`ngram_spec_round`]): each
+/// row's draw was a view, a conversion and a copy of the whole vocabulary back
+/// from the card, waiting on it, one row at a time — 1.6 ms a checked position
+/// on the 7B's captured checks of 11, 3.5 ms in an uncaptured one of 33, where
+/// its forward is ~15-20 (`~/swarmllm-gate/n1218b/out/copy7_*`, 2026-12-19).
+/// Prior art: llama.cpp copies every output row's logits to the host in one
+/// transfer at the end of a decode (`llama_context::decode`'s async get of the
+/// output buffer) and samples from it; vLLM's rejection sampler runs over all
+/// positions on the GPU at once. A/B `SWARMLLM_LOCAL_CHECK_ROWS=each`.
+enum CheckRows {
+    /// Each row's argmax, ranked on the card where the rows lie
+    /// (`tree_rank::greedy_picks`): the draw is the argmax
+    /// (`sampling::draw_is_the_argmax`) and no grammar holds it — only the ids
+    /// come back. A card build's only.
+    #[cfg(feature = "candle-cuda")]
+    Picked(Vec<u32>),
+    /// Each row's top `k`, ranked on the card (`tree_rank::top_k_on_the_card`)
+    /// where the draw reads only those (`sampling::coupled_draw_reads_only_top_k`
+    /// — the default top-k 40 sampling of a reply that names no other) and no
+    /// grammar holds it: `k` scores a row come back, drawn by
+    /// `sampling::sample_from_top_k`. A card build's only.
+    #[cfg(feature = "candle-cuda")]
+    TopK {
+        rows: Vec<Vec<crate::inference::sampling::RankedToken>>,
+        vocab: usize,
+    },
+    /// Every row read back in ONE copy, each drawn from its own slice by the
+    /// one sampler (`tensor_util::sample_row_with_logprob_history`) — the same
+    /// floats, so the same draw.
+    Read { logits: Vec<f32>, vocab: usize },
+    /// One row at a time, as before (the A/B).
+    EachRow,
+}
+
+impl CheckRows {
+    fn read(
+        all: &candle_core::Tensor,
+        sampling: &crate::types::SamplingParams,
+        held: bool,
+    ) -> Result<Self, SwarmError> {
+        if check_rows_each() {
+            return Ok(Self::EachRow);
+        }
+        let rows = all.squeeze(0).map_err(SwarmError::internal)?;
+        // A build without the card's kernels draws every row on the processor.
+        #[cfg(not(feature = "candle-cuda"))]
+        let _ = (sampling, held);
+        #[cfg(feature = "candle-cuda")]
+        if all.device().is_cuda()
+            && !held
+            && !sampling.logprobs
+            && crate::inference::sampling::draw_is_the_argmax(sampling)
+        {
+            // A row the ranking will not answer (not finite) is drawn on the
+            // processor below, as it always was.
+            if let Some(picks) =
+                crate::inference::tree_rank::greedy_picks(&rows).map_err(SwarmError::internal)?
+            {
+                return Ok(Self::Picked(picks));
+            }
+        }
+        #[cfg(feature = "candle-cuda")]
+        if all.device().is_cuda() && !held && !sampling.logprobs {
+            let (_, vocab) = rows.dims2().map_err(SwarmError::internal)?;
+            if let Some(k) =
+                crate::inference::sampling::coupled_draw_reads_only_top_k(sampling, vocab)
+            {
+                use crate::inference::tree_rank::CardTopK;
+                if let CardTopK::Rows(ranked) =
+                    crate::inference::tree_rank::top_k_on_the_card(&rows, sampling.temperature, k)
+                        .map_err(SwarmError::internal)?
+                {
+                    return Ok(Self::TopK {
+                        rows: ranked,
+                        vocab,
+                    });
+                }
+            }
+        }
+        let (_, vocab) = rows.dims2().map_err(SwarmError::internal)?;
+        let logits = rows
+            .to_dtype(candle_core::DType::F32)
+            .and_then(|r| r.flatten_all())
+            .and_then(|r| r.to_vec1::<f32>())
+            .map_err(SwarmError::internal)?;
+        Ok(Self::Read { logits, vocab })
+    }
+
+    /// Did the rows come back whole — not ranked on the card? What a reply's
+    /// summary counts (`rows read whole`), to show which way its checks went.
+    fn read_whole(&self) -> bool {
+        matches!(self, Self::Read { .. } | Self::EachRow)
+    }
+
+    /// Row `i`'s token, drawn with the history and grammar the reply has there.
+    fn draw(
+        &self,
+        all: &candle_core::Tensor,
+        i: usize,
+        sampling: &crate::types::SamplingParams,
+        hist: &[u32],
+        held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+    ) -> Result<u32, SwarmError> {
+        match self {
+            #[cfg(feature = "candle-cuda")]
+            Self::Picked(picks) => picks.get(i).copied().ok_or_else(|| {
+                SwarmError::Internal(format!("check row {i} of {} picked", picks.len()))
+            }),
+            #[cfg(feature = "candle-cuda")]
+            Self::TopK { rows, vocab } => {
+                let row = rows.get(i).ok_or_else(|| {
+                    SwarmError::Internal(format!("check row {i} of {} ranked", rows.len()))
+                })?;
+                let mut ctx = crate::inference::sampling::SamplingContext::new(*vocab);
+                Ok(crate::inference::sampling::sample_from_top_k(
+                    row,
+                    sampling,
+                    hist.len(),
+                    &mut ctx,
+                    *vocab,
+                ))
+            }
+            Self::Read { logits, vocab } => {
+                let row = logits.get(i * vocab..(i + 1) * vocab).ok_or_else(|| {
+                    SwarmError::Internal(format!("check row {i} of {}", logits.len() / vocab))
+                })?;
+                crate::inference::tensor_util::sample_row_with_logprob_history(
+                    row.to_vec(),
+                    sampling,
+                    hist,
+                    held,
+                )
+                .map(|(tok, _)| tok)
+            }
+            Self::EachRow => {
+                use candle_core::IndexOp;
+                let row = all
+                    .i((0, i))
+                    .and_then(|t| t.unsqueeze(0))
+                    .map_err(SwarmError::internal)?;
+                crate::inference::tensor_util::sample_token_with_logprob_history(
+                    &row, sampling, hist, held,
+                )
+                .map(|(tok, _)| tok)
+            }
+        }
+    }
+}
+
+/// `SWARMLLM_LOCAL_CHECK_ROWS=each`: a local check draws its rows one at a
+/// time, each read back alone ([`CheckRows::EachRow`]) — for A/B inside one
+/// binary. Read once.
+fn check_rows_each() -> bool {
+    static EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EACH.get_or_init(|| std::env::var("SWARMLLM_LOCAL_CHECK_ROWS").as_deref() == Ok("each"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ngram_spec_round(
     model: &mut crate::inference::split::SplitModel,
@@ -5274,6 +5432,7 @@ fn ngram_spec_round(
             proposed: 0,
             accepted: 0,
             caught,
+            read_whole: false,
         });
     }
 
@@ -5293,21 +5452,12 @@ fn ngram_spec_round(
         }
     })?;
 
-    use candle_core::IndexOp;
+    let rows = CheckRows::read(&all, sampling, held.is_some())?;
     let mut hist: Vec<u32> = generated.to_vec();
     let mut produced: Vec<u32> = Vec::with_capacity(draft.len() + 1);
     let mut accepted = 0usize;
     for i in 0..=draft.len() {
-        let row = all
-            .i((0, i))
-            .and_then(|t| t.unsqueeze(0))
-            .map_err(SwarmError::internal)?;
-        let (tok, _) = crate::inference::tensor_util::sample_token_with_logprob_history(
-            &row,
-            sampling,
-            &hist,
-            held.as_deref_mut(),
-        )?;
+        let tok = rows.draw(&all, i, sampling, &hist, held.as_deref_mut())?;
         produced.push(tok);
         // The last position has no draft to check — its token is the round's
         // bonus and always ends it.
@@ -5333,6 +5483,7 @@ fn ngram_spec_round(
         proposed: draft.len(),
         accepted,
         caught,
+        read_whole: rows.read_whole(),
     })
 }
 
@@ -5356,6 +5507,8 @@ struct SpecRound {
     /// The hidden states the forward was asked to keep, every position it
     /// read (`[1, positions, hidden]`); the first `committed` are the reply's.
     caught: Option<std::collections::HashMap<usize, candle_core::Tensor>>,
+    /// Its check's rows came back whole ([`CheckRows::read_whole`]).
+    read_whole: bool,
 }
 
 /// One request's local speculation on the decode loop: what the lookup
@@ -5469,6 +5622,17 @@ struct LocalSpec {
     )>,
     /// Lookups answered from `earlier`.
     from_earlier: u64,
+    /// A copied run whose match goes back further than [`Self::room`] is
+    /// checked as far as its lead (`ngram_lookup::copied_lead`), past a
+    /// graph's width. Only where every layer is on the card
+    /// (`SplitModel::runs_entirely_on_card`: a processor layer makes a wide
+    /// check cost by the row) and nothing recurrent is rewound. Off:
+    /// `SWARMLLM_LOCAL_COPY_LEAD=0`.
+    copy_lead: bool,
+    /// Rounds that checked such a run.
+    long_copies: u64,
+    /// Checks whose rows came back whole ([`CheckRows::read_whole`]).
+    read_whole: u64,
     /// Every round, as the test prints it.
     #[cfg(test)]
     trace: Vec<Traced>,
@@ -8608,6 +8772,12 @@ impl LocalSpec {
             sibling: None,
             earlier: None,
             from_earlier: 0,
+            copy_lead: !fixed
+                && local_copy_lead_wanted()
+                && model.runs_entirely_on_card()
+                && !model.carries_recurrent_state(),
+            long_copies: 0,
+            read_whole: 0,
             #[cfg(test)]
             trace: Vec::new(),
             #[cfg(test)]
@@ -9163,7 +9333,7 @@ impl LocalSpec {
             )
         });
         format!(
-            "rounds {} accepted {} rejected {} declined {} probes {} one-off {} earlier {} step {step} ms rest {plain_rest} ms check {fit} ms widths {widths} started over {started_over} alpha {:.2} next {}{card}{mtp}{block}{sibling}",
+            "rounds {} accepted {} rejected {} declined {} probes {} one-off {} earlier {} long copies {} read whole {} step {step} ms rest {plain_rest} ms check {fit} ms widths {widths} started over {started_over} alpha {:.2} next {}{card}{mtp}{block}{sibling}",
             self.rounds,
             self.accepted,
             self.rejected,
@@ -9171,6 +9341,8 @@ impl LocalSpec {
             self.probing.probes,
             self.one_offs,
             self.from_earlier,
+            self.long_copies,
+            self.read_whole,
             self.acceptance.alpha(),
             self.guesses(self.room()),
         )
@@ -9217,30 +9389,51 @@ impl LocalSpec {
         let plain_now = settling || retime;
         let room = if plain_now { 0 } else { self.room() };
         // `room` first: a settling step is no paused round.
+        // A copied run past the room is checked as far as its match says
+        // (`copied_lead`); asking for more changes none of the first `room`.
+        let most = if self.copy_lead {
+            crate::inference::ngram_lookup::COPY_LEAD_MOST.max(room)
+        } else {
+            room
+        };
+        let mut long_copy = false;
         let mut found = if room > 0 && self.backoff.should_draft() {
-            let (mut found, _source) = crate::inference::ngram_lookup::cascade_find_candidate(
+            let mut run = crate::inference::ngram_lookup::copied_run(
                 &self.ctx,
                 self.prompt_len,
                 NGRAM_RECENT_GEN_WINDOW,
                 self.cfg,
+                most.max(self.cfg.num_pred_tokens),
             );
             // Nothing in the conversation: the owner's earlier replies (#337).
-            if found.is_empty() {
-                if let Some(run) = self
+            if run.is_none() {
+                run = self
                     .earlier
                     .as_ref()
-                    .and_then(|(e, here)| e.copied_run(&self.ctx, here, self.cfg, room))
-                {
-                    found = run.tokens;
-                    self.from_earlier += 1;
-                }
+                    .and_then(|(e, here)| e.copied_run(&self.ctx, here, self.cfg, most));
+                self.from_earlier += u64::from(run.is_some());
             }
-            found.truncate(room);
-            found
+            run.map_or_else(Vec::new, |run| {
+                let lead = crate::inference::ngram_lookup::copied_lead(
+                    run.matched,
+                    self.cfg.num_pred_tokens,
+                );
+                let mut found = run.tokens;
+                long_copy = self.copy_lead && lead > room && found.len() > room;
+                found.truncate(if long_copy { lead } else { room });
+                found
+            })
         } else {
             Vec::new()
         };
-        let mut worth = self.guesses(found.len());
+        // A long run is checked whole: its match is the evidence the count's
+        // geometric acceptance does not see (a copy goes on or stops), and
+        // its width is past the widths the check's price is fitted at.
+        let mut worth = if long_copy {
+            found.len()
+        } else {
+            self.guesses(found.len())
+        };
         let mut probe = false;
         if !found.is_empty() {
             if worth > 0 {
@@ -9659,8 +9852,13 @@ impl LocalSpec {
         self.produced += round.produced.len() as u64;
         self.accepted += round.accepted as u64;
         self.rejected += u64::from(round.accepted < round.proposed);
+        // The copied run was what the round checked, not a guesser's own.
+        let long_copy = long_copy && !mtp_round && !block_round && !sibling_round && !card_round;
+        self.long_copies += u64::from(long_copy);
+        self.read_whole += u64::from(round.read_whole);
         match round.positions {
-            _ if one_off || settling => {}
+            // A long copy's width is not one the price is fitted at.
+            _ if one_off || settling || long_copy => {}
             1 => {
                 self.step_ms.record_trusting_a_faster(round.ms);
                 model.note_plain_step(self.owner, round.ms);
@@ -9835,8 +10033,12 @@ impl LocalSpec {
             }
         } else if round.proposed > 0 && !mtp_round && !block_round && !sibling_round {
             self.backoff.record(round.accepted > 0);
-            self.acceptance
-                .record(round.accepted as u32, round.proposed as u32);
+            // A long copy was chosen for its match: its acceptance is not the
+            // acceptance the ordinary rounds are priced at.
+            if !long_copy {
+                self.acceptance
+                    .record(round.accepted as u32, round.proposed as u32);
+            }
         } else if declined {
             self.declined += 1;
             self.acceptance.fade();
@@ -9864,6 +10066,14 @@ impl LocalSpec {
 fn block_charge_whole_round() -> bool {
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WHOLE.get_or_init(|| std::env::var("SWARMLLM_BLOCK_CHARGE").as_deref() != Ok("draft"))
+}
+
+/// `SWARMLLM_LOCAL_COPY_LEAD=0`: a copied run is checked no further than the
+/// room, as before 2026-12-19 ([`LocalSpec::copy_lead`]) — for A/B inside one
+/// binary. Read once.
+fn local_copy_lead_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_LOCAL_COPY_LEAD").as_deref() != Ok("0"))
 }
 
 /// `SWARMLLM_LOCAL_GUESS_GAMMA=fixed`: the local n-gram checks every guess it
@@ -10019,7 +10229,7 @@ fn expert_bank_report(
 /// (`--ngram-pred-tokens`, 10 by default) and SWIFT's gamma (4) fit with room.
 /// [`draft_margin_positions`] raises it to whatever this worker is configured
 /// to draft.
-const DRAFT_MARGIN_POSITIONS: usize = 32;
+const DRAFT_MARGIN_POSITIONS: usize = crate::inference::ngram_lookup::COPY_LEAD_MOST + 1;
 
 /// Positions this worker's speculative rounds may write past a reply: the
 /// larger of the configured draft lengths (plus the bonus token) and
@@ -10077,6 +10287,9 @@ pub(crate) fn drafter_cache_positions(prompt_tokens: usize, max_new_tokens: Opti
 /// [`handle_draft`] admits `gamma + 1` positions past the reply; the charge's
 /// margin must hold the largest.
 const _: () = assert!(DRAFT_MARGIN_POSITIONS > crate::config::MAX_GUESSES_PER_CHECK as usize);
+/// A long copied run's check ([`LocalSpec::copy_lead`]) writes its lead and
+/// the token before it past the reply.
+const _: () = assert!(DRAFT_MARGIN_POSITIONS > crate::inference::ngram_lookup::COPY_LEAD_MOST);
 
 /// `SWARMLLM_KV_PREFIX_CHARGE=0` turns off the whole-prompt admission below,
 /// so the two arms can be compared inside ONE binary. Read once.
@@ -11718,6 +11931,66 @@ mod reply_reserve_tests {
         assert_eq!(admitted_positions(400, 100), 1024);
     }
 
+    /// A check's rows read back in ONE copy draw the tokens each row read
+    /// alone drew ([`CheckRows`]): a sampled draw, seeded so it repeats, at
+    /// every history; and where a card is present a greedy check's rows ranked
+    /// there pick what each row drawn alone picks, ties included.
+    #[test]
+    fn a_checks_rows_draw_the_same_tokens_read_at_once_as_one_at_a_time() {
+        use candle_core::{Device, Tensor};
+        let vocab = 257;
+        let rows = 5;
+        let values: Vec<f32> = (0..rows * vocab)
+            .map(|i| (((i * 7919) % 1009) as f32 / 97.0).sin() * 4.0)
+            .collect();
+        let sampled = crate::types::SamplingParams {
+            temperature: 0.8,
+            top_k: 0,
+            seed: Some(11),
+            ..Default::default()
+        };
+        let greedy = crate::types::SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let check = |all: &Tensor, params: &crate::types::SamplingParams| {
+            let read = CheckRows::read(all, params, false).unwrap();
+            let mut hist = vec![3u32, 9];
+            for i in 0..rows {
+                let at_once = read.draw(all, i, params, &hist, None).unwrap();
+                let alone = CheckRows::EachRow
+                    .draw(all, i, params, &hist, None)
+                    .unwrap();
+                assert_eq!(at_once, alone, "row {i}");
+                hist.push(at_once);
+            }
+            read
+        };
+        let all = Tensor::from_vec(values.clone(), (1, rows, vocab), &Device::Cpu).unwrap();
+        assert!(matches!(check(&all, &sampled), CheckRows::Read { .. }));
+        assert!(matches!(check(&all, &greedy), CheckRows::Read { .. }));
+        #[cfg(feature = "candle-cuda")]
+        {
+            let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+            let Ok(card) = Device::new_cuda(0) else {
+                return;
+            };
+            // A tie the card must break as the sampler does: two equal maxima.
+            let mut tied = values;
+            tied[2 * vocab + 10] = 99.0;
+            tied[2 * vocab + 200] = 99.0;
+            let all = Tensor::from_vec(tied, (1, rows, vocab), &card).unwrap();
+            assert!(matches!(check(&all, &greedy), CheckRows::Picked(_)));
+            // Seeded top-k sampling: the card's top 40, drawn by the same noise.
+            let top_k = crate::types::SamplingParams {
+                top_k: 40,
+                ..sampled.clone()
+            };
+            assert!(matches!(check(&all, &top_k), CheckRows::TopK { .. }));
+            assert!(matches!(check(&all, &sampled), CheckRows::Read { .. }));
+        }
+    }
+
     /// The draft margin follows what this worker is configured to draft, and
     /// however large that is the reserve never exceeds the quantum the
     /// reservation held before it was sized by the reply.
@@ -11870,19 +12143,19 @@ mod reply_reserve_tests {
         let roomy_ram = (Some(16u64 << 30), KvGrowth::flat(per_token / 4));
         assert_eq!(
             context_fits_in([card, roomy_ram].into_iter(), margin),
-            Some(5088)
+            Some(5120 - margin as u32)
         );
         let tight_ram = (Some(100u64 << 20), KvGrowth::flat(per_token / 4));
         assert_eq!(
             context_fits_in([card, tight_ram].into_iter(), margin),
-            Some(2528)
+            Some(2560 - margin as u32)
         );
         assert_eq!(
             context_fits_in(
                 [card, (None, KvGrowth::flat(per_token))].into_iter(),
                 margin
             ),
-            Some(5088)
+            Some(5120 - margin as u32)
         );
         assert_eq!(
             context_fits_in([(None, KvGrowth::flat(per_token))].into_iter(), margin),

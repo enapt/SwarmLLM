@@ -6921,7 +6921,9 @@ round costs one per check.
   once a walk position, sent before the drafter's next call and within the guard's live budget.
   Its length is how far back the match goes, at least the lookup's `num_pred_tokens` and at most
   `COPY_LEAD_MOST` (32) — SuffixDecoding's (2411.04975) α·p with α = 1: a copy the walk keeps
-  following runs further ahead each time. **And it ends where the earlier occurrences stop
+  following runs further ahead each time. `ngram_lookup::copied_lead` is the one answer, which
+  one computer's own loop asks too (2026-12-19, `docs/invariants/inference.md` § "A check's rows
+  are read back once"). **And it ends where the earlier occurrences stop
   agreeing** (#338, `ngram_lookup::agreed_run`): the matched n-gram's last 32 occurrences are
   walked together, each token the one most of those still following continue with (a tie to the
   most recent), and the run ends once that token holds under 67% of them — SuffixDecoding's

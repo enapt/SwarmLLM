@@ -66,6 +66,18 @@ pub(crate) fn penalties_active(params: &SamplingParams) -> bool {
         || params.repetition_penalty != 1.0
 }
 
+/// Is a draw for these parameters the row's argmax — temperature 0 and no
+/// penalty ([`sample_token_with_ctx`] returns `argmax` before anything else
+/// reads the row)? The one answer for every reader that picks a row where it
+/// lies instead of drawing it on the processor (`tree_rank::greedy_picks`): a
+/// split peer's walk of a check, the local check's rows
+/// (`model_worker::CheckRows`). A grammar holding the draw masks the row
+/// first, so a caller holding one asks no further. Pinned by
+/// `a_draw_the_predicate_calls_the_argmax_is_the_argmax`.
+pub(crate) fn draw_is_the_argmax(params: &SamplingParams) -> bool {
+    params.temperature <= 0.0 && !penalties_active(params)
+}
+
 /// Does sampling for these parameters read the reply's token history at all?
 ///
 /// Two consumers: the penalties ([`penalties_active`]), which count it, and a
@@ -449,6 +461,32 @@ pub(crate) struct RankedToken {
     pub token: u32,
     pub logp: f32,
     pub logit: f32,
+}
+
+/// [`sample_coupled_from_top_k`]'s sibling for a request's OWN draw: what
+/// [`sample_token_with_history`] draws among a row's top `k` (where
+/// [`coupled_draw_reads_only_top_k`] says the draw reads only those), from a
+/// card's ranking of them (`tree_rank::top_k_on_the_card`) — the request's
+/// `seed` keyed by `generated_len` as the host keys it, else the process's
+/// random numbers. A local check's sampled rows (`model_worker::CheckRows`).
+/// Pinned by `a_draw_from_the_top_k_is_the_draw_over_the_whole_row`.
+#[cfg(any(feature = "candle-cuda", test))]
+pub(crate) fn sample_from_top_k(
+    likeliest: &[RankedToken],
+    params: &SamplingParams,
+    generated_len: usize,
+    ctx: &mut SamplingContext,
+    vocab: usize,
+) -> u32 {
+    ctx.indexed_logits.clear();
+    ctx.indexed_logits
+        .extend(likeliest.iter().map(|c| (c.token as usize, c.logit)));
+    ctx.indexed_logits.sort_unstable_by_key(|&(i, _)| i);
+    // The caller's `seed` keys its noise by the token's place in the reply,
+    // as [`sample_token_with_ctx`] does.
+    let seeded = seeded_noise(params);
+    let keyed = seeded.as_ref().map(|noise| (noise, generated_len as u64));
+    draw_among_candidates(params, ctx, vocab, simple_random, keyed)
 }
 
 /// The token [`sample_token_coupled`] draws from the whole row, drawn from its
@@ -1648,6 +1686,101 @@ mod tests {
         let mut ctx = SamplingContext::new(logits.len());
         let token = sample_token_with_ctx(&mut logits, &params, &[], &mut ctx, None);
         assert_eq!(token, 1);
+    }
+
+    /// Wherever `draw_is_the_argmax` says so, the sampler's draw is the row's
+    /// argmax — the first of equal maxima — whatever the other knobs say: the
+    /// card's greedy walks (`tree_rank::greedy_picks`) stand in for the
+    /// sampler only there. And a penalty, which reads the history first, is
+    /// not called one.
+    #[test]
+    fn a_draw_the_predicate_calls_the_argmax_is_the_argmax() {
+        let rows: [&[f32]; 4] = [
+            &[0.5, 2.0, -1.0, 2.0, 1.9],
+            &[-3.0, -3.0, -3.0],
+            &[1.0, f32::NEG_INFINITY, 7.5, 7.5],
+            &[0.1, 0.2, 0.3, 0.29, 0.31],
+        ];
+        for (top_k, top_p, min_p, seed) in [
+            (0, 1.0, 0.0, None),
+            (40, 0.9, 0.05, Some(7)),
+            (1, 0.1, 0.5, Some(1)),
+        ] {
+            let params = SamplingParams {
+                temperature: 0.0,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+                ..Default::default()
+            };
+            assert!(draw_is_the_argmax(&params));
+            for row in rows {
+                let mut logits = row.to_vec();
+                let mut ctx = SamplingContext::new(logits.len());
+                let drawn = sample_token_with_history(&mut logits, &params, &[2, 1], &mut ctx);
+                assert_eq!(drawn, argmax(row), "{row:?} {params:?}");
+            }
+        }
+        let penalised = SamplingParams {
+            temperature: 0.0,
+            repetition_penalty: 1.3,
+            ..Default::default()
+        };
+        assert!(!draw_is_the_argmax(&penalised));
+        let sampled = SamplingParams {
+            temperature: 0.7,
+            ..Default::default()
+        };
+        assert!(!draw_is_the_argmax(&sampled));
+        // The penalty is why: the history moves the pick off the argmax.
+        let mut logits = vec![2.0, 1.9];
+        let mut ctx = SamplingContext::new(2);
+        assert_eq!(
+            sample_token_with_history(&mut logits, &penalised, &[0], &mut ctx),
+            1
+        );
+    }
+
+    /// Where a draw reads only the row's top `k`, the draw from those `k`
+    /// (as a card ranks them, best first) is the draw over the whole row —
+    /// seeded, at several places in the reply, at temperatures above and
+    /// below 1, with top-p narrowing it further.
+    #[test]
+    fn a_draw_from_the_top_k_is_the_draw_over_the_whole_row() {
+        let vocab = 300;
+        let row: Vec<f32> = (0..vocab)
+            .map(|i| ((i * 7919 % 613) as f32 / 37.0).cos() * 5.0)
+            .collect();
+        for (temperature, top_p, seed) in [(0.7, 0.9, 3), (1.3, 1.0, 5), (0.2, 0.5, 9)] {
+            let params = SamplingParams {
+                temperature,
+                top_k: 40,
+                top_p,
+                seed: Some(seed),
+                ..Default::default()
+            };
+            let k = coupled_draw_reads_only_top_k(&params, vocab).expect("reads the top k");
+            let mut order: Vec<usize> = (0..vocab).collect();
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+            let likeliest: Vec<RankedToken> = order[..k]
+                .iter()
+                .map(|&i| RankedToken {
+                    token: i as u32,
+                    logp: 0.0,
+                    logit: row[i],
+                })
+                .collect();
+            for generated in [0usize, 1, 17] {
+                let history = vec![1u32; generated];
+                let mut whole = row.clone();
+                let mut ctx = SamplingContext::new(vocab);
+                let drawn = sample_token_with_history(&mut whole, &params, &history, &mut ctx);
+                let mut ctx = SamplingContext::new(vocab);
+                let from_k = sample_from_top_k(&likeliest, &params, generated, &mut ctx, vocab);
+                assert_eq!(from_k, drawn, "t={temperature} p={top_p} at {generated}");
+            }
+        }
     }
 
     #[test]
