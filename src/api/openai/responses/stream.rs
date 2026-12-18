@@ -538,16 +538,17 @@ where
                     seq += 1;
                 }
 
-                // Open the message item on the first text or call — not on the
-                // role chunk, which arrives before any reasoning.
+                // Open the message item on the first TEXT — not on the role
+                // chunk, which arrives before any reasoning, and not on a call:
+                // a reply that is only a call has no message. Opened on a call,
+                // it was announced at the index the call then took and never
+                // closed (field report 2026-12-18, three families).
                 if !item_added {
-                    let has_role_or_content = delta
-                        .map(|d| {
-                            d.get("content").and_then(|v| v.as_str()).is_some_and(|t| !t.is_empty())
-                                || d.get("tool_calls").is_some()
-                        })
-                        .unwrap_or(false);
-                    if has_role_or_content {
+                    let has_text = delta
+                        .and_then(|d| d.get("content"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| !t.is_empty());
+                    if has_text {
                         if !reasoning_text.is_empty() && !reasoning_closed {
                             for event in reasoning_done(&reasoning_id, &reasoning_text, &mut seq) {
                                 yield event;
@@ -1306,6 +1307,69 @@ mod tests {
         assert!(last.data["response"]["error"]["message"]
             .as_str()
             .is_some_and(|m| m.contains("does not match")));
+    }
+
+    /// **A streamed reply that is only a call announces only the call**
+    /// (field report 2026-12-18): a message item was opened at
+    /// `output_index` 0 on the call's first delta, never closed, and the call
+    /// announced at the same index. Every item added is closed, each at an
+    /// index of its own.
+    #[tokio::test]
+    async fn a_streamed_call_announces_no_message_item() {
+        use futures::StreamExt;
+
+        let chat_sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,",
+            "\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",",
+            "\"arguments\":\"{\\\"city\\\":\\\"Trento\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let chat_future = async move {
+            Ok::<Response, ApiError>(
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(chat_sse))
+                    .unwrap(),
+            )
+        };
+        let events: Vec<_> = run_streaming_buffered(
+            chat_future,
+            test_request(),
+            "resp_x".into(),
+            "msg_x".into(),
+            0,
+            None,
+        )
+        .collect()
+        .await;
+        let named = |name: &str| {
+            events
+                .iter()
+                .filter(|e| e.event_name == name)
+                .map(|e| {
+                    (
+                        e.data["output_index"].clone(),
+                        e.data["item"]["type"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let added = named("response.output_item.added");
+        assert_eq!(
+            added,
+            vec![(serde_json::json!(0), serde_json::json!("function_call"))],
+            "only the call is announced"
+        );
+        assert_eq!(
+            named("response.output_item.done"),
+            added,
+            "every item is closed"
+        );
+        let last = events.last().expect("a terminal event");
+        assert_eq!(last.event_name, "response.completed");
+        assert_eq!(last.data["response"]["output"][0]["type"], "function_call");
     }
 
     #[test]

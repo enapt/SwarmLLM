@@ -896,11 +896,40 @@ pub async fn get_response(
 /// `POST /v1/responses/:id/cancel` — flip the cancel flag and mark the
 /// stored record as `cancelled`. Idempotent: a second call is a no-op.
 /// Returns the updated response. 404 if the id is unknown.
+/// What a cancel does to a stored response in `status`: `Ok(true)` cancels
+/// one still queued or running; `Ok(false)` answers an already cancelled one
+/// as it is (OpenAI's cancel is idempotent); `Err` refuses a finished one,
+/// naming its status. A finished response is history — a completed reply was
+/// rewritten to `cancelled` after the fact, and an `incomplete` one too, until
+/// 2026-12-18 (field report).
+fn cancel_applies(id: &str, status: &ResponseStatus) -> Result<bool, SwarmError> {
+    match status {
+        ResponseStatus::Queued | ResponseStatus::InProgress => Ok(true),
+        ResponseStatus::Cancelled => Ok(false),
+        ResponseStatus::Completed | ResponseStatus::Incomplete | ResponseStatus::Failed => {
+            let word = serde_json::to_value(status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            Err(SwarmError::Validation(format!(
+                "Response `{id}` has already finished (status `{word}`) — only a response \
+                 still queued or in progress can be cancelled"
+            )))
+        }
+    }
+}
+
 pub async fn cancel_response(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response, ApiError> {
     validate_response_id(&id)?;
+    let stored = store::load(&state.db, &id).map_err(ApiError)?;
+    if let Some(record) = stored.as_ref() {
+        if !cancel_applies(&id, &record.response.status).map_err(ApiError)? {
+            return Ok((StatusCode::OK, Json(record.response.clone())).into_response());
+        }
+    }
     // Signal the in-flight task (if any) to drop its result.
     if let Some(entry) = BACKGROUND_CANCEL.get(&id) {
         entry.store(true, Ordering::SeqCst);
@@ -912,7 +941,7 @@ pub async fn cancel_response(
         bg.notify.notify_waiters();
     }
 
-    match store::load(&state.db, &id).map_err(ApiError)? {
+    match stored {
         Some(mut record) => {
             record.response.status = ResponseStatus::Cancelled;
             store::store(&state.db, &record).map_err(ApiError)?;
@@ -1097,6 +1126,27 @@ mod tests {
 
     fn tools_from(json_value: serde_json::Value) -> Vec<ToolDef> {
         serde_json::from_value(json_value).unwrap()
+    }
+
+    /// **Only a response still running is cancelled** (field report
+    /// 2026-12-18): a completed or incomplete one was rewritten to
+    /// `cancelled`; it is now refused naming its status, and a cancelled one
+    /// is answered as it is.
+    #[test]
+    fn a_finished_response_is_never_rewritten_as_cancelled() {
+        for status in [ResponseStatus::Queued, ResponseStatus::InProgress] {
+            assert!(cancel_applies("r", &status).unwrap(), "{status:?}");
+        }
+        assert!(!cancel_applies("r", &ResponseStatus::Cancelled).unwrap());
+        for (status, word) in [
+            (ResponseStatus::Completed, "`completed`"),
+            (ResponseStatus::Incomplete, "`incomplete`"),
+            (ResponseStatus::Failed, "`failed`"),
+        ] {
+            let err = cancel_applies("r", &status).expect_err(word);
+            assert!(matches!(err, SwarmError::Validation(_)));
+            assert!(err.to_string().contains(word), "{err}");
+        }
     }
 
     #[test]

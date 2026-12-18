@@ -11955,8 +11955,12 @@ grep `^| N |`).
   (`convert::for_local_inference`) — Claude Code's own requests carry none (captured 2026-12-18; its `WebSearch` is a
   tool with an `input_schema`). (17) `/v1/messages` holds Anthropic's temperature range, 0 to 1
   (`validate_common_params`' `most_temperature`). (23) Mistral and Vicuna fallbacks keep every system message
-  (`chat_template::joined_system_text`). The forced `tool_choice` finding is #595's residual. Tests: one per finding,
-  named after it, in the surface's own module.
+  (`chat_template::joined_system_text`). (21) A streamed Responses reply that is only a call announced a message item
+  at `output_index` 0, never closed, and the call at the same index: the message item now opens on the first TEXT
+  (`responses/stream.rs`). (22) Cancelling a completed, incomplete or failed response rewrote it to `cancelled`: it
+  is now refused naming its status, and a cancelled one is answered as it is (`responses::cancel_applies`). The
+  forced `tool_choice` finding is #595's residual. Tests: one per finding, named after it, in the surface's own
+  module.
 
 **Closed 2026-12-17** (#432, #573)
 - #432 — `P2` · auto-manage — **A full node whose every part is kept cannot say which rule keeps them — CLOSED
