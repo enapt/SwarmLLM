@@ -860,10 +860,13 @@ impl AutoShardManager {
                     + jitter;
 
                 // Why a full node may make room for it (#371): a hole first,
-                // then this node's part of a planned chain or of carrying, then
-                // a part too few computers hold.
+                // then this node's part of a model it carries (#550: which may
+                // take what this node advertised), of a planned chain or of its
+                // card run, then a part too few computers hold.
                 let asks_room = if fills_a_hole {
                     Some(RoomFor::Hole)
+                } else if carried_part && super::coverage::carry_takes_promised() {
+                    Some(RoomFor::Carried)
                 } else if carried_part || near_part || card_run_part {
                     Some(RoomFor::Placed)
                 } else if is_scarce(
@@ -1025,6 +1028,7 @@ impl AutoShardManager {
         // common in a small swarm, and held the tiers below back for good).
         let mut tiers: Vec<(Option<RoomFor>, Vec<ShardCandidate>)> = [
             Some(RoomFor::Hole),
+            Some(RoomFor::Carried),
             Some(RoomFor::Placed),
             Some(RoomFor::Scarce),
             None,

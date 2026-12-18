@@ -5928,6 +5928,36 @@ only when the connected swarm's ceilings could carry it at all:
   none being fetched (`peer_shard_downloads`, this node's own claims), every node passes it over for
   `PASSED_OVER_FOR` (2 h) and the next in the same ranking carries: a stalled leader replaced the way
   a lease does it (Kubernetes' leader lease, CRUSH re-placing data off an "out" OSD).
+- **A carrier takes the room it was chosen by** (#550's third shape, 2026-12-18; `RoomFor::Carried`,
+  `RoomAsk::carries`, `AutoShardManager::spare_in_the_advertisement`). A carrier of a model somebody
+  asked for is elected on `StorageRoom::room_mb` — free plus `spare_mb`, what prune advertises it would
+  give back — and that figure, to say nothing of what this owner runs (#389 (a)), counts as room a near
+  chain's part, a drafter's, a card run's and a copy placed for another placed model. Its own room ask
+  was a PLACED ask (`placed: true`) and kept exactly those, so the promise and the delivery were two
+  readings of one room, #533's and #537's shape again. Measured on this node, 2026-12-17 15:05-16:56Z:
+  every placed carrier ask (the 35B, the 30B, a 4B) logged `candidates=0` at `disk_pressure=1.00` for one
+  part of 277-422 MB, and the kept-by account named 14-18 copies "placed to hold this copy, and the part
+  asking is placed too" (`PLACED_FOR_A_PLACED_ASK`) beside the owner's pins and what carries a model —
+  any one placed copy was the room; the carrier was passed over at 15:28:02Z. On a full disk the near
+  chain's, drafter's and card run's own keeps have already lapsed (urgent pressure), so the placed keep
+  is what binds. Now a carrier's ask also takes every copy the advertisement counts, never one of the
+  model it is fetching (which the advertisement, asking for any model, counts too). Weighed in a
+  `/design-debate` (Fable and Opus drafts, Opus judge) against moving the ELECTION — a gossiped "could
+  not make room" bit, or electing on free room alone: the bit publishes the same gap the lapsed lease
+  shows, faster and on a new field; free room alone leaves a 70B on a fleet of full disks with no
+  carrier at all. Advertising less was ruled out: card runs follow `asked_for` (`wanted_on_cards`), so
+  subtracting them would gossip the owner's use. The judge's one piece of the election — a machine whose
+  FREE room holds the plan ranks first — was built and dropped before commit: free room counts a part while
+  it is written, the plan only once it lands, so a carrier near the edge fell out of the free tier
+  mid-part and another took the lease. While a carrier's room is noted the download pass, asking the same
+  predicate, fetches no part of another model the advertisement counts (gotcha #795's one predicate).
+  What it costs: a carrier may take a card run's part of a model that runs fast elsewhere (a 14B's on
+  Australia's card) — carrying a model nobody can run outranks speeding one that runs; if a model loses
+  its card cover to it, bound the take to placed copies whose model keeps another all-card cover.
+  Prior art: Petals' `should_choose_other_blocks` (a server leaves blocks it serves to cover the weakest
+  span — the take); HDFS's `isGoodTarget` (remaining space, no eviction — the dropped order).
+  Test `a_carriers_room_ask_takes_what_the_advertised_room_counted` (control: a placed ask keeps the
+  run part, by `PLACED_FOR_A_PLACED_ASK`). A/B `SWARMLLM_CARRY_TAKES_PROMISED=0`.
 - **In scope only.** In private mode the carrier candidates and "could the swarm carry it" are the
   pool's (`pool::scope::allowed_node_set`, which `holdings` already applied): a machine outside the
   pool was electable in the first cut.

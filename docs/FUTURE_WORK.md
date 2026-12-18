@@ -1583,6 +1583,16 @@ conversation in the 41 layers", `layers_that_fit=0 counted=Caches`) 3.5 s after 
 ask. The cause is UNDETERMINED: #448 already weighs a re-plan's question without that request's earlier caches
 (`weighs_for`), so they should not count, and Australia's side of the exchange is not visible from here. The A/B re-runs on
 a build carrying both fixes.
+**Re-run 2026-12-18 07:43-08:44Z on main carrying both fixes — NO WIN, the ask stays OFF** (`02fef3f9d`, CUDA build
+here, AU on .351, arms FRESH1/VIEW1/VIEW2/FRESH2, `~/swarmllm-gate/n1218/fresh574/out_main/`): all 20 asks answered, no
+503. The mechanism fired in both FRESH arms and neither VIEW arm (`planned a peer's slice loaded on its own` + `asked a
+peer for its slice`, 2 lines each), only on the 3,076-token prompt, `[0,21)` here → AU fresh `[21,62)` (41 layers, all
+on its card) where the view arms ran AU's copy `[15,62)` (47 layers, 45 on card). On that prompt the fresh plan was
+SLOWER both times: 0.99 and 1.28 tok/s against 1.79 and 2.06; first token 20.0 and 55.7 s (FRESH2 paid AU's reload)
+against 21.9 and 18.7. The short prompts never priced a fresh slice (same plan, same speed within the arms' spread:
+code 2.97/3.24 vs 2.27/3.51 tok/s). Hypothesis, NOT verified: six more layers here cost more than two layers off
+AU's processor saved — the offer may price AU's gain and not what the head takes on (check `fresh_ask` pricing first). Next only if a plan's own cost of the moved cut is
+priced (the head's layers at this node's measured rate); nothing to flip.
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
@@ -2504,8 +2514,8 @@ figures is six hops across three continents with Australia and the Mac each visi
 short: this node's log has Australia passed over as its carrier at 14:21:39Z ("made no progress", 20 min after this
 node's restart made the election) for 2 h, and no other carrier since. This node shows the mechanism on the 35B:
 elected its carrier (from 14:53Z, "fetching parts of it to carry it"), it fetched part 2, then at 15:27Z "a part asks for
-room and prune gave none back … kept=this computer's part of a chain of machines or of a model it carries" and was
-passed over at 15:28:02Z. `carrier_for` ranks machines by `room_to_fetch_bytes(node, FreeAndGivenBack)` — the room each
+room and prune gave none back" (`why="this computer's part of a chain of machines or of a model it carries"` — the ask's
+reason, `RoomFor::Placed`; an earlier version of this paragraph quoted it as the keep) and was passed over at 15:28:02Z. `carrier_for` ranks machines by `room_to_fetch_bytes(node, FreeAndGivenBack)` — the room each
 ADVERTISES (`storage.room_mb()`, built by `RoomAsk::advertised`, which by #389 (a) reads nothing that follows its
 owner's requests: a near chain's part counts as room there) — and the room ask the carrier then makes keeps those same
 copies. So an elected carrier with a full disk fetches nothing, each model loses 20 min a carrier and 2 h a pass-over,
@@ -2514,6 +2524,33 @@ figure or what a carrier's own ask may take) is a design question with #389 (a)'
 this fleet no computer has free disk for the 70B (Australia and the Mac are full) whichever way it goes.
 (Corrected 12-17 ~16:00Z: the first version of this paragraph said carrying counted the 70B as carried and elected
 nobody — wrong; it elected Australia, read off the pass-over line above.)
+
+**Designed 2026-12-18 (`/design-debate`, Fable + Opus drafts, Opus judge): move the ASK, not the election.** The
+advertised figure asks `RoomAsk::advertised` (`placed: false`, the owner-blind branch of `copy_kept_because`); the
+carrier's own ask is `placed: true` and takes the owner-reading branch — so it keeps what the advertisement counted as
+room: copies placed for another placed model (`PLACED_FOR_A_PLACED_ASK`), the carrier lease of another model, and below
+urgent pressure a near chain's, a drafter's and a card run's. Advertising less cannot work (card runs follow `asked_for`,
+`card_ranges.rs` `wanted_on_cards` — subtracting them would gossip the owner's use, #389 (a)); a gossiped "could not
+deliver" bit publishes the same gap faster, on a new field. **The kept-by account confirms the placed keep binds** (this
+node's log, 12-17 15:05-16:56Z, every placed carrier ask `candidates=0` for one part of 379-422 MB at `disk_pressure=1.00`):
+for the 35B, kept = "this copy carries the model" 54, the owner's pins 30, "its model gave a part back moments ago" 15,
+placed-for-a-placed-ask 15, the week's copy 5; for the 30B the same shape with 18 placed. Any one placed copy would have
+made the room. **Built 12-18**: (1) a carrier's part asks room as `RoomFor::Carried` (a tier of its own after holes),
+whose ask (`RoomAsk::carries`) takes, besides what a placed ask takes, every copy the advertised figure counts
+(`AutoShardManager::spare_in_the_advertisement`, the one per-copy reading `spare_for_any_room` now sums) — never one of
+the model it is fetching; so what a carrier is elected on is what it can take; (2) the judge's second piece — rank a
+machine whose FREE room holds the plan first — was built and dropped before commit: a review found free room counts a
+part while it is written but the plan only once it lands, so a carrier near the edge falls out of the free tier mid-part
+and another takes the lease (two fetch); the take alone makes the election honest; (3) A/B
+`SWARMLLM_CARRY_TAKES_PROMISED=0`. Prior art: HDFS's default placement takes a re-replication target only where
+its REMAINING space holds the block (`BlockPlacementPolicyDefault.isGoodTarget`) and never evicts for it — the free-room-first
+order, dropped as above; Petals moves a server off blocks it serves when that raises the swarm's weakest span by a margin
+(`block_selection.should_choose_other_blocks`, `balance_quality`) — a computer gives up what speeds a model that runs to
+cover one that cannot, the take. Neither has a promise to keep: their room is measured, ours is gossiped as a figure, so the
+take must be exactly what the figure counted. Measure: the next carrier of a model short of holders delivers its plan instead of
+being passed over (`fetching parts of it to carry it` followed by its parts, no "made no progress"); and AU's 14B card run
+(the 40-43 code / 17.8-20.5 prose flow) before and after — a carry may now take a placed copy of it; if the 14B loses
+its card cover, bound the take to placed copies whose model keeps another all-card cover.
 
 **Who the room rule touches, read 2026-12-15 22:50Z** (this node's planner lines since 12-14, `ram_model_budget_mb` per
 peer; resident workers from `/api/admin/peers`): `6871fc97` states < 500 MB in 38 of 38 plans (max 87) with NOTHING
@@ -10639,6 +10676,20 @@ under the safety kit (concurrent requests ARE a stress test), reading where each
 (`RequestTrace`), before any change. Prior art: vLLM and SGLang admit a new prompt every step beside running decodes
 (continuous batching with chunked prefill), so a waiting prompt costs a step, not a reply; a swarm can also send the
 second request to another holder (the priced search can, given two).
+
+**Mapped 2026-12-18 (code read, before any measurement):** a hand-off takes no queue of its own on the holder — the
+dispatch refuses or spawns (`daemon/dispatch/mod.rs` ~1515-1568), the worker's writer lock covers only the send, and with
+`continuous_batching` (default on) a second `Generate` registers a slot and is prefilled in chunks beside the first's
+decode (`model_worker.rs` `step_decode_pool`), waiting at most one tick. **Except behind a solo guessing reply**: a first
+request that finds the slot table empty, n-gram-eligible and no overlap lately is diverted to `handle_generate`
+(`diverts_to_guess`, ~13904), which owns the main loop for its whole reply — nothing drains `ipc_rx` — so every request
+arriving behind it waits out that reply; the worker learns of the overlap only then and batches the rest (gotcha #373's
+burst: 29 s diverted against 12.5 s batched). The field report's shape fits that: the first of eight diverts, seven wait,
+the aggregate rises only 1.4×. The code says why it stands: "vLLM ... can turn it off mid-reply, ours cannot". So the
+measurement above should count diverted replies (`taking the n-gram path`, debug) per burst, and the fix it points at is
+a diverted reply that yields — at a verify-round boundary, when a `Generate` is waiting, hand its state to a slot and
+carry on in the batch (vLLM's `speculative_disable_by_batch_size`, applied mid-reply). (`dispatch/remote_generate.rs`'s
+comment saying a generate holds the worker's socket lock for its whole decode was stale; corrected the same day.)
 
 #### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
 `P3` · inference/api · **PARTIAL** — 2026-12-04 (half (a) closed the same day) · found fixing #544

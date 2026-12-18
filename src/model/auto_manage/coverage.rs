@@ -816,6 +816,10 @@ impl AutoShardManager {
     /// here asked — takes FREE room alone, as an unasked card run does
     /// (`RoomTaken::FreeOnly`, #537): the room a machine advertises is what it
     /// would give back for a model asked for more, which this one is not.
+    ///
+    /// The room it is chosen by is what it can take: a carrier's own room ask
+    /// may take every copy that advertised room counted (`RoomFor::Carried`,
+    /// `AutoShardManager::copy_kept_because`, #550's third shape).
     pub(super) fn carrier_for(&self, manifest: &ModelManifest) -> Option<NodeId> {
         let curve = self.carry_curve(&manifest.id)?;
         let shortfall = manifest
@@ -1190,6 +1194,15 @@ enum Counting {
 fn carry_by_room() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_CARRY_BY_ROOM").as_deref() != Ok("0"))
+}
+
+/// The A/B switch for #550's third shape: `SWARMLLM_CARRY_TAKES_PROMISED=0` —
+/// a carrier's room ask keeps what any placed ask keeps (`RoomFor::Placed`, not
+/// `Carried`), so a full carrier gives back none of the room it was chosen by
+/// ([`AutoShardManager::carrier_for`]).
+pub(super) fn carry_takes_promised() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_CARRY_TAKES_PROMISED").as_deref() != Ok("0"))
 }
 
 /// The A/B switch for #550's carry plan: `SWARMLLM_CARRY_BY_GAIN=0` takes the
@@ -1781,6 +1794,16 @@ mod tests {
             Some(state.identity.node_id())
         );
         assert_eq!(offered(&manager, &state), vec![3]);
+        assert_eq!(
+            manager
+                .gather_candidates(state.identity.node_id(), 0)
+                .into_iter()
+                .find(|c| c.model_id == mid && c.shard_index == 3)
+                .and_then(|c| c.asks_room),
+            Some(super::super::manager::RoomFor::Carried),
+            "the part it carries asks for room as carried: it may take what this \
+             computer advertised (#550)"
+        );
     }
 
     /// A holder is counted by the room it PUBLISHES it has had, over what this

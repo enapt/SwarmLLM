@@ -323,9 +323,12 @@ pub(super) async fn handle_remote_generate_request(
     // network can't keep up.
     let (token_tx, token_rx) = crate::inference::router::StreamingTokenTx::channel(64);
 
-    // Spawn the generate call. It holds the model worker's socket lock for
-    // the entire decode, which is fine — other requests for the same model
-    // queue behind it (same behaviour as the local-API Generate path).
+    // Spawn the generate call. It holds the model worker's socket lock only
+    // while it sends the request (`ModelProcessPool::generate`); the worker
+    // batches another request for the same model beside it, a step at a time —
+    // except behind a reply it diverted to guess alone, which owns its loop to
+    // the end (`model_worker::diverts_to_guess`, FUTURE_WORK #624). Same as the
+    // local-API Generate path.
     let pool = shared_state.model_process_pool.clone();
     let layer_range_u32 = (layer_range.0, layer_range.1);
     // Mark the model as in-use-for-a-peer for the whole generate. Without this

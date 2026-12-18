@@ -19,7 +19,7 @@ Heading = rule, text = what to do; read the linked invariants topic before chang
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
-A resource taken before an `.await` is returned by a guard that releases on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip everything after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never wrap `pool.generate(..)` in `unless_cancelled` in `local_generate.rs` (#459).
+A resource taken before an `.await` is returned by a guard that releases on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never wrap `pool.generate(..)` in `unless_cancelled` in `local_generate.rs` (#459).
 
 → `docs/invariants/memory.md` § "What a task took, a task gives back by being dropped"
 
@@ -31,7 +31,7 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 ## A budget is charged by whatever owns the resource
 
-**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`); a whole placement too (`SWARMLLM_WHOLE_READS_CARD=0`).
+**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split (and a whole placement) is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`, `…_WHOLE_READS_CARD=0`).
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 
@@ -49,13 +49,13 @@ The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exist
 
 ## A subprocess you are waiting for can die instead, and the graphics stack can go mid-run
 
-Code waiting for a subprocess handles it dying (`spawn_worker` races `child.wait()` against `listener.accept()`). **`daemon::gpu_support::gpu_runtime_has_failed`** is the single answer to "has the graphics stack stopped working?"; never tell the owner the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
+Code waiting for a subprocess handles it dying (`spawn_worker` races `child.wait()`). **`daemon::gpu_support::gpu_runtime_has_failed`** answers "has the graphics stack stopped working?"; never tell the owner the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
 
 → `docs/invariants/memory.md` § "A worker that dies is not a worker that is slow, and the graphics stack can go mid-run"
 
 ## A reply between two forwards is not idle
 
-Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** is the single answer to "is this worker in use?" (a response in flight or a conversation held between forwards). Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`WorkerHandle::note_conversation`); a new way to take a worker handle out of the map stamps `WorkerHandle::handed_out_ms`.
+Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** answers "is this worker in use?" (a reply in flight or a conversation held). Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`WorkerHandle::note_conversation`); a new way to take a handle out of the map stamps `WorkerHandle::handed_out_ms`.
 
 → `docs/invariants/memory.md` § "A reply between two forwards is in use, and a lost conversation is refused"
 
@@ -79,7 +79,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 ## A part of a recurrent model keeps its flows' room where its processor already waits
 
-**`process_pool::card_layers_beside_the_flows_room`** decides inside `split_for_card` from plans with and without `KvPrice::flow_room` (`kv_budget::Holding` REQUIRED by `KvLayout::price`): only where the part already runs processor layers and the room moves at most a quarter as many again, never its last card layer; never at admission. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
+**`process_pool::card_layers_beside_the_flows_room`** decides inside `split_for_card` from plans with and without `KvPrice::flow_room` (`kv_budget::Holding` REQUIRED by `KvLayout::price`): only where the part already runs processor layers and the room moves at most a quarter as many again, never its last card layer, nor at admission. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
 
 → `docs/invariants/memory.md` § "A part of a recurrent model keeps its flows' room where its processor already waits"
 
@@ -169,7 +169,7 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 ## The daemon holds no CUDA context — only workers do
 
-**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never llama.cpp's device list or `Device::cuda_if_available` in the daemon.
+**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never llama.cpp's device list or `Device::cuda_if_available` there.
 
 → `docs/invariants/memory.md` § "The daemon holds no CUDA context (2026-10-05)"
 
@@ -252,15 +252,15 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 **`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, room asks, #533). Files follow DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
 - Which copies matter: `coverage.rs`, asked by both passes; prune sheds a HELD copy over `shed_target_replicas` by rank (`kept_over_the_target_by_rank`); fetches announce (`announce_part_progress`).
-- A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`: one other holder for a model worth ⅓ more by `model_value`, the fill's rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`).
+- A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes all the advertised room counts (`spare_in_the_advertisement`, #550).
 - **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
 - An unused model: `AutoShardManager::unused_verdict` (`unused::models_served`); one nobody holds answers `ModelIncompleteInSwarm`. Never leave a HOLE in a popular model (`popular_models_last_copy_kept_because`); a hole (`nobody_else_holds_or_fetches`) fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY` (#491). The completer completes only what **`someone_runs`** (A/B `SWARMLLM_COMPLETE_ONLY_RUN=0`).
 - The owner's choice holds a copy only through **`AutoShardManager::owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`) — the use rule and prune's per-part pin alike; the advertised room reads `owner_chose` whole (#389 (a), #531).
-- Holes first: `scoring::fills_a_hole`, never a multiplier; room by `manager::RoomFor`.
+- Holes first: `scoring::fills_a_hole`, never a multiplier; room by `manager::RoomFor`; an away holder counts (`holders_away_within`, #625).
 - Short of `PARTS_TO_USE_THE_SWARM` parts, a computer fetches them; prune never takes it under (`SharedState::parts_short_of_using_the_swarm`, #518).
 - `SharedState::metered_hold` before each auto download (`every_automatic_download_asks_whether_the_connection_is_metered`).
-- Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`AutoShardManager::carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B `…_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`.
+- Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`AutoShardManager::carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B `…_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`, `…_TAKES_PROMISED=0`.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560); layers outside its segment go back after the conversation gap (`near_chain::loaded_outside_near_segment`), later per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `…_NEAR_VS_FAR=0`, `…_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
 - Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`**, not `asked_for` alone; an unasked one only into FREE room (`coverage::RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**; a processor run (#532) follows the cards (`trimmed_to_what_it_lifts`). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`.
 - **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) fetches only parts needed to use the swarm. → `docs/invariants/memory.md` § Card ranges (#506)

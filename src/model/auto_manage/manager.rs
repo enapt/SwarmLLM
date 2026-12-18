@@ -336,7 +336,7 @@ pub struct AutoShardManager {
     /// by prune, which may give back spare copies for up to that many bytes
     /// (`prune::spare_for_room`).
     pub(super) room_wanted: std::sync::Mutex<Option<RoomWanted>>,
-    /// Models a PLACED part asked room for (`RoomFor::Placed`) and prune could
+    /// Models a PLACED part asked room for (`RoomFor::is_placed`) and prune could
     /// not make it, and when: the download pass passes over their placed asks
     /// for [`PLACED_ROOM_UNMET_PASSES_OVER`], so the next part wanting room —
     /// a scarce one, a hole — is the one noted ([`Self::note_placed_room_unmet`]).
@@ -374,9 +374,16 @@ pub(super) enum RoomFor {
     /// one computer — or, asked for, by fewer than its replica target where
     /// only a split can run the model (`scoring::is_scarce`).
     Scarce,
-    /// This computer's part of the chain its machines plan alike, or of the
-    /// model it was chosen to carry (`coverage`, #231, #346).
+    /// This computer's part of the chain its machines plan alike, its card run
+    /// of a model, or — with `SWARMLLM_CARRY_TAKES_PROMISED=0` — of the model
+    /// it was chosen to carry (`coverage`, #231, #346).
     Placed,
+    /// This computer's part of a model no chain of its holders can run, which
+    /// it was chosen to carry (`coverage::carrier_for`, #231): placed as
+    /// [`RoomFor::Placed`] is, and it may take every copy the room this
+    /// computer ADVERTISES counted (`prune::RoomAsk::carries`, #550) — the
+    /// room it was chosen by.
+    Carried,
     /// No computer holds or is fetching it (`scoring::fills_a_hole`).
     Hole,
 }
@@ -389,10 +396,20 @@ impl RoomFor {
             RoomFor::Placed => {
                 "this computer's part of a chain of machines or of a model it carries"
             }
+            RoomFor::Carried => {
+                "this computer's part of a model it was chosen to carry, which no chain can run"
+            }
             RoomFor::Scarce => {
                 "a part of a model somebody asked for or people run that too few computers hold"
             }
         }
+    }
+
+    /// Is the part this computer's PLACED part — of a chain, a card run or a
+    /// model it carries — which a copy placed here goes to only where its
+    /// model is asked for more (#534)?
+    pub(super) fn is_placed(self) -> bool {
+        matches!(self, RoomFor::Placed | RoomFor::Carried)
     }
 }
 
@@ -422,7 +439,8 @@ impl RoomWanted {
             floor: self.floor,
             value: self.value,
             advertised: false,
-            placed: self.why == RoomFor::Placed,
+            placed: self.why.is_placed(),
+            carries: self.why == RoomFor::Carried,
         }
     }
 }
@@ -646,7 +664,7 @@ impl AutoShardManager {
     /// pass-over. A hole or a scarce part is never passed over: its ask is the
     /// one this makes way for.
     pub(super) fn note_placed_room_unmet(&self, room: &RoomWanted, now: std::time::Instant) {
-        if room.why != RoomFor::Placed {
+        if !room.why.is_placed() {
             return;
         }
         if let Ok(mut unmet) = self.placed_room_unmet.lock() {
@@ -663,7 +681,7 @@ impl AutoShardManager {
         part: &ShardCandidate,
         now: std::time::Instant,
     ) -> bool {
-        part.asks_room == Some(RoomFor::Placed)
+        part.asks_room.is_some_and(RoomFor::is_placed)
             && self.placed_room_unmet.lock().is_ok_and(|unmet| {
                 unmet.get(&part.model_id).is_some_and(|at| {
                     now.saturating_duration_since(*at) < PLACED_ROOM_UNMET_PASSES_OVER

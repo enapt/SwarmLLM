@@ -1991,6 +1991,7 @@ mod manager_tests {
                 value: demand,
                 advertised: false,
                 placed,
+                carries: false,
             };
             f.manager.not_spare_for_room(&f.part(index), &holders, &ask)
         };
@@ -2019,10 +2020,75 @@ mod manager_tests {
                     value: 0.0,
                     advertised: false,
                     placed: true,
+                    carries: false,
                 }
             ),
             Some(PLACED_FOR_A_PLACED_ASK),
             "a part outside the run is not placed here"
+        );
+    }
+
+    /// #550's third shape: a carrier's room ask takes every copy the room this
+    /// computer ADVERTISES counted — the room it was chosen to carry by — where
+    /// a chain's or a card run's ask keeps a run part placed here (#534). On a
+    /// full disk (urgent pressure, where the run's own keep lapses) the run
+    /// part is spare in the advertisement, held from a placed ask as placed for
+    /// a placed ask, and given back to a carrier's. A copy of the model the
+    /// carrier is fetching is never its room.
+    #[test]
+    fn a_carriers_room_ask_takes_what_the_advertised_room_counted() {
+        use super::super::super::prune::{RoomAsk, PLACED_FOR_A_PLACED_ASK};
+        let f = fleet();
+        let run = f.run().expect("this card is weighed");
+        holds(&f.state, &f.mid, &f.local(), &run);
+        let index = run[0];
+        let part = f.part(index);
+        // Two holders every computer ranks above this one, so neither the
+        // floor nor the rank keeps its copy (`not_spare_for_room`).
+        let mut holders = ids_ranked_above(&f.local(), std::slice::from_ref(&part), 2)
+            .expect("two ids ranked above this node");
+        holders.push(f.local());
+        let full = 1.0;
+        let other = ModelId("another".to_string());
+        fn room(model: &ModelId, carries: bool) -> RoomAsk<'_> {
+            RoomAsk {
+                model: Some(model),
+                floor: 2,
+                value: 0.0,
+                advertised: false,
+                placed: true,
+                carries,
+            }
+        }
+        let kept = |model: &ModelId, carries: bool| {
+            f.manager.forget_card_ranges();
+            f.manager
+                .copy_kept_because(&part, &holders, full, &[], Some(&room(model, carries)))
+        };
+        assert!(
+            f.manager
+                .spare_in_the_advertisement(&part, &holders, full, &[]),
+            "fixture: the room this computer advertises counts the run part"
+        );
+        f.manager.forget_card_ranges();
+        assert_eq!(
+            f.manager
+                .not_spare_for_room(&part, &holders, &room(&other, false)),
+            Some(PLACED_FOR_A_PLACED_ASK),
+            "control: what holds it from a placed ask is the placed keep (#534)"
+        );
+        assert!(
+            kept(&other, false).is_some(),
+            "control: another model's chain or card run asks, and the run part stays"
+        );
+        assert_eq!(
+            kept(&other, true),
+            None,
+            "the carrier of another model takes the room it was chosen by"
+        );
+        assert!(
+            kept(&f.mid, true).is_some(),
+            "never a copy of the model the carrier is fetching"
         );
     }
 

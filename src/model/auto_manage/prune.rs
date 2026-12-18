@@ -435,6 +435,12 @@ pub(super) struct RoomAsk<'a> {
     /// share of a chain, its card run, a model it carries): a copy placed here
     /// goes for it only to a model asked for more (#534).
     pub placed: bool,
+    /// The part asking is this computer's share of a model it was chosen to
+    /// CARRY (`RoomFor::Carried`): it may take, besides, every copy the room
+    /// this computer advertises counted
+    /// ([`AutoShardManager::spare_in_the_advertisement`], #550) — never one of
+    /// its own model's.
+    pub carries: bool,
 }
 
 impl RoomAsk<'static> {
@@ -447,6 +453,7 @@ impl RoomAsk<'static> {
             value: f64::INFINITY,
             advertised: true,
             placed: false,
+            carries: false,
         }
     }
 }
@@ -2120,6 +2127,25 @@ impl AutoShardManager {
             && self.would_shed_copy(shard_id, holders, pressure, shard_pins)
     }
 
+    /// Does the room this computer ADVERTISES count this copy
+    /// (`NodeCapability::storage`'s `spare_mb`, [`Self::spare_for_any_room`])?
+    /// [`Self::copy_kept_because`] asked against [`RoomAsk::advertised`]: the
+    /// plain floor of a placed part, no model's own copies excepted, a demand
+    /// above any — judged on what other computers can see, never on this
+    /// owner's own use (#389 (a)). The one reading of that figure, copy by
+    /// copy: what it sums, and what a carrier's room ask may take (#550).
+    pub(super) fn spare_in_the_advertisement(
+        &self,
+        shard_id: &ShardId,
+        holders: &[NodeId],
+        pressure: f64,
+        shard_pins: &[crate::types::ShardPin],
+    ) -> bool {
+        let ask = RoomAsk::advertised(self.floor_for_room(super::manager::RoomFor::Placed, 0));
+        self.copy_kept_because(shard_id, holders, pressure, shard_pins, Some(&ask))
+            .is_none()
+    }
+
     /// What of the copies held here this computer would give back for a part
     /// of a model people ask for — the room it tells other computers it could
     /// make (`NodeCapability::storage`'s `spare_mb`, #400), in bytes. Each
@@ -2135,7 +2161,6 @@ impl AutoShardManager {
     ) -> u64 {
         let local = self.shared_state.identity.node_id().clone();
         let allowed_set = crate::pool::scope::allowed_node_set(&self.shared_state);
-        let ask = RoomAsk::advertised(self.floor_for_room(super::manager::RoomFor::Placed, 0));
         let registry = &self.shared_state.model_registry;
         registry
             .shards_for_node(&local)
@@ -2148,8 +2173,7 @@ impl AutoShardManager {
             })
             .filter_map(|shard_id| {
                 let holders = self.live_holders_with_us(&shard_id, &allowed_set);
-                self.copy_kept_because(&shard_id, &holders, pressure, shard_pins, Some(&ask))
-                    .is_none()
+                self.spare_in_the_advertisement(&shard_id, &holders, pressure, shard_pins)
                     .then(|| registry.get_manifest(&shard_id.model_id))
                     .flatten()
                     .and_then(|m| {
@@ -2194,7 +2218,9 @@ impl AutoShardManager {
         let floor = (self.shared_state.cfg().auto_manage.min_replicas as usize).max(2);
         match why {
             super::manager::RoomFor::Scarce => floor.max(wanted_holders.saturating_add(1)),
-            super::manager::RoomFor::Hole | super::manager::RoomFor::Placed => floor,
+            super::manager::RoomFor::Hole
+            | super::manager::RoomFor::Placed
+            | super::manager::RoomFor::Carried => floor,
         }
     }
 
@@ -2611,7 +2637,26 @@ impl AutoShardManager {
     /// a part (`would_shed_once_fetched`): the .232 gate's step 12t saw a part
     /// fetched back twice between prunes of it, and nothing said which rule
     /// had kept it for that one pass.
-    fn copy_kept_because(
+    ///
+    /// **A carrier's room ask takes what this computer advertised** (#550's
+    /// third shape, 2026-12-18): a machine is chosen to carry a model by the
+    /// room it advertises (`coverage::carrier_for`), and that figure counts as
+    /// room the copies only this owner's use keeps — a near chain's part, a
+    /// drafter's, a card run's, a copy placed for another placed model (#389
+    /// (a): reading them would tell every peer what this owner runs). Its own
+    /// room ask kept exactly those, so a full carrier fetched nothing and was
+    /// passed over: on 2026-12-17 this node's placed asks for the 35B and the
+    /// 30B found `candidates=0` at full pressure, 15-18 copies held as placed
+    /// for a placed ask, any one of them the room. So for a carrier's ask
+    /// (`RoomAsk::carries`) a copy the advertisement counted is spare too —
+    /// but never one of the model asking, which the advertisement counts and
+    /// the carrier is fetching. The promise is what it delivers, and nothing
+    /// new goes on the wire. The download pass asks this too (`would_shed_copy`),
+    /// so while a carrier's room is noted a part of another model the
+    /// advertisement counts is not fetched: fetched, prune would give it
+    /// straight back for that room (gotcha #795: one predicate for both). A/B
+    /// `SWARMLLM_CARRY_TAKES_PROMISED=0` (no ask carries).
+    pub(super) fn copy_kept_because(
         &self,
         shard_id: &ShardId,
         holders: &[NodeId],
@@ -2620,6 +2665,30 @@ impl AutoShardManager {
         // The room a part the swarm is short of asks for — it may take a copy
         // the replica count, the region or a whole model here keeps
         // (`spare_for_room`); `None` asks those rules alone.
+        room: Option<&RoomAsk<'_>>,
+    ) -> Option<&'static str> {
+        let kept =
+            self.copy_kept_for_its_own_reading(shard_id, holders, pressure, shard_pins, room);
+        match room {
+            Some(ask)
+                if kept.is_some()
+                    && ask.carries
+                    && ask.model != Some(&shard_id.model_id)
+                    && self.spare_in_the_advertisement(shard_id, holders, pressure, shard_pins) =>
+            {
+                None
+            }
+            _ => kept,
+        }
+    }
+
+    /// [`Self::copy_kept_because`] read by `room`'s own rules alone.
+    fn copy_kept_for_its_own_reading(
+        &self,
+        shard_id: &ShardId,
+        holders: &[NodeId],
+        pressure: f64,
+        shard_pins: &[crate::types::ShardPin],
         room: Option<&RoomAsk<'_>>,
     ) -> Option<&'static str> {
         if let Some(rule) = self.kept_whatever_the_storage(shard_id, shard_pins) {
@@ -4473,6 +4542,7 @@ mod room_all_or_nothing_tests {
             value,
             advertised: false,
             placed: false,
+            carries: false,
         };
         assert!(asking(3.0).worth_more_than(2.0));
         assert!(
