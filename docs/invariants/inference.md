@@ -271,6 +271,15 @@ room (26 rounds instead of 72, 22 of them long), copyA 2.90/2.91/3.43 against
 across all six arms. A/B `SWARMLLM_LOCAL_COPY_LEAD=0`. A reply's summary line
 counts `long copies` and the checks whose rows were `read whole`.
 
+The processor was checked too, and the card-only rule stands. Qwen2.5-3B on
+the processor alone (greedy, a build that let the lead run off the card,
+`out/cplp_*`, 2026-12-18) checked 20.6-27.6 tokens a round with the lead
+against 9.3-10.0 at the room, 22-23 long copies a reply. The replies took the
+same time: copyB from its saved prompt 7.93/7.88 s against 8.01/8.04, copyA
+27.8 against 26.9-27.6 with its prompt read. There a check costs 6-7 ms a row
+(11 rows 115-126 ms against a 52-56 ms step): it is bound by arithmetic, so a
+wider check buys no words a millisecond.
+
 **A sampled reply's checks and its guessers draw on one shared noise
 (2026-12-19).** A greedy guess is kept by a sampled draw only with its
 probability: the 7B's sibling had 51-56% of its guesses kept at temperature 0.7,
