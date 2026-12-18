@@ -2765,6 +2765,18 @@ separated from a loop problem in four minutes. `grep "loop stalled" node.log |
 grep -oE "arm=[^ ]+ took_ms=[0-9]+" | sort | uniq -c | sort -rn` names the
 culprit when there is one.
 
+**A stall off the processor on an arm that opens no file** (`off_cpu_ms` ≈ `took_ms`,
+`disk_faults=0`, `waits=1`, `likely="blocked (a lock, the disk or another wait)"`) was the shape
+of a LOG LINE waiting for the disk while the kernel held writers back behind dirty pages (#619).
+A stdout reader that falls behind (journald under the packaged unit, a container's log pipe, a
+slow console window) held it the same way. Since 2026-12-18 the daemon's lines are written by
+threads of their own (`swarmllm::logging`, threads `log-to-window` and `log-to-file`), and each
+says when it was held: `DIAG: a log line waited` N ms "for the disk" or "for the window" (at most
+once in 10 min a thread) — each such line is a wait some logging thread would have had before. A
+WARN that N log lines "were left out while" the disk or window "held the log back" means that queue
+passed 8 MiB and dropped information/debug lines (warnings are kept to 32 MiB). `SWARMLLM_LOG_WRITE=inline` writes
+each line where it is logged again, for an A/B.
+
 ## A gossip topic reports more bytes sent than the node sent in total (2026-09-21)
 
 Reported from the field on v0.3.196: a node whose `network_traffic.out_bytes`

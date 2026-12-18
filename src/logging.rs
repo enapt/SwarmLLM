@@ -20,11 +20,34 @@
 //! (`swarmllm.log.1` … `.3`): 200 MB at most. A rotation the filesystem refuses
 //! (a viewer holding `.1` open on Windows) starts the current file over rather
 //! than letting it grow.
+//!
+//! **Written by threads of their own** (#619). In the daemon every line — a
+//! `tracing` event or a model process's — is handed to a writer thread
+//! ([`start_writer_thread`]): one for the window (`log-to-window`), one for the
+//! file (`log-to-file`), so a window that cannot keep up never holds back the
+//! file a tester sends. The thread that logged it carries on. A line was written
+//! where it was logged, so a runtime thread that logs (the network loop above
+//! all) waited whenever stdout's reader fell behind (journald under the packaged
+//! unit, a container's log pipe, a slow console) or the kernel held writers
+//! back behind dirty pages. Each queue is bounded in bytes: past
+//! [`ROUTINE_QUEUE_BYTES`] information and debug lines are left out, warnings
+//! and errors are kept up to [`KEPT_QUEUE_BYTES`], and the count left out is
+//! written once the queue is back under half the first bound. A process about
+//! to end or exec writes what is queued first ([`flush_before_exit`]). A/B:
+//! `SWARMLLM_LOG_WRITE=inline` writes each line where it is logged, as before.
+//!
+//! Prior art: `tracing-appender`'s `non_blocking` writer (a worker thread fed
+//! by a bounded channel, lossy by default, flushed by a guard on drop); Logback's
+//! `AsyncAppender`, which once its queue is 80% full drops TRACE/DEBUG/INFO and
+//! never WARN/ERROR — the detail kept here, as the loop's own stall report is a
+//! warning; slog-async's `DropAndReport`, which says how many it dropped.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The file is rotated once a write would take it past this.
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
@@ -166,17 +189,338 @@ fn write_to_file(bytes: &[u8]) {
     }
 }
 
+/// Where a log line goes: the window the node runs in (stdout), the file, or
+/// both (a model process's line, the same bytes for each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dest {
+    Window,
+    File,
+    Both,
+}
+
+/// Whether a line may be left out when the disk holds the log back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Weight {
+    /// Information, debug and trace: left out past [`ROUTINE_QUEUE_BYTES`].
+    Routine,
+    /// Warnings and errors: kept up to [`KEPT_QUEUE_BYTES`].
+    Kept,
+}
+
+impl Weight {
+    fn of(level: &tracing::Level) -> Self {
+        // `tracing` orders by verbosity: ERROR < WARN < INFO < DEBUG < TRACE.
+        if *level <= tracing::Level::WARN {
+            Weight::Kept
+        } else {
+            Weight::Routine
+        }
+    }
+
+    /// A model process's line, read as text: its own level is in it.
+    fn of_forwarded(line: &[u8]) -> Self {
+        let has = |word: &[u8]| line.windows(word.len()).any(|w| w == word);
+        if has(b" WARN ") || has(b" ERROR ") || has(b"panicked") {
+            Weight::Kept
+        } else {
+            Weight::Routine
+        }
+    }
+}
+
+/// Bytes queued past which information and debug lines are left out: at a
+/// busy `-v` node's few hundred KB a second, tens of seconds of a disk that
+/// takes nothing — the stalls seen were 0.1-1.6 s.
+pub const ROUTINE_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes queued past which even warnings are left out, so a disk that never
+/// comes back cannot take the node's memory with it.
+pub const KEPT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
+/// A single write that waited this long is reported — the wait a thread that
+/// logged would have had before the queue (the network loop's stall report
+/// starts at 100 ms).
+const SLOW_WRITE: Duration = Duration::from_millis(100);
+
+/// At most one slow-write report a queue in this long.
+const SLOW_WRITE_REPORT_EVERY: Duration = Duration::from_secs(600);
+
+enum Queued {
+    Line(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Where a writer thread's own reports go besides its sink: the other writer.
+pub(crate) type HandOver = Box<dyn Fn(Vec<u8>) + Send>;
+
+/// What a writer thread is called and what it waits on, as its reports say.
+pub(crate) struct QueueSpec {
+    /// The thread's name, as a thread list shows it (Linux keeps 15 bytes).
+    pub thread: &'static str,
+    /// What a slow write waited for: "the disk", "the window".
+    pub waits_for: &'static str,
+    pub routine_cap: usize,
+    pub kept_cap: usize,
+}
+
+/// The queue in front of one writer thread: a line is handed over and the
+/// thread that logged it carries on.
+pub(crate) struct LogQueue {
+    tx: mpsc::Sender<Queued>,
+    queued_bytes: Arc<AtomicUsize>,
+    left_out: Arc<AtomicU64>,
+    routine_cap: usize,
+    kept_cap: usize,
+}
+
+impl LogQueue {
+    /// Start the writer thread, which hands each line to `sink` in order. Its
+    /// own reports go to `sink` and to `also` (the other writer's queue, so a
+    /// slow window is on record in the file).
+    pub(crate) fn start<S>(spec: QueueSpec, mut sink: S, also: HandOver) -> std::io::Result<Self>
+    where
+        S: FnMut(&[u8]) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<Queued>();
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let left_out = Arc::new(AtomicU64::new(0));
+        let (queued, dropped) = (queued_bytes.clone(), left_out.clone());
+        let QueueSpec {
+            thread,
+            waits_for,
+            routine_cap,
+            kept_cap,
+        } = spec;
+        std::thread::Builder::new()
+            .name(thread.into())
+            .spawn(move || {
+                // Its own sink AND the other writer (a slow window is on record in the file).
+                let report = |sink: &mut S, message: String| {
+                    let line = report_line(&message);
+                    sink(&line);
+                    also(line);
+                };
+                let mut longest_wait = Duration::ZERO;
+                let mut reported_slow_at: Option<Instant> = None;
+                for item in rx {
+                    let bytes = match item {
+                        Queued::Line(bytes) => bytes,
+                        Queued::Flush(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
+                    let started = Instant::now();
+                    sink(&bytes);
+                    let took = started.elapsed();
+                    longest_wait = longest_wait.max(took);
+                    let left = queued
+                        .fetch_sub(bytes.len(), Ordering::Relaxed)
+                        .saturating_sub(bytes.len());
+                    // Said once lines are kept again, not at every one left out.
+                    if left < routine_cap / 2 {
+                        let n = dropped.swap(0, Ordering::Relaxed);
+                        if n > 0 {
+                            report(
+                                &mut sink,
+                                format!(
+                                    "DIAG: {n} log lines were left out while {waits_for} held the \
+                                 log back — warnings and errors were kept; the longest single \
+                                 write waited {} ms (#619)",
+                                    longest_wait.as_millis()
+                                ),
+                            );
+                            longest_wait = Duration::ZERO;
+                        }
+                    }
+                    if took >= SLOW_WRITE
+                        && reported_slow_at.is_none_or(|at| at.elapsed() >= SLOW_WRITE_REPORT_EVERY)
+                    {
+                        reported_slow_at = Some(Instant::now());
+                        report(
+                            &mut sink,
+                            format!(
+                                "DIAG: a log line waited {} ms for {waits_for} — on the log's own \
+                             thread ({thread}), so no other thread waited (#619; said at most \
+                             once in 10 min)",
+                                took.as_millis()
+                            ),
+                        );
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx,
+            queued_bytes,
+            left_out,
+            routine_cap,
+            kept_cap,
+        })
+    }
+
+    /// Hand a line to the writer thread; never waits for it to be written. A
+    /// line past its weight's bound is left out and counted. `Err` gives the
+    /// line back when the thread is gone, to be written where it was logged.
+    pub(crate) fn push(&self, weight: Weight, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+        let len = bytes.len();
+        let cap = match weight {
+            Weight::Routine => self.routine_cap,
+            Weight::Kept => self.kept_cap,
+        };
+        let before = self.queued_bytes.fetch_add(len, Ordering::Relaxed);
+        // A line longer than the bound still goes into an empty queue.
+        if before > 0 && before + len > cap {
+            self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+            self.left_out.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.tx.send(Queued::Line(bytes)).map_err(|e| {
+            self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+            match e.0 {
+                Queued::Line(bytes) => bytes,
+                Queued::Flush(_) => Vec::new(),
+            }
+        })
+    }
+
+    /// Wait, up to `within`, until every line queued before this call is
+    /// written. False when the time ran out first.
+    pub(crate) fn flush(&self, within: Duration) -> bool {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if self.tx.send(Queued::Flush(done_tx)).is_err() {
+            return true;
+        }
+        done_rx.recv_timeout(within).is_ok()
+    }
+}
+
+/// One line in the format the node's other lines have.
+fn report_line(message: &str) -> Vec<u8> {
+    format!(
+        "{}  WARN swarmllm::logging: {message}\n",
+        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ")
+    )
+    .into_bytes()
+}
+
+/// The window's writer and the file's: one thread each, so a window that
+/// cannot keep up (a slow console, journald, a container's log pipe) never
+/// holds back the file a tester sends, and the reverse.
+static WINDOW: OnceLock<LogQueue> = OnceLock::new();
+static FILE: OnceLock<LogQueue> = OnceLock::new();
+
+fn write_window(bytes: &[u8]) {
+    let _ = std::io::stdout().lock().write_all(bytes);
+}
+
+/// Hand a line to `queue`'s thread where there is one, else write it here.
+fn hand_to(queue: &OnceLock<LogQueue>, write: fn(&[u8]), weight: Weight, bytes: Vec<u8>) {
+    match queue.get() {
+        Some(q) => {
+            if let Err(bytes) = q.push(weight, bytes) {
+                write(&bytes);
+            }
+        }
+        None => write(&bytes),
+    }
+}
+
+fn emit(dest: Dest, weight: Weight, bytes: Vec<u8>) {
+    match dest {
+        Dest::Window => hand_to(&WINDOW, write_window, weight, bytes),
+        Dest::File => hand_to(&FILE, write_to_file, weight, bytes),
+        Dest::Both => {
+            hand_to(&WINDOW, write_window, weight, bytes.clone());
+            hand_to(&FILE, write_to_file, weight, bytes);
+        }
+    }
+}
+
+/// Write the daemon's log from threads of its own from now on, unless
+/// `SWARMLLM_LOG_WRITE=inline`. Once per process; only the daemon calls it — a
+/// client command ends with `exit` in places and writes where it logs. False
+/// when the lines stay where they are logged.
+pub fn start_writer_thread() -> bool {
+    if std::env::var("SWARMLLM_LOG_WRITE").is_ok_and(|v| v.trim() == "inline") {
+        return false;
+    }
+    if WINDOW.get().is_some() {
+        return true;
+    }
+    let spec = |thread, waits_for| QueueSpec {
+        thread,
+        waits_for,
+        routine_cap: ROUTINE_QUEUE_BYTES,
+        kept_cap: KEPT_QUEUE_BYTES,
+    };
+    let window = LogQueue::start(
+        spec("log-to-window", "the window"),
+        write_window,
+        Box::new(|line| hand_to(&FILE, write_to_file, Weight::Kept, line)),
+    );
+    let file = LogQueue::start(
+        spec("log-to-file", "the disk"),
+        write_to_file,
+        Box::new(|line| hand_to(&WINDOW, write_window, Weight::Kept, line)),
+    );
+    let (Ok(window), Ok(file)) = (window, file) else {
+        return false;
+    };
+    if WINDOW.set(window).is_err() || FILE.set(file).is_err() {
+        return true;
+    }
+    // A panic on the main thread ends the process: write what is queued first
+    // (a runtime thread's panic does not end it, and the queues drain).
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            flush_before_exit();
+        }
+        previous(info);
+    }));
+    true
+}
+
+/// Write every queued line before this process ends or execs into another
+/// binary, waiting at most 3 s in all for a disk or window that holds them
+/// back — the file first, it is the record. Every `exit` and `exec` the daemon
+/// makes calls it first.
+pub fn flush_before_exit() {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for queue in [FILE.get(), WINDOW.get()].into_iter().flatten() {
+        queue.flush(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
 /// The `tracing` writer for the file: each event is formatted into a buffer and
-/// written in ONE call when the event ends, so a rotation never cuts one.
+/// handed over in ONE piece when the event ends, so a rotation never cuts one.
 #[derive(Clone, Copy, Default)]
 pub struct FileWriter;
 
-/// One event's text on its way to the file.
-pub struct EventBuffer(Vec<u8>);
+/// The `tracing` writer for the window (stdout), handed over like the file's.
+#[derive(Clone, Copy, Default)]
+pub struct WindowWriter;
+
+/// One event's text on its way to the window or the file.
+pub struct EventBuffer {
+    bytes: Vec<u8>,
+    dest: Dest,
+    weight: Weight,
+}
+
+impl EventBuffer {
+    fn new(dest: Dest, weight: Weight) -> Self {
+        Self {
+            bytes: Vec::with_capacity(256),
+            dest,
+            weight,
+        }
+    }
+}
 
 impl Write for EventBuffer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.extend_from_slice(buf);
+        self.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -187,8 +531,8 @@ impl Write for EventBuffer {
 
 impl Drop for EventBuffer {
     fn drop(&mut self) {
-        if !self.0.is_empty() {
-            write_to_file(&self.0);
+        if !self.bytes.is_empty() {
+            emit(self.dest, self.weight, std::mem::take(&mut self.bytes));
         }
     }
 }
@@ -197,7 +541,23 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileWriter {
     type Writer = EventBuffer;
 
     fn make_writer(&'a self) -> Self::Writer {
-        EventBuffer(Vec::with_capacity(256))
+        EventBuffer::new(Dest::File, Weight::Routine)
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        EventBuffer::new(Dest::File, Weight::of(meta.level()))
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WindowWriter {
+    type Writer = EventBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        EventBuffer::new(Dest::Window, Weight::Routine)
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        EventBuffer::new(Dest::Window, Weight::of(meta.level()))
     }
 }
 
@@ -228,20 +588,11 @@ where
 }
 
 fn forward_line(line: &[u8]) {
-    {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(line);
-        if !line.ends_with(b"\n") {
-            let _ = out.write_all(b"\n");
-        }
-    }
-    if line.ends_with(b"\n") {
-        write_to_file(line);
-    } else {
-        let mut whole = line.to_vec();
+    let mut whole = line.to_vec();
+    if !whole.ends_with(b"\n") {
         whole.push(b'\n');
-        write_to_file(&whole);
     }
+    emit(Dest::Both, Weight::of_forwarded(line), whole);
 }
 
 #[cfg(test)]
@@ -322,6 +673,178 @@ mod tests {
         assert!(
             after.len() > before && after.ends_with("after restart\n")
                 || after == "after restart\n"
+        );
+    }
+
+    type Written = Arc<Mutex<Vec<Vec<u8>>>>;
+    type Gate = Arc<Mutex<()>>;
+    type Sink = Box<dyn FnMut(&[u8]) + Send>;
+
+    /// A sink the test can hold shut, as a disk that takes no write.
+    fn held_sink() -> (Gate, Written, Sink) {
+        let gate = Arc::new(Mutex::new(()));
+        let written: Written = Arc::new(Mutex::new(Vec::new()));
+        let (g, w) = (gate.clone(), written.clone());
+        let sink = move |bytes: &[u8]| {
+            let _open = g.lock().unwrap();
+            w.lock().unwrap().push(bytes.to_vec());
+        };
+        (gate, written, Box::new(sink))
+    }
+
+    /// What a queue hands the other writer: its reports.
+    fn handed_over() -> (Written, HandOver) {
+        let other: Written = Arc::new(Mutex::new(Vec::new()));
+        let o = other.clone();
+        (other, Box::new(move |line| o.lock().unwrap().push(line)))
+    }
+
+    fn spec(routine_cap: usize, kept_cap: usize) -> QueueSpec {
+        QueueSpec {
+            thread: "log-test",
+            waits_for: "the disk",
+            routine_cap,
+            kept_cap,
+        }
+    }
+
+    fn is_report(bytes: &[u8]) -> bool {
+        String::from_utf8_lossy(bytes).contains("WARN swarmllm::logging: DIAG:")
+    }
+
+    /// #619: a thread that logs while the disk holds writes back carries on —
+    /// the line waits in the queue, the thread does not. Written where they
+    /// were logged (the old way), these lines would each wait out the hold;
+    /// the writer thread then says how long its line waited, in its own sink
+    /// and to the other writer.
+    #[test]
+    fn a_log_line_never_waits_for_a_disk_that_holds_writes_back() {
+        let (gate, written, sink) = held_sink();
+        let (other, also) = handed_over();
+        let queue = LogQueue::start(spec(1 << 20, 4 << 20), sink, also).unwrap();
+        let (held_tx, held_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = gate.lock().unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1000));
+        });
+        held_rx.recv().unwrap();
+
+        let started = Instant::now();
+        for n in 0..50 {
+            queue
+                .push(Weight::Routine, format!("line {n:02}\n").into_bytes())
+                .unwrap();
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_millis(500),
+            "the logging thread waited {took:?} for the disk"
+        );
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "nothing written while held"
+        );
+
+        holder.join().unwrap();
+        assert!(
+            queue.flush(Duration::from_secs(5)),
+            "every queued line written"
+        );
+        let written = written.lock().unwrap();
+        let lines: Vec<&Vec<u8>> = written.iter().filter(|b| !is_report(b)).collect();
+        assert_eq!(lines.len(), 50, "no line lost under the bound");
+        for (n, line) in lines.iter().enumerate() {
+            assert_eq!(
+                *line,
+                &format!("line {n:02}\n").into_bytes(),
+                "in the order logged"
+            );
+        }
+        let reports: Vec<String> = written
+            .iter()
+            .filter(|b| is_report(b))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert_eq!(reports.len(), 1, "one slow write, said once: {reports:?}");
+        assert!(
+            reports[0].contains("for the disk") && reports[0].contains("(log-test)"),
+            "{}",
+            reports[0]
+        );
+        assert_eq!(
+            *other.lock().unwrap(),
+            vec![reports[0].clone().into_bytes()],
+            "the other writer is handed the same report"
+        );
+    }
+
+    /// Past its bound the queue leaves out information lines first and keeps
+    /// warnings (the stall report itself is one), up to their own bound, then
+    /// says how many it left out once lines are kept again.
+    #[test]
+    fn past_its_bound_the_log_leaves_out_routine_lines_keeps_warnings_and_says_how_many() {
+        let (gate, written, sink) = held_sink();
+        let (other, also) = handed_over();
+        let queue = LogQueue::start(spec(100, 300), sink, also).unwrap();
+        // 40 bytes each.
+        let line = |tag: &str, n: usize| format!("{tag} {n:02} {}\n", "x".repeat(31)).into_bytes();
+        let held = gate.lock().unwrap();
+        for n in 0..5 {
+            queue.push(Weight::Routine, line("info", n)).unwrap();
+        }
+        for n in 0..6 {
+            queue.push(Weight::Kept, line("warn", n)).unwrap();
+        }
+        drop(held);
+        assert!(queue.flush(Duration::from_secs(5)));
+
+        let written = written.lock().unwrap();
+        let kept: Vec<Vec<u8>> = written.iter().filter(|b| !is_report(b)).cloned().collect();
+        let mut expected = vec![line("info", 0), line("info", 1)];
+        expected.extend((0..5).map(|n| line("warn", n)));
+        assert_eq!(
+            kept, expected,
+            "two information lines fit 100 bytes, five warnings 300"
+        );
+        let says = |b: &Vec<u8>| String::from_utf8_lossy(b).contains("were left out");
+        let left_out: Vec<&Vec<u8>> = written.iter().filter(|b| says(b)).collect();
+        assert_eq!(left_out.len(), 1);
+        assert!(
+            String::from_utf8_lossy(left_out[0]).contains("DIAG: 4 log lines were left out"),
+            "three information lines and the sixth warning"
+        );
+        assert!(
+            other.lock().unwrap().iter().any(says),
+            "and handed to the other writer"
+        );
+        let at = written.iter().position(says);
+        let first_kept = written.iter().position(|b| !is_report(b));
+        assert!(
+            at > first_kept,
+            "said once the disk takes lines again, not when they were left out"
+        );
+    }
+
+    #[test]
+    fn a_line_keeps_its_level_and_a_model_process_line_is_read_for_its_own() {
+        assert_eq!(Weight::of(&tracing::Level::ERROR), Weight::Kept);
+        assert_eq!(Weight::of(&tracing::Level::WARN), Weight::Kept);
+        assert_eq!(Weight::of(&tracing::Level::INFO), Weight::Routine);
+        assert_eq!(Weight::of(&tracing::Level::DEBUG), Weight::Routine);
+        let fwd = |s: &str| Weight::of_forwarded(s.as_bytes());
+        assert_eq!(
+            fwd("2026-12-18T03:04:03.1Z  WARN swarmllm::inference: card refused"),
+            Weight::Kept
+        );
+        assert_eq!(
+            fwd("2026-12-18T03:04:03.1Z ERROR swarmllm::inference: failed"),
+            Weight::Kept
+        );
+        assert_eq!(fwd("thread 'main' panicked at src/x.rs:1:1:"), Weight::Kept);
+        assert_eq!(
+            fwd("2026-12-18T03:04:03.1Z  INFO swarmllm::inference: loaded"),
+            Weight::Routine
         );
     }
 

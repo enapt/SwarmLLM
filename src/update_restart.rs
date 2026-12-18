@@ -339,6 +339,7 @@ pub fn await_ports_released(claims: &[PortClaim]) {
                     "A port is held by a handle this process inherited from the version it \
                      replaced — relaunching without inherited handles"
                 );
+                crate::logging::flush_before_exit();
                 std::process::exit(0);
             }
             Err(e) => tracing::warn!(
@@ -579,6 +580,8 @@ fn exec_into(exe: &std::path::Path) -> std::io::Error {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // The log's own thread ends at the exec: write what it holds first.
+        crate::logging::flush_before_exit();
         close_inherited_at_exec();
         replacement_command(exe, &args).exec()
     }
@@ -605,6 +608,7 @@ fn exec_into(exe: &std::path::Path) -> std::io::Error {
         ) {
             Ok(_) => {
                 tracing::info!("Replacement process spawned — exiting");
+                crate::logging::flush_before_exit();
                 std::process::exit(0);
             }
             Err(e) => e,

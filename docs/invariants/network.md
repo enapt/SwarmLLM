@@ -3507,6 +3507,49 @@ arrived and matched its source byte for byte. In a first run that reached the re
 loopback probe), the same build fetched the 4 parts from a peer, all 270 writes off the loop,
 all parts verified.
 
+### A log line is written by a thread of its own (2026-12-18, #619)
+
+**The stall.** Every `tracing` event was written where it was logged: a `write()` to stdout and a
+mutex-guarded `write()` to `logs/swarmllm.log`, on whichever runtime thread logged it — the
+network loop included, which logs on nearly every arm at `-v` (a part request alone logs at info).
+Two things put that write to sleep: a stdout reader that falls behind (the packaged unit's
+journald, `StandardOutput=journal`; a container's log pipe in Docker's default blocking mode; a
+slow console window) and the kernel holding writers back behind dirty pages. The signature is an
+off-processor stall with no disk fault on an arm that opens no file —
+`swarm_event:RequestResponse:in:ShardTransfer` 122-381 ms on Proxmox (3 lines since 11-27), and
+`DeliverShardResponse` / `IncomingConnection` 181-202 ms on the chunk rig's SERVING node, which
+writes no part at all.
+
+**The fix.** In the daemon (`start_writer_thread`, from `init_tracing`) both layers hand each
+event to a writer thread — `log-to-window` and `log-to-file`, one each, so a slow window never
+holds back the file a tester sends — and model processes' forwarded lines go the same way. Each
+queue is bounded in BYTES: past 8 MiB information and debug lines are left out and counted,
+warnings and errors are kept to 32 MiB (Logback's `AsyncAppender` rule: the loop's own stall
+report is a warning), and the count is written once the queue is back under 4 MiB. A write that
+waits ≥ 100 ms is reported, at most once in 10 min a thread. `flush_before_exit` writes what is
+queued before every daemon `exit` and `exec` (update restart) and at the end of `main` — at most
+3 s in all, so a reader that cannot keep up loses the WINDOW's tail at exit, never the file's. A
+client command keeps writing where it logs (it `exit`s in places). Prior art: `tracing-appender`'s
+`non_blocking` (worker thread, bounded channel, lossy, flushed by a guard), Logback's
+`AsyncAppender` (drops TRACE/DEBUG/INFO first), slog-async's `DropAndReport`, Docker's
+`mode=non-blocking` log option (added because the blocking default stalls the application). Guard
+`the_daemons_log_is_written_by_its_own_thread_and_flushed_before_it_ends` (planted self-test
+`the_log_flush_scan_catches_a_planted_exit`); unit test
+`a_log_line_never_waits_for_a_disk_that_holds_writes_back` fails with the write made synchronous
+again (it waited 1.0 s). A/B: `SWARMLLM_LOG_WRITE=inline`.
+
+**Measured** (`~/swarmllm-gate/n1218/logrig/`, the live node stopped, one dev binary, the chunk
+rig's two nodes at `-v`, C fetching 4 parts of Qwen2.5-Coder-7B, 2.2 GB, from S over loopback).
+`run2.sh`, each node's stdout through a FIFO to a reader held to 16 KB/s, order inline thread
+thread inline: inline 82 and 83 stalls on S (106-249 ms, every one off the processor with no
+disk fault, on `in:ShardTransfer`, `DeliverShardResponse`, `sent:response`, `Gossipsub`) and the
+fetch took 26 and 24 s; the writer threads 0 and 0 stalls on both nodes and 12 and 12 s. The
+mechanism fired only where it should: the thread arms logged `DIAG: a log line waited 132-250 ms
+for the window` and twice `… 233-236 ms for the disk` (`log-to-file`, behind the fetch's own
+writes), the inline arms none. Every part matched its source. `run.sh` first tried pressure from
+a `dd` rewriting one 3 GB file in place: 0 stalls in either arm, 4 runs — rewritten pages are
+already dirty, so it never raised the dirty count past its own size (gotcha #1329).
+
 ## A result names the step it answers (2026-09-25, #113)
 
 **The failure.** A serving node computed a 28.8 MB prompt-pass result and its send

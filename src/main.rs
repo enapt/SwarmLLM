@@ -366,7 +366,12 @@ fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async_main(cli))
+    let result = runtime.block_on(async_main(cli));
+    drop(runtime);
+    // The daemon's log is written by a thread of its own: what it still holds
+    // is written before the process ends (`swarmllm::logging`, #619).
+    swarmllm::logging::flush_before_exit();
+    result
 }
 
 async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
@@ -401,7 +406,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
     } else {
         None
     };
-    init_tracing(cli.verbose, logging_key("level"), log_file);
+    init_tracing(cli.verbose, logging_key("level"), log_file, runs_the_daemon);
 
     let no_update_check = matches!(
         &cli.command,
@@ -659,7 +664,14 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
 /// default) — so a multi-node setup gets each node's own level. Without this,
 /// node2 silently inherited node1's config (or fell through to "info").
 /// `log_file`: also write the log there (`swarmllm::logging`).
-fn init_tracing(verbose: u8, config_level: Option<String>, log_file: Option<PathBuf>) {
+/// `runs_the_daemon`: write the log from a thread of its own, so no thread that
+/// logs waits for the disk (#619); a client command writes where it logs.
+fn init_tracing(
+    verbose: u8,
+    config_level: Option<String>,
+    log_file: Option<PathBuf>,
+    runs_the_daemon: bool,
+) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     swarmllm::DAEMON_VERBOSITY.store(verbose, std::sync::atomic::Ordering::Relaxed);
@@ -675,6 +687,8 @@ fn init_tracing(verbose: u8, config_level: Option<String>, log_file: Option<Path
     // when stdout is not a terminal (piped/redirected to file)
     let use_ansi =
         std::env::var("NO_COLOR").is_err() && std::io::IsTerminal::is_terminal(&std::io::stdout());
+
+    let log_thread = runs_the_daemon && swarmllm::logging::start_writer_thread();
 
     // The file gets the same lines, without colour codes.
     let mut file_failed = None;
@@ -697,7 +711,8 @@ fn init_tracing(verbose: u8, config_level: Option<String>, log_file: Option<Path
             tracing_subscriber::fmt::layer()
                 .with_target(true)
                 .with_thread_ids(false)
-                .with_ansi(use_ansi),
+                .with_ansi(use_ansi)
+                .with_writer(swarmllm::logging::WindowWriter),
         )
         .with(file_layer)
         .init();
@@ -706,6 +721,12 @@ fn init_tracing(verbose: u8, config_level: Option<String>, log_file: Option<Path
             path = %path.display(),
             "Writing the log to a file as well (rotated at 50 MB, three older files kept) — \
              `logging.file` in config.toml or --log-file moves it, \"off\" turns it off"
+        );
+    }
+    if runs_the_daemon && !log_thread {
+        tracing::info!(
+            "Log lines are written where they are logged (SWARMLLM_LOG_WRITE=inline) — a \
+             thread that logs waits for the disk"
         );
     }
     if let Some((path, e)) = file_failed {

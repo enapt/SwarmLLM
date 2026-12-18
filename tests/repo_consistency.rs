@@ -3746,6 +3746,84 @@ fn the_inline_chunk_write_scan_catches_a_planted_call() {
     );
 }
 
+/// Each `process::exit` / `.exec()` in `src` whose previous few lines do not
+/// write the queued log first (`logging::flush_before_exit`). Line-based on
+/// purpose: neither call is a dotted path rustfmt splits before its name, and a
+/// wrapped `.exec()` still sits on a line of its own.
+fn exits_without_a_log_flush(src: &str) -> Vec<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut hits = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        if !(code.contains("process::exit(") || code.contains(".exec()")) {
+            continue;
+        }
+        let before = &lines[i.saturating_sub(4)..i];
+        if !before.iter().any(|l| l.contains("flush_before_exit()")) {
+            hits.push(format!("line {}: {}", i + 1, line.trim()));
+        }
+    }
+    hits
+}
+
+/// #619: the daemon's log lines are written by a thread of their own
+/// (`swarmllm::logging`), so a runtime thread that logs — the network loop —
+/// never waits for the disk; it stalled 181-202 ms on arms that touch the disk
+/// only through a log line. Both of the daemon's layers must hand their lines
+/// to that thread, and every way the daemon ends or execs must write what it
+/// still holds first, or the last lines before an update restart are lost.
+#[test]
+fn the_daemons_log_is_written_by_its_own_thread_and_flushed_before_it_ends() {
+    let main = std::fs::read_to_string("src/main.rs").unwrap();
+    let flat = main.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needed in [
+        "start_writer_thread()",
+        ".with_writer(swarmllm::logging::WindowWriter)",
+        ".with_writer(swarmllm::logging::FileWriter)",
+    ] {
+        assert!(
+            flat.contains(needed),
+            "src/main.rs's `init_tracing` no longer has `{needed}` — the daemon's log \
+             lines must go through `swarmllm::logging`'s writer thread"
+        );
+    }
+    let mut hits = Vec::new();
+    for path in walk_rs_files("src") {
+        // A client command writes where it logs; a model process and the
+        // launcher have no writer thread.
+        let client = path.starts_with("src/cli/") && path != "src/cli/run.rs";
+        if client || path.starts_with("src/bin/") || path.ends_with("model_worker.rs") {
+            continue;
+        }
+        let src = production_code(&std::fs::read_to_string(&path).unwrap());
+        for hit in exits_without_a_log_flush(&src) {
+            hits.push(format!("{path}: {hit}"));
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "the daemon ends or execs without writing its queued log lines — call \
+         `crate::logging::flush_before_exit()` just before:\n  {}",
+        hits.join("\n  ")
+    );
+}
+
+#[test]
+fn the_log_flush_scan_catches_a_planted_exit() {
+    let bare = "fn f() {\n    tracing::info!(\"bye\");\n    std::process::exit(0);\n}\n";
+    assert_eq!(exits_without_a_log_flush(bare).len(), 1);
+    let exec = "fn f() {\n    close_inherited_at_exec();\n    replacement_command(exe, &args)\n        .exec()\n}\n";
+    assert_eq!(
+        exits_without_a_log_flush(exec).len(),
+        1,
+        "a wrapped exec too"
+    );
+    let flushed = "fn f() {\n    crate::logging::flush_before_exit();\n    close_inherited_at_exec();\n    replacement_command(exe, &args).exec()\n}\n";
+    assert!(exits_without_a_log_flush(flushed).is_empty());
+    let comment = "fn f() {\n    // std::process::exit(0) would lose the log\n}\n";
+    assert!(exits_without_a_log_flush(comment).is_empty());
+}
+
 /// The scanner above finds nothing today, which is indistinguishable from a
 /// scanner that cannot find anything — so plant the violation it exists to
 /// catch, including the rustfmt-wrapped shape that blinded six earlier guards

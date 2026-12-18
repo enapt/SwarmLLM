@@ -3566,7 +3566,7 @@ transfer restarted inside gossipsub's duplicate window sends a "0 %" receivers d
 back to the old, unannounced behaviour.
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
-`P3` · network / latency · **BUILT on main 2026-12-17** (the write moved to the blocking pool; the log-write residual OPEN) — field check: no `reply:ShardData` stall line on Proxmox or this node over the release's first week of downloads · related: #314, gotcha #11
+`P3` · network / latency · **BUILT on main 2026-12-17** (the write moved to the blocking pool), **log-write residual BUILT 2026-12-18** — field check: no `reply:ShardData` stall line, and no off-processor no-fault stall on an arm that opens no file, on Proxmox or this node over the first week of the release that carries both; `DIAG: a log line waited` lines in their place · related: #314, gotcha #11, #1329
 
 **Seen 2026-12-17** (the live node, v0.3.350, uptime ~1.3 h, while it fetched a Qwen3.6 35B part during the tier run):
 two `DIAG: network event loop stalled` lines, both `arm=swarm_event:RequestResponse:reply:ShardData`, 132 and 267 ms,
@@ -3603,10 +3603,16 @@ the blocking pool, and `after_chunk_write` carries the transfer on from `chunk_w
 (`~/swarmllm-gate/n1217/chunkrig/`, ABBA, the live node stopped, 2.2 GB over loopback): inline 4 stalls (721, 893,
 239 and 202 ms, off the processor) against 1 off the loop (224 ms, at `-v` only; none in two runs at info), throughput
 level (12-14 s). Evidence: `docs/invariants/network.md` § "A part's received chunk is written on the blocking pool".
-**Residual, OPEN**: log lines are written synchronously to stdout and the log file (`logging::FileWriter`, a mutex
-around the file). A loop logging heavily (`-v`) can still sleep on the disk. Prior art: `tracing-appender`'s
-`non_blocking` writer, a worker thread fed by a bounded channel, lossy or blocking when full. Weigh losing lines
-against the stall before changing it. **Reviewed** 2026-12-17 ~18:25Z (Fable, an independent read of `8f513c3c6`): no defect at ≥ 80 %.
+**Residual BUILT 2026-12-18**: log lines were written synchronously to stdout and the log file on the thread that
+logged them. Now the daemon hands each to a writer thread, one for the window and one for the file
+(`logging::start_writer_thread`). Each queue is byte-bounded: past 8 MiB it leaves out information/debug lines and
+counts them, and it keeps warnings to 32 MiB. It flushes before every exit and exec. **Weighed**: lines are lost
+only when a sink holds 8 MiB back, and then the low-level ones first, said in a WARN. The stall it removes is
+measured: a stdout reader held to 16 KB/s caused 82-83 loop stalls a run inline, 106-249 ms, and doubled the fetch
+time (24-26 s against 12 s). With the writer threads there were 0 stalls (`~/swarmllm-gate/n1218/logrig/`, ABBA). The
+window loses its undrained tail at exit (a 3 s flush); the file does not. Prior art: `tracing-appender`
+`non_blocking`, Logback `AsyncAppender`, slog-async `DropAndReport`, Docker's `mode=non-blocking`. Evidence:
+`docs/invariants/network.md` § "A log line is written by a thread of its own". A/B `SWARMLLM_LOG_WRITE=inline`. **Reviewed** 2026-12-17 ~18:25Z (Fable, an independent read of `8f513c3c6`): no defect at ≥ 80 %.
 Below that bar: a stale completion could advance a RESTARTED transfer of the same part. That needs one 8 MiB write to
 outlast the 180 s permit sweep (`auto_manage/manager.rs`), whose clock is refreshed just before the spawn. A generation
 number on `PartTransfer` would close it if a write that slow is ever seen.
