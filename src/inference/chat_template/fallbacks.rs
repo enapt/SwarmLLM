@@ -48,10 +48,9 @@ pub(super) fn llama3_fallback(messages: &[ChatMessage]) -> String {
 /// defined`). Emitting it as its own `[INST]` block instead would break the
 /// strict user/assistant alternation the model was trained on.
 pub(super) fn mistral_fallback(messages: &[ChatMessage]) -> String {
-    let system = messages
-        .iter()
-        .find(|m| matches!(m.role, Role::System))
-        .map(|m| m.content.trim());
+    // Every system message, joined in order (`joined_system_text`).
+    let joined = super::joined_system_text(messages);
+    let system = Some(joined.as_str()).filter(|s| !s.is_empty());
     let last_user = messages
         .iter()
         .rposition(|m| matches!(m.role, Role::User))
@@ -108,15 +107,15 @@ pub(super) fn gemma_fallback(messages: &[ChatMessage]) -> String {
 /// model as text while the image itself was prepended to the whole prompt.
 pub(super) fn vicuna_fallback(messages: &[ChatMessage]) -> String {
     let mut prompt = String::new();
-    // System message
-    let sys = messages.iter().find(|m| matches!(m.role, Role::System));
-    if let Some(s) = sys {
-        prompt.push_str(&s.content);
+    // Every system message, joined in order (`joined_system_text`).
+    let system = super::joined_system_text(messages);
+    if !system.is_empty() {
+        prompt.push_str(&system);
         prompt.push(' ');
     }
     for msg in messages {
         match msg.role {
-            Role::System => {} // already handled
+            Role::System => {} // in the joined system text above
             Role::User => {
                 prompt.push_str("USER: ");
                 prompt.push_str(&msg.content);

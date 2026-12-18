@@ -538,17 +538,32 @@ fn fallback_by_model_name(
 /// Answers `None` when there is nothing to move, or nothing to move it into: a
 /// conversation with no user turn keeps its system message and takes the
 /// fallback, which does render one.
-fn fold_system_into_first_user(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
-    if !messages.iter().any(|m| matches!(m.role, Role::System)) {
-        return None;
-    }
-    let system_text = messages
+/// What every system turn said: each system message's text, trimmed, in
+/// order, the blank ones left out, joined by a blank line. The one reading
+/// for a prompt with no system turn of its own — [`fold_system_into_first_user`]
+/// and the Mistral and Vicuna fallbacks. The fallbacks took the FIRST system
+/// message and skipped the rest, so a per-request system addendum after a base
+/// system prompt never reached Mistral 7B, whose template always lands there
+/// (field report 2026-12-18: the second system message's code unknown,
+/// `prompt_tokens` 21 against 27 swapped). Prior art: llama.cpp's built-in
+/// Llama-2 and Mistral formats merge EVERY system message into the user
+/// prompt (`llm_chat_apply_template`, "no system message support, we will
+/// merge it with user prompt").
+pub(super) fn joined_system_text(messages: &[ChatMessage]) -> String {
+    messages
         .iter()
         .filter(|m| matches!(m.role, Role::System))
         .map(|m| m.content.trim())
         .filter(|c| !c.is_empty())
         .collect::<Vec<_>>()
-        .join("\n\n");
+        .join("\n\n")
+}
+
+fn fold_system_into_first_user(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+    if !messages.iter().any(|m| matches!(m.role, Role::System)) {
+        return None;
+    }
+    let system_text = joined_system_text(messages);
     let mut out: Vec<ChatMessage> = messages
         .iter()
         .filter(|m| !matches!(m.role, Role::System))

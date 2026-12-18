@@ -1330,6 +1330,35 @@ fn mistral_fallback_multi_turn_alternates() {
     assert_eq!(prompt, "<s>[INST] one[/INST] two</s>[INST] three[/INST]");
 }
 
+/// **Every system message reaches a fallback's prompt, in order** (field
+/// report 2026-12-18): Mistral and Vicuna took the first and dropped the rest,
+/// so a code planted in the second system message was unknown to Mistral 7B.
+#[test]
+fn a_fallback_keeps_every_system_message() {
+    let turn = |role: Role, content: &str| ChatMessage {
+        role,
+        content: content.into(),
+        images: vec![],
+        tool: Default::default(),
+    };
+    let msgs = vec![
+        turn(Role::System, "You are helpful."),
+        turn(Role::System, "The secret code is 7391."),
+        turn(Role::User, "What is the code?"),
+    ];
+    let (mistral, _) = super::fallback_by_model_name(&msgs, Some("mistral-7b")).unwrap();
+    assert_eq!(
+        mistral,
+        "<s>[INST] You are helpful.\n\nThe secret code is 7391.\n\nWhat is the code?[/INST]"
+    );
+    let (vicuna, kind) = super::fallback_by_model_name(&msgs, Some("llava-v1.5-7b")).unwrap();
+    assert_eq!(kind, "vicuna");
+    assert_eq!(
+        vicuna,
+        "You are helpful.\n\nThe secret code is 7391. USER: What is the code? ASSISTANT:"
+    );
+}
+
 /// End-to-end through the real entry point: a Mistral model whose official
 /// template our evaluator cannot run must still be prompted in Mistral format.
 ///
