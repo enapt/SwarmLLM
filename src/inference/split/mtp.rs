@@ -551,6 +551,46 @@ pub(crate) enum GuessOver<'a> {
 /// (`SplitModel::mtp_score_table`).
 type ScoreTable<'w> = (Vec<Vec<f32>>, Option<(usize, &'w [u32])>);
 
+/// What [`SplitModel::mtp_coupled_guess`] draws among, and its `k`: a row's
+/// likeliest words by raw score, each word once at its better place (as
+/// `mtp_ranked`), at most the request's top k (else [`COUPLED_GUESS_WORDS`]) and
+/// never more than the row holds, so a request's `top_k` sizes nothing past
+/// it. The draw divides a raw score by the temperature itself; `logp` is not
+/// read. An error where no score is finite.
+fn coupled_candidates(
+    scores: &[f32],
+    past: Option<(usize, &[u32])>,
+    sampling: &crate::types::SamplingParams,
+) -> Result<(Vec<crate::inference::sampling::RankedToken>, usize), SwarmError> {
+    use crate::inference::sampling::{self, RankedToken};
+    let k = sampling::coupled_draw_reads_only_top_k(sampling, scores.len())
+        .unwrap_or(COUPLED_GUESS_WORDS)
+        .min(scores.len());
+    // Ranked past `k` where the reply's own words could repeat a hot one.
+    let wider = past.map_or(k, |(_, ids)| k + ids.len().min(k));
+    let mut seen = std::collections::HashSet::with_capacity(wider);
+    let mut likeliest: Vec<RankedToken> = Vec::with_capacity(k);
+    for i in super::draft::likeliest_indices(scores, wider) {
+        let token = word_at(i, past)?;
+        if seen.insert(token) {
+            likeliest.push(RankedToken {
+                token,
+                logp: 0.0,
+                logit: scores[i],
+            });
+        }
+        if likeliest.len() == k {
+            break;
+        }
+    }
+    if likeliest.is_empty() {
+        return Err(SwarmError::Internal(
+            "next-token head: a guess's scores are not finite".into(),
+        ));
+    }
+    Ok((likeliest, k))
+}
+
 /// The word at index `i` of a guess's score table
 /// (`SplitModel::mtp_score_table`): itself, or past the hot rows one of the
 /// reply's own words.
@@ -749,40 +789,14 @@ impl SplitModel {
         sampling: &crate::types::SamplingParams,
         position: u64,
     ) -> Result<u32, SwarmError> {
-        use crate::inference::sampling::{self, RankedToken, SamplingContext};
-        let k = sampling::coupled_draw_reads_only_top_k(sampling, usize::MAX)
-            .unwrap_or(COUPLED_GUESS_WORDS);
+        use crate::inference::sampling::{self, SamplingContext};
         let (scores, past) = self.mtp_score_table(row, over)?;
         let Some(scores) = scores.first() else {
             return Err(SwarmError::Internal(
                 "next-token head: no row to read".into(),
             ));
         };
-        // Ranked past `k` where the reply's own words could repeat a hot one,
-        // each word offered once, at its better place (as `mtp_ranked`).
-        let wider = past.map_or(k, |(_, ids)| k + ids.len().min(k));
-        let mut seen = std::collections::HashSet::with_capacity(wider);
-        let mut likeliest: Vec<RankedToken> = Vec::with_capacity(k);
-        for i in super::draft::likeliest_indices(scores, wider) {
-            let token = word_at(i, past)?;
-            if seen.insert(token) {
-                // The draw divides the raw score by the temperature itself;
-                // `logp` is not read.
-                likeliest.push(RankedToken {
-                    token,
-                    logp: 0.0,
-                    logit: scores[i],
-                });
-            }
-            if likeliest.len() == k {
-                break;
-            }
-        }
-        if likeliest.is_empty() {
-            return Err(SwarmError::Internal(
-                "next-token head: a guess's scores are not finite".into(),
-            ));
-        }
+        let (likeliest, k) = coupled_candidates(scores, past, sampling)?;
         let mut ctx = SamplingContext::new(0);
         Ok(sampling::sample_coupled_from_top_k(
             &likeliest, sampling, &mut ctx, noise, position, k,
@@ -999,6 +1013,42 @@ impl SplitModel {
 mod tests {
     use super::*;
     use candle_core::quantized::GgmlDType;
+
+    /// A coupled head guess draws among at most the row's words whatever
+    /// `top_k` the request names — a `top_k` of four billion once sized three
+    /// allocations by itself (the release review, 2026-12-19) — and offers a
+    /// word the hot rows and the reply's own words both name once.
+    #[test]
+    fn a_coupled_head_guess_draws_among_no_more_than_the_row_holds() {
+        let mut sampling = crate::types::SamplingParams {
+            temperature: 1.0,
+            top_k: u32::MAX,
+            ..Default::default()
+        };
+        let scores = [0.5f32, 3.0, 1.0, f32::NEG_INFINITY, 2.0, 2.5];
+        let (words, k) = coupled_candidates(&scores, None, &sampling).unwrap();
+        assert!(k <= scores.len(), "k {k}");
+        let ids: Vec<u32> = words.iter().map(|w| w.token).collect();
+        assert_eq!(
+            ids,
+            vec![1, 5, 4, 2, 0],
+            "likeliest first, the -inf left out"
+        );
+        // The hot rows are words 0..4; past them the reply's own words, one of
+        // which (1) a hot row already names, at a better score.
+        let table = [0.1f32, 4.0, 0.2, 0.3, 3.5, 3.9];
+        let own = [1u32, 99];
+        let (words, _) = coupled_candidates(&table, Some((4, &own[..])), &sampling).unwrap();
+        let tokens: Vec<u32> = words.iter().map(|w| w.token).collect();
+        assert_eq!(tokens, vec![1, 99, 3, 2, 0], "word 1 once, at 4.0");
+        assert_eq!(words[0].logit, 4.0);
+        // The request's own top k bounds the draw where it is below the row.
+        sampling.top_k = 2;
+        let (words, k) = coupled_candidates(&scores, None, &sampling).unwrap();
+        assert_eq!((words.len(), k), (2, 2));
+        // Nothing finite is an error, never a panic.
+        assert!(coupled_candidates(&[f32::NAN, f32::NEG_INFINITY], None, &sampling).is_err());
+    }
 
     /// The hot rows and a reply's own words are copies of the whole head's
     /// rows, so each scores its word to the bit as the whole head does — a
