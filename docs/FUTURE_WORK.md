@@ -8866,6 +8866,12 @@ prompt pass goes through `forward_through_segments`. What is left:
   (10.4x); turn 1 22.8 vs 22.7 s (the stop to save costs nothing seen); replies identical both turns.
   The first rig found a segment of recurrent layers only storing nothing (gotcha #1341 = #1161 in
   `HeldCache`), fixed. The field 27B shows it only once its peers run a build with it.
+  **A turn too short to save (2026-12-19, found by the pre-release review):** a turn adding under ~80
+  tokens reaches no new save point, and every segment answered 0 blocks, so the coordinator forgot the
+  saved prompt they all still held and the turn after read from 0. Such a pass now answers the blocks it
+  still holds of the prompt (`PrefixCache::chain_blocks_held`; A/B `SWARMLLM_SPLIT_HELD_ANSWER=0`).
+  `split_rig.sh splitcache TURNS=6`, Qwen3.5-2B, both on the processor (`n1219/held/`): turn 5 stored
+  nothing; turn 6 resumed at 2,432 in **2.3 s against 24.1 s** read from 0, replies identical all six turns.
 - **Limits the split half accepts**: a resumed request gives up the mid-reply replay onto a
   stand-in (the router continues the reply instead, #236); a model with a recurrent state (Qwen
   3.5) keeps no reply (its state is saved inside the prompt pass); images, pre-embedded input and tensor-parallel groups run whole; the

@@ -9502,6 +9502,18 @@ nothing (on 12-15 a peer's 27B agent conversation through this node moved its ra
 A/B `SWARMLLM_SPLIT_RECURRENT_SAVE=0` (stores nothing, as before). Not done: a reply kept after the
 pass (#433) for such a model; the save inside a pass read in pieces whose last piece starts past the
 save point (none is stored).
+**A pass that saved nothing new answers what it still holds** (2026-12-19, the pre-release review). A turn
+adding under ~80 tokens reaches no save point past where it resumed (`split_save_point` → `None`), and each
+segment answered `Some(0)`, which the coordinator reads as "believe nothing" (`note_stored_keys` removes the
+segment's beliefs): the saved prompt every segment still held (`lookup_chain` shares it, never takes it) was
+forgotten and the turn after read from 0. Such a pass now answers the longest stored chain the prompt repeats
+whole at its own end (`PrefixCache::chain_blocks_held`), the meaning `prompt_blocks_stored` already has; an
+older coordinator reads it the same way. A/B `SWARMLLM_SPLIT_HELD_ANSWER=0`. Measured `split_rig.sh splitcache
+TURNS=6`, Qwen3.5-2B, both on the processor, one CUDA release binary (`n1219/held/held.sh`, 0 driver events):
+turn 5 stored nothing in both arms; turn 6 resumed at 2,432 in 2.3 s against 24.1 s read from 0; turns 1-5
+level; replies identical all six turns. Test `a_segment_answers_the_blocks_it_still_holds_of_a_prompt` (red
+with the containment reversed). The rig's own PASS line asks an attention model's `resumed == blocks × block`
+and reads FAIL for a recurrent model in both arms; judge such a run by `resumed_from`.
 
 **A first turn saves its opening too (2026-12-19, FUTURE_WORK #639).** A new conversation repeats an
 agent's system prompt and tools — never an earlier conversation's end — so with the one save short of the

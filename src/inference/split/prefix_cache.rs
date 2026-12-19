@@ -1800,6 +1800,32 @@ impl PrefixCache {
         }
     }
 
+    /// The most blocks of `keys` a stored split prompt of `model_key` holds
+    /// whole, answering at its own end (#10): what a segment whose pass saved
+    /// nothing new — a turn too short to reach the next save point — still
+    /// holds for the next turn. 0 where none does. Marks nothing hit.
+    pub fn chain_blocks_held(&self, model_key: &str, block_tokens: u32, keys: &[[u8; 32]]) -> u32 {
+        let bt = block_tokens as usize;
+        if !self.enabled || bt == 0 {
+            return 0;
+        }
+        let Ok(inner) = self.inner.read() else {
+            return 0;
+        };
+        inner.per_model.get(model_key).map_or(0, |bucket| {
+            bucket
+                .iter()
+                .filter(|e| {
+                    !e.chain.is_empty()
+                        && keys.starts_with(&e.chain)
+                        && e.covers_chain(&e.chain, block_tokens, e.chain.len() * bt)
+                })
+                .map(|e| e.chain.len() as u32)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
     /// Blocks held if a split entry of `model_key` already holds `chain`
     /// (`positions` long), after marking it hit.
     fn covered_by_chain(
@@ -6794,6 +6820,34 @@ mod tests {
             recurrent_values(entry.ssm_states[1].as_ref().unwrap()),
             (vec![16.0; 6], vec![16.5; 8])
         );
+    }
+
+    /// #10's residual: a segment whose pass saved nothing new answers the
+    /// blocks it still holds of the prompt — the longest stored chain the
+    /// prompt repeats whole, at its own end — never one the prompt left.
+    #[test]
+    fn a_segment_answers_the_blocks_it_still_holds_of_a_prompt() {
+        let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let keys: Vec<[u8; 32]> = (0..4u8).map(|i| [i; 32]).collect();
+        assert_eq!(pc.chain_blocks_held("m", 4, &keys), 0, "nothing stored");
+        recurrent_turn(&kv_store, "t0", 0, 8);
+        let plan = pc.plan_chain_insert_at_its_position("m", "t0", &kv_store, 4, &keys, ANYWHERE);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, plan, Segmenting::Whole),
+            2
+        );
+        // The next, longer prompt repeats the two blocks it holds.
+        let longer: Vec<[u8; 32]> = keys.iter().copied().chain([[9; 32], [8; 32]]).collect();
+        assert_eq!(pc.chain_blocks_held("m", 4, &longer), 2);
+        assert_eq!(pc.chain_blocks_held("m", 4, &keys[..2]), 2);
+        // A prompt that left it at its second block, or a shorter one, or
+        // another grid, holds none of it.
+        let parted = [keys[0], [7; 32], keys[2]];
+        assert_eq!(pc.chain_blocks_held("m", 4, &parted), 0);
+        assert_eq!(pc.chain_blocks_held("m", 4, &keys[..1]), 0);
+        assert_eq!(pc.chain_blocks_held("m", 8, &keys), 0);
+        assert_eq!(pc.chain_blocks_held("other", 4, &keys), 0);
     }
 
     /// #367 (e) on a split's segment: each turn's stored prompt keeps the last

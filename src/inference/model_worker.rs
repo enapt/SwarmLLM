@@ -4485,7 +4485,19 @@ async fn handle_forward(
     // its end is never the next turn's (`recurrent_save_at`).
     let saved_inside_the_pass = model.arch.is_hybrid_ssm() && split_recurrent_save_on();
     if saved_inside_the_pass && prompt_cache.is_some() && fwd.sequence_num == 0 && final_piece {
-        result.prompt_blocks_stored = Some(saved_mid_pass.get().unwrap_or(0));
+        // A pass that saved nothing new — a turn too short to reach the next
+        // save point — answers what it still holds of this prompt: an answer of
+        // 0 makes the coordinator forget a saved prompt every segment kept, and
+        // the turn after reads from 0 (#10's residual).
+        let saved = saved_mid_pass.get().filter(|&n| n > 0);
+        result.prompt_blocks_stored = Some(saved.unwrap_or_else(|| {
+            prompt_cache
+                .as_ref()
+                .filter(|_| split_held_answer_on())
+                .map_or(0, |hint| {
+                    prefix_cache.chain_blocks_held(&model_key, hint.block_tokens, &hint.keys)
+                })
+        }));
     } else if let Some(hint) = prompt_cache
         .as_ref()
         .filter(|_| fwd.sequence_num == 0 && final_piece)
@@ -11146,6 +11158,15 @@ fn opening_stop(
 fn split_recurrent_save_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_RECURRENT_SAVE").as_deref() != Ok("0"))
+}
+
+/// Does a split's prompt pass of a model with recurrent layers that saved
+/// nothing new answer what it still holds (#10's residual)? On unless
+/// `SWARMLLM_SPLIT_HELD_ANSWER=0`, which answers 0 as before — the A/B inside
+/// one binary.
+fn split_held_answer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_HELD_ANSWER").as_deref() != Ok("0"))
 }
 
 /// Where a split's prompt pass of a model with recurrent layers is stopped
