@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #629**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #630**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -4432,6 +4432,29 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #629 — A sampled reply checks one guess a place, where a check of several costs the same
+`P2` · perf-local, model-independent · **OPEN** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
+
+At temperature 1.0 a guesser close to the model is kept 0.47-0.69 of the time even with the shared noise of #628
+(Qwen2.5-14B split card/processor: 0.47; Qwen2.5-Coder-7B with its 0.5B sibling: 0.69). Where the step is bound by
+reading weights from system memory, extra rows are nearly free: the 14B's check (28 layers on an 8 GB card, 20 on
+the processor) took 133 ms at two rows and 155 at three against a 104-137 ms step (`out/cp14_1218_2100`). So a
+check could hold several candidates for the next place for about the price of one.
+
+The candidates: with the shared noise a guesser's draw is the argmax of its score plus the noise, so its top few
+by that same sum are the likeliest to be the model's own draw at that place. Check a star (the top k at the first
+place) or a small tree. The model's draw at each place stays its own exact sample (the noise is keyed by place, not
+branch), so the reply's chances do not change. The local loop checks chains only (`LocalSpec`); a split already
+checks trees (`SplitModel::with_draft_tree`, `draft_tree_after`). Building it locally needs a tree check and keeping
+only the taken branch's cache rows.
+
+Expected: on the 14B, the first place's kept share rising from 0.47 toward 0.65 is ~10-15% more words a round. That
+is modest, but the same lever reaches every DDR-bound check: processor nodes, the Mac, hybrids. Not measured.
+Prior art: SpecTr (arXiv 2310.15141, optimal transport over k drafts, verified with a residual distribution);
+the Gumbel-max coupling #628 uses (Daliri et al., arXiv 2408.07978, one draft); SpecInfer's and Sequoia's token
+trees; EAGLE-2's dynamic trees. Ours needs no residual distribution: every check draws with the shared noise, and a
+branch is kept where it equals that draw.
 
 #### #609 — A processor's prompt at an agent's depth is a third to two thirds attention, and its kernel leaves half a core idle
 `P2` · perf-local · **OPEN (six-row tiles shipped in v0.3.347: an 8K prompt +4%; levers left below)** — 2026-12-15 · related: #606, #179, #546
