@@ -9494,6 +9494,11 @@ as on a native-Linux card) resumed at 2,240 on both segments, turn 2 0.38-0.43 s
 greedy reply parted from the card control's at "change it" + `,`/`.`: llama.cpp MASTER's logits there are
 25.755 / 25.725, a 0.031 tie, and the processor's read-from-0 pass (no cache at all) wrote the resumed card's
 text — a card's arithmetic is not invariant to forward width, the restore is not in it.
+The planner returns a conversation to the peer holding it (`split_rig.sh splitcache SPARE=1`, C holding
+exactly B's parts, card, four runs, `n1219/rsave/*spare*`): turn 2 resumed at 2,240 on the turn-1 peer every
+time, B or C, also with the other peer first warmed by a conversation of its own (`WARM_SPARE=1`) — the warm
+credit (`cached_prefix::held_openings`, `ChainMatch::Whole`) that a recurrent model never had while it stored
+nothing (on 12-15 a peer's 27B agent conversation through this node moved its ranges every turn).
 A/B `SWARMLLM_SPLIT_RECURRENT_SAVE=0` (stores nothing, as before). Not done: a reply kept after the
 pass (#433) for such a model; the save inside a pass read in pieces whose last piece starts past the
 save point (none is stored).
