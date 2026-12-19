@@ -12493,6 +12493,21 @@ decode picks `" salt"` (`ref_generate`), so llama.cpp parts from itself there (g
 card's check width moves a row; a near tie is not a fault). The first run of this measurement found the
 drafter never reached system memory (§ "Weighed whole — its cache too").
 
+**Not beside a split's first segment — built, measured slower, dropped (2026-12-19).** The Qwen3.8-27B
+split TH `[0,21)` → AU `[21,62)` → TH `[62,64)` (#635) refused its 2.27 GB drafter for card room while
+its guess head's borrowed output head sat in system memory (#485), so the drafter was offered system
+memory beside it (`offered_system_memory`, the rows scored on the head's device; patch
+`~/swarmllm-gate/n1219/drin/split_drafter_in_ram_dropped.patch`). One CUDA binary, the live node, ABBA
+(`n1219/drin/drin.sh`, A/B `SWARMLLM_SPLIT_DRAFTER_IN_RAM=0`), 160 tokens: it attached
+(`in_system_memory=true attached=true`) and was slower on every prompt in both pairs — code 6.89 / 6.64
+against 7.30 / 7.26 tok/s, an LRU class 5.93 / 5.97 against 8.53 / 8.71, prose 4.26 / 4.10 against
+4.81 / 4.78, first token 1.9-2.2 s against 1.0-1.6. Where the reply set the block aside (code at word
+47, prose at 24) its probes still cost; where it kept it (the class: 20 rounds, 87 of 118 kept, 85 ms a
+draft) the reply took 26.8 s against 18.5. Contributors: a draft on the processor (85-130 ms) beside
+the segment's own processor-held layers, and the far segment's rows asked back on every forward while a
+block is present (2026-11-09, `docs/invariants/scheduling.md` § "Beside the guess head, the block is
+judged by the reply" (b)). The guess head alone (11 ms a guess) is this split's guesser.
+
 ### Gemma 4: its scales are the target's own, its head is the table (stage 4, 2026-11-16)
 
 z-lab's Gemma 4 drafters (`gemma4-12B-it`, `gemma-4-26B-A4B-it`, `gemma-4-31B-it` DFlash) are the Qwen

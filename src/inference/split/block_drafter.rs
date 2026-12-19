@@ -2046,6 +2046,10 @@ impl SplitModel {
     /// and if so the processor-held layers' budget and one conversation's
     /// cache there ([`drafter_home`]): a WHOLE model (its own head here, none
     /// borrowed) split between a card and the processor, with the switch on.
+    /// Not a split's first segment, even where the head it borrows sits in
+    /// system memory (#485): offered there, the Qwen3.8-27B split ran slower
+    /// on every prompt (2026-12-19, `docs/invariants/inference.md` § "In
+    /// system memory beside a card with no room for it").
     fn drafter_may_sit_in_system_memory(&self) -> Option<(Option<u64>, u64)> {
         (block_drafter_in_system_memory_on()
             && self.device.is_cuda()
