@@ -124,6 +124,36 @@ const EWMA_ALPHA: f64 = 0.3;
 /// rather than per-token work.
 const SHRINK_MUST_BEAT: f64 = 0.9;
 
+/// A shrink is judged only against a chunk at least this many times its size.
+/// Where cost is proportional to tokens halving the chunk halves the step,
+/// far past [`SHRINK_MUST_BEAT`]; the token or two the estimate drifts by from
+/// step to step saves a few percent, which a step's noise hides. Judged by
+/// itself such a drift switched pacing off for good (2026-12-19, FUTURE_WORK
+/// #632: 22 → 21 tokens took longer, and every chunk after was the whole 128).
+const SHRINK_JUDGED_AT: usize = 2;
+
+/// Where a worker reads its prompts, as the pacer's latch needs it (#632):
+/// the one place a step's fixed cost can outweigh its tokens is the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOn {
+    /// A card reads the prompt's heavy work (`SplitModel::reads_prompts_on_card`):
+    /// a forward's fixed cost can make 8 tokens cost what 128 do, so a shrink
+    /// that bought nothing switches pacing off.
+    Card,
+    /// The processor: a prompt token's cost is its own work (gotcha #191), and
+    /// it climbs with the token's position, so a smaller chunk further into
+    /// the prompt can take longer for that reason alone. A shrink here is never
+    /// judged; [`MIN_CHUNK_TOKENS`] bounds what a forward's own cost can add.
+    Processor,
+}
+
+/// The A/B switch for #632: `SWARMLLM_PREFILL_LATCH=pair` judges every shrink
+/// against the step before it, wherever the prompt is read, as before.
+fn latch_judges_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PREFILL_LATCH").as_deref() == Ok("pair"))
+}
+
 /// Chooses the chunked-prefill quantum from measured wall time.
 ///
 /// Construct one per worker (the cost of a prompt token is a property of the
@@ -138,9 +168,9 @@ pub struct PrefillPacer {
     /// EWMA of milliseconds per prompt token; `None` until the first
     /// observation, when `max_tokens` is used as the opening guess.
     ms_per_token: Option<f64>,
-    /// Previous observation, as (tokens, elapsed_ms). Used to check whether a
-    /// shrink actually bought anything.
-    last: Option<(usize, f64)>,
+    /// The observation a shrink is judged against, as (tokens, elapsed_ms):
+    /// the largest chunk seen since the last judgement ([`SHRINK_JUDGED_AT`]).
+    reference: Option<(usize, f64)>,
     /// Set once shrinking has been shown NOT to reduce tick time on this
     /// machine. See [`Self::observe`].
     shrink_ineffective: bool,
@@ -152,7 +182,7 @@ impl PrefillPacer {
             max_tokens: max_tokens.max(1),
             target_ms: target_ms.max(1),
             ms_per_token: None,
-            last: None,
+            reference: None,
             shrink_ineffective: false,
         }
     }
@@ -192,12 +222,13 @@ impl PrefillPacer {
         }
     }
 
-    /// Record how long a chunk of `tokens` prompt tokens actually took.
+    /// Record how long a chunk of `tokens` prompt tokens actually took, read on
+    /// `read_on` — REQUIRED: whether a shrink may be judged at all ([`ReadOn`]).
     ///
     /// Ignores empty or zero-duration observations: a zero would drive
     /// ms-per-token to 0 and re-inflate the quantum to the ceiling on the next
     /// tick, which is the oscillation this is meant to damp.
-    pub fn observe(&mut self, tokens: usize, elapsed: Duration) {
+    pub fn observe(&mut self, tokens: usize, elapsed: Duration, read_on: ReadOn) {
         if tokens == 0 {
             return;
         }
@@ -222,18 +253,45 @@ impl PrefillPacer {
         // slower than doing nothing. It made the co-scheduled request WORSE,
         // which is the opposite of the point.
         //
-        // So: if we shrank and the tick did not get meaningfully cheaper, stop
+        // So: where the card reads the prompt, if a chunk at most half the
+        // reference's size did not make the step meaningfully cheaper, stop
         // pacing on this worker. The check is one-way and permanent for the
         // worker's life — a machine's cost structure does not change, and
-        // re-probing would re-enter the loop it exists to break.
-        if let Some((prev_tokens, prev_ms)) = self.last {
-            let shrank = tokens < prev_tokens;
-            let barely_faster = total_ms > prev_ms * SHRINK_MUST_BEAT;
-            if shrank && barely_faster {
-                self.shrink_ineffective = true;
+        // re-probing would re-enter the loop it exists to break. A smaller
+        // shrink is not judged ([`SHRINK_JUDGED_AT`]): its saving is inside a
+        // step's noise. The reference is the largest chunk since the last
+        // judgement, not the previous step, so a slide of small shrinks is
+        // judged once it adds up to a halving. On the processor nothing is
+        // judged ([`ReadOn::Processor`]): the chunks slide down as a prompt's
+        // later tokens cost more, and a halving deep in the prompt took longer
+        // than the chunk at its start (2026-12-19, #632: 42 tokens at 0 in
+        // 0.19 s, 17 at 174 in 0.49 s).
+        let pairs = latch_judges_pairs();
+        let judged_here = pairs || read_on == ReadOn::Card;
+        let judged_size = |ref_tokens: usize| {
+            if pairs {
+                tokens < ref_tokens
+            } else {
+                tokens.saturating_mul(SHRINK_JUDGED_AT) <= ref_tokens
             }
+        };
+        match self.reference {
+            Some((ref_tokens, ref_ms)) if judged_here && judged_size(ref_tokens) => {
+                if total_ms > ref_ms * SHRINK_MUST_BEAT && !self.shrink_ineffective {
+                    self.shrink_ineffective = true;
+                    tracing::info!(
+                        tokens,
+                        ms = %format_args!("{total_ms:.0}"),
+                        reference_tokens = ref_tokens,
+                        reference_ms = %format_args!("{ref_ms:.0}"),
+                        "DIAG: prompt chunks are no longer shrunk beside other replies on this worker — a chunk half the size did not make a step cheaper on the card (#632)"
+                    );
+                }
+                self.reference = Some((tokens, total_ms));
+            }
+            Some((ref_tokens, _)) if !pairs && tokens < ref_tokens => {}
+            _ => self.reference = Some((tokens, total_ms)),
         }
-        self.last = Some((tokens, total_ms));
 
         self.ms_per_token = Some(match self.ms_per_token {
             None => ms,
@@ -281,7 +339,7 @@ mod tests {
         // Even after observing a punishingly slow machine, a solo request is
         // not paced — there is nobody to starve and smaller chunks would only
         // add per-call overhead.
-        p.observe(128, Duration::from_secs(50));
+        p.observe(128, Duration::from_secs(50), ReadOn::Card);
         assert_eq!(p.chunk_size(false), 128);
     }
 
@@ -289,7 +347,7 @@ mod tests {
     fn a_slow_machine_shrinks_the_quantum_when_sharing() {
         let mut p = PrefillPacer::new(128, 150);
         // The measured CPU case: 128 tokens in ~46s => ~360ms per token.
-        p.observe(128, Duration::from_millis(46_000));
+        p.observe(128, Duration::from_millis(46_000), ReadOn::Card);
         let c = p.chunk_size(true);
         assert_eq!(
             c, MIN_CHUNK_TOKENS,
@@ -306,7 +364,7 @@ mod tests {
         let mut p = PrefillPacer::new(128, 150);
         // GPU case: 128 tokens in 4ms => 0.03ms/token, budget allows far more
         // than the ceiling, so the ceiling wins.
-        p.observe(128, Duration::from_millis(4));
+        p.observe(128, Duration::from_millis(4), ReadOn::Card);
         assert_eq!(p.chunk_size(true), 128);
         assert!(p.meeting_target());
     }
@@ -315,7 +373,7 @@ mod tests {
     fn quantum_lands_near_the_target_on_a_middling_machine() {
         let mut p = PrefillPacer::new(512, 200);
         // 10ms per token => a 200ms budget should buy about 20 tokens.
-        p.observe(100, Duration::from_millis(1000));
+        p.observe(100, Duration::from_millis(1000), ReadOn::Card);
         assert_eq!(p.chunk_size(true), 20);
         assert!(p.meeting_target());
     }
@@ -323,10 +381,10 @@ mod tests {
     #[test]
     fn zero_and_empty_observations_do_not_reset_the_estimate() {
         let mut p = PrefillPacer::new(128, 150);
-        p.observe(100, Duration::from_millis(1000)); // 10ms/token
+        p.observe(100, Duration::from_millis(1000), ReadOn::Card); // 10ms/token
         let before = p.chunk_size(true);
-        p.observe(0, Duration::from_millis(5)); // no tokens — ignored
-        p.observe(10, Duration::ZERO); // zero duration — ignored
+        p.observe(0, Duration::from_millis(5), ReadOn::Card); // no tokens — ignored
+        p.observe(10, Duration::ZERO, ReadOn::Card); // zero duration — ignored
         assert_eq!(
             p.chunk_size(true),
             before,
@@ -339,15 +397,15 @@ mod tests {
         // An operator who deliberately sets a tiny chunk must not have it
         // silently raised to the floor.
         let mut p = PrefillPacer::new(4, 150);
-        p.observe(4, Duration::from_secs(10));
+        p.observe(4, Duration::from_secs(10), ReadOn::Card);
         assert_eq!(p.chunk_size(true), 4);
     }
 
     #[test]
     fn estimate_moves_gradually_rather_than_jumping() {
         let mut p = PrefillPacer::new(128, 150);
-        p.observe(100, Duration::from_millis(1000)); // 10ms/token
-        p.observe(100, Duration::from_millis(2000)); // 20ms/token
+        p.observe(100, Duration::from_millis(1000), ReadOn::Card); // 10ms/token
+        p.observe(100, Duration::from_millis(2000), ReadOn::Card); // 20ms/token
         let ms = p.ms_per_token().unwrap();
         assert!(
             ms > 10.0 && ms < 20.0,
@@ -361,12 +419,12 @@ mod tests {
         // with chunk size because fixed per-call cost dominates. Pacing there
         // is pure loss — 128 tokens in 130ms became 8 tokens in 790ms.
         let mut p = PrefillPacer::new(128, 200);
-        p.observe(128, Duration::from_millis(400)); // 3.1ms/token -> wants ~64
+        p.observe(128, Duration::from_millis(400), ReadOn::Card); // 3.1ms/token -> wants ~64
         let shrunk = p.chunk_size(true);
         assert!(shrunk < 128, "should try shrinking first, got {shrunk}");
 
         // The smaller chunk costs essentially the same wall time.
-        p.observe(shrunk, Duration::from_millis(390));
+        p.observe(shrunk, Duration::from_millis(390), ReadOn::Card);
         assert_eq!(
             p.chunk_size(true),
             128,
@@ -379,12 +437,12 @@ mod tests {
         // The CPU case: time really is roughly proportional to tokens, so a
         // smaller chunk really is a shorter tick. Pacing must stay on.
         let mut p = PrefillPacer::new(128, 200);
-        p.observe(128, Duration::from_millis(46_000));
+        p.observe(128, Duration::from_millis(46_000), ReadOn::Card);
         let shrunk = p.chunk_size(true);
         assert_eq!(shrunk, MIN_CHUNK_TOKENS);
 
         // 8 tokens costs ~1/16th of what 128 did — proportional, so it worked.
-        p.observe(shrunk, Duration::from_millis(2_875));
+        p.observe(shrunk, Duration::from_millis(2_875), ReadOn::Card);
         assert_eq!(
             p.chunk_size(true),
             MIN_CHUNK_TOKENS,
@@ -393,11 +451,86 @@ mod tests {
     }
 
     #[test]
+    fn a_drift_of_a_token_or_two_never_switches_pacing_off() {
+        // The field case (2026-12-19, #632), a 0.5B reading a 284-token prompt
+        // beside a decoding reply: the estimate moves the chunk a token at a
+        // time, and a step's noise is larger than a token's work — 22 → 21
+        // tokens took LONGER. Judged by itself that switched pacing off, and
+        // the next chunk was the whole 128. Read on the card here, where the
+        // latch still judges: a drift is noise there too.
+        let mut p = PrefillPacer::new(128, 200);
+        for (tokens, ms) in [(17, 170), (20, 180), (21, 210), (22, 250), (21, 320)] {
+            p.observe(tokens, Duration::from_millis(ms), ReadOn::Card);
+        }
+        let chunk = p.chunk_size(true);
+        assert!(
+            chunk < 128,
+            "a drift of one token is noise, not proof pacing fails: {chunk}"
+        );
+    }
+
+    #[test]
+    fn a_slide_of_small_shrinks_is_judged_once_it_adds_up_to_a_halving() {
+        // Fixed per-call cost (the card), approached a little at a time: no
+        // single tick halves the chunk, but against the chunk it slid from,
+        // half the tokens cost the same, so pacing stops.
+        let mut p = PrefillPacer::new(128, 200);
+        p.observe(128, Duration::from_millis(400), ReadOn::Card);
+        for tokens in [100, 90, 80, 70] {
+            p.observe(tokens, Duration::from_millis(395), ReadOn::Card);
+        }
+        assert!(
+            p.chunk_size(true) < 128,
+            "no halving yet, so nothing is judged"
+        );
+        p.observe(60, Duration::from_millis(395), ReadOn::Card);
+        assert_eq!(p.chunk_size(true), 128, "half the chunk bought nothing");
+    }
+
+    #[test]
+    fn a_prompt_read_on_the_processor_never_switches_pacing_off() {
+        // The second rig of #632 (2026-12-19): the chunks slid 42 → 17 as the
+        // prompt's later tokens cost more, and the halving deep in the prompt
+        // took LONGER than the chunk at its start — the position, not a fixed
+        // cost. Judged, it switched pacing off and the last 93 tokens went in
+        // one chunk while a reply decoded beside them.
+        let mut p = PrefillPacer::new(128, 200);
+        for (tokens, ms) in [
+            (42, 190),
+            (42, 310),
+            (37, 370),
+            (30, 420),
+            (23, 440),
+            (17, 490),
+        ] {
+            p.observe(tokens, Duration::from_millis(ms), ReadOn::Processor);
+        }
+        let chunk = p.chunk_size(true);
+        assert!(
+            chunk < 128,
+            "a processor's position cost is not a fixed cost: {chunk}"
+        );
+        // The card's case, the same figures: judged there, and pacing stops.
+        let mut card = PrefillPacer::new(128, 200);
+        for (tokens, ms) in [
+            (42, 190),
+            (42, 310),
+            (37, 370),
+            (30, 420),
+            (23, 440),
+            (17, 490),
+        ] {
+            card.observe(tokens, Duration::from_millis(ms), ReadOn::Card);
+        }
+        assert_eq!(card.chunk_size(true), 128);
+    }
+
+    #[test]
     fn a_disabled_pacer_still_reports_full_chunks_when_solo() {
         let mut p = PrefillPacer::new(128, 200);
-        p.observe(128, Duration::from_millis(400));
+        p.observe(128, Duration::from_millis(400), ReadOn::Card);
         let shrunk = p.chunk_size(true);
-        p.observe(shrunk, Duration::from_millis(395));
+        p.observe(shrunk, Duration::from_millis(395), ReadOn::Card);
         assert_eq!(p.chunk_size(false), 128);
         assert_eq!(p.chunk_size(true), 128);
     }
@@ -407,8 +540,8 @@ mod tests {
         // Only a SHRINK that failed is evidence. A chunk getting bigger and
         // slower is exactly what should happen and must not disable pacing.
         let mut p = PrefillPacer::new(128, 200);
-        p.observe(8, Duration::from_millis(50));
-        p.observe(128, Duration::from_millis(800));
+        p.observe(8, Duration::from_millis(50), ReadOn::Card);
+        p.observe(128, Duration::from_millis(800), ReadOn::Card);
         assert!(
             p.chunk_size(true) < 128,
             "a larger-and-slower observation is normal, not proof pacing fails"
@@ -465,7 +598,7 @@ mod tests {
         // only a prompt with nobody waiting gets the card-sized chunk — and the
         // card is not read for one that will not get it.
         let mut p = PrefillPacer::new(128, 200);
-        p.observe(128, Duration::from_millis(640)); // 5 ms/token → 40 fits 200 ms
+        p.observe(128, Duration::from_millis(640), ReadOn::Card); // 5 ms/token → 40 fits 200 ms
         let never = || -> PromptReader { panic!("a shared tick must not read the card") };
         assert_eq!(p.chunk_size_for(true, never), p.chunk_size(true));
         assert!(p.chunk_size(true) < 128);

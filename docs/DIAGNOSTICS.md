@@ -2608,6 +2608,18 @@ the next two at ~550, all at width 512. The whole difference was the later
 prompts' first forward, which took 3.5-5.6 s with the prefix cache on and 0.1 s
 with it off. A best-of line hid this through several gates (FUTURE_WORK #257).
 
+**Why did a reply decoding beside a prompt stall for a second at a time?** With
+two slots active the pacer shrinks the prompt's chunks so the decoding reply
+keeps moving, unless it has switched itself off for the worker's life: where
+the card reads the prompt, once a chunk half the size of an earlier one made a
+step no cheaper (the card's fixed per-call cost); on the processor, never.
+`DIAG: prompt chunks are no longer shrunk beside other replies on this worker`
+(info, once per worker) says it happened, with both sizes and times. From then on, `chunk_tokens` on `DIAG: BatchGenerate prefill chunk ran`
+is the full `inference.prefill_chunk_tokens` beside a decoding reply. Before
+FUTURE_WORK #632 a drift of one token, or chunks sliding down as a prompt's later
+tokens cost more, tripped it on the processor, silently. A/B the old rule with
+`SWARMLLM_PREFILL_LATCH=pair`.
+
 **Did the card's memory pool take fresh memory, and where are saved prompts kept?**
 At `-v`, `DIAG: card memory reading` carries `pool_reserved_mb`. Every rise in it is a
 fresh allocation from the driver, the step that slows with Windows uptime under WSL2

@@ -3612,9 +3612,18 @@ Prune shed 33-40's parts while Proxmox was planned for 12-13, then the plan hand
 (`carry_layers` counts a machine by max(loaded layers, PUBLISHED room); what lowered 9594e1ff's share is not in
 Proxmox's log). The plan moves often, not once: this computer's own view of the 35B's plan (the same rendezvous,
 `card ranges planned`) changed five times 03:10-04:04Z — `225e6fe7:11-13` at 03:10:33, `9684263580c6660f:11-13` at
-03:11:39, neither at 03:51:05, `6871fc97:0-1` joining at 04:04:41 — as the machines weighed went 4 ↔ 5. Next: read
-9594e1ff's advertised room / loaded layers over 04:38-04:56 (the registry's capability
-gossip), and whether prune's cooled give-back asked whether the PLAN might hand the part back (#537's `RoomTaken`).
+03:11:39, neither at 03:51:05, `6871fc97:0-1` joining at 04:04:41 — as the machines weighed went 4 ↔ 5. What 9594e1ff reported during the 27B requests (this computer's `candidate's own word` lines, ~20 s
+old): `ram_model_budget_mb` 4,270 (04:47:47) → 3,500 (04:48:00, the 27B's layers 62-64 loaded) → 1,735 (04:50:54,
+layers 21-30 added) → 1,647 (04:54:09); its near-chain `disk_mb` 51,484 → 36,890 between 04:50:55 and 04:53:10. The
+35B plan that moved it to `15-19` came 2 min later. **Correlated, not yet shown causal**: a request on ANOTHER model
+loading layers on a peer drops that peer's published room, and the next plan for every model it carries moves. Read
+of the planner (`compute_card_ranges`): a processor machine's width is `carry_layers(.., RoomLately)` — room that has
+STOOD through 30-min runs within 6 h (`StatedRoom::room_stood_mb`, `NodeCapability::ram_room_stood_mb`), so minutes of
+a falling budget cannot move it; but `Card::disk_bytes` is `room_to_fetch_bytes` NOW, undamped, and 9594e1ff's disk
+fell 14.6 GB at 04:50-04:53 as the 27B's parts arrived (`a_card_is_planned_only_where_its_disk_takes_the_run`). Leading
+hypothesis: ANOTHER model's fetch narrowed the 35B's run to the disk left, and the rest went to Proxmox. Next: a
+`card_ranges` unit test with 9594e1ff's disk before and after; if it moves, the fix is the damping the planner already
+gives memory (room stood), applied to disk — never a local bias.
 Prior art (researched 2026-12-19): the failure is "flapping" (Ceph, HPA) / "churn" (Karpenter); systems damp the
 REACTION, not the plan — Ceph's balancer acts only past `upmap_max_deviation` (5 PGs) and refuses while
 `target_max_misplaced_ratio` (5%) is in flight; Karpenter's `consolidateAfter` restarts on any change, so a node is
@@ -12138,7 +12147,27 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630)
+**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #632)
+- #632 — `P2` · worker / batch — **A prompt read beside a decoding reply stopped being paced after a one-token drift,
+  and the reply stalled a full chunk a step — CLOSED 2026-12-19, found and fixed the same day.** `PrefillPacer::observe`
+  switched pacing off for the worker's life when a chunk smaller than the last tick's did not make the step 10% faster
+  (meant for the card, where 8 tokens cost what 128 do). Its estimate drifts the chunk a token at a time, and a shrink
+  under 10% can never pass that bar even where cost is proportional; tick noise made 22 → 21 tokens take longer. On the
+  processor, where pacing matters most (gotcha #191), every later chunk was the whole 128: the #624 rig
+  (`~/swarmllm-gate/n1219/overlap`, Qwen2.5-0.5B, both arms) shows chunks of 17-22, then one of 128 taking 1.3 s while a
+  short reply decoded beside it. A first fix judged a shrink only against a chunk twice its size; its rig showed the
+  latch still tripping on the processor, for another reason: the chunks slid 42 → 17 as the prompt's later tokens cost
+  more (attention grows with position), and 17 tokens at 174 took longer than 42 at 0. **Fixed**: the latch judges only
+  where the card reads the prompt (`prefill_pacer::ReadOn`, REQUIRED by `observe`, from
+  `SplitModel::reads_prompts_on_card`) — the one reader with the fixed per-call cost it exists for — at 2x against the
+  largest chunk since the last judgement (`SHRINK_JUDGED_AT`); a trip logs `DIAG: prompt chunks are no longer shrunk
+  beside other replies` (it was silent). A/B `SWARMLLM_PREFILL_LATCH=pair` (`~/swarmllm-gate/n1219/pacer`, ONE binary,
+  order base new new base): trips 1, 0, 0, 1; the short reply beside a 284-token prompt 3.66-3.70 → 2.95-3.25 s, the
+  prompt's own first word 2.81-2.84 → 3.43-3.45 s and its whole reply +0.2-0.5 s (the prompt yields to the reply being
+  written, gotcha #191); replies identical. Tests `a_drift_of_a_token_or_two_never_switches_pacing_off`,
+  `a_prompt_read_on_the_processor_never_switches_pacing_off`, `a_slide_of_small_shrinks_is_judged_once_it_adds_up_to_a_halving`
+  (all three red under `pair`). Prior art: Sarathi-Serve sizes the chunk from a token budget profiled once, vLLM a fixed
+  `max_num_batched_tokens`; neither judges online, so the judgement's statistics are ours. Gotcha #1336.
 - #623 — `P3` · inference/api — **A streamed reply was not scrubbed of a control marker its template's stops do not
   name — CLOSED 2026-12-19.** `strip_control_token_artifacts` cleaned only the unstreamed reply; a stream ends at its
   template's stops, so another family's marker (`<|im_end|>` from a model whose template is not ChatML; Phi-4-mini's

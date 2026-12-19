@@ -15280,7 +15280,12 @@ async fn step_decode_pool(
             // budget is about: what a co-scheduled decode slot waits through
             // before Phase B runs.
             let prefill_tokens: usize = steps.iter().map(|s| s.chunk_len).sum();
-            prefill_pacer.observe(prefill_tokens, phase_a_started.elapsed());
+            let read_on = if model.reads_prompts_on_card() {
+                crate::inference::prefill_pacer::ReadOn::Card
+            } else {
+                crate::inference::prefill_pacer::ReadOn::Processor
+            };
+            prefill_pacer.observe(prefill_tokens, phase_a_started.elapsed(), read_on);
         }
     }
 
