@@ -3869,6 +3869,40 @@ async fn handle_forward(
         }
         out
     };
+    // A model whose layers keep a recurrent state (Qwen 3.5) is saved where
+    // this pass is stopped for it (FUTURE_WORK #10): the block every segment
+    // of the split computes alike, `RECURRENT_SAVE_BEFORE_END` short of the
+    // prompt's end — the next turn's prompt does not repeat this one's end —
+    // in its final piece, a plain prompt pass of tokens or hidden states.
+    let recurrent_save_at = prompt_cache
+        .as_ref()
+        .filter(|_| {
+            fwd.sequence_num == 0
+                && model.arch.is_hybrid_ssm()
+                && split_recurrent_save_on()
+                && tp_meta.is_none()
+                && !pre_embedded
+                && vision_tensor.is_none()
+                && draft_tree.is_none()
+                && !want_spec_output
+                && live_rows.is_none()
+        })
+        .and_then(|hint| {
+            split_save_point(
+                prompt_span.map_or(index_pos + input_positions, |s| s.end as usize),
+                index_pos,
+                input_positions,
+                hint.block_tokens,
+            )
+        })
+        // The rows a guesser asked for are the pass's last: the part after
+        // the save point must hold them all.
+        .filter(|&at| {
+            rows_capture
+                .as_ref()
+                .is_none_or(|c| index_pos + input_positions - at >= c.last)
+        });
+    let saved_mid_pass: std::cell::Cell<Option<u32>> = Default::default();
     // Run forward pass — CPU-bound, use block_in_place. A tree of guesses
     // shapes every forward the pass makes (`SplitModel::with_draft_tree`).
     let compute = |model: &mut SplitModel| -> Result<crate::types::LayerResult, String> {
@@ -4165,6 +4199,56 @@ async fn handle_forward(
                         Some(vis_emb),
                     )
                     .map_err(|e| format!("Forward multimodal: {e}"))?
+            } else if let (Some(at), Some(hint)) = (recurrent_save_at, prompt_cache.as_ref()) {
+                // Up to the save point, saved there whole (the states are at
+                // its position only now), then the rest — the same rows a
+                // pass in one piece makes, joined as its chunks are.
+                let head_len = at - index_pos;
+                let cut = |from: usize, len: usize| {
+                    input_tensor
+                        .narrow(1, from, len)
+                        .and_then(|t| t.contiguous())
+                        .map_err(|e| format!("Forward: {e}"))
+                };
+                let (head_out, _) = model
+                    .forward_prompt_in_chunks_keeping(
+                        &cut(0, head_len)?,
+                        index_pos,
+                        kv_store,
+                        &req_id_str,
+                        lora_adapter.as_deref(),
+                        false,
+                        prefill_chunk_tokens,
+                        None,
+                    )
+                    .map_err(|e| format!("Forward: {e}"))?;
+                saved_mid_pass.set(Some(save_split_prompt_at_its_position(
+                    model,
+                    kv_store,
+                    prefix_cache,
+                    &model_key,
+                    &req_id_str,
+                    hint,
+                )));
+                let rest_out = model
+                    .forward_prompt_in_chunks_keeping(
+                        &cut(head_len, input_positions - head_len)?,
+                        at,
+                        kv_store,
+                        &req_id_str,
+                        lora_adapter.as_deref(),
+                        false,
+                        prefill_chunk_tokens,
+                        rows_capture,
+                    )
+                    .map(|(out, caught)| keep_rows(caught, out))
+                    .map_err(|e| format!("Forward: {e}"))?;
+                if is_last {
+                    rest_out
+                } else {
+                    candle_core::Tensor::cat(&[head_out, rest_out], 1)
+                        .map_err(|e| format!("Forward: {e}"))?
+                }
             } else {
                 // In chunks when the prompt is longer than one, so a cancelled
                 // request stops at the next boundary even on a one-layer
@@ -4397,7 +4481,12 @@ async fn handle_forward(
     let final_piece =
         prompt_span.is_none_or(|s| s.ends_with(fwd.index_pos, input_positions as u32));
     let mut prompt_store = None;
-    if let Some(hint) = prompt_cache
+    // A model with recurrent layers was saved inside the pass, or not at all:
+    // its end is never the next turn's (`recurrent_save_at`).
+    let saved_inside_the_pass = model.arch.is_hybrid_ssm() && split_recurrent_save_on();
+    if saved_inside_the_pass && prompt_cache.is_some() && fwd.sequence_num == 0 && final_piece {
+        result.prompt_blocks_stored = Some(saved_mid_pass.get().unwrap_or(0));
+    } else if let Some(hint) = prompt_cache
         .as_ref()
         .filter(|_| fwd.sequence_num == 0 && final_piece)
     {
@@ -11021,6 +11110,73 @@ fn save_prompt_opening(
         }
     }
     manifest
+}
+
+/// Is a split of a model with recurrent layers saved inside its prompt pass
+/// (FUTURE_WORK #10, `recurrent_save_at` in `handle_forward`)? On unless
+/// `SWARMLLM_SPLIT_RECURRENT_SAVE=0`, which stores nothing for such a model,
+/// as before — the A/B inside one binary.
+fn split_recurrent_save_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_RECURRENT_SAVE").as_deref() != Ok("0"))
+}
+
+/// Where a split's prompt pass of a model with recurrent layers is stopped
+/// and saved: the last whole block at least `RECURRENT_SAVE_BEFORE_END` short
+/// of the prompt's end (`PrefixCache::save_point`, on the coordinator's block
+/// grid so every segment saves at the same position), where it falls inside
+/// this forward's positions and the forward ends the prompt. `None`: no save.
+fn split_save_point(
+    prompt_end: usize,
+    from: usize,
+    positions: usize,
+    block_tokens: u32,
+) -> Option<usize> {
+    let bt = block_tokens as usize;
+    if bt == 0 || from + positions != prompt_end {
+        return None;
+    }
+    let at = PrefixCache::save_point(prompt_end, true) / bt * bt;
+    (from < at && at < prompt_end).then_some(at)
+}
+
+/// Save a split segment's part of the prompt at the position its pass was
+/// stopped for it (`split_save_point`): its caches and recurrent states, whole,
+/// copied now — the states move on with the rest of the pass. Answers the
+/// blocks stored, what the coordinator may resume from here next turn.
+fn save_split_prompt_at_its_position(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    model_key: &str,
+    req_id: &str,
+    hint: &swarmllm_types::PromptCacheHint,
+) -> u32 {
+    let held = kv_store.request_positions(model_key, req_id);
+    let plan = prefix_cache.plan_chain_insert_at_its_position(
+        model_key,
+        req_id,
+        kv_store,
+        hint.block_tokens,
+        &hint.keys,
+        |let_go| {
+            snapshot_room(
+                model,
+                kv_store,
+                prefix_cache,
+                held,
+                ReplyAhead::ToDecode,
+                let_go,
+            )
+        },
+    );
+    let blocks = prefix_cache.finish_chain_insert(
+        kv_store,
+        plan,
+        Segmenting::for_model(model.any_cache_slides(), model.carries_recurrent_state()),
+    );
+    reserve_beside_live(kv_store, prefix_cache);
+    blocks
 }
 
 /// Is a prompt's end-of-pass snapshot copied once the REPLY is done, rather
@@ -20381,6 +20537,29 @@ mod up_front_admission_tests {
             !asked.get(),
             "a copy that may not leave the card never asks"
         );
+    }
+}
+
+#[cfg(test)]
+mod split_save_point_tests {
+    use super::split_save_point;
+
+    /// FUTURE_WORK #10: a split's prompt pass of a model with recurrent layers
+    /// is saved on the coordinator's block grid, at least
+    /// `RECURRENT_SAVE_BEFORE_END` short of the prompt's end — where the next
+    /// turn's prompt still repeats it — and only by the piece that ends it.
+    #[test]
+    fn a_recurrent_split_is_saved_on_the_block_grid_short_of_the_prompts_end() {
+        // 2,038 tokens: 16 short is 2,022, the block before it 1,984.
+        assert_eq!(split_save_point(2038, 0, 2038, 64), Some(1984));
+        // Resumed there next turn, the save moves along the grid.
+        assert_eq!(split_save_point(2080, 1984, 96, 64), Some(2048));
+        // A final piece starting past the save point, a piece that does not
+        // end the prompt, a prompt shorter than a block: no save.
+        assert_eq!(split_save_point(2038, 2000, 38, 64), None);
+        assert_eq!(split_save_point(2038, 0, 1500, 64), None);
+        assert_eq!(split_save_point(70, 0, 70, 64), None);
+        assert_eq!(split_save_point(2038, 0, 2038, 0), None);
     }
 }
 

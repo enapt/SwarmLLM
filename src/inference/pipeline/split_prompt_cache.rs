@@ -129,13 +129,50 @@ fn belief_key(segment: &PipelineSegment) -> BeliefKey {
     )
 }
 
+/// How a believed chain meets a prompt's: any shared opening of it, or only
+/// the whole of it. A model whose layers keep a recurrent state (Qwen 3.5) is
+/// stored where its prompt pass stopped for it and restored at exactly that
+/// position (`PrefixCache::plan_chain_insert_at_its_position`; a state cannot
+/// be cut back), so a chain counts for it only where the prompt repeats ALL of
+/// it — vLLM's hybrid caching resumes only at a block every cache group hits,
+/// SGLang's `MambaRadixCache` at the deepest node holding a state whose key is
+/// a prefix (FUTURE_WORK #10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainMatch {
+    Prefix,
+    Whole,
+}
+
+impl ChainMatch {
+    /// The one answer for `model`: [`ChainMatch::Whole`] where its layers keep
+    /// a recurrent state.
+    pub(crate) fn for_model(state: &crate::daemon::state::SharedState, model: &ModelId) -> Self {
+        if super::dsd_flow::flows_with_the_walk(state, model) {
+            Self::Whole
+        } else {
+            Self::Prefix
+        }
+    }
+}
+
 /// How many leading blocks of `keys` the segment `key` names is believed to
-/// hold.
-fn believed_blocks(key: &BeliefKey, keys: &[[u8; 32]]) -> usize {
+/// hold — at most `limit` — where `matching` says a chain may be met.
+fn believed_blocks(
+    key: &BeliefKey,
+    keys: &[[u8; 32]],
+    limit: usize,
+    matching: ChainMatch,
+) -> usize {
     beliefs().get(key).map_or(0, |chains| {
         chains
             .iter()
-            .map(|c| c.iter().zip(keys).take_while(|(a, b)| a == b).count())
+            .filter_map(|c| {
+                let shared = c.iter().zip(keys).take_while(|(a, b)| a == b).count();
+                match matching {
+                    ChainMatch::Prefix => Some(shared.min(limit)),
+                    ChainMatch::Whole => (shared == c.len() && c.len() <= limit).then_some(c.len()),
+                }
+            })
             .max()
             .unwrap_or(0)
     })
@@ -150,12 +187,13 @@ fn believed_tokens(
     keys: &[[u8; 32]],
     prompt_len: usize,
     block_tokens: u32,
+    matching: ChainMatch,
 ) -> u32 {
     let bt = block_tokens as usize;
     if bt == 0 || prompt_len == 0 {
         return 0;
     }
-    let held = believed_blocks(key, keys).min((prompt_len - 1) / bt);
+    let held = believed_blocks(key, keys, (prompt_len - 1) / bt, matching);
     if held < MIN_BLOCKS {
         0
     } else {
@@ -171,12 +209,49 @@ pub(super) fn resume_at(
     keys: &[[u8; 32]],
     prompt_len: usize,
     block_tokens: u32,
+    matching: ChainMatch,
 ) -> u32 {
-    segments
-        .iter()
-        .map(|s| believed_tokens(&belief_key(s), keys, prompt_len, block_tokens))
-        .min()
-        .unwrap_or(0)
+    match matching {
+        ChainMatch::Prefix => segments
+            .iter()
+            .map(|s| believed_tokens(&belief_key(s), keys, prompt_len, block_tokens, matching))
+            .min()
+            .unwrap_or(0),
+        // Every segment of such a model saves at the same block (its pass's
+        // save point): the longest opening that EVERY segment holds as a whole
+        // chain, or 0.
+        ChainMatch::Whole => {
+            let bt = block_tokens as usize;
+            if bt == 0 || prompt_len == 0 || segments.is_empty() {
+                return 0;
+            }
+            let limit = (prompt_len - 1) / bt;
+            let mut common: Option<Vec<usize>> = None;
+            for s in segments {
+                let held = whole_chains_met(&belief_key(s), keys, limit);
+                common = Some(match common {
+                    None => held,
+                    Some(c) => c.into_iter().filter(|n| held.contains(n)).collect(),
+                });
+            }
+            common
+                .and_then(|c| c.into_iter().max())
+                .filter(|&n| n >= MIN_BLOCKS)
+                .map_or(0, |n| (n * bt) as u32)
+        }
+    }
+}
+
+/// The lengths, in blocks, of the chains the segment `key` names is believed
+/// to hold that `keys` repeats WHOLE, none past `limit`.
+fn whole_chains_met(key: &BeliefKey, keys: &[[u8; 32]], limit: usize) -> Vec<usize> {
+    beliefs().get(key).map_or(Vec::new(), |chains| {
+        chains
+            .iter()
+            .filter(|c| c.len() <= limit && keys.starts_with(c))
+            .map(Vec::len)
+            .collect()
+    })
 }
 
 /// A peer (or this node) believed to hold the opening of a prompt as one
@@ -201,7 +276,11 @@ pub(crate) fn believes_any_of(model: &ModelId) -> bool {
 /// never credits an opening the pass would not restore. Only for a range the
 /// segment held EXACTLY: a worker keys its stored prompts by its layer range,
 /// so a range one layer wider holds none of them.
-pub(crate) fn held_openings(model: &ModelId, ids: &[u32]) -> Vec<HeldOpening> {
+pub(crate) fn held_openings(
+    model: &ModelId,
+    ids: &[u32],
+    matching: ChainMatch,
+) -> Vec<HeldOpening> {
     if !switched_on() || ids.len() < MIN_BLOCKS * BLOCK_TOKENS as usize {
         return Vec::new();
     }
@@ -217,7 +296,7 @@ pub(crate) fn held_openings(model: &ModelId, ids: &[u32]) -> Vec<HeldOpening> {
     segments
         .into_iter()
         .filter_map(|key| {
-            let tokens = believed_tokens(&key, &keys, ids.len(), BLOCK_TOKENS);
+            let tokens = believed_tokens(&key, &keys, ids.len(), BLOCK_TOKENS, matching);
             (tokens > 0).then_some(HeldOpening {
                 node: key.0,
                 range: key.2,
@@ -525,7 +604,13 @@ impl super::PipelineExecutor {
         generated_ids: &[u32],
     ) -> Result<crate::types::LayerResult, crate::error::SwarmError> {
         let keys = chain_keys(&ids, BLOCK_TOKENS);
-        let resume = resume_at(&self.assignment.segments, &keys, ids.len(), BLOCK_TOKENS);
+        let resume = resume_at(
+            &self.assignment.segments,
+            &keys,
+            ids.len(),
+            BLOCK_TOKENS,
+            ChainMatch::for_model(&self.shared_state, &self.request.model_id),
+        );
         let first = self
             .kept_prompt_pass(request_id, &ids, keys.clone(), resume, generated_ids)
             .await;
@@ -758,6 +843,50 @@ mod tests {
         assert_eq!(longer[..4], bound(1)[..]);
     }
 
+    /// FUTURE_WORK #10: a model whose layers keep a recurrent state resumes
+    /// only at a chain EVERY segment holds whole — the block each segment's
+    /// pass stopped at — never at a shared opening of one, where no state is.
+    #[test]
+    fn a_recurrent_split_resumes_only_at_a_chain_every_segment_holds_whole() {
+        let turn1: Vec<u32> = (0..1000).map(|i| i * 3).collect();
+        let keys1 = chain_keys(&turn1, 64);
+        let (a, b) = (seg(41, (0, 21)), seg(42, (21, 64)));
+        let plan = vec![a.clone(), b.clone()];
+        let hint = PromptCacheHint {
+            block_tokens: 64,
+            keys: keys1.clone(),
+            resume_at: 0,
+        };
+        // Both stopped at block 15 (position 960), turn 1's save point.
+        note_stored(&a, &hint, 15);
+        note_stored(&b, &hint, 15);
+        // The next turn repeats turn 1 to 990, then goes on.
+        let turn2: Vec<u32> = turn1[..990].iter().copied().chain(5000..5300).collect();
+        let keys2 = chain_keys(&turn2, 64);
+        assert_eq!(
+            resume_at(&plan, &keys2, turn2.len(), 64, ChainMatch::Whole),
+            15 * 64
+        );
+        // One parting from it at 700 shares ten blocks of the chain: an
+        // attention cache resumes there; no state is there.
+        let branch: Vec<u32> = turn1[..700].iter().copied().chain(6000..6400).collect();
+        let keys_b = chain_keys(&branch, 64);
+        assert_eq!(
+            resume_at(&plan, &keys_b, branch.len(), 64, ChainMatch::Prefix),
+            10 * 64
+        );
+        assert_eq!(
+            resume_at(&plan, &keys_b, branch.len(), 64, ChainMatch::Whole),
+            0
+        );
+        // A segment that stored nothing this time holds nothing to resume at.
+        note_stored(&b, &hint, 0);
+        assert_eq!(
+            resume_at(&plan, &keys2, turn2.len(), 64, ChainMatch::Whole),
+            0
+        );
+    }
+
     /// The resume point is what EVERY segment holds, in whole blocks, and
     /// leaves the last position to compute; a refusal forgets that segment.
     #[test]
@@ -767,7 +896,7 @@ mod tests {
         let (a, b) = (seg(11, (0, 10)), seg(12, (10, 28)));
         let plan = vec![a.clone(), b.clone()];
         assert_eq!(
-            resume_at(&plan, &keys, ids.len(), 64),
+            resume_at(&plan, &keys, ids.len(), 64, ChainMatch::Prefix),
             0,
             "nothing believed yet"
         );
@@ -779,16 +908,22 @@ mod tests {
         note_stored(&a, &hint, 15);
         note_stored(&b, &hint, 9);
         assert_eq!(
-            resume_at(&plan, &keys, ids.len(), 64),
+            resume_at(&plan, &keys, ids.len(), 64, ChainMatch::Prefix),
             9 * 64,
             "the least any segment holds"
         );
         // A prompt that ends inside what they hold still computes its last position.
-        assert_eq!(resume_at(&plan, &keys, 9 * 64, 64), 8 * 64);
+        assert_eq!(
+            resume_at(&plan, &keys, 9 * 64, 64, ChainMatch::Prefix),
+            8 * 64
+        );
         // Fewer than two blocks is not worth a resume.
-        assert_eq!(resume_at(&plan, &keys, 100, 64), 0);
+        assert_eq!(resume_at(&plan, &keys, 100, 64, ChainMatch::Prefix), 0);
         forget(&b);
-        assert_eq!(resume_at(&plan, &keys, ids.len(), 64), 0);
+        assert_eq!(
+            resume_at(&plan, &keys, ids.len(), 64, ChainMatch::Prefix),
+            0
+        );
     }
 
     /// A finished reply is kept as the prompt and the reply but its last token
@@ -858,11 +993,14 @@ mod tests {
         next.extend(5000..5100);
         let next_keys = chain_keys(&next, 64);
         let plan = vec![a.clone(), b.clone()];
-        assert_eq!(resume_at(&plan, &next_keys, next.len(), 64), 4 * 64);
+        assert_eq!(
+            resume_at(&plan, &next_keys, next.len(), 64, ChainMatch::Prefix),
+            4 * 64
+        );
         assert!(note_reply_kept(&a.node_id, rid, (0, 12), 7));
         assert!(note_reply_kept(&b.node_id, rid, (12, 28), 6));
         assert_eq!(
-            resume_at(&plan, &next_keys, next.len(), 64),
+            resume_at(&plan, &next_keys, next.len(), 64, ChainMatch::Prefix),
             6 * 64,
             "the next turn resumes past the reply, at what every segment kept"
         );
@@ -889,11 +1027,23 @@ mod tests {
             10,
         );
         assert_eq!(
-            resume_at(&plan, &chain_keys(&turn2, 64), turn2.len(), 64),
+            resume_at(
+                &plan,
+                &chain_keys(&turn2, 64),
+                turn2.len(),
+                64,
+                ChainMatch::Prefix
+            ),
             640
         );
         assert_eq!(
-            resume_at(&plan, &chain_keys(&other, 64), other.len(), 64),
+            resume_at(
+                &plan,
+                &chain_keys(&other, 64),
+                other.len(),
+                64,
+                ChainMatch::Prefix
+            ),
             0
         );
     }
@@ -925,7 +1075,7 @@ mod tests {
         assert!(believes_any_of(&model));
         let mut turn2 = turn1.clone();
         turn2.extend(5000..5100);
-        let mut got = held_openings(&model, &turn2);
+        let mut got = held_openings(&model, &turn2, ChainMatch::Prefix);
         got.sort_by_key(|h| h.node.0[0]);
         assert_eq!(
             got,
@@ -944,8 +1094,8 @@ mod tests {
             "node 43 holds one block (below the least worth keeping); node 44 holds another model's"
         );
         let other: Vec<u32> = (0..700).map(|i| i + 70_000).collect();
-        assert!(held_openings(&model, &other).is_empty());
-        assert!(held_openings(&model, &turn2[..100]).is_empty());
+        assert!(held_openings(&model, &other, ChainMatch::Prefix).is_empty());
+        assert!(held_openings(&model, &turn2[..100], ChainMatch::Prefix).is_empty());
     }
 
     #[test]

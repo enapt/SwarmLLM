@@ -822,6 +822,16 @@ impl LetGo {
 #[must_use]
 pub struct ChainInsert(ChainPlan);
 
+/// Whether a split's chain entry may keep recurrent layers' states: only
+/// where the prompt pass stopped to save them
+/// ([`PrefixCache::plan_chain_insert_at_its_position`]); refused everywhere
+/// else, since a state is restored at its own position or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateSave {
+    Refused,
+    AtItsPosition,
+}
+
 enum ChainPlan {
     /// Nothing to copy: the blocks already held, 0 for none.
     Settled(u32),
@@ -1429,8 +1439,8 @@ impl PrefixCache {
                 return Vec::new();
             }
         }
-        let Some(entry) = kv_store_get(kv_store, &key)
-            .filter(|e| HeldCache::positions_of(&e.layers) >= available)
+        let Some(entry) =
+            kv_store_get(kv_store, &key).filter(|e| HeldCache::positions_of(e) >= available)
         else {
             tracing::debug!(
                 model_key,
@@ -2040,6 +2050,56 @@ impl PrefixCache {
         // As on the token path: asked once the save knows what it replaces.
         room: impl RoomPlan,
     ) -> ChainInsert {
+        self.plan_chain_insert_saving(
+            model_key,
+            request_id,
+            kv_store,
+            block_tokens,
+            keys,
+            room,
+            StateSave::Refused,
+        )
+    }
+
+    /// [`Self::plan_chain_insert`] of a segment of a model with recurrent
+    /// layers, made where its prompt pass was stopped to be saved
+    /// (`model_worker`'s split save point, FUTURE_WORK #10): its states are
+    /// at the cache's last position, so the entry is stored whole, there and
+    /// nowhere shorter, and is restored only at exactly that position (a
+    /// recurrent snapshot answers from its whole length, `serves_from`). A
+    /// segment of such a model holding attention layers only is saved at the
+    /// same position, so every segment of the split can resume at it.
+    pub fn plan_chain_insert_at_its_position(
+        &self,
+        model_key: &str,
+        request_id: &str,
+        kv_store: &KvCacheStore,
+        block_tokens: u32,
+        keys: &[[u8; 32]],
+        room: impl RoomPlan,
+    ) -> ChainInsert {
+        self.plan_chain_insert_saving(
+            model_key,
+            request_id,
+            kv_store,
+            block_tokens,
+            keys,
+            room,
+            StateSave::AtItsPosition,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_chain_insert_saving(
+        &self,
+        model_key: &str,
+        request_id: &str,
+        kv_store: &KvCacheStore,
+        block_tokens: u32,
+        keys: &[[u8; 32]],
+        room: impl RoomPlan,
+        state: StateSave,
+    ) -> ChainInsert {
         let settled = |blocks: u32| ChainInsert(ChainPlan::Settled(blocks));
         let bt = block_tokens as usize;
         if !self.enabled || bt == 0 || keys.is_empty() {
@@ -2049,9 +2109,16 @@ impl PrefixCache {
         let Ok(held) = HeldCache::read(kv_store, &key) else {
             return settled(0);
         };
-        // A split segment's state is refused: a chain entry carries
-        // attention layers only.
-        if !held.recurrent_at.is_empty() {
+        // A state can be kept only where the pass stopped for it: at the
+        // cache's last position, a whole number of blocks, every state there.
+        // Anywhere else (a prompt's end, a reply kept after it) it is refused.
+        let at_its_position = state == StateSave::AtItsPosition
+            && held.positions.is_multiple_of(bt)
+            && held.recurrent_at.iter().all(|&at| at == held.positions);
+        if state == StateSave::AtItsPosition && !at_its_position {
+            return settled(0);
+        }
+        if !held.recurrent_at.is_empty() && !at_its_position {
             return settled(0);
         }
         let ceiling = self.positions_ceiling(held.cost);
@@ -2073,6 +2140,18 @@ impl PrefixCache {
         let positions = whole.min(room.max_positions) / bt * bt;
         let blocks = positions / bt;
         if blocks == 0 || positions < self.min_tokens {
+            return settled(0);
+        }
+        // Where the pass stopped for it, or nothing: a shorter copy would hold
+        // states from a later position than its caches.
+        if at_its_position && positions != held.positions {
+            tracing::info!(
+                model_key,
+                positions,
+                held = held.positions,
+                "prefix-cache: not storing a split's prompt — the room holds less than the \
+                 position its recurrent state was saved at"
+            );
             return settled(0);
         }
         // As on the token path: a slid window cannot be saved short of where
@@ -2155,8 +2234,8 @@ impl PrefixCache {
         let chain = chain.as_slice();
         let blocks = chain.len();
         let started = Instant::now();
-        let Some(entry) = kv_store_get(kv_store, &key)
-            .filter(|e| HeldCache::positions_of(&e.layers) >= positions)
+        let Some(entry) =
+            kv_store_get(kv_store, &key).filter(|e| HeldCache::positions_of(e) >= positions)
         else {
             return 0;
         };
@@ -2212,9 +2291,12 @@ impl PrefixCache {
         // What it replaces and does not keep goes before the copy (#367).
         drop(replaced);
         let kept_positions = base.as_ref().map_or(0, |(_, cut)| cut.token_count);
+        // A recurrent layer's state goes with its caches: planned only at the
+        // position it is at (`plan_chain_insert_at_its_position`), checked
+        // again by the copy.
         let (snap, parts) = match snapshot_at(
             &entry.layers,
-            &[],
+            &entry.ssm_states,
             base.as_ref().map(|(_, cut)| cut),
             positions,
             dim,
@@ -2712,16 +2794,20 @@ struct HeldCache {
 impl HeldCache {
     fn read(kv_store: &KvCacheStore, key: &str) -> Result<Self, &'static str> {
         let entry = kv_store_get(kv_store, key).ok_or("no KV entry to snapshot")?;
-        let first_kv = entry
-            .layers
-            .iter()
-            .flatten()
-            .next()
-            .ok_or("the KV entry has no populated layers")?;
+        // A split segment of Qwen 3.5 can hold recurrent layers only (its
+        // first three, say): counted by its states, as the KV store counts it
+        // (`positions_without_attention`, gotcha #1161), and with no attention
+        // cache to describe — the sequence dimension `layers::new_kv_cache`
+        // builds is never read for it.
+        let (dim, max_seq_len) = match entry.layers.iter().flatten().next() {
+            Some(kv) => (kv.k_cache().dim(), kv.k_cache().max_seq_len()),
+            None if entry.ssm_states.iter().any(Option::is_some) => (2, 0),
+            None => return Err("the KV entry has no populated layers"),
+        };
         Ok(Self {
-            dim: first_kv.k_cache().dim(),
-            max_seq_len: first_kv.k_cache().max_seq_len(),
-            positions: first_kv.current_seq_len(),
+            dim,
+            max_seq_len,
+            positions: Self::positions_of(&entry),
             cost: SnapshotCost::of(&entry.layers),
             serves: serves_from(&entry.layers),
             recurrent_at: entry
@@ -2733,13 +2819,18 @@ impl HeldCache {
         })
     }
 
-    /// Positions `layers` hold, as [`Self::positions`] reads them.
-    fn positions_of(layers: &[Option<LayerKv>]) -> usize {
-        layers
+    /// Positions a request's caches hold, as [`Self::positions`] reads them:
+    /// its first attention layer's, else — a segment of recurrent layers
+    /// only — its states'.
+    fn positions_of(entry: &KvCacheEntry) -> usize {
+        entry
+            .layers
             .iter()
             .flatten()
             .next()
-            .map_or(0, |kv| kv.current_seq_len())
+            .map(|kv| kv.current_seq_len())
+            .or_else(|| super::kv_cache::positions_without_attention(&entry.ssm_states))
+            .unwrap_or(0)
     }
 
     /// Where a snapshot taken at `at` answers from (`snapshot_at`'s figure):
@@ -5209,6 +5300,98 @@ mod tests {
             Segmenting::Whole,
         );
         assert_eq!(plain.lookup("m", &branch).map(|s| s.token_count), Some(10));
+    }
+
+    /// FUTURE_WORK #10: a split segment of a model with recurrent layers
+    /// keeps its state in a chain entry only where its prompt pass stopped for
+    /// it — at the cache's last position, a whole number of blocks, every
+    /// state there — and that entry is restored at exactly that position,
+    /// never cut back. Every other chain save still refuses a state.
+    #[test]
+    fn a_split_segments_state_is_kept_only_where_its_pass_stopped_for_it() {
+        let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let keys: Vec<[u8; 32]> = (0..4u8).map(|i| [i; 32]).collect();
+        // At the prompt's end, 14 positions: the ordinary save refuses a
+        // state, and the save at its position refuses a position off the grid.
+        make_recurrent_kv(&kv_store, "end", 14, 14);
+        let ordinary = pc.plan_chain_insert("m", "end", &kv_store, 4, &keys, ANYWHERE);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, ordinary, Segmenting::Whole),
+            0
+        );
+        let off_grid =
+            pc.plan_chain_insert_at_its_position("m", "end", &kv_store, 4, &keys, ANYWHERE);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, off_grid, Segmenting::Whole),
+            0
+        );
+        assert_eq!(pc.entry_count("m"), 0);
+
+        // A state behind its caches is refused too.
+        make_recurrent_kv(&kv_store, "behind", 12, 8);
+        let behind =
+            pc.plan_chain_insert_at_its_position("m", "behind", &kv_store, 4, &keys, ANYWHERE);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, behind, Segmenting::Whole),
+            0
+        );
+
+        // Stopped at 12 for it: three blocks, the state with them.
+        make_recurrent_kv(&kv_store, "stopped", 12, 12);
+        let plan =
+            pc.plan_chain_insert_at_its_position("m", "stopped", &kv_store, 4, &keys, ANYWHERE);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, plan, Segmenting::Whole),
+            3
+        );
+        let snap = pc
+            .lookup_chain("m", 4, &keys, 12)
+            .expect("the next turn resuming at the save missed");
+        assert_eq!(snap.token_count, 12);
+        assert!(snap.carries_recurrent_state());
+        assert!(
+            pc.lookup_chain("m", 4, &keys, 8).is_none(),
+            "a state was cut back to a shorter opening"
+        );
+
+        // A segment of recurrent layers only (Qwen 3.5's first three, say)
+        // is counted by its states (gotcha #1161): saved, found and restored
+        // at its position like any other.
+        let only = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        {
+            let device = Device::Cpu;
+            let mut entry = kv_store.get_or_create("m", "only-states", 2);
+            let values = |n: usize, at: f32| (0..n).map(|i| at + i as f32).collect::<Vec<f32>>();
+            let slot = SsmSlot {
+                conv_state: Tensor::from_vec(values(6, 1.0), (1usize, 3, 2), &device).unwrap(),
+                recurrent_state: Tensor::from_vec(values(8, 10.0), (1usize, 2, 2, 2), &device)
+                    .unwrap(),
+            };
+            entry.ssm_states[0] = Some(SsmState::new(slot, 12));
+        }
+        let plan = only.plan_chain_insert_at_its_position(
+            "m",
+            "only-states",
+            &kv_store,
+            4,
+            &keys,
+            ANYWHERE,
+        );
+        assert_eq!(
+            only.finish_chain_insert(&kv_store, plan, Segmenting::Whole),
+            3,
+            "a segment holding no attention layer stored nothing"
+        );
+        let snap = only
+            .lookup_chain("m", 4, &keys, 12)
+            .expect("its next turn missed");
+        assert_eq!(
+            only.hydrate_request_from_snapshot(&kv_store, "m", "only-next", snap, &[])
+                .unwrap(),
+            12
+        );
+        assert_eq!(kv_store.request_positions("m", "only-next"), 12);
     }
 
     /// The state is saved only where the attention layers are: one taken a

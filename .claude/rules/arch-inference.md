@@ -51,7 +51,7 @@ Default `cargo check` compiles no `cfg`-gated path: after changing a signature g
 
 → `docs/invariants/inference.md` § "Cross-feature compile checks"
 
-## Decode was bound by launches; a captured dense step is bound by the weight read (09-22, 12-13)
+## Decode was bound by launches; a captured dense step is bound by the weight read
 
 Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark): the clock cannot resolve one; a captured dense step is ~99% weight read (DIAGNOSTICS 3e).
 
@@ -195,7 +195,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 → `docs/invariants/inference.md` § "Qwen 3.5's delta rule is ONE op per layer", § "Qwen3-Next: value heads grouped by key head"
 
-## A sliding window is cut where it binds, its cache keeps the window (2026-10-15/16, #278, #281)
+## A sliding window is cut where it binds, its cache keeps the window (#278, #281)
 
 **`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it once for both attention entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Read per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure is the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer, and a new path that splits or pre-embeds asks it.
 
@@ -267,7 +267,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…" and its subsections, § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
-## A card/processor split multiplies a prompt on the card (#138 (1)/(1b)/(1c))
+## A card/processor split multiplies a prompt on the card (#138)
 
 A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE for the call, its token blocks too (`Mlp::copied_for_blocks`), cut at **`Mlp::copied_block_tokens`** (forward AND slope); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A/B `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_FFN_BLOCK_COPIES=each`, `…_COPIED_FFN_BLOCK=budget`, `…_EXPERT_COPY_BESIDE=0`.
 
@@ -299,7 +299,7 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 ## A recurrent model's prompt is saved short of its end, and restored whole (#228 (8))
 
-**`PrefixCache::save_point`** is the one answer to where a prompt pass saves: the end, or `RECURRENT_SAVE_BEFORE_END` short of it for recurrent layers (`model_worker::save_prompt_opening`). Such a snapshot is never narrowed, announced, exported or serialized.
+**`PrefixCache::save_point`** is the one answer to where a prompt pass saves: the end, or `RECURRENT_SAVE_BEFORE_END` short of it for recurrent layers (`save_prompt_opening`). It is never narrowed, announced, exported or serialized. A split saves in its pass (`split_save_point`, `ChainMatch::for_model`; A/B `…_SPLIT_RECURRENT_SAVE=0`).
 
 → `docs/invariants/inference.md` § "Qwen 3.5's prompt is saved short of its end, and restored whole"
 

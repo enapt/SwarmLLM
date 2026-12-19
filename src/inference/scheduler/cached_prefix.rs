@@ -297,7 +297,11 @@ pub(crate) fn plan_prompt(state: &SharedState, request: &InferenceRequest) -> Op
         tokens: Some(u32::try_from(ids.len()).unwrap_or(u32::MAX)),
         counted: true,
         cached_locally,
-        split_openings: crate::inference::pipeline::held_openings(&request.model_id, &ids),
+        split_openings: crate::inference::pipeline::held_openings(
+            &request.model_id,
+            &ids,
+            crate::inference::pipeline::ChainMatch::for_model(state, &request.model_id),
+        ),
         // The caller's: `with_reply_of_at_most`, `with_head_leading` and
         // `with_guessing_ahead`, beside the fallback plan.
         reply_tokens_at_most: None,

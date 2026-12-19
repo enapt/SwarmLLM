@@ -8777,9 +8777,30 @@ prompt pass goes through `forward_through_segments`. What is left:
   until 10-19 — the n-gram path taking a whole-model hand-off first — was already closed:
   `ngram_only_spec::eligible` declines every plan `remote_generate::eligible` takes, since
   2026-09-27, and `split_rig.sh handoffcache` read the peer's HIT for #3 (c).)
+- **A split of a model with a recurrent state (Qwen 3.5: the 27B and the 35B-A3B, the two most-asked)
+  stored nothing — every turn re-read the whole prompt** (`plan_chain_insert` refused a cache carrying a
+  state; measured 2026-12-19 on the live node, the 27B here → AU → IT, two turns of one conversation:
+  2,038 then 2,080 prompt tokens, `resumed_from=0` both times, 25.0 and 28.0 s to the first word). Built
+  the same night: every segment of such a model cuts its prompt pass at the last 64-token block at least
+  `RECURRENT_SAVE_BEFORE_END` short of the prompt's end, stores there whole (its states with its caches,
+  `StateSave::AtItsPosition`), and goes on — inside its own forward, no extra round trip; the coordinator
+  resumes such a model only at a WHOLE stored chain (a state restores at its own position or not at all).
+  Prior art: vLLM's hybrid prefix caching keeps one Mamba state per request on the block grid, at
+  `floor((prompt_len-1)/block)*block`, and resumes only at a block boundary every cache group hits (its
+  issue #45238: a checkpoint in the request's own tail never matched); SGLang's `MambaRadixCache` matches
+  the deepest node holding a state whose key is a prefix; llama.cpp's server checkpoints a few tokens
+  before the prompt's end (`checkpoint_offsets`) and erases all of them when none qualifies. Taken: the
+  block grid, short of the end, exact restore, every segment at the same block. **DONE 2026-12-19**
+  (`model_worker::split_save_point`, `PrefixCache::plan_chain_insert_at_its_position`,
+  `ChainMatch::for_model`; A/B `SWARMLLM_SPLIT_RECURRENT_SAVE=0`). Measured `split_rig.sh splitcache`,
+  Qwen3.5-2B Q8_0, A = layer 0 alone (states only), B = the rest, both on the processor, release build:
+  turn 2 (2,339 tokens) resumed at 2,240 on both segments in **2.07 s against 21.5 s** read from 0
+  (10.4x); turn 1 22.8 vs 22.7 s (the stop to save costs nothing seen); replies identical both turns.
+  The first rig found a segment of recurrent layers only storing nothing (gotcha #1341 = #1161 in
+  `HeldCache`), fixed. The field 27B shows it only once its peers run a build with it.
 - **Limits the split half accepts**: a resumed request gives up the mid-reply replay onto a
   stand-in (the router continues the reply instead, #236); a model with a recurrent state (Qwen
-  3.5) stores nothing; images, pre-embedded input and tensor-parallel groups run whole; the
+  3.5) keeps no reply (its state is saved inside the prompt pass); images, pre-embedded input and tensor-parallel groups run whole; the
   beliefs live in one process and start empty after a restart.
 - **A range INSIDE the one stored — built and DROPPED unmeasured (2026-12-19).** A peer's conversation
   through a split moved this node's run (3,21) → (2,21) → (19,21) → (5,7) over 12-15 and every turn

@@ -9461,13 +9461,44 @@ the state on its block grid during chunked prefill.
   probes a peer (`try_remote_prefix_hydrate`).
 
 **What a change must keep.** One save point for both paths; a state saved only at the attention
-layers' position; a copy on both sides; never narrowed, never sent. A split segment's chain entries
-still skip recurrent state (`insert_chain_from_kv`).
+layers' position; a copy on both sides; never narrowed, never sent.
+
+**A split saves inside its prompt pass too (2026-12-19, FUTURE_WORK #10).** Until then a split
+segment's chain entry refused any cache holding a state (`plan_chain_insert`), so a split of the
+27B or the 35B-A3B — the two most-asked models, both Qwen 3.5 — re-read an agent's whole prompt
+every turn: on the live node, the 27B here → AU → IT, two turns of one conversation (2,038 then
+2,080 prompt tokens) both read from 0, 25.0 and 28.0 s to the first word. Now every segment of a
+model whose ARCHITECTURE is hybrid (`SplitModel::arch.is_hybrid_ssm()` — a segment holding only
+attention layers of it too, so all agree) stops its plain prompt pass at the same position,
+`model_worker::split_save_point`: the last 64-token block of the coordinator's grid at least
+`RECURRENT_SAVE_BEFORE_END` short of the end, inside the piece that ends the prompt. It saves there
+whole and at once — the states move on with the rest of the pass, so the copy cannot wait for the
+answer as an attention-only split's does (#433) — through the ONE opt-in,
+**`PrefixCache::plan_chain_insert_at_its_position`** (the cache's last position, a whole number of
+blocks, every state there; every other chain save still refuses a state), then forwards the rest,
+the two outputs joined as a pass's chunks are. The end-of-pass store is skipped for such a model;
+the answer reports the save. The coordinator resumes it only at a chain EVERY segment holds whole
+(**`split_prompt_cache::ChainMatch::for_model`** → `Whole`, required by `resume_at` and
+`held_openings`): an opening shared with part of a chain has no state at it. Prior art: vLLM's
+hybrid prefix caching keeps one state on the block grid at `floor((len-1)/block)*block` and
+resumes only where every cache group hits (its #45238: a checkpoint in the request's own tail never
+matched); SGLang's `MambaRadixCache` matches the deepest node holding a state whose key is a prefix.
+A segment of recurrent layers only (Qwen 3.5's first three layers, say) counts its positions by its states, as the
+KV store does (`HeldCache::positions_of` → `kv_cache::positions_without_attention`, gotcha #1161; the first
+rig, with A holding layer 0 alone, stored on B only and resumed at 0 until it did). Measured 2026-12-19
+(`split_rig.sh splitcache`, Qwen3.5-2B, release build, processor): turn 2 resumed at 2,240 on both segments,
+2.07 s against 21.5 s read from 0; turn 1 unchanged (22.8 vs 22.7 s); replies identical.
+A/B `SWARMLLM_SPLIT_RECURRENT_SAVE=0` (stores nothing, as before). Not done: a reply kept after the
+pass (#433) for such a model; the save inside a pass read in pieces whose last piece starts past the
+save point (none is stored).
 
 **Tests.** `a_recurrent_snapshot_is_restored_whole_or_not_at_all` (red without the whole-only
 rule — `serves_from` and the narrow refusal both off), `a_recurrent_state_is_saved_only_at_the_attention_layers_position`
 (red with both position checks off), `a_saved_recurrent_state_is_a_copy_on_both_sides` (red with
-either copy off), `a_prefill_chunk_ends_at_the_save_point` (red without the cut).
+either copy off), `a_prefill_chunk_ends_at_the_save_point` (red without the cut);
+the split's: `a_split_segments_state_is_kept_only_where_its_pass_stopped_for_it` (red with the
+copy's states left out), `a_recurrent_split_resumes_only_at_a_chain_every_segment_holds_whole`,
+`a_recurrent_split_is_saved_on_the_block_grid_short_of_the_prompts_end`.
 
 ## Qwen 3.5's delta rule is ONE op per layer, on the processor and on a card (2026-10-11, FUTURE_WORK #228 (3))
 
