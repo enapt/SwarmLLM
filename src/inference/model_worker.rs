@@ -5063,7 +5063,8 @@ fn drift_toward_retrying(seen_x100: u32) -> u32 {
 
 /// Is a solo speculatable request diverted out of the batch to guess? Always
 /// with nobody else in flight on the worker (`IpcGenerate::others_in_flight`)
-/// and none seen overlapping for [`OVERLAP_REMEMBERED`] (`since_overlap`);
+/// and none seen overlapping for [`OVERLAP_REMEMBERED`] (`since_overlap`,
+/// `None` where the worker does not remember, [`remembers_overlaps`]);
 /// otherwise as the payoff says — asked only then, since asking moves it
 /// ([`drift_toward_retrying`]). See `slot_admission_eligible`.
 fn diverts_to_guess(
@@ -5084,6 +5085,26 @@ fn diverts_to_guess(
 /// longer than the gaps inside an agent's burst of tool calls, far shorter
 /// than a nightly script's alone-time between runs.
 const OVERLAP_REMEMBERED: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether a lone request's divert reads the overlap memory
+/// ([`OVERLAP_REMEMBERED`]): only where a guessing reply does NOT join the
+/// batch when a request queues behind it (`SWARMLLM_GUESSING_YIELDS=0`). The
+/// memory kept the next of a burst from waiting out a diverted reply (gotcha
+/// #373); since #624 none does — the reply joins the batch at its next round's
+/// end. Kept, it held every lone request of a worker whose requests had
+/// overlapped in the last two minutes to the payoff's rule, which a run of
+/// prose replies sets below the bar: an agent that fans out a few calls and
+/// then works through replies one at a time lost its guesses for two minutes
+/// after each fan-out (the 2026-11-15 field shape, 141 → 55 tok/s). vLLM turns
+/// speculation off by the batch running now
+/// (`speculative_disable_by_batch_size`), with no memory. A/B
+/// `SWARMLLM_OVERLAP_MEMORY=1` keeps it.
+fn remembers_overlaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !guessing_reply_yields() || std::env::var("SWARMLLM_OVERLAP_MEMORY").is_ok_and(|v| v == "1")
+    })
+}
 
 /// Replies the daemon has asked of this worker that its main loop has not
 /// taken yet: counted by the reader task as each `Generate` is queued
@@ -12784,7 +12805,9 @@ impl JoinTheBatch {
 
 /// What lets a reply that guessed alone and then joined the batch (#624,
 /// [`JoinTheBatch`]) guess again while it is the batch's only reply — vLLM's
-/// `speculative_disable_by_batch_size`, on again as the batch shrinks. Without
+/// `speculative_disable_by_batch_size`, on again as the batch shrinks — and a
+/// slot the batch took from its prompt guess then too
+/// ([`guesses_when_left_alone`], #624 (c)). Without
 /// it the reply stepped plainly to its end after any newcomer, however short:
 /// a copied 232-token reply beside a one-sentence question ended 3.4 s later
 /// (11.2 → 14.7 s, `~/swarmllm-gate/n1219/yield`).
@@ -12834,6 +12857,28 @@ impl Drop for LoneGuesses {
     fn drop(&mut self) {
         self.let_go();
     }
+}
+
+/// What a slot the batch takes from its prompt guesses with once it is the
+/// batch's only reply (#624 (c)): the same as a reply that guessed alone and
+/// joined it ([`JoinTheBatch`]), for every reply the lone loop would have
+/// speculated (`ngram_spec_eligible`; a batched slot never runs SWIFT).
+/// Before, only a reply that had guessed first did, so the last reply of a
+/// burst stepped plainly to its end however much it copied. vLLM speculates by
+/// the batch running now (`speculative_disable_by_batch_size`), whichever way a
+/// request came in. Off with the rest of #624 (`SWARMLLM_GUESSING_YIELDS=0`);
+/// A/B `SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0`.
+fn guesses_when_left_alone(
+    gen: &IpcGenerate,
+    ngram_cfg: &crate::inference::ngram_lookup::NgramLookupConfig,
+    swift_cfg: &SwiftConfig,
+) -> Option<LoneGuesses> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_BATCH_SLOTS_GUESS_ALONE").map_or(true, |v| v != "0")
+    });
+    (on && guessing_reply_yields() && ngram_spec_eligible(&gen.sampling, ngram_cfg, swift_cfg))
+        .then(|| LoneGuesses::new(*ngram_cfg))
 }
 
 /// Handle a Generate IPC message — run a full tokenize+decode loop.
@@ -14631,7 +14676,9 @@ fn slot_admission_eligible(
     // tokens a round, 52.4 tok/s against ~52 batched) — so it always guesses.
     // vLLM turns speculation off by the same quantity, how many requests are
     // running (`speculative_disable_by_batch_size`); its loop can turn it off
-    // mid-reply, ours cannot, hence the memory of overlaps. Read from the
+    // mid-reply, and since #624 ours hands the reply to the batch at a round's
+    // end when a request queues, so the memory of overlaps is read only where
+    // it does not (`remembers_overlaps`). Read from the
     // payoff alone, a run of prose replies below the bar kept a sequential
     // script's later code requests in the batch, plain, for ~25 requests
     // (field report 2026-11-15: Qwen3.5-9B code 141 → 55 tok/s, its drafter
@@ -14639,7 +14686,8 @@ fn slot_admission_eligible(
     if !slot_table.is_empty() {
         overlap_noted(true);
     } else if ngram_spec_eligible(&gen.sampling, ngram_cfg, swift_cfg) {
-        let since_overlap = overlap_noted(gen.others_in_flight > 0);
+        let since_overlap =
+            overlap_noted(gen.others_in_flight > 0).filter(|_| remembers_overlaps());
         if diverts_to_guess(
             gen.others_in_flight,
             since_overlap,
@@ -14682,10 +14730,11 @@ async fn try_register_generate_slot(
     slot_table: &mut SlotTable,
     card_pace: &mut crate::inference::card_pace::CardPace,
     pending_fetches: &PrefixFetchWaiterMap,
-    // `draft_margin_positions` of this worker's settings. A batched slot is
-    // not speculated today (`slot_admission_eligible` sends those requests
-    // down the sequential path), but the reserve must not depend on that.
+    // `draft_margin_positions` of this worker's settings: a batched slot
+    // guesses once it is the batch's only reply (`guesses_when_alone`).
     draft_margin: usize,
+    // What it guesses with then ([`guesses_when_left_alone`], #624 (c)).
+    guesses_when_alone: Option<LoneGuesses>,
 ) -> Result<(), SlotAdmitError> {
     let request_id = gen.request_id;
     let model_id = gen.model_id.clone();
@@ -14894,7 +14943,7 @@ async fn try_register_generate_slot(
             &model_id.0,
             gen.reads_owner_replies,
         ),
-        guesses_when_alone: None,
+        guesses_when_alone,
     };
     let prompt_len = slot.prompt_tokens;
     let remaining_after_prefix = prompt_len.saturating_sub(prefix_len);
@@ -15835,6 +15884,7 @@ async fn handle_daemon_msg(
                     .unwrap_or(false)
             {
                 let g = pending.take().expect("checked above");
+                let guesses_when_alone = guesses_when_left_alone(&g, ngram_cfg, swift_cfg);
                 match try_register_generate_slot(
                     writer,
                     models,
@@ -15847,6 +15897,7 @@ async fn handle_daemon_msg(
                     card_pace,
                     pending_fetches,
                     draft_margin_positions(ngram_cfg, swift_cfg),
+                    guesses_when_alone,
                 )
                 .await
                 {

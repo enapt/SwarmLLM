@@ -3610,10 +3610,20 @@ Prune shed 33-40's parts while Proxmox was planned for 12-13, then the plan hand
 **Cause UNDETERMINED**: the window held the README campaign's 27B requests (04:47-04:55Z), which loaded 27B layers on
 9594e1ff (`ranges [[62, 64], [21, 30]]`) — a request's load moving a peer's planned run is the hypothesis to test
 (`carry_layers` counts a machine by max(loaded layers, PUBLISHED room); what lowered 9594e1ff's share is not in
-Proxmox's log). Next: read 9594e1ff's advertised room / loaded layers over 04:38-04:56 (the registry's capability
+Proxmox's log). The plan moves often, not once: this computer's own view of the 35B's plan (the same rendezvous,
+`card ranges planned`) changed five times 03:10-04:04Z — `225e6fe7:11-13` at 03:10:33, `9684263580c6660f:11-13` at
+03:11:39, neither at 03:51:05, `6871fc97:0-1` joining at 04:04:41 — as the machines weighed went 4 ↔ 5. Next: read
+9594e1ff's advertised room / loaded layers over 04:38-04:56 (the registry's capability
 gossip), and whether prune's cooled give-back asked whether the PLAN might hand the part back (#537's `RoomTaken`).
-Prior art to read first: Ceph's balancer moves PGs only past a deviation threshold (`upmap_max_deviation`), HDFS's
-balancer only past `threshold` percent — a placement that follows every transient change moves data for nothing.
+Prior art (researched 2026-12-19): the failure is "flapping" (Ceph, HPA) / "churn" (Karpenter); systems damp the
+REACTION, not the plan — Ceph's balancer acts only past `upmap_max_deviation` (5 PGs) and refuses while
+`target_max_misplaced_ratio` (5%) is in flight; Karpenter's `consolidateAfter` restarts on any change, so a node is
+given back only after a full stable window; the HPA scales down to the lowest count of a 300 s window; Kafka's sticky
+assignor lets balance override stickiness (stickiness as tiebreak, never veto, or a bad plan sticks forever).
+Rendezvous/straw2 move only the changed machine's data, but only while every node sees the same inputs. Design to
+take: keep the plan a pure function of SHARED, damped inputs (a machine counts once seen N minutes; advertised room
+quantized), and put the hold in the pruner — a part leaves only after being unplanned for a hold longer than the
+flicker, in bounded batches. Not local "I hold it" bias in the planner: nodes would then disagree on the plan.
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17** — field check: a day of Proxmox's log on the release shows
@@ -10760,10 +10770,15 @@ identical across eight arms. Tests `a_request_waits_from_its_queueing_until_the_
 before). `docs/invariants/inference.md` § "A guessing reply joins the batch when a request waits behind it".
 **Residual:** (a) the measurement this entry asked for — two of our own computers, 1/2/4 concurrent requests through
 one, counting `joined the batch` on the holder — to confirm the field report's 8x first-token wait is gone across the
-wire; (b) now that a guessing reply yields, `diverts_to_guess`'s "overlapped lately" clause, which keeps a lone request
-in the batch for a burst that may be coming, may cost more than it saves — measure a burst both ways before changing
-it; (c) a reply the batch took from its prompt never guesses when it is left alone; only one that guessed first does;
-(d) the reply joins for ANY queued request, and one the batch can never take (SWIFT-eligible, another layer range,
+wire; (b) and (c) BUILT 2026-12-19 — (b) the "overlapped lately" memory (`OVERLAP_REMEMBERED`) is read only where a
+guessing reply does not yield (`remembers_overlaps`), so a lone request after a burst guesses again at once; (c) a slot
+the batch took from its prompt guesses once it is the batch's only reply (`guesses_when_left_alone`), as one that
+guessed first already did. Rig `~/swarmllm-gate/n1219/overlap` (dev build, Qwen2.5-0.5B on the processor, ONE binary,
+base = `SWARMLLM_OVERLAP_MEMORY=1 SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0`, order base new new base): three copy replies
+after two prose replies overlapped 16.2-16.9 → 12.3-13.2 s each; a copy reply sent beside a short prose one ended
+16.9-17.2 → 12.9-13.0 s, the short one 3.0-3.1 → 3.7 s (it now guesses alone and hands over when the copy arrives —
+the join #624 trades for the waiter; the pair's sum 20.0 → 16.6 s); prose alone and together within 0.2 s; every reply
+identical across the four arms; `guesses again` 0 → 2 and `taking the n-gram path` 4 → 8 per arm. (d) the reply joins for ANY queued request, and one the batch can never take (SWIFT-eligible, another layer range,
 `max_tokens` 0) then runs sequentially while the joined reply waits out its whole reply — the stall any slot already
 met behind such a request, now reachable from a guessing reply; rare (SWIFT is off by default). A review before the push also
 found the queued count stuck above zero after a request cancelled while it waited; fixed

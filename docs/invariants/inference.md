@@ -388,6 +388,21 @@ step hands the guesser the token before). Prior art: vLLM's
 `speculative_disable_by_batch_size`, which turns speculation off and on by the
 batch's size per step.
 
+Two consequences followed the same day (#624 (b), (c)). With a guessing reply
+yielding, the two-minute memory of an overlap (`OVERLAP_REMEMBERED`, gotcha
+#373) no longer buys anything: it existed so the next request of a burst did
+not wait out a diverted reply, and none does now. Kept, it held every lone
+request of a worker that had seen an overlap to the payoff's rule, so an agent
+that fanned out a few calls lost its guesses for two minutes after. It is read
+only where replies do not yield (`remembers_overlaps`; A/B
+`SWARMLLM_OVERLAP_MEMORY=1`). And a slot the batch took from its prompt now
+guesses once it is the batch's only reply (`guesses_when_left_alone`; A/B
+`SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0`), so a burst's last reply no longer steps
+plainly to its end. Measured (`~/swarmllm-gate/n1219/overlap`, same model and
+machine, order base new new base): copy replies after an overlap 16.2-16.9 →
+12.3-13.2 s; a copy reply beside a short prose one 16.9-17.2 → 12.9-13.0 s,
+the short one 3.0-3.1 → 3.7 s (it guesses alone, then joins); replies identical.
+
 ## A prompt's length in tokens is a POSITION, not a statistic
 
 **`inference::pipeline::prompt::prompt_positions`** is the single answer to "how
