@@ -1428,6 +1428,21 @@ cluster's makeup needs `CARRIER_PATIENCE`-like patience); near hops are still pr
 (consecutive ranges), CRUSH (placement by failure domain: here a cluster is the domain cover is counted
 in). Debate run `wf_290ccf2b-07c` (journal in the session's workflow transcripts).
 
+#### #640 — A card-range fetch test failed once in the full suite: prune shed a run's part below urgent pressure
+`P2` · placement / tests · **OPEN** — 2026-12-19
+
+`coverage::card_ranges::manager_tests::a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` failed once
+in the release counts run on `01fce49fd` (`~/swarmllm-gate/v0.3.355-alpha-counts.log`, `cargo dev-test`, the whole
+lib in parallel) at its FIXTURE assertion `!would_shed_copy(&part, &holders, 0.94, &[])` — "prune keeps the run's
+part below urgent pressure". The same code passed the whole lib three other times that night, 60 of 60 runs of the
+test alone and 20 of 20 runs of `model::auto_manage` in parallel. The fixture draws this node's identity at random
+(`fleet`, rendezvous ranks; it already redraws where no id ranks above, gotcha #1103), and the run is planned again
+after two more holders join (`forget_card_ranges`). So either an identity exists for which the re-planned run no
+longer holds the part, a fixture fault, or prune really gives back a card's run part below 0.95 for some ids, which
+would be #620's churn again on a real computer. Not caused by the night's changes (none touches `auto_manage`).
+Next: loop the fixture in-process a few thousand times, record the identity and the run before and after the
+holders join on a failure, then decide fixture or product. **Prior art**: none needed yet; this is a reproduction.
+
 #### #639 — A new conversation sharing a long opening re-reads it on a Qwen 3.5 split; each turn copies the whole prompt again
 `P2` · prompt cache / agents · **OPEN (residual)** — 2026-12-19
 
