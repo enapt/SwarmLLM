@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #636**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #638**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1390,6 +1390,35 @@ options differ from the request's), it logs "reloading model", lets the runner's
 it and loads afresh. It never refuses the request. Measure (a) with `x70_1211`-style arms after a 27B ask, against
 `SWARMLLM_REPLACEMENT_KEEPS_CARD=0` as the bound. It needs the far holder on the new build, so it waits for a
 release.
+
+#### #637 — Holdings fragment across far machines, so a split crosses long links several times a round
+`P1` · placement · **OPEN** — 2026-12-19 · design chosen (design debate, Fable + Opus drafts, Opus judge)
+
+Measured on 12-19: the 35B-A3B's plan from here ran US `[0,15)` → IT `[15,19)` → a nearby processor
+`[19,21)` → US `[21,32)` → IT `[32,40)`, about six long crossings a round (the US peer holds `[0,15)` and
+`[21,39)`, IT `[15,19)` and `[32,40)`; recent replies ~0.4 tok/s). The 70B's went IT → AU → IT → AU after
+this node's stretches (0.6-2.5 tok/s; 9- and 11-part plans cancelled). The 27B crossed a third link until
+#635. #506 plans ONE run per card, but counts "the layers on fewest cards" over the WHOLE swarm, so a card
+whose window would lift nothing below the replica target swarm-wide is never planned (the AU card is not
+planned into a 35B run that IT and the US already hold twice).
+**Chosen design (merged)**: inside `card_ranges::plan_card_ranges`, count cover (`on_cards`, `shortfall`)
+over the card's own CLUSTER — machines near it by the gossiped network coordinates, with a dead band — and
+merge a cluster with its nearest until the cluster can cover the model on cards; copies in other clusters
+count as redundancy, not cover. Under `short` in the card branch's comparator, prefer the window that
+leaves the card fewer runs of the model (no islands inside its cluster's window). Prune must count copies
+per cluster too (`would_shed_copy` / `kept_over_the_target_by_rank`), or it sheds what the plan fetches.
+No wire message, no feature bit (older `CARD_RANGES` peers are fixed incumbents). Expected: the 35B on the
+TH+AU cards, one long crossing (~8.5 tok/s code at today's ~340 ms round, ESTIMATE; 13.5-15.2 measured at
+137 ms); the 27B kept as #635 left it; the 70B stays card-memory-bound (26 GB of cards against 42 GB).
+**First step, no node time**: replay the 12-19 holdings of the 27B, 35B and 70B through the planner in a
+test beside `the_27b_field_case_gives_every_card_one_run`: count long crossings, runs per peer and bytes
+to fetch; it fails if the 35B keeps more than one long crossing or any peer is planned 90% of a model.
+Then pin the 35B to TH+AU (`swarm_route`) to check the round model at today's distance. Risks named by the
+judge: Europe's disks are near full (cover there may never form); the BE card comes and goes (the
+cluster's makeup needs `CARRIER_PATIENCE`-like patience); near hops are still priced at a fixed 30 ms
+(#560). Prior art: Petals `block_selection.py` (one contiguous span per server, incumbency), Parallax
+(consecutive ranges), CRUSH (placement by failure domain: here a cluster is the domain cover is counted
+in). Debate run `wf_290ccf2b-07c` (journal in the session's workflow transcripts).
 
 #### #633 — A split whose share here grew past its drafter's room never gives the card back to the drafter
 `P2` · split speed / drafter room · **TWO TRIGGERS FIXED 2026-12-19 (`plain_plan_is_tried`, a live drafter's room); the lock-in itself open** — 2026-12-19
@@ -12190,7 +12219,22 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634, #635)
+**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634, #635, #636)
+- #636 — `P2` · split speed — **A tree of the split guess head's guesses on prose: built, measured level,
+  dropped (2026-12-19).** Qwen3.8-27B TH `[0,21)` → AU `[21,62)` → TH `[62,64)` guesses with the split guess
+  head alone (~1.6 words a ~340-430 ms round on prose). The head's chain became a tree's trunk and each
+  step's next-likeliest words its branches (`SplitModel::mtp_ranked` → `GrownTree::from_marginals`, the
+  coordinator's tree check as for the block drafter's, a reply read as prose only; A/B
+  `SWARMLLM_HEAD_TREE=0`; patch `~/swarmllm-gate/n1219/htree/head_tree_dropped.patch`). One CUDA binary,
+  the live node, ABBA (`n1219/htree/htree.sh`), 160 tokens: it fired (62-68 tree rounds a prose reply,
+  77-91 words kept, no refusal) and rounds fell from 70-81 to 62-67, but each cost ~490 ms against ~435 (min 452 against 423).
+  Reply tok/s, tree / chain: a night market 3.09 and 4.66 / 4.57 and 4.64, a short story 5.08 and 5.07 /
+  4.55 and 4.50, the sky's colour 5.18 and 5.25 / 5.24 and 5.31; code (no tree in either arm) 6.86 and
+  7.26 / 7.17 and 7.15. The first tree reply after the restart ran 757 ms a round. +12% on one prompt,
+  level on two, a slow first reply: not a default. Prior art: Medusa (arXiv 2401.10774) checks a tree from
+  each head position's top-k; EAGLE-2 grows one by confidence; DDTree (#437) from a block's marginals.
+  What would change it: a cheaper tree row here — this node runs 7 of the 27B's layers on its processor,
+  ~9 ms a checked row.
 - #635 — `P2` · split speed — **A split of a model this node starts sent its last layers across a third
   long link, because a fresh worker here was held to one stretch of the model (2026-12-19).** Qwen3.8-27B
   from the live node (8 GB card): TH `[0,21)` → AU `[21,62)` → an Italian processor for the last two
