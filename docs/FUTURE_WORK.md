@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #638**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #639**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1394,7 +1394,8 @@ release.
 #### #637 — Holdings fragment across far machines, so a split crosses long links several times a round
 `P1` · placement · **OPEN** — 2026-12-19 · design chosen (design debate, Fable + Opus drafts, Opus judge)
 
-Measured on 12-19: the 35B-A3B's plan from here ran US `[0,15)` → IT `[15,19)` → a nearby processor
+Seen on 12-19 (a planner PREVIEW, not a request — this node last asked the 35B on 12-17, #638): the
+35B-A3B's plan from here ran US `[0,15)` → IT `[15,19)` → a nearby processor
 `[19,21)` → US `[21,32)` → IT `[32,40)`, about six long crossings a round (the US peer holds `[0,15)` and
 `[21,39)`, IT `[15,19)` and `[32,40)`; recent replies ~0.4 tok/s). The 70B's went IT → AU → IT → AU after
 this node's stretches (0.6-2.5 tok/s; 9- and 11-part plans cancelled). The 27B crossed a third link until
@@ -1426,6 +1427,36 @@ cluster's makeup needs `CARRIER_PATIENCE`-like patience); near hops are still pr
 (#560). Prior art: Petals `block_selection.py` (one contiguous span per server, incumbency), Parallax
 (consecutive ranges), CRUSH (placement by failure domain: here a cluster is the domain cover is counted
 in). Debate run `wf_290ccf2b-07c` (journal in the session's workflow transcripts).
+
+#### #638 — A cooled model keeps its two copies by hash, so the card's run is the one given back
+`P2` · placement · **OPEN** — 2026-12-19
+
+Found checking #637 on the live network (2026-12-19, every node on .354). AU's card (RTX 3060) had been
+planned the base Qwen3.6-35B-A3B run `[16,36)`/`[13,33)` by every node's card ranges (#506), yet AU gave
+the model back on 12-19 (`models_served`: served 12-18, `gave_back_unused` 12-19) while two Italian
+processors, a US processor and a nearby processor kept theirs. That give-back is the use rule working as
+written: AU's disk is pressed (145,133 of 146,407 MB) so its quiet window is a day, nobody served the base
+id after 12-17 (the 12-19 serve was the UD build, another id), so its copy COOLED to the swarm's two of
+each part (`unused::cools`, `prune::cooled_copy_kept_because`). What is wrong is WHICH two:
+`coverage::keeps_a_cooled_copy` ranks a part's holders by `rendezvous(model, node)` alone
+(`holders_ranked_above`), with no term for the hardware that runs it, so a quiet model keeps its copies
+on processors as readily as on the card whose run made it fast. The next request then runs the
+processor zigzag, and the card cannot take the run back until the model is asked again:
+`card_ranges::wanted_on_cards` refuses it on AU while AU's own give-back record reads `Unused` over a
+quiet swarm (`unused::judge`'s `gave_back_recently` arm), and the other nodes, which cannot see that
+record, keep planning AU the run it vetoes (only the lease lapse corrects them). Root-cause pass:
+S1 (the use rule) the gate, S2 (fetch only what prune keeps) the same gate, S3 (the room rank) never
+reached — AU advertised 19,000 MB spare against a ~10 GB run. Not confirmed on AU's own log (its
+`DIAG: card ranges planned` for the model would show it).
+**Design to test**: rank a cooled part's keepers card-run holders first (a holder whose card run, as
+every node computes it from the same advertisements, covers the part), then the rendezvous order — the
+cards keep a quiet model's cover, the processors give theirs back first. **Mixed versions are the risk**:
+an older card node ranking by hash and a newer processor node ranking the card first can BOTH shed,
+leaving a part on its last-copy guard alone; gate the new ranking on every holder of the part advertising
+the change (a feature bit — two left — or the version), or keep the hash ranking wherever one holder is
+older. Prior art: HDFS's `BlockPlacementPolicy` chooses which excess replica to delete by policy (rack,
+storage type), never arbitrarily; Ceph CRUSH places by device class. Not before a cut: it moves copies
+across the fleet.
 
 #### #633 — A split whose share here grew past its drafter's room never gives the card back to the drafter
 `P2` · split speed / drafter room · **TWO TRIGGERS FIXED 2026-12-19 (`plain_plan_is_tried`, a live drafter's room); the lock-in itself open** — 2026-12-19
