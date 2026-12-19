@@ -1090,6 +1090,59 @@ fn a_cards_pick_is_the_processors_pick() {
     assert!(moe_card::top_k_ids(&row, 0).unwrap().is_none());
 }
 
+/// The experts' MMQ groups a chunk's picks by expert as llama.cpp's
+/// `mm_ids_helper` does: each expert's pairs in pair order, and the last
+/// expert's range ending after its own pairs. A pick at or past the experts'
+/// count belongs to no range, and the slots it leaves read row 0. Its range once
+/// ran to the pair total, so such a pick's slot was read unset inside the last
+/// expert's (the release review, 2026-12-19). The routers never make one.
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn the_experts_mmq_groups_its_pairs_by_expert_and_no_pick_reads_past_them() {
+    use candle_core::quantized::cuda::ExpertPairs;
+    use candle_core::Storage;
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let card = crate::inference::split::loader::load_device(false);
+    let Device::Cuda(dev) = &card else {
+        return;
+    };
+    // Three tokens, two picks each, over four experts; token 1's second pick
+    // is out of range.
+    let group = |ids: &[u32]| {
+        let picks = Tensor::new(ids, &card).unwrap();
+        let (storage, _) = picks.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            unreachable!()
+        };
+        let made = ExpertPairs::new(dev, c.as_cuda_slice::<u32>().unwrap(), 3, 2, 4).unwrap();
+        made.expect("room for six pairs' ids").grouping().unwrap()
+    };
+    let (src1, dst, bounds) = group(&[3, 1, 0, 3, 1, 2]);
+    assert_eq!(bounds, vec![0, 1, 3, 4, 6]);
+    assert_eq!(
+        dst,
+        vec![2, 1, 4, 5, 0, 3],
+        "each expert's pairs in pair order"
+    );
+    assert_eq!(
+        src1,
+        vec![1, 0, 2, 2, 0, 1],
+        "each pair reads its token's row"
+    );
+    let (src1, dst, bounds) = group(&[3, 1, 0, 9, 1, 2]);
+    assert_eq!(
+        bounds,
+        vec![0, 1, 3, 4, 5],
+        "the last range ends after its own pairs"
+    );
+    assert_eq!(dst[..5], [2, 1, 4, 5, 0]);
+    assert_eq!(
+        (src1[5], dst[5]),
+        (0, 0),
+        "the slot no expert takes reads row 0"
+    );
+}
+
 /// On a card the pick and its softmax + renormalise weights are ONE launch
 /// (`moe_card::top_k_softmax`): the ids `top_k_ids` picks and the weights
 /// candle's `gather` and `softmax_last_dim` make of them, bit for bit — rows

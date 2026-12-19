@@ -1572,6 +1572,19 @@ impl ExpertPairs {
         }))
     }
 
+    /// The grouping as the card wrote it, copied off: `ids_src1` and `ids_dst`
+    /// (`n_pairs` each, without the 128 zeros after) and `expert_bounds`
+    /// (`n_experts + 1`). For a check of `swarm_mmq_expert_ids`.
+    pub fn grouping(&self) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+        let all = self.dev.clone_dtoh(&self.ids)?;
+        let p = self.n_pairs;
+        Ok((
+            all[..p].to_vec(),
+            all[p..2 * p].to_vec(),
+            all[2 * p + 128..2 * p + 128 + self.n_experts + 1].to_vec(),
+        ))
+    }
+
     /// Each pair's input row of `input` (rows of `cols` floats: one a token,
     /// or one a pair, as `rows` says) quantized in expert order for a weight
     /// of `dtype`. `None`: no room, or refused (the older kernel takes it).

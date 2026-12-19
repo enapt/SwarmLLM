@@ -248,8 +248,20 @@ static __global__ void swarm_mmq_group_by_expert(
         for (int i = lane; i < 128; i += 32) {
             ids_dst[n_pairs + i] = 0;
         }
+    }
+    // The last expert ends the pairs after its own, as `mm_ids_helper` does
+    // (`expert_bounds[gridDim.x] = nex_prev + it_compact`), never at `n_pairs`:
+    // a pick at or past `n_experts` belongs to no expert. Its slot is set to
+    // row 0 — gathered by the quantize, written by no tile — where it would
+    // otherwise be read unset inside the last expert's range.
+    if (e == n_experts - 1) {
+        const int total = lower + taken;
         if (lane == 0) {
-            expert_bounds[n_experts] = n_pairs;
+            expert_bounds[n_experts] = total;
+        }
+        for (int i = total + lane; i < n_pairs; i += 32) {
+            ids_src1[i] = 0;
+            ids_dst[i]  = 0;
         }
     }
 }
@@ -261,8 +273,10 @@ extern "C" size_t swarm_mmq_expert_ids_len(const int64_t n_pairs, const int64_t 
 }
 
 // `ids` holds `n_pairs` picks, each under `n_experts` (the router's top-k
-// over that many experts): a larger one is never counted, and its pair's
-// row of the result is never written.
+// over that many experts, distinct within a token). A larger one is in no
+// expert's range: nothing reads past the buffers for it, but its pair's row of
+// the result is never written, so its sum is not defined. The routers never
+// make one (`moe_topk_rows`; the processor's picks are counted per token).
 extern "C" int swarm_mmq_expert_ids(
         const uint32_t * ids, const int64_t n_pairs, const int64_t topk, const int64_t n_experts, int32_t * out,
         const int64_t stream) {

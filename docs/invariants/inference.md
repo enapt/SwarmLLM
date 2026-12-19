@@ -3677,7 +3677,11 @@ pairs `expert_bounds` gives it and writing through `ids_dst`.
 (`swarm_mmq_case`: a dense product and an experts' one reach the same kernels, not a line of
 device code added) plus three entries: `swarm_mmq_expert_ids` (`mm_ids_helper`'s generic form:
 one warp an expert counts the lower experts' pairs, then takes its own in pair order — no
-atomics, so a pair's tile, and the order of its sums, never moves between runs),
+atomics, so a pair's tile, and the order of its sums, never moves between runs; the last
+expert ends the pairs after its own, as `mm_ids_helper` does, and a slot no expert takes
+reads row 0 — the port first ended it at the pair total, so a pick past the experts' count
+would have been read unset inside the last range, which the routers never make (release
+review 2026-12-19; `the_experts_mmq_groups_its_pairs_by_expert_and_no_pick_reads_past_them`),
 `swarm_mmq_quantize_rows` and `swarm_mmq_experts_matmul` (refused with its own status inside
 a graph capture, where planning's shared-memory call must not run). Vendored candle's
 `quantized::cuda::ExpertPairs` wraps them; `layers::moe_card::MmqPairs` reads a chunk's picks
