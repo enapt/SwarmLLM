@@ -1441,17 +1441,29 @@ opening too**). **Prior art**: llama.cpp's server stops a pass at the last user 
 (`common_chat_msg_spans::is_user_start`, `server-context.cpp`, read at `4b1a27fa`), besides its
 `checkpoint_offsets` {4 + n_ubatch, 4} before the end (PR #20288).
 
+**DONE 2026-12-19, its residual (2): a turn copies only what is new.** A recurrent model's save replaces
+its conversation's last save it extends and keeps that entry's attention runs by `Arc` (#367 (e)),
+copying only the new positions and the states (`Entry::extended_by_a_recurrent_save`; `base_extends` takes
+a recurrent base; `snapshot_at` copies a state whole past a base); a first turn's opening is flagged and
+never replaced, so a new conversation still resumes there. No run is shared by two live entries, so the
+accounting is unchanged. Over a six-turn conversation on the card (Qwen3.5-4B, 7,754-token opening, ABBA)
+each later save copied 18-22 positions in 81-99 ms against the whole ~243 MB in 194-316 ms, the first
+word of turns 2-6 came in 0.20-0.24 s against 0.30-0.44 s, and the cache held 2 entries against 6; on a
+processor (2B) all 8 replies were byte-identical to the off arm. A/B `SWARMLLM_RECURRENT_SEGMENTS=whole`.
+Evidence: `docs/invariants/memory.md` § "A save copies only what the entry it replaces lacks". **Prior
+art**: llama.cpp keeps only the partial (recurrent/SWA) state in a checkpoint
+(`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`, `create_checkpoint`), the attention rows staying in the slot.
+
 **Residual.** (1) **A split.** Its segments save only `split_save_point`, near the end, on the
 coordinator's 64-token grid; a new conversation through the field 27B split (first turns link-bound at
 ~0.9 MB/s, #10's 2026-12-19 note) still reads its opening again. Segment 0 holds the text but the others
 do not: the coordinator would carry the opening's last whole block in `PromptCacheHint` as an optional
 field (additive; an older segment ignores it and saves near the end only, so `ChainMatch::Whole` resumes
-there or at 0 — never wrong), and every segment stops its pass there too. (2) **Each save copies the
-whole prompt again.** A recurrent model's saves are `Segmenting::Whole` and replace only an entry of their
-own length, so the end's save copies the opening the opening's save just copied, and every later turn
-copies the whole conversation again (a 30K-token agent conversation on the 27B: ~1.9 GB a turn). Keeping
-a shorter entry's runs by `Arc` (#367 (e)) needs the byte accounting to count a run two live entries
-share once — today a base's runs pass to the entry replacing it, never shared.
+there or at 0 — never wrong), and every segment stops its pass there too; a split's saves stay
+`ChainMatch`-whole and copy the whole segment each turn. (2) **The first turn's end copies the opening
+again.** The opening is never a base (it is kept for other conversations), so each conversation's first
+end save is one whole copy beside it; sharing its runs needs the byte accounting to count a run two live
+entries share once (memory `issue367e_plan_1129.md` § 2).
 
 #### #638 — A cooled model keeps its two copies by hash, so the card's run is the one given back
 `P2` · placement · **OPEN** — 2026-12-19

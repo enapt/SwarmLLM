@@ -378,20 +378,37 @@ pub enum Segmenting {
 
 impl Segmenting {
     /// The one answer for a model: `Whole` where a cache can slide (a slid
-    /// layer's copy no longer starts at the prompt's opening) or a layer
-    /// carries a recurrent state (restored whole or not at all, #228), and
-    /// under `SWARMLLM_PREFIX_SEGMENTS=whole` (the A/B switch, read once);
-    /// `Delta` otherwise.
+    /// layer's copy no longer starts at the prompt's opening), and under
+    /// `SWARMLLM_PREFIX_SEGMENTS=whole` (the A/B switch, read once); `Delta`
+    /// otherwise. A model with recurrent layers keeps its attention runs too:
+    /// its save replaces the conversation's earlier save it extends
+    /// (`Entry::extended_by_a_recurrent_save`) and copies the states whole
+    /// (#639's residual) — `Whole` for it under
+    /// `SWARMLLM_RECURRENT_SEGMENTS=whole`, the A/B inside one binary, which
+    /// keeps every turn's save as a whole copy of its own, as before.
     pub fn for_model(any_cache_slides: bool, recurrent: bool) -> Self {
         static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static RECURRENT_WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let switched_off = *WHOLE
             .get_or_init(|| std::env::var("SWARMLLM_PREFIX_SEGMENTS").as_deref() == Ok("whole"));
-        if any_cache_slides || recurrent || switched_off {
+        let recurrent_whole = recurrent
+            && *RECURRENT_WHOLE.get_or_init(|| {
+                std::env::var("SWARMLLM_RECURRENT_SEGMENTS").as_deref() == Ok("whole")
+            });
+        if any_cache_slides || recurrent_whole || switched_off {
             Segmenting::Whole
         } else {
             Segmenting::Delta
         }
     }
+}
+
+/// What a save is (#639): a first turn's opening, which every new
+/// conversation sharing it resumes from, or where a pass's prompt ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    End,
+    Opening,
 }
 
 /// The most runs a saved prompt is kept in. A restore sends each run to its
@@ -420,12 +437,16 @@ fn base_extends(
     if base.segments.len() >= MOST_SEGMENTS {
         return Err("it is held in the most runs a saved prompt keeps");
     }
-    if !base.holds_every_position()
-        || base.serves_from != 0
-        || base.carries_recurrent_state()
-        || ssm_states.iter().any(Option::is_some)
-    {
-        return Err("a layer slid or carries a recurrent state");
+    // A recurrent state is copied whole at its own position (`snapshot_at`),
+    // so a base carrying one keeps only its attention runs, where the live
+    // cache carries states too (#639's residual); a slid layer's copy keeps
+    // no opening.
+    let recurrent = base.carries_recurrent_state();
+    if recurrent != ssm_states.iter().any(Option::is_some) {
+        return Err("one carries a recurrent state and the other does not");
+    }
+    if !base.holds_every_position() || (base.serves_from != 0 && !recurrent) {
+        return Err("a layer slid");
     }
     if base.dim != dim || base.layer_count() != layers.len() {
         return Err("its layers are not this cache's");
@@ -915,9 +936,33 @@ struct Entry {
     /// short of room sends one there (`SnapshotHome::may_leave_the_card`),
     /// and the packing must not undo that decision.
     parked: bool,
+    /// A first turn's opening (FUTURE_WORK #639): every new conversation
+    /// sharing it resumes there, so no one conversation's later save replaces
+    /// it ([`Entry::extended_by_a_recurrent_save`]).
+    opening: bool,
 }
 
 impl Entry {
+    /// Does a later save of the same conversation of a model with recurrent
+    /// layers replace this entry, keeping its runs (#639's residual)? Such an
+    /// entry is restored only whole, at its own length, so without this every
+    /// turn kept a whole copy of its own — the conversation copied again each
+    /// turn, and a first turn's opening crowded out of the byte budget. An
+    /// opening is never replaced: it serves every new conversation, not this
+    /// one. Prior art: llama.cpp's server keeps a slot's attention cache whole
+    /// and checkpoints only the recurrent part
+    /// (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` in `create_checkpoint`,
+    /// `server-context.cpp`, read at `4b1a27fa`), so no checkpoint copies the
+    /// attention positions an earlier one holds; here the runs move to the
+    /// entry that replaces this one (#367 (e)) and the states are copied whole.
+    fn extended_by_a_recurrent_save(&self, tokens: &[u32]) -> bool {
+        self.chain.is_empty()
+            && !self.opening
+            && self.snapshot.carries_recurrent_state()
+            && tokens.len() > self.tokens.len()
+            && tokens.starts_with(&self.tokens)
+    }
+
     /// Does this entry already hold `tokens` (`at` = their length) — so a
     /// save of them copies nothing (`lookup` narrows a longer entry)?
     fn covers_tokens(&self, tokens: &[u32], at: usize) -> bool {
@@ -1329,6 +1374,55 @@ impl PrefixCache {
         request_id: &str,
         kv_store: &KvCacheStore,
         prompt_tokens: &[u32],
+        room: impl RoomPlan,
+        keep: KeepAsked,
+        segmenting: Segmenting,
+    ) -> Vec<PrefixBlockEntry> {
+        self.insert_saving(
+            model_key,
+            request_id,
+            kv_store,
+            prompt_tokens,
+            room,
+            keep,
+            segmenting,
+            Saved::End,
+        )
+    }
+
+    /// [`Self::insert_from_kv`] for a first turn's opening (#639,
+    /// [`Self::opening_save_point`]): kept for every new conversation, never
+    /// replaced by this one's later saves.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_opening_from_kv(
+        &self,
+        model_key: &str,
+        request_id: &str,
+        kv_store: &KvCacheStore,
+        prompt_tokens: &[u32],
+        room: impl RoomPlan,
+        keep: KeepAsked,
+        segmenting: Segmenting,
+    ) -> Vec<PrefixBlockEntry> {
+        self.insert_saving(
+            model_key,
+            request_id,
+            kv_store,
+            prompt_tokens,
+            room,
+            keep,
+            segmenting,
+            Saved::Opening,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_saving(
+        &self,
+        model_key: &str,
+        request_id: &str,
+        kv_store: &KvCacheStore,
+        prompt_tokens: &[u32],
         // Where the copy goes and what fits there (`model_worker::snapshot_room`
         // → `kv_budget::plan_snapshot` — a snapshot that does not fit is worse
         // than none, gotcha #440), asked once the save knows what it replaces
@@ -1340,6 +1434,8 @@ impl PrefixCache {
         // Whether the save may keep the entry it replaces as its opening and
         // copy only past it (#367 (e)) — required: `Segmenting::for_model`.
         segmenting: Segmenting,
+        // A first turn's opening, or a pass's end (#639).
+        saved: Saved,
     ) -> Vec<PrefixBlockEntry> {
         // Each bail-out below says why. They were silent, and that made a
         // cross-node prefix-KV measurement undiagnosable: the producing node
@@ -1374,6 +1470,18 @@ impl PrefixCache {
                 return Vec::new();
             }
         };
+        // What this save replaces — the ONE answer for the room's plan, its
+        // cut, the room it makes and the entries it drops below. A save of a
+        // model with recurrent layers also replaces its conversation's earlier
+        // save it extends (`Entry::extended_by_a_recurrent_save`, #639's
+        // residual), keeping the longest one's runs; an opening replaces
+        // nothing shorter.
+        let extends_earlier =
+            saved == Saved::End && segmenting == Segmenting::Delta && !held.recurrent_at.is_empty();
+        let replaces = |e: &Entry, tokens: &[u32], serves: usize| {
+            e.replaced_by_tokens(tokens, serves)
+                || (extends_earlier && e.extended_by_a_recurrent_save(tokens))
+        };
         // Bound insertion points by what the KV actually holds and by the
         // ceiling — which keeps the opening of a longer prompt instead of
         // refusing it — and, below, by the room.
@@ -1405,10 +1513,13 @@ impl PrefixCache {
         // whole KV every request — and, asked before the room is planned, give
         // nothing up either.
         if let Some(manifest) = self.covered_by_tokens(model_key, &prompt_tokens[..whole], whole) {
+            if saved == Saved::Opening {
+                self.mark_opening(model_key, &prompt_tokens[..whole]);
+            }
             return manifest;
         }
         let planned_let_go = self.let_go(model_key, |e| {
-            e.replaced_by_tokens(&prompt_tokens[..whole], held.serves_once_saved(whole))
+            replaces(e, &prompt_tokens[..whole], held.serves_once_saved(whole))
         });
         let room = room.plan(planned_let_go);
         if room.max_positions == 0 {
@@ -1467,11 +1578,12 @@ impl PrefixCache {
             // Cut to the room: an entry holding more of this prompt covers
             // the cut, and one it no longer replaces was planned as let go.
             if let Some(manifest) = self.covered_by_tokens(model_key, snap_tokens, available) {
+                if saved == Saved::Opening {
+                    self.mark_opening(model_key, snap_tokens);
+                }
                 return manifest;
             }
-            let let_go = self.let_go(model_key, |e| {
-                e.replaced_by_tokens(snap_tokens, serves_once_saved)
-            });
+            let let_go = self.let_go(model_key, |e| replaces(e, snap_tokens, serves_once_saved));
             if room.let_go_counted(let_go) < room.let_go_counted(planned_let_go) {
                 tracing::info!(
                     model_key,
@@ -1495,7 +1607,7 @@ impl PrefixCache {
         };
         let (room_made, mut replaced) = self.make_room(
             model_key,
-            |e| e.replaced_by_tokens(snap_tokens, serves_once_saved),
+            |e| replaces(e, snap_tokens, serves_once_saved),
             held.cost.bytes_at(available),
             room,
         );
@@ -1607,8 +1719,8 @@ impl PrefixCache {
             || room_made.replaced_kept_here
             || bucket
                 .iter()
-                .any(|e| e.replaced_by_tokens(&tokens, serves) && e.kept_here);
-        bucket.retain(|e| !e.replaced_by_tokens(&tokens, serves));
+                .any(|e| replaces(e, &tokens, serves) && e.kept_here);
+        bucket.retain(|e| !replaces(e, &tokens, serves));
         bucket.push(Entry {
             tokens,
             chain: Vec::new(),
@@ -1617,6 +1729,7 @@ impl PrefixCache {
             last_hit: AtomicU64::new(tick),
             kept_here,
             parked: false,
+            opening: saved == Saved::Opening,
         });
         self.evict_over_caps(model_key, bucket);
 
@@ -1669,6 +1782,22 @@ impl PrefixCache {
             "prefix-cache: prefix already covered — skipping snapshot"
         );
         Some(enumerate_manifest_locked(bucket, self.block_tokens))
+    }
+
+    /// An opening's save found an entry of exactly its tokens (#639): that
+    /// entry is now the opening, kept from this conversation's later saves.
+    fn mark_opening(&self, model_key: &str, tokens: &[u32]) {
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        if let Some(bucket) = inner.per_model.get_mut(model_key) {
+            for e in bucket
+                .iter_mut()
+                .filter(|e| e.chain.is_empty() && e.tokens == tokens)
+            {
+                e.opening = true;
+            }
+        }
     }
 
     /// Blocks held if a split entry of `model_key` already holds `chain`
@@ -2316,6 +2445,11 @@ impl PrefixCache {
                 narrow_snapshot(&candidate.snapshot, proven)
             })
             .map_err(|_| "its proven blocks cannot be cut out of it")
+            // No live state is offered (`&[]`), so a base carrying one is
+            // refused: its state sits at its own end, which a cut to the
+            // proven blocks cannot move (llama.cpp's partial-state checkpoint
+            // is likewise restored only at its own `pos_max`). A split's
+            // recurrent save stays a whole copy (#639's residual (1)).
             .and_then(|cut| {
                 base_extends(&cut, &entry.layers, &[], positions, dim, room.home).map(|()| cut)
             });
@@ -2387,6 +2521,7 @@ impl PrefixCache {
             // kept here has no segment on another computer to store one for.
             kept_here: false,
             parked: false,
+            opening: false,
         });
         self.evict_over_caps(model_key, bucket);
         // Held only if the eviction kept it.
@@ -3195,12 +3330,8 @@ fn snapshot_at(
                     state.positions()
                 )));
             }
-            if base.is_some() {
-                return Err(SwarmError::Internal(format!(
-                    "snapshot_at: layer {i}'s recurrent state is never saved as a run past \
-                     another (#228)"
-                )));
-            }
+            // Copied whole at its own position, past a base or not: a base
+            // keeps attention runs only (`base_extends`, #639's residual).
             let slot = state.current();
             let ((conv, card), (rec, _)) = keep(&slot.conv_state)
                 .and_then(|c| Ok((c, keep(&slot.recurrent_state)?)))
@@ -6509,6 +6640,162 @@ mod tests {
         assert_eq!(delta_pc.entry_count("m"), 1, "one entry a conversation");
     }
 
+    /// A Qwen 3.5-shaped turn (#639's residual): layer 0 attends, its rows
+    /// `from..to` appended (`conversation_rows`); layer 1 is recurrent, its
+    /// state after `to` tokens holding `to` (and `to + 0.5`).
+    fn recurrent_turn(kv_store: &KvCacheStore, id: &str, from: usize, to: usize) {
+        let mut entry = kv_store.get_or_create("m", id, 2);
+        let (k, v) = conversation_rows(from, to, 0);
+        entry.layers[0]
+            .get_or_insert_with(|| LayerKv::with_capacity(2, 4096, 4096))
+            .append(&k, &v)
+            .unwrap();
+        let at = |shape: &[usize], value: f32| {
+            Tensor::ones(shape, DType::F32, &Device::Cpu)
+                .unwrap()
+                .affine(0.0, value as f64)
+                .unwrap()
+        };
+        let slot = SsmSlot {
+            conv_state: at(&[1, 3, 2], to as f32),
+            recurrent_state: at(&[1, 2, 2, 2], to as f32 + 0.5),
+        };
+        entry.ssm_states[1] = Some(SsmState::new(slot, to));
+    }
+
+    /// #639's residual: a recurrent conversation's next save replaces its
+    /// last one and keeps that one's runs, copying only its own positions and
+    /// the states — and never replaces a first turn's opening, which every
+    /// new conversation shares. What it restores is the whole copy's. Under
+    /// `Segmenting::Whole` (the A/B) every save stays a whole copy of its own.
+    #[test]
+    fn a_recurrent_conversations_save_keeps_its_last_runs_and_never_the_opening() {
+        let hold = |segmenting: Segmenting| {
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let tokens = |n: u32| (1..=n).collect::<Vec<u32>>();
+            // Turn 1: its opening saved at 8, its end at 12.
+            recurrent_turn(&kv_store, "t0", 0, 8);
+            pc.insert_opening_from_kv(
+                "m",
+                "t0",
+                &kv_store,
+                &tokens(8),
+                ANYWHERE,
+                KeepAsked::Unasked,
+                segmenting,
+            );
+            recurrent_turn(&kv_store, "t0", 8, 12);
+            pc.insert_from_kv(
+                "m",
+                "t0",
+                &kv_store,
+                &tokens(12),
+                ANYWHERE,
+                KeepAsked::Unasked,
+                segmenting,
+            );
+            let first = pc.lookup("m", &tokens(14)).expect("turn 1's end was saved");
+            assert_eq!(first.token_count, 12);
+            // Turn 2 resumes there and saves at 20.
+            pc.hydrate_request_from_snapshot(&kv_store, "m", "t1", Arc::clone(&first), &[])
+                .unwrap();
+            recurrent_turn(&kv_store, "t1", 12, 20);
+            pc.insert_from_kv(
+                "m",
+                "t1",
+                &kv_store,
+                &tokens(20),
+                ANYWHERE,
+                KeepAsked::Unasked,
+                segmenting,
+            );
+            let second = pc.lookup("m", &tokens(22)).expect("turn 2's end was saved");
+            assert_eq!(second.token_count, 20);
+            // A new conversation sharing only the opening still resumes there.
+            let other: Vec<u32> = tokens(8).into_iter().chain([99, 98, 97]).collect();
+            let opening = pc.lookup("m", &other).expect("the opening was replaced");
+            assert_eq!(opening.token_count, 8);
+            (pc, first, second, opening)
+        };
+        let (pc, first, second, opening) = hold(Segmenting::Delta);
+        // The end beside the opening is copied whole: the opening is no base.
+        assert_eq!(first.segments.len(), 1);
+        let ends: Vec<usize> = second.segments.iter().map(|run| run.end).collect();
+        assert_eq!(ends, [12, 20], "turn 2 kept turn 1's run and added its own");
+        assert!(Arc::ptr_eq(&second.segments[0], &first.segments[0]));
+        assert_eq!(
+            second.segments[1].layers[0].as_ref().unwrap().0.dims()[2],
+            8
+        );
+        assert_eq!(
+            pc.entry_count("m"),
+            2,
+            "the opening and the conversation's last save"
+        );
+
+        let (whole_pc, _, whole_second, _) = hold(Segmenting::Whole);
+        assert_eq!(whole_second.segments.len(), 1);
+        assert_eq!(
+            whole_pc.entry_count("m"),
+            3,
+            "every save stays a whole copy of its own"
+        );
+        assert_eq!(
+            restored_rows(Arc::clone(&second)),
+            restored_rows(Arc::clone(&whole_second))
+        );
+        assert_eq!(second.bytes(), whole_second.bytes());
+
+        // The states restored are each save's own.
+        let state_of = |snap: Arc<KvSnapshot>| {
+            let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let fresh = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            fresh
+                .hydrate_request_from_snapshot(&store, "m", "r", snap, &[])
+                .unwrap();
+            let entry = store.get_entry(&KvCacheStore::cache_key("m", "r")).unwrap();
+            recurrent_values(entry.ssm_states[1].as_ref().unwrap())
+        };
+        assert_eq!(state_of(second), (vec![20.0; 6], vec![20.5; 8]));
+        assert_eq!(state_of(opening), (vec![8.0; 6], vec![8.5; 8]));
+    }
+
+    /// A split's recurrent save keeps no base even where runs are asked
+    /// (#639's residual (1)): a state cannot be cut to the blocks a chain
+    /// proves, so each turn's save is one whole copy, its state its own.
+    #[test]
+    fn a_split_segments_recurrent_save_is_a_whole_copy_even_in_runs() {
+        let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let keys: Vec<[u8; 32]> = (0..4u8).map(|i| [i; 32]).collect();
+        recurrent_turn(&kv_store, "t0", 0, 8);
+        let plan = pc.plan_chain_insert_at_its_position("m", "t0", &kv_store, 4, &keys, ANYWHERE);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, plan, Segmenting::Delta),
+            2
+        );
+        recurrent_turn(&kv_store, "t1", 0, 16);
+        let plan = pc.plan_chain_insert_at_its_position("m", "t1", &kv_store, 4, &keys, ANYWHERE);
+        assert_eq!(
+            pc.finish_chain_insert(&kv_store, plan, Segmenting::Delta),
+            4
+        );
+        let snap = pc
+            .lookup_chain("m", 4, &keys, 16)
+            .expect("turn 2 was saved");
+        assert_eq!(snap.token_count, 16);
+        assert_eq!(snap.segments.len(), 1, "a recurrent base was kept");
+        let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        pc.hydrate_request_from_snapshot(&store, "m", "r", snap, &[])
+            .unwrap();
+        let entry = store.get_entry(&KvCacheStore::cache_key("m", "r")).unwrap();
+        assert_eq!(
+            recurrent_values(entry.ssm_states[1].as_ref().unwrap()),
+            (vec![16.0; 6], vec![16.5; 8])
+        );
+    }
+
     /// #367 (e) on a split's segment: each turn's stored prompt keeps the last
     /// turn's runs by `Arc` and copies only the whole blocks past them, as the
     /// token path does — and what a restore makes, and what the cache is
@@ -6751,14 +7038,18 @@ mod tests {
         assert_eq!(verdict(&fewer, &past, 20), Ok(()));
     }
 
-    /// The one answer for a model: whole for a cache that can slide or a
-    /// recurrent state, runs otherwise.
+    /// The one answer for a model: whole for a cache that can slide, runs
+    /// otherwise — a recurrent one's too (#639's residual), unless switched
+    /// off.
     #[test]
-    fn a_model_whose_cache_slides_or_recurs_is_saved_whole() {
+    fn a_model_whose_cache_slides_is_saved_whole() {
         assert_eq!(Segmenting::for_model(true, false), Segmenting::Whole);
-        assert_eq!(Segmenting::for_model(false, true), Segmenting::Whole);
+        assert_eq!(Segmenting::for_model(true, true), Segmenting::Whole);
         if std::env::var("SWARMLLM_PREFIX_SEGMENTS").is_err() {
             assert_eq!(Segmenting::for_model(false, false), Segmenting::Delta);
+            if std::env::var("SWARMLLM_RECURRENT_SEGMENTS").is_err() {
+                assert_eq!(Segmenting::for_model(false, true), Segmenting::Delta);
+            }
         }
     }
 
@@ -7008,6 +7299,7 @@ mod tests {
             last_hit: AtomicU64::new(0),
             kept_here: false,
             parked: false,
+            opening: false,
         };
         let pc = PrefixCache::new(true, 8, 4, 2, 8192, 0);
         pc.inner.write().unwrap().per_model.insert(
@@ -7182,6 +7474,7 @@ mod tests {
                 last_hit: AtomicU64::new(0),
                 kept_here: false,
                 parked: false,
+                opening: false,
             }],
         );
         let bytes = 2 * 8 * 512 * 128 * 2;

@@ -229,9 +229,9 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"
 
-## A save copies only what the entry it replaces lacks (2026-11-29, #367 (e))
+## A save copies only what the entry it replaces lacks (#367 (e))
 
-**`prefix_cache::Segmenting`** is REQUIRED at `insert_from_kv` and `finish_chain_insert` (a split's base cut to its proven blocks), chosen only by `Segmenting::for_model` (whole where a cache slides or recurs). A replaced entry's runs are kept only where `base_extends` says, never past `MOST_SEGMENTS`; a failed copy puts it back. A/B `SWARMLLM_PREFIX_SEGMENTS=whole`.
+**`prefix_cache::Segmenting`** is REQUIRED at `insert_from_kv` and `finish_chain_insert`, chosen only by `Segmenting::for_model` (whole where a cache slides). A recurrent save replaces its last, never an opening (`extended_by_a_recurrent_save`). Runs kept only where `base_extends` says, ≤ `MOST_SEGMENTS`; a failed copy puts it back. A/B `SWARMLLM_PREFIX_SEGMENTS=whole`, `…_RECURRENT_SEGMENTS=whole`.
 
 → `docs/invariants/memory.md` § "A save copies only what the entry it replaces lacks"
 

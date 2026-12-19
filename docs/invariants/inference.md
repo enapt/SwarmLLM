@@ -9527,7 +9527,9 @@ and 0.306 s against 3.143 and 3.079 s (hit at 7,754), A 3.094 and 3.054 against 
 opening's copy (to host RAM under WSL2) costs the first turn ~0.18 s; A's and B's replies the same in all
 four arms. C hit at 7,757 in every arm, off included: B's save short of ITS end fell right after
 `<|im_start|>user\n` (a 10-token question) — a short first message's end save covers the opening by
-accident. C's card reply parted between the arms at its first sentence ("asking me to name" against
+accident. The slot path too (`open639e.sh`: n-gram guessing off, so a lone request is batched — 37 and
+22 batch prefill chunks, no sequential pass): B and C hit at 3,745 on the processor (0.227 and 0.219 s
+against A's 19.67 s) and B at 7,754 on the card (0.366 s against 3.009 s). C's card reply parted between the arms at its first sentence ("asking me to name" against
 "asking about") while the processor's did not: C resumed from B's save, which B's pass wrote from a
 restore at 7,754 in one arm and from 0 in the other, and a card's arithmetic is not invariant to forward
 width (`a_row_s_attention_does_not_depend_on_the_forward_it_is_in` holds for the processor only).

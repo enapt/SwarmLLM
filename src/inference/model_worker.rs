@@ -56,8 +56,8 @@ use crate::inference::slot_table::{Slot, SlotTable};
 use crate::inference::split::kv_budget::KvGrowth;
 use crate::inference::split::kv_cache::KvHome;
 use crate::inference::split::{
-    self, BatchItem, KvCacheStore, LetGo, PrefixCache, Segmenting, SnapshotHome, SnapshotRoom,
-    SplitModel,
+    self, BatchItem, KvCacheStore, LetGo, PrefixCache, Saved, Segmenting, SnapshotHome,
+    SnapshotRoom, SplitModel,
 };
 use crate::inference::swift::{SwiftCalibrator, SwiftConfig};
 use crate::inference::worker_ipc::*;
@@ -11089,16 +11089,20 @@ fn save_prompt_opening(
     tokens: &[u32],
     keep: KeepAsked,
     reply: ReplyAhead,
+    // A first turn's opening, kept for every new conversation, or where the
+    // pass's prompt ends (#639) — required, so no save site can forget which.
+    saved: Saved,
 ) -> Vec<crate::types::PrefixBlockEntry> {
-    let manifest = prefix_cache.insert_from_kv(
-        model_key,
-        req_id,
-        kv_store,
-        tokens,
-        |let_go| snapshot_room(model, kv_store, prefix_cache, tokens.len(), reply, let_go),
-        keep,
-        Segmenting::for_model(model.any_cache_slides(), model.carries_recurrent_state()),
-    );
+    let room = |let_go| snapshot_room(model, kv_store, prefix_cache, tokens.len(), reply, let_go);
+    let segmenting =
+        Segmenting::for_model(model.any_cache_slides(), model.carries_recurrent_state());
+    let manifest = match saved {
+        Saved::End => {
+            prefix_cache.insert_from_kv(model_key, req_id, kv_store, tokens, room, keep, segmenting)
+        }
+        Saved::Opening => prefix_cache
+            .insert_opening_from_kv(model_key, req_id, kv_store, tokens, room, keep, segmenting),
+    };
     // A snapshot kept beside the live cache is device memory the head-room
     // guard must see.
     reserve_beside_live(kv_store, prefix_cache);
@@ -13331,6 +13335,11 @@ async fn handle_generate(
                 &prompt_ids[..at],
                 keep,
                 ReplyAhead::ToDecode,
+                if open_at == Some(at) {
+                    Saved::Opening
+                } else {
+                    Saved::End
+                },
             ));
             from = at;
         }
@@ -13415,6 +13424,7 @@ async fn handle_generate(
             &prompt_ids,
             keep,
             ReplyAhead::ToDecode,
+            Saved::End,
         );
     }
     if !manifest.is_empty() {
@@ -13829,6 +13839,7 @@ async fn handle_generate(
             &opening,
             keep,
             ReplyAhead::Done,
+            Saved::End,
         );
         if !blocks.is_empty() {
             let _ = send_worker(
@@ -15420,6 +15431,11 @@ async fn step_decode_pool(
                         &slot.prompt_ids[..read_to],
                         KeepAsked::kept_if(slot.keep_here),
                         ReplyAhead::ToDecode,
+                        if slot.open_at == Some(read_to) {
+                            Saved::Opening
+                        } else {
+                            Saved::End
+                        },
                     );
                     if !manifest.is_empty() {
                         pending_announces.push((slot.model_id.clone(), manifest));
@@ -15821,6 +15837,7 @@ async fn save_slot_prompt_when_done(
         &opening,
         KeepAsked::kept_if(slot.keep_here),
         ReplyAhead::Done,
+        Saved::End,
     );
     if !blocks.is_empty() {
         let _ = send_worker(

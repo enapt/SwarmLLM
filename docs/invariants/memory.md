@@ -7234,8 +7234,8 @@ element by element). Narrowing shares the runs before its cut; the wire format j
 
 **When it does not.** `Segmenting` is a REQUIRED argument of `insert_from_kv`, chosen only by
 `Segmenting::for_model`: whole for a model whose cache can slide (a slid layer's copy no
-longer starts at the opening) or that carries a recurrent state (restored whole or not at
-all, #228). A replaced entry is kept only where `base_extends` says its bytes are what a
+longer starts at the opening); one that carries a recurrent state keeps runs too since
+2026-12-19 (below). A replaced entry is kept only where `base_extends` says its bytes are what a
 whole copy would make — every layer present in both or neither, from position 0, the same
 type and shape, kept where this save keeps it — and never past `MOST_SEGMENTS` (16) runs: a
 restore sends each run to the card on its own, so the 17th save copies the whole prompt
@@ -7285,6 +7285,32 @@ far end's dead tree rows (`live_rows`, #510) are a decode matter and never reach
 node's line `DIAG: prefix-cache stored a split's prompt` carries `copied_positions`,
 `kept_positions` and `runs`. Test `a_split_conversations_save_copies_only_the_blocks_past_its_last_one`
 (runs kept by `Arc`, restore and bytes equal to the whole copy's).
+
+**A recurrent model's conversation keeps its runs too (2026-12-19, FUTURE_WORK #639's residual).**
+Until then a model with recurrent layers (Qwen 3.5) saved every turn whole, and a save replaced only an
+entry of its own length (`replaced_by_tokens`: a state restores at exactly its position), so a six-turn
+conversation held six whole copies. Now a save that is a pass's END (`Saved::End`; a first turn's opening
+is `Saved::Opening`, through `insert_opening_from_kv`) also replaces the conversation's earlier save it
+extends (`Entry::extended_by_a_recurrent_save`: no chain, not an opening, carries a state, a strict prefix),
+keeping its attention runs as the base; the states are copied whole at their own position past it
+(`snapshot_at`), and `base_extends` takes a recurrent base only where the live cache carries states too.
+The opening is never replaced (an opening's save that finds its entry already there marks it,
+`mark_opening`), so a new conversation still resumes there, and it is never a base: the first turn's end
+is one whole copy beside it, and no run is shared by two live entries, so the accounting above holds as
+written. A split's chain save offers no live state to `base_extends` and so stays a whole copy
+(`a_split_segments_recurrent_save_is_a_whole_copy_even_in_runs`). A/B `SWARMLLM_RECURRENT_SEGMENTS=whole`
+(every turn a whole copy of its own, as before). Measured (`~/swarmllm-gate/n1219/open639/open639f.sh`,
+one CUDA release binary, a fresh node per arm, live node stopped, safety kit, 0 driver events; a six-turn
+conversation from a long opening, then a new one): on the card (Qwen3.5-4B, 7,754-token opening, ABBA)
+each save from turn 2 on copied 18-22 positions in 81-99 ms against the whole ~243 MB in 194-316 ms, the
+first word of turns 2-6 came in 0.20-0.24 s against 0.30-0.44 s (one 3 s outlier in each kind, outside
+the worker's own `ttft_ms`), and the cache held 2 entries against 6; on a processor (Qwen3.5-2B, 3,745
+tokens) 55-59 positions in 3-7 ms against 10-22 ms, 2 entries against 7, all 8 replies byte-identical to
+the off arm. A card rerun recording the thinking text (`open639g.sh`) gave all six turns identical to the
+off arm; the new conversation resumed at the opening (7,754) instead of turn 1's end (7,757) and its card
+reply parted, the card's width non-invariance. Tests:
+`a_recurrent_conversations_save_keeps_its_last_runs_and_never_the_opening` (red with the replacement off:
+one run, `[20]`; red with the opening guard off: the opening replaced).
 
 ## A split's stored prompt lives in the worker's prefix cache, under its one budget (2026-10-09, FUTURE_WORK #10)
 
