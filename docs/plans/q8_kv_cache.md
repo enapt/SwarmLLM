@@ -182,6 +182,13 @@ Nothing on the card stores or reads 8-bit rows today; every piece below is f16-s
   length are kernel arguments). The processor→card moves widen U8 to f16 (`layers/mod.rs` ~5941, ~8176) — right for a
   processor cache crossing over, wrong for a card's own.
 
+**Prior art measured on this card (2026-12-19, `~/swarmllm-gate/n1219/depth/run2.out`)**: llama.cpp 4b1a27fa
+`llama-bench -fa 1 -ctk q8_0 -ctv q8_0` on Qwen2.5-Coder-7B Q4_K_M, RTX 3070 Laptop, decode tok/s q8_0 against f16:
+2K 62.9-63.4 / 65.9-67.3, 12K 45.9-46.5 / 59.1-62.1, 24K 24.8-31.7 / 53.1-54.6 — its 8-bit cache is SLOWER at
+depth, by 25% at 12K and ~45% at 24K. Our f16 decode matches its f16 at every depth (67-73 / 61.5 / 50-51.5 tok/s,
+`prefill_bench`, `run.out`). So on a card this step is a CAPACITY change (twice the positions) whose speed must be
+shown, not assumed: a kernel that reads 8-bit rows has to beat the f16 one at 12K before it is the default.
+
 ## Traps the drafts missed (from the judge)
 
 - **Silent corruption on export**: `serialize_snapshot_with_block_size` casts with `to_dtype(F32)`; on U8 storage that
