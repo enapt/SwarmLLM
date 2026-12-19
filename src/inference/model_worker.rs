@@ -11112,6 +11112,29 @@ fn save_prompt_opening(
     manifest
 }
 
+/// Where a local prompt pass of a model with recurrent layers also stops to
+/// save a first turn's opening (FUTURE_WORK #639):
+/// `PrefixCache::opening_save_point`, where the pass reads across it before
+/// the end's save point, and long enough for the cache to keep. Both
+/// generate paths ask it. On unless `SWARMLLM_OPENING_SAVE=0`, which saves
+/// only short of the end, as before — the A/B inside one binary.
+fn opening_stop(
+    model: &SplitModel,
+    prefix_cache: &PrefixCache,
+    prompt: &str,
+    prompt_ids: &[u32],
+    read_from: usize,
+    save_at: usize,
+) -> Option<usize> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("SWARMLLM_OPENING_SAVE").as_deref() != Ok("0"));
+    if !on || !model.carries_recurrent_state() || !prefix_cache.enabled() {
+        return None;
+    }
+    PrefixCache::opening_save_point(prompt, prompt_ids, |text| model.encode_ids(text))
+        .filter(|&at| read_from < at && at < save_at && at >= prefix_cache.min_tokens())
+}
+
 /// Is a split of a model with recurrent layers saved inside its prompt pass
 /// (FUTURE_WORK #10, `recurrent_save_at` in `handle_forward`)? On unless
 /// `SWARMLLM_SPLIT_RECURRENT_SAVE=0`, which stores nothing for such a model,
@@ -13205,6 +13228,15 @@ async fn handle_generate(
     // on (`PrefixCache::save_point`, #228).
     let save_at = PrefixCache::save_point(prompt_tokens, model.carries_recurrent_state());
     let stop_to_save = (index_pos_start < save_at && save_at < prompt_tokens).then_some(save_at);
+    // A first turn's opening is saved on the way (#639).
+    let open_at = opening_stop(
+        model,
+        prefix_cache,
+        &gen.prompt,
+        &prompt_ids,
+        index_pos_start,
+        save_at,
+    );
     let keep = KeepAsked::kept_if(gen.keep_here);
 
     // SWIFT eligibility decided up-front so the prefill, baseline decode, and
@@ -13282,14 +13314,14 @@ async fn handle_generate(
         // Both passes are cut where every other prompt pass is
         // (`SplitModel::forward_prompt_keeping`): in one forward a long prompt's
         // activations spilled an 8 GB card into system memory (#456).
-        if let Some(at) = stop_to_save {
+        for at in open_at.into_iter().chain(stop_to_save) {
             let head = model.tensor_from_ids(&prompt_ids[from..at])?;
             let (_, caught) =
                 model.forward_prompt_keeping(&head, from, kv_store, &req_id_str, mtp_capture)?;
             if mtp_capture.is_some() {
                 mtp_rows.push(caught);
             }
-            manifest = save_prompt_opening(
+            manifest.extend(save_prompt_opening(
                 model,
                 kv_store,
                 prefix_cache,
@@ -13299,7 +13331,7 @@ async fn handle_generate(
                 &prompt_ids[..at],
                 keep,
                 ReplyAhead::ToDecode,
-            );
+            ));
             from = at;
         }
         let rest = model.tensor_from_ids(&prompt_ids[from..])?;
@@ -13770,6 +13802,8 @@ async fn handle_generate(
             matched_stop_sequence: None,
             keep_here: gen.keep_here,
             save_at,
+            // Its pass is read, the opening saved in it.
+            open_at: None,
             save_when_done,
             held,
             earlier,
@@ -15066,6 +15100,16 @@ async fn try_register_generate_slot(
     let stop_sequences = gen.sampling.stop.clone();
     let sampling = gen.sampling.clone();
     let eos = model.eos_tokens().to_vec();
+    let save_at = PrefixCache::save_point(prompt_tokens, model.carries_recurrent_state());
+    // A first turn's opening is saved on the way (#639).
+    let open_at = opening_stop(
+        model,
+        prefix_cache,
+        &gen.prompt,
+        &prompt_ids,
+        prefix_len,
+        save_at,
+    );
 
     let slot = Slot {
         request_id,
@@ -15092,7 +15136,8 @@ async fn try_register_generate_slot(
         error_message: None,
         matched_stop_sequence: None,
         keep_here: gen.keep_here,
-        save_at: PrefixCache::save_point(prompt_tokens, model.carries_recurrent_state()),
+        save_at,
+        open_at,
         save_when_done: false,
         held,
         earlier: crate::inference::owner_replies::OwnerReplies::in_this_process(
@@ -15355,8 +15400,8 @@ async fn step_decode_pool(
                     slot.prompt_read_from as u32,
                 ));
                 // The chunk that ends at the slot's save point — the prompt's
-                // end, or short of it for a recurrent model (#228) — saves the
-                // opening the caches now hold.
+                // end, or short of it for a recurrent model (#228) — or at a
+                // first turn's opening (#639) saves what the caches now hold.
                 let read_to = step.pos + step.chunk_len;
                 if read_to == slot.save_at
                     && read_to == slot.prompt_tokens
@@ -15364,7 +15409,7 @@ async fn step_decode_pool(
                 {
                     // Copied by the slot's finish, once its reply is out.
                     slot.save_when_done = true;
-                } else if read_to == slot.save_at {
+                } else if read_to == slot.save_at || slot.open_at == Some(read_to) {
                     let manifest = save_prompt_opening(
                         model,
                         kv_store,
@@ -18907,6 +18952,7 @@ mod local_speculation_tests {
             matched_stop_sequence: None,
             keep_here: false,
             save_at: usize::MAX,
+            open_at: None,
             save_when_done: false,
             held: None,
             earlier: None,

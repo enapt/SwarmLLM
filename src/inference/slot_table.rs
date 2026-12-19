@@ -117,6 +117,9 @@ pub struct Slot {
     /// for a model with recurrent layers — `take_prefill_chunk` never takes a
     /// chunk across it, so one chunk ENDS there.
     pub save_at: usize,
+    /// A first turn's opening, saved too (`model_worker::opening_stop`,
+    /// #639): a chunk never crosses it either.
+    pub open_at: Option<usize>,
     /// The prompt pass reached its end with its snapshot left for when the
     /// reply is done (`model_worker::prompt_saved_when_done`): the slot's
     /// finish copies it, before its caches are freed.
@@ -219,10 +222,15 @@ impl Slot {
                 if remaining_ids.is_empty() {
                     return None;
                 }
-                // A chunk stops at the save point, so the caches hold
-                // exactly that opening when it ends (#228).
+                // A chunk stops at each save point, so the caches hold
+                // exactly that opening when it ends (#228, #639).
                 let pos = *next_chunk_index_pos;
-                let to_save = self.save_at.checked_sub(pos).filter(|&n| n > 0);
+                let to_save = [self.open_at, Some(self.save_at)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&at| at > pos)
+                    .min()
+                    .map(|at| at - pos);
                 let take = chunk_size
                     .min(remaining_ids.len())
                     .min(to_save.unwrap_or(usize::MAX));
@@ -424,6 +432,7 @@ mod tests {
             matched_stop_sequence: None,
             keep_here: false,
             save_at: usize::MAX,
+            open_at: None,
             save_when_done: false,
             held: None,
             earlier: None,
@@ -477,6 +486,7 @@ mod tests {
             matched_stop_sequence: None,
             keep_here: false,
             save_at: usize::MAX,
+            open_at: None,
             save_when_done: false,
             held: None,
             earlier: None,
@@ -597,6 +607,28 @@ mod tests {
         assert_eq!(chunks(4, 0), vec![(0, 4), (4, 8), (12, 8)]);
         assert_eq!(chunks(20, 0), vec![(0, 8), (8, 8), (16, 4)]);
         assert_eq!(chunks(4, 6), vec![(6, 8), (14, 6)]);
+    }
+
+    /// #639: a first turn's opening is a second save point — a chunk ends
+    /// there AND at the save point short of the end, whichever comes first.
+    #[test]
+    fn a_prefill_chunk_ends_at_the_opening_too() {
+        let chunks = |open_at: Option<usize>, save_at: usize, prefilled: usize| {
+            let rest: Vec<u32> = (prefilled as u32 + 1..=20).collect();
+            let mut s = dummy_prefilling_slot(Uuid::new_v4(), (0, 22), rest, 20);
+            s.save_at = save_at;
+            s.open_at = open_at;
+            std::iter::from_fn(|| s.take_prefill_chunk(8).map(|(c, pos, _)| (pos, c.len())))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            chunks(Some(5), 18, 0),
+            vec![(0, 5), (5, 8), (13, 5), (18, 2)]
+        );
+        assert_eq!(chunks(Some(8), 12, 0), vec![(0, 8), (8, 4), (12, 8)]);
+        // Read past it already (a hit at the opening): only the end's point.
+        assert_eq!(chunks(Some(5), 18, 6), vec![(6, 8), (14, 4), (18, 2)]);
+        assert_eq!(chunks(None, 18, 0), vec![(0, 8), (8, 8), (16, 2), (18, 2)]);
     }
 
     #[test]

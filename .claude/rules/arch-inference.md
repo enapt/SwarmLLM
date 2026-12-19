@@ -47,7 +47,7 @@ Heading = rule, text = what to do; read the named section of `docs/invariants/in
 
 Default `cargo check` compiles no `cfg`-gated path: after changing a signature gated code calls, run `cargo check --features llama` and `--features flash-attn --all-targets` (`CANDLE_FLASH_ATTN_CHECK_ONLY=1`). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card build's `SplitModel` is `Send` not `Sync`.
 
-`CANDLE_FLASH_ATTN_BUILD_DIR` (`.flash-attn-build`, the CUTLASS kernels OUTSIDE `target/`) must exist; an empty env var is not unset.
+`CANDLE_FLASH_ATTN_BUILD_DIR` (`.flash-attn-build`, outside `target/`) must exist; an empty env var is not unset.
 
 → `docs/invariants/inference.md` § "Cross-feature compile checks"
 
@@ -155,7 +155,7 @@ The single answer to "may this request be speculated?" (admission AND the loop);
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 
-**`inference::pipeline::prompt::prompt_positions`** is the single answer to how many positions a prompt occupies; never open-code or estimate it.
+**`inference::pipeline::prompt::prompt_positions`** is the single answer to how many positions a prompt occupies; never estimate it.
 
 → `docs/invariants/inference.md`
 
@@ -297,9 +297,9 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 → `docs/invariants/inference.md` § "One prefix-cache snapshot is sized by bytes"
 
-## A recurrent model's prompt is saved short of its end, and restored whole (#228 (8))
+## A recurrent model's prompt is saved short of its end, and restored whole (#228)
 
-**`PrefixCache::save_point`** is the one answer to where a prompt pass saves: the end, or `RECURRENT_SAVE_BEFORE_END` short of it for recurrent layers (`save_prompt_opening`). It is never narrowed, announced, exported or serialized. A split saves in its pass (`split_save_point`, `ChainMatch::for_model`; A/B `…_SPLIT_RECURRENT_SAVE=0`).
+**`PrefixCache::save_point`** answers where a prompt pass saves: the end, or `RECURRENT_SAVE_BEFORE_END` short for recurrent layers (`save_prompt_opening`), and a first turn's opening (`opening_stop`; A/B `…_OPENING_SAVE=0`). Never narrowed, announced, exported, serialized. A split saves in its pass (`split_save_point`, `ChainMatch::for_model`; A/B `…_SPLIT_RECURRENT_SAVE=0`).
 
 → `docs/invariants/inference.md` § "Qwen 3.5's prompt is saved short of its end, and restored whole"
 

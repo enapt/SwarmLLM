@@ -201,10 +201,18 @@ pub fn verify_token_hash_chain(
 /// (`PrefixCache::save_point`, #228). llama.cpp's server checkpoints such a
 /// model 4 tokens before the end, and again a batch earlier and at the last
 /// user message (`server-context.cpp`, PR #20288, read at `4b1a27f`); this
-/// node saves ONE point, so a template whose opening of a reply is longer
+/// node saves ONE point near the end (and a first turn's opening,
+/// [`PrefixCache::opening_save_point`]), so a template whose opening of a reply is longer
 /// than its writing of a past one would miss the whole prompt — 12 more
 /// tokens a hit is the cheaper side of that.
 pub const RECURRENT_SAVE_BEFORE_END: usize = 16;
+
+/// How a ChatML template opens a user message — every family whose layers
+/// keep a recurrent state (Qwen 3.5/3.6/3.8, Qwen3-Next) writes its prompts in
+/// it, tool results included (`<|im_start|>user\n<tool_response>`). Read by
+/// [`PrefixCache::opening_save_point`]; a template that never writes it finds
+/// no opening, and saves where it did before.
+pub const USER_TURN_OPENS: &str = "<|im_start|>user";
 
 /// One run of positions of a snapshot's copy, for every layer (#367 (e)):
 /// the rows from where the run before it ended — for the first, from each
@@ -1246,7 +1254,8 @@ impl PrefixCache {
     }
 
     /// Where a prompt pass saves its opening — the ONE answer for both
-    /// generate paths (#228).
+    /// generate paths (#228); a first turn also saves where its user message
+    /// starts ([`Self::opening_save_point`], #639).
     ///
     /// The prompt's end for a model whose caches can be cut back: `lookup`
     /// narrows that snapshot to whatever a later prompt shares. A model with
@@ -1261,6 +1270,41 @@ impl PrefixCache {
         } else {
             prompt_tokens
         }
+    }
+
+    /// Where a FIRST turn's opening ends (FUTURE_WORK #639): the position of
+    /// its one user message's start ([`USER_TURN_OPENS`]), which a model
+    /// restored whole or not at all also saves at. A new conversation repeats
+    /// an agent's system prompt and tools — never an earlier conversation's
+    /// end — so with [`Self::save_point`] alone every new conversation read
+    /// its opening again. llama.cpp's server stops a pass at the start of the
+    /// last user message too (`server-context.cpp`,
+    /// `common_chat_msg_spans::is_user_start`, read at `4b1a27fa`). Only a
+    /// first turn: a later turn's opening was saved by its first, and a
+    /// second copy every turn would halve what the cache holds. Where the
+    /// point falls is never a question of correctness — a save is keyed by
+    /// the tokens it holds, so a wrong one keeps an opening no one repeats.
+    /// `encode` tokenizes the text before the message; its ids must open
+    /// `prompt_ids` (a special token ends the run of text before it), else
+    /// `None`.
+    pub fn opening_save_point(
+        prompt: &str,
+        prompt_ids: &[u32],
+        encode: impl FnOnce(&str) -> Vec<u32>,
+    ) -> Option<usize> {
+        let mut opens = prompt.match_indices(USER_TURN_OPENS);
+        let (at, _) = opens.next()?;
+        if opens.next().is_some() {
+            return None;
+        }
+        let opening = encode(&prompt[..at]);
+        (!opening.is_empty() && prompt_ids.starts_with(&opening)).then_some(opening.len())
+    }
+
+    /// The shortest prompt the cache keeps or answers (`[prefix_cache]
+    /// min_tokens`).
+    pub fn min_tokens(&self) -> usize {
+        self.min_tokens
     }
 
     /// Capture the current KV state of `kv_store` for `request_id` as ONE
@@ -3590,6 +3634,50 @@ mod tests {
         max_positions: usize::MAX,
         evict_bytes: 0,
     };
+
+    /// #639: a first turn's opening is where its ONE user message starts,
+    /// counted in the ids the text before it encodes to — never on a later
+    /// turn, never where those ids do not open the prompt's.
+    #[test]
+    fn a_first_turns_opening_ends_where_its_user_message_starts() {
+        let encode = |t: &str| t.chars().map(|c| c as u32).collect::<Vec<u32>>();
+        let opening = "<|im_start|>system\nTools: grep, read.<|im_end|>\n";
+        let first = format!("{opening}<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+        let at = PrefixCache::opening_save_point(&first, &encode(&first), encode);
+        assert_eq!(at, Some(opening.chars().count()));
+        // A second conversation sharing the opening reaches the same point.
+        let other = format!("{opening}<|im_start|>user\nwhy?<|im_end|>\n<|im_start|>assistant\n");
+        assert_eq!(
+            PrefixCache::opening_save_point(&other, &encode(&other), encode),
+            at
+        );
+        // A later turn (a second user message, or a tool's result) saved its
+        // opening on its first.
+        let later = format!(
+            "{first}ok<|im_end|>\n<|im_start|>user\n<tool_response>x</tool_response><|im_end|>\n"
+        );
+        assert_eq!(
+            PrefixCache::opening_save_point(&later, &encode(&later), encode),
+            None
+        );
+        // Ids that do not begin with the opening's: none.
+        let mut moved = encode(&first);
+        moved[3] += 1;
+        assert_eq!(
+            PrefixCache::opening_save_point(&first, &moved, encode),
+            None
+        );
+        // No user message, or nothing before it: none.
+        assert_eq!(
+            PrefixCache::opening_save_point(opening, &encode(opening), encode),
+            None
+        );
+        let bare = "<|im_start|>user\nhi<|im_end|>\n";
+        assert_eq!(
+            PrefixCache::opening_save_point(bare, &encode(bare), encode),
+            None
+        );
+    }
 
     fn beside(max_positions: usize) -> SnapshotRoom {
         SnapshotRoom {

@@ -9460,7 +9460,7 @@ the state on its block grid during chunked prefill.
   is empty for it, `serialize_snapshot_with_block_size` refuses it, and a recurrent model never
   probes a peer (`try_remote_prefix_hydrate`).
 
-**What a change must keep.** One save point for both paths; a state saved only at the attention
+**What a change must keep.** One answer for both paths' save points (the end's and a first turn's opening, below); a state saved only at the attention
 layers' position; a copy on both sides; never narrowed, never sent.
 
 **A split saves inside its prompt pass too (2026-12-19, FUTURE_WORK #10).** Until then a split
@@ -9503,13 +9503,46 @@ A/B `SWARMLLM_SPLIT_RECURRENT_SAVE=0` (stores nothing, as before). Not done: a r
 pass (#433) for such a model; the save inside a pass read in pieces whose last piece starts past the
 save point (none is stored).
 
+**A first turn saves its opening too (2026-12-19, FUTURE_WORK #639).** A new conversation repeats an
+agent's system prompt and tools — never an earlier conversation's end — so with the one save short of the
+end every new conversation read its opening again. llama.cpp's server stops a pass at the start of the last
+user message too (`common_chat_msg_spans::is_user_start`, `server-context.cpp`, read at `4b1a27fa`).
+**`PrefixCache::opening_save_point`** finds where a first turn's ONE user message starts
+(`USER_TURN_OPENS`, `<|im_start|>user`: every recurrent family here writes ChatML, tool results included)
+as the count of ids the text before it encodes to, which must open the prompt's ids;
+**`model_worker::opening_stop`** asks it on both local paths, for a model with recurrent layers only (an
+attention cache is narrowed by `lookup` anyway), where the pass reads across it before the end's point and
+the cache keeps that length. The sequential pass stops there as at the end's point; the slot path's
+`take_prefill_chunk` never crosses `Slot::open_at`. Only a first turn: a later turn's opening was saved
+by its first, and a copy every turn would halve what the cache holds. A recurrent save replaces only an
+entry of its own length (`replaced_by_tokens`), so the opening stays beside the conversation's own saves
+until the byte budget evicts the oldest. Where it falls is never a matter of correctness: a save is keyed
+by its tokens. A/B `SWARMLLM_OPENING_SAVE=0`.
+Measured on one node, a CUDA release build (`~/swarmllm-gate/n1219/open639/open639b.sh`,
+`open639c.sh`), three new conversations A, B, C sharing one opening, temperature 0, a fresh node an arm.
+Processor, Qwen3.5-2B Q8_0, a 3,745-token opening: B and C wrote their first word in 0.215 and 0.217 s
+against 21.59 and 22.15 s with the switch off; A 21.21 against 21.17 s; hits at 3,745; every reply the
+same in both arms. Card (3070 Laptop), Qwen3.5-4B Q4_K_M, a 7,754-token opening, on/off/off/on: B 0.379
+and 0.306 s against 3.143 and 3.079 s (hit at 7,754), A 3.094 and 3.054 against 2.908 and 2.881 s — the
+opening's copy (to host RAM under WSL2) costs the first turn ~0.18 s; A's and B's replies the same in all
+four arms. C hit at 7,757 in every arm, off included: B's save short of ITS end fell right after
+`<|im_start|>user\n` (a 10-token question) — a short first message's end save covers the opening by
+accident. C's card reply parted between the arms at its first sentence ("asking me to name" against
+"asking about") while the processor's did not: C resumed from B's save, which B's pass wrote from a
+restore at 7,754 in one arm and from 0 in the other, and a card's arithmetic is not invariant to forward
+width (`a_row_s_attention_does_not_depend_on_the_forward_it_is_in` holds for the processor only).
+Not done: a split (its segments need the position from the coordinator), and the end's save keeping the
+opening's runs instead of copying them again (#639's residual).
+
 **Tests.** `a_recurrent_snapshot_is_restored_whole_or_not_at_all` (red without the whole-only
 rule — `serves_from` and the narrow refusal both off), `a_recurrent_state_is_saved_only_at_the_attention_layers_position`
 (red with both position checks off), `a_saved_recurrent_state_is_a_copy_on_both_sides` (red with
 either copy off), `a_prefill_chunk_ends_at_the_save_point` (red without the cut);
 the split's: `a_split_segments_state_is_kept_only_where_its_pass_stopped_for_it` (red with the
 copy's states left out), `a_recurrent_split_resumes_only_at_a_chain_every_segment_holds_whole`,
-`a_recurrent_split_is_saved_on_the_block_grid_short_of_the_prompts_end`.
+`a_recurrent_split_is_saved_on_the_block_grid_short_of_the_prompts_end`;
+the opening's: `a_first_turns_opening_ends_where_its_user_message_starts` (red without the one-message
+rule), `a_prefill_chunk_ends_at_the_opening_too` (red without the slot's stop).
 
 ## Qwen 3.5's delta rule is ONE op per layer, on the processor and on a card (2026-10-11, FUTURE_WORK #228 (3))
 
