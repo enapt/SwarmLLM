@@ -4452,7 +4452,19 @@ electing a carrier for a cooled model at all (the election is rendezvous over ev
 owner's use, #389 (a), so it cannot join the election as it stands).
 
 #### #629 — A sampled reply checks one guess a place, where a check of several costs the same
-`P2` · perf-local, model-independent · **OPEN** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
+`P4` · perf-local, model-independent · **OPEN, demoted 2026-12-19 (premise checked)** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
+
+**Premise checked 2026-12-19, before building — worth ~3-5% at best, so P4.** (1) The rows are not free where the entry
+says: its own figures read 133 ms at two rows and 155 at three, ~22 ms (~16%) a row on the 14B card+processor split.
+(2) Published multi-draft results at T=1 put a SECOND candidate at one place at +0.10-0.17 absolute acceptance where
+one is kept 0.42-0.51 (SpecHub, arXiv 2411.05289, Llama-2-7B, its Table: RRS 0.102/0.091, SpecHub 0.166); a third adds
+~0.1 block efficiency on ~2.5 (Khisti et al., arXiv 2410.18234; GLS, arXiv 2506.05632, extends #628's coupling to K
+drafts, reported at K=8 only). That is at or below a second CHAINED guess's value (α² = 0.22 at α 0.47), so at a fixed
+row count a star buys ~+0.05 words a round on the 14B, and on a card where rows are near free ~+0.1-0.15 on ~2.5-3
+(~4%), against the plumbing below (a re-read of an off-trunk winner in the next round, as `TreeRounds::reread` does for
+a split; tree shapes on the card's captured checks). Measure before building: have the guessers name their 2nd/3rd
+coupled candidate at the first place (`gumbel_argmax`'s top-n) and count where the check's draw fell, on the 7B card +
+0.5B sibling at T=1; build only if the 2nd catches > 0.2 of rounds.
 
 At temperature 1.0 a guesser close to the model is kept 0.47-0.69 of the time even with the shared noise of #628
 (Qwen2.5-14B split card/processor: 0.47; Qwen2.5-Coder-7B with its 0.5B sibling: 0.69). Where the step is bound by
