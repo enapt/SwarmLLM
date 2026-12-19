@@ -3624,6 +3624,16 @@ fell 14.6 GB at 04:50-04:53 as the 27B's parts arrived (`a_card_is_planned_only_
 hypothesis: ANOTHER model's fetch narrowed the 35B's run to the disk left, and the rest went to Proxmox. Next: a
 `card_ranges` unit test with 9594e1ff's disk before and after; if it moves, the fix is the damping the planner already
 gives memory (room stood), applied to disk — never a local bias.
+**Sharper, same day**: 9594e1ff ALSO gave back 35B parts — 04:51:20 (12 → 11 held), 05:04:50 (→ 10), 05:10:20 (→ 9),
+Proxmox's journal — the first 25 s after Proxmox's own give-back. Both were the cooled rule (`copies_stay=true`):
+ranked (`CooledCopy::Extra` goes "once the holders ranked above this one still hold it"), so with `holders=4` and two
+copies kept, the 3rd- and 4th-ranked holders both shed in one pass, as designed. But the card-range plan for the same
+model asks `copies=3`: prune keeps 2 copies of an unused model's parts outside the plan's runs, the plan wants 3 on
+runs, and when a planned machine's holdings shrink its run is re-placed and the download pass fetches the part back —
+**two rules with two targets for one part** (`architecture.md` § "One invariant, N paths"). Leading cause now;
+disk the secondary one. Check: does `compute_card_ranges` size `copies` for a model the cooled verdict covers, and
+does the cooled rule's floor ever reach below what `card_range_copy` places? A test that runs prune's cooled pass and
+the plan over one holder set, then the plan again after the shed, would show the flap.
 Prior art (researched 2026-12-19): the failure is "flapping" (Ceph, HPA) / "churn" (Karpenter); systems damp the
 REACTION, not the plan — Ceph's balancer acts only past `upmap_max_deviation` (5 PGs) and refuses while
 `target_max_misplaced_ratio` (5%) is in flight; Karpenter's `consolidateAfter` restarts on any change, so a node is
