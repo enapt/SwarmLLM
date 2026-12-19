@@ -1739,19 +1739,25 @@ mod manager_tests {
     #[test]
     fn a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go() {
         use super::super::super::manager::{RoomFor, ShardCandidate};
+        // Two more computers hold the part, both ranked above this one, as the
+        // whole holder is: four copies, this one ranked last. The run is read
+        // after they join: for about one random identity in a thousand it then
+        // moves to layers fewer computers hold (FUTURE_WORK #640, gotcha #1120),
+        // and the part is rightly given back — drawn again.
         let (f, index, above) = loop {
             let f = fleet();
             let index = f.run().expect("this card is weighed")[0];
-            if let Some(above) = ids_ranked_above(&f.local(), &[f.part(index)], 2) {
+            let Some(above) = ids_ranked_above(&f.local(), &[f.part(index)], 2) else {
+                continue;
+            };
+            for id in &above {
+                peer_with_id(&f.state, id.clone(), None, 100_000);
+                holds(&f.state, &f.mid, id, &[index]);
+            }
+            if f.run().is_some_and(|run| run.contains(&index)) {
                 break (f, index, above);
             }
         };
-        // Two more computers hold the part, both ranked above this one, as the
-        // whole holder is: four copies, this one ranked last.
-        for id in &above {
-            peer_with_id(&f.state, id.clone(), None, 100_000);
-            holds(&f.state, &f.mid, id, &[index]);
-        }
         let mut holders = vec![f.local(), f.whole.clone()];
         holders.extend(above.iter().cloned());
         let part = f.part(index);

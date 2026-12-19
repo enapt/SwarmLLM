@@ -1429,7 +1429,9 @@ cluster's makeup needs `CARRIER_PATIENCE`-like patience); near hops are still pr
 in). Debate run `wf_290ccf2b-07c` (journal in the session's workflow transcripts).
 
 #### #640 — A card-range fetch test failed once in the full suite: prune shed a run's part below urgent pressure
-`P2` · placement / tests · **OPEN** — 2026-12-19
+`P3` · placement / tests · **OPEN (residual: the product question below)** — 2026-12-19
+
+**The test FIXED 2026-12-19**: it reads the run after the extra holders join and draws again where the part left it.
 
 `coverage::card_ranges::manager_tests::a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` failed once
 in the release counts run on `01fce49fd` (`~/swarmllm-gate/v0.3.355-alpha-counts.log`, `cargo dev-test`, the whole
