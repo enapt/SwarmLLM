@@ -634,6 +634,13 @@ a plain plan that takes its memory at the yield measured without it.
 Kept: the split rung never takes a drafter (`split_reclaim_eligible`); the growth's first rung
 does (`free_vram_for_admission`), which is what a plain plan the planner CHOSE needs.
 
+**Measured 2026-12-19 10:02-10:36Z** (`~/swarmllm-gate/field354/ab354g.sh`, main `9adf3f94e`'s CUDA build, AU
+`aa3d1e66` at ~300 ms, Qwen2.5 14B with the 1.5B drafter on this card, ABBA, 13 requests an arm):
+- fix (arms 1, 4): this node held `[0,8)`/`[0,9)` every time and the drafter was on the card 26 of 26 times. All 26
+  replies flowed, and the live cut was logged 24 times. Code ran 25.9-34.0 tok/s and prose 9.7-15.1.
+- `SWARMLLM_LIVE_DRAFTER_ROOM=0` (arms 2, 3): request 4 grew to `[0,26)` in both arms, and the drafter was reclaimed
+  once each and sent to the processor. 20 of 26 replies streamed: after the switch code ran 11.6-11.7 and prose 5.4-6.2.
+
 Prior art: llama.cpp's server loads its draft model once beside the target, with its own
 `-ngld` placement, and never trades it for the target's layers while it serves.
 

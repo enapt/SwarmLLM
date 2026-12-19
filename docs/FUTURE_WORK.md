@@ -1416,7 +1416,11 @@ in a plain plan, so its trial measured a processor drafter, not the arm. Test
 grew `[0,8)` → `[0,26)` on the fourth request (`real_link_ab354f` arm 1). No room cut was made while the drafter was
 live, and this node's bound counted the idle drafter's card as room. A drafter live where the layers are planned now
 keeps its memory (`ModelProcessPool::max_hostable_layers_beside_live_guest`, `scheduler::GuestIs::Live`; A/B
-`SWARMLLM_LIVE_DRAFTER_ROOM=0`; test `a_live_drafter_keeps_its_room_and_a_plain_plan_past_it_is_priced_without_it`).
+`SWARMLLM_LIVE_DRAFTER_ROOM=0`; test `a_live_drafter_keeps_its_room_and_a_plain_plan_past_it_is_priced_without_it`). Real-link A/B 10:02-10:36Z
+(`field354/ab354g.sh`, ABBA, 13 requests an arm):
+- the fix: the drafter was on the card 26 of 26 times and every reply flowed, code 25.9-34.0 tok/s and prose 9.7-15.1;
+- with the switch off: `[0,26)` from request 4 in both arms and 20 of 26 replies streamed, code 11.6-11.7 and prose
+  5.4-6.2 after the switch.
 
 **What still reaches the lock-in**:
 - a plain plan that runs for any other reason, such as the room plan failing to route once;
