@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #634**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #635**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1390,6 +1390,31 @@ options differ from the request's), it logs "reloading model", lets the runner's
 it and loads afresh. It never refuses the request. Measure (a) with `x70_1211`-style arms after a 27B ask, against
 `SWARMLLM_REPLACEMENT_KEEPS_CARD=0` as the bound. It needs the far holder on the new build, so it waits for a
 release.
+
+#### #634 — A tree drawn here ("Start and finish on this computer") switches on at 300 ms without a comparison there
+
+`P3` · split speed · **OPEN, filed 2026-12-19**
+
+**What a user sees**: on the link to Australia, now ~300 ms there and back, "Start and finish on this computer" wrote
+the 14B's code at 14.1-16.0 tokens a second where the morning's runs had written 19.1-19.3.
+
+**What happened**: the morning's replies read the far round trip at 290-291 ms and used the chain stream. The
+afternoon's read 301-304 ms, so `dsd_tree::trees_wanted_given` took a tree drawn here and the replies flowed.
+`least_round_trip_ms(FlowDraws::Here)` gives that shape the tree rounds' 300 ms line. It was compared with the stream
+only at 127-133 ms, where the stream won 1.45-1.9x (2026-11-06, `real_link_dsdw275ab`); between 133 and 300 ms the
+evidence says "never compared" (`docs/invariants/scheduling.md` § "Only where the far end draws").
+
+**Caveats**: the two figures come from different sittings, and Chrome was open on the laptop throughout. A same-sitting
+check of the binaries (`sf354`) found the published v0.3.353 and v0.3.354 alike (code 14.8 / 14.5), so the release
+did not cause the drop.
+
+**Wanted**: one binary, alternating, at the link's ~300 ms: the default against `SWARMLLM_DRAFT_TREES=0`
+(`~/swarmllm-gate/field354/sft354.sh`, written). If the stream wins there, the drawn-here line moves up to the lowest
+link where the flow was measured ahead. Better still, it becomes a pace choice, as `dsd_flow::note_recurrent_pace`
+already makes for a recurrent run.
+
+Prior art: FlowSpec (arXiv 2507.02620) and Speculation at a Distance (arXiv 2606.25091) give no tree-against-chain
+crossover by round trip (already cited at `FLOW_LEAST_ROUND_TRIP_MS`). The pace choice is this repo's own (#529).
 
 #### #633 — A split whose share here grew past its drafter's room never gives the card back to the drafter
 `P2` · split speed / drafter room · **TWO TRIGGERS FIXED 2026-12-19 (`plain_plan_is_tried`, a live drafter's room); the lock-in itself open** — 2026-12-19
